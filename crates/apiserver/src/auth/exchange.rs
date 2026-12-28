@@ -24,6 +24,10 @@
 //! slow body, takes none. From before its body is read until it is answered, a request holds one of the places of the
 //! whole API: of those, exchanges have [`ARRIVING_IN_ORGANIZATION`] and [`ARRIVING`] at most, as they are
 //! the only requests with a body that somebody without any role may send.
+//!
+//! The people of another organization who visit ([`super::visit`], #559) have a count and places of
+//! their own here ([`At`]), kept in the same way. The requests that make them have the places of the
+//! exchanges of the organization that the person is of.
 
 use std::collections::HashMap;
 
@@ -33,17 +37,19 @@ use axum::http::header::{CACHE_CONTROL, SET_COOKIE};
 use time::OffsetDateTime;
 use torngat_api::Name;
 use torngat_api::session::{CreateSessionRequest, CreateSessionResponse, SessionInfo, WEB_CLIENT};
-use torngat_api::tenancy::{Organization, OrganizationSpec, OrganizationStatus};
+use torngat_api::tenancy::{
+    Organization, OrganizationSpec, OrganizationStatus, StateKey, Unreadable,
+};
 use torngat_iam::{
     NewSessionError, Owner, Person, PersonOwner, SessionCount, SignIn, StoredSession,
-    session_count_path, session_path,
+    session_count_path, session_path, visit_count_path, visit_path,
 };
 use torngat_oidc::Refusal;
 use torngat_pki::{Holder, SessionId, SessionToken};
 use torngat_store::{
     Condition, Key, Operation, Prefix, ReadSet, Rows, StoreError, Transaction, Versioned,
 };
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use super::proof::Again;
 use super::session::is_web;
@@ -78,8 +84,10 @@ const REMOVED: usize = 5;
 /// the places of the whole API ([`crate::places`]), which slow bodies would fill. Chosen, not measured.
 pub const ARRIVING_IN_ORGANIZATION: usize = 16;
 pub const ARRIVING: usize = 64;
+/// How many visits one transaction removes when what the two organizations agreed has changed.
+const CLEARED: usize = 14;
 /// How long one exchange may hold its place.
-const MADE_WITHIN: Duration = Duration::from_secs(10);
+pub(super) const MADE_WITHIN: Duration = Duration::from_secs(10);
 /// Rows of a page of an organization's sessions.
 const PAGE: usize = 100;
 /// Pages read to find sessions that ended before anybody is told that the organization is full. About a
@@ -92,9 +100,9 @@ pub(super) const TRIES: usize = 5;
 #[derive(Debug, Clone)]
 pub(crate) struct Exchanges {
     /// Of those let in, from before their body is read until they are answered.
-    arriving: Places,
+    pub(super) arriving: Places,
     /// Of those being made.
-    made: Places,
+    pub(super) made: Places,
 }
 
 impl Default for Exchanges {
@@ -199,25 +207,154 @@ impl<'a> SignedInNow<'a> {
     }
 }
 
-/// What one try read, in one view of the store.
+/// Where sessions are: those of an organization's own people, or the visits there of another's.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct At<'a> {
+    /// The organization that they are sessions at.
+    pub(super) org: &'a Name,
+    pub(super) uid: Uuid,
+    /// Of visits, the organization whose people they are of, and since when the two agree
+    /// ([`crate::outside::agreed_since`]): a visit made before that is over.
+    pub(super) visits: Option<(&'a Name, u64)>,
+}
+
+impl At<'_> {
+    fn key(&self, id: &SessionId) -> Result<Key, ApiError> {
+        match self.visits {
+            None => {
+                let (keyspace, path) = session_path(self.org, id);
+                store_key(keyspace, &path)
+            }
+            Some((home, _)) => {
+                let (keyspace, path) = visit_path(self.org, home, id);
+                store_key(keyspace, &path)
+            }
+        }
+    }
+
+    fn count_key(&self) -> Result<Key, ApiError> {
+        match self.visits {
+            None => {
+                let (keyspace, path) = session_count_path(self.org);
+                store_key(keyspace, &path)
+            }
+            Some((home, _)) => {
+                let (keyspace, path) = visit_count_path(self.org, home);
+                store_key(keyspace, &path)
+            }
+        }
+    }
+
+    /// Those whose holder begins with `below`: all, one part in 256, one person's.
+    fn under(&self, below: &[&str]) -> Result<Prefix, ApiError> {
+        let org = self.org.as_str();
+        let below = below.iter().copied();
+        let under = match self.visits {
+            None => Prefix::new("iam", ["orgs", org, "sessions"].into_iter().chain(below)),
+            Some((home, _)) => Prefix::new(
+                "iam",
+                ["orgs", org, "visits", home.as_str(), "sessions"]
+                    .into_iter()
+                    .chain(below),
+            ),
+        };
+        under.map_err(|e| ApiError::Internal(e.to_string()))
+    }
+
+    pub(super) fn of_person(&self, holder: &Holder) -> Result<Prefix, ApiError> {
+        let (part, rest) = holder.parts();
+        self.under(&[part, rest])
+    }
+
+    /// The session stored at `key`; `None`: one that the gate lets nobody in with.
+    fn session_at(&self, key: &Key, v: &Versioned) -> Option<StoredSession> {
+        let mut end = key.as_str().rsplit('/');
+        let (id, rest, part) = (end.next()?, end.next()?, end.next()?);
+        let id = SessionId::parse(&format!("{part}{rest}"), id).ok()?;
+        match self.visits {
+            None => StoredSession::decode(Owner::Organization(self.uid), &id, &v.value).ok(),
+            Some((_, since)) if v.revision <= since => None,
+            Some((home, _)) => StoredSession::decode_visit(self.uid, home, &id, &v.value).ok(),
+        }
+    }
+
+    fn is_over(&self, key: &Key, v: &Versioned, now: OffsetDateTime) -> bool {
+        self.session_at(key, v).is_none_or(|s| s.ended(now))
+    }
+
+    /// Those of `rows` that are over, [`REMOVED`] at most, and none under `but`: the person's own are
+    /// counted by themselves.
+    fn ended_of(&self, rows: Rows, but: Option<&Prefix>, now: OffsetDateTime) -> Vec<Key> {
+        let over = rows.into_iter().filter(|(key, v)| {
+            !but.is_some_and(|own| key.has_prefix(own)) && self.is_over(key, v, now)
+        });
+        over.map(|(key, _)| key).take(REMOVED).collect()
+    }
+
+    /// Of the person's own sessions, those to remove for one more: those that are over, and the oldest
+    /// others past [`MAX_SESSIONS_PER_PERSON`], of a browser alone when the new one is (`web`). No more
+    /// than that many in all: there never are.
+    fn no_longer_kept(
+        &self,
+        own: Rows,
+        web: bool,
+        now: OffsetDateTime,
+    ) -> Result<(Vec<Key>, Vec<Key>), ApiError> {
+        // `None`, for one that is over, comes first.
+        let mut own: Vec<_> = own
+            .into_iter()
+            .map(|(key, v)| {
+                let going = self.session_at(&key, &v).filter(|s| !s.ended(now));
+                (going.map(|s| (s.create_time(), is_web(&s))), key)
+            })
+            .collect();
+        own.sort();
+        let lasting = own.split_off(own.partition_point(|(made, _)| made.is_none()));
+        let past = (lasting.len() + 1).saturating_sub(MAX_SESSIONS_PER_PERSON);
+        let may_go = lasting
+            .into_iter()
+            .filter(|(made, _)| !web || made.is_some_and(|(_, of_web)| of_web));
+        let oldest: Vec<_> = may_go.map(|(_, key)| key).take(past).collect();
+        if oldest.len() < past {
+            return Err(ApiError::PersonSessionsFull);
+        }
+        let ended = own.into_iter().map(|(_, key)| key);
+        let ended = ended.take(MAX_SESSIONS_PER_PERSON.saturating_sub(oldest.len()));
+        Ok((ended.collect(), oldest))
+    }
+}
+
+/// What one try read, in one view of the store: keys, each with what is there.
 pub(super) struct Found {
-    state: Option<Versioned>,
-    /// The one record that the try rests on: the provider's, or the session's own.
-    record: Stamp,
+    state: (Key, Option<Versioned>),
     count: Option<Versioned>,
+    /// The records that the try rests on: the provider's, the session's own.
+    rests: Vec<(Key, Option<Versioned>)>,
 }
 
 impl Found {
+    /// The state of the organization `org`, if it has one. An error: it cannot be read.
+    pub(super) fn state_of(&self, org: &Name) -> Result<Option<StateKey>, Unreadable> {
+        let state = self.state.1.as_ref();
+        state.map(|v| read_state(&organization(org), v)).transpose()
+    }
+
     /// Whether the organization `org` with the `uid` is there, and no other under its name.
-    pub(super) fn is_of(&self, org: &Name, uid: uuid::Uuid) -> bool {
-        let state = self.state.as_ref();
-        let state = state.and_then(|v| read_state(&organization(org), v).ok());
+    pub(super) fn is_of(&self, org: &Name, uid: Uuid) -> bool {
+        let state = self.state_of(org).ok().flatten();
         state.is_some_and(|s| s.uid == uid && !matches!(s.state, Life::Gone(_)))
     }
 
-    /// Whether the record is as it was read before.
+    /// Whether `record`, one of those that the try rests on, is as it was read before.
     pub(super) fn has(&self, record: &Stamp) -> bool {
-        self.record == *record
+        let now = self.at(&record.key).map(|v| v.revision);
+        now == record.revision
+    }
+
+    /// What is at `key`, one of those that the try rests on.
+    pub(super) fn at(&self, key: &Key) -> Option<&Versioned> {
+        let (_, v) = self.rests.iter().find(|(k, _)| k == key)?;
+        v.as_ref()
     }
 
     /// How many sessions the organization has; `None`: nobody can tell from the count.
@@ -227,41 +364,150 @@ impl Found {
     }
 }
 
-/// The sessions of an organization in the store: the one place that reads them together with their
-/// count, and that writes either.
+/// What makes room for one more session.
+pub(super) struct Room {
+    /// Of those that are over, some.
+    ended: Vec<Key>,
+    /// The person's own that the new one takes the place of.
+    oldest: Vec<Key>,
+    /// How many are left without either.
+    kept: u32,
+}
+
+impl Room {
+    /// Whether `limit` sessions or more are left. One in the place of an older one of theirs takes no
+    /// other.
+    pub(super) fn is_past(&self, limit: u32) -> bool {
+        self.oldest.is_empty() && self.kept >= limit
+    }
+}
+
+/// The sessions of an organization in the store, or the visits there: the one place that reads them
+/// together with their count, and that writes either.
 pub(super) struct Stored<'a> {
     state: &'a AppState,
-    org: &'a Name,
+    at: At<'a>,
 }
 
 impl<'a> Stored<'a> {
-    pub(super) fn new(state: &'a AppState, org: &'a Name) -> Self {
-        Self { state, org }
+    pub(super) fn new(state: &'a AppState, at: At<'a>) -> Self {
+        Self { state, at }
     }
 
-    /// The organization's state and count, the record at `record`, and what is under `own`.
+    /// The organization's state and count, what is at `rests`, and what is under `own`.
     pub(super) async fn read(
         &self,
-        record: &Key,
+        rests: Vec<Key>,
         own: Vec<Prefix>,
     ) -> Result<(Found, Rows), ApiError> {
-        let state = state_key(&organization(self.org))?;
-        let set = ReadSet::new(vec![state, record.clone(), count_key(self.org)?], own)?;
+        let state = state_key(&organization(self.at.org))?;
+        let mut keys = vec![state, self.at.count_key()?];
+        keys.extend(rests);
         let until = tokio::time::Instant::now() + LOAD_WITHIN;
+        let set = ReadSet::new(keys.clone(), own)?;
         let read = self.state.seam.read_set(set, until).await;
-        let read = read.map_err(|e| unread(self.org, e))?;
-        let mut values = read.keys.into_iter();
-        let mut next = || values.next().flatten();
+        let read = read.map_err(|e| unread(self.at.org, e))?;
+        let mut values = keys.into_iter().zip(read.keys);
+        let (Some(state), Some((_, count))) = (values.next(), values.next()) else {
+            return Err(unread(self.at.org, "fewer values than keys"));
+        };
+        let rests = values.collect();
         let found = Found {
-            state: next(),
-            record: Stamp {
-                key: record.clone(),
-                revision: next().map(|v| v.revision),
-            },
-            count: next(),
+            state,
+            count,
+            rests,
         };
         let own = read.prefixes.into_iter().next().unwrap_or_default();
         Ok((found, own))
+    }
+
+    /// What goes for the new session `token`, of a browser if `web`, of a person whose own are `own`.
+    /// `None`: the count says fewer than there are, so they were counted again.
+    pub(super) async fn room(
+        &self,
+        found: &Found,
+        count: u32,
+        own: Rows,
+        (token, web): (&SessionToken, bool),
+        now: OffsetDateTime,
+    ) -> Result<Option<Room>, ApiError> {
+        let id = token.id();
+        let (mut ended, oldest) = self.at.no_longer_kept(own, web, now)?;
+        // Read after the count: a session removed since is not in it or moved the count, and the
+        // write then fails. The part is one in 256, by what is random in the new session's name.
+        let part = self.at.under(&[&id.id()[..2]])?;
+        let others = self.state.seam.list(&part, None, LOOKED_AT).await;
+        let others = others.map_err(|e| unread(self.at.org, e))?;
+        let own = self.at.of_person(id.holder())?;
+        ended.extend(self.at.ended_of(others, Some(&own), now));
+
+        let going = (ended.len() + oldest.len()) as u32;
+        let Some(kept) = count.checked_sub(going) else {
+            self.count_again(found).await?;
+            return Ok(None);
+        };
+        Ok(Some(Room {
+            ended,
+            oldest,
+            kept,
+        }))
+    }
+
+    /// Writes the new session, or, where there is no room for it (`full`), removes some that are over.
+    /// `false`: it is not there, and may be tried again.
+    pub(super) async fn add(
+        &self,
+        found: &Found,
+        room: Room,
+        full: bool,
+        (token, session): (&SessionToken, &StoredSession),
+        now: OffsetDateTime,
+    ) -> Result<bool, ApiError> {
+        let Room {
+            mut ended,
+            oldest,
+            kept,
+        } = room;
+        let id = token.id();
+        if full {
+            // Where there is no room, none of theirs is replaced ([`Room::is_past`]).
+            let count = kept + ended.len() as u32;
+            if ended.is_empty() {
+                ended = self.more_ended(&id.id()[..2], now).await?;
+            }
+            if ended.is_empty() {
+                return Err(ApiError::SessionsFull);
+            }
+            // Those that ended go although nobody gets in yet: they would fill it for good. None that
+            // still lets somebody in does.
+            let left = count - ended.len() as u32;
+            self.commit(found, left, None, ended).await?;
+            return Ok(false);
+        }
+        let value = session.encode()?;
+        let value = value.ok_or_else(|| ApiError::Internal("a session is too long".into()))?;
+        ended.extend(oldest);
+        let new = Some((self.at.key(id)?, value));
+        self.commit(found, kept + 1, new, ended).await
+    }
+
+    /// Sessions that ended, [`REMOVED`] at most, looked for in [`PAGES`] pages from the part `from` on,
+    /// and from the first again after the last.
+    async fn more_ended(&self, from: &str, now: OffsetDateTime) -> Result<Vec<Key>, ApiError> {
+        let all = self.at.under(&[])?;
+        let from = Key::try_from(self.at.under(&[from])?.as_str().to_owned());
+        let mut after = Some(from.map_err(|e| ApiError::Internal(e.to_string()))?);
+        for _ in 0..PAGES {
+            let page = self.state.seam.list(&all, after.as_ref(), PAGE).await;
+            let page = page.map_err(|e| unread(self.at.org, e))?;
+            let more = page.last().filter(|_| page.len() == PAGE);
+            after = more.map(|(key, _)| key.clone());
+            let ended = self.at.ended_of(page, None, now);
+            if !ended.is_empty() {
+                return Ok(ended);
+            }
+        }
+        Ok(Vec::new())
     }
 
     /// The one write of sessions: `new` is there, those of `removed` are not, and the organization
@@ -273,14 +519,13 @@ impl<'a> Stored<'a> {
         new: Option<(Key, Vec<u8>)>,
         removed: Vec<Key>,
     ) -> Result<bool, ApiError> {
-        let revision = |v: &Option<Versioned>| v.as_ref().map(|v| v.revision);
-        let count_key = count_key(self.org)?;
-        let state = state_key(&organization(self.org))?;
-        let mut conditions = vec![
-            as_it_was(state, revision(&found.state)),
-            as_it_was(found.record.key.clone(), found.record.revision),
-            as_it_was(count_key.clone(), revision(&found.count)),
-        ];
+        let count_key = self.at.count_key()?;
+        let was = |key: &Key, v: &Option<Versioned>| {
+            as_it_was(key.clone(), v.as_ref().map(|v| v.revision))
+        };
+        let mut conditions = vec![was(&count_key, &found.count)];
+        let rests = found.rests.iter().chain([&found.state]);
+        conditions.extend(rests.map(|(key, v)| was(key, v)));
         let mut operations = vec![Operation::Put {
             key: count_key,
             value: SessionCount(count).encode()?,
@@ -298,18 +543,60 @@ impl<'a> Stored<'a> {
         }
     }
 
+    /// Removes those written before the revision `since`, a page at a time. Of an organization that is not
+    /// there nothing is written: its rows go with it.
+    pub(super) async fn clear(&self, since: u64) -> Result<(), ApiError> {
+        let (all, mut after, mut failed) = (self.at.under(&[])?, None, 0);
+        while failed < TRIES {
+            let (found, _) = self.read(Vec::new(), Vec::new()).await?;
+            let state = found.state_of(self.at.org);
+            let state = state.map_err(|_| ApiError::SignInUnreadable)?;
+            if state.is_none_or(|s| matches!(s.state, Life::Gone(_))) {
+                return Ok(());
+            }
+            let page = self.state.seam.list(&all, after.as_ref(), PAGE).await;
+            let page = page.map_err(|e| unread(self.at.org, e))?;
+            let next = page.last().filter(|_| page.len() == PAGE);
+            let next = next.map(|(key, _)| key.clone());
+            let over = page.into_iter().filter(|(_, v)| v.revision < since);
+            let over: Vec<_> = over.map(|(key, _)| key).take(CLEARED).collect();
+            if over.is_empty() {
+                if next.is_none() {
+                    return Ok(());
+                }
+                after = next;
+                continue;
+            }
+            let left = found
+                .sessions()
+                .and_then(|n| n.checked_sub(over.len() as u32));
+            let done = match left {
+                Some(left) => self.commit(&found, left, None, over).await?,
+                None => {
+                    self.count_again(&found).await?;
+                    false
+                }
+            };
+            if !done {
+                failed += 1;
+                retry_wait(failed).await;
+            }
+        }
+        Err(ApiError::SessionNotEnded)
+    }
+
     /// Makes the count from the sessions there are, while the one that `found` holds cannot be used.
     /// When something changed meanwhile, nothing is written.
     pub(super) async fn count_again(&self, found: &Found) -> Result<(), ApiError> {
         if found.count.is_some() {
-            tracing::warn!(org = %self.org, "the count of an organization's sessions is damaged: \
+            tracing::warn!(org = %self.at.org, "the count of an organization's sessions is damaged: \
                 they are counted again");
         }
-        let all = sessions_under(self.org, &[])?;
+        let all = self.at.under(&[])?;
         let (mut sessions, mut after) = (0, None);
         loop {
             let page = self.state.seam.list(&all, after.as_ref(), PAGE).await;
-            let page = page.map_err(|e| unread(self.org, e))?;
+            let page = page.map_err(|e| unread(self.at.org, e))?;
             sessions += page.len() as u32;
             match page.into_iter().next_back() {
                 Some((last, _)) => after = Some(last),
@@ -395,10 +682,14 @@ impl Exchange {
     ) -> Result<Option<(SessionToken, StoredSession)>, ApiError> {
         let by = SignedInNow::of(caller)?;
         let holder = Holder::person(by.person.provider_uid, by.person.subject.as_str());
-        let (part, rest) = holder.parts();
-        let own = sessions_under(by.org, &[part, rest])?;
-        let stored = Stored::new(&self.gate.state, by.org);
-        let (found, own_rows) = stored.read(&by.record.key, vec![own.clone()]).await?;
+        let at = At {
+            org: by.org,
+            uid: by.uid,
+            visits: None,
+        };
+        let stored = Stored::new(&self.gate.state, at);
+        let rests = vec![by.record.key.clone()];
+        let (found, own) = stored.read(rests, vec![at.of_person(&holder)?]).await?;
         if !found.is_of(by.org, by.uid) || !found.has(by.record) {
             // Who the token names, by the records as they are: refused when it is nobody now, or a
             // person of another provider.
@@ -432,51 +723,17 @@ impl Exchange {
             NewSessionError::Ended => ApiError::TokenRefused(Refusal::TokenExpired),
             e => ApiError::Internal(e.to_string()),
         })?;
-        let id = token.id();
-
-        let (mut ended, oldest) = no_longer_kept(&by, own_rows, web, now)?;
-        // Read after the count: a session removed since is not in it or moved the count, and the
-        // write then fails. The part is one in 256, by what is random in the new session's name.
-        let part = sessions_under(by.org, &[&id.id()[..2]])?;
-        let others = self.gate.state.seam.list(&part, None, LOOKED_AT).await;
-        let others = others.map_err(|e| unread(by.org, e))?;
-        ended.extend(ended_of(&by, others, Some(&own), now));
-
-        let going = (ended.len() + oldest.len()) as u32;
-        let Some(kept) = count.checked_sub(going) else {
-            // It says fewer than there are.
-            stored.count_again(&found).await?;
-            return Ok(None);
-        };
-        // One in the place of an older one of theirs takes no other.
-        let full = oldest.is_empty()
-            && (kept >= MAX_SESSIONS
-                || kept >= MAX_SESSIONS - KEPT_FOR_ROLES
-                    && match self.has_a_role(caller, &by, &found).await? {
-                        Some(has) => !has,
-                        None => return Ok(None),
-                    });
-        if full {
-            if ended.is_empty() {
-                ended = self.more_ended(&by, &id.id()[..2], now).await?;
-            }
-            if ended.is_empty() {
-                return Err(ApiError::SessionsFull);
-            }
-            // Those that ended go although nobody gets in yet: they would fill it for good. None that
-            // still lets somebody in does.
-            let left = count - ended.len() as u32;
-            stored.commit(&found, left, None, ended).await?;
-            return Ok(None);
-        }
-
-        let (keyspace, path) = session_path(by.org, id);
-        let key = store_key(keyspace, &path)?;
-        let value = session.encode()?;
-        let value = value.ok_or_else(|| ApiError::Internal("a session is too long".into()))?;
-        ended.extend(oldest);
-        let new = Some((key, value));
-        let made = stored.commit(&found, kept + 1, new, ended).await?;
+        let room = stored.room(&found, count, own, (&token, web), now).await?;
+        let Some(room) = room else { return Ok(None) };
+        let full = room.is_past(MAX_SESSIONS)
+            || room.is_past(MAX_SESSIONS - KEPT_FOR_ROLES)
+                && match self.has_a_role(caller, &by, &found).await? {
+                    Some(has) => !has,
+                    None => return Ok(None),
+                };
+        let made = stored
+            .add(&found, room, full, (&token, &session), now)
+            .await?;
         Ok(made.then_some((token, session)))
     }
 
@@ -492,32 +749,6 @@ impl Exchange {
         };
         let lasts = time::Duration::seconds(found.spec.web_session().into());
         Ok((found.metadata.uid == by.uid).then_some(lasts))
-    }
-
-    /// Sessions of the organization that ended, [`REMOVED`] at most, looked for in [`PAGES`] pages from
-    /// the part `from` on, and from the first again after the last.
-    async fn more_ended(
-        &self,
-        by: &SignedInNow<'_>,
-        from: &str,
-        now: OffsetDateTime,
-    ) -> Result<Vec<Key>, ApiError> {
-        let all = sessions_under(by.org, &[])?;
-        let mut after = Some(store_key(
-            "iam",
-            &["orgs", by.org.as_str(), "sessions", from],
-        )?);
-        for _ in 0..PAGES {
-            let page = self.gate.state.seam.list(&all, after.as_ref(), PAGE).await;
-            let page = page.map_err(|e| unread(by.org, e))?;
-            let more = page.last().filter(|_| page.len() == PAGE);
-            after = more.map(|(key, _)| key.clone());
-            let ended = ended_of(by, page, None, now);
-            if !ended.is_empty() {
-                return Ok(ended);
-            }
-        }
-        Ok(Vec::new())
     }
 
     /// Whether the person has a role on the organization itself, a custom one too: one that reads it,
@@ -539,7 +770,7 @@ impl Exchange {
         let mut read = read.await?;
         read.facts.rules = Some(Vec::new());
         let now = read.nodes.first().and_then(|n| n.stamp.revision);
-        if read.checked.as_ref() != checked || now != found.state.as_ref().map(|v| v.revision) {
+        if read.checked.as_ref() != checked || now != found.state.1.as_ref().map(|v| v.revision) {
             return Ok(None);
         }
         let (reads, on) = (Permission::TenancyOrganizationsGet, On::Node(on));
@@ -581,19 +812,18 @@ impl Exchange {
         let (person, source) = (by.name(), self.source);
         tracing::info!(%person, session = id, %client, ?source, "signed in: a session was made");
         let org = SignedInNow::of(&self.caller)?.org;
-        told_once(by, org, &token, session)
+        told_once(by, org, (id, token.encode()), session)
     }
 }
 
-/// The answer that gives `by` their new session at `org`, whose text is in no other.
+/// The answer that gives `by` their new session `id` at `org`, whose `text` is in no other.
 pub(super) fn told_once(
     mut by: Principal,
     org: &Name,
-    token: &SessionToken,
+    (id, mut text): (&str, Zeroizing<String>),
     session: &StoredSession,
 ) -> Result<NewSession, ApiError> {
-    let told = session_info(token.id().id(), session);
-    let mut text = token.encode();
+    let told = session_info(id, session);
     let cookie = is_web(session)
         .then(|| session_cookie(org, &text, told.expires_in))
         .transpose()?;
@@ -604,7 +834,7 @@ pub(super) fn told_once(
         told: CreateSessionResponse {
             token: cookie.is_none().then(|| std::mem::take(&mut *text)),
             session: told,
-            who: tokens::who(by),
+            who: tokens::who(by, org),
         },
         cookie,
     })
@@ -627,85 +857,12 @@ pub(super) fn organization(org: &Name) -> Scope {
     Scope::Organization { org: org.clone() }
 }
 
-/// The sessions of `org` whose holder begins with `below`: all, one part in 256, one person's.
-fn sessions_under(org: &Name, below: &[&str]) -> Result<Prefix, ApiError> {
-    let below = below.iter().copied();
-    let all = Prefix::new(
-        "iam",
-        ["orgs", org.as_str(), "sessions"].into_iter().chain(below),
-    );
-    all.map_err(|e| ApiError::Internal(e.to_string()))
-}
-
-fn count_key(org: &Name) -> Result<Key, ApiError> {
-    let (keyspace, path) = session_count_path(org);
-    store_key(keyspace, &path)
-}
-
 /// That `key` is as it was read.
 pub(crate) fn as_it_was(key: Key, revision: Option<u64>) -> Condition {
     match revision {
         Some(revision) => Condition::Revision { key, revision },
         None => Condition::Absent { key },
     }
-}
-
-/// The session stored at `key`; `None`: one that the gate lets nobody in with.
-fn session_at(by: &SignedInNow<'_>, key: &Key, v: &Versioned) -> Option<StoredSession> {
-    let mut end = key.as_str().rsplit('/');
-    let (id, rest, part) = (end.next()?, end.next()?, end.next()?);
-    let id = SessionId::parse(&format!("{part}{rest}"), id).ok()?;
-    StoredSession::decode(Owner::Organization(by.uid), &id, &v.value).ok()
-}
-
-fn is_over(by: &SignedInNow<'_>, key: &Key, v: &Versioned, now: OffsetDateTime) -> bool {
-    session_at(by, key, v).is_none_or(|s| s.ended(now))
-}
-
-/// Those of `rows` that are over, [`REMOVED`] at most, and none under `but`: the person's own are
-/// counted by themselves.
-fn ended_of(
-    by: &SignedInNow<'_>,
-    rows: Rows,
-    but: Option<&Prefix>,
-    now: OffsetDateTime,
-) -> Vec<Key> {
-    let over = rows
-        .into_iter()
-        .filter(|(key, v)| !but.is_some_and(|own| key.has_prefix(own)) && is_over(by, key, v, now));
-    over.map(|(key, _)| key).take(REMOVED).collect()
-}
-
-/// Of the person's own sessions, those to remove for one more: those that are over, and the oldest
-/// others past [`MAX_SESSIONS_PER_PERSON`], of a browser alone when the new one is (`web`). No more than
-/// that many in all: there never are.
-fn no_longer_kept(
-    by: &SignedInNow<'_>,
-    own: Rows,
-    web: bool,
-    now: OffsetDateTime,
-) -> Result<(Vec<Key>, Vec<Key>), ApiError> {
-    // `None`, for one that is over, comes first.
-    let mut own: Vec<_> = own
-        .into_iter()
-        .map(|(key, v)| {
-            let going = session_at(by, &key, &v).filter(|s| !s.ended(now));
-            (going.map(|s| (s.create_time(), is_web(&s))), key)
-        })
-        .collect();
-    own.sort();
-    let lasting = own.split_off(own.partition_point(|(made, _)| made.is_none()));
-    let past = (lasting.len() + 1).saturating_sub(MAX_SESSIONS_PER_PERSON);
-    let may_go = lasting
-        .into_iter()
-        .filter(|(made, _)| !web || made.is_some_and(|(_, of_web)| of_web));
-    let oldest: Vec<_> = may_go.map(|(_, key)| key).take(past).collect();
-    if oldest.len() < past {
-        return Err(ApiError::PersonSessionsFull);
-    }
-    let ended = own.into_iter().map(|(_, key)| key);
-    let ended = ended.take(MAX_SESSIONS_PER_PERSON.saturating_sub(oldest.len()));
-    Ok((ended.collect(), oldest))
 }
 
 /// The sessions of `org` were not read: nothing was done. Logged at most once every few seconds.

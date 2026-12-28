@@ -241,6 +241,14 @@ pub enum ApiError {
     /// it ends no other kind. The same answer.
     #[error("you have the most sessions you can have, none of them of a browser: sign out of one")]
     PersonSessionsFull,
+    /// A visit that is not made, whatever the reason: the other organization is not there, is being
+    /// deleted or does not let the caller's in, the caller's own does not let them out, or they came by a
+    /// visit themselves or by the emergency account ([`crate::auth::visit`]). Which it is is not told.
+    #[error(
+        "you cannot go to that organization: both must allow it, and you go there from a sign-in of \
+         your own at yours"
+    )]
+    NoVisit,
     /// With a cookie, or for a session of the web interface, from anything but its own pages: any page
     /// under the same domain has the browser send the cookie. Nothing was looked at, and nothing is
     /// counted.
@@ -447,6 +455,7 @@ kinds! {
     SessionNotEnded: SERVICE_UNAVAILABLE Unavailable true,
     SessionsFull: TOO_MANY_REQUESTS ResourceExhausted false,
     PersonSessionsFull: TOO_MANY_REQUESTS ResourceExhausted false,
+    NoVisit: FORBIDDEN PermissionDenied false,
     OtherOrigin: FORBIDDEN PermissionDenied false,
     SignInRefusedForNow: SERVICE_UNAVAILABLE Unavailable true,
     PermissionDenied: FORBIDDEN PermissionDenied false,
@@ -949,6 +958,10 @@ mod tests {
                 r#"{"error":{"code":429,"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","domain":"api.torngat","metadata":{},"reason":"PERSON_SESSIONS_FULL"}],"message":"you have the most sessions you can have, none of them of a browser: sign out of one","status":"RESOURCE_EXHAUSTED"}}"#,
             ),
             (
+                ApiError::NoVisit,
+                r#"{"error":{"code":403,"message":"you cannot go to that organization: both must allow it, and you go there from a sign-in of your own at yours","status":"PERMISSION_DENIED"}}"#,
+            ),
+            (
                 ApiError::OtherOrigin,
                 r#"{"error":{"code":403,"message":"this can be asked by the web interface's own pages alone","status":"PERMISSION_DENIED"}}"#,
             ),
@@ -1145,7 +1158,7 @@ mod tests {
                 "NotCleared",
             ]
         );
-        assert_eq!(ApiError::kinds().len(), 56);
+        assert_eq!(ApiError::kinds().len(), 57);
     }
 
     /// What an open console waits for: a store that does not answer, in each form that a check of a

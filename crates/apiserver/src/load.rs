@@ -53,6 +53,10 @@ use crate::tenancy::delete::freeze_key;
 use crate::tenancy::{path, read_state, record_key, state_key};
 use crate::{ApiError, freezes};
 
+pub(crate) mod visitor;
+
+use visitor::{AtHome, CheckedBy};
+
 /// Reads for a user's decision at once in one program, both listeners together. What each found
 /// counts until its decision is made, or waits for the formula program
 /// ([`crate::formulas`]), so together they hold at most this many times
@@ -143,6 +147,8 @@ pub(crate) struct Loaded {
     pub(crate) freezes: Vec<(Scope, Option<Hold>)>,
     /// The `metadata.generation` of the record of the caller's provider; `None`: there is none.
     pub(crate) provider_generation: Option<u64>,
+    /// Of a guest, what was found of their own organization. `None`: the caller is none.
+    pub(crate) at_home: Option<AtHome>,
     /// For the emergency account, the id of the code that it has answered; `None`: it is not open, or
     /// is not there.
     pub(crate) opened_by: Option<String>,
@@ -156,17 +162,44 @@ fn terms_of(hold: Option<&Hold>) -> Terms {
     hold.map_or(Terms::UNREADABLE, Hold::terms)
 }
 
+/// What `freezes` refuse together.
+fn frozen_by(freezes: &[(Scope, Option<Hold>)]) -> Frozen {
+    let mut says = freezes.iter().map(|(_, h)| terms_of(h.as_ref()));
+    if freezes.is_empty() {
+        Frozen::No
+    } else if says.all(Terms::allows_deletes) {
+        Frozen::ExceptDeletes
+    } else {
+        Frozen::Whole
+    }
+}
+
 impl Loaded {
     /// The freeze that a refusal names, of a `delete` or of another change: the strictest, and the
     /// first of the chain among equals. Of a delete it is one that refuses deletes, if there is one,
     /// so that it is a freeze that makes the refusal.
+    /// A guest is held by their own organization's too.
     pub(crate) fn named_freeze(self, delete: bool) -> Option<(Scope, Option<Hold>)> {
         let strictness = |(_, hold): &(Scope, Option<Hold>)| {
             let Terms { level, deletes } = terms_of(hold.as_ref());
             (delete.then_some(deletes), level, deletes)
         };
+        let theirs = self.at_home.and_then(|home| home.freeze);
         // The last of equals is taken: from the end, that is the first.
-        self.freezes.into_iter().rev().max_by_key(strictness)
+        let all = self.freezes.into_iter().chain(theirs);
+        all.rev().max_by_key(strictness)
+    }
+
+    /// No freeze of where it is asked refuses it ([`crate::routes::Needs::past_a_freeze`]), and none is
+    /// named. That of a guest's own organization still does: it holds them in all they change elsewhere.
+    pub(crate) fn pass_freezes(&mut self) {
+        self.facts.frozen = Frozen::No;
+        self.freezes.clear();
+    }
+
+    /// Of a guest, what a write by them needs unchanged in their own organization.
+    pub(crate) fn stamps_at_home(&self) -> Option<[Stamp; 2]> {
+        self.at_home.as_ref().map(|home| home.stamps.clone())
     }
 
     /// The custom roles of these names. What allows a request reads those that a role binding names,
@@ -226,14 +259,14 @@ impl Loads {
         seam: &Seam,
         who: &Who,
         on: &Scope,
-        checked: Option<&Stamp>,
+        checked: impl Into<CheckedBy<'_>>,
         later: bool,
         asked: impl Into<AskedFor>,
     ) -> Result<Loaded, ApiError> {
-        let asked = asked.into();
+        let (checked, asked) = (checked.into(), asked.into());
         let mut plan = Plan::new(who, on, checked, asked.permission)?;
         plan.stops_a_provider = asked.stops_a_provider;
-        if plan.nodes.is_empty() && !(later && checked.is_some()) {
+        if plan.nodes.is_empty() && !(later && checked.record.is_some()) {
             return Ok(Loaded::default());
         }
         let by = self.by();
@@ -293,7 +326,7 @@ impl Loads {
             prefixes: Vec::new(),
             index: 0,
         };
-        let found = Plan::new(who, on, None, Some(asked))?.found(nothing);
+        let found = Plan::new(who, on, CheckedBy::default(), Some(asked))?.found(nothing);
         found.map_err(|key| ApiError::Internal(format!("{}: read as absent", key.as_str())))
     }
 
@@ -443,7 +476,7 @@ fn unreadable(on: &Scope, why: impl std::fmt::Display) -> ApiError {
 
 /// What a decision reads.
 struct Plan {
-    /// Whose the caller is, and for a person the uid of the provider that vouched for them; `None` for
+    /// Whose the caller is, for a guest the organization they visit, and for a person the uid of the provider that vouched for them; `None` for
     /// the administrator's key. What is read for a person is read for a service account too: it is
     /// one of the users here.
     user_of: Option<(Owner, Option<Uuid>)>,
@@ -473,18 +506,27 @@ struct Plan {
     /// record cannot be read is then left out, and gives nobody anything. A person whose own provider is
     /// not among those that can be read is refused as for all else.
     stops_a_provider: bool,
+    /// For a guest, what is read of their own organization, after everything else. The providers of
+    /// the one they visit are not read then: none of them vouches for the guest, and beside the
+    /// guest's own the longest would not fit [`torngat_store::MAX_SET_BYTES`].
+    at_home: Option<visitor::Keys>,
 }
 
 impl Plan {
-    fn new(
+    fn new<'a>(
         who: &Who,
         on: &Scope,
-        checked: Option<&Stamp>,
+        checked: impl Into<CheckedBy<'a>>,
         asked: Option<Permission>,
     ) -> Result<Self, ApiError> {
+        let checked = checked.into();
+        let at_home = checked.visitor.map(visitor::Keys::new).transpose()?;
         let user_of = match who {
             Who::Key => None,
-            Who::User(user) => Some((user.owner, Some(user.provider_uid))),
+            Who::User(user) => {
+                let visited = checked.visitor.map(|v| Owner::Organization(v.at_uid));
+                Some((visited.unwrap_or(user.owner), Some(user.provider_uid)))
+            }
             // The platform's have no uid of an owner: the gate refuses them before this.
             Who::Account(account) => {
                 let uid = account.owner_uid;
@@ -507,13 +549,14 @@ impl Plan {
             nodes: Vec::new(),
             record: None,
             tags: Vec::new(),
-            checked: checked.map(|s| s.key.clone()),
+            checked: checked.record.map(|s| s.key.clone()),
             holds: Vec::new(),
             checked_is_provider: false,
             prefixes: Vec::new(),
             rules: user && *on != Scope::Platform && asked.is_some_and(Permission::deniable),
             emergency,
             stops_a_provider: false,
+            at_home,
         };
         match on {
             Scope::Platform if user => {
@@ -539,6 +582,7 @@ impl Plan {
         let of_root = root.flat_map(|(r, _)| [given_on(r, "providers"), given_on(r, "roles")]);
         if user {
             let bindings = plan.nodes.iter().map(|(of, _)| given_on(of, "bindings"));
+            let of_root = of_root.skip(usize::from(plan.at_home.is_some()));
             plan.prefixes = bindings.chain(of_root).collect::<Result<_, _>>()?;
         } else if plan.emergency.is_some() && asked.is_some_and(Permission::gives_a_role) {
             plan.prefixes = of_root.skip(1).collect::<Result<_, _>>()?;
@@ -559,6 +603,7 @@ impl Plan {
         let keys = states.chain(&self.record).chain(&self.tags);
         let keys = keys.chain(self.checked.iter().filter(|_| !self.checked_is_provider));
         let keys = keys.chain(holds).chain(self.emergency.iter().flatten());
+        let keys = keys.chain(self.at_home.iter().flat_map(visitor::Keys::all));
         let keys = keys.cloned().collect();
         ReadSet::new(keys, self.prefixes.clone())
     }
@@ -568,10 +613,16 @@ impl Plan {
     /// Nothing here can give a user anything who does not belong to the root. For them only the
     /// root's own state is judged, and that only when their organization could be the one; the rest,
     /// damaged or not, is left out of the facts, so that their refusal is always the same.
-    fn found(self, read: SetRead) -> Result<Loaded, Key> {
+    fn found(self, mut read: SetRead) -> Result<Loaded, Key> {
+        let mut found = Loaded::default();
+        let is_guest = self.at_home.is_some();
+        if let Some(keys) = self.at_home {
+            let mut at_home = keys.found(&mut read.keys)?;
+            found.facts.outside.extend(at_home.outside.take());
+            found.at_home = Some(at_home);
+        }
         let mut values = read.keys.into_iter();
         let mut rows = read.prefixes.into_iter();
-        let mut found = Loaded::default();
         let on_platform = matches!(self.nodes.first(), Some((Scope::Platform, _)));
         let owner = self.user_of.map(|(owner, _)| owner);
         let provider = self.user_of.and_then(|(_, uid)| uid);
@@ -635,14 +686,7 @@ impl Plan {
         let frozen = holds.into_iter().filter(|_| !stranger);
         let frozen = frozen.filter_map(|((of, _), v)| Some((of, freezes::read(&v?))));
         found.freezes = frozen.collect();
-        let mut says = found.freezes.iter().map(|(_, h)| terms_of(h.as_ref()));
-        found.facts.frozen = if found.freezes.is_empty() {
-            Frozen::No
-        } else if says.all(Terms::allows_deletes) {
-            Frozen::ExceptDeletes
-        } else {
-            Frozen::Whole
-        };
+        found.facts.frozen = frozen_by(&found.freezes);
         if stranger {
             rows = Vec::new().into_iter();
         }
@@ -666,7 +710,8 @@ impl Plan {
                 tags: (owner.filter(|_| !is_emergency)).map(|_| tags.next().unwrap_or_default()),
             });
         }
-        for (key, v) in rows.next().unwrap_or_default() {
+        let providers = (!is_guest).then(|| rows.next()).flatten();
+        for (key, v) in providers.unwrap_or_default() {
             let root = found.nodes.first();
             let read = root.and_then(|n| whole_record(&n.of, last_segment(&key), &v.value));
             let Some(IdentityProvider { metadata, spec, .. }) = read else {

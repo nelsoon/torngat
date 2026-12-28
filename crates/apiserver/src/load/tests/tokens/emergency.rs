@@ -481,6 +481,33 @@ async fn neither_a_freeze_nor_a_full_organization_keeps_the_account_out() {
     m.s.end().await;
 }
 
+/// #559: it is for its own organization alone: it goes to no other, though both agree, and is told what
+/// anybody is who may not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_emergency_account_visits_nobody() {
+    let m = Emergency::new().await;
+    testing::write_project(&m.s.e.store, "partner", "web").await;
+    for (one, other, says) in [
+        ("acme", "partner", (false, true)),
+        ("partner", "acme", (true, false)),
+    ] {
+        let uri = format!("/v1/orgs/{one}/outsideOrganizations/{other}");
+        let says = json!({"lets_in": says.0, "lets_out": says.1});
+        m.s.e.done("PUT", &uri, says).await;
+    }
+    let cookie = m.cookie().await;
+    let ask = async |to: &str| {
+        let body = json!({"organization": to});
+        let asked = cooked("POST", "/v1/orgs/acme/visits", &cookie, body);
+        let (status, _, v) = m.s.send(asked).await;
+        (status.as_u16(), v)
+    };
+    let nowhere = ask("nowhere").await;
+    assert_eq!(nowhere.0, 403, "{}", nowhere.1);
+    assert_eq!(ask("partner").await, nowhere);
+    m.s.end().await;
+}
+
 /// #557: it signed in with no provider, so it stops one and is not asked first, stays signed in, and
 /// starts it again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

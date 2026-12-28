@@ -88,7 +88,7 @@ impl SignedIn {
     }
 
     /// From now on with a web interface, and a client of the provider for it.
-    async fn opens_to_browsers(&mut self) {
+    pub(super) async fn opens_to_browsers(&mut self) {
         // Of its first generation still: what is stored for a test says so.
         let mut record = self.record(&org(), IDP);
         record["spec"]["web_client_id"] = json!("torngat");
@@ -116,7 +116,7 @@ impl SignedIn {
     }
 
     /// The cookie of a new session of `subject`.
-    async fn cookie(&self, subject: &str) -> String {
+    pub(super) async fn cookie(&self, subject: &str) -> String {
         self.web_made(subject).await.1
     }
 

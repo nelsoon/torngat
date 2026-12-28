@@ -39,7 +39,7 @@ use time::OffsetDateTime;
 
 pub use ca::{Ca, Issued, LEAF_LIFETIME, ServerRole, Validity, renew_due};
 pub use member::{MEMBER_LIFETIME, MemberServer, PeerCert};
-pub use session::{Holder, SessionId, SessionToken};
+pub use session::{Holder, SessionId, SessionToken, VisitToken};
 pub use token::{CaHash, JoinToken, JoinTokenRecord, RenewalToken, RenewalTokenRecord};
 
 /// DNS name the controller's certificate is issued for.

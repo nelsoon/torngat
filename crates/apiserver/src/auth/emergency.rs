@@ -388,7 +388,8 @@ impl Stranger {
         tracing::warn!(%org, session = id, source = ?self.source,
             "the emergency account of an organization signed in");
         let person = session.person().ok_or(ApiError::Unauthenticated)?;
-        told_once(Principal::User(person), org, &token, &session)
+        let told = (token.id().id(), token.encode());
+        told_once(Principal::User(person), org, told, &session)
     }
 
     /// Writes `writes` over what was `found`, in an organization that is as `needs` says, if at all. The

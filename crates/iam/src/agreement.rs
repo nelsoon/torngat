@@ -1,6 +1,5 @@
 //! What an organization says of another, as it is stored: whether it lets its people in, and its own
 //! out to it (#559). The two agree when one lets in and the other lets out.
-//! No decision reads it yet.
 
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;

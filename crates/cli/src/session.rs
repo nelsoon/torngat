@@ -14,6 +14,10 @@
 //! may end the whole sign-in at a second use. So the file says that one is sent before it is, a new
 //! one is stored before anything else is asked, and one that may have been used is not sent again.
 //!
+//! A visit, the session of a guest at another organization ([`visit`]), is made of a session at the
+//! person's own, whose name its file holds, and is over when that one is. So nothing else renews it: that
+//! one is renewed if it must be, and another visit is made of it.
+//!
 //! A session is of one cluster, whose CA certificate it holds: with another cluster's address and CA,
 //! nothing is sent, neither to its API nor to the provider.
 
@@ -32,6 +36,7 @@ use serde_json::Value;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use torngat_api::Name;
+use torngat_api::session::CreateVisitRequest;
 use zeroize::Zeroizing;
 
 use crate::Cli;
@@ -113,6 +118,17 @@ pub struct Session {
     until: OffsetDateTime,
     /// What the next session is asked with; absent: the sign-in ends with this one.
     pub refresh: Option<Refresh>,
+    /// Of a visit, what it was made of.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    home: Option<Home>,
+}
+
+/// A session at a person's own organization, kept beside.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Home {
+    session: Name,
+    organization: Name,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -157,6 +173,16 @@ struct Lasts {
     expires_in: u32,
 }
 
+impl Made {
+    /// For whom it is, and until when, for the person.
+    fn told(&self) -> Result<(String, String), String> {
+        let until = self.session.expire_time.format(&Rfc3339);
+        let until = until.map_err(|e| e.to_string())?;
+        let subject = self.who["subject"].as_str().unwrap_or("?");
+        Ok((subject.into(), until))
+    }
+}
+
 /// The format of the file that holds `bytes`, if it is a session's.
 fn format_of(bytes: &[u8]) -> Option<u32> {
     #[derive(Deserialize)]
@@ -186,7 +212,8 @@ impl Session {
 
     /// Whether it was made with all that a person is shown of `file`.
     pub fn was_made_with(&self, file: &LoginFile) -> bool {
-        self.cluster == file.ca_fingerprint
+        self.home.is_none()
+            && self.cluster == file.ca_fingerprint
             && self.apis == file.apis
             && self.organization == file.organization
             && self.issuer == file.issuer
@@ -244,12 +271,23 @@ async fn exchange(
 ) -> Result<(Made, OffsetDateTime), ApiError> {
     let path = format!("/v1/orgs/{organization}/sessions");
     let body = Bytes::from_static(br#"{"grant":"provider_token","client":"cli"}"#);
+    ask(c, &path, &body, id, need).await
+}
+
+/// Asks for a session with `body` at `path`, with the token `shown`, in the time that [`exchange`] says.
+async fn ask(
+    c: &Client,
+    path: &str,
+    body: &Bytes,
+    shown: &Secret,
+    need: bool,
+) -> Result<(Made, OffsetDateTime), ApiError> {
     let deadline = tokio::time::Instant::now() + if need { LONG } else { SHORT };
     let mut tries = 0;
     loop {
         let asked = OffsetDateTime::now_utc();
         let answer = async {
-            let answer = c.round(&Method::POST, &path, Some(&body), TIMEOUT, Some(id));
+            let answer = c.round(&Method::POST, path, Some(body), TIMEOUT, Some(shown));
             answer.await?.bytes().await.map_err(|e| (e, None))
         };
         let answer = tokio::time::timeout_at(deadline, answer).await;
@@ -624,8 +662,57 @@ impl Place {
         Ok(id)
     }
 
-    /// Hands a new token of the provider to the API for a session, stores that, and ends the old one.
-    /// Without it, `s` stays the session it was, and says why in `ended`.
+    /// A session at `to` for the one kept here, which is the person's own. `need` as in [`exchange`].
+    async fn visited(
+        &self,
+        c: &Client,
+        to: &Name,
+        need: bool,
+    ) -> Result<(Made, OffsetDateTime), ApiError> {
+        // What this session lacks, no later try has.
+        let lacks = |why| ApiError {
+            settled: true,
+            ..local(why)
+        };
+        let path = format!(
+            "/v1/orgs/{}/visits",
+            self.read().map_err(lacks)?.organization
+        );
+        let asked = CreateVisitRequest {
+            organization: to.clone(),
+        };
+        let body = serde_json::to_vec(&asked).map_err(|e| lacks(e.to_string()))?;
+        let body = Bytes::from(body);
+        let token = self.token(c, &path, None).await.map_err(lacks)?;
+        match ask(c, &path, &body, &token, need).await {
+            // Refused before its time: renewed once, as for any request.
+            Err(e) if e.status == 401 => {
+                let token = self.token(c, &path, Some(&token)).await.map_err(lacks)?;
+                ask(c, &path, &body, &token, need).await
+            }
+            answer => answer,
+        }
+    }
+
+    /// The session that the visit `s` is made of, if it is still the same person's at the same organization.
+    fn home_of(&self, s: &Session, home: &Home) -> Result<Self, String> {
+        let place = Self::new(self.dir.clone(), home.session.clone());
+        let of = place.read()?;
+        if of.home.is_some()
+            || of.organization != home.organization
+            || (&of.issuer, &of.subject) != (&s.issuer, &s.subject)
+        {
+            return Err(format!(
+                "the session {} was made of the session {}, which is another one now: remove it \
+                 (`torngat --session {} logout`) and go there again",
+                self.name, home.session, self.name
+            ));
+        }
+        Ok(place)
+    }
+
+    /// Hands a new token of the provider to the API for a session, or of a visit the session it is made of,
+    /// stores that, and ends the old one. Without it, `s` stays the session it was, and says why in `ended`.
     async fn renew(
         &self,
         c: &Client,
@@ -634,25 +721,32 @@ impl Place {
         refused: Option<&Secret>,
         ended: &mut Ended,
     ) -> Result<(), String> {
-        let unspent = locked(&self.unspent)
-            .take()
-            .filter(|id| issuer::is_ours(s, id));
-        let id = match unspent {
-            None => self.new_token(lock, s, &mut ended.why).await?,
-            id => id,
-        };
-        let Some(id) = id else {
-            return Ok(());
-        };
         let lasted = s.lasts(Duration::ZERO, refused);
-        let (made, until) = match exchange(c, &s.organization, &id, !lasted).await {
+        let mut unspent = None;
+        let asked = if let Some(home) = &s.home {
+            let home = self.home_of(s, home)?;
+            // Boxed: it renews that session by this same function.
+            Box::pin(home.visited(c, &s.organization, !lasted)).await
+        } else {
+            unspent = locked(&self.unspent)
+                .take()
+                .filter(|id| issuer::is_ours(s, id));
+            if unspent.is_none() {
+                unspent = self.new_token(lock, s, &mut ended.why).await?;
+            }
+            let Some(id) = &unspent else {
+                return Ok(());
+            };
+            exchange(c, &s.organization, id, !lasted).await
+        };
+        let (made, until) = match asked {
             Ok(made) => made,
             Err(e) => {
                 ended.why = format!("the API gives no new session ({e})");
                 if may_pass(&e) {
                     // The next command can renew the session.
                     ended.advice = Some("try again later");
-                    *locked(&self.unspent) = Some(id);
+                    *locked(&self.unspent) = unspent;
                 } else if e.status != 401 {
                     // Only the API's own text says what helps.
                     ended.advice = None;
@@ -735,8 +829,13 @@ impl Place {
 
     /// Why a sign-in cannot have this name.
     fn taken(&self, other: &str) -> String {
+        self.taken_by(other, "--session")
+    }
+
+    /// The same, where `option` gives the name.
+    fn taken_by(&self, other: &str, option: &str) -> String {
         format!(
-            "there is a session {} {other}: give this one another name with --session, or remove \
+            "there is a session {} {other}: give this one another name with {option}, or remove \
              that one first with `torngat --session {} logout`",
             self.name, self.name
         )
@@ -756,11 +855,6 @@ impl Place {
         self.has_folder()?;
         let lock = self.lock(LOCK_WAIT).await?.ok_or_else(|| self.in_use())?;
         self.is_free(c, &new.organization, replaced, Some(&new))?;
-        // Also from a file that others can open: somebody may have its token. Another cluster gets none.
-        let old = self.bytes_if(own).and_then(|bytes| self.parse(&bytes));
-        let old = old
-            .ok()
-            .filter(|old| old.cluster == c.ca().cluster().to_string());
         let made = exchange(c, &new.organization, id, true).await;
         let (made, until) = made.map_err(|e| {
             if may_pass(&e) {
@@ -778,11 +872,67 @@ impl Place {
             issuer: new.issuer,
             client_id: new.client_id,
             subject: new.subject,
-            token: made.token,
+            token: made.token.clone(),
             until,
             refresh: new.refresh,
+            home: None,
         };
-        self.write(&lock, &s)?;
+        self.put(c, &lock, &s).await?;
+        made.told()
+    }
+
+    /// Goes to the organization `to` with the session `home`, and keeps the session made there, in place of
+    /// an earlier one of the same: for whom and until when.
+    async fn keep_visit(
+        &self,
+        c: &Client,
+        home: &Self,
+        to: &Name,
+    ) -> Result<(String, String), String> {
+        let of = home.read()?;
+        if of.home.is_some() {
+            return Err(format!(
+                "the session {} is at another organization than your own already, and no other is \
+                 reached from there: choose the one at your own with --session",
+                home.name
+            ));
+        }
+        // Before the lock: this command takes that of `home` too.
+        if self.name == home.name {
+            return Err(self.taken_by("that you go from", "--as"));
+        }
+        let lock = self.lock(LOCK_WAIT).await?.ok_or_else(|| self.in_use())?;
+        let from = Home {
+            session: home.name.clone(),
+            organization: of.organization.clone(),
+        };
+        if let Ok(there) = self.read()
+            && (there.organization != *to
+                || there.home.as_ref() != Some(&from)
+                || there.cluster != of.cluster)
+        {
+            return Err(self.taken_by("that is not one of these", "--as"));
+        }
+        let made = home.visited(c, to, true).await;
+        let (made, until) = made.map_err(|e| format!("no session at {to}: {e}"))?;
+        let s = Session {
+            organization: to.clone(),
+            token: made.token.clone(),
+            until,
+            refresh: None,
+            home: Some(from),
+            ..of
+        };
+        self.put(c, &lock, &s).await?;
+        made.told()
+    }
+
+    /// Writes the new session `s`, and ends the one there was, at the same cluster.
+    async fn put(&self, c: &Client, lock: &File, s: &Session) -> Result<(), String> {
+        // Also from a file that others can open: somebody may have its token. Another cluster gets none.
+        let old = self.bytes_if(own).and_then(|bytes| self.parse(&bytes));
+        let old = old.ok().filter(|old| old.cluster == s.cluster);
+        self.write(lock, s)?;
         if let Some(old) = old
             && let Err(e) = end(c, &old.organization, &old.token, SHORT).await
             && old.lasts(Duration::ZERO, None)
@@ -793,9 +943,7 @@ impl Place {
                 output::one_line(&e.text)
             );
         }
-        let until = made.session.expire_time.format(&Rfc3339);
-        let until = until.map_err(|e| e.to_string())?;
-        Ok((made.who["subject"].as_str().unwrap_or("?").into(), until))
+        Ok(())
     }
 
     /// Removes the session, whatever its file holds, and what a command cut short left of it. What it
@@ -949,6 +1097,32 @@ pub(crate) async fn logout(cli: &Cli) -> Result<(), String> {
         place.sign_out(s, given).await?;
     }
     print(&format!("session {} removed\n", place.name));
+    Ok(())
+}
+
+#[derive(clap::Args, Debug)]
+pub(crate) struct VisitArgs {
+    /// The organization to go to
+    #[arg(value_parser = crate::common::parse_name)]
+    organization: Name,
+    /// The name to keep the session there by. Default: the organization's
+    #[arg(long = "as", value_name = "NAME", value_parser = crate::common::parse_name)]
+    name: Option<Name>,
+}
+
+/// `torngat visit`: a session at another organization for the one chosen, which is at the person's own.
+pub(crate) async fn visit(c: &Client, a: &VisitArgs) -> Result<(), String> {
+    let home = c.session();
+    let home =
+        home.ok_or("this needs your session (--session): a key reaches no other organization")?;
+    let (to, name) = (&a.organization, a.name.as_ref());
+    let place = Place::new(home.dir.clone(), name.unwrap_or(to).clone());
+    let (subject, until) = place.keep_visit(c, home, to).await?;
+    let text = format!(
+        "at {to} as {subject}, session {}, until {until}, then renewed with the session {}\n",
+        place.name, home.name
+    );
+    print(&output::sanitize(text.as_bytes()));
     Ok(())
 }
 

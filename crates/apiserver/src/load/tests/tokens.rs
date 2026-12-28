@@ -14,6 +14,7 @@ mod exchange;
 mod judged;
 mod providers;
 mod session;
+mod visit;
 mod web;
 
 use super::custom::{READS as ROLE_READS, give_own};
@@ -1615,6 +1616,8 @@ async fn a_person_without_a_role_is_denied_on_every_route_of_an_organization() {
         let want = match (route.access, route.path.ends_with("/{role}")) {
             // The organization has no role `role`.
             (crate::routes::Access::SignedIn { .. }, true) => 404,
+            // Let in, and told that it names no other organization.
+            (crate::routes::Access::Session, _) if route.path.ends_with("/visits") => 400,
             (crate::routes::Access::SignedIn { .. } | crate::routes::Access::Session, _) => 200,
             // It takes a provider's token, and no session.
             (crate::routes::Access::Exchange, _) => 401,

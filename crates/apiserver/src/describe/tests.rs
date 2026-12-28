@@ -722,6 +722,7 @@ fn an_operation_says_what_it_is_called_with() {
             json!([{"providerToken": []}]),
         ),
         ("DELETE /v1/orgs/{org}/sessions/current", json!([session])),
+        ("POST /v1/orgs/{org}/visits", json!([session])),
         ("POST /v1/orgs/{org}/emergency:signIn", json!([])),
     ] {
         assert_eq!(told(call), want, "{call}");
@@ -785,6 +786,7 @@ fn a_new_session_is_told_as_201() {
     let made = [
         "POST /v1/orgs/{org}/emergency:signIn 201",
         "POST /v1/orgs/{org}/sessions 201",
+        "POST /v1/orgs/{org}/visits 201",
     ];
     assert_eq!(other, made);
 }
@@ -910,6 +912,7 @@ POST /v1/orgs/{org}/roleBindings iam.organizationRoleBindings.create
 POST /v1/orgs/{org}/sessions iam.sessions.create
 POST /v1/orgs/{org}/tagBindings iam.organizationTagBindings.create
 POST /v1/orgs/{org}/tagKeys/{key}/values iam.tagValues.create
+POST /v1/orgs/{org}/visits iam.visits.create
 POST /v1/platform/freezes:lift platform.freezes.liftUnreadable
 POST /v1/platform/identityProviders/{provider}:disable platform.identityProviders.disable
 POST /v1/platform/identityProviders/{provider}:enable platform.identityProviders.enable

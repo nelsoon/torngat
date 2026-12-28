@@ -916,13 +916,16 @@ fn a_recovery_drops_every_session_and_nothing_beside_them() {
     let mut dropped: Vec<String> = (0..120).map(|n| session("orgs/acme", n)).collect();
     dropped.extend([
         session("orgs/beta", 1),
+        session("orgs/acme/visits/beta", 1),
         session("platform", 1),
         "orgs/acme/sessioncount".into(),
+        "orgs/acme/visits/beta/count".into(),
         "orgs/beta/sessioncount".into(),
         "platform/sessioncount".into(),
     ]);
     let kept = [
         "orgs/acme/bindings/b1",
+        "orgs/acme/outside/visits",
         "orgs/acme/projects/sessions/bindings/b1",
         "orgs/acme/providers/sessions",
         "orgs/sessions/providers/idp",

@@ -1,6 +1,7 @@
 //! Sessions of people who signed in: what a client sends once, with the token of an identity
 //! provider, and the session it gets for every other request
-//! (`POST /v1/orgs/{org}/sessions`).
+//! (`POST /v1/orgs/{org}/sessions`); and what it sends with that session for one at another
+//! organization, a visit (`POST /v1/orgs/{org}/visits`).
 
 use std::fmt;
 
@@ -8,9 +9,11 @@ use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
 use crate::Name;
+use crate::outside::{OutsideError, two_customers};
 use crate::whoami::WhoAmI;
 
-/// The reason in a `401`: the session is over, and a new sign-in gives another.
+/// The reason in a `401`: the session is over, and a new sign-in gives another. Of a visit, a new visit
+/// does, for as long as the session at home lasts and the two organizations agree.
 pub const SESSION_ENDED: &str = "SESSION_ENDED";
 /// The reason in a `429`: the organization has as many sessions as it can.
 pub const ORGANIZATION_SESSIONS_FULL: &str = "ORGANIZATION_SESSIONS_FULL";
@@ -39,9 +42,27 @@ pub enum CreateSessionRequest {
     },
 }
 
+/// Body of `POST /v1/orgs/{org}/visits`: a session for the caller at another organization, by their
+/// session at their own, which is the one in the path. Both must have agreed to it
+/// (`outsideOrganizations`), and then the session alone gives nothing there: a role does.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct CreateVisitRequest {
+    /// The name of the other organization.
+    pub organization: Name,
+}
+
+impl CreateVisitRequest {
+    /// Checks it for a person of the organization `home`.
+    pub fn validate_from(&self, home: &Name) -> Result<(), OutsideError> {
+        two_customers(home, &self.organization)
+    }
+}
+
 /// A session as the API shows it. It never lasts longer than the token it was made from; one of the
 /// web interface lasts as long as its organization says (`web_session_seconds`), and at most a day from
-/// that token's issue.
+/// that token's issue. A visit never lasts longer than the session that it was made with.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct SessionInfo {
@@ -58,8 +79,8 @@ pub struct SessionInfo {
     pub client: Name,
 }
 
-/// The answer to `POST /v1/orgs/{org}/sessions`. Only the token's hash is stored: it is shown this
-/// once.
+/// The answer to `POST /v1/orgs/{org}/sessions`, and to `POST /v1/orgs/{org}/visits`. Only the token's
+/// hash is stored: it is shown this once.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct CreateSessionResponse {
@@ -104,6 +125,32 @@ mod tests {
         ] {
             assert!(read(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn the_visit_request_known_answer() {
+        let name = |s| Name::new(s).unwrap();
+        let to = |s| CreateVisitRequest {
+            organization: name(s),
+        };
+        let known = r#"{"organization":"beta"}"#;
+        assert_eq!(serde_json::to_string(&to("beta")).unwrap(), known);
+        let read = serde_json::from_str::<CreateVisitRequest>;
+        assert_eq!(read(known).unwrap(), to("beta"));
+        for bad in [
+            "{}",
+            r#"{"organization":"B E"}"#,
+            r#"{"organization":"beta","client":"web"}"#,
+            r#"{"organization":"beta","account":"ci"}"#,
+        ] {
+            assert!(read(bad).is_err(), "{bad}");
+        }
+        // Between two customers, never the platform's own organization.
+        let acme = name("acme");
+        assert!(to("beta").validate_from(&acme).is_ok());
+        assert!(to("acme").validate_from(&acme).is_err());
+        assert!(to("system").validate_from(&acme).is_err());
+        assert!(to("beta").validate_from(&name("system")).is_err());
     }
 
     #[test]

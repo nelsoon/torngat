@@ -346,6 +346,7 @@ wire!(
     torngat_api::emergency::ConfirmEmergencyEnrolment,
     torngat_api::emergency::RemoveEmergencyPasskey,
     session::CreateSessionRequest,
+    session::CreateVisitRequest,
     settings::BootSettings,
     settings::ImageSettings,
     settings::LevelHold,

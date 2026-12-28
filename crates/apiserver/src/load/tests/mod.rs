@@ -26,6 +26,7 @@ use torngat_store::{MAX_SET_BYTES, MAX_SET_ROWS, Precondition, Store};
 use tower::ServiceExt as _;
 use uuid::Uuid;
 
+use super::visitor::Visitor;
 use super::*;
 use crate::routes::{self, Side};
 use crate::{AppState, testing};
@@ -1149,6 +1150,38 @@ fn the_load_s_worst_case_fits_its_bound() {
     let (its, a_person_s) = (by_account.set().unwrap(), by_session.set().unwrap());
     assert!(its.keys().contains(&its_key.key));
     assert_eq!(its.keys().len(), a_person_s.keys().len());
+    // A guest (#559): of their own organization its state, its freeze, their session there and one
+    // provider, and what the two say of each other; not the providers of the organization they are at.
+    let theirs = As::of(Uuid::from_u128(1), "u").0;
+    let provider_uid = theirs.provider_uid;
+    let home = Arc::new(Visitor {
+        home: Name::new(format!("h{}", &long[1..])).unwrap(),
+        home_uid: Uuid::from_u128(1),
+        at: named(),
+        at_uid: id,
+        session: torngat_pki::Holder::person(provider_uid, "u")
+            .session(&half)
+            .unwrap(),
+        provider: named(),
+        provider_uid,
+        provider_generation: 1,
+        revision: 1,
+    });
+    let checked = CheckedBy {
+        record: Some(&signed_in),
+        visitor: Some(&home),
+    };
+    let by_guest = Plan::new(&Who::User(theirs), &on, checked, asked).unwrap();
+    let set = by_guest.set().unwrap();
+    let kept_free = torngat_store::MAX_SET_KEYS - set.keys().len();
+    assert_eq!((kept_free, by_guest.prefixes.len()), (2, 4));
+    let said = 2 * (torngat_iam::MAX_AGREEMENT_RECORD_LEN + 4 * long.len());
+    let of_home = STATE + freeze + session + provider + said;
+    assert!(
+        of_home <= providers,
+        "less than the providers not read: {of_home}"
+    );
+
     // And every formula stored on them can be asked in one decision.
     let formulas = nodes * MAX_CONDITIONS_PER_NODE + MAX_DENY_RULES_PER_ORGANIZATION;
     assert_eq!(formulas, MAX_FORMULAS_ASKED);

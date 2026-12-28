@@ -451,7 +451,7 @@ fn every_create_and_resize_is_checked() {
         "platform/settings.rs put_tpm: .put",
         "platform/state.rs write: .transact",
     ];
-    const OTHER: [&str; 5] = [
+    const OTHER: [&str; 6] = [
         // A volume type's delete: its mark, and that taken back.
         "platform/volume_types.rs delete_type_then: .put",
         // A `make` of its own, which makes a backup.
@@ -461,6 +461,8 @@ fn every_create_and_resize_is_checked() {
         // Of its own too, a session's: written by the `commit` above.
         "auth/exchange.rs create_session: make",
         "auth/exchange.rs once: make",
+        // A session too, at another organization (#559), by the same `commit`.
+        "auth/visit.rs create_visit: make",
     ];
     let known = [&CHECKED[..], &DIRECT, &OTHER];
     let calls = [

@@ -178,8 +178,12 @@ What else changes:
 ## Two organizations can agree on their people
 
 - An `admin` says whose people may come into their organization, and to which others its own may go: `torngat outside set`,
-  `/v1/orgs/{org}/outsideOrganizations`. See [people of other organizations](../user/other-organizations.md). **It does nothing
-  yet**: nobody of another organization can sign in or be given a role.
+  `/v1/orgs/{org}/outsideOrganizations`. See [people of other organizations](../user/other-organizations.md).
+- Once both say so, a person of one can go to the other with the session they have: `torngat visit ORG`,
+  `POST /v1/orgs/{org}/visits`. **They may do nothing there yet**: a role cannot name them before a later version.
+- `GET /v1/orgs/{org}/whoami` says `"guest": true` to such a person, with their own organization in `organization`. For
+  everybody else the answer is as before.
+- A freeze of an organization also stops what its people change in others.
 - `admin` has the permissions `iam.outsideOrganizations.list`, `.get`, `.set` and `.delete`, and `auditor` the first two.
 
 ## An organization can have an emergency account

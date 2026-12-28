@@ -1038,12 +1038,12 @@ fn is_read(method: &Method) -> bool {
 }
 
 /// Whether the request does no harm when it is made twice: any `503` to it is passed over to the
-/// next address. A read; a sign-in handed in for a session (one whose answer was lost is nobody's,
-/// and ends by itself); the end of a session; and a formula tried, which changes nothing.
+/// next address. A read; a sign-in, or a session, handed in for a session (one whose answer was lost is
+/// nobody's, and ends by itself); the end of a session; and a formula tried, which changes nothing.
 fn can_repeat(method: &Method, path: &str) -> bool {
     let path: Vec<_> = path.split('/').collect();
     match path[..] {
-        ["", "v1", "orgs", _, "sessions"] if *method == Method::POST => true,
+        ["", "v1", "orgs", _, "sessions" | "visits"] if *method == Method::POST => true,
         ["", "v1", "orgs", _, "sessions", "current"] if *method == Method::DELETE => true,
         ["", "v1", "orgs", _, "constraints", "custom:test"] => true,
         _ => is_read(method),

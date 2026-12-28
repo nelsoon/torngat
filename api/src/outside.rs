@@ -52,17 +52,23 @@ impl PutOutsideAgreementRequest {
         if !self.lets_in && !self.lets_out {
             return Err(OutsideError::Neither);
         }
-        if org == other {
-            return Err(OutsideError::Itself);
-        }
-        if [org, other]
-            .iter()
-            .any(|n| n.as_str() == SYSTEM_ORGANIZATION)
-        {
-            return Err(OutsideError::System);
-        }
-        Ok(())
+        two_customers(org, other)
     }
+}
+
+/// Checks that one of `org` and `other` can let the other's people in: they are two, and neither is the
+/// platform's own.
+pub(crate) fn two_customers(org: &Name, other: &Name) -> Result<(), OutsideError> {
+    if org == other {
+        return Err(OutsideError::Itself);
+    }
+    if [org, other]
+        .iter()
+        .any(|n| n.as_str() == SYSTEM_ORGANIZATION)
+    {
+        return Err(OutsideError::System);
+    }
+    Ok(())
 }
 
 /// Whether the other organization says its half too.

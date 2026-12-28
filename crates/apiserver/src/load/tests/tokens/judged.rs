@@ -5,7 +5,7 @@ use crate::load::tests::conditions::{Says, cond, open};
 
 impl SignedIn {
     /// Its conditions are judged by a program that says what `says` does.
-    fn judged_by(&mut self, says: &Says) -> testing::FormulaProgram {
+    pub(super) fn judged_by(&mut self, says: &Says) -> testing::FormulaProgram {
         let says = says.clone();
         let program = self.e.judged_by(move |r| says.of(r));
         self.app = customers(&self.e.st, &self.keys);
@@ -14,7 +14,7 @@ impl SignedIn {
 }
 
 /// Six seconds, at once.
-async fn passes() {
+pub(super) async fn passes() {
     tokio::time::pause();
     tokio::time::advance(Duration::from_secs(6)).await;
     tokio::time::resume();

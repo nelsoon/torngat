@@ -272,7 +272,16 @@ impl Served {
         at: std::net::SocketAddr,
         text: Option<&str>,
     ) -> Result<Open, StatusCode> {
-        let mut req = format!("ws://{at}{CONSOLE}").into_client_request().unwrap();
+        self.asked_of(at, CONSOLE, text).await
+    }
+
+    async fn asked_of(
+        &self,
+        at: std::net::SocketAddr,
+        console: &str,
+        text: Option<&str>,
+    ) -> Result<Open, StatusCode> {
+        let mut req = format!("ws://{at}{console}").into_client_request().unwrap();
         if let Some(text) = text {
             let bearer = format!("Bearer {text}").parse().unwrap();
             req.headers_mut().insert("authorization", bearer);
@@ -415,6 +424,43 @@ async fn an_open_console_ends_with_what_let_it_in() {
         a.s.end().await;
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The console of a guest at another organization ends in the same way with what their visit rests on at
+/// home, though nothing changed where it is open.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_open_console_of_a_guest_ends_with_the_session_at_home() {
+    let there = Scope::Project {
+        org: Name::new("partner").unwrap(),
+        project: Name::new("web").unwrap(),
+    };
+    for sign_out in [true, false] {
+        let a = Served::new(SOON, LONG).await;
+        let s = &a.s;
+        testing::write_project(&s.e.store, "partner", "web").await;
+        s.agree().await;
+        let vm = s.e.raw("compute/orgs/acme/projects/web/instances/vm-1");
+        let mut vm: Value = serde_json::from_slice(&vm.await.value).unwrap();
+        vm["metadata"]["scope"] = json!(there);
+        s.e.put("compute/orgs/partner/projects/web/instances/vm-1", vm)
+            .await;
+        s.grant_guest(&there, "editor", "ann").await;
+        let ann = s.signed("ann").await;
+        let visit = s.visits(&ann).await;
+        let path = CONSOLE.replace("acme", "partner");
+        let open = a.asked_of(a.at[0], &path, Some(&visit)).await;
+        let mut open = open.unwrap_or_else(|s| panic!("{s}"));
+        open.stays_open(SOON * 4).await;
+        if sign_out {
+            let out = request("DELETE", CURRENT, &ann, json!(null));
+            assert_eq!(s.send(out).await.0, 200);
+        } else {
+            s.change(|r| r["spec"]["disabled"] = json!(true)).await;
+        }
+        let end = tokio::time::timeout(Duration::from_secs(5), open.end()).await;
+        assert_eq!(end, Ok((1008, SIGNED_OUT.to_owned())), "{sign_out}");
+        a.s.end().await;
+    }
 }
 
 /// A freeze, however far it goes and whether of the project or of its organization, leaves open the
