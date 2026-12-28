@@ -51,7 +51,7 @@ pub(super) struct Starts {
 enum No {
     Frozen,
     NodeUnavailable,
-    NoCapacity,
+    Full,
 }
 
 impl No {
@@ -63,7 +63,7 @@ impl No {
                 "NODE_UNAVAILABLE",
                 "the machine that holds this instance cannot start it now: start it again later",
             ),
-            No::NoCapacity => (
+            No::Full => (
                 "UNAVAILABLE",
                 "NO_CAPACITY",
                 "there is no capacity now for this instance on the machine that holds it: \
@@ -102,9 +102,7 @@ impl Start {
             Some((node, _)) if takes(node) && live(node) => {
                 let used = used.get(&node.metadata.uid).copied().unwrap_or(0);
                 let free = node_memory_mib(node).saturating_sub(used);
-                (free >= self.gets_back())
-                    .then_some(())
-                    .ok_or(No::NoCapacity)
+                (free >= self.gets_back()).then_some(()).ok_or(No::Full)
             }
             None if self.inst.status.node.is_none() => Ok(()),
             _ => Err(No::NodeUnavailable),
@@ -219,7 +217,7 @@ pub(super) async fn answer(
             let (uid, mem) = (node.metadata.uid, start.gets_back());
             match decided {
                 // The room went to a start of this pass, which may not land: the next pass decides.
-                Err(No::NoCapacity) if granted.contains_key(&uid) => continue,
+                Err(No::Full) if granted.contains_key(&uid) => continue,
                 Ok(()) if mem > 0 => {
                     *used.entry(uid).or_default() += mem;
                     *granted.entry(uid).or_default() += mem;

@@ -512,6 +512,10 @@ fn held(
     holds.then_some(hold.since)
 }
 
+/// What [`place`] decides from beside the view: the nodes, if they are given, the memory that the pass's
+/// starts took on each node ([`starts::answer`]), and the instances with disks.
+type Input<'a> = (Option<Vec<(Node, u64)>>, HashMap<Uuid, u64>, Lane<'a>);
+
 /// The placements of a pass (spec #157 B, 4.3 from step 4), from the view `number` of `lead`. With
 /// a hold set, it ends once the liveness source opened after the hold's start, or cannot tell
 /// (#144 S2-8c): the nodes not heard again yet would only look dead, and all that is left would go
@@ -522,7 +526,7 @@ async fn place(
     s: &Sched,
     lead: LeadToken,
     number: u64,
-    (nodes, granted, lane): (Option<Vec<(Node, u64)>>, HashMap<Uuid, u64>, Lane<'_>),
+    (nodes, granted, lane): Input<'_>,
     max_per_node: usize,
     memory: &mut Memory,
 ) -> Result<usize, ScheduleError> {
