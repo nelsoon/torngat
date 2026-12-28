@@ -175,8 +175,10 @@ torngat service-account trust delete acme/backups vendor/agent
 - When they make a new reference, run `trust add` with it. It takes the place of the old one.
 - An account of theirs that is deleted and made again under the same name is another one, and is not trusted.
 - A service account can trust four. An account that you delete ends its trusts.
-- `trust add` and `trust delete` take a person with `admin` of your organization: a service account cannot, whatever its role. While your
-  organization is frozen, `add` is refused; `delete` still works.
+- `trust add` takes a person with `admin` of your organization: a service account cannot, whatever its role. `trust delete` takes
+  `admin` too, also of a service account, or a role of your own with `iam.serviceAccounts.deleteTrust`. While your organization is
+  frozen, `add` is refused; `delete` still works.
+- `trust add` reads the account first: when somebody changes it meanwhile, it is refused with a conflict, and you run it again.
 
 In the API it is `PUT` (with the body `{"reference": "..."}`) and `DELETE` of
 `/v1/orgs/{org}/serviceAccounts/{account}/trusts/{other}/{trusted}`; `GET` of the account shows them in `status.trusts`.

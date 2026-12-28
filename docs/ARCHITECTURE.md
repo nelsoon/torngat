@@ -873,8 +873,8 @@ Only the API writes a type's record; the controller's passes read it, whether it
   names it for the log), as a binding only ever gives. The order is
   fixed: what refuses everyone (nothing for now), the organization's deny rules, the credential's own ceiling, the
   administrator's key, grants, else refused. The ceiling has one rule: `WITHHELD_FROM_ACCOUNTS`, what no service account
-  has whatever its role, `iam.serviceAccountKeys.create` alone. So an account that is `admin` adds no key, and gives
-  `admin` to nobody, as it does not hold all of it. `may_give` says whether someone holds all of a role they want to
+  has whatever its role: `iam.serviceAccountKeys.create` and `iam.serviceAccounts.trust`. So an account that is `admin` adds
+  no key, makes no account trust another organization's, and gives `admin` to nobody, as it does not hold all of it. `may_give` says whether someone holds all of a role they want to
   give, and `standing` why a stored grant gives nothing.
 
   A **guest** is a person of one organization in another that lets them in, once both organizations' administrators agree

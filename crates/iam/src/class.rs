@@ -120,6 +120,7 @@ impl Permission {
             | Self::IamServiceAccountsGet
             | Self::IamServiceAccountsDelete
             | Self::IamServiceAccountKeysDelete
+            | Self::IamServiceAccountsDeleteTrust
             | Self::IamOutsideOrganizationsList
             | Self::IamOutsideOrganizationsGet
             | Self::PlatformOrganizationsList
@@ -267,6 +268,7 @@ iam.serviceAccountKeys.create: PredefinedOnly
 iam.serviceAccountKeys.delete: Open
 iam.serviceAccounts.allowOutside: PredefinedOnly
 iam.serviceAccounts.trust: PredefinedOnly
+iam.serviceAccounts.deleteTrust: Open
 iam.outsideOrganizations.list: Open
 iam.outsideOrganizations.get: Open
 iam.outsideOrganizations.set: PredefinedOnly

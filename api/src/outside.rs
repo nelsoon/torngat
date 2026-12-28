@@ -240,7 +240,8 @@ pub const MAX_ACCOUNT_TRUSTS: usize = 4;
 pub struct TrustAccountRequest {
     /// As the other organization's administrator gave it.
     pub reference: AccountReference,
-    /// Of this organization's service account, as it was read: refused if it has changed since.
+    /// Of this organization's service account, as it was read: refused if it has changed since. Send it:
+    /// without it, a request that arrives late makes a trust again that somebody has ended meanwhile.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub etag: Option<Etag>,
 }

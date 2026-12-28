@@ -690,24 +690,65 @@ async fn a_service_account_with_admin_adds_no_key() {
 }
 
 /// Nor has one an account trust another organization's, which would be a way to be that account that no
-/// key's end closes; it is told so before anything is looked up. It may say where an account goes.
+/// key's end closes (Q833); it is told so before anything is looked up. It may say where an account goes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_service_account_with_admin_makes_no_account_trust_another() {
     let s = SignedIn::with_app().await;
     s.give_app(ACME, "admin").await;
     let trust = format!("{ALL}/app/trusts/partner/prog");
     let asked = json!({"reference": "0".repeat(32)});
-    for method in ["PUT", "DELETE"] {
-        let (status, v) = s.asks(1, method, &trust, asked.clone()).await;
-        let lacks = &v["error"]["details"][0]["permission"];
-        assert_eq!(
-            (status, lacks),
-            (403, &json!("iam.serviceAccounts.trust")),
-            "{method}"
-        );
-    }
+    let (status, v) = s.asks(1, "PUT", &trust, asked).await;
+    let lacks = &v["error"]["details"][0]["permission"];
+    assert_eq!((status, lacks), (403, &json!("iam.serviceAccounts.trust")));
     let outside = format!("{ALL}/app/outsideOrganizations/partner");
     assert_eq!(s.asks(1, "PUT", &outside, json!({})).await.0, 200);
+    s.end().await;
+}
+
+/// It ends one, as it removes a key: with `admin`, or with a role of the organization's own that holds that
+/// alone. A deny rule that nobody makes a trust does not keep anybody from ending one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_service_account_ends_a_trust_that_it_could_not_make() {
+    let ends = "iam.serviceAccounts.deleteTrust";
+    let s = SignedIn::with_app().await;
+    let role = json!({"title": "Ends trusts", "permissions": [ends]});
+    let new_role = "/v1/orgs/acme/roles?role_id=ends-trusts";
+    s.e.done("POST", new_role, role).await;
+    let rule = json!({"node": {"kind": "organization", "org": "acme"}, "spec": {
+        "principals": [{"kind": "all"}], "permissions": ["iam.serviceAccounts.trust"],
+    }});
+    let new_rule = "/v1/orgs/acme/denyRules?deny_rule_id=no-trusts";
+    s.e.done("POST", new_rule, rule).await;
+
+    let key = "iam/orgs/acme/serviceaccounts/app";
+    let trust = format!("{ALL}/app/trusts/partner/prog");
+    let trusting = async || {
+        let was = s.e.store.get(&at(key)).await.unwrap().unwrap();
+        let mut record: Value = serde_json::from_slice(&was.value).unwrap();
+        record["trusts"] = json!([{
+            "organization": "partner", "organization_uid": Uuid::from_u128(7),
+            "account": "prog", "account_uid": Uuid::from_u128(8), "reference": "0".repeat(32),
+            "create_time": "2026-12-27T10:00:00Z", "created_by": "test",
+        }]);
+        s.e.put(key, record).await;
+    };
+    let ask = async || s.asks(1, "DELETE", &trust, json!({})).await;
+    trusting().await;
+    let (status, v) = ask().await;
+    let lacks = &v["error"]["details"][0]["permission"];
+    assert_eq!((status, lacks), (403, &json!(ends)));
+    let mut own = acme_s("ends-trusts", "app");
+    own["spec"]["role_owner"] = json!("organization");
+    for (role, given) in [("admin", acme_s("admin", "app")), ("its own", own)] {
+        trusting().await;
+        let made = s.e.done("POST", ACME, given).await;
+        let binding = format!("{ACME}/{}", made["metadata"]["uid"].as_str().unwrap());
+        let (status, v) = ask().await;
+        assert_eq!(status, 200, "{role}: {v}");
+        assert_eq!(ask().await.0, 404, "{role}");
+        s.e.done("DELETE", &binding, json!({})).await;
+        assert_eq!(ask().await.0, 403, "{role}");
+    }
     s.end().await;
 }
 

@@ -393,8 +393,14 @@ async fn a_service_account_trusts_another_organization_s() {
     };
     let given = add(theirs.as_str().unwrap());
     let given: Vec<_> = given.iter().map(String::as_str).collect();
+    let before = a.ok(&["get", "acme/app"]).await.json();
     let made = a.ok(&given).await.json();
     assert_eq!(made["reference"], theirs);
+    // As it was read, so that one that arrives late brings back no trust that was ended.
+    let sent = a.bodies.lock().unwrap().last().unwrap().clone();
+    let sent: serde_json::Value = serde_json::from_str(&sent).unwrap();
+    assert_eq!(sent["etag"], before["metadata"]["etag"]);
+    assert!(sent["etag"].is_string());
     let shown = a.ok(&["get", "acme/app"]).await.json();
     assert_eq!(shown["status"]["trusts"], serde_json::json!([made]));
     let end = ["trust", "delete", "acme/app", "partner/prog"];

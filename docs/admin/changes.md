@@ -230,10 +230,12 @@ What else changes:
 - The other organization's `admin` makes a service account of theirs trust that one, with the reference:
   `torngat service-account trust add`, `/v1/orgs/{org}/serviceAccounts/{account}/trusts/{other}/{trusted}`. See
   [trust another organization's](../user/service-accounts.md#trust-another-organizations-service-account). That does nothing yet either.
-- `admin` has the new permissions `iam.serviceAccounts.allowOutside` and `iam.serviceAccounts.trust`. No service account has the second
-  one, whatever its role. Whoever has `iam.serviceAccounts.get` reads what is said.
+- `admin` has the new permissions `iam.serviceAccounts.allowOutside`, `iam.serviceAccounts.trust` and `iam.serviceAccounts.deleteTrust`.
+  No service account has the second one, whatever its role: only a person makes a trust. The third can be in a role of your own. Whoever has `iam.serviceAccounts.get` reads what is said.
 - The delete of a service account takes these with it.
-- An earlier version cannot read a service account that trusts another one: it shows it as `unreadable`. Its keys go on working there.
+- **Update all controllers before a service account is made to trust another one.** An earlier version cannot read such an account: it
+  shows it as `unreadable`, and can neither disable it nor remove a key of it, though its keys go on working. Do not delete it for
+  that: on an updated controller it is whole again.
 
 ## An organization can have an emergency account
 

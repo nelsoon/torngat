@@ -325,7 +325,10 @@ async fn trust(c: &Client, cmd: &TrustCmd) -> Result<(), String> {
         TrustCmd::Add { of, reference } => {
             let (org, other) = (&of.one.name.org, &of.trusted.org);
             TrustAccountRequest::validate_between(org, other).map_err(|e| e.to_string())?;
-            send(c, "PUT", &of.path(), &json!({"reference": reference})).await
+            // Its etag, so that this, arriving late, brings back no trust that was ended meanwhile.
+            let etag = of.one.read(c).await?.metadata.etag;
+            let body = json!({"reference": reference, "etag": etag});
+            send(c, "PUT", &of.path(), &body).await
         }
         TrustCmd::Delete(of) => {
             answer(&c.request("DELETE", &of.path(), None).await?);

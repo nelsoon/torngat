@@ -11171,7 +11171,7 @@
                 "type": "null"
               }
             ],
-            "description": "Of this organization's service account, as it was read: refused if it has changed since."
+            "description": "Of this organization's service account, as it was read: refused if it has changed since. Send it: without it, a request that arrives late makes a trust again that somebody has ended meanwhile."
           },
           "reference": {
             "$ref": "#/components/schemas/AccountReference",
@@ -23544,7 +23544,7 @@
             "session": []
           }
         ],
-        "x-torngat-permission": "iam.serviceAccounts.trust",
+        "x-torngat-permission": "iam.serviceAccounts.deleteTrust",
         "x-torngat-scope": "organization"
       },
       "put": {

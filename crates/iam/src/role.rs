@@ -275,6 +275,7 @@ fn predefined_roles() -> [Role; 7] {
         P::IamEmergencyRemovePasskey,
         P::IamServiceAccountsAllowOutside,
         P::IamServiceAccountsTrust,
+        P::IamServiceAccountsDeleteTrust,
         P::IamOutsideOrganizationsSet,
         P::IamOutsideOrganizationsDelete,
     ];

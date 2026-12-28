@@ -111,8 +111,7 @@ impl AccountRecord {
         let good = |(at, t): (usize, &StoredTrust)| {
             let twice = |other: &StoredTrust| other.names(&t.organization, &t.account);
             let there = !t.organization_uid.is_nil() && !t.account_uid.is_nil();
-            let outside = !matches!(&self.owner,
-                AccountOwner::Organization { org } if *org == t.organization);
+            let outside = self.owner.node().org() != Some(&t.organization);
             there && outside && !self.trusts[..at].iter().any(twice)
         };
         self.trusts.len() <= MAX_ACCOUNT_TRUSTS && self.trusts.iter().enumerate().all(good)
@@ -337,6 +336,18 @@ mod tests {
             json!([other("reference", json!("0011"))]),
         ] {
             assert!(!is_read(bad.clone()), "{bad}");
+        }
+
+        // The account of a project is of the project's organization.
+        let owner = json!({"kind": "project", "org": "acme", "project": "web"});
+        let of_project: AccountOwner = serde_json::from_value(owner.clone()).unwrap();
+        for (trusts, can_be) in [("partner", true), ("acme", false)] {
+            let mut record = good.clone();
+            record["owner"] = owner.clone();
+            record["trusts"] = json!([other("organization", json!(trusts))]);
+            let value = record.to_string();
+            let read = AccountRecord::decode(&of_project, "app", value.as_bytes());
+            assert_eq!(read.is_some(), can_be, "{trusts}");
         }
     }
 

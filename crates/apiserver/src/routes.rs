@@ -2345,7 +2345,7 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
         Delete,
         ACCOUNT_TRUST,
         Writes,
-        organization(IamServiceAccountsTrust).with_past_a_freeze(&[""]),
+        organization(IamServiceAccountsDeleteTrust).with_past_a_freeze(&[""]),
         trusts::delete_account_trust,
     )
     .add(
@@ -3828,7 +3828,7 @@ POST /v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations/{other} iam.s
 POST /v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations/{other}:newReference iam.serviceAccounts.allowOutside
 DELETE /v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations/{other} iam.serviceAccounts.allowOutside
 PUT /v1/orgs/{org}/serviceAccounts/{account}/trusts/{other}/{trusted} iam.serviceAccounts.trust
-DELETE /v1/orgs/{org}/serviceAccounts/{account}/trusts/{other}/{trusted} iam.serviceAccounts.trust
+DELETE /v1/orgs/{org}/serviceAccounts/{account}/trusts/{other}/{trusted} iam.serviceAccounts.deleteTrust
 GET /v1/orgs/{org}/outsideOrganizations iam.outsideOrganizations.list
 GET /v1/orgs/{org}/outsideOrganizations/{other} iam.outsideOrganizations.get
 PUT /v1/orgs/{org}/outsideOrganizations/{other} iam.outsideOrganizations.set

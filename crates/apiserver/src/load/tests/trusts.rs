@@ -252,9 +252,12 @@ async fn only_an_organization_s_administrator_trusts_an_account() {
         "of-partner",
         "nobody",
     ] {
-        for method in ["PUT", "DELETE"] {
+        for (method, lacks) in [
+            ("PUT", "iam.serviceAccounts.trust"),
+            ("DELETE", "iam.serviceAccounts.deleteTrust"),
+        ] {
             let answer = e.says(e.user(who), (method, TRUST, with(&reference))).await;
-            refused(answer, 403, "iam.serviceAccounts.trust");
+            refused(answer, 403, lacks);
         }
     }
     let (_, read) = e.says(e.user("auditor"), ("GET", APP, json!({}))).await;
@@ -399,6 +402,34 @@ async fn a_trust_is_written_on_what_was_checked() {
     assert_eq!(status, 403, "{v}");
     assert!(e.stored_app().await.trusts.is_empty());
     e.store.shutdown().await.unwrap();
+
+    // The other organization makes a new reference, deletes its account, or is being deleted itself.
+    for change in ["a new reference", "no account", "no organization"] {
+        let (e, reference) = Env::with_vendor().await;
+        let (reached, go) = e.store.pause_after_next_get(at(ALLOWED_KEY));
+        let meanwhile = async {
+            reached.await.unwrap();
+            match change {
+                "a new reference" => {
+                    let anew = format!("{ALLOWED}:newReference");
+                    e.done("POST", &anew, json!({})).await;
+                }
+                "no account" => {
+                    e.done("DELETE", PROG, json!({})).await;
+                }
+                _ => {
+                    let was = uid(&e.store, &partner()).await;
+                    change_state(&e.st, &partner(), was, Meanwhile::DeleteBegan).await;
+                }
+            }
+            drop(go);
+        };
+        let asked = ("PUT", TRUST, with(&reference));
+        let (status, v) = e.call_beside(Roles::default(), asked, meanwhile).await;
+        assert_eq!(status, 400, "{change}: {v}");
+        assert!(e.stored_app().await.trusts.is_empty(), "{change}");
+        e.store.shutdown().await.unwrap();
+    }
 }
 
 /// Q754: while the organization is frozen an account comes to trust nobody, and what it trusts can be
