@@ -1992,7 +1992,7 @@ fn systemd_supervisor(
 /// given, the program's defaults for the rest.
 fn child_flags(
     control: SocketAddr,
-    others: [(&str, Option<SocketAddr>); 5],
+    others: [(&str, Option<SocketAddr>); 4],
 ) -> Vec<std::ffi::OsString> {
     let mut flags = vec!["--control".into(), control.to_string().into()];
     for (flag, addr) in others {

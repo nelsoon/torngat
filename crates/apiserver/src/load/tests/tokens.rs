@@ -1,6 +1,6 @@
 //! A person's token through the gate (`crate::tokens`), against a provider on loopback.
 
-use axum::http::{HeaderMap, HeaderValue};
+use axum::http::{HeaderMap, HeaderValue, Method};
 use torngat_oidc::testing::{Answer as Sends, DISCOVERY, Double};
 use torngat_oidc::{ProviderKeys, Record, Unverified};
 use torngat_store::Operation;

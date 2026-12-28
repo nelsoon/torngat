@@ -689,13 +689,13 @@ impl Client {
     ) -> Result<Answer, ApiError> {
         if Side::of(path) == Side::Customers {
             let customer = self.customer().map_err(settled)?;
-            return customer.send(method, path, body, within).await;
+            return customer.as_itself(method, path, body, within).await;
         }
-        self.send(method, path, body, within).await
+        self.as_itself(method, path, body, within).await
     }
 
     /// [`Client::fetch`] as this client, whoever it is.
-    async fn send(
+    async fn as_itself(
         &self,
         method: &str,
         path: &str,
