@@ -5,7 +5,7 @@ use torngat_api::session::SIGN_IN_NOT_FINISHED;
 use torngat_controller::provider_secrets::ProviderSecrets;
 use torngat_keys::{PlatformKey, Text};
 use torngat_oidc::testing::{ISSUER, KEYS};
-use torngat_seam::{OpFuture, Proof, ProviderAt, ProviderSecretOperations};
+use torngat_seam::{OpError, OpFuture, Proof, ProviderAt, ProviderSecretOperations};
 use zeroize::Zeroizing;
 
 use super::web::{APP, cooked, from, sent_from, web_app, web_exchange};
@@ -29,6 +29,8 @@ struct Secrets {
     its: ProviderSecrets,
     opened: Mutex<usize>,
     before: Mutex<Option<Then>>,
+    /// What the next one fails with.
+    fails: Mutex<Option<OpError>>,
     then: Mutex<Option<Then>>,
 }
 
@@ -49,6 +51,9 @@ impl ProviderSecretOperations for Secrets {
             let before = self.before.lock().unwrap().take();
             if let Some(before) = before {
                 before().await;
+            }
+            if let Some(e) = self.fails.lock().unwrap().take() {
+                return Err(e);
             }
             let opened = self.its.open_provider_secret(at).await;
             let then = self.then.lock().unwrap().take();
@@ -112,6 +117,7 @@ impl WithCodes {
             its: ProviderSecrets::new(s.e.store.clone(), key),
             opened: Mutex::default(),
             before: Mutex::default(),
+            fails: Mutex::default(),
             then: Mutex::default(),
         });
         let seam = s.e.st.seam.clone();
@@ -429,6 +435,89 @@ async fn a_secret_that_is_of_no_use_is_sent_nowhere() {
         .await;
     refused(2).await;
     w.s.end().await;
+}
+
+/// What keeps the secret from being opened for a moment says that nothing was done: the same request
+/// again signs the person in. So does an opening that does not end, which gives its place back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_secret_that_is_not_opened_now_costs_no_code() {
+    let w = WithCodes::new().await;
+    for e in [
+        OpError::Unavailable("no".into()),
+        OpError::Exhausted("no".into()),
+        OpError::Store(StoreError::Unavailable),
+    ] {
+        *w.secrets.fails.lock().unwrap() = Some(e);
+        let (status, head, v) = w.code().await;
+        assert_eq!(status, 503, "{v}");
+        assert!(head.contains_key("retry-after"), "{v}");
+    }
+    for e in [
+        OpError::Refused("no".into()),
+        OpError::Internal("no".into()),
+    ] {
+        *w.secrets.fails.lock().unwrap() = Some(e);
+        let told = w.code().await;
+        assert!(is_not_finished(&told), "{told:?}");
+    }
+    for _ in 0..3 {
+        *w.secrets.before.lock().unwrap() = Some(Box::new(|| Box::pin(std::future::pending())));
+        let told = tokio::time::timeout(Duration::from_secs(20), w.code()).await;
+        let (status, head, v) = told.unwrap();
+        assert_eq!(status, 503, "{v}");
+        assert!(head.contains_key("retry-after"), "{v}");
+    }
+    assert_eq!(w.asked(), 0);
+    assert_eq!(w.code().await.0, 201);
+    w.s.end().await;
+}
+
+/// Made-up codes count against their address also when nobody waits for the answers: so no address keeps
+/// an organization's places for longer than its share of refusals.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_code_counts_when_its_sender_left() {
+    let w = Arc::new(WithCodes::new().await);
+    assert_eq!(w.code().await.0, 201);
+    let used = raw(
+        "400 Bad Request",
+        &json!({"error": "invalid_grant"}).to_string(),
+    );
+    w.answers(move || used.clone());
+    let address = an_address();
+    let mut before = w.asked();
+    let until = before + MAX_REFUSALS as usize;
+    while w.asked() < until {
+        let (page, from) = (w.clone(), address.clone());
+        let sent = tokio::spawn(async move {
+            let req = sent_from(&from, with_code("acme", sent("idp")));
+            page.s.send(req).await
+        });
+        // Gone once the provider has the code, or was told that both places are taken.
+        while w.asked() == before && !sent.is_finished() {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        before = w.asked();
+        sent.abort();
+    }
+    // The gate's own count, of the answers that somebody waited for, begins anew here.
+    let now = Limited {
+        limit: Default::default(),
+        ..address
+    };
+    let mut told = Vec::new();
+    // The last ones may still be on their way.
+    while told.len() < 3 && !told.contains(&429) {
+        let req = sent_from(&now, with_code("acme", sent("idp")));
+        told.push(w.s.send(req).await.0.as_u16());
+    }
+    assert!(told.contains(&429), "{told:?}");
+    // Another address goes on.
+    w.gives_with(json!({"nonce": PAGE_NONCE}));
+    let mut other = an_address();
+    other.source = Source::of([192, 0, 2, 2].into());
+    let req = sent_from(&other, with_code("acme", sent("idp")));
+    assert_eq!(w.s.send(req).await.0, 201);
+    w.s.e.store.shutdown().await.unwrap();
 }
 
 /// The provider's record is read once: what is changed after the secret was opened, by who may change it

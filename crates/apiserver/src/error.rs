@@ -561,10 +561,20 @@ impl ApiError {
         )
     }
 
+    /// It says that the same request sent again can do (`Retry-After`).
+    pub(crate) fn says_come_again(&self) -> bool {
+        self.kind().retry_after
+    }
+
+    /// It is the refusal of who came, of whatever reason: `401`.
+    pub(crate) fn is_unauthenticated(&self) -> bool {
+        self.parts().0 == StatusCode::UNAUTHORIZED
+    }
+
     /// A client takes it that nothing was done: a `401` too, after which it signs in again and
     /// repeats the request.
     pub(crate) fn says_nothing_was_done(&self) -> bool {
-        self.parts().0 == StatusCode::UNAUTHORIZED || self.kind().retry_after
+        self.is_unauthenticated() || self.says_come_again()
     }
 
     /// The one entry of the AIP-193 `details`: which bound on the requests served at once

@@ -3,6 +3,9 @@ import { leave, pathOf, type Chosen, type Provider, type Sent } from '../shared/
 import { Problem } from '../shared/problem'
 import { LONGEST_REQUEST, request, type Waits } from '../shared/request'
 
+/** The platform asks the provider before it answers: longer than all that it waits for. */
+const LONGEST_WITH_CODE = 45_000
+
 /** 256 random bits. */
 const random = () => toText(crypto.getRandomValues(new Uint8Array(32)))
 
@@ -110,8 +113,12 @@ export async function finish(sent: Sent, answer: URLSearchParams, waits: Waits) 
       code_verifier: sent.verifier,
       nonce: sent.nonce,
     }
-    // Once: whatever the answer, the code may be used up.
-    await request('POST', sessions, waits, asks, true)
+    // Sent again only when the API says so, which it does not once it has used the code.
+    const made = request('POST', sessions, { ...waits, longest: LONGEST_WITH_CODE }, asks)
+    await made.catch((error: unknown) => {
+      // The code was used, or is too old.
+      throw error instanceof Problem && error.kind === 'refused' ? new Problem('over') : error
+    })
     return
   }
   const { ok, said } = await ask(sent.tokenEndpoint, waits.signal, {

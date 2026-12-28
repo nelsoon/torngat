@@ -437,8 +437,8 @@ test('the answer to another sign-in is not given to the platform', async ({ page
 const unfinished = failure(503, 'UNAVAILABLE', { details: [{ reason: 'SIGN_IN_NOT_FINISHED' }] })
 for (const [title, answer, words] of [
   ['a sign-in that was not finished', unfinished, "tell your organization's administrator"],
-  ['a busy platform', busy, 'The platform is busy.'],
-  ['a refused code', refused, "did not accept your company's sign-in"],
+  ['a platform that says nothing of again', failure(503, 'UNAVAILABLE'), 'The platform is busy.'],
+  ['a refused code', refused, 'That took too long'],
   ['no answer', 'nothing', 'The platform cannot be reached.'],
 ] as const) {
   test(`${title}: the code is not sent again`, async ({ page, api, corp }) => {
@@ -448,13 +448,40 @@ for (const [title, answer, words] of [
     await press(page, GO)
     await expect(trouble(page)).toContainText(words)
     await expect(page.getByRole('link', { name: 'Begin again' })).toBeVisible()
-    // Longer than the wait that a busy platform asks for.
+    // Longer than the wait that a busy platform asks for (below).
     await page.waitForTimeout(1500)
     await page.reload()
     await expect(trouble(page)).toHaveText(/not begun here/)
     expect(api.acts().filter((act) => act === 'POST sessions')).toHaveLength(1)
   })
 }
+
+test('a busy platform that did nothing: the same code again, then signed in', async ({
+  page,
+  api,
+  corp,
+}) => {
+  api.answers['GET signIn'] = withASecret(corp)
+  api.answers['POST sessions'] = [busy, { status: 201, body: {} }]
+  await choose(page)
+  await press(page, GO)
+  await expect(page).toHaveURL(`${consolePage}/orgs/acme`)
+  const sent = api.asked.filter(({ act }) => act === 'POST sessions')
+  expect(sent).toHaveLength(2)
+  expect(sent[1]).toEqual(sent[0])
+  expect(corp.forms).toEqual([])
+})
+
+test('a platform that waits for the provider is waited for', async ({ page, api, corp }) => {
+  api.answers['GET signIn'] = withASecret(corp)
+  api.answers['POST sessions'] = 'silence'
+  await choose(page)
+  await press(page, GO)
+  await expect.poll(() => api.acts()).toContain('POST sessions')
+  // Longer than any other request may take.
+  await page.waitForTimeout(16_000)
+  await expect(trouble(page)).toHaveCount(0)
+})
 
 test('too long at the provider', async ({ page, corp }) => {
   // Ten minutes later on the page that is come back to.

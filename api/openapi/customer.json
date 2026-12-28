@@ -1183,7 +1183,7 @@
           },
           {
             "additionalProperties": false,
-            "description": "The code that an identity provider of the organization gave the browser, for a provider that signs people in only with a client that has a secret: the API asks the provider for the token, as `server_finishes` of `GET /v1/orgs/{org}/signIn` says. Without a bearer. For the web interface's pages of the sign-in alone. It is sent once: a code works once, and an answer `503` without `Retry-After` may have used it up.",
+            "description": "The code that an identity provider of the organization gave the browser, for a provider that signs people in only with a client that has a secret: the API asks the provider for the token, as `server_finishes` of `GET /v1/orgs/{org}/signIn` says. Without a bearer. For the web interface's pages of the sign-in alone. A code works once: it is sent again only after an answer with `Retry-After`, any other may have used it up.",
             "properties": {
               "client": {
                 "$ref": "#/components/schemas/Name",

@@ -1562,7 +1562,7 @@ instance's link cleared (one transaction).
   has the secret opened for that very record, asks the provider, and checks the token and its `nonce`; from there on
   it is the exchange of a page's token. All of it from the first wait on is in a task of its own, in places of its own
   (`crates/apiserver/src/auth/exchange/code.rs`: 2 of an organization, 8 in all). Once the code was sent, what is not the person's fault is
-  `503 SIGN_IN_NOT_FINISHED` without `Retry-After`: the page begins again and never sends a code twice. A provider with a secret takes no
+  `503 SIGN_IN_NOT_FINISHED` without `Retry-After`: the person begins again. Before that it is a `503` with it, and the page sends the same request again. A provider with a secret takes no
   token from a page.
   `POST .../identityProviders/{provider}:setWebClientSecret` hands the secret to the controller program, which holds
   the platform key: `Provider.SealSecret` (`torngat_seam::ProviderSecretOperations`, `crates/controller/src/provider_secrets.rs`)

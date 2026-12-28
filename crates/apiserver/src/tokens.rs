@@ -134,6 +134,8 @@ struct Inner {
     strangers: ReadPlaces,
     lookups: ReadPlaces,
     codes: ReadPlaces,
+    /// Codes of a provider that made nobody known.
+    codes_refused: RefusalLimit,
     /// Those that found nothing.
     empty: RefusalLimit,
     enrolments: ReadPlaces,
@@ -431,6 +433,7 @@ impl SignIn {
             strangers: ReadPlaces::new(emergency::AT_ONCE, emergency::AT_ONCE_EACH),
             lookups: ReadPlaces::new(emergency::AT_ONCE, emergency::AT_ONCE_EACH),
             codes: ReadPlaces::new(emergency::AT_ONCE, emergency::AT_ONCE_EACH),
+            codes_refused: RefusalLimit::default(),
             empty: emergency::providers::MAX_EMPTY.into(),
             enrolments: ReadPlaces::new(emergency::AT_ONCE, emergency::AT_ONCE_EACH),
             programs: ReadPlaces::new(emergency::AT_ONCE, emergency::AT_ONCE_EACH),
@@ -475,6 +478,13 @@ impl SignIn {
     /// `None`: it has no address to count.
     pub(crate) fn lookup(&self) -> Result<Option<Check>, ApiError> {
         let admit = |source| self.0.empty.admit(source, std::time::Instant::now());
+        self.1.map(admit).transpose()
+    }
+
+    /// Lets a provider's code in, unless too many from its address were refused, whoever waited for the
+    /// answers; `None`: it has no address to count.
+    pub(crate) fn code(&self) -> Result<Option<Check>, ApiError> {
+        let admit = |source| (self.0.codes_refused).admit(source, std::time::Instant::now());
         self.1.map(admit).transpose()
     }
 

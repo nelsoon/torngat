@@ -18,6 +18,8 @@ use crate::auth::exchange::Taken;
 /// How long one sign-in waits for its provider's keys, before the code is sent and again after it: a
 /// program that was just started holds none.
 const KEYS_WITHIN: Duration = Duration::from_secs(5);
+/// How long all of it takes at most before the code is sent, the keys and the opening of the secret.
+const OPENED_WITHIN: Duration = Duration::from_secs(8);
 /// How often the provider's record is read for one sign-in while it changes.
 const READ_AT_MOST: usize = 3;
 
@@ -103,67 +105,85 @@ impl SignIn {
         sent: &SentCode,
         place: Arc<Taken>,
     ) -> Result<(Presented, Checked), ApiError> {
-        for _ in 0..READ_AT_MOST {
-            let (organization, by) = known.finishes(&sent.provider)?;
-            let record = by.record(organization);
-            let keys = awaited(|| self.0.keys.keys(record, std::time::Instant::now()));
-            let keys = keys.await.ok_or(ApiError::SignInUnchecked)?;
-            if !keys.exchanges_codes() {
-                return Err(not_finished(org, by, &CodeError::NoEndpoint));
-            }
-            let at = ProviderAt {
-                organization: org.clone(),
-                provider: by.name.clone(),
-                revision: by.stamp.revision.ok_or(ApiError::Unauthenticated)?,
-            };
-            let secret = match seam.open_provider_secret(at).await {
-                Ok(secret) => secret,
-                Err(OpError::Conflict(_)) => {
-                    known = Known {
-                        providers: Arc::new(read(seam, org).await?),
-                        old: false,
-                    };
-                    continue;
+        let name = &sent.provider;
+        // Before the code is sent: the secret, opened for the provider's record as it is known, which is read
+        // again if it changed; and the keys and the endpoint of that one.
+        let opened = async {
+            for _ in 0..READ_AT_MOST {
+                let (organization, by) = known.finishes(name)?;
+                let record = by.record(organization);
+                let keys = awaited(|| self.0.keys.keys(record, std::time::Instant::now()));
+                let keys = keys.await.ok_or(ApiError::SignInUnchecked)?;
+                if !keys.exchanges_codes() {
+                    return Err(not_finished(org, by, &CodeError::NoEndpoint));
                 }
-                // Taken away since.
-                Err(OpError::NotFound(_)) => return Err(ApiError::Unauthenticated),
-                Err(e) => return Err(not_finished(org, by, &e)),
-            };
-            let (web, client) = (self.web(), by.web_client.as_deref());
-            let (web, client) = web.zip(client).ok_or(ApiError::Unauthenticated)?;
-            let code = Code {
-                client_id: client,
-                client_secret: secret.expose(),
-                code: &sent.code,
-                code_verifier: &sent.code_verifier,
-                redirect_uri: &web.return_address(org, &by.name),
-            };
-            let given = self.0.keys.id_token(record, &keys, &code, place).await;
-            let given = given.map_err(|e| match e {
-                CodeError::Refused => ApiError::Unauthenticated,
-                e => not_finished(org, by, &e),
-            })?;
-            let presented = Presented {
-                by: self.clone(),
-                token: Token(Arc::new(Zeroizing::new(given.expose().as_bytes().to_vec()))),
-                organization: org.clone(),
-                nonce: Some(sent.nonce.as_str().into()),
-            };
-            let uid = by.uid;
-            // The record was as it is known when the secret was opened, however old the list is.
-            known.old = false;
-            // The provider may sign with a key that is on its way.
-            let checked = awaited(|| match presented.check_as_known(&known) {
-                Err(ApiError::SignInUnchecked) => None,
-                checked => Some(checked),
-            });
-            let checked = checked.await.ok_or(ApiError::SignInNotFinished)??;
-            if checked.person.provider_uid != uid {
-                return Err(ApiError::Unauthenticated);
+                let at = ProviderAt {
+                    organization: org.clone(),
+                    provider: by.name.clone(),
+                    revision: by.stamp.revision.ok_or(ApiError::Unauthenticated)?,
+                };
+                match seam.open_provider_secret(at).await {
+                    Ok(secret) => {
+                        // The record is as it is known, however old the list is.
+                        known.old = false;
+                        return Ok((known, keys, secret));
+                    }
+                    Err(OpError::Conflict(_)) => {
+                        known = Known {
+                            providers: Arc::new(read(seam, org).await?),
+                            old: false,
+                        };
+                    }
+                    // Taken away since.
+                    Err(OpError::NotFound(_)) => return Err(ApiError::Unauthenticated),
+                    Err(e) => {
+                        let over = not_finished(org, by, &e);
+                        // For a moment: the same request again can do.
+                        let now = ApiError::from(e).is_unanswered();
+                        return Err(if now { ApiError::SignInUnchecked } else { over });
+                    }
+                }
             }
-            return Ok((presented, checked));
+            Err(ApiError::SignInUnchecked)
+        };
+        let opened = tokio::time::timeout(OPENED_WITHIN, opened).await;
+        let (known, keys, secret) = opened.map_err(|_| ApiError::SignInUnchecked)??;
+        let (organization, by) = known.finishes(name)?;
+        let (web, client) = (self.web(), by.web_client.as_deref());
+        let (web, client) = web.zip(client).ok_or(ApiError::Unauthenticated)?;
+        let code = Code {
+            client_id: client,
+            client_secret: secret.expose(),
+            code: &sent.code,
+            code_verifier: &sent.code_verifier,
+            redirect_uri: &web.return_address(org, &by.name),
+        };
+        let given = self
+            .0
+            .keys
+            .id_token(by.record(organization), &keys, &code, place)
+            .await;
+        let given = given.map_err(|e| match e {
+            CodeError::Refused => ApiError::Unauthenticated,
+            e => not_finished(org, by, &e),
+        })?;
+        let presented = Presented {
+            by: self.clone(),
+            token: Token(Arc::new(Zeroizing::new(given.expose().as_bytes().to_vec()))),
+            organization: org.clone(),
+            nonce: Some(sent.nonce.as_str().into()),
+        };
+        let uid = by.uid;
+        // The provider may sign with a key that is on its way.
+        let checked = awaited(|| match presented.check_as_known(&known) {
+            Err(ApiError::SignInUnchecked) => None,
+            checked => Some(checked),
+        });
+        let checked = checked.await.ok_or(ApiError::SignInNotFinished)??;
+        if checked.person.provider_uid != uid {
+            return Err(ApiError::Unauthenticated);
         }
-        Err(ApiError::SignInUnchecked)
+        Ok((presented, checked))
     }
 }
 

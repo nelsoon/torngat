@@ -186,6 +186,7 @@ torngat provider web-secret remove acme/corp
   who signed in. People see no difference. The command line is not changed by it, and has a client of its own there.
 - **Give a secret only to a client that has one at the provider.** A client without one, a "public" one, goes on without.
 - A provider that the platform finishes a sign-in with is asked from the controllers, so they must reach it: a public address, port 443.
+- **Sign in once in a browser right after you set a secret or replaced one**: only a sign-in shows that the provider takes it.
 - When it does not work, the page says "cannot be used from here". The secret can be `unusable` (below), deleted or past its end at the
   provider, or the provider did not answer the controllers. Your platform's operator finds which in the log of the customers' API:
   `a sign-in with a provider's code was not finished`.
@@ -197,6 +198,7 @@ torngat provider web-secret remove acme/corp
   characters, spaces among them, on one line.
 - The provider must say in its description that it takes a secret in the form of a request: it needs a `token_endpoint`, an
   `https` address on port 443, and `client_secret_post` in `token_endpoint_auth_methods_supported`. Else the secret is refused.
+  That is what the provider can do; where it has a setting for each client, set this one to "post" too (`client_secret_post`), not "basic".
   When the provider was changed to do so, fetch the description again with `torngat provider update acme/corp --new-keys`. This is
   not checked for a disabled provider, nor when you send the request on the controller itself.
 - `web_client_secret` in the `status` of `torngat provider get` says `set` or `unusable`. **After a change of the

@@ -167,8 +167,8 @@ const KNOWN: &[&str] = &[
     "auth/exchange.rs has_a_role: to read",
     // Of a sign-in with a provider's code: the providers, and the controller program's opening of the
     // client's secret, which writes nothing.
-    "auth/exchange/code.rs session_by: to gate",
-    "auth/exchange/code.rs session_by: to by_code",
+    "auth/exchange/code.rs session_by: to finishing",
+    "auth/exchange/code.rs made: to by_code",
     "platform/admin_keys.rs add_key: to read",
     "platform/admin_keys.rs get_keys: to read",
     "platform/admin_keys.rs remove_key: to read",
@@ -487,7 +487,7 @@ fn every_create_and_resize_is_checked() {
         // Of its own too, a session's: written by the `commit` above.
         "auth/exchange.rs create_session: make",
         "auth/exchange.rs once: make",
-        "auth/exchange/code.rs session_by: make",
+        "auth/exchange/code.rs made: make",
         // A session too, at another organization (#559), by the same `commit`.
         "auth/visit.rs create_visit: make",
     ];
