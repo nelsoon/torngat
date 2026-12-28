@@ -507,6 +507,7 @@ impl StoredSession {
             bound_key: of.key.to_string().into(),
             ceiling: "none".into(),
             acting_for: serde_json::to_value(acting_for).map_err(|_| SessionDamage::BadService)?,
+            vouched_until: None,
             home_session: None,
         };
         let visit = Self::checked(record, Owner::Organization(at), token.id())?;
@@ -674,8 +675,9 @@ impl StoredSession {
             (SessionPrincipal::Emergency(_), vouched) => {
                 vouched.is_some() || expire > create.saturating_add(EMERGENCY_SESSION_LIFE)
             }
-            SessionPrincipal::ServiceAccount(_) => {
-                expire > create.saturating_add(SERVICE_SESSION_LIFE)
+            // Not renewed: its service makes another with its key.
+            (SessionPrincipal::ServiceAccount(_), vouched) => {
+                vouched.is_some() || expire > create.saturating_add(SERVICE_SESSION_LIFE)
             }
         };
         if expire <= create || outlasts {
@@ -725,8 +727,8 @@ impl StoredSession {
         self.0.vouched_until.map(|_| self.0.expire_time)
     }
 
-    /// The caller it makes, for as long as it lets them in ([`Self::until`]). `None`: its subject is
-    /// none, which [`Self::checked`] lets no session have.
+    /// The person it makes a caller, for as long as it lets them in ([`Self::until`]). `None` for a service
+    /// ([`Self::service`]); and for a subject that is none, which [`Self::checked`] lets no session have.
     pub fn person(&self) -> Option<Person> {
         let user = match &self.0.principal {
             SessionPrincipal::User(user) => user,

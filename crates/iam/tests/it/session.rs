@@ -6,8 +6,9 @@ use torngat_api::iam::AccountOwner;
 use torngat_api::identity::Groups;
 use torngat_api::outside::AccountReference;
 use torngat_iam::{
-    EMERGENCY_SESSION_LIFE, MAX_SESSION_LIFE, MAX_SESSION_RECORD_LEN, NewSessionError, NotRenewed,
-    Owner, Person, PersonOwner, SessionCount, SessionDamage, SignIn, StoredSession, Subject,
+    Account, ActingFor, EMERGENCY_SESSION_LIFE, MAX_SESSION_LIFE, MAX_SESSION_RECORD_LEN,
+    NewSessionError, NotRenewed, Owner, Person, PersonOwner, SERVICE_SESSION_LIFE, ServiceVisit,
+    SessionCount, SessionDamage, SignIn, StoredSession, Subject,
 };
 use torngat_pki::admin::AdminFingerprint;
 use torngat_pki::{Holder, SessionId, SessionToken};
@@ -729,6 +730,12 @@ fn a_service_visit_is_read_whole_or_not_at_all() {
             r#"ddeeff"}}"#,
             r#"ddeeff"},"home_session":"05050505050505050505050505050505"}"#,
             BadIdentity,
+        ),
+        // It is not renewed.
+        (
+            r#"ddeeff"}}"#,
+            r#"ddeeff"},"vouched_until":"2026-12-23T10:30:00Z"}"#,
+            BadTimes,
         ),
     ] {
         assert_eq!(with(from, to), Some(want), "{from} {to}");
