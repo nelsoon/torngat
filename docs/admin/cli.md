@@ -844,9 +844,9 @@ torngat instance delete vm-1 --project acme/web --wait --timeout 30m
 - Standard error first names the operation and the command that waits for it again: `note: operation ID began; to wait for it
   again: ...`. Keep it: it is what you need if the connection to your own machine breaks. What is over at once (the delete of
   an instance that is on no node) is not waited for, and has no such line.
-- Exit code 1 has two meanings. If the change was refused, nothing began: there is no such line, and nothing on standard
-  output. If there is one, the operation failed, or could not be followed to its end (the session ended, for example) and
-  goes on. A change that is not answered at all is the third: look whether it was made, as without `--wait`.
+- With exit code 1, that line says which of two it is. With it, the operation began and then failed, or could not be followed
+  to its end (the session ended, for example) and goes on. Without it, the change was refused and nothing began, and nothing
+  is on standard output; or it was not answered at all: then look whether it was made, as without `--wait`.
 - `--timeout` without `--wait` is refused (exit code 2), and so is `--wait` for a command that begins no operation. The
   `--wait` of `node force-remove` is another one: how long the cluster waits before it forces.
 
