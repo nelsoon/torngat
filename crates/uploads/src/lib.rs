@@ -78,6 +78,9 @@ pub enum UploadError {
     /// As many uploads are being finished as may be at once ([`FINISHES_AT_ONCE`]).
     #[error("too many uploads are being finished at once")]
     FinishesBusy,
+    /// The clean-up is removing it: nothing of it is taken until all of it is gone.
+    #[error("the upload is being removed")]
+    Removing,
     #[error("upload storage: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -345,9 +348,10 @@ impl Uploads {
         .await
     }
 
-    /// Refuses a part of `image` once its parts are listed, and while they are read for that. The
-    /// caller has the turn ([`Uploads::files`]).
+    /// Refuses a part of `image` once its parts are listed, while they are read for that, and while
+    /// the upload is removed. The caller has the turn ([`Uploads::files`]).
     fn takes_parts(&self, image: Uuid) -> Result<(), UploadError> {
+        self.space.stays(image)?;
         if self.dir(image).join(FILE).try_exists()? {
             return Err(UploadError::Finished);
         }
@@ -357,8 +361,16 @@ impl Uploads {
         Ok(())
     }
 
-    /// The parts received, with their sizes, in order; none once the upload is finished.
+    /// The parts received, with their sizes, in order; none once the upload is finished. Refused
+    /// while they are removed: who goes on with the upload would leave out parts that go.
     pub async fn parts(&self, image: Uuid) -> Result<Vec<(u32, u64)>, UploadError> {
+        let read = self.read_parts(image).await;
+        // After the read, and before its error: that can be of a file that went meanwhile.
+        self.space.stays(image)?;
+        read
+    }
+
+    async fn read_parts(&self, image: Uuid) -> Result<Vec<(u32, u64)>, UploadError> {
         let mut out = Vec::new();
         if tokio::fs::try_exists(self.dir(image).join(FILE)).await? {
             return Ok(out);
@@ -390,6 +402,7 @@ impl Uploads {
     ) -> Result<u64, UploadError> {
         let dir = self.dir(image);
         let turn = self.files().await?;
+        self.space.stays(image)?;
         match self.list(image).await {
             Ok(list) if list.checksum == *checksum => {
                 // Who wrote it may have been stopped before this.
@@ -435,6 +448,8 @@ impl Uploads {
         }
         let list = list().to_bytes()?;
         let turn = self.files().await?;
+        // Its image may be gone meanwhile.
+        self.space.stays(image)?;
         blocking(move || {
             let _held = (turn, finishing);
             // The parts have their names on the disk before the list says that they do.
@@ -473,23 +488,50 @@ impl Uploads {
 
     /// Removes everything of `image`'s upload.
     pub async fn remove(&self, image: Uuid) -> Result<(), UploadError> {
+        self.remove_if(image, |_| Ok(true)).await.map(drop)
+    }
+
+    /// The same if `goes`, which is asked in the turn that a part and a finish take to begin: one of
+    /// them that came before is seen, and one that comes later is refused. Whether it removed it.
+    async fn remove_if(
+        &self,
+        image: Uuid,
+        goes: impl FnOnce(&Self) -> Result<bool, UploadError> + Send + 'static,
+    ) -> Result<bool, UploadError> {
         // Not measured first: that is for who writes.
         let turn = self.space.files.clone().lock_owned().await;
-        let (space, dir) = (self.space.clone(), self.dir(image));
+        let (uploads, dir) = (self.clone(), self.dir(image));
         blocking(move || {
-            let _turn = turn;
-            match std::fs::remove_dir_all(&dir) {
+            if !goes(&uploads)? {
+                return Ok(false);
+            }
+            let space = &uploads.space;
+            let _removing = space.remove(image)?;
+            // Other uploads do not wait for the files of this one, which can be many.
+            drop(turn);
+            let removed = std::fs::remove_dir_all(&dir);
+            let _turn = space.files.clone().blocking_lock_owned();
+            match removed {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
                     space.set(image, Kept::read(&dir)?);
                     Err(e.into())
                 }
                 _ => {
                     space.forget(image);
-                    Ok(())
+                    Ok(true)
                 }
             }
         })
         .await
+    }
+
+    /// Whether `image`'s upload was given up: never finished, nothing of it under way, and untouched
+    /// for longer than `stale`.
+    fn is_given_up(&self, image: Uuid, stale: Duration) -> Result<bool, UploadError> {
+        let dir = self.dir(image);
+        Ok(!self.space.is_under_way(image)
+            && !dir.join(FILE).try_exists()?
+            && untouched_for(&dir)? > stale)
     }
 
     /// The images whose uploads are here: the directories under the root named by a uid as uploads
@@ -532,23 +574,18 @@ impl Uploads {
         let mut swept = Swept::default();
         for &uid in listed {
             let gone = async {
-                let goes = match verdict(uid) {
-                    Verdict::Done => true,
-                    Verdict::Unknown => false,
-                    Verdict::Held => {
-                        touch(self.dir(uid)).await?;
-                        false
-                    }
+                match verdict(uid) {
+                    Verdict::Done => self.remove(uid).await.map(|()| true),
+                    Verdict::Unknown => Ok(false),
+                    Verdict::Held => touch(self.dir(uid)).await.map(|()| false),
                     Verdict::InProgress => {
-                        let dir = self.dir(uid);
-                        !tokio::fs::try_exists(dir.join(FILE)).await?
-                            && untouched_for(&dir).await? > stale
+                        let given_up = move |u: &Self| u.is_given_up(uid, stale);
+                        // Without the turn first: most are not, and nobody waits for that.
+                        let u = self.clone();
+                        Ok(blocking(move || given_up(&u)).await?
+                            && self.remove_if(uid, given_up).await?)
                     }
-                };
-                if goes {
-                    self.remove(uid).await?;
                 }
-                Ok::<_, UploadError>(goes)
             }
             .await;
             match gone {
@@ -668,11 +705,10 @@ async fn touch(dir: PathBuf) -> Result<(), UploadError> {
 }
 
 /// How long nothing in `dir` changed.
-async fn untouched_for(dir: &Path) -> Result<Duration, UploadError> {
-    let mut newest = tokio::fs::metadata(dir).await?.modified()?;
-    let mut rd = tokio::fs::read_dir(dir).await?;
-    while let Some(e) = rd.next_entry().await? {
-        newest = newest.max(e.metadata().await?.modified()?);
+fn untouched_for(dir: &Path) -> std::io::Result<Duration> {
+    let mut newest = std::fs::metadata(dir)?.modified()?;
+    for e in std::fs::read_dir(dir)? {
+        newest = newest.max(e?.metadata()?.modified()?);
     }
     Ok(SystemTime::now()
         .duration_since(newest)
@@ -683,6 +719,7 @@ async fn untouched_for(dir: &Path) -> Result<Duration, UploadError> {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+    use tokio::task::JoinHandle;
 
     /// Makes `dir` and what is in it look two hours old.
     fn age(dir: &Path) {
@@ -767,6 +804,139 @@ mod tests {
             assert!(swept.failed.is_empty(), "{:?}", swept.failed);
             assert_eq!(swept.removed, removed, "{verdict:?}, aged: {aged}");
         }
+    }
+
+    /// Waits until so many hold the turn to change files or wait for it, in the order they came.
+    async fn at_the_turn(u: &Uploads, n: usize) {
+        let there = async {
+            while Arc::strong_count(&u.space.files) != n + 1 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        let within = Duration::from_secs(20);
+        tokio::time::timeout(within, there).await.unwrap();
+    }
+
+    /// An upload untouched for two hours; `begun` is done with it, and a sweep judges it by one hour
+    /// while `begun` has not had its turn yet, which is the next one. Gives what `begun` does.
+    async fn swept_as_it_begins<F>(u: &Uploads, dir: &Path, begun: F) -> JoinHandle<F::Output>
+    where
+        F: Future<Output: Send> + Send + 'static,
+    {
+        let image = upload_uid(dir.file_name().unwrap().to_str().unwrap()).unwrap();
+        u.put_part(image, 1, &b"a"[..]).await.unwrap();
+        age(dir);
+        let turn = u.space.files.clone().lock_owned().await;
+        let begun = tokio::spawn(begun);
+        at_the_turn(u, 2).await;
+        let hour = Duration::from_secs(3600);
+        let sweep = tokio::spawn({
+            let u = u.clone();
+            async move { u.sweep(&[image], |_| Verdict::InProgress, hour).await }
+        });
+        at_the_turn(u, 3).await;
+        drop(turn);
+        let swept = sweep.await.unwrap();
+        assert!(swept.failed.is_empty(), "{:?}", swept.failed);
+        assert_eq!(swept.removed, 0);
+        begun
+    }
+
+    /// A finish that begins once the sweep has judged the upload, and before it removes it, keeps it.
+    #[tokio::test]
+    async fn a_finish_that_begins_as_the_sweep_judges_keeps_the_upload() {
+        let root = tempfile::TempDir::new().unwrap();
+        let (u, image) = (Uploads::new(root.path()), Uuid::now_v7());
+        let finish = {
+            let (u, sha) = (u.clone(), torngat_pki::hex_sha256(b"a"));
+            async move { u.finish(image, &Checksum::Sha256(sha), 1 << 30).await }
+        };
+        let finish = swept_as_it_begins(&u, &u.dir(image), finish).await;
+        assert_eq!(finish.await.unwrap().unwrap(), 1);
+        assert!(u.open(image, 0).await.is_ok());
+    }
+
+    /// So does a part, and for as long as it is on its way.
+    #[tokio::test]
+    async fn a_part_that_begins_as_the_sweep_judges_keeps_the_upload() {
+        let root = tempfile::TempDir::new().unwrap();
+        let (u, image) = (Uploads::new(root.path()), Uuid::now_v7());
+        let dir = u.dir(image);
+        let (data, body) = tokio::io::duplex(16);
+        let part = {
+            let u = u.clone();
+            async move { u.put_part(image, 2, body).await }
+        };
+        let part = swept_as_it_begins(&u, &dir, part).await;
+        while std::fs::read_dir(&dir).unwrap().count() < 2 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        age(&dir);
+        assert_eq!(sweep(&u, |_| true, Duration::from_secs(3600)).await, 0);
+        drop(data);
+        assert_eq!(part.await.unwrap().unwrap(), 0);
+        assert_eq!(u.parts(image).await.unwrap(), [(1, 1), (2, 0)]);
+    }
+
+    /// While an upload's files are removed its parts are not listed, also when a file that went makes
+    /// the listing fail.
+    #[tokio::test]
+    async fn the_parts_of_an_upload_that_is_removed_are_not_listed() {
+        let root = tempfile::TempDir::new().unwrap();
+        let (u, image, broken) = (Uploads::new(root.path()), Uuid::now_v7(), Uuid::now_v7());
+        u.put_part(image, 1, &b"a"[..]).await.unwrap();
+        // Listing it fails.
+        std::fs::write(u.dir(broken), b"no directory").unwrap();
+        let removing = [image, broken].map(|i| u.space.remove(i).unwrap());
+        for i in [image, broken] {
+            let parts = u.parts(i).await;
+            assert!(matches!(parts, Err(UploadError::Removing)), "{parts:?}");
+        }
+        drop(removing);
+        assert_eq!(u.parts(image).await.unwrap(), [(1, 1)]);
+        let parts = u.parts(broken).await;
+        assert!(matches!(parts, Err(UploadError::Io(_))), "{parts:?}");
+    }
+
+    /// While an upload's files are removed, a part and a finish of it are refused, and the turn is
+    /// free for other uploads.
+    #[tokio::test]
+    async fn an_upload_that_is_removed_takes_nothing_and_holds_nobody_back() {
+        let root = tempfile::TempDir::new().unwrap();
+        let (u, image) = (Uploads::new(root.path()), Uuid::now_v7());
+        let sha = Checksum::Sha256(torngat_pki::hex_sha256(b"a"));
+        u.put_part(image, 1, &b"a"[..]).await.unwrap();
+        let removing = u.space.remove(image).unwrap();
+        let part = u.put_part(image, 2, &b"b"[..]).await;
+        assert!(matches!(part, Err(UploadError::Removing)), "{part:?}");
+        let finish = u.finish(image, &sha, 1 << 30).await;
+        assert!(matches!(finish, Err(UploadError::Removing)), "{finish:?}");
+        drop(removing);
+        assert_eq!(u.parts(image).await.unwrap(), [(1, 1)]);
+
+        let turn = u.space.files.clone().lock_owned().await;
+        let remove = tokio::spawn({
+            let u = u.clone();
+            async move { u.remove(image).await }
+        });
+        at_the_turn(&u, 2).await;
+        let next = tokio::spawn(u.space.files.clone().lock_owned());
+        at_the_turn(&u, 3).await;
+        drop(turn);
+        let turn = next.await.unwrap();
+        // The test has the turn, and the files go all the same.
+        let gone = async {
+            while u.dir(image).exists() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        let within = Duration::from_secs(20);
+        tokio::time::timeout(within, gone).await.unwrap();
+        assert!(matches!(u.takes_parts(image), Err(UploadError::Removing)));
+        drop(turn);
+        remove.await.unwrap().unwrap();
+        u.put_part(image, 1, &b"a"[..]).await.unwrap();
+        assert_eq!(u.finish(image, &sha, 1 << 30).await.unwrap(), 1);
     }
 
     /// #443 (U2): a sweep decides only the uploads it is given, listed before its caller read the

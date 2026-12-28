@@ -201,7 +201,7 @@ impl From<UploadError> for ApiError {
             U::ShareBusy => ApiError::OrganizationInFlight(Place::Upload),
             U::DiskFull(_) => ApiError::UploadsFull,
             U::ShareFull => ApiError::OrganizationUploadsFull,
-            U::Finishing => ApiError::Aborted(format!("{e}: ask again later")),
+            U::Finishing | U::Removing => ApiError::Aborted(format!("{e}: ask again later")),
             U::ShareFinishing => ApiError::OrganizationInFlight(Place::UploadFinish),
             U::FinishesBusy => ApiError::Busy(Place::UploadFinish),
             U::NotOurs => ApiError::Internal(e.to_string()),
