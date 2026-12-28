@@ -273,6 +273,8 @@ What else changes:
 - The program then asks for a session there with its key (`POST /v1/orgs/{org}/visits`, with `act_as`), and uses
   the session with the key: see [use it in your program](../user/service-accounts.md#use-it-in-your-program). It lasts an hour. What it
   does there is recorded as done by the account there, for that service account. `whoami` there says so too, in `acting_for`.
+- `torngat --key-file FILE visit ORG --from --account --reference` does it from the command line, and keeps the session as `torngat visit`
+  of a person does.
 - A request that comes with a key and with the token of a visit is now judged by both. Before, the token was ignored. A client that
   sends such a token beside a key by mistake is refused (`401`).
 - `admin` has the new permissions `iam.serviceAccounts.allowOutside`, `iam.serviceAccounts.trust` and `iam.serviceAccounts.deleteTrust`.

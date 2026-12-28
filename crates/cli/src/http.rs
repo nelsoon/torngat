@@ -220,6 +220,8 @@ pub struct Client {
     /// TLS that trusts only the cluster CA and presents the key there is; with a person's session, nothing.
     tls: Arc<rustls::ClientConfig>,
     ca: ClusterCa,
+    /// The fingerprint of the key that it proves.
+    key: Option<String>,
     /// The session whose token is sent.
     session: Option<Place>,
 }
@@ -472,12 +474,16 @@ impl std::fmt::Debug for KeyFile {
 
 impl KeyFile {
     pub fn read(file: &FileArg) -> Result<Self, String> {
-        let text = zeroize::Zeroizing::new(std::fs::read(file.path()).map_err(|e| {
-            format!(
-                "cannot read the key file ({file}): {e} (make one with `torngat admin-key new`; \
-                 give it with --key-file or TORNGAT_KEY_FILE)"
-            )
-        })?);
+        let advice = "make one with `torngat admin-key new`; give it with --key-file or \
+                      TORNGAT_KEY_FILE";
+        Self::read_or(file, advice)
+    }
+
+    /// The same, with what the person is told to do when there is no such file.
+    pub fn read_or(file: &FileArg, advice: &str) -> Result<Self, String> {
+        let text = std::fs::read(file.path());
+        let text = text.map_err(|e| format!("cannot read the key file ({file}): {e} ({advice})"));
+        let text = zeroize::Zeroizing::new(text?);
         Self::parse(&text).map_err(|e| format!("{file}: {e}"))
     }
 
@@ -620,6 +626,11 @@ impl Client {
         Self::with((apis, &[]), key, None, ca)
     }
 
+    /// The fingerprint of the key that it proves, if it proves one.
+    pub fn key(&self) -> Option<&str> {
+        self.key.as_deref()
+    }
+
     pub fn session(&self) -> Option<&Place> {
         self.session.as_ref()
     }
@@ -645,12 +656,14 @@ impl Client {
             return Err("no API address: give one with --api or TORNGAT_API".into());
         }
         let operators = operators(platform_api, &customers)?;
+        let proved = key.as_ref().map(KeyFile::fingerprint).transpose()?;
         let tls = tls_config(&ca, key)?;
         Ok(Self {
             customers,
             operators,
             tls: Arc::new(tls),
             ca,
+            key: proved.map(|key| key.to_string()),
             session,
         })
     }

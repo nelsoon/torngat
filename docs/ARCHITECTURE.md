@@ -1552,8 +1552,9 @@ instance's link cleared (one transaction).
   `torngat visit` makes one at another organization of a session kept beside it, whose name its file holds (`home`): it is
   renewed by another visit, after that session is renewed if it must be, and holds nothing of the provider's.
   With a service account's key (`--key-file`, `--from`, `--account`, `--reference`) it makes that account's visit. `whose` then
-  says where the key's file is, of which organization the account is, and whom it acts as with which reference: every
-  request has the key and the token, and the next visit is asked for with the key alone.
+  says where the key's file is and the key's fingerprint, of which organization the account is, and whom it acts as with which
+  reference: every request has the key and the token, and the next visit is asked for with the key alone, also when the file has
+  another key than the visit was made with.
 - The platform's identity providers, those that operators will sign in through (`/v1/platform/identityProviders`,
   on the operators' side only; `crates/apiserver/src/platform/identity_providers.rs`): the same records, rules and code, for
   another `Owner`, at `iam/platform/providers/<name>`, `iam/gone/platform/providers/<name>` and
@@ -2856,7 +2857,8 @@ no socket to another program, no call outward, nothing of a person. A browser ta
   have no action. With `torngat login --emergency` it does everything.
 - *Tests*: the built files as `torngatd web` serves them, an API that the test plays and holds to `api/openapi/customer.json`, and
   Chromium's made-up security key. `scripts/sign-in-check.sh` (workflow `sign-in`) does the whole way with the real programs: a code, two
-  passkeys, in and out, with the sign-in and the last step sent twice, one after the other.
+  passkeys, in and out, with the sign-in and the last step sent twice, one after the other. And a service
+  account's visit to another organization, from the command line.
 - *While controllers are updated one by one* a page of one can ask another for a file that only the first has. The page's own text
   then says to load it again. The files of the version before are not given too: that would help the other way round.
   Two cases do not show that text: where only the stylesheet changed, the page works without its looks; and a page of the new version works, but

@@ -22,7 +22,7 @@
 //! one is renewed if it must be, and another visit is made of it.
 //!
 //! A visit of a service account ([`ByKey`]) is made of its key instead, and used beside it alone. Its file
-//! says where the key's file is, and holds nothing of the key.
+//! says where the key's file is and which key it was made with, and holds nothing secret of the key.
 //!
 //! A session is of one cluster, whose CA certificate it holds: with another cluster's address and CA,
 //! nothing is sent, neither to its API nor to the provider.
@@ -113,6 +113,9 @@ pub struct Session {
     /// Its fingerprint, which names the cluster.
     #[serde(skip)]
     pub cluster: String,
+    /// The key's file has another key than it was made with ([`Place::read_for`]): it is not used.
+    #[serde(skip)]
+    of_another_key: bool,
     /// The API's addresses at the sign-in: used when none is given.
     pub apis: Vec<String>,
     organization: Name,
@@ -182,8 +185,10 @@ pub struct AtProvider {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ByKey {
-    /// Where each command reads the key: another one put there later is as good.
+    /// Where each command reads the key. With another one put there later, another visit is made.
     key_file: PathBuf,
+    /// The fingerprint of the key that the session was made with, which is public.
+    key: String,
     organization: Name,
     act_as: ActAs,
 }
@@ -353,6 +358,7 @@ impl Session {
             version: VERSION,
             ca: c.ca().pem().to_owned(),
             cluster: c.ca().cluster().to_string(),
+            of_another_key: false,
             apis: c.addresses(),
             organization,
             whose,
@@ -413,11 +419,52 @@ impl Session {
         }
     }
 
-    /// The key that the token is used beside, if it is a service account's.
-    fn key(&self) -> Result<Option<KeyFile>, String> {
+    /// The key in the file that it names, if it is a service account's; `advice` where there is none.
+    fn key(&self, advice: &str) -> Result<Option<KeyFile>, String> {
         let by = self.by_key();
-        by.map(|by| KeyFile::read(&FileArg::default(by.key_file.clone())))
+        by.map(|by| KeyFile::read_or(&FileArg::default(by.key_file.clone()), advice))
             .transpose()
+    }
+
+    /// Whether `c` proves the key that it was made with; of a person's, that it proves none.
+    fn goes_with(&self, c: &Client) -> bool {
+        self.by_key().map(|by| by.key.as_str()) == c.key()
+    }
+
+    /// Ends it at the API, `within` that time. A person's that the API does not know has ended. Of a service
+    /// account's a `401` says no such thing: its key may be what is refused. It is not asked with another key.
+    async fn end(&self, c: &Client, within: Duration) -> Result<(), ApiError> {
+        if !self.goes_with(c) {
+            let why = "it is used with the key it was made with alone, which is not the one there is \
+                       now, so the API was not asked";
+            return Err(local(why.into()));
+        }
+        let path = format!("/v1/orgs/{}/sessions/current", self.organization);
+        let answer = c.rounds(&Method::DELETE, &path, None, SHORT, Some(&self.token));
+        match tokio::time::timeout(within, answer).await {
+            Err(_) => Err(local(LATE.into())),
+            Ok(Err(e)) if e.status != 401 || self.by_key().is_some() => Err(e),
+            Ok(_) => Ok(()),
+        }
+    }
+
+    /// For how long who has a copy of the file can use it, for a person; `None`: it has ended.
+    fn still_good(&self) -> Option<String> {
+        let left = (self.copy_lasts() - OffsetDateTime::now_utc()).whole_seconds();
+        if left <= 0 {
+            return None;
+        }
+        let minutes = left / 60 + 1;
+        let plural = if minutes == 1 { "" } else { "s" };
+        let key = self.by_key().map_or("", |_| " and the key");
+        let refresh = if self.refresh.is_some() {
+            ", as it is renewed with your sign-in at your identity provider: end that one there"
+        } else {
+            ""
+        };
+        Some(format!(
+            "Whoever has a copy of its file{key} can use it for {minutes} more minute{plural}{refresh}"
+        ))
     }
 
     /// Whether it is at another organization than its holder's own: another one takes its place, and
@@ -440,7 +487,9 @@ impl Session {
 
     /// Whether the API takes the token for longer than `ahead`, and has not `refused` it.
     fn lasts(&self, ahead: Duration, refused: Option<&Shown>) -> bool {
-        !refused.is_some_and(|r| self.is_shown(r)) && OffsetDateTime::now_utc() + ahead < self.until
+        !self.of_another_key
+            && !refused.is_some_and(|r| self.is_shown(r))
+            && OffsetDateTime::now_utc() + ahead < self.until
     }
 
     /// Whether the end that the API set at the sign-in is past.
@@ -639,22 +688,6 @@ fn is_for_later(e: &ApiError) -> bool {
 /// The answers that a command loses at most: at another organization each made a session.
 const MOST_LOST: u32 = 3;
 const LATE: &str = "the API did not answer in time";
-
-/// Ends the session of `token` at the API, `within` that time. One that it does not know has ended.
-async fn end(
-    c: &Client,
-    organization: &Name,
-    token: &Secret,
-    within: Duration,
-) -> Result<(), ApiError> {
-    let path = format!("/v1/orgs/{organization}/sessions/current");
-    let answer = c.rounds(&Method::DELETE, &path, None, SHORT, Some(token));
-    match tokio::time::timeout(within, answer).await {
-        Err(_) => Err(local(LATE.into())),
-        Ok(Err(e)) if e.status != 401 => Err(e),
-        Ok(_) => Ok(()),
-    }
-}
 
 fn whoami_path(organization: &Name) -> String {
     format!("/v1/orgs/{organization}/whoami")
@@ -960,7 +993,27 @@ impl Place {
                 self.name, s.organization
             ));
         }
+        if !s.goes_with(c) {
+            // Of the key that is there now, not of one that was replaced while this command ran.
+            let now = self.key_of(&s)?.map(|key| key.fingerprint()).transpose()?;
+            if now.is_none_or(|key| Some(key.to_string().as_str()) != c.key()) {
+                return Err(format!(
+                    "the session {} or its key was replaced while this command ran: run it again",
+                    self.name
+                ));
+            }
+            s.of_another_key = true;
+        }
         Ok(s)
+    }
+
+    /// The key that `s`, kept here, is used beside.
+    fn key_of(&self, s: &Session) -> Result<Option<KeyFile>, String> {
+        s.key(&format!(
+            "the session {} is used with that key: put it back, or make the session again with \
+             `torngat visit` and the key's new place",
+            self.name
+        ))
     }
 
     fn has_unspent(&self) -> bool {
@@ -1129,13 +1182,17 @@ impl Place {
             }
             return Ok(());
         };
-        let old = s.shown();
+        let old = s.clone();
         s.is_now(&made);
-        self.store(lock, s, &old, false);
+        if let (Whose::ServiceAccount(by), Some(key)) = (&mut s.whose, c.key()) {
+            by.key = key.to_owned();
+            s.of_another_key = false;
+        }
+        self.store(lock, s, &old.shown(), false);
         // Not one that the file still holds.
         if lasted && s.token != old.token && locked(&self.unwritten).is_none() {
             // Where that fails, it ends by itself within a minute.
-            let _ = end(c, &s.organization, &old.token, SHORT).await;
+            let _ = old.end(c, SHORT).await;
         }
         Ok(())
     }
@@ -1172,6 +1229,7 @@ impl Place {
             Ok(s) if s.organization != *organization => {
                 format!("of the organization {}", s.organization)
             }
+            Ok(s) if s.by_key().is_some() => "of a service account".into(),
             Ok(s) if new.is_some_and(|new| !s.whose.is(new)) => match new {
                 Some(Whose::Emergency {}) => "that is not the emergency account's".into(),
                 _ => "of another person than the one who signed in now".into(),
@@ -1186,7 +1244,7 @@ impl Place {
     pub fn api(&self) -> Result<(Vec<String>, ClusterCa, Option<KeyFile>), String> {
         let s = self.read()?;
         let ca = ClusterCa::of(s.ca.as_bytes(), self.file("json"))?;
-        let key = s.key()?;
+        let key = self.key_of(&s)?;
         Ok((s.apis, ca, key))
     }
 
@@ -1390,6 +1448,7 @@ impl Place {
             version: VERSION,
             ca: c.ca().pem().to_owned(),
             cluster,
+            of_another_key: false,
             apis: c.addresses(),
             organization: to.clone(),
             whose,
@@ -1410,11 +1469,11 @@ impl Place {
         let old = old.ok().filter(|old| old.cluster == s.cluster);
         self.write(lock, s)?;
         if let Some(old) = old
-            && let Err(e) = end(c, &old.organization, &old.token, SHORT).await
-            && old.copy_lasts() > OffsetDateTime::now_utc()
+            && let Err(e) = old.end(c, SHORT).await
+            && let Some(good) = old.still_good()
         {
             eprintln!(
-                "note: the API did not end the session {} that there was before: {}",
+                "note: the API did not end the session {} that there was before: {}. {good}",
                 self.name,
                 output::one_line(&e.text)
             );
@@ -1456,13 +1515,12 @@ impl Place {
     async fn sign_out(&self, s: Session, given: Option<&[String]>) -> Result<(), String> {
         let ca = ClusterCa::of(s.ca.as_bytes(), self.file("json"))?;
         let apis = given.unwrap_or(&s.apis);
-        let client = s.key().and_then(|key| Client::anonymous(apis, key, ca));
-        let ended = match client {
-            Ok(c) => end(&c, &s.organization, &s.token, LONG).await,
+        let key = s.key("the session could be ended only with it");
+        let ended = match key.and_then(|key| Client::anonymous(apis, key, ca)) {
+            Ok(c) => s.end(&c, LONG).await,
             Err(e) => Err(local(e)),
         };
-        let left = (s.copy_lasts() - OffsetDateTime::now_utc()).whole_seconds();
-        if left <= 0 {
+        let Some(good) = s.still_good() else {
             if let Err(e) = ended
                 && e.status == 0
             {
@@ -1473,19 +1531,10 @@ impl Place {
                 );
             }
             return Ok(());
-        }
+        };
         ended.map_err(|e| {
-            let minutes = left / 60 + 1;
-            let plural = if minutes == 1 { "" } else { "s" };
-            let key = s.by_key().map_or("", |_| " and the key");
-            let refresh = if s.refresh.is_some() {
-                ", as it is renewed with your sign-in at your identity provider: end that one there"
-            } else {
-                ""
-            };
             format!(
-                "the session {} is removed from this machine, but the API did not end it: {e}. \
-                 Whoever has a copy of its file{key} can use it for {minutes} more minute{plural}{refresh}",
+                "the session {} is removed from this machine, but the API did not end it: {e}. {good}",
                 self.name
             )
         })
@@ -1642,6 +1691,7 @@ pub(crate) async fn visit(c: &Client, cli: &Cli, a: &VisitArgs) -> Result<(), St
             let file = std::path::absolute(key_file(cli)?.path());
             let by = ByKey {
                 key_file: file.map_err(|e| format!("cannot tell where the key file is: {e}"))?,
+                key: c.key().ok_or(BY_WHAT)?.to_owned(),
                 organization: from.clone(),
                 act_as: ActAs {
                     account: account.clone(),
@@ -1740,6 +1790,7 @@ mod tests {
             version: VERSION,
             ca: ca.pem().into(),
             cluster: String::new(),
+            of_another_key: false,
             apis: apis.to_vec(),
             organization: Name::new("acme").unwrap(),
             whose: Whose::Provider(AtProvider {
