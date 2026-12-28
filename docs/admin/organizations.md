@@ -348,7 +348,8 @@ torngat quota usage acme [--recount]
   `GET /v1/platform/quotas/acme`. `platform.viewer` and `platform.admin` may read it.
 - **It only counts.** You cannot set a limit on it yet, and nothing is refused.
 - Everything counts from when it is accepted until it is deleted for good.
-- An instance that is stopped and on no node takes no vCPU and no memory. Its disks take their storage.
+- A stopped instance takes no vCPU and no memory once its node has the memory back, or when it is on no node. Its disks still take
+  their storage. A start takes them again from when it is asked; if it fails, they are free again.
 - A boot disk is in the storage, not among the volumes, unless it was kept after its instance. The volumes of an image are in the
   storage too.
 - `unreadable` is how many records the server cannot read. Each counts as one, but its size is not known, so the organization may

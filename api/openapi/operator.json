@@ -10269,7 +10269,7 @@
             "type": "integer"
           },
           "vcpus": {
-            "description": "Of the instances that are on a node or wanted running, as `memory_mib`.",
+            "description": "As `memory_mib`: not of a stopped instance that has given its node's memory back or is on no node, unless its start is asked.",
             "format": "uint64",
             "maximum": 18446744073709551615,
             "minimum": 0,

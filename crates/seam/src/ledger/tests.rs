@@ -53,6 +53,18 @@ fn instance(uid: Uuid, boot: u64, power: &str, node: Option<&str>) -> Vec<u8> {
     record(uid, spec, status)
 }
 
+/// `instance` with these of the marks `parked`, `start_asked` and `delete_time`.
+fn marked(instance: &[u8], marks: &[&str]) -> Vec<u8> {
+    let mut v: Value = serde_json::from_slice(instance).unwrap();
+    for mark in marks {
+        match *mark {
+            "delete_time" => v["metadata"][mark] = json!("2026-01-02T00:00:00Z"),
+            mark => v["status"][mark] = json!(true),
+        }
+    }
+    serde_json::to_vec(&v).unwrap()
+}
+
 fn volume(gib: u64, owner: Value) -> Vec<u8> {
     let spec = json!({"volume_type": "fast", "size_gib": gib});
     record(Uuid::now_v7(), spec, json!({"owner": owner}))
@@ -101,7 +113,12 @@ fn full_count(rows: &BTreeMap<Key, (u64, Vec<u8>)>, of: &Of) -> QuotaUse {
         match *kind {
             "instances" => {
                 used.instances += 1;
-                if v["spec"]["power_state"] == "running" || v["status"]["node"].is_string() {
+                let (spec, status) = (&v["spec"], &v["status"]);
+                let off = spec["power_state"] == "stopped"
+                    && (status["parked"] == true || status["node"].is_null());
+                let starts =
+                    status["start_asked"] == true && v["metadata"]["delete_time"].is_null();
+                if !v.is_null() && (!off || starts) {
                     used.vcpus += v["spec"]["vcpus"].as_u64().unwrap_or(0);
                     used.memory_mib += v["spec"]["memory_mib"].as_u64().unwrap_or(0);
                 }
@@ -242,6 +259,29 @@ fn what_each_record_counts() {
         assert_eq!(organization.used(Some(&n("web"))), project, "{k}");
         assert_eq!(organization.used(Some(&n("other"))), zero, "{k}");
     }
+    let (on, off) = (Some("n1"), None);
+    for (power, node, marks, want) in [
+        ("stopped", on, &["parked"][..], stopped),
+        ("stopped", on, &["parked", "start_asked"], running),
+        ("stopped", off, &["start_asked"], running),
+        ("stopped", on, &["start_asked"], running),
+        // A delete leaves the mark of a start, which is not granted any more.
+        (
+            "stopped",
+            on,
+            &["parked", "start_asked", "delete_time"],
+            stopped,
+        ),
+        ("stopped", off, &["start_asked", "delete_time"], stopped),
+        // Its node holds it until it is gone.
+        ("stopped", on, &["start_asked", "delete_time"], running),
+        ("running", on, &["delete_time"], running),
+    ] {
+        let value = marked(&instance(uid, 0, power, node), marks);
+        let organization = of_rows(&[(&at("instances"), value)]);
+        let what = format!("{power} {node:?} {marks:?}");
+        assert_eq!(organization.used(None), want, "{what}");
+    }
 }
 
 /// A record that cannot be read counts as one of its kind and says so; once it can be read it counts
@@ -326,7 +366,9 @@ fn random(rng: &mut SplitMix64, rows: &BTreeMap<Key, (u64, Vec<u8>)>) -> (Key, O
             let power = ["running", "stopped"][rng.below(2) as usize];
             let node = [None, Some("n1")][rng.below(2) as usize];
             let boot = gib * rng.below(2);
-            let value = instance(uid(name), boot, power, node);
+            let mut marks = vec!["parked", "start_asked", "delete_time"];
+            marks.retain(|_| rng.below(2) == 0);
+            let value = marked(&instance(uid(name), boot, power, node), &marks);
             (key(&format!("compute/{path}/instances/i{name}")), value)
         }
         4..=6 => {

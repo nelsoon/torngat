@@ -17,7 +17,8 @@ use crate::record::{self, Scoped};
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct QuotaUse {
     pub instances: u64,
-    /// Of the instances that hold them, as `memory_mib`: not of one that is stopped and on no node.
+    /// Of the instances that hold them or ask for them, as `memory_mib`: not of one that is parked or on
+    /// no node, unless its start is asked.
     pub vcpus: u64,
     pub memory_mib: u64,
     /// Those that a customer made, and boot volumes kept after their instance: one that belongs to an
@@ -71,11 +72,14 @@ pub(super) enum Belongs {
     Image,
 }
 
-/// Whether the instance counts for vCPUs and memory: unless it is wanted stopped and has none on a node.
+/// Whether the instance counts for vCPUs and memory: unless it is wanted stopped and holds none of a
+/// node's memory. One whose start is asked counts from the asking, unless it is being deleted: a delete
+/// leaves the mark, and that start is never granted.
 fn holds_cpu_and_memory(i: &Instance) -> bool {
-    // A start asked of a parked one (#145) joins here: `parked` beside "on no node", and `start_asked`,
-    // unless the instance is being deleted, beside "wanted running".
-    !(i.spec.power_state == PowerState::Stopped && i.status.node.is_none())
+    let wanted = i.spec.power_state == PowerState::Running;
+    let on_a_node = i.status.node.is_some() && !i.status.parked;
+    let asked = i.status.start_asked && i.metadata.delete_time.is_none();
+    wanted || on_a_node || asked
 }
 
 /// The kind, the organization and the project of the record at `key`; `None` for a key that no quota

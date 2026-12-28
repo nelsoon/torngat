@@ -167,9 +167,10 @@ node the corrected one. The kinds that are the platform's alone are decoded as t
 each organization and each of its projects holds: instances, vCPUs, memory, volumes, storage, images, networks and
 projects. It is the count that quotas will be checked against; no limit is set and nothing is refused yet.
 - What one record counts is said in one place (`ledger/count.rs`). Whatever is listed counts, also while it is made or
-  deleted. An instance that is wanted stopped and is on no node counts no vCPU and no memory. A boot disk counts once in the
-  storage, at the larger of what its instance asks and what its volume has, and is no volume of its own while its instance is
-  there; the volumes of an image count in the storage alone. A record that does not decode counts as one of its kind, its
+  deleted. An instance that is wanted stopped and is parked or on no node counts no vCPU and no memory, unless its start is
+  asked: that counts from the asking, and not once the instance is being deleted. A boot disk counts once in the storage, at
+  the larger of what its instance asks and what its volume has, and is no volume of its own while its instance is there; the
+  volumes of an image count in the storage alone. A record that does not decode counts as one of its kind, its
   size not known: the answer says how many there are and the log names their keys.
 - The sums are in memory, in no record. An organization is read when it is first asked for, from this replica's own copy
   and after a confirmation of the lead, up to four at once; from then on it follows the store's watch, which carries what

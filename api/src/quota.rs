@@ -21,7 +21,8 @@ pub struct OrganizationQuota {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct QuotaUsage {
     pub instances: u64,
-    /// Of the instances that are on a node or wanted running, as `memory_mib`.
+    /// As `memory_mib`: not of a stopped instance that has given its node's memory back or is on no node,
+    /// unless its start is asked.
     pub vcpus: u64,
     pub memory_mib: u64,
     /// The volumes that a customer made, and boot disks kept after their instance. The boot disk of an
