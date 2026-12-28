@@ -333,7 +333,7 @@ async fn a_person_signs_in_in_a_browser() {
     assert_eq!(mode & 0o777, 0o700);
     let kept = s.kept();
     let mut whole = s.session(&session_token(1), ahead(0));
-    whole["provider"]["issuer"] = json!(s.issuer());
+    whole["whose"]["issuer"] = json!(s.issuer());
     whole["refresh"]["scopes"] = json!(["openid", "offline_access"]);
     for time in ["until", "ends"] {
         whole[time] = kept[time].clone();
@@ -489,8 +489,8 @@ async fn a_session_is_not_replaced_by_another_person_s() {
     let mut session = Value::Null;
     for (subject, issuer) in [("bob", s.issuer()), ("ada", "https://idp.test".to_owned())] {
         session = s.session(&session_token(0), ahead(3600));
-        session["provider"]["issuer"] = json!(issuer);
-        session["provider"]["subject"] = json!(subject);
+        session["whose"]["issuer"] = json!(issuer);
+        session["whose"]["subject"] = json!(subject);
         s.keep(&session);
         let l = s.login(&[]);
         s.signs_in(&l, &json!({}));
@@ -518,7 +518,7 @@ async fn a_session_is_not_replaced_by_another_person_s() {
 async fn a_new_sign_in_ends_the_session_it_replaces() {
     let s = Signed::unsigned().await;
     let mut session = s.session(&session_token(0), ahead(3600));
-    session["provider"]["issuer"] = json!(s.issuer());
+    session["whose"]["issuer"] = json!(s.issuer());
     for (n, mode, fails) in [(1, 0o600, false), (2, 0o644, false), (3, 0o600, true)] {
         s.keep(&session);
         std::fs::set_permissions(s.path("acme.json"), Permissions::from_mode(mode)).unwrap();
@@ -761,7 +761,7 @@ async fn login_stops_at_a_document_or_a_session_that_is_not_ours() {
 async fn a_sign_in_waits_for_a_renewal_and_replaces_it() {
     let s = Signed::unsigned().await;
     let mut session = s.session(&session_token(0), ahead(-5));
-    session["provider"]["issuer"] = json!(s.issuer());
+    session["whose"]["issuer"] = json!(s.issuer());
     s.keep(&session);
     let renewed = s.token("2", &s.issuer());
     s.state().takes.insert(renewed.clone(), ahead(3600));
@@ -1031,7 +1031,7 @@ async fn a_login_file_cannot_replace_the_ca() {
     s.keeps_nothing();
 
     let mut session = s.session(&session_token(0), ahead(3600));
-    session["provider"]["issuer"] = json!(s.issuer());
+    session["whose"]["issuer"] = json!(s.issuer());
     session["ca"] = json!(kept_ca(&other));
     s.keep(&session);
     let o = checked_output(output(s.file_command(&file, &all)).await);
@@ -1063,7 +1063,7 @@ async fn a_session_that_a_login_file_cannot_replace_ends_it_before_anything() {
     file["ca_fingerprint"] = json!(fingerprint(&other));
     let (mut issuer, mut organization) = (file.clone(), file);
     issuer["issuer"] = json!(address(&idp));
-    organization["issuer"] = session["provider"]["issuer"].clone();
+    organization["issuer"] = session["whose"]["issuer"].clone();
     organization["organization"] = json!("other");
     for (file, why) in [
         (issuer, "of another identity provider"),
@@ -1093,8 +1093,8 @@ async fn a_new_ca_takes_one_confirmed_sign_in() {
     let old = torngat_pki::Ca::generate().unwrap();
     for (subject, code) in [("bob", 1), ("ada", 0)] {
         let mut session = s.session(&session_token(0), ahead(3600));
-        session["provider"]["subject"] = json!(subject);
-        session["provider"]["issuer"] = json!(s.issuer());
+        session["whose"]["subject"] = json!(subject);
+        session["whose"]["issuer"] = json!(s.issuer());
         session["ca"] = json!(kept_ca(&old));
         session["apis"] = json!(["https://192.0.2.1:8443"]);
         s.keep(&session);

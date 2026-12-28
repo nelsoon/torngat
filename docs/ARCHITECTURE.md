@@ -1519,8 +1519,8 @@ instance's link cleared (one transaction).
   `disabled` is changed by `POST .../{provider}:disable`, on whatever the provider is by then, and `:enable`, with the
   etag read; a `PATCH` that changes it is refused.
 - A person's session at the CLI (`crates/cli/src/session.rs`): a file (format 3) with the token of a session that the
-  API made, until when the API takes it (`until`) and renews it (`ends`), the issuer, client id and `sub` of who signed in, as one part
-  that a sign-in without a provider leaves out, the refresh token and the
+  API made, until when the API takes it (`until`) and renews it (`ends`), who signed in (`whose`: of the kind `provider`, with the
+  issuer, client id and `sub`, or `emergency`; a kind it does not know is refused), the refresh token and the
   cluster's CA (another cluster's API gets nothing). `Client::fetch` reads the
   file for each request and sends the session's token with no client certificate. A minute before the end, or once in a
   command after a `401`, it renews under a lock on `<name>.lock`: a new ID token from the provider, handed to

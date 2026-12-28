@@ -108,9 +108,7 @@ pub struct Session {
     /// The API's addresses at the sign-in: used when none is given.
     pub apis: Vec<String>,
     organization: Name,
-    /// Absent: they signed in without a provider.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub provider: Option<AtProvider>,
+    whose: Whose,
     /// The API's token of the session.
     token: Secret,
     /// Until when the API takes it, by this machine's clock.
@@ -130,8 +128,34 @@ pub struct Session {
     home: Option<Home>,
 }
 
+/// Who signed in. Its `kind` is the file's: another way to sign in adds one, and no format. A client
+/// that does not know it refuses the file.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum Whose {
+    /// A person, at an identity provider.
+    Provider(AtProvider),
+    /// The organization's emergency account.
+    Emergency {},
+}
+
+impl Whose {
+    const KINDS: [&str; 2] = ["provider", "emergency"];
+
+    /// Whether both are one person: a subject names one at one issuer only.
+    fn is(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Provider(a), Self::Provider(b)) => {
+                a.issuer == b.issuer && a.subject == b.subject
+            }
+            (Self::Emergency {}, Self::Emergency {}) => true,
+            _ => false,
+        }
+    }
+}
+
 /// Who signed in at which identity provider.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AtProvider {
     pub issuer: String,
@@ -246,6 +270,19 @@ fn format_of(bytes: &[u8]) -> Option<u32> {
     Some(format.version)
 }
 
+/// Whether the file that holds `bytes` names a kind of person that is not known here.
+fn is_of_unknown_kind(bytes: &[u8]) -> bool {
+    #[derive(Deserialize)]
+    struct Kind {
+        kind: String,
+    }
+    #[derive(Deserialize)]
+    struct Of {
+        whose: Kind,
+    }
+    serde_json::from_slice(bytes).is_ok_and(|of: Of| !Whose::KINDS.contains(&&*of.whose.kind))
+}
+
 impl Session {
     /// `bytes` as a session. An error never shows them.
     fn parse(bytes: &[u8]) -> Result<Self, String> {
@@ -256,6 +293,11 @@ impl Session {
             return Err(format!(
                 "has format {version}, and this torngat reads {VERSION}: sign in again"
             ));
+        }
+        if is_of_unknown_kind(bytes) {
+            return Err(
+                "is of a kind of sign-in that this torngat does not know: sign in again".into(),
+            );
         }
         let mut read: Self = serde_json::from_slice(bytes).map_err(bad)?;
         let ca = ClusterCa::of(read.ca.as_bytes(), FileArg::default(PathBuf::new()));
@@ -270,17 +312,16 @@ impl Session {
             && self.apis == file.apis
             && self.organization == file.organization
             && self
-                .provider
-                .as_ref()
+                .at_provider()
                 .is_some_and(|at| at.issuer == file.issuer && at.client_id == file.client_id)
     }
 
-    /// Whether the person of `at` signed in: a subject names one at one issuer only.
-    fn is_of(&self, at: Option<&AtProvider>) -> bool {
-        self.provider
-            .as_ref()
-            .zip(at)
-            .is_some_and(|(own, at)| own.issuer == at.issuer && own.subject == at.subject)
+    /// At which provider they signed in, if at one.
+    pub fn at_provider(&self) -> Option<&AtProvider> {
+        match &self.whose {
+            Whose::Provider(at) => Some(at),
+            Whose::Emergency {} => None,
+        }
     }
 
     fn shown(&self) -> Shown {
@@ -884,10 +925,7 @@ impl Place {
                 .clone()
         };
         let of = place.read()?;
-        if of.home.is_some()
-            || of.organization != home.organization
-            || !of.is_of(s.provider.as_ref())
-        {
+        if of.home.is_some() || of.organization != home.organization || !of.whose.is(&s.whose) {
             return Err(format!(
                 "the session {} was made of the session {}, which is another one now: remove it \
                  (`torngat --session {} logout`) and go there again",
@@ -989,7 +1027,7 @@ impl Place {
         c: &Client,
         organization: &Name,
         replaced: Option<&str>,
-        new: Option<&SignedIn>,
+        new: Option<&Whose>,
     ) -> Result<(), String> {
         let other = match self.read() {
             Ok(s)
@@ -1001,7 +1039,7 @@ impl Place {
             Ok(s) if s.organization != *organization => {
                 format!("of the organization {}", s.organization)
             }
-            Ok(s) if new.is_some_and(|new| !s.is_of(Some(&new.provider))) => {
+            Ok(s) if new.is_some_and(|new| !s.whose.is(new)) => {
                 "of another person than the one who signed in now".into()
             }
             _ => return Ok(()),
@@ -1025,10 +1063,7 @@ impl Place {
         if s.organization != file.organization {
             return Err(self.taken(&format!("of the organization {}", s.organization)));
         }
-        if s.provider
-            .as_ref()
-            .is_none_or(|at| at.issuer != file.issuer)
-        {
+        if s.at_provider().is_none_or(|at| at.issuer != file.issuer) {
             return Err(self.taken("of another identity provider"));
         }
         Ok(Some(s))
@@ -1061,7 +1096,8 @@ impl Place {
         make_folder_of(&self.file("json"))?;
         self.has_folder()?;
         let lock = self.lock(LOCK_WAIT).await?.ok_or_else(|| self.in_use())?;
-        self.is_free(c, &new.organization, replaced, Some(&new))?;
+        let whose = Whose::Provider(new.provider);
+        self.is_free(c, &new.organization, replaced, Some(&whose))?;
         let grant = Grant::ProviderToken {
             client: "cli",
             secret,
@@ -1080,7 +1116,7 @@ impl Place {
             cluster: c.ca().cluster().to_string(),
             apis: c.addresses(),
             organization: new.organization,
-            provider: Some(new.provider),
+            whose,
             token: made.token.clone(),
             until: made.until,
             ends: None,
@@ -1406,7 +1442,7 @@ mod tests {
             cluster: String::new(),
             apis: apis.to_vec(),
             organization: Name::new("acme").unwrap(),
-            provider: Some(AtProvider {
+            whose: Whose::Provider(AtProvider {
                 issuer: "https://idp.test".into(),
                 client_id: "torngat-cli".into(),
                 subject: "ada".into(),

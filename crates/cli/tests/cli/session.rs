@@ -202,7 +202,8 @@ impl Signed {
 
     fn session(&self, token: &str, until: OffsetDateTime) -> Value {
         json!({"version": 3, "ca": kept_ca(&self.e.ca), "apis": [self.api], "organization": "acme",
-            "provider": {"issuer": "https://idp.test", "client_id": "torngat-cli", "subject": "ada"},
+            "whose": {"kind": "provider", "issuer": "https://idp.test", "client_id": "torngat-cli",
+                "subject": "ada"},
             "token": token, "until": until.format(&Rfc3339).unwrap(),
             "ends": ahead(LENGTH).format(&Rfc3339).unwrap(),
             "refresh": {"token": REFRESH, "token_endpoint": self.endpoint,
@@ -540,10 +541,20 @@ async fn the_session_file_is_private_and_of_a_known_format() {
         (changed("subject", json!(null)), "not a session file"),
         (
             changed(
-                "provider",
-                json!({"issuer": "https://idp.test", "client_id": "torngat-cli"}),
+                "whose",
+                json!({"kind": "provider", "issuer": "https://idp.test", "client_id": "torngat-cli"}),
             ),
             "not a session file",
+        ),
+        (
+            changed("whose", json!({"kind": "emergency", "subject": "ada"})),
+            "not a session file",
+        ),
+        (changed("whose", json!({})), "not a session file"),
+        // Of a later client: refused like another format, whatever else it says.
+        (
+            changed("whose", json!({"kind": "local", "person": "ada"})),
+            "a kind of sign-in that this torngat does not know: sign in again",
         ),
         (changed("ends", json!("secret")), "not a session file"),
         (changed("later", json!("secret")), "not a session file"),
@@ -580,7 +591,7 @@ async fn a_file_of_format_1_is_refused() {
     let mut old = s.session(&s.token("1", "https://idp.test"), ahead(3600));
     old["version"] = json!(1);
     let fields = old.as_object_mut().unwrap();
-    fields.remove("provider");
+    fields.remove("whose");
     fields.remove("ends");
     s.renews();
     s.keep(&old);
@@ -1454,7 +1465,7 @@ async fn a_visit_is_made_of_one_s_own_session_alone() {
     s.sent();
     refused(&["--session", "partner", "visit", "third"], "--session").await;
     let mut other = s.session(&session_token(0), ahead(3600));
-    other["provider"]["subject"] = json!("bob");
+    other["whose"]["subject"] = json!("bob");
     s.keep(&other);
     let made = s.state().visits.len();
     s.state()
