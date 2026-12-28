@@ -158,6 +158,7 @@ torngat org emergency acme
 2. They install the client, take the cluster's CA certificate (`torngat trust`, with the fingerprint that you tell them by another way), and sign in:
 
    ```sh
+   export TORNGAT_API=https://<controller>:8443
    torngat login --emergency --organization acme --sign-in https://signin.example.com
    ```
 

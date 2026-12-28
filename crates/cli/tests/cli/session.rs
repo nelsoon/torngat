@@ -67,6 +67,9 @@ struct State {
     /// The codes for a passkey of the emergency account that it takes once, each with the hash of the secret
     /// that it is good with.
     codes: HashMap<String, String>,
+    /// What it answers where one is handed in: to no code, if not `400`, and to any code.
+    to_no_code: Option<u16>,
+    to_a_code: Option<u16>,
     /// How long the API says that a session lasts, if not until its time.
     lasts: Option<i64>,
     /// After how many requests it takes none of them any more; 0: never.
@@ -371,6 +374,15 @@ fn api_double(state: Arc<Mutex<State>>) -> axum::Router {
         if asked == REDEEM {
             assert_eq!(header, None);
             let body: Value = serde_json::from_slice(body).unwrap();
+            let status = match body == json!({}) {
+                true => Some(s.to_no_code.unwrap_or(400)),
+                false => s.to_a_code,
+            };
+            if let Some(code) = status {
+                let status = StatusCode::from_u16(code).unwrap();
+                let error = json!({"error": {"code": code, "message": "not so"}});
+                return (status, axum::Json(error)).into_response();
+            }
             let (code, secret) = (body["code"].as_str().unwrap(), &body["secret"]);
             assert_eq!(body, json!({"code": code, "secret": secret}));
             let hash = s.codes.get(code).cloned();

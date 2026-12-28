@@ -69,9 +69,9 @@ pub(crate) struct Stranger {
 
 /// The gate for a route that takes nobody known ([`Access::Stranger`]): no credential is looked at,
 /// and each is taken off the request (its key by [`gate`]). `401` where nobody can sign in so: on another
-/// listener than the customers' for browsers (of a program that comes for its session: on that one),
-/// without a web interface, and for an organization of the other side. The body is read before a place
-/// is taken, so that a slow one holds none.
+/// listener than the customers' for browsers (for a program that comes for its session: than theirs on the
+/// network), without a web interface, and for an organization of the other side. The body is read before a
+/// place is taken, so that a slow one holds none.
 pub(super) async fn let_in(
     gate: &Gate,
     admitted: Admitted<'_>,
@@ -84,16 +84,17 @@ pub(super) async fn let_in(
     query::check(req.uri(), admitted.route.map_or(&[], |r| r.query))?;
     let path = admitted.route.map(|r| r.path);
     let from_a_page = path != Some(program::REDEEM);
-    let browsers = req.extensions().get::<Listener>() == Some(&Listener::Browsers);
+    let its = match from_a_page {
+        true => Listener::Browsers,
+        false => Listener::Network,
+    };
+    let there = req.extensions().get::<Listener>() == Some(&its);
     // One whose name is written another way is of no side.
     let ours = organization_in(req.uri().path()).is_some_and(|org| {
         let side = Side::of_organization(org.as_str());
         gate.only.is_none_or(|only| only == side)
     });
-    let tokens = gate
-        .tokens
-        .as_ref()
-        .filter(|_| browsers == from_a_page && ours);
+    let tokens = gate.tokens.as_ref().filter(|_| there && ours);
     let tokens = tokens.ok_or(ApiError::Unauthenticated)?;
     let web = tokens.web().ok_or(ApiError::Unauthenticated)?;
     if from_a_page && !web.is_sign_in(req.headers()) {

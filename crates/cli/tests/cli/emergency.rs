@@ -28,6 +28,9 @@ impl Signed {
             panic!("{at}")
         };
         assert_eq!(hash.len(), 43);
+        // The API was asked first, with no code, whether it takes one.
+        let asked = self.state().api.pop();
+        assert_eq!(asked, Some((REDEEM.to_owned(), String::new(), false)));
         let (port, hash) = (port.to_owned(), hash.to_owned());
         Waits { login, port, hash }
     }
@@ -99,6 +102,9 @@ async fn the_emergency_sign_in_leaves_the_person_s_file() {
     assert_eq!(s.sent(), []);
     let page = w.post(GOOD);
     assert!(page.starts_with("HTTP/1.1 200"), "{page}");
+    // Only the command knows what the API says to the code.
+    assert!(page.contains("Go back to the terminal"), "{page}");
+    assert!(!page.to_lowercase().contains("signed in"), "{page}");
     // The browser is sent nowhere, and the code is not shown again.
     assert!(!page.to_lowercase().contains("location:"), "{page}");
     assert!(!page.contains(GOOD), "{page}");
@@ -210,6 +216,43 @@ async fn a_code_that_does_not_hold_is_waited_past() {
     assert_eq!(o.code, 0, "{}", o.stderr);
     assert_eq!(o.stderr.matches("Still waiting").count(), 1, "{}", o.stderr);
     assert_eq!(s.sent().len(), 2);
+}
+
+/// Nobody shows a passkey for nothing: where the API lets no command in so, as at a controller's own
+/// address, no page is opened, and the address to give is said. What may pass does not stop it.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_passkey_is_asked_for_where_none_lets_a_command_in() {
+    let s = Signed::new(3600).await;
+    s.state().to_no_code = Some(401);
+    let mut cmd = s.emergency_command(&[]);
+    let o = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).output();
+    let o = o.unwrap();
+    let said = String::from_utf8(o.stderr).unwrap();
+    assert_eq!(o.status.code(), Some(1), "{said}");
+    assert!(said.contains("no passkey was asked for"), "{said}");
+    assert!(said.contains("--api https://<controller>:8443"), "{said}");
+    assert!(!said.contains(PAGE), "{said}");
+    assert_eq!(s.sent(), [(REDEEM.to_owned(), String::new(), false)]);
+    for busy in [429, 503] {
+        s.state().to_no_code = Some(busy);
+        s.signs_in_as_emergency(&[]);
+        s.sent();
+    }
+}
+
+/// An answer that no other passkey would change ends the command.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusal_that_no_passkey_changes_is_not_waited_past() {
+    let s = Signed::new(3600).await;
+    s.state().to_a_code = Some(403);
+    let w = s.emergency(&[]);
+    s.shown(&w, GOOD);
+    w.post(GOOD);
+    let o = w.end();
+    assert_eq!(o.code, 1, "{}", o.stderr);
+    assert!(o.stderr.contains("no session was given"), "{}", o.stderr);
+    assert!(!o.stderr.contains("Still waiting"), "{}", o.stderr);
+    assert!(!s.path("acme-emergency.json").exists());
 }
 
 /// Refused before a passkey is asked for: a file that is a person's, a name that cannot be, options that are

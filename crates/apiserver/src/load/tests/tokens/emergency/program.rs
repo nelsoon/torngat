@@ -17,6 +17,12 @@ fn for_a_program(secret: &str) -> String {
     format!("{CHALLENGE}?purpose=program&program={hash}")
 }
 
+/// `req` on the controller's own address.
+fn at_loopback(mut req: Request<Body>) -> Request<Body> {
+    req.extensions_mut().insert(Listener::Loopback);
+    req
+}
+
 /// The program's request for its session.
 fn redeems(code: &str, secret: &str) -> Request<Body> {
     let body = json!({"code": code, "secret": secret});
@@ -79,6 +85,8 @@ async fn a_code_redeems_once_with_its_secret_alone() {
     }
     let elsewhere = redeems(&code, SECRET);
     assert_eq!(m.s.send(from(Some(ORIGIN), elsewhere)).await.0, 401);
+    let told = m.s.send(at_loopback(redeems(&code, SECRET))).await;
+    assert_eq!(told.0, 401, "loopback");
     let other = REDEEM.replace("acme", "other");
     let mut at_another = redeems(&code, SECRET);
     *at_another.uri_mut() = other.parse().unwrap();
@@ -110,6 +118,22 @@ async fn a_code_redeems_once_with_its_secret_alone() {
     let told = again.oneshot(redeems(&code, SECRET)).await.unwrap();
     assert_eq!(told.status(), 401);
     assert_eq!(m.redeem(&code).await.0, 201);
+    m.s.end().await;
+}
+
+/// What `torngat login --emergency` asks before it opens a browser, with no code: `400` where a program can
+/// be let in, `401` where none is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_with_no_code_tells_where_a_program_is_let_in() {
+    let m = Emergency::new().await;
+    let no_code = || {
+        let mut req = request("POST", REDEEM, "", json!({}));
+        req.headers_mut().remove(header::AUTHORIZATION);
+        req
+    };
+    assert_eq!(m.s.send(no_code()).await.0, 400);
+    assert_eq!(m.s.send(at_loopback(no_code())).await.0, 401);
+    assert_eq!(m.s.send(from(Some(ORIGIN), no_code())).await.0, 401);
     m.s.end().await;
 }
 

@@ -467,7 +467,7 @@ async fn serve(tcp: TcpStream, expects: Arc<Expects>, tx: mpsc::Sender<Answer>) 
 /// A fixed page: nothing of the request is in it.
 fn page(status: StatusCode) -> Response<Full<Bytes>> {
     let text = if status == StatusCode::OK {
-        "<!doctype html><title>Torngat</title><p>Go back to the terminal: you can close this page."
+        "<!doctype html><title>Torngat</title><p>Go back to the terminal: it says whether this worked."
     } else {
         "<!doctype html><title>Torngat</title><p>This is not the answer that torngat waits for."
     };

@@ -6,8 +6,8 @@
 //! was opened with, and that stays in memory; the API gives the session for both.
 //!
 //! Stated limit: other users of this machine can see the address the browser is opened with. They can send
-//! codes that do not hold, which are waited past; and one who opens such a page of their own at the same
-//! moment could have the passkey shown there.
+//! codes that do not hold, which are waited past; and one who gets the person to open such a page for a
+//! port of their own, at any time, is let in if the passkey is shown there.
 
 use tokio::time::{Instant, timeout_at};
 
@@ -25,8 +25,8 @@ pub(super) async fn login(
     // What can be refused is refused before the person is sent to a browser.
     let api = Client::anonymous(&cli.api, ClusterCa::read(&ca_file(cli))?)?;
     place.is_free_for_the_emergency_account(&api, organization)?;
-    let there = api.is_there().await;
-    there.map_err(|e| format!("the API cannot be used, so no passkey was asked for: {e}"))?;
+    let takes = session::takes_codes(&api, organization).await;
+    takes.map_err(|e| format!("no passkey was asked for: {e}"))?;
 
     let listener = Listener::bind(RedirectHost::Address, &a.redirect_port).await?;
     let secret = random()?;

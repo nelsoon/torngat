@@ -543,6 +543,27 @@ async fn ask(
 /// The API made or renewed a session, whatever became of its answer.
 const MADE: u16 = 201;
 
+/// Where a code for a passkey of the emergency account is handed in.
+fn redeem_path(organization: &Name) -> String {
+    format!("/v1/orgs/{organization}/emergency:redeem")
+}
+
+/// Refuses where the API takes no such code, and where nothing answers. Asked with no code: where one is
+/// taken, that is a `400`, which counts against nobody.
+pub async fn takes_codes(c: &Client, organization: &Name) -> Result<(), String> {
+    let path = redeem_path(organization);
+    match c.request("POST", &path, Some(b"{}".to_vec())).await {
+        Err(e) if e.status == 0 => Err(format!("the API cannot be used: {e}")),
+        Err(e) if e.status == 401 => Err(format!(
+            "the API at {} lets no command in with a passkey. Its address on a controller itself does \
+             not: give the one on the network, --api https://<controller>:8443. If you gave that one, \
+             the platform has no web interface, so nobody uses an emergency account",
+            c.addresses().join(", ")
+        )),
+        _ => Ok(()),
+    }
+}
+
 /// Whether an exchange that failed so can work later.
 fn is_for_later(e: &ApiError) -> bool {
     e.may_pass() || e.status == MADE
@@ -1196,7 +1217,7 @@ impl Place {
         let whose = Whose::Emergency {};
         self.is_free(c, organization, None, Some(&whose))
             .map_err(no)?;
-        let path = format!("/v1/orgs/{organization}/emergency:redeem");
+        let path = redeem_path(organization);
         // With room for the longest code that is waited for, so that no part is left behind.
         let mut body = Zeroizing::new(Vec::with_capacity(16 << 10));
         serde_json::to_writer(&mut *body, &Redeem { code, secret })

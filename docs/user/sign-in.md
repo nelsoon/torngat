@@ -175,7 +175,8 @@ torngat login --emergency --organization acme --sign-in https://signin.example.c
 ```
 
 1. The client needs the API's address and the cluster's CA certificate, as for every command ([Connect](../admin/cli.md#connect)). `--sign-in` is
-   the address of the page that your operator told you.
+   the address of the page that your operator told you. The API's address must be the one on the network, `https://<controller>:8443`: the one
+   that the client takes if you give none does not work for this.
 2. Your browser opens that page. It says that a command on this computer asks for the emergency account. **If you did not just type the
    command yourself, close the page**: whoever sent you there would get full control of your organization.
 3. Show the passkey. Go back to the terminal: it says until when you are signed in, an hour. Nothing makes it longer: sign in again.
@@ -185,7 +186,7 @@ torngat login --emergency --organization acme --sign-in https://signin.example.c
 - It is administrator of the organization. Do what is needed and no more, then `torngat --session acme-emergency logout`.
 - The account has one session: signing in here ends the one in a browser, and the other way round.
 - `--no-browser` and `--redirect-port PORT` are as [above](#sign-in), also for a machine that you reach over SSH.
-- Nobody else should use the machine at that moment: another user of it could open such a page of their own.
+- Do it on a machine that nobody else uses: another user of it could have you open such a page for a command of theirs.
 
 | The page says | What to do |
 |---|---|
