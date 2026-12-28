@@ -1142,11 +1142,37 @@
               "grant": {
                 "const": "provider_token",
                 "type": "string"
+              },
+              "secret": {
+                "description": "The secret of this sign-in, 43 characters of base64url: the `nonce` that the provider was asked with is `torngatc1.` and its SHA-256, in base64url too. For every client but `web`, which sends none.",
+                "type": [
+                  "string",
+                  "null"
+                ]
               }
             },
             "required": [
               "grant",
               "client"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "A session that there is, for longer: with a new token of the same person from the same identity provider, sent as the request's bearer. The session keeps its id, its token and its `renewable_until`; its answer has no token.",
+            "properties": {
+              "grant": {
+                "const": "renewal",
+                "type": "string"
+              },
+              "session": {
+                "description": "The full token text of the session.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "grant",
+              "session"
             ],
             "type": "object"
           }
@@ -1159,7 +1185,7 @@
             "$ref": "#/components/schemas/SessionInfo"
           },
           "token": {
-            "description": "The full token text, the bearer of every other request. A plain text, which is not erased when dropped: who makes or keeps it moves it to a type that is. Left out for the web interface, which has it in the answer's cookie alone.",
+            "description": "The full token text, the bearer of every other request. A plain text, which is not erased when dropped: who makes or keeps it moves it to a type that is. Left out for the web interface, which has it in the answer's cookie alone, and of a renewal, whose caller has it.",
             "type": [
               "string",
               "null"
@@ -4548,6 +4574,16 @@
       },
       "OrganizationSpec": {
         "properties": {
+          "cli_session_seconds": {
+            "description": "How long a session of the command line, or of any other program that a person signs in with, can be renewed from its sign-in, as the provider's token dates it, in seconds: 900 (15 minutes) to 86400 (24 hours), 28800 (8 hours) when there is none. Then they sign in again. A change is for the sign-ins after it.",
+            "format": "uint32",
+            "maximum": 4294967295,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "description": {
             "description": "First written when the organization is made; its administrators can read and change it.",
             "type": "string"
@@ -4557,7 +4593,7 @@
             "type": "string"
           },
           "web_session_seconds": {
-            "description": "How long a session of the web interface lasts from its sign-in, in seconds: 900 (15 minutes) to 86400 (24 hours), 3600 (1 hour) when there is none. It never lasts longer than a day from the issue of the provider's token. A change is for the sessions made after it.",
+            "description": "How long a session of the web interface lasts from its sign-in, as the provider's token dates it, in seconds: 900 (15 minutes) to 86400 (24 hours), 3600 (1 hour) when there is none. A change is for the sessions made after it.",
             "format": "uint32",
             "maximum": 4294967295,
             "minimum": 0,
@@ -4576,6 +4612,16 @@
       "OrganizationSpecPatch": {
         "additionalProperties": false,
         "properties": {
+          "cli_session_seconds": {
+            "description": "How long a session of the command line, or of any other program that a person signs in with, can be renewed from its sign-in, as the provider's token dates it, in seconds: 900 (15 minutes) to 86400 (24 hours), 28800 (8 hours) when there is none. Then they sign in again. A change is for the sign-ins after it.",
+            "format": "uint32",
+            "maximum": 4294967295,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "description": {
             "description": "First written when the organization is made; its administrators can read and change it.",
             "type": "string"
@@ -4585,7 +4631,7 @@
             "type": "string"
           },
           "web_session_seconds": {
-            "description": "How long a session of the web interface lasts from its sign-in, in seconds: 900 (15 minutes) to 86400 (24 hours), 3600 (1 hour) when there is none. It never lasts longer than a day from the issue of the provider's token. A change is for the sessions made after it.",
+            "description": "How long a session of the web interface lasts from its sign-in, as the provider's token dates it, in seconds: 900 (15 minutes) to 86400 (24 hours), 3600 (1 hour) when there is none. A change is for the sessions made after it.",
             "format": "uint32",
             "maximum": 4294967295,
             "minimum": 0,
@@ -5762,7 +5808,7 @@
         "type": "object"
       },
       "SessionInfo": {
-        "description": "A session as the API shows it. It never lasts longer than the token it was made from; one of the web interface lasts as long as its organization says (`web_session_seconds`), and at most a day from that token's issue. A visit never lasts longer than the session that it was made with.",
+        "description": "A session as the API shows it. One of the web interface lasts as long as its organization says (`web_session_seconds`). Any other is taken until the provider's token ends, and can be renewed for as long as the organization says (`cli_session_seconds`). Both count from the sign-in, as the provider's token dates it. A visit never lasts longer than the session that it was made with did then.",
         "properties": {
           "client": {
             "$ref": "#/components/schemas/Name"
@@ -5771,7 +5817,8 @@
             "$ref": "#/components/schemas/Time"
           },
           "expire_time": {
-            "$ref": "#/components/schemas/Time"
+            "$ref": "#/components/schemas/Time",
+            "description": "Until when it is taken, unless it is renewed."
           },
           "expires_in": {
             "description": "The seconds left when this was answered, for a client whose clock is wrong.",
@@ -5783,6 +5830,27 @@
           "id": {
             "description": "32 hex digits, no secret.",
             "type": "string"
+          },
+          "renewable_for": {
+            "description": "The seconds left of that when this was answered.",
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "renewable_until": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Until when it can be renewed, which no renewal changes: then a new sign-in is needed. Left out for a session that is not renewed."
           }
         },
         "required": [

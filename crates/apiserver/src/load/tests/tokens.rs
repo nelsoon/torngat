@@ -13,6 +13,7 @@ mod emergency;
 mod exchange;
 mod judged;
 mod providers;
+mod renewal;
 mod session;
 mod visit;
 mod web;
@@ -33,6 +34,10 @@ const SESSIONS: &str = "/v1/orgs/acme/sessions";
 const CURRENT: &str = "/v1/orgs/acme/sessions/current";
 const NETWORK_KEY: &str = "network/orgs/acme/projects/web/networks/n1";
 const NETWORK: &str = "/v1/orgs/acme/projects/web/networks/n1";
+
+/// The secret of every sign-in here, and the `nonce` made of it. Made apart, by another program.
+const SECRET: &str = "c2lnbi1pbi1zZWNyZXQtb2YtdGhlLXRlc3RzLTAwMDA";
+const NONCE: &str = "torngatc1.dSyXDVhV18p5iWfENsclhwYrwbkve1U3P76CMn-khSU";
 
 /// An API that reads the tokens of `idp`, whose keys it holds already, for `acme`.
 struct SignedIn {
@@ -88,11 +93,11 @@ impl SignedIn {
             .await;
     }
 
-    /// The claims of `subject`'s token, issued now and good for ten minutes.
+    /// The claims of `subject`'s token, issued now and good for ten minutes, of a sign-in with [`SECRET`].
     fn claims(subject: &str) -> Value {
         let now = now().unix_timestamp();
         json!({"iss": torngat_oidc::testing::ISSUER, "aud": "torngat", "sub": subject,
-               "iat": now, "exp": now + 600, "groups": ["dev"]})
+               "iat": now, "exp": now + 600, "groups": ["dev"], "nonce": NONCE})
     }
 
     fn token(&self, subject: &str) -> String {
@@ -189,7 +194,7 @@ fn request(method: &str, uri: &str, token: &str, body: Value) -> Request<Body> {
 
 /// The request that exchanges `token` for a session.
 fn exchange(token: &str) -> Request<Body> {
-    let asked = json!({"grant": "provider_token", "client": "cli"});
+    let asked = json!({"grant": "provider_token", "client": "cli", "secret": SECRET});
     request("POST", SESSIONS, token, asked)
 }
 
@@ -970,8 +975,9 @@ async fn a_user_of_one_organization_is_nobody_on_another_s_path() {
         assert_eq!(s.send(there).await.0, 401, "{nobody}");
     }
     let there = || {
-        let asked = json!({"grant": "provider_token", "client": "cli"});
-        request("POST", "/v1/orgs/gamma/sessions", &token, asked)
+        let mut req = exchange(&token);
+        *req.uri_mut() = "/v1/orgs/gamma/sessions".parse().unwrap();
+        req
     };
     assert_eq!(s.send(there()).await.0, 503);
     s.keys.settled().await;

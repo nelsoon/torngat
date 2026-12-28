@@ -230,8 +230,12 @@ impl Signed<'_> {
     /// Whether its `nonce` begins with `prefix`: which program's sign-in it is of, as that program marks
     /// its own.
     pub fn has_nonce_of(&self, prefix: &str) -> bool {
-        let nonce = self.claims.text("nonce");
-        nonce.is_some_and(|nonce| nonce.starts_with(prefix))
+        self.nonce_after(prefix).is_some()
+    }
+
+    /// What follows `prefix` in its `nonce`, if that begins with it.
+    pub fn nonce_after(&self, prefix: &str) -> Option<&str> {
+        self.claims.text("nonce")?.strip_prefix(prefix)
     }
 
     /// Whether the provider made it for the client `client`: its `azp`, or its one audience where it has

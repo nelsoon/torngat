@@ -1135,8 +1135,16 @@ Only the API writes a type's record; the controller's passes read it, whether it
   record needs no condition: its writers put the organization's state key, which is read first.
 
   A **session** (#558) is what a person who signed in sends in place of their
-  provider's token, which they exchange for it once; it ends when that token would have, or, of the web interface
-  (`client: web`), after the organization's `web_session_seconds`. The gate
+  provider's token, which they exchange for it at each sign-in; it ends the organization's
+  `cli_session_seconds` after that token's issue, or, of the web interface (`client: web`), its `web_session_seconds` after
+  it. One that is not of
+  the web interface has a second time, `vouched_until`, the end of the provider's token: past it the gate takes the
+  session no more until it is renewed, but to end it. A renewal is a request to the exchange with a new token of the same person and the
+  session's own text; it moves that second time and takes the new groups, writes over the one record on the condition that it is as
+  read, and changes neither the session's end, id or secret nor the count. The clean-up and the counts go by the end. A
+  sign-in is told from a renewal by a secret: the `nonce` that the client asked the provider with is made of its SHA-256
+  (`PROGRAM_NONCE_PREFIX`), and a token that a refresh gave has no such secret to go with it. A visit is made to end no later than the
+  session at home lets its person in at that moment, and is not renewed. The gate
   takes a provider's token at the exchange alone, and a session everywhere else
   (`crates/apiserver/src/auth/session.rs`): it reads the session's record with its organization's
   state, 64 such reads at once and 8 for one address, and compares the secret before anything is read for a decision. The

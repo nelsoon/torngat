@@ -685,6 +685,18 @@ of its reads, lists, creates and changes:
 - **An open console session now ends, within about a minute, when the administrator key it was opened with is removed**
   (`torngat admin-key`). Before, it ran on until it closed. The close code is 1008, and the text says why.
 
+## A sign-in on the command line lasts as long as the organization says (breaking)
+
+- A session of the command line ends 8 hours after its sign-in, as the provider's token dates it, however often it is renewed. Before, it went on for as long as
+  the identity provider renewed it. An organization can have another time, from 15 minutes to 24 hours: `cli_session_seconds`, beside
+  `web_session_seconds`, which counts in the same way now. It is for the sign-ins after the change.
+- Between those two moments it works while the provider vouches for the person: it is renewed, and is the same session, with the groups that
+  the provider names then. **Somebody whom you remove at the provider still loses it when their last token ends**, as before.
+  A console that is open closes at the end that the session had when it was opened, also when the session was renewed since.
+- **A program of your own that calls `POST /v1/orgs/{org}/sessions` needs a change**: it asks the provider with a `nonce`
+  made of a secret, and sends that `secret` with the token. A provider's token alone, or one that a refresh gave, makes no session.
+  A session is renewed at the same address with `"grant": "renewal"`.
+
 ## Sessions for a web interface
 
 - The API can keep a person signed in in a browser, with a cookie, for the web interface. **Nothing changes until you

@@ -12,8 +12,9 @@ use crate::Name;
 use crate::outside::{OutsideError, two_customers};
 use crate::whoami::WhoAmI;
 
-/// The reason in a `401`: the session is over, and a new sign-in gives another. Of a visit, a new visit
-/// does, for as long as the session at home lasts and the two organizations agree.
+/// The reason in a `401`: the session lets nobody in. One whose `renewable_until` is ahead is renewed, and
+/// goes on; after that, or when its renewal is told this too, a new sign-in gives another. Of a visit, a
+/// new visit does, for as long as the session at home lasts and the two organizations agree.
 pub const SESSION_ENDED: &str = "SESSION_ENDED";
 /// The reason in a `429`: the organization has as many sessions as it can.
 pub const ORGANIZATION_SESSIONS_FULL: &str = "ORGANIZATION_SESSIONS_FULL";
@@ -26,10 +27,14 @@ pub const WEB_CLIENT: &str = "web";
 /// What the `nonce` of the web interface's sign-ins begins with: a provider's token with such a one
 /// makes a session of the web interface and no other, and one without it makes none.
 pub const WEB_NONCE_PREFIX: &str = "torngatw1.";
+/// What the `nonce` of every other client's sign-ins is: this, and the SHA-256 of a secret as `S256` of
+/// RFC 7636 has it (of its 43 characters, in base64url without padding). The secret is sent once, with the
+/// token: a token that a refresh gave, which has that `nonce` or none, makes no session.
+pub const PROGRAM_NONCE_PREFIX: &str = "torngatc1.";
 
 /// Body of `POST /v1/orgs/{org}/sessions`, by its `grant`: what the session is asked with. A grant
 /// or a field that is not known is refused.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "grant", rename_all = "snake_case", deny_unknown_fields)]
 pub enum CreateSessionRequest {
@@ -39,7 +44,32 @@ pub enum CreateSessionRequest {
         /// The program that asks, for people to tell their sessions apart: `cli`. `web` is the web
         /// interface's alone, whose session is answered in a cookie.
         client: Name,
+        /// The secret of this sign-in, 43 characters of base64url: the `nonce` that the provider was
+        /// asked with is `torngatc1.` and its SHA-256, in base64url too. For every client but `web`,
+        /// which sends none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        secret: Option<String>,
     },
+    /// A session that there is, for longer: with a new token of the same person from the same
+    /// identity provider, sent as the request's bearer. The session keeps its id, its token and
+    /// its `renewable_until`; its answer has no token.
+    Renewal {
+        /// The full token text of the session.
+        session: String,
+    },
+}
+
+/// No secret, and which grant.
+impl fmt::Debug for CreateSessionRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ProviderToken { client, .. } => {
+                let mut shown = f.debug_struct("ProviderToken");
+                shown.field("client", client).finish_non_exhaustive()
+            }
+            Self::Renewal { .. } => f.debug_struct("Renewal").finish_non_exhaustive(),
+        }
+    }
 }
 
 /// Body of `POST /v1/orgs/{org}/visits`: a session for the caller at another organization, by their
@@ -60,9 +90,10 @@ impl CreateVisitRequest {
     }
 }
 
-/// A session as the API shows it. It never lasts longer than the token it was made from; one of the
-/// web interface lasts as long as its organization says (`web_session_seconds`), and at most a day from
-/// that token's issue. A visit never lasts longer than the session that it was made with.
+/// A session as the API shows it. One of the web interface lasts as long as its organization says
+/// (`web_session_seconds`). Any other is taken until the provider's token ends, and can be renewed for as
+/// long as the organization says (`cli_session_seconds`). Both count from the sign-in, as the provider's
+/// token dates it. A visit never lasts longer than the session that it was made with did then.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct SessionInfo {
@@ -71,11 +102,24 @@ pub struct SessionInfo {
     #[cfg_attr(feature = "schema", schemars(with = "crate::schema::Time"))]
     #[serde(with = "time::serde::rfc3339")]
     pub create_time: OffsetDateTime,
+    /// Until when it is taken, unless it is renewed.
     #[cfg_attr(feature = "schema", schemars(with = "crate::schema::Time"))]
     #[serde(with = "time::serde::rfc3339")]
     pub expire_time: OffsetDateTime,
     /// The seconds left when this was answered, for a client whose clock is wrong.
     pub expires_in: u64,
+    /// Until when it can be renewed, which no renewal changes: then a new sign-in is needed. Left out for
+    /// a session that is not renewed.
+    #[cfg_attr(feature = "schema", schemars(with = "Option<crate::schema::Time>"))]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "time::serde::rfc3339::option"
+    )]
+    pub renewable_until: Option<OffsetDateTime>,
+    /// The seconds left of that when this was answered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub renewable_for: Option<u64>,
     pub client: Name,
 }
 
@@ -86,7 +130,7 @@ pub struct SessionInfo {
 pub struct CreateSessionResponse {
     /// The full token text, the bearer of every other request. A plain text, which is not erased
     /// when dropped: who makes or keeps it moves it to a type that is. Left out for the web interface,
-    /// which has it in the answer's cookie alone.
+    /// which has it in the answer's cookie alone, and of a renewal, whose caller has it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token: Option<String>,
     pub session: SessionInfo,
@@ -111,12 +155,40 @@ mod tests {
     fn the_session_request_known_answer() {
         let request = CreateSessionRequest::ProviderToken {
             client: Name::new("cli").unwrap(),
+            secret: None,
         };
         let known = r#"{"grant":"provider_token","client":"cli"}"#;
         assert_eq!(serde_json::to_string(&request).unwrap(), known);
         let read = serde_json::from_str::<CreateSessionRequest>;
         assert_eq!(read(known).unwrap(), request);
+        // A program's has the secret of its sign-in; a renewal has the session's own text. Neither is shown.
+        let with_secret = CreateSessionRequest::ProviderToken {
+            client: Name::new("cli").unwrap(),
+            secret: Some("s3cret".into()),
+        };
+        let renewal = CreateSessionRequest::Renewal {
+            session: "torngatu1.s3cret".into(),
+        };
+        for (request, known) in [
+            (
+                with_secret,
+                r#"{"grant":"provider_token","client":"cli","secret":"s3cret"}"#,
+            ),
+            (
+                renewal,
+                r#"{"grant":"renewal","session":"torngatu1.s3cret"}"#,
+            ),
+        ] {
+            assert_eq!(serde_json::to_string(&request).unwrap(), known);
+            assert_eq!(read(known).unwrap(), request);
+            let shown = format!("{request:?} {request:#?}");
+            assert!(!shown.contains("s3cret"), "{shown}");
+        }
+        assert_eq!(PROGRAM_NONCE_PREFIX, "torngatc1.");
         for bad in [
+            r#"{"grant":"renewal"}"#,
+            r#"{"grant":"renewal","session":"a","client":"cli"}"#,
+            r#"{"grant":"renewal","session":null}"#,
             r#"{"client":"cli"}"#,
             r#"{"grant":"provider_token"}"#,
             r#"{"grant":"account_key","client":"cli"}"#,
@@ -163,6 +235,8 @@ mod tests {
                 create_time: OffsetDateTime::UNIX_EPOCH,
                 expire_time: OffsetDateTime::UNIX_EPOCH + time::Duration::MINUTE,
                 expires_in: 60,
+                renewable_until: None,
+                renewable_for: None,
                 client: name("cli"),
             },
             who: WhoAmI::AdminKey {
@@ -192,5 +266,17 @@ mod tests {
         let read: CreateSessionResponse = serde_json::from_str(&known).unwrap();
         assert_eq!(read, web);
         assert_eq!((WEB_CLIENT, WEB_NONCE_PREFIX), ("web", "torngatw1."));
+        // One that is renewed says until when it can be.
+        let mut renewed = web;
+        renewed.session.renewable_until = Some(OffsetDateTime::UNIX_EPOCH + time::Duration::HOUR);
+        renewed.session.renewable_for = Some(3600);
+        let known = known.replacen(
+            r#""expires_in":60,"#,
+            r#""expires_in":60,"renewable_until":"1970-01-01T01:00:00Z","renewable_for":3600,"#,
+            1,
+        );
+        assert_eq!(serde_json::to_string(&renewed).unwrap(), known);
+        let read: CreateSessionResponse = serde_json::from_str(&known).unwrap();
+        assert_eq!(read, renewed);
     }
 }

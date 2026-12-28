@@ -20,10 +20,12 @@ use std::time::Duration;
 
 use axum::Extension;
 use axum::http::{HeaderMap, header};
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use time::OffsetDateTime;
 use tokio::time::Instant;
 use torngat_api::identity::{IdentityProvider, SignInProvider, SubjectClaim, TokenAlgorithm};
-use torngat_api::session::WEB_NONCE_PREFIX;
+use torngat_api::session::{PROGRAM_NONCE_PREFIX, WEB_NONCE_PREFIX};
 use torngat_api::tenancy::State as Life;
 use torngat_api::whoami::WhoAmI;
 use torngat_api::{Name, Scope};
@@ -265,6 +267,9 @@ pub(crate) struct Vouched {
     /// The `metadata.generation` of the provider's record.
     pub(crate) generation: u64,
     pub(crate) by: SignedInBy,
+    /// Of a token whose `nonce` has it, the hash of the secret of the sign-in that it is of
+    /// ([`PROGRAM_NONCE_PREFIX`]). A session keeps none.
+    pub(crate) of_secret: Option<[u8; 32]>,
 }
 
 /// A token of somebody who calls `organization`, to be checked, and again when the record that it
@@ -337,6 +342,9 @@ impl Presented {
             (true, true) => SignedInBy::Pages,
             (true, false) => SignedInBy::PagesOfAnotherClient,
         };
+        let of_secret = signed.nonce_after(PROGRAM_NONCE_PREFIX);
+        let of_secret =
+            of_secret.and_then(|hash| URL_SAFE_NO_PAD.decode(hash).ok()?.try_into().ok());
         let identity = signed.check(now()).map_err(|refusal| {
             tracing::info!(%org, provider = %by.name, %refusal, "a token was refused");
             ApiError::TokenRefused(refusal)
@@ -363,6 +371,7 @@ impl Presented {
                 issued: identity.issued(),
                 generation: by.generation,
                 by: signed_in_by,
+                of_secret,
             },
         })
     }

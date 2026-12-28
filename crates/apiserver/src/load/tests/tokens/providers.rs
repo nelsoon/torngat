@@ -188,11 +188,15 @@ async fn a_web_session_is_for_the_web_client_alone() {
         json!({"aud": both, "azp": "torngat"}),
     ] {
         let (status, head, v) = told(claims.clone()).await;
-        assert_eq!(status, 400, "{claims}: {v}");
-        assert_eq!(v["error"]["status"], "FAILED_PRECONDITION");
         assert!(!head.contains_key(header::SET_COOKIE));
         // Nor does it do for the command line.
-        assert_eq!(s.exchange(&s.web_token("ann", claims)).await.0, 400);
+        let (of_cli, _, by_cli) = s.exchange(&s.web_token("ann", claims.clone())).await;
+        for (status, v) in [(status, v), (of_cli, by_cli)] {
+            assert_eq!(status, 400, "{claims}: {v}");
+            assert_eq!(v["error"]["status"], "FAILED_PRECONDITION");
+            let said = v["error"]["message"].as_str().unwrap();
+            assert!(said.contains("another kind of client"), "{said}");
+        }
     }
     for claims in [
         json!({"aud": "torngat-web"}),

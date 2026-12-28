@@ -80,6 +80,8 @@ pub(super) struct Sent {
     token: Option<Arc<SentToken>>,
     /// Whether it came in a cookie.
     cookie: bool,
+    /// Whether it is sent to be ended ([`end_current`]), and for nothing else.
+    signs_out: bool,
     org: Name,
     by: SignIn,
 }
@@ -130,11 +132,18 @@ pub(super) async fn read(
 }
 
 impl Sent {
-    pub(super) fn new(token: Option<SentToken>, cookie: bool, org: Name, by: SignIn) -> Self {
+    pub(super) fn new(
+        token: Option<SentToken>,
+        cookie: bool,
+        signs_out: bool,
+        org: Name,
+        by: SignIn,
+    ) -> Self {
         let token = token.map(Arc::new);
         Self {
             token,
             cookie,
+            signs_out,
             org,
             by,
         }
@@ -151,7 +160,8 @@ impl Sent {
 
     /// Whose session it is, as the store has it now. `401` without a reason unless its secret held;
     /// `503` while that cannot be told. A session of the web interface is one in its cookie alone, and
-    /// only such a one is: a text copied out of a browser is no bearer.
+    /// only such a one is: a text copied out of a browser is no bearer. One that lets nobody in until it
+    /// is renewed can still be ended.
     pub(super) async fn check(&self, state: &AppState) -> Result<Caller, ApiError> {
         let sent = self.token.as_deref().ok_or(ApiError::Unauthenticated)?;
         let token = sent.session();
@@ -202,7 +212,11 @@ impl Sent {
         };
         // One made in the future was not made here: with a time of its own it would last as long as it says.
         let at = now();
-        if stored.ended(at) || stored.create_time() > at.saturating_add(torngat_oidc::LEEWAY) {
+        let ended = match self.signs_out {
+            true => stored.is_over(at),
+            false => stored.ended(at),
+        };
+        if ended || stored.create_time() > at.saturating_add(torngat_oidc::LEEWAY) {
             return Err(ApiError::SessionEnded);
         }
         let person = stored.person().ok_or(ApiError::Unauthenticated)?;
@@ -218,6 +232,7 @@ impl Sent {
                 issued: stored.token_iat(),
                 generation: stored.provider_generation(),
                 by: SignedInBy::asked(self.cookie),
+                of_secret: None,
             }),
             session: Some(Arc::new(Open {
                 id: token.id().clone(),
@@ -326,8 +341,9 @@ impl Current {
         })
     }
 
-    /// Removes it, with the organization's count. One that is gone already is ended too, and so is each
-    /// one of an organization that is: what is left of those goes with it, and no count is written.
+    /// Removes it, with the organization's count, also when it was renewed since it was checked. One that is
+    /// gone already is ended too, and so is each one of an organization that is: what is left of those
+    /// goes with it, and no count is written.
     async fn end(&self) -> Result<(), ApiError> {
         if self.open.stored.answered_code().is_some() {
             return emergency::end(&self.state, &self.record).await;
@@ -347,7 +363,9 @@ impl Current {
             let (found, _) = stored
                 .read(vec![self.record.key.clone()], Vec::new())
                 .await?;
-            if !found.has(&self.record) || !found.is_of(&self.org, self.org_uid) {
+            // Its key has its id, so what is there is it.
+            let is_there = found.at(&self.record.key).is_some();
+            if !is_there || !found.is_of(&self.org, self.org_uid) {
                 return Ok(());
             }
             match found.sessions().and_then(|n| n.checked_sub(1)) {

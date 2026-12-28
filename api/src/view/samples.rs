@@ -180,6 +180,7 @@ pub const NETWORK_HIDDEN: &[&str] = &["status.message"];
 /// The description and the labels too, which the operator writes at the create (owner's decision
 /// Q663 a).
 pub const ORGANIZATION_SHOWN: &[&str] = &[
+    "spec.cli_session_seconds",
     "spec.description",
     "spec.display_name",
     "spec.web_session_seconds",
@@ -1048,6 +1049,7 @@ pub fn organization() -> Organization {
             display_name: "Acme Inc.".to_owned(),
             description: "web shop".to_owned(),
             web_session_seconds: Some(1800),
+            cli_session_seconds: Some(14_400),
         },
         status: OrganizationStatus {
             phase: Some(TenancyPhase::Active),

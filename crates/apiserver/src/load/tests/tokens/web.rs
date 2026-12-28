@@ -9,6 +9,7 @@ use torngat_pki::SessionToken;
 use super::super::grants::WEB;
 use super::account::by;
 use super::exchange::{Applied, COUNT_KEY, Sees};
+use super::renewal::time_of;
 use super::session::{key_of, nothing};
 use super::*;
 use crate::SignIns;
@@ -143,6 +144,7 @@ impl SignedIn {
             token_iat: made,
             provider_generation: 1,
             lasts: Some(minutes(15).try_into().unwrap()),
+            renewable: false,
         };
         let web = Name::new("web").unwrap();
         let (token, session) = StoredSession::make(&sign_in, web, made).unwrap();
@@ -451,6 +453,8 @@ async fn a_web_token_is_refused_for_the_cli() {
         let (status, _, v) = s.send(asked).await;
         assert_eq!(status, 400, "{v}");
         assert_eq!(v["error"]["status"], "FAILED_PRECONDITION");
+        let said = v["error"]["message"].as_str().unwrap();
+        assert!(said.contains("another kind of client"), "{said}");
     }
     assert!(s.e.store.get(&at(COUNT_KEY)).await.unwrap().is_none());
     assert_eq!(s.exchange(&s.token("ann")).await.0, 201);
@@ -476,8 +480,8 @@ async fn a_token_without_the_web_nonce_makes_no_web_session() {
     s.end().await;
 }
 
-/// It lasts as long as its organization says, whatever the token's own end, and at most a day from the
-/// token's issue; then it is over, in its cookie too.
+/// It lasts as long as its organization says from the token's issue, whatever the token's own end, so that
+/// the same token again makes none that ends later; then it is over, in its cookie too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_web_session_ends_after_its_organization_s_length() {
     let s = SignedIn::with_web().await;
@@ -501,6 +505,16 @@ async fn a_web_session_ends_after_its_organization_s_length() {
     let (_, _, v) = s.send(web_exchange(&token, Some(SIGN_IN))).await;
     let left = seconds_left(&v);
     assert!((83_390..=83_400).contains(&left), "{left}");
+    // A minute more than the token's age: time for a slow machine.
+    assert_eq!(s.web_lasts(json!(3060)).await.0, 200);
+    let (_, _, v) = s.send(web_exchange(&token, Some(SIGN_IN))).await;
+    assert_eq!(v["session"]["expire_time"], time_of(iat + 3060), "{v}");
+    assert_eq!(s.web_lasts(json!(900)).await.0, 200);
+    let (status, _, v) = s.send(web_exchange(&token, Some(SIGN_IN))).await;
+    assert_eq!(
+        (status.as_u16(), reason(&v)),
+        (401, &json!("TOKEN_EXPIRED"))
+    );
 
     let (status, _, v) = s.send(get(WHOAMI, &s.web_stored(16).await)).await;
     assert_eq!((status.as_u16(), reason(&v)), (401, &json!(SESSION_ENDED)));
