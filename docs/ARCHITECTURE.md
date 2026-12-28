@@ -849,7 +849,7 @@ Only the API writes a type's record; the controller's passes read it, whether it
      in the path, or any authenticated caller (`GET /v1/version`), or whoever is signed in
      (`SignedIn`; for reads alone): at all (`GET /v1/roles`), or to the organization in the path
      (`torngat_iam::belongs`: its own users through a provider that is not disabled, its
-     service accounts, and the administrator's key; `GET /v1/orgs/{org}/whoami`, and its custom roles), or a person with a
+     service accounts, and in `system` the administrator's key; `GET /v1/orgs/{org}/whoami`, and its custom roles), or a person with a
      provider's token, for a session (`Exchange`: `POST /v1/orgs/{org}/sessions`), or whoever has a session
      about that one, and a service account for a visit (`Session`: `GET` and `DELETE /v1/orgs/{org}/sessions/current`, `POST /v1/orgs/{org}/visits`). A
      person, or a service account, calls the routes of an organization and of what is in it, and no other, so not `GET /v1/roles`. The gate
@@ -861,7 +861,7 @@ Only the API writes a type's record; the controller's passes read it, whether it
   `crates/iam` holds the principal, the catalogue of permissions (`service.resource.verb`, no
   wildcard) and the evaluator, and does no I/O. The gate's evaluator is `Roles`: `decide` with the
   predefined catalogue and, for each decision, the custom roles read for it; it allows the
-  administrator's key everything. A custom method that shares a
+  administrator's key everything, which the gate refuses before it on the customers' side (below). A custom method that shares a
   path (`POST {node}:<method>`) has a permission of its own; a suffix the route lists is not part of the scope.
 
   **Roles** are in the same crate. A role is a named list of
@@ -1082,7 +1082,8 @@ Only the API writes a type's record; the controller's passes read it, whether it
   the commit (`ANSWERS_HOLD` in `auth/proof.rs`).
 
   `GET /v1/roles` and `GET /v1/roles/{role}` (`crates/apiserver/src/roles.rs`) answer the predefined roles from
-  the catalogue, the same for every caller; nothing is read.
+  the catalogue, the same for every caller, on the operators' side; nothing is read. An organization reads its own at
+  `/v1/orgs/{org}/roles`.
 
   An organization's **service accounts** (`crates/apiserver/src/service_accounts.rs`, #558) are made, listed, read,
   disabled and deleted at `/v1/orgs/{org}/serviceAccounts`, and their keys added and removed under
@@ -1167,7 +1168,7 @@ Only the API writes a type's record; the controller's passes read it, whether it
   count on the node, inherited ones too, each with the node it is on. `POST {key, value}` takes the place of another
   value of the key. `iam.tagBindings.create` and `delete` are asked on the organization, for a project's tags too.
   `DELETE .../tagBindings/{key}` takes off one, `?key_uid=<uid>` one whose key is gone or cannot be read, and
-  `?all=true` all of them, for the organization's emergency account and the administrator's key alone; any other
+  `?all=true` all of them, for the organization's emergency account alone (in `system`, the administrator's key); any other
   query is refused. Each write is made on the
   revisions of the organization's state key, which it puts again, of the project's and of the node's tags. The key's
   record needs no condition: its writers put the organization's state key, which is read first.
@@ -1277,18 +1278,19 @@ Only the API writes a type's record; the controller's passes read it, whether it
   delete of a project or an organization that goes on from the mark of an earlier one is decided at the gate
   only: it does what that mark decided, and the mark was proved.
 - Every route is on a side of the API, the customers' or the operators' (`Side` and `sides_of`,
-  `crates/apiserver/src/routes.rs`; #571), which its path says: `/v1/platform/...` is the operators' alone;
-  `/v1/orgs/{org}` with what is below it, `/v1/version` and `/v1/roles` are on both. The
+  `crates/apiserver/src/routes.rs`; #571), which its path says: `/v1/platform/...`, `/v1/version` and `/v1/roles` are the operators' alone;
+  `/v1/orgs/{org}` with what is below it is on both. The
   organization in a request's path says which side has it (#553; `Side::of_organization`, applied by the gate): the
   operators' the platform's own, `system`, and the customers' every other. On the customers' side `system` is a name
-  that is not there; on the operators' side any other name is an unknown path. The handlers of the operators' routes are in `crates/apiserver/src/platform/`, a file for each kind of
+  that is not there; on the operators' side any other name is an unknown path. An administrator's key is refused on the customers' side whatever
+  it asks (`403`, `ADMIN_KEY_REFUSED`; Q839), so it does nothing in a customer's organization. The handlers of the operators' routes are in `crates/apiserver/src/platform/`, a file for each kind of
   object, and no customers' route has one from there (`an_operators_handler_is_in_platform`). `routes::all` makes the
   router of both sides or of one. Each side's router is served on listeners of its own: the customers' in a program of
   its own ([below](#the-customers-program)), the operators' in the serving program until it gets one too (#571).
 - An authenticated request that is served here takes a place, or is answered `429` at once
-  (`crates/apiserver/src/places.rs`): 320 in all for both listeners of the customers' side, of which 32 are kept for the loopback
-  listener and 32 for callers that run the platform (the last 16 of those for administrator keys), and at most 128 for
-  one key from the network; the operators' side has 128 of its own, 32 for its loopback listener and 16 for
+  (`crates/apiserver/src/places.rs`): 320 in all for the customers' side, of which 64 are kept for a loopback listener and for callers that run the platform,
+  both of which that side has no more (Q839), so 256 for its callers, and at most 128 for
+  one of them; the operators' side has 128 of its own, 32 for its loopback listener and 16 for
   administrator keys, and at most 64 for one key. The gate takes it after the key matched and before the
   permission; it is given back once the system took the last byte of the answer or the connection ended, and not before
   the task that finishes the request's work ends. The version takes none. A connection is reset once
@@ -2964,10 +2966,10 @@ customers' requests holds no link to a node, no administrator's operation and no
 (`the_customers_program_names_no_link_and_no_endpoint`). Its state is made by `AppState::customers`: without the backup and
 the scheduler's state, which are the operators'.
 
-- *Its listeners* are the customers' two, under `api.torngat`: 8443 on the network (`--api-tls`, by default on every IPv4
-  address) and 8080 on loopback (`--api`). The key is its own (`tls/api.key`), made, checked and renewed by the code of the
-  serving program's pairs. It opens them last, once it has its certificate, its uploads' socket and its state; one that
-  cannot be opened ends it, and its unit starts it again. The serving program refuses the two flags and names their
+- *Its listener* is the customers', under `api.torngat`: 8443 on the network (`--api-tls`, by default on every IPv4
+  address). It has none on loopback, which was for administrators' keys (Q839). The key is its own (`tls/api.key`), made, checked and renewed by the code of the
+  serving program's pairs. It opens it last, once it has its certificate, its uploads' socket and its state; one that
+  cannot be opened ends it, and its unit starts it again. The serving program refuses the flag and names its
   new place. As the operators' side does, it follows the leader (`follow_leader`) to say where to send a request.
   On the leader it asks a confirmation of the lead each second itself (`torngat_members::leader::confirm_lead`), which in the
   serving program the node index does: a console of a leader cut off from its quorum ends by it.

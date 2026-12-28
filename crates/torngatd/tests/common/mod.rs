@@ -21,8 +21,8 @@ pub fn admin_key() -> (String, String) {
 pub const ARMOUR_REFUSED: &str = "error: an argument holds PEM armour (five dashes): it is key \
      text, not shown, and nothing was done. Give a file by its path, and a key by its fingerprint\n";
 
-/// Where a controller's API is reached on loopback (#571): the customers' side (`--api`) and the
-/// operators' (`--platform-api`, which has `/v1/platform/...`).
+/// Where a controller's API is reached (#571): the customers' side (`--api-tls`, its only one for programs),
+/// and the operators' on loopback (`--platform-api`), which has what an administrator's key opens.
 #[allow(dead_code)]
 #[derive(Clone)]
 pub struct Apis {
@@ -52,13 +52,13 @@ impl Apis {
     pub fn exchange(&self, ca_pem: &[u8], key: Option<&str>, request: &[u8]) -> Vec<u8> {
         let head = String::from_utf8_lossy(request);
         let path = head.split(' ').nth(1).unwrap();
-        let org = path.strip_prefix("/v1/orgs/").unwrap_or_default();
-        let org = org.split(['/', '?']).next().unwrap_or_default();
-        let operators = torngat_api::tenancy::is_on_operators_side(org);
-        let (addr, name) = if operators || path.starts_with("/v1/platform/") {
-            (&self.operators, torngat_pki::PLATFORM_NAME)
-        } else {
-            (&self.customers, torngat_pki::API_NAME)
+        let org = path.strip_prefix("/v1/orgs/");
+        let org = org.and_then(|below| below.split(['/', '?']).next());
+        let (addr, name) = match org {
+            Some(org) if !torngat_api::tenancy::is_on_operators_side(org) => {
+                (&self.customers, torngat_pki::API_NAME)
+            }
+            _ => (&self.operators, torngat_pki::PLATFORM_NAME),
         };
         let tcp = TcpStream::connect(addr).unwrap_or_else(|e| panic!("{addr}: {e}"));
         over(tcp, name, ca_pem, key, request).unwrap_or_else(|e| panic!("{addr}: {e}"))

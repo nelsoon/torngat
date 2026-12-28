@@ -2,8 +2,22 @@
 
 In your organization, a person can do what the **roles** given to them allow, and nothing else.
 
-A person comes with their [sign-in](sign-in.md), a program with the key of a service account. Your operator's
-administrator key can do everything, whatever the roles.
+A person comes with their [sign-in](sign-in.md), a program with the key of a service account. The key of those who
+run the platform opens nothing in your organization. [What they can do to it](#what-the-operator-can-do).
+
+## What the operator can do
+
+Those who run the platform cannot read or change what is in your organization with their administrator's key: its projects, people,
+roles, limits, consoles. They can:
+
+- [freeze](projects.md) it, which stops its instances or refuses changes, with a reason that you read; and delete it, once no project is
+  in it;
+- name an administrator for it, when nobody administers it any more;
+- recover its [emergency account](#the-emergency-account): every passkey that you have for it stops, and whoever gets the new code
+  is administrator. That is how a lost account comes back, and it is **the one way in they have**. You see it: your passkeys no longer
+  sign in, `torngat org emergency ORG` shows another list, and the platform's log keeps who did it.
+
+They run the machines that your instances and disks are on: this is about the platform's interface, not about its hardware.
 
 ## The roles
 
@@ -153,8 +167,8 @@ torngat deny-rule delete acme/no-prod-deletes
   comes from one, and `user:ORG:PROVIDER/ID` or `group:ORG:PROVIDER/ID` one of them. A rule can name them once both organizations have
   agreed. An exception lets them through only when it names them or their organization: `--except users` is your own people alone.
 - **What**: `--permission`, up to 16 by name, or `--changes`: everything that is more than reading, consoles too.
-- **An administrator's key passes every rule**: `all` is everybody of your organization, people and service accounts, not the platform's
-  operator. Do not try a rule with such a key: the disk is deleted.
+- **Your [emergency account](#the-emergency-account) passes every rule**: `all` is everybody else of your organization, people and service
+  accounts. Do not try a rule with it: the disk is deleted.
 - A rule counts from the next request on. An organization can have 32, those of deleted projects (`node_gone`) included.
 - **To replace a rule, make the new one under another name first, then delete the old one**: a rule is never changed. When
   that cannot be done, as the old one keeps you from making rules or there are 32 already, delete first and make the new one at once:

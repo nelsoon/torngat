@@ -562,16 +562,48 @@ async fn a_session_sends_its_token_without_a_certificate_and_to_its_organization
     }
     assert_eq!(s.sent(), []);
 
-    // A key file at the default place is preferred, and the session if it is named: then no
-    // certificate is proved.
+    // An administrator's key at the default place is proved to the operators' API alone: the customers' is
+    // asked with the session, named or not, and no certificate is proved there.
     let key = s.path("../admin.pem");
     write_private(&key, testing::admin_key().0.as_bytes());
-    s.run(&["whoami", "--organization", "acme"]).await;
-    let by_key = ("GET /v1/orgs/acme/whoami".to_owned(), String::new(), true);
+    let nodes = ["api", "GET", "/v1/platform/nodes"];
+    let by_key = ("GET /v1/platform/nodes".to_owned(), String::new(), true);
+    s.run(&nodes).await;
+    assert_eq!(s.sent(), std::slice::from_ref(&by_key));
+    for args in [
+        &["whoami"][..],
+        &["whoami", "--organization", "acme"],
+        &["--session", "acme", "whoami"],
+    ] {
+        let o = s.run(args).await;
+        assert_eq!(o.code, 0, "{args:?}: {}", o.stderr);
+        assert_eq!(s.sent(), std::slice::from_ref(&whoami), "{args:?}");
+    }
+
+    // Beside it too one of several is to be named, and with none a customer's organization is not asked:
+    // what is the operators' goes on.
+    std::fs::copy(s.path("acme.json"), s.path("work.json")).unwrap();
+    let o = s.run(&["whoami"]).await;
+    assert!(o.stderr.contains("(acme, work)"), "{}", o.stderr);
+    let kept = [s.path("acme.json"), s.path("work.json")].map(|f| (std::fs::read(&f).unwrap(), f));
+    for (_, file) in &kept {
+        std::fs::remove_file(file).unwrap();
+    }
+    for args in [
+        &["whoami"][..],
+        &["api", "GET", "/v1/orgs/acme/projects"],
+        &["visit", "partner"],
+    ] {
+        let o = s.run(args).await;
+        assert_eq!(o.code, 1, "{args:?}");
+        for says in ["does nothing in a customer's organization", "torngat login"] {
+            assert!(o.stderr.contains(says), "{args:?}: {}", o.stderr);
+        }
+    }
+    assert_eq!(s.sent(), []);
+    s.run(&nodes).await;
     assert_eq!(s.sent(), [by_key]);
-    let o = s.run(&["--session", "acme", "whoami"]).await;
-    assert_eq!(o.code, 0, "{}", o.stderr);
-    assert_eq!(s.sent(), [whoami]);
+    write_private(&s.path("acme.json"), &kept[0].0);
 
     // Of several sessions, one is to be named.
     std::fs::remove_file(key).unwrap();

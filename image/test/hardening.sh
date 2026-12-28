@@ -186,14 +186,14 @@ EOF
     as_user torngat-scheduling "ls $d" >/dev/null || fail "torngat-scheduling cannot list the host's $d (the control)"
     ! as_pid=$pid as_user torngat-scheduling "ls $d" >/dev/null 2>&1 || fail "torngat-controller-schedule sees $d"
   done
-  # The customers' API's two listeners (the default ports) are the customers' program's and its only ones
-  # (#571); on a member without the controller's services nobody has them.
+  # The customers' API's listener (the default port) is the customers' program's and its only one without a
+  # web interface (#571), none on the loopback (#552); on a member without the controller's services nobody has them.
   got=$(guest "ss -Hltnp") || fail "cannot read the node's listeners"
   pid=$(guest systemctl show -P MainPID torngat-controller-tenant.service)
   owner=$(awk -v p="pid=$pid," 'index($0, p) { sub(/.*:/, "", $4); print $4 }' <<<"$got" | sort | xargs)
-  [ "$owner" = "$([ "$services" = 0 ] || echo "8080 8443")" ] || fail "torngat-controller-tenant listens on ports '$owner': $got"
-  [ "$(awk '$4 ~ /:(8080|8443)$/' <<<"$got" | wc -l)" = $((2 * services)) ] || fail "another program has a port of the customers' API: $got"
-  ok "the four programs: their users, no capability, IPC namespaces and writable places of their own, the others' keys and state refused; no network for the scheduling program; the customers' listeners the customers' program's alone"
+  [ "$owner" = "$([ "$services" = 0 ] || echo 8443)" ] || fail "torngat-controller-tenant listens on ports '$owner': $got"
+  [ "$(awk '$4 ~ /:(8080|8443)$/' <<<"$got" | wc -l)" = "$services" ] || fail "another program has a port of the customers' API: $got"
+  ok "the four programs: their users, no capability, IPC namespaces and writable places of their own, the others' keys and state refused; no network for the scheduling program; the customers' listener the customers' program's alone"
 }
 
 # The formula program (#561), where the extension has it, in each of its two units (UNIT; OTHER, #559):

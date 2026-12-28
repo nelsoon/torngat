@@ -24,7 +24,7 @@ Every request says who makes it, in one of two ways, and the command-line client
 Any other caller is refused with `401 UNAUTHENTICATED`, which always means that nothing was done. A session works in
 one organization alone. So does a service account's key, which can also get a session in
 [another organization](service-accounts.md#use-it-in-your-program) that trusts the account. `torngat version` shows the client's version;
-the server's is shown only with an administrator's key.
+the server's is shown only to those who run the platform.
 `GET /v1/orgs/{org}/whoami` answers who your request is made as (`404 NOT_FOUND` if there is no such organization).
 
 Any request can answer `503 UNAVAILABLE` when the platform cannot answer it in time, after up to 10 seconds; a create may

@@ -44,7 +44,7 @@ impl Env {
     }
 
     /// Makes the freeze `freeze` say `deletes`, as the operator does.
-    async fn say(&self, freeze: &str, deletes: &str) {
+    pub(super) async fn say(&self, freeze: &str, deletes: &str) {
         self.change(freeze, json!({"deletes": deletes})).await;
     }
 

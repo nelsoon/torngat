@@ -210,7 +210,7 @@ async fn a_frozen_customer_signs_in() {
 }
 
 /// Only a provider's token makes a session: not another session, nor nothing, nor a request that asks
-/// for something else; and a key is told that it needs none. Nothing is written.
+/// for something else; nor does an administrator's key. Nothing is written.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_session_makes_no_session() {
     let s = SignedIn::new().await;
@@ -221,12 +221,9 @@ async fn a_session_makes_no_session() {
     assert_eq!(status, 401);
     let (status, _, v) = s.exchange(&session.encode()).await;
     assert_eq!((status.as_u16(), v), (401, nothing));
-    let mut by_key = exchange("");
-    by_key.extensions_mut().insert(testing::admin());
-    let (status, _, v) = s.send(by_key).await;
-    assert_eq!(status, 400, "{v}");
-    let said = v["error"]["message"].as_str().unwrap();
-    assert!(said.contains("needs no session"), "{said}");
+    let (status, _, v) = s.send_by_key(exchange("")).await;
+    let refused = json!("ADMIN_KEY_REFUSED");
+    assert_eq!((status.as_u16(), reason(&v)), (403, &refused));
     for asked in [
         json!({}),
         json!({"grant": "account_key", "client": "cli"}),

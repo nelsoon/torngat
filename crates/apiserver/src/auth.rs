@@ -462,6 +462,12 @@ pub async fn gate(
             return Err(e);
         }
     };
+    // Before its route, and before it is sent on to the leader: there is none for it here.
+    let is_customers = gate.tokens.is_some();
+    if is_customers && matches!(caller.principal, Principal::AdminKey { .. }) {
+        drain(req.into_body());
+        return Err(ApiError::AdminKeyRefused);
+    }
     let held = if admitted.place == Place::Here && routes::takes_a_place(admitted.route) {
         // One that names no listener has no part in what is kept for the loopback one.
         let from = req.extensions().get::<Listener>().copied();

@@ -1069,13 +1069,11 @@ fn a_void_controller_runs_no_store_and_no_api() {
     std::fs::write(common::ctl(d).join("recover.json"), void.to_string()).unwrap();
 
     let addr = || free().to_string();
-    let (api, control, join, api_tls) = (common::Apis::free(), addr(), addr(), addr());
+    let (api, control, join) = (common::Apis::free(), addr(), addr());
     let mut child = Command::new(env!("CARGO_BIN_EXE_torngatd"))
         .args([
             "run",
             "--controller-child",
-            "--api",
-            &api.customers,
             "--platform-api",
             &api.operators,
             "--control",
@@ -1083,7 +1081,7 @@ fn a_void_controller_runs_no_store_and_no_api() {
             "--join",
             &join,
         ])
-        .args(["--api-tls", &api_tls])
+        .args(["--api-tls", &api.customers])
         .arg("--data")
         .arg(d)
         .stderr(Stdio::piped())
@@ -1097,7 +1095,7 @@ fn a_void_controller_runs_no_store_and_no_api() {
     }
     std::thread::sleep(Duration::from_secs(2));
     assert!(child.try_wait().unwrap().is_none(), "torngatd run ended");
-    for a in [&api.customers, &api.operators, &api_tls, &join] {
+    for a in [&api.customers, &api.operators, &join] {
         assert!(TcpStream::connect(a).is_err(), "{a} listens");
     }
     let store = torngat_store::lock(&common::ctl(d).join("store"));
@@ -1920,13 +1918,11 @@ impl Running {
     /// `torngatd run` on `data`, once `GET /v1/version` answers 200 with [`KEY`] (60 s at most).
     fn start(data: &Path) -> Self {
         let addr = || free().to_string();
-        let (api, control, join, api_tls) = (common::Apis::free(), addr(), addr(), addr());
+        let (api, control, join) = (common::Apis::free(), addr(), addr());
         let mut child = Command::new(env!("CARGO_BIN_EXE_torngatd"))
             .args([
                 "run",
                 "--controller-child",
-                "--api",
-                &api.customers,
                 "--platform-api",
                 &api.operators,
                 "--control",
@@ -1934,7 +1930,7 @@ impl Running {
                 "--join",
                 &join,
             ])
-            .args(["--api-tls", &api_tls])
+            .args(["--api-tls", &api.customers])
             .arg("--data")
             .arg(data)
             .stderr(Stdio::piped())
@@ -1955,9 +1951,9 @@ impl Running {
         let request = "GET /v1/version HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
         let mut r = r;
         loop {
-            if let Ok(tcp) = TcpStream::connect(&r.api.customers) {
+            if let Ok(tcp) = TcpStream::connect(&r.api.operators) {
                 let _ = tcp.set_read_timeout(Some(Duration::from_secs(1)));
-                let name = torngat_pki::API_NAME;
+                let name = torngat_pki::PLATFORM_NAME;
                 if common::over(tcp, name, &r.ca_pem, Some(&KEY.0), request.as_bytes())
                     .is_ok_and(|b| b.starts_with(b"HTTP/1.1 200 "))
                     && r.api.up()
@@ -1988,9 +1984,9 @@ impl Running {
 /// endpoint's address.
 fn run_logged(data: &Path) -> (std::process::Child, Arc<std::sync::Mutex<String>>, String) {
     let addr = || free().to_string();
-    let (api, control, join, api_tls) = (common::Apis::free(), addr(), addr(), addr());
+    let (api, control, join) = (common::Apis::free(), addr(), addr());
     let mut child = Command::new(env!("CARGO_BIN_EXE_torngatd"))
-        .args(["run", "--controller-child", "--api", &api.customers])
+        .args(["run", "--controller-child"])
         .args(["--platform-api", &api.operators])
         .args([
             "--control",
@@ -1998,7 +1994,7 @@ fn run_logged(data: &Path) -> (std::process::Child, Arc<std::sync::Mutex<String>
             "--join",
             &join,
             "--api-tls",
-            &api_tls,
+            &api.customers,
         ])
         .arg("--data")
         .arg(data)

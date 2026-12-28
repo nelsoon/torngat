@@ -14,7 +14,7 @@ install -m 0755 target/release/torngat /usr/local/bin/torngat
 
 ## Connect
 
-The API is served with TLS only ([the API](install.md#the-api)). The client proves the administrator's key in the
+The API is served with TLS only ([the API](install.md#the-api)). For what runs the platform, the client proves the administrator's key in the
 handshake, from its key file (`~/.config/torngat/admin.pem` by default, made by `torngat admin-key new`, see
 [Administrator keys](#administrator-keys)). No node holds that key: use the client on the machine that has the file.
 It uses the controller's network listeners: port 8443 for the customers' API and, for what runs the platform (nodes,
@@ -43,12 +43,12 @@ openssl x509 -in ~/.config/torngat/ca.pem -outform DER | sha256sum
 # Compare: it must be the CA: sha256:... line that torngatd init printed. If it differs, stop.
 ```
 
-An SSH tunnel to the controller's loopback listeners
-(`ssh -N -L 8080:127.0.0.1:8080 -L 8081:127.0.0.1:8081 root@<controller>`) works too, with the default `--api` and the same CA file. With several controllers, a tunnel works to the controller that leads
-only: any other one sends the client on to the leader's network address, port 8443 or 8444, which the tunnel does not carry.
-`torngat member list` shows which one leads (`leader` in the `RAFT` column); after a change of leader, open the
-tunnel again to the new one. `torngat` run on a controller that does not lead, with the default `--api`, follows
-that redirect itself, so it works when that machine reaches the leader's ports 8443 and 8444.
+An SSH tunnel to the controller's loopback listener of the operators' API
+(`ssh -N -L 8081:127.0.0.1:8081 root@<controller>`) works too, with the default `--api` and the same CA file. With several controllers,
+a tunnel works to the controller that leads only: any other one sends the client on to the leader's network address, port 8444, which
+the tunnel does not carry. `torngat member list` shows which one leads (`leader` in the `RAFT` column); after a change of leader, open
+the tunnel again to the new one. `torngat` run on a controller that does not lead, with the default `--api`, follows that redirect
+itself, so it works when that machine reaches the leader's port 8444. The customers' API has no loopback listener.
 
 The SHA-256 that the command prints must equal the `CA: sha256:...` line that `torngatd init` printed, which you
 kept when you set the cluster up. If it differs, stop: do not use the file, and find out why. Take the reference
@@ -57,8 +57,8 @@ whoever could change the file on the way could change that answer too. The file 
 (the client refuses a file with two). The client trusts it and nothing else: no system certificate, and there is
 no option to skip the check.
 
-- `--api URL` (`TORNGAT_API`): the customers' API, `https://HOST:PORT`, default `https://127.0.0.1:8080` (the controller's loopback
-  listener). Any address: the server must present the API's certificate from the cluster's CA (issued for the name
+- `--api URL` (`TORNGAT_API`): the customers' API, `https://HOST:PORT`, default `https://127.0.0.1:8443` (a
+  controller itself, where its listener is on every address). An administrator's key does nothing there: see `--key-file`. Any address: the server must present the API's certificate from the cluster's CA (issued for the name
   `api.torngat`, whatever address you use); the certificate of a node or of the controller's other endpoints is
   refused. `http://` is refused: the API has no plain HTTP. With several controllers, give each one's address,
   comma-separated or with `--api` again (`TORNGAT_API=https://10.0.0.1:8443,https://10.0.0.2:8443`): the client
@@ -73,7 +73,7 @@ no option to skip the check.
   with the server's message: run it again a little later. The `429` of an address held back after refused requests
   has no `Retry-After`: the client does not wait for it. Any other
   answer is the answer, a `503` to a change included: that change may have been made (see below).
-  Any controller sends the request on to the one that leads; the client follows at most 3 such redirects, only to
+  With an administrator's key, any controller sends the request on to the one that leads; the client follows at most 3 such redirects, only to
   `https://` at an IP address (never to a name) where the API's certificate checks as above, proves your key there
   again, and sends the request there (its body too). Your machine must reach ports 8443 and 8444 of every controller: if the
   one that leads cannot be reached, the error names its address. After 3 redirects, when no address is left, the
@@ -90,11 +90,14 @@ no option to skip the check.
   readable by root only). If it cannot be read, or the server cannot be verified against it,
   the client stops before it sends any request.
 - `--key-file PATH` (`TORNGAT_KEY_FILE`): the key file (its certificate, then its key, PEM) of an administrator or of a
-  [service account](../user/service-accounts.md), default `~/.config/torngat/admin.pem`. The key is never taken on the command line, never printed, and never sent: the
+  [service account](../user/service-accounts.md), default `~/.config/torngat/admin.pem`. The file at the default place is for the operators' API
+  alone: for what is in a customer's organization the client takes the one session there is, or stops before it sends anything. A file
+  that you name is used on both, and an administrator's key is refused by the customers' API (`403`,
+  [what you cannot do there](organizations.md#what-you-cannot-do-in-a-customers-organization)). The key is never taken on the command line, never printed, and never sent: the
   client proves it in the TLS handshake. See [Administrator keys](#administrator-keys).
-- `--session NAME` (`TORNGAT_SESSION`): act with a [session](../user/sign-in.md), a person's sign-in or a service account's visit to another
-  organization, not with a key file alone. Without it, the key file is used if there is one (given, or at its default place), else the one
-  session there is. Of a session and a key file both given, an option goes before a variable; both as options, or both as
+- `--session NAME` (`TORNGAT_SESSION`): act as the person of a [session](../user/sign-in.md), not with a
+  key file. Without it, the key file that you name is used; else, for the operators' API, the one at its default place, if it is there; else
+  the one session there is. Of a session and a key file both given, an option goes before a variable; both as options, or both as
   variables, are refused. `torngat login` makes one, and `torngat login --emergency` one of the organization's [emergency account](../user/sign-in.md#the-emergency-account), which is used
   without `--session` only when there is no other. A session keeps the API's addresses and the CA certificate it was made with: they are used when neither
   `--api` nor `TORNGAT_API`, or neither `--ca-file` nor `TORNGAT_CA_FILE`, is given. `torngat whoami` says who the API takes you for (with a key, give
@@ -602,11 +605,11 @@ torngat provider delete acme/corp
 - `torngat provider web-secret set ORG/PROVIDER [--secret-file PATH] [--etag ETAG]` gives that client's secret, on standard input or in a file, and
   `web-secret remove ORG/PROVIDER` takes it away ([the secret of a web client](identity-providers.md#the-secret-of-a-web-client)).
 - `--provider-ca FILE` is the certificate of the provider; `--ca-file` is always that of the cluster.
-- `disable` never has to wait; a [deny rule](identity-providers.md#when-something-is-wrong) can refuse it to an `admin` of the organization, never to an administrator's key. `enable`, `create`, `delete`, and `update` with `--new-keys`, `--provider-ca` or
+- `disable` never has to wait; a [deny rule](identity-providers.md#when-something-is-wrong) can refuse it to an `admin` of the organization, never to its [emergency account](organizations.md#its-emergency-account). `enable`, `create`, `delete`, and `update` with `--new-keys`, `--provider-ca` or
   `--no-provider-ca`, can answer that it is too soon, with the seconds to wait (after about 2 seconds: the
   client tries once more first, as for any `429` with `Retry-After`).
 - `disable --acknowledge-lock-out` disables the provider that you signed in with, which locks you out. Without it you are refused that;
-  an administrator's key is not asked.
+  the emergency account is not asked.
 - When `disable` fails, its message says whether the provider **is NOT stopped** or is not known to be. See
   [when something is wrong](identity-providers.md#when-something-is-wrong).
 - `enable` is refused when someone else changed the provider at the same moment: look at it, then run it again.
@@ -682,7 +685,7 @@ torngat deny-rule delete acme/no-changes
   the rule back.
 - `create` warns when an exception is a group of a provider marked with `--groups-are-names true`.
 - `list` warns when a rule is `unreadable`, with the commands that delete the first five, and when there are more than 32.
-- No rule holds an administrator's key back.
+- No rule holds the organization's [emergency account](organizations.md#its-emergency-account) back.
 
 See [deny rules](../user/access.md#deny-rules-what-nobody-may-do-whatever-their-roles).
 
@@ -711,7 +714,7 @@ torngat custom-limit delete-all acme [--confirm acme]
   [troubleshooting](troubleshooting.md).
 - `delete-all` works only when the limits cannot be read, and asks you to type the organization's name. After an update of the
   platform, or a return to the version before, look first whether the other version reads them.
-- The limits hold for the administrator's key too.
+- The limits hold for the organization's emergency account too.
 
 See [limits with a formula](../user/projects.md#limits-with-a-formula).
 
@@ -736,7 +739,7 @@ torngat tag detach --all --project acme/web
   places that the refusal names, `tag detach --key-uid UID` there, `tag key delete`.
 - `detach --all` takes all the tags of the organization or the project off, also when they cannot be read. With `--org` it
   takes the organization's own, not those of its projects. It needs the organization's emergency
-  account or an administrator's key, and asks for the name of the
+  account (in `system`, an administrator's key), and asks for the name of the
   organization or the project; `--confirm` gives it without a terminal. Give `--org` or `--project` on the command line: the
   project of `TORNGAT_PROJECT` is not taken for it. Attach the tags again after.
 
@@ -982,9 +985,8 @@ only, with a note on standard error (and `"server": null` with `-o json`). With 
 version is that of the first controller that answers (every controller answers it itself, without sending the client
 to the leader, unless it cannot reach the leader or knows no leader, as during an election: it then answers `503`
 and the client tries the next address): give one address to see the version of a given controller. The server's version comes from
-`GET /v1/version` (`{"version": "...", "name": "..."}`), which needs an administrator's key like every other route: to
-see the server's version, `torngat version` needs a key file (`--key-file`, or the default one) that the cluster
-takes.
+`GET /v1/version` (`{"version": "...", "name": "..."}`) of the operators' API, which needs an administrator's key like every other route
+there: to see the server's version, `torngat version` needs a key file (`--key-file`, or the default one) that the cluster takes.
 See [Which version runs](changes.md#which-version-runs).
 
 ## Anything else

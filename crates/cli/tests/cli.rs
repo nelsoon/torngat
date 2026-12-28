@@ -2745,14 +2745,14 @@ async fn what_the_provider_command_refuses_is_not_sent() {
     e.store.shutdown().await.unwrap();
 }
 
-/// With no option, the client is set up for the controller itself: its loopback listener, over
+/// With no option, the client is set up for the controller itself: at its loopback address, over
 /// TLS, verified against the node's own copy of the cluster CA.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_defaults_are_the_controllers_own_listener_and_ca() {
     let e = Env::new().await;
     let o = e.ok(&["--help"]).await;
     for default in [
-        "[default: https://127.0.0.1:8080]",
+        "[default: https://127.0.0.1:8443]",
         "~/.config/torngat/ca.pem if it exists",
         "/var/lib/torngat/identity/ca.pem",
     ] {
@@ -2842,10 +2842,10 @@ async fn version_of_client_and_server() {
     }
 }
 
-/// #571: a standby controller has no customers' API: its version is the operators'. An answer of
-/// the customers' side, a refusal too, is the answer: the operators' is not asked then.
+/// The version is the operators' API's, where every controller answers an administrator's key, a standby one
+/// too (#571): the customers' is not asked, which refuses that key (Q839).
 #[tokio::test(flavor = "multi_thread")]
-async fn the_version_is_the_operators_when_the_customers_api_does_not_answer() {
+async fn the_version_is_the_operators() {
     use torngat_api::version::{NAME, VERSION};
     let e = Env::new().await;
     let gone = nowhere().await;
@@ -2862,14 +2862,13 @@ async fn the_version_is_the_operators_when_the_customers_api_does_not_answer() {
     let (server, said) = version([&gone, &e.api]).await;
     assert_eq!(server, json!({"version": VERSION, "name": NAME}), "{said}");
     let (server, said) = version([&refusing, &e.api]).await;
+    assert_eq!(server, json!({"version": VERSION, "name": NAME}), "{said}");
+    let (server, said) = version([&e.api, &refusing]).await;
     assert_eq!(server, json!(null));
     assert!(said.contains("UNAUTHENTICATED"), "{said}");
-    let other = nowhere().await;
-    let (server, said) = version([&gone, &other]).await;
+    let (server, said) = version([&e.api, &gone]).await;
     assert_eq!(server, json!(null));
-    for url in [&gone, &other] {
-        assert!(said.contains(url.trim_start_matches("https://")), "{said}");
-    }
+    assert!(said.contains(gone.trim_start_matches("https://")), "{said}");
 }
 
 /// #553: what is asked of the platform's own organization goes to `--platform-api`, and nothing of

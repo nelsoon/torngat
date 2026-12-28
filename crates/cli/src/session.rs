@@ -1613,9 +1613,18 @@ pub(crate) fn of_the_emergency_account(cli: &Cli, organization: &Name) -> Result
     Ok(Place::new(config_file("sessions")?, name))
 }
 
-/// The session to act with: the one named, else none if there is a key file, else the only one. Of
-/// a session and a key file both given, the option goes before the variable.
-pub(crate) fn chosen(cli: &Cli) -> Result<Option<Place>, String> {
+/// Who acts.
+pub(crate) enum Chosen {
+    Session(Place),
+    /// Whose key is in the file given, or in the one of the default place, which is not there.
+    KeyFile,
+    /// The one of the default place: for the operators' API.
+    AdministratorKey,
+}
+
+/// Who acts: the session or the key file given, of both the one of the option before the one of the
+/// variable; else the administrator's key of the default place, else the only session.
+pub(crate) fn chosen(cli: &Cli) -> Result<Chosen, String> {
     let key = match (&cli.session, &cli.key_file) {
         (Some(_), Some(_)) => match (cli.session_option, cli.key_option) {
             (true, true) => return Err("give --session or --key-file, not both".into()),
@@ -1628,9 +1637,23 @@ pub(crate) fn chosen(cli: &Cli) -> Result<Option<Place>, String> {
         },
         (Some(_), None) => false,
         (None, Some(_)) => true,
-        (None, None) => config_file("admin.pem")?.exists(),
+        (None, None) if config_file("admin.pem")?.exists() => return Ok(Chosen::AdministratorKey),
+        (None, None) => false,
     };
-    if key { Ok(None) } else { named_or_only(cli) }
+    if key {
+        return Ok(Chosen::KeyFile);
+    }
+    Ok(named_or_only(cli)?.map_or(Chosen::KeyFile, Chosen::Session))
+}
+
+/// The session that asks the customers' API beside an administrator's key.
+pub(crate) fn the_only() -> Result<Place, String> {
+    only(config_file("sessions")?)?.ok_or_else(|| {
+        "an administrator's key does nothing in a customer's organization, and there is no session: \
+         sign in with `torngat login`, or give a service account's key with --key-file. Nothing was \
+         sent"
+            .into()
+    })
 }
 
 fn named_or_only(cli: &Cli) -> Result<Option<Place>, String> {
@@ -1672,40 +1695,15 @@ pub(crate) struct VisitArgs {
     reference: Option<AccountReference>,
 }
 
-/// `torngat visit`: a session at another organization for the one chosen, which is at the person's own, or
-/// for the service account whose key is chosen.
-pub(crate) async fn visit(c: &Client, cli: &Cli, a: &VisitArgs) -> Result<(), String> {
-    const NOT_BY_SESSION: &str = "--from, --account and --reference are for the key of a service \
-                                  account (--key-file), not for a session";
-    const BY_WHAT: &str = "this needs your session (--session), or with the key of a service \
-                           account --from, --account and --reference";
-    let to = &a.organization;
-    let name = a.name.as_ref().unwrap_or(to).clone();
-    let place = Place::new(config_file("sessions")?, name);
-    let by = (&a.from, &a.account, &a.reference);
-    let (told, with) = match (c.session(), by) {
-        (Some(home), (None, None, None)) => {
-            let told = place.keep_visit(c, home, to).await?;
-            (told, format!("the session {}", home.name))
-        }
-        (None, (Some(from), Some(account), Some(reference))) => {
-            let file = std::path::absolute(key_file(cli)?.path());
-            let by = ByKey {
-                key_file: file.map_err(|e| format!("cannot tell where the key file is: {e}"))?,
-                key: c.key().ok_or(BY_WHAT)?.to_owned(),
-                organization: from.clone(),
-                act_as: ActAs {
-                    account: account.clone(),
-                    reference: reference.clone(),
-                },
-            };
-            let told = place.keep_visit_by_key(c, by, to).await?;
-            (told, "the key file, which stays where it is".into())
-        }
-        (Some(_), _) => return Err(NOT_BY_SESSION.into()),
-        (None, _) => return Err(BY_WHAT.into()),
-    };
-    let Told { subject, until, .. } = told;
+/// `torngat visit`: a session at another organization for the one chosen, which is at the person's own.
+pub(crate) async fn visit(c: &Client, a: &VisitArgs) -> Result<(), String> {
+    let c = c.customer()?;
+    let home = c
+        .session()
+        .ok_or("this needs your session (--session): a key reaches no other organization")?;
+    let (to, name) = (&a.organization, a.name.as_ref());
+    let place = Place::new(home.dir.clone(), name.unwrap_or(to).clone());
+    let Told { subject, until, .. } = place.keep_visit(c, home, to).await?;
     let text = format!(
         "at {to} as {subject}, session {}, until {until}, then renewed with {with}\n",
         place.name
@@ -1715,6 +1713,9 @@ pub(crate) async fn visit(c: &Client, cli: &Cli, a: &VisitArgs) -> Result<(), St
 }
 
 pub(crate) async fn whoami(c: &Client, organization: Option<&Name>) -> Result<(), String> {
+    let is_operators =
+        organization.is_some_and(|o| torngat_api::tenancy::is_on_operators_side(o.as_str()));
+    let c = if is_operators { c } else { c.customer()? };
     let path = match (organization, c.session()) {
         (Some(organization), _) => whoami_path(organization),
         (None, Some(session)) => whoami_path(&session.read()?.organization),

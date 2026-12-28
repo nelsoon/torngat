@@ -575,8 +575,9 @@ fn login_file(
     };
     let issuer = spec["issuer"].as_str().unwrap_or_default().to_owned();
     let provider = (issuer, client, texts("scopes"));
+    let customer = c.customer()?;
     let file = LoginFile::new(
-        (c.addresses(), c.ca().cluster()),
+        (customer.addresses(), customer.ca().cluster()),
         org.clone(),
         provider,
         redirect,

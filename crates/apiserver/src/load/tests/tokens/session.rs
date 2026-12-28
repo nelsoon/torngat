@@ -464,7 +464,8 @@ fn a_create_names_what_it_makes_in_one_parameter() {
     assert!(with >= 15, "{with}");
 }
 
-/// The caller's own session as it is shown, without anything secret; a key has none.
+/// The caller's own session as it is shown, without anything secret; an administrator's key is
+/// refused there as anywhere.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_session_is_shown_to_its_holder_alone() {
     let s = SignedIn::new().await;
@@ -486,12 +487,10 @@ async fn a_session_is_shown_to_its_holder_alone() {
     ];
     assert_eq!(fields, want);
     for method in ["GET", "DELETE"] {
-        let mut by_key = request(method, CURRENT, "", json!(null));
-        by_key.extensions_mut().insert(testing::admin());
-        let (status, _, v) = s.send(by_key).await;
-        assert_eq!(status, 400, "{v}");
-        let said = v["error"]["message"].as_str().unwrap();
-        assert!(said.contains("has no session"), "{said}");
+        let by_key = s.send_by_key(request(method, CURRENT, "", json!(null)));
+        let (status, _, v) = by_key.await;
+        let refused = json!("ADMIN_KEY_REFUSED");
+        assert_eq!((status.as_u16(), reason(&v)), (403, &refused));
     }
     s.end().await;
 }

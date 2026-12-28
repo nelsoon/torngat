@@ -702,7 +702,6 @@ fn an_operation_says_what_it_is_called_with() {
     let key = json!({"adminKey": []});
     let session = json!({"session": []});
     for (call, want) in [
-        ("GET /v1/version", json!([key])),
         ("GET /v1/orgs/{org}/whoami", json!([key, session])),
         (
             "GET /v1/orgs/{org}/projects/{project}/volumes",
@@ -732,7 +731,7 @@ fn an_operation_says_what_it_is_called_with() {
         assert_eq!(told(call), want, "{call}");
     }
     for (call, o) in operations(&of(Side::Platform)) {
-        if call.contains(" /v1/platform/") {
+        if !call.contains(" /v1/orgs/") {
             assert_eq!(o["security"], json!([key]), "{call}");
         }
     }

@@ -116,13 +116,11 @@ fn run_as(data: &Path, key: &str) -> Running {
     // fails and is started again every 2 s on the same ports, and the API never comes up.
     // The API's network listener cannot be turned off: on a free port, not 8443.
     let free = || common::free().to_string();
-    let (api, control, join, api_tls) = (common::Apis::free(), free(), free(), free());
+    let (api, control, join) = (common::Apis::free(), free(), free());
     let mut child = Command::new(env!("CARGO_BIN_EXE_torngatd"))
         .args([
             "run",
             "--controller-child",
-            "--api",
-            &api.customers,
             "--platform-api",
             &api.operators,
             "--control",
@@ -130,7 +128,7 @@ fn run_as(data: &Path, key: &str) -> Running {
             "--join",
             &join,
         ])
-        .args(["--api-tls", &api_tls])
+        .args(["--api-tls", &api.customers])
         .arg("--data")
         .arg(data)
         .stderr(Stdio::piped())
@@ -178,7 +176,7 @@ fn run_as(data: &Path, key: &str) -> Running {
     } else {
         "(its standard error not closed yet)".to_owned()
     };
-    let api = &r.api.customers;
+    let api = &r.api.operators;
     assert!(
         exited.is_some(),
         "the API never came up, on API {api}:\n{said}"
@@ -188,15 +186,15 @@ fn run_as(data: &Path, key: &str) -> Running {
 
 impl Running {
     /// Whether `GET /v1/version` with our key is answered 200 by a server our CA vouches for, and
-    /// the operators' side accepts.
+    /// the customers' side accepts.
     fn version_ok(&self) -> bool {
-        let Ok(tcp) = TcpStream::connect(&self.api.customers) else {
+        let Ok(tcp) = TcpStream::connect(&self.api.operators) else {
             return false;
         };
         // A server that accepts and never answers (not ours) holds no attempt for long.
         let _ = tcp.set_read_timeout(Some(Duration::from_secs(1)));
         let request = "GET /v1/version HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
-        let name = torngat_pki::API_NAME;
+        let name = torngat_pki::PLATFORM_NAME;
         common::over(tcp, name, &self.ca_pem, Some(&self.key), request.as_bytes())
             .is_ok_and(|b| b.starts_with(b"HTTP/1.1 200 "))
             && self.api.up()

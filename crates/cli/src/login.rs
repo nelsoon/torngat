@@ -269,7 +269,8 @@ pub(crate) async fn login(cli: &Cli, a: &LoginArgs) -> Result<(), String> {
             "note: the session ends at that time: the provider gave nothing to renew it with. {ask}"
         );
     }
-    note_a_key_file(cli, name)
+    note_a_key_file(cli, name);
+    Ok(())
 }
 
 impl LoginArgs {
@@ -282,11 +283,10 @@ impl LoginArgs {
 }
 
 /// Says that the new session `name` is not what the next command takes, if it is not.
-fn note_a_key_file(cli: &Cli, name: &Name) -> Result<(), String> {
-    if cli.key_file.is_some() || config_file("admin.pem")?.exists() {
-        eprintln!("note: there is a key file, which is used first: give --session {name}");
+fn note_a_key_file(cli: &Cli, name: &Name) {
+    if cli.key_file.is_some() {
+        eprintln!("note: a key file is given, which is used first: give --session {name}");
     }
-    Ok(())
 }
 
 /// Refuses the platform's own organization, which the operators' API serves and has no sign-in yet

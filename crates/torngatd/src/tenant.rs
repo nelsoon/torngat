@@ -3,18 +3,18 @@
 //! and tokens holds no link to a node, no operation of an administrator and no key but its own
 //! server's.
 //!
-//! On a controller it has the customers' two listeners, under `api.torngat`; its own handle at the
+//! On a controller it has the customers' listener, under `api.torngat`; its own handle at the
 //! controller program ([`Caller::Tenant`], under the customers' lists); the uploads of projects'
 //! images, with their clean-up, given to the serving program on a socket this program binds
 //! ([`torngat_seam::channel::uploads`], [`bind_uploads`]), which nodes read them through. A console
 //! it asks of the serving program, which holds the nodes' links ([`Consoles::by_channel`]). Its wipe
 //! is [`crate::serve_wipe::wipe_tenant`].
 //!
-//! Its network listeners alone take the credentials of organizations: people's sessions, a provider's
-//! token for one, and service accounts' keys; the one for browsers ([`browsers`]), which is there with a
-//! web interface alone, a session in its cookie and nothing else of them. It fetches the keys of organizations' identity providers
-//! itself, from public addresses alone ([`ProviderKeys`]). The one on loopback takes administrators'
-//! keys, as the operators' do.
+//! It takes the credentials of organizations: people's sessions, a provider's token for one, and service
+//! accounts' keys; the listener for browsers ([`browsers`]), which is there with a web interface alone, a
+//! session in its cookie and nothing else of them. An administrator's key is refused on both (#552, Q839):
+//! there is no listener here for it, and none on loopback. It fetches the keys of organizations' identity
+//! providers itself, from public addresses alone ([`ProviderKeys`]).
 //!
 //! It lives as long as one run of its controller program, as the serving program does: until that
 //! one answered its first `Describe` it opens nothing else, and it waits for good on a member without
@@ -29,9 +29,8 @@ use std::time::Duration;
 
 use tokio::task::JoinSet;
 use torngat_apiserver::places::Places;
-use torngat_apiserver::routes::Side;
 use torngat_apiserver::web::WebInterface;
-use torngat_apiserver::{AppState, Consoles, Customers, CustomersApi, Formulas, Listener, SignIns};
+use torngat_apiserver::{AppState, Consoles, Customers, CustomersApi, Formulas, SignIns};
 use torngat_controller::uploads::{UPLOADS_EVERY, run_for_projects};
 use torngat_controller::{CertSlot, Stop};
 use torngat_members::leader::{
@@ -69,8 +68,8 @@ const FORMULAS: [&str; 2] = [
     "/run/torngat-formulas-conditions/s",
 ];
 
-/// The flags of its listeners.
-pub(crate) const FLAGS: [&str; 2] = ["--api", "--api-tls"];
+/// The flag of its listener for programs.
+pub(crate) const FLAG: &str = "--api-tls";
 
 /// How often it says that it waits for its controller program: for good on a member that does not
 /// run the controller's services.
@@ -80,8 +79,7 @@ const WAIT_SAID_EVERY: Duration = Duration::from_secs(60 * 60);
 pub(crate) struct Args {
     /// Its state directory.
     pub data: PathBuf,
-    /// The customers' API's two listeners: on loopback and on the network.
-    pub api: SocketAddr,
+    /// The customers' API's listener for programs, on the network.
     pub api_tls: SocketAddr,
     /// Its listener for browsers.
     pub api_browsers: SocketAddr,
@@ -161,7 +159,7 @@ async fn start(a: Args, web: Option<Web>) -> Res<Running> {
         .connect(TENANT, Caller::Tenant, WAIT_SAID_EVERY)
         .await?;
     let running = services(&a, web, client).await?;
-    tracing::info!(api = %a.api, api_tls = %a.api_tls,
+    tracing::info!(api_tls = %a.api_tls,
         "torngatd customers' program: connected, serving customers");
     Ok(running)
 }
@@ -206,7 +204,7 @@ async fn services(a: &Args, web: Option<Web>, client: Client) -> Res<Running> {
     let keys = a.provider_keys();
     let (web, certificate) = web.unzip();
     let customers = CustomersApi::new(state.clone(), SignIns { keys, web });
-    let api = api_listeners((a.api, a.api_tls), &customers, &slot, &state, &stopped)?;
+    let api = network_listener(a.api_tls, &customers, &slot, &state, &stopped)?;
 
     let mut listeners = JoinSet::new();
     let mut tasks = JoinSet::new();
@@ -269,21 +267,18 @@ async fn follow(client: Client, current: Current) -> String {
     "following the leader stopped".into()
 }
 
-/// The customers' API's two listeners, opened now at `loopback` and `network`, presenting `slot`,
-/// and the router of `state` served on both once the future it gives runs: an error when one of
-/// them ends, `Ok` after `stop`, once the requests under way are answered or `STOP_GRACE` later.
-fn api_listeners(
-    (loopback, network): (SocketAddr, SocketAddr),
+/// The customers' API's listener for programs, opened now at `at`, presenting `slot`, and served once the
+/// future it gives runs: an error when it ends, `Ok` after `stop`, once the requests under way are
+/// answered or `STOP_GRACE` later.
+fn network_listener(
+    at: SocketAddr,
     customers: &CustomersApi,
     slot: &Arc<CertSlot>,
     state: &AppState,
     stop: &Stop,
 ) -> Res<impl Future<Output = Result<(), String>> + Send + 'static> {
-    let open = |addr, serves| api_listener(addr, serves, slot.clone(), state.clone(), stop.clone());
-    let by_admin_key = Serves::AdministratorKeys(Side::Tenant, Listener::Loopback);
-    let local = open(loopback, by_admin_key)?;
-    let network = open(network, Serves::Customers(customers.clone()))?;
-    Ok(async move { tokio::try_join!(local, network).map(drop) })
+    let serves = Serves::Customers(customers.clone());
+    api_listener(at, serves, slot.clone(), state.clone(), stop.clone())
 }
 
 #[cfg(test)]

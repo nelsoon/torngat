@@ -40,13 +40,11 @@ fn run(data: &Path) -> Running {
     // Kept bound for this program (#139: a port picked and let go was taken by another test's
     // daemon, whose API answered with another CA, or by nothing once the daemon gave up on it).
     let free = || common::free().to_string();
-    let (api, control, join, api_tls) = (common::Apis::free(), free(), free(), free());
+    let (api, control, join) = (common::Apis::free(), free(), free());
     let child = Command::new(env!("CARGO_BIN_EXE_torngatd"))
         .args([
             "run",
             "--controller-child",
-            "--api",
-            &api.customers,
             "--platform-api",
             &api.operators,
             "--control",
@@ -54,7 +52,7 @@ fn run(data: &Path) -> Running {
             "--join",
             &join,
         ])
-        .args(["--api-tls", &api_tls])
+        .args(["--api-tls", &api.customers])
         .arg("--data")
         .arg(data)
         .stderr(Stdio::null())

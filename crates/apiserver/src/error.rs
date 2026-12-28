@@ -358,7 +358,15 @@ pub enum ApiError {
     /// The change is an administrator key's alone, and its caller is somebody else.
     #[error("only an administrator key can make this change")]
     AdminKeyOnly,
-    /// The same, in an organization that can repair it itself: its emergency account may too.
+    /// The customers' API takes an administrator's key for nothing (owner's decision Q839), whatever is
+    /// asked: nothing was looked at but the key.
+    #[error(
+        "an administrator's key does nothing on the customers' API: what is the platform's, and the \
+         organization system, is on the operators' (port 8444). In a customer's organization, its \
+         people, its service accounts and its emergency account do what is to be done"
+    )]
+    AdminKeyRefused,
+    /// As [`ApiError::AdminKeyOnly`], in an organization that can repair it itself: its emergency account may too.
     #[error(
         "only the organization's emergency account or an administrator key can make this change"
     )]
@@ -517,6 +525,7 @@ kinds! {
     KeyRecorded: CONFLICT AlreadyExists false,
     WouldLockOut: CONFLICT WouldLockOut false,
     AdminKeyOnly: FORBIDDEN PermissionDenied false,
+    AdminKeyRefused: FORBIDDEN PermissionDenied false,
     KeyOrEmergencyOnly: FORBIDDEN PermissionDenied false,
     PermissionUnchecked: SERVICE_UNAVAILABLE Unavailable true,
     PermissionUnread: SERVICE_UNAVAILABLE Unavailable true,
@@ -598,7 +607,8 @@ impl ApiError {
     /// The one entry of the AIP-193 `details`: which bound on the requests served at once
     /// ([`crate::places`]) refused the request, or why the caller's token was, as the `reason` of an
     /// `ErrorInfo`, or which role binding gives the same, which key of the account it is already,
-    /// or that the limits cannot be read, or that a condition has no answer; or `FROZEN`
+    /// or that the limits cannot be read, that a condition has no answer, or that the key is an
+    /// administrator's; or `FROZEN`
     /// as that, with what is frozen, the freeze's id, its level and the operator's reason; or the
     /// permission it lacks and the roles that would do ([`torngat_api::iam::PermissionDenied`]); or the
     /// limits it goes over ([`torngat_api::constraints::ConstraintViolated`]), or those without an answer.
@@ -625,6 +635,7 @@ impl ApiError {
                 ("ROLE_ALREADY_GIVEN", id.collect())
             }
             ApiError::DeniedAfter(e) => return e.denied.detail(),
+            ApiError::AdminKeyRefused => ("ADMIN_KEY_REFUSED", none),
             ApiError::DenyRulesUnreadable => ("DENY_RULES_UNREADABLE", none),
             ApiError::ConditionUnanswered => ("CONDITION_UNANSWERED", none),
             ApiError::LimitsUnreadable(_) => ("LIMITS_UNREADABLE", none),
@@ -1111,6 +1122,10 @@ mod tests {
                 r#"{"error":{"code":403,"message":"only an administrator key can make this change","status":"PERMISSION_DENIED"}}"#,
             ),
             (
+                ApiError::AdminKeyRefused,
+                r#"{"error":{"code":403,"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","domain":"api.torngat","metadata":{},"reason":"ADMIN_KEY_REFUSED"}],"message":"an administrator's key does nothing on the customers' API: what is the platform's, and the organization system, is on the operators' (port 8444). In a customer's organization, its people, its service accounts and its emergency account do what is to be done","status":"PERMISSION_DENIED"}}"#,
+            ),
+            (
                 ApiError::KeyOrEmergencyOnly,
                 r#"{"error":{"code":403,"message":"only the organization's emergency account or an administrator key can make this change","status":"PERMISSION_DENIED"}}"#,
             ),
@@ -1247,7 +1262,7 @@ mod tests {
                 "NotCleared",
             ]
         );
-        assert_eq!(ApiError::kinds().len(), 63);
+        assert_eq!(ApiError::kinds().len(), 64);
     }
 
     /// What an open console waits for: a store that does not answer, in each form that a check of a

@@ -724,7 +724,7 @@ What happens then, by itself, within seconds once the node is connected:
    store, then every change. Its membership is `learner`, then `ready` once it has caught up.
 
 The standby keeps its copy up to date. It also answers the operators' API, on the same ports as a controller (8444, and 8081
-on the node itself; not the customers', 8443 and 8080), once the controller that leads gave it a certificate for it. It asks for one as soon as its
+on the node itself; not the customers', 8443), once the controller that leads gave it a certificate for it. It asks for one as soon as its
 membership is `learner` (within about 5 seconds), so it answers the API a few seconds after it joined. It
 answers `torngat version` itself and sends every other request to the controller that leads (`307`; the client
 follows), or answers `503` with `Retry-After` when it knows of none or does not yet hold the administrator
@@ -1234,7 +1234,7 @@ its list, and a name you point at the controllers that remain, or at a restored 
 whatever happens to their addresses.
 
 The API answers on every controller. One that does not lead checks your key, then sends the client to the controller
-that leads, at its peer address, port 8443 for the customers' API and 8444 for the operators', which does the work (the client
+that leads, at its peer address, port 8443 for the customers' API and 8444 for the operators', which does the work with an administrator's key (the client
 follows, see [the command-line client](cli.md#connect)). So keep each controller's network API listeners there, or on every
 address: the customers' program warns at start when `--api-tls` does not take it, the serving program when `--platform-api-tls` does not. Give
 the client the address of every controller, and let the machine you administer from reach ports 8443 and 8444 of each. A

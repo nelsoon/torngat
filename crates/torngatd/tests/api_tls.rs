@@ -1,5 +1,5 @@
 //! The API's listeners, both TLS only, with the real programs: a controller without an API
-//! certificate (as `init` leaves it since #144 S2-6e) gets one at start and serves it on both;
+//! certificate (as `init` leaves it since #144 S2-6e) gets one at start and serves it;
 //! half a pair stops the customers' program, which has them (#571), and no other.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -11,6 +11,8 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 mod common;
+
+use torngat_pki::{API_NAME, PLATFORM_NAME};
 
 /// The administrator key of these tests' clusters.
 static KEY: std::sync::LazyLock<(String, String)> = std::sync::LazyLock::new(common::admin_key);
@@ -28,19 +30,18 @@ impl Drop for Running {
     }
 }
 
-fn run(data: &Path, api: &str, api_tls: &str) -> Child {
+fn run(data: &Path, platform_api: &str, api_tls: &str) -> Child {
     Command::new(env!("CARGO_BIN_EXE_torngatd"))
         .args([
             "run",
             "--controller-child",
-            "--api",
-            api,
             "--control",
             &free(),
             "--join",
             &free(),
         ])
-        .args(["--platform-api", &free(), "--api-tls", api_tls, "--data"])
+        .args(["--platform-api", platform_api, "--api-tls", api_tls])
+        .arg("--data")
         .arg(data)
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -48,12 +49,19 @@ fn run(data: &Path, api: &str, api_tls: &str) -> Child {
         .unwrap()
 }
 
-/// The status line of a request over TLS to `addr`, verifying the server as the CLI does
-/// (`api.torngat`, the cluster CA from `ca_pem`), made with the key file `key` (none: no client
+/// The status line of a request over TLS to the customers' API at `addr`, verifying the server as the
+/// CLI does (`api.torngat`, the cluster CA from `ca_pem`), made with the key file `key` (none: no client
 /// certificate).
 fn status_over_tls(addr: &str, ca_pem: &[u8], key: Option<&str>) -> String {
+    status_of(addr, API_NAME, ca_pem, key)
+}
+
+/// The same of the server that is `name`.
+fn status_of(addr: &str, name: &'static str, ca_pem: &[u8], key: Option<&str>) -> String {
     let request = "GET /v1/version HTTP/1.1\r\nHost: api\r\nConnection: close\r\n\r\n";
-    let got = common::exchange(addr, ca_pem, key, request.as_bytes());
+    let tcp = TcpStream::connect(addr).unwrap_or_else(|e| panic!("{addr}: {e}"));
+    let got = common::over(tcp, name, ca_pem, key, request.as_bytes());
+    let got = got.unwrap_or_else(|e| panic!("{addr}: {e}"));
     String::from_utf8_lossy(&got)
         .lines()
         .next()
@@ -196,12 +204,12 @@ fn init_takes_a_key_fingerprint_and_writes_no_secret() {
             }
         }
     }
-    let (api, api_tls) = (free(), free());
-    let _d = Running(run(&a, &api, &api_tls));
-    wait_up(&[&api]);
+    let (platform_api, api_tls) = (free(), free());
+    let _d = Running(run(&a, &platform_api, &api_tls));
+    wait_up(&[&platform_api]);
     let node_ca = std::fs::read(a.join("identity/ca.pem")).unwrap();
     let end = Instant::now() + Duration::from_secs(30);
-    while status_over_tls(&api, &node_ca, Some(&KEY.0)) != "HTTP/1.1 200 OK" {
+    while status_of(&platform_api, PLATFORM_NAME, &node_ca, Some(&KEY.0)) != "HTTP/1.1 200 OK" {
         assert!(
             Instant::now() < end,
             "the key given to init never opened the API"
@@ -238,36 +246,32 @@ fn a_controller_without_an_api_certificate_gets_one_and_serves_it() {
     let issued = common::ctl(&a).join("member/controller.pem");
     std::fs::write(&issued, "issued by a leader").unwrap();
 
-    let (api, api_tls) = (free(), free());
-    let r = Running(run(&a, &api, &api_tls));
+    let (platform_api, api_tls) = (free(), free());
+    let r = Running(run(&a, &platform_api, &api_tls));
     let ca = std::fs::read(pki.join("ca.pem")).unwrap();
-    wait_up(&[&api, &api_tls]);
+    wait_up(&[&platform_api, &api_tls]);
     assert_eq!(
         status_over_tls(&api_tls, &ca, None),
         "HTTP/1.1 401 Unauthorized"
     );
-    // The key given to `init` is the administrator's, on both listeners; another is not.
+    // The key given to `init` is the administrator's: known on the customers' listener, where it does
+    // nothing (Q839); another is not.
     assert_eq!(
         status_over_tls(&api_tls, &ca, Some(&KEY.0)),
-        "HTTP/1.1 200 OK"
+        "HTTP/1.1 403 Forbidden"
     );
     let (other, _) = common::admin_key();
     assert_eq!(
         status_over_tls(&api_tls, &ca, Some(&other)),
         "HTTP/1.1 401 Unauthorized"
     );
-    // The loopback listener is TLS too, with the same certificate, verified as the CLI does on
-    // the controller by default: against the node's own copy of the CA.
+    // The operators' loopback listener is TLS too, verified as the CLI does on the controller by default:
+    // against the node's own copy of the CA.
     let node_ca = std::fs::read(a.join("identity/ca.pem")).unwrap();
-    assert_eq!(
-        status_over_tls(&api, &node_ca, None),
-        "HTTP/1.1 401 Unauthorized"
-    );
-    assert_eq!(
-        status_over_tls(&api, &node_ca, Some(&KEY.0)),
-        "HTTP/1.1 200 OK"
-    );
-    for listener in [&api, &api_tls] {
+    let on_loopback = |key| status_of(&platform_api, PLATFORM_NAME, &node_ca, key);
+    assert_eq!(on_loopback(None), "HTTP/1.1 401 Unauthorized");
+    assert_eq!(on_loopback(Some(&KEY.0)), "HTTP/1.1 200 OK");
+    for listener in [&platform_api, &api_tls] {
         let mut plain = TcpStream::connect(listener).unwrap();
         plain
             .write_all(b"GET /v1/version HTTP/1.1\r\nHost: api\r\nConnection: close\r\n\r\n")
@@ -297,7 +301,7 @@ fn a_controller_without_an_api_certificate_gets_one_and_serves_it() {
     std::fs::remove_file(servings.join("platform-api.key")).unwrap();
     std::fs::write(&issued, "issued by a leader").unwrap();
     let log = dir.path().join("controller.log");
-    let (api, api_tls, control, platform_api) = (free(), free(), free(), free());
+    let (api_tls, control, platform_api) = (free(), free(), free());
     let seam = common::ctl(&a).with_extension("seam");
     let mut agent = Running(
         Command::new(env!("CARGO_BIN_EXE_torngatd"))
@@ -358,9 +362,9 @@ fn a_controller_without_an_api_certificate_gets_one_and_serves_it() {
         assert!(err.contains(says), "{err}");
     };
     refused(
-        &["tenant", "--api", &api, "--api-tls", &api_tls],
+        &["tenant", "--api-tls", &api_tls],
         &common::tenant(&a),
-        &[&api, &api_tls],
+        &[&api_tls],
         "tls/api.pem is there without tls/api.key",
     );
     refused(
@@ -396,26 +400,27 @@ fn a_controller_without_an_api_certificate_gets_one_and_serves_it() {
     );
 }
 
-/// #571: with the real programs, each side of the API answers on its own two listeners, under its
-/// own name and with a key of its own. The operators' paths are unknown on the customers'
-/// listeners, as a path that does not exist is, and the reverse, to the administrator too; a caller
-/// without a key is refused before that.
+/// #571: with the real programs, each side of the API answers on its own listeners, under its own name and
+/// with a key of its own. The customers' paths are unknown on the operators' listeners, as a path that does
+/// not exist is; on the customers' an administrator's key does nothing, whatever the path (Q839): there
+/// the operators' paths, and one that does not exist, have one answer. A caller without a key is refused
+/// before that.
 #[test]
 fn a_platform_path_on_the_customers_listener_is_an_unknown_path() {
     let dir = tempfile::tempdir().unwrap();
     let a = init(dir.path());
-    let [api, api_tls, platform_api, platform_api_tls] = [(); 4].map(|()| free());
+    let [api_tls, platform_api, platform_api_tls] = [(); 3].map(|()| free());
     let mut programs = Command::new(env!("CARGO_BIN_EXE_torngatd"));
     programs
         .args(["run", "--controller-child", "--control", &free()])
-        .args(["--join", &free(), "--api", &api, "--api-tls", &api_tls])
+        .args(["--join", &free(), "--api-tls", &api_tls])
         .args(["--platform-api", &platform_api])
         .args(["--platform-api-tls", &platform_api_tls, "--data"])
         .arg(&a)
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     let _r = Running(programs.spawn().unwrap());
-    wait_up(&[&api, &api_tls, &platform_api, &platform_api_tls]);
+    wait_up(&[&api_tls, &platform_api, &platform_api_tls]);
     let ca = std::fs::read(a.join("identity/ca.pem")).unwrap();
     let ask = |addr: &str, name, key, path: &str| {
         let tcp = TcpStream::connect(addr).unwrap();
@@ -427,22 +432,23 @@ fn a_platform_path_on_the_customers_listener_is_an_unknown_path() {
             (text[9..12].to_owned(), body)
         })
     };
-    let (customers, operators) = (torngat_pki::API_NAME, torngat_pki::PLATFORM_NAME);
+    let (customers, operators) = (API_NAME, PLATFORM_NAME);
     let (orgs, nodes) = ("/v1/orgs/acme/projects", "/v1/platform/nodes");
     let key = Some(KEY.0.as_str());
-    let nothing = ask(&api, customers, key, "/v1/nothing").unwrap();
-    assert_eq!(nothing.0, "404");
-    for (addrs, name, not_its_name, other) in [
-        ([&api, &api_tls], customers, operators, nodes),
+    for (addrs, name, not_its_name, other, [version, unknown]) in [
+        (&[&api_tls][..], customers, operators, nodes, ["403", "403"]),
         (
-            [&platform_api, &platform_api_tls],
+            &[&platform_api, &platform_api_tls],
             operators,
             customers,
             orgs,
+            ["200", "404"],
         ),
     ] {
         for addr in addrs {
-            assert_eq!(ask(addr, name, key, "/v1/version").unwrap().0, "200");
+            let nothing = ask(addr, name, key, "/v1/nothing").unwrap();
+            assert_eq!(nothing.0, unknown);
+            assert_eq!(ask(addr, name, key, "/v1/version").unwrap().0, version);
             assert_eq!(ask(addr, name, key, other).unwrap(), nothing, "{addr}");
             assert_eq!(ask(addr, name, None, other).unwrap().0, "401", "{addr}");
             assert!(ask(addr, not_its_name, key, "/v1/version").is_err());
@@ -456,18 +462,17 @@ fn a_platform_path_on_the_customers_listener_is_an_unknown_path() {
     assert_ne!(customers, read(common::serving(&a), "platform-api.key"));
 }
 
-/// The two listeners are the right way round: `--api-tls` is the network listener, which limits
-/// refused requests per source (programs on the node are one source, 127.0.0.1, there), and
-/// `--api` the loopback one, which has no limit. Swapping the two `Listener` values in
-/// `torngatd tenant` fails this. The loopback listener is tried first: its refusals do not count
+/// The listeners are the right way round: the customers' one, `--api-tls`, is a network listener, which
+/// limits refused requests per source (programs on the node are one source, 127.0.0.1, there), and the
+/// operators' `--platform-api` the loopback one, which has no limit. The loopback listener is tried first: its refusals do not count
 /// towards the network listener's, which has its own limit and its own table.
 #[test]
 fn the_listeners_are_wired_the_right_way_round() {
     let dir = tempfile::tempdir().unwrap();
     let a = init(dir.path());
-    let (api, api_tls) = (free(), free());
-    let _r = Running(run(&a, &api, &api_tls));
-    wait_up(&[&api, &api_tls]);
+    let (platform_api, api_tls) = (free(), free());
+    let _r = Running(run(&a, &platform_api, &api_tls));
+    wait_up(&[&platform_api, &api_tls]);
     let ca = std::fs::read(common::ctl(&a).join("pki/ca.pem")).unwrap();
     // A key the cluster does not keep.
     let (bad, _) = common::admin_key();
@@ -475,7 +480,7 @@ fn the_listeners_are_wired_the_right_way_round() {
     let tries = 15;
     // More than the limit's 10: every one is refused for its key, none for its number.
     for i in 0..tries {
-        let status = status_over_tls(&api, &ca, bad);
+        let status = status_of(&platform_api, PLATFORM_NAME, &ca, bad);
         assert_eq!(status, "HTTP/1.1 401 Unauthorized", "loopback, request {i}");
     }
     let statuses: Vec<String> = (0..tries)

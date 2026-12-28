@@ -33,9 +33,9 @@ end() {
 }
 trap end EXIT
 mkdir "$tmp/log"
-read -r control api api_tls browsers operators operators_tls join pages sibling < <(python3 -I -c '
+read -r control api browsers operators operators_tls join pages < <(python3 -I -c '
 import socket
-held = [socket.create_server(("127.0.0.1", 0)) for _ in range(9)]
+held = [socket.create_server(("127.0.0.1", 0)) for _ in range(7)]
 print(*(s.getsockname()[1] for s in held))')
 at=127.0.0.1
 
@@ -102,7 +102,7 @@ keep controller controller --control "$at:$control" --data "$data-controller" --
 keep serve serve --control "$at:$control" --join "$at:$join" --platform-api "$at:$operators" \
   --platform-api-tls "$at:$operators_tls" --data "$data-controller-serve" --seam-dir "$seam"
 keep schedule schedule --seam-dir "$seam"
-keep tenant tenant --api "$at:$api" --api-tls "$at:$api_tls" --api-browsers "$at:$browsers" --sites "$sites" \
+keep tenant tenant --api-tls "$at:$api" --api-browsers "$at:$browsers" --sites "$sites" \
   --seam-dir "$seam" --data "$data-controller-tenant" --providers-at "$providers"
 keep web web --sites "$sites" --pages web/dist --listen "$at:$pages"
 
@@ -117,10 +117,8 @@ until_done "the pages are not served" python3 -I -c "import socket; socket.creat
 
 mkdir "$tmp/home"
 export TRUSTED=$trusted CODE_FILE=$tmp/acme-code RESULTS=$tmp/results TORNGAT=$torngat
-# The network's address: the one of this machine alone takes administrators' keys and no session.
-export COMMAND_HOME=$tmp/home COMMAND_API=https://$at:$api_tls
-export WHERE="MAP signin.example.com:443 $at:$pages,MAP console.example.com:443 $at:$pages,MAP api.example.com:8446 $at:$browsers,MAP idp.test:443 $providers,MAP blog.example.com:443 $at:$sibling"
-export SIBLING_PORT=$sibling SIBLING_FILES=$tmp/sibling
+export COMMAND_HOME=$tmp/home COMMAND_API=$TORNGAT_API
+export WHERE="MAP signin.example.com:443 $at:$pages,MAP console.example.com:443 $at:$pages,MAP api.example.com:8446 $at:$browsers,MAP idp.test:443 $providers"
 browse() { (cd web && corepack pnpm exec playwright test --config real/playwright.config.ts "$1"); }
 browse real/sign-in.spec.ts
 # The emergency account goes on in the command that it let in: the provider (docs/admin/identity-providers.md, "For
@@ -184,6 +182,12 @@ for name in 'safe in the office' 'at home'; do
   grep -qF "$name" "$tmp/account" || { cat "$tmp/account" >&2; echo "sign-in-check: the account has no passkey '$name'" >&2; exit 1; }
 done
 as_emergency logout >/dev/null
+# The operator's key opens nothing there (docs/admin/organizations.md).
+if "$torngat" project list --org acme >"$tmp/said" 2>&1 || ! grep -q "an administrator's key does nothing" "$tmp/said"; then
+  cat "$tmp/said" >&2
+  echo "sign-in-check: the operator's key is not refused in the organization" >&2
+  exit 1
+fi
 # What the operator sees then.
 "$torngat" org emergency-status acme >"$tmp/status"
 grep -q '"state": "open"' "$tmp/status" || { cat "$tmp/status" >&2; echo "sign-in-check: the account does not open" >&2; exit 1; }

@@ -8,9 +8,9 @@ pub const VERSION: &str = "v1";
 pub const CUSTOMER: &str = "Torngat API";
 pub const OPERATOR: &str = "Torngat operator API";
 
-pub const ADMIN_KEY: &str = "The key of an administrator, or, at the customers' API and for the calls \
-    of its organization, that of a service account: proved by the client's certificate in the TLS \
-    handshake.";
+pub const ADMIN_KEY: &str = "At the customers' API the key of a service account, for the calls of its \
+    organization; at the operators' that of an administrator, which the customers' refuses. Proved by the \
+    client's certificate in the TLS handshake.";
 
 pub const PROVIDER_TOKEN: &str = "The token that an identity provider of the organization gave to a \
     person. Only the customers' API takes one, for a session.";
@@ -44,13 +44,7 @@ pub const REDEEM: &str = "Asks for no credential, and looks at none: for a progr
     the sign-in's page handed to it. Not answered on the address for browsers.";
 /// Of one that also asks that they belong to the organization in the path.
 pub const BELONGS: &str = "Asks no permission: for people who are signed in to this organization, \
-    whatever their roles, and for an administrator's key.";
-/// Of the reads of who may ask for a role for a time, whose handler asks for the permission.
-pub const ELIGIBILITIES: &str = "For people who are signed in to this organization, whatever their \
-    roles, and for an administrator's key. Without the permission `iam.eligibilities.list`, or \
-    `iam.eligibilities.get` for one, it answers only those that name the caller, as who may ask or as \
-    an approver, and `403` for any other, whether it is there or not. Somebody of another organization \
-    needs the permission.";
+    whatever their roles, and in `system` for an administrator's key.";
 /// Of a call for an administrator's key alone: no role holds its permission, or its handler refuses
 /// everyone else.
 pub const KEY_ALONE: &str = "Only an administrator's key can make this call: anyone else is \
@@ -86,7 +80,7 @@ pub const PARAMETERS: &[(&str, &str)] = &[
     (
         "all",
         "`true`: all the tags are taken off, also those that cannot be read. In place of `key_uid`, \
-         and only for the organization's emergency account and an administrator's key.",
+         and only for the organization's emergency account, or in `system` an administrator's key.",
     ),
     ("binding", "The role binding's id: its `metadata.uid`."),
     (

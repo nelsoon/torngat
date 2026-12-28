@@ -290,8 +290,8 @@ request on; a console that it has open ends within a minute.
 - **`401` with a key that should work.** The key ended or was removed, or its account is disabled: `torngat service-account get`
   shows which. Or the program calls from an address that the account does not have (`usable_from`): set the
   [addresses](#let-its-keys-work-from-your-addresses-only) right, and wait a minute if it is still refused. Or the address of the
-  platform is wrong: a service account's key is taken at port 8443 of the controllers only, not at
-  `127.0.0.1:8080`, where the client goes when it is given no address. A program that goes on with a removed key is told
+  platform is wrong: a service account's key is taken at port 8443 of the controllers only, not on
+  your own machine, where the client looks when it is given no address. A program that goes on with a removed key is told
   `429` after a while: give it the new one, or stop it.
 - **`403`.** The account has no role that allows it there.
 - **An account is `unreadable`.** The platform cannot read what it has stored of it, and none of its keys works. Delete it and make it

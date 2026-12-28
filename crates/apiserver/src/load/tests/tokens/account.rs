@@ -498,7 +498,7 @@ async fn a_grant_to_an_account_made_again_does_not_apply() {
 
 /// S-R4: a key that nobody recorded costs one small read and begins none for a decision. At most 64 are
 /// made at once: one more, of a good key too, is told to come again and is not counted. They have those
-/// places for themselves: a person with a session goes on, and so does an administrator's key.
+/// places for themselves: a person with a session goes on, and an administrator's key has its answer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unknown_account_keys_cost_a_bounded_number_of_reads() {
     let mut s = SignedIn::with_app().await;
@@ -522,19 +522,16 @@ async fn unknown_account_keys_cost_a_bounded_number_of_reads() {
         }
     }
     assert_eq!(held.entered.load(Ordering::SeqCst), account::READS);
-    // The session's own read, then that of the administrator's decision.
+    // The session's own read. An administrator's key is refused without one.
     let person = send(request("GET", WHOAMI, &ann, json!(null)));
     held.until_entered(account::READS + 1).await;
     let mut admin = by(1, "GET", NETWORKS, json!(null));
     admin.extensions_mut().insert(testing::admin());
-    let admin = send(admin);
-    held.until_entered(account::READS + 2).await;
+    assert_eq!(send(admin).await.unwrap().unwrap().status(), 403);
     // The person's decision reads too.
-    let reads = account::READS + 3;
+    let reads = account::READS + 2;
     held.go.add_permits(reads);
-    for good in [person, admin] {
-        assert_eq!(good.await.unwrap().unwrap().status(), 200);
-    }
+    assert_eq!(person.await.unwrap().unwrap().status(), 200);
     for told in guesses {
         assert_eq!(told.await.unwrap().unwrap().status(), 401);
     }
@@ -605,7 +602,8 @@ async fn an_account_key_that_cannot_be_read_is_told_to_come_again() {
 }
 
 /// Off the leader a key that is no administrator's is not looked for: it is told to come again, a good one
-/// as a bad one, with no address, and is not counted. An administrator's is sent on, as ever.
+/// as a bad one, with no address, and is not counted. An administrator's is not sent on: the
+/// leader would refuse it too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn off_the_leader_an_account_key_is_told_to_come_again() {
     let s = SignedIn::with_app().await;
@@ -633,7 +631,9 @@ async fn off_the_leader_an_account_key_is_told_to_come_again() {
     }
     let mut admin = by(1, "GET", WHOAMI, json!(null));
     admin.extensions_mut().insert(testing::admin());
-    assert_eq!(send(admin).await.status(), 307);
+    let told = send(admin).await;
+    assert_eq!(told.status(), 403);
+    assert!(told.headers().get("location").is_none());
     s.end().await;
 }
 

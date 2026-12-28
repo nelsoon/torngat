@@ -127,6 +127,12 @@ impl SignedIn {
         answer_of(self.app.clone(), req).await
     }
 
+    /// The answer to `req` with an administrator's key.
+    async fn send_by_key(&self, mut req: Request<Body>) -> Answered {
+        req.extensions_mut().insert(testing::admin());
+        self.send(req).await
+    }
+
     async fn exchange(&self, token: &str) -> Answered {
         self.send(exchange(token)).await
     }
@@ -717,6 +723,65 @@ async fn a_side_reads_no_token_for_an_organization_of_the_other() {
     }
 }
 
+/// Q839: an administrator's key does nothing on the customers' API: every route there is refused to it with
+/// one answer, which says so, and so are a path that is none and the platform's own organization. Nothing
+/// is written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_administrator_s_key_does_nothing_on_the_customers_api() {
+    use crate::routes::{Access, Side, sides_of};
+    let s = SignedIn::new().await;
+    let table = crate::routes::table();
+    let mut asked = vec![
+        (Method::GET, "/v1/nothing".to_owned()),
+        (Method::GET, "/v1/version".to_owned()),
+        (Method::GET, "/v1/platform/nodes".to_owned()),
+        (Method::GET, "/v1/orgs/system/projects".to_owned()),
+        (Method::DELETE, "/v1/orgs/none".to_owned()),
+    ];
+    let mut strangers = Vec::new();
+    for route in table.routes() {
+        if !sides_of(route.path).contains(&Side::Tenant) {
+            continue;
+        }
+        // Nobody signs in for these: no key is looked at.
+        if route.access == Access::Stranger {
+            strangers.push(route.path);
+            continue;
+        }
+        let path = route.path.replace("{org}", "acme");
+        let path = path.replace("{project}", "web");
+        let path: Vec<_> = (path.split('/'))
+            .map(|s| if s.starts_with('{') { "x" } else { s })
+            .collect();
+        asked.push((route.verb.method(), path.join("/")));
+    }
+    assert!(asked.len() > 100, "{}", asked.len());
+    let nobody_known = [
+        "/v1/orgs/{org}/emergency:beginEnrolment",
+        "/v1/orgs/{org}/emergency:challenge",
+        "/v1/orgs/{org}/emergency:confirmEnrolment",
+        "/v1/orgs/{org}/emergency:enrol",
+        "/v1/orgs/{org}/emergency:redeem",
+        "/v1/orgs/{org}/emergency:signIn",
+        "/v1/orgs/{org}/emergency:signInProgram",
+        "/v1/orgs/{org}/signIn",
+    ];
+    strangers.sort_unstable();
+    assert_eq!(strangers, nobody_known);
+    let all = torngat_store::Prefix::new("iam", ["orgs"]).unwrap();
+    let stored = async || s.e.store.list(&all, None, 1000).await.unwrap();
+    let before = stored().await;
+    for (method, path) in asked {
+        let mut req = request(method.as_str(), &path, "", json!({}));
+        req.headers_mut().remove(header::AUTHORIZATION);
+        let (status, _, v) = s.send_by_key(req).await;
+        assert_eq!(status, 403, "{method} {path}: {v}");
+        assert_eq!(reason(&v), "ADMIN_KEY_REFUSED", "{method} {path}");
+    }
+    assert_eq!(stored().await, before);
+    s.end().await;
+}
+
 /// N1: a connection that proved a key is judged by the key, whatever token is beside it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_certificate_beside_a_token_is_judged_alone() {
@@ -726,16 +791,16 @@ async fn a_certificate_beside_a_token_is_judged_alone() {
     for (key, token, want) in [
         (other, &*ann, 401),
         (other, &*session, 401),
-        (testing::admin(), &*session, 200),
-        (testing::admin(), &*ann, 200),
-        (testing::admin(), "nothing", 200),
+        (testing::admin(), &*session, 403),
+        (testing::admin(), &*ann, 403),
+        (testing::admin(), "nothing", 403),
     ] {
         let mut req = request("GET", WHOAMI, token, json!(null));
         req.extensions_mut().insert(key);
         let (status, _, v) = s.send(req).await;
         assert_eq!(status, want, "{v}");
-        if want == 200 {
-            assert_eq!(v, json!({"kind": "admin_key", "name": "test"}));
+        if want == 403 {
+            assert_eq!(reason(&v), "ADMIN_KEY_REFUSED");
         }
     }
     s.end().await;
@@ -1658,6 +1723,8 @@ async fn a_person_without_a_role_is_denied_on_every_route_of_an_organization() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_wrong_path_is_told_to_a_person_as_to_a_key() {
     let s = SignedIn::new().await;
+    // Where a key is good: no door for people.
+    let of_keys = crate::router(s.e.st.clone());
     let ann = s.signed("ann").await;
     for uri in [
         "/v1/orgs/acme/projects/Not%20A%20Name/networks",
@@ -1666,8 +1733,10 @@ async fn a_wrong_path_is_told_to_a_person_as_to_a_key() {
     ] {
         let mut by_key = request("GET", uri, "", json!(null));
         by_key.extensions_mut().insert(testing::admin());
-        let (status, _, told) = s.send(by_key).await;
-        assert_eq!(status, 400, "{uri}: {told}");
+        let answer = of_keys.clone().oneshot(by_key).await.unwrap();
+        assert_eq!(answer.status(), 400, "{uri}");
+        let told = to_bytes(answer.into_body(), usize::MAX).await.unwrap();
+        let told: Value = serde_json::from_slice(&told).unwrap();
         let (status, _, v) = s.get(uri, &ann).await;
         assert_eq!((status.as_u16(), v), (400, told), "{uri}");
         assert_eq!(s.get(uri, "x.y.z").await.0, 401, "{uri}");
@@ -1717,13 +1786,15 @@ fn only_the_api_server_checks_tokens() {
     assert_eq!(times(serve, "CustomersApi::new("), 0);
     assert_eq!(times(tenant, "CustomersApi::new("), 1);
     assert_eq!(times(tenant, "Serves::Customers("), 1);
+    let listens = "let serves = Serves::Customers(customers.clone());";
+    assert_eq!(times(tenant, listens), 1);
+    // Q839: no listener takes administrators' keys for the customers' side.
+    assert_eq!(times(tenant, "Serves::"), 1);
     assert_eq!(
-        times(
-            tenant,
-            "open(network, Serves::Customers(customers.clone()))"
-        ),
+        times(serve, "serve_tls_until(conns, Side::Platform, state,"),
         1
     );
+    assert_eq!(times(serve, "serve_tls_until("), 1);
     assert_eq!(times(tenant, "ProviderKeys::"), 2);
     let made = "        #[cfg(feature = \"test-util\")]
         if let Some(at) = self.providers_at {

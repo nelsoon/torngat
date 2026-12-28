@@ -40,7 +40,7 @@ rarely twice), and `upload:finish` of a large image takes minutes. Set your clie
 minute, and more for `upload:finish`.
 
 Your administrator may give you several addresses. An address that cannot serve you now answers `503` with
-`Retry-After`: try the next one. Your program is not redirected: only an administrator's key is sent on with `307`.
+`Retry-After`: try the next one. Your program is never redirected.
 
 ## Who you are
 
@@ -56,7 +56,7 @@ A request says who makes it in one of two ways:
 A key or a session works in its own organization. A service account can get a session in another one with its key. `GET /v1/orgs/{org}/whoami` says who your request is made as.
 
 `401 UNAUTHENTICATED` means that nothing was done. The server then closes the connection. You also get it for a path or
-a method that does not exist, and for calls such as `GET /v1/version` that only an administrator's key may make. So
+a method that does not exist. So
 check the path before you doubt your key.
 
 Each of these counts as a refused request, as a wrong key does: after 10 in a minute, everything from your address gets
