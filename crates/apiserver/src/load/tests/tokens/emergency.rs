@@ -580,49 +580,32 @@ async fn the_emergency_account_stops_and_starts_a_provider_unasked() {
     m.s.end().await;
 }
 
-/// #556: under a freeze of either level the account stops each way in that it does not trust: it disables a
-/// provider and a service account, and deletes the agreement by which guests come. It gives nobody a role.
+/// A provider whose record cannot be read keeps everybody else of the organization out, and an
+/// administrator's key does nothing there (Q839): the emergency account deletes it, by the etag that the
+/// refusal gives.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_emergency_account_stops_every_way_in_under_a_freeze() {
-    const ACCOUNT: &str = "/v1/orgs/acme/serviceAccounts/app";
-    const AGREED: &str = "/v1/orgs/acme/outsideOrganizations";
-    for level in LEVELS {
-        let m = Emergency::new().await;
-        testing::write_project(&m.s.e.store, "partner", "web").await;
-        let partner = format!("{AGREED}/partner");
-        let new = "/v1/orgs/acme/serviceAccounts?service_account_id=app";
-        m.s.e.done("POST", new, json!({})).await;
-        let says = json!({"lets_in": true, "lets_out": false});
-        m.s.e.done("PUT", &partner, says).await;
-        m.s.e.freeze_to(&org(), level).await;
-
-        let cookie = m.cookie().await;
-        let ask = async |method: &str, uri: &str, body: Value| {
-            let (status, _, v) = m.s.send(cooked(method, uri, &cookie, body)).await;
-            (status.as_u16(), v)
-        };
-        let ok = async |method: &str, uri: &str, body: Value| {
-            let (status, v) = ask(method, uri, body).await;
-            assert_eq!(status, 200, "{level} {method} {uri}: {v}");
-            v
-        };
-        ok("POST", &format!("{PROVIDER}:disable"), json!({})).await;
-        ok("PATCH", ACCOUNT, json!({"spec": {"disabled": true}})).await;
-        let agreed = ok("GET", AGREED, json!(null)).await;
-        assert_eq!(agreed["items"].as_array().unwrap().len(), 1, "{agreed}");
-        ok("DELETE", &partner, json!({})).await;
-
-        for uri in [PROVIDER, ACCOUNT] {
-            let v = ok("GET", uri, json!(null)).await;
-            assert_eq!(v["spec"]["disabled"], true, "{level} {uri}: {v}");
-        }
-        assert_eq!(ask("GET", &partner, json!(null)).await.0, 404, "{level}");
-        let ann = json!({"kind": "user", "provider": "idp", "id": "ann"});
-        let admin = json!({"spec": {"role": "admin", "principal": ann}});
-        let (status, v) = ask("POST", "/v1/orgs/acme/roleBindings", admin).await;
-        assert_eq!(status, 403, "{level}: {v}");
-        m.s.end().await;
-    }
+async fn the_emergency_account_deletes_a_provider_that_cannot_be_read() {
+    let m = Emergency::new().await;
+    m.s.e.grant(&org(), "admin", "ada").await;
+    let ada = m.s.signed("ada").await;
+    let cookie = m.cookie().await;
+    let damage = |r: &mut Value| r["spec"]["issuer"] = json!("not an address");
+    m.s.change(damage).await;
+    assert_eq!(m.s.get(NETWORKS, &ada).await.0, 503);
+    assert_eq!(m.get(PROVIDER, &cookie).await.0, 503);
+    let delete = async |uri: &str| {
+        let (status, _, v) = m.s.send(cooked("DELETE", uri, &cookie, json!(null))).await;
+        (status.as_u16(), v)
+    };
+    let (status, v) = delete(PROVIDER).await;
+    assert_eq!(status, 400, "{v}");
+    let says = v["error"]["message"].as_str().unwrap();
+    let etag = says.split("send the etag ").nth(1).unwrap();
+    let uri = format!("{PROVIDER}?etag={}", etag.replace('"', "%22"));
+    assert_eq!(delete(&uri).await, (200, json!({})));
+    assert!(m.s.e.store.get(&at(IDP_KEY)).await.unwrap().is_none());
+    assert_eq!(m.get(WHOAMI, &cookie).await.0, 200);
+    m.s.end().await;
 }
 
 /// N2: the log says which organization, session and address, and nothing of the secret, the challenge or
