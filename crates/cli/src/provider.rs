@@ -1,6 +1,7 @@
 //! `torngat provider`: the identity providers of an organization, or of the platform.
 
 use std::cell::Cell;
+use std::io::{IsTerminal as _, Read as _};
 use std::path::{Path, PathBuf};
 
 use clap::{Args, Subcommand};
@@ -8,6 +9,8 @@ use serde_json::{Value, json};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use torngat_api::Name;
+use torngat_api::identity::SetWebClientSecret;
+use zeroize::Zeroizing;
 
 use crate::Cli;
 use crate::access::warn_of_few;
@@ -16,7 +19,7 @@ use crate::common::{
 };
 use crate::http::{ApiError, Client};
 use crate::input::{holds_private_key, path_arg};
-use crate::login::{RedirectHost, read_secret, read_secret_on_stdin};
+use crate::login::RedirectHost;
 use crate::login_file::LoginFile;
 use crate::output;
 
@@ -379,9 +382,9 @@ pub(crate) enum ProviderCmd {
 
 #[derive(Subcommand, Debug)]
 pub(crate) enum WebSecretCmd {
-    /// Give it, on standard input or in a file, never as an argument: 1 to 255 bytes, on one line. It
-    /// takes the place of the one given before. After a change of the provider's certificate authority
-    /// or of its --web-client-id it is given again
+    /// Give it, on standard input or in a file, never as an argument: 1 to 255 printable ASCII
+    /// characters, spaces among them, on one line. It takes the place of the one given before. After a
+    /// change of the provider's certificate authority or of its --web-client-id it is given again
     Set {
         /// ORG/PROVIDER
         #[arg(value_parser = parse_provider)]
@@ -389,6 +392,10 @@ pub(crate) enum WebSecretCmd {
         /// A file with the secret, in place of standard input
         #[arg(long, value_parser = path_arg())]
         secret_file: Option<PathBuf>,
+        /// Only if the provider is still as this etag names it: nobody changed since where the secret
+        /// is sent
+        #[arg(long, value_parser = parse_etag)]
+        etag: Option<String>,
     },
     /// Take it away
     Remove {
@@ -398,15 +405,61 @@ pub(crate) enum WebSecretCmd {
     },
 }
 
+/// The secret in `file`, or on standard input, without the end of its line: what the API takes for one.
+/// An error never shows it.
+fn web_secret_in(file: Option<&Path>) -> Result<Zeroizing<String>, String> {
+    // Room for all that is read, so that its growth leaves no copy behind: a secret, the end of its
+    // line, and one byte that is too many.
+    let most = SetWebClientSecret::MAX_LEN + 3;
+    let mut text = Zeroizing::new(String::with_capacity(most));
+    let (from, read) = if let Some(file) = file {
+        let read =
+            std::fs::File::open(file).and_then(|f| f.take(most as u64).read_to_string(&mut text));
+        ("the file given to --secret-file", read)
+    } else {
+        let stdin = std::io::stdin();
+        if stdin.is_terminal() {
+            return Err(
+                "give the secret on standard input from a file or a program, or with --secret-file: \
+                 typed here it would be shown"
+                    .into(),
+            );
+        }
+        let read = stdin.lock().take(most as u64).read_to_string(&mut text);
+        ("standard input", read)
+    };
+    let bad = || {
+        format!(
+            "{from} does not hold a client secret alone, on one line: {}",
+            SetWebClientSecret::WHAT
+        )
+    };
+    match read {
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => return Err(bad()),
+        Err(e) => return Err(format!("{from} cannot be read: {e}")),
+        Ok(_) => {}
+    }
+    let line = text.strip_suffix('\n').unwrap_or(&text);
+    let secret = line.strip_suffix('\r').unwrap_or(line);
+    if !SetWebClientSecret::takes(secret) {
+        return Err(bad());
+    }
+    Ok(Zeroizing::new(secret.to_owned()))
+}
+
 /// `torngat provider web-secret`.
 async fn web_secret(c: &Client, cmd: &WebSecretCmd) -> Result<(), String> {
     let (ProviderName { org, provider }, method, body) = match cmd {
-        WebSecretCmd::Set { name, secret_file } => {
-            let secret = match secret_file {
-                Some(file) => read_secret(file, "--secret-file")?,
-                None => read_secret_on_stdin()?,
-            };
-            let body = json!({"client_secret": secret.expose()});
+        WebSecretCmd::Set {
+            name,
+            secret_file,
+            etag,
+        } => {
+            let secret = web_secret_in(secret_file.as_deref())?;
+            let mut body = json!({"client_secret": secret.as_str()});
+            if let Some(etag) = etag {
+                body["etag"] = json!(format!("\"{etag}\""));
+            }
             (name, "setWebClientSecret", body)
         }
         WebSecretCmd::Remove { name } => (name, "removeWebClientSecret", json!({})),

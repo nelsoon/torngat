@@ -31,7 +31,7 @@ use torngat_api::tenancy::State as Life;
 use torngat_api::view::{Empty, IdentityProviderView};
 use torngat_api::{Etag, Name, Scope};
 use torngat_iam::{EMERGENCY_PROVIDER, Principal};
-use torngat_seam::provider_secret::{self, MAX_TEXT_LEN, ProviderSecretRecord, Text};
+use torngat_seam::provider_secret::{self, ProviderSecretRecord, Text};
 use torngat_seam::{OpError, ProviderAt};
 use torngat_store::{Condition, Key, Operation, Prefix, StoreError, Versioned};
 use uuid::Uuid;
@@ -512,6 +512,23 @@ pub(crate) async fn shown(
     Ok(view)
 }
 
+/// `provider` as the answer to a change of it, which is made by now: without what there is of its
+/// client's secret when that cannot be read, as an error would say that nothing was done.
+pub(crate) async fn shown_changed(
+    st: &AppState,
+    provider: IdentityProvider,
+) -> IdentityProviderView {
+    match shown(st, provider.clone()).await {
+        Ok(view) => view,
+        Err(error) => {
+            let (scope, name) = (&provider.metadata.scope, &provider.metadata.name);
+            tracing::warn!(?scope, %name, %error,
+                "an identity provider was changed, and what there is of its client secret not read");
+            provider.into()
+        }
+    }
+}
+
 pub async fn get_identity_provider(
     State(st): State<AppState>,
     Extension(authorized): Extension<Authorized>,
@@ -778,7 +795,7 @@ pub(crate) async fn update_in(
     };
     let show = async |p: IdentityProvider| shown(st, p).await;
     let changed = update_object(st, at, upd, (within.by(), show), read, check, write).await?;
-    shown(st, changed.0).await.map(Show)
+    Ok(Show(shown_changed(st, changed.0).await))
 }
 
 /// The custom method that stops a provider: `{provider}:disable`.
@@ -853,9 +870,11 @@ pub(crate) fn to_enable(
 
 /// Changes `disabled` of the provider `p` as `set` says, and nothing else. It is disabled whatever it is
 /// by now, but by who signed in with it only once they acknowledged that (#557). Beside its owner's
-/// state key, nothing but its own record is read, and no other field of it is checked for a stop,
-/// beyond what makes the record readable ([`whole_record`]). A stop always writes, also on a provider that is disabled already: the
-/// new version refuses an enable whose etag was read before it.
+/// state key, nothing but its own record is read before the write, and no other field of it is checked
+/// for a stop, beyond what makes the record readable ([`whole_record`]). The answer also says what
+/// there is of its client's secret, if that can be read ([`shown_changed`]). A stop always writes, also
+/// on a provider that is disabled already: the new version refuses an enable whose etag was read before
+/// it.
 pub(crate) async fn set_disabled(
     st: &AppState,
     by: &Principal,
@@ -896,7 +915,7 @@ pub(crate) async fn set_disabled(
         match done {
             Ok(revision) => {
                 new.metadata.etag = Some(etag(st.cluster, revision));
-                return shown(st, new).await.map(Show);
+                return Ok(Show(shown_changed(st, new).await));
             }
             Err(StoreError::PreconditionFailed { .. }) => {}
             Err(e) => return Err(e.into()),
@@ -936,25 +955,25 @@ pub(crate) async fn set_web_client_secret(
     Extension(Target(provider)): Extension<Target>,
     b: Body<SetWebClientSecret>,
 ) -> Result<Show<IdentityProviderView>, ApiError> {
-    let secret = to_seal(body(b)?)?;
+    let SetWebClientSecret {
+        client_secret,
+        etag,
+    } = body(b)?;
+    let secret = to_seal(client_secret)?;
     let org = name("organization", &org)?;
     let p = organization(&org, keys(&org)?).provider(&provider)?;
     let within = authorized.within()?;
-    in_own_task(async move { set_secret(&st, &within, &org, &p, secret).await }).await
+    in_own_task(async move { set_secret(&st, &within, &org, &p, (secret, etag)).await }).await
 }
 
-/// The secret in `b`, erased from memory when it is dropped.
-fn to_seal(b: SetWebClientSecret) -> Result<Arc<Text>, ApiError> {
-    let text = Zeroizing::new(b.client_secret);
-    if text.is_empty() {
-        return Err(invalid("client_secret is empty"));
+/// `sent` as a secret, erased from memory when it is dropped. The refusal shows nothing of it.
+fn to_seal(sent: String) -> Result<Arc<Text>, ApiError> {
+    let sent = Zeroizing::new(sent);
+    let bad = || invalid(format!("client_secret is not {}", SetWebClientSecret::WHAT));
+    if !SetWebClientSecret::takes(&sent) {
+        return Err(bad());
     }
-    let text = Text::new(text).map_err(|_| {
-        invalid(format!(
-            "a client secret of more than {MAX_TEXT_LEN} bytes is not taken"
-        ))
-    })?;
-    Ok(Arc::new(text))
+    Text::new(sent).map(Arc::new).map_err(|_| bad())
 }
 
 /// Has the secret sealed for the provider `p` as it is now. Not tried again on another record: its `ca`
@@ -964,9 +983,10 @@ async fn set_secret(
     within: &Resolved,
     org: &Name,
     p: &ProviderName,
-    secret: Arc<Text>,
+    (secret, etag): (Arc<Text>, Option<Etag>),
 ) -> Result<Show<IdentityProviderView>, ApiError> {
     let cur = p.at()?.find(st).await?;
+    check_etag(st.cluster, etag.as_ref(), &cur)?;
     let at = ProviderAt {
         organization: org.clone(),
         provider: p.name.clone(),
@@ -986,10 +1006,10 @@ async fn set_secret(
         && !takes_a_secret(tokens, within.uid, &found).await?
     {
         return Err(ApiError::FailedPrecondition(format!(
-            "{what} does not say that it takes a client secret in the form of a request \
-             (client_secret_post among its token_endpoint_auth_methods_supported), and it is sent in \
-             no other way. If the provider says so by now, change keys_generation to have its \
-             description read again"
+            "{what} does not say that it takes a client secret in the form of a request, and it is \
+             sent in no other way: its description needs a token_endpoint, an https address on port \
+             443, and client_secret_post among its token_endpoint_auth_methods_supported. If the \
+             provider says so by now, change keys_generation to have its description read again"
         )));
     }
     let by = within.by.principal();
@@ -1005,7 +1025,7 @@ async fn set_secret(
         &done,
     );
     done?;
-    shown(st, found).await.map(Show)
+    Ok(Show(shown_changed(st, found).await))
 }
 
 /// What the store answered an operation, for the log; the outer error is the operation's own refusal.
@@ -1064,7 +1084,7 @@ pub(crate) async fn remove_web_client_secret(
             );
             done?;
         }
-        shown(&st, found).await.map(Show)
+        Ok(Show(shown_changed(&st, found).await))
     })
     .await
 }

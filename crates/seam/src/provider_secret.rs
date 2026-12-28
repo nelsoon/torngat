@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use torngat_api::Name;
 use torngat_api::identity::IdentityProviderSpec;
-pub use torngat_keys::{MAX_TEXT_LEN, Text};
+pub use torngat_keys::Text;
 use torngat_keys::{ProviderBinding, SealedText};
 use torngat_store::{Key, KeyError};
 use uuid::Uuid;
@@ -28,12 +28,14 @@ pub fn binding(of: &IdentityProviderSpec) -> Option<ProviderBinding> {
 
 /// The secret of one provider, by the provider's uid ([`key`]).
 ///
-/// At-rest format, version 1, a JSON object with no other field: `{"v":1,"sealed":"<hex>",
-/// "binding":"<hex>","set_time":"<RFC 3339>","set_by":"<name>"}`.
+/// At-rest format, version 1, a JSON object with no other field: `{"v":1,"platform_key":"<id>",
+/// "sealed":"<hex>","binding":"<hex>","set_time":"<RFC 3339>","set_by":"<name>"}`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProviderSecretRecord {
     v: u32,
+    /// Platform key that it is sealed under.
+    pub platform_key: String,
     /// Opened only for the organization, the provider and the binding that it was sealed for.
     pub sealed: SealedText,
     /// What it was sealed for, to say so. Nothing is opened because of it.
@@ -45,6 +47,7 @@ pub struct ProviderSecretRecord {
 
 impl ProviderSecretRecord {
     pub fn new(
+        platform_key: &str,
         sealed: SealedText,
         binding: &ProviderBinding,
         set_time: OffsetDateTime,
@@ -52,6 +55,7 @@ impl ProviderSecretRecord {
     ) -> Self {
         Self {
             v: VERSION,
+            platform_key: platform_key.to_owned(),
             sealed,
             binding: binding.as_str().to_owned(),
             set_time,
@@ -85,9 +89,9 @@ mod tests {
         let sealed: SealedText = serde_json::from_str("\"00ff\"").unwrap();
         let binding = ProviderBinding::of("https://idp.example", "web", None);
         let at = OffsetDateTime::from_unix_timestamp(1_797_242_400).unwrap();
-        let record = ProviderSecretRecord::new(sealed, &binding, at, "users/a".into());
+        let record = ProviderSecretRecord::new("k1", sealed, &binding, at, "users/a".into());
         let bytes = concat!(
-            r#"{"v":1,"sealed":"00ff","#,
+            r#"{"v":1,"platform_key":"k1","sealed":"00ff","#,
             r#""binding":"b2c1bbc0e86e02aadbbe2b36cea832564526731d54aefc167bd0b97ca0c16378","#,
             r#""set_time":"2026-12-14T10:00:00Z","set_by":"users/a"}"#
         );
@@ -99,7 +103,8 @@ mod tests {
             with(r#""v":1,"#, ""),
             with(r#""v":1"#, r#""v":1,"more":1"#),
             with(r#","set_by":"users/a""#, ""),
-            r#"[1,"00ff","00","2026-12-14T10:00:00Z","users/a"]"#.into(),
+            with(r#""platform_key":"k1","#, ""),
+            r#"[1,"k1","00ff","00","2026-12-14T10:00:00Z","users/a"]"#.into(),
             String::new(),
         ] {
             assert_eq!(ProviderSecretRecord::decode(bad.as_bytes()), None, "{bad}");

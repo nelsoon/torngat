@@ -4,6 +4,7 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
+use crate::iam::present;
 use crate::image::valid_provider_url;
 use crate::{Etag, Name, Object};
 
@@ -289,9 +290,32 @@ pub struct EnableIdentityProvider {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct SetWebClientSecret {
-    /// 1 to 255 bytes. It is sent to the provider alone, and no answer has it. It cannot be used any
-    /// more once the provider's `ca` or `web_client_id` is changed, until it is given again.
+    /// 1 to 255 printable ASCII characters, spaces among them (RFC 6749, A.2). It is sent to the provider
+    /// alone, and no answer has it. It cannot be used any more once the provider's `ca` or
+    /// `web_client_id` is changed, until it is given again.
     pub client_secret: String,
+    /// If given, the provider must still be as it was read with this etag. Without it the secret is for
+    /// the provider as it is by then, also when somebody else changed its `ca` or `web_client_id` just
+    /// before.
+    #[cfg_attr(feature = "schema", schemars(with = "Etag"))]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub etag: Option<Etag>,
+}
+
+impl SetWebClientSecret {
+    /// The most characters of a secret.
+    pub const MAX_LEN: usize = 255;
+    /// What a secret is, for who is told that a text is none.
+    pub const WHAT: &str = "1 to 255 printable ASCII characters, spaces among them";
+
+    /// Whether `text` can be a client's secret: [`Self::WHAT`] (RFC 6749, A.2).
+    pub fn takes(text: &str) -> bool {
+        (1..=Self::MAX_LEN).contains(&text.len()) && text.bytes().all(|b| matches!(b, b' '..=b'~'))
+    }
 }
 
 impl std::fmt::Debug for SetWebClientSecret {
@@ -305,6 +329,7 @@ impl std::fmt::Debug for SetWebClientSecret {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum WebClientSecret {
+    /// It was given for the provider as it is. One that was damaged since shows so too.
     Set,
     /// It was given for another `ca` or `web_client_id`, or cannot be read: give it again.
     Unusable,

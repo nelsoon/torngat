@@ -13,7 +13,7 @@ use tempfile::TempDir;
 use torngat_api::Name;
 use torngat_apiserver::routes::Side;
 use torngat_apiserver::testing;
-use torngat_controller::provider_secrets::ProviderSecrets;
+use torngat_controller::Controller;
 use torngat_keys::PlatformKey;
 use torngat_oidc::ProviderKeys;
 use torngat_oidc::testing::{Answer, DISCOVERY, Double, ISSUER, KEYS};
@@ -61,6 +61,13 @@ fn certificate() -> String {
     certificate.unwrap().pem()
 }
 
+/// The handle that the controller itself makes, with a platform key of its own: what it does not give is
+/// missing in every test here.
+fn controller_s(store: &Store) -> Seam {
+    let key = Arc::new(PlatformKey::generate().unwrap());
+    Controller::new(store.clone(), key).seam.clone()
+}
+
 impl Env {
     /// With the provider `corp` of `acme`, which takes a client's secret in the form of a request.
     async fn new() -> Self {
@@ -74,10 +81,8 @@ impl Env {
             "token_endpoint_auth_methods_supported": ["client_secret_basic", "client_secret_post"],
         });
         idp.answer(DISCOVERY, Some(document(takes)));
-        let key = Arc::new(PlatformKey::generate().unwrap());
-        let secrets = Arc::new(ProviderSecrets::new(store.clone(), key));
         let mut state = testing::state(&store, dir.path());
-        state.seam = state.seam.with_provider_secret_operations(secrets);
+        state.seam = controller_s(&store);
         let operators = testing::router_of(Side::Platform, state.clone());
         state.seam = state.seam.for_customers();
         let seam = state.seam.clone();
@@ -225,6 +230,93 @@ fn is_refused(opened: &Result<String, OpError>) -> bool {
     matches!(opened, Err(OpError::Refused(_)))
 }
 
+/// The controller's own handle, as the customers' program has it, sets a secret and opens it.
+#[tokio::test]
+async fn the_controller_gives_the_customers_both_operations() {
+    let e = Env::new().await;
+    let seam = controller_s(&e.store).for_customers();
+    let text = torngat_keys::Text::new(zeroize::Zeroizing::new(SECRET.into())).unwrap();
+    let (at, text) = (e.at().await, Arc::new(text));
+    let sealed = seam.seal_provider_secret(&at, &text, "a", Proof::new(vec![]));
+    sealed.await.unwrap();
+    let opened = seam.open_provider_secret(at).await.unwrap();
+    assert_eq!(opened.expose(), SECRET);
+    e.store.shutdown().await.unwrap();
+}
+
+/// A secret sealed under another platform key is refused with that reason, and not as a damaged one;
+/// given again, it opens.
+#[tokio::test]
+async fn a_secret_of_another_platform_key_is_refused_with_its_reason() {
+    let e = Env::new().await;
+    e.give(SECRET).await;
+    let another = controller_s(&e.store).for_customers();
+    let opened = another.open_provider_secret(e.at().await).await;
+    let Err(OpError::Internal(why)) = opened else {
+        panic!("{opened:?}");
+    };
+    assert!(why.contains("needs another platform key"), "{why}");
+    // The API holds no platform key, and cannot tell.
+    assert_eq!(e.says().await, "set");
+    let (_, record) = e.records().await.remove(0);
+    let mut record: Value = serde_json::from_slice(&record).unwrap();
+    record["platform_key"] = json!("another");
+    let (at, _) = e.records().await.remove(0);
+    e.put(at, record.to_string().into_bytes()).await;
+    assert!(matches!(e.open().await, Err(OpError::Internal(_))));
+    e.give("again").await;
+    assert_eq!(e.open().await.unwrap(), "again");
+    e.store.shutdown().await.unwrap();
+}
+
+/// A stop that was made is answered as made, also when what there is of the secret cannot be read
+/// afterwards: an error would say that the provider still signs people in.
+#[tokio::test]
+async fn a_stop_is_answered_when_the_secret_cannot_be_read_after_it() {
+    let e = Env::new().await;
+    e.give(SECRET).await;
+    let (secret, _) = e.records().await.remove(0);
+    let before = e.at().await.revision;
+    let (reached, release) = e.store.pause_next_get(secret);
+    let uri = format!("{CORP}:disable");
+    let stop = e.ok("POST", &uri, json!({}));
+    let store_stops = async {
+        reached.await.unwrap();
+        // The write is there by now.
+        assert!(e.at().await.revision > before);
+        e.store.shutdown().await.unwrap();
+        release.send(()).unwrap();
+    };
+    let (stopped, ()) = tokio::join!(stop, store_stops);
+    assert_eq!(stopped["spec"]["disabled"], true);
+    let status = stopped["status"].as_object().unwrap();
+    assert!(!status.contains_key("web_client_secret"), "{stopped}");
+    assert!(
+        !status.contains_key("web_client_secret_set_time"),
+        "{stopped}"
+    );
+}
+
+/// With an etag, a secret is taken only for the provider as it was read with it: nobody changed
+/// meanwhile where it is sent.
+#[tokio::test]
+async fn a_secret_with_an_etag_is_only_for_the_provider_that_was_read() {
+    let e = Env::new().await;
+    let set = format!("{CORP}:setWebClientSecret");
+    let etag = e.ok("GET", CORP, Value::Null).await["metadata"]["etag"].clone();
+    e.change("ca", json!(certificate())).await;
+    let body = |etag: &Value| json!({"client_secret": SECRET, "etag": etag});
+    let text = e.refused("POST", &set, body(&etag), 409).await;
+    assert!(text.contains("etag mismatch"), "{text}");
+    e.refused("POST", &set, body(&Value::Null), 400).await;
+    assert_eq!(e.records().await, []);
+    e.change("ca", json!(e.idp.ca())).await;
+    let etag = e.ok("GET", CORP, Value::Null).await["metadata"]["etag"].clone();
+    e.ok("POST", &set, body(&etag)).await;
+    assert_eq!(e.open().await.unwrap(), SECRET);
+    e.store.shutdown().await.unwrap();
+}
+
 /// A secret is given, replaced and taken away, and `status` says so; a sign-in gets the last one, to
 /// the byte. Taken away twice is no error.
 #[tokio::test]
@@ -240,8 +332,10 @@ async fn a_web_client_s_secret_is_set_replaced_and_removed() {
     let listed = e.ok("GET", "/v1/orgs/acme/identityProviders", Value::Null);
     assert_eq!(listed.await["items"], json!([given]));
     assert_eq!(e.open().await.unwrap(), SECRET);
-    // Any text of 1 to 255 bytes.
-    let longest = "é".repeat(127) + " ";
+    // Every character that a secret may have (RFC 6749, A.2), and as many as it may have.
+    let each: String = (b' '..=b'~').map(char::from).collect();
+    let longest = format!("{}{}", each.repeat(2), &each[..65]);
+    assert_eq!(longest.len(), 255);
     e.give(&longest).await;
     assert_eq!(e.open().await.unwrap(), longest);
     assert_eq!(e.records().await.len(), 1);
@@ -334,12 +428,13 @@ async fn a_provider_s_update_never_sends_its_secret_elsewhere() {
 #[tokio::test]
 async fn a_secret_of_256_bytes_is_refused_with_its_reason() {
     let e = Env::new().await;
-    let (status, text) = e.set(&"s".repeat(256)).await;
-    assert_eq!(status, 400);
-    let why = "a client secret of more than 255 bytes is not taken";
-    assert!(text.contains(why), "{text}");
-    let (status, text) = e.set("").await;
-    assert!(status == 400 && text.contains("is empty"), "{text}");
+    let why = "client_secret is not 1 to 255 printable ASCII characters";
+    let long = "s".repeat(256);
+    for bad in [&long, "", "Zq7é", "Zq7\t", "Zq7\n", "\u{7f}Zq7", "Zq7\0"] {
+        let (status, text) = e.set(bad).await;
+        assert_eq!(status, 400, "{bad:?}");
+        assert!(text.contains(why) && !text.contains("Zq7"), "{text}");
+    }
     e.change("web_client_id", Value::Null).await;
     let (status, text) = e.set(SECRET).await;
     assert!(status == 400 && text.contains("no web_client_id"), "{text}");
@@ -365,7 +460,9 @@ async fn a_provider_that_takes_no_secret_in_a_form_is_refused() {
         status == 400 && text.contains("client_secret_post"),
         "{text}"
     );
-    assert!(text.contains("keys_generation"), "{text}");
+    for more in ["keys_generation", "token_endpoint, an https", "port 443"] {
+        assert!(text.contains(more), "{text}");
+    }
     e.store.shutdown().await.unwrap();
 
     let e = Env::new().await;
@@ -519,6 +616,8 @@ async fn no_route_shows_a_secret() {
     // Refused in every way that has read it.
     for body in [
         json!({"client_secret": SECRET.repeat(12)}),
+        json!({"client_secret": format!("{SECRET}é")}),
+        json!({"client_secret": SECRET, "etag": 1}),
         json!({"client_secret": SECRET, "more": 1}),
         json!({"client_secret": [SECRET]}),
         json!({ SECRET: "s" }),

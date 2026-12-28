@@ -4685,7 +4685,7 @@
                 "type": "null"
               }
             ],
-            "description": "Whether the secret of the client `web_client_id` was given, never the secret. Of an organization's provider alone. Not there: none was given."
+            "description": "Whether the secret of the client `web_client_id` was given, never the secret. Of an organization's provider alone. Not there: none was given. The answer to a change can lack it too, when it could not be read after the change was made: read the provider then."
           },
           "web_client_secret_set_time": {
             "anyOf": [
@@ -4696,7 +4696,7 @@
                 "type": "null"
               }
             ],
-            "description": "When it was."
+            "description": "When it was. Not there as `web_client_secret` is not, nor of one that cannot be read."
           }
         },
         "required": [
@@ -10292,8 +10292,12 @@
         "description": "Gives the secret of an identity provider's client `web_client_id`, for a provider that signs nobody in in a browser without it. It takes the place of the one given before.",
         "properties": {
           "client_secret": {
-            "description": "1 to 255 bytes. It is sent to the provider alone, and no answer has it. It cannot be used any more once the provider's `ca` or `web_client_id` is changed, until it is given again.",
+            "description": "1 to 255 printable ASCII characters, spaces among them (RFC 6749, A.2). It is sent to the provider alone, and no answer has it. It cannot be used any more once the provider's `ca` or `web_client_id` is changed, until it is given again.",
             "type": "string"
+          },
+          "etag": {
+            "$ref": "#/components/schemas/Etag",
+            "description": "If given, the provider must still be as it was read with this etag. Without it the secret is for the provider as it is by then, also when somebody else changed its `ca` or `web_client_id` just before."
           }
         },
         "required": [

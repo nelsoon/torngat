@@ -1213,22 +1213,40 @@ async fn the_cli_takes_the_secret_on_stdin_alone() {
     let o = run(&from_file, b"another").await;
     assert_eq!(o.code, 0, "{}", o.stderr);
     assert_eq!(opened().await.as_deref(), Some(SECRET));
+    // Spaces are of the secret, at its end too; the end of the line, of either kind, is not.
+    let spaced = format!(" {SECRET} {SECRET} ");
+    let etag = o.json()["metadata"]["etag"].as_str().unwrap().to_owned();
+    let with_etag = ["set", "acme/corp", "--etag", etag.trim_matches('"')];
+    let o = run(&with_etag, format!("{spaced}\r\n").as_bytes()).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert_eq!(opened().await, Some(spaced));
+    let another = etag.trim_matches('"').replace(|c: char| c != '0', "0");
+    let o = run(&["set", "acme/corp", "--etag", &another], line.as_bytes()).await;
+    assert_eq!(o.code, 1, "{}", o.stderr);
+    let o = run(&set, SECRET.repeat(17).as_bytes()).await;
+    assert_eq!(o.code, 0, "255 characters: {}", o.stderr);
+    let o = run(&set, line.as_bytes()).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
     // Nothing of these is sent, and what was given before stays.
     for (args, stdin, code) in [
         (&["set", "acme/corp", SECRET][..], &b""[..], 2),
         (&["set", "acme/corp", "--secret", SECRET], b"", 2),
         (&set, b"", 1),
         (&set, format!("{SECRET}\n{SECRET}\n").as_bytes(), 1),
-        (&set, format!("{SECRET} {SECRET}").as_bytes(), 1),
+        (&set, format!("{SECRET}\n\n").as_bytes(), 1),
+        (&set, format!("{SECRET}\t{SECRET}").as_bytes(), 1),
+        (&set, format!("{SECRET}é").as_bytes(), 1),
+        (&set, b"\xff", 1),
+        (&set, b"\n", 1),
         (&set, SECRET.repeat(400).as_bytes(), 1),
         (&["set", "acme/corp", "--secret-file", "none"], b"", 1),
     ] {
         let o = run(args, stdin).await;
         assert_eq!(o.code, code, "{args:?}: {}", o.stderr);
     }
-    // The API says why it does not take one that is too long.
-    let o = run(&set, SECRET.repeat(18).as_bytes()).await;
-    let why = "a client secret of more than 255 bytes is not taken";
+    // With the reason: one character too many.
+    let o = run(&set, format!("{}s", SECRET.repeat(17)).as_bytes()).await;
+    let why = "1 to 255 printable ASCII characters";
     assert!(o.code == 1 && o.stderr.contains(why), "{}", o.stderr);
     assert_eq!(opened().await.as_deref(), Some(SECRET));
     e.store.shutdown().await.unwrap();

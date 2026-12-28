@@ -1470,7 +1470,7 @@ instance's link cleared (one transaction).
   | `orgs/<org>/providers/<name>` | the provider |
   | `gone/orgs/<org>/providers/<name>` | that a provider of this name was deleted (its uid if its record could be read, when): the name is never used again |
   | `orgs/<org>/providerchange` | when the organization last recorded or deleted a provider |
-  | `orgs/<org>/providersecrets/<uid>` | the client secret of the provider of this uid, sealed (`crates/seam/src/provider_secret.rs`, version 1), with a hash of what it is for, when it was set and by whom |
+  | `orgs/<org>/providersecrets/<uid>` | the client secret of the provider of this uid, sealed (`crates/seam/src/provider_secret.rs`, version 1), with the id of the platform key that sealed it, a hash of what it is for, when it was set and by whom |
 
   A create or a delete writes the last one on the condition that it is as read, in one transaction with the
   record: they come one after the other, at most one a minute. A create takes no request id, as a project's

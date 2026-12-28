@@ -715,10 +715,11 @@ pub struct IdentityProviderStatusView {
     #[serde(default, with = "time::serde::rfc3339::option")]
     pub keys_time: Option<OffsetDateTime>,
     /// Whether the secret of the client `web_client_id` was given, never the secret. Of an
-    /// organization's provider alone. Not there: none was given.
+    /// organization's provider alone. Not there: none was given. The answer to a change can lack it
+    /// too, when it could not be read after the change was made: read the provider then.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub web_client_secret: Option<WebClientSecret>,
-    /// When it was.
+    /// When it was. Not there as `web_client_secret` is not, nor of one that cannot be read.
     #[cfg_attr(feature = "schema", schemars(with = "Option<crate::schema::Time>"))]
     #[serde(
         default,

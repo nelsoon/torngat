@@ -343,7 +343,7 @@ impl Stored {
         // The secret of the web client of one, set for another client, by somebody no answer names.
         if let Some(provider) = self.providers.first() {
             let uid = provider.metadata.uid.to_string();
-            let secret = json!({"v": 1, "sealed": "00", "binding": "00",
+            let secret = json!({"v": 1, "platform_key": "marker-key", "sealed": "00", "binding": "00",
                 "set_time": "2026-12-27T10:00:00Z", "set_by": "marker-node"});
             let at = ["orgs", "acme", "providersecrets", &uid];
             put("iam", &at, json_of(&secret));

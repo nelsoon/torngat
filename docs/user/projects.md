@@ -232,6 +232,7 @@ Your settings stay: the instances that should run start again by themselves then
 - You can still sign in, read everything, and open the console of an instance. An administrator of a frozen organization can
   still **disable** an identity provider, for example when its signing key was stolen, but not enable it again before the
   lift. For the one they signed in with, that needs `--acknowledge-lock-out`, and nobody of it signs in before the lift.
+  They can also take away the secret of its web client (`torngat provider web-secret remove`), and give none before the lift.
   They can also end an agreement with [another organization](other-organizations.md) (`torngat outside delete`), in both
   directions at once, and not agree again before the lift.
 - An instance that was being deleted when the freeze came is stopped, at both levels, and stays until the lift, or until the operator allows deletes, then

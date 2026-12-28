@@ -3,8 +3,9 @@
 //! to that provider.
 //!
 //! The customers' program asks both. Taken over, it can have the secret of every provider, one logged
-//! call at a time: it can write a provider's record as it was when the secret was set. It can also put
-//! an older sealed secret of the same provider back; it cannot make one that opens without asking here.
+//! call at a time: it can write a provider's record as it was when the secret was set. It can also set
+//! one of its own, for any organization's provider and in any name (`by`), and put an older sealed secret
+//! of the same provider back; without asking here it can make no record that opens.
 
 use std::sync::Arc;
 
@@ -135,8 +136,13 @@ impl ProviderSecrets {
             .key()
             .seal(secret, purpose(&found, &binding))
             .map_err(|e| OpError::Internal(e.to_string()))?;
-        let record =
-            ProviderSecretRecord::new(sealed, &binding, OffsetDateTime::now_utc(), by.clone());
+        let record = ProviderSecretRecord::new(
+            self.platform_key.id(),
+            sealed,
+            &binding,
+            OffsetDateTime::now_utc(),
+            by.clone(),
+        );
         let key = found.secret_key(&at.organization)?;
         let before = self.store.get(&key).await?.map(|v| v.revision);
         let record = serde_json::to_vec(&record)?;
@@ -185,6 +191,11 @@ impl ProviderSecrets {
         })?;
         let damaged = || OpError::Internal("the record of a client secret is damaged".into());
         let record = ProviderSecretRecord::decode(&stored.value).ok_or_else(damaged)?;
+        if record.platform_key != self.platform_key.id() {
+            return Err(OpError::Internal(
+                "a client secret needs another platform key: set it again".into(),
+            ));
+        }
         // By the provider as it is now: what the record says of itself opens nothing.
         let binding = provider_secret::binding(&found.provider.spec);
         let opened = binding.and_then(|binding| {
