@@ -927,6 +927,46 @@ async fn a_refused_register_in_the_status_loop_sends_nothing_before_the_hint() {
     s.abort();
     e.store.shutdown().await.unwrap();
 }
+
+/// A `Register` of the status loop that fails for another reason than the budget, three times in a
+/// row, as with a store that did not answer for a few seconds (longer ends the session): the session
+/// goes on, and the status reaches the store after the waits of a reconnection (at most 1, 2 and 4 s),
+/// without another change, not at the next look (`HOST_EVERY`, 60 s).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_register_in_the_status_loop_is_sent_again_soon() {
+    let _alone = MEMBER_FAULT.lock().await;
+    let _reset = NoFaultAfter;
+    let e = env_with(Vec::new(), false, false).await;
+    let (fake, cfg) = refusing(&e).await;
+    let s = session(cfg, &FakeRuntime::default());
+    until("registered", Duration::from_secs(20), || async {
+        !fake.registers().is_empty()
+    })
+    .await;
+    // The status loop's first looks (the host status, the inventory) are over.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    fake.refuse_registers(3, tonic::Status::unavailable("store unavailable, retry"));
+    // Changed until this session's `Register` is refused, as in the test above.
+    let mut fault = 0u32;
+    while !fake.registers().iter().any(|r| r.1) {
+        assert!(!s.is_finished(), "the session ended");
+        assert!(fault < 200, "no registration refused");
+        fault += 1;
+        torngat_agent::inventory::set_member_fault(Some(format!("failed_test_{fault}")));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let last = json!(format!("failed_test_{fault}"));
+    until("the status stored", Duration::from_secs(15), || async {
+        let node = read::<Value>(&e, torngat_controller::keys::node(&n("n1")).unwrap()).await;
+        node.unwrap()["status"]["member_fault"] == last
+    })
+    .await;
+    let refused = fake.registers().iter().filter(|r| r.1).count();
+    assert_eq!(refused, 3, "each failure is sent again");
+    assert!(!s.is_finished());
+    s.abort();
+    e.store.shutdown().await.unwrap();
+}
 const GIB: u64 = 1 << 30;
 
 fn project() -> torngat_api::Scope {

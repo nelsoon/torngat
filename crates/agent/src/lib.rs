@@ -2049,23 +2049,69 @@ fn speaks_of(cfg: &AgentConfig) -> Speaks {
         .map_or(Speaks::THIS_RELEASE, |f| f.speaks)
 }
 
+/// What holds the status loop's `Register` back after one that failed.
+struct Hold {
+    until: Option<tokio::time::Instant>,
+    policy: backoff::Policy,
+    waits: backoff::Backoff,
+}
+
+impl Hold {
+    /// Nothing held back; the waits of `policy`.
+    fn new(policy: backoff::Policy) -> Self {
+        Self {
+            until: None,
+            policy,
+            waits: backoff::Backoff::new(policy),
+        }
+    }
+
+    /// Whether a wait is still running.
+    fn on(&self) -> bool {
+        self.until
+            .is_some_and(|until| tokio::time::Instant::now() < until)
+    }
+
+    /// The controller took one: the waits begin again.
+    fn taken(&mut self) {
+        self.waits = backoff::Backoff::new(self.policy);
+    }
+
+    /// Holds back what follows after the failure `e`: for the wait that a refusal for the write budget
+    /// asks ([`budget`]), else for the next of the waits between connections, so that a store that does
+    /// not answer is not asked by every node at once.
+    fn failed(&mut self, e: &tonic::Status) {
+        let seed = backoff::spread_seed();
+        let refused = budget::wait_after(e, seed);
+        let wait = refused.unwrap_or_else(|| self.waits.next(None, seed));
+        let wait_ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX);
+        if refused.is_some() {
+            tracing::info!(
+                wait_ms,
+                "the controller refused the node's status: it waits"
+            );
+        } else {
+            tracing::warn!(error = %e, wait_ms, "cannot send the inventory: sent again after the wait");
+        }
+        self.until = Some(tokio::time::Instant::now() + wait);
+    }
+}
+
 /// Sends `now` when it differs from what the controller has (`last`), which it then becomes,
-/// unless a refusal for the write budget holds it back (`held`: until when, [`budget`]). A refusal
-/// for the budget holds back what follows until its wait is over; any other failure is tried
-/// again at the next look. Whether `now` is held back, by a wait running or by this refusal: the
-/// caller sends it again once the wait is over.
+/// unless a failure holds it back (`held`). Whether `now` is held back, by a wait running or by this
+/// failure: the caller sends it again once the wait is over.
 async fn report(
     client: &mut ControlClient<Channel>,
     last: &mut torngat_api::node::NodeStatus,
     now: torngat_api::node::NodeStatus,
     kept: &Kept,
     speaks: Speaks,
-    held: &mut Option<tokio::time::Instant>,
+    held: &mut Hold,
 ) -> bool {
     if now == *last {
         return false;
     }
-    if holding(*held) {
+    if held.on() {
         return true;
     }
     match serde_json::to_vec(&now) {
@@ -2074,29 +2120,18 @@ async fn report(
             let r = client.register(register_request(json, speaks)).await;
             match r {
                 Ok(_) => {
+                    held.taken();
                     kept.reported(&now);
                     *last = now;
                 }
-                Err(e) => match budget::wait_after(&e, backoff::spread_seed()) {
-                    Some(wait) => {
-                        tracing::info!(
-                            wait_ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX),
-                            "the controller refused the node's status: it waits"
-                        );
-                        *held = Some(tokio::time::Instant::now() + wait);
-                        return true;
-                    }
-                    None => tracing::warn!(error = %e, "cannot send the inventory"),
-                },
+                Err(e) => {
+                    held.failed(&e);
+                    return true;
+                }
             }
         }
     }
     false
-}
-
-/// Whether a refusal's wait (`held`) is still running.
-fn holding(held: Option<tokio::time::Instant>) -> bool {
-    held.is_some_and(|until| tokio::time::Instant::now() < until)
 }
 
 /// `Register` of `json` at a session's start: refused for the write budget, sent again on the same
@@ -2134,7 +2169,7 @@ async fn register_at_start(
 /// (`last`): the host status at once and every [`HOST_EVERY`], and as soon as the membership, the
 /// member fault or the compute report changes; the inventory at once (the session registers
 /// without asking the disks, which can take a while), then every [`INVENTORY_EVERY`]. Only a
-/// status that changed is sent.
+/// status that changed is sent; where that fails, again after a wait ([`Hold`]).
 async fn refresh_inventory(
     mut client: ControlClient<Channel>,
     mut last: torngat_api::node::NodeStatus,
@@ -2147,11 +2182,10 @@ async fn refresh_inventory(
     let mut full_look = tokio::time::Instant::now();
     let mut next_look = backoff::phase(INVENTORY_EVERY, backoff::spread_seed());
     let speaks = speaks_of(&cfg);
-    // Until when a refusal for the write budget holds the status back.
-    let mut held = None;
+    let mut held = Hold::new(cfg.reconnect);
     loop {
         // A wait that is over holds nothing back, and wakes no later pass.
-        held = held.filter(|_| holding(held));
+        held.until = held.until.filter(|_| held.on());
         // First, and alone: it is quick, and a full look waits for the disks. The controller key
         // ids too: they change once, when the daemon has taken the keys.
         let host = kept.host().await;
@@ -2182,7 +2216,7 @@ async fn refresh_inventory(
             report(&mut client, &mut last, now, &kept, speaks, &mut held).await;
         }
         // A full look waits for the hold to be over, not for the next period.
-        if tokio::time::Instant::now() >= full_look && !holding(held) {
+        if tokio::time::Instant::now() >= full_look && !held.on() {
             full_look = tokio::time::Instant::now() + next_look;
             next_look = INVENTORY_EVERY;
             let mut now = inventory::collect(env!("CARGO_PKG_VERSION"));
@@ -2192,9 +2226,9 @@ async fn refresh_inventory(
             now.held_certificate_expire_time = held_expiry(&cfg);
             now.host = host;
             now.compute = compute;
-            // Refused for the budget: looked at again once the wait is over, not a period later.
+            // Not taken: looked at again once the wait is over, not a period later.
             if report(&mut client, &mut last, now, &kept, speaks, &mut held).await
-                && let Some(until) = held
+                && let Some(until) = held.until
             {
                 full_look = until;
             }
@@ -2209,7 +2243,7 @@ async fn refresh_inventory(
         // The end of a hold sends what was held back; one that ended since the top of this pass
         // ends at once.
         let hold_over = async {
-            match held {
+            match held.until {
                 Some(until) => tokio::time::sleep_until(until).await,
                 None => std::future::pending().await,
             }
