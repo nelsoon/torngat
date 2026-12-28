@@ -4972,6 +4972,37 @@ async fn an_image_s_create_and_delete_answer_operations() {
     e.store.shutdown().await.unwrap();
 }
 
+/// The leader ends a create at its next pass. A delete before that ends it as it ended, not as cancelled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_delete_of_an_image_ends_a_create_that_is_over_as_it_ended() {
+    let e = storage_env().await;
+    let source = json!({"url": "https://h/a.raw", "checksum": {"sha256": "a".repeat(64)}});
+    let body = json!({"spec": {"source": source, "volume_type": "fast"}});
+    let failed = |message: &str| json!({"code": "INTERNAL", "message": message});
+    let segs = ["images", "debian"];
+    for (phase, message, error) in [
+        ("ready", Value::Null, Value::Null),
+        ("failed", json!("too big"), failed("too big")),
+        ("failed", Value::Null, failed("the import failed")),
+    ] {
+        let uri = "/v1/platform/images?image_id=debian";
+        let (s, made) = call(&e.app, "POST", uri, Some(body.clone()), true).await;
+        assert_eq!(s, StatusCode::OK, "{made}");
+        let ended = |v: &mut Value| {
+            v["status"]["phase"] = json!(phase);
+            v["status"]["message"] = message.clone();
+        };
+        edit(&e.store, &segs, "images", ended).await;
+        let one = "/v1/platform/images/debian";
+        let (s, op) = call(&e.app, "DELETE", one, None, true).await;
+        assert_eq!((s, &op["done"]), (StatusCode::OK, &json!(true)), "{op}");
+        let create = format!("/v1/{}", made["name"].as_str().unwrap());
+        let (_, now) = e_get(&e, &create).await;
+        assert_eq!((&now["done"], &now["error"]), (&json!(true), &error));
+    }
+    e.store.shutdown().await.unwrap();
+}
+
 /// An image that a boot disk is being filled from is not deleted, and no operation is made. One that is
 /// being deleted already is followed, whatever is copied from it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

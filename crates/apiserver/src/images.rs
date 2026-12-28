@@ -1,6 +1,7 @@
 //! Images of a project (tenant API), and what those of the platform share with them
 //! ([`crate::platform::images`]).
 
+use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::time::Instant;
 
@@ -14,11 +15,11 @@ use sha2::{Digest, Sha256};
 use torngat_api::image::{
     Image, ImageError, ImagePhase, ImageSpec, ImageStatus, image_volume, staging_volume,
 };
-use torngat_api::operation::{Operation, OperationVerb};
+use torngat_api::operation::{Operation, OperationError, OperationVerb};
 use torngat_api::settings::ImageSettings;
 use torngat_api::storage::Volume;
 use torngat_api::view::{ImageView, Upload, UploadPart};
-use torngat_api::{Etag, Scope};
+use torngat_api::{Etag, Name, Scope};
 use torngat_store::{Key, Operation as Write};
 use torngat_uploads::{Target, UploadError};
 use uuid::Uuid;
@@ -33,6 +34,7 @@ use crate::handlers::{
 };
 use crate::merge::Update;
 use crate::shares::Place;
+use crate::tenancy::Resolved;
 use crate::{ApiError, AppState};
 
 type Body<T> = Result<Json<T>, JsonRejection>;
@@ -56,26 +58,42 @@ pub struct CreateImageQuery {
     request_id: Option<Uuid>,
 }
 
+/// That of an image of the platform.
+#[derive(Debug, Deserialize)]
+#[cfg_attr(feature = "describe", derive(schemars::JsonSchema))]
+pub struct CreatePlatformImageQuery {
+    image_id: String,
+    /// Refused with the reason ([`create_on_platform`]), and so not in the API's description.
+    #[cfg_attr(feature = "describe", schemars(skip))]
+    request_id: Option<Uuid>,
+}
+
 /// What the request id of an image's create was used for, as [`crate::handlers::RequestRecord`] says it
-/// of an instance's. Of what was asked it keeps the SHA-256 alone: the image's URL can hold a signature,
-/// and the record outlives the image.
+/// of an instance's. The image's URL is kept as its SHA-256 only: it can hold a signature, and the
+/// record outlives the image.
 #[derive(Debug, Clone, Deserialize, Serialize)]
-struct ImageRequest {
+pub(crate) struct ImageRequest {
     target: String,
     operation: Uuid,
-    /// Of the JSON of the spec and the labels. A release that writes them in another way takes the same
-    /// request for a different one, and refuses it.
-    asked_sha256: String,
+    /// Without its `source.url`.
+    spec: ImageSpec,
+    labels: BTreeMap<String, String>,
+    /// None: the image is uploaded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    url_sha256: Option<String>,
 }
 
 impl ImageRequest {
-    fn new(target: String, operation: Uuid, input: &Input<ImageSpec>) -> Result<Self, ApiError> {
-        let asked = serde_json::to_vec(&(&input.spec, &input.labels))?;
-        Ok(Self {
+    pub(crate) fn new(target: String, operation: Uuid, input: &Input<ImageSpec>) -> Self {
+        let mut spec = input.spec.clone();
+        let url = spec.source.url.take();
+        Self {
             target,
             operation,
-            asked_sha256: torngat_pki::hex(&Sha256::digest(asked)),
-        })
+            spec,
+            labels: input.labels.clone(),
+            url_sha256: url.map(|u| torngat_pki::hex(&Sha256::digest(u))),
+        }
     }
 }
 
@@ -91,52 +109,63 @@ impl Asked for ImageRequest {
     }
 
     fn asks_as(&self, other: &Self) -> bool {
-        (&self.target, &self.asked_sha256) == (&other.target, &other.asked_sha256)
+        (&self.target, &self.spec, &self.labels) == (&other.target, &other.spec, &other.labels)
+            && self.url_sha256 == other.url_sha256
     }
 }
 
-/// Makes an image, of a project or of the platform, and answers the operation that is done once the image
-/// is ready. The image, its operation and the record of its request id are one write.
-pub(crate) async fn create(
-    st: &AppState,
-    by: &Authorized,
-    q: Params<CreateImageQuery>,
-    b: Body<Input<ImageSpec>>,
-) -> Result<Show<Operation>, ApiError> {
-    let q = query(q)?;
-    let n = name("image", &q.image_id)?;
+/// The name of a new image and what it is made of, checked.
+fn asked(id: &str, b: Body<Input<ImageSpec>>) -> Result<(Name, Input<ImageSpec>), ApiError> {
+    let n = name("image", id)?;
     let input = body(b)?;
     input.spec.validate()?;
     image_volume(&n)?;
     staging_volume(&n)?;
-    let (id, verb, st, by) = (
-        Uuid::now_v7(),
-        OperationVerb::Create,
-        st.clone(),
-        by.clone(),
-    );
-    let status = ImageStatus {
-        pending_operation: Some(id),
-        ..ImageStatus::default()
-    };
+    Ok((n, input))
+}
+
+/// The create's operation `op` as it begins, and the status of the image that names it.
+fn begun(mut op: Operation, spec: &ImageSpec) -> (Operation, ImageStatus) {
     // Neither changes while the operation is open: the progress is in the image's own status.
-    let waits = match input.spec.source.url {
+    let waits = match spec.source.url {
         Some(_) => "waiting for its import",
         None => "waiting for its upload, then its import",
     };
-    if !by.on_platform() {
-        let within = by.within()?;
-        let target = IMAGES.full_name(&within.of, &n);
-        let asked = q
-            .request_id
-            .map(|_| ImageRequest::new(target.clone(), id, &input));
-        let asked = asked.transpose()?;
-        let mut op = Operation::in_project(&within.of, within.uid, id, verb, target, now());
-        op.request_id = q.request_id;
-        op.message = Some(waits.to_owned());
-        let made = create_followed(st, within, &IMAGES, (n, input), (op, status), asked);
-        return in_own_task(made).await.map(Show);
-    }
+    op.message = Some(waits.to_owned());
+    let status = ImageStatus {
+        pending_operation: Some(op.id),
+        ..ImageStatus::default()
+    };
+    (op, status)
+}
+
+/// Makes an image of a project, and answers the operation that is done once the image is ready. The image,
+/// its operation and the record of its request id are one write.
+pub(crate) async fn create(
+    st: AppState,
+    within: Resolved,
+    n: Name,
+    input: Input<ImageSpec>,
+    request_id: Option<Uuid>,
+) -> Result<Operation, ApiError> {
+    let target = IMAGES.full_name(&within.of, &n);
+    let (id, verb) = (Uuid::now_v7(), OperationVerb::Create);
+    let asked = request_id.map(|_| ImageRequest::new(target.clone(), id, &input));
+    let mut op = Operation::in_project(&within.of, within.uid, id, verb, target, now());
+    op.request_id = request_id;
+    let with = begun(op, &input.spec);
+    create_followed(st, within, &IMAGES, (n, input), with, asked).await
+}
+
+/// [`create`] of an image of the platform, without a request id.
+pub(crate) async fn create_on_platform(
+    st: &AppState,
+    by: &Authorized,
+    q: Params<CreatePlatformImageQuery>,
+    b: Body<Input<ImageSpec>>,
+) -> Result<Show<Operation>, ApiError> {
+    let q = query(q)?;
+    let (n, input) = asked(&q.image_id, b)?;
     if q.request_id.is_some() {
         return Err(invalid(
             "an image of the platform takes no request_id, which is recorded with a project: a create \
@@ -144,12 +173,13 @@ pub(crate) async fn create(
         ));
     }
     let target = IMAGES.full_name(&Scope::Platform, &n);
-    let mut op = Operation::of_platform(id, verb, target, now());
-    op.message = Some(waits.to_owned());
+    let op = Operation::of_platform(Uuid::now_v7(), OperationVerb::Create, target, now());
+    let (op, status) = begun(op, &input.spec);
     let recorded = Write::Put {
-        key: op_key(&Scope::Platform, id)?,
+        key: op_key(&Scope::Platform, op.id)?,
         value: serde_json::to_vec(&op)?,
     };
+    let (st, by) = (st.clone(), by.clone());
     in_own_task(async move {
         let made = with_new_uid(&st, by.principal(), |uid| {
             let object = (n.clone(), uid.uid());
@@ -197,6 +227,10 @@ impl Followed for ImageStatus {
 
     fn link(&self) -> Option<Uuid> {
         self.pending_operation
+    }
+
+    fn create_ended(&self) -> Option<Option<OperationError>> {
+        torngat_seam::record::image_create_ended(self)
     }
 
     /// The controller makes volumes only once it gave the image a node; giving it one changes the
@@ -258,7 +292,10 @@ pub async fn create_image(
     q: Params<CreateImageQuery>,
     b: Body<Input<ImageSpec>>,
 ) -> Result<Show<Operation>, ApiError> {
-    create(&st, &authorized, q, b).await
+    let q = query(q)?;
+    let (n, input) = asked(&q.image_id, b)?;
+    let made = create(st, authorized.within()?, n, input, q.request_id);
+    in_own_task(made).await.map(Show)
 }
 
 pub async fn get_image(

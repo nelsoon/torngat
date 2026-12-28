@@ -56,7 +56,7 @@ node; without them no update can be made.
   create answered the image before, and the delete `{}`. A script that reads the image from the create's answer has to read
   it with a `GET` of the image.
 - The create's operation is done once the image is ready, or ends with the error `INTERNAL` and the image's message when
-  the import fails. The delete's is done once the image and its storage are gone. Deleting an image that is not ready yet
+  the import fails. The delete's is done once the image and its storage are gone. Deleting an image whose import is not over
   ends its create's operation `CANCELLED`.
 - The operations of the platform's images are read at `/v1/platform/operations/{id}`.
 - The create of a project's image takes a `request_id`, as that of an instance does. The platform's takes none: a create
@@ -67,7 +67,8 @@ node; without them no update can be made.
 - `torngat image import` prints the operation in place of the image, and `torngat image delete` what happened and the command
   that waits.
 - Update all controllers together. One of the version before does not know the field: an image that it writes meanwhile loses
-  its operation, which then stays open.
+  its operation, which then stays open. If it leads and removes an image that is being deleted, the operation of that delete
+  stays open for good. Look at the image itself then: `404` says that it is gone.
 
 ## The delete of a volume answers an operation (breaking)
 

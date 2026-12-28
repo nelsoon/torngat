@@ -9,7 +9,7 @@ use axum::extract::rejection::QueryRejection;
 use serde::de::{DeserializeOwned, Error as _};
 use serde::{Deserialize, Deserializer, Serialize};
 use torngat_api::meta::Cell;
-use torngat_api::operation::OperationVerb;
+use torngat_api::operation::{OperationError, OperationVerb};
 use torngat_api::{Etag, Name, Object, ObjectMeta, Scope};
 use torngat_store::{
     Condition, Key, Operation, Precondition, Prefix, StoreError, Transaction, Versioned,
@@ -21,8 +21,8 @@ use crate::auth::proof::one_failed;
 use crate::constraints::{Asks, held};
 use crate::creates::{Claim, NotMade, create_in, make, with_new_uid};
 use crate::handlers::{
-    DeleteQuery, ListQuery, ListResponse, cancelled, decode, delete_op, in_own_task, list,
-    new_operation, now, op_key, query, resource_path, store_key,
+    DeleteQuery, ListQuery, ListResponse, cancelled, decode, delete_op, end_create, in_own_task,
+    list, new_operation, now, op_key, query, resource_path, store_key,
 };
 pub(crate) use crate::merge::Input;
 use crate::merge::Update;
@@ -172,6 +172,10 @@ pub(crate) trait Followed: Serialize + DeserializeOwned + Default {
     fn link(&self) -> Option<Uuid>;
     /// Whether something of it is, or may be, on a node, so that the controller removes it.
     fn stays(&self) -> bool;
+    /// How its create ended, if it did and its operation may still be open.
+    fn create_ended(&self) -> Option<Option<OperationError>> {
+        None
+    }
     /// Marks it as being deleted by the operation `id`.
     fn mark(&mut self, id: Uuid);
     /// Whether its delete is refused; `goes_on` when it is being deleted already.
@@ -551,6 +555,9 @@ impl Kind {
     /// one, whatever etag it has. One that the platform marked by itself has none: the first delete that
     /// is asked for makes it.
     ///
+    /// The object is the one of its [`Kind`], at the key that [`Kind::key`] makes of `scope` and `n`; no
+    /// key is taken from what a record says.
+    ///
     /// The object's change, its operation and the end of a create still in flight are one write, on the
     /// condition that the object (and that create's operation) is as read. `between` is run in each
     /// attempt after its reads and before the write (a test's seam for what changes there).
@@ -598,12 +605,16 @@ impl Kind {
             };
             let (id, verb) = (Uuid::now_v7(), OperationVerb::Delete);
             let mut op = new_operation(scope, project, id, verb, &target, now);
-            // The end of a create still in flight.
-            let cancelled = match o.status.link() {
-                Some(id) => cancelled(st, scope, project, id, (So::WHAT, &target), now).await?,
+            // The end of a create whose operation is open still.
+            let created = match o.status.link() {
+                Some(id) => {
+                    let ended = o.status.create_ended();
+                    let error = ended.unwrap_or_else(|| Some(cancelled(So::WHAT)));
+                    end_create(st, scope, project, id, (error, &target), now).await?
+                }
                 None => None,
             };
-            let (mut conditions, mut writes): (Vec<_>, Vec<_>) = cancelled.into_iter().unzip();
+            let (mut conditions, mut writes): (Vec<_>, Vec<_>) = created.into_iter().unzip();
             conditions.push(Condition::Revision {
                 key: key.clone(),
                 revision,

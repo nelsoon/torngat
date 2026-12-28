@@ -3292,8 +3292,21 @@ async fn images_and_networks_against_the_api() {
         .await;
     assert_eq!(o.code, 1);
     assert!(o.stderr.contains("https"), "{}", o.stderr);
-    e.ok(&in_project(&["image", "delete", "mine"])).await;
-    e.ok(&["image", "--platform", "delete", "debian"]).await;
+    // On no node: gone at once. The one of the platform is said to be on a node, and stays.
+    let o = e.ok(&in_project(&["image", "delete", "mine"])).await;
+    let said = "image mine removed at once (operation ";
+    assert!(o.stdout.starts_with(said), "{}", o.stdout);
+    let key = Key::new("images", ["images", "debian"]).unwrap();
+    let stored = e.store.get(&key).await.unwrap().unwrap();
+    let mut image: Value = serde_json::from_slice(&stored.value).unwrap();
+    image["status"]["node"] = json!("n1");
+    let put = (e.store).put(key, image.to_string().into(), Precondition::None);
+    put.await.unwrap();
+    let o = e.ok(&["image", "--platform", "delete", "debian"]).await;
+    let said = "image debian is being deleted (operation ";
+    assert!(o.stdout.starts_with(said), "{}", o.stdout);
+    let follow = "follow it with: torngat api GET /v1/platform/operations/";
+    assert!(o.stdout.contains(follow), "{}", o.stdout);
     let o = e.run(&["image", "--platform", "show", "debian"]).await;
     // Deleted at once, or marked for deletion until its volumes are gone.
     assert!(

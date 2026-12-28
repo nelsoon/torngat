@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 use torngat_api::compute::{Instance, InstancePhase, InstanceSpec, InstanceStatus, PowerState};
 use torngat_api::node::Node;
-use torngat_api::operation::{Operation, OperationVerb};
+use torngat_api::operation::{Operation, OperationError, OperationVerb};
 use torngat_api::view::InstanceView;
 use torngat_api::{Etag, Name, Object, Scope};
 use torngat_store::{
@@ -663,11 +663,14 @@ async fn delete_then(
         // the delete's operation.
         let pending = inst.status.pending_operation;
         let with = async {
-            let cancelled = match pending {
-                Some(id) => cancelled(st, scope, project, id, ("instance", &target), now).await?,
+            let created = match pending {
+                Some(id) => {
+                    let end = (Some(cancelled("instance")), &*target);
+                    end_create(st, scope, project, id, end, now).await?
+                }
                 None => None,
             };
-            let (conditions, mut writes): (Vec<_>, Vec<_>) = cancelled.into_iter().unzip();
+            let (conditions, mut writes): (Vec<_>, Vec<_>) = created.into_iter().unzip();
             writes.push(Write::Put {
                 key: op_key(scope, op.id)?,
                 value: serde_json::to_vec(&op)?,
@@ -741,16 +744,24 @@ pub(crate) fn new_operation(
     }
 }
 
-/// What a delete writes to end the create operation `id` as cancelled, on the condition that it is
+/// How the create ends of what is deleted before it was over.
+pub(crate) fn cancelled(what: &str) -> OperationError {
+    OperationError {
+        code: "CANCELLED".into(),
+        message: format!("the {what} was deleted"),
+    }
+}
+
+/// What a delete writes to end the create operation `id` with this `error`, on the condition that it is
 /// as read; nothing if it already finished. One that is missing (recorded by an earlier version, at
-/// another key) or does not decode is made again, of the project `uid`, which the delete read after the
-/// instance: neither holds up the delete.
-pub(crate) async fn cancelled(
+/// another key) or does not decode is made again, of the project `uid`, which the delete read after what it
+/// deletes: neither holds up the delete.
+pub(crate) async fn end_create(
     st: &AppState,
     scope: &Scope,
     uid: Option<Uuid>,
     id: Uuid,
-    (what, target): (&str, &str),
+    (error, target): (Option<OperationError>, &str),
     now: OffsetDateTime,
 ) -> Result<Option<(Condition, Write)>, ApiError> {
     let key = op_key(scope, id)?;
@@ -762,16 +773,12 @@ pub(crate) async fn cancelled(
         return Ok(None);
     }
     if read.is_some() && stored.is_none() {
-        tracing::warn!(operation = %id, "a create's operation does not decode: made again, cancelled");
+        tracing::warn!(operation = %id, "a create's operation does not decode: made again, ended");
     }
     let as_read = torngat_seam::allocations::as_read(&key, read.as_ref());
-    let error = torngat_api::operation::OperationError {
-        code: "CANCELLED".into(),
-        message: format!("the {what} was deleted"),
-    };
     let op = stored
         .unwrap_or_else(|| new_operation(scope, uid, id, OperationVerb::Create, target, now))
-        .ended(Some(error), now);
+        .ended(error, now);
     let value = serde_json::to_vec(&op)?;
     Ok(Some((as_read, Write::Put { key, value })))
 }

@@ -10,7 +10,9 @@ use crate::answer::Show;
 use crate::auth::Authorized;
 use crate::crud::{Input, Params};
 use crate::handlers::{DeleteQuery, ListQuery, ListResponse};
-use crate::images::{CreateImageQuery, create, delete, finish, get, list, put, received, update};
+use crate::images::{
+    CreatePlatformImageQuery, create_on_platform, delete, finish, get, list, put, received, update,
+};
 use crate::merge::Update;
 use crate::tenancy::Body;
 use crate::{ApiError, AppState};
@@ -18,10 +20,10 @@ use crate::{ApiError, AppState};
 pub async fn create_platform_image(
     State(st): State<AppState>,
     Extension(by): Extension<Authorized>,
-    q: Params<CreateImageQuery>,
+    q: Params<CreatePlatformImageQuery>,
     b: Body<Input<ImageSpec>>,
 ) -> Result<Show<Operation>, ApiError> {
-    create(&st, &by, q, b).await
+    create_on_platform(&st, &by, q, b).await
 }
 
 pub async fn get_platform_image(

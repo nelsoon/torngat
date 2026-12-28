@@ -21,7 +21,6 @@ use time::OffsetDateTime;
 use tonic::Status;
 use torngat_api::image::{Image, ImageFormat, ImagePhase, image_of, image_volume, staging_volume};
 use torngat_api::node::Node;
-use torngat_api::operation::OperationError;
 use torngat_api::settings::ImageSettings;
 use torngat_api::storage::{
     GIB, MAX_VOLUME_GIB, StoragePool, Volume, VolumeOwner, VolumePhase, VolumeSpec, VolumeType,
@@ -417,10 +416,9 @@ async fn end_create(kv: &impl Kv, image: &Image, revision: u64) -> Result<bool, 
     let Some(id) = image.status.pending_operation else {
         return Ok(false);
     };
-    let error = (image.status.phase == ImagePhase::Failed).then(|| OperationError {
-        code: "INTERNAL".into(),
-        message: (image.status.message.clone()).unwrap_or_else(|| "the import failed".into()),
-    });
+    let Some(error) = torngat_seam::record::image_create_ended(&image.status) else {
+        return Ok(false);
+    };
     let mut cleared = image.clone();
     cleared.status.pending_operation = None;
     cleared.metadata.etag = None;

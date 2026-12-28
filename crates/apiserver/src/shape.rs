@@ -285,6 +285,7 @@ wire!(
     handlers::ListQuery,
     identity_providers::CreateIdentityProviderQuery,
     images::CreateImageQuery,
+    images::CreatePlatformImageQuery,
     networks::CreateNetworkQuery,
     platform::freezes::FreezesQuery,
     platform::host_networks::CreateHostNetworkQuery,

@@ -27429,16 +27429,6 @@
             "schema": {
               "type": "string"
             }
-          },
-          {
-            "description": "A UUID of the client's own for this create: sent again with the same one, the create is not done twice.",
-            "in": "query",
-            "name": "request_id",
-            "required": false,
-            "schema": {
-              "format": "uuid",
-              "type": "string"
-            }
           }
         ],
         "requestBody": {

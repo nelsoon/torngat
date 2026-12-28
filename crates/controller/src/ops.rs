@@ -249,8 +249,8 @@ async fn complete(
     complete_of(kv, cleared, Of::instance(inst), id, failure(inst)).await
 }
 
-/// [`complete`] of the create's operation `id` of `of`, read under this key at this revision, which this
-/// value replaces, its link cleared.
+/// Ends the create's operation `id` of the instance or image `of`, with this `error`, and writes in its
+/// place at `key`, where it was read at `rev`, what clears its link: one write. Whether it did.
 pub(crate) async fn complete_of(
     kv: &impl Kv,
     (key, rev, cleared): (Key, u64, Vec<u8>),
@@ -262,7 +262,7 @@ pub(crate) async fn complete_of(
     for _ in 0..TRIES {
         let read = kv.get(&op_key).await?;
         // One that does not decode fails this completion alone and is left as it is; its instance
-        // can still be deleted ([`finish`]).
+        // or image can still be deleted ([`finish`]).
         let stored: Option<Operation> = match &read {
             Some(v) => Some(serde_json::from_slice(&v.value)?),
             None => None,
@@ -797,7 +797,7 @@ mod tests {
         let id = of_image.request_id.unwrap().to_string();
         let segs = ["imagerequests", "orgs", "acme", "projects", "web", &id];
         let record = json!({"v": 1, "target": of_image.target, "operation": of_image.id,
-            "asked_sha256": "00", "project_uid": of_image.project_uid});
+            "url_sha256": "00", "project_uid": of_image.project_uid});
         put(&store, &Key::new("ops", segs).unwrap(), &record).await;
         // Without a request id, or without its record.
         let id = Uuid::now_v7();
