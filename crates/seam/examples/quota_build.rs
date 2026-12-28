@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::json;
 use torngat_api::{Name, Scope};
-use torngat_seam::Seam;
+use torngat_seam::{QuotaAsk, Seam};
 use torngat_store::testnet::TestNet;
 use torngat_store::{Key, Precondition, Store, default_config};
 use uuid::Uuid;
@@ -93,16 +93,16 @@ async fn main() -> Result<(), Failed> {
     let acme = Scope::Organization {
         org: Name::new("acme")?,
     };
-    for (what, recount) in [
-        ("counted for the first time", false),
-        ("asked again", false),
-        ("asked again", false),
-        ("counted again", true),
+    for (what, ask) in [
+        ("counted for the first time", QuotaAsk::Wait),
+        ("asked again", QuotaAsk::Wait),
+        ("asked again", QuotaAsk::Wait),
+        ("counted again", QuotaAsk::Recount),
     ] {
-        let (began, mut recount) = (Instant::now(), recount);
+        let began = Instant::now();
         let used = loop {
             // One question waits for a time only; the count goes on without it.
-            match seam.quota_use(&acme, std::mem::take(&mut recount)).await {
+            match seam.quota_use(&acme, ask).await {
                 Ok(used) => break used,
                 Err(e) if began.elapsed() > Duration::from_secs(300) => return Err(e.into()),
                 Err(_) => {}

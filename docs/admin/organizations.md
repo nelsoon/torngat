@@ -353,10 +353,11 @@ torngat quota usage acme [--recount]
   storage too.
 - `unreadable` is how many records the server cannot read. Each counts as one, but its size is not known, so the organization may
   hold more than is shown. The controller's log has a line for each, "a record cannot be read", with its key.
-- A large organization takes a moment the first time after a controller started. The list then shows `-` for it, and in the API it
-  has no `usage`; `torngat quota usage` can answer `503`. Ask again.
-- `--recount` reads all of the organization's records again. You should never need it: use it when a number looks wrong, and tell
-  us if it changes.
+- `-` in the list, or no `usage` in the API, means that the number is not known now; `torngat quota usage` can answer `503` then.
+  A large organization takes a moment the first time after a controller started: ask again. If it stays, look in the
+  controller's log for "could not be read for its quota".
+- `--recount` reads all of the organization's records again; the others who ask are answered meanwhile. You should never need it:
+  use it when a number looks wrong. If it was wrong, the controller's log says "what a quota counted was wrong": tell us.
 
 ## Your own workloads
 

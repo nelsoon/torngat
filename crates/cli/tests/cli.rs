@@ -856,6 +856,18 @@ async fn the_operator_reads_what_organizations_hold() {
         assert_eq!(e.ok(args).await.json(), listed[0]);
     }
     assert_eq!(listed[0]["usage"]["projects"], 1);
+    let damaged = Key::new(
+        "network",
+        ["orgs", "acme", "projects", "web", "networks", "a"],
+    );
+    let put = (e.store).put(damaged.unwrap(), b"{".to_vec(), Precondition::Absent);
+    put.await.unwrap();
+    let o = e.ok(&["quota", "list"]).await;
+    assert!(
+        (o.stderr).starts_with("1 of them have records that the server cannot read"),
+        "{}",
+        o.stderr
+    );
     e.store.shutdown().await.unwrap();
 }
 

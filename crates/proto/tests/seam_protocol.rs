@@ -589,10 +589,12 @@ fn seam_quota_use_encodes_as_known_answers() {
         scope: Some(v1::Scope {
             kind: Some(v1::scope::Kind::Organization("o".into())),
         }),
-        recount: true,
+        ask: v1::QuotaAsk::Recount.into(),
     };
-    // scope { organization: "o" }, recount
-    assert_eq!(asked.encode_to_vec(), [0x0a, 3, 0x12, 1, b'o', 0x10, 1]);
+    // scope { organization: "o" }, ask
+    assert_eq!(asked.encode_to_vec(), [0x0a, 3, 0x12, 1, b'o', 0x10, 3]);
+    let asks = [v1::QuotaAsk::Wait, v1::QuotaAsk::AtOnce];
+    assert_eq!(asks.map(i32::from), [1, 2]);
     let used = v1::QuotaUse {
         instances: 1,
         vcpus: 2,

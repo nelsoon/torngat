@@ -173,12 +173,16 @@ projects. It is the count that quotas will be checked against; no limit is set a
   size not known: the answer says how many there are and the log names their keys.
 - The sums are in memory, in no record. An organization is read when it is first asked for, from this replica's own copy
   and after a confirmation of the lead, up to four at once; from then on it follows the store's watch, which carries what
-  this replica applies whoever leads, so a change of lead reads nothing again. A watch that lagged drops all of it. While
-  an organization is read, up to 32,768 changes of it are kept; with more it is read again.
+  this replica applies whoever leads, so a change of lead reads nothing again. A watch that lagged drops all of it, and a
+  change that does not fit the sums drops those of its organization. While an organization is read, up to 32,768 changes of
+  it are kept; with more it is read again. An organization that is deleted leaves the memory.
+- A recount reads all of an organization's records beside what is summed, which goes on answering until the new sums take its
+  place. If the two differ, the log names the organization.
 - Only the leader answers (`Seam::quota_use`, the call `Quota.Use`): it confirms its lead, takes in what the watch has
   queued and sums. A question waits 15 seconds; the reading goes on without it.
-- The operator reads it at `GET /v1/platform/quotas` and `/v1/platform/quotas/{org}` (`platform/quotas.rs`). A page waits 10
-  seconds in all; an organization that is still being read then is in it without its `usage`.
+- The operator reads it at `GET /v1/platform/quotas` and `/v1/platform/quotas/{org}` (`platform/quotas.rs`). A page asks for
+  all its organizations without waiting for a count, 16 at once for all pages together, and again for those that are not
+  counted, for 10 seconds in all; what is not known then is left out.
 
 **One object for a uid** (`used` in `crates/seam/src/record.rs`, `crates/controller/src/one_uid.rs`; #571). Of the
 instances, the volumes or the images that say one uid, the one at a key that the customers' API cannot write is used;

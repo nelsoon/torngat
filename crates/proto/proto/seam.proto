@@ -243,9 +243,9 @@ service Operations {
   rpc ProviderOpenSecret(ProviderOpenSecretRequest) returns (ProviderOpenSecretAnswer);
   // `Quota.Use` (protocol 20, #145): what an organization or a project holds, as a quota counts it,
   // summed in the controller program's memory from the stored records, as of a confirmation of the
-  // lead made for the call. `recount`: read again from the records first. `failed { not_leader }` on a
-  // replica that does not lead; `failed { unavailable }` when the records take longer to read, which
-  // goes on for the next call. Reads only, and writes no record.
+  // lead made for the call. `failed { not_leader }` on a replica that does not lead;
+  // `failed { unavailable }` when the records take longer to read than the call waits, by its `ask`:
+  // that goes on for the next call. Reads only, and writes no record.
   rpc QuotaUse(QuotaUseRequest) returns (QuotaUseAnswer);
 }
 
@@ -1267,10 +1267,20 @@ message SchedulerStateAnswer {
   }
 }
 
+enum QuotaAsk {
+  QUOTA_ASK_UNSTATED = 0;
+  // Waits for the records to be read, if they were not.
+  QUOTA_ASK_WAIT = 1;
+  // Does not: they begin to be read.
+  QUOTA_ASK_AT_ONCE = 2;
+  // Reads them again, whatever was counted before, and waits.
+  QUOTA_ASK_RECOUNT = 3;
+}
+
 message QuotaUseRequest {
   // An organization or a project; the platform is refused.
   Scope scope = 1;
-  bool recount = 2;
+  QuotaAsk ask = 2;
 }
 
 message QuotaUse {

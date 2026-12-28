@@ -12,10 +12,15 @@
 //! **An organization is built when it is first asked for**, from this replica's own copy, up to
 //! [`BUILDS`] at once, so that one that is slow to read holds up no other. The task keeps what changes
 //! in it from before the build's confirmation of the lead; the copy is read after it. The two may
-//! overlap: a change at or below the revision of what was read is one that was read.
+//! overlap: a change at or below the revision of what was read is one that was read. It leaves the
+//! memory when the organization itself is deleted.
+//!
+//! **A recount** is a build beside what is built, which goes on changing and answering until the new one
+//! takes its place; if the two differ, the log says so.
 //!
 //! **A watch that was cut** (it lagged, or a snapshot replaced this replica's state) drops everything
-//! that was built and every build under way.
+//! that was built and every build under way. A change that does not fit the sums drops those of its
+//! organization.
 
 mod count;
 #[cfg(test)]
@@ -26,7 +31,7 @@ use std::ops::ControlFlow;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
+use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use tokio::time::Instant;
 use torngat_api::Name;
 use torngat_store::{Event, Key, Prefix, Store, StoreError, Watch};
@@ -57,18 +62,22 @@ const ASKED: usize = 256;
 /// Where the records that count are, each under `orgs/<org>`.
 const KEYSPACES: [&str; 5] = ["compute", "storage", "images", "network", "tenancy"];
 
-/// Of one organization, or of all.
-fn prefixes(org: Option<&Name>) -> Result<Vec<Prefix>, StoreError> {
-    let under = |keyspace| {
-        let segs = ["orgs"].into_iter().chain(org.map(Name::as_str));
-        Prefix::new(keyspace, segs).map_err(|e| StoreError::Refused(e.to_string()))
-    };
-    KEYSPACES.into_iter().map(under).collect()
+fn prefix(keyspace: &str, segments: &[&str]) -> Result<Prefix, StoreError> {
+    let prefix = Prefix::new(keyspace, segments.iter().copied());
+    prefix.map_err(|e| StoreError::Refused(e.to_string()))
+}
+
+/// What the task watches: the records that count, and the organizations' own.
+fn watched() -> Result<Vec<Prefix>, StoreError> {
+    let count = KEYSPACES.into_iter().map(|k| prefix(k, &["orgs"]));
+    let own = prefix("tenancy", &["organizations"]);
+    count.chain([own]).collect()
 }
 
 /// What a test makes smaller, and where it holds a build.
 #[derive(Clone)]
 struct Limits {
+    builds: usize,
     kept: usize,
     page: usize,
     answer_within: Duration,
@@ -80,6 +89,7 @@ struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self {
+            builds: BUILDS,
             kept: KEPT,
             page: PAGE,
             answer_within: ANSWER_WITHIN,
@@ -92,7 +102,6 @@ impl Default for Limits {
 /// The ledger of one store, shared by the handles on it. It begins to watch when it is first asked.
 pub(crate) struct Ledger {
     task: Mutex<Option<mpsc::Sender<Ask>>>,
-    builds: Arc<Semaphore>,
     limits: Limits,
 }
 
@@ -109,38 +118,50 @@ pub(crate) struct Of {
     pub(crate) project: Option<Name>,
 }
 
+/// How [`crate::Seam::quota_use`] asks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuotaAsk {
+    /// Waits for an organization that is not counted yet.
+    Wait,
+    /// Does not: that one's count is begun, and the answer is [`StoreError::Unavailable`].
+    AtOnce,
+    /// Reads all the records again, whatever was counted before, and waits for it.
+    Recount,
+}
+
 enum Ask {
-    /// What `of` holds. `recount`: not by what is built now.
+    /// What `of` holds. `recount`: by a build that ends after this.
     Use {
         of: Of,
         recount: bool,
         answer: oneshot::Sender<Found>,
     },
-    /// Build `org`, unless somebody else began to.
-    Build {
+    /// The build of this number has its place. `keeps` is answered once its organization's changes are
+    /// kept, and dropped if it was given up.
+    Begins {
         org: Name,
-        place: OwnedSemaphorePermit,
-        answer: oneshot::Sender<Found>,
+        number: u64,
+        keeps: oneshot::Sender<()>,
     },
     /// The build of this number ended.
     Built {
         org: Name,
-        build: u64,
+        number: u64,
         made: Result<Organization, StoreError>,
     },
 }
 
 enum Found {
     Use(QuotaUse),
-    Building(watch::Receiver<Build>),
-    NotBuilt,
+    /// Closed while it is [`Goes::On`]: the build was given up. Ask again.
+    Building(watch::Receiver<Goes>),
 }
 
+/// How a build goes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Build {
-    Runs,
-    /// Ask again.
-    Ended,
+enum Goes {
+    On,
+    Counted,
     Failed,
 }
 
@@ -148,52 +169,46 @@ impl Ledger {
     fn with(limits: Limits) -> Self {
         Self {
             task: Mutex::default(),
-            builds: Arc::new(Semaphore::new(BUILDS)),
             limits,
         }
     }
 
-    /// What `of` holds, as of now or later. `recount`: read again from the records.
+    /// What `of` holds, as of now or later.
     pub(crate) async fn used(
         &self,
         store: &Store,
         of: Of,
-        recount: bool,
+        how: QuotaAsk,
     ) -> Result<QuotaUse, StoreError> {
-        let answer = self.ask(store, of, recount);
+        let answer = self.ask(store, of, how);
         tokio::time::timeout(self.limits.answer_within, answer)
             .await
             .unwrap_or(Err(StoreError::Unavailable))
     }
 
-    async fn ask(&self, store: &Store, of: Of, mut recount: bool) -> Result<QuotaUse, StoreError> {
+    async fn ask(&self, store: &Store, of: Of, how: QuotaAsk) -> Result<QuotaUse, StoreError> {
+        let mut recount = how == QuotaAsk::Recount;
         loop {
             store.confirm_leader().await?;
-            let task = self.task(store)?;
-            let ask = |answer| Ask::Use {
+            let (answer, answered) = oneshot::channel();
+            let ask = Ask::Use {
                 of: of.clone(),
                 recount,
                 answer,
             };
-            let mut found = asked(&task, ask).await?;
-            recount = false;
-            if matches!(found, Found::NotBuilt) {
-                let place = self.builds.clone().acquire_owned().await;
-                let place = place.map_err(|_| StoreError::Unavailable)?;
-                let org = of.org.clone();
-                found = asked(&task, |answer| Ask::Build { org, place, answer }).await?;
-            }
-            match found {
-                // Of a build that another one asked for and that ended since: the lead was confirmed
-                // before this question all the same.
+            let sent = self.task(store)?.send(ask).await;
+            sent.map_err(|_| StoreError::Unavailable)?;
+            let mut build = match answered.await.map_err(|_| StoreError::Unavailable)? {
                 Found::Use(used) => return Ok(used),
-                Found::NotBuilt => {}
-                Found::Building(mut build) => {
-                    let ended = build.wait_for(|b| *b != Build::Runs).await;
-                    if ended.is_ok_and(|b| *b == Build::Failed) {
-                        return Err(StoreError::Unavailable);
-                    }
+                Found::Building(_) if how == QuotaAsk::AtOnce => {
+                    return Err(StoreError::Unavailable);
                 }
+                Found::Building(build) => build,
+            };
+            match build.wait_for(|goes| *goes != Goes::On).await.as_deref() {
+                Ok(Goes::Failed) => return Err(StoreError::Unavailable),
+                Ok(_) => recount = false,
+                Err(_) => {}
             }
         }
     }
@@ -204,30 +219,20 @@ impl Ledger {
         if let Some(asks) = task.as_ref().filter(|asks| !asks.is_closed()) {
             return Ok(asks.clone());
         }
-        let watch = store.watch_any(prefixes(None)?);
+        let watch = store.watch_any(watched()?);
         let (asks, asked) = mpsc::channel(ASKED);
         let own = Task {
             store: store.clone(),
             asks: asks.downgrade(),
             organizations: HashMap::new(),
             builds: 0,
+            places: Arc::new(Semaphore::new(self.limits.builds)),
             limits: self.limits.clone(),
         };
         tokio::spawn(own.run(watch, asked));
         *task = Some(asks.clone());
         Ok(asks)
     }
-}
-
-/// The task's answer to `ask`; [`StoreError::Unavailable`] if it ended.
-async fn asked(
-    task: &mpsc::Sender<Ask>,
-    ask: impl FnOnce(oneshot::Sender<Found>) -> Ask,
-) -> Result<Found, StoreError> {
-    let (answer, answered) = oneshot::channel();
-    let sent = task.send(ask(answer)).await;
-    sent.map_err(|_| StoreError::Unavailable)?;
-    answered.await.map_err(|_| StoreError::Unavailable)
 }
 
 /// What one record counts, as of `revision`.
@@ -238,7 +243,7 @@ struct Entry {
 }
 
 /// What a record is at `revision`; `counts`: none for one that is gone.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Change {
     key: Key,
     project: Option<Name>,
@@ -255,8 +260,9 @@ struct Organization {
 
 impl Organization {
     /// Takes in a change, unless what is here is as new. What is gone leaves nothing: the changes of
-    /// one key come in their order.
-    fn take(&mut self, change: Change) {
+    /// one key come in their order. `None` for a change that does not fit the sums: they are wrong, and
+    /// must not be used any more.
+    fn take(&mut self, change: Change) -> Option<()> {
         let Change {
             key,
             project,
@@ -265,7 +271,7 @@ impl Organization {
         } = change;
         let old = self.entries.get(&key);
         if old.is_some_and(|old| old.revision >= revision) {
-            return;
+            return Some(());
         }
         if let Some(Counts::Unreadable(_)) = counts
             && !old.is_some_and(|old| matches!(old.counts, Counts::Unreadable(_)))
@@ -274,18 +280,19 @@ impl Organization {
         }
         let held = self.projects.entry(project.clone()).or_default();
         if let Some(counts) = &counts {
-            held.add(counts);
+            held.add(counts)?;
         }
         let old = match counts {
             Some(counts) => self.entries.insert(key, Entry { revision, counts }),
             None => self.entries.remove(&key),
         };
         if let Some(old) = old {
-            held.take(&old.counts);
+            held.take(&old.counts)?;
         }
         if held.is_empty() {
             self.projects.remove(&project);
         }
+        Some(())
     }
 
     fn used(&self, project: Option<&Name>) -> QuotaUse {
@@ -296,14 +303,21 @@ impl Organization {
     }
 }
 
-enum State {
-    Built(Organization),
-    Building {
-        build: u64,
-        ends: watch::Sender<Build>,
-        /// What changed since before the build's confirmation of the lead.
-        kept: Vec<Change>,
-    },
+/// What the task has of an organization: at least one of the two.
+#[derive(Default)]
+struct Known {
+    built: Option<Organization>,
+    /// Beside `built`: a recount.
+    build: Option<Building>,
+}
+
+/// A build under way. It is given up by dropping it, which closes `goes`: who waits asks again, and who
+/// reads stops.
+struct Building {
+    number: u64,
+    goes: watch::Sender<Goes>,
+    /// What changed since before the build's confirmation of the lead. `None`: it waits for its place.
+    kept: Option<Vec<Change>>,
 }
 
 /// The one that reads the watch and holds what is built.
@@ -312,9 +326,11 @@ struct Task {
     /// For the ends of the builds. Weak: the task ends with its ledger.
     asks: mpsc::WeakSender<Ask>,
     /// Those that are built or being built; a change of another one is not looked at.
-    organizations: HashMap<Name, State>,
+    organizations: HashMap<Name, Known>,
     /// The number of the last build.
     builds: u64,
+    /// Held by each build that reads, until it has seen that it was given up.
+    places: Arc<Semaphore>,
     limits: Limits,
 }
 
@@ -347,11 +363,7 @@ impl Task {
             Ok(group) => group.into_iter().for_each(|event| self.record(event)),
             Err(StoreError::WatchLagged) => {
                 tracing::warn!("not every change was seen: what the quotas count is read again");
-                for (_, state) in self.organizations.drain() {
-                    if let State::Building { ends, .. } = state {
-                        ends.send_replace(Build::Ended);
-                    }
-                }
+                self.organizations.clear();
             }
             // The store stops.
             Err(_) => return ControlFlow::Break(()),
@@ -360,10 +372,16 @@ impl Task {
     }
 
     fn record(&mut self, event: Event) {
+        if let Some(org) = count::organization(&event.key) {
+            if event.value.is_none() {
+                self.organizations.remove(&org);
+            }
+            return;
+        }
         let Some((kind, org, project)) = count::place(&event.key) else {
             return;
         };
-        let Some(state) = self.organizations.get_mut(&org) else {
+        let Some(known) = self.organizations.get_mut(&org) else {
             return;
         };
         let value = event.value.as_deref();
@@ -373,14 +391,28 @@ impl Task {
             project,
             revision: event.revision,
         };
-        match state {
-            State::Built(organization) => organization.take(change),
-            State::Building { kept, .. } if kept.len() < self.limits.kept => kept.push(change),
-            State::Building { ends, .. } => {
+        if let Some(kept) = known.build.as_mut().and_then(|b| b.kept.as_mut()) {
+            if kept.len() < self.limits.kept {
+                kept.push(change.clone());
+            } else {
                 tracing::warn!(%org, "too much changed while a quota's use was read: it is read again");
-                ends.send_replace(Build::Ended);
-                self.organizations.remove(&org);
+                known.build = None;
             }
+        }
+        if let Some(built) = &mut known.built
+            && built.take(change).is_none()
+        {
+            tracing::error!(%org, "a change does not fit what a quota counted: it is counted again");
+            known.built = None;
+        }
+        self.leave_if_empty(&org);
+    }
+
+    /// Drops the entry of `org` once nothing is in it.
+    fn leave_if_empty(&mut self, org: &Name) {
+        let known = self.organizations.get(org);
+        if known.is_some_and(|k| k.built.is_none() && k.build.is_none()) {
+            self.organizations.remove(org);
         }
     }
 
@@ -391,97 +423,141 @@ impl Task {
                 recount,
                 answer,
             } => {
-                if recount && matches!(self.organizations.get(&of.org), Some(State::Built(_))) {
-                    self.organizations.remove(&of.org);
-                }
-                let _ = answer.send(self.found(&of));
+                let _ = answer.send(self.found(of, recount));
             }
-            Ask::Build { org, place, answer } => {
-                if !self.organizations.contains_key(&org) {
-                    self.build(org.clone(), place);
+            Ask::Begins { org, number, keeps } => {
+                if let Some(build) = self.build_of(&org, number) {
+                    build.kept = Some(Vec::new());
+                    let _ = keeps.send(());
                 }
-                let _ = answer.send(self.found(&Of { org, project: None }));
             }
-            Ask::Built { org, build, made } => self.built(org, build, made),
+            Ask::Built { org, number, made } => self.built(org, number, made),
         }
     }
 
-    fn found(&self, of: &Of) -> Found {
-        match self.organizations.get(&of.org) {
-            None => Found::NotBuilt,
-            Some(State::Built(organization)) => Found::Use(organization.used(of.project.as_ref())),
-            Some(State::Building { ends, .. }) => Found::Building(ends.subscribe()),
+    /// What `of` holds, or the build to wait for, begun if there is none.
+    fn found(&mut self, of: Of, recount: bool) -> Found {
+        let known = self.organizations.get(&of.org);
+        match known.and_then(|k| k.built.as_ref()) {
+            Some(built) if !recount => return Found::Use(built.used(of.project.as_ref())),
+            _ => {}
         }
+        Found::Building(match known.and_then(|k| k.build.as_ref()) {
+            Some(build) => build.goes.subscribe(),
+            None => self.build(of.org),
+        })
     }
 
-    /// Begins to build `org`, whose changes are kept from here on.
-    fn build(&mut self, org: Name, place: OwnedSemaphorePermit) {
+    /// Begins to build `org`, which reads once there is a place.
+    fn build(&mut self, org: Name) -> watch::Receiver<Goes> {
         self.builds += 1;
-        let build = self.builds;
-        let state = State::Building {
-            build,
-            ends: watch::Sender::new(Build::Runs),
-            kept: Vec::new(),
-        };
-        self.organizations.insert(org.clone(), state);
-        let (store, limits, asks) = (self.store.clone(), self.limits.clone(), self.asks.clone());
-        tokio::spawn(async move {
-            let made = read(&store, &org, limits).await;
-            drop(place);
-            if let Some(asks) = asks.upgrade() {
-                let _ = asks.send(Ask::Built { org, build, made }).await;
-            }
+        let number = self.builds;
+        let (goes, going) = watch::channel(Goes::On);
+        self.organizations.entry(org.clone()).or_default().build = Some(Building {
+            number,
+            goes,
+            kept: None,
         });
+        let (store, limits, asks) = (self.store.clone(), self.limits.clone(), self.asks.clone());
+        let (places, given_up) = (self.places.clone(), going.clone());
+        tokio::spawn(async move {
+            let _place = places.acquire().await.ok()?;
+            let (keeps, kept) = oneshot::channel();
+            let begins = Ask::Begins {
+                org: org.clone(),
+                number,
+                keeps,
+            };
+            asks.upgrade()?.send(begins).await.ok()?;
+            kept.await.ok()?;
+            let made = read(&store, &org, given_up, limits).await;
+            let built = Ask::Built { org, number, made };
+            asks.upgrade()?.send(built).await.ok()
+        });
+        going
+    }
+
+    /// The build of `org` under way, if it is the one of this number and not one that was given up.
+    fn build_of(&mut self, org: &Name, number: u64) -> Option<&mut Building> {
+        let build = self.organizations.get_mut(org)?.build.as_mut();
+        build.filter(|b| b.number == number)
     }
 
     fn built(&mut self, org: Name, number: u64, made: Result<Organization, StoreError>) {
-        // Not one that was given up, for which another may have begun.
-        let Some(State::Building { build, ends, kept }) = self.organizations.get_mut(&org) else {
-            return;
-        };
-        if *build != number {
+        if self.build_of(&org, number).is_none() {
             return;
         }
-        let (ends, kept) = (ends.clone(), std::mem::take(kept));
+        let known = self.organizations.entry(org.clone()).or_default();
+        let Some(Building { goes, kept, .. }) = known.build.take() else {
+            return;
+        };
+        let made = made.and_then(|mut organization| {
+            let mut kept = kept.into_iter().flatten();
+            let fits = kept.try_for_each(|change| organization.take(change));
+            fits.map(|()| organization).ok_or_else(does_not_fit)
+        });
         match made {
-            Ok(mut organization) => {
-                kept.into_iter().for_each(|c| organization.take(c));
-                self.organizations.insert(org, State::Built(organization));
-                ends.send_replace(Build::Ended);
+            Ok(organization) => {
+                if known.built.as_ref().is_some_and(|b| *b != organization) {
+                    tracing::error!(%org, "what a quota counted was wrong: a count of all the records differs");
+                }
+                known.built = Some(organization);
+                goes.send_replace(Goes::Counted);
             }
             Err(e) => {
                 tracing::error!(%org, error = %e, "what an organization holds could not be read for its quota");
-                self.organizations.remove(&org);
-                ends.send_replace(Build::Failed);
+                goes.send_replace(Goes::Failed);
+                self.leave_if_empty(&org);
             }
         }
     }
+}
+
+fn does_not_fit() -> StoreError {
+    StoreError::Refused("its records do not add up".into())
 }
 
 /// Reads and counts all of `org`'s records from this replica's copy, once the copy holds everything up to
 /// the lead's confirmation.
-async fn read(store: &Store, org: &Name, limits: Limits) -> Result<Organization, StoreError> {
+async fn read(
+    store: &Store,
+    org: &Name,
+    given_up: watch::Receiver<Goes>,
+    limits: Limits,
+) -> Result<Organization, StoreError> {
     let index = store.confirm_leader_index().await?;
-    let (store, org) = (store.clone(), org.clone());
-    let read = tokio::task::spawn_blocking(move || read_copy(&store, &org, index, &limits));
-    // An error here: it panicked, or the program stops.
-    read.await.unwrap_or(Err(StoreError::Unavailable))
+    let read = tokio::task::spawn_blocking({
+        let (store, org) = (store.clone(), org.clone());
+        move || read_copy(&store, &org, index, &given_up, &limits)
+    });
+    // An error of the join: it panicked, or the program stops.
+    let made = read.await.unwrap_or(Err(StoreError::Unavailable))?;
+    // The copy shows a change a moment before the watch has it. After this the watch has all that was
+    // read, so a recount is compared with what is built as of the same changes.
+    store.confirm_leader().await?;
+    Ok(made)
 }
 
-/// Reads the copy; [`StoreError::Unavailable`] for one that does not hold everything up to `index`.
+/// Reads the copy; [`StoreError::Unavailable`] for one that does not hold everything up to `index`, and,
+/// before the next page, once the build is given up.
 fn read_copy(
     store: &Store,
     org: &Name,
     index: u64,
+    given_up: &watch::Receiver<Goes>,
     limits: &Limits,
 ) -> Result<Organization, StoreError> {
     let until = Instant::now() + BUILD_WITHIN;
     let mut organization = Organization::default();
-    for prefix in prefixes(Some(org))? {
+    for keyspace in KEYSPACES {
+        let prefix = prefix(keyspace, &["orgs", org.as_str()])?;
         let mut after: Option<Key> = None;
         loop {
             #[cfg(test)]
             (limits.before_page)(org);
+            if given_up.has_changed().is_err() {
+                return Err(StoreError::Unavailable);
+            }
             let page = store.local_list(&prefix, after.as_ref(), limits.page)?;
             if page.applied_index() < Some(index) || Instant::now() > until {
                 return Err(StoreError::Unavailable);
@@ -491,12 +567,13 @@ fn read_copy(
             after = rows.last().map(|(key, _)| key.clone());
             for (key, stored) in rows {
                 if let Some((kind, _, project)) = count::place(&key) {
-                    organization.take(Change {
+                    let change = Change {
                         counts: Some(count::counts(kind, &key, &stored.value)),
                         key,
                         project,
                         revision: stored.revision,
-                    });
+                    };
+                    organization.take(change).ok_or_else(does_not_fit)?;
                 }
             }
             if !more {

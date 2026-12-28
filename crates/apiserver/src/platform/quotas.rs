@@ -5,13 +5,14 @@ use std::time::Duration;
 
 use axum::Json;
 use axum::extract::{Path, State};
-use futures_util::{StreamExt as _, TryStreamExt as _};
+use futures_util::future::try_join_all;
 use serde::Deserialize;
-use tokio::time::{Instant, timeout_at};
+use tokio::sync::Semaphore;
+use tokio::time::{Instant, sleep, timeout_at};
 use torngat_api::quota::{OrganizationQuota, QuotaUsage};
 use torngat_api::tenancy::Organization;
 use torngat_api::{Name, Scope};
-use torngat_seam::QuotaUse;
+use torngat_seam::{QuotaAsk, QuotaUse};
 
 use crate::crud::Params;
 use crate::handlers::{ListQuery, ListResponse, query};
@@ -22,8 +23,12 @@ use crate::{ApiError, AppState};
 /// How long a page waits for the organizations whose records are read for the first time.
 const PAGE_WITHIN: Duration = Duration::from_secs(10);
 
-/// How many organizations of a page are asked for at once: one whose records take long holds one of them.
-const AT_ONCE: usize = 16;
+/// How long a page pauses at most before it asks again for those that were not counted yet.
+const ASK_AGAIN: Duration = Duration::from_secs(1);
+
+/// How many organizations are asked for at once, all pages together. A page asks without waiting for a
+/// count, so each call is a short one, and most of the operators' calls stay free for others.
+static ASKED: Semaphore = Semaphore::const_new(16);
 
 fn shown(used: QuotaUse) -> QuotaUsage {
     let QuotaUse {
@@ -54,25 +59,49 @@ fn of(org: &Name) -> Scope {
     Scope::Organization { org: org.clone() }
 }
 
-/// What `organization` holds; without it if that is not known by `until`.
-async fn by(
-    st: &AppState,
-    organization: Name,
-    until: Instant,
-) -> Result<OrganizationQuota, ApiError> {
-    let scope = of(&organization);
-    let usage = match timeout_at(until, st.seam.quota_use(&scope, false)).await {
-        Ok(Ok(used)) => Some(shown(used)),
-        Err(_) => None,
-        Ok(Err(e)) => match e.into() {
-            ApiError::Unavailable => None,
-            e => return Err(e),
+/// What `org` holds, if it is counted; else its count is begun.
+async fn counted(st: &AppState, org: &Name) -> Result<Option<QuotaUsage>, ApiError> {
+    let _one = ASKED.acquire().await;
+    match st.seam.quota_use(&of(org), QuotaAsk::AtOnce).await {
+        Ok(used) => Ok(Some(shown(used))),
+        Err(e) => match e.into() {
+            ApiError::Unavailable => Ok(None),
+            e => Err(e),
         },
-    };
-    Ok(OrganizationQuota {
+    }
+}
+
+/// Each of `organizations` with what it holds. All are asked for, and then again those that are not
+/// counted, so that one whose records take long keeps no other from being shown. What is not known
+/// `within` is left out.
+async fn quotas(
+    st: &AppState,
+    organizations: Vec<Name>,
+    within: Duration,
+) -> Result<Vec<OrganizationQuota>, ApiError> {
+    let until = Instant::now() + within;
+    let unknown = |organization| OrganizationQuota {
         organization,
-        usage,
-    })
+        usage: None,
+    };
+    let mut quotas: Vec<_> = organizations.into_iter().map(unknown).collect();
+    let mut pause = ASK_AGAIN / 16;
+    loop {
+        let missing = quotas.iter_mut().filter(|q| q.usage.is_none());
+        let asked = missing.map(|q| async move {
+            q.usage = counted(st, &q.organization).await?;
+            Ok::<_, ApiError>(())
+        });
+        let Ok(asked) = timeout_at(until, try_join_all(asked)).await else {
+            return Ok(quotas);
+        };
+        asked?;
+        if quotas.iter().all(|q| q.usage.is_some()) || Instant::now() + pause >= until {
+            return Ok(quotas);
+        }
+        sleep(pause).await;
+        pause = ASK_AGAIN.min(pause * 2);
+    }
 }
 
 /// Every organization and what it holds, the platform's own among them.
@@ -82,13 +111,8 @@ pub async fn list_quotas(
 ) -> Result<Json<ListResponse<OrganizationQuota>>, ApiError> {
     let found = list_shown(&st, &ORGANIZATIONS, &Scope::Platform, query(q)?, of).await?;
     let Json(page): Json<ListResponse<Organization>> = found;
-    let until = Instant::now() + PAGE_WITHIN;
-    let quotas = page
-        .items
-        .into_iter()
-        .map(|o| by(&st, o.metadata.name, until));
-    let quotas = futures_util::stream::iter(quotas).buffered(AT_ONCE);
-    let quotas: Vec<OrganizationQuota> = quotas.try_collect().await?;
+    let organizations = page.items.into_iter().map(|o| o.metadata.name);
+    let quotas = quotas(&st, organizations.collect(), PAGE_WITHIN).await?;
     let items = quotas.into_iter().map(|q| (q.organization.to_string(), q));
     Ok(Json(pages::of(Some(MAX_PAGE), items, page.next_page_token)))
 }
@@ -107,10 +131,13 @@ pub async fn get_quota(
     Path(org): Path<String>,
     q: Params<QuotaQuery>,
 ) -> Result<Json<OrganizationQuota>, ApiError> {
-    let QuotaQuery { recount } = query(q)?;
+    let ask = match query(q)? {
+        QuotaQuery { recount: true } => QuotaAsk::Recount,
+        QuotaQuery { recount: false } => QuotaAsk::Wait,
+    };
     let scope = organization(&org)?;
     let found: Organization = find(&st, &scope).await?;
-    let used = st.seam.quota_use(&scope, recount).await?;
+    let used = st.seam.quota_use(&scope, ask).await?;
     Ok(Json(OrganizationQuota {
         organization: found.metadata.name,
         usage: Some(shown(used)),
@@ -123,19 +150,24 @@ mod tests {
     use super::*;
     use crate::testing;
 
-    /// An organization that is not counted in the page's time is in the page, without its use; one that
-    /// is counted has it.
+    /// Organizations that are not counted in the page's time are in the page, without their use; once
+    /// they are counted they have it, in the page's order.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_organization_not_counted_in_time_is_listed_without_its_use() {
         let dir = tempfile::tempdir().unwrap();
         let store = testing::open_store(dir.path()).await;
         let st = testing::state(&store, dir.path());
-        let acme = || Name::new("acme").unwrap();
-        let late = by(&st, acme(), Instant::now()).await.unwrap();
-        assert_eq!((late.organization, late.usage), (acme(), None));
-        let within = Instant::now() + PAGE_WITHIN;
-        let known = by(&st, acme(), within).await.unwrap();
-        assert_eq!(known.usage, Some(QuotaUsage::default()));
+        let names: Vec<_> = (0..40)
+            .map(|i| Name::new(format!("o{i:02}")).unwrap())
+            .collect();
+        let listed = async |within, usage| {
+            let quotas = quotas(&st, names.clone(), within).await.unwrap();
+            assert!(quotas.iter().all(|q| q.usage == usage), "{quotas:?}");
+            let listed: Vec<_> = quotas.into_iter().map(|q| q.organization).collect();
+            assert_eq!(listed, names);
+        };
+        listed(Duration::ZERO, None).await;
+        listed(PAGE_WITHIN, Some(QuotaUsage::default())).await;
         store.shutdown().await.unwrap();
     }
 }

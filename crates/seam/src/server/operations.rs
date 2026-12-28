@@ -381,8 +381,8 @@ impl v1::operations_server::Operations for Ops {
         &self,
         r: Request<v1::QuotaUseRequest>,
     ) -> Result<Response<v1::QuotaUseAnswer>, Status> {
-        self.op(r, Wire::from_wire, |seam, (scope, recount)| async move {
-            seam.quota_use(&scope, recount).await.to_wire()
+        self.op(r, Wire::from_wire, |seam, (scope, ask)| async move {
+            seam.quota_use(&scope, ask).await.to_wire()
         })
         .await
     }

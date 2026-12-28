@@ -1125,10 +1125,10 @@ pub(super) async fn every_operation(
         ("scheduler_state", text(seam.scheduler_state().await)),
         (
             "quota_use",
-            text(
-                seam.quota_use(&Scope::Organization { org: n("acme") }, false)
-                    .await,
-            ),
+            text({
+                let acme = Scope::Organization { org: n("acme") };
+                seam.quota_use(&acme, crate::QuotaAsk::Wait).await
+            }),
         ),
         (
             "destroy_volume_key",

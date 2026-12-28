@@ -24,7 +24,7 @@ use zeroize::{Zeroize, Zeroizing};
 use super::{Wire, WireError, refused, required, unknown};
 use crate::{
     BootQuote, Certificate, Challenge, FileKeyJoin, FirstCertificates, OpError, Proof, ProviderAt,
-    QuotaUse, SealedBackup, Secret, TpmAnswer, TpmJoin, VolumeKeyAnswer,
+    QuotaAsk, QuotaUse, SealedBackup, Secret, TpmAnswer, TpmJoin, VolumeKeyAnswer,
 };
 
 impl Wire for Name {
@@ -498,17 +498,17 @@ answer!(Challenge => ChallengeAnswer, challenge_answer, Challenge);
 answer!(Option<SchedulerStatus> => SchedulerStateAnswer, scheduler_state_answer, State);
 answer!(QuotaUse => QuotaUseAnswer, quota_use_answer, Use);
 
-/// Whose use is asked, and whether it is counted again.
-impl Wire for (Scope, bool) {
+/// Whose use is asked, and how.
+impl Wire for (Scope, QuotaAsk) {
     type Message = v1::QuotaUseRequest;
     fn to_wire(self) -> v1::QuotaUseRequest {
         v1::QuotaUseRequest {
             scope: Some(self.0.to_wire()),
-            recount: self.1,
+            ask: self.1.to_wire(),
         }
     }
     fn from_wire(m: v1::QuotaUseRequest) -> Result<Self, WireError> {
-        Ok((required(m.scope, "a scope")?, m.recount))
+        Ok((required(m.scope, "a scope")?, Wire::from_wire(m.ask)?))
     }
 }
 

@@ -594,7 +594,7 @@ torngat quota usage ORG [--recount]
 
 - Counts instances, vCPUs, memory, volumes, storage, images, networks and projects, by organization. For the operator: it takes
   `platform.viewer`, `platform.admin` or an administrator's key.
-- `-` in the list: that organization is still being counted. List again.
+- `-` in the list: what that organization holds is not known now. List again, and look in the controller's log if it stays.
 - `--recount` counts from all the records again.
 
 See [What an organization holds](organizations.md#what-an-organization-holds).

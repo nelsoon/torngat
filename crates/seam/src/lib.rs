@@ -104,7 +104,7 @@ use crate::customers_write::Written;
 
 pub use fence::{Fence, REMEMBERED_RUNS, Run};
 pub use issued::NewUid;
-pub use ledger::QuotaUse;
+pub use ledger::{QuotaAsk, QuotaUse};
 pub use on_node::{compute_removal, on_node};
 pub use operations::{
     AdminKey, AdminKeys, AskLeader, BACKUP_BUSY, BackupFuture, BackupOperations, BootQuote,
@@ -1660,10 +1660,9 @@ impl Seam {
     }
 
     /// `Quota.Use` (#145): what `scope`, an organization or a project, holds, as a quota counts it, as of
-    /// now, on the leader alone. `recount`: read again from the records, whatever was counted before.
-    /// [`StoreError::Unavailable`] while an organization's records are being read for the first time and
-    /// that takes long; asked again, it is answered once they were.
-    pub async fn quota_use(&self, scope: &Scope, recount: bool) -> Result<QuotaUse, OpError> {
+    /// now, on the leader alone. [`StoreError::Unavailable`] while the organization's records are being
+    /// read and that takes longer than `ask` waits; asked again, it is answered once they were.
+    pub async fn quota_use(&self, scope: &Scope, ask: QuotaAsk) -> Result<QuotaUse, OpError> {
         self.may_operate("QuotaUse")?;
         match &self.form {
             Form::Here(h) => {
@@ -1677,9 +1676,9 @@ impl Seam {
                         project: Some(project),
                     },
                 };
-                Ok(h.ledger.used(&h.store, of, recount).await?)
+                Ok(h.ledger.used(&h.store, of, ask).await?)
             }
-            Form::There(c) => c.quota_use(scope, recount).await,
+            Form::There(c) => c.quota_use(scope, ask).await,
         }
     }
 

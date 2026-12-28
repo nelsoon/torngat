@@ -8526,7 +8526,7 @@
                 "type": "null"
               }
             ],
-            "description": "Left out in a list while the organization's records are still being read: ask again."
+            "description": "Left out in a list when it is not known now, as while the organization's records are being read: ask again."
           }
         },
         "required": [
@@ -10276,7 +10276,7 @@
             "type": "integer"
           },
           "volumes": {
-            "description": "The volumes that a customer made, and boot disks kept after their instance. The boot disk of an instance and the volumes of an image count with these.",
+            "description": "The volumes that a customer made, and boot disks kept after their instance. The boot disk of an instance and the volumes of an image are not among them: their size is in `storage_gib` alone.",
             "format": "uint64",
             "maximum": 18446744073709551615,
             "minimum": 0,

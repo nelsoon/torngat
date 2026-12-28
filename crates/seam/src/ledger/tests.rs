@@ -11,7 +11,9 @@ use torngat_store::Precondition;
 use torngat_store::testnet::{SplitMix64, TestNet};
 use uuid::Uuid;
 
+use super::QuotaAsk::{AtOnce, Recount, Wait};
 use super::*;
+use crate::tests::project_end::{keep_the_log, logged_by};
 use crate::tests::{key, open, scan_words};
 
 const WEB: &str = "orgs/acme/projects/web";
@@ -137,12 +139,13 @@ fn take(to: &mut Organization, key: &Key, revision: u64, value: Option<&[u8]>) {
     let Some((kind, _, project)) = count::place(key) else {
         return;
     };
-    to.take(Change {
+    let change = Change {
         counts: value.map(|v| count::counts(kind, key, v)),
         key: key.clone(),
         project,
         revision,
-    });
+    };
+    to.take(change).expect("it fits the sums");
 }
 
 /// What counts, name by name, and what does not: a folder, a state key, the platform's own objects and
@@ -453,6 +456,23 @@ impl Held {
         *self.go.0.lock().unwrap() = true;
         self.go.1.notify_all();
     }
+
+    /// Holds the next build, and counts its pages from none.
+    fn hold(&self) {
+        *self.go.0.lock().unwrap() = false;
+        self.pages.store(0, SeqCst);
+    }
+}
+
+/// `ledger` asked about `of` by a task of its own.
+fn asking(
+    ledger: &Arc<Ledger>,
+    store: &Store,
+    of: Of,
+    how: QuotaAsk,
+) -> tokio::task::JoinHandle<Result<QuotaUse, StoreError>> {
+    let (ledger, store) = (ledger.clone(), store.clone());
+    tokio::spawn(async move { ledger.used(&store, of, how).await })
 }
 
 async fn put(store: &Store, k: &str, value: Vec<u8>) -> u64 {
@@ -492,14 +512,14 @@ async fn an_answer_equals_a_full_count_of_the_store() {
             continue;
         }
         for of in [org("acme"), project("web"), project("shop")] {
-            let recount = step % 20 == 0;
-            let used = ledger.used(&store, of.clone(), recount).await.unwrap();
+            let ask = if step % 20 == 0 { Recount } else { Wait };
+            let used = ledger.used(&store, of.clone(), ask).await.unwrap();
             assert_eq!(used, full_count(&rows, &of), "step {step}, {of:?}");
         }
     }
-    let other = ledger.used(&store, org("acme-2"), false).await.unwrap();
+    let other = ledger.used(&store, org("acme-2"), Wait).await.unwrap();
     assert_eq!((other.networks, other.instances), (1, 0));
-    let nobody = ledger.used(&store, org("nobody"), false).await.unwrap();
+    let nobody = ledger.used(&store, org("nobody"), Wait).await.unwrap();
     assert_eq!(nobody, QuotaUse::default());
     store.shutdown().await.unwrap();
 }
@@ -522,12 +542,9 @@ async fn a_slow_build_holds_up_no_other_and_misses_nothing() {
     .await;
     let held = Held::new("acme");
     let ledger = held.ledger(Limits::default());
-    let slow = tokio::spawn({
-        let (ledger, store) = (ledger.clone(), store.clone());
-        async move { ledger.used(&store, org("acme"), false).await }
-    });
+    let slow = asking(&ledger, &store, org("acme"), Wait);
     held.reached().await;
-    let quick = ledger.used(&store, org("quick"), false).await.unwrap();
+    let quick = ledger.used(&store, org("quick"), Wait).await.unwrap();
     assert_eq!(quick.networks, 1);
     put(&store, &at("new"), network()).await;
     let delete = async |name: &str| {
@@ -555,11 +572,11 @@ async fn a_build_goes_on_without_who_asked() {
         answer_within: Duration::from_millis(300),
         ..Limits::default()
     });
-    let late = ledger.used(&store, org("acme"), false).await;
+    let late = ledger.used(&store, org("acme"), Wait).await;
     assert!(matches!(late, Err(StoreError::Unavailable)), "{late:?}");
     held.go();
     let used = loop {
-        if let Ok(used) = ledger.used(&store, org("acme"), false).await {
+        if let Ok(used) = ledger.used(&store, org("acme"), Wait).await {
             break used;
         }
     };
@@ -579,10 +596,7 @@ async fn more_changes_than_are_kept_begin_the_build_again() {
         kept: 3,
         ..Limits::default()
     });
-    let asks = tokio::spawn({
-        let (ledger, store) = (ledger.clone(), store.clone());
-        async move { ledger.used(&store, org("acme"), false).await }
-    });
+    let asks = asking(&ledger, &store, org("acme"), Wait);
     held.reached().await;
     for i in 0..5 {
         put(&store, &format!("network/{WEB}/networks/w{i}"), network()).await;
@@ -596,24 +610,200 @@ async fn more_changes_than_are_kept_begin_the_build_again() {
     store.shutdown().await.unwrap();
 }
 
+/// A build that was given up reads no further page and gives its place back: with one place, the build
+/// that takes its turn begins only then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_build_that_was_given_up_stops_and_frees_its_place() {
+    let dir = TempDir::new().unwrap();
+    let store = open(dir.path()).await;
+    let held = Held::new("acme");
+    let ledger = held.ledger(Limits {
+        builds: 1,
+        kept: 3,
+        ..Limits::default()
+    });
+    let asks = asking(&ledger, &store, org("acme"), Wait);
+    held.reached().await;
+    for i in 0..5 {
+        put(&store, &format!("network/{WEB}/networks/w{i}"), network()).await;
+    }
+    // Once this is answered, the ledger has seen the five.
+    let now = ledger.used(&store, org("acme"), AtOnce).await;
+    assert!(matches!(now, Err(StoreError::Unavailable)), "{now:?}");
+    assert_eq!(held.pages.load(SeqCst), 1, "the next waits for the place");
+    held.go();
+    assert_eq!(asks.await.unwrap().unwrap().networks, 5);
+    let pages = held.pages.load(SeqCst);
+    assert_eq!(pages, 1 + KEYSPACES.len(), "the first read no other page");
+    store.shutdown().await.unwrap();
+}
+
+/// Who asks for an organization that is being built waits for that build and takes no place of its own:
+/// of the two there are, the other stays free, and the records are read once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn who_asks_second_waits_for_the_same_build() {
+    let dir = TempDir::new().unwrap();
+    let store = open(dir.path()).await;
+    let held = Held::new("acme");
+    let ledger = held.ledger(Limits {
+        builds: 2,
+        ..Limits::default()
+    });
+    let first = asking(&ledger, &store, org("acme"), Wait);
+    held.reached().await;
+    for _ in 0..3 {
+        let now = ledger.used(&store, org("acme"), AtOnce).await;
+        assert!(matches!(now, Err(StoreError::Unavailable)), "{now:?}");
+    }
+    let second = asking(&ledger, &store, org("acme"), Wait);
+    let other = ledger.used(&store, org("other"), Wait).await;
+    assert_eq!(other.unwrap(), QuotaUse::default());
+    assert!(!first.is_finished() && !second.is_finished());
+    held.go();
+    for asked in [first, second] {
+        assert_eq!(asked.await.unwrap().unwrap(), QuotaUse::default());
+    }
+    assert_eq!(held.pages.load(SeqCst), KEYSPACES.len(), "read once");
+    store.shutdown().await.unwrap();
+}
+
+/// While an organization is counted again, others who ask are answered from what was counted, with what
+/// changes meanwhile; who asked for the recount waits for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_recount_holds_up_nobody_else() {
+    let dir = TempDir::new().unwrap();
+    let store = open(dir.path()).await;
+    let at = |name: &str| format!("network/{WEB}/networks/{name}");
+    put(&store, &at("a"), network()).await;
+    let held = Held::new("acme");
+    let ledger = held.ledger(Limits::default());
+    held.go();
+    let used = ledger.used(&store, org("acme"), Wait).await.unwrap();
+    assert_eq!(used.networks, 1);
+    held.hold();
+    let recount = asking(&ledger, &store, org("acme"), Recount);
+    held.reached().await;
+    put(&store, &at("b"), network()).await;
+    for how in [Wait, AtOnce] {
+        let used = ledger.used(&store, org("acme"), how).await.unwrap();
+        assert_eq!(used.networks, 2, "{how:?}");
+    }
+    assert!(!recount.is_finished());
+    held.go();
+    assert_eq!(recount.await.unwrap().unwrap().networks, 2);
+    assert_eq!(held.pages.load(SeqCst), KEYSPACES.len(), "read again");
+    store.shutdown().await.unwrap();
+}
+
 /// A task as it runs, with `acme` built and `other` being built.
-async fn a_task(store: &Store) -> (Task, watch::Receiver<Build>) {
+fn a_task(store: &Store) -> (Task, watch::Receiver<Goes>) {
     let (asks, _) = mpsc::channel(1);
     let mut task = Task {
         store: store.clone(),
         asks: asks.downgrade(),
         organizations: HashMap::new(),
         builds: 0,
+        places: Arc::new(Semaphore::new(1)),
         limits: Limits::default(),
     };
     let built = of_rows(&[(&format!("network/{WEB}/networks/a"), network())]);
-    task.organizations.insert(n("acme"), State::Built(built));
-    let places = Arc::new(Semaphore::new(1));
-    task.build(n("other"), places.acquire_owned().await.unwrap());
-    let Found::Building(ends) = task.found(&org("other")) else {
+    let known = task.organizations.entry(n("acme")).or_default();
+    known.built = Some(built);
+    let Found::Building(goes) = task.found(org("other"), false) else {
         panic!("it is being built");
     };
-    (task, ends)
+    (task, goes)
+}
+
+fn networks(task: &mut Task, of: &str) -> u64 {
+    match task.found(org(of), false) {
+        Found::Use(used) => used.networks,
+        Found::Building(_) => panic!("{of} is not counted"),
+    }
+}
+
+/// The new sums take the place of the old ones, and the log names the organization only when the two
+/// differ; a recount that fails leaves the old ones.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_recount_says_when_the_sums_were_wrong() {
+    keep_the_log();
+    let dir = TempDir::new().unwrap();
+    let store = open(dir.path()).await;
+    let (mut task, _) = a_task(&store);
+    let rows = |of: &str, names: &[&str]| {
+        let at = |name| format!("network/orgs/{of}/projects/web/networks/{name}");
+        let keys: Vec<String> = names.iter().map(at).collect();
+        let rows: Vec<_> = keys.iter().map(|k| (k.as_str(), network())).collect();
+        of_rows(&rows)
+    };
+    let says = |of: &str| logged_by("ledger", of).len();
+    for (of, again) in [("sums-right", vec!["a"]), ("sums-wrong", vec!["a", "b"])] {
+        let known = task.organizations.entry(n(of)).or_default();
+        known.built = Some(rows(of, &["a"]));
+        let Found::Building(goes) = task.found(org(of), true) else {
+            panic!("it is counted again");
+        };
+        assert_eq!(networks(&mut task, of), 1);
+        task.built(n(of), task.builds, Ok(rows(of, &again)));
+        assert_eq!(*goes.borrow(), Goes::Counted);
+        assert_eq!(networks(&mut task, of), again.len() as u64);
+        assert_eq!(says(of), again.len() - 1, "{of}");
+    }
+    let _ = task.found(org("acme"), true);
+    task.built(n("acme"), task.builds, Err(StoreError::Unavailable));
+    assert_eq!(networks(&mut task, "acme"), 1);
+    store.shutdown().await.unwrap();
+}
+
+/// A change that takes away more than was summed drops the organization, with a line in the log, and it is
+/// counted again. In a build it fails the build.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_change_that_does_not_fit_the_sums_drops_them() {
+    keep_the_log();
+    let dir = TempDir::new().unwrap();
+    let store = open(dir.path()).await;
+    let (mut task, _) = a_task(&store);
+    let k = "network/orgs/misfit/projects/web/networks/a";
+    let broken = || {
+        let mut organization = of_rows(&[(k, network())]);
+        organization.projects.clear();
+        organization
+    };
+    let gone = || Event {
+        key: key(k),
+        revision: 9,
+        value: None,
+    };
+    let known = task.organizations.entry(n("misfit")).or_default();
+    known.built = Some(broken());
+    task.record(gone());
+    assert_eq!(logged_by("ledger", "misfit").len(), 1);
+    let Found::Building(goes) = task.found(org("misfit"), false) else {
+        panic!("it is counted again");
+    };
+    let build = task.build_of(&n("misfit"), task.builds).unwrap();
+    build.kept = Some(Vec::new());
+    task.record(gone());
+    task.built(n("misfit"), task.builds, Ok(broken()));
+    assert_eq!(*goes.borrow(), Goes::Failed);
+    assert!(!task.organizations.contains_key(&n("misfit")));
+    store.shutdown().await.unwrap();
+}
+
+/// The log names the key of a record that cannot be read, once, and nothing of what it holds.
+#[test]
+fn the_log_names_a_damaged_record_and_not_its_content() {
+    keep_the_log();
+    let k = key(&format!("compute/{WEB}/instances/damaged-one"));
+    let mut organization = Organization::default();
+    for (revision, value) in [(1, r#"{"spec": "Marker-7c1f"}"#), (2, "Marker-7c1f")] {
+        take(&mut organization, &k, revision, Some(value.as_bytes()));
+    }
+    let said = logged_by("ledger", "damaged-one");
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].contains("a record cannot be read"), "{said:?}");
+    assert!(said[0].contains(k.as_str()), "{said:?}");
+    assert_eq!(logged_by("", "Marker-7c1f"), [] as [String; 0]);
 }
 
 /// A watch that lagged, or a snapshot, drops what was built and ends the builds, whose end then changes
@@ -622,18 +812,20 @@ async fn a_task(store: &Store) -> (Task, watch::Receiver<Build>) {
 async fn a_watch_that_was_cut_drops_everything() {
     let dir = TempDir::new().unwrap();
     let store = open(dir.path()).await;
-    let (mut task, ends) = a_task(&store).await;
+    let (mut task, goes) = a_task(&store);
     assert!(task.changed(Err(StoreError::WatchLagged)).is_continue());
     assert!(task.organizations.is_empty());
-    assert_eq!(*ends.borrow(), Build::Ended);
+    assert!(goes.has_changed().is_err(), "given up");
     task.built(n("other"), 1, Ok(Organization::default()));
     assert!(task.organizations.is_empty(), "the end of a build given up");
-    let places = Arc::new(Semaphore::new(1));
-    task.build(n("other"), places.acquire_owned().await.unwrap());
+    let found = task.found(org("other"), false);
+    assert!(matches!(found, Found::Building(_)));
     task.built(n("other"), 1, Ok(Organization::default()));
-    assert!(matches!(task.found(&org("other")), Found::Building(_)));
+    let found = task.found(org("other"), false);
+    assert!(matches!(found, Found::Building(_)));
     task.built(n("other"), 2, Ok(Organization::default()));
-    assert!(matches!(task.found(&org("other")), Found::Use(_)));
+    let found = task.found(org("other"), false);
+    assert!(matches!(found, Found::Use(_)));
     assert!(task.changed(Err(StoreError::Closed)).is_break());
     store.shutdown().await.unwrap();
 }
@@ -643,11 +835,14 @@ async fn a_watch_that_was_cut_drops_everything() {
 async fn a_build_that_fails_leaves_nothing() {
     let dir = TempDir::new().unwrap();
     let store = open(dir.path()).await;
-    let (mut task, ends) = a_task(&store).await;
+    let (mut task, goes) = a_task(&store);
     task.built(n("other"), 1, Err(StoreError::Unavailable));
-    assert_eq!(*ends.borrow(), Build::Failed);
-    assert!(matches!(task.found(&org("other")), Found::NotBuilt));
-    assert!(matches!(task.found(&org("acme")), Found::Use(_)));
+    assert_eq!(*goes.borrow(), Goes::Failed);
+    assert!(!task.organizations.contains_key(&n("other")));
+    let found = task.found(org("other"), false);
+    assert!(matches!(found, Found::Building(_)));
+    assert_eq!(task.builds, 2);
+    assert_eq!(networks(&mut task, "acme"), 1);
     store.shutdown().await.unwrap();
 }
 
@@ -661,11 +856,169 @@ async fn a_copy_behind_the_confirmation_is_not_read() {
     let revision = put(&store, &k, network()).await;
     let index = store.confirm_leader_index().await.unwrap();
     assert!(index >= revision, "the confirmation covers the write");
-    let read = |index| read_copy(&store, &n("acme"), index, &Limits::default());
+    let (_goes, going) = watch::channel(Goes::On);
+    let read = |index| read_copy(&store, &n("acme"), index, &going, &Limits::default());
     assert_eq!(read(index).unwrap().used(None).networks, 1);
     let behind = read(index + 1);
     assert!(matches!(behind, Err(StoreError::Unavailable)), "{behind:?}");
     store.shutdown().await.unwrap();
+}
+
+/// An organization that is deleted leaves the memory, and one made again under its name is counted from
+/// its own records.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_organization_deleted_and_made_again_is_counted_anew() {
+    let dir = TempDir::new().unwrap();
+    let store = open(dir.path()).await;
+    let own = "tenancy/organizations/acme";
+    let at = |name: &str| format!("network/{WEB}/networks/{name}");
+    put(&store, own, b"{}".to_vec()).await;
+    for name in ["a", "b"] {
+        put(&store, &at(name), network()).await;
+    }
+    let held = Held::new("acme");
+    held.go();
+    let ledger = held.ledger(Limits::default());
+    let used = async |how| ledger.used(&store, org("acme"), how).await;
+    assert_eq!(used(Wait).await.unwrap().networks, 2);
+    for k in [&at("a"), &at("b"), own] {
+        let gone = store.delete(key(k), Precondition::None);
+        gone.await.unwrap();
+    }
+    let now = used(AtOnce).await;
+    assert!(matches!(now, Err(StoreError::Unavailable)), "{now:?}");
+    put(&store, own, b"{}".to_vec()).await;
+    put(&store, &at("a"), network()).await;
+    assert_eq!(used(Wait).await.unwrap().networks, 1);
+    assert_eq!(held.pages.load(SeqCst), 2 * KEYSPACES.len());
+    store.shutdown().await.unwrap();
+}
+
+/// How long a test waits for the replicas.
+const REPLICAS: Duration = Duration::from_secs(20);
+
+/// A replica in each of `dirs`, the one that leads first. A snapshot leaves nothing of the log.
+async fn replicas(net: &TestNet, dirs: &[TempDir]) -> Vec<Store> {
+    let mut stores = Vec::new();
+    for (id, dir) in (1..).zip(dirs) {
+        let config = openraft::Config {
+            max_in_snapshot_log_to_keep: 0,
+            ..torngat_store::default_config()
+        };
+        let store = Store::open(dir.path(), id, config, net.factory(id));
+        let store = store.await.unwrap();
+        net.register(id, store.raft().clone());
+        stores.push(store);
+    }
+    let members = stores
+        .iter()
+        .map(|s| (s.id(), torngat_store::Node::default()));
+    stores[0].initialize(members.collect()).await.unwrap();
+    let first = leader(&stores).await;
+    stores.swap(0, first);
+    stores
+}
+
+/// Which of `stores` leads, once one does.
+async fn leader(stores: &[Store]) -> usize {
+    let until = Instant::now() + REPLICAS;
+    loop {
+        for (i, store) in stores.iter().enumerate() {
+            if store.confirm_leader().await.is_ok() {
+                return i;
+            }
+        }
+        assert!(Instant::now() < until, "nobody leads");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// The lead goes from `from` to `to`.
+async fn hand_over(from: &Store, to: &Store) {
+    from.transfer_leader(to.id(), REPLICAS).await.unwrap();
+    leader(std::slice::from_ref(to)).await;
+}
+
+/// The lead lost while an organization is read: who waits is not answered, and with the lead back it is
+/// counted with what the other leader wrote meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_lead_lost_during_a_build_gives_no_wrong_count() {
+    let net = TestNet::default();
+    let dirs = [TempDir::new().unwrap(), TempDir::new().unwrap()];
+    let stores = replicas(&net, &dirs).await;
+    let (a, b) = (&stores[0], &stores[1]);
+    let at = |name: &str| format!("network/{WEB}/networks/{name}");
+    put(a, &at("a"), network()).await;
+    let held = Held::new("acme");
+    let ledger = held.ledger(Limits::default());
+    let asked = asking(&ledger, a, org("acme"), Wait);
+    held.reached().await;
+    hand_over(a, b).await;
+    for name in ["b", "c"] {
+        put(b, &at(name), network()).await;
+    }
+    held.go();
+    let refused = asked.await.unwrap();
+    assert!(refused.is_err(), "{refused:?}");
+    hand_over(b, a).await;
+    let used = ledger.used(a, org("acme"), Wait).await.unwrap();
+    assert_eq!(used.networks, 3);
+    for store in &stores {
+        store.shutdown().await.unwrap();
+    }
+}
+
+/// A replica that counted, was cut off and is caught up by a snapshot reads its organizations again once
+/// it leads, and answers right.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_snapshot_drops_what_was_counted_before_it() {
+    let net = TestNet::default();
+    let dirs = [(); 3].map(|()| TempDir::new().unwrap());
+    let stores = replicas(&net, &dirs).await;
+    let (a, others) = (&stores[0], &stores[1..]);
+    let at = |name: &str| format!("network/{WEB}/networks/{name}");
+    put(a, &at("a"), network()).await;
+    let held = Held::new("acme");
+    held.go();
+    let ledger = held.ledger(Limits::default());
+    let used = ledger.used(a, org("acme"), Wait).await.unwrap();
+    assert_eq!(used.networks, 1);
+    assert_eq!(held.pages.load(SeqCst), KEYSPACES.len());
+
+    net.isolate(a.id());
+    let b = &others[leader(others).await];
+    let gone = b.delete(key(&at("a")), Precondition::None);
+    gone.await.unwrap();
+    let mut last = 0;
+    for i in 0..30 {
+        last = put(b, &at(&format!("w{i}")), network()).await;
+    }
+    for store in others {
+        let wait = store.raft().wait(Some(REPLICAS));
+        let applied = wait.applied_index_at_least(Some(last), "applied");
+        applied.await.unwrap();
+        store.raft().trigger().snapshot().await.unwrap();
+        let made = wait.metrics(|m| m.snapshot.map(|l| l.index) >= Some(last), "snapshot");
+        made.await.unwrap();
+        store.raft().trigger().purge_log(last).await.unwrap();
+        let purged = wait.metrics(|m| m.purged.map(|l| l.index) >= Some(last), "purged");
+        purged.await.unwrap();
+    }
+    net.heal();
+    let applied = a.raft().wait(Some(REPLICAS));
+    let applied = applied.applied_index_at_least(Some(last), "caught up");
+    applied.await.unwrap();
+    let leads = &stores[leader(&stores).await];
+    if leads.id() != a.id() {
+        hand_over(leads, a).await;
+    }
+    let used = ledger.used(a, org("acme"), Wait).await.unwrap();
+    assert_eq!(used.networks, 30);
+    let pages = held.pages.load(SeqCst);
+    assert_eq!(pages, 2 * KEYSPACES.len(), "read again after the snapshot");
+    for store in &stores {
+        store.shutdown().await.unwrap();
+    }
 }
 
 /// Across changes of lead, what was built stays right without being read again; the replica that does not
@@ -674,53 +1027,30 @@ async fn a_copy_behind_the_confirmation_is_not_read() {
 async fn what_was_built_stays_right_across_a_change_of_lead() {
     let net = TestNet::default();
     let dirs = [TempDir::new().unwrap(), TempDir::new().unwrap()];
-    let mut stores = Vec::new();
-    for (id, dir) in (1..).zip(&dirs) {
-        let config = torngat_store::default_config();
-        let store = Store::open(dir.path(), id, config, net.factory(id));
-        let store = store.await.unwrap();
-        net.register(id, store.raft().clone());
-        stores.push(store);
-    }
-    let members = [1, 2].map(|id| (id, torngat_store::Node::default()));
-    stores[0].initialize(members.into()).await.unwrap();
-    let wait = Duration::from_secs(20);
-    let led = stores[0].raft().wait(Some(wait));
-    let led = led.metrics(|m| m.current_leader.is_some(), "a leader");
-    let first = led.await.unwrap().current_leader.unwrap();
-    let (a, b) = (&stores[first as usize - 1], &stores[2 - first as usize]);
-    let leads = async |store: &Store| {
-        let until = tokio::time::Instant::now() + wait;
-        while store.confirm_leader().await.is_err() {
-            assert!(tokio::time::Instant::now() < until, "no lead");
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    };
-    leads(a).await;
+    let stores = replicas(&net, &dirs).await;
+    let (a, b) = (&stores[0], &stores[1]);
     let held = Held::new("acme");
     held.go();
     let ledger = held.ledger(Limits::default());
     let at = |name: &str| format!("network/{WEB}/networks/{name}");
     put(a, &at("a"), network()).await;
-    let used = ledger.used(a, org("acme"), false).await.unwrap();
+    let used = ledger.used(a, org("acme"), Wait).await.unwrap();
     assert_eq!(used.networks, 1);
     assert_eq!(held.pages.load(SeqCst), KEYSPACES.len());
 
-    a.transfer_leader(b.id(), wait).await.unwrap();
-    leads(b).await;
-    let refused = ledger.used(a, org("acme"), false).await;
+    hand_over(a, b).await;
+    let refused = ledger.used(a, org("acme"), Wait).await;
     let not_leader = matches!(refused, Err(StoreError::NotLeader { .. }));
     assert!(not_leader, "{refused:?}");
-    let refused = ledger.used(a, org("other"), false).await;
+    let refused = ledger.used(a, org("other"), Wait).await;
     assert!(refused.is_err(), "{refused:?}");
     put(b, &at("b"), network()).await;
     put(b, &at("c"), network()).await;
     let gone = b.delete(key(&at("a")), Precondition::None);
     gone.await.unwrap();
 
-    b.transfer_leader(a.id(), wait).await.unwrap();
-    leads(a).await;
-    let used = ledger.used(a, org("acme"), false).await.unwrap();
+    hand_over(b, a).await;
+    let used = ledger.used(a, org("acme"), Wait).await.unwrap();
     assert_eq!(used.networks, 2);
     assert_eq!(held.pages.load(SeqCst), KEYSPACES.len(), "read once");
     for store in &stores {
@@ -742,14 +1072,15 @@ fn only_the_watch_and_a_build_change_an_entry() {
         asked.iter().map(|l| l.trim()).collect::<Vec<_>>(),
         [
             "mod ledger;",
-            "pub use ledger::QuotaUse;",
+            "pub use ledger::{QuotaAsk, QuotaUse};",
             "ledger: Arc<ledger::Ledger>,",
             "ledger: Arc::default(),",
             "Scope::Organization { org } => ledger::Of { org, project: None },",
             "Scope::Project { org, project } => ledger::Of {",
-            "Ok(h.ledger.used(&h.store, of, recount).await?)",
+            "Ok(h.ledger.used(&h.store, of, ask).await?)",
         ]
     );
-    let (_, takes) = scan_words("src/ledger.rs", &["organization.take", "entries"]);
+    let words = ["organization.take", "built.take", "entries"];
+    let (_, takes) = scan_words("src/ledger.rs", &words);
     assert_eq!(takes.len(), 7, "{takes:#?}");
 }

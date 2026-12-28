@@ -10,7 +10,8 @@ use crate::Name;
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct OrganizationQuota {
     pub organization: Name,
-    /// Left out in a list while the organization's records are still being read: ask again.
+    /// Left out in a list when it is not known now, as while the organization's records are being read:
+    /// ask again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<QuotaUsage>,
 }
@@ -24,7 +25,7 @@ pub struct QuotaUsage {
     pub vcpus: u64,
     pub memory_mib: u64,
     /// The volumes that a customer made, and boot disks kept after their instance. The boot disk of an
-    /// instance and the volumes of an image count with these.
+    /// instance and the volumes of an image are not among them: their size is in `storage_gib` alone.
     pub volumes: u64,
     /// Of every volume: boot disks, also those that are not made yet, and the volumes of images are in it.
     pub storage_gib: u64,

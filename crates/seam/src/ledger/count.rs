@@ -103,6 +103,12 @@ pub(super) fn place(key: &Key) -> Option<(Kind, Name, Option<Name>)> {
     }
 }
 
+/// The organization whose own record is at `key`.
+pub(super) fn organization(key: &Key) -> Option<Name> {
+    let name = key.as_str().strip_prefix("tenancy/organizations/")?;
+    Name::new(name).ok()
+}
+
 /// What the record of `kind` at `key` counts.
 pub(super) fn counts(kind: Kind, key: &Key, value: &[u8]) -> Counts {
     fn read<T: Scoped>(key: &Key, value: &[u8]) -> Option<T> {
@@ -180,16 +186,21 @@ impl Held {
         *self == Self::default()
     }
 
-    pub(super) fn add(&mut self, counts: &Counts) {
-        self.change(counts, |sum, n| *sum += n);
+    /// `None`, as from [`Held::take`]: it does not fit, and what is summed here is wrong.
+    pub(super) fn add(&mut self, counts: &Counts) -> Option<()> {
+        self.change(counts, u128::checked_add)
     }
 
     /// Takes away what [`Held::add`] added.
-    pub(super) fn take(&mut self, counts: &Counts) {
-        self.change(counts, |sum, n| *sum -= n);
+    pub(super) fn take(&mut self, counts: &Counts) -> Option<()> {
+        self.change(counts, u128::checked_sub)
     }
 
-    fn change(&mut self, counts: &Counts, by: impl Fn(&mut u128, u128)) {
+    fn change(&mut self, counts: &Counts, by: fn(u128, u128) -> Option<u128>) -> Option<()> {
+        let to = |sum: &mut u128, n: u64| {
+            *sum = by(*sum, n.into())?;
+            Some(())
+        };
         let sums = &mut self.sums;
         match *counts {
             Counts::Instance {
@@ -198,37 +209,39 @@ impl Held {
                 memory_mib,
                 boot_gib,
             } => {
-                by(&mut sums.instances, 1);
-                by(&mut sums.vcpus, vcpus.into());
-                by(&mut sums.memory_mib, memory_mib.into());
-                self.boot(uid, |boot| by(&mut boot.asked, boot_gib.into()));
+                to(&mut sums.instances, 1)?;
+                to(&mut sums.vcpus, vcpus)?;
+                to(&mut sums.memory_mib, memory_mib)?;
+                self.boot(uid, |boot| to(&mut boot.asked, boot_gib))
             }
             Counts::Volume { gib, belongs } => match belongs {
-                Belongs::Instance(uid) => self.boot(uid, |boot| by(&mut boot.made, gib.into())),
-                Belongs::Image => by(&mut sums.storage_gib, gib.into()),
+                Belongs::Instance(uid) => self.boot(uid, |boot| to(&mut boot.made, gib)),
+                Belongs::Image => to(&mut sums.storage_gib, gib),
                 Belongs::Customer => {
-                    by(&mut sums.volumes, 1);
-                    by(&mut sums.storage_gib, gib.into());
+                    to(&mut sums.volumes, 1)?;
+                    to(&mut sums.storage_gib, gib)
                 }
             },
-            Counts::Image => by(&mut sums.images, 1),
-            Counts::Network => by(&mut sums.networks, 1),
-            Counts::Project => by(&mut sums.projects, 1),
+            Counts::Image => to(&mut sums.images, 1),
+            Counts::Network => to(&mut sums.networks, 1),
+            Counts::Project => to(&mut sums.projects, 1),
             Counts::Unreadable(kind) => {
-                by(sums.of(kind), 1);
-                by(&mut sums.unreadable, 1);
+                to(sums.of(kind), 1)?;
+                to(&mut sums.unreadable, 1)
             }
         }
     }
 
-    fn boot(&mut self, uid: Uuid, change: impl Fn(&mut Boot)) {
+    fn boot(&mut self, uid: Uuid, change: impl Fn(&mut Boot) -> Option<()>) -> Option<()> {
         let boot = self.boots.entry(uid).or_default();
-        self.sums.storage_gib -= boot.asked.max(boot.made);
-        change(boot);
-        self.sums.storage_gib += boot.asked.max(boot.made);
+        let before = boot.asked.max(boot.made);
+        change(boot)?;
+        let rest = self.sums.storage_gib.checked_sub(before)?;
+        self.sums.storage_gib = rest.checked_add(boot.asked.max(boot.made))?;
         if *boot == Boot::default() {
             self.boots.remove(&uid);
         }
+        Some(())
     }
 }
 
