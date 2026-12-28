@@ -1290,6 +1290,45 @@ pub(super) fn conditions(title: &str) -> (Value, Value) {
     )
 }
 
+/// Every answer about a role binding that an approval made names the request. One that does not end is
+/// not read: it is shown as damaged, and names nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_approval_s_role_binding_names_its_request() {
+    let e = Env::new().await;
+    let (id, forever, request) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+    let mut record = grant(id, &org(), Some(e.acme), "viewer", "ann");
+    record["origin"] = json!("approval");
+    record["request"] = json!(request);
+    let mut endless = record.clone();
+    endless["uid"] = json!(forever);
+    let text = "request.time < timestamp('2026-12-28T10:35:00Z')";
+    record["condition"] = json!({
+        "title": "",
+        "formula": {"env": "condition/1", "text": text, "tags": []},
+    });
+    e.put_given(&org(), id, record).await;
+    e.put_given(&org(), forever, endless).await;
+    let place = collection(&org());
+    let policy = place.replace("/roleBindings", "/policy");
+    let ask = async |uri: &str| {
+        let (status, _, body) = e.call(Roles::default(), "GET", uri, json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+        parsed(&body)
+    };
+    let one = ask(&format!("{place}/{id}")).await;
+    assert_eq!(one["metadata"]["origin"], "approval");
+    assert_eq!(one["metadata"]["request"], json!(request));
+    assert_eq!(one["spec"]["condition"]["formula"], text);
+    let damaged = ask(&format!("{place}/{forever}")).await;
+    let unreadable = json!({"applies": false, "reason": "unreadable"});
+    assert_eq!(damaged["status"], unreadable);
+    assert_eq!(damaged["metadata"].get("request"), None);
+    let all = json!([one, damaged]);
+    assert_eq!(ask(place).await["items"], all);
+    assert_eq!(ask(&policy).await["bindings"], all);
+    e.store.shutdown().await.unwrap();
+}
+
 /// Every answer that has a role binding has its condition, also when its title was left blank as one
 /// that no request could have. It does not say that such a one applies, which only the condition
 /// can. One without a condition is as it was, and one whose condition is damaged is not shown as one

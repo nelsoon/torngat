@@ -49,6 +49,13 @@ pub struct BindingRecord {
     pub create_time: OffsetDateTime,
     pub created_by: String,
     pub origin: Origin,
+    /// The request whose approval made it: there exactly when `origin` says so.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub request: Option<Uuid>,
     /// Absent: it gives its role whatever the tags and the time are. A release from before there were
     /// conditions does not read a record with one, which gives nothing there.
     #[serde(
@@ -71,7 +78,7 @@ impl BindingRecord {
         let mut record: Self = serde_json::from_slice(value).ok()?;
         // serde takes other forms too, such as an array of the fields in their order.
         let mut stored: Value = serde_json::from_slice(value).ok()?;
-        if record.origin == Origin::Other {
+        if !record.is_as_made() {
             return None;
         }
         if record.role_owner == Some(RoleOwner::Other) {
@@ -89,6 +96,20 @@ impl BindingRecord {
         record.fits(len).then_some(record)
     }
 
+    /// Whether it is one that its origin makes. An approval's names its request, is for one person of the
+    /// organization itself, and ends at a time: one that does not would give its role for good.
+    fn is_as_made(&self) -> bool {
+        match (self.origin, self.request) {
+            (Origin::Other, _) | (Origin::Approval, None) => false,
+            (Origin::Approval, Some(request)) => {
+                !request.is_nil()
+                    && matches!(&self.principal, Principal::User(who) if who.organization.is_none())
+                    && self.formula().is_some_and(|f| f.end().is_some())
+            }
+            (_, request) => request.is_none(),
+        }
+    }
+
     /// Whether it may be `len` bytes long: its condition has a bound of its own, and takes none of the
     /// rest's.
     fn fits(&self, len: usize) -> bool {
@@ -100,11 +121,12 @@ impl BindingRecord {
     }
 
     /// As stored; `None` when it is not to be: it would be longer than a binding is read, or would
-    /// lose a word this version does not know ([`RoleOwner::Other`], [`Origin::Other`]).
+    /// lose a word this version does not know ([`RoleOwner::Other`]), or it is not one that its
+    /// origin makes.
     pub fn encode(&self) -> Result<Option<Vec<u8>>, serde_json::Error> {
         let value = serde_json::to_vec(self)?;
         let kept = self.role_owner != Some(RoleOwner::Other)
-            && self.origin != Origin::Other
+            && self.is_as_made()
             && self.condition.as_ref().is_none_or(Condition::has_title);
         Ok((kept && self.fits(value.len())).then_some(value))
     }
@@ -129,6 +151,7 @@ impl BindingRecord {
             create_time: _,
             created_by: _,
             origin: _,
+            request: _,
             // Its title says nothing of what it gives.
             condition: _,
         } = self;

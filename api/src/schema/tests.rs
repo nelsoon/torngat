@@ -53,7 +53,11 @@ type St = crate::compute::InstanceStatus;
 
 // Every type of the crate that is read or written as JSON, but `NOT_DESCRIBED`.
 described! {
-    crate::administrator: RecoverOrganization, OrganizationAdministrator;
+    crate::access: Member, EligibilitySpec, CreateEligibilityRequest, EligibilityMeta,
+        EligibilityStatus, Eligibility, AccessRequestKind, Asker, AskedAccess, ApprovedAccess,
+        EndCause, EndedAccess, AccessRequestState, AccessRequest, CreateAccessRequest,
+        ApproveAccessRequest;
+    crate::administrator: SetUpOrganization, RecoverOrganization, OrganizationAdministrator;
     crate::admin: AdminKeyEntry, AdminKeyList, RemoveAdminKey;
     crate::compute: Capability, PowerState, BootDisk, ImageRef, DiskRef, InstanceSpec,
         InstancePhase, Runtime, InstanceStatus, Instance;
@@ -654,10 +658,26 @@ impl<'de> Deserialize<'de> for Own {";
 /// The enums that read a value they do not know, and the values of today. One added to an enum is
 /// added here: the description has it. `unknown`, which stands for such a value,
 /// is not one to expect.
-const OPEN: [(&str, &[&str]); 12] = [
+const OPEN: [(&str, &[&str]); 15] = [
+    ("AccessRequestKind", &["member", "support"]),
+    (
+        "AccessRequestState",
+        &["waiting", "active", "ended", "unreadable"],
+    ),
     ("AgreementState", &["agreed", "waiting"]),
     ("ComputeState", &["active", "held", "off"]),
     ("DenyRuleState", &["active", "node_gone", "unreadable"]),
+    (
+        "EndCause",
+        &[
+            "refused",
+            "withdrawn",
+            "unanswered",
+            "expired",
+            "ended",
+            "binding_removed",
+        ],
+    ),
     (
         "HealthState",
         &["starting", "ready", "error", "removing", "off"],
@@ -681,7 +701,10 @@ const OPEN: [(&str, &[&str]); 12] = [
         ],
     ),
     ("OperationVerb", &["create", "delete"]),
-    ("Origin", &["direct", "setup_code", "recovery"]),
+    (
+        "Origin",
+        &["direct", "setup", "setup_code", "recovery", "approval"],
+    ),
     ("PlacementFrom", &["node", "role", "health"]),
     ("ReachabilityState", &["online", "offline"]),
     ("SchedulerRunState", &["placing", "paused"]),

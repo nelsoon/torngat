@@ -220,6 +220,7 @@ impl World {
             create_time: OffsetDateTime::UNIX_EPOCH,
             created_by: "laptop".to_owned(),
             origin: Origin::Direct,
+            request: None,
             condition: None,
         });
     }

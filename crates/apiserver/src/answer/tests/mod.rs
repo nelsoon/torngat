@@ -18,7 +18,7 @@ use torngat_api::constraints::{Constraints, ConstraintsRecord, ConstraintsSpec};
 use torngat_api::custom_limit::views::VIEW;
 use torngat_api::custom_limit::{CustomLimit, CustomLimitsRecord, LANGUAGE, StoredCustomLimit};
 use torngat_api::deny::{DenyPrincipal, NewDenyRuleSpec};
-use torngat_api::iam::{AccountOwner, Node, RoleBinding, RoleName, ServiceAccount};
+use torngat_api::iam::{AccountOwner, Node, Origin, RoleBinding, RoleName, ServiceAccount};
 use torngat_api::identity::IdentityProvider;
 use torngat_api::image::{Checksum, Image, ImagePhase};
 use torngat_api::network::{Network, ProviderNetwork};
@@ -575,7 +575,8 @@ impl Stored {
                 principal: spec.principal,
                 create_time: metadata.create_time.unwrap(),
                 created_by: metadata.created_by.unwrap(),
-                origin: metadata.origin.unwrap(),
+                origin: Origin::Direct,
+                request: None,
                 condition: spec.condition.map(stored_condition),
             };
             let mut put_stored = |b: &BindingRecord| {
@@ -1126,6 +1127,7 @@ fn row(route: &Route) -> Option<Row> {
     if route.path.ends_with("/policy") {
         let mut row = Row::new(&[samples::POLICY_SHOWN], ask(live(), "", ""));
         let mut all = row.shown.clone();
+        all.remove("bindings[].metadata.request");
         if !route.path.starts_with(PROJECT) {
             all.remove("node.project");
             all.remove("bindings[].metadata.node.project");
@@ -1144,6 +1146,8 @@ fn row(route: &Route) -> Option<Row> {
         return Some(match route.verb {
             Verb::Get => {
                 let mut all = set(samples::ROLE_BINDING_SHOWN);
+                // `an_approval_s_role_binding_names_its_request`.
+                all.remove("metadata.request");
                 if !route.path.starts_with(PROJECT) {
                     all.remove("metadata.node.project");
                 }

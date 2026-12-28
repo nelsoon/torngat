@@ -615,6 +615,8 @@ pub enum Origin {
     SetupCode,
     /// By the platform's operator, for an organization that had lost its administrators.
     Recovery,
+    /// By the approval of a request for access for a time, which `request` names: it ends by itself.
+    Approval,
     /// Any word this version does not know, one of a later release: in an answer alone.
     #[serde(other)]
     #[cfg_attr(feature = "schema", schemars(skip))]
@@ -652,6 +654,9 @@ pub struct RoleBindingMeta {
     pub created_by: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<Origin>,
+    /// The request whose approval made it, when `origin` is `approval`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request: Option<Uuid>,
 }
 
 /// Why a role binding gives nothing.
