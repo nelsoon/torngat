@@ -111,7 +111,8 @@ pub async fn list_networks(
     Extension(authorized): Extension<Authorized>,
     q: Params<ListQuery>,
 ) -> Result<Show<ListResponse<NetworkView>>, ApiError> {
-    let page: Json<ListResponse<Network>> = NETWORKS.list(&st, authorized.there()?, q).await?;
+    let page: Json<ListResponse<Network>> =
+        NETWORKS.list(&st, &authorized.scope_there()?, q).await?;
     Ok(page.into())
 }
 

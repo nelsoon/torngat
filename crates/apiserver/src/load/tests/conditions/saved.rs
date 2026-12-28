@@ -7,6 +7,7 @@ use torngat_iam::MAX_CONDITION_BYTES_PER_NODE;
 use super::super::custom_routes::refused;
 use super::super::grants::{WEB, WEB_STATE};
 use super::*;
+use crate::tenancy::path;
 
 const RULES: &str = "/v1/orgs/acme/denyRules";
 const NEW_RULE: &str = "/v1/orgs/acme/denyRules?deny_rule_id=r";

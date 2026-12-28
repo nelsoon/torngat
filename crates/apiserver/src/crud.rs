@@ -326,7 +326,7 @@ impl Kind {
     {
         if !by.on_platform() {
             let within = by.within()?;
-            let full_name = self.full_name(&within.of, &n);
+            let full_name = self.full_name(&within.scope()?, &n);
             let made = self.create_in(st, &within, (n, uid), input, None).await?;
             return made
                 .map(|(obj, _)| Json(obj))
@@ -382,8 +382,9 @@ impl Kind {
         S: Serialize + Asks,
         So: Serialize + Default,
     {
-        let key = self.key(&within.of, &n)?;
-        let mut obj = new_object((within.of.clone(), n, uid), input, So::default())?;
+        let scope = within.scope()?;
+        let key = self.key(&scope, &n)?;
+        let mut obj = new_object((scope, n, uid), input, So::default())?;
         let object = (key, serde_json::to_vec(&obj)?);
         let made = create_in(st, within, object, None, claim, &obj).await?;
         Ok(made.map(|revision| {

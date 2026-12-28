@@ -149,7 +149,7 @@ impl Visit {
         let tokens = gate.tokens.as_ref().ok_or(ApiError::Unauthenticated)?;
         let Decided { caller, nodes, .. } = decided;
         let home = nodes.into_iter().next().ok_or(ApiError::Unauthenticated)?;
-        let (Scope::Organization { org } | Scope::Project { org, .. }) = &home.of else {
+        let Some(org) = home.of.org() else {
             return Err(ApiError::Unauthenticated);
         };
         let at_home = AtHome::of(&caller).ok_or_else(|| {

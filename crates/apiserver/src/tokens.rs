@@ -701,7 +701,7 @@ pub(crate) async fn whoami(
     Extension(authorized): Extension<Authorized>,
     from: Option<Extension<Peer>>,
 ) -> Result<Show<WhoAmI>, ApiError> {
-    let (Scope::Organization { org } | Scope::Project { org, .. }) = authorized.there()? else {
+    let Some(org) = authorized.there()?.org() else {
         return Err(ApiError::Internal(
             "nobody is asked who they are there".into(),
         ));

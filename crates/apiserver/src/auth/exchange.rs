@@ -938,7 +938,7 @@ impl Exchange {
     ) -> Result<Option<bool>, ApiError> {
         let (state, evaluator) = (&self.gate.state, &self.gate.evaluator);
         let who = evaluator.who(&caller.principal);
-        let (on, checked) = (organization(by.org), caller.checked.as_ref());
+        let (on, checked) = (Node::from(&organization(by.org)), caller.checked.as_ref());
         let loads = &state.loads;
         let read = loads.read(&state.seam, &who, &on, checked, true, None);
         let mut read = read.await?;

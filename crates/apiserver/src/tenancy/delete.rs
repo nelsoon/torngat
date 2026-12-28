@@ -52,7 +52,7 @@ use uuid::Uuid;
 
 use super::{
     changed, changed_text, log_write, organization, path, record_key, refuse_for_the_platform_s,
-    state_key, state_now, unreadable, write_at,
+    scope_of, state_key, state_now, unreadable, write_at,
 };
 use crate::answer::Show;
 use crate::auth::Authorized;
@@ -89,8 +89,8 @@ const LIFTED: &str = "ended";
 /// code. It keeps no object from being
 /// deleted, and goes after it, before the rows of [`LEFT`]. Written out for the scan of what the
 /// serving program touches (`crates/torngatd/tests/store_sides.rs`).
-fn access_of(of: &Scope) -> Result<Vec<(Prefix, &'static str)>, ApiError> {
-    let Scope::Organization { org } = of else {
+fn access_of(of: &Node) -> Result<Vec<(Prefix, &'static str)>, ApiError> {
+    let Node::Organization { org } = of else {
         // The tags are one record, whose key is the prefix itself.
         let own = [given_on(of, "bindings"), given_on(of, "tags")];
         return own.into_iter().map(|p| Ok((p?, ""))).collect();
@@ -133,7 +133,7 @@ pub async fn delete_project(
     Path((org, p)): Path<(String, String)>,
     q: Params<DeleteTenancyQuery>,
 ) -> Result<Show<Deleted>, ApiError> {
-    let of = project_scope(&org, &p)?;
+    let of = Node::from(&project_scope(&org, &p)?);
     let q = query(q)?;
     if q.uid.is_none() {
         return Err(invalid(
@@ -150,7 +150,7 @@ pub async fn delete_project(
 /// another object of the name is `ABORTED`.
 async fn to_delete(
     st: &AppState,
-    of: &Scope,
+    of: &Node,
     uid: Option<Uuid>,
 ) -> Result<(StateKey, u64), ApiError> {
     let gone = match state_now(st, of).await? {
@@ -177,10 +177,10 @@ async fn to_delete(
 pub(crate) async fn delete(
     st: &AppState,
     by: &Authorized,
-    of: &Scope,
+    of: &Node,
     asked: DeleteTenancyQuery,
 ) -> Result<Deleted, ApiError> {
-    if let Scope::Organization { org } = of {
+    if let Node::Organization { org } = of {
         refuse_for_the_platform_s(org, "it cannot be deleted")?;
     }
     let etag = asked.etag.map(Etag);
@@ -293,10 +293,10 @@ pub(crate) async fn delete(
 /// this and the mark is seen. A rule made after the mark does not stop that delete.
 async fn kept_by_a_rule(
     st: &AppState,
-    of: &Scope,
+    of: &Node,
     uid: Uuid,
 ) -> Result<(Option<Condition>, Option<String>), ApiError> {
-    let Scope::Project { org, .. } = of else {
+    let Node::Project { org, .. } = of else {
         return Ok((None, None));
     };
     let root = organization(org.as_str())?;
@@ -308,7 +308,7 @@ async fn kept_by_a_rule(
 /// The reads of [`kept_by_a_rule`] after the organization's state key.
 async fn its_tag_is_read(
     st: &AppState,
-    of: &Scope,
+    of: &Node,
     org: &Name,
     uid: Uuid,
 ) -> Result<Option<String>, ApiError> {
@@ -355,8 +355,11 @@ pub(crate) fn freeze_key(of: &Scope) -> Result<Key, ApiError> {
 
 /// Whether a freeze is on `of` itself, whatever its record holds. Its organization's does not hold
 /// a project's delete back: it is of the organization, and no later project gets it from this one.
-async fn is_frozen(st: &AppState, of: &Scope) -> Result<bool, ApiError> {
-    Ok(st.seam.get(&freeze_key(of)?).await?.is_some())
+async fn is_frozen(st: &AppState, of: &Node) -> Result<bool, ApiError> {
+    let Some(of) = of.scope() else {
+        return Ok(false);
+    };
+    Ok(st.seam.get(&freeze_key(&of)?).await?.is_some())
 }
 
 /// Whether a freeze keeps the instances in `of` stopped: its own, or a project's organization's.
@@ -371,19 +374,19 @@ pub(crate) async fn is_stopped(st: &AppState, of: &Scope) -> Result<bool, ApiErr
     Ok(false)
 }
 
-fn frozen(of: &Scope) -> ApiError {
+fn frozen(of: &Node) -> ApiError {
     let why = format!("{} is frozen by the platform's operator", path(of));
     ApiError::FailedPrecondition(why)
 }
 
-fn not_empty(of: &Scope, left: &[String]) -> ApiError {
+fn not_empty(of: &Node, left: &[String]) -> ApiError {
     let (what, left) = (path(of), left.join(", "));
     let why = format!("{what} is not empty, delete what is in it first: {left}");
     ApiError::FailedPrecondition(why)
 }
 
 /// The write that makes `state` the state of `of`, whose object has `uid`.
-pub(crate) fn state_as(of: &Scope, uid: Uuid, state: Life) -> Result<Operation, ApiError> {
+pub(crate) fn state_as(of: impl Into<Node>, uid: Uuid, state: Life) -> Result<Operation, ApiError> {
     let value = StateKey { uid, state }.encode()?;
     let key = state_key(of)?;
     Ok(Operation::Put { key, value })
@@ -403,7 +406,7 @@ const RULED: &str = "active again, as a deny rule reads a tag of it, or could";
 async fn put_back(
     st: &AppState,
     by: &Authorized,
-    of: &Scope,
+    of: &Node,
     (uid, mark): (Uuid, Life),
     marked: u64,
     why: &'static str,
@@ -422,7 +425,7 @@ async fn put_back(
 
 /// The condition that the record of `of` is still the one whose etag the request sent. `None`:
 /// there is no record.
-async fn record_at(st: &AppState, of: &Scope, sent: &Etag) -> Result<Option<Condition>, ApiError> {
+async fn record_at(st: &AppState, of: &Node, sent: &Etag) -> Result<Option<Condition>, ApiError> {
     let key = record_key(of)?;
     let Some(record) = st.seam.get(&key).await? else {
         return Ok(None);
@@ -434,9 +437,9 @@ async fn record_at(st: &AppState, of: &Scope, sent: &Etag) -> Result<Option<Cond
 
 /// The collections in `of` that are not empty, by their path in it (`volumes`). Of an organization
 /// its own; when it has none, those of projects that are only names (from before #555).
-async fn what_is_in(st: &AppState, of: &Scope) -> Result<Vec<String>, ApiError> {
+async fn what_is_in(st: &AppState, of: &Node) -> Result<Vec<String>, ApiError> {
     let own: &[&str] = match of {
-        Scope::Organization { .. } => &["tenancy"],
+        Node::Organization { .. } => &["tenancy"],
         _ => &[],
     };
     let mut left = Vec::new();
@@ -471,18 +474,20 @@ fn under(keyspace: &str, segs: Vec<&str>) -> Result<Prefix, ApiError> {
 pub(super) async fn end(
     st: &AppState,
     by: &Authorized,
-    of: &Scope,
+    of: &Node,
     uid: Uuid,
     marked: u64,
 ) -> Result<Result<Option<u64>, OpError>, ApiError> {
-    if !matches!(of, Scope::Organization { .. }) {
-        return Ok(st.seam.end_project(of, uid, marked).await.map(|()| None));
+    let scope = scope_of(of)?;
+    if !matches!(of, Node::Organization { .. }) {
+        let ended = st.seam.end_project(&scope, uid, marked).await;
+        return Ok(ended.map(|()| None));
     }
     let record = record_key(of)?;
     let gone = state_as(of, uid, Life::Gone(now()))?;
     let writes = vec![Operation::Delete { key: record }, gone];
     let unfrozen = Condition::Absent {
-        key: freeze_key(of)?,
+        key: freeze_key(&scope)?,
     };
     let done = write_at(by, of, Some(marked), Some(unfrozen), writes).await?;
     Ok(done.map(Some).map_err(|e| match e {
@@ -494,7 +499,7 @@ pub(super) async fn end(
 // ---------- what a deleted object left ----------
 
 /// [`clear`] for a delete, whose object is gone whatever comes of it: whether nothing is left.
-async fn clear_after_end(st: &AppState, of: &Scope, gone: Option<(Uuid, u64)>) -> bool {
+async fn clear_after_end(st: &AppState, of: &Node, gone: Option<(Uuid, u64)>) -> bool {
     let until = Instant::now() + CLEAR_TIME;
     let object = path(of);
     let done = clear(st, of, gone, || Instant::now() < until).await;
@@ -510,7 +515,7 @@ async fn clear_after_end(st: &AppState, of: &Scope, gone: Option<(Uuid, u64)>) -
 
 /// Removes what an earlier project left under the name `of`, for a create that finds the name free,
 /// so that the new one starts with nothing.
-pub(super) async fn clear_before_create(st: &AppState, of: &Scope) -> Result<(), ApiError> {
+pub(super) async fn clear_before_create(st: &AppState, of: &Node) -> Result<(), ApiError> {
     // A name in use is the create's own refusal.
     if state_now(st, of).await?.is_some() {
         return Ok(());
@@ -532,7 +537,7 @@ pub(super) async fn clear_before_create(st: &AppState, of: &Scope) -> Result<(),
 /// an organization, that its state key is at `gone`'s revision. Whether nothing is left to remove.
 async fn clear(
     st: &AppState,
-    of: &Scope,
+    of: &Node,
     gone: Option<(Uuid, u64)>,
     mut more: impl FnMut() -> bool,
 ) -> Result<bool, ApiError> {
@@ -540,7 +545,7 @@ async fn clear(
         clear_request(st, of, uid, at).await?;
     }
     let mut left = access_of(of)?;
-    if let Scope::Organization { org } = of {
+    if let Node::Organization { org } = of {
         left.push((lifted_of(org)?, LIFTED));
     }
     for (keyspace, family) in LEFT {
@@ -579,7 +584,7 @@ async fn clear(
                 return Ok(false);
             }
             let at = match owner {
-                Scope::Organization { .. } => gone.map(|(_, at)| at),
+                Node::Organization { .. } => gone.map(|(_, at)| at),
                 _ => None,
             };
             match write_at(&st.seam, &owner, at, None, page).await? {
@@ -595,10 +600,10 @@ async fn clear(
 /// Whose what is stored at `key` is, a row's key: `<keyspace>/<family>/<the object's path>/...`
 /// (without the family when it is empty), with the path of a project, or of an organization for
 /// what is directly under it.
-fn owner_of(key: &Key, family: &str) -> Result<Scope, ApiError> {
+fn owner_of(key: &Key, family: &str) -> Result<Node, ApiError> {
     let segs: Vec<&str> = key.as_str().split('/').skip(1).collect();
     let segs = segs.strip_prefix(&[family]).unwrap_or(&segs);
-    match segs {
+    let owner = match segs {
         ["orgs", org, "projects", project, _, ..] => project_scope(org, project),
         ["orgs", org, _, ..] => organization(org),
         // One record for each, at the organization's own path.
@@ -606,7 +611,8 @@ fn owner_of(key: &Key, family: &str) -> Result<Scope, ApiError> {
         _ => Err(ApiError::Internal(
             "a key of no organization in a deleted object's rows".into(),
         )),
-    }
+    };
+    Ok((&owner?).into())
 }
 
 /// Whether the operation is of a resource from before projects were objects (#555), which is still
@@ -618,7 +624,7 @@ fn is_waited_for(v: &Versioned) -> bool {
 
 /// Removes the record of the request id that made the organization `of`, which holds the texts it was
 /// made with. Its key does not say whose it is, so all are read; one that does not decode is left.
-async fn clear_request(st: &AppState, of: &Scope, uid: Uuid, at: u64) -> Result<(), ApiError> {
+async fn clear_request(st: &AppState, of: &Node, uid: Uuid, at: u64) -> Result<(), ApiError> {
     let prefix = under("tenancy", vec!["requests", "organizations"])?;
     let mut after = None;
     loop {

@@ -9,6 +9,7 @@ use axum::extract::State;
 use torngat_api::emergency::{
     EmergencyAccount, EmergencyPasskey, EmergencyState, RemoveEmergencyPasskey,
 };
+use torngat_api::iam::Node;
 use torngat_api::view::Empty;
 use torngat_api::{Name, Scope};
 use torngat_store::{Condition, StoreError};
@@ -116,7 +117,7 @@ pub(crate) async fn remove_emergency_passkey(
 
 fn the_organization(by: &Authorized) -> Result<&Name, ApiError> {
     match by.there()? {
-        Scope::Organization { org } => Ok(org),
+        Node::Organization { org } => Ok(org),
         _ => Err(ApiError::Internal("no organization in the path".into())),
     }
 }

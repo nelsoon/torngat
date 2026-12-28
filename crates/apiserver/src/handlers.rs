@@ -32,7 +32,7 @@ use crate::merge::{Update, server_set_in};
 use crate::pages::Found;
 use crate::revision::{check_etag, etag};
 use crate::tenancy::delete::is_stopped;
-use crate::tenancy::{Resolved, uid_now};
+use crate::tenancy::{Resolved, scope_of, uid_now};
 use crate::{ApiError, AppState};
 
 pub(crate) fn name(kind: &str, s: &str) -> Result<Name, ApiError> {
@@ -243,7 +243,7 @@ pub(crate) async fn create(
     input: Input<InstanceSpec>,
     request_id: Option<Uuid>,
 ) -> Result<Operation, ApiError> {
-    let scope = &within.of;
+    let scope = &within.scope()?;
     let target = resource_path(scope, "instances", &n);
     let id = Uuid::now_v7();
     let mut op = Operation::in_project(
@@ -290,7 +290,7 @@ where
     So: Serialize + Clone + Send + Sync,
     R: Asked,
 {
-    let scope = &within.of;
+    let scope = &within.scope()?;
     let key = kind.key(scope, &n)?;
     let request = op.request_id.zip(asked);
     let request = request.map(|(id, asked)| (RequestId::new(R::SEGMENT, &within, id), asked));
@@ -461,7 +461,7 @@ pub async fn list_instances(
     Extension(authorized): Extension<Authorized>,
     q: Result<Query<ListQuery>, QueryRejection>,
 ) -> Result<Show<ListResponse<InstanceView>>, ApiError> {
-    let scope = authorized.there()?;
+    let scope = &authorized.scope_there()?;
     let q = query(q)?;
     let key = |n: &Name| instance_key(scope, n);
     let found = list(&st, q, &instances_prefix(scope)?, key).await?;
@@ -835,7 +835,7 @@ pub async fn get_operation(
 ) -> Result<Show<Operation>, ApiError> {
     let id = operation_id("operation id", &id)?;
     let uid = authorized.uid()?;
-    let op = get_op(&st, &authorized.node()?.of, id).await?;
+    let op = get_op(&st, &scope_of(&authorized.node()?.of)?, id).await?;
     if !is_of(&op, uid) {
         return Err(no_operation(id));
     }
@@ -850,7 +850,7 @@ pub async fn list_operations(
     Extension(authorized): Extension<Authorized>,
     q: Result<Query<ListQuery>, QueryRejection>,
 ) -> Result<Show<ListResponse<Operation>>, ApiError> {
-    let of = authorized.there()?;
+    let of = &authorized.scope_there()?;
     let uid = authorized.uid()?;
     let prefix = Prefix::new("ops", [&["operations"][..], &of.segments()].concat())
         .map_err(|e| ApiError::Internal(e.to_string()))?;
