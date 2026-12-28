@@ -100,7 +100,7 @@ impl Permission {
             | Self::PlatformOrganizationsCreate
             | Self::PlatformOrganizationsGet
             | Self::PlatformOrganizationsDelete
-            | Self::PlatformOrganizationsSetup
+            | Self::PlatformOrganizationsNewSetupCode
             | Self::PlatformOrganizationsRecover
             | Self::PlatformOrganizationsRecoverEmergencyAccount
             | Self::PlatformOrganizationsGetEmergencyAccount

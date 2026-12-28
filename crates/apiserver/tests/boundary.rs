@@ -12,7 +12,7 @@ use axum::http::{Method, Request, StatusCode};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use torngat_api::administrator::{RecoverOrganization, SetUpOrganization};
+use torngat_api::administrator::RecoverOrganization;
 use torngat_api::constraints::PutConstraintsRequest;
 use torngat_api::custom_limit::{
     CreateCustomLimitRequest, TestCustomLimitRequest, UpdateCustomLimitRequest,
@@ -67,6 +67,14 @@ async fn env() -> Env {
         store,
         _formulas: formulas,
         _dir: dir,
+    }
+}
+
+/// What an organization gets before anything that names an identity provider of it: `made` is the address
+/// of a create that was answered.
+async fn after_the_create(e: &Env, made: &str) {
+    if let Some(org) = made.strip_prefix("/v1/platform/organizations?organization_id=") {
+        testing::open_emergency_account(&e.store, org).await;
     }
 }
 
@@ -358,6 +366,7 @@ async fn made(send: fn(Value) -> Value) -> Vec<Value> {
             }
             let (s, v) = call(&e.app, method, &uri, Some(&body)).await;
             assert_eq!(s, StatusCode::OK, "{uri}: {v}");
+            after_the_create(&e, &uri).await;
             let (s, v) = call(&e.app, Method::GET, &k.one, None).await;
             assert_eq!(s, StatusCode::OK, "{uri}: {v}");
             out.push(v);
@@ -447,6 +456,7 @@ async fn filled() -> (Env, Vec<Kind>) {
         let body = json!({"spec": k.spec, "labels": {"a": "1", "b": "2"}});
         let (s, v) = call(&e.app, method, &uri, Some(&body)).await;
         assert_eq!(s, StatusCode::OK, "{uri}: {v}");
+        after_the_create(&e, &uri).await;
     }
     (e, kinds())
 }
@@ -938,6 +948,7 @@ async fn a_create_with_an_unknown_field_or_a_name_twice_makes_nothing() {
         assert_eq!(list().await, before, "{uri}");
         let (s, v) = call(&e.app, Method::POST, &uri, Some(&good)).await;
         assert_eq!(s, StatusCode::OK, "{uri}: {v}");
+        after_the_create(&e, &uri).await;
         assert_ne!(list().await, before, "{uri}");
     }
     e.store.shutdown().await.unwrap();
@@ -1123,6 +1134,7 @@ async fn every_validate_runs_at_the_create_and_at_the_update() {
             assert_eq!(s, StatusCode::NOT_FOUND, "{v}");
             let (s, v) = create(json!({"spec": k.spec})).await;
             assert_eq!(s, StatusCode::OK, "{uri}: {v}");
+            after_the_create(&e, &uri).await;
         }
         let before = call(&e.app, Method::GET, &k.one, None).await;
         assert_eq!(before.0, StatusCode::OK, "{}: {}", k.one, before.1);
@@ -1166,7 +1178,7 @@ async fn every_validate_runs_on_the_other_requests() {
         let asked: PutConstraintsRequest = serde_json::from_value(body.clone()).unwrap();
         asked.spec.validate().err().map(|e| e.to_string())
     };
-    let cases: [(Method, &str, Value, Refusal); 23] = [
+    let cases: [(Method, &str, Value, Refusal); 22] = [
         (
             Method::POST,
             "/v1/orgs/acme/constraints/custom?custom_limit_id=size",
@@ -1255,12 +1267,6 @@ async fn every_validate_runs_on_the_other_requests() {
             "/v1/platform/members/n1:forget",
             json!({"member": 0}),
             refusal!(node::ForgetMember),
-        ),
-        (
-            Method::POST,
-            "/v1/platform/organizations/acme:setup",
-            json!({"user": {"provider": "corp", "id": ""}, "identity_provider": {"issuer": "https://idp.example", "audiences": ["torngat"]}}),
-            refusal!(SetUpOrganization),
         ),
         (
             Method::POST,

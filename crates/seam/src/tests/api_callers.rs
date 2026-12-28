@@ -158,7 +158,7 @@ fn the_customers_caller_writes_nothing_in_the_platform_organization() {
 }
 
 /// Of who may do what in an organization, the operators' caller writes its identity providers and the
-/// role bindings on the organization itself (`:setup` and `:recover`, #556), and the code of its emergency
+/// role bindings on the organization itself (`:recover`, #556), and the code of its emergency
 /// account (#557), and nothing beside them.
 #[test]
 fn the_operators_caller_writes_an_administrator_of_an_organization_alone() {

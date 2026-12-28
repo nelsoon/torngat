@@ -735,6 +735,19 @@ fn answer(got: &[u8]) -> (u16, serde_json::Value) {
     )
 }
 
+/// Opens the emergency account of `acme`, which comes before its identity provider: with a code of the
+/// operator's, by the three steps of the page at `ask`, which answers a POST from the sign-in's origin.
+#[cfg(feature = "test-util")]
+fn open_emergency_account(n: &Node, ask: impl Fn(&str, &serde_json::Value) -> serde_json::Value) {
+    let uri = "/v1/platform/organizations/acme:newSetupCode";
+    let (status, v) = n.call("POST", uri, Some(serde_json::json!({})));
+    assert_eq!(status, 200, "{v}");
+    let code = v["code"].as_str().unwrap();
+    torngat_apiserver::testing::use_emergency_code(code, |step, body| {
+        ask(&format!("/v1/orgs/acme/emergency:{step}"), &body)
+    });
+}
+
 /// N1, with the real programs: on the customers' network listener a person exchanges their provider's
 /// token for a session and has what is granted to them, and a service account's key opens what the
 /// account may do; on loopback, and on the operators' listeners, neither is a credential. The program
@@ -765,12 +778,42 @@ fn a_person_and_a_service_account_are_served_by_the_customers_program() {
         let (status, v) = n.call("POST", uri, Some(body));
         assert_eq!(status, 200, "{uri}: {v}");
     };
-    ask_for(&n, 0..0);
+    // With nothing in it, as a first code asks.
     done(
-        "/v1/orgs/acme/identityProviders?identity_provider_id=idp",
-        json!({"spec": {"issuer": torngat_oidc::testing::ISSUER, "audiences": ["torngat"],
-                        "web_client_id": "torngat", "ca": idp.ca()}}),
+        "/v1/platform/organizations?organization_id=acme",
+        json!({"spec": {}}),
     );
+    let ca = std::fs::read(n.a.join("identity/ca.pem")).unwrap();
+    // A request of a browser, or of what is no browser to a listener that is not for one.
+    let page = |(addr, name): (&String, &'static str), line: &str, headers: &str, body: &str| {
+        let ca = if name == BROWSERS_NAME {
+            &of_browsers
+        } else {
+            &ca
+        };
+        let request = format!(
+            "{line} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n{headers}\
+             Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let tcp = TcpStream::connect(addr).unwrap();
+        let got = common::over(tcp, name, ca, None, request.as_bytes()).unwrap();
+        String::from_utf8(got).unwrap()
+    };
+    let from = format!("Origin: {sign_in}\r\n");
+    let idp_s = "/v1/orgs/acme/identityProviders?identity_provider_id=idp";
+    let provider = json!({"spec": {"issuer": torngat_oidc::testing::ISSUER,
+        "audiences": ["torngat"], "web_client_id": "torngat", "ca": idp.ca()}});
+    let (status, v) = n.call("POST", idp_s, Some(provider.clone()));
+    assert_eq!(status, 400, "before its emergency account: {v}");
+    open_emergency_account(&n, |uri, body| {
+        let told = page(browsers, &format!("POST {uri}"), &from, &body.to_string());
+        let (status, v) = answer(told.as_bytes());
+        assert_eq!(status, 200, "{uri}: {told}");
+        v
+    });
+    done(idp_s, provider);
+    ask_for(&n, 0..0);
     done(
         "/v1/orgs/acme/serviceAccounts?service_account_id=app",
         json!({}),
@@ -781,7 +824,6 @@ fn a_person_and_a_service_account_are_served_by_the_customers_program() {
         json!({"name": "ci", "fingerprint": fingerprint.to_string()}),
     );
 
-    let ca = std::fs::read(n.a.join("identity/ca.pem")).unwrap();
     let ask = |listener: (&String, &'static str), who: (Option<&str>, &str), what: (&str, &str)| {
         let ((addr, name), (key, bearer), (method, uri)) = (listener, who, what);
         // The secret of the sign-in whose `nonce` the token has.
@@ -863,23 +905,7 @@ fn a_person_and_a_service_account_are_served_by_the_customers_program() {
         "iss": torngat_oidc::testing::ISSUER, "aud": "torngat", "sub": "ann", "iat": now,
         "exp": now + 600, "nonce": "torngatw1.abc",
     }));
-    let page = |(addr, name): (&String, &'static str), line: &str, headers: &str, body: &str| {
-        let ca = if name == BROWSERS_NAME {
-            &of_browsers
-        } else {
-            &ca
-        };
-        let request = format!(
-            "{line} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n{headers}\
-             Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
-            body.len()
-        );
-        let tcp = TcpStream::connect(addr).unwrap();
-        let got = common::over(tcp, name, ca, None, request.as_bytes()).unwrap();
-        String::from_utf8(got).unwrap()
-    };
     // Where to sign in, asked by the page before anybody is known.
-    let from = format!("Origin: {sign_in}\r\n");
     let told = page(browsers, "GET /v1/orgs/acme/signIn", &from, "");
     assert!(told.starts_with("HTTP/1.1 200 "), "{told}");
     assert!(told.contains(r#""client_id":"torngat""#), "{told}");

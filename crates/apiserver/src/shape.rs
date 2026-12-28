@@ -308,7 +308,6 @@ wire!(
 wire!(
     admin::AdminKeyEntry,
     administrator::RecoverOrganization,
-    administrator::SetUpOrganization,
     compute::InstanceSpec,
     constraints::PutConstraintsRequest,
     custom_limit::CreateCustomLimitRequest,

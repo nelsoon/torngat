@@ -35,8 +35,9 @@ provider named at the sign-in.
 
 ## Record it
 
-For a new organization, [`torngat org setup`](organizations.md#its-first-administrator) records the first one and makes a
-person of it the administrator, in one step. For any other:
+An organization records a provider only while its [emergency account](organizations.md#its-emergency-account) opens, so make that
+first: until then the command is refused, and says what to do. The passkey of that account is made on the pages of the web
+interface, so these need [their names](install.md#browsers) before.
 
 ```sh
 torngat provider create acme/corp --issuer https://login.example.com/realms/acme --client-id torngat-acme

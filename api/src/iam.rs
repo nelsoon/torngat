@@ -576,8 +576,6 @@ impl CreateRoleBindingRequest {
 pub enum Origin {
     /// By someone who holds the role there.
     Direct,
-    /// With the organization's first provider, by the platform's operator.
-    Setup,
     /// To who set the organization up with the one-time code its operator gave them.
     SetupCode,
     /// By the platform's operator, for an organization that had lost its administrators.

@@ -314,7 +314,7 @@ fn predefined_roles() -> [Role; 7] {
     let platform_admin_adds = [
         P::PlatformOrganizationsCreate,
         P::PlatformOrganizationsDelete,
-        P::PlatformOrganizationsSetup,
+        P::PlatformOrganizationsNewSetupCode,
         // Not the viewer's: it says which organizations have no way in of their own, and when a code
         // waits to be used.
         P::PlatformOrganizationsGetEmergencyAccount,

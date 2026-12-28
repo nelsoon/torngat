@@ -4798,7 +4798,7 @@
         "type": "object"
       },
       "Origin": {
-        "description": "How a role binding was made. Known values: `direct`, `setup`, `setup_code`, `recovery`. A later release may add others.",
+        "description": "How a role binding was made. Known values: `direct`, `setup_code`, `recovery`. A later release may add others.",
         "type": "string"
       },
       "OutsideAgreement": {

@@ -33,7 +33,7 @@ use torngat_iam::{
     emergency_use_path,
 };
 use torngat_pki::Holder;
-use torngat_store::{Key, Operation, ReadSet, StoreError, Transaction};
+use torngat_store::{Condition, Key, Operation, ReadSet, StoreError, Transaction};
 use uuid::Uuid;
 
 use super::bounds::ReadPlace;
@@ -258,6 +258,12 @@ impl Found {
     /// Whether the account and its code are those of `before`, of the same organization.
     fn is_as(&self, before: &Self) -> bool {
         self.owner() == before.owner() && self.stamps[1..] == before.stamps[1..]
+    }
+
+    /// The condition that its newest code is the one that was read.
+    pub(crate) fn code_as_read(&self) -> Condition {
+        let [_, _, code] = &self.stamps;
+        as_it_was(code.key.clone(), code.revision)
     }
 
     /// The uid of the organization.
@@ -519,7 +525,7 @@ pub(crate) fn removal(
     org: &Name,
     found: &Found,
     name: &str,
-) -> Result<(Vec<torngat_store::Condition>, Vec<Operation>, usize), ApiError> {
+) -> Result<(Vec<Condition>, Vec<Operation>, usize), ApiError> {
     let none = || ApiError::NotFound(format!("orgs/{org}/emergency: the passkey"));
     let account = found.account().ok_or_else(none)?;
     let (after, used) = account.removed(name, now()).map_err(|why| match why {

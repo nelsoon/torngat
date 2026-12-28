@@ -1,5 +1,6 @@
-//! Who can administer an organization, as the platform's operator says it (`:setup` and `:recover`,
-//! [`crate::platform::administrators`]), through the gate and decided by the roles in the store.
+//! Who can administer an organization, as the platform's operator says it (`:recover`,
+//! [`crate::platform::administrators`]), and what its emergency account is asked for before, through the
+//! gate and decided by the roles in the store.
 
 use torngat_api::identity::MAX_PROVIDERS_PER_ORGANIZATION;
 
@@ -8,8 +9,11 @@ use super::grants::{conditions, parsed};
 use super::*;
 use crate::tenancy::race_tests::{Meanwhile, change_state};
 
-const SETUP: &str = "/v1/platform/organizations/fresh:setup";
 const RECOVER: &str = "/v1/platform/organizations/fresh:recover";
+const FIRST_CODE: &str = "/v1/platform/organizations/fresh:newSetupCode";
+const ANOTHER_CODE: &str = "/v1/platform/organizations/fresh:recoverEmergencyAccount";
+const CODE_KEY: &str = "iam/emergency/orgs/fresh";
+const ACCOUNT_KEY: &str = "iam/orgs/fresh/local/emergency/account";
 const PROVIDERS: &str = "/v1/orgs/fresh/identityProviders";
 const CORP: &str = "/v1/orgs/fresh/identityProviders/corp";
 const BINDINGS: &str = "/v1/orgs/fresh/roleBindings";
@@ -48,14 +52,31 @@ fn why(v: &Value) -> &str {
 
 type Stored = Vec<(Key, Versioned)>;
 
-/// The organization `fresh`, with nothing in it.
+/// The organization `fresh`.
 struct Fresh {
     e: Env,
     uid: Uuid,
 }
 
 impl Fresh {
+    /// With an emergency account that opens, and nothing else.
     async fn new() -> Self {
+        let f = Self::empty().await;
+        f.open_account().await;
+        f
+    }
+
+    async fn open_account(&self) {
+        testing::open_emergency_account(&self.e.store, "fresh").await;
+    }
+
+    async fn no_account(&self) {
+        self.e.delete(CODE_KEY).await;
+        self.e.delete(ACCOUNT_KEY).await;
+    }
+
+    /// With nothing in it.
+    async fn empty() -> Self {
         let e = Env::new().await;
         let made = "/v1/platform/organizations?organization_id=fresh";
         let (status, _, v) = e
@@ -143,29 +164,27 @@ impl Fresh {
     }
 }
 
-/// An organization with nothing in it gets a provider and an administrator in one request, by a role
-/// on the platform: the user signs in with that very provider and gives roles. The same request again
-/// changes nothing, also once they did more; with other content it is refused.
+/// An organization gets a provider and an administrator in one request of the administrator's key, and by
+/// no role on the platform: the user signs in with that very provider and gives roles. The same request
+/// again changes nothing, also once they did more; once their role is gone, it gives it again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_empty_organization_is_set_up_once() {
+async fn an_administrator_is_named_once() {
     let f = Fresh::new().await;
     f.e.grant(&Scope::Platform, "platform.admin", "olga").await;
     f.e.grant(&Scope::Platform, "platform.viewer", "vera").await;
-    for (who, uri) in [("vera", SETUP), ("vera", RECOVER), ("olga", RECOVER)] {
+    for who in ["vera", "olga"] {
         let before = f.stored().await;
-        let (status, v) = f.by(As::operator(who), "POST", uri, names("ann")).await;
-        assert_eq!(status, 403, "{who} {uri}: {v}");
-        assert_eq!(f.stored().await, before, "{who} {uri}");
+        let by = As::operator(who);
+        let (status, v) = f.by(by, "POST", RECOVER, names("ann")).await;
+        assert_eq!(status, 403, "{who}: {v}");
+        assert_eq!(f.stored().await, before, "{who}");
     }
-    let setup = async || {
-        f.by(As::operator("olga"), "POST", SETUP, names("ann"))
-            .await
-    };
-    let (status, made) = setup().await;
+    let recover = async || f.by_key("POST", RECOVER, names("ann")).await;
+    let (status, made) = recover().await;
     assert_eq!(status, 200, "{made}");
     let binding = &made["role_binding"];
     assert_eq!(binding["spec"]["role"], "admin");
-    assert_eq!(binding["metadata"]["origin"], "setup");
+    assert_eq!(binding["metadata"]["origin"], "recovery");
     assert_eq!(binding["metadata"]["node"], json!(node(&fresh())));
     assert_eq!(binding["metadata"]["node_uid"], json!(f.uid));
     assert_eq!(binding["status"], json!({"applies": true}));
@@ -180,7 +199,7 @@ async fn an_empty_organization_is_set_up_once() {
     let ann = f.named(&made);
 
     let before = f.stored().await;
-    assert_eq!(setup().await, (200, made.clone()));
+    assert_eq!(recover().await, (200, made.clone()));
     assert_eq!(f.stored().await, before);
     assert!(f.administers(ann.clone()).await);
     let project = "/v1/orgs/fresh/projects?project_id=web";
@@ -188,32 +207,35 @@ async fn an_empty_organization_is_set_up_once() {
         .by(ann.clone(), "POST", project, json!({"spec": {}}))
         .await;
     assert_eq!(status, 200, "{v}");
-    assert_eq!(setup().await, (200, made.clone()));
+    assert_eq!(recover().await, (200, made.clone()));
 
+    // The provider's name is taken by another issuer, and its issuer by another name.
     let mut other_issuer = names("ann");
     other_issuer["identity_provider"] = spec("other");
     let mut other_name = names("ann");
     other_name["user"]["provider"] = json!("second");
-    for body in [names("bob"), other_issuer, other_name] {
-        let (status, v) = f.refused(SETUP, body).await;
+    for body in [other_issuer, other_name] {
+        let (status, v) = f.refused(RECOVER, body).await;
         assert_eq!(status, 409, "{v}");
-        assert!(why(&v).contains("not empty"), "{v}");
     }
-    // Their role is gone: the setup does not give it again.
+    // Another one, so that the first can be taken away.
     f.ok("POST", RECOVER, names_only("bob")).await;
     f.ok("DELETE", &format!("{BINDINGS}/{one}"), json!({}))
         .await;
-    assert_eq!(f.refused(SETUP, names("ann")).await.0, 409);
-    assert!(!f.administers(ann).await);
+    assert!(!f.administers(ann.clone()).await);
+    let (status, again) = recover().await;
+    assert_eq!(status, 200, "{again}");
+    assert_ne!(again["role_binding"]["metadata"]["uid"], one);
+    assert!(f.administers(ann).await);
     f.end().await;
 }
 
-/// `admin` under a condition is not the administrator that either names: a setup sent again does not
-/// find its own, and a recovery writes one without a condition beside it.
+/// `admin` under a condition is not the administrator that is named: a recovery writes one without a
+/// condition beside it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_administrator_under_a_condition_does_not_count() {
     let f = Fresh::new().await;
-    for (uri, body) in [(SETUP, names("ann")), (RECOVER, names_only("ann"))] {
+    for (uri, body) in [(RECOVER, names("ann")), (RECOVER, names_only("ann"))] {
         let made = f.ok("POST", uri, body.clone()).await;
         assert_eq!(f.ok("POST", uri, body).await, made, "{uri}");
         let id = &made["role_binding"]["metadata"]["uid"];
@@ -222,8 +244,6 @@ async fn an_administrator_under_a_condition_does_not_count() {
         record["condition"] = conditions("In production").0;
         f.e.put(&key, record.clone()).await;
 
-        let (status, v) = f.refused(SETUP, names("ann")).await;
-        assert_eq!(status, 409, "{uri}: {v}");
         let again = f.ok("POST", RECOVER, names_only("ann")).await;
         let other = &again["role_binding"];
         assert_ne!(other["metadata"]["uid"], *id, "{uri}");
@@ -247,17 +267,14 @@ async fn an_administrator_under_a_condition_does_not_count() {
 /// Whatever could let somebody in makes an organization not empty, by its key: also a record that
 /// cannot be read. What lets nobody in does not.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_setup_asks_for_an_empty_organization() {
-    let f = Fresh::new().await;
+async fn a_first_code_asks_for_an_empty_organization() {
+    let f = Fresh::empty().await;
     for (key, what) in [
         ("iam/orgs/fresh/providers/old", "an identity provider"),
         ("iam/orgs/fresh/bindings/b1", "a role binding"),
         ("tenancy/orgs/fresh/projects/web", "a project"),
         ("tenancy/orgs/fresh/folders/dev", "a project"),
-        (
-            "iam/orgs/fresh/local/emergency/account",
-            "an emergency account",
-        ),
+        (ACCOUNT_KEY, "an emergency account"),
         ("iam/orgs/fresh/serviceaccounts/app", "a service account"),
         (
             "iam/orgs/fresh/outside/partner",
@@ -265,9 +282,11 @@ async fn a_setup_asks_for_an_empty_organization() {
         ),
     ] {
         f.e.put_raw(key, b"{".to_vec()).await;
-        let (status, v) = f.refused(SETUP, names("ann")).await;
+        let (status, v) = f.refused(FIRST_CODE, json!({})).await;
         assert_eq!(status, 409, "{key}: {v}");
         assert!(why(&v).contains(&format!("it has {what}:")), "{key}: {v}");
+        let how = "`torngat org emergency-code fresh --recover --out FILE`";
+        assert!(why(&v).contains(how), "{key}: {v}");
         f.e.delete(key).await;
     }
     // Those of another organization, whose name begins the same, are not its own.
@@ -276,13 +295,13 @@ async fn a_setup_asks_for_an_empty_organization() {
     f.e.put_raw("iam/orgs/fresh/roles/ops", b"{".to_vec()).await;
     // A code that waits: its use asks for an empty organization again
     // (`empty_is_asked_again_when_a_first_code_is_used`).
-    f.e.put_raw("iam/emergency/orgs/fresh", b"{".to_vec()).await;
-    f.ok("POST", SETUP, names("ann")).await;
+    f.e.put_raw(CODE_KEY, b"{".to_vec()).await;
+    f.ok("POST", FIRST_CODE, json!({})).await;
     f.end().await;
 }
 
-/// The first administrator is a person of a provider that the request brings: nothing else is taken.
-/// Neither is done for the platform's own organization, for one that is not there, nor for one that is
+/// The administrator is a person of a provider of the organization, or of one that the request brings:
+/// nothing else is taken. Nobody is named for the platform's own organization, for one that is not there, nor for one that is
 /// being deleted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_request_for_nobody_is_refused() {
@@ -298,47 +317,39 @@ async fn a_request_for_nobody_is_refused() {
     let mut unknown = names("ann");
     unknown["identity_provider"]["claims"] = json!(1);
     for body in [group, stopped, unusable, ahead, unknown] {
-        for uri in [SETUP, RECOVER] {
-            let (status, v) = f.refused(uri, body.clone()).await;
-            assert_eq!(status, 400, "{uri} {body}: {v}");
-        }
+        let (status, v) = f.refused(RECOVER, body.clone()).await;
+        assert_eq!(status, 400, "{body}: {v}");
     }
-    let (status, v) = f.refused(SETUP, names_only("ann")).await;
+    let (status, v) = f.refused(RECOVER, names_only("ann")).await;
     assert_eq!(status, 400, "{v}");
-    for act in ["setup", "recover"] {
-        for (org, code) in [("system", 400), ("none", 404)] {
-            let uri = format!("/v1/platform/organizations/{org}:{act}");
-            let (status, v) = f.refused(&uri, names("ann")).await;
-            assert_eq!(status, code, "{uri}: {v}");
-        }
+    for (org, code) in [("system", 400), ("none", 404)] {
+        let uri = format!("/v1/platform/organizations/{org}:recover");
+        let (status, v) = f.refused(&uri, names("ann")).await;
+        assert_eq!(status, code, "{uri}: {v}");
     }
     change_state(&f.e.st, &fresh(), f.uid, Meanwhile::DeleteBegan).await;
-    for uri in [SETUP, RECOVER] {
-        let (status, v) = f.refused(uri, names("ann")).await;
-        assert_eq!(status, 400, "{uri}: {v}");
-        assert!(why(&v).contains("is being deleted"), "{v}");
-    }
+    let (status, v) = f.refused(RECOVER, names("ann")).await;
+    assert_eq!(status, 400, "{v}");
+    assert!(why(&v).contains("is being deleted"), "{v}");
     f.end().await;
 }
 
-/// What comes between a setup's reads and its write is not overwritten: the organization is not empty
-/// any more, or it is frozen. A write that leaves it empty does not stop it.
+/// What comes between the reads of a request for a first code and its write is not overwritten: the
+/// organization is not empty any more, or it is frozen. A write that leaves it empty does not stop it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_setup_is_written_on_what_it_read() {
-    let (method, uri, body) = new_provider("second");
+async fn a_first_code_is_written_on_what_it_read() {
     let freeze = json!({"organization": "fresh", "level": "changes", "reason": "unpaid"});
     let role = json!({"permissions": ["network.networks.list"]});
     let account = "/v1/orgs/fresh/serviceAccounts?service_account_id=app";
     let partner = "/v1/orgs/fresh/outsideOrganizations/partner";
     let agreement = json!({"lets_in": false, "lets_out": true});
     for (method, uri, body, want) in [
-        (method, uri.as_str(), body, 409),
         ("POST", account, json!({}), 409),
         ("PUT", partner, agreement, 409),
         ("POST", "/v1/platform/freezes", freeze, 403),
         ("POST", "/v1/orgs/fresh/roles?role_id=ops", role, 200),
     ] {
-        let f = Fresh::new().await;
+        let f = Fresh::empty().await;
         let state = state_key(&fresh()).unwrap();
         let (read, go) = f.e.store.pause_after_next_get(state);
         let meanwhile = async {
@@ -347,40 +358,32 @@ async fn a_setup_is_written_on_what_it_read() {
             drop(go);
         };
         let key = Roles::default();
-        let asked = ("POST", SETUP, names("ann"));
+        let asked = ("POST", FIRST_CODE, json!({}));
         let (status, v) = f.e.call_beside(key, asked, meanwhile).await;
         assert_eq!(status, want, "{uri}: {v}");
-        let bindings = given_on(&fresh(), "bindings").unwrap();
-        let made = f.e.store.list(&bindings, None, 10).await.unwrap().len();
-        assert_eq!(made, usize::from(want == 200), "{uri}");
-        let corp = f.e.value(CORP_KEY).await;
-        assert_eq!(corp.is_some(), want == 200, "{uri}");
+        let code = f.e.value(CODE_KEY).await;
+        assert_eq!(code.is_some(), want == 200, "{uri}");
         f.end().await;
     }
 }
 
-/// A freeze holds a setup back, whatever its level, and not a recovery; the administrator named then
-/// can change nothing until it is lifted, and is one afterwards. A setup sent again is answered.
+/// A freeze holds a first code back, whatever its level, and not a recovery; the administrator named
+/// then can change nothing until it is lifted, and is one afterwards.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_frozen_organization_is_recovered_and_not_set_up() {
+async fn a_frozen_organization_is_recovered_and_gets_no_first_code() {
     for level in LEVELS {
-        let f = Fresh::new().await;
+        let f = Fresh::empty().await;
         let freeze = f.e.freeze_to(&fresh(), level).await;
-        let (status, v) = f.refused(SETUP, names("ann")).await;
+        let (status, v) = f.refused(FIRST_CODE, json!({})).await;
         assert_eq!(status, 403, "{v}");
         assert_eq!(v["error"]["details"][0]["reason"], "FROZEN", "{v}");
+        f.open_account().await;
         let made = f.ok("POST", RECOVER, names("ann")).await;
         assert_eq!(made["role_binding"]["metadata"]["origin"], "recovery");
         let ann = f.named(&made);
         assert!(!f.administers(ann.clone()).await, "{level}");
         f.e.lift(&freeze).await;
         assert!(f.administers(ann).await, "{level}");
-        f.end().await;
-
-        let f = Fresh::new().await;
-        let made = f.ok("POST", SETUP, names("ann")).await;
-        f.e.freeze_to(&fresh(), level).await;
-        assert_eq!(f.ok("POST", SETUP, names("ann")).await, made);
         f.end().await;
     }
 }
@@ -389,6 +392,8 @@ async fn a_frozen_organization_is_recovered_and_not_set_up() {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Was {
     Empty,
+    NoAccount,
+    CodeWaits,
     NoRole,
     Stopped,
     OtherProviders,
@@ -401,8 +406,10 @@ enum Was {
     Frozen,
 }
 
-const EVERY: [Was; 11] = [
+const EVERY: [Was; 13] = [
     Was::Empty,
+    Was::NoAccount,
+    Was::CodeWaits,
     Was::NoRole,
     Was::Stopped,
     Was::OtherProviders,
@@ -423,7 +430,10 @@ impl Fresh {
             self.a_minute_later().await;
         };
         match was {
+            // But for its emergency account.
             Was::Empty => {}
+            Was::NoAccount => self.no_account().await,
+            Was::CodeWaits => drop(self.ok("POST", ANOTHER_CODE, json!({})).await),
             Was::NoRole => provider("corp").await,
             Was::Stopped => {
                 provider("corp").await;
@@ -497,6 +507,15 @@ async fn every_state_of_an_organization_has_a_way_in() {
             assert!(why(&v).contains(says), "{was:?}: {v}");
         };
         match was {
+            Was::NoAccount => {
+                refusal(&asked, 400, "no emergency account yet").await;
+                f.ok("POST", ANOTHER_CODE, json!({})).await;
+                f.open_account().await;
+            }
+            Was::CodeWaits => {
+                refusal(&asked, 400, "an emergency account that does not open").await;
+                f.open_account().await;
+            }
             Was::Stopped => {
                 refusal(&asked, 400, "is disabled").await;
                 asked["identity_provider_etag"] = json!(f.etag(CORP_KEY).await);
@@ -643,12 +662,12 @@ async fn a_recovery_waits_its_minute() {
 }
 
 /// A recovery is a warning that names the key, the organization and its uid, for an alert; one that
-/// found all of it there, and a setup, are not.
+/// found all of it there is not.
 #[tokio::test]
 async fn a_recovery_is_a_warning_in_the_log() {
     let f = Fresh::new().await;
     let (_set, lines) = crate::places::tests::logged("");
-    f.ok("POST", SETUP, names("ann")).await;
+    f.ok("POST", RECOVER, names("ann")).await;
     f.ok("POST", RECOVER, names("ann")).await;
     f.ok("POST", RECOVER, names("bob")).await;
     let lines = lines();
@@ -656,8 +675,7 @@ async fn a_recovery_is_a_warning_in_the_log() {
         .iter()
         .filter(|l| l.contains("operator_recovery"))
         .collect();
-    assert_eq!(alerts.len(), 1, "{lines:?}");
-    let one = alerts[0];
+    assert_eq!(alerts.len(), 2, "{lines:?}");
     let uid = format!("uid={}", f.uid);
     for said in [
         "WARN",
@@ -666,7 +684,9 @@ async fn a_recovery_is_a_warning_in_the_log() {
         "by_name=test",
         "known=true",
     ] {
-        assert!(one.contains(said), "{said}: {one}");
+        for one in &alerts {
+            assert!(one.contains(said), "{said}: {one}");
+        }
     }
     // Who was named is in the line of the role binding.
     let named = lines.iter().filter(|l| l.contains("role binding created"));
@@ -678,4 +698,143 @@ async fn a_recovery_is_a_warning_in_the_log() {
         named[1]
     );
     f.end().await;
+}
+
+/// Each way in which an identity provider of an organization is recorded, for `corp`.
+fn each_new_provider() -> [(String, Value); 2] {
+    let (_, uri, body) = new_provider("corp");
+    [(uri, body), (RECOVER.to_owned(), names("ann"))]
+}
+
+/// The rule of #557: an organization records an identity provider, the first and each later one, only while
+/// its emergency account opens. What is refused writes nothing and says what to do.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_provider_waits_for_the_emergency_account() {
+    #[derive(Debug, Clone, Copy)]
+    enum Its {
+        Nothing,
+        FirstCodeWaits,
+        RecoveryWaits,
+        AccountDamaged,
+        CodeDamaged,
+        CodeLost,
+    }
+    const NONE: &str = "no emergency account yet";
+    const SHUT: &str = "an emergency account that does not open";
+    for (its, says) in [
+        (Its::Nothing, NONE),
+        (Its::FirstCodeWaits, NONE),
+        (Its::RecoveryWaits, SHUT),
+        (Its::AccountDamaged, SHUT),
+        (Its::CodeDamaged, SHUT),
+        (Its::CodeLost, SHUT),
+    ] {
+        let f = Fresh::empty().await;
+        match its {
+            Its::Nothing => {}
+            Its::FirstCodeWaits => drop(f.ok("POST", FIRST_CODE, json!({})).await),
+            _ => f.open_account().await,
+        }
+        match its {
+            Its::RecoveryWaits => drop(f.ok("POST", ANOTHER_CODE, json!({})).await),
+            Its::AccountDamaged => f.e.put_raw(ACCOUNT_KEY, b"{}".to_vec()).await,
+            Its::CodeDamaged => f.e.put_raw(CODE_KEY, b"{}".to_vec()).await,
+            Its::CodeLost => f.e.delete(CODE_KEY).await,
+            _ => {}
+        }
+        for (uri, body) in each_new_provider() {
+            let (status, v) = f.refused(&uri, body.clone()).await;
+            assert_eq!(status, 400, "{its:?} {uri}: {v}");
+            let how = "the platform's operator makes a code for a passkey, `torngat org emergency-code \
+                       fresh --out FILE`, with --recover";
+            for said in [says, how] {
+                assert!(why(&v).contains(said), "{its:?} {uri}: {v}");
+            }
+            let waits = matches!(its, Its::FirstCodeWaits | Its::RecoveryWaits);
+            let said = why(&v).contains("have the waiting code used, or ");
+            assert_eq!(said, waits, "{its:?} {uri}: {v}");
+        }
+        f.end().await;
+    }
+    for (uri, body) in each_new_provider() {
+        let f = Fresh::new().await;
+        f.ok("POST", &uri, body).await;
+        // A second one, once the account is lost; and the one that is there still lets somebody in.
+        f.a_minute_later().await;
+        f.no_account().await;
+        let (method, second, body) = new_provider("second");
+        assert_eq!(method, "POST");
+        let (status, v) = f.refused(&second, body).await;
+        assert!(status == 400 && why(&v).contains(NONE), "{v}");
+        let v = f.ok("POST", RECOVER, names("bob")).await;
+        assert!(f.administers(f.named(&v)).await);
+        f.end().await;
+    }
+}
+
+/// A recovery is written on what it read of the organization: the person whom it names was given `admin`
+/// since, and gets no second role binding.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_recovery_is_written_on_what_it_read() {
+    let f = Fresh::new().await;
+    let (_, uri, body) = new_provider("corp");
+    f.ok("POST", &uri, body).await;
+    let bindings = given_on(&fresh(), "bindings").unwrap();
+    let (read, go) = f.e.store.pause_after_next_list(bindings);
+    let meanwhile = async {
+        read.await.unwrap();
+        let ann = json!({"kind": "user", "provider": "corp", "id": "ann"});
+        let role = json!({"spec": {"role": "admin", "principal": ann}});
+        f.ok("POST", BINDINGS, role).await;
+        drop(go);
+    };
+    let asked = ("POST", RECOVER, names_only("ann"));
+    let (status, v) = f.e.call_beside(Roles::default(), asked, meanwhile).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(f.e.ids(&fresh()).await.len(), 1, "{v}");
+    let v: Value = serde_json::from_str(&v).unwrap();
+    assert_eq!(v["role_binding"]["metadata"]["origin"], "direct", "{v}");
+    f.end().await;
+}
+
+/// The account that a request for a provider found open is recovered before the provider is written: it is
+/// not written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_recovery_between_refuses_a_provider() {
+    for (uri, body) in each_new_provider() {
+        let f = Fresh::new().await;
+        // Read after the account was seen to open.
+        let (read, go) = f.e.store.pause_after_next_get(at(LAST));
+        let meanwhile = async {
+            read.await.unwrap();
+            f.ok("POST", ANOTHER_CODE, json!({})).await;
+            drop(go);
+        };
+        let asked = ("POST", uri.as_str(), body);
+        let (status, v) = f.e.call_beside(Roles::default(), asked, meanwhile).await;
+        assert_eq!(status, 400, "{uri}: {v}");
+        assert!(v.contains("does not open"), "{uri}: {v}");
+        assert!(f.e.value(CORP_KEY).await.is_none(), "{uri}");
+        assert!(f.e.ids(&fresh()).await.is_empty(), "{uri}");
+        f.end().await;
+    }
+}
+
+/// A sign-in with the emergency account, which writes its record, keeps no provider from being recorded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sign_in_between_does_not() {
+    for (uri, body) in each_new_provider() {
+        let f = Fresh::new().await;
+        let (read, go) = f.e.store.pause_after_next_get(at(LAST));
+        let meanwhile = async {
+            read.await.unwrap();
+            let account = f.e.value(ACCOUNT_KEY).await.unwrap();
+            f.e.put_raw(ACCOUNT_KEY, account).await;
+            drop(go);
+        };
+        let asked = ("POST", uri.as_str(), body);
+        let (status, v) = f.e.call_beside(Roles::default(), asked, meanwhile).await;
+        assert_eq!(status, 200, "{uri}: {v}");
+        f.end().await;
+    }
 }

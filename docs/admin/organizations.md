@@ -8,8 +8,8 @@ from a program such as a billing system.
 
 - **There are no folders** to group projects in. Every project is directly under its organization.
 - **There are no accounts for tenants here**, but for one [emergency account](#its-emergency-account) for each. Their people sign in with the
-  organization's own [identity provider](identity-providers.md) and need a [role](cli.md#roles-and-access). You [set up both for the first
-  of them](#its-first-administrator).
+  organization's own [identity provider](identity-providers.md) and need a [role](cli.md#roles-and-access). [How the first
+  of them gets both](#its-first-administrator).
 
 ## Names
 
@@ -55,40 +55,31 @@ torngat project update acme/web --description "public site"
 
 ## Its first administrator
 
-A new organization has nobody in it. Record the identity provider of its people and make one of them its administrator,
-in one step:
+A new organization has nobody in it, and its **emergency account comes first**: no identity provider is recorded in an
+organization until that account opens, so there is always a way in that needs no provider. The order is:
 
-```sh
-torngat org setup acme --admin user:corp/00u1ab2cd --issuer https://login.example.com/realms/acme \
-  --client-id torngat-acme
-```
+1. [The emergency account](#its-emergency-account): you make a code, and the customer makes a passkey with it. That is done on the
+   pages of the web interface and nowhere else, so [write its names](install.md#browsers) before your first customer.
+2. The identity provider of its people, which the customer records with that account, or you do with an administrator's key.
+3. The first person with `admin`, from the same account or from you.
 
-- `--admin user:PROVIDER/ID` says who: the name that the provider gets in the organization (`corp`), and the person as its
-  tokens name them, the value of `sub`, or of `oid` with `--subject-claim oid`. That is not an e-mail address. It is a person,
-  never a group.
-- The other options are those of [`torngat provider create`](identity-providers.md#record-it), and the provider needs
-  [the same](identity-providers.md#before-you-record-one).
-- The command shows what it will record and, at a terminal, asks for the organization's name. **Read it: a wrong issuer,
-  client id or person makes an organization that nobody can sign in to.** You cannot set it up again; put it right
-  [with an administrator's key](#when-nobody-administers-it-any-more).
-- **Set it up first, then make service accounts and agreements.** Only an **empty** organization is set up: without an identity provider, a role given on it, a project, a service account, an
-  agreement with [another organization](../user/other-organizations.md) or an emergency account, damaged ones too. A [code](#its-emergency-account) that nobody used yet is nothing. The same command sent again changes nothing. It is refused while the organization is
-  [frozen](#freeze-a-customer).
-
-After that the administrator does the rest. Tell them to give the role `admin` to a second person: if the only one can no
-longer sign in, you alone can restore access.
+The steps are under [a new customer](#a-new-customer). Then that person does the rest. Tell them to give the role `admin` to a second
+person too.
 
 ## When nobody administers it any more
 
-The only administrator left, the provider was shut down, or the first setup was wrong. With an **administrator's key**,
-you make somebody administrator, whatever is in the organization:
+The only administrator left, or the provider was shut down. If the organization's [emergency account](#its-emergency-account) still
+opens, the customer puts it right with that, without you. Else, with an **administrator's key**, you make somebody
+administrator, whatever is in the organization:
 
 ```sh
 torngat org recover acme --admin user:corp/00u9xy8zw
 torngat org recover acme --admin user:next/00u9xy8zw --issuer https://login.example.net --client-id torngat-acme
 ```
 
-The first is for a provider that the organization has; the second records a new one too. **Be sure who asks you for it**: the
+The first is for a provider that the organization has. The second records a new one too, and is refused until the
+[emergency account](#its-emergency-account) opens: `torngat org emergency-status acme` says `open`. If it does not, make a code with
+`torngat org emergency-code acme --recover --out acme-code` and have it used first. **Be sure who asks you for it**: the
 platform cannot tell whether that person speaks for the customer, and whoever you name can do everything there. Each one writes
 a warning with `event=operator_recovery` in the log of the controller that leads.
 
@@ -100,14 +91,16 @@ If somebody hostile is in the organization, keep them out before you let anybody
    service account that you do not know (`torngat service-account disable acme/deploy`). Neither stops the organization's
    [emergency account](#its-emergency-account), if it has one (`torngat org emergency-status acme`): stop it with
    `torngat org emergency-code acme --recover --out acme-code`. Its passkeys and its session are over from then on, until the
-   code is used: keep the code to yourself until step 4, or delete the file and make another code then. Now nobody hostile can
-   sign in.
-3. Recover, with a provider that you trust or a new one. One can be recorded a minute after the last was recorded or deleted.
+   code is used. Now nobody hostile can sign in.
+3. Recover, with a provider that you trust. If a new one is needed, first hand the code of the emergency account to somebody whom
+   you are sure of, and wait until they used it: a freeze does not stop that. A provider can be recorded a minute after the last was
+   recorded or deleted.
 4. Lift the freeze. Then the new administrator removes the rest: the roles that they do not know (`torngat access list --org acme`),
-   those on projects too, the service accounts and the providers. Hand the code of the emergency account over now, if you made one.
+   those on projects too, the service accounts and the providers. Hand the code of the emergency account over now, if you made one and it was not used.
 
 | It says | Do |
 |---|---|
+| "no emergency account yet", or "an emergency account that does not open" | a new provider is recorded only once it opens: `torngat org emergency-code acme --recover --out acme-code`, and have the code used. Or name a person of a provider that is there |
 | "is disabled" | somebody stopped this provider, maybe as its keys were stolen. If it is safe to use, `torngat org recover` enables it once you confirm; every role that its people have counts again. A program sends its `metadata.etag` as `identity_provider_etag` |
 | "is there and is not as identity_provider says" | leave out `--issuer` and what goes with it, to use the provider that is there, or give another name |
 | "has 4 identity providers" | use one of them, or disable one, take back its roles and delete it |
@@ -124,13 +117,12 @@ rules, with which they begin: `torngat deny-rule list --org acme`.
 
 ## Its emergency account
 
-An organization can have one account that needs no identity provider: it signs in with a passkey (a security key, or the one
+The first account of an organization needs no identity provider, and comes before one is recorded: it signs in with a passkey (a security key, or the one
 of a phone or a computer), is administrator of the organization, and no deny rule and no provider that is down keeps it out.
 You make a code, and somebody of the organization uses it, once, to make their passkey the account's.
 
 It gets its passkeys on the pages of the [web interface](install.md#browsers), and does its work with the command-line client
-([`torngat login --emergency`](../user/sign-in.md#the-emergency-account)), for an hour at a time. Make it with each new organization, before anything
-else, as it can be made for an empty one alone.
+([`torngat login --emergency`](../user/sign-in.md#the-emergency-account)), for an hour at a time.
 
 **Before the first code, be sure of the name in [`SIGN_IN`](install.md#browsers), and open that address in a browser.** Every passkey is bound to it for ever: under
 another name none signs in, and each organization needs a recovery.
@@ -145,8 +137,10 @@ torngat org emergency-status acme
 - **Whoever has the code becomes administrator.** Hand it over in person, or by a way that only they read, then delete the file.
 - Tell them the address too, by another way: the one in `SIGN_IN` with the organization's name, such as `https://signin.example.com/#acme`. There
   they choose "I have a code": [what they do](../user/sign-in.md#the-emergency-account).
-- The organization must be **empty** and not frozen when the code is made and when it is used, so use it before anything else is
-  recorded, a service account too. An organization in use that has no emergency account cannot get one yet.
+- The organization must be **empty** and not frozen when the code is made and when it is used: without an identity provider, a role
+  given on it, a project, a service account, or an agreement with [another organization](../user/other-organizations.md), damaged
+  ones too. So have it used before you make anything else there. For an organization that is in use and has no emergency account, or
+  lost it, an administrator's key makes a code with `--recover` ([below](#when-every-passkey-is-lost)).
 - The second shows whether the account opens, and nothing else of the organization:
 
   | `state` | It means |
@@ -164,7 +158,9 @@ torngat org emergency-status acme
 - What the passkeys are called, when they were used and how often is the organization's own: an `admin` and an `auditor` of it read that
   with `torngat org emergency acme`, or at `/v1/orgs/acme/emergency`. Ask them when you need it.
 
-**A new customer** does the rest without you, from the code to the first `admin`:
+### A new customer
+
+They do the rest without you, from the code to the first `admin`:
 
 1. They use the code: a passkey, a sign-in to see that it works, a second passkey that they keep elsewhere.
 2. They install the client, take the cluster's CA certificate (`torngat trust`, with the fingerprint that you tell them by another way), and sign in:
@@ -185,11 +181,10 @@ torngat org emergency-status acme
    `00u1ab2cd` stands for the person's id at the provider ([where it is](../user/access.md#give-list-and-take-back-a-role)).
 4. That person signs in with the provider, and the passkeys go back where they are kept.
 
-**A customer without an identity provider** begins like this:
+### A customer without an identity provider
 
 1. You make the organization and the code (above). They make their passkey, sign in with it once, and add a second one that they keep
-   elsewhere. `torngat org emergency-status acme` then says `open`, with a `passkey_count` of 2. Do this first:
-   nothing else may be recorded before.
+   elsewhere. `torngat org emergency-status acme` then says `open`, with a `passkey_count` of 2. Do this first.
 2. Until people can have accounts of the platform's own, what works in that organization is a program, or a person with a program's key. With your
    administrator's key you make a project and a [service account](../user/service-accounts.md), give it a role **on that project**,
    and record the fingerprint of a key that they made on their machine. **Take the fingerprint over a way that you both trust**, such
@@ -206,7 +201,9 @@ torngat org emergency-status acme
 3. What needs `admin`, more projects, roles, more service accounts, they do with the emergency account, or you do. When they get an identity
    provider, they go on as a new customer does (above).
 
-**Up to four passkeys.** Whoever has one of them adds another on the sign-in's page, where they use the one they have first; it
+### More passkeys
+
+It can have up to four. Whoever has one of them adds another on the sign-in's page, where they use the one they have first; it
 needs nothing of you, and is refused while the organization is frozen. An `admin` of the organization takes one away, or you do,
 in a frozen organization too:
 
@@ -217,7 +214,9 @@ torngat org remove-emergency-passkey acme "safe, head office"
 The account's session ends with it. The last passkey is not taken away. **A thief who has one passkey can add another**: when one
 is stolen, look at the whole list, or recover the account, which ends them all.
 
-**When every passkey is lost, or somebody hostile has one**, make another code with an **administrator's key**:
+### When every passkey is lost
+
+Or somebody hostile has one, or an organization in use never had the account: make a code with an **administrator's key**:
 
 ```sh
 torngat org emergency-code acme --recover --out acme-code
@@ -230,12 +229,13 @@ torngat org emergency-code acme --recover --out acme-code
    send it again.
 2. **Be sure who asks you for it**: the platform cannot tell whether that person speaks for the customer.
 3. From the moment the command answers, no passkey of the account signs in and its session is over. It stays so until the code
-   is used; if it is not, make another.
+   is used; if it is not, make another. Until then no new identity provider can be recorded there; those that are there go on
+   working.
 4. What the account did before stays: look for roles, service accounts and identity providers that nobody knows, then lift the
    freeze.
 
 If the command ends without an answer (a lost connection), **the recovery may have taken effect**, and its code is lost:
-`torngat org emergency-status acme` then says `blocked`, with a `code_expire_time`. Send it again, for a code that you have.
+`torngat org emergency-status acme` then says `blocked`, or `none` where there never was an account, with a `code_expire_time`. Send it again, for a code that you have.
 
 **After a restore from a backup that is older than a recovery, recover again.** The restore brings back the account as it was
 then, with the passkeys that the recovery ended.
@@ -533,17 +533,17 @@ organization: it answers the one the first request made, as it is now.
 | `404 NOT_FOUND` | the organization this request id made was deleted a moment ago |
 | `503 UNAVAILABLE` | not known: send the same request again |
 
-Then [set it up](#its-first-administrator), so that its first person can sign in:
+Then make the code for its [emergency account](#its-emergency-account), with which its first person begins:
 
 ```
-POST /v1/platform/organizations/acme:setup
-{"user": {"provider": "corp", "id": "00u1ab2cd"},
- "identity_provider": {"issuer": "https://login.example.com/realms/acme", "audiences": ["torngat-acme"]}}
+POST /v1/platform/organizations/acme:newSetupCode
+{}
 ```
 
-It answers the provider and the role binding that were made. Without an answer, or after a `503`, send the same again. `409
-ALREADY_EXISTS`, "is not empty": it was set up otherwise, or somebody made something in it; look at it, as only an administrator's
-key changes it now (`:recover`, [above](#when-nobody-administers-it-any-more), with the same body).
+It answers `code` and `expire_time`, once: show it to the customer over a connection that only they read, and do not store it. Sent
+again, it makes another code, which ends the one before. The program needs the role `platform.admin` or an administrator's key.
+`409 ALREADY_EXISTS`, "is not empty": the organization is in use; if its account is there already, there is nothing to do. The
+customer does [the rest](#a-new-customer).
 
 For the create:
 
