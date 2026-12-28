@@ -198,16 +198,18 @@ async fn the_view_under_freezes_equals_a_full_read() {
             );
             some_frozen += usize::from(want.len() < all.pending.len());
             some_left += usize::from(!frozen.is_empty() && !want.is_empty());
-            // The operations due: under a freeze, those of the instances stopped or on no node.
+            // The operations due: under a freeze, those of the instances stopped or on no node. And what is
+            // to be parked, which a freeze does not change: it goes by the customer's own wish.
             let due_now: Vec<Key> = rows
                 .iter()
                 .filter_map(|(k, v)| {
                     let i: Instance = serde_json::from_slice(&v.value).ok()?;
                     let mut i = i;
+                    let parks = crate::ops::to_park(&i);
                     if is_frozen(k) {
                         i.spec.power_state = torngat_api::compute::PowerState::Stopped;
                     }
-                    crate::ops::is_due(&i, false).then(|| k.clone())
+                    (parks || crate::ops::is_due(&i, false)).then(|| k.clone())
                 })
                 .collect();
             assert_eq!(held_due(&ctl, number), due_now, "{at}: due");

@@ -148,6 +148,46 @@ async fn a_start_takes_its_memory_back_before_anything_is_placed() {
     ctl.store.shutdown().await.unwrap();
 }
 
+/// The pass that grants a start leaves its room alone though its view does not hold the grant yet.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_grant_that_the_view_does_not_hold_yet_keeps_its_room() {
+    let (_dir, st) = store().await;
+    let ctl = controller_of(st).with_placement_hold(Duration::from_secs(3600));
+    put_node(&ctl, "n1", 64, false).await;
+    parked(&ctl, "z", Uuid::now_v7()).await;
+    put_instance(&ctl, "a", instance("a", None, &[])).await;
+    // The view is built, and nothing is answered while no node is heard.
+    loop_pass(&ctl, Instant::now()).await.unwrap();
+    ctl.sched.views.hold_feed(true);
+    ctl.live.touch(&caller("n1"));
+    assert_eq!(loop_pass(&ctl, Instant::now()).await.unwrap(), 0);
+    assert_eq!(get(&ctl, "z").await.spec.power_state, PowerState::Running);
+    assert_eq!(on(&ctl, "a").await, None);
+    assert_eq!(on_n1(&ctl), (0, 1), "the view is as before the grant");
+    ctl.sched.views.hold_feed(false);
+    ctl.store.shutdown().await.unwrap();
+}
+
+/// A start asked before the instance was parked, which was made larger than its node since: refused, as
+/// its memory is counted already and is too much. At the size that fits it is granted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_start_that_is_not_parked_is_held_to_its_node_too() {
+    let (_dir, ctl) = controller().await;
+    put_node(&ctl, "n1", 128, true).await;
+    put(&ctl, "b", |_| ()).await;
+    for (memory, fits) in [(65, false), (64, true)] {
+        let op = Uuid::now_v7();
+        let mut inst = asked(&ctl, "a", Some("n1"), op).await;
+        inst.spec.memory_mib = memory;
+        put_instance(&ctl, "a", serde_json::to_vec(&inst).unwrap()).await;
+        loop_pass(&ctl, Instant::now()).await.unwrap();
+        let runs = get(&ctl, "a").await.spec.power_state == PowerState::Running;
+        assert_eq!(runs, fits, "{memory}");
+        assert_eq!(ended(&ctl, op).await, if fits { None } else { no_room() });
+    }
+    ctl.store.shutdown().await.unwrap();
+}
+
 /// A start without room fails, says so without the node's name, and leaves the instance as it was. Asked
 /// again once there is room, it is granted, at the size that it has then.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

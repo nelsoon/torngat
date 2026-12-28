@@ -25,6 +25,7 @@ use crate::node_index::tests::{caller, ikey, instance, logged, n, node_uid, okey
 use crate::{Controller, keys};
 
 mod freeze;
+mod history;
 mod parked;
 mod starts;
 

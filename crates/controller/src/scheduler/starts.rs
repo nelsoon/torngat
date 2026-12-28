@@ -6,8 +6,9 @@
 //! An instance on a node is started there or not at all: its node is asked now, and the grant is
 //! conditioned on the node's record as read, as a placement is. A parked one ([`crate::ops::to_park`])
 //! has given its memory back: it is granted only if its node has that free now, and is counted there
-//! again from then on, before the agent may start it. One on no node is wanted running from then on, and
-//! is placed as any other that waits.
+//! again from then on, before the agent may start it. One that is not parked yet is counted already, at the
+//! size that it has now, which must fit too. One on no node is wanted running from then on, and is placed
+//! as any other that waits.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -101,8 +102,8 @@ impl Start {
         match &self.node {
             Some((node, _)) if takes(node) && live(node) => {
                 let used = used.get(&node.metadata.uid).copied().unwrap_or(0);
-                let free = node_memory_mib(node).saturating_sub(used);
-                (free >= self.gets_back()).then_some(()).ok_or(No::Full)
+                let fits = used + self.gets_back() <= node_memory_mib(node);
+                fits.then_some(()).ok_or(No::Full)
             }
             None if self.inst.status.node.is_none() => Ok(()),
             _ => Err(No::NodeUnavailable),

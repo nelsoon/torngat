@@ -19,6 +19,15 @@ pub(super) async fn asked(ctl: &Controller, name: &str, node: Option<&str>, op: 
     v["status"]["observed_generation"] = json!(2);
     v["status"]["start_asked"] = json!(true);
     v["status"]["pending_operation"] = json!(op);
+    recorded(ctl, name, op).await;
+    let v = v.to_string().into_bytes();
+    let read = serde_json::from_slice(&v).unwrap();
+    put_instance(ctl, name, v).await;
+    read
+}
+
+/// Writes the record of `op`, a start of the instance `name`.
+pub(super) async fn recorded(ctl: &Controller, name: &str, op: Uuid) {
     let target = format!("orgs/o/projects/p/instances/{name}");
     let at = time::OffsetDateTime::UNIX_EPOCH;
     let verb = OperationVerb::Start;
@@ -26,10 +35,6 @@ pub(super) async fn asked(ctl: &Controller, name: &str, node: Option<&str>, op: 
     let record = serde_json::to_vec(&record).unwrap();
     let put = plain(ctl).put(okey(op), record, Precondition::None).await;
     put.unwrap();
-    let v = v.to_string().into_bytes();
-    let read = serde_json::from_slice(&v).unwrap();
-    put_instance(ctl, name, v).await;
-    read
 }
 
 /// What the operation `op` ended with: its error's code and reason; none while it is open.

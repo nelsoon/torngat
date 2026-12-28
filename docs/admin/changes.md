@@ -92,6 +92,11 @@ node; without them no update can be made.
 - Update the controllers and the client together: a client of the version before starts and stops nothing. If a controller of
   the version before leads while a start is asked, it ends that start as done, without an error, though nothing was started: the
   instance is still `stopped`, and its start has to be asked again.
+- Go back to the version before only if you must, and never leave the controllers mixed: that version starts
+  an instance without asking for room. So one that is started on a node that others filled meanwhile can take more memory
+  than the node has.
+- **What is stopped already loses its room soon after the update**, not only what is stopped from then on: a customer who left an
+  instance stopped can find no room for it. Tell them before you update.
 
 See [Starting and stopping an instance](../user/README.md#starting-and-stopping-an-instance).
 
