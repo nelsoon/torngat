@@ -180,8 +180,9 @@ torngat service-account trust delete acme/backups vendor/agent
   frozen, `add` is refused; `delete` still works.
 - `trust add` reads the account first: when somebody changes it meanwhile, it is refused with a conflict, and you run it again.
 
-In the API it is `PUT` (with the body `{"reference": "..."}`) and `DELETE` of
-`/v1/orgs/{org}/serviceAccounts/{account}/trusts/{other}/{trusted}`; `GET` of the account shows them in `status.trusts`.
+In the API it is `PUT` (with the body `{"reference": "...", "etag": "..."}`) and `DELETE` of
+`/v1/orgs/{org}/serviceAccounts/{account}/trusts/{other}/{trusted}`; `GET` of the account shows them in `status.trusts`. The etag is that
+of your account as you read it: without it, a request that arrives late would bring back a trust that was ended meanwhile.
 
 ## All commands
 

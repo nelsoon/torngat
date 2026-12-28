@@ -749,6 +749,15 @@ async fn a_service_account_ends_a_trust_that_it_could_not_make() {
         s.e.done("DELETE", &binding, json!({})).await;
         assert_eq!(ask().await.0, 403, "{role}");
     }
+    // Under a freeze too.
+    s.give_app(ACME, "admin").await;
+    for level in LEVELS {
+        trusting().await;
+        let freeze = s.e.freeze_to(&org(), level).await;
+        let (status, v) = ask().await;
+        assert_eq!(status, 200, "{level}: {v}");
+        s.e.lift(&freeze).await;
+    }
     s.end().await;
 }
 
