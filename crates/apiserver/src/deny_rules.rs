@@ -37,6 +37,7 @@ use crate::handlers::{
 use crate::identity_providers::nameable;
 use crate::load::{NodeRead, node};
 use crate::merge::Tagged;
+use crate::outside::{Agreed, Others, agreed_with, not_agreed};
 use crate::pages;
 use crate::revision::{check_etag, etag};
 use crate::role_bindings::{shown_author, some_of, still_there, write_on};

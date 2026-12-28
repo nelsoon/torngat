@@ -28,7 +28,7 @@ use crate::crud::{
     CAS_RETRIES, Change, Input, Kind, invalid, new_object, put_held, retry_wait, update_object,
 };
 use crate::merge::{Update, server_set_in};
-use crate::pages::{self, Found};
+use crate::pages::Found;
 use crate::revision::{check_etag, etag};
 use crate::tenancy::delete::is_stopped;
 use crate::tenancy::{Resolved, uid_now};
@@ -785,19 +785,15 @@ pub async fn list_operations(
     let uid = authorized.uid()?;
     let prefix = Prefix::new("ops", [&["operations"][..], &of.segments()].concat())
         .map_err(|e| ApiError::Internal(e.to_string()))?;
-    let mut after = None;
-    loop {
-        let rows = st.seam.list(&all, after.as_ref(), pages::MAX_PAGE).await?;
-        after = Some(rows.last().ok_or_else(|| no_operation(id))?.0.clone());
-        let found = rows.iter().find(|(k, _)| last_segment(k) == segment);
-        if let Some((_, v)) = found.filter(|(k, _)| served(k)) {
-            return Ok(Show(serde_json::from_slice(&v.value)?));
-        }
-    }
-    Ok(Show(ListResponse {
-        items,
-        next_page_token,
-    }))
+    let q = query(q)?;
+    let after = |token: &str| op_key(of, operation_id("page_token", token)?);
+    let after = q.page_token.as_deref().map(after).transpose()?;
+    let found = Found::read(&st, &prefix, after.as_ref(), q.page_size, name_of).await?;
+    let found = found.filter_map(|(_, v)| {
+        let op: Operation = serde_json::from_slice(&v.value)?;
+        Ok(is_of(&op, uid).then_some(op))
+    })?;
+    Ok(Show(found.page()))
 }
 
 // ---------- nodes, for both sides (their routes: `crate::platform::nodes`) ----------
