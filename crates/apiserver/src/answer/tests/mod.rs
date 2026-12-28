@@ -793,10 +793,12 @@ fn row(route: &Route) -> Option<Row> {
             let free = with(|s| {
                 s.volumes[0].spec.delete_protection = false;
                 s.volumes[0].status.attached_to = None;
+                // Only one that is being deleted has it.
+                s.volumes[0].status.pending_operation = None;
             });
             let attached = with(|s| s.volumes[0].spec.delete_protection = false);
             return Some(
-                nothing(ask(free, "", ""))
+                operation(ask(free, "", ""))
                     .refuses(400, ask(live(), "", ""))
                     .refuses(400, ask(attached, "", ""))
                     .refuses(409, ask(live(), &stale, "")),

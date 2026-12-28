@@ -2552,7 +2552,8 @@ fn transact_is_called_only_where_allowed() {
 /// people who sign in (`crates/apiserver/src/auth/exchange.rs`, #558, likewise) and that of an emergency
 /// account (`crates/apiserver/src/auth/emergency.rs`, #557, likewise), with their tests,
 /// the freeze's tests (`crates/controller/tests/freeze.rs`, #552) and the operations' writes on a
-/// request's decision (`crates/members/src/proved.rs`, #556, likewise). (A struct literal or a decoded
+/// request's decision (`crates/members/src/proved.rs`, #556, likewise), and the removal of a deleted
+/// volume (`crates/controller/src/storage.rs`, #555, likewise). (A struct literal or a decoded
 /// entry is not caught by a name: those are for tests and the decoders.)
 #[test]
 fn a_transaction_entry_is_made_only_where_allowed() {
@@ -2585,6 +2586,7 @@ fn a_transaction_entry_is_made_only_where_allowed() {
             || f == "crates/apiserver/src/platform/provider_networks.rs"
             || f == "crates/seam/src/remove_instance.rs"
             || f == "crates/controller/src/disks.rs"
+            || f == "crates/controller/src/storage.rs"
             || f == "crates/apiserver/src/tenancy.rs"
             || f == "crates/apiserver/src/tenancy/platform.rs"
             || f == "crates/apiserver/src/platform/organizations.rs"

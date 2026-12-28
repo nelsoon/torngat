@@ -4124,7 +4124,8 @@ async fn a_volume_s_delete_answers_its_operation() {
         let uri = format!("{VOLUMES}?volume_id=v1");
         let (s, v) = call(&e.app, "POST", &uri, Some(b), true).await;
         assert_eq!(s, StatusCode::OK, "{v}");
-        v["metadata"]["etag"].as_str().unwrap().to_owned()
+        let etag = v["metadata"]["etag"].as_str().unwrap();
+        etag.replace('"', "%22")
     };
     // Its answer, and how many writes it made.
     let delete = async |uri: &str| {
