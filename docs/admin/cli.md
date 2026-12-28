@@ -795,7 +795,7 @@ torngat instance delete vm-1 --project acme/web
 
 ## Operations
 
-A create or a delete of an instance, and the delete of a volume, answer with an operation: what it began, and whether it is over.
+A create or a delete of an instance or an image, and the delete of a volume, answer with an operation: what it began, and whether it is over.
 
 ```sh
 torngat operation list --project acme/web
@@ -891,7 +891,11 @@ torngat --project acme/web image delete mine
 - `image delete` of a project's image needs `--project` on the command line: an uploaded image is gone unless you still have the
   file. With `TORNGAT_PROJECT` alone it is refused before anything is sent (exit code 2). With `--platform` it needs none.
 - `import` (also `create`) takes the `https://` URL, the checksum (`--sha256` or `--sha512`, lowercase hex) and the
-  volume type that keeps the image. The command checks them as the API does before it sends anything.
+  volume type that keeps the image. The command checks them as the API does before it sends anything. It prints the
+  [operation](#operations) of the import, which is done once the image is ready: `torngat operation wait ID --project acme/web`
+  waits for it. That of a platform image is read with `torngat api GET /v1/platform/operations/ID`.
+- `delete` prints its operation and the command that follows it; with `-o json` the operation. An image that was never placed
+  on a node is removed at once.
 - `list` shows the phase (`pending`, `importing`, `ready`, `failed`, `deleting`), the format and the size of the disk.
   `show` prints the whole image, including `status.message`.
 - An image without a URL is uploaded in parts through the API (see the [user guide](../user/README.md#images)); the

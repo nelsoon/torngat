@@ -74,7 +74,8 @@ const PROJECT_KEYSPACES: [&str; 4] = ["compute", "images", "storage", "network"]
 /// Where what an object leaves is stored: the keyspace, and what is there before the object's path.
 /// It keeps no object from being deleted, and goes after it, in this order: [`clear`]. A row is for
 /// organizations and projects alike.
-const LEFT: [(&str, &str); 3] = [
+const LEFT: [(&str, &str); 4] = [
+    ("ops", "imagerequests"),
     ("ops", "requests"),
     ("ops", "volumerequests"),
     ("ops", OPERATIONS),

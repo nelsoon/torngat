@@ -3213,9 +3213,15 @@ async fn images_and_networks_against_the_api() {
             "Debian 13",
         ])
         .await;
-    assert_eq!(o.json()["spec"]["volume_type"], "fast");
+    let op = o.json();
+    assert_eq!(
+        (&op["verb"], &op["done"]),
+        (&json!("create"), &json!(false))
+    );
     let o = e.ok(&["image", "--platform", "show", "debian"]).await;
     let img = o.json();
+    assert_eq!(img["spec"]["volume_type"], "fast");
+    assert_eq!(img["status"]["pending_operation"], op["id"]);
     assert_eq!(img["spec"]["description"], "Debian 13");
     assert_eq!(img["spec"]["source"]["checksum"]["sha256"], hex);
     let o = e.ok(&["image", "--platform", "list"]).await;

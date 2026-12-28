@@ -10,19 +10,26 @@ use axum::extract::rejection::JsonRejection;
 use axum::extract::{Extension, Path, State};
 use futures_util::Stream;
 use serde::{Deserialize, Serialize};
-use torngat_api::Scope;
-use torngat_api::image::{Image, ImageError, ImagePhase, ImageSpec, image_volume, staging_volume};
+use sha2::{Digest, Sha256};
+use torngat_api::image::{
+    Image, ImageError, ImagePhase, ImageSpec, ImageStatus, image_volume, staging_volume,
+};
+use torngat_api::operation::{Operation, OperationVerb};
 use torngat_api::settings::ImageSettings;
 use torngat_api::storage::Volume;
-use torngat_api::view::{Empty, ImageView, Upload, UploadPart};
-use torngat_store::Key;
+use torngat_api::view::{ImageView, Upload, UploadPart};
+use torngat_api::{Etag, Scope};
+use torngat_store::{Key, Operation as Write};
 use torngat_uploads::{Target, UploadError};
+use uuid::Uuid;
 
 use crate::answer::Show;
 use crate::auth::{Authorized, drain, due};
-use crate::crud::{CAS_RETRIES, Input, Kind, Params, any, invalid, retry_wait};
+use crate::creates::with_new_uid;
+use crate::crud::{CAS_RETRIES, Followed, Input, Kind, Params, any, invalid, retry_wait};
 use crate::handlers::{
-    DeleteQuery, ListQuery, ListResponse, body, decode, name, project_scope, query,
+    Asked, DeleteQuery, ListQuery, ListResponse, body, create_followed, decode, in_own_task, name,
+    now, op_key, project_scope, query,
 };
 use crate::merge::Update;
 use crate::shares::Place;
@@ -46,20 +53,114 @@ impl From<ImageError> for ApiError {
 #[cfg_attr(feature = "describe", derive(schemars::JsonSchema))]
 pub struct CreateImageQuery {
     image_id: String,
+    request_id: Option<Uuid>,
 }
 
+/// What the request id of an image's create was used for, as [`crate::handlers::RequestRecord`] says it
+/// of an instance's. Of what was asked it keeps the SHA-256 alone: the image's URL can hold a signature,
+/// and the record outlives the image.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+struct ImageRequest {
+    target: String,
+    operation: Uuid,
+    /// Of the JSON of the spec and the labels. A release that writes them in another way takes the same
+    /// request for a different one, and refuses it.
+    asked_sha256: String,
+}
+
+impl ImageRequest {
+    fn new(target: String, operation: Uuid, input: &Input<ImageSpec>) -> Result<Self, ApiError> {
+        let asked = serde_json::to_vec(&(&input.spec, &input.labels))?;
+        Ok(Self {
+            target,
+            operation,
+            asked_sha256: torngat_pki::hex(&Sha256::digest(asked)),
+        })
+    }
+}
+
+impl Asked for ImageRequest {
+    const SEGMENT: &'static str = "imagerequests";
+
+    fn target(&self) -> &str {
+        &self.target
+    }
+
+    fn operation(&self) -> Uuid {
+        self.operation
+    }
+
+    fn asks_as(&self, other: &Self) -> bool {
+        (&self.target, &self.asked_sha256) == (&other.target, &other.asked_sha256)
+    }
+}
+
+/// Makes an image, of a project or of the platform, and answers the operation that is done once the image
+/// is ready. The image, its operation and the record of its request id are one write.
 pub(crate) async fn create(
     st: &AppState,
     by: &Authorized,
     q: Params<CreateImageQuery>,
     b: Body<Input<ImageSpec>>,
-) -> Result<Json<Image>, ApiError> {
-    let n = name("image", &query(q)?.image_id)?;
+) -> Result<Show<Operation>, ApiError> {
+    let q = query(q)?;
+    let n = name("image", &q.image_id)?;
     let input = body(b)?;
     input.spec.validate()?;
     image_volume(&n)?;
     staging_volume(&n)?;
-    IMAGES.create(st, by, n, input).await
+    let (id, verb, st, by) = (
+        Uuid::now_v7(),
+        OperationVerb::Create,
+        st.clone(),
+        by.clone(),
+    );
+    let status = ImageStatus {
+        pending_operation: Some(id),
+        ..ImageStatus::default()
+    };
+    // Neither changes while the operation is open: the progress is in the image's own status.
+    let waits = match input.spec.source.url {
+        Some(_) => "waiting for its import",
+        None => "waiting for its upload, then its import",
+    };
+    if !by.on_platform() {
+        let within = by.within()?;
+        let target = IMAGES.full_name(&within.of, &n);
+        let asked = q
+            .request_id
+            .map(|_| ImageRequest::new(target.clone(), id, &input));
+        let asked = asked.transpose()?;
+        let mut op = Operation::in_project(&within.of, within.uid, id, verb, target, now());
+        op.request_id = q.request_id;
+        op.message = Some(waits.to_owned());
+        let made = create_followed(st, within, &IMAGES, (n, input), (op, status), asked);
+        return in_own_task(made).await.map(Show);
+    }
+    if q.request_id.is_some() {
+        return Err(invalid(
+            "an image of the platform takes no request_id, which is recorded with a project: a create \
+             sent again answers that the image already exists",
+        ));
+    }
+    let target = IMAGES.full_name(&Scope::Platform, &n);
+    let mut op = Operation::of_platform(id, verb, target, now());
+    op.message = Some(waits.to_owned());
+    let recorded = Write::Put {
+        key: op_key(&Scope::Platform, id)?,
+        value: serde_json::to_vec(&op)?,
+    };
+    in_own_task(async move {
+        let made = with_new_uid(&st, by.principal(), |uid| {
+            let object = (n.clone(), uid.uid());
+            let with = (status.clone(), Some(recorded.clone()));
+            let made =
+                IMAGES.create_on_platform(&st, &by, object, input.clone(), with, async || {});
+            async move { made.await.inspect(|_| uid.used()) }
+        });
+        made.await.map(|_| Show(op))
+    })
+    .await
 }
 
 pub(crate) async fn get(st: &AppState, scope: Scope, image: &str) -> Result<Json<Image>, ApiError> {
@@ -90,44 +191,65 @@ pub(crate) async fn update<V: Serialize + From<Image>>(
         .await
 }
 
+impl Followed for ImageStatus {
+    type Spec = ImageSpec;
+    const WHAT: &'static str = "image";
+
+    fn link(&self) -> Option<Uuid> {
+        self.pending_operation
+    }
+
+    /// The controller makes volumes only once it gave the image a node; giving it one changes the
+    /// revision, so the removal of one without a node fails.
+    fn stays(&self) -> bool {
+        self.node.is_some()
+    }
+
+    fn mark(&mut self, id: Uuid) {
+        self.phase = ImagePhase::Deleting;
+        self.pending_operation = Some(id);
+    }
+
+    async fn refuses(st: &AppState, of: &Image, goes_on: bool) -> Result<(), ApiError> {
+        if goes_on {
+            return Ok(());
+        }
+        let uid = of.metadata.uid;
+        // A boot disk of an instance, not yet filled.
+        let filling = |v: &Volume| {
+            v.status.fill.is_some_and(|f| f.image == uid)
+                && !v.status.filled
+                && v.status.owner.is_some()
+                && v.metadata.delete_time.is_none()
+        };
+        // A boot disk is in its instance's project, and an instance boots only from an image of its own
+        // project or of the platform (`ImageRef::scope`): a project's image fills no disk elsewhere.
+        let volumes = match &of.metadata.scope {
+            Scope::Platform => crate::storage::VOLUMES.all()?,
+            scope => crate::storage::VOLUMES.prefix(scope)?,
+        };
+        if any(st, &volumes, filling).await? {
+            return Err(ApiError::FailedPrecondition(format!(
+                "{} is being copied to a boot disk: try again later",
+                of.metadata.name
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// [`Kind::delete_followed`].
 pub(crate) async fn delete(
     st: &AppState,
     by: &Authorized,
     scope: Scope,
     image: &str,
     q: Params<DeleteQuery>,
-) -> Result<(), ApiError> {
+) -> Result<Show<Operation>, ApiError> {
     let n = name("image", image)?;
-    let cur = IMAGES.find_for_delete(st, &scope, &n, query(q)?).await?;
-    let rev = cur.revision;
-    let mut i: Image = decode(st, cur)?;
-    let uid = i.metadata.uid;
-    // A boot disk of an instance, not yet filled.
-    let filling = |v: &Volume| {
-        v.status.fill.is_some_and(|f| f.image == uid)
-            && !v.status.filled
-            && v.status.owner.is_some()
-            && v.metadata.delete_time.is_none()
-    };
-    // A boot disk is in its instance's project, and an instance boots only from an image of its own
-    // project or of the platform (`ImageRef::scope`): a project's image fills no disk elsewhere.
-    let volumes = match scope {
-        Scope::Platform => crate::storage::VOLUMES.all()?,
-        _ => crate::storage::VOLUMES.prefix(&scope)?,
-    };
-    if any(st, &volumes, filling).await? {
-        return Err(ApiError::FailedPrecondition(format!(
-            "{n} is being copied to a boot disk: try again later"
-        )));
-    }
-    // The controller makes volumes only once it gave the image a node; giving it one changes the
-    // revision, so the delete fails.
-    if i.status.node.is_none() {
-        return IMAGES.delete(by, &scope, &n, rev).await;
-    }
-    // Its volumes first.
-    i.status.phase = ImagePhase::Deleting;
-    IMAGES.delete_later(by, &scope, &n, rev, i).await
+    let sent = query(q)?.etag.map(Etag);
+    let deleted = IMAGES.delete_followed::<ImageStatus>(st, by, (&scope, &n), sent, async || {});
+    deleted.await.map(Show)
 }
 
 pub async fn create_image(
@@ -135,8 +257,8 @@ pub async fn create_image(
     Extension(authorized): Extension<Authorized>,
     q: Params<CreateImageQuery>,
     b: Body<Input<ImageSpec>>,
-) -> Result<Show<ImageView>, ApiError> {
-    create(&st, &authorized, q, b).await.map(Into::into)
+) -> Result<Show<Operation>, ApiError> {
+    create(&st, &authorized, q, b).await
 }
 
 pub async fn get_image(
@@ -170,9 +292,8 @@ pub async fn delete_image(
     Extension(by): Extension<Authorized>,
     Path((org, project, image)): Path<(String, String, String)>,
     q: Params<DeleteQuery>,
-) -> Result<Show<Empty>, ApiError> {
-    delete(&st, &by, project_scope(&org, &project)?, &image, q).await?;
-    Ok(Show(Empty {}))
+) -> Result<Show<Operation>, ApiError> {
+    delete(&st, &by, project_scope(&org, &project)?, &image, q).await
 }
 
 // ---------- uploads ----------

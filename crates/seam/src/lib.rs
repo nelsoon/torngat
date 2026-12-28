@@ -404,6 +404,7 @@ pub const TENANT_READS: List = List {
         "iam/orgs",
         "images/orgs",
         "network/orgs",
+        "ops/imagerequests/orgs",
         "ops/operations/orgs",
         "ops/requests/orgs",
         "ops/volumerequests/orgs",
@@ -432,6 +433,7 @@ pub const TENANT_WRITES: List = List {
         "iam/orgs",
         "images/orgs",
         "network/orgs",
+        "ops/imagerequests/orgs",
         "ops/operations/orgs",
         "ops/requests/orgs",
         "ops/volumerequests/orgs",
@@ -447,6 +449,7 @@ pub const TENANT_WRITES: List = List {
         "iam/orgs/system",
         "images/orgs/system",
         "network/orgs/system",
+        "ops/imagerequests/orgs/system",
         "ops/operations/orgs/system",
         "ops/requests/orgs/system",
         "ops/volumerequests/orgs/system",
@@ -498,7 +501,7 @@ pub const PLATFORM_READS: List = List {
 
 /// What the operators' API may write (#571): the platform's records but those the controller
 /// program's operations write, the platform's identity providers with its state key (not its role
-/// bindings, as [`SERVING_WRITES`] says), its images, organizations' own records, states and
+/// bindings, as [`SERVING_WRITES`] says), its images with their operations, organizations' own records, states and
 /// creates' request ids, and the freezes with their notes (#552). No customer's resource, and of a
 /// project its state key alone, for a freeze: the rest it reads only. Of who may do what in an
 /// organization, its identity providers and the role bindings on the organization itself, to name an
@@ -522,7 +525,9 @@ pub const PLATFORM_WRITES: List = List {
         "images/images",
         "images/orgs/system",
         "network/orgs/system",
+        "ops/imagerequests/orgs/system",
         "ops/operations/orgs/system",
+        "ops/operations/platform",
         "ops/requests/orgs/system",
         "ops/volumerequests/orgs/system",
         "platform/holdnotes",
@@ -555,6 +560,7 @@ pub const PLATFORM_DELETES_ONLY: List = List {
         "iam/gone/orgs",
         "iam/orgs",
         "network/allocations",
+        "ops/imagerequests/orgs",
         "ops/operations/orgs",
         "ops/requests/orgs",
         "ops/volumerequests/orgs",

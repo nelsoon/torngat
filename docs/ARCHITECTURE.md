@@ -179,12 +179,12 @@ creates of one principal ask for one at once (`Places::wait_for_uid`), its furth
 got none within 6 seconds is answered `503` with `Retry-After`. The operators' API makes its uids itself, without a wait.
 So nothing is made in a project that does not exist, is being deleted, or
 is another one with the same name than the request saw. The record of a request id (`ops/requests/<project's path>/<id>`
-for instances, `ops/volumerequests/...` for volumes; format version 1) says what was asked, and a create that asks for
+for instances, `ops/volumerequests/...` for volumes, `ops/imagerequests/...` for images; format version 1) says what was asked, and a create that asks for
 something else with the id is refused. It holds the project's uid and counts for that project only: one of an earlier
 project of the name, or from before the format had a version, is replaced by the create that uses the id. An id is used
 only by a create that made something. What `creates::parts` makes stays at least two conditions and two writes under the
 store's limits, room for quotas. An operation holds its project's uid: a create's from the project it was made in; a
-delete's read after the instance or the volume, whose revision then proves it. The scheduler makes volumes in a project on the
+delete's read after the instance, the volume or the image, whose revision then proves it. The scheduler makes volumes in a project on the
 condition of their owner's record, not of the project.
 
 **What names a volume type** (an instance's boot disk, a volume, an image, also one of the platform). The create reads the
@@ -1345,6 +1345,11 @@ Only the API writes a type's record; the controller's passes read it, whether it
   frees the blocks and reports it; the serving program then gives the space back, has the key destroyed and removes the
   record, with the operation done in that last write (`remove_volume`, `crates/controller/src/storage.rs`). A volume that
   the platform marks by itself, such as a boot disk, has no operation until a `DELETE` asks for one.
+- An image's create and delete answer an operation too, also those of the platform's images (`ops/operations/platform`).
+  The leader's image pass ends the create's when the image is ready or failed, and the delete's in the write that removes
+  the image, once its volumes are gone (`step`, `crates/controller/src/images.rs`). One function deletes volumes and images
+  in the API (`Kind::delete_followed`), and one makes what answers an operation in a project (`create_followed`: instances
+  and images). A create of the platform's takes no `request_id`: its record belongs to a project.
 - Storage, network and device drivers talk to the agent over versioned gRPC contracts, so drivers
   can live outside this repository.
 

@@ -3,9 +3,11 @@
 
 use serde_json::{Value, json};
 use tempfile::TempDir;
+use torngat_api::operation::OperationVerb;
 
 use super::*;
 use crate::auth::proof::let_in;
+use crate::handlers::{now, op_key, resource_path};
 use crate::revision::etag;
 use crate::routes::Side;
 
@@ -63,13 +65,15 @@ async fn a_volume_s_delete_that_races_another_write_looks_again() {
         let sent = with_etag.then(|| etag(st.cluster, rev));
         let by = let_in(&st, &scope).await.unwrap();
         let mut tries = 0;
-        let answer = delete_then(&st, &by, &scope, &data, sent, async || {
+        let between = async || {
             tries += 1;
             if tries == 1 {
                 put(meanwhile.clone()).await;
             }
-        })
-        .await;
+        };
+        let on = (&scope, &data);
+        let answer = VOLUMES.delete_followed::<VolumeStatus>(&st, &by, on, sent, between);
+        let answer = answer.await;
         let left = store.get(&key).await.unwrap().unwrap();
         let Some(op) = answers else {
             assert!(answer.is_err(), "{case}: {answer:?}");

@@ -322,7 +322,7 @@ pub(crate) mod tests {
     use torngat_store::{MAX_CONDITIONS, MAX_OPERATIONS, Precondition, Prefix, Store};
 
     use super::*;
-    use crate::handlers::RequestRecord;
+    use crate::handlers::{Asked, RequestRecord};
     use crate::storage::VolumeRequest;
     use crate::tenancy::race_tests::{Meanwhile, change_state};
     use crate::tenancy::resolve;

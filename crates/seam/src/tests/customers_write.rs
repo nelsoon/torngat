@@ -409,7 +409,8 @@ async fn the_honest_list_is_pinned() {
             {"phase": "ready"}, {"phase": "deleting"}, {"node": "n1"}, {"node_uid": id},
             {"download_bytes": 1}, {"format": "raw"}, {"size_bytes": 1}, {"message": "x"},
             {"uploaded": true}, {"uploaded": true, "download_bytes": 1},
-            {"uploaded": true, "download_bytes": 1, "size_bytes": 1}, {"progress_time": checked}
+            {"uploaded": true, "download_bytes": 1, "size_bytes": 1}, {"progress_time": checked},
+            {"pending_operation": id}
         ]),
         json!([{"allocations": {"10.0.0.2": id}}, {"message": "x"}]),
     ];
@@ -630,6 +631,78 @@ async fn a_volume_names_only_its_delete_s_operation() {
             );
             assert_eq!(refused(answer), !passes);
         }
+    }
+    store.shutdown().await.unwrap();
+}
+
+/// The operation an image names is recorded for it in the same transaction: with its create, with its mark,
+/// or later where a marked one has none. The end of its upload keeps the one it names, and no write takes
+/// it away.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_image_names_only_an_operation_recorded_with_it() {
+    let dir = TempDir::new().unwrap();
+    let store = open(dir.path()).await;
+    let seam = Seam::serving(store.clone(), None).of_caller(Caller::Tenant);
+    let [_, _, kind, _] = kinds();
+    kind.stored(&store, "b").await;
+    let (key, before) = (kind.key("a"), Uuid::now_v7());
+    let made = issued(&seam).await;
+    let (free, marked) = (json!({}), json!({"delete_time": NOW}));
+    let labels = json!({"labels": {"x": "y"}});
+    let had = json!({"pending_operation": before});
+    // Of none: it is made. What is stored, what is written, and whether that may name another operation.
+    for (was, metadata, may) in [
+        (None, json!({"generation": 1}), true),
+        (Some((&free, &free)), marked.clone(), true),
+        (Some((&free, &had)), marked.clone(), true),
+        (Some((&marked, &free)), marked.clone(), true),
+        (Some((&free, &free)), labels, false),
+        (Some((&marked, &had)), marked.clone(), false),
+    ] {
+        let id = Uuid::now_v7();
+        let its_own = operation(id, "orgs/acme/projects/web/images/a");
+        let of_another = operation(id, "orgs/acme/projects/web/images/b");
+        for (recorded, its_own) in [
+            (vec![its_own], true),
+            (vec![of_another], false),
+            (vec![], false),
+        ] {
+            let (uid, on) = match was {
+                None => {
+                    store.delete(key.clone(), Precondition::None).await.unwrap();
+                    (made, Condition::Absent { key: key.clone() })
+                }
+                Some((metadata, status)) => {
+                    let uid = Uuid::now_v7();
+                    let stored = kind.with_status(uid, metadata, status);
+                    let put = store.put(key.clone(), stored, Precondition::None);
+                    (uid, on(&key, put.await.unwrap()))
+                }
+            };
+            let named = json!({"pending_operation": id});
+            let mut writes = vec![Operation::Put {
+                key: key.clone(),
+                value: kind.with_status(uid, &metadata, &named),
+            }];
+            writes.extend(recorded);
+            let answer = seam.transact(Transaction::new(vec![on], writes)).await;
+            let passes = may && its_own;
+            assert_eq!(answer.is_ok(), passes, "{was:?} {metadata}: {answer:?}");
+            assert_eq!(refused(answer), !passes);
+        }
+    }
+
+    for (named, passes) in [(json!(before), true), (Value::Null, false)] {
+        let uid = Uuid::now_v7();
+        let at = kind.placed(&store, uid, &had).await;
+        let ended =
+            json!({"uploaded": true, "download_bytes": 1, "pending_operation": named.clone()});
+        let value = kind.with_status(uid, &json!({}), &ended);
+        let put = seam
+            .put(key.clone(), value, Precondition::Revision(at))
+            .await;
+        assert_eq!(put.is_ok(), passes, "{named}: {put:?}");
+        assert_eq!(refused(put), !passes);
     }
     store.shutdown().await.unwrap();
 }

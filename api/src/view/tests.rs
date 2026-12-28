@@ -576,6 +576,7 @@ fn named(kind: &str) -> Vec<(&'static str, Named)> {
             ("spec.volume_type", OnThePlatform),
             ("status.node", ByTheServer),
             ("status.node_uid", ByTheServer),
+            ("status.pending_operation", ByTheServer),
         ],
         "Network" => vec![
             ("spec.provider.network", OnThePlatform),

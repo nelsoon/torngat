@@ -23,6 +23,7 @@ use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use torngat_api::ObjectMeta;
 use torngat_api::compute::{Instance, InstancePhase, PowerState};
+use torngat_api::image::Image;
 use torngat_api::operation::{Operation, OperationError, OperationVerb};
 use torngat_api::storage::Volume;
 use torngat_seam::allocations::as_read;
@@ -75,13 +76,17 @@ pub(crate) fn is_pending(i: &Instance) -> bool {
     i.metadata.delete_time.is_none() && i.status.pending_operation.is_some()
 }
 
-/// An instance or a volume, as its operations name it: its metadata, and its kind in its path.
+/// An instance, a volume or an image, as its operations name it: its metadata, and its kind in its path.
 #[derive(Clone, Copy)]
 pub(crate) struct Of<'a>(&'a ObjectMeta, &'static str);
 
 impl<'a> Of<'a> {
     pub(crate) fn instance(i: &'a Instance) -> Self {
         Self(&i.metadata, "instances")
+    }
+
+    pub(crate) fn image(i: &'a Image) -> Self {
+        Self(&i.metadata, "images")
     }
 
     pub(crate) fn volume(v: &'a Volume) -> Self {
@@ -237,13 +242,23 @@ async fn complete(
     let Some(id) = inst.status.pending_operation else {
         return Ok(false);
     };
-    let error = failure(inst);
-    let of = Of::instance(inst);
-    let op_key = keys::operation(&inst.metadata.scope, id)?;
     let mut cleared = inst.clone();
     cleared.status.pending_operation = None;
     cleared.metadata.etag = None;
-    let cleared = serde_json::to_vec(&cleared)?;
+    let cleared = (key, rev, serde_json::to_vec(&cleared)?);
+    complete_of(kv, cleared, Of::instance(inst), id, failure(inst)).await
+}
+
+/// [`complete`] of the create's operation `id` of `of`, read under this key at this revision, which this
+/// value replaces, its link cleared.
+pub(crate) async fn complete_of(
+    kv: &impl Kv,
+    (key, rev, cleared): (Key, u64, Vec<u8>),
+    of: Of<'_>,
+    id: Uuid,
+    error: Option<OperationError>,
+) -> Result<bool, ScheduleError> {
+    let op_key = keys::operation(&of.0.scope, id)?;
     for _ in 0..TRIES {
         let read = kv.get(&op_key).await?;
         // One that does not decode fails this completion alone and is left as it is; its instance
@@ -415,8 +430,9 @@ enum Age {
     Kept,
     /// Kept, as it cannot be told.
     Unknown,
-    /// It ended [`KEPT`] ago or earlier: with the id of the request that made it, if it says one.
-    Over(Option<Uuid>),
+    /// It ended [`KEPT`] ago or earlier: with its target and the id of the request that made it, if it
+    /// says one.
+    Over(Option<(String, Uuid)>),
 }
 
 fn age(v: &Versioned, now: OffsetDateTime) -> Age {
@@ -433,7 +449,7 @@ fn age(v: &Versioned, now: OffsetDateTime) -> Age {
     if now - op.create_time.map_or(ended, |t| t.max(ended)) < KEPT {
         return Age::Kept;
     }
-    Age::Over(op.request_id)
+    Age::Over(op.request_id.map(|id| (op.target, id)))
 }
 
 /// The keys and revisions of what is removed with the operation read at `key` and `revision`: its record
@@ -442,11 +458,11 @@ async fn records(
     kv: &impl Kv,
     key: &Key,
     revision: u64,
-    request: Option<Uuid>,
+    request: Option<(String, Uuid)>,
 ) -> Result<Option<Vec<(Key, u64)>>, ScheduleError> {
     let mut records = vec![(key.clone(), revision)];
-    if let Some(request) = request {
-        let at = keys::request_of(key, request)?;
+    if let Some((target, request)) = request {
+        let at = keys::request_of(key, &target, request)?;
         if let Some(record) = kv.get(&at).await? {
             match serde_json::from_slice(&record.value) {
                 // The id may have been used again, in a later project of the name.
@@ -463,7 +479,7 @@ async fn records(
 }
 
 /// What the record of a create's request id says of its operation (`Record` in
-/// `crates/apiserver/src/creates.rs`, of a `RequestRecord`).
+/// `crates/apiserver/src/creates.rs`, of a `RequestRecord` or an `ImageRequest`).
 #[derive(Deserialize)]
 struct Asked {
     v: u32,
@@ -774,6 +790,15 @@ mod tests {
                 kept.push(at);
             }
         }
+        // An image's record is in a family of its own.
+        let mut of_image = pending(Uuid::now_v7()).ended(None, days_ago(31));
+        of_image.target = "orgs/acme/projects/web/images/a".into();
+        put(&store, &okey(of_image.id), &json!(of_image)).await;
+        let id = of_image.request_id.unwrap().to_string();
+        let segs = ["imagerequests", "orgs", "acme", "projects", "web", &id];
+        let record = json!({"v": 1, "target": of_image.target, "operation": of_image.id,
+            "asked_sha256": "00", "project_uid": of_image.project_uid});
+        put(&store, &Key::new("ops", segs).unwrap(), &record).await;
         // Without a request id, or without its record.
         let id = Uuid::now_v7();
         let of_platform =
@@ -797,7 +822,7 @@ mod tests {
 
         let mut after = None;
         let seam = &controller(&store).sched().seam.clone();
-        assert_eq!(page(seam, &mut after, NOW).await, 5);
+        assert_eq!(page(seam, &mut after, NOW).await, 6);
         kept.sort();
         assert_eq!(left(&store).await, kept);
         assert_eq!((after, kept.len()), (None, 3));

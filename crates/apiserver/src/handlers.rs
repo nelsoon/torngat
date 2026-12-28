@@ -23,6 +23,7 @@ use uuid::Uuid;
 
 use crate::answer::Show;
 use crate::auth::Authorized;
+use crate::constraints::Asks;
 use crate::creates::{NotMade, RequestId, create_in, with_new_uid};
 use crate::crud::{
     CAS_RETRIES, Change, Input, Kind, invalid, new_object, put_held, retry_wait, update_object,
@@ -185,9 +186,20 @@ impl RequestRecord {
             user_data_sha256: user_data.map(|u| torngat_pki::hex(&Sha256::digest(u))),
         }
     }
+}
 
-    /// Whether both ask for the same.
-    pub(crate) fn asks_as(&self, other: &Self) -> bool {
+impl Asked for RequestRecord {
+    const SEGMENT: &'static str = "requests";
+
+    fn target(&self) -> &str {
+        &self.target
+    }
+
+    fn operation(&self) -> Uuid {
+        self.operation
+    }
+
+    fn asks_as(&self, other: &Self) -> bool {
         (&self.target, &self.spec, &self.labels) == (&other.target, &other.spec, &other.labels)
             && self.user_data_sha256 == other.user_data_sha256
     }
@@ -247,25 +259,55 @@ pub(crate) async fn create(
         pending_operation: Some(id),
         ..InstanceStatus::default()
     };
-    let key = instance_key(scope, &n)?;
-    let request = request_id.map(|request| {
-        let asked = RequestRecord::new(target.clone(), id, &input);
-        (RequestId::new("requests", &within, request), asked)
-    });
-    // The instance, its operation and the record of the request id in one write (#157, owner's
+    let asked = request_id.map(|_| RequestRecord::new(target, id, &input));
+    create_followed(st, within, &INSTANCES, (n, input), (op, status), asked).await
+}
+
+/// What the request id of a create that answers an operation was used for: what was asked, and its
+/// operation. Written with the object, and never after: the object may change since.
+pub(crate) trait Asked: Clone + Serialize + DeserializeOwned + Send + Sync {
+    /// Where the records of the kind are: `ops/<segment>`.
+    const SEGMENT: &'static str;
+    fn target(&self) -> &str;
+    fn operation(&self) -> Uuid;
+    /// Whether both ask for the same.
+    fn asks_as(&self, other: &Self) -> bool;
+}
+
+/// Makes the object `n` of `kind` in a project with this `status`, and answers `op`, the operation of
+/// its create, or that of the earlier create with the same request id (`op.request_id`), which `asked`
+/// is what this one says of.
+pub(crate) async fn create_followed<S, So, R>(
+    st: AppState,
+    within: Resolved,
+    kind: &'static Kind,
+    (n, input): (Name, Input<S>),
+    (op, status): (Operation, So),
+    asked: Option<R>,
+) -> Result<Operation, ApiError>
+where
+    S: Serialize + Asks + Clone + Send + Sync,
+    So: Serialize + Clone + Send + Sync,
+    R: Asked,
+{
+    let scope = &within.of;
+    let key = kind.key(scope, &n)?;
+    let request = op.request_id.zip(asked);
+    let request = request.map(|(id, asked)| (RequestId::new(R::SEGMENT, &within, id), asked));
+    // The object, its operation and the record of the request id in one write (#157, owner's
     // decision Q297 a+; #555): concurrent and repeated creates with one id (AIP-155) all answer
-    // the operation of the one that made the instance.
+    // the operation of the one that made the object.
     let operation = Write::Put {
-        key: op_key(scope, id)?,
+        key: op_key(scope, op.id)?,
         value: serde_json::to_vec(&op)?,
     };
     // What each attempt borrows.
     let (st, within, n, key, input, status) = (&st, &within, &n, &key, &input, &status);
-    let (operation, op, target, request) = (&operation, &op, &target, &request);
+    let (operation, op, request) = (&operation, &op, &request);
     with_new_uid(st, within.by.principal(), |uid| async move {
         let mut request = request.clone();
         let object = (scope.clone(), n.clone(), uid.uid());
-        let obj: Instance = new_object(object, input.clone(), status.clone())?;
+        let obj = new_object(object, input.clone(), status.clone())?;
         let object = (key.clone(), serde_json::to_vec(&obj)?);
         for _ in 0..CAS_RETRIES {
             let claim = request.as_ref().map(|(r, asked)| r.claim(asked));
@@ -276,13 +318,13 @@ pub(crate) async fn create(
                     uid.used();
                     return Ok(op.clone());
                 }
-                Err(NotMade::NameTaken) => return Err(ApiError::AlreadyExists(target.clone())),
+                Err(NotMade::NameTaken) => return Err(ApiError::AlreadyExists(op.target.clone())),
                 Err(NotMade::IdUsed) => {}
             }
             if let Some((r, asked)) = &mut request
                 && let Some((earlier, _)) = r.earlier(st).await?
             {
-                return replay(st, scope, earlier, asked).await;
+                return replay(st, scope, kind, earlier, asked).await;
             }
         }
         Err(ApiError::Aborted("the request id changed; retry".into()))
@@ -301,31 +343,32 @@ pub(crate) fn op_key(scope: &Scope, id: Uuid) -> Result<Key, ApiError> {
 /// Its reads must stay linearizable (`Store::get`): with a stale read, the operation's second read
 /// could miss an operation written with an instance already seen, and answer a false
 /// `AlreadyExists` to the request that made it.
-async fn replay(
+async fn replay<R: Asked>(
     st: &AppState,
     scope: &Scope,
-    rec: RequestRecord,
-    asked: &RequestRecord,
+    kind: &Kind,
+    rec: R,
+    asked: &R,
 ) -> Result<Operation, ApiError> {
     if !rec.asks_as(asked) {
         return Err(ApiError::InvalidArgument(
             "request_id was already used for a different request".into(),
         ));
     }
-    match get_op(st, scope, rec.operation).await {
+    match get_op(st, scope, rec.operation()).await {
         Ok(op) => Ok(op),
         Err(ApiError::NotFound(_)) => {
             // Removed, 30 days after it ended, since the record was read: the next try finds neither.
             // Else not expected: the record, the operation and the instance are written together
             // (#157, #555), and the first two are removed together. The id is never taken for unused
             // then, which could make the instance twice.
-            // No instance: the client is asked to retry. One whose operation is still missing
+            // No object: the client is asked to retry. One whose operation is still missing
             // after it was seen is not this request's: its name is taken.
-            if !target_exists(st, &rec.target).await? {
+            if !target_exists(st, kind, rec.target()).await? {
                 return Err(ApiError::Unavailable);
             }
-            match get_op(st, scope, rec.operation).await {
-                Err(ApiError::NotFound(_)) => Err(ApiError::AlreadyExists(rec.target)),
+            match get_op(st, scope, rec.operation()).await {
+                Err(ApiError::NotFound(_)) => Err(ApiError::AlreadyExists(rec.target().to_owned())),
                 found => found,
             }
         }
@@ -333,10 +376,10 @@ async fn replay(
     }
 }
 
-async fn target_exists(st: &AppState, target: &str) -> Result<bool, ApiError> {
+async fn target_exists(st: &AppState, kind: &Kind, target: &str) -> Result<bool, ApiError> {
     // `target` was built by `resource_path` from validated names.
     let segs: Vec<&str> = target.split('/').collect();
-    let k = store_key("compute", &segs)?;
+    let k = store_key(kind.keyspace, &segs)?;
     Ok(st.seam.get(&k).await?.is_some())
 }
 
@@ -621,7 +664,7 @@ async fn delete_then(
         let pending = inst.status.pending_operation;
         let with = async {
             let cancelled = match pending {
-                Some(id) => cancelled(st, scope, project, id, &target, now).await?,
+                Some(id) => cancelled(st, scope, project, id, ("instance", &target), now).await?,
                 None => None,
             };
             let (conditions, mut writes): (Vec<_>, Vec<_>) = cancelled.into_iter().unzip();
@@ -676,7 +719,8 @@ async fn delete_then(
 /// where their instances run.
 const WAITING: &str = "waiting for the instance's node to stop it";
 
-/// A new operation, not done, of the project `scope` with this uid, or with none where no project is.
+/// A new operation, not done, of the project `scope` with this uid, or with none where no project is; or
+/// of the platform.
 pub(crate) fn new_operation(
     scope: &Scope,
     uid: Option<Uuid>,
@@ -689,7 +733,9 @@ pub(crate) fn new_operation(
     match uid {
         Some(uid) => Operation::in_project(scope, uid, id, verb, target, now),
         None => {
-            tracing::warn!(operation = %id, "recorded without its project, which is not there");
+            if *scope != Scope::Platform {
+                tracing::warn!(operation = %id, "recorded without its project, which is not there");
+            }
             Operation::of_unknown_project(scope, id, verb, target, now)
         }
     }
@@ -699,12 +745,12 @@ pub(crate) fn new_operation(
 /// as read; nothing if it already finished. One that is missing (recorded by an earlier version, at
 /// another key) or does not decode is made again, of the project `uid`, which the delete read after the
 /// instance: neither holds up the delete.
-async fn cancelled(
+pub(crate) async fn cancelled(
     st: &AppState,
     scope: &Scope,
     uid: Option<Uuid>,
     id: Uuid,
-    target: &str,
+    (what, target): (&str, &str),
     now: OffsetDateTime,
 ) -> Result<Option<(Condition, Write)>, ApiError> {
     let key = op_key(scope, id)?;
@@ -721,7 +767,7 @@ async fn cancelled(
     let as_read = torngat_seam::allocations::as_read(&key, read.as_ref());
     let error = torngat_api::operation::OperationError {
         code: "CANCELLED".into(),
-        message: "the instance was deleted".into(),
+        message: format!("the {what} was deleted"),
     };
     let op = stored
         .unwrap_or_else(|| new_operation(scope, uid, id, OperationVerb::Create, target, now))

@@ -195,7 +195,7 @@ fn creates() -> Vec<(String, Value)> {
 }
 
 /// How many of [`creates`] take a request id.
-const WITH_REQUEST_ID: usize = 2;
+const WITH_REQUEST_ID: usize = 3;
 
 /// A create in a project that does not exist is refused, whatever is made, and leaves nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -285,7 +285,11 @@ async fn a_refused_create_claims_no_request_id() {
 async fn a_create_and_its_request_record_are_one_write() {
     let e = Env::with_project().await;
     let uid = e.web_uid().await;
-    let kinds = [("requests", "compute"), ("volumerequests", "storage")];
+    let kinds = [
+        ("requests", "compute"),
+        ("volumerequests", "storage"),
+        ("imagerequests", "images"),
+    ];
     for ((uri, body), (record, keyspace)) in creates().into_iter().zip(kinds) {
         let id = Uuid::now_v7();
         let segs = [record, "orgs", "acme", "projects", "web", &id.to_string()];
@@ -310,8 +314,11 @@ async fn a_create_and_its_request_record_are_one_write() {
         let (at, claim) = one(key.as_str());
         assert_eq!(claim["project_uid"], json!(uid), "{claim}");
         assert_eq!(one(keyspace).0, at, "{uri}");
-        if keyspace == "compute" {
-            assert_eq!(one("ops/operations/").0, at, "{uri}");
+        // The create of a volume has no operation.
+        if keyspace != "storage" {
+            let id = claim["operation"].as_str().unwrap();
+            let own = format!("ops/operations/orgs/acme/projects/web/{id}");
+            assert_eq!(one(&own).0, at, "{uri}");
         }
     }
     e.store.shutdown().await.unwrap();
@@ -327,8 +334,11 @@ async fn a_request_record_of_an_earlier_project_is_not_replayed() {
     for (without_uid, record) in [(false, "requests"), (true, "requests")]
         .into_iter()
         .chain([(false, "volumerequests"), (true, "volumerequests")])
+        .chain([(false, "imagerequests"), (true, "imagerequests")])
     {
-        let (uri, body) = &creates()[usize::from(record != "requests")];
+        let records = ["requests", "volumerequests", "imagerequests"];
+        let of = records.iter().position(|r| *r == record).unwrap();
+        let (uri, body) = &creates()[of];
         let uri = format!("{uri}&request_id={id}");
         let (s, first) = e.call("POST", &uri, Some(body.clone())).await;
         assert_eq!(s, 200, "{uri}: {first}");
@@ -415,7 +425,7 @@ async fn an_instance_s_request_id_with_another_body_is_refused() {
 async fn a_damaged_request_record_is_not_an_unused_id() {
     let e = Env::with_project().await;
     let id = Uuid::now_v7().to_string();
-    for record in ["requests", "volumerequests"] {
+    for record in ["requests", "volumerequests", "imagerequests"] {
         let segs = [record, "orgs", "acme", "projects", "web", &id];
         e.put("ops", &segs, &json!({"target": 7})).await;
     }
@@ -763,6 +773,7 @@ async fn every_key_of_a_project_is_counted_or_removed() {
     let removed = [
         "ops/requests/",
         "ops/volumerequests/",
+        "ops/imagerequests/",
         "ops/operations/",
         "iam/",
     ];
@@ -777,7 +788,7 @@ async fn every_key_of_a_project_is_counted_or_removed() {
     e.store.shutdown().await.unwrap();
 }
 
-/// The request records of a project, of its instances and its volumes, go with it, and so do its
+/// The request records of a project, of its instances, volumes and images, go with it, and so do its
 /// operations: no key and no value in the store holds what its tenant sent any more. The object
 /// deleted alone leaves them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -820,8 +831,8 @@ async fn a_project_made_again_finds_nothing_of_the_old_one() {
     e.empty().await;
     let mut operations = e.stored().await;
     operations.retain(|(k, ..)| k.starts_with("ops/operations/"));
-    // Of the instance's create, cancelled, and of its delete and the volume's.
-    assert_eq!(operations.len(), 3, "{operations:?}");
+    // Of the creates of the instance and of the image, cancelled, and of their deletes and the volume's.
+    assert_eq!(operations.len(), 5, "{operations:?}");
     assert!(
         operations
             .iter()

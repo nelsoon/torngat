@@ -669,6 +669,11 @@ const KEYLESS: &[(&str, &str, &str)] = &[
     ),
     (
         "crates/apiserver/src/handlers.rs",
+        "target_exists",
+        "the key of the `Kind` its caller creates, an instance's or an image's",
+    ),
+    (
+        "crates/apiserver/src/handlers.rs",
         "list",
         "the prefix of its caller, as `rows` of `pages.rs`",
     ),
@@ -710,7 +715,7 @@ const KEYLESS: &[(&str, &str, &str)] = &[
     ),
     (
         "crates/apiserver/src/crud.rs",
-        "create_then",
+        "create_on_platform",
         "the key of the `Kind` it is a method of, named by the constant it is called on, and its volume type's as a condition (`TYPES`, from `type_as_read`)",
     ),
     (
@@ -722,11 +727,6 @@ const KEYLESS: &[(&str, &str, &str)] = &[
         "crates/apiserver/src/crud.rs",
         "delete_later",
         "the key of the `Kind` it is a method of, named by the constant it is called on",
-    ),
-    (
-        "crates/apiserver/src/crud.rs",
-        "delete_recorded",
-        "the key of the `Kind` it is a method of, named by the constant it is called on, and its operation's, from `op_key` in its caller",
     ),
     (
         "crates/apiserver/src/crud.rs",
@@ -3519,13 +3519,6 @@ const API_OFF_LIST: &[(&str, &str, &str, &str, &str)] = &[
          operators' side): the customers' program asks on the local channel (#571)",
     ),
     (
-        "crates/apiserver/src/images.rs",
-        "delete",
-        "Platform",
-        "storage",
-        "read only: the boot disks an image fills",
-    ),
-    (
         "crates/apiserver/src/load.rs",
         "new",
         "Tenant",
@@ -3660,7 +3653,7 @@ const API_OFF_LIST: &[(&str, &str, &str, &str, &str)] = &[
     ),
     (
         "crates/apiserver/src/storage.rs",
-        "delete_then",
+        "delete_volume",
         "Platform",
         "storage",
         ONLY_IN_SYSTEM,
@@ -4513,7 +4506,6 @@ const DECODES_BESIDE_A_SCOPED_RECORD: &[&str] = &[
     "crates/controller/src/membership.rs read",    // nodes
     "crates/controller/src/node_index.rs decode",  // the platform's kinds (`own` below)
     "crates/controller/src/node_index.rs instance_row", // the node one that does not decode names
-    "crates/controller/src/ops.rs complete",       // an operation
     "crates/controller/src/volume_keys.rs destroy_if_gone", // a key record
     "crates/seam/src/on_node.rs on_node",          // a node
     "crates/seam/src/operations/volume.rs destroy_between", // a key record
