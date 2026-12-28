@@ -5330,7 +5330,7 @@ async fn pasted_key_text_is_never_printed() {
         &["trust", "--ca-fingerprint=sha256:@"],
         // The API's address and the project, as options and as their variables (#257).
         &["--api=@", "node", "list"],
-        &["--api=https://@:8443", "api", "GET", "/v1/version"],
+        &["--api=https://@:8443", "api", "GET", "/v1/orgs/acme"],
         &["TORNGAT_API=@", "node", "list"],
         &["--project=@", "volume", "list"],
         &["TORNGAT_PROJECT=@", "volume", "list"],

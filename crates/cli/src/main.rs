@@ -388,7 +388,7 @@ fn parse_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<Cli, cla
 fn client(cli: &Cli) -> Result<Client, String> {
     let with_key = || Client::new(cli.apis(), &key_file(cli)?, &ca_file(cli));
     match session::chosen(cli)? {
-        Chosen::Session(session) => with_session(cli)(session),
+        Chosen::Session(session) => with_session(cli)(*session),
         Chosen::KeyFile => with_key(),
         Chosen::AdministratorKey => {
             let with_session = with_session(cli);

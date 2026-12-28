@@ -32,6 +32,9 @@ const APP: AdminFingerprint = AdminFingerprint([1; 32]);
 
 struct Env {
     customers: axum::Router,
+    /// The customers' routes for the administrator's key, asked where `by_key`: a test's alone.
+    keyed: axum::Router,
+    by_key: bool,
     operators: axum::Router,
     /// The customers' program's handle.
     seam: Seam,
@@ -137,10 +140,13 @@ impl Env {
         let operators = testing::router_of(Side::Platform, state.clone());
         state.seam = state.seam.for_customers();
         let seam = state.seam.clone();
-        has_an_admin(&testing::router_of(Side::Tenant, state.clone())).await;
+        let keyed = testing::router_of(Side::Tenant, state.clone());
+        has_an_admin(&keyed).await;
         let keys = ProviderKeys::for_tests(idp.names());
         let e = Self {
             customers: torngat_apiserver::customers_router(state, keys),
+            keyed,
+            by_key: false,
             operators,
             seam,
             store,
@@ -159,6 +165,8 @@ impl Env {
         let operators_s = uri.starts_with("/v1/platform");
         let (app, key) = if operators_s {
             (&self.operators, testing::admin())
+        } else if self.by_key {
+            (&self.keyed, testing::admin())
         } else {
             (&self.customers, testing::proved(Some(APP)))
         };
@@ -540,7 +548,7 @@ async fn a_disabled_provider_opens_no_secret() {
 #[tokio::test]
 async fn deleting_a_provider_deletes_its_secret() {
     for damaged in [false, true] {
-        let e = Env::new().await;
+        let mut e = Env::new().await;
         e.give(SECRET).await;
         e.ok("POST", &format!("{CORP}:disable"), json!({})).await;
         e.a_minute_later().await;
@@ -548,6 +556,11 @@ async fn deleting_a_provider_deletes_its_secret() {
         let mut uri = format!("{CORP}?etag={}", etag.as_str().unwrap().replace('"', "%22"));
         if damaged {
             e.forge("/spec/issuer", json!("not an address")).await;
+            // Nobody of the organization passes meanwhile but its emergency account, which no
+            // provider holds back; here a test's router, which takes the administrator's key.
+            let shut = e.refused("DELETE", CORP, Value::Null, 503).await;
+            assert!(shut.contains("cannot be checked now"), "{shut}");
+            e.by_key = true;
             let text = e.refused("DELETE", CORP, Value::Null, 400).await;
             let etag = text.split("send the etag \\\"").nth(1);
             let etag = etag.and_then(|t| t.split('\\').next());

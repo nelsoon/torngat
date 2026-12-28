@@ -5925,7 +5925,7 @@ mod tests {
         let customers = item(code_of(&text), "\nasync fn services(");
         let its = |s: &str| customers.find(s).expect(s);
         let temporary = its("let uploads = crate::serve::uploads(&a.data).await?;");
-        let (source, listeners) = (its("current.read_from("), its("api_listeners("));
+        let (source, listeners) = (its("current.read_from("), its("network_listener("));
         let runs = its("run_for_projects(seam, current, uploads, UPLOADS_EVERY).await;");
         assert!(temporary < listeners && source < runs && listeners < runs);
         its("\"upload clean-up stopped\"");

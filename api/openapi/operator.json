@@ -13024,7 +13024,7 @@
     },
     "securitySchemes": {
       "adminKey": {
-        "description": "The key of an administrator, or, at the customers' API and for the calls of its organization, that of a service account: proved by the client's certificate in the TLS handshake.",
+        "description": "The key of an administrator of the platform. Proved by the client's certificate in the TLS handshake.",
         "type": "mutualTLS"
       },
       "providerToken": {
@@ -21728,7 +21728,7 @@
             }
           },
           {
-            "description": "`true`: all the tags are taken off, also those that cannot be read. In place of `key_uid`, and only for the organization's emergency account and an administrator's key.",
+            "description": "`true`: all the tags are taken off, also those that cannot be read. In place of `key_uid`, and only for the organization's emergency account, or in `system` an administrator's key.",
             "in": "query",
             "name": "all",
             "required": false,
@@ -23104,7 +23104,7 @@
     },
     "/v1/orgs/{org}/roles": {
       "get": {
-        "description": "Asks no permission: for people who are signed in to this organization, whatever their roles, and for an administrator's key.",
+        "description": "Asks no permission: for people who are signed in to this organization, whatever their roles, and in `system` for an administrator's key.",
         "operationId": "iam.roles.list",
         "parameters": [
           {
@@ -23408,7 +23408,7 @@
         "x-torngat-scope": "organization"
       },
       "get": {
-        "description": "Asks no permission: for people who are signed in to this organization, whatever their roles, and for an administrator's key.",
+        "description": "Asks no permission: for people who are signed in to this organization, whatever their roles, and in `system` for an administrator's key.",
         "operationId": "iam.roles.get",
         "parameters": [
           {
@@ -25715,7 +25715,7 @@
             }
           },
           {
-            "description": "`true`: all the tags are taken off, also those that cannot be read. In place of `key_uid`, and only for the organization's emergency account and an administrator's key.",
+            "description": "`true`: all the tags are taken off, also those that cannot be read. In place of `key_uid`, and only for the organization's emergency account, or in `system` an administrator's key.",
             "in": "query",
             "name": "all",
             "required": false,
@@ -26737,7 +26737,7 @@
     },
     "/v1/orgs/{org}/whoami": {
       "get": {
-        "description": "Asks no permission: for people who are signed in to this organization, whatever their roles, and for an administrator's key.",
+        "description": "Asks no permission: for people who are signed in to this organization, whatever their roles, and in `system` for an administrator's key.",
         "operationId": "iam.whoami.get",
         "parameters": [
           {

@@ -144,9 +144,9 @@ fn the_description_names_the_api_version_not_the_release() {
     }
 }
 
-/// What both sides serve.
+/// What both sides serve: what is in an organization.
 fn on_both(call: &str) -> bool {
-    !call.contains(" /v1/platform/")
+    call.contains(" /v1/orgs/")
 }
 
 /// E19, E28: every call of the table, and no other, in the file of the side that serves it; what
@@ -212,9 +212,13 @@ fn the_customers_description_holds_no_operator_route_or_type() {
 /// a tenant's own object of the kind shows too (`ImageSpec`, `VolumePhase`, ...); of a freeze, what
 /// the customer is told of it (`FreezeLevel`, `FreezeDeletes`); and the identity providers, which an
 /// organization has of its own and the platform has too, shown alike (`IdentityProviderView` and
-/// what is in it); and an operation, of which a tenant reads all that is recorded (`Operation`). Whether
-/// an emergency account opens (`EmergencyState`) both are told.
-const SHARED_TYPES: [&str; 36] = [
+/// what is in it); an operation, of which a tenant reads all that is recorded (`Operation`); and the role
+/// binding of an organization's administrator, which the operator names
+/// (`RoleBinding` and what is in it): the customer lists it too. Whether an emergency account opens
+/// (`EmergencyState`) both are told. The roles that every platform has are the operators' to read, and an
+/// organization's list of its own has them too (`IamRole` and what is in it).
+const SHARED_TYPES: [&str; 53] = [
+    "AccountOwner",
     "Burst",
     "Checksum",
     "Cidr",
@@ -225,6 +229,10 @@ const SHARED_TYPES: [&str; 36] = [
     "Etag",
     "FreezeDeletes",
     "FreezeLevel",
+    "GrantNode",
+    "GrantNodeKind",
+    "IamRole",
+    "IamRoleList",
     "IdentityProviderSpec",
     "IdentityProviderStatusView",
     "IdentityProviderView",

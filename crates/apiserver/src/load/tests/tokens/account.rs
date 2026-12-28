@@ -216,8 +216,9 @@ async fn a_certificate_is_the_key_an_account_or_nothing() {
     let keys = crate::admin_keys::AdminKeys::one(Name::new("laptop").unwrap(), ci);
     testing::write_keys(&s.e.store, &keys).await;
     tokio::time::sleep(crate::admin_keys::CACHE_MAX_AGE).await;
-    let laptop = json!({"kind": "admin_key", "name": "laptop"});
-    assert_eq!(s.reads(1, WHOAMI).await, (200, laptop));
+    // An administrator's does nothing on the customers' side.
+    let (status, v) = s.reads(1, WHOAMI).await;
+    assert_eq!((status, reason(&v)), (403, &json!("ADMIN_KEY_REFUSED")));
     s.e.put_raw("platform/settings/adminkeys", b"{}".to_vec())
         .await;
     tokio::time::sleep(crate::admin_keys::CACHE_MAX_AGE).await;
@@ -378,9 +379,14 @@ async fn a_key_that_is_another_s_by_its_write_makes_none() {
         let (status, v) = s.app_writes(moved).await;
         assert_eq!((status, reason(&v)), (401, &json!(null)), "{by_then}: {v}");
         assert_eq!(s.e.store.get(&at(NETWORK_KEY)).await.unwrap(), was);
-        // Whose it is now does what they may.
+        // Whose it is now does what they may, which is nothing here for an administrator.
         let body = json!({"labels": {"at": Uuid::now_v7()}});
-        assert_eq!(s.asks(1, "PATCH", NETWORK, body).await.0, 200, "{by_then}");
+        let may = if by_then == "an administrator" {
+            403
+        } else {
+            200
+        };
+        assert_eq!(s.asks(1, "PATCH", NETWORK, body).await.0, may, "{by_then}");
         s.end().await;
     }
 }

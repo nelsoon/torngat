@@ -1615,7 +1615,7 @@ pub(crate) fn of_the_emergency_account(cli: &Cli, organization: &Name) -> Result
 
 /// Who acts.
 pub(crate) enum Chosen {
-    Session(Place),
+    Session(Box<Place>),
     /// Whose key is in the file given, or in the one of the default place, which is not there.
     KeyFile,
     /// The one of the default place: for the operators' API.
@@ -1643,7 +1643,8 @@ pub(crate) fn chosen(cli: &Cli) -> Result<Chosen, String> {
     if key {
         return Ok(Chosen::KeyFile);
     }
-    Ok(named_or_only(cli)?.map_or(Chosen::KeyFile, Chosen::Session))
+    let session = named_or_only(cli)?;
+    Ok(session.map_or(Chosen::KeyFile, |s| Chosen::Session(Box::new(s))))
 }
 
 /// The session that asks the customers' API beside an administrator's key.

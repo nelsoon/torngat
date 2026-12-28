@@ -1,5 +1,6 @@
-//! The operators' side of the API: the handlers of `/v1/platform/...`, a file for each kind of
-//! object. What both sides use is in the customers' files and the crate's others.
+//! The operators' side of the API: the handlers of `/v1/platform/...`, of the version and of the
+//! roles that every platform has, a file for each kind of object. What both sides use is in the
+//! customers' files and the crate's others.
 
 pub(crate) mod admin_keys;
 pub(crate) mod backup;
@@ -21,6 +22,8 @@ pub(crate) mod provider_networks;
 pub(crate) mod registrations;
 pub(crate) mod removals;
 pub(crate) mod renewal_tokens;
+pub(crate) mod roles;
 pub(crate) mod settings;
 pub(crate) mod state;
+pub(crate) mod version;
 pub(crate) mod volume_types;

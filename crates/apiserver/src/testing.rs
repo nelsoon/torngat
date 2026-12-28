@@ -559,7 +559,7 @@ pub fn both_sides(state: AppState) -> axum::Router {
         let org = path.strip_prefix("/v1/orgs/").unwrap_or_default();
         let org = org.split('/').next().unwrap_or_default();
         let platform_s = Side::of_organization(org) == Side::Platform;
-        let side = if platform_s || path.starts_with("/v1/platform/") {
+        let side = if platform_s || crate::routes::sides_of(path) == [Side::Platform] {
             &platform
         } else if is_console(path) && !by_channel {
             &consoles

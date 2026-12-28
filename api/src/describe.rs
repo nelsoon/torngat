@@ -8,9 +8,10 @@ pub const VERSION: &str = "v1";
 pub const CUSTOMER: &str = "Torngat API";
 pub const OPERATOR: &str = "Torngat operator API";
 
-pub const ADMIN_KEY: &str = "At the customers' API the key of a service account, for the calls of its \
-    organization; at the operators' that of an administrator, which the customers' refuses. Proved by the \
+pub const ACCOUNT_KEY: &str = "The key of a service account, for the calls of its organization. Proved by the \
     client's certificate in the TLS handshake.";
+pub const ADMIN_KEY: &str = "The key of an administrator of the platform. Proved by the client's certificate \
+    in the TLS handshake.";
 
 pub const PROVIDER_TOKEN: &str = "The token that an identity provider of the organization gave to a \
     person. Only the customers' API takes one, for a session.";

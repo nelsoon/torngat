@@ -712,6 +712,8 @@ async fn the_operator_deletes_the_organization_of_a_customer_who_left() {
     for freeze in [None, Some("changes"), Some("stopped")] {
         let m = Emergency::new().await;
         m.s.e.done("POST", NEW_NETWORK, network()).await;
+        let of = uid(&m.s.e.store, &web()).await;
+        let project = format!("{PROJECT}?uid={of}");
         let freeze = match freeze {
             Some(level) => Some(m.s.e.freeze_to(&org(), level).await),
             None => None,
@@ -739,7 +741,7 @@ async fn the_operator_deletes_the_organization_of_a_customer_who_left() {
             assert_eq!((status, reason(&v)), (403, &json!("FROZEN")));
             m.s.e.say(freeze, "allowed").await;
         }
-        for uri in [NETWORK, PROJECT] {
+        for uri in [NETWORK, &project] {
             let (status, v) = delete(uri).await;
             assert_eq!(status, 200, "{uri}: {v}");
         }

@@ -333,8 +333,8 @@ async fn a_read_on_a_follower_sees_the_write_just_made() {
 
 /// #571: a controller that does not lead sends a request on to the side it came to, whatever its
 /// path: the address is chosen by the listener that answers. So a path of the other side ends at
-/// the leader as the unknown path it is there, on each side, for the version too (which both
-/// have, and each serves itself); a standby, which has the operators' side alone, does the same.
+/// the leader as the unknown path it is there, on each side; a standby, which has the operators'
+/// side alone, does the same. The version, the operators', each of them serves itself.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_controller_that_does_not_lead_sends_on_to_the_same_side() {
     let three = Three::form(Listener::Network).await;
@@ -368,7 +368,8 @@ async fn a_controller_that_does_not_lead_sends_on_to_the_same_side() {
             }
         }
         let version = three.call(at, admin(), "GET", "/v1/version", None).await;
-        assert_eq!(version.status, 200, "{at}: {}", version.text());
+        let want = if own == orgs { 307 } else { 200 };
+        assert_eq!(version.status, want, "{at}: {}", version.text());
     }
     let read = three.call(three.platform(leader), admin(), "GET", nodes, None);
     assert_eq!(read.await.status, 200, "the operators' own path is served");

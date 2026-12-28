@@ -1736,7 +1736,8 @@ async fn a_wrong_path_is_told_to_a_person_as_to_a_key() {
         let answer = of_keys.clone().oneshot(by_key).await.unwrap();
         assert_eq!(answer.status(), 400, "{uri}");
         let told = to_bytes(answer.into_body(), usize::MAX).await.unwrap();
-        let told: Value = serde_json::from_slice(&told).unwrap();
+        // As `SignedIn::send` has it: some of these answers are text.
+        let told: Value = serde_json::from_slice(&told).unwrap_or(Value::Null);
         let (status, _, v) = s.get(uri, &ann).await;
         assert_eq!((status.as_u16(), v), (400, told), "{uri}");
         assert_eq!(s.get(uri, "x.y.z").await.0, 401, "{uri}");
