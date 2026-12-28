@@ -7,13 +7,15 @@
 //! The provider's token is handed to the API once, for a session of the API's own, whose token every
 //! other request carries. The provider's is never written down.
 //!
-//! The API says for how long it takes the session, in seconds, so a clock that is wrong does no harm. A
-//! little before that it is renewed: a new token from the provider, for which the API takes the same
-//! session for longer, up to an end that it set at the sign-in ([`Session::ends`]). After that the person
-//! signs in again. Two commands at once renew once: whoever changes or removes the file holds
-//! `<name>.lock` and reads the file again first. A provider may take each refresh token only once, and
-//! may end the whole sign-in at a second use. So the file says that one is sent before it is, a new
-//! one is stored before anything else is asked, and one that may have been used is not sent again.
+//! The API says for how long it takes the session, in seconds, so a clock that is wrong does no harm
+//! while its error stays the same; one that was behind at the sign-in and is then set right has the
+//! person sign in again early. A little before that time the session is renewed: a new token from the
+//! provider, for which the API takes the same session for longer, up to an end that it set at the
+//! sign-in ([`Session::ends`]). After that the person signs in again. Two commands at once renew once:
+//! whoever changes or removes the file holds `<name>.lock` and reads the file again first. A provider
+//! may take each refresh token only once, and may end the whole sign-in at a second use. So the file
+//! says that one is sent before it is, a new one is stored before anything else is asked, and one that
+//! may have been used is not sent again.
 //!
 //! A visit, the session of a guest at another organization ([`visit`]), is made of a session at the
 //! person's own, whose name its file holds, and is over when that one is. So nothing else renews it: that
@@ -341,9 +343,15 @@ impl Session {
         !refused.is_some_and(|r| self.is_shown(r)) && OffsetDateTime::now_utc() + ahead < self.until
     }
 
+    /// Whether the end that the API set at the sign-in is past.
+    fn is_over(&self) -> bool {
+        self.ends
+            .is_some_and(|ends| ends <= OffsetDateTime::now_utc())
+    }
+
     /// Whether a renewal can make it last longer. A visit is renewed by another one.
     fn can_be_renewed(&self) -> bool {
-        let ahead = |ends| ends > self.until && ends > OffsetDateTime::now_utc();
+        let ahead = |ends| ends > self.until && !self.is_over();
         self.home.is_some() || (self.refresh.is_some() && self.ends.is_some_and(ahead))
     }
 
@@ -732,8 +740,7 @@ impl Place {
         }
         let now = tokio::time::Instant::now();
         // Past its end there is nothing to wait for.
-        let is_over = s.ends.is_some_and(|ends| ends <= OffsetDateTime::now_utc());
-        let failed = |f: &&Failed| now < f.until && !is_over;
+        let failed = |f: &&Failed| now < f.until && !s.is_over();
         if let Some(failed) = locked(&self.failed).as_ref().filter(failed) {
             return Err(local(failed.why.clone()));
         }
@@ -953,7 +960,7 @@ impl Place {
         let mut id = None;
         if s.home.is_none() {
             let unspent = locked(&self.unspent).take();
-            id = unspent.filter(|id| s.can_be_renewed() && issuer::is_ours(s, id));
+            id = unspent.filter(|id| !s.is_over() && issuer::is_ours(s, id));
         }
         let mut kept = id.is_some();
         let made = loop {

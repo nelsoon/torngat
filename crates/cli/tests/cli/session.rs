@@ -1019,6 +1019,23 @@ async fn a_wait_whose_session_ends_meanwhile_ends() {
     }
 }
 
+/// Another command lost the refresh token meanwhile: the provider's token that is kept still renews.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_kept_token_renews_without_the_refresh_token() {
+    let s = Signed::new(-5).await;
+    s.renews();
+    s.state().not_yet = [(201, None)].into();
+    let lost = async {
+        until(|| s.state().not_yet.is_empty()).await;
+        let mut kept = s.kept();
+        kept["refresh"] = Value::Null;
+        s.keep(&kept);
+    };
+    let (o, ()) = tokio::join!(s.run(&WAIT), lost);
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert_eq!((s.state().made, s.state().forms.len()), (1, 1));
+}
+
 /// Each answer that is lost counts. At home the same session is renewed again; of a visit each made another,
 /// and a person has a few: one more ends the oldest.
 #[tokio::test(flavor = "multi_thread")]
