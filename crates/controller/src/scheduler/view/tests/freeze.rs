@@ -133,13 +133,19 @@ async fn a_new_leader_starts_nothing_frozen() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_view_under_freezes_equals_a_full_read() {
     let scopes = [acme(), projects()[0].clone(), projects()[1].clone()];
-    let (mut some_frozen, mut some_left) = (0, 0);
+    let (mut some_frozen, mut some_left, mut some_to_park) = (0, 0, 0);
     for seed in 0..4 {
         let mut r = torngat_store::testnet::SplitMix64::new(seed);
         let (_dir, ctl) = controller().await;
         let mut m = Model::default();
         assert_eq!(schedule_once(ctl.sched(), None).await.unwrap(), 0);
         let (number, ..) = ctl.sched.views.current().unwrap();
+        // One that is to be parked, which the generator does not make here. No pass parks it.
+        let mut v: Value = serde_json::from_slice(&instance("p", Some("n1"), &[])).unwrap();
+        v["spec"]["power_state"] = json!("stopped");
+        v["status"]["phase"] = json!("stopped");
+        v["status"]["observed_generation"] = json!(1);
+        put_instance(&ctl, "p", v.to_string().into_bytes()).await;
         for step in 0..40 {
             event(&ctl, &mut r, &mut m).await;
             let name = format!("j{}", r.below(8));
@@ -208,6 +214,7 @@ async fn the_view_under_freezes_equals_a_full_read() {
                     let parks = crate::ops::to_park(&i);
                     if is_frozen(k) {
                         i.spec.power_state = torngat_api::compute::PowerState::Stopped;
+                        some_to_park += usize::from(parks);
                     }
                     (parks || crate::ops::is_due(&i, false)).then(|| k.clone())
                 })
@@ -220,6 +227,10 @@ async fn the_view_under_freezes_equals_a_full_read() {
     assert!(
         some_left >= 10,
         "{some_left} steps with a freeze and some left in"
+    );
+    assert!(
+        some_to_park >= 20,
+        "{some_to_park} steps with one to park under a freeze"
     );
 }
 
