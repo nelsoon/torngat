@@ -818,6 +818,7 @@ async fn an_account_s_key_changes_nothing_under_a_freeze() {
 async fn a_service_account_with_admin_writes_identity_providers() {
     const CORP: &str = "/v1/orgs/acme/identityProviders/corp";
     let s = SignedIn::with_app().await;
+    testing::open_emergency_account(&s.e.store, "acme").await;
     let make = json!({"spec": {"issuer": "https://corp.example", "audiences": ["torngat"]}});
     let new = "/v1/orgs/acme/identityProviders?identity_provider_id=corp";
     let stop = format!("{CORP}:disable");

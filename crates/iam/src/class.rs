@@ -48,7 +48,7 @@ impl Permission {
             | Self::IamTagKeysDelete
             | Self::IamTagBindingsCreate
             | Self::IamTagBindingsDelete
-            | Self::PlatformOrganizationsSetup
+            | Self::PlatformOrganizationsNewSetupCode
             | Self::PlatformIdentityProvidersCreate
             | Self::PlatformIdentityProvidersUpdate
             | Self::PlatformIdentityProvidersDelete
@@ -278,7 +278,7 @@ platform.organizations.list: Open
 platform.organizations.create: Open
 platform.organizations.get: Open
 platform.organizations.delete: Open
-platform.organizations.setup: PredefinedOnly
+platform.organizations.newSetupCode: PredefinedOnly
 platform.organizations.recover: KeyOnly
 platform.organizations.recoverEmergencyAccount: KeyOnly
 platform.organizations.getEmergencyAccount: Open

@@ -82,6 +82,7 @@ use std::time::Duration;
 
 use openraft::async_runtime::WatchReceiver as _;
 use time::OffsetDateTime;
+use torngat_api::iam::Node;
 use torngat_api::node::MemberKind;
 use torngat_api::{Name, Scope};
 use torngat_members::Record;
@@ -125,12 +126,13 @@ pub fn operation_key(scope: &Scope, id: Uuid) -> Result<Key, KeyError> {
     Key::new("ops", segs)
 }
 
-/// Where the state key ([`torngat_api::tenancy::StateKey`]) of the organization or project `of` is
-/// stored: which object has the name now. The API writes it; the API and the controller both take
-/// the key from here. The platform has none: nothing is at the key this gives for it.
-pub fn tenancy_state_key(of: &Scope) -> Result<Key, KeyError> {
+/// Where the state key ([`torngat_api::tenancy::StateKey`]) of the organization, folder or project
+/// `of` is stored: which object has the name now. The API writes it; the API and the controller both
+/// take the key from here. The platform has none: nothing is at the key this gives for it.
+pub fn tenancy_state_key(of: impl Into<Node>) -> Result<Key, KeyError> {
+    let of = &of.into();
     let segs = match of {
-        Scope::Organization { org } => vec!["organizations", org.as_str()],
+        Node::Organization { org } => vec!["organizations", org.as_str()],
         of => of.segments(),
     };
     Key::new("tenancy", ["state"].into_iter().chain(segs))
@@ -505,7 +507,7 @@ pub const PLATFORM_READS: List = List {
 /// creates' request ids, and the freezes with their notes (#552). No customer's resource, and of a
 /// project its state key alone, for a freeze: the rest it reads only. Of who may do what in an
 /// organization, its identity providers and the role bindings on the organization itself, to name an
-/// administrator (`:setup` and `:recover`, #556), and the codes of the emergency accounts (#557), not the
+/// administrator (`:recover`, #556), and the codes of the emergency accounts (#557), not the
 /// accounts: no other role binding, no deny rule.
 /// All of the platform's own organization (#553), which it alone serves.
 pub const PLATFORM_WRITES: List = List {

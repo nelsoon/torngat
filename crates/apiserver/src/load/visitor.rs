@@ -11,7 +11,8 @@ use std::time::Instant;
 use torngat_api::tenancy::State as Life;
 use torngat_api::{Name, Scope};
 use torngat_iam::{
-    AccountKeyRecord, Outside, Owner, Provider, ServiceVisit, StoredSession, session_path,
+    AccountKeyRecord, AccountRecord, Outside, Owner, Provider, ServiceVisit, StoredSession,
+    session_path,
 };
 use torngat_pki::SessionId;
 use torngat_seam::holds::Hold;
@@ -148,9 +149,10 @@ impl Keys {
             }
             By::Service { visit, address } => {
                 let (key, allowed, account) = (next(), next(), next());
-                let holds = says_so(visit, allowed.as_ref(), account.as_ref())
-                    && is_good(visit, key.as_ref(), *address);
-                holds.then(Vec::new)
+                let there = says_so(visit, allowed.as_ref(), account.as_ref());
+                let both = good_key(visit, key.as_ref()).zip(there);
+                let both = both.filter(|(key, there)| work_from(*address, &of.home, key, there));
+                both.map(|_| Vec::new())
             }
         };
 
@@ -197,24 +199,40 @@ impl By {
 /// The record of a guest's provider cannot be read.
 struct Unreadable;
 
-/// Whether the service of `visit` may still use its key, whose record is `key`, and from this address.
-fn is_good(visit: &ServiceVisit, key: Option<&Versioned>, address: Option<IpAddr>) -> bool {
-    let key = key.and_then(|v| AccountKeyRecord::decode(&v.value));
-    let (Some(key), Some(by)) = (key, &visit.account.acting_for) else {
-        return false;
-    };
+/// The record of the key of `visit`, while it is one that its service may use.
+fn good_key(visit: &ServiceVisit, key: Option<&Versioned>) -> Option<AccountKeyRecord> {
+    let key = AccountKeyRecord::decode(&key?.value)?;
+    let by = visit.account.acting_for.as_ref()?;
     let is_its = (key.organization_uid, key.account_uid) == (by.organization_uid, by.account_uid);
-    if !is_its || key.disabled || key.expire_time <= now() {
+    (is_its && !key.disabled && key.expire_time > now()).then_some(key)
+}
+
+/// Whether `address` is one that both accounts work from: the service's own at `home`, by the record of its
+/// key, and `there`, the one that it acts as. The log says which does not; the caller is not told.
+fn work_from(
+    address: Option<IpAddr>,
+    home: &Name,
+    key: &AccountKeyRecord,
+    there: &AccountRecord,
+) -> bool {
+    static OWN: Mutex<Option<Instant>> = Mutex::new(None);
+    static THERE: Mutex<Option<Instant>> = Mutex::new(None);
+    for (from, not_of, last) in [
+        (&key.usable_from, "its own account", &OWN),
+        (&there.usable_from, "the account that it acts as", &THERE),
+    ] {
+        if is_from(address, [from.as_ref()]) {
+            continue;
+        }
+        if due(last) {
+            tracing::warn!(org = %home, account = %key.account_uid, key = %key.key,
+                acts_as = %there.uid, ?address, not_of,
+                "a service account's session at another organization was used from an address that an \
+                 account does not work from");
+        }
         return false;
     }
-    let is_from_there = is_from(address, [key.usable_from.as_ref()]);
-    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
-    if !is_from_there && due(&LAST) {
-        tracing::warn!(org = %by.organization, account = %key.account_uid, key = %key.key, ?address,
-            "a service account's session at another organization was used from an address that its key \
-             does not work from");
-    }
-    is_from_there
+    true
 }
 
 /// Not what the visit rests on; of [`AtHome`] only whether it holds.

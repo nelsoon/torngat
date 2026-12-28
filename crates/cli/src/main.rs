@@ -129,9 +129,10 @@ struct Cli {
     /// proves this key to the API. Default: ~/.config/torngat/admin.pem
     #[arg(long, global = true, env = "TORNGAT_KEY_FILE", value_parser = path_arg())]
     key_file: Option<PathBuf>,
-    /// The session to act with, by its name: a person's sign-in, in place of a key file. An option
-    /// goes before a variable, of --key-file and this; both as options, or both as variables, are
-    /// refused. Default: the key file if there is one, else the one session there is
+    /// The session to act with, by its name: a person's sign-in, or a visit that a service account
+    /// made with its key (`torngat visit`), in place of a key file. An option goes before a variable,
+    /// of --key-file and this; both as options, or both as variables, are refused. Default: the key
+    /// file if there is one, else the one session there is
     #[arg(long, global = true, env = "TORNGAT_SESSION", value_parser = common::parse_name)]
     session: Option<torngat_api::Name>,
     /// Whether --key-file and --session were given as options, not by their variables.
@@ -299,7 +300,8 @@ enum Command {
     },
     /// Go to another organization whose administrator and yours both allow it (`torngat outside`), and
     /// keep the session there. It is made of your session at your own (--session, or the one there is),
-    /// renewed with it and over with it; what you may do there is what a role there gives
+    /// renewed with it and over with it; what you may do there is what a role there gives. A service
+    /// account goes with its key (--key-file, with --from, --account and --reference), as an account there
     Visit(VisitArgs),
     /// Remove a session from this machine (--session, or the one there is). The identity provider
     /// is not told
@@ -385,7 +387,7 @@ fn parse_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<Cli, cla
 fn client(cli: &Cli) -> Result<Client, String> {
     match session::chosen(cli)? {
         Some(session) => {
-            let (mut apis, mut ca) = session.api()?;
+            let (mut apis, mut ca, key) = session.api()?;
             session.say_if_emergency()?;
             if cli.api_given {
                 apis.clone_from(&cli.api);
@@ -393,7 +395,7 @@ fn client(cli: &Cli) -> Result<Client, String> {
             if cli.ca_file.is_some() {
                 ca = ClusterCa::read(&ca_file(cli))?;
             }
-            Client::signed_in((&apis, &cli.platform_api), session, ca)
+            Client::signed_in((&apis, &cli.platform_api), session, key, ca)
         }
         None => Client::new(cli.apis(), &key_file(cli)?, &ca_file(cli)),
     }
@@ -724,7 +726,7 @@ async fn run_plain(cli: &Cli, body: Option<zeroize::Zeroizing<Vec<u8>>>) -> Resu
         }
         Command::Backup(BackupCmd::Save { file }) => backup::save(c, file).await,
         Command::Whoami { organization } => session::whoami(c, organization.as_ref()).await,
-        Command::Visit(a) => session::visit(c, a).await,
+        Command::Visit(a) => session::visit(c, cli, a).await,
         Command::Version
         | Command::Operation(_)
         | Command::Image(_)

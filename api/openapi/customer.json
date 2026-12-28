@@ -294,6 +294,24 @@
         ],
         "type": "object"
       },
+      "ActingService": {
+        "description": "A service account that acts as one of another organization.",
+        "properties": {
+          "account": {
+            "$ref": "#/components/schemas/Name",
+            "description": "Its name there."
+          },
+          "organization": {
+            "$ref": "#/components/schemas/Name",
+            "description": "Its organization."
+          }
+        },
+        "required": [
+          "organization",
+          "account"
+        ],
+        "type": "object"
+      },
       "AgreementState": {
         "description": "Whether the other organization says its half too. Known values: `agreed`, `waiting`. A later release may add others.",
         "type": "string"
@@ -4780,7 +4798,7 @@
         "type": "object"
       },
       "Origin": {
-        "description": "How a role binding was made. Known values: `direct`, `setup`, `setup_code`, `recovery`. A later release may add others.",
+        "description": "How a role binding was made. Known values: `direct`, `setup_code`, `recovery`, `approval`. A later release may add others.",
         "type": "string"
       },
       "OutsideAgreement": {
@@ -5485,6 +5503,14 @@
               }
             ]
           },
+          "request": {
+            "description": "The request whose approval made it, when `origin` is `approval`.",
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "uid": {
             "description": "The binding's id, in paths too. Never used again.",
             "type": "string"
@@ -5838,7 +5864,7 @@
                 "type": "null"
               }
             ],
-            "description": "Where its keys work; everywhere if absent. A change of it needs the account's etag, and an account cannot change its own."
+            "description": "Where its keys work, and a service account of another organization that acts as it; everywhere if absent. A change of it needs the account's etag, and an account cannot change its own."
           }
         },
         "required": [
@@ -5863,7 +5889,7 @@
                 "type": "null"
               }
             ],
-            "description": "Where its keys work; everywhere if absent. A change of it needs the account's etag, and an account cannot change its own."
+            "description": "Where its keys work, and a service account of another organization that acts as it; everywhere if absent. A change of it needs the account's etag, and an account cannot change its own."
           }
         },
         "type": "object"
@@ -5880,7 +5906,7 @@
             "anyOf": [
               {
                 "additionalProperties": false,
-                "description": "Where the keys of a service account work. Elsewhere they are refused as keys that nobody has.",
+                "description": "Where the keys of a service account work. Elsewhere they are refused as keys that nobody has. A service account of another organization that acts as this one works only from there too, and only from where its own account does.",
                 "properties": {
                   "addresses": {
                     "description": "The ranges that the caller's address is in one of, 1 to 16: the address that the API sees, which is a balancer's when one stands before it and puts its own in place.",
@@ -5896,7 +5922,7 @@
                 "type": "null"
               }
             ],
-            "description": "Where its keys work; everywhere if absent. A change of it needs the account's etag, and an account cannot change its own."
+            "description": "Where its keys work, and a service account of another organization that acts as it; everywhere if absent. A change of it needs the account's etag, and an account cannot change its own."
           }
         },
         "type": "object"
@@ -6428,7 +6454,7 @@
         "type": "object"
       },
       "UsableFrom": {
-        "description": "Where the keys of a service account work. Elsewhere they are refused as keys that nobody has.",
+        "description": "Where the keys of a service account work. Elsewhere they are refused as keys that nobody has. A service account of another organization that acts as this one works only from there too, and only from where its own account does.",
         "properties": {
           "addresses": {
             "description": "The ranges that the caller's address is in one of, 1 to 16: the address that the API sees, which is a balancer's when one stands before it and puts its own in place.",
@@ -6445,7 +6471,7 @@
       },
       "UsableFromInput": {
         "additionalProperties": false,
-        "description": "Where the keys of a service account work. Elsewhere they are refused as keys that nobody has.",
+        "description": "Where the keys of a service account work. Elsewhere they are refused as keys that nobody has. A service account of another organization that acts as this one works only from there too, and only from where its own account does.",
         "properties": {
           "addresses": {
             "description": "The ranges that the caller's address is in one of, 1 to 16: the address that the API sees, which is a balancer's when one stands before it and puts its own in place.",
@@ -6914,6 +6940,17 @@
           },
           {
             "properties": {
+              "acting_for": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ActingService"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The service account of another organization that makes the request as this one. Left out when the account itself does, with a key of its own."
+              },
               "kind": {
                 "const": "service_account",
                 "type": "string"
@@ -6923,7 +6960,7 @@
                 "type": "string"
               },
               "source": {
-                "description": "The address that the API sees the caller at: what `usable_from` of the account is compared with.",
+                "description": "The address that the API sees the caller at: what `usable_from` of the account is compared with, and, with `acting_for`, that of the service account named there too.",
                 "format": "ip",
                 "type": [
                   "string",

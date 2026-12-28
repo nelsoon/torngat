@@ -7,9 +7,9 @@ use torngat_api::iam::{
 };
 use torngat_api::identity::Groups;
 use torngat_iam::{
-    Account, ActingFor, BindingRecord, Catalogue, Condition, ConditionBound, Format, FormulaEnv,
-    MAX_CONDITION_LEN, MAX_FORMULA_LEN, NamedTag, NamedValue, Principal as Caller, Provider,
-    StoredBinding, room_for, standing,
+    Account, ActingFor, BindingRecord, Catalogue, Condition, ConditionBound, Format, Formula,
+    FormulaEnv, MAX_CONDITION_LEN, MAX_FORMULA_LEN, NamedTag, NamedValue, Principal as Caller,
+    Provider, StoredBinding, room_for, standing,
 };
 use uuid::Uuid;
 
@@ -28,6 +28,9 @@ const KNOWN: [&str; 4] = [
 
 /// Of a role to a person of another organization. Only ever added to.
 const KNOWN_OUTSIDE: &str = r#"{"v":1,"uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b","node":{"kind":"project","org":"acme","project":"web"},"node_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6c","role":"viewer","principal":{"kind":"user","organization":"partner","organization_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6f","provider":"corp","provider_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6d","id":"ann"},"create_time":"2026-12-26T10:00:00Z","created_by":"laptop","origin":"direct"}"#;
+
+/// Of a role for a time, by the approval of a request. Only ever added to.
+const KNOWN_APPROVAL: &str = r#"{"v":1,"uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b","node":{"kind":"organization","org":"acme"},"node_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6c","role":"admin","principal":{"kind":"user","provider":"corp","provider_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6d","id":"ann"},"create_time":"2026-12-28T10:05:00Z","created_by":"bob","origin":"approval","request":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a72","condition":{"title":"","formula":{"env":"condition/1","text":"request.time < timestamp('2026-12-28T10:35:00Z')","tags":[]}}}"#;
 
 fn read(value: &[u8]) -> Option<BindingRecord> {
     StoredBinding::decode(ID, value).binding
@@ -241,6 +244,7 @@ fn longest(principal: Principal, by: &Caller) -> BindingRecord {
         // The names of a person's organization and provider longest too.
         created_by: by.author() + &long + &long,
         origin: Origin::SetupCode,
+        request: None,
         condition: None,
     }
 }
@@ -318,6 +322,16 @@ fn the_longest_role_binding_of_plain_text_fits_its_record() {
         created_by: by_service.author(),
         ..longest(outside, &by_service)
     };
+    let value = encoded(&record).unwrap();
+    assert_eq!(read(&value), Some(record));
+    // Of an approval, whose request is in the record too.
+    let mut record = longest(to_user(&id), &by_person(&id));
+    record.origin = Origin::Approval;
+    record.request = Some(Uuid::max());
+    record.condition = Some(Condition {
+        title: "t".repeat(64),
+        formula: Formula::until(record.create_time + time::Duration::DAY).unwrap(),
+    });
     let value = encoded(&record).unwrap();
     assert_eq!(read(&value), Some(record));
     let quoted = "\"".repeat(MAX_PRINCIPAL_ID_LEN);
@@ -538,6 +552,89 @@ fn a_role_binding_of_an_unknown_origin_is_neither_read_nor_written() {
     let mut record = read(KNOWN[0].as_bytes()).unwrap();
     record.origin = Origin::Other;
     assert_eq!(encoded(&record), None);
+}
+
+#[test]
+fn an_approval_s_role_binding_known_answer() {
+    let record = read(KNOWN_APPROVAL.as_bytes()).unwrap();
+    assert_eq!(encoded(&record).unwrap(), KNOWN_APPROVAL.as_bytes());
+    assert_eq!(record.origin, Origin::Approval);
+    assert_eq!(
+        record.request,
+        Some(ID[..34].to_owned() + "72").map(|u| u.parse().unwrap())
+    );
+    let end = record.create_time + time::Duration::minutes(30);
+    assert_eq!(record.formula(), Formula::until(end).as_ref());
+    assert_eq!(record.formula().unwrap().end(), Some(end));
+}
+
+/// One that an approval made and that does not end, that names no request, or that is for others than one
+/// person of the organization, is neither read nor written; nor is one with a request that nobody's
+/// approval made.
+#[test]
+fn an_approval_s_role_binding_always_ends() {
+    let known: Value = serde_json::from_str(KNOWN_APPROVAL).unwrap();
+    let refused = |other: Value| {
+        assert_eq!(read(other.to_string().as_bytes()), None, "{other}");
+        // A record that this program could make, but for its form.
+        if let Ok(record) = serde_json::from_value::<BindingRecord>(other) {
+            assert_eq!(encoded(&record), None, "{record:?}");
+        }
+    };
+    for field in ["condition", "request"] {
+        let mut other = known.clone();
+        other.as_object_mut().unwrap().remove(field);
+        refused(other);
+    }
+    let until = |text: &str| json!(format!("request.time < timestamp('{text}')"));
+    let of_other = json!(uid(18));
+    for (at, value) in [
+        ("/origin", json!("direct")),
+        ("/origin", json!("recovery")),
+        ("/request", json!(uid(0))),
+        ("/request", json!(null)),
+        ("/principal/kind", json!("group")),
+        ("/condition/formula/text", json!("true")),
+        ("/condition/formula/text", until("never")),
+        // As it was made, and a second more than the longest time that can be asked for.
+        ("/condition/formula/text", until("2026-12-28T10:05:00Z")),
+        ("/condition/formula/text", until("2026-12-29T10:05:01Z")),
+        (
+            "/condition/formula/text",
+            until("2026-12-28T10:35:00+00:00"),
+        ),
+        (
+            "/condition/formula/text",
+            until("2026-12-28T10:35:00Z') || (true"),
+        ),
+        (
+            "/condition/formula/text",
+            json!("request.time < timestamp('2026-12-28T10:35:00Z') || true"),
+        ),
+        (
+            "/condition/formula/tags",
+            json!([{"key": "env", "key_uid": of_other, "values": []}]),
+        ),
+    ] {
+        let mut other = known.clone();
+        *other.pointer_mut(at).unwrap() = value;
+        refused(other);
+    }
+    let mut longest = known.clone();
+    longest["condition"]["formula"]["text"] = until("2026-12-29T10:05:00Z");
+    assert!(read(longest.to_string().as_bytes()).is_some());
+    let mut guest = known.clone();
+    guest["principal"]["organization"] = json!("partner");
+    guest["principal"]["organization_uid"] = of_other;
+    refused(guest);
+    let mut account = known;
+    account["principal"] = json!({
+        "kind": "service_account",
+        "owner": {"kind": "organization", "org": "acme"},
+        "account": "ci",
+        "account_uid": uid(18),
+    });
+    refused(account);
 }
 
 /// Two give the same when all that a request says is equal: what the server sets of them, the node

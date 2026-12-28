@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use axum::extract::{Path, State};
 use axum::{Extension, Json};
 use serde::{Deserialize, Serialize};
+use torngat_api::iam::Node;
 use torngat_api::tenancy::{
     Organization, OrganizationSpec, OrganizationStatus, validate_organization_name,
 };
@@ -73,7 +74,7 @@ impl CreateRequest {
 async fn repeated(
     st: &AppState,
     key: &Key,
-    of: &Scope,
+    of: &Node,
     asked: &CreateRequest,
 ) -> Result<Option<Json<Organization>>, ApiError> {
     let Some(v) = st.seam.get(key).await? else {
@@ -117,7 +118,7 @@ pub(crate) async fn create_organization_as(
     // Here and not in the route: whatever makes an organization comes through here (#553), but for
     // the platform's own, whose name is reserved (`ensure_platform_organization`).
     validate_organization_name(&n)?;
-    let of = Scope::Organization { org: n.clone() };
+    let of = Node::Organization { org: n.clone() };
     let uid = Uuid::now_v7();
     let status = OrganizationStatus::default();
     let obj: Organization = new_object((Scope::Platform, n.clone(), uid), input, status)?;
@@ -173,7 +174,7 @@ pub async fn list_organizations(
     State(st): State<AppState>,
     q: Params<ListQuery>,
 ) -> Result<Json<ListResponse<Organization>>, ApiError> {
-    let of = |n: &Name| Scope::Organization { org: n.clone() };
+    let of = |n: &Name| Node::Organization { org: n.clone() };
     list_shown(&st, &ORGANIZATIONS, &Scope::Platform, query(q)?, of).await
 }
 
@@ -184,7 +185,7 @@ pub async fn delete_organization(
     Path(org): Path<String>,
     q: Params<DeleteTenancyQuery>,
 ) -> Result<Json<Deleted>, ApiError> {
-    let of = organization(&org)?;
+    let of = Node::from(&organization(&org)?);
     let q = query(q)?;
     let done = in_own_task(async move { delete(&st, &by, &of, q).await }).await;
     done.map(Json)

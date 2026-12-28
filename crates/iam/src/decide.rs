@@ -1153,6 +1153,7 @@ mod tests {
             create_time: OffsetDateTime::UNIX_EPOCH,
             created_by: "laptop".into(),
             origin: Origin::Direct,
+            request: None,
             condition: None,
         };
         let facts = Facts {

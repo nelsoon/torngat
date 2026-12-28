@@ -18,7 +18,7 @@ img=$(realpath "${1:?usage: instances.sh IMAGE}")
 : "${SSH_KEY:?set SSH_KEY to the private key of the image root user}"
 NAME=instances
 . "$(dirname "$0")/api.sh"
-base=/v1/orgs/acme/projects/web/instances
+base=/v1/orgs/system/projects/web/instances
 phase() { # NAME
   local out
   out=$(api GET "$base/$1") || return 1

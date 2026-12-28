@@ -119,6 +119,12 @@ impl Env {
         assert_eq!(o.code, 0, "{args:?}: {}", o.stderr);
         o
     }
+
+    /// Makes the organization `org`, whose emergency account opens: it can record an identity provider.
+    async fn org_with_account(&self, org: &str) {
+        self.ok(&["org", "create", org]).await;
+        testing::open_emergency_account(&self.store, org).await;
+    }
 }
 
 /// Runs the binary in the directory `dir` (its key file `key_file`, HOME under it), set up
@@ -1030,7 +1036,7 @@ async fn a_freeze_s_level_is_changed() {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_identity_provider_is_recorded_changed_and_deleted() {
     let e = Env::new().await;
-    e.ok(&["org", "create", "acme"]).await;
+    e.org_with_account("acme").await;
     let corp = |command: &'static str, rest: &[&'static str]| {
         let mut args = vec!["provider", command, "acme/corp"];
         args.extend_from_slice(rest);
@@ -1189,7 +1195,7 @@ async fn the_cli_takes_the_secret_on_stdin_alone() {
     let seam = state.seam.clone();
     let (chain, key) = (e.api_tls.0.as_bytes(), e.api_tls.1.as_bytes());
     let api = serve_api(state, Listener::Loopback, chain, key).await;
-    e.ok(&["org", "create", "acme"]).await;
+    e.org_with_account("acme").await;
     let issuer = "--issuer=https://idp.example";
     let web = "--web-client-id=w";
     e.ok(&["provider", "create", "acme/corp", issuer, web])
@@ -1328,7 +1334,7 @@ async fn a_provider_of_the_platform_is_recorded_changed_and_deleted() {
 async fn a_new_provider_has_a_client_for_the_web_interface() {
     let e = Env::new().await;
     for org in ["acme", "beta", "gamma", "delta"] {
-        e.ok(&["org", "create", org]).await;
+        e.org_with_account(org).await;
     }
     let spec = |web: &str| json!({"audiences": ["a", web], "web_client_id": web});
     let has = |made: &Value, web: &str| {
@@ -1347,8 +1353,8 @@ async fn a_new_provider_has_a_client_for_the_web_interface() {
         .await;
     has(&o.json(), "w");
     assert!(!o.stderr.contains(twice), "{}", o.stderr);
-    let setup = ["org", "setup", "beta", "--admin=user:corp/ann"];
-    let o = e.ok(&[&setup[..], &given].concat()).await;
+    let recover = ["org", "recover", "beta", "--admin=user:corp/ann"];
+    let o = e.ok(&[&recover[..], &given].concat()).await;
     has(&o.json()["identity_provider"], "w");
 
     let issuer = "--issuer=https://login.microsoftonline.com/5a5a/v2.0";
@@ -1373,52 +1379,46 @@ async fn a_new_provider_has_a_client_for_the_web_interface() {
     e.store.shutdown().await.unwrap();
 }
 
-/// An organization gets its first administrator, and one again when nobody can sign in any more: the
-/// provider that was disabled is enabled only if that is said. The one administrator is warned of.
+/// An organization gets an administrator again when nobody can sign in any more, with a provider of the
+/// request only once its emergency account opens; the provider that was disabled is enabled only if that is
+/// said. The one administrator is warned of.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_organization_is_set_up_and_recovered() {
+async fn an_organization_is_recovered() {
     let e = Env::new().await;
     e.ok(&["org", "create", "acme"]).await;
-    let of = |act: &'static str, admin: &'static str, rest: &[&'static str]| {
-        let args = ["org", act, "acme", "--admin", admin];
+    let of = |admin: &'static str, rest: &[&'static str]| {
+        let args = ["org", "recover", "acme", "--admin", admin];
         [&args[..], rest].concat()
     };
     let new = ["--issuer=https://idp.example", "--client-id=t"];
     for bad in [
-        of("setup", "user:corp/ann", &[]),
-        of("setup", "user:corp/ann", &new[..1]),
-        of("setup", "group:corp/dev", &new),
-        of("recover", "user:corp/ann", &new[1..]),
-        of("recover", "user:corp/ann", &new[..1]),
+        of("group:corp/dev", &new),
+        of("user:corp/ann", &new[1..]),
+        of("user:corp/ann", &new[..1]),
     ] {
         assert_ne!(e.run(&bad).await.code, 0, "{bad:?}");
     }
-    let wrong = of(
-        "setup",
-        "user:corp/ann",
-        &[&new[..], &["--confirm=other"]].concat(),
-    );
-    let o = e.run(&wrong).await;
-    assert_eq!(o.code, 1, "{}", o.stderr);
-    assert!(o.stderr.contains("nothing was done"), "{}", o.stderr);
-    let o = e.run(&of("recover", "user:corp/ann", &[])).await;
+    let o = e.run(&of("user:corp/ann", &[])).await;
     let said = "there is no identity provider corp";
     assert!(o.stderr.contains(said), "{}", o.stderr);
 
-    let setup = of("setup", "user:corp/ann", &new);
-    let o = e.ok(&setup).await;
-    for said in ["https://idp.example", "\"ann\"", "one administrator"] {
+    let with_new = of("user:corp/ann", &new);
+    let o = e.run(&with_new).await;
+    assert_eq!(o.code, 1, "{}", o.stderr);
+    for said in ["no emergency account yet", "org emergency-code acme"] {
         assert!(o.stderr.contains(said), "{said}: {}", o.stderr);
     }
+    testing::open_emergency_account(&e.store, "acme").await;
+    let o = e.ok(&with_new).await;
+    assert!(o.stderr.contains("one administrator"), "{}", o.stderr);
     let made = o.json();
     assert_eq!(made["role_binding"]["spec"]["role"], "admin");
-    assert_eq!(e.ok(&setup).await.json(), made);
-    let o = e.run(&of("setup", "user:corp/bob", &new)).await;
-    assert!(o.stderr.contains("not empty"), "{}", o.stderr);
+    assert_eq!(made["role_binding"]["spec"]["principal"]["id"], "ann");
+    assert_eq!(e.ok(&with_new).await.json(), made);
 
     let o = e.ok(&["provider", "disable", "acme/corp"]).await;
     assert!(o.stderr.contains("no administrator"), "{}", o.stderr);
-    let o = e.run(&of("recover", "user:corp/bob", &[])).await;
+    let o = e.run(&of("user:corp/bob", &[])).await;
     assert_eq!(o.code, 1, "{}", o.stderr);
     assert!(o.stderr.contains("--confirm corp"), "{}", o.stderr);
     // Its keys were thrown away longer ago.
@@ -1428,22 +1428,20 @@ async fn an_organization_is_set_up_and_recovered() {
     record["status"]["keys_time"] = json!("2026-12-01T00:00:00Z");
     let record = record.to_string().into_bytes();
     e.store.put(key, record, Precondition::None).await.unwrap();
-    let o = e
-        .ok(&of("recover", "user:corp/bob", &["--confirm=corp"]))
-        .await;
+    let o = e.ok(&of("user:corp/bob", &["--confirm=corp"])).await;
     let (now, was) = (o.json(), made["identity_provider"].clone());
     assert_eq!(now["identity_provider"]["spec"], was["spec"]);
     assert_eq!(now["role_binding"]["spec"]["principal"]["id"], "bob");
-    // Two now, also when the setup is sent again.
+    // Two now, also when the first is sent again.
     assert!(!o.stderr.contains("warning"), "{}", o.stderr);
-    let o = e.ok(&setup).await;
+    let o = e.ok(&with_new).await;
     assert!(!o.stderr.contains("warning"), "{}", o.stderr);
 
     // A provider that cannot be read: the recovery is sent, and its refusal says what to do.
     let key = Key::new("iam", ["orgs", "acme", "providers", "corp"]).unwrap();
     let damaged = e.store.put(key, b"{".to_vec(), Precondition::None);
     damaged.await.unwrap();
-    let o = e.run(&of("recover", "user:corp/bob", &[])).await;
+    let o = e.run(&of("user:corp/bob", &[])).await;
     assert_eq!(o.code, 1, "{}", o.stderr);
     assert!(o.stderr.contains("delete it first"), "{}", o.stderr);
     e.store.shutdown().await.unwrap();
@@ -1484,12 +1482,18 @@ async fn a_code_for_the_emergency_account_goes_to_a_file() {
     let o = e.run(&recover).await;
     assert_eq!(o.code, 1, "{}", o.stderr);
     assert!(o.stderr.contains("--confirm acme"), "{}", o.stderr);
-    let o = e.run(&[&recover[..], &["--confirm=acme"]].concat()).await;
-    assert!(o.stderr.contains("no emergency account"), "{}", o.stderr);
     assert!(!out.exists(), "no code, no file");
+    // Also where there never was an account.
+    let confirmed = [&recover[..], &["--confirm=acme"]].concat();
+    e.ok(&confirmed).await;
+    let another = std::fs::read_to_string(&out).unwrap();
+    assert!(
+        another.starts_with("torngate1.") && another != code,
+        "{another}"
+    );
+    std::fs::remove_file(&out).unwrap();
 
     // An answer that is lost, or has no code: the recovery may have taken effect. A refusal did not.
-    let confirmed = [&recover[..], &["--confirm=acme"]].concat();
     let mut told = Vec::new();
     for status in [200, 403, 503] {
         let (api, _) = changing_provider(&e, Vec::new(), 9, status).await;
@@ -1530,7 +1534,7 @@ async fn a_passkey_of_the_emergency_account_is_removed_by_its_name() {
 #[tokio::test(flavor = "multi_thread")]
 async fn roles_are_given_and_taken_back() {
     let e = Env::new().await;
-    e.ok(&["org", "create", "acme"]).await;
+    e.org_with_account("acme").await;
     e.ok(&["project", "create", "acme/web"]).await;
     let corp = "acme/corp";
     let idp = "https://idp.example";
@@ -1681,7 +1685,7 @@ async fn an_organization_s_own_roles() {
         assert_eq!(o.code, 1, "{args:?}: {}", o.stdout);
         assert!(o.stderr.contains(why), "{args:?}: {}", o.stderr);
     };
-    e.ok(&["org", "create", "acme"]).await;
+    e.org_with_account("acme").await;
     e.ok(&["project", "create", "acme/web"]).await;
     e.ok(&[
         "provider",
@@ -1924,7 +1928,7 @@ async fn deny_rules_are_made_listed_and_deleted() {
         assert_eq!(o.code, code, "{args}: {}", o.stderr);
         assert!(o.stderr.contains(why), "{args}: {}", o.stderr);
     };
-    ok("org create acme").await;
+    e.org_with_account("acme").await;
     ok("project create acme/prod").await;
     ok("provider create acme/corp --issuer https://idp.example --client-id=t").await;
 

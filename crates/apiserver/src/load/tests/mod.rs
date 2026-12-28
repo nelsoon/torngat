@@ -297,6 +297,11 @@ async fn uid(store: &Store, of: &Scope) -> Uuid {
     read_state(of, &v).unwrap().uid
 }
 
+/// The node of a scope, for a stored record or a body.
+fn node(of: &Scope) -> Node {
+    of.into()
+}
+
 fn grant(id: Uuid, on: &Scope, node_uid: Option<Uuid>, role: &str, who: &str) -> Value {
     let provider = if node_uid.is_some() {
         IDP

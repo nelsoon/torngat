@@ -36,7 +36,7 @@ use clap::{Args, Parser, Subcommand};
 use http::Method;
 use tokio::signal::unix::{SignalKind, signal};
 
-use crate::api::{Api, project_path};
+use crate::api::{Api, needs_a_key, project_path};
 use crate::check::{NodeView, Spread, without_new_set};
 use crate::node::{FakeNode, Flap, FlapKind, Shared};
 use crate::stats::{Phase, Stats};
@@ -71,9 +71,9 @@ struct ApiArgs {
 }
 
 impl ApiArgs {
-    fn client(&self, stats: Arc<Stats>) -> Result<Api, String> {
+    fn client(&self, project_key: Option<&Path>, stats: Arc<Stats>) -> Result<Api, String> {
         let given = (&self.api[..], &self.platform_api[..]);
-        Api::new(given, &self.ca_file, &self.key_file, stats)
+        Api::new(given, &self.ca_file, &self.key_file, project_key, stats)
     }
 }
 
@@ -118,9 +118,12 @@ enum Cmd {
     Api {
         #[command(flatten)]
         api: ApiArgs,
-        /// `org/project`.
+        /// `org/project`: one of the organization `system`, or a customer's with `--project-key-file`.
         #[arg(long)]
         project: String,
+        /// The key file of a service account that has a role on the project, a customer's.
+        #[arg(long)]
+        project_key_file: Option<PathBuf>,
         #[arg(long, default_value_t = 32)]
         concurrency: usize,
         /// Where the timings go (JSON), besides standard output.
@@ -135,7 +138,8 @@ enum Cmd {
 
 #[derive(Subcommand, Clone)]
 enum ApiOp {
-    /// Create `<prefix><n>` for n in `from..from+count`, and the project first if there is none.
+    /// Create `<prefix><n>` for n in `from..from+count`, and a project of `system` first if there
+    /// is none.
     Create {
         #[arg(long)]
         prefix: String,
@@ -173,9 +177,13 @@ struct RunArgs {
     ca_file: Option<PathBuf>,
     #[arg(long)]
     key_file: Option<PathBuf>,
-    /// `org/project` whose instances are checked.
+    /// `org/project` whose instances are checked: one of the organization `system`, or a customer's
+    /// with `--project-key-file`.
     #[arg(long)]
     project: Option<String>,
+    /// The key file of a service account that may read the project, a customer's.
+    #[arg(long, requires = "project")]
+    project_key_file: Option<PathBuf>,
     /// How long the sets may take to match the API at the end of a phase.
     #[arg(long, default_value_t = 60)]
     settle_secs: u64,
@@ -258,10 +266,11 @@ async fn main_async(cli: Cli) -> Res<()> {
         Cmd::Api {
             api,
             project,
+            project_key_file,
             concurrency,
             out,
             op,
-        } => api_op(api, project, concurrency, out, op).await,
+        } => api_op(api, (project, project_key_file), concurrency, out, op).await,
         Cmd::Merge { files } => merge(&files),
     }
 }
@@ -307,7 +316,7 @@ where
 async fn provision(args: ApiArgs, nodes: Nodes, join: String, concurrency: usize) -> Res<()> {
     let stats = Arc::new(Stats::default());
     stats.rotate("provision");
-    let api = args.client(stats.clone())?;
+    let api = args.client(None, stats.clone())?;
     std::fs::create_dir_all(&nodes.dir)?;
     let dir = nodes.dir.clone();
     let todo: Vec<String> = nodes
@@ -391,12 +400,16 @@ fn not_after(pem: &[u8]) -> Option<time::OffsetDateTime> {
 }
 
 async fn run(args: RunArgs) -> Res<()> {
+    let project_key = args.project_key_file.as_deref();
+    if let Some(project) = &args.project {
+        needs_a_key(project, project_key)?;
+    }
     let stats = Arc::new(Stats::default());
     stats.rotate("start");
     let api = match (&args.api[..], &args.ca_file, &args.key_file) {
         ([_, ..], Some(c), Some(t)) => {
             let given = (&args.api[..], &args.platform_api[..]);
-            Some(Api::new(given, c, t, stats.clone())?)
+            Some(Api::new(given, c, t, project_key, stats.clone())?)
         }
         _ => None,
     };
@@ -821,16 +834,17 @@ fn report(phase: &Phase, out: &Path) -> Res<()> {
 
 async fn api_op(
     args: ApiArgs,
-    project: String,
+    (project, project_key): (String, Option<PathBuf>),
     concurrency: usize,
     out: Option<PathBuf>,
     op: ApiOp,
 ) -> Res<()> {
     let stats = Arc::new(Stats::default());
     stats.rotate("api");
-    let api = args.client(stats.clone())?;
+    needs_a_key(&project, project_key.as_deref())?;
+    let api = args.client(project_key.as_deref(), stats.clone())?;
     let base = project_path(&project);
-    if matches!(op, ApiOp::Create { .. }) {
+    if matches!(op, ApiOp::Create { .. }) && project_key.is_none() {
         api.make_project(&project).await?;
     }
     let started = Instant::now();
@@ -1191,6 +1205,29 @@ mod tests {
         assert_eq!(Target::File(f.clone()).pid().unwrap(), 1234);
         std::fs::remove_file(&f).unwrap();
         assert!(Target::File(f).pid().is_err());
+    }
+
+    /// A customer's project without a key of theirs is refused before anything is read or a node
+    /// starts, not at the first check that asks the API.
+    #[tokio::test]
+    async fn a_run_on_a_customer_s_project_needs_a_key_at_its_start() {
+        let of = |project: &str| {
+            let line = format!(
+                "x run --prefix p --count 1 --dir /nonexistent --control c --out o --phase-file f \
+                 --project {project}"
+            );
+            match Cli::try_parse_from(line.split_whitespace()).unwrap().cmd {
+                Cmd::Run(args) => args,
+                _ => unreachable!("the command is `run`"),
+            }
+        };
+        let refused = run(of("acme/load")).await.unwrap_err().to_string();
+        assert!(refused.contains("--project-key-file"), "{refused}");
+        // With a key, and for a project of the platform's, the run goes on to its nodes' files.
+        for project in ["acme/load --project-key-file app.pem", "system/load"] {
+            let past = run(of(project)).await.unwrap_err();
+            assert!(past.is::<std::io::Error>(), "{project}: {past}");
+        }
     }
 
     /// The process id on the command line is one of 2 or more that fits `pid_t`: a larger value

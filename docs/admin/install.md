@@ -78,8 +78,8 @@ Put them on a management network.
 On the controller, `torngatd` serves the API with TLS only, in two parts. There is no plain HTTP. What is in an
 organization (`/v1/orgs/...`: projects, instances, volumes, networks, images) is the **customers' API**. What runs the
 platform (`/v1/platform/...`: nodes, members, settings, administrator keys, join tokens, pools, volume types, organizations,
-backups) is the **operators' API**. Each has its own two listeners, and the customers' API a third [for browsers](#browsers)
-if you want a web interface. Each answers `404` to the paths of the other; both take `/v1/version`.
+backups) is the **operators' API**. Each has its own two listeners, and the customers' API a third [for browsers](#browsers),
+which organizations need before they can record an identity provider. Each answers `404` to the paths of the other; both take `/v1/version`.
 
 | | Customers' API | Operators' API |
 |---|---|---|
@@ -140,7 +140,9 @@ systemctl try-restart torngat-controller-tenant
 
 #### Browsers
 
-The web interface is in the release and does nothing until you give it its names. **What it does today**: people sign in there
+The web interface is in the release and opens no port until you give it its names. **Write them before your first customer**: an
+organization records an identity provider only once its [emergency account](organizations.md#its-emergency-account) opens, and the
+passkey of that account is made on these pages and nowhere else. **What it does today**: people sign in there
 with their company account, once their organization's administrator [set it up](identity-providers.md#for-the-web-interface); an
 organization's [emergency account](organizations.md#its-emergency-account) gets its passkeys there and signs in; and whoever is signed in
 sees who they are and until when. Nothing can be changed there yet: that is the [command-line client](cli.md)'s. It needs three names of your own domain and certificates that browsers trust:

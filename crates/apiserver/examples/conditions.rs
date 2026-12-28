@@ -55,15 +55,19 @@ impl Api {
             .extension(testing::proved(Some(by)))
             .extension(Listener::Network)
             .body(Body::from(body.to_string()))?;
-        // As customers' requests come from the network, where a service account's key is known. No token
-        // is sent, so no provider is asked for its keys.
-        let app = customers_router(self.st.clone(), ProviderKeys::new());
+        let app = if by == testing::admin_key().1 {
+            testing::router_of(Side::Tenant, self.st.clone())
+        } else {
+            // As customers' requests come from the network, where a service account's key is known. No
+            // token is sent, so no provider is asked for its keys.
+            customers_router(self.st.clone(), ProviderKeys::new())
+        };
         let (head, body) = app.oneshot(request).await?.into_parts();
         let body = to_bytes(body, usize::MAX).await?;
         Ok((head.status.as_u16(), serde_json::from_slice(&body)?))
     }
 
-    /// Made by the administrator's key.
+    /// Made by the administrator's key, which only a test's router takes in a customer's organization.
     async fn made(&self, uri: &str, body: Value) -> Result<Value, Failure> {
         let by = testing::admin_key().1;
         match self.send(by, "POST", uri, &body).await? {

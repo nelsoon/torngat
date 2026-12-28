@@ -823,6 +823,7 @@ impl Grant {
             create_time: OffsetDateTime::UNIX_EPOCH,
             created_by: "laptop".to_owned(),
             origin: Origin::Direct,
+            request: None,
             condition: (self.when != When::Always).then(|| condition(&format!("grant {id}"))),
         });
         match self.gives {

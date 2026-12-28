@@ -7,6 +7,7 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
+use torngat_api::iam::Node;
 use torngat_api::tenancy::{
     Organization, OrganizationSpec, OrganizationStatus, SYSTEM_ORGANIZATION, State as Life,
 };
@@ -45,7 +46,7 @@ pub enum PlatformOrganization {
 /// never given again.
 pub async fn ensure_platform_organization(kv: &impl Kv) -> Result<PlatformOrganization, ApiError> {
     let org = Name::new(SYSTEM_ORGANIZATION).map_err(|e| ApiError::Internal(e.to_string()))?;
-    let of = Scope::Organization { org: org.clone() };
+    let of = Node::Organization { org: org.clone() };
     let (key, skey) = (record_key(&of)?, state_key(&of)?);
     if kv.get(&skey).await?.is_none() {
         let input = Input {
@@ -264,7 +265,7 @@ mod tests {
         let st = crate::testing::state(&store, dir.path());
         let by = crate::auth::proof::let_in(&st, &Scope::Platform).await;
         let by = by.unwrap().finishing();
-        let ended = crate::tenancy::delete::end(&st, &by, &of(), uid, marked).await;
+        let ended = crate::tenancy::delete::end(&st, &by, &(&of()).into(), uid, marked).await;
         let failed = matches!(ended, Ok(Err(OpError::Conflict(_))));
         assert!(failed, "the old delete ended it");
         assert_eq!(stored().await, whole);

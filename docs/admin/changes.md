@@ -233,18 +233,12 @@ What else changes:
   in or hold back is answered `503`. All others go on.
 - The operators' API takes no condition: `400`.
 
-## An organization gets its first administrator in one step
+## An organization that nobody administers gets an administrator
 
-- `torngat org setup` (`POST /v1/platform/organizations/{org}:setup`) records the first identity provider of an empty
-  organization and makes one person of it `admin`: see [its first administrator](organizations.md#its-first-administrator).
-- `torngat org recover` (`:recover`) does it for an organization that nobody administers any more. It takes an administrator's
-  key and writes a warning with `event=operator_recovery` in the log: a good line to be alerted on.
+- `torngat org recover` (`POST /v1/platform/organizations/{org}:recover`) makes one person `admin` of an organization that nobody
+  administers any more: see [when nobody administers it](organizations.md#when-nobody-administers-it-any-more). It takes an
+  administrator's key and writes a warning with `event=operator_recovery` in the log: a good line to be alerted on.
 - `torngat provider disable` warns when the organization has no administrator left, or one.
-- **An organization with a service account is not empty any more**, nor is one with an agreement about
-  [people of other organizations](../user/other-organizations.md). `torngat org setup` refuses it: delete them first, or use
-  `torngat org recover`. The first code of an emergency account is refused too, and there only the delete helps. A code
-  that you handed out before stops working when one of them was made since: look at the organization
-  (`torngat service-account list --org ORG`) before somebody uses it.
 
 ## Two organizations can agree on their people
 
@@ -272,7 +266,11 @@ What else changes:
   [trust another organization's](../user/service-accounts.md#trust-another-organizations-service-account).
 - The program then asks for a session there with its key (`POST /v1/orgs/{org}/visits`, with `act_as`), and uses
   the session with the key: see [use it in your program](../user/service-accounts.md#use-it-in-your-program). It lasts an hour. What it
-  does there is recorded as done by the account there, for that service account.
+  does there is recorded as done by the account there, for that service account. `whoami` there says so too, in `acting_for`.
+- The addresses set on an account (`usable_from`) hold a service of another organization that acts as it too: it works only from
+  addresses that both accounts have. Whoever sets them adds that service's.
+- `torngat --key-file FILE visit ORG --from --account --reference` does it from the command line, and keeps the session as `torngat visit`
+  of a person does.
 - A request that comes with a key and with the token of a visit is now judged by both. Before, the token was ignored. A client that
   sends such a token beside a key by mistake is refused (`401`).
 - `admin` has the new permissions `iam.serviceAccounts.allowOutside`, `iam.serviceAccounts.trust` and `iam.serviceAccounts.deleteTrust`.
@@ -282,16 +280,24 @@ What else changes:
   shows it as `unreadable`, and can neither disable it nor remove a key of it, though its keys go on working. Do not delete it for
   that: on an updated controller it is whole again.
 
-## An organization can have an emergency account
+## An organization begins with its emergency account
 
+- **No identity provider is recorded in an organization before its emergency account opens**: `torngat provider create` and
+  `torngat org recover --issuer` are refused (`400`) until then, and say what to do. A program that makes organizations and their
+  providers makes the code first, and waits until the customer used it: see [its first administrator](organizations.md#its-first-administrator).
+- **Write the names of the web interface before your first customer** ([Browsers](install.md#browsers)): the passkey of the
+  account is made on its pages and nowhere else, so without them no organization can record an identity provider.
 - `torngat org emergency-code` makes the code with which somebody of an empty organization enrols a passkey, and
   `torngat org emergency` shows the account to the organization's own people. `torngat org emergency-status`, new, tells the
   platform's operator whether it opens, by how many passkeys and since when, and whether a code waits. It is for `platform.admin`
   (permission `platform.organizations.getEmergencyAccount`), not `platform.viewer`.
   See [its emergency account](organizations.md#its-emergency-account). The pages
   where a code is used are in the web interface (next).
+- **The first code is for an empty organization**: one with a provider, a role, a project, a service account or an agreement about
+  [people of other organizations](../user/other-organizations.md) is not. A code that you handed out before does not work
+  while one of these is there.
 - With `--recover` it ends every passkey of the account at once, takes an administrator's key, and writes a warning with
-  `event=operator_recovery` in the log.
+  `event=operator_recovery` in the log. It also makes the account for an organization that is in use and has none.
 - `torngat login --emergency --organization ORG --sign-in URL` signs the command-line client in with a passkey of the account, for an hour, with
   everything that `admin` can do ([how](../user/sign-in.md#the-emergency-account)). It needs the web interface, and a controller and pages of
   this version. The session's file is beside the person's own. Without `--session`, commands use the person's.

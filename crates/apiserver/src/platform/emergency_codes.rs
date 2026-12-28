@@ -10,7 +10,8 @@
 //!
 //! A first code is a role's (`platform.admin`), so it is only for an organization in which there is
 //! nothing, not frozen, both asked again when it is used. A recovery is the administrator's key's alone,
-//! and goes through a freeze.
+//! and goes through a freeze. It is also how an organization that is in use and has no account gets one:
+//! its code does not ask for an empty organization.
 
 use axum::Extension;
 use axum::extract::State;
@@ -107,7 +108,6 @@ async fn make(
                 CodeRecord::first(uid, lasts, now())
             }
             CodeKind::Recovery => {
-                refuse_without_account(&of, newest.as_ref(), &account)?;
                 CodeRecord::recovery(uid, newest.as_ref(), &account, lasts, now())
             }
         };
@@ -149,23 +149,5 @@ fn said(kind: CodeKind) -> &'static str {
     match kind {
         CodeKind::First => "given a first code",
         CodeKind::Recovery => "blocked, until its new code is used",
-    }
-}
-
-/// Refuses to recover what there never was: an organization that has something, and no emergency account,
-/// gets none.
-fn refuse_without_account(
-    of: &Scope,
-    newest: Option<&CodeRecord>,
-    account: &Found,
-) -> Result<(), ApiError> {
-    let was_one = newest.is_some_and(|c| c.kind() == CodeKind::Recovery);
-    match account {
-        Found::Nothing if !was_one => Err(ApiError::FailedPrecondition(format!(
-            "{} has no emergency account to recover: {FIRST} makes the code for one, in an \
-             organization that is empty",
-            path(of)
-        ))),
-        _ => Ok(()),
     }
 }

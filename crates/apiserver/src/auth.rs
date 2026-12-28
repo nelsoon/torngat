@@ -30,7 +30,7 @@ use axum::extract::{MatchedPath, Path, Query, Request, State};
 use axum::http::{Extensions, HeaderValue, Method, StatusCode, Uri, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use torngat_api::iam::{AccountOwner, RoleName, RoleOwner};
+use torngat_api::iam::{AccountOwner, Node, RoleName, RoleOwner};
 use torngat_api::tenancy::State as Life;
 use torngat_api::{Name, Scope};
 use torngat_iam::{
@@ -52,7 +52,7 @@ use crate::places::Held;
 use crate::role_bindings::role_as;
 use crate::routes::{self, Access, Place, ScopeFrom, Side};
 use crate::sending::Answers;
-use crate::tenancy::path;
+use crate::tenancy::{path, scope_of};
 use crate::tokens::{self, Presented, SignIn, SignedInBy, Vouched};
 use crate::web::take_cookies;
 use crate::{ApiError, AppState, Gate, Listener, body_time, places, query};
@@ -1107,18 +1107,18 @@ async fn authenticate(
 /// What a request asks a permission on.
 #[derive(Debug, Clone, PartialEq)]
 enum On {
-    Node(Scope),
+    Node(Node),
     /// The same, by a method that a freeze does not refuse though it does refuse its permission
     /// ([`routes::Needs::past_a_freeze`]).
-    PastAFreeze(Scope),
+    PastAFreeze(Node),
     /// The same, by the stop of an identity provider of the organization: nor does another one's record
     /// that cannot be read refuse it ([`routes::Needs::stops_a_provider`]).
-    Stop(Scope),
+    Stop(Node),
     /// The same, on a route for whoever belongs there that is for guests too ([`is_for_guests`]).
-    WithGuests(Scope),
+    WithGuests(Node),
     /// A node that the operators' side serves, asked of the customers' (#553): answered as one that
     /// is not there, and nothing of it is read. An administrator's key alone is told where it is.
-    Elsewhere(Scope),
+    Elsewhere(Node),
 }
 
 impl On {
@@ -1126,11 +1126,11 @@ impl On {
     fn new(scope: torngat_iam::Scope<'_>) -> Result<Self, ApiError> {
         use torngat_iam::Scope as InPath;
         Ok(Self::Node(match scope {
-            InPath::Platform => Scope::Platform,
-            InPath::Organization { org } => Scope::Organization {
+            InPath::Platform => Node::Platform {},
+            InPath::Organization { org } => Node::Organization {
                 org: name("organization", org)?,
             },
-            InPath::Project { org, project } => project_scope(org, project)?,
+            InPath::Project { org, project } => (&project_scope(org, project)?).into(),
             InPath::Folder { .. } => {
                 return Err(ApiError::Internal("no route is on a folder yet".into()));
             }
@@ -1139,11 +1139,9 @@ impl On {
 
     /// The same, as a request to the side `only` asks it ([`On::Elsewhere`]).
     fn asked_of(self, only: Option<Side>) -> Self {
-        let elsewhere = |of: &Scope| match of {
-            Scope::Organization { org } | Scope::Project { org, .. } => {
-                only == Some(Side::Tenant) && Side::of_organization(org.as_str()) != Side::Tenant
-            }
-            Scope::Platform => false,
+        let elsewhere = |of: &Node| {
+            only == Some(Side::Tenant)
+                && (of.org()).is_some_and(|org| Side::of_organization(org.as_str()) != Side::Tenant)
         };
         match self {
             Self::Node(of) | Self::PastAFreeze(of) | Self::Stop(of) | Self::WithGuests(of)
@@ -1163,9 +1161,13 @@ impl On {
         | Self::WithGuests(of)
         | Self::Elsewhere(of)) = self;
         match of {
-            Scope::Platform => InPath::Platform,
-            Scope::Organization { org } => InPath::Organization { org: org.as_str() },
-            Scope::Project { org, project } => InPath::Project {
+            Node::Platform {} => InPath::Platform,
+            Node::Organization { org } => InPath::Organization { org: org.as_str() },
+            Node::Folder { org, folder } => InPath::Folder {
+                org: org.as_str(),
+                folder: folder.as_str(),
+            },
+            Node::Project { org, project } => InPath::Project {
                 org: org.as_str(),
                 project: project.as_str(),
             },
@@ -1304,7 +1306,8 @@ async fn permit(
             let caller = decided.caller.clone();
             if is_visit {
                 let source = req.extensions().get::<Limited>().map(|l| l.source);
-                let visit = Visit::new(gate, again, on, decided, source)?;
+                let address = req.extensions().get::<Peer>().map(|peer| peer.0);
+                let visit = Visit::new(gate, again, on, decided, (source, address))?;
                 req.extensions_mut().insert(visit);
                 return Ok((caller, None));
             }
@@ -1750,12 +1753,17 @@ impl Authorized {
     /// The organization or project in the request's path, to list what is in it: `NOT_FOUND` when
     /// there is none. Not asked for one object, nor for a delete: what a project that is gone left
     /// behind can still be read and deleted by its name.
-    pub(crate) fn there(&self) -> Result<&Scope, ApiError> {
+    pub(crate) fn there(&self) -> Result<&Node, ApiError> {
         let of = &self.node()?.of;
         match self.uid()? {
             Some(_) => Ok(of),
             None => Err(ApiError::NotFound(path(of))),
         }
+    }
+
+    /// The same, as the scope of the resources in it.
+    pub(crate) fn scope_there(&self) -> Result<Scope, ApiError> {
+        scope_of(self.there()?)
     }
 
     /// The uid of the organization or project in the request's path, also while it is being deleted;
@@ -3327,9 +3335,9 @@ mod tests {
             for org in ["acme", "other"] {
                 crate::testing::write_project(&e.store, org, "web").await;
             }
-            let key = crate::tenancy::state_key(&acme()).unwrap();
+            let key = crate::tenancy::state_key(acme()).unwrap();
             let state = e.store.get(&key).await.unwrap().unwrap();
-            let state = crate::tenancy::read_state(&acme(), &state).unwrap();
+            let state = crate::tenancy::read_state(acme(), &state).unwrap();
             let idp = crate::handlers::store_key("iam", &["orgs", "acme", "providers", "idp"]);
             let idp = idp.unwrap();
             let put = async |value: Vec<u8>| {
@@ -3364,7 +3372,7 @@ mod tests {
                     session: None,
                     key_ends: None,
                 };
-                let on = On::Node(Scope::Organization {
+                let on = On::Node(Node::Organization {
                     org: torngat_api::Name::new(org).unwrap(),
                 });
                 let again = || std::future::ready(Err(ApiError::KeyUnchecked));
@@ -3433,7 +3441,7 @@ mod tests {
                     session: None,
                     key_ends: None,
                 };
-                let on = On::Node(Scope::Organization {
+                let on = On::Node(Node::Organization {
                     org: torngat_api::Name::new(org).unwrap(),
                 });
                 let again = || std::future::ready(Err(ApiError::KeyUnchecked));
@@ -3529,8 +3537,8 @@ mod tests {
             e.store.shutdown().await.unwrap();
         }
 
-        fn acme() -> Scope {
-            Scope::Organization {
+        fn acme() -> Node {
+            Node::Organization {
                 org: torngat_api::Name::new("acme").unwrap(),
             }
         }
@@ -3542,7 +3550,7 @@ mod tests {
         async fn a_caller_checked_against_another_state_is_checked_again() {
             let e = env().await;
             crate::testing::write_project(&e.store, "acme", "web").await;
-            let key = crate::tenancy::state_key(&acme()).unwrap();
+            let key = crate::tenancy::state_key(acme()).unwrap();
             let now = e.store.get(&key).await.unwrap().unwrap().revision;
             let at = |revision| {
                 Some(Stamp {
@@ -3619,16 +3627,16 @@ mod tests {
             let e = env().await;
             crate::testing::write_project(&e.store, "acme", "web").await;
             let first = of_acme(&e, None).await.unwrap();
-            let web = Scope::Project {
+            let web = Node::Project {
                 org: torngat_api::Name::new("acme").unwrap(),
                 project: torngat_api::Name::new("web").unwrap(),
             };
-            let ask = async |on: &Scope| {
+            let ask = async |on: &Node| {
                 let update = Permission::TenancyProjectsUpdate;
                 first.also(update, on).await
             };
             assert!(ask(&web).await.is_ok());
-            let key = crate::tenancy::state_key(&acme()).unwrap();
+            let key = crate::tenancy::state_key(acme()).unwrap();
             let v = e.store.get(&key).await.unwrap().unwrap().value;
             let put = e.store.put(key, v, torngat_store::Precondition::None);
             put.await.unwrap();
@@ -3639,7 +3647,7 @@ mod tests {
                     "{told:?}"
                 );
             }
-            assert!(ask(&Scope::Platform).await.is_ok(), "nothing both read");
+            assert!(ask(&Node::Platform {}).await.is_ok(), "nothing both read");
             e.store.shutdown().await.unwrap();
         }
 
@@ -3654,7 +3662,7 @@ mod tests {
                 uid: uuid::Uuid::now_v7(),
                 state: Life::Gone(time::OffsetDateTime::UNIX_EPOCH),
             };
-            let key = crate::tenancy::state_key(&acme()).unwrap();
+            let key = crate::tenancy::state_key(acme()).unwrap();
             let put = torngat_store::Precondition::None;
             let put = e.store.put(key, gone.encode().unwrap(), put);
             put.await.unwrap();

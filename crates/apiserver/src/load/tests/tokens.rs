@@ -1230,6 +1230,7 @@ async fn who_stops_their_own_provider_is_asked_first() {
     s.e.grant(&org(), "admin", "ada").await;
     let make = json!({"spec": {"issuer": "https://corp.example", "audiences": ["torngat"]}});
     let new = format!("{ALL}?identity_provider_id=corp");
+    testing::open_emergency_account(&s.e.store, "acme").await;
     s.e.done("POST", &new, make).await;
     let ada = s.signed("ada").await;
     let stop = async |provider: &str, body: Value| {

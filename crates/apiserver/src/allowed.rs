@@ -15,13 +15,14 @@
 //! What is said of the name of an organization that is not there is taken as of any other.
 
 use axum::extract::{Extension, Path, State};
+use torngat_api::iam::Node;
 use torngat_api::outside::{
     AccountReference, AllowOutsideRequest, AllowedOutside, MAX_ACCOUNTS_LET_OUT,
     NewReferenceRequest,
 };
 use torngat_api::tenancy::StateKey;
 use torngat_api::view::Empty;
-use torngat_api::{Etag, Name, Scope};
+use torngat_api::{Etag, Name};
 use torngat_iam::{Format, StoredAllowed};
 use torngat_store::{Condition, Key, MAX_OPERATIONS, Operation, Prefix, Versioned};
 use uuid::Uuid;
@@ -431,7 +432,7 @@ pub(crate) async fn end_most(
 /// that, or the state key of its organization `of`, is not as it was read.
 async fn end_some(
     by: &Authorized,
-    of: &Scope,
+    of: &Node,
     read: (StateKey, u64),
     is: &Condition,
     object: &str,
