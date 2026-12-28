@@ -522,7 +522,7 @@ struct Item {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use crate::fake::{ApiFake, Pki, api, api_of};
+    use crate::fake::{ApiFake, Pki, api, api_of, closed};
 
     /// The CA and admin key files of `pki`, and a client of the customers' API at `addrs`, with its
     /// stats: nothing of these tests is the operators'.
@@ -579,11 +579,7 @@ mod tests {
     #[tokio::test]
     async fn a_call_moves_to_the_next_address_and_is_timed_apart() {
         let pki = Pki::new();
-        // Nothing listens there.
-        let closed = {
-            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            l.local_addr().unwrap()
-        };
+        let (closed, _kept) = closed();
         let (follower, redirected) = api(&pki, ApiFake::Redirect).await;
         let (leader, served) = api(&pki, ApiFake::Serve).await;
         let (api, stats) = client(&pki, &[closed, follower, leader]);
