@@ -4455,6 +4455,9 @@ const READS_THE_SYSTEM_ORGANIZATION_S_NAME: &[(&str, &str)] = &[
     ("crates/cli/src/login.rs", "refuse_the_platform_s"),
     ("crates/controller/src/local_channel.rs", "keeper"),
     ("crates/iam/src/decide.rs", "outside_of"),
+    // The load tool, which is in no release: where it asks, and with whose key.
+    ("crates/loadtest/src/api.rs", "needs_a_key"),
+    ("crates/loadtest/src/api.rs", "side"),
     (
         "crates/seam/src/operations/volume.rs",
         "is_a_platform_volume_s",
@@ -4603,6 +4606,7 @@ fn only_these_places_read_the_platform_organization_s_name() {
             ("crates/apiserver/src/tenancy/delete.rs", 1),
             ("crates/apiserver/src/tenancy/platform.rs", 1),
             ("crates/iam/src/decide.rs", 1),
+            ("crates/loadtest/src/api.rs", 1),
             ("crates/seam/src/operations/volume.rs", 1),
             ("crates/seam/src/project_key.rs", 2),
         ]

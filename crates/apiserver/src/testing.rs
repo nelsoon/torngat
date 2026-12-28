@@ -198,6 +198,12 @@ pub async fn open_emergency_account(store: &Store, org: &str) {
 /// A security key in software that holds a passkey of an emergency account.
 pub struct SecurityKey(torngat_accounts::testing::Device);
 
+impl std::fmt::Debug for SecurityKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SecurityKey(..)")
+    }
+}
+
 /// What a security key is asked, from the API's answer `v`.
 fn asked_of_a_key(v: &Value) -> torngat_accounts::Asked {
     torngat_accounts::Asked {

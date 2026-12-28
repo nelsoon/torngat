@@ -500,17 +500,20 @@ impl Node {
     /// Makes the organization `acme`, if it is not there, and its project `web` as a customer does:
     /// with the operator's code a passkey is made on the sign-in's page, the emergency account signs in
     /// with it, and makes a service account with the role `admin`, whose key does the rest
-    /// ([`Node::exchange`]). `trusted`: of [`Node::open_to_browsers`], before the program started.
-    fn gets_a_customer(&self, trusted: &[u8]) {
+    /// ([`Node::exchange`]). `trusted`: of [`Node::open_to_browsers`], before the program started. The
+    /// headers of the account's session, for what no service account may do.
+    fn gets_a_customer(&self, trusted: &[u8]) -> String {
         use serde_json::json;
         // Asked again while a controller that has just begun to lead is not ready.
         let end = Instant::now() + Duration::from_secs(60);
         let until_ready = |ask: &dyn Fn() -> Option<Vec<u8>>, what: &str| loop {
-            match ask().map(|got| (answer(&got), got)) {
-                Some(((200 | 201 | 409, v), got)) => return (v, got),
-                Some(((503, _), _)) | None if Instant::now() < end => {}
-                refused => panic!("{what}: {:?}", refused.map(|(told, _)| told)),
+            let got = ask();
+            let told = got.as_deref().map(answer);
+            if let (Some(got), Some((200 | 201 | 409, v))) = (got, told.clone()) {
+                return (v, got);
             }
+            let not_ready = told.as_ref().is_none_or(|(status, _)| *status == 503);
+            assert!(not_ready && Instant::now() < end, "{what}: {told:?}");
             std::thread::sleep(Duration::from_millis(100));
         };
         let operator = |uri: &str| {
@@ -551,6 +554,7 @@ impl Node {
         made("/roleBindings", admin);
         self.customer.set(key.to_string()).unwrap();
         made("/projects?project_id=web", json!({"spec": {}}));
+        of
     }
 
     /// Waits up to a minute until the node's record says `what`.
@@ -866,17 +870,17 @@ fn a_person_and_a_service_account_are_served_by_the_customers_program() {
         "audiences": ["torngat"], "web_client_id": "torngat", "ca": idp.ca()}});
     let (status, v) = n.call("POST", idp_s, Some(provider.clone()));
     assert_eq!(status, 400, "before its emergency account: {v}");
-    n.gets_a_customer(&of_browsers);
+    let emergency = n.gets_a_customer(&of_browsers);
     done(idp_s, provider);
     done(
         "/v1/orgs/acme/serviceAccounts?service_account_id=app",
         json!({}),
     );
     let (app, fingerprint) = torngat_pki::admin::new_admin_key("app").unwrap();
-    done(
-        "/v1/orgs/acme/serviceAccounts/app/keys",
-        json!({"name": "ci", "fingerprint": fingerprint.to_string()}),
-    );
+    let first = json!({"name": "ci", "fingerprint": fingerprint.to_string()}).to_string();
+    let keys = "POST /v1/orgs/acme/serviceAccounts/app/keys";
+    let told = page(browsers, keys, &emergency, &first);
+    assert!(told.starts_with("HTTP/1.1 200 "), "{told}");
 
     let ask = |listener: (&String, &'static str), who: (Option<&str>, &str), what: (&str, &str)| {
         let ((addr, name), (key, bearer), (method, uri)) = (listener, who, what);
