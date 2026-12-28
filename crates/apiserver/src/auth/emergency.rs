@@ -343,7 +343,7 @@ impl Stranger {
         &self.gate
     }
 
-    pub(super) fn sign_in(&self) -> &SignIn {
+    pub(super) fn tokens(&self) -> &SignIn {
         &self.by
     }
 

@@ -21,7 +21,7 @@ pub const AT_ONCE: usize = 8;
 pub(crate) const MAX_BODY: usize = 4 << 10;
 
 /// A session at `org` for whoever the provider says that the code is of.
-pub(super) async fn sign_in(
+pub(super) async fn session_by(
     by: Stranger,
     org: Name,
     client: Name,
@@ -34,12 +34,12 @@ pub(super) async fn sign_in(
                 .into(),
         ));
     }
-    let tokens = by.sign_in();
+    let tokens = by.tokens();
     let known = tokens.finishing(&by.gate().state.seam, &org, &sent.provider);
     let known = known.await?;
     let place = Arc::new(tokens.exchanges().codes.take(&org)?);
     let made = tokio::spawn(async move {
-        let (gate, tokens) = (by.gate(), by.sign_in());
+        let (gate, tokens) = (by.gate(), by.tokens());
         let found = tokens.by_code(&gate.state.seam, &org, known, &sent, place.clone());
         let (token, checked) = found.await?;
         let exchange = Exchange {

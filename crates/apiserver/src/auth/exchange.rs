@@ -1157,7 +1157,7 @@ pub(crate) async fn create_session(
                     "a code comes from a browser, and without a token".into(),
                 ));
             };
-            code::sign_in(by, org, client, sent).await
+            code::session_by(by, org, client, sent).await
         }
     }
 }
