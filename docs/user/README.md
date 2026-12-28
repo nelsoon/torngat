@@ -4,6 +4,8 @@ Pre-alpha: there is an API and a [command-line client](../admin/cli.md). The web
 [emergency account](sign-in.md#the-emergency-account) yet. A
 person [signs in](sign-in.md), and a program uses the key of a service account. Instances can be given networks: private networks (with NAT) and provider networks, which nodes connect.
 
+To write a program or a script, read the [rules that hold for the whole API](api.md) too.
+
 The API is at the address your administrator gives you (port 8443 by default), over HTTPS only, with a certificate from the cluster's own
 certificate authority: get its CA certificate (`ca.pem`) from them, check its fingerprint with them, and never skip
 the check. The server must present a certificate for `api.torngat` issued by that authority; no public authority can
