@@ -602,8 +602,9 @@ async fn exchange(
     ask(c, &path, &Bytes::from_owner(body), Some(id), kept, need).await
 }
 
-/// Asks for a session with `body` at `path`, with the token `shown` or by the key alone, in the time that
-/// [`exchange`] says. An answer without a token is of the session whose token is `kept`.
+/// Asks for a session with `body` at `path`, with the token `shown` if one is wanted, and by the key that `c`
+/// proves if it has one, in the time that [`exchange`] says. An answer without a token is of the session whose
+/// token is `kept`.
 async fn ask(
     c: &Client,
     path: &str,

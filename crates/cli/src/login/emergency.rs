@@ -23,7 +23,7 @@ pub(super) async fn login(
 ) -> Result<(), String> {
     let place = session::of_the_emergency_account(cli, organization)?;
     // What can be refused is refused before the person is sent to a browser.
-    let api = Client::anonymous(&cli.api, ClusterCa::read(&ca_file(cli))?)?;
+    let api = Client::anonymous(&cli.api, None, ClusterCa::read(&ca_file(cli))?)?;
     place.is_free_for_the_emergency_account(&api, organization)?;
     let takes = session::takes_codes(&api, organization).await;
     takes.map_err(|e| format!("no passkey was asked for: {e}"))?;

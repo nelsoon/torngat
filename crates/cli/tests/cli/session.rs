@@ -45,6 +45,8 @@ const BY_KEY: [&str; 10] = [
     "--reference",
     REFERENCE,
 ];
+/// Where a code for a passkey of the emergency account is handed in for a session.
+const REDEEM: &str = "POST /v1/orgs/acme/emergency:redeem";
 /// What the API answers to anything but `whoami`.
 const OBJECT: &str = r#"{"metadata": {"etag": "1"}, "spec": {}}"#;
 /// A command of two requests: it reads the object, then changes it on the etag read.
