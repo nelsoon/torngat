@@ -1117,7 +1117,9 @@ fn the_load_s_worst_case_fits_its_bound() {
     // The conditions of its role bindings, beside the rest of each (#559).
     let of_node = STATE + freeze + rows * row + MAX_CONDITION_BYTES_PER_NODE + tags;
     let worst = nodes * of_node + RECORD + providers + roles + rules;
-    let worst = worst + session;
+    // The tree of the organization's folders (#559), of which it is one key.
+    let tree = plan.tree.as_ref().unwrap().as_str().len() + torngat_iam::MAX_FOLDER_TREE_LEN;
+    let worst = worst + session + tree;
     assert!(worst <= MAX_SET_BYTES, "{worst}");
     // A service account has the same read for it, with its key's record in the session's place.
     let named = || Name::new(&long).unwrap();
@@ -1182,7 +1184,7 @@ fn the_load_s_worst_case_fits_its_bound() {
     let by_guest = Plan::new(&Who::User(theirs), &on, checked, asked).unwrap();
     let set = by_guest.set().unwrap();
     let kept_free = torngat_store::MAX_SET_KEYS - set.keys().len();
-    assert_eq!((kept_free, by_guest.prefixes.len()), (2, 4));
+    assert_eq!((kept_free, by_guest.prefixes.len()), (1, 4));
     let said = 2 * (torngat_iam::MAX_AGREEMENT_RECORD_LEN + 4 * long.len());
     let of_home = STATE + freeze + session + provider + said;
     assert!(
@@ -1226,7 +1228,7 @@ fn the_load_s_worst_case_fits_its_bound() {
     let by_service = Plan::new(&Who::Account(account), &on, checked, asked).unwrap();
     let set = by_service.set().unwrap();
     let kept_free = torngat_store::MAX_SET_KEYS - set.keys().len();
-    assert_eq!((kept_free, by_service.prefixes.len()), (1, 4));
+    assert_eq!((kept_free, by_service.prefixes.len()), (0, 4));
     // Of an account: who made it, its two keys and its four trusts.
     let author = testing::person(1, &"\"".repeat(MAX_PRINCIPAL_ID_LEN)).author();
     let account = 7 * (serde_json::to_string(&author).unwrap().len() + 1024) + 2048;
@@ -1237,8 +1239,9 @@ fn the_load_s_worst_case_fits_its_bound() {
         "less than the providers not read: {of_home}"
     );
 
-    // And every formula stored on them can be asked in one decision.
-    let formulas = nodes * MAX_CONDITIONS_PER_NODE + MAX_DENY_RULES_PER_ORGANIZATION;
+    // And every formula stored on them and on the folders between them can be asked in one decision.
+    let formulas =
+        (nodes + MAX_FOLDER_DEPTH) * MAX_CONDITIONS_PER_NODE + MAX_DENY_RULES_PER_ORGANIZATION;
     assert_eq!(formulas, MAX_FORMULAS_ASKED);
     // A role binding made for an account (#558) is read with one node's role bindings and the account,
     // whose record has three authors, its ranges of addresses and little else: less than the other
@@ -1696,6 +1699,7 @@ fn no_decision_is_kept_between_requests() {
         [
             "sets: Arc<Semaphore>,",
             "key_sets: Arc<Semaphore>,",
+            "folder_sets: Arc<Semaphore>,",
             "given: Arc<Semaphore>,",
             "search: Arc<Mutex<BTreeSet<Option<Name>>>>,",
             "within: Duration,",
@@ -1721,6 +1725,7 @@ mod custom_limits;
 mod custom_routes;
 mod eligibilities;
 mod emergency;
+mod folders;
 mod freeze;
 mod grants;
 mod operations;

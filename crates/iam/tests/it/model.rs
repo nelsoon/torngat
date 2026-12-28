@@ -21,10 +21,10 @@ use crate::world::{
 };
 
 /// splitmix64: a failure is found again by its seed.
-struct Rng(u64);
+pub(crate) struct Rng(pub(crate) u64);
 
 impl Rng {
-    fn below(&mut self, n: usize) -> usize {
+    pub(crate) fn below(&mut self, n: usize) -> usize {
         self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
         let mut z = self.0;
         z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
@@ -32,7 +32,7 @@ impl Rng {
         ((z ^ (z >> 31)) % n as u64) as usize
     }
 
-    fn one_in(&mut self, n: usize) -> bool {
+    pub(crate) fn one_in(&mut self, n: usize) -> bool {
         self.below(n) == 0
     }
 
@@ -720,7 +720,8 @@ fn the_formulas_of_a_decision_are_bounded() {
     let ann = Who::from(&person(10, "ann", Groups::NotStated));
     let mut asked = |formulas: u128| {
         w.bindings.clear();
-        for n in 0..2 * formulas {
+        // As many role bindings as a node can have.
+        for n in 0..256 {
             w.grant(100 + n, &acme, "viewer", principal(10, "ann"));
             w.bindings.last_mut().unwrap().condition = Some(condition(&(n % formulas).to_string()));
         }
@@ -729,8 +730,8 @@ fn the_formulas_of_a_decision_are_bounded() {
         let asked = formulas_asked(&catalogue(), &facts, &ann, read, None, scope(&acme));
         asked.map(|a| a.len())
     };
-    assert_eq!(asked(96), Ok(96));
-    assert_eq!(asked(97), Err(Undecided::TooManyFormulas));
+    assert_eq!(asked(224), Ok(224));
+    assert_eq!(asked(225), Err(Undecided::TooManyFormulas));
 }
 
 /// Tags and the time are there for what is to come (#559): whatever they are, each answer is the one

@@ -16,4 +16,5 @@ mod services;
 mod session;
 mod small_world;
 mod tags;
+mod tree;
 mod world;

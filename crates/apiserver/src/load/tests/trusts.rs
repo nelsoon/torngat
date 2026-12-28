@@ -60,7 +60,7 @@ impl Env {
         self.done("PUT", &allow, json!({})).await["reference"].clone()
     }
 
-    async fn json_at(&self, key: &str) -> Value {
+    pub(super) async fn json_at(&self, key: &str) -> Value {
         serde_json::from_slice(&self.value(key).await.unwrap()).unwrap()
     }
 

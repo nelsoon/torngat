@@ -68,7 +68,9 @@ pub async fn list_tag_bindings(
     let org = of.org().ok_or_else(no_tags)?;
     authorized.there()?;
     let mut all: BTreeMap<Uuid, TagBinding> = BTreeMap::new();
-    for on in authorized.above().iter().chain([authorized.node()?]) {
+    let on = authorized.above().iter().chain([authorized.node()?]);
+    // A folder has no tags.
+    for on in on.filter(|on| on.of.scope().is_some()) {
         let stored = st.seam.get(&tags_at(&on.of)?).await?;
         let Some((state, stored)) = on.state.zip(stored) else {
             continue;

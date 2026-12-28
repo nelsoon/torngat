@@ -23,7 +23,7 @@ use tokio::time::{Instant, sleep_until, timeout_at};
 use torngat_api::Name;
 use torngat_api::iam::{Node, RoleName, RoleOwner};
 use torngat_formula_client::message::{Failed, Truth};
-use torngat_formula_client::{CallError, Evaluated, Reason};
+use torngat_formula_client::{CallError, Evaluated, MAX_CONDITIONS, Reason};
 use torngat_iam::{
     Answer, Evaluator, Facts, Formula, FormulaOf, Give, Gives, Outcome, Permission, Scope, Tags,
     Undecided, Who,
@@ -251,8 +251,11 @@ async fn answer(
         }
     };
     put(&said, facts);
-    if !below.is_empty() && Decision::of(evaluator, facts, question).is_open() {
-        put(&ask(true, below).await, facts);
+    for some in below.chunks(MAX_CONDITIONS) {
+        if !Decision::of(evaluator, facts, question).is_open() {
+            break;
+        }
+        put(&ask(true, some.to_vec()).await, facts);
     }
     for (formula, why) in none {
         state.loads.log_unanswered(facts, &formula, &why);

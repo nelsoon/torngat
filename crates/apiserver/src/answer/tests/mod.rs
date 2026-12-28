@@ -29,9 +29,9 @@ use torngat_api::tenancy::{Organization, Project, State, StateKey};
 use torngat_api::view::samples::{self, MARKERS, paths};
 use torngat_api::{Name, Object, Operation};
 use torngat_iam::{
-    AccountKeyCount, AccountRecord, BindingRecord, DenyRuleRecord, EligibilityRecord, Format,
-    Formula, FormulaEnv, NamedTag, NamedValue, StoredAgreement, StoredAllowed, StoredRole,
-    StoredTagKey, StoredTagValue, StoredTrust, Tags, encode_tags,
+    AccountKeyCount, AccountRecord, BindingRecord, DenyRuleRecord, FolderTree, Format, Formula,
+    FormulaEnv, NamedTag, NamedValue, StoredAgreement, StoredAllowed, StoredRole, StoredTagKey,
+    StoredTagValue, StoredTrust, Tags, encode_tags, folder_tree_path,
 };
 use torngat_seam::holds::{self, Hold};
 use torngat_store::{Key, Precondition, Prefix, Store};
@@ -375,6 +375,20 @@ impl Stored {
                 &[&["state"], record].concat(),
                 state.encode().unwrap(),
             );
+        }
+        // The folder that the project is in.
+        if let Some(folder) = &self.project.spec.parent {
+            let (org, uid) = (Name::new("acme").unwrap(), Uuid::from_u128(6));
+            let mut tree = FolderTree::default();
+            tree.add(folder.clone(), uid, None).unwrap();
+            let (keyspace, path) = folder_tree_path(&org);
+            put(keyspace, &path, tree.encode().unwrap().unwrap());
+            let state = StateKey {
+                uid,
+                state: State::Active,
+            };
+            let at = ["state", "orgs", "acme", "folders", folder.as_str()];
+            put("tenancy", &at, state.encode().unwrap());
         }
         if self.emergency {
             let (site, mut first) = (passkeys::site(), passkeys::Device::es256());

@@ -288,8 +288,10 @@ impl Authorized {
             let state = n.state.filter(|s| !matches!(s.state, Life::Gone(_)));
             state.map(|s| s.uid)
         };
-        for (was, now) in self.nodes.iter().zip(nodes) {
-            if there(now).is_some() && there(now) != there(was) {
+        // By the node, not by its place: the folders above can be others by now.
+        for now in nodes {
+            let was = self.nodes.iter().find(|was| was.of == now.of);
+            if was.is_some_and(|was| there(now).is_some() && there(now) != there(was)) {
                 return Err(changed(&now.of));
             }
         }

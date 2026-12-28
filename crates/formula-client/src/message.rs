@@ -15,7 +15,8 @@ use crate::condition;
 pub const PROTOCOL: u32 = 1;
 /// Most formulas of one request on a limit.
 pub const MAX_FORMULAS: usize = MAX_PER_KIND;
-/// Most formulas of one request on conditions: `MAX_FORMULAS_ASKED` of `crates/iam`.
+/// Most formulas of one request on conditions. A decision can need more, `MAX_FORMULAS_ASKED` of
+/// `crates/iam`: they are then asked in several.
 pub const MAX_CONDITIONS: usize = 96;
 /// Most formulas of one check of conditions: as many as a node can have. The answer has the values that
 /// they name, and that of more could pass a frame.

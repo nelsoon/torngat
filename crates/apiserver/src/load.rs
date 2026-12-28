@@ -7,6 +7,9 @@
 //! decides. With them, what the check of the caller rested on (for the administrator's key the
 //! list of the keys), so that the caller and the facts are of one moment.
 //!
+//! For a user in a project that is in a folder, a second read finds the folders above it, in one view
+//! with the first ([`folders`]).
+//!
 //! What cannot be read whole refuses: a state key, a project's record or a provider's that this
 //! version does not read, a node's tags, a read over a bound or past [`LOAD_WITHIN`]. A role binding or a custom
 //! role that does not decode is the one exception: it is given to the evaluator as such, which
@@ -16,8 +19,9 @@
 //! For an organization's emergency account (#557), which is there for when the rest is wrong: the states,
 //! the freezes, the account and its newest code, and nothing that others of the organization write.
 //!
-//! At most [`SETS`] of these reads run at once in one program for users, and [`KEY_SETS`] for the
-//! administrator's keys, whose reads users therefore cannot hold up. A decision that waits for the
+//! At most [`SETS`] of these reads run at once in one program for users, [`FOLDER_SETS`] of the second
+//! ones beside them, and [`KEY_SETS`] for the administrator's keys, whose reads users therefore cannot
+//! hold up. A decision that waits for the
 //! formula program has none of them ([`crate::formulas`]). The places of
 //! [`crate::places`] do not bound them, as a request that is sent on has none.
 
@@ -37,7 +41,7 @@ use torngat_api::{Name, Scope};
 use torngat_iam::{
     CustomOwner, Facts, Formula, Frozen, NodeFacts, Owner, Permission, Provider, StoredBinding,
     StoredDenyRule, StoredRoles, Tags, Undecided, Who, decode_node_tags, decode_roles,
-    emergency_account_path, emergency_code_path, unusable_rules,
+    emergency_account_path, emergency_code_path, folder_tree_path, unusable_rules,
 };
 use torngat_seam::Seam;
 use torngat_seam::holds::{Hold, Terms};
@@ -53,8 +57,10 @@ use crate::tenancy::delete::freeze_key;
 use crate::tenancy::{read_state, record_key, state_key};
 use crate::{ApiError, freezes};
 
+pub(crate) mod folders;
 pub(crate) mod visitor;
 
+use folders::Above;
 use visitor::{AtHome, CheckedBy};
 
 /// Reads for a user's decision at once in one program, both listeners together. What each found
@@ -64,6 +70,11 @@ use visitor::{AtHome, CheckedBy};
 pub const SETS: usize = 32;
 /// The same for the administrator's keys, whose reads are five small records at most.
 pub const KEY_SETS: usize = 32;
+/// The second reads of users' decisions at once, of the folders above a node. One is asked for while the
+/// place of the first read is held, and never the other way.
+pub const FOLDER_SETS: usize = 16;
+/// How often both reads are made for one decision while what the first finds keeps changing.
+const VIEWS: usize = 3;
 /// Reads at once of what the routes of role bindings answer and change ([`Loads::given`]).
 const GIVEN: usize = 16;
 /// Organizations searched at once for the role bindings that name something ([`Loads::search`]).
@@ -86,6 +97,7 @@ const OF_A_CONDITION: &str = "condition ";
 pub struct Loads {
     sets: Arc<Semaphore>,
     key_sets: Arc<Semaphore>,
+    folder_sets: Arc<Semaphore>,
     given: Arc<Semaphore>,
     /// Whose role bindings are being searched: the platform, and [`SEARCHES`] organizations at most.
     search: Arc<Mutex<BTreeSet<Option<Name>>>>,
@@ -152,6 +164,8 @@ pub(crate) struct Loaded {
     /// For the emergency account, the id of the code that it has answered; `None`: it is not open, or
     /// is not there.
     pub(crate) opened_by: Option<String>,
+    /// The folders above the node, which are not among the nodes yet.
+    above: Option<Above>,
     /// Given back with the facts: the memory they take is bounded too. While a decision waits for the
     /// formula program they are others than those of the reads ([`crate::conditions::judge`]).
     pub(crate) places: Vec<OwnedSemaphorePermit>,
@@ -243,6 +257,7 @@ impl Loads {
     fn with(sets: usize, key_sets: usize, within: Duration) -> Self {
         Self {
             sets: Arc::new(Semaphore::new(sets)),
+            folder_sets: Arc::new(Semaphore::new(FOLDER_SETS)),
             key_sets: Arc::new(Semaphore::new(key_sets)),
             given: Arc::new(Semaphore::new(GIVEN)),
             search: Arc::default(),
@@ -265,9 +280,13 @@ impl Loads {
         asked: impl Into<AskedFor>,
     ) -> Result<Loaded, ApiError> {
         let (on, checked, asked) = (&on.into(), checked.into(), asked.into());
-        let mut plan = Plan::new(who, on, checked, asked.permission)?;
-        plan.stops_a_provider = asked.stops_a_provider;
-        if plan.nodes.is_empty() && !(later && checked.record.is_some()) {
+        let plan = || {
+            let mut plan = Plan::new(who, on, checked, asked.permission)?;
+            plan.stops_a_provider = asked.stops_a_provider;
+            Ok::<_, ApiError>(plan)
+        };
+        let mut first = plan()?;
+        if first.nodes.is_empty() && !(later && checked.record.is_some()) {
             return Ok(Loaded::default());
         }
         let by = self.by();
@@ -275,24 +294,35 @@ impl Loads {
             Who::Key => &self.key_sets,
             Who::User(_) | Who::Account(_) => &self.sets,
         };
-        let waited = tokio::time::timeout_at(by, sets.clone().acquire_owned()).await;
-        let Ok(Ok(permit)) = waited else {
-            return Err(unavailable(on, "too many reads for decisions at once"));
+        let mut place = turn(on, sets, by).await?;
+        let mut second_place = None;
+        let mut views = 1;
+        let refused = |key: Key| unreadable(on, format!("{} cannot be read", key.as_str()));
+        let mut found = loop {
+            let read;
+            (read, place) = read_in(seam, on, first.set()?, by, place).await?;
+            let mut found = first.found(read).map_err(refused)?;
+            let Some(above) = found.above.take() else {
+                break found;
+            };
+            let its_place = match second_place.take() {
+                Some(place) => place,
+                None => turn(on, &self.folder_sets, by).await?,
+            };
+            let (read, its_place) = read_in(seam, on, above.set(&found)?, by, its_place).await?;
+            second_place = Some(its_place);
+            if above.found(read, &mut found).map_err(refused)? {
+                break found;
+            }
+            if views == VIEWS {
+                return Err(unavailable(
+                    on,
+                    "it changed while the folders above were read",
+                ));
+            }
+            views += 1;
+            first = plan()?;
         };
-        // In a task of its own, with its permit: a caller that goes away does not end the read, so
-        // it must not give back the permit of one that still runs.
-        let (seam, set) = (seam.clone(), plan.set()?);
-        let read = tokio::spawn(async move { (seam.read_set(set, by).await, permit) });
-        let (read, permit) = read.await.map_err(|e| unavailable(on, e))?;
-        let read = read.map_err(|e| match e {
-            // Asking again does not help until the store holds less: still "not now", since
-            // nothing the caller sent is wrong and nothing was decided.
-            e @ StoreError::SetTooLarge(_) => unreadable(on, e),
-            e => unavailable(on, e),
-        })?;
-        let found = plan
-            .found(read)
-            .map_err(|key| unreadable(on, format!("{} cannot be read", key.as_str())))?;
         // Nothing makes so many. Counted before any is decoded.
         if found.roles.len() > MAX_CUSTOM_ROLES_PER_OWNER {
             let why = format!("more than {MAX_CUSTOM_ROLES_PER_OWNER} custom roles");
@@ -313,10 +343,8 @@ impl Loads {
                 );
             }
         }
-        Ok(Loaded {
-            places: vec![permit],
-            ..found
-        })
+        found.places = [Some(place), second_place].into_iter().flatten().collect();
+        Ok(found)
     }
 
     /// What [`Loads::read`] finds for `who` on `on` where nothing of `on` is stored, without a read.
@@ -452,6 +480,40 @@ impl Loads {
     }
 }
 
+/// One of the places `of` the reads, waited for until it is `by`.
+async fn turn(
+    on: &Node,
+    of: &Arc<Semaphore>,
+    by: Instant,
+) -> Result<OwnedSemaphorePermit, ApiError> {
+    match tokio::time::timeout_at(by, of.clone().acquire_owned()).await {
+        Ok(Ok(place)) => Ok(place),
+        _ => Err(unavailable(on, "too many reads for decisions at once")),
+    }
+}
+
+/// Reads `set` in `place`, which is given back with what was read. In a task of its own, with its place:
+/// a caller that goes away does not end the read, so it must not give back the place of one that still
+/// runs.
+async fn read_in(
+    seam: &Seam,
+    on: &Node,
+    set: ReadSet,
+    by: Instant,
+    place: OwnedSemaphorePermit,
+) -> Result<(SetRead, OwnedSemaphorePermit), ApiError> {
+    let seam = seam.clone();
+    let read = tokio::spawn(async move { (seam.read_set(set, by).await, place) });
+    let (read, place) = read.await.map_err(|e| unavailable(on, e))?;
+    let read = read.map_err(|e| match e {
+        // Asking again does not help until the store holds less: still "not now", since
+        // nothing the caller sent is wrong and nothing was decided.
+        e @ StoreError::SetTooLarge(_) => unreadable(on, e),
+        e => unavailable(on, e),
+    })?;
+    Ok((read, place))
+}
+
 /// Nothing decided for want of an answer in time. Logged at most once every few seconds: every
 /// request finds it so while it lasts.
 fn unavailable(on: &Node, why: impl std::fmt::Display) -> ApiError {
@@ -484,7 +546,10 @@ struct Plan {
     nodes: Vec<(Node, Key)>,
     /// For a user in a project: its record, which says the folder it is in.
     record: Option<Key>,
-    /// For a user: the tags of each node, in their order; none of the platform.
+    /// For a user in a project or on a folder: the tree of the organization's folders. That of an
+    /// organization with none is not there; whatever is there does not matter to a project in no folder.
+    tree: Option<Key>,
+    /// For a user: the tags of each node, in their order; none of the platform, nor of a folder.
     tags: Vec<Key>,
     /// What the caller was checked against.
     checked: Option<Key>,
@@ -548,6 +613,7 @@ impl Plan {
             user_of,
             nodes: Vec::new(),
             record: None,
+            tree: None,
             tags: Vec::new(),
             checked: checked.record.map(|s| s.key.clone()),
             holds: Vec::new(),
@@ -564,14 +630,16 @@ impl Plan {
             }
             Node::Platform {} => {}
             Node::Organization { .. } => plan.nodes.push((on.clone(), state_key(on)?)),
-            Node::Folder { .. } => {
-                return Err(ApiError::Internal("no folder is read yet".into()));
-            }
-            Node::Project { org, .. } => {
-                let org = Node::Organization { org: org.clone() };
-                let above = state_key(&org)?;
-                plan.nodes = vec![(org, above), (on.clone(), state_key(on)?)];
-                plan.record = user.then(|| record_key(on)).transpose()?;
+            Node::Folder { org, .. } | Node::Project { org, .. } => {
+                let root = Node::Organization { org: org.clone() };
+                let above = state_key(&root)?;
+                plan.nodes = vec![(root, above), (on.clone(), state_key(on)?)];
+                if user {
+                    let is_project = matches!(on, Node::Project { .. });
+                    plan.record = is_project.then(|| record_key(on)).transpose()?;
+                    let (keyspace, at) = folder_tree_path(org);
+                    plan.tree = Some(store_key(keyspace, &at)?);
+                }
             }
         }
         let scopes = plan.nodes.iter().filter_map(|(of, _)| of.scope());
@@ -579,7 +647,8 @@ impl Plan {
         let holds = frozen.map(|of| freeze_key(&of).map(|key| (of, key)));
         plan.holds = holds.collect::<Result<_, _>>()?;
         if user && on.org().is_some() {
-            let tags = plan.nodes.iter().map(|(of, _)| tags_at(of));
+            let with_tags = plan.nodes.iter().filter(|(of, _)| of.scope().is_some());
+            let tags = with_tags.map(|(of, _)| tags_at(of));
             plan.tags = tags.collect::<Result<_, _>>()?;
         }
         let root = plan.nodes.iter().take(1);
@@ -604,7 +673,8 @@ impl Plan {
     fn set(&self) -> Result<ReadSet, StoreError> {
         let states = self.nodes.iter().map(|(_, key)| key);
         let holds = self.holds.iter().map(|(_, key)| key);
-        let keys = states.chain(&self.record).chain(&self.tags);
+        let keys = states.chain(&self.record).chain(&self.tree);
+        let keys = keys.chain(&self.tags);
         let keys = keys.chain(self.checked.iter().filter(|_| !self.checked_is_provider));
         let keys = keys.chain(holds).chain(self.emergency.iter().flatten());
         let keys = keys.chain(self.at_home.iter().flat_map(visitor::Keys::all));
@@ -652,10 +722,17 @@ impl Plan {
             let stamp = Stamp { key, revision };
             found.nodes.push(NodeRead { of, stamp, state });
         }
+        let mut in_folder = None;
         if let (Some(key), Some(project)) = (self.record, found.nodes.last()) {
             let record = values.next().flatten();
-            if !stranger && !in_no_folder(record, project.state) {
-                return Err(key);
+            if !stranger {
+                in_folder = folder_of(record, project.state).ok_or(key)?;
+            }
+        }
+        if let (Some(key), Some(node)) = (self.tree, found.nodes.last()) {
+            let tree = values.next().flatten();
+            if !stranger {
+                found.above = Above::of(node, in_folder.as_ref(), key, tree)?;
             }
         }
         let mut tags = Vec::new();
@@ -709,8 +786,8 @@ impl Plan {
                 parent: None,
                 state: n.state,
                 bindings: decoded(rows.next().unwrap_or_default()),
-                // The platform has none. For the administrator's key and the emergency account they are
-                // not read.
+                // The platform has none, nor has a folder. For the administrator's key and the
+                // emergency account they are not read.
                 tags: (owner.filter(|_| !is_emergency)).map(|_| tags.next().unwrap_or_default()),
             });
         }
@@ -776,15 +853,16 @@ fn object<T: DeserializeOwned>(value: &[u8]) -> Option<T> {
     object.then(|| serde_json::from_slice(value).ok()).flatten()
 }
 
-/// Whether a project's record and its `state` are of one project directly under its organization, or
-/// neither is there. A project that names a folder refuses: this version reads no role binding of a
-/// folder, and must not decide without them.
-fn in_no_folder(record: Option<Versioned>, state: Option<StateKey>) -> bool {
+/// The folder that a project is in by its record, `Some(None)` when it is directly under its
+/// organization or not there; `None` when the record cannot be read, or it and `state` are not of one
+/// project.
+fn folder_of(record: Option<Versioned>, state: Option<StateKey>) -> Option<Option<Name>> {
     match (record, state) {
-        (None, None) => true,
+        (None, None) => Some(None),
         (Some(record), Some(state)) => object::<Project>(&record.value)
-            .is_some_and(|p| p.metadata.uid == state.uid && p.spec.parent.is_none()),
-        _ => false,
+            .filter(|p| p.metadata.uid == state.uid)
+            .map(|p| p.spec.parent),
+        _ => None,
     }
 }
 

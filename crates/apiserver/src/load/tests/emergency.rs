@@ -15,7 +15,7 @@ const CODE_KEY: &str = "iam/emergency/orgs/acme";
 
 impl Env {
     /// `acme`'s emergency account, open, and its code.
-    async fn emergency(&self) -> (CodeRecord, Account) {
+    pub(super) async fn emergency(&self) -> (CodeRecord, Account) {
         let now = OffsetDateTime::now_utc();
         let (code, account) = opened(&site(), &mut Device::es256(), self.acme, now);
         self.put_raw(CODE_KEY, code.encode().unwrap()).await;

@@ -10,7 +10,7 @@ const (
 	Protocol = 1
 	// MaxFormulas is the most formulas of one request on limits.
 	MaxFormulas = 8
-	// MaxConditions is the most of one on conditions: MAX_FORMULAS_ASKED of crates/iam.
+	// MaxConditions is the most of one on conditions: a decision that needs more asks several.
 	MaxConditions = 96
 	// maxImplementation is the longest name that a side gives itself.
 	maxImplementation = 64

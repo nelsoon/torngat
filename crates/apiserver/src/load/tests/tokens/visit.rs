@@ -1,5 +1,6 @@
 //! Visits: a person of `acme` with a session at `partner`, which both agreed to (`crate::auth::visit`).
 
+mod folders;
 mod roles;
 pub(super) mod services;
 
