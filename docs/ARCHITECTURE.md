@@ -2694,7 +2694,8 @@ no socket to another program, no call outward, nothing of a person. A browser ta
   in `/etc/torngat/names`.
 - *Which name* is asked comes from `Host`, exactly; for any other the answer is `421`. `GET` and `HEAD` alone.
 - *Its listener* has the bounds of the API's (`serve_pages_until`) but for a smaller head, with small buffers in the kernel
-  (`tls::listen_for_browsers`, the API's listener for browsers too), and a connection ends after two minutes, so that nobody holds a
+  (`tls::listen_for_browsers`, the API's listener for browsers too), and a connection ends after two minutes, or
+  30 s in which its client reads nothing, so that nobody holds a
   place by not reading. There is no bound for one address.
 - *Its certificate* is the operator's (`sites.rs`), of the two names and not good for the API's. Until there is one no port is open, and
   it is looked for each minute.

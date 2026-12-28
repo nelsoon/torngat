@@ -106,7 +106,7 @@ status() { sed -n "s/^$1:[[:space:]]*//p" "/proc/$pid/status"; }
 [ "$(cat "/sys/fs/cgroup$(prop ControlGroup)/memory.max")" = 402653184 ] || fail "the kernel's memory limit is not 384 MiB"
 # Its memory limit holds with about as many connections as it takes, each of a client that asks for the
 # largest file with a head of 56 KB, which it refuses, or with one of 15 KB, then goes on sending and reads
-# nothing: what waits in the kernel counts too. It ends one that does nothing for 10 s, so on a slow machine they are not all open at once.
+# nothing: what waits in the kernel counts too. It ends one that does nothing for 10 s, or reads nothing for 30 s, so on a slow machine they are not all open at once.
 began=$SECONDS
 python3 -I - "$port" "$own/etc/tls/pages/cert.pem" <<'PY' || fail "it does not hold 1000 connections of clients that do not read"
 import resource, select, socket, ssl, sys, time

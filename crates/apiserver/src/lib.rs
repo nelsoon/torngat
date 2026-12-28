@@ -720,7 +720,8 @@ mod tests {
         }
     }
 
-    /// Who asks the pages for more than they read holds a place for a time, not for ever.
+    /// Who reads the pages slowly, too fast to be cut for it ([`sending`]), holds a place for a time, not
+    /// for ever.
     #[tokio::test(start_paused = true)]
     async fn a_connection_to_the_pages_ends() {
         for (listener, ends) in [(Listener::Pages, true), (Listener::Network, false)] {
@@ -730,7 +731,10 @@ mod tests {
             c.write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
                 .await
                 .unwrap();
-            tokio::time::sleep(PAGES_CONNECTION - Duration::from_secs(1)).await;
+            for _ in 1..PAGES_CONNECTION.as_secs() {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                assert_ne!(c.read(&mut [0; 4096]).await.unwrap(), 0, "{listener:?}");
+            }
             assert_eq!(conns.open.available_permits(), 0, "{listener:?}");
             tokio::time::sleep(Duration::from_secs(2)).await;
             let free = conns.open.available_permits() == 1;
