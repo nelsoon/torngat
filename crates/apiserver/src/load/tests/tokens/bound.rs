@@ -234,12 +234,12 @@ async fn a_pass_that_runs_out_before_the_write_is_good_for_it() {
     let new = cooked("POST", NEW_NETWORK, &both, network());
     assert_eq!(s.send(new).await.0, 200);
     let its = s.makes(&cookie).await;
-    let ends = its.pass(now() - Span::minutes(10) + Span::seconds(3));
+    let ends = its.pass(now() - Span::minutes(10) + Span::seconds(6));
     let nearly = format!("{cookie}; {PASS}={}", *ends);
     let change = json!({"labels": {"at": "one"}});
     let change = cooked("PATCH", NETWORK, &nearly, change);
     let meanwhile = async || {
-        tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+        tokio::time::sleep(std::time::Duration::from_secs(7)).await;
         assert_eq!(s.who(&nearly).await, 503);
         // Another record: the session is looked at again before the write.
         s.was(&cookie, "bound_time", 2 * MINUTE).await;
