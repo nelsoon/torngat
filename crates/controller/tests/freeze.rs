@@ -434,12 +434,16 @@ async fn a_start_that_is_only_asked_starts_nothing_on_the_node() {
     p.inst.spec.power_state = PowerState::Stopped;
     p.inst.status.start_asked = true;
     p.inst.status.pending_operation = Some(Uuid::now_v7());
-    assert_eq!(p.pass(|| Standing::Free).await.0, "stopped");
-    assert_eq!(p.runtime.starts(p.inst.metadata.uid), 0);
+    // The first pass stops it, the second finds it stopped: the one start is that of `Passes`.
+    for _ in 0..2 {
+        assert_eq!(p.pass(|| Standing::Free).await.0, "stopped");
+        assert!(p.runtime.running().await.is_empty());
+        assert_eq!(p.runtime.starts(p.inst.metadata.uid), 1);
+    }
     p.inst.spec.power_state = PowerState::Running;
     p.inst.status.start_asked = false;
     assert_eq!(p.pass(|| Standing::Free).await.0, "running");
-    assert_eq!(p.runtime.starts(p.inst.metadata.uid), 1);
+    assert_eq!(p.runtime.starts(p.inst.metadata.uid), 2);
     p.e.store.shutdown().await.unwrap();
 }
 
