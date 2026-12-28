@@ -82,7 +82,8 @@ torngat service-account usable-from acme/deploy --anywhere      # from every add
   that nobody knows.
 - Another program on the same machine, or behind the same translation, has the same address.
 - **They hold this account's own keys, not another organization's service that [acts as it](#trust-another-organizations-service-account).**
-  That one is held by the addresses that its own organization set on its account.
+  That one is held by the addresses that its own organization set on its account. For it, `whoami` has `acting_for`, and `source` is
+  the address that is compared with those.
 - A service account cannot change its own, also with `admin`. A person with `admin` can, from anywhere.
 
 ## Put a new key in place of an old one
@@ -183,6 +184,25 @@ POST /v1/orgs/acme/visits
 - **When a customer leaves, take the entry away**: `torngat service-account outside delete acme/deploy partner`. A new reference alone
   leaves the entry there.
 - Your organization's freeze stops what your program changes at all your customers, a customer's freeze what it changes there.
+
+To try it, or in a script, `torngat` does all of this. `visit` needs the address and the CA certificate, as options or in the variables
+of [Use it](#use-it); the session keeps both:
+
+```sh
+torngat --api https://192.0.2.11:8443,https://192.0.2.12:8443 --ca-file ./ca.pem --key-file ./deploy-ci.pem \
+  visit partner --from acme --account backups --reference 00112233445566778899aabbccddeeff
+torngat --session partner whoami                  # orgs/partner/serviceAccounts/backups, and in acting_for who acts as it
+torngat --session partner logout
+```
+
+It keeps the session under the name `partner` (another one with `--as NAME`), and asks for the next one with the key when it is near
+its end. The key stays in its file, which must stay where it is: the session is of no use without it. When you
+[replace the key](#put-a-new-key-in-place-of-an-old-one), put the new one in the same file: the next command makes a new session with it.
+
+- Give `--session` with each command. `TORNGAT_KEY_FILE` alone, or a key at the default place, makes a command use the key and not the session.
+- **With a second session on the machine, commands ask for `--session`**, also those that needed none before.
+- When `logout` says that the API did not end the session, whoever has a copy of its file and the key can use it for the time that it
+  tells. Delete the key if that must not be.
 
 | You see | It means |
 |---|---|

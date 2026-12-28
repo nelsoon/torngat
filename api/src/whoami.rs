@@ -48,11 +48,25 @@ pub enum WhoAmI {
         /// Its full name, its owner in it: `orgs/acme/projects/dev/serviceAccounts/app`.
         name: String,
         uid: Uuid,
+        /// The service account of another organization that makes the request as this one. Left out
+        /// when the account itself does, with a key of its own.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        acting_for: Option<ActingService>,
         /// The address that the API sees the caller at: what `usable_from` of the account is compared
-        /// with.
+        /// with, or, with `acting_for`, that of the service account named there and not of this one.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         source: Option<IpAddr>,
     },
+}
+
+/// A service account that acts as one of another organization.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ActingService {
+    /// Its organization.
+    pub organization: Name,
+    /// Its name there.
+    pub account: Name,
 }
 
 #[cfg(test)]
@@ -91,6 +105,7 @@ mod tests {
         let account = |source| WhoAmI::ServiceAccount {
             name: "orgs/acme/serviceAccounts/app".into(),
             uid: Uuid::from_u128(8),
+            acting_for: None,
             source,
         };
         let known_account = concat!(
@@ -121,6 +136,27 @@ mod tests {
         let known = known_user("null").replacen(r#""user","#, r#""user","guest":true,"#, 1);
         assert_eq!(serde_json::to_string(&visitor).unwrap(), known);
         assert_eq!(serde_json::from_str::<WhoAmI>(&known).unwrap(), visitor);
+    }
+
+    /// Who acts as an account of another organization is said beside it, byte for byte.
+    #[test]
+    fn who_acts_as_an_account_known_answer() {
+        let answer = WhoAmI::ServiceAccount {
+            name: "orgs/partner/serviceAccounts/app".into(),
+            uid: Uuid::from_u128(8),
+            acting_for: Some(ActingService {
+                organization: Name::new("acme").unwrap(),
+                account: Name::new("agent").unwrap(),
+            }),
+            source: Some([192, 0, 2, 1].into()),
+        };
+        let known = concat!(
+            r#"{"kind":"service_account","name":"orgs/partner/serviceAccounts/app","#,
+            r#""uid":"00000000-0000-0000-0000-000000000008","#,
+            r#""acting_for":{"organization":"acme","account":"agent"},"source":"192.0.2.1"}"#
+        );
+        assert_eq!(serde_json::to_string(&answer).unwrap(), known);
+        assert_eq!(serde_json::from_str::<WhoAmI>(known).unwrap(), answer);
     }
 
     /// An operator who signed in is of no organization, and the answer says so: one that does not

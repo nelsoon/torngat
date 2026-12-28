@@ -62,11 +62,11 @@ pub(crate) enum OutsideCmd {
     Set {
         #[command(flatten)]
         one: One,
-        /// The people of OTHER may come into ORG, and later its service accounts that you trust one
+        /// The people of OTHER may come into ORG, and its service accounts that you trust one
         /// by one: a role in ORG is what lets them do something
         #[arg(long, group = "ways")]
         lets_in: bool,
-        /// The people of ORG may go to OTHER, and later its service accounts
+        /// The people of ORG may go to OTHER, and its service accounts
         #[arg(long, group = "ways")]
         lets_out: bool,
     },
