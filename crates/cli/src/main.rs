@@ -48,7 +48,7 @@ use admin::{
 use backup::BackupCmd;
 use catalog::CatalogCmd;
 use common::{
-    Crud, HOST_NETWORK, IMAGE, INSTANCE, NETWORK, NODE, NODE_REGISTRATION, PLATFORM_IMAGE, POOL,
+    HOST_NETWORK, IMAGE, INSTANCE, NETWORK, NODE, NODE_REGISTRATION, PLATFORM_IMAGE, POOL,
     PROVIDER_NETWORK, Read, VOLUME, VOLUME_TYPE, answer, ca_file, config_file, create, crud,
     key_file, parse, patch_read, patch_spec, print, print_json, read,
 };

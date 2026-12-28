@@ -180,11 +180,11 @@ case $? in
 esac
 ```
 
-`--wait` and `operation wait` exit with 0 when the operation did what was asked, with 1 when it failed, was cancelled or cannot be read, with 2
-when the command line is wrong, with 3 when the operation was not done in time, and with 130 after Ctrl-C. The operation
-does not need the wait: it goes on when that ends early. `--wait` first writes the operation's id, and the command that waits
-for it again, to standard error. With `-o json` standard output holds the operation as it was read last, also when the exit
-code is 1 or 3; it is empty when nothing began.
+`--wait` and `operation wait` exit with 0 when the operation did what was asked, with 1 when it failed, was cancelled or
+cannot be read, with 2 when the command line is wrong, with 3 when the operation was not done in time, and with 130 after
+Ctrl-C. The operation does not need the wait: it goes on when that ends early. `--wait` first writes the operation's id, and
+the command that waits for it again, to standard error. With `-o json` standard output holds the operation as it was read
+last, also when the exit code is 1 or 3; it is empty when nothing began.
 
 - `target` is what it is about, and `verb` what it does to it: `create` or `delete`, and later others. An operation from
   before the platform recorded this has no `verb`.
