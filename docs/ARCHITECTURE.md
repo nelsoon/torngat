@@ -1561,8 +1561,9 @@ instance's link cleared (one transaction).
   (`emergency::let_in`). `SignIn::by_code` (`crates/apiserver/src/tokens/code.rs`) reads the provider once, waits up to 5 s for its keys,
   has the secret opened for that very record, asks the provider, and checks the token and its `nonce`; from there on
   it is the exchange of a page's token. All of it from the first wait on is in a task of its own, in places of its own
-  (`crates/apiserver/src/auth/exchange/code.rs`: 2 of an organization, 8 in all). Once the code was sent, what is not the person's fault is
-  `503 SIGN_IN_NOT_FINISHED` without `Retry-After`: the person begins again. Before that it is a `503` with it, and the page sends the same request again. A provider with a secret takes no
+  (`crates/apiserver/src/auth/exchange/code.rs`: 2 of an organization, 8 in all). Once the code was sent, and when
+  the provider's keys did not come, what is not the person's fault is `503 SIGN_IN_NOT_FINISHED` without `Retry-After`: the person begins again.
+  What only passes before that (no place, a secret that is not opened now) is a `503` with that header, and the page sends the same request again. A provider with a secret takes no
   token from a page.
   `POST .../identityProviders/{provider}:setWebClientSecret` hands the secret to the controller program, which holds
   the platform key: `Provider.SealSecret` (`torngat_seam::ProviderSecretOperations`, `crates/controller/src/provider_secrets.rs`)

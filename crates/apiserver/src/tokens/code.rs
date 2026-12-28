@@ -113,7 +113,9 @@ impl SignIn {
                 let (organization, by) = known.finishes(name)?;
                 let record = by.record(organization);
                 let keys = awaited(|| self.0.keys.keys(record, std::time::Instant::now()));
-                let keys = keys.await.ok_or(ApiError::SignInUnchecked)?;
+                // To ask again at once would only wait as long again.
+                let none = || not_finished(org, by, &"its keys did not come in time");
+                let keys = keys.await.ok_or_else(none)?;
                 if !keys.exchanges_codes() {
                     return Err(not_finished(org, by, &CodeError::NoEndpoint));
                 }

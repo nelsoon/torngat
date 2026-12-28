@@ -437,6 +437,27 @@ async fn a_secret_that_is_of_no_use_is_sent_nowhere() {
     w.s.end().await;
 }
 
+/// A provider that does not tell its keys is not waited for again and again: once, then the person reads
+/// what is wrong, and the log says why. No secret is opened for it, and the code is not sent.
+// On one thread: the log is read of this thread alone.
+#[tokio::test]
+async fn a_provider_without_its_keys_ends_the_sign_in() {
+    let w = WithCodes::new().await;
+    let broken = raw("500 Internal Server Error", "");
+    w.s.idp.answer(DISCOVERY, Some(broken));
+    let (_set, lines) = crate::places::tests::logged("a sign-in with a provider's code was not");
+    let told = w.code().await;
+    assert!(is_not_finished(&told), "{told:?}");
+    assert_eq!((w.asked(), w.opened()), (0, 0));
+    let lines = lines();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(
+        lines[0].contains("its keys did not come in time"),
+        "{lines:?}"
+    );
+    w.s.end().await;
+}
+
 /// What keeps the secret from being opened for a moment says that nothing was done: the same request
 /// again signs the person in. So does an opening that does not end, which gives its place back.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
