@@ -658,6 +658,7 @@ fn equal_nodes_are_filled_in_the_old_order() {
                 node: None,
                 deleting: false,
                 stopped: false,
+                parked: false,
             },
         );
     }

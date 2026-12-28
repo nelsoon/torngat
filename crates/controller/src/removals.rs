@@ -519,9 +519,9 @@ async fn one_node(
     };
     let number = r.number;
     // 3. Stopped instances leave the node.
-    let stopped = held.iter().filter(|h| stopped(&h.inst));
+    let to_free = held.iter().filter(|h| stopped(&h.inst));
     let why = "stopped instance taken off a node whose compute is being removed";
-    let Some(taken) = take_all_off(kv, name, number, stopped, false, why, steps).await? else {
+    let Some(taken) = take_all_off(kv, name, number, to_free, false, why, steps).await? else {
         // Changed meanwhile: the next round goes on from what is there.
         return Ok(None);
     };
