@@ -10,7 +10,7 @@ use crate::scheduler::WINDOW;
 
 /// The instance `name`, stopped on `node` at its second generation, whose start is asked, and the record
 /// of its operation `op`.
-async fn asked(ctl: &Controller, name: &str, node: Option<&str>, op: Uuid) -> Instance {
+pub(super) async fn asked(ctl: &Controller, name: &str, node: Option<&str>, op: Uuid) -> Instance {
     let mut v: Value = serde_json::from_slice(&instance(name, node, &[])).unwrap();
     v["metadata"]["generation"] = json!(2);
     v["spec"]["power_state"] = json!("stopped");
@@ -33,7 +33,7 @@ async fn asked(ctl: &Controller, name: &str, node: Option<&str>, op: Uuid) -> In
 }
 
 /// What the operation `op` ended with: its error's code and reason; none while it is open.
-async fn ended(ctl: &Controller, op: Uuid) -> Option<Option<(String, String)>> {
+pub(super) async fn ended(ctl: &Controller, op: Uuid) -> Option<Option<(String, String)>> {
     let v = plain(ctl).get(&okey(op)).await.unwrap().unwrap();
     let op: Record = serde_json::from_slice(&v.value).unwrap();
     assert_eq!(op.verb, Some(OperationVerb::Start));

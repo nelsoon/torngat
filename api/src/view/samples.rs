@@ -126,6 +126,7 @@ pub const INSTANCE_SHOWN: &[&str] = &[
 pub const INSTANCE_HIDDEN: &[&str] = &[
     "status.node",
     "status.node_uid",
+    "status.parked",
     "status.runtime",
     "status.start_asked",
 ];
@@ -770,6 +771,7 @@ pub fn instance() -> Instance {
             }],
             pending_operation: Some(Uuid::from_u128(5)),
             start_asked: true,
+            parked: true,
         },
     }
 }

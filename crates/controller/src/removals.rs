@@ -197,6 +197,15 @@ pub enum ComputeStep {
     Ended(Name, u64, End),
 }
 
+/// Wanted stopped and reported stopped at its current generation (the proof a delete uses): nothing of
+/// it runs on its node.
+pub(crate) fn stopped(i: &Instance) -> bool {
+    i.metadata.delete_time.is_none()
+        && i.spec.power_state == PowerState::Stopped
+        && i.status.phase == InstancePhase::Stopped
+        && i.status.observed_generation >= i.metadata.generation
+}
+
 /// An instance, as the compute pass reads it.
 struct Held {
     key: Key,
@@ -205,16 +214,6 @@ struct Held {
 }
 
 impl Held {
-    /// Wanted stopped and reported stopped at its current generation (the proof a delete uses):
-    /// nothing of it runs on the node.
-    fn stopped(&self) -> bool {
-        let i = &self.inst;
-        i.metadata.delete_time.is_none()
-            && i.spec.power_state == PowerState::Stopped
-            && i.status.phase == InstancePhase::Stopped
-            && i.status.observed_generation >= i.metadata.generation
-    }
-
     /// It has disks (on its node: every volume is local, and an instance on a node has its
     /// volumes there).
     fn disks(&self) -> bool {
@@ -231,6 +230,7 @@ impl Held {
         // The name and the id together (#181).
         i.status.node = None;
         i.status.node_uid = None;
+        i.status.parked = false;
         i.metadata.etag = None;
         if i.metadata.delete_time.is_some() {
             return i;
@@ -519,7 +519,7 @@ async fn one_node(
     };
     let number = r.number;
     // 3. Stopped instances leave the node.
-    let stopped = held.iter().filter(|h| h.stopped());
+    let stopped = held.iter().filter(|h| stopped(&h.inst));
     let why = "stopped instance taken off a node whose compute is being removed";
     let Some(taken) = take_all_off(kv, name, number, stopped, false, why, steps).await? else {
         // Changed meanwhile: the next round goes on from what is there.
@@ -578,7 +578,7 @@ async fn one_node(
     if report.and_then(|c| c.swept) != Some(number) {
         return Ok(None);
     }
-    let running = held.iter().filter(|h| !h.stopped());
+    let running = held.iter().filter(|h| !stopped(&h.inst));
     let why = "instance taken off a node after the force of its compute removal";
     if take_all_off(kv, name, number, running, true, why, steps)
         .await?

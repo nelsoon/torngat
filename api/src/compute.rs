@@ -313,6 +313,10 @@ pub struct InstanceStatus {
     /// grants it. Server-set.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub start_asked: bool,
+    /// Stopped, it keeps its place and its disks on its node and holds none of the node's memory, which
+    /// a start takes again if it is free. Server-set, from the node's report that it is stopped.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub parked: bool,
 }
 
 #[cfg(test)]
@@ -332,6 +336,30 @@ mod tests {
             (
                 of(true),
                 r#"{"phase":"pending","observed_generation":0,"start_asked":true}"#,
+            ),
+        ] {
+            let written = serde_json::to_string(&status).unwrap_or_else(|e| unreachable!("{e}"));
+            assert_eq!(written, text);
+            let read: InstanceStatus =
+                serde_json::from_str(text).unwrap_or_else(|e| unreachable!("{e}"));
+            assert_eq!(read, status);
+        }
+    }
+
+    /// An instance that is parked, at rest: left out when it is not, as in the record of an earlier
+    /// release.
+    #[test]
+    fn an_instance_status_parked_known_answer() {
+        let of = |parked| InstanceStatus {
+            phase: InstancePhase::Stopped,
+            parked,
+            ..InstanceStatus::default()
+        };
+        for (status, text) in [
+            (of(false), r#"{"phase":"stopped","observed_generation":0}"#),
+            (
+                of(true),
+                r#"{"phase":"stopped","observed_generation":0,"parked":true}"#,
             ),
         ] {
             let written = serde_json::to_string(&status).unwrap_or_else(|e| unreachable!("{e}"));

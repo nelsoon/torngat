@@ -6,6 +6,10 @@
 //! error at any point leaves both or neither, and the next pass does what is left. An instance being
 //! deleted carries its delete's operation there instead, which [`crate::deletes`] finishes.
 //!
+//! The same write parks the instance if it is stopped ([`to_park`], #145): it stays on its node and
+//! gives its memory back. One that stopped with no operation to complete is parked by a write of its
+//! own, in the same window.
+//!
 //! The scheduler's pass completes the operations its view holds as due, several in flight through
 //! a window of their own beside its placements (#157 PR B2, owner's decision Q357 b): they place
 //! nothing, so the hold after a new lead does not hold them, and an unknown answer leaves the view
@@ -28,8 +32,8 @@ use torngat_api::operation::{Operation, OperationError, OperationVerb};
 use torngat_api::storage::Volume;
 use torngat_seam::allocations::as_read;
 use torngat_store::{
-    Condition, Key, Kv, LeadToken, MAX_LIST, MAX_OPERATIONS, Operation as Write, StoreError,
-    Transaction, Versioned,
+    Condition, Key, Kv, LeadToken, MAX_LIST, MAX_OPERATIONS, Operation as Write, Precondition,
+    StoreError, Transaction, Versioned,
 };
 use uuid::Uuid;
 
@@ -85,6 +89,20 @@ pub(crate) fn is_due(i: &Instance, frozen: bool) -> bool {
     };
     let failed = s.phase == InstancePhase::Failed && seen;
     is_pending(i) && !s.start_asked && (as_wanted || failed)
+}
+
+/// Whether `i` is to be parked: on a node that holds nothing of it in memory, which a start gets back
+/// only if there is room. That its node said so of its present generation is the proof
+/// ([`crate::removals::stopped`]), never the wish. Not while an operation is open: a start that was asked
+/// keeps its place, and a completion parks it itself.
+pub(crate) fn to_park(i: &Instance) -> bool {
+    let s = &i.status;
+    s.node.is_some() && !s.parked && s.pending_operation.is_none() && crate::removals::stopped(i)
+}
+
+/// Whether a pass has something to write of `i`: its operation is due, or it is to be parked.
+pub(crate) fn is_to_write(i: &Instance, frozen: bool) -> bool {
+    is_due(i, frozen) || to_park(i)
 }
 
 /// Whether `i` has a pending operation that is not its delete's.
@@ -173,7 +191,7 @@ pub(crate) fn scan_due(
     rows.into_iter()
         .filter_map(|(key, v)| {
             let inst = <Instance as torngat_seam::record::Record>::decode(&key, &v.value).ok()?;
-            is_due(&inst, frozen.covers(&key)).then(|| (key, v.revision, Arc::new(inst)))
+            is_to_write(&inst, frozen.covers(&key)).then(|| (key, v.revision, Arc::new(inst)))
         })
         .collect()
 }
@@ -248,21 +266,27 @@ impl Completions {
 /// if it is missing) and `inst`, its link cleared, in one transaction (#157, owner's decision
 /// Q297 a+), on the condition that the instance is still at `rev` and the operation as read: the
 /// operation is never left done with the link kept, nor the link cleared with the operation not
-/// done. An operation already done is not written again. Whether it was written: `false` if the
+/// done. An operation already done is not written again. The same write parks it, or all there is to
+/// write is that ([`to_park`]). Whether it was written: `false` if the
 /// instance changed (the next pass sees it again) or other writers kept changing the operation.
 async fn complete(
     kv: &impl Kv,
     (key, rev): (Key, u64),
     inst: &Instance,
 ) -> Result<bool, ScheduleError> {
-    let Some(id) = inst.status.pending_operation else {
-        return Ok(false);
-    };
     let mut cleared = inst.clone();
-    cleared.status.pending_operation = None;
     cleared.metadata.etag = None;
-    let cleared = (key, rev, serde_json::to_vec(&cleared)?);
-    complete_of(kv, cleared, Of::instance(inst), id, |op| failure(inst, op)).await
+    let op = cleared.status.pending_operation.take();
+    cleared.status.parked |= to_park(&cleared);
+    let value = serde_json::to_vec(&cleared)?;
+    if let Some(id) = op {
+        return complete_of(kv, (key, rev, value), Of::instance(inst), id, failure(inst)).await;
+    }
+    match kv.put(key, value, Precondition::Revision(rev)).await {
+        Ok(_) => Ok(true),
+        Err(StoreError::PreconditionFailed { .. }) => Ok(false),
+        Err(e) => Err(e.into()),
+    }
 }
 
 /// Ends the operation `id` of the instance or image `of`, with the `error` of it as it is stored, and

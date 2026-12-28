@@ -605,6 +605,7 @@ fn names_nothing(kind: &str) -> &'static [&'static str] {
             "status.interfaces[].mac",
             "status.message",
             "status.observed_generation",
+            "status.parked",
             "status.phase",
             "status.runtime",
             "status.start_asked",

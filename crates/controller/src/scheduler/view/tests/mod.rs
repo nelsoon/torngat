@@ -25,6 +25,7 @@ use crate::node_index::tests::{caller, ikey, instance, logged, n, node_uid, okey
 use crate::{Controller, keys};
 
 mod freeze;
+mod parked;
 mod starts;
 
 /// `ctl`'s store with the store's own bounds, for the test's own writes and reads: a test gives
@@ -662,6 +663,12 @@ fn any_instance(r: &mut torngat_store::testnet::SplitMix64, name: &str, m: &Mode
             v["status"]["node_uid"] = json!(uid.unwrap_or_else(|| Uuid::from_u128(0xdead)));
             if hash & 2 == 0 {
                 v["status"]["phase"] = json!("running");
+            } else if hash & 4 == 0 {
+                // #145: stopped there, parked or yet to be, chosen the same way.
+                v["spec"]["power_state"] = json!("stopped");
+                v["status"]["phase"] = json!("stopped");
+                v["status"]["observed_generation"] = json!(9);
+                v["status"]["parked"] = json!(hash & 8 == 0);
             }
         }
         3 => v["spec"]["power_state"] = json!("stopped"),
