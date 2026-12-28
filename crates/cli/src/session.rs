@@ -1504,6 +1504,19 @@ mod tests {
         let tries = failed(c.session().unwrap()).unwrap();
         assert!((12..=18).contains(&tries), "{tries}");
 
+        // Past the end that the sign-in had, a pause is not waited out.
+        let over = Session {
+            ends: Some(OffsetDateTime::now_utc() - time::Duration::SECOND),
+            ..renewed
+        };
+        let lock = place().lock(Duration::ZERO).await.unwrap().unwrap();
+        place().write(&lock, &over).unwrap();
+        drop(lock);
+        let until = tokio::time::Instant::now() + Duration::from_secs(60);
+        locked(&c.session().unwrap().failed).as_mut().unwrap().until = until;
+        let e = asked().await;
+        assert!(!e.may_pass() && e.text.contains("sign in again"), "{e}");
+
         // The person signed in without a renewal, long ago.
         let lock = place().lock(Duration::ZERO).await.unwrap().unwrap();
         place().write(&lock, &held).unwrap();
