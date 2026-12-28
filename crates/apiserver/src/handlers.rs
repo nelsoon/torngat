@@ -291,7 +291,7 @@ pub(crate) async fn create(
 }
 
 /// The key of the operation `id` of `scope`.
-fn op_key(scope: &Scope, id: Uuid) -> Result<Key, ApiError> {
+pub(crate) fn op_key(scope: &Scope, id: Uuid) -> Result<Key, ApiError> {
     torngat_seam::operation_key(scope, id).map_err(|e| ApiError::Internal(e.to_string()))
 }
 
@@ -677,7 +677,7 @@ async fn delete_then(
 const WAITING: &str = "waiting for the instance's node to stop it";
 
 /// A new operation, not done, of the project `scope` with this uid, or with none where no project is.
-fn new_operation(
+pub(crate) fn new_operation(
     scope: &Scope,
     uid: Option<Uuid>,
     id: Uuid,

@@ -502,6 +502,33 @@ impl Kind {
         Ok(())
     }
 
+    /// The write of a delete and of its operation, which `recorded` records, in one, unless the object
+    /// changed since `revision`: `marked` in its place, or none for its removal.
+    pub(crate) async fn delete_recorded<S: Serialize, So: Serialize>(
+        &self,
+        by: &Authorized,
+        (scope, n): (&Scope, &Name),
+        revision: u64,
+        marked: Option<&Object<S, So>>,
+        recorded: Operation,
+    ) -> Result<(), ApiError> {
+        let key = self.key(scope, n)?;
+        let as_read = Condition::Revision {
+            key: key.clone(),
+            revision,
+        };
+        let change = match marked {
+            Some(object) => Operation::Put {
+                key,
+                value: serde_json::to_vec(object)?,
+            },
+            None => Operation::Delete { key },
+        };
+        let txn = Transaction::new(vec![as_read], vec![change, recorded]);
+        by.transact(txn).await.map_err(one_failed)?;
+        Ok(())
+    }
+
     /// Deletes the object unless it changed since `revision`.
     pub(crate) async fn delete(
         &self,

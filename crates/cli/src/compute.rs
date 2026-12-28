@@ -1,11 +1,13 @@
 use std::path::PathBuf;
 
-use crate::Cli;
-use crate::common::{Crud, INSTANCE, NameArg, parse_name, patch_spec};
+use crate::common::{
+    Crud, INSTANCE, Kind, NameArg, parse, parse_name, patch_spec, print, print_json,
+};
 use crate::http::Client;
 use crate::input::path_arg;
 use crate::operation::wait_command;
 use crate::output;
+use crate::{Cli, Format};
 use clap::{Args, Subcommand};
 use serde_json::{Value, json};
 use torngat_api::Name;
@@ -169,12 +171,29 @@ pub(crate) fn parse_ssh_keys(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// What `instance delete` says of the operation it got: an instance on a node stays, being
-/// deleted, until its node has stopped it; one that was on none is gone at once.
-pub(crate) fn instance_delete_text(name: &Name, op: &Value) -> String {
+/// Deletes an instance or a volume (`what`), and says how to follow it.
+pub(crate) async fn delete(
+    c: &Client,
+    cli: &Cli,
+    (kind, what): (&Kind, &str),
+    name: &Name,
+) -> Result<(), String> {
+    let path = kind.item_path(cli.project.as_deref(), name)?;
+    let op = parse(&c.request("DELETE", &path, None).await?)?;
+    if cli.output == Some(Format::Json) {
+        print_json(&op);
+    } else {
+        print(&format!("{}\n", delete_text(what, name, &op)));
+    }
+    Ok(())
+}
+
+/// What the delete of an instance or a volume (`what`) says of the operation it got: one on a node
+/// stays, being deleted, until its node let go of it; one that was on none is gone at once.
+fn delete_text(what: &str, name: &Name, op: &Value) -> String {
     let id = op["id"].as_str().unwrap_or("?");
     let text = if op["done"] == true && op["error"].is_null() {
-        format!("instance {name} removed at once (operation {id}, done)")
+        format!("{what} {name} removed at once (operation {id}, done)")
     } else {
         let wait = op["message"]
             .as_str()
@@ -182,7 +201,7 @@ pub(crate) fn instance_delete_text(name: &Name, op: &Value) -> String {
             .unwrap_or_default();
         let follow = wait_command(op["name"].as_str().unwrap_or("?"));
         format!(
-            "instance {name} is being deleted (operation {id}{wait}); follow it with: \
+            "{what} {name} is being deleted (operation {id}{wait}); follow it with: \
              {follow}"
         )
     };
@@ -267,14 +286,18 @@ mod tests {
         let id = "0192f0a0-0000-7000-8000-000000000001";
         let done = json!({"id": id, "target": "t", "done": true});
         assert_eq!(
-            instance_delete_text(&n("vm-1"), &done),
+            delete_text("instance", &n("vm-1"), &done),
             format!("instance vm-1 removed at once (operation {id}, done)")
+        );
+        assert_eq!(
+            delete_text("volume", &n("data"), &done),
+            format!("volume data removed at once (operation {id}, done)")
         );
         let name = format!("orgs/acme/projects/web/operations/{id}");
         let waiting = json!({"id": id, "name": name, "target": "t", "done": false,
             "message": "waiting for the instance's node to stop it"});
         assert_eq!(
-            instance_delete_text(&n("vm-1"), &waiting),
+            delete_text("instance", &n("vm-1"), &waiting),
             format!(
                 "instance vm-1 is being deleted (operation {id}: waiting for the instance's \
                  node to stop it); follow it with: torngat operation wait {id} \
@@ -284,7 +307,7 @@ mod tests {
         // An operation that is done with an error is not "removed".
         let failed = json!({"id": id, "target": "t", "done": true,
             "error": {"code": "CANCELLED", "message": "x"}});
-        assert!(instance_delete_text(&n("vm-1"), &failed).contains("being deleted"));
+        assert!(delete_text("instance", &n("vm-1"), &failed).contains("being deleted"));
     }
 
     #[test]

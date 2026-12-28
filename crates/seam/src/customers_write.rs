@@ -102,6 +102,8 @@ struct With<'a> {
     makes: bool,
     /// It sets the record's `delete_time`.
     marks: bool,
+    /// The record is marked already.
+    marked: bool,
     beside: &'a Beside<'a>,
     /// Of the record.
     scope: &'a Scope,
@@ -112,7 +114,7 @@ impl With<'_> {
     /// Whether the operation `id`, on this very object, is recorded in the same transaction.
     fn records(&self, id: Uuid) -> bool {
         let at = crate::operation_key(self.scope, id).ok();
-        // An instance's path is its key without the keyspace.
+        // The path of an instance or a volume is its key without the keyspace.
         let path = self.key.as_str().split_once('/').map(|(_, path)| path);
         let mut operations = self.beside.operations.iter();
         operations.any(|(key, o)| Some(*key) == at.as_ref() && Some(o.target.as_str()) == path)
@@ -161,11 +163,16 @@ impl Status for VolumeStatus {
         self.pool.is_some()
     }
 
-    /// The phase of a mark; and whose a boot volume is, beside the removal of its instance
+    /// The phase of a mark; the operation of its delete, with the mark or later where a marked one has
+    /// none; and whose a boot volume is, beside the removal of its instance
     /// ([`crate::remove_instance`]).
     fn take(&mut self, new: &Self, _: &Self::Spec, with: &With<'_>) {
         if with.marks && new.phase == VolumePhase::Deleting {
             self.phase = new.phase;
+        }
+        let its_own = new.pending_operation.is_some_and(|id| with.records(id));
+        if (with.marks || with.marked) && self.pending_operation.is_none() && its_own {
+            self.pending_operation = new.pending_operation;
         }
         let owner = self.owner.and_then(|o| o.instance());
         let mut removed = with.beside.removed.iter();
@@ -370,6 +377,7 @@ impl Written<'_> {
         let mut with = With {
             makes: old.is_none(),
             marks: false,
+            marked: false,
             beside,
             scope: &now.scope,
             key: self.key,
@@ -384,6 +392,7 @@ impl Written<'_> {
                 return Err(self.refused("metadata"));
             }
             with.marks = was.delete_time != now.delete_time;
+            with.marked = was.delete_time.is_some();
             (status, spec) = (old.status.clone(), &old.spec);
         } else {
             let other = |cell: &Cell| *cell != Cell::default_cell();

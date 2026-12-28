@@ -1167,6 +1167,41 @@ async fn a_guest_follows_the_operations_of_a_project() {
     s.end().await;
 }
 
+/// A guest deletes a volume with a role that may, and follows it; without one, nothing is marked and no
+/// operation is made.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_guest_deletes_a_volume_and_follows_it() {
+    let s = SignedIn::agreed().await;
+    let key = at("storage/orgs/partner/projects/web/volumes/data");
+    let volume = json!({
+        "metadata": {"name": "data", "scope": site(), "uid": Uuid::now_v7(), "generation": 1},
+        "spec": {"volume_type": "fast", "size_gib": 1},
+        "status": {"phase": "ready", "pool": {"name": "p1", "uid": Uuid::now_v7()}},
+    });
+    let value = volume.to_string().into_bytes();
+    let put = s.e.store.put(key.clone(), value, Precondition::None);
+    let made = put.await.unwrap();
+    let mut answers = Vec::new();
+    for (who, role) in [("bob", "viewer"), ("ann", "editor"), ("eve", "editor")] {
+        s.grant_guest(&site(), role, who).await;
+        let visit = s.visits(&s.signed(who).await).await;
+        let uri = "/v1/orgs/partner/projects/web/volumes/data";
+        let (status, _, op) = s.send(request("DELETE", uri, &visit, json!(null))).await;
+        if role == "viewer" {
+            assert_eq!(status, 403);
+            let there = s.e.store.get(&key).await.unwrap().unwrap();
+            assert_eq!(there.revision, made);
+            continue;
+        }
+        assert_eq!((status.as_u16(), &op["done"]), (200, &json!(false)), "{op}");
+        let name = format!("/v1/{}", op["name"].as_str().unwrap());
+        assert_eq!(s.get(&name, &visit).await.2, op);
+        answers.push(op);
+    }
+    assert_eq!(answers[0], answers[1], "one operation for both");
+    s.end().await;
+}
+
 /// The place of a request for a visit, and of one with a visit, is held until its answer is sent, as every
 /// other's (`crate::sending`).
 #[tokio::test]

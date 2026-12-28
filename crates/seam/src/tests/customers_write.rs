@@ -402,7 +402,8 @@ async fn the_honest_list_is_pinned() {
             {"granted_bytes": 1}, {"size_bytes": 1}, {"formatted": true}, {"format_started": true},
             {"attached_to": id}, {"open": true}, {"owner": {"image": id}},
             {"owner": {"instance": id, "delete_with_it": true}},
-            {"fill": {"image": id, "volume": id, "size_bytes": 1}}, {"filled": true}, {"message": "x"}
+            {"fill": {"image": id, "volume": id, "size_bytes": 1}}, {"filled": true}, {"message": "x"},
+            {"pending_operation": id}
         ]),
         json!([
             {"phase": "ready"}, {"phase": "deleting"}, {"node": "n1"}, {"node_uid": id},
@@ -579,6 +580,55 @@ async fn an_instance_names_only_an_operation_recorded_with_it() {
             let answer = seam.transact(Transaction::new(vec![on], writes)).await;
             assert_eq!(answer.is_ok(), may && its_own, "{metadata}: {answer:?}");
             assert_eq!(refused(answer), !(may && its_own));
+        }
+    }
+    store.shutdown().await.unwrap();
+}
+
+/// The operation a volume names is that of its delete, recorded in the same transaction: with the mark,
+/// or later where a marked one has none. It is never another, nor taken away.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_volume_names_only_its_delete_s_operation() {
+    let dir = TempDir::new().unwrap();
+    let store = open(dir.path()).await;
+    let seam = Seam::serving(store.clone(), None).of_caller(Caller::Tenant);
+    let [_, kind, ..] = kinds();
+    kind.stored(&store, "b").await;
+    let (key, before) = (kind.key("a"), Uuid::now_v7());
+    let (free, marked) = (json!({}), json!({"delete_time": NOW}));
+    let labels = json!({"labels": {"x": "y"}});
+    let had = json!({"pending_operation": before});
+    for (was, status, metadata, may) in [
+        (&free, &free, &marked, true),
+        (&free, &free, &labels, false),
+        (&marked, &free, &marked, true),
+        (&marked, &had, &marked, false),
+    ] {
+        let id = Uuid::now_v7();
+        let its_own = operation(id, "orgs/acme/projects/web/volumes/a");
+        let of_another = operation(id, "orgs/acme/projects/web/volumes/b");
+        for (named, recorded, passes) in [
+            (json!({"pending_operation": id}), vec![its_own.clone()], may),
+            (json!({"pending_operation": id}), vec![of_another], false),
+            (json!({"pending_operation": id}), vec![], false),
+            (json!({}), vec![its_own], status == &free),
+        ] {
+            let uid = Uuid::now_v7();
+            let stored = kind.with_status(uid, was, status);
+            let put = store.put(key.clone(), stored, Precondition::None);
+            let on = on(&key, put.await.unwrap());
+            let mut writes = vec![Operation::Put {
+                key: key.clone(),
+                value: kind.with_status(uid, metadata, &named),
+            }];
+            writes.extend(recorded);
+            let answer = seam.transact(Transaction::new(vec![on], writes)).await;
+            assert_eq!(
+                answer.is_ok(),
+                passes,
+                "{was} {metadata} {named}: {answer:?}"
+            );
+            assert_eq!(refused(answer), !passes);
         }
     }
     store.shutdown().await.unwrap();

@@ -20,12 +20,14 @@ use torngat_api::storage::{
 use torngat_api::{Name, Scope};
 use torngat_seam::Seam;
 use torngat_seam::record::Record;
-use torngat_store::{Key, Kv, Precondition, StoreError, Versioned};
+use torngat_store::{
+    Condition, Key, Kv, Operation, Precondition, StoreError, Transaction, Versioned,
+};
 use uuid::Uuid;
 
 use crate::one_uid::Unused;
 use crate::scheduler::{ScheduleError, list_all};
-use crate::{Sched, keys};
+use crate::{Sched, keys, ops};
 
 /// Retries for compare-and-swap loops.
 pub(crate) const CAS_RETRIES: usize = 8;
@@ -421,8 +423,9 @@ async fn grow(kv: &impl Kv, v: &Volume) -> Result<bool, PlaceError> {
 }
 
 /// The last step of a deletion: no key for the uid again (`Volume.DestroyKey`, which checks that
-/// the volume is being deleted), then the object goes. Both writes give back: never refused by
-/// the node's write budget (#158).
+/// the volume is being deleted), then the object goes, and in the same write its delete's operation
+/// is done, if it has one: never while the volume is still there. Both writes give back: never refused
+/// by the node's write budget (#158).
 async fn remove_volume(
     seam: &Seam,
     v: &Volume,
@@ -440,10 +443,23 @@ async fn remove_volume(
         if cur.metadata.uid != v.metadata.uid {
             return Ok(());
         }
+        let done = match cur.status.pending_operation {
+            Some(id) => ops::finish(seam, ops::Of(&cur.metadata, "volumes"), id)
+                .await
+                .map_err(|e| status(e.into()))?,
+            None => None,
+        };
+        let (mut conditions, mut writes): (Vec<_>, Vec<_>) = done.into_iter().unzip();
+        conditions.push(Condition::Revision {
+            key: key.clone(),
+            revision: rev,
+        });
+        writes.push(Operation::Delete { key: key.clone() });
         spend.exempt();
-        match seam.delete(key.clone(), Precondition::Revision(rev)).await {
+        match seam.transact(Transaction::new(conditions, writes)).await {
             Ok(_) => return Ok(()),
-            Err(StoreError::PreconditionFailed { .. }) => continue,
+            // The volume or its operation changed.
+            Err(StoreError::ConditionFailed { .. }) => continue,
             Err(e) => return Err(status(e.into())),
         }
     }
