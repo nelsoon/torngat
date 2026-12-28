@@ -2369,7 +2369,7 @@ S2-3c's operations are: plain functions in `crates/seam`) and Q399 (what the rem
   `Members.SetAddress`, `Members.MakeController`, `Members.EndWait`: one per write of a member
   record), `AdminKeys.Replace`,
   `Level.Hold`, `Provider.SealSecret` and `Provider.OpenSecret` (#558, the client secret of an organization's identity
-  provider, asked by the customers' API alone), and `Node.ProveBoot` asked the other way, by the controller program of the
+  provider, asked by the customers' API), and `Node.ProveBoot` asked the other way, by the controller program of the
   serving program, which relays it to the node. The controller program checks each one's
   evidence itself. `Backup.Make` (Q383 c, S2-5c) is a trait of the seam, `BackupOperations`,
   implemented by `torngatd`'s `Backups` (it confirms its own leadership and seals for the
