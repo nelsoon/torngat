@@ -6951,7 +6951,7 @@
     },
     "securitySchemes": {
       "adminKey": {
-        "description": "The key of an administrator, proved by the client's certificate in the TLS handshake.",
+        "description": "The key of an administrator, or, at the customers' API and for the calls of its organization, that of a service account: proved by the client's certificate in the TLS handshake.",
         "type": "mutualTLS"
       },
       "providerToken": {
@@ -6960,7 +6960,7 @@
         "type": "http"
       },
       "session": {
-        "description": "The session of a person who signed in, as its token was given when it was made. For the calls of one organization alone: the person's own, or the other one that it was made for. Only the customers' API takes one.",
+        "description": "The session of a person who signed in, as its token was given when it was made. For the calls of one organization alone: the person's own, or the other one that it was made for. Or that of a service account, made for it at another organization: it works only on a connection that proves the same key of that account by the client's certificate, both on each request. Only the customers' API takes one.",
         "scheme": "bearer",
         "type": "http"
       }
@@ -19870,7 +19870,7 @@
     },
     "/v1/orgs/{org}/visits": {
       "post": {
-        "description": "Asks no permission: about the session that the request is made with. An administrator's key has none.",
+        "description": "Asks no permission: for a person of this organization, with their session here, and for a service account of it, with its key. The answer has a session at the other organization. An administrator's key gets none.",
         "operationId": "iam.visits.create",
         "parameters": [
           {
@@ -19942,6 +19942,9 @@
           }
         },
         "security": [
+          {
+            "adminKey": []
+          },
           {
             "session": []
           }

@@ -11,7 +11,7 @@
 //! an hour and is bound to the key: the gate takes it only on a connection that proved it. Each decision
 //! reads again what both organizations say of the two accounts, and the key's record. It has the roles
 //! of the account that it acts as, and [`MAX_SESSIONS_OF_SERVICE`](super::exchange::MAX_SESSIONS_OF_SERVICE)
-//! sessions as that one.
+//! sessions with one key as that one.
 //!
 //! It asks no permission. What it writes is on the condition that all it was judged by is as it was read:
 //! the two states, the session at home or the key's record and what is said of the two accounts, and what

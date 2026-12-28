@@ -602,6 +602,7 @@ fn operation(table: &Table, call: &Call, writer: &mut Writer) -> Result<Value, S
                 Access::Exchange => ("provider-token", texts::EXCHANGE),
                 Access::Stranger if call.path == REDEEM => ("nobody-known", texts::REDEEM),
                 Access::Stranger => ("nobody-known", texts::STRANGER),
+                _ if call.verb == Verb::Post => ("own-session", texts::VISIT),
                 _ => ("own-session", texts::OWN_SESSION),
             };
             operation["x-torngat-access"] = access.into();
@@ -630,8 +631,11 @@ fn operation(table: &Table, call: &Call, writer: &mut Writer) -> Result<Value, S
 /// What a caller proves who they are with: one of these.
 fn security(call: &Call) -> Value {
     match (call.access, call.access.credential()) {
-        // With a code, of nobody known yet ([`crate::auth::exchange::code`]).
-        (Access::Exchange, _) => json!([{"providerToken": []}, {}]),
+        (Access::Exchange, _) => json!([{"providerToken": []}]),
+        // The visit: a service account asks with its key.
+        (Access::Session, _) if call.verb == Verb::Post => {
+            json!([{"adminKey": []}, {"session": []}])
+        }
         (Access::Session, _) => json!([{"session": []}]),
         (Access::Stranger, _) => json!([]),
         (_, Credential::TenantOrAdministrator) => json!([{"adminKey": []}, {"session": []}]),

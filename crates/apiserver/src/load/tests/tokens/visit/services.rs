@@ -525,6 +525,42 @@ async fn a_service_has_a_number_of_sessions_and_none_is_ended_for_another() {
     s.end().await;
 }
 
+/// The sessions of a key that was removed let nobody in, and do not keep the service's other key out; nor
+/// do those of a reference that is replaced, which go for the next ones.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sessions_that_let_nobody_in_do_not_keep_a_service_out() {
+    let (s, reference) = SignedIn::with_services().await;
+    for _ in 0..MAX_SESSIONS_OF_SERVICE {
+        s.acts(&reference).await;
+    }
+    s.ends_service(Ended::KeyRemoved).await;
+    let spare = async |reference: &str| {
+        let asked = act_as("partner", "app", reference);
+        let (status, _, v) = s.send(by(SPARE, "POST", VISITS, asked)).await;
+        (status.as_u16(), v)
+    };
+    for made in 1..=MAX_SESSIONS_OF_SERVICE {
+        let (status, v) = spare(&reference).await;
+        assert_eq!(status, 201, "{made}: {v}");
+    }
+    let (status, v) = spare(&reference).await;
+    let told = (status, reason(&v));
+    assert_eq!(told, (429, &json!(SERVICE_SESSIONS_FULL)), "{v}");
+    assert_eq!(s.exact_visits().await, 64);
+
+    // Eight of those of the old reference go for each new one, as many as one write removes.
+    s.ends_service(Ended::NewReference).await;
+    let new = s.reference().await;
+    assert_ne!(new, reference);
+    s.trusts(&new).await;
+    for left in [57, 50] {
+        let (status, v) = spare(&new).await;
+        assert_eq!(status, 201, "{v}");
+        assert_eq!(s.exact_visits().await, left);
+    }
+    s.end().await;
+}
+
 /// A session lasts no longer than the key it was made with.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_service_s_visit_ends_no_later_than_its_key() {

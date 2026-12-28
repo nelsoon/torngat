@@ -61,7 +61,8 @@ torngat --project acme/web instance list
 - **With a key file the client takes nothing from a session**: without an address it asks its own machine.
 - These variables hold paths. Never put the key itself in an argument or a variable.
 - Any other HTTPS client can present the file as its client certificate: see [the user guide](README.md).
-- The key works in your organization alone, at the address where people sign in too.
+- The key works in your organization, at the address where people sign in too. In another one that trusts the account, it
+  [gets a session](#use-it-in-your-program).
 
 ## Let its keys work from your addresses only
 
@@ -80,6 +81,8 @@ torngat service-account usable-from acme/deploy --anywhere      # from every add
 - They count at once, for every key of the account. **From any other address a key is refused with `401`, without a reason**, as one
   that nobody knows.
 - Another program on the same machine, or behind the same translation, has the same address.
+- **They hold this account's own keys, not another organization's service that [acts as it](#trust-another-organizations-service-account).**
+  That one is held by the addresses that its own organization set on its account.
 - A service account cannot change its own, also with `admin`. A person with `admin` can, from anywhere.
 
 ## Put a new key in place of an old one
@@ -170,10 +173,13 @@ POST /v1/orgs/acme/visits
 - **Send the reference that you keep for the customer you are working for.** Never one that a customer sent you with a job, and never one
   that you look up by the name of an organization that they typed. Test it: a job of one customer that names another one's organization
   must be refused.
-- **One session is for many requests.** It lasts an hour, and no longer than the key. Your account can have 32 as one account of a
-  customer; one more is refused (`429`, `SERVICE_SESSIONS_FULL`), and none is ended for it. Share one between the threads of a program.
-- When a request is answered `401` with the reason `SESSION_ENDED`, ask for a new session, once. If that is refused, stop: somebody ended
-  it.
+- **One session is for many requests.** It lasts an hour, and no longer than the key. Share one between the threads of a program, and
+  keep it for its hour. A job that asks for its own ends it when it is done: `DELETE /v1/orgs/partner/sessions/current`, sent as any
+  request there. A job that runs each minute and does neither soon has too many: with one key, your account can have 32 at once as one
+  account of a customer. One more is refused (`429`, `SERVICE_SESSIONS_FULL`), and none is ended for it.
+- **On any `401` from the customer's organization, ask for a new session, once**, also when it gives no reason: a session that ended may
+  be gone already. If that is refused, or the new session gets a `401` too, stop: somebody ended it.
+- On a `503` with `Retry-After`, nothing was done: wait that many seconds and send the same request again.
 - **When a customer leaves, take the entry away**: `torngat service-account outside delete acme/deploy partner`. A new reference alone
   leaves the entry there.
 - Your organization's freeze stops what your program changes at all your customers, a customer's freeze what it changes there.
@@ -183,14 +189,16 @@ POST /v1/orgs/acme/visits
 | `403` when you ask for a session, "cannot act there as that account" | The two organizations did not agree, your account is not allowed there, or theirs does not trust it with this reference or is disabled. You are not told which: check your side, then ask them. |
 | `401` `SESSION_ENDED`, and then a new session | The session was over. Go on. |
 | `401` `SESSION_ENDED`, and then a plain `401` at your own organization | The key is not good any more, or it comes from an [address](#let-its-keys-work-from-your-addresses-only) that your account does not have. `whoami` at your own organization, from a machine where the key works, shows in `source` the address that the platform sees. |
-| `401` without a reason, in the customer's organization | The session is not known there: it was ended, or the request did not come with the key that it was made with. |
+| `401` without a reason, in the customer's organization | The session is not known there: it ended and is gone, or the request did not come with the key that it was made with. Ask for a new one, once. |
 
 ## Trust another organization's service account
 
 If somebody else's program is to work in your organization, a vendor's for example, let it act as a service account of yours. It may do
 what the roles that you give that one allow, and nothing more, and you give it no key.
 
-1. Make a service account for it, and give it a role: `torngat service-account create acme/backups`.
+1. Make a service account for it, and give it a role on what the vendor needs:
+   `torngat service-account create acme/backups`, then
+   `torngat access grant editor orgs/acme/serviceAccounts/backups --project acme/web`.
 2. [Agree](other-organizations.md) with the other organization: you let its people in, and it lets them out. The agreement is for its
    service accounts too.
 3. Its administrator [allows their account](#let-it-act-in-another-organization) into your organization, and gives you the name of
@@ -207,6 +215,8 @@ torngat service-account trust delete acme/backups vendor/agent
   organization. You are not told which, as that is the other organization's to say. Ask them, and check your side of the agreement.
 - **Make a service account for each vendor**, with a role on what the vendor needs. With one account for all of them you cannot stop one
   of them alone by its roles, nor see from a change whose it was.
+- **The addresses that you set on your account do not hold the vendor's program**, only those that the vendor set on its own account do.
+  Ask them to [set them](#let-its-keys-work-from-your-addresses-only).
 - When they make a new reference, run `trust add` with it. It takes the place of the old one.
 - An account of theirs that is deleted and made again under the same name is another one, and is not trusted.
 - A service account can trust four. An account that you delete ends its trusts.

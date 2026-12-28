@@ -83,8 +83,9 @@ pub const AT_ONCE: usize = 32;
 /// Sessions of one person in an organization: one more ends the oldest, and a sign-in in a browser the
 /// oldest of a browser alone, as a website can make one begin.
 pub const MAX_SESSIONS_PER_PERSON: usize = 8;
-/// Sessions of one service account as one account of another organization ([`super::visit`]). None is ended
-/// for one more: the program that has it may be another copy of the same one, at work.
+/// Sessions of one service account as one account of another organization ([`super::visit`]), of each of its
+/// keys: those of one that was removed do not keep the next one out. None is ended for one more: the
+/// program that has it may be another copy of the same one, at work.
 pub const MAX_SESSIONS_OF_SERVICE: usize = 32;
 /// Sessions of an organization, those that ended and are not yet removed too.
 pub const MAX_SESSIONS: u32 = 4096;
@@ -332,10 +333,13 @@ impl At<'_> {
         over.map(|(key, _)| key).take(REMOVED).collect()
     }
 
-    /// Of the holder's own sessions, those to remove for one more: those that are over, and the oldest
-    /// others past the most that they can have, as `takes` says. No more than
-    /// [`MAX_SESSIONS_PER_PERSON`] in all: a person never has more, and of a service's that are over the
-    /// rest goes the next time.
+    /// Of the holder's own sessions, those to remove for `new`: those that are over, also by another
+    /// generation of their provider's settings than its own, and of the others those past
+    /// [`MAX_SESSIONS_PER_PERSON`], of a browser alone when it is: first those that let nobody in until
+    /// they are renewed, then the oldest. A service's takes the place of none: past
+    /// [`MAX_SESSIONS_OF_SERVICE`] with its key it is not made. Those with another key neither go nor
+    /// count, and those of another reference are over. No more than [`MAX_SESSIONS_PER_PERSON`] in all: a
+    /// person never has more, and of a service's that are over the rest goes the next time.
     fn no_longer_kept(
         &self,
         own: Rows,
@@ -343,14 +347,20 @@ impl At<'_> {
         now: OffsetDateTime,
     ) -> Result<(Vec<Key>, Vec<Key>), ApiError> {
         let (web, generation) = (is_web(new), new.provider_generation());
-        let goes_on = |s: &StoredSession| !s.is_over(now) && s.provider_generation() == generation;
+        let reference = |s: &StoredSession| s.service().map(|v| v.reference);
+        let with_key = |s: &StoredSession| s.service().map(|v| v.key);
+        let (is_service, referred, key) = (new.service().is_some(), reference(new), with_key(new));
+        let goes_on = |s: &StoredSession| {
+            !s.is_over(now) && s.provider_generation() == generation && reference(s) == referred
+        };
         // `None`, for one that is over, comes first.
         let mut own: Vec<_> = own
             .into_iter()
-            .map(|(key, v)| {
-                let going = self.session_at(&key, &v).filter(goes_on);
+            .map(|(at, v)| (self.session_at(&at, &v).filter(goes_on), at))
+            .filter(|(going, _)| going.as_ref().is_none_or(|s| with_key(s) == key))
+            .map(|(going, at)| {
                 let going = going.map(|s| (!s.ended(now), s.create_time(), is_web(&s)));
-                (going, key)
+                (going, at)
             })
             .collect();
         own.sort();
