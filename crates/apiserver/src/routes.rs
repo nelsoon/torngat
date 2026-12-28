@@ -3054,7 +3054,7 @@ mod tests {
     /// turning off (`a_frozen_customer_can_still_turn_an_account_off`).
     #[test]
     fn what_passes_a_freeze_known_answer() {
-        const KNOWN: [&str; 8] = [
+        const KNOWN: [&str; 9] = [
             "GET /v1/orgs/{org}/projects/{project}/images/{image}/upload",
             "POST /v1/orgs/{org}/emergency:removePasskey",
             "POST /v1/orgs/{org}/identityProviders/{provider}:disable",
