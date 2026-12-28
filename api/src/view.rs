@@ -123,7 +123,7 @@ use crate::identity::{
 use crate::image::{ImageFormat, ImagePhase, ImageSpec, ImageStatus};
 use crate::network::{InterfaceStatus, NetworkSpec, NetworkStatus};
 use crate::outside::{AccountTrust, AllowedOutside, OutsideAgreement};
-use crate::session::{CreateSessionResponse, SessionInfo};
+use crate::session::{BrowserSession, CreateSessionResponse, SessionInfo};
 use crate::storage::{Fill, VolumeOwner, VolumePhase, VolumeSpec, VolumeStatus};
 use crate::tag::{TagBinding, TagKey};
 use crate::tenancy::{
@@ -190,6 +190,7 @@ shown!(
     EmergencyEnrolment,
     EmergencyAccount,
     SessionInfo,
+    BrowserSession,
     Upload,
     UploadPart,
     Deleted,

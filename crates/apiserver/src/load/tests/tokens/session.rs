@@ -129,6 +129,9 @@ async fn a_session_ends_at_its_token_s_bound() {
         "Post /v1/orgs/{org}/sessions",
         "Get /v1/orgs/{org}/sessions/current",
         "Delete /v1/orgs/{org}/sessions/current",
+        // They change what the session is bound to, and nothing else of it.
+        "Post /v1/orgs/{org}/sessions/current:register",
+        "Post /v1/orgs/{org}/sessions/current:refresh",
     ];
     assert_eq!(about, want);
     s.end().await;

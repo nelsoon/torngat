@@ -117,7 +117,8 @@ described! {
         EmergencyProgramCode, RedeemEmergencyProgramCode, BeginEmergencyEnrolment, EmergencyEnrolment, EnrolEmergencyPasskey,
         ConfirmEmergencyEnrolment, RemoveEmergencyPasskey, EmergencyAccount, EmergencyAccountStatus,
         EmergencyState, EmergencyPasskey;
-    crate::session: CreateSessionRequest, CreateVisitRequest, ActAs, SessionInfo, CreateSessionResponse;
+    crate::session: CreateSessionRequest, CreateVisitRequest, ActAs, SessionInfo, CreateSessionResponse,
+        BrowserSession, BrowserInstructions, BrowserScope, BrowserScopeRule, BrowserCredential;
     crate::settings: TpmSettings, LevelSettings, LevelHold, BootSettings, NodeStreams,
         StreamsFrom, NodeStreamsSettings, BudgetMode, NodeWritesSettings, NodeWritesChange,
         NewNodesSettings, ImageSettings;

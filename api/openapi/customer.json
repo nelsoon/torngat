@@ -475,6 +475,138 @@
         ],
         "type": "object"
       },
+      "BrowserCredential": {
+        "description": "The cookie of the pass.",
+        "properties": {
+          "attributes": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "type": {
+            "description": "`cookie`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "name",
+          "attributes"
+        ],
+        "type": "object"
+      },
+      "BrowserInstructions": {
+        "description": "How the browser goes on with a session.",
+        "properties": {
+          "allowed_refresh_initiators": {
+            "description": "The names of the hosts whose pages wait for a new pass.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "credentials": {
+            "description": "The cookie that is good for some minutes, for which it asks again.",
+            "items": {
+              "$ref": "#/components/schemas/BrowserCredential"
+            },
+            "type": "array"
+          },
+          "refresh_url": {
+            "description": "Where it asks for the next pass.",
+            "type": "string"
+          },
+          "scope": {
+            "$ref": "#/components/schemas/BrowserScope"
+          },
+          "session_identifier": {
+            "$ref": "#/components/schemas/Name",
+            "description": "The name of the organization."
+          }
+        },
+        "required": [
+          "session_identifier",
+          "refresh_url",
+          "scope",
+          "credentials",
+          "allowed_refresh_initiators"
+        ],
+        "type": "object"
+      },
+      "BrowserScope": {
+        "description": "Which requests need the pass: those of this organization.",
+        "properties": {
+          "include_site": {
+            "type": "boolean"
+          },
+          "origin": {
+            "type": "string"
+          },
+          "scope_specification": {
+            "items": {
+              "$ref": "#/components/schemas/BrowserScopeRule"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "origin",
+          "include_site",
+          "scope_specification"
+        ],
+        "type": "object"
+      },
+      "BrowserScopeRule": {
+        "description": "One rule of the scope: a later one goes before an earlier one.",
+        "properties": {
+          "domain": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          },
+          "type": {
+            "description": "`include` or `exclude`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "domain",
+          "path"
+        ],
+        "type": "object"
+      },
+      "BrowserSession": {
+        "anyOf": [
+          {
+            "$ref": "#/components/schemas/BrowserInstructions",
+            "description": "It goes on."
+          },
+          {
+            "description": "It is over for the browser, which asks no more.",
+            "properties": {
+              "continue": {
+                "description": "`false`.",
+                "type": "boolean"
+              },
+              "session_identifier": {
+                "$ref": "#/components/schemas/Name"
+              }
+            },
+            "required": [
+              "session_identifier",
+              "continue"
+            ],
+            "type": "object"
+          },
+          {
+            "type": "object"
+          }
+        ],
+        "description": "What a browser is told that binds its session (\"Device Bound Session Credentials\"): the answer to its own two requests, `POST /v1/orgs/{org}/sessions/current:register` and `:refresh`. No other client asks them. The names are those of that draft."
+      },
       "Burst": {
         "description": "For a while, a disk may go `factor` times faster than its limits.",
         "properties": {
@@ -5966,6 +6098,13 @@
       "SessionInfo": {
         "description": "A session as the API shows it. One of the web interface lasts as long as its organization says (`web_session_seconds`). Any other is taken until the provider's token ends, and can be renewed for as long as the organization says (`cli_session_seconds`). Both count from the sign-in, as the provider's token dates it. A person's visit never lasts longer than the session that it was made with did then; a service account's lasts an hour, and never longer than the key that it was made with.",
         "properties": {
+          "browser_bound": {
+            "description": "Of a session of the web interface: whether its browser binds it, so that a copy of its cookie is refused elsewhere. Some browsers do so by themselves, seconds after the sign-in; nothing has to be set. Left out for any other session.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "client": {
             "$ref": "#/components/schemas/Name"
           },
@@ -19015,6 +19154,150 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/SessionInfo"
+                }
+              }
+            },
+            "description": "The answer."
+          },
+          "307": {
+            "$ref": "#/components/responses/Error307"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "405": {
+            "$ref": "#/components/responses/Error405"
+          },
+          "408": {
+            "$ref": "#/components/responses/Error408"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "431": {
+            "$ref": "#/components/responses/Error431"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "x-torngat-access": "own-session",
+        "x-torngat-scope": "organization"
+      }
+    },
+    "/v1/orgs/{org}/sessions/current:refresh": {
+      "post": {
+        "description": "Asked by a browser alone, never by a client: one that binds the session to a key of its own (Device Bound Session Credentials) sends it by itself, with the session's cookie. A `403` has a challenge for the browser to sign, in the header `Secure-Session-Challenge`, and no body.",
+        "operationId": "iam.sessions.refreshCurrent",
+        "parameters": [
+          {
+            "description": "The organization's name.",
+            "in": "path",
+            "name": "org",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Name"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BrowserSession"
+                }
+              }
+            },
+            "description": "The answer."
+          },
+          "307": {
+            "$ref": "#/components/responses/Error307"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "405": {
+            "$ref": "#/components/responses/Error405"
+          },
+          "408": {
+            "$ref": "#/components/responses/Error408"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "431": {
+            "$ref": "#/components/responses/Error431"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "x-torngat-access": "own-session",
+        "x-torngat-scope": "organization"
+      }
+    },
+    "/v1/orgs/{org}/sessions/current:register": {
+      "post": {
+        "description": "Asked by a browser alone, never by a client: one that binds the session to a key of its own (Device Bound Session Credentials) sends it by itself, with the session's cookie. A `403` has a challenge for the browser to sign, in the header `Secure-Session-Challenge`, and no body.",
+        "operationId": "iam.sessions.registerCurrent",
+        "parameters": [
+          {
+            "description": "The organization's name.",
+            "in": "path",
+            "name": "org",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Name"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BrowserSession"
                 }
               }
             },

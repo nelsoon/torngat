@@ -4,7 +4,8 @@
 //! The pages are on another origin than the API, under one registrable domain with it, so a browser
 //! sends the cookie with a request of any page under that domain. The API therefore takes a cookie
 //! only with the `Origin` of the application's own pages (`auth::credential`), and the exchange makes
-//! such a session only for the pages of the sign-in ([`crate::auth::exchange`]). Without the two
+//! such a session only for the pages of the sign-in ([`crate::auth::exchange`]). The API's own origin is that
+//! of the two requests alone which a browser makes by itself ([`crate::auth::browser`]). Without the two
 //! origins there is no session of the web interface, and no cookie is looked at.
 //!
 //! All of it is on a listener of its own ([`Listener::Browsers`]), which asks a browser for no
@@ -20,10 +21,15 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header}
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use torngat_accounts::Passkeys;
+use torngat_accounts::browser::{PASS_LIFETIME, Shown};
 use torngat_api::Name;
+use torngat_api::session::{
+    BrowserCredential, BrowserInstructions, BrowserScope, BrowserScopeRule,
+};
 use torngat_oidc::ProviderKeys;
 use zeroize::Zeroizing;
 
+use crate::auth::browser::REFRESH;
 use crate::auth::session::SentToken;
 use crate::{ApiError, Listener};
 
@@ -101,13 +107,15 @@ pub struct WebInterface {
     application: Origin,
     /// Of the pages of the sign-in, which hand a provider's token in for one.
     login: Origin,
+    /// Of the API, as those pages call it.
+    api: Origin,
     /// The check of the passkeys of emergency accounts, which are used on those pages: bound to their
     /// host's name, for ever.
     passkeys: Arc<Passkeys>,
 }
 
 impl WebInterface {
-    pub fn new(application: Origin, login: Origin) -> Result<Self, &'static str> {
+    pub fn new(application: Origin, login: Origin, api: Origin) -> Result<Self, &'static str> {
         // Nor another port of it: a browser does not keep the cookies of two ports apart.
         if application.host_name() == login.host_name() {
             return Err(
@@ -120,6 +128,7 @@ impl WebInterface {
         Ok(Self {
             application,
             login,
+            api,
             passkeys,
         })
     }
@@ -143,6 +152,42 @@ impl WebInterface {
     /// Whether the pages of the sign-in did.
     pub(crate) fn is_sign_in(&self, headers: &HeaderMap) -> bool {
         origin(headers) == Some(&self.login.0)
+    }
+
+    /// Whether a browser sent it by itself, for a session that it binds: such a request is of the API's own
+    /// origin, where no page of ours or of anybody is.
+    pub(crate) fn is_api(&self, headers: &HeaderMap) -> bool {
+        let site = headers.get("sec-fetch-site");
+        origin(headers) == Some(&self.api.0) && site.is_some_and(|site| site == "same-origin")
+    }
+
+    /// How a browser goes on with the session at `org` that it binds.
+    pub(crate) fn instructions(&self, org: &Name) -> BrowserInstructions {
+        let rule = |rule: &str, path: String| BrowserScopeRule {
+            rule: rule.into(),
+            domain: self.api.host_name().into(),
+            path,
+        };
+        BrowserInstructions {
+            session_identifier: org.clone(),
+            refresh_url: REFRESH.replace("{org}", org.as_str()),
+            scope: BrowserScope {
+                origin: self.api.as_str().into(),
+                include_site: false,
+                scope_specification: vec![
+                    rule("exclude", "/".into()),
+                    rule("include", format!("/v1/orgs/{org}")),
+                ],
+            },
+            credentials: vec![BrowserCredential {
+                kind: "cookie".into(),
+                name: pass_name(org),
+                attributes: ATTRIBUTES.into(),
+            }],
+            allowed_refresh_initiators: [&self.application, &self.login]
+                .map(|page| page.host_name().to_owned())
+                .into(),
+        }
     }
 }
 
@@ -201,45 +246,93 @@ fn cookie_name(org: &Name) -> String {
     format!("__Host-torngat-session-{org}")
 }
 
+/// That of the pass beside it, which only the browser that binds the session gets ([`crate::auth::browser`]).
+fn pass_name(org: &Name) -> String {
+    format!("__Host-torngat-pass-{org}")
+}
+
+/// Of both cookies. A browser is told those of the pass twice: with any difference it binds no session, or
+/// asks for a pass before every request, and says nothing.
+const ATTRIBUTES: &str = "Path=/; Secure; HttpOnly; SameSite=Strict";
+
+/// How long a browser keeps a pass, in seconds: half a minute less than it is good for, so that one sent at
+/// the last moment is still good as it arrives.
+const PASS_KEPT: u64 = PASS_LIFETIME.whole_seconds().unsigned_abs() - 30;
+
 /// `Set-Cookie` for the session `text` at `org`, for the `seconds` that it lasts.
 pub(crate) fn session_cookie(
     org: &Name,
     text: &str,
     seconds: u64,
 ) -> Result<HeaderValue, ApiError> {
-    let name = cookie_name(org);
-    let cookie = Zeroizing::new(format!(
-        "{name}={text}; Max-Age={seconds}; Path=/; Secure; HttpOnly; SameSite=Strict"
-    ));
+    cookie(&cookie_name(org), text, seconds)
+}
+
+/// `Set-Cookie` for a `pass` at `org`.
+pub(crate) fn pass_cookie(org: &Name, pass: &str) -> Result<HeaderValue, ApiError> {
+    cookie(&pass_name(org), pass, PASS_KEPT)
+}
+
+fn cookie(name: &str, text: &str, seconds: u64) -> Result<HeaderValue, ApiError> {
+    secret_header(format!("{name}={text}; Max-Age={seconds}; {ATTRIBUTES}"))
+}
+
+/// The value of a header that holds a secret.
+pub(crate) fn secret_header(text: String) -> Result<HeaderValue, ApiError> {
     // Its bytes, not a copy: they are erased with it.
-    let mut value = HeaderValue::from_maybe_shared(Bytes::from_owner(cookie))
-        .map_err(|_| ApiError::Internal("a session's cookie is no header".into()))?;
+    let mut value = HeaderValue::from_maybe_shared(Bytes::from_owner(Zeroizing::new(text)))
+        .map_err(|_| ApiError::Internal("a secret for a browser is no header".into()))?;
     value.set_sensitive(true);
     Ok(value)
 }
 
-/// `Set-Cookie` that takes the cookie at `org` away.
-pub(crate) fn no_cookie(org: &Name) -> Result<HeaderValue, ApiError> {
-    session_cookie(org, "", 0)
+/// `Set-Cookie`, twice, that takes the cookies at `org` away.
+pub(crate) fn no_cookies(org: &Name) -> Result<[HeaderValue; 2], ApiError> {
+    let gone = |name: String| cookie(&name, "", 0);
+    Ok([gone(cookie_name(org))?, gone(pass_name(org))?])
 }
 
-/// The cookies of a request.
-pub(crate) struct Cookies(Vec<HeaderValue>);
+/// By which a browser shows the key that it binds a session to.
+const KEY_SHOWN: &str = "secure-session-response";
 
-/// Takes `Cookie` off the request, whatever it holds: no handler sees it.
+/// The cookies of a request, and what its browser sent to show its key.
+pub(crate) struct Cookies {
+    all: Vec<HeaderValue>,
+    shown: Option<HeaderValue>,
+}
+
+/// Takes `Cookie` off the request, whatever it holds, and what shows a key: no handler sees either.
 pub(crate) fn take_cookies(headers: &mut HeaderMap) -> Cookies {
     let all = headers.get_all(header::COOKIE).iter().cloned().collect();
     headers.remove(header::COOKIE);
-    Cookies(all)
+    let shown = headers.remove(KEY_SHOWN);
+    Cookies { all, shown }
 }
 
 impl Cookies {
     /// The session of the cookie at `org`; `None`: there is no such cookie. `Some(None)`: it is no
     /// session, or its name is there twice, as when another host of the domain sent one more.
     pub(crate) fn session_at(&self, org: &Name) -> Option<Option<SentToken>> {
-        let name = cookie_name(org);
+        let text = self.named(&cookie_name(org))?;
+        Some(text.and_then(SentToken::parse))
+    }
+
+    /// The pass at `org`, unless there are two.
+    pub(crate) fn pass_at(&self, org: &Name) -> Option<Zeroizing<String>> {
+        let text = self.named(&pass_name(org))??;
+        Some(Zeroizing::new(text.to_owned()))
+    }
+
+    /// What the browser sent to show its key; `Some(None)`: it is not of the form of that.
+    pub(crate) fn shown(&self) -> Option<Option<Shown>> {
+        let shown = self.shown.as_ref()?;
+        Some(shown.to_str().ok().and_then(Shown::read))
+    }
+
+    /// The value of the one cookie with this name. `Some(None)`: there are two, or it is no text.
+    fn named(&self, name: &str) -> Option<Option<&str>> {
         let mut values = self
-            .0
+            .all
             .iter()
             .flat_map(|all| all.as_bytes().split(|c| *c == b';'))
             .filter_map(|one| {
@@ -248,8 +341,7 @@ impl Cookies {
             });
         let first = values.next()?;
         let alone = values.next().is_none();
-        let text = std::str::from_utf8(first).ok().filter(|_| alone);
-        Some(text.and_then(SentToken::parse))
+        Some(std::str::from_utf8(first).ok().filter(|_| alone))
     }
 }
 
@@ -290,8 +382,10 @@ mod tests {
             assert!(bad.parse::<Origin>().is_err(), "{bad}");
         }
         let one: Origin = "https://a.example".parse().unwrap();
+        let api: Origin = "https://api.example".parse().unwrap();
         for same in ["https://a.example", "https://a.example:8443"] {
-            assert!(WebInterface::new(one.clone(), same.parse().unwrap()).is_err());
+            let made = WebInterface::new(one.clone(), same.parse().unwrap(), api.clone());
+            assert!(made.is_err());
         }
         for (login, good) in [
             ("https://b.example", true),
@@ -299,7 +393,7 @@ mod tests {
             // Passkeys are bound to a name.
             ("https://192.0.2.1", false),
         ] {
-            let made = WebInterface::new(one.clone(), login.parse().unwrap());
+            let made = WebInterface::new(one.clone(), login.parse().unwrap(), api.clone());
             assert_eq!(made.is_ok(), good, "{login}");
         }
     }
@@ -316,8 +410,11 @@ mod tests {
         );
         assert!(cookie.is_sensitive() && !format!("{cookie:?}").contains("torngatu1"));
         assert_eq!(
-            no_cookie(&acme).unwrap(),
-            "__Host-torngat-session-acme=; Max-Age=0; Path=/; Secure; HttpOnly; SameSite=Strict"
+            no_cookies(&acme).unwrap(),
+            [
+                "__Host-torngat-session-acme=; Max-Age=0; Path=/; Secure; HttpOnly; SameSite=Strict",
+                "__Host-torngat-pass-acme=; Max-Age=0; Path=/; Secure; HttpOnly; SameSite=Strict",
+            ]
         );
     }
 }

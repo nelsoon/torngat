@@ -126,7 +126,7 @@ impl Args {
             return Ok(None);
         };
         let certificate = Certificate::of_the_api(&self.sites, &names);
-        let pages = WebInterface::new(names.application, names.sign_in)?;
+        let pages = WebInterface::new(names.application, names.sign_in, names.api)?;
         Ok(Some((pages, certificate)))
     }
 }

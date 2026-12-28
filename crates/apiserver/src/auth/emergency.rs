@@ -69,7 +69,8 @@ pub(crate) struct Stranger {
 }
 
 /// The gate for a request of nobody known ([`Access::Stranger`], or the exchange without a token): no credential is looked at,
-/// and each is taken off the request (its key by [`gate`]). `401` where nobody can sign in so: on another
+/// and each is taken off the request (its key by [`gate`]); but for a browser's own two requests, which
+/// [`browser::let_in`] judges by their cookie. `401` where nobody can sign in so: on another
 /// listener than the customers' for browsers (for a program that comes for its session: than theirs on the
 /// network), without a web interface, and for an organization of the other side. The body is read before a
 /// place is taken, so that a slow one holds none.
@@ -80,7 +81,7 @@ pub(super) async fn let_in(
     next: Next,
 ) -> Result<Response, ApiError> {
     drop(tokens::take_token(req.headers_mut()));
-    drop(take_cookies(req.headers_mut()));
+    let cookies = take_cookies(req.headers_mut());
     read_params(req.uri(), gate.state.cluster)?;
     query::check(req.uri(), admitted.route.map_or(&[], |r| r.query))?;
     let path = admitted.route.map(|r| r.path);
@@ -97,6 +98,10 @@ pub(super) async fn let_in(
     });
     let tokens = gate.tokens.as_ref().filter(|_| there && ours);
     let tokens = tokens.ok_or(ApiError::Unauthenticated)?;
+    if [Some(browser::REGISTER), Some(browser::REFRESH)].contains(&path) {
+        return browser::let_in(gate, admitted, (tokens, cookies), req, next).await;
+    }
+    drop(cookies);
     let web = tokens.web().ok_or(ApiError::Unauthenticated)?;
     if from_a_page && !web.is_sign_in(req.headers()) {
         return Err(ApiError::OtherOrigin);

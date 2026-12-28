@@ -16,13 +16,15 @@ use crate::SignIns;
 use crate::auth::MAX_REFUSALS;
 use crate::web::WebInterface;
 
+/// The API's own, of which no page is.
+pub(super) const API: &str = "https://api.example:8446";
 pub(super) const APP: &str = "https://console.example";
-const SIGN_IN: &str = "https://login.example";
+pub(super) const SIGN_IN: &str = "https://login.example";
 /// Another host of the same domain, whose requests carry the cookie too.
-const SIBLING: &str = "https://blog.example";
-const NAME: &str = "__Host-torngat-session-acme";
+pub(super) const SIBLING: &str = "https://blog.example";
+pub(super) const NAME: &str = "__Host-torngat-session-acme";
 /// What a request from anywhere else is told.
-const OTHER: &str = "this can be asked by the web interface's own pages alone";
+pub(super) const OTHER: &str = "this can be asked by the web interface's own pages alone";
 
 pub(super) fn web_app(st: &AppState, keys: &ProviderKeys) -> axum::Router {
     web_app_at(st, keys, SIGN_IN)
@@ -31,7 +33,11 @@ pub(super) fn web_app(st: &AppState, keys: &ProviderKeys) -> axum::Router {
 /// The same, with the pages of its sign-in at `sign_in`.
 pub(super) fn web_app_at(st: &AppState, keys: &ProviderKeys, sign_in: &str) -> axum::Router {
     let state = testing::given_to(crate::routes::Side::Tenant, st.clone());
-    let web = WebInterface::new(APP.parse().unwrap(), sign_in.parse().unwrap());
+    let web = WebInterface::new(
+        APP.parse().unwrap(),
+        sign_in.parse().unwrap(),
+        API.parse().unwrap(),
+    );
     let with = SignIns {
         keys: keys.clone(),
         web: Some(web.unwrap()),
@@ -57,7 +63,7 @@ pub(super) fn cooked(method: &str, uri: &str, cookie: &str, body: Value) -> Requ
     req
 }
 
-fn get(uri: &str, cookie: &str) -> Request<Body> {
+pub(super) fn get(uri: &str, cookie: &str) -> Request<Body> {
     cooked("GET", uri, cookie, json!(null))
 }
 
@@ -77,7 +83,7 @@ fn seconds_left(v: &Value) -> u64 {
 }
 
 /// The same session's cookie with another secret.
-fn guess(cookie: &str, n: u32) -> String {
+pub(super) fn guess(cookie: &str, n: u32) -> String {
     format!("{}{n:064x}", &cookie[..cookie.len() - 64])
 }
 
@@ -107,7 +113,7 @@ impl SignedIn {
     }
 
     /// The answer that made a session of `subject` for the web interface, and its cookie.
-    async fn web_made(&self, subject: &str) -> (Answered, String) {
+    pub(super) async fn web_made(&self, subject: &str) -> (Answered, String) {
         let token = self.web_token(subject, json!({}));
         let told = self.send(web_exchange(&token, Some(SIGN_IN))).await;
         assert_eq!(told.0, 201, "{}", told.2);
@@ -123,7 +129,7 @@ impl SignedIn {
 
     /// Stores a session of the web interface, of `ann`, made so many minutes `ago` for 15, with a token
     /// that was good for 10: its cookie.
-    async fn web_stored(&self, ago: u64) -> String {
+    pub(super) async fn web_stored(&self, ago: u64) -> String {
         let minutes = |n: u64| Duration::from_secs(60 * n);
         let made = now() - minutes(ago);
         let person = torngat_iam::Person {

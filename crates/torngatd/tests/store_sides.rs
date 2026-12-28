@@ -610,6 +610,11 @@ const FUNCTIONS: &[(&str, &str, &[Side])] = &[
 /// function, why).
 const KEYLESS: &[(&str, &str, &str)] = &[
     (
+        "crates/apiserver/src/auth/browser.rs",
+        "replace",
+        "its callers': the session that a browser binds (`torngat_iam`'s path of its id), on itself as it was read",
+    ),
+    (
         "crates/apiserver/src/auth/emergency.rs",
         "commit",
         "its callers': the emergency account's session, its record with a passkey's counter, and that record \

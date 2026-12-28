@@ -779,6 +779,9 @@ of its reads, lists, creates and changes:
 - A controller has one program more, the web program (`torngat-web.service`, as the user `torngat-web`), which gives out the
   pages on port 443. It stays inactive until the names are written. Its user comes with the host image of this
   release: with an older one it cannot start (`217/USER`), and nothing else is affected.
+- In a browser that can (Chrome), a person's session is tied to that browser, and a copy of its cookie is refused elsewhere
+  ([Browsers](install.md#browsers)). Sessions that were begun before the update go on as they are. If you go back to the version before, the
+  people who signed in in a browser since then sign in again.
 - `--web-origin` and `--sign-in-origin` are gone (breaking, if you set them): take them out of your drop-in of
   `torngat-controller-tenant.service`, or it does not start, and write the names in the file.
 - An identity provider has a new setting, the client id that the web interface signs people in with:

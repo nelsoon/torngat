@@ -20,6 +20,11 @@ BootReason
 BootResult
 BootSettings
 BootSettingsInput
+BrowserCredential
+BrowserInstructions
+BrowserScope
+BrowserScopeRule
+BrowserSession
 BudgetMode
 BudgetModeInput
 Burst

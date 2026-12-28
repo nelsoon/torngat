@@ -221,6 +221,10 @@ Good to know:
 - Without `/etc/torngat/names` there is no listener for browsers. With a mistake in that file, or one that the program cannot read, there
   is none either, and the log says why, with the line. The command line and other programs are served all the same.
 - Put nothing else on the API's name, and no page that a customer writes anywhere under your domain.
+- **A session in Chrome can be tied to its browser**, with nothing to set up: a copied cookie is then refused elsewhere. Chrome makes at most six
+  signatures in about nine minutes for all the sites under one domain together, and a session needs one about every ten minutes. If other
+  applications under your domain use the same function ("Device Bound Session Credentials"), people can be asked to wait for some
+  minutes: use a domain of its own for the platform.
 - **Cookies that other sites set for your whole domain** (`Domain=example.com`) go to these names too. If the head of a
   browser's request, cookies among it, is over 16 KiB, the pages answer `431`: remove such cookies, or use a domain that has none.
 - **Put no proxy that opens TLS in front of it**: it would see every session, and all browsers would count as one address. A balancer that

@@ -833,7 +833,8 @@ Only the API writes a type's record; the controller's passes read it, whether it
      `crates/apiserver/src/web.rs`: the origins of its pages), there is one for browsers (`Listener::Browsers`), and there
      alone a session comes in a cookie, one name for each
      organization, only with the application's own `Origin`; a layer outside the gate answers a
-     browser's preflight and lets those pages read the answers. A key and a bearer are nothing on it. What one address can make it
+     browser's preflight and lets those pages read the answers. A key and a bearer are nothing on it. A browser that can
+     binds such a session to a key of its own (*A session tied to its browser*, under the web interface's pages). What one address can make it
      read for these credentials is bounded by two rules (`auth/bounds.rs`): a share of the places of such reads,
      past which it is told to come again (`503`), and a key that nobody recorded counts against the address
      once in a minute, and is held back alone after 120 refusals in it (`429`). A controller that does not lead looks at no session: `503`.
@@ -2890,6 +2891,20 @@ no socket to another program, no call outward, nothing of a person. A browser ta
      against it, turns the code into a token at the provider, and the token into the session's cookie at the API.
 - *Application* (`src/application/`): `/orgs/<org>`, who is signed in and until when, by `whoami` and `sessions/current`. The end is
   counted from the seconds that were left, not from the computer's clock.
+- *A session tied to its browser* ("Device Bound Session Credentials", a W3C draft that Chrome has): the pages do nothing for
+  it. The answer to a person's sign-in at their own organization has an offer (`Secure-Session-Registration`). A browser that
+  knows it makes a key and asks `POST …/sessions/current:register` by itself, of the API's own origin; the answer
+  (`BrowserSession` in `api/src/session.rs`) names the second cookie that it is to have, the *pass*, good for ten minutes, and which
+  requests need it. Before one of those goes out without a pass that is good, the browser signs a challenge at
+  `POST …/sessions/current:refresh` for the next.
+  - *Where*: `crates/accounts/src/browser.rs` has the offer, the check of the browser's token, and the challenges and passes, which
+    are a time and its HMAC, so none is stored; `crates/iam/src/bound.rs` the three steps in the session's record (`bound_key`: offered,
+    registered, bound); `crates/apiserver/src/auth/browser.rs` the two routes and `Beside::admits`, the rule at the gate.
+  - *Two steps to the bind*: the answer to a registration can be lost, so the cookie does alone until the first request that shows a pass,
+    which writes the last step. The page's requests that were overtaken get `503` with `Retry-After` for a minute, and `request.ts`
+    sends them again.
+  - *Refusals*: a browser ends its session at a `4xx`, so those two routes answer `403` with a challenge, `503`, or `200` with
+    `"continue": false` for a session that is over.
 - *Failures* (`src/shared/request.ts`, `problem.ts`, `src/strings.ts`): each by the answer's status and reason, with a sentence of the
   page's own. Sent again by itself only with `Retry-After`, which says that nothing was done, and never with a passkey's answer in it: its
   challenge can be spent before the API says that it is busy. A browser itself can repeat a `POST` that was cut, so after the last step

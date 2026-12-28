@@ -15,6 +15,7 @@ use torngat_pki::SessionToken;
 use torngat_store::Transaction;
 
 use super::super::grants::parsed;
+use super::bound::REGISTRATION;
 use super::exchange::{COUNT_KEY, endless};
 use super::session::key_of;
 use super::web::{APP, cooked, from, sent_from, web_app_at};
@@ -133,10 +134,11 @@ impl Emergency {
         self.s.send(self.request().await).await
     }
 
-    /// The cookie of a new session.
+    /// The cookie of a new session, which no browser is asked to bind.
     async fn cookie(&self) -> String {
         let told = self.sign_in().await;
         assert_eq!(told.0, 201, "{}", told.2);
+        assert!(!told.1.contains_key(REGISTRATION));
         cookie_of(&told)
     }
 
