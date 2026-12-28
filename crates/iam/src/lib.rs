@@ -9,6 +9,7 @@
 
 #![forbid(unsafe_code)]
 
+mod access;
 mod account;
 mod agreement;
 mod allowed;
@@ -36,6 +37,10 @@ use torngat_api::iam::{AccountOwner, Node, NotApplied, RoleName, RoleOwner};
 use torngat_pki::admin::AdminFingerprint;
 use uuid::Uuid;
 
+pub use access::{
+    AccessDamage, AccessRequestRecord, EligibilityRecord, MAX_ACCESS_REQUEST_RECORD_LEN,
+    MAX_ELIGIBILITY_RECORD_LEN,
+};
 pub use account::{
     AccountKey, AccountKeyCount, AccountKeyRecord, AccountRecord, KeyOwner, StoredTrust,
 };

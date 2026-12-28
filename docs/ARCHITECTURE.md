@@ -964,6 +964,15 @@ Only the API writes a type's record; the controller's passes read it, whether it
   same, and that of removing the last `admin` of an organization hold when requests come at once. One is removed while its project is `deleting`
   too, and the delete goes on after it.
 
+  **Access for a time** (#557) has its types and records alone yet, and no route (`api/src/access.rs`,
+  `crates/iam/src/access.rs`). An eligibility (`iam/orgs/<org>/eligible/<uid>`) says who may ask for which role, where and
+  for how long at most, and who may approve it, who needs no role for that. A request (`iam/orgs/<org>/requests/<uid>`,
+  one of the platform's support `iam/orgs/<org>/supportrequests/<uid>`)
+  keeps what was asked, what was approved and how it ended. Neither gives anything: an approval is to make an ordinary role
+  binding for the person, of the origin `approval`, that names the request and ends at a time by its condition
+  (`Formula::until`). `decide` treats it as any other with a condition. The format of an eligibility takes a folder, which a
+  request for one refuses until role bindings on folders exist.
+
   The **first administrator of an organization** is named by its emergency account, which comes before its first identity
   provider: a provider is recorded only while that account opens (`emergency_account::comes_first`, #557), on the condition that
   no code was made since. **One more administrator, for an organization that lost its own**

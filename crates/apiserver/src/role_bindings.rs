@@ -475,12 +475,14 @@ fn shown_with(stored: &StoredBinding, node: &Node, mut status: RoleBindingStatus
         create_time: None,
         created_by: None,
         origin: None,
+        request: None,
     };
     let spec = read.map(|b| {
         metadata.node_uid = b.node_uid;
         metadata.create_time = Some(b.create_time);
         metadata.created_by = Some(shown_author(b.created_by));
         metadata.origin = Some(b.origin);
+        metadata.request = b.request;
         if b.condition.is_some() && status.applies == Some(true) {
             status.applies = None;
         }
@@ -532,6 +534,7 @@ impl Administrator {
             create_time: now(),
             created_by: by.author(),
             origin: Origin::Recovery,
+            request: None,
             condition: None,
         };
         let all = given_on(of, "bindings")?;
@@ -1156,6 +1159,7 @@ async fn create_in(
             create_time: now(),
             created_by: by.author(),
             origin: Origin::Direct,
+            request: None,
             condition,
         };
         if let Err(mut refused) = given.takes(&record) {
