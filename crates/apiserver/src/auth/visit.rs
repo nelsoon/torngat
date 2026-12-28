@@ -6,40 +6,61 @@
 //! person's provider is as it was and the agreement stands: each decision about them reads all of it
 //! again ([`crate::load::visitor`]).
 //!
+//! A service account asks for one with its key, to act as an account of the other organization that
+//! trusts it, by the reference that its own organization has for that one ([`crate::trusts`]). It lasts
+//! an hour and is bound to the key: the gate takes it only on a connection that proved it. Each decision
+//! reads again what both organizations say of the two accounts, and the key's record. It has the roles
+//! of the account that it acts as, and [`MAX_SESSIONS_OF_SERVICE`](super::exchange::MAX_SESSIONS_OF_SERVICE)
+//! sessions as that one.
+//!
 //! It asks no permission. What it writes is on the condition that all it was judged by is as it was read:
-//! the two states, the session at home, and what each organization says of the other. It writes in
-//! another organization than its path's, and so do the two requests that change what one says of the
-//! other ([`clear`]): there nothing but visits and the count of them. Each other organization has
-//! [`MAX_VISITS`] places at the one visited, apart from the places of that one's own people and of every
-//! other's.
+//! the two states, the session at home or the key's record and what is said of the two accounts, and what
+//! each organization says of the other. It writes in another organization than its path's, and so do the
+//! two requests that change what one says of the other ([`clear`]): there nothing but visits and the count
+//! of them. Each other organization has [`MAX_VISITS`] places at the one visited, apart from the places of
+//! that one's own people and of every other's.
 //!
 //! Whoever may not visit is told so in one way, whatever the reason: that the other organization is not
 //! there, is being deleted or does not agree is not said, nor what is wrong with what is stored of it,
-//! unless their own agrees. All is in one read of the same keys, so no answer is faster than another. A
-//! guest and the emergency account, who visit nobody from here, are told so before their body is read or
-//! any place is taken: the places are those of the sign-ins of the organization that is called.
+//! unless their own agrees. All is in one read of the same keys, so no answer is faster than another; of a
+//! service that read names the holder of its sessions, so the account that it asks for is read before,
+//! whatever comes of it. A guest and the emergency account, who visit nobody from here, are told so before
+//! their body is read or any place is taken: the places are those of the sign-ins of the organization that
+//! is called.
 
 use axum::extract::Extension;
-use torngat_api::session::CreateVisitRequest;
-use torngat_api::tenancy::State as Life;
-use torngat_iam::{NewSessionError, StoredSession};
-use torngat_pki::VisitToken;
+use torngat_api::session::{ActAs, CreateVisitRequest};
+use torngat_api::tenancy::{Organization, State as Life};
+use torngat_iam::{
+    Account, AccountRecord, ActingFor, NewSessionError, ServiceVisit, StoredSession,
+};
+use torngat_pki::{Holder, VisitToken};
+use torngat_store::Key;
 
-use super::exchange::{At, MADE_WITHIN, NewSession, Stored, TRIES, Taken, organization, told_once};
+use super::exchange::{
+    At, Found, InPlaceOf, MADE_WITHIN, NewSession, Stored, TRIES, Taken, organization, told_once,
+};
 use super::proof::Again;
-use super::session::{Open, is_web};
+use super::session::{Open, acting, is_web};
 use super::*;
-use crate::crud::retry_wait;
+use crate::crud::{invalid, retry_wait};
 use crate::handlers::{body, now};
 use crate::merge::Only;
 use crate::outside::{agreed_since, both};
+use crate::service_accounts::{account_key, fingerprint_at};
 use crate::tenancy::{Body, record_key};
+use crate::trusts::{says_so, says_so_at};
 
-/// Visits of the people of one organization at another, those that ended and are not yet removed too.
-/// There are at most [`torngat_api::outside::MAX_LET_IN`] times as many at one organization.
+/// The `client` of a service account's visit.
+const SERVICE_CLIENT: &str = "service-account";
+
+/// Visits of the people and the service accounts of one organization at another, those that ended and are
+/// not yet removed too. There are at most [`torngat_api::outside::MAX_LET_IN`] times as many at one
+/// organization.
 pub const MAX_VISITS: u32 = 256;
 
-/// A person let in at their own organization by their session, to be given one at another.
+/// Somebody let in at their own organization, a person by their session or a service account by its key, to
+/// be given one at another.
 #[derive(Debug, Clone)]
 pub(crate) struct Visit {
     gate: Gate,
@@ -56,17 +77,65 @@ pub(crate) struct Visit {
     _arriving: Arc<Taken>,
 }
 
-/// The session that a visit is made of, a person's own at their organization, and its record.
+/// What a visit is made of, and its record.
 #[derive(Debug, Clone)]
-struct AtHome(Arc<Open>, Stamp);
+enum AtHome {
+    /// A person's own session at their organization.
+    Person(Arc<Open>, Stamp),
+    /// A service account's own key.
+    Service(Box<ByKey>, Stamp),
+}
+
+#[derive(Debug, Clone)]
+struct ByKey {
+    account: Account,
+    key: AdminFingerprint,
+    name: Name,
+    ends: time::OffsetDateTime,
+}
 
 impl AtHome {
     /// `None`: they are a guest here, or the emergency account.
     fn of(caller: &Caller) -> Option<Self> {
-        let open = caller.session.clone()?;
-        let is_own = open.visitor.is_none() && open.stored.answered_code().is_none();
-        is_own.then_some(Self(open, caller.checked.clone()?))
+        let record = caller.checked.clone()?;
+        match (&caller.principal, &caller.session) {
+            (Principal::User(_), Some(open)) => {
+                let is_own = open.visitor.is_none() && open.stored.answered_code().is_none();
+                is_own.then(|| Self::Person(open.clone(), record))
+            }
+            (Principal::ServiceAccount { account, key: name }, None) => {
+                let by = ByKey {
+                    account: account.clone(),
+                    key: fingerprint_at(&record.key)?,
+                    name: name.clone(),
+                    ends: caller.key_ends?,
+                };
+                Some(Self::Service(Box::new(by), record))
+            }
+            _ => None,
+        }
     }
+
+    fn record(&self) -> &Stamp {
+        match self {
+            Self::Person(_, record) | Self::Service(_, record) => record,
+        }
+    }
+}
+
+/// What one try is to make, by who asks.
+enum Making<'a> {
+    Person {
+        open: &'a Open,
+        /// Of a session in a browser, the record that says how long one lasts there.
+        says_how_long: Option<Key>,
+    },
+    Service {
+        visit: Box<ServiceVisit>,
+        ends: time::OffsetDateTime,
+        /// Where the two organizations say what they do of the two accounts.
+        said_at: [Key; 2],
+    },
 }
 
 impl Visit {
@@ -86,10 +155,9 @@ impl Visit {
             return Err(ApiError::Unauthenticated);
         };
         let at_home = AtHome::of(&caller).ok_or_else(|| {
-            tracing::info!(person = %caller.principal.name(), %org, ?source,
-                "a session at another organization was refused: they have none of their own here");
-            gate.state.places.denied(&caller.principal);
-            ApiError::NoVisit
+            tracing::info!(by = %caller.principal.name(), %org, ?source,
+                "a session at another organization was refused: they are not from this one");
+            no_visit(gate, &caller.principal)
         })?;
         let arriving = Arc::new(tokens.exchanges().arriving.take(org)?);
         Ok(Self {
@@ -105,52 +173,127 @@ impl Visit {
         })
     }
 
-    async fn make(mut self, to: Name) -> Result<NewSession, ApiError> {
+    async fn make(mut self, asked: CreateVisitRequest) -> Result<NewSession, ApiError> {
         let tokens = self.gate.tokens.as_ref();
         let tokens = tokens.ok_or(ApiError::Unauthenticated)?;
         let _place = tokens.exchanges().made.take(&self.org)?;
         // Boxed, as the exchange's.
-        let made = tokio::time::timeout(MADE_WITHIN, Box::pin(self.tries(&to)));
+        let made = tokio::time::timeout(MADE_WITHIN, Box::pin(self.tries(&asked)));
         made.await.unwrap_or(Err(ApiError::SignInBusy))
     }
 
-    async fn tries(&mut self, to: &Name) -> Result<NewSession, ApiError> {
+    async fn tries(&mut self, asked: &CreateVisitRequest) -> Result<NewSession, ApiError> {
         for tried in 0..TRIES {
             if tried > 0 {
                 retry_wait(tried).await;
             }
-            if let Some((token, visit)) = self.once(to).await? {
+            if let Some((token, visit)) = self.once(asked).await? {
+                let to = &asked.organization;
                 let id = token.session.id().id();
-                let (person, home, source) =
-                    (self.caller.principal.name(), &token.home, self.source);
-                tracing::info!(%person, %home, org = %to, session = id, client = %visit.client(),
-                    ?source, "a session at another organization was made");
-                let by = self.caller.principal.clone();
-                return told_once(by, to, (id, token.encode()), &visit);
+                // Who they are there: a service account is another one.
+                let there = visit.service().map(acting);
+                let there = there.unwrap_or_else(|| self.caller.principal.clone());
+                let (account_uid, acting_uid, key) = account_of(&there);
+                tracing::info!(by = %there.name(), account_uid, acting_uid, key, home = %token.home,
+                    org = %to, session = id, client = %visit.client(), source = ?self.source,
+                    "a session at another organization was made");
+                return told_once(there, to, (id, token.encode()), &visit);
             }
         }
         Err(ApiError::SignInBusy)
     }
 
+    /// What to make for who asks, and whose it is to be.
+    async fn making(&self, asked: &CreateVisitRequest) -> Result<(Making<'_>, Holder), ApiError> {
+        let to = &asked.organization;
+        let (by, act_as) = match (&self.at_home, &asked.act_as) {
+            (AtHome::Person(open, _), None) => {
+                let record = is_web(&open.stored).then(|| record_key(&organization(to)));
+                let making = Making::Person {
+                    open,
+                    says_how_long: record.transpose()?,
+                };
+                return Ok((making, open.id.holder().clone()));
+            }
+            (AtHome::Service(by, _), Some(act_as)) => (by, act_as),
+            (AtHome::Person(..), Some(_)) => {
+                return Err(invalid(
+                    "act_as is for a service account: a person goes as themselves",
+                ));
+            }
+            (AtHome::Service(..), None) => {
+                return Err(invalid(
+                    "a service account sends act_as: the account there, and the reference for that \
+                     organization",
+                ));
+            }
+        };
+        self.making_service(to, by, act_as).await
+    }
+
+    async fn making_service(
+        &self,
+        to: &Name,
+        by: &ByKey,
+        ActAs {
+            account: name,
+            reference,
+        }: &ActAs,
+    ) -> Result<(Making<'_>, Holder), ApiError> {
+        let owner = AccountOwner::Organization { org: to.clone() };
+        let found = self.gate.state.seam.get(&account_key(to, name)?).await?;
+        let found = found.and_then(|v| AccountRecord::decode(&owner, name.as_str(), &v.value));
+        // One that is not there is as one that does not trust: what is read next says neither.
+        let (uid, owner_uid) = found.map_or((Uuid::nil(), Uuid::nil()), |a| (a.uid, a.owner_uid));
+        let home_uid = by.account.owner_uid.ok_or(ApiError::Unauthenticated)?;
+        let visit = ServiceVisit {
+            account: Account {
+                owner,
+                owner_uid: Some(owner_uid),
+                name: name.clone(),
+                uid,
+                acting_for: Some(ActingFor {
+                    organization: self.org.clone(),
+                    organization_uid: home_uid,
+                    account: by.account.name.clone(),
+                    account_uid: by.account.uid,
+                }),
+            },
+            reference: reference.clone(),
+            key: by.key,
+            key_name: by.name.clone(),
+        };
+        let making = Making::Service {
+            said_at: says_so_at(&visit)?,
+            visit: Box::new(visit),
+            ends: by.ends,
+        };
+        Ok((making, Holder::service(by.account.uid, uid)))
+    }
+
     /// One try. `None`: something it rests on changed, or the visits had to be counted; the caller is
     /// then who they are now.
-    async fn once(&mut self, to: &Name) -> Result<Option<(VisitToken, StoredSession)>, ApiError> {
-        let AtHome(open, record) = &self.at_home;
-        let web = is_web(&open.stored);
+    async fn once(
+        &mut self,
+        asked: &CreateVisitRequest,
+    ) -> Result<Option<(VisitToken, StoredSession)>, ApiError> {
+        let to = &asked.organization;
+        let (making, holder) = self.making(asked).await?;
+        let record = self.at_home.record();
         let agreed = both(to, &self.org)?;
         let mut rests = vec![self.home.key.clone(), record.key.clone()];
         rests.extend(agreed.iter().cloned());
-        let of = organization(to);
-        // Its record says how long a session in a browser lasts there.
-        let says_how_long = web.then(|| record_key(&of)).transpose()?;
-        rests.extend(says_how_long.iter().cloned());
+        match &making {
+            Making::Person { says_how_long, .. } => rests.extend(says_how_long.iter().cloned()),
+            Making::Service { said_at, .. } => rests.extend(said_at.iter().cloned()),
+        }
         let state = &self.gate.state;
         let unknown = At {
             org: to,
             uid: Uuid::nil(),
             visits: Some((&self.org, 0)),
         };
-        let own = vec![unknown.of_person(open.id.holder())?];
+        let own = vec![unknown.of_person(&holder)?];
         let (found, own) = Stored::new(state, unknown).read(rests, own).await?;
         if !found.has(&self.home) || !found.has(record) {
             self.look_again().await?;
@@ -168,6 +311,13 @@ impl Visit {
         let Some(there) = there.filter(|s| s.state == Life::Active) else {
             return Err(self.refused(to));
         };
+        if let Making::Service { visit, said_at, .. } = &making {
+            let [allowed, account] = said_at.each_ref().map(|key| found.at(key));
+            let is_there = visit.account.owner_uid == Some(there.uid);
+            if !is_there || !says_so(visit, allowed, account) {
+                return Err(self.refused(to));
+            }
+        }
         let at = At {
             org: to,
             uid: there.uid,
@@ -179,17 +329,32 @@ impl Visit {
             return Ok(None);
         };
 
-        let lasts = says_how_long.map(|key| found.session_length(&key, (to, there.uid), web));
-        let lasts = lasts.transpose()?;
         let now = now();
-        let made = open.stored.visit(&open.id, there.uid, lasts, now);
+        let (made, ended, takes) = match &making {
+            Making::Person {
+                open,
+                says_how_long,
+            } => {
+                let lasts = says_how_long.as_ref();
+                let lasts = lasts.map(|key| web_session(&found, key, to)).transpose()?;
+                let made = open.stored.visit(&open.id, there.uid, lasts, now);
+                let takes = InPlaceOf::of_person(lasts.is_some());
+                (made, ApiError::SessionEnded, takes)
+            }
+            Making::Service { visit, ends, .. } => {
+                let client = name("client", SERVICE_CLIENT)?;
+                let made = StoredSession::make_service(visit, *ends, client, now);
+                (made, ApiError::KeyExpired, InPlaceOf::Nothing)
+            }
+        };
         let (token, visit) = made.map_err(|e| match e {
-            NewSessionError::Ended => ApiError::SessionEnded,
+            NewSessionError::Ended => ended,
             NewSessionError::NoVisitor => self.refused(to),
             e => ApiError::Internal(e.to_string()),
         })?;
-        let new = (&token, &visit);
-        let room = stored.room(&found, count, own, new, now).await?;
+        let room = stored
+            .room(&found, count, own, (&token, takes), now)
+            .await?;
         let Some(room) = room else { return Ok(None) };
         let full = room.is_past(MAX_VISITS);
         let made = stored.add(&found, room, full, new, now).await?;
@@ -219,10 +384,19 @@ impl Visit {
 
     fn refused(&self, to: &Name) -> ApiError {
         let by = &self.caller.principal;
-        self.gate.state.places.denied(by);
-        tracing::info!(person = %by.name(), org = %to, source = ?self.source,
+        let (account_uid, _, key) = account_of(by);
+        tracing::info!(by = %by.name(), account_uid, key, org = %to, source = ?self.source,
             "a session at another organization was refused");
-        ApiError::NoVisit
+        no_visit(&self.gate, by)
+    }
+}
+
+/// The one refusal of a person, and the one of a service account.
+fn no_visit(gate: &Gate, by: &Principal) -> ApiError {
+    gate.state.places.denied(by);
+    match by {
+        Principal::ServiceAccount { .. } => ApiError::NoServiceVisit,
+        Principal::User(_) | Principal::AdminKey { .. } => ApiError::NoVisit,
     }
 }
 
@@ -248,12 +422,12 @@ pub(crate) async fn clear(state: &AppState, one: &Name, other: &Name, since: u64
 }
 
 /// `POST /v1/orgs/{org}/visits`: a session at another organization for the person whose session at this one
-/// the request came with. It needs no role.
+/// the request came with, or for the service account of this one whose key it came with. It needs no role.
 pub(crate) async fn create_visit(
     Extension(visit): Extension<Visit>,
     asked: Body<Only<CreateVisitRequest>>,
 ) -> Result<NewSession, ApiError> {
     let Only(asked) = body(asked)?;
     asked.validate_from(&visit.org)?;
-    visit.make(asked.organization).await
+    visit.make(asked).await
 }

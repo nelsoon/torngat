@@ -1,6 +1,7 @@
 //! A session (`torngatu1.…`), which a person has of the exchange ([`super::exchange`], #558), as the
 //! credential of every other request, and the two routes about the caller's own. So is a visit
 //! (`torngatv1.…`, [`super::visit`], #559), a session at another organization than the person's own.
+//! That of a service account comes beside the key that it is bound to, and is nobody's without it.
 //!
 //! It is looked up under the organization in the path, by one read of its record and of that
 //! organization's state, before anything is read for a decision: so nobody without a session's secret
@@ -10,7 +11,7 @@
 //! The record is what the caller's check rests on: when it is gone, whatever was let in with it writes
 //! nothing more ([`super::proof`]). A change of the provider's settings, its stop among them, is
 //! found by the decision, whose read has the provider's record too ([`still_vouched`]). So is, of a
-//! visit, all that it rests on in the person's own organization ([`crate::load::visitor`]).
+//! visit, all that it rests on in the visitor's own organization ([`crate::load::visitor`]).
 
 use axum::extract::Extension;
 use axum::http::header::SET_COOKIE;
@@ -19,7 +20,7 @@ use torngat_api::Name;
 use torngat_api::session::{SessionInfo, WEB_CLIENT};
 use torngat_api::view::Empty;
 use torngat_iam::{
-    Owner, Person, PersonOwner, SessionDamage, StoredSession, session_path, visit_path,
+    Owner, PersonOwner, ServiceVisit, SessionDamage, StoredSession, session_path, visit_path,
 };
 use torngat_pki::{SessionId, SessionToken, VisitToken};
 use torngat_store::{Key, ReadSet, Versioned};
@@ -30,7 +31,7 @@ use super::*;
 use crate::answer::{Answer, Answered, Show};
 use crate::crud::retry_wait;
 use crate::handlers::{now, store_key};
-use crate::load::visitor::Visitor;
+use crate::load::visitor::{By, Visitor};
 use crate::load::{LOAD_WITHIN, Loaded};
 use crate::shape::Form;
 use crate::tenancy::{read_state, state_key};
@@ -80,10 +81,39 @@ pub(super) struct Sent {
     token: Option<Arc<SentToken>>,
     /// Whether it came in a cookie.
     cookie: bool,
-    /// Whether it is sent to be ended ([`end_current`]), and for nothing else.
-    signs_out: bool,
+    /// The key that the connection proved, beside a visit alone.
+    key: Option<Proved>,
     org: Name,
     by: SignIn,
+}
+
+/// A key that a connection proved, and the address it came from.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Proved {
+    pub(super) key: AdminFingerprint,
+    pub(super) address: Option<IpAddr>,
+}
+
+/// Why nobody comes with a session.
+pub(super) enum NotIn {
+    /// None is stored under its name.
+    Gone,
+    Why(ApiError),
+}
+
+impl From<ApiError> for NotIn {
+    fn from(why: ApiError) -> Self {
+        Self::Why(why)
+    }
+}
+
+impl From<NotIn> for ApiError {
+    fn from(why: NotIn) -> Self {
+        match why {
+            NotIn::Gone => Self::Unauthenticated,
+            NotIn::Why(why) => why,
+        }
+    }
 }
 
 /// The session that a caller came with.
@@ -143,26 +173,42 @@ impl Sent {
         Self {
             token,
             cookie,
-            signs_out,
+            key: None,
             org,
             by,
         }
     }
 
-    /// Of a cookie, it, as it is remembered when there is no such session. A bearer is a guess each time.
+    /// The visit `token`, on a connection that proved `key`.
+    pub(super) fn by_key(token: SentToken, key: Proved, org: Name, by: SignIn) -> Self {
+        let key = Some(key);
+        Self {
+            key,
+            ..Self::new(Some(token), false, org, by)
+        }
+    }
+
+    /// The key that came beside it.
+    pub(super) fn key(&self) -> Option<&AdminFingerprint> {
+        self.key.as_ref().map(|proved| &proved.key)
+    }
+
+    /// Of a cookie, or of a session beside a key, it, as it is remembered when there is no such session.
+    /// Any other bearer is a guess each time.
     pub(super) fn unknown(&self) -> Option<UnknownKey> {
-        let token = self.token.as_ref().filter(|_| self.cookie)?;
+        let is_kept = self.cookie || self.key.is_some();
+        let token = self.token.as_ref().filter(|_| is_kept)?;
         Some(UnknownKey {
-            key: Kept::Cookie(Sha256::digest(token.encode().as_bytes()).into()),
+            key: Kept::Session(Sha256::digest(token.encode().as_bytes()).into()),
             org: self.org.clone(),
         })
     }
 
     /// Whose session it is, as the store has it now. `401` without a reason unless its secret held;
     /// `503` while that cannot be told. A session of the web interface is one in its cookie alone, and
-    /// only such a one is: a text copied out of a browser is no bearer. One that lets nobody in until it
-    /// is renewed can still be ended.
-    pub(super) async fn check(&self, state: &AppState) -> Result<Caller, ApiError> {
+    /// only such a one is: a text copied out of a browser is no bearer. A service account's is one beside
+    /// its own key alone, and a person's beside none: to any other key nothing more is told of it.
+    pub(super) async fn check(&self, state: &AppState) -> Result<Caller, NotIn> {
         let sent = self.token.as_deref().ok_or(ApiError::Unauthenticated)?;
         let token = sent.session();
         let of_emergency =
@@ -188,6 +234,7 @@ impl Sent {
             }
         })?;
         let revision = found.as_ref().map(|v| v.revision);
+        let is_gone = owner.is_none() || found.is_none();
         let stored = owner.zip(found).and_then(|(uid, v)| {
             let (id, value) = (token.id(), &v.value);
             let read = match sent {
@@ -206,34 +253,43 @@ impl Sent {
         });
         // The same work whether or not there is one.
         let proved = token.proves(stored.as_ref().map(StoredSession::secret_sha256));
-        let stored = stored.filter(|s| proved && is_web(s) == self.cookie);
+        let stored = stored.filter(|s| {
+            let bound_to = s.service().map(|visit| visit.key);
+            proved && is_web(s) == self.cookie && bound_to.as_ref() == self.key()
+        });
         let Some(stored) = stored else {
-            return Err(ApiError::Unauthenticated);
+            return Err(match is_gone {
+                true => NotIn::Gone,
+                false => ApiError::Unauthenticated.into(),
+            });
         };
         // One made in the future was not made here: with a time of its own it would last as long as it says.
         let at = now();
-        let ended = match self.signs_out {
-            true => stored.is_over(at),
-            false => stored.ended(at),
-        };
-        if ended || stored.create_time() > at.saturating_add(torngat_oidc::LEEWAY) {
-            return Err(ApiError::SessionEnded);
+        if stored.ended(at) || stored.create_time() > at.saturating_add(torngat_oidc::LEEWAY) {
+            return Err(ApiError::SessionEnded.into());
         }
-        let person = stored.person().ok_or(ApiError::Unauthenticated)?;
-        let at = owner.zip(revision);
-        let visitor = at.and_then(|(uid, revision)| self.visitor(&stored, &person, uid, revision));
-        if visitor.is_none() && matches!(sent, SentToken::Visit(_)) {
-            return Err(ApiError::Unauthenticated);
+        let is_visit = matches!(sent, SentToken::Visit(_));
+        let (principal, vouched) = match stored.service() {
+            Some(visit) => (acting(visit), None),
+            None => {
+                let person = stored.person().ok_or(ApiError::Unauthenticated)?;
+                let vouched = Vouched {
+                    issued: stored.token_iat(),
+                    generation: stored.provider_generation(),
+                    by: SignedInBy::asked(self.cookie),
+                };
+                (Principal::User(person), Some(vouched))
+            }
+        };
+        let at = owner.zip(revision).filter(|_| is_visit);
+        let visitor = at.and_then(|at| self.visitor(&stored, &principal, at));
+        if visitor.is_none() && is_visit {
+            return Err(ApiError::Unauthenticated.into());
         }
         Ok(Caller {
-            principal: Principal::User(person),
+            principal,
             checked: Some(Stamp { key, revision }),
-            vouched: Some(Vouched {
-                issued: stored.token_iat(),
-                generation: stored.provider_generation(),
-                by: SignedInBy::asked(self.cookie),
-                of_secret: None,
-            }),
+            vouched,
             session: Some(Arc::new(Open {
                 id: token.id().clone(),
                 stored,
@@ -243,28 +299,44 @@ impl Sent {
         })
     }
 
-    /// Of the visit `stored`, whose record has the `revision`, by `person` at the organization with the uid
-    /// `at_uid`: what the decision reads of their own. `None`: it is no visit.
+    /// Of the visit `stored`, whose record has the `revision`, by `principal` at the organization with the
+    /// uid `at_uid`: what the decision reads of their own. `None`: it is no visit.
     fn visitor(
         &self,
         stored: &StoredSession,
-        person: &Person,
-        at_uid: Uuid,
-        revision: u64,
+        principal: &Principal,
+        (at_uid, revision): (Uuid, u64),
     ) -> Option<Visitor> {
-        let PersonOwner::Organization { name, uid } = &person.owner else {
-            return None;
+        let (home, home_uid, by) = match principal {
+            Principal::User(person) => {
+                let PersonOwner::Organization { name, uid } = &person.owner else {
+                    return None;
+                };
+                let by = By::Person {
+                    session: stored.home()?,
+                    provider: person.provider.clone(),
+                    provider_uid: person.provider_uid,
+                    provider_generation: stored.provider_generation(),
+                };
+                (name.clone(), *uid, by)
+            }
+            Principal::ServiceAccount { account, .. } => {
+                let acts = account.acting_for.clone()?;
+                let by = By::Service {
+                    visit: stored.service()?,
+                    address: self.key?.address,
+                };
+                (acts.organization, acts.organization_uid, by)
+            }
+            Principal::AdminKey { .. } => return None,
         };
         Some(Visitor {
-            session: stored.home()?,
-            home: name.clone(),
-            home_uid: *uid,
+            home,
+            home_uid,
             at: self.org.clone(),
             at_uid,
-            provider: person.provider.clone(),
-            provider_uid: person.provider_uid,
-            provider_generation: stored.provider_generation(),
             revision,
+            by,
         })
     }
 
@@ -286,6 +358,14 @@ impl Sent {
     }
 }
 
+/// The caller that `visit` makes: the account, with the service that acts as it.
+pub(super) fn acting(visit: ServiceVisit) -> Principal {
+    Principal::ServiceAccount {
+        account: visit.account,
+        key: visit.key_name,
+    }
+}
+
 /// Whether `session` is the web interface's.
 pub(super) fn is_web(session: &StoredSession) -> bool {
     session.client().as_str() == WEB_CLIENT
@@ -294,17 +374,20 @@ pub(super) fn is_web(session: &StoredSession) -> bool {
 /// Refuses who came by a provider that has other settings now than they signed in under: stopped,
 /// everybody signed out, or gone; and the emergency account unless it is open by the code that it had
 /// answered then ([`Loaded::opened_by`]); and a guest unless all that their visit rests on in their own
-/// organization, and between the two, is as it was ([`Loaded::at_home`]). In the view of the decision that `read` is for; nothing to say where
-/// that read neither.
+/// organization, and between the two, is as it was ([`Loaded::at_home`]). In the view of the decision that
+/// `read` is for; nothing to say where that read neither.
 pub(super) fn still_vouched(caller: &Caller, read: &Loaded) -> Result<(), ApiError> {
-    let Some(by) = caller.vouched.filter(|_| !read.nodes.is_empty()) else {
+    if read.nodes.is_empty() {
         return Ok(());
-    };
+    }
     let session = caller.session.as_ref();
     let holds = match session.and_then(|open| open.stored.answered_code()) {
         Some(code) => read.opened_by.as_deref() == Some(code),
         None if caller.visitor().is_some() => read.at_home.as_ref().is_some_and(|h| h.holds),
-        None => read.provider_generation == Some(by.generation),
+        // By a key: its record vouches.
+        None => caller
+            .vouched
+            .is_none_or(|by| read.provider_generation == Some(by.generation)),
     };
     holds.then_some(()).ok_or(ApiError::SessionEnded)
 }
@@ -323,14 +406,14 @@ pub(crate) struct Current {
 impl Current {
     /// `None`: they came with none.
     pub(super) fn of(state: &AppState, caller: &Caller) -> Option<Self> {
-        let Principal::User(person) = &caller.principal else {
-            return None;
-        };
         let open = caller.session.clone()?;
-        let (org, org_uid) = match (&open.visitor, &person.owner) {
+        let (org, org_uid) = match (&open.visitor, &caller.principal) {
             (Some(visitor), _) => (&visitor.at, visitor.at_uid),
-            (None, PersonOwner::Organization { name, uid }) => (name, *uid),
-            (None, PersonOwner::Platform) => return None,
+            (None, Principal::User(person)) => match &person.owner {
+                PersonOwner::Organization { name, uid } => (name, *uid),
+                PersonOwner::Platform => return None,
+            },
+            (None, _) => return None,
         };
         Some(Self {
             state: state.clone(),

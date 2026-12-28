@@ -83,6 +83,9 @@ pub const AT_ONCE: usize = 32;
 /// Sessions of one person in an organization: one more ends the oldest, and a sign-in in a browser the
 /// oldest of a browser alone, as a website can make one begin.
 pub const MAX_SESSIONS_PER_PERSON: usize = 8;
+/// Sessions of one service account as one account of another organization ([`super::visit`]). None is ended
+/// for one more: the program that has it may be another copy of the same one, at work.
+pub const MAX_SESSIONS_OF_SERVICE: usize = 32;
 /// Sessions of an organization, those that ended and are not yet removed too.
 pub const MAX_SESSIONS: u32 = 4096;
 /// Of those, the last ones, which only people with a role on the organization itself get: a provider
@@ -198,6 +201,26 @@ pub(crate) struct Exchange {
     _arriving: Arc<Taken>,
 }
 
+/// What a new session takes the place of, when its holder has the most that they can have.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum InPlaceOf {
+    Oldest,
+    /// The oldest of a browser.
+    OldestOfBrowser,
+    /// None: it is not made.
+    Nothing,
+}
+
+impl InPlaceOf {
+    /// A person's: of the web interface if `web`.
+    pub(super) fn of_person(web: bool) -> Self {
+        match web {
+            true => Self::OldestOfBrowser,
+            false => Self::Oldest,
+        }
+    }
+}
+
 /// What the checks of one moment gave.
 struct SignedInNow<'a> {
     person: &'a Person,
@@ -309,14 +332,14 @@ impl At<'_> {
         over.map(|(key, _)| key).take(REMOVED).collect()
     }
 
-    /// Of the person's own sessions, those to remove for `new`: those that are over, also by another
-    /// generation of their provider's settings than its own, and of the others those past
-    /// [`MAX_SESSIONS_PER_PERSON`], of a browser alone when it is: first those that let nobody in until
-    /// they are renewed, then the oldest. No more than that many in all: there never are.
+    /// Of the holder's own sessions, those to remove for one more: those that are over, and the oldest
+    /// others past the most that they can have, as `takes` says. No more than
+    /// [`MAX_SESSIONS_PER_PERSON`] in all: a person never has more, and of a service's that are over the
+    /// rest goes the next time.
     fn no_longer_kept(
         &self,
         own: Rows,
-        new: &StoredSession,
+        takes: InPlaceOf,
         now: OffsetDateTime,
     ) -> Result<(Vec<Key>, Vec<Key>), ApiError> {
         let (web, generation) = (is_web(new), new.provider_generation());
@@ -332,13 +355,19 @@ impl At<'_> {
             .collect();
         own.sort();
         let lasting = own.split_off(own.partition_point(|(made, _)| made.is_none()));
-        let past = (lasting.len() + 1).saturating_sub(MAX_SESSIONS_PER_PERSON);
-        let may_go = lasting
-            .into_iter()
-            .filter(|(made, _)| !web || made.is_some_and(|(.., of_web)| of_web));
+        let (most, full) = match takes {
+            InPlaceOf::Nothing => (MAX_SESSIONS_OF_SERVICE, ApiError::ServiceSessionsFull),
+            _ => (MAX_SESSIONS_PER_PERSON, ApiError::PersonSessionsFull),
+        };
+        let past = (lasting.len() + 1).saturating_sub(most);
+        let may_go = lasting.into_iter().filter(|(made, _)| match takes {
+            InPlaceOf::Oldest => true,
+            InPlaceOf::OldestOfBrowser => made.is_some_and(|(_, of_web)| of_web),
+            InPlaceOf::Nothing => false,
+        });
         let oldest: Vec<_> = may_go.map(|(_, key)| key).take(past).collect();
         if oldest.len() < past {
-            return Err(ApiError::PersonSessionsFull);
+            return Err(full);
         }
         let ended = own.into_iter().map(|(_, key)| key);
         let ended = ended.take(MAX_SESSIONS_PER_PERSON.saturating_sub(oldest.len()));
@@ -473,18 +502,18 @@ impl<'a> Stored<'a> {
         Ok((found, own))
     }
 
-    /// What goes for the new session, of a person whose own are `own`. `None`: the count says fewer than
-    /// there are, so they were counted again.
+    /// What goes for the new session `token`, of somebody whose own are `own`.
+    /// `None`: the count says fewer than there are, so they were counted again.
     pub(super) async fn room(
         &self,
         found: &Found,
         count: u32,
         own: Rows,
-        (token, session): (&SessionToken, &StoredSession),
+        (token, takes): (&SessionToken, InPlaceOf),
         now: OffsetDateTime,
     ) -> Result<Option<Room>, ApiError> {
         let id = token.id();
-        let (mut ended, oldest) = self.at.no_longer_kept(own, session, now)?;
+        let (mut ended, oldest) = self.at.no_longer_kept(own, takes, now)?;
         // Read after the count: a session removed since is not in it or moved the count, and the
         // write then fails. The part is one in 256, by what is random in the new session's name.
         let part = self.at.under(&[&id.id()[..2]])?;
@@ -895,8 +924,10 @@ impl Exchange {
             NewSessionError::Ended => ApiError::TokenRefused(Refusal::TokenExpired),
             e => ApiError::Internal(e.to_string()),
         })?;
-        let new = (&token, &session);
-        let room = stored.room(&found, count, own, new, now).await?;
+        let takes = InPlaceOf::of_person(web);
+        let room = stored
+            .room(&found, count, own, (&token, takes), now)
+            .await?;
         let Some(room) = room else { return Ok(None) };
         let full = room.is_past(MAX_SESSIONS)
             || room.is_past(MAX_SESSIONS - KEPT_FOR_ROLES)

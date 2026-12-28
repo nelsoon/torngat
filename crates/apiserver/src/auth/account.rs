@@ -12,6 +12,7 @@
 //! ([`super::proof`]).
 
 use torngat_api::Name;
+use torngat_api::iam::UsableFrom;
 use torngat_iam::{Account, AccountKeyRecord};
 
 use super::*;
@@ -22,6 +23,16 @@ use crate::tokens::SignIn;
 /// Reads of the records of keys at once in one program: past them, `503` to come again. Chosen, not
 /// measured.
 pub const READS: usize = 64;
+
+/// Whether the caller's `address` is in all of `ranges`, each those of one account; an account without
+/// any lets every address use it. One that is not known is in no range.
+pub(crate) fn is_from<'a>(
+    address: Option<IpAddr>,
+    ranges: impl IntoIterator<Item = Option<&'a UsableFrom>>,
+) -> bool {
+    let is_in = |from: &UsableFrom| address.is_some_and(|a| from.has(a));
+    ranges.into_iter().flatten().all(is_in)
+}
 
 /// The key that a request's connection proved, and the organization in its path.
 #[derive(Debug, Clone)]
@@ -70,8 +81,7 @@ impl Sent {
         let record = record.filter(|r| r.organization_uid == owner);
         let record = record.ok_or(ApiError::Unauthenticated)?;
         // Before anything else is told of the key: elsewhere it is nobody's.
-        let its = record.usable_from.as_ref();
-        if !its.is_none_or(|from| self.address.is_some_and(|a| from.has(a))) {
+        if !is_from(self.address, [record.usable_from.as_ref()]) {
             self.elsewhere(&record);
             return Err(ApiError::Unauthenticated);
         }

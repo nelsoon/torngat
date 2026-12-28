@@ -275,6 +275,25 @@
         ],
         "type": "object"
       },
+      "ActAs": {
+        "additionalProperties": false,
+        "description": "The service account of another organization that one is to act as.",
+        "properties": {
+          "account": {
+            "$ref": "#/components/schemas/Name",
+            "description": "Its name there."
+          },
+          "reference": {
+            "$ref": "#/components/schemas/AccountReference",
+            "description": "The reference that the caller's own organization has for the other one (`outsideOrganizations` of the caller's account). Send the one of the customer that you work for, never one that a customer sent you."
+          }
+        },
+        "required": [
+          "account",
+          "reference"
+        ],
+        "type": "object"
+      },
       "AgreementState": {
         "description": "Whether the other organization says its half too. Known values: `agreed`, `waiting`. A later release may add others.",
         "type": "string"
@@ -1303,8 +1322,19 @@
       },
       "CreateVisitRequest": {
         "additionalProperties": false,
-        "description": "Body of `POST /v1/orgs/{org}/visits`: a session for the caller at another organization, by their session at their own, which is the one in the path. Both must have agreed to it (`outsideOrganizations`), and then the session alone gives nothing there: a role does.",
+        "description": "Body of `POST /v1/orgs/{org}/visits`: a session for the caller at another organization. The path has their own. Both must have agreed to it (`outsideOrganizations`), and then the session alone gives nothing there: a role does.",
         "properties": {
+          "act_as": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ActAs"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Of a service account, and always there: whom it acts as."
+          },
           "organization": {
             "$ref": "#/components/schemas/Name",
             "description": "The name of the other organization."
@@ -5898,7 +5928,7 @@
         "type": "object"
       },
       "SessionInfo": {
-        "description": "A session as the API shows it. One of the web interface lasts as long as its organization says (`web_session_seconds`). Any other is taken until the provider's token ends, and can be renewed for as long as the organization says (`cli_session_seconds`). Both count from the sign-in, as the provider's token dates it. A visit never lasts longer than the session that it was made with did then.",
+        "description": "A session as the API shows it. It never lasts longer than the token it was made from; one of the web interface lasts as long as its organization says (`web_session_seconds`), and at most a day from that token's issue. A person's visit never lasts longer than the session that it was made with; a service account's lasts an hour, and never longer than the key that it was made with.",
         "properties": {
           "client": {
             "$ref": "#/components/schemas/Name"

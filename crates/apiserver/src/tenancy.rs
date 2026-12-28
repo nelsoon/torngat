@@ -453,11 +453,12 @@ pub(crate) fn log_change<T>(
     done: &Result<T, StoreError>,
 ) {
     let by_name = by.name();
-    let (by_account, by_key) = account_of(by);
+    let (by_account, by_acting, by_key) = account_of(by);
     match done {
-        Ok(_) => tracing::info!(%object, %uid, %by_name, by_account, by_key, "{kind} {change}"),
+        Ok(_) => tracing::info!(%object, %uid, %by_name, by_account, by_acting, by_key,
+            "{kind} {change}"),
         Err(e) if changed_nothing(e) => {}
-        Err(_) => tracing::warn!(%object, %uid, %by_name, by_account, by_key,
+        Err(_) => tracing::warn!(%object, %uid, %by_name, by_account, by_acting, by_key,
             "{kind} not known to be {change}"),
     }
 }

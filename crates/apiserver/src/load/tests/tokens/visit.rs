@@ -1,6 +1,7 @@
 //! Visits: a person of `acme` with a session at `partner`, which both agreed to (`crate::auth::visit`).
 
 mod roles;
+pub(super) mod services;
 
 use torngat_api::session::{ORGANIZATION_SESSIONS_FULL, SESSION_ENDED};
 use torngat_iam::SessionCount;
@@ -20,7 +21,7 @@ use crate::body_time::{BODY_TIME, SIGN_IN_BODY_TIME};
 
 pub(super) const VISITS: &str = "/v1/orgs/acme/visits";
 /// Whose person somebody is there, and their session there.
-const WHO: &str = "/v1/orgs/partner/whoami";
+pub(super) const WHO: &str = "/v1/orgs/partner/whoami";
 const HERE: &str = "/v1/orgs/partner/sessions/current";
 const SITES: &str = "/v1/orgs/partner/projects/web/networks";
 const SITE: &str = "/v1/orgs/partner/projects/web/networks/n1";
@@ -257,9 +258,9 @@ async fn a_person_visits_an_organization_that_agreed() {
     s.end().await;
 }
 
-/// The visit of a service is a format that nothing makes yet and that lets nobody in, though it is stored
-/// whole, its token is right, both organizations agree and the account has every role: what it rests on is
-/// not compared yet.
+/// The record of a service's visit and its token let nobody in by themselves, though it is stored whole,
+/// both organizations agree and the account has every role: not without the key that it was made with, nor
+/// before anybody allowed the service there and trusted it (`services` has the visits that are let in).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stored_visit_of_a_service_lets_nobody_in_yet() {
     let s = SignedIn::agreed().await;

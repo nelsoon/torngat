@@ -134,11 +134,10 @@ pub(crate) enum ServiceAccountCmd {
     #[command(subcommand)]
     Key(KeyCmd),
     /// The other organizations that a service account may act in, each with a reference for the
-    /// administrator there. It does nothing yet: no service account can go there
+    /// administrator there, who then trusts it
     #[command(subcommand)]
     Outside(OutsideCmd),
-    /// The service accounts of other organizations that may come to act as this one; `get` shows them.
-    /// It does nothing yet: none can come
+    /// The service accounts of other organizations that may come to act as this one; `get` shows them
     #[command(subcommand)]
     Trust(TrustCmd),
 }

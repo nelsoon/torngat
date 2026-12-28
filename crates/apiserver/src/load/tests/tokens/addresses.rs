@@ -21,7 +21,7 @@ fn from(ranges: &[&str]) -> Value {
 }
 
 /// `req`, on a connection from `peer`.
-fn at_address(peer: &str, mut req: Request<Body>) -> Request<Body> {
+pub(super) fn at_address(peer: &str, mut req: Request<Body>) -> Request<Body> {
     let peer: SocketAddr = peer.parse().unwrap();
     req.extensions_mut().insert(Peer::of(peer.ip()));
     req

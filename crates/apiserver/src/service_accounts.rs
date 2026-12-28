@@ -163,6 +163,13 @@ pub(crate) fn fingerprint_key(org: &Name, fingerprint: &AdminFingerprint) -> Res
     store_key("iam", &["orgs", org.as_str(), "accountkeys", first, last])
 }
 
+/// The key that [`fingerprint_key`] is of.
+pub(crate) fn fingerprint_at(key: &Key) -> Option<AdminFingerprint> {
+    let mut end = key.as_str().rsplit('/');
+    let (last, first) = (end.next()?, end.next()?);
+    torngat_pki::unhex(&format!("{first}{last}")).map(AdminFingerprint)
+}
+
 /// The records of all the keys in the organization.
 fn all_keys(org: &Name) -> Result<Prefix, ApiError> {
     Prefix::new("iam", ["orgs", org.as_str(), "accountkeys"])

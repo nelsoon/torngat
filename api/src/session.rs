@@ -1,7 +1,8 @@
 //! Sessions of people who signed in: what a client sends once, with the token of an identity
 //! provider, and the session it gets for every other request
 //! (`POST /v1/orgs/{org}/sessions`); and what it sends with that session for one at another
-//! organization, a visit (`POST /v1/orgs/{org}/visits`).
+//! organization, a visit (`POST /v1/orgs/{org}/visits`). A service account asks for a visit too, with its
+//! key.
 
 use std::fmt;
 
@@ -9,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
 use crate::Name;
-use crate::outside::{OutsideError, two_customers};
+use crate::outside::{AccountReference, OutsideError, two_customers};
 use crate::whoami::WhoAmI;
 
 /// The reason in a `401`: the session lets nobody in. One whose `renewable_until` is ahead is renewed, and
@@ -21,10 +22,9 @@ pub const ORGANIZATION_SESSIONS_FULL: &str = "ORGANIZATION_SESSIONS_FULL";
 /// The reason in a `429` to the web interface: the person has as many sessions as they can, none of
 /// them of a browser. A sign-in in a browser ends no other kind of session.
 pub const PERSON_SESSIONS_FULL: &str = "PERSON_SESSIONS_FULL";
-/// The reason in a `503` to a sign-in with a provider's code: there is no session, and the code may be
-/// used up. A new sign-in, with another code, may do; if not, an administrator of the organization looks
-/// at the provider.
-pub const SIGN_IN_NOT_FINISHED: &str = "SIGN_IN_NOT_FINISHED";
+/// The reason in a `429` to a service account: it has as many sessions as it can as that account of the
+/// other organization. None of them is ended for a new one: one session is for many requests.
+pub const SERVICE_SESSIONS_FULL: &str = "SERVICE_SESSIONS_FULL";
 
 /// The `client` of the web interface. Its session is in a cookie, and works nowhere else.
 pub const WEB_CLIENT: &str = "web";
@@ -101,28 +101,48 @@ impl fmt::Debug for CreateSessionRequest {
     }
 }
 
-/// Body of `POST /v1/orgs/{org}/visits`: a session for the caller at another organization, by their
-/// session at their own, which is the one in the path. Both must have agreed to it
-/// (`outsideOrganizations`), and then the session alone gives nothing there: a role does.
+/// Body of `POST /v1/orgs/{org}/visits`: a session for the caller at another organization. The path has
+/// their own. Both must have agreed to it (`outsideOrganizations`), and then the session alone gives
+/// nothing there: a role does.
+///
+/// A person asks with their session at their own organization, and names the other one alone. A service
+/// account asks with its key, and says in `act_as` which service account there it is to act as: one that
+/// trusts it. Its session works only on a connection with the same key.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct CreateVisitRequest {
     /// The name of the other organization.
     pub organization: Name,
+    /// Of a service account, and always there: whom it acts as.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub act_as: Option<ActAs>,
+}
+
+/// The service account of another organization that one is to act as.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct ActAs {
+    /// Its name there.
+    pub account: Name,
+    /// The reference that the caller's own organization has for the other one (`outsideOrganizations` of
+    /// the caller's account). Send the one of the customer that you work for, never one that a customer
+    /// sent you.
+    pub reference: AccountReference,
 }
 
 impl CreateVisitRequest {
-    /// Checks it for a person of the organization `home`.
+    /// Checks it for a caller of the organization `home`.
     pub fn validate_from(&self, home: &Name) -> Result<(), OutsideError> {
         two_customers(home, &self.organization)
     }
 }
 
-/// A session as the API shows it. One of the web interface lasts as long as its organization says
-/// (`web_session_seconds`). Any other is taken until the provider's token ends, and can be renewed for as
-/// long as the organization says (`cli_session_seconds`). Both count from the sign-in, as the provider's
-/// token dates it. A visit never lasts longer than the session that it was made with did then.
+/// A session as the API shows it. It never lasts longer than the token it was made from; one of the
+/// web interface lasts as long as its organization says (`web_session_seconds`), and at most a day from
+/// that token's issue. A person's visit never lasts longer than the session that it was made with; a
+/// service account's lasts an hour, and never longer than the key that it was made with.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct SessionInfo {
@@ -264,6 +284,7 @@ mod tests {
         let name = |s| Name::new(s).unwrap();
         let to = |s| CreateVisitRequest {
             organization: name(s),
+            act_as: None,
         };
         let known = r#"{"organization":"beta"}"#;
         assert_eq!(serde_json::to_string(&to("beta")).unwrap(), known);
@@ -283,6 +304,33 @@ mod tests {
         assert!(to("acme").validate_from(&acme).is_err());
         assert!(to("system").validate_from(&acme).is_err());
         assert!(to("beta").validate_from(&name("system")).is_err());
+    }
+
+    #[test]
+    fn the_visit_request_of_a_service_known_answer() {
+        let reference = "0123456789abcdef0123456789abcdef";
+        let asked = CreateVisitRequest {
+            organization: Name::new("beta").unwrap(),
+            act_as: Some(ActAs {
+                account: Name::new("ci").unwrap(),
+                reference: AccountReference::new(reference).unwrap(),
+            }),
+        };
+        let act_as = format!(r#"{{"account":"ci","reference":"{reference}"}}"#);
+        let known = format!(r#"{{"organization":"beta","act_as":{act_as}}}"#);
+        assert_eq!(serde_json::to_string(&asked).unwrap(), known);
+        let read = serde_json::from_str::<CreateVisitRequest>;
+        assert_eq!(read(&known).unwrap(), asked);
+        for bad in &[
+            known.replace(reference, "0123"),
+            known.replace(r#""ci""#, r#""C I""#),
+            known.replace("}}", r#","client":"cli"}}"#),
+            known.replace(r#""account":"ci","#, ""),
+            known.replace(&act_as, r#"{"account":"ci"}"#),
+            known.replace(&act_as, "{}"),
+        ] {
+            assert!(read(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]
