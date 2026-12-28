@@ -135,6 +135,39 @@ as_emergency project create acme/web >/dev/null
 as_emergency instance create vm --project acme/web --vcpus 1 --memory-mib 128 >/dev/null
 as_emergency instance get vm --project acme/web >"$tmp/vm"
 grep -q '"name": "vm"' "$tmp/vm" || { cat "$tmp/vm" >&2; echo "sign-in-check: the session makes no instance" >&2; exit 1; }
+# A service account goes to another organization with its key (docs/user/service-accounts.md, "Use it in your program").
+# Nobody signs in at that one here, so the administrator's key does what is its own.
+"$torngat" org create partner >/dev/null
+"$torngat" project create partner/web >/dev/null
+as_emergency outside set acme/partner --lets-out >/dev/null
+"$torngat" outside set partner/acme --lets-in >/dev/null
+as_emergency service-account create acme/agent >/dev/null
+as_emergency service-account key create acme/agent ci --out "$tmp/agent.pem" >/dev/null
+reference=$(as_emergency service-account outside allow acme/agent partner | grep -oE '\b[0-9a-f]{32}\b' | head -1)
+"$torngat" service-account create partner/backups >/dev/null
+"$torngat" access grant viewer orgs/partner/serviceAccounts/backups --project partner/web >/dev/null
+"$torngat" service-account trust add partner/backups acme/agent --reference "$reference" >/dev/null
+at_partner() { env -u TORNGAT_KEY_FILE HOME="$COMMAND_HOME" TORNGAT_API="$COMMAND_API" "$torngat" --session partner "$@"; }
+visit() {
+  HOME=$COMMAND_HOME TORNGAT_API=$COMMAND_API TORNGAT_KEY_FILE=$tmp/agent.pem "$torngat" visit partner --from acme \
+    --account backups --reference "$reference"
+}
+visit >/dev/null
+at_partner whoami >"$tmp/who"
+at_partner --project partner/web volume list >/dev/null
+for said in '"name": "orgs/partner/serviceAccounts/backups"' '"account": "agent"' '"organization": "acme"'; do
+  grep -qF "$said" "$tmp/who" || { cat "$tmp/who" >&2; echo "sign-in-check: whoami does not say $said" >&2; exit 1; }
+done
+# An administrator's key in the place of the service account's lets nobody in.
+mv "$tmp/agent.pem" "$tmp/agent-key.pem"
+cp "$tmp/admin.pem" "$tmp/agent.pem"
+if at_partner whoami >"$tmp/who" 2>&1 || ! grep -q 'gives no new session .*a key has no session' "$tmp/who"; then
+  cat "$tmp/who" >&2
+  echo "sign-in-check: an administrator's key is used with a service account's session" >&2
+  exit 1
+fi
+mv "$tmp/agent-key.pem" "$tmp/agent.pem"
+at_partner logout >/dev/null
 as_emergency org emergency acme >"$tmp/account"
 for name in 'safe in the office' 'at home'; do
   grep -qF "$name" "$tmp/account" || { cat "$tmp/account" >&2; echo "sign-in-check: the account has no passkey '$name'" >&2; exit 1; }
