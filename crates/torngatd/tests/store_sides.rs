@@ -719,6 +719,11 @@ const KEYLESS: &[(&str, &str, &str)] = &[
     ),
     (
         "crates/apiserver/src/crud.rs",
+        "delete_recorded",
+        "the key of the `Kind` it is a method of, named by the constant it is called on, and its operation's, from `op_key` in its caller",
+    ),
+    (
+        "crates/apiserver/src/crud.rs",
         "find",
         "the key of the `Kind` it is a method of, named by the constant it is called on",
     ),

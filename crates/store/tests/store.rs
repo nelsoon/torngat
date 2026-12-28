@@ -2442,8 +2442,10 @@ fn wait_applied_is_called_only_where_allowed() {
 /// A change that adds a caller adds its file here by name.
 #[test]
 fn transact_is_called_only_where_allowed() {
-    const ALLOWED: [&str; 44] = [
+    const ALLOWED: [&str; 45] = [
         "crates/store/src/lib.rs",
+        // The removal of a deleted volume, with the operation of its delete done (#555).
+        "crates/controller/src/storage.rs",
         // A store for the controller's tests, which hands each call on; it was in `interfaces.rs`.
         "crates/controller/src/lose_answer.rs",
         "crates/members/src/proved.rs",

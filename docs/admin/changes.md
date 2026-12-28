@@ -50,15 +50,16 @@ node; without them no update can be made.
   ([how](cli.md#operations)). `torngat instance delete` prints the command that waits.
 - Update `torngat` with the controllers: the command that an earlier one prints to follow a delete asks the old address.
 
-## A page of a list ends at 4 MiB
+## The delete of a volume answers an operation (breaking)
 
-A list of the API, the customers' and the operators', ends a page before its objects come to more than 4 MiB of JSON. A page
-can so have fewer objects than `page_size`, and still have a `next_page_token`. One object larger than that is given
-alone. With objects of up to 4 KiB as they are stored nothing changes; instances with large user data come some 15 to a page.
-
-**If a script or a program of yours reads lists**, check that it goes on until an answer has no `next_page_token`, and never
-takes a page with few objects for the last. The API always asked for that, but a page was short only in some lists
-before. The command-line client does it.
+- `DELETE .../volumes/{volume}` answers an operation, as that of an instance does, and no longer `{}`. It is done once the
+  volume is gone: its node freed the storage, and its key is destroyed. A volume that was never used is gone at once.
+- Sent again while the volume is being deleted, it answers the same operation, whatever `etag` it has. It was refused before
+  when the etag was old.
+- A volume shows the operation of its delete as `status.pending_operation`.
+- `torngat volume delete` prints what happened and the command that waits, and with `-o json` the operation.
+- Update all controllers together. One of the version before does not know the field: a volume that it writes meanwhile loses its
+  operation, which then stays open. Send the delete again to get one that ends.
 
 ## The metadata service reads a file for each instance
 

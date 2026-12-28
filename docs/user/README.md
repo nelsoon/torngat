@@ -157,7 +157,7 @@ A change is a `PATCH` that holds only what you change (a JSON merge patch, RFC 7
 
 ## Following an operation
 
-A create or a delete of an instance is answered with an operation, which says when the work is over. Its `name` is its
+A create or a delete of an instance, and the delete of a volume, are answered with an operation, which says when the work is over. Its `name` is its
 address:
 
 ```sh
@@ -420,6 +420,9 @@ POST /v1/orgs/acme/projects/web/volumes?volume_id=data
 - A `PATCH` that does not name `delete_protection` leaves it as it is.
 - It is placed on a node at its first use by an instance, and stays on that node.
 - A volume in an instance's `disks` cannot be deleted. Remove it from the instance (stopped) first.
+- `DELETE` answers with an operation, which [you can follow](#following-an-operation). The volume has the phase `deleting` until
+  its storage is freed; then it is gone and the operation is done. One that no instance ever used is gone at once. A second
+  `DELETE` meanwhile answers the same operation.
 - A deleted volume cannot be brought back. `torngat volume delete NAME` therefore wants `--project ORG/PROJECT` typed; the
   project of `TORNGAT_PROJECT` is not taken for it.
 - To make a deleted volume again, empty, use a new `request_id`: with the old one the create answers `404 NOT_FOUND`.
