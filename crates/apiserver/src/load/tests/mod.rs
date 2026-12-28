@@ -1121,6 +1121,7 @@ fn the_load_s_worst_case_fits_its_bound() {
         owner_uid: Some(id),
         name: named(),
         uid: id,
+        acting_for: None,
     });
     let half = "f".repeat(32);
     let its_key = Stamp {
@@ -1421,6 +1422,7 @@ impl Evaluator for AsAccount {
             owner_uid: (self.0 != AccountOwner::Platform {}).then(|| Uuid::from_u128(9)),
             name: Name::new("app").unwrap(),
             uid: Uuid::from_u128(1),
+            acting_for: None,
         })
     }
 

@@ -34,8 +34,8 @@ use torngat_api::iam::{AccountOwner, RoleName, RoleOwner};
 use torngat_api::tenancy::State as Life;
 use torngat_api::{Name, Scope};
 use torngat_iam::{
-    By, CatalogueError, Evaluator, Facts, Give, Gives, Outcome, Permission, Principal, StoredRoles,
-    Undecided, UnderFreeze, Who,
+    Account, By, CatalogueError, Evaluator, Facts, Give, Gives, Outcome, Permission, Principal,
+    StoredRoles, Undecided, UnderFreeze, Who,
 };
 use torngat_members::leader::{Follow, Leading};
 use torngat_pki::admin::AdminFingerprint;
@@ -810,7 +810,8 @@ impl Caller {
 
 /// Whether two checks of one credential found the same caller: never by a name, which another can
 /// have later. An administrator is their key; a service account is its uid, whatever the key is
-/// called by then; a person is who a provider of this uid says they are.
+/// called by then, and that of the service of another organization that acts as it; a person is who a
+/// provider of this uid says they are.
 fn is_same(was: &Principal, now: &Principal) -> bool {
     match (was, now) {
         (
@@ -824,7 +825,10 @@ fn is_same(was: &Principal, now: &Principal) -> bool {
         (
             Principal::ServiceAccount { account: was, .. },
             Principal::ServiceAccount { account: now, .. },
-        ) => was.uid == now.uid,
+        ) => {
+            let uids = |a: &Account| (a.uid, a.acting_for.as_ref().map(|by| by.account_uid));
+            uids(was) == uids(now)
+        }
         (Principal::User(was), Principal::User(now)) => {
             (was.provider_uid, &was.subject) == (now.provider_uid, &now.subject)
         }
@@ -1847,6 +1851,31 @@ mod tests {
     use super::*;
     use routes::{Group, Route, Verb};
     use torngat_members::leader::Known;
+
+    /// Of an account that a service of another organization acts as, who acts counts as much as the account:
+    /// the account itself, and another service as the same one, are other callers.
+    #[test]
+    fn who_acts_as_an_account_is_part_of_who_the_caller_is() {
+        let caller = |by: Option<u128>, key: &str| {
+            let name = |s| Name::new(s).unwrap_or_else(|_| unreachable!());
+            let mut who = crate::testing::service_account(1);
+            if let Principal::ServiceAccount { account, key: its } = &mut who {
+                *its = name(key);
+                account.acting_for = by.map(|uid| torngat_iam::ActingFor {
+                    organization: name("partner"),
+                    organization_uid: uuid::Uuid::from_u128(2),
+                    account: name("prog"),
+                    account_uid: uuid::Uuid::from_u128(uid),
+                });
+            }
+            who
+        };
+        assert!(is_same(&caller(Some(7), "a"), &caller(Some(7), "b")));
+        assert!(is_same(&caller(None, "a"), &caller(None, "b")));
+        for (was, now) in [(Some(7), None), (None, Some(7)), (Some(7), Some(8))] {
+            assert!(!is_same(&caller(was, "a"), &caller(now, "a")), "{was:?}");
+        }
+    }
 
     /// G4: this replica's copy is used only off the leader, for a request sent on, told that no
     /// leader is known, or the version; a route of any other group served off the leader (not in

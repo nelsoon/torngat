@@ -76,7 +76,9 @@ pub enum DenyPrincipal {
     /// organization's own people alone, as somebody of another one is let through only by name or by
     /// `outside`.
     Users {},
-    /// Every service account.
+    /// Every service account, whoever acts as it. In `except`: the organization's own programs alone, as a
+    /// service of another organization that acts as one is let through only by that account's name or by
+    /// `outside`.
     ServiceAccounts {},
     User(Identity),
     /// Every user of a group. No service account is in one.

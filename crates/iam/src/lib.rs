@@ -71,8 +71,9 @@ pub use record::Misread;
 pub use role::{Catalogue, CatalogueError, KEY_ONLY, Role};
 pub use session::{
     EMERGENCY_SESSION_LIFE, MAX_SESSION_LIFE, MAX_SESSION_RECORD_LEN, NewSessionError,
-    PLATFORM_SESSION_COUNT_PATH, SessionCount, SessionDamage, SignIn, StoredSession,
-    platform_session_path, session_count_path, session_path, visit_count_path, visit_path,
+    PLATFORM_SESSION_COUNT_PATH, SERVICE_SESSION_LIFE, ServiceVisit, SessionCount, SessionDamage,
+    SignIn, StoredSession, platform_session_path, session_count_path, session_path,
+    visit_count_path, visit_path,
 };
 pub use tag::{
     MAX_NODE_TAGS_RECORD_LEN, MAX_TAG_KEY_RECORD_LEN, StoredTagKey, StoredTagValue, TagDamage,
@@ -110,6 +111,26 @@ pub struct Account {
     pub owner_uid: Option<Uuid>,
     pub name: Name,
     pub uid: Uuid,
+    /// The service of another organization that acts as this account. It has the account's roles; to a deny
+    /// rule, a freeze and a record of who made something it is not the organization's own program.
+    pub acting_for: Option<ActingFor>,
+}
+
+/// A service account of another organization, which acts as one here ([`Account::acting_for`]). Its uids
+/// identify it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActingFor {
+    pub organization: Name,
+    pub organization_uid: Uuid,
+    pub account: Name,
+    pub account_uid: Uuid,
+}
+
+impl ActingFor {
+    fn full_name(&self) -> String {
+        let org = self.organization.clone();
+        AccountOwner::Organization { org }.full_name(&self.account)
+    }
 }
 
 impl Principal {
@@ -120,11 +141,19 @@ impl Principal {
 
     /// Who made something, as its record keeps it: the label, and the uid of an account or of a
     /// person's provider. A person's label has their identifier in it, which can be an e-mail
-    /// address: it is then in every such record.
+    /// address: it is then in every such record. Of an account as which a service of another organization
+    /// acts, that one too, with its uid.
     pub fn author(&self) -> String {
         match self {
             Self::AdminKey { .. } => self.name().to_string(),
-            Self::ServiceAccount { account, .. } => format!("{} ({})", self.name(), account.uid),
+            Self::ServiceAccount { account, .. } => {
+                let its = account.owner.full_name(&account.name);
+                let own = format!("serviceAccount:{its} ({})", account.uid);
+                match &account.acting_for {
+                    None => own,
+                    Some(by) => format!("{own} for {} ({})", by.full_name(), by.account_uid),
+                }
+            }
             Self::User(person) => format!("{person} ({})", person.provider_uid),
         }
     }
@@ -140,7 +169,8 @@ impl Principal {
 }
 
 /// A caller's name for people: an administrator key's name, or `serviceAccount:` and the account's
-/// full name, its owner in it, or what a [`Person`] is shown as. No key's name has a `:`, so none
+/// full name, its owner in it, with ` for ` and that of the service of another organization that acts as it,
+/// or what a [`Person`] is shown as. No key's name has a `:`, so none
 /// passes for an account or a person.
 #[derive(Debug)]
 pub struct Label<'a>(&'a Principal);
@@ -151,7 +181,11 @@ impl fmt::Display for Label<'_> {
             Principal::AdminKey { name, .. } => name.fmt(f),
             Principal::ServiceAccount { account, .. } => {
                 let full_name = account.owner.full_name(&account.name);
-                write!(f, "serviceAccount:{full_name}")
+                write!(f, "serviceAccount:{full_name}")?;
+                match &account.acting_for {
+                    None => Ok(()),
+                    Some(by) => write!(f, " for {}", by.full_name()),
+                }
             }
             Principal::User(person) => person.fmt(f),
         }
@@ -454,6 +488,7 @@ mod tests {
                 owner_uid: None,
                 name: name("app"),
                 uid: Uuid::from_u128(uid),
+                acting_for: None,
             },
             key: name("laptop"),
         }
@@ -524,6 +559,38 @@ mod tests {
         );
         let proved = AdminFingerprint([7; 32]);
         assert_eq!(key.admin_key(), Some((&name("laptop"), proved)));
+    }
+
+    /// What a service of another organization does as an account is never told as the account's own doing:
+    /// the label has both names, and the author both uids too.
+    #[test]
+    fn a_service_that_acts_as_an_account_is_named_beside_it() {
+        let name = |s| Name::new(s).unwrap_or_else(|e| unreachable!("{e}"));
+        let org = name("acme");
+        let own = account(AccountOwner::Organization { org }, 1);
+        let by = |uid| {
+            let mut by = own.clone();
+            if let Principal::ServiceAccount { account, .. } = &mut by {
+                account.acting_for = Some(ActingFor {
+                    organization: name("partner"),
+                    organization_uid: Uuid::from_u128(2),
+                    account: name("prog"),
+                    account_uid: Uuid::from_u128(uid),
+                });
+            }
+            by
+        };
+        assert_eq!(
+            by(7).name().to_string(),
+            "serviceAccount:orgs/acme/serviceAccounts/app for orgs/partner/serviceAccounts/prog"
+        );
+        assert_eq!(
+            by(7).author(),
+            "serviceAccount:orgs/acme/serviceAccounts/app (00000000-0000-0000-0000-000000000001) \
+             for orgs/partner/serviceAccounts/prog (00000000-0000-0000-0000-000000000007)"
+        );
+        assert_ne!(by(7).author(), by(8).author());
+        assert_ne!(by(7).author(), own.author());
     }
 
     /// `subject` of the provider number `provider` of `acme`, in the group `secret-group`.

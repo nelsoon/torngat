@@ -24,7 +24,8 @@ pub const SESSION_PREFIX: &str = "torngatu1";
 /// Another again: a session at home is never taken for one at another organization, nor the reverse.
 pub const VISIT_PREFIX: &str = "torngatv1";
 
-/// Whose session it is: a label of the person, the same for all their sessions, and no secret.
+/// Whose session it is: a label of the person or of the service, the same for all their sessions, and no
+/// secret.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Holder(String);
 
@@ -45,6 +46,16 @@ impl Holder {
     pub fn emergency(org: &torngat_api::Name) -> Self {
         Self(hex_sha256(
             format!("torngat/emergency/v1\0{org}").as_bytes(),
+        ))
+    }
+
+    /// The service account with the uid `service`, which acts as the account with the uid `account` of
+    /// another organization: SHA-256 over `torngat/service/v1`, a zero byte, the first uid as text
+    /// (lowercase, with hyphens), a zero byte, and the second.
+    pub fn service(service: Uuid, account: Uuid) -> Self {
+        let (service, account) = (service.hyphenated(), account.hyphenated());
+        Self(hex_sha256(
+            format!("torngat/service/v1\0{service}\0{account}").as_bytes(),
         ))
     }
 
@@ -166,7 +177,7 @@ impl SessionToken {
 }
 
 /// The token of a visit: a session that a person of the organization `home` has at another one, which
-/// their session at home made. Text form: `torngatv1.<home>.<holder>.<id>.<secret>`, the last three as
+/// their session at home made, or that a service of `home` has there. Text form: `torngatv1.<home>.<holder>.<id>.<secret>`, the last three as
 /// in a [`SessionToken`].
 ///
 /// `home` is where the record is looked up, and proves nothing: the secret does.
@@ -240,6 +251,22 @@ mod tests {
             "78f1414fc1cdc233d990a1bcd08d1a924f0cc2661d345effab7714f690c222a3"
         );
         assert_ne!(of("acme"), of("acm"));
+    }
+
+    /// A format too. Which of the two acts as the other counts.
+    #[test]
+    fn the_service_holder_known_answer() {
+        let of = |service, account| {
+            Holder::service(Uuid::from_u128(service), Uuid::from_u128(account)).0
+        };
+        assert_eq!(
+            of(8, 7),
+            "12f0f966c9c730b6376c145996bb7141f96e1b8de7dff0f1ea9a1b0e2882fed7"
+        );
+        assert_eq!(
+            of(7, 8),
+            "603d4766fdecc14e5926a74ead3b935b353c1e51827bb825ad8cec7169b54427"
+        );
     }
 
     #[test]

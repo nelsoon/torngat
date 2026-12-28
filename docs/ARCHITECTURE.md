@@ -894,6 +894,11 @@ Only the API writes a type's record; the controller's passes read it, whether it
   puts the state again. It is 14 of the 16 keys that one read can have, and with two for quotas the largest create has 16 of
   16 conditions. When what one says of the other changes, the visits from before go (`visit::clear`, after the write).
 
+  A **service** of another organization comes as a service account of this one: `Account::acting_for` says which service acts as
+  it. Its roles are the account's; it is somebody only while the other organization is in `Facts::outside`, whose freeze holds
+  it too, and `belongs` never takes it for the organization's own. Its session is a visit without a session at home
+  (`StoredSession::make_service`, `ServiceVisit`), bound to the service's key. No request makes one yet, and the gate lets none in.
+
   What each organization says of others (`crates/apiserver/src/outside.rs`, `/v1/orgs/{org}/outsideOrganizations`) is one record
   a side, `iam/orgs/<org>/outside/<other>` (`crates/iam/src/agreement.rs`), written by that organization alone: whether it lets
   the other's people in, and its own out. The two agree one way when one lets in and the other lets out. A read answers
