@@ -7939,7 +7939,7 @@
             "type": "string"
           },
           "reason": {
-            "description": "Why, in one word for a program: `NODE_UNAVAILABLE` or `FROZEN` of a start that the platform refused; others can come. Absent when the code says all there is.",
+            "description": "Why, in one word for a program, such as `FROZEN` of a start that the platform refused; others can come. Absent when the code says all there is.",
             "type": [
               "string",
               "null"

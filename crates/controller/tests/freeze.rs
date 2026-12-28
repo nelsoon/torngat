@@ -442,8 +442,10 @@ async fn a_start_that_is_only_asked_starts_nothing_on_the_node() {
     }
     p.inst.spec.power_state = PowerState::Running;
     p.inst.status.start_asked = false;
-    assert_eq!(p.pass(|| Standing::Free).await.0, "running");
-    assert_eq!(p.runtime.starts(p.inst.metadata.uid), 2);
+    // Granted, it is to be started: only the test's own refusal of a start holds it.
+    let now = p.pass(|| Standing::Free).await;
+    let why = torngat_agent::runtime::COMPUTE_BEING_REMOVED;
+    assert_eq!((now.0.as_str(), now.1.as_deref()), ("failed", Some(why)));
     p.e.store.shutdown().await.unwrap();
 }
 
