@@ -468,16 +468,18 @@ pub(crate) async fn list_of(
     q: ListQuery,
 ) -> Result<Show<ListResponse<IdentityProviderView>>, ApiError> {
     let key = |n: &Name| below(&owner.providers, n);
-    let (rows, next_page_token) = page(st, q, &owner.providers, key).await?;
-    let mut items = Vec::with_capacity(rows.len());
-    for (key, v) in rows {
-        let found = record(st, &at_key(owner, &key)?, v)?;
-        items.push(shown(st, found).await?);
+    let found = page(st, q, &owner.providers, key).await?;
+    let mut found = found.map(|(key, v)| {
+        Ok(IdentityProviderView::from(record(
+            st,
+            &at_key(owner, &key)?,
+            v,
+        )?))
+    })?;
+    for view in found.items_mut() {
+        say_secret(st, view).await?;
     }
-    Ok(Show(ListResponse {
-        items,
-        next_page_token,
-    }))
+    Ok(Show(found.page()))
 }
 
 /// Where the secret of a provider's web client is.
@@ -485,31 +487,38 @@ fn secret_key(org: &Name, provider: Uuid) -> Result<Key, ApiError> {
     provider_secret::key(org, provider).map_err(|e| ApiError::Internal(e.to_string()))
 }
 
-/// `provider` as it is answered: with what there is of its client's secret, never the secret. An
-/// organization's alone has one.
+/// `provider` as it is answered: with what there is of its client's secret.
 pub(crate) async fn shown(
     st: &AppState,
     provider: IdentityProvider,
 ) -> Result<IdentityProviderView, ApiError> {
     let mut view = IdentityProviderView::from(provider);
+    say_secret(st, &mut view).await?;
+    Ok(view)
+}
+
+/// Says in `view` what there is of its client's secret, never the secret. An organization's alone has
+/// one.
+async fn say_secret(st: &AppState, view: &mut IdentityProviderView) -> Result<(), ApiError> {
     let Scope::Organization { org } = &view.metadata.scope else {
-        return Ok(view);
+        return Ok(());
     };
     let key = secret_key(org, view.metadata.uid)?;
-    if let Some(stored) = st.seam.get(&key).await? {
-        let record = ProviderSecretRecord::decode(&stored.value);
-        if record.is_none() {
-            // It logs it.
-            let _ = unreadable(key.as_str(), "another version, or it does not decode");
-        }
-        let usable = record.as_ref().is_some_and(|r| r.is_for(&view.spec));
-        view.status.web_client_secret = Some(match usable {
-            true => WebClientSecret::Set,
-            false => WebClientSecret::Unusable,
-        });
-        view.status.web_client_secret_set_time = record.map(|r| r.set_time);
+    let Some(stored) = st.seam.get(&key).await? else {
+        return Ok(());
+    };
+    let record = ProviderSecretRecord::decode(&stored.value);
+    if record.is_none() {
+        // It logs it.
+        let _ = unreadable(key.as_str(), "another version, or it does not decode");
     }
-    Ok(view)
+    let usable = record.as_ref().is_some_and(|r| r.is_for(&view.spec));
+    view.status.web_client_secret = Some(match usable {
+        true => WebClientSecret::Set,
+        false => WebClientSecret::Unusable,
+    });
+    view.status.web_client_secret_set_time = record.map(|r| r.set_time);
+    Ok(())
 }
 
 /// `provider` as the answer to a change of it, which is made by now: without what there is of its

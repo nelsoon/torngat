@@ -50,7 +50,7 @@ use crate::codec::BoundedDecoder;
 /// 16: the scheduler's state, said by the scheduling program on a stream of its socket and asked by
 /// the operators' API and the serving program (#571 AS-3).
 /// 17: the customers' program says on its own socket that it serves (`Serving.State`, #571).
-/// 18: not used here: another change was given it.
+/// 18: a listing within a bound of bytes, whose answer says whether more follows (#555).
 /// 19: `Provider.SealSecret` and `Provider.OpenSecret`, the client secret of an organization's
 /// identity provider (#558).
 pub const SEAM_PROTOCOL: u32 = 19;
