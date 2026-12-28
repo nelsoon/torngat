@@ -561,6 +561,7 @@ async fn update_then(
         if old.spec.power_state != new.power_state {
             return Err(ApiError::InvalidArgument(POWER_BY_METHOD.into()));
         }
+        old.may_resize(&new)?;
         Ok(old.spec.validate_update(&old.status, &new)?)
     };
     let write = async |mut change: Change<Instance>| {
@@ -1087,6 +1088,54 @@ mod tests {
             } else {
                 assert_eq!((tries.into_inner(), r.unwrap().metadata.uid), (2, old));
                 assert_ne!(stored, instance(now));
+            }
+        }
+        store.shutdown().await.unwrap();
+    }
+
+    /// Q845: that an instance is stopped is a condition of the write that changes its size. A start that
+    /// is asked, or granted, between the read and the write refuses it, and stays as it was written; after
+    /// another report of the stopped instance there the change is tried again and made.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_start_between_the_read_and_the_write_refuses_a_new_size() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = crate::testing::open_store(dir.path()).await;
+        let st = crate::testing::state_of(crate::routes::Side::Tenant, &store, dir.path());
+        let scope = project_scope("acme", "web").unwrap();
+        let vm = Name::new("vm").unwrap();
+        let key = instance_key(&scope, &vm).unwrap();
+        let uid = Uuid::now_v7();
+        let instance = |power: &str, generation: u64, more: serde_json::Value| {
+            let meta = json!({"name": "vm", "scope": scope, "uid": uid, "generation": generation});
+            let spec = json!({"vcpus": 1, "memory_mib": 64, "power_state": power});
+            let mut status = json!({"node": "n1", "phase": "stopped", "observed_generation": 1});
+            for (field, value) in more.as_object().unwrap() {
+                status[field] = value.clone();
+            }
+            serde_json::to_vec(&json!({"metadata": meta, "spec": spec, "status": status})).unwrap()
+        };
+        let put = async |v| store.put(key.clone(), v, Precondition::None).await.unwrap();
+        for (between, may) in [
+            (instance("stopped", 1, json!({"start_asked": true})), false),
+            (instance("running", 2, json!({"phase": "scheduled"})), false),
+            (instance("stopped", 1, json!({"parked": true})), true),
+        ] {
+            put(instance("stopped", 1, json!({}))).await;
+            let upd = serde_json::from_value(json!({"spec": {"memory_mib": 128}})).unwrap();
+            let tries = std::sync::atomic::AtomicUsize::new(0);
+            let by = let_in(&st, &scope).await.unwrap();
+            let r = update_then(&st, &by, &scope, &vm, upd, async || {
+                if tries.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                    put(between.clone()).await;
+                }
+            })
+            .await;
+            let stored = store.get(&key).await.unwrap().unwrap().value;
+            if may {
+                assert_eq!((tries.into_inner(), r.unwrap().spec.memory_mib), (2, 128));
+            } else {
+                assert!(matches!(r, Err(ApiError::FailedPrecondition(_))), "{r:?}");
+                assert_eq!((tries.into_inner(), stored), (1, between));
             }
         }
         store.shutdown().await.unwrap();

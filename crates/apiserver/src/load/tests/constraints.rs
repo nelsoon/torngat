@@ -290,6 +290,10 @@ async fn a_constraint_is_checked_when_its_field_rises() {
         let asked = e.power("old", method).await;
         assert_eq!(asked.0, 200, "{method}: {}", asked.1);
     }
+    // Its size changes only while no start is asked: a stop takes the place of that one.
+    let stop = format!("{PROJECT}/instances/old:stop");
+    let stopped = e.ask("POST", &stop, json!(null)).await;
+    assert_eq!(stopped.0, 200, "{}", stopped.1);
     for (kind, body) in [
         ("instances", json!({"labels": {"env": "dev"}})),
         ("instances", json!({"spec": instance(8, 8192, 20)})),

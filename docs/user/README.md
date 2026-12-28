@@ -132,7 +132,7 @@ A change is a `PATCH` that holds only what you change (a JSON merge patch, RFC 7
 `application/merge-patch+json` or `application/json`):
 
 ```json
-{"spec": {"vcpus": 4}, "labels": {"env": "prod", "old": null}}
+{"spec": {"user_data": "#cloud-config\n"}, "labels": {"env": "prod", "old": null}}
 ```
 
 - What you leave out stays as it is: the other fields of the `spec`, and the labels you do not name.
@@ -276,7 +276,7 @@ torngat instance start vm-1 --project acme/web --wait
 
   | `code` | `reason` | What to do |
   |---|---|---|
-  | `UNAVAILABLE` | `NO_CAPACITY` | the machine that holds your instance and its disks has not the memory free now. Start it again later, or [change it](#changing-an-object) to less memory first; if it lasts, ask your operator |
+  | `UNAVAILABLE` | `NO_CAPACITY` | the machine that holds your instance and its disks has not the memory free now. Start it again later, or [change it](#changing-the-size-of-an-instance) to less memory first; if it lasts, ask your operator |
   | `UNAVAILABLE` | `NODE_UNAVAILABLE` | the machine that holds your instance cannot start it now: it is down, or its software is not ready. Start it again later; if it lasts, ask your operator |
   | `FAILED_PRECONDITION` | `FROZEN` | the operator [froze](projects.md#when-the-operator-froze-it) your project or organization just then. Start it after the lift |
 
@@ -293,6 +293,27 @@ torngat instance start vm-1 --project acme/web --wait
 - What is so already is done at once: a stop of a stopped instance answers an operation that is `done`. What is wanted
   already and is not so yet waits as any other, and says the error if it failed. So a start of an instance whose guest keeps
   ending stays open until it runs, fails or is stopped.
+
+### Changing the size of an instance
+
+`vcpus` and `memory_mib` change only while the instance is stopped, to more or to less. Stop it, change it, start it:
+
+```sh
+torngat instance stop vm-1 --project acme/web --wait
+echo '{"spec": {"vcpus": 4, "memory_mib": 8192}}' \
+  | torngat api PATCH /v1/orgs/acme/projects/web/instances/vm-1 --data -
+torngat instance start vm-1 --project acme/web --wait
+```
+
+- **Wait for the stop to be done** (`--wait`, or its operation). Until then, and once a start is asked, the change is refused
+  with `400 FAILED_PRECONDITION`, and nothing changes.
+- For a few seconds after any other change of a stopped instance's `spec`, the machine that holds it has not yet said that it is
+  still stopped, and a new size is refused the same way. Put both changes in one `PATCH`, or send the stop again: its
+  operation is done once the size can change.
+- An instance that is on no machine yet can change its size at any time, unless its start is asked.
+- More memory is asked for at the start, which can find [no room](#starting-and-stopping-an-instance) (`NO_CAPACITY`): the
+  instance then stays stopped at its new size. Change it back, or to less, and start it again.
+- A limit of your organization can refuse the new size, at the change or at the start.
 
 ### Deleting an instance
 

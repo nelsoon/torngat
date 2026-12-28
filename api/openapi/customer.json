@@ -4066,6 +4066,7 @@
             "type": "array"
           },
           "memory_mib": {
+            "description": "Changes only while the instance is stopped, as `vcpus`.",
             "format": "uint64",
             "maximum": 18446744073709551615,
             "minimum": 0,
@@ -4090,6 +4091,7 @@
             ]
           },
           "vcpus": {
+            "description": "Changes only while the instance is stopped, larger or smaller: stop it first with `:stop`, and wait for that operation.",
             "format": "uint32",
             "maximum": 4294967295,
             "minimum": 0,
@@ -4145,6 +4147,7 @@
             "type": "array"
           },
           "memory_mib": {
+            "description": "Changes only while the instance is stopped, as `vcpus`.",
             "format": "uint64",
             "maximum": 18446744073709551615,
             "minimum": 0,
@@ -4169,6 +4172,7 @@
             ]
           },
           "vcpus": {
+            "description": "Changes only while the instance is stopped, larger or smaller: stop it first with `:stop`, and wait for that operation.",
             "format": "uint32",
             "maximum": 4294967295,
             "minimum": 0,
@@ -4280,6 +4284,7 @@
             "type": "array"
           },
           "memory_mib": {
+            "description": "Changes only while the instance is stopped, as `vcpus`.",
             "format": "uint64",
             "maximum": 18446744073709551615,
             "minimum": 0,
@@ -4304,6 +4309,7 @@
             ]
           },
           "vcpus": {
+            "description": "Changes only while the instance is stopped, larger or smaller: stop it first with `:stop`, and wait for that operation.",
             "format": "uint32",
             "maximum": 4294967295,
             "minimum": 0,

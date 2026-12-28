@@ -1480,11 +1480,94 @@ async fn a_patch_changes_no_wish() {
             assert!(said.contains(":start") && said.contains(":stop"), "{said}");
             assert_eq!(call(&e.app, "GET", &uri, None, true).await.1, before);
         }
-        let same = json!({"spec": {"power_state": power, "vcpus": 3}});
+        let same = json!({"spec": {"power_state": power, "user_data": "hello"}});
         let (s, v) = call(&e.app, "PATCH", &uri, Some(same), true).await;
-        assert_eq!((s, &v["spec"]["vcpus"]), (StatusCode::OK, &json!(3)), "{v}");
+        assert_eq!(
+            (s, &v["spec"]["user_data"]),
+            (StatusCode::OK, &json!("hello")),
+            "{v}"
+        );
         e.store.shutdown().await.unwrap();
     }
+}
+
+/// Q845: `vcpus` and `memory_mib` change, larger or smaller, only on an instance that its node said is
+/// stopped at its present generation, or that is on no node, and while no start is asked. The refusal
+/// says to stop it first and how, and writes nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_size_changes_only_while_the_node_says_the_instance_is_stopped() {
+    let e = settled("stopped").await;
+    let uri = format!("{BASE}/vm-1");
+    let said = async |power: &str, status: &Value| {
+        edit(&e.store, &instance_segs("vm-1"), "compute", |v| {
+            v["metadata"]["generation"] = json!(5);
+            v["spec"] = json!({"vcpus": 2, "memory_mib": 2048, "power_state": power});
+            v["status"] = status.clone();
+        })
+        .await;
+    };
+    let on = |phase: &str, observed: u64| {
+        json!({"node": "n1", "node_uid": uuid::Uuid::from_u128(1), "phase": phase,
+            "observed_generation": observed})
+    };
+    let with = |mut status: Value, field: &str| {
+        status[field] = json!(true);
+        status
+    };
+    let sizes = [
+        json!({"vcpus": 1}),
+        json!({"vcpus": 3}),
+        json!({"memory_mib": 1024}),
+        json!({"memory_mib": 4096}),
+    ];
+    for (power, status, may) in [
+        ("stopped", on("stopped", 5), true),
+        ("stopped", with(on("stopped", 5), "parked"), true),
+        ("stopped", json!({}), true),
+        ("running", json!({}), true),
+        ("running", on("running", 5), false),
+        ("running", on("failed", 5), false),
+        // A stop that was only asked; what the node said before the last change.
+        ("stopped", on("running", 4), false),
+        ("stopped", on("stopping", 5), false),
+        ("stopped", on("stopped", 4), false),
+        // Its guest ended by itself, or its stop failed.
+        ("running", on("stopped", 5), false),
+        ("stopped", on("failed", 5), false),
+        // A start is asked.
+        ("stopped", with(on("stopped", 5), "start_asked"), false),
+        ("stopped", json!({"start_asked": true}), false),
+    ] {
+        for size in &sizes {
+            said(power, &status).await;
+            let (_, before) = call(&e.app, "GET", &uri, None, true).await;
+            let (s, v) = call(&e.app, "PATCH", &uri, Some(json!({"spec": size})), true).await;
+            let what = format!("{power} {status} {size}: {v}");
+            if may {
+                assert_eq!(s, StatusCode::OK, "{what}");
+                let (field, to) = size.as_object().unwrap().iter().next().unwrap();
+                assert_eq!(&v["spec"][field], to, "{what}");
+                continue;
+            }
+            let error = &v["error"];
+            assert_eq!(s, StatusCode::BAD_REQUEST, "{what}");
+            assert_eq!(error["status"], "FAILED_PRECONDITION", "{what}");
+            let said = error["message"].as_str().unwrap();
+            for how in [
+                "torngat instance stop NAME --wait",
+                "instances/{instance}:stop",
+            ] {
+                assert!(said.contains(how), "{what}");
+            }
+            assert_eq!(call(&e.app, "GET", &uri, None, true).await.1, before);
+        }
+        // The size as it is, sent with another change, is none.
+        said(power, &status).await;
+        let same = json!({"spec": {"vcpus": 2, "memory_mib": 2048, "user_data": "hello"}});
+        let (s, v) = call(&e.app, "PATCH", &uri, Some(same), true).await;
+        assert_eq!(s, StatusCode::OK, "{power} {status}: {v}");
+    }
+    e.store.shutdown().await.unwrap();
 }
 
 /// Clients cannot mark an instance deleted, nor set its generation: a create or an update with

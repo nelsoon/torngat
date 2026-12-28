@@ -86,7 +86,10 @@ pub struct DiskRef {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct InstanceSpec {
+    /// Changes only while the instance is stopped, larger or smaller: stop it first with `:stop`, and wait
+    /// for that operation.
     pub vcpus: u32,
+    /// Changes only while the instance is stopped, as `vcpus`.
     pub memory_mib: u64,
     #[serde(default)]
     pub capabilities: BTreeSet<Capability>,
@@ -133,6 +136,12 @@ pub enum InstanceError {
     #[error("interfaces can only change while the instance is stopped")]
     InterfacesWhileRunning,
     #[error(
+        "vcpus and memory_mib change only while the instance is stopped: stop it first (`torngat \
+         instance stop NAME --wait`, or POST .../instances/{{instance}}:stop), and send this again once \
+         that operation is done"
+    )]
+    ResizeWhileRunning,
+    #[error(
         "boot_disk.size_gib must be between 1 and {}",
         crate::storage::MAX_VOLUME_GIB
     )]
@@ -151,6 +160,23 @@ pub enum InstanceError {
     SshKey(usize),
     #[error("user_data is at most {} bytes", crate::guest::MAX_USER_DATA)]
     UserData,
+}
+
+impl Instance {
+    /// Whether the size may change to `new`'s: only where nothing of the instance can run. It is on no
+    /// node, or its node said that it is stopped, of its present generation, and it is wanted so; and no
+    /// start of it is asked. A stop that was only asked is not enough.
+    pub fn may_resize(&self, new: &InstanceSpec) -> Result<(), InstanceError> {
+        let (spec, status) = (&self.spec, &self.status);
+        let stopped = spec.power_state == PowerState::Stopped
+            && status.phase == InstancePhase::Stopped
+            && status.observed_generation >= self.metadata.generation;
+        let same = (spec.vcpus, spec.memory_mib) == (new.vcpus, new.memory_mib);
+        if same || (!status.start_asked && (status.node.is_none() || stopped)) {
+            return Ok(());
+        }
+        Err(InstanceError::ResizeWhileRunning)
+    }
 }
 
 /// Suffix of a boot disk's volume name.

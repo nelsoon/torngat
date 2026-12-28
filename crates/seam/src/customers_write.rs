@@ -12,13 +12,13 @@
 //! - Its status is the one stored, or its kind's default in a new record, but for what [`Status::take`]
 //!   lets through.
 //! - An instance that is there is never wanted running by this caller ([`Status::may_want`]): it asks a
-//!   start, and the scheduling program grants it.
+//!   start, and the scheduling program grants it. Its size changes only while it is at rest.
 //! - A record goes only while nothing of it can be on a node ([`Status::stays`]): the others are the
 //!   controller's to remove, once their node let go of them.
 //! - A new record says a uid that this program gave ([`crate::issued`]), once. That is checked whatever
 //!   is stored, which may go before the write arrives.
 
-use torngat_api::compute::{InstanceSpec, InstanceStatus, PowerState};
+use torngat_api::compute::{Instance, InstanceSpec, InstanceStatus, PowerState};
 use torngat_api::image::{ImagePhase, ImageSpec, ImageStatus};
 use torngat_api::meta::Cell;
 use torngat_api::network::{NetworkSpec, NetworkStatus};
@@ -142,8 +142,8 @@ trait Status: Clone + Default + PartialEq {
     /// Whether the record is the controller's to remove: something of it is, or may be, on a node.
     fn stays(&self) -> bool;
 
-    /// Whether the customers' API may change the spec `was` to `now`.
-    fn may_want(_was: &Self::Spec, _now: &Self::Spec) -> bool {
+    /// Whether the customers' API may change the spec of the stored `was` to `now`.
+    fn may_want(_was: &Object<Self::Spec, Self>, _now: &Self::Spec) -> bool {
         true
     }
 
@@ -161,8 +161,10 @@ impl Status for InstanceStatus {
         self.node.is_some()
     }
 
-    fn may_want(was: &InstanceSpec, now: &InstanceSpec) -> bool {
-        was.power_state == now.power_state || now.power_state == PowerState::Stopped
+    fn may_want(was: &Instance, now: &InstanceSpec) -> bool {
+        let wish =
+            was.spec.power_state == now.power_state || now.power_state == PowerState::Stopped;
+        wish && was.may_resize(now).is_ok()
     }
 
     /// The operation of its create, then that of its delete. Between them, where none is open: that of a
@@ -434,7 +436,7 @@ impl Written<'_> {
             if !keeps_metadata(old, &new) {
                 return Err(self.refused("metadata"));
             }
-            if !So::may_want(&old.spec, &new.spec) {
+            if !So::may_want(old, &new.spec) {
                 return Err(self.refused("spec"));
             }
             with.marks = was.delete_time != now.delete_time;

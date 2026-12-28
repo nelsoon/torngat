@@ -395,7 +395,7 @@ one address that does not lead, every call fails with the redirect.
    system/load create --prefix i- --count 25000` creates instances (64 GiB, one vCPU) through the operators'
    API, 32 at once, and the project `system/load` first if there is none. To measure the customers' API, give a
    customer's project, which is there already, and `--project-key-file app.pem`, the key of a service account with the
-   role `editor` on it: `--project acme/load --project-key-file app.pem`. `api ... touch --count 1000` gives 1,000 of them a new generation (vCPUs 1 and 2 in turn).
+   role `editor` on it: `--project acme/load --project-key-file app.pem`. `api ... touch --count 1000` gives 1,000 of them a new generation (user data set and cleared in turn).
 
 A call of the tool to the API that is answered `429` with `Retry-After` (nothing was done) is sent again after that
 time and up to as much again, five times in all at most. The report counts each `429` (`api.<call>.429`) and each time

@@ -101,8 +101,12 @@ node; without them no update can be made.
   than the node has.
 - **What is stopped already loses its room soon after the update**, not only what is stopped from then on: a customer who left an
   instance stopped can find no room for it. Tell them before you update.
+- **`vcpus` and `memory_mib` change only while the instance is stopped**, once its node says so, or while it is on no node. On one
+  that runs a `PATCH` of them is refused with `400 FAILED_PRECONDITION`, which says to stop it first: change scripts that
+  send it. Before, it was taken, and the instance had its new size only after a restart.
 
-See [Starting and stopping an instance](../user/README.md#starting-and-stopping-an-instance).
+See [Starting and stopping an instance](../user/README.md#starting-and-stopping-an-instance) and [Changing the size of an
+instance](../user/README.md#changing-the-size-of-an-instance).
 
 ## The delete of a volume answers an operation (breaking)
 

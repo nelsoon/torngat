@@ -770,7 +770,8 @@ impl From<OpError> for ApiError {
 impl From<torngat_api::compute::InstanceError> for ApiError {
     fn from(e: torngat_api::compute::InstanceError) -> Self {
         match e {
-            torngat_api::compute::InstanceError::DisksWhileRunning => {
+            torngat_api::compute::InstanceError::DisksWhileRunning
+            | torngat_api::compute::InstanceError::ResizeWhileRunning => {
                 ApiError::FailedPrecondition(e.to_string())
             }
             e => ApiError::InvalidArgument(e.to_string()),

@@ -314,7 +314,8 @@ async fn a_start_that_is_asked_holds_the_changes_after_it() {
     let (e, _program) = with_program().await;
     let made = e.create("instances", "one", &instance(1, 64, 1)).await;
     assert_eq!(made.0, 200, "{}", made.1);
-    let small = "resource.spec.power_state == 'stopped' || resource.spec.vcpus <= 1";
+    let small = "resource.spec.power_state == 'stopped' || \
+        resource.spec.vcpus <= 1 && resource.spec.boot_disk.size_gib <= 1";
     e.own(&[("small", "instance", UPDATE, small)]).await;
     let of = |vcpus: u32| json!({"spec": {"vcpus": vcpus}});
     assert_eq!(e.power("one", "stop").await.0, 200);
@@ -325,7 +326,9 @@ async fn a_start_that_is_asked_holds_the_changes_after_it() {
     let (status, said) = e.power("one", "start").await;
     assert_eq!(status, 200, "{said}");
     let before = e.made().await;
-    let larger = e.patch("instances", "one", of(2)).await;
+    // Its boot disk may grow at any time; its own size changes only while no start is asked.
+    let grown = json!({"spec": {"boot_disk": {"size_gib": 2}}});
+    let larger = e.patch("instances", "one", grown).await;
     assert_eq!(violated(&larger), ["custom/small"]);
     assert_eq!(e.made().await, before);
     let (status, said) = e

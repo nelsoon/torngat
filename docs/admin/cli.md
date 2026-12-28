@@ -795,6 +795,8 @@ torngat instance delete vm-1 --project acme/web
 - `instance start` and `instance stop` print the [operation](#operations) that they began; `--wait` waits until it is done. A start
   that cannot be is an operation that failed: the command that waits for it says why and exits with 1. A stop takes the
   place of a start that is not done.
+- `vcpus` and `memory_mib` change only while the instance is stopped: `instance stop vm-1 --wait`, then `torngat api PATCH` with
+  the new size, then `instance start` (see [Changing the size of an instance](../user/README.md#changing-the-size-of-an-instance)).
 - `volume resize` sends the one field it changes and reads nothing first: what
   someone else changes at the same moment stays, and of the same field the last change holds.
 - `console` prints the end of the serial console log. Control characters are shown as `^X`, so that a guest cannot
