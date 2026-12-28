@@ -64,6 +64,16 @@ node; without them no update can be made.
 - If the record of the operation is lost while the volume is still there, a delete sent again answers `500` and says so. The
   delete goes on: read the volume until it is `404`. The same holds for an instance; it was `404` before.
 
+## A page of a list ends at 4 MiB
+
+A list of the API, the customers' and the operators', ends a page before its objects come to more than 4 MiB of JSON. A page
+can so have fewer objects than `page_size`, and still have a `next_page_token`. One object larger than that is given
+alone. With objects of up to 4 KiB as they are stored nothing changes; instances with large user data come some 15 to a page.
+
+**If a script or a program of yours reads lists**, check that it goes on until an answer has no `next_page_token`, and never
+takes a page with few objects for the last. The API always asked for that, but a page was short only in some lists
+before. The command-line client does it.
+
 ## The metadata service reads a file for each instance
 
 What a node's metadata service gives the guests (SSH keys, user data) is in `/run/torngat-meta` in a file for each
