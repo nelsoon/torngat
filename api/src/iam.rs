@@ -28,7 +28,7 @@ use uuid::Uuid;
 use crate::condition::{Condition, ConditionError, NewCondition};
 use crate::network::IpRange;
 use crate::outside::{AccountTrust, OutsideError, two_customers};
-use crate::{Etag, Name};
+use crate::{Etag, Name, Scope};
 
 /// Longest identifier of a user or a group, in bytes.
 pub const MAX_PRINCIPAL_ID_LEN: usize = 255;
@@ -284,17 +284,52 @@ impl Node {
             }
         }
     }
+
+    /// The segments of its path, outermost first, as [`Scope::segments`].
+    pub fn segments(&self) -> Vec<&str> {
+        match self {
+            Self::Platform {} => vec!["platform"],
+            Self::Organization { org } => vec!["orgs", org.as_str()],
+            Self::Folder { org, folder } => vec!["orgs", org.as_str(), "folders", folder.as_str()],
+            Self::Project { org, project } => {
+                vec!["orgs", org.as_str(), "projects", project.as_str()]
+            }
+        }
+    }
+
+    /// The scope of the resources in it; `None` for a folder, where none lives.
+    pub fn scope(&self) -> Option<Scope> {
+        match self.clone() {
+            Self::Platform {} => Some(Scope::Platform),
+            Self::Organization { org } => Some(Scope::Organization { org }),
+            Self::Folder { .. } => None,
+            Self::Project { org, project } => Some(Scope::Project { org, project }),
+        }
+    }
 }
 
 /// Its path: `platform`, `orgs/acme`, `orgs/acme/folders/eng`, `orgs/acme/projects/web`.
 impl fmt::Display for Node {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Platform {} => f.write_str("platform"),
-            Self::Organization { org } => write!(f, "orgs/{org}"),
-            Self::Folder { org, folder } => write!(f, "orgs/{org}/folders/{folder}"),
-            Self::Project { org, project } => write!(f, "orgs/{org}/projects/{project}"),
+        f.write_str(&self.segments().join("/"))
+    }
+}
+
+/// A role can be granted wherever a resource can live.
+impl From<&Scope> for Node {
+    fn from(of: &Scope) -> Self {
+        match of.clone() {
+            Scope::Platform => Self::Platform {},
+            Scope::Organization { org } => Self::Organization { org },
+            Scope::Project { org, project } => Self::Project { org, project },
         }
+    }
+}
+
+/// So that what is asked about a node takes a [`Scope`] too, as `impl Into<Node>`.
+impl From<&Node> for Node {
+    fn from(of: &Node) -> Self {
+        of.clone()
     }
 }
 
@@ -576,12 +611,12 @@ impl CreateRoleBindingRequest {
 pub enum Origin {
     /// By someone who holds the role there.
     Direct,
-    /// With the organization's first provider, by the platform's operator.
-    Setup,
     /// To who set the organization up with the one-time code its operator gave them.
     SetupCode,
     /// By the platform's operator, for an organization that had lost its administrators.
     Recovery,
+    /// By the approval of a request for access for a time, which `request` names: it ends by itself.
+    Approval,
     /// Any word this version does not know, one of a later release: in an answer alone.
     #[serde(other)]
     #[cfg_attr(feature = "schema", schemars(skip))]
@@ -619,6 +654,9 @@ pub struct RoleBindingMeta {
     pub created_by: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<Origin>,
+    /// The request whose approval made it, when `origin` is `approval`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request: Option<Uuid>,
 }
 
 /// Why a role binding gives nothing.
@@ -943,7 +981,9 @@ pub struct ServiceAccountMeta {
     pub created_by: Option<String>,
 }
 
-/// Where the keys of a service account work. Elsewhere they are refused as keys that nobody has.
+/// Where the keys of a service account work. Elsewhere they are refused as keys that nobody has. A
+/// service account of another organization that acts as this one works only from there too, and only
+/// from where its own account does.
 ///
 /// A field of a later release is refused, not left out: it would say that they work in fewer places.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -982,8 +1022,8 @@ pub struct ServiceAccountSpec {
     /// While it is set, its keys do not work.
     #[serde(default)]
     pub disabled: bool,
-    /// Where its keys work; everywhere if absent. A change of it needs the account's etag, and an
-    /// account cannot change its own.
+    /// Where its keys work, and a service account of another organization that acts as it; everywhere if
+    /// absent. A change of it needs the account's etag, and an account cannot change its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usable_from: Option<UsableFrom>,
 }
@@ -1378,6 +1418,25 @@ mod tests {
             let node: Node = serde_json::from_value(node).unwrap();
             assert_eq!((node.to_string().as_str(), node.kind()), (path, kind));
         }
+    }
+
+    /// Every scope is a node of the same path, and a folder is the one node that is no scope.
+    #[test]
+    fn a_scope_is_a_node_and_a_folder_is_no_scope() {
+        let n = |s: &str| Name::new(s).unwrap();
+        let (org, project) = (n("acme"), n("web"));
+        let of_org = Scope::Organization { org: org.clone() };
+        let web = Scope::Project {
+            org: org.clone(),
+            project,
+        };
+        for scope in [Scope::Platform, of_org, web] {
+            let node = Node::from(&scope);
+            assert_eq!(node.segments(), scope.segments());
+            assert_eq!(node.scope(), Some(scope));
+        }
+        let folder = n("eng");
+        assert_eq!(Node::Folder { org, folder }.scope(), None);
     }
 
     /// The reasons that a service account's key is refused with, as clients read them.

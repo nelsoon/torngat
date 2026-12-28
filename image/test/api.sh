@@ -9,7 +9,7 @@
 #
 # The administrator's key is made on this machine (admin_key, console.sh), in the work directory;
 # the guest gets its fingerprint only. The API is TLS only, in two sides (#571): curl checks the
-# operators' (/v1/platform/...) as platform.torngat and the customers' as api.torngat (which
+# operators' (/v1/platform/... and /v1/orgs/system/...) as platform.torngat and the customers' as api.torngat (which
 # --resolve sends to the forwards) against the cluster's CA, copied from the guest, and presents the
 # key's certificate.
 ssh_port=${SSH_PORT:-2222}
@@ -43,7 +43,7 @@ if (exec 3<>"/dev/tcp/127.0.0.1/$ssh_port") 2>/dev/null; then fail "port $ssh_po
 
 api() { # METHOD PATH [JSON]; prints the body, then the status code on its own line
   local m=$1 p=$2 url=$api_url
-  case $p in /v1/platform/*) url=$platform_url ;; esac
+  case $p in /v1/platform/* | /v1/orgs/system/*) url=$platform_url ;; esac
   shift 2
   curl -s -m 10 -X "$m" -w '\n%{http_code}' \
     "${api_tls[@]}" ${1:+-H 'Content-Type: application/json' --data "$1"} "$url$p"
@@ -110,11 +110,11 @@ boot_node() {
   node_active() { [ "$(jq -r .status.phase <<<"$(call GET /v1/platform/nodes/n1)")" = active ]; }
   until_true "node active" 60 node_active
 }
-# The organization acme and its project web, in which the tests make their instances, volumes and
-# images: nothing is made in a project that does not exist.
+# The project web of the platform's own organization (`system`), in which the tests make their
+# instances, volumes and images, as an operator does with the administrator's key: a customer's
+# organization needs a passkey, which no script here has (scripts/sign-in-check.sh does it).
 make_project() {
-  call POST "/v1/platform/organizations?organization_id=acme" '{"spec": {}}' >/dev/null
-  call POST "/v1/orgs/acme/projects?project_id=web" '{"spec": {}}' >/dev/null
+  call POST "/v1/orgs/system/projects?project_id=web" '{"spec": {}}' >/dev/null
 }
 # A pool n1-data of DRIVER (lvm or zfs) on the disk with serial `data`; waits until it is ready.
 make_pool() { # DRIVER

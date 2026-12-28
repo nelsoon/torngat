@@ -364,22 +364,9 @@ pub(crate) async fn warn_of_few(c: &Client, org: &Name) {
     };
     match administrators(&bindings) {
         Some(0) => warn("no administrator who signs in: only"),
-        Some(1) => warn_of_one(),
+        Some(1) => warn("one administrator; if that sign-in is lost, only"),
         _ => {}
     }
-}
-
-/// [`warn_of_few`] after a setup, which can be one sent again: its user is the only administrator then,
-/// unless more are seen. An operator may not list them.
-pub(crate) async fn warn_after_setup(c: &Client, org: &Name) {
-    match list_all(c, &format!("/v1/orgs/{org}/roleBindings")).await {
-        Ok(bindings) if administrators(&bindings) != Some(1) => {}
-        _ => warn_of_one(),
-    }
-}
-
-fn warn_of_one() {
-    warn("one administrator; if that sign-in is lost, only");
 }
 
 fn warn(has: &str) {

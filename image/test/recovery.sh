@@ -118,7 +118,7 @@ make_pool "$driver"
 call POST "/v1/platform/volumeTypes?volume_type_id=std" '{"spec": {"pools": ["n1-data"]}}' >/dev/null
 
 echo "== upload"
-project=/v1/orgs/acme/projects/web
+project=/v1/orgs/system/projects/web
 sum=$(sha256sum "$work/guest.qcow2" | cut -d' ' -f1)
 call POST "$project/images?image_id=guest" \
   "{\"spec\": {\"source\": {\"checksum\": {\"sha256\": \"$sum\"}}, \"volume_type\": \"std\"}}" >/dev/null
@@ -127,7 +127,7 @@ rm "$work/guest.qcow2"
 for p in "$work"/part.*; do
   n=$((10#${p##*.} + 1))
   c=$(curl -s -m 600 -X PUT -o /dev/null -w '%{http_code}' "${api_tls[@]}" \
-    --data-binary "@$p" "$api_url$project/images/guest/upload/parts/$n") || c="curl: $?"
+    --data-binary "@$p" "$platform_url$project/images/guest/upload/parts/$n") || c="curl: $?"
   [ "$c" = 200 ] || fail "part $n: $c"
   rm "$p"
 done

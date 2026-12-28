@@ -71,6 +71,8 @@ pub(crate) struct Visit {
     /// The state of their organization, as they were let in by it.
     home: Stamp,
     source: Option<Source>,
+    /// The caller's address, as the connection has it.
+    address: Option<IpAddr>,
     /// Held until the request is over.
     _arriving: Arc<Taken>,
 }
@@ -144,12 +146,12 @@ impl Visit {
         again: Again,
         on: On,
         decided: Decided,
-        source: Option<Source>,
+        (source, address): (Option<Source>, Option<IpAddr>),
     ) -> Result<Self, ApiError> {
         let tokens = gate.tokens.as_ref().ok_or(ApiError::Unauthenticated)?;
         let Decided { caller, nodes, .. } = decided;
         let home = nodes.into_iter().next().ok_or(ApiError::Unauthenticated)?;
-        let (Scope::Organization { org } | Scope::Project { org, .. }) = &home.of else {
+        let Some(org) = home.of.org() else {
             return Err(ApiError::Unauthenticated);
         };
         let at_home = AtHome::of(&caller).ok_or_else(|| {
@@ -167,6 +169,7 @@ impl Visit {
             on,
             home: home.stamp,
             source,
+            address,
             _arriving: arriving,
         })
     }
@@ -311,8 +314,16 @@ impl Visit {
         };
         if let Making::Service { visit, said_at, .. } = &making {
             let [allowed, account] = said_at.each_ref().map(|key| found.at(key));
-            let is_there = visit.account.owner_uid == Some(there.uid);
-            if !is_there || !says_so(visit, allowed, account) {
+            let account = says_so(visit, allowed, account);
+            let account = account.filter(|a| a.owner_uid == there.uid);
+            let Some(account) = account else {
+                return Err(self.refused(to));
+            };
+            // Those of its own account were asked with its key.
+            if !is_from(self.address, [account.usable_from.as_ref()]) {
+                tracing::info!(org = %to, acts_as = %account.uid, address = ?self.address,
+                    "a service account asked for a session from an address that the account it would act \
+                     as does not work from");
                 return Err(self.refused(to));
             }
         }

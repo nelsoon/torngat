@@ -172,6 +172,93 @@ pub async fn write_project(store: &Store, org: &str, project: &str) {
     );
 }
 
+/// Opens the emergency account of `org`, which is there: what comes before an identity provider is recorded.
+pub async fn open_emergency_account(store: &Store, org: &str) {
+    use torngat_accounts::testing::{Device, opened, site};
+    use torngat_iam::{emergency_account_path, emergency_code_path};
+
+    let org = torngat_api::Name::new(org).unwrap();
+    let of = torngat_api::Scope::Organization { org: org.clone() };
+    let key = crate::tenancy::state_key(&of).unwrap();
+    let state = store.get(&key).await.unwrap().unwrap();
+    let state = crate::tenancy::read_state(&of, &state).unwrap();
+    let now = time::OffsetDateTime::now_utc();
+    let (code, account) = opened(&site(), &mut Device::es256(), state.uid, now);
+    let (keyspace, path) = emergency_code_path(&org);
+    let code = (keyspace, path.to_vec(), code.encode().unwrap());
+    let (keyspace, path) = emergency_account_path(&org);
+    let account = (keyspace, path.to_vec(), account.encode().unwrap());
+    for (keyspace, path, value) in [code, account] {
+        let key = crate::handlers::store_key(keyspace, &path).unwrap();
+        let put = store.put(key, value, torngat_store::Precondition::None);
+        put.await.unwrap();
+    }
+}
+
+/// A security key in software that holds a passkey of an emergency account.
+pub struct SecurityKey(torngat_accounts::testing::Device);
+
+impl std::fmt::Debug for SecurityKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SecurityKey(..)")
+    }
+}
+
+/// What a security key is asked, from the API's answer `v`.
+fn asked_of_a_key(v: &Value) -> torngat_accounts::Asked {
+    torngat_accounts::Asked {
+        options: serde_json::json!({"publicKey": {"challenge": v["challenge"]}}),
+        sealed: v["sealed"].as_str().unwrap().to_owned(),
+    }
+}
+
+impl SecurityKey {
+    /// The answer to `v`, a challenge of the API, as the sign-in's page sends it.
+    pub fn answer(&self, v: &Value) -> Value {
+        use base64::Engine as _;
+        let text = |b: Vec<u8>| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b);
+        let signed = self.0.signed(&asked_of_a_key(v));
+        serde_json::json!({
+            "sealed": v["sealed"],
+            "credential_id": text(signed.credential_id),
+            "client_data_json": text(signed.client_data_json),
+            "authenticator_data": text(signed.authenticator_data),
+            "signature": text(signed.signature),
+            "user_handle": text(signed.user_handle),
+        })
+    }
+}
+
+/// Makes the first passkey of the emergency account of `acme` with `code`, by the three steps of the
+/// sign-in's page at `https://login.example`: `ask` gives the answer to a step and its body.
+pub fn use_emergency_code(code: &str, ask: impl Fn(&str, Value) -> Value) -> SecurityKey {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64;
+    use serde_json::json;
+    use torngat_accounts::testing::{Device, ORIGIN};
+
+    let mut device = Device::es256();
+    device.name = "login.example";
+    device.client = |text| text.replace(ORIGIN, "https://login.example");
+
+    let v = ask("beginEnrolment", json!({"code": code}));
+    device.account = BASE64.decode(v["user_id"].as_str().unwrap()).unwrap();
+    let made = device.enrolled(&asked_of_a_key(&v));
+    let body = json!({
+        "code": code, "sealed": v["sealed"],
+        "client_data_json": BASE64.encode(made.client_data_json),
+        "attestation_object": BASE64.encode(made.attestation_object),
+    });
+    let v = ask("enrol", body);
+    let key = SecurityKey(device);
+    let answer = key.answer(&v);
+    ask(
+        "confirmEnrolment",
+        json!({"code": code, "name": "safe", "answer": answer}),
+    );
+    key
+}
+
 /// Writes an operation that is done in the project `web` of the organization `org`, which is there: its
 /// id.
 pub async fn write_operation(store: &Store, org: &str) -> uuid::Uuid {

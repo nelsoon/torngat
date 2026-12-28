@@ -14,6 +14,7 @@
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use torngat_api::iam::Node;
 use torngat_api::{Object, Scope};
 use torngat_iam::Principal;
 use torngat_seam::NewUid;
@@ -113,7 +114,8 @@ pub(crate) async fn create_in<S: Asks, So>(
     new: &Object<S, So>,
 ) -> Result<Result<u64, NotMade>, ApiError> {
     let write = |conditions, writes| transact_within(within, conditions, writes);
-    let asked = (&within.of, new);
+    let scope = within.scope()?;
+    let asked = (&scope, new);
     make(st, object, operation, claim, asked, write).await
 }
 
@@ -236,7 +238,7 @@ pub(crate) struct RequestId {
     /// Where the records of the kind are: `ops/<segment>`.
     segment: &'static str,
     id: Uuid,
-    of: Scope,
+    of: Node,
     project_uid: Uuid,
     /// The revision of the record there; `None`: none, or not read yet.
     revision: Option<u64>,

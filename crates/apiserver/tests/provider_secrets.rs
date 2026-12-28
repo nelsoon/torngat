@@ -75,6 +75,7 @@ impl Env {
         let store = testing::open_store(dir.path()).await;
         testing::write_project(&store, "acme", "web").await;
         testing::write_project(&store, "other", "web").await;
+        testing::open_emergency_account(&store, "acme").await;
         let idp = Double::start().await;
         let takes = json!({
             "token_endpoint": "https://idp.test/token",

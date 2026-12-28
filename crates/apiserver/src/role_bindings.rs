@@ -42,7 +42,7 @@ use crate::conditions::save::Checked;
 use crate::crud::{CAS_RETRIES, Params, invalid, retry_wait};
 use crate::handlers::{ListResponse, body, in_own_task, last_segment, now, query, store_key};
 use crate::identity_providers::{no_such_provider, uid_to_name, whole_record};
-use crate::load::{NodeRead, SearchTurn, custom_roles, decoded, given_on, node};
+use crate::load::{NodeRead, SearchTurn, custom_roles, decoded, given_on};
 use crate::merge::Tagged;
 use crate::outside::{Agreed, Others, agreed_with, not_agreed};
 use crate::pages;
@@ -62,18 +62,22 @@ impl From<RoleBindingError> for ApiError {
 
 /// Written out for the scan of what the serving program touches
 /// (`crates/torngatd/tests/store_sides.rs`).
-fn binding_key(of: &Scope, id: &str) -> Result<Key, ApiError> {
+fn binding_key(of: &Node, id: &str) -> Result<Key, ApiError> {
     match of {
-        Scope::Platform => Err(ApiError::Internal("no route is for the platform's".into())),
-        Scope::Organization { org } => store_key("iam", &["orgs", org.as_str(), "bindings", id]),
-        Scope::Project { org, project } => {
+        Node::Platform {} => Err(ApiError::Internal("no route is for the platform's".into())),
+        Node::Organization { org } => store_key("iam", &["orgs", org.as_str(), "bindings", id]),
+        Node::Folder { org, folder } => {
+            let (org, folder) = (org.as_str(), folder.as_str());
+            store_key("iam", &["orgs", org, "folders", folder, "bindings", id])
+        }
+        Node::Project { org, project } => {
             let (org, project) = (org.as_str(), project.as_str());
             store_key("iam", &["orgs", org, "projects", project, "bindings", id])
         }
     }
 }
 
-fn binding_path(of: &Scope, id: &str) -> String {
+fn binding_path(of: &Node, id: &str) -> String {
     format!("{}/roleBindings/{id}", path(of))
 }
 
@@ -101,7 +105,7 @@ type Accounts = BTreeMap<Name, AccountRead>;
 
 /// The role bindings on a node, and what else a change of them is decided from.
 struct Given {
-    of: Scope,
+    of: Node,
     state: StateKey,
     /// The revision of its state key.
     at: u64,
@@ -149,10 +153,8 @@ impl Given {
     ) -> Result<Self, ApiError> {
         let of = decided.of.clone();
         let (state, at) = still_there(st, decided).await?;
-        let org = match &of {
-            Scope::Platform => return Err(ApiError::Internal("not of the platform".into())),
-            Scope::Organization { org } | Scope::Project { org, .. } => org.clone(),
-        };
+        let org = of.org().cloned();
+        let org = org.ok_or_else(|| ApiError::Internal("not of the platform".into()))?;
         let root = Scope::Organization { org: org.clone() };
         let of_node = given_on(&of, "bindings")?;
         let of_roles = given_on(&root, "roles")?;
@@ -190,7 +192,7 @@ impl Given {
             state,
             at,
             on: NodeFacts {
-                node: node(&of),
+                node: of.clone(),
                 parent: None,
                 state: Some(state),
                 bindings,
@@ -442,16 +444,16 @@ impl Given {
     }
 }
 
-/// The state key of the organization that the project `of` is in, for a condition on it: the condition
-/// that it is as read here, before the tags and what the organization agreed with others are, and the
-/// write that puts it again as it is. Who deletes a tag looks for what names it by that key alone, and a
-/// role binding on a project does not move it.
+/// The state key of the organization that the folder or project `of` is in, for a condition on it: the
+/// condition that it is as read here, before the tags and what the organization agreed with others are,
+/// and the write that puts it again as it is. Who deletes a tag looks for what names it by that key
+/// alone, and a role binding on a folder or a project does not move it.
 /// `None`: `of` is the organization, whose own state key does both.
-async fn root_again(st: &AppState, of: &Scope) -> Result<Option<(Condition, Operation)>, ApiError> {
-    let Scope::Project { org, .. } = of else {
+async fn root_again(st: &AppState, of: &Node) -> Result<Option<(Condition, Operation)>, ApiError> {
+    let (Node::Folder { org, .. } | Node::Project { org, .. }) = of else {
         return Ok(None);
     };
-    let root = Scope::Organization { org: org.clone() };
+    let root = Node::Organization { org: org.clone() };
     let now = state_now(st, &root).await?;
     resolved(&root, now.map(|(state, _)| state))?;
     let Some((state, revision)) = now else {
@@ -473,12 +475,14 @@ fn shown_with(stored: &StoredBinding, node: &Node, mut status: RoleBindingStatus
         create_time: None,
         created_by: None,
         origin: None,
+        request: None,
     };
     let spec = read.map(|b| {
         metadata.node_uid = b.node_uid;
         metadata.create_time = Some(b.create_time);
         metadata.created_by = Some(shown_author(b.created_by));
         metadata.origin = Some(b.origin);
+        metadata.request = b.request;
         if b.condition.is_some() && status.applies == Some(true) {
             status.applies = None;
         }
@@ -502,27 +506,26 @@ fn shown_with(stored: &StoredBinding, node: &Node, mut status: RoleBindingStatus
 #[derive(Debug)]
 pub(crate) struct Administrator {
     stored: StoredBinding,
-    of: Scope,
+    of: Node,
     /// Its write; `None`: it is there.
     pub(crate) write: Option<(Condition, Operation)>,
 }
 
 impl Administrator {
     /// That of `user`, of a provider that is enabled once the request is written, on the organization
-    /// `of` with this `state`: the one there is that gives them the role, or a new one by `origin`.
+    /// `of` with this `state`: the one there is that gives them the role, or a new one.
     /// Its role bindings are read after its state key, on which the request is then written.
     pub(crate) async fn to_name(
         st: &AppState,
         by: &Principal,
-        (of, state): (&Scope, StateKey),
+        (of, state): (&Node, StateKey),
         user: &Identity,
-        origin: Origin,
     ) -> Result<Self, ApiError> {
         let uid = Uuid::now_v7();
         let record = BindingRecord {
             v: Format,
             uid,
-            node: node(of),
+            node: of.clone(),
             node_uid: Some(state.uid),
             role: RoleName::new("admin")?,
             role_owner: None,
@@ -530,13 +533,14 @@ impl Administrator {
             principal: Grantee::User(user.clone()),
             create_time: now(),
             created_by: by.author(),
-            origin,
+            origin: Origin::Recovery,
+            request: None,
             condition: None,
         };
         let all = given_on(of, "bindings")?;
         let rows = st.seam.list(&all, None, MAX_ROLE_BINDINGS_PER_NODE).await?;
         let on = NodeFacts {
-            node: node(of),
+            node: of.clone(),
             parent: None,
             state: Some(state),
             bindings: decoded(rows),
@@ -575,12 +579,6 @@ impl Administrator {
         })
     }
 
-    /// Whether it is there already, and made by `origin`.
-    pub(crate) fn is_there_by(&self, origin: Origin) -> bool {
-        let made = self.stored.binding.as_ref().map(|b| b.origin);
-        self.write.is_none() && made == Some(origin)
-    }
-
     /// Logs that it was made, or may have been.
     pub(crate) fn log(&self, by: &Principal, done: &Result<u64, StoreError>) {
         if self.write.is_some() {
@@ -594,11 +592,11 @@ impl Administrator {
             applies: Some(true),
             reason: None,
         };
-        shown_with(&self.stored, &node(&self.of), gives)
+        shown_with(&self.stored, &self.of, gives)
     }
 }
 
-fn full(of: &Scope) -> ApiError {
+fn full(of: &Node) -> ApiError {
     ApiError::FailedPrecondition(format!(
         "{} has {MAX_ROLE_BINDINGS_PER_NODE} role bindings, the most there can be on it: remove one, \
          or give roles to groups",
@@ -633,7 +631,7 @@ pub(crate) async fn still_there(
 /// moved, to be read again.
 pub(crate) async fn write_on(
     by: &Authorized,
-    of: &Scope,
+    of: &Node,
     (state, at): (StateKey, u64),
     more: Vec<Condition>,
     mut changes: Vec<Operation>,
@@ -688,7 +686,7 @@ fn account_of<'a>(org: &Name, to: &'a Grantee) -> Option<&'a Name> {
 async fn read_set(
     st: &AppState,
     by: Instant,
-    of: &Scope,
+    of: &Node,
     org: &Name,
     names: &[&Name],
     prefixes: Vec<Prefix>,
@@ -770,7 +768,7 @@ async fn resting(
     let (mut found, mut damaged) = (Vec::new(), 0_u32);
     // The node of the last one found and, if it is there, what a role binding on it has as the
     // node's uid: the platform has none.
-    let mut last: Option<(Scope, Option<Option<Uuid>>)> = None;
+    let mut last: Option<(Node, Option<Option<Uuid>>)> = None;
     for prefix in places {
         let mut after = None;
         loop {
@@ -789,7 +787,7 @@ async fn resting(
                 }
                 let there = match &last {
                     Some((node, there)) if *node == of => *there,
-                    _ if of == Scope::Platform => Some(None),
+                    _ if of == Node::Platform {} => Some(None),
                     _ => {
                         let state = state_now(st, &of).await?.map(|(s, _)| s);
                         let there = state.filter(|s| !matches!(s.state, Life::Gone(_)));
@@ -818,14 +816,14 @@ async fn resting(
 }
 
 /// The node, `root` or in it, of the role binding at `key`; `None`: it is no role binding's.
-fn node_of(root: &Scope, key: &Key) -> Option<Scope> {
+fn node_of(root: &Scope, key: &Key) -> Option<Node> {
     let segments: Vec<&str> = key.as_str().split('/').collect();
     match (root, &segments[..]) {
         // Of the platform nothing but its own role bindings is listed.
-        (Scope::Platform, _) => Some(root.clone()),
-        (_, ["iam", "orgs", _, "bindings", _]) => Some(root.clone()),
+        (Scope::Platform, _) => Some(root.into()),
+        (_, ["iam", "orgs", _, "bindings", _]) => Some(root.into()),
         (Scope::Organization { org }, ["iam", "orgs", _, "projects", project, "bindings", _]) => {
-            Some(Scope::Project {
+            Some(Node::Project {
                 org: org.clone(),
                 project: Name::new(*project).ok()?,
             })
@@ -970,7 +968,7 @@ fn conditional(binding: &BindingRecord) -> &'static str {
 /// Logs that `binding`, on `of`, was made or removed (`change`), or may have been.
 fn log(
     by: &Principal,
-    of: &Scope,
+    of: &Node,
     binding: &StoredBinding,
     change: &str,
     done: &Result<u64, StoreError>,
@@ -1108,7 +1106,7 @@ pub async fn create_role_binding(
 ) -> Result<Show<RoleBinding>, ApiError> {
     let Tagged(asked) = body(b)?;
     let on = authorized.node()?.clone();
-    asked.validate_on(&node(&on.of))?;
+    asked.validate_on(&on.of)?;
     let within = authorized.within()?;
     in_own_task(async move { create_in(&st, &by, &within.by, &on, asked).await }).await
 }
@@ -1123,8 +1121,7 @@ async fn create_in(
 ) -> Result<Show<RoleBinding>, ApiError> {
     let gives = Gives::Role(spec.role.clone(), spec.role_owner);
     authorized.giving(gives.clone()).await?;
-    let root = node(&on.of);
-    let org = root.org();
+    let org = on.of.org();
     let org = org.ok_or_else(|| ApiError::Internal("not of the platform".into()))?;
     let asked = Checked::of(st, org, spec.condition.take()).await?;
     let uid = Uuid::now_v7();
@@ -1162,6 +1159,7 @@ async fn create_in(
             create_time: now(),
             created_by: by.author(),
             origin: Origin::Direct,
+            request: None,
             condition,
         };
         if let Err(mut refused) = given.takes(&record) {
@@ -1238,7 +1236,7 @@ async fn delete_in(
         }
         let given = Given::read(st, on, true).await?;
         let found = given.find(id)?.clone();
-        if matches!(on.of, Scope::Organization { .. }) {
+        if matches!(on.of, Node::Organization { .. }) {
             resolved(&on.of, Some(given.state))?;
         }
         if given.is_last_administrator(&found) {
@@ -1275,6 +1273,45 @@ mod tests {
     fn acme() -> Scope {
         let org = Name::new("acme").unwrap();
         Scope::Organization { org }
+    }
+
+    /// Where what is stored of a folder is, and that nothing takes it for the scope of a resource.
+    #[test]
+    fn what_is_stored_of_a_folder() {
+        let (org, folder) = (Name::new("acme").unwrap(), Name::new("eng").unwrap());
+        let eng = Node::Folder { org, folder };
+        let keys = [
+            crate::tenancy::record_key(&eng),
+            state_key(&eng),
+            binding_key(&eng, "b"),
+        ];
+        let keys = keys.map(|k| k.unwrap().as_str().to_owned());
+        let want = [
+            "tenancy/orgs/acme/folders/eng",
+            "tenancy/state/orgs/acme/folders/eng",
+            "iam/orgs/acme/folders/eng/bindings/b",
+        ];
+        assert_eq!(keys, want);
+        let its = binding_key(&eng, "b").unwrap();
+        assert!(its.has_prefix(&given_on(&eng, "bindings").unwrap()));
+        assert_eq!(path(&eng), "orgs/acme/folders/eng");
+        assert!(crate::tenancy::scope_of(&eng).is_err());
+        assert!(crate::tags::tags_at(&eng).is_err());
+        // Its state is read as a folder's, which is never `gone`. No decision reads one yet.
+        let read = |state| {
+            let value = StateKey {
+                uid: Uuid::now_v7(),
+                state,
+            }
+            .encode()
+            .unwrap();
+            crate::tenancy::read_state(&eng, &Versioned { value, revision: 1 })
+        };
+        assert_eq!(read(Life::Active).unwrap().state, Life::Active);
+        assert!(read(Life::Gone(now())).is_err());
+        let asked = Permission::TenancyProjectsGet;
+        let refused = crate::load::Loads::absent(&torngat_iam::Who::Key, &eng, asked);
+        assert!(matches!(refused, Err(ApiError::Internal(_))));
     }
 
     fn idp() -> Key {
@@ -1363,7 +1400,7 @@ mod tests {
             let by = let_in(&st, on).await.unwrap();
             let state = state_key(on).unwrap();
             let as_it_is = store.get(&state).await.unwrap().unwrap().value;
-            let new = binding_key(on, "new").unwrap();
+            let new = binding_key(&on.into(), "new").unwrap();
             for (what, write) in [
                 ("nothing", None),
                 ("a role binding", Some((&state, &as_it_is))),

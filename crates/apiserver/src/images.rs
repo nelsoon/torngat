@@ -148,10 +148,11 @@ pub(crate) async fn create(
     input: Input<ImageSpec>,
     request_id: Option<Uuid>,
 ) -> Result<Operation, ApiError> {
-    let target = IMAGES.full_name(&within.of, &n);
+    let scope = within.scope()?;
+    let target = IMAGES.full_name(&scope, &n);
     let (id, verb) = (Uuid::now_v7(), OperationVerb::Create);
     let asked = request_id.map(|_| ImageRequest::new(target.clone(), id, &input));
-    let mut op = Operation::in_project(&within.of, within.uid, id, verb, target, now());
+    let mut op = Operation::in_project(&scope, within.uid, id, verb, target, now());
     op.request_id = request_id;
     let with = begun(op, &input.spec);
     create_followed(st, within, &IMAGES, (n, input), with, asked).await
@@ -311,7 +312,9 @@ pub async fn list_images(
     Extension(authorized): Extension<Authorized>,
     q: Params<ListQuery>,
 ) -> Result<Show<ListResponse<ImageView>>, ApiError> {
-    list(&st, authorized.there()?, q).await.map(Into::into)
+    list(&st, &authorized.scope_there()?, q)
+        .await
+        .map(Into::into)
 }
 
 pub async fn update_image(

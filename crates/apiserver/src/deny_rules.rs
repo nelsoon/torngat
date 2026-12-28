@@ -35,7 +35,7 @@ use crate::handlers::{
     DeleteQuery, ListQuery, ListResponse, body, in_own_task, last_segment, name, now, query,
 };
 use crate::identity_providers::nameable;
-use crate::load::{NodeRead, node};
+use crate::load::NodeRead;
 use crate::merge::Tagged;
 use crate::outside::{Agreed, Others, agreed_with, not_agreed};
 use crate::pages;
@@ -92,7 +92,7 @@ async fn shown(st: &AppState, on: &NodeRead, rule: &str, v: &Versioned) -> DenyR
         created_by: None,
     };
     let stored = StoredDenyRule::decode(rule, &v.value);
-    let Some(read) = stored.of(&node(&on.of), on.state.map(|s| s.uid)) else {
+    let Some(read) = stored.of(&on.of, on.state.map(|s| s.uid)) else {
         let state = Some(DenyRuleState::Unreadable);
         return DenyRule {
             metadata,

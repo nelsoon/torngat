@@ -964,11 +964,22 @@ Only the API writes a type's record; the controller's passes read it, whether it
   same, and that of removing the last `admin` of an organization hold when requests come at once. One is removed while its project is `deleting`
   too, and the delete goes on after it.
 
-  The **first administrator of an organization**, and one more for an organization that lost its own
-  (`crates/apiserver/src/platform/administrators.rs`, #556), are named by the operators' API: `POST
-  /v1/platform/organizations/{org}:setup` for an empty organization, and `:recover`, with an administrator's key,
-  for any. Each writes an identity provider and the role binding of a user of it in one transaction, by the same
-  rules as the organization's own routes, on the revision of its state key that was read before them.
+  **Access for a time** (#557) has its types and records alone yet, and no route (`api/src/access.rs`,
+  `crates/iam/src/access.rs`). An eligibility (`iam/orgs/<org>/eligible/<uid>`) says who may ask for which role, where and
+  for how long at most, and who may approve it, who needs no role for that. A request (`iam/orgs/<org>/requests/<uid>`,
+  one of the platform's support `iam/orgs/<org>/supportrequests/<uid>`)
+  keeps what was asked, what was approved and how it ended. Neither gives anything: an approval is to make an ordinary role
+  binding for the person, of the origin `approval`, that names the request and ends at a time by its condition
+  (`Formula::until`). `decide` treats it as any other with a condition. The format of an eligibility takes a folder, which a
+  request for one refuses until role bindings on folders exist.
+
+  The **first administrator of an organization** is named by its emergency account, which comes before its first identity
+  provider: a provider is recorded only while that account opens (`emergency_account::comes_first`, #557), on the condition that
+  no code was made since. **One more administrator, for an organization that lost its own**
+  (`crates/apiserver/src/platform/administrators.rs`, #556), is named by the operators' API with an administrator's key: `POST
+  /v1/platform/organizations/{org}:recover`. It writes the identity provider, if it is a new one, and the role binding of a user
+  of it in one transaction, by the same rules as the organization's own routes, on the revision of its state key that was read
+  before them.
 
   `GET .../policy` answers all that counts on an organization or a project in one list: its own role bindings
   and, for who may list those of the organization, the organization's, each with the node it is on.
@@ -1064,7 +1075,9 @@ Only the API writes a type's record; the controller's passes read it, whether it
   whose it is, by the uid of the account and of the organization (`organization_uid`), its end, whether the
   account is disabled, and the addresses that it works from), and how many there are (`orgs/<org>/accountkeycount`).
   Those addresses (`usable_from`, up to 16 ranges) are compared with the connection's own, which each listener puts on its
-  requests (`auth::Peer`), when the key is checked: outside them it is a key that nobody has. No header is asked.
+  requests (`auth::Peer`), when the key is checked: outside them it is a key that nobody has. No header is asked. A service of
+  another organization that acts as the account is held by them too, beside those of its own account (`work_from` in
+  `load/visitor.rs`).
   Every write is one transaction on the organization's state key, active, and puts it again; a key's record is
   written only with its account's. So the limits are exact: 256 accounts and 2,048 keys an organization, 2 keys an
   account, ended ones among them. An account whose record cannot be read is listed as `unreadable`, and takes no
@@ -1173,6 +1186,12 @@ Only the API writes a type's record; the controller's passes read it, whether it
   are removed by later exchanges, with no work in the background. A count that is missing or damaged is made from the
   sessions, a page at a time, while nobody can add or remove one. A restore brings back neither sessions nor counts, and a
   recovery deletes them (`drop_sessions` in `crates/torngatd/src/recover.rs`).
+
+  **What is asked on** (`On` in `crates/apiserver/src/auth.rs`), and each node of the path that a decision reads, is a
+  `Node`: the platform, an organization, a folder or a project. A resource is in a `Scope`, which a folder is not: what
+  serves a resource takes its scope from the node (`Resolved::scope`, `Authorized::scope_there`), and so do what
+  reads a freeze and the delete of an organization or a project. No route is on a folder yet, and the reads for a
+  decision and the delete refuse one.
 
   **What a decision reads** (`crates/apiserver/src/load.rs`) is one `Store.ReadSet` for the request,
   and nothing of it is kept for another: for the administrator's key the state keys of the
@@ -1540,7 +1559,7 @@ instance's link cleared (one transaction).
   API made, until when the API takes it (`until`) and renews it (`ends`), who signed in (`whose`: of the kind `provider`, with the
   issuer, client id and `sub`, or `emergency`; a kind it does not know is refused), the refresh token and the
   cluster's CA (another cluster's API gets nothing). `Client::fetch` reads the
-  file for each request and sends the session's token with no client certificate. A minute before the end, or once in a
+  file for each request and sends the session's token with no client certificate (but for a service account's, below). A minute before the end, or once in a
   command after a `401`, it renews under a lock on `<name>.lock`: a new ID token from the provider, handed to
   `POST /v1/orgs/{org}/sessions` with the session's token, which stays and is taken for longer; the time in the file tells another command
   that it was. Past `ends` nobody is asked, and the refresh token goes. `issuer.rs` is the client for the provider's
@@ -1551,6 +1570,10 @@ instance's link cleared (one transaction).
   the nonce is made of, the file.
   `torngat visit` makes one at another organization of a session kept beside it, whose name its file holds (`home`): it is
   renewed by another visit, after that session is renewed if it must be, and holds nothing of the provider's.
+  With a service account's key (`--key-file`, `--from`, `--account`, `--reference`) it makes that account's visit. `whose` then
+  says where the key's file is and the key's fingerprint, of which organization the account is, and whom it acts as with which
+  reference: every request has the key and the token, and the next visit is asked for with the key alone, also when the file has
+  another key than the visit was made with.
 - The platform's identity providers, those that operators will sign in through (`/v1/platform/identityProviders`,
   on the operators' side only; `crates/apiserver/src/platform/identity_providers.rs`): the same records, rules and code, for
   another `Owner`, at `iam/platform/providers/<name>`, `iam/gone/platform/providers/<name>` and
@@ -2853,7 +2876,8 @@ no socket to another program, no call outward, nothing of a person. A browser ta
   have no action. With `torngat login --emergency` it does everything.
 - *Tests*: the built files as `torngatd web` serves them, an API that the test plays and holds to `api/openapi/customer.json`, and
   Chromium's made-up security key. `scripts/sign-in-check.sh` (workflow `sign-in`) does the whole way with the real programs: a code, two
-  passkeys, in and out, with the sign-in and the last step sent twice, one after the other.
+  passkeys, in and out, with the sign-in and the last step sent twice, one after the other. And a service
+  account's visit to another organization, from the command line.
 - *While controllers are updated one by one* a page of one can ask another for a file that only the first has. The page's own text
   then says to load it again. The files of the version before are not given too: that would help the other way round.
   Two cases do not show that text: where only the stylesheet changed, the page works without its looks; and a page of the new version works, but

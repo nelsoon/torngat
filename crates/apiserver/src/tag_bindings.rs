@@ -13,6 +13,7 @@ use std::collections::BTreeMap;
 
 use axum::extract::{Extension, Path, State};
 use serde::Deserialize;
+use torngat_api::iam::Node;
 use torngat_api::tag::{CreateTagBindingRequest, MAX_TAGS_PER_NODE, TagBinding};
 use torngat_api::view::Empty;
 use torngat_api::{Name, Scope};
@@ -24,7 +25,6 @@ use crate::answer::Show;
 use crate::auth::Authorized;
 use crate::crud::{CAS_RETRIES, Params, invalid, retry_wait};
 use crate::handlers::{ListQuery, ListResponse, body, in_own_task, last_segment, name, now, query};
-use crate::load::node;
 use crate::merge::Only;
 use crate::pages;
 use crate::role_bindings::{still_there, write_on};
@@ -37,12 +37,12 @@ use crate::{ApiError, AppState};
 type PathOf = Path<BTreeMap<String, String>>;
 
 /// The organization or project of the path.
-fn target(Path(params): &PathOf) -> Result<Scope, ApiError> {
+fn target(Path(params): &PathOf) -> Result<Node, ApiError> {
     let of = |what: &str| params.get(what).map_or("", String::as_str);
     let org = name("organization", of("org"))?;
     Ok(match params.get("project") {
-        None => Scope::Organization { org },
-        Some(project) => Scope::Project {
+        None => Node::Organization { org },
+        Some(project) => Node::Project {
             org,
             project: name("project", project)?,
         },
@@ -63,9 +63,9 @@ pub async fn list_tag_bindings(
     let q = query(q)?;
     let after = q.page_token.as_deref().map(str::parse::<Uuid>).transpose();
     let after = after.map_err(|_| invalid("invalid page_token"))?;
-    let (Scope::Organization { org } | Scope::Project { org, .. }) = target(&params)? else {
-        return Err(ApiError::Internal("the platform has no tags".into()));
-    };
+    let of = target(&params)?;
+    let no_tags = || ApiError::Internal("the platform has no tags".into());
+    let org = of.org().ok_or_else(no_tags)?;
     authorized.there()?;
     let mut all: BTreeMap<Uuid, TagBinding> = BTreeMap::new();
     for on in authorized.above().iter().chain([authorized.node()?]) {
@@ -76,7 +76,7 @@ pub async fn list_tag_bindings(
         let tags = decode_tags(state.uid, &stored.value);
         for (key_uid, value_uid) in tags.map_err(|e| unreadable(&path(&on.of), e))? {
             let tag = TagBinding {
-                node: node(&on.of),
+                node: on.of.clone(),
                 key: None,
                 key_uid,
                 value: None,
@@ -87,7 +87,7 @@ pub async fn list_tag_bindings(
     }
     all.retain(|key_uid, _| Some(*key_uid) > after);
     let mut items: Vec<_> = all.into_values().collect();
-    for (at, v) in st.seam.list(&keys_of(&org)?, None, usize::MAX).await? {
+    for (at, v) in st.seam.list(&keys_of(org)?, None, usize::MAX).await? {
         let Ok(key) = StoredTagKey::decode(last_segment(&at), &v.value) else {
             continue;
         };
@@ -118,8 +118,8 @@ pub async fn create_tag_binding(
 ) -> Result<Show<TagBinding>, ApiError> {
     let of = target(&params)?;
     let Only(asked) = body(b)?;
-    asked.validate_on(&node(&of))?;
-    let (key, value, on) = (asked.key.clone(), asked.value.clone(), node(&of));
+    asked.validate_on(&of)?;
+    let (key, value, on) = (asked.key.clone(), asked.value.clone(), of.clone());
     let done = change(st, by, &authorized, of, Some(Edit::Attach(asked))).await?;
     let (key_uid, value_uid) =
         done.ok_or_else(|| ApiError::Internal("no tag was attached".into()))?;
@@ -238,7 +238,7 @@ async fn change(
     st: AppState,
     by: Principal,
     authorized: &Authorized,
-    of: Scope,
+    of: Node,
     edit: Option<Edit>,
 ) -> Result<Option<(Uuid, Uuid)>, ApiError> {
     let on = authorized.node()?.clone();
@@ -252,7 +252,7 @@ async fn change(
             let at = still_there(&st, &on).await?;
             let mut uid = resolved(&on.of, Some(at.0))?;
             let mut more = Vec::new();
-            if let Scope::Project { .. } = of {
+            if let Node::Project { .. } = of {
                 let state = state_now(&st, &of).await?;
                 uid = resolved(&of, state.map(|(state, _)| state))?;
                 more.push(as_read(state_key(&of)?, state.map(|(_, at)| at)));
@@ -315,7 +315,7 @@ struct Made {
 async fn edited(
     st: &AppState,
     by: &Authorized,
-    of: &Scope,
+    of: &Node,
     edit: &Edit,
     tags: &mut Tags,
 ) -> Result<Made, ApiError> {
@@ -368,7 +368,7 @@ async fn edited(
     Ok(Made { attached, change })
 }
 
-fn unreadable_tags(of: &Scope) -> ApiError {
+fn unreadable_tags(of: &Node) -> ApiError {
     ApiError::FailedPrecondition(format!(
         "{0} has tags that cannot be read: the organization's emergency account or an \
          administrator's key can take all of them off, with DELETE {0}/tagBindings?all=true",

@@ -1,7 +1,6 @@
-//! What the platform's operator does so that somebody can administer an organization: its first
-//! administrator (`POST /v1/platform/organizations/{org}:setup`), and one more for an organization
-//! that lost its administrators (`POST /v1/platform/organizations/{org}:recover`). Each names a user
-//! of an identity provider of the organization.
+//! What the platform's operator does for an organization that lost its administrators
+//! (`POST /v1/platform/organizations/{org}:recover`): it names a user of an identity provider of the
+//! organization. The first administrator is named by its emergency account ([`crate::emergency`]).
 
 use serde::{Deserialize, Serialize};
 
@@ -9,21 +8,6 @@ use crate::Etag;
 use crate::iam::{Identity, MAX_PRINCIPAL_ID_LEN, RoleBinding, present, valid_principal_id};
 use crate::identity::IdentityProviderSpec;
 use crate::view::IdentityProviderView;
-
-/// Body of `POST /v1/platform/organizations/{org}:setup`. The organization must be empty: no identity
-/// provider, no role binding on it, no project, no service account, no agreement with another
-/// organization, no emergency account. Sent again, it is answered as the first time; with other content
-/// it is refused.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(deny_unknown_fields)]
-pub struct SetUpOrganization {
-    /// Who gets the role `admin` on the organization. `provider` is the name that the provider below
-    /// gets.
-    pub user: Identity,
-    /// The organization's first identity provider. Not disabled.
-    pub identity_provider: IdentityProviderSpec,
-}
 
 /// Body of `POST /v1/platform/organizations/{org}:recover`: the user gets the role `admin`, whatever
 /// the organization has. Sent again, it changes nothing more.
@@ -34,8 +18,8 @@ pub struct RecoverOrganization {
     /// Who gets the role `admin` on the organization. `provider` names one that it has, or the one
     /// that this makes.
     pub user: Identity,
-    /// The provider to make, when the organization has none of that name. One that it has must be as
-    /// this says, but for `disabled`.
+    /// The provider to make, when the organization has none of that name: only once its emergency
+    /// account opens. One that it has must be as this says, but for `disabled`.
     #[cfg_attr(feature = "schema", schemars(with = "IdentityProviderSpec"))]
     #[serde(
         default,
@@ -54,7 +38,7 @@ pub struct RecoverOrganization {
     pub identity_provider_etag: Option<Etag>,
 }
 
-/// The answer to both: the provider and the role binding as they are now.
+/// The answer: the provider and the role binding as they are now.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct OrganizationAdministrator {
@@ -77,36 +61,23 @@ pub enum AdministratorError {
     Disabled,
 }
 
-fn checked(
-    user: &Identity,
-    provider: Option<&IdentityProviderSpec>,
-) -> Result<(), AdministratorError> {
-    if user.provider_uid.or(user.organization_uid).is_some() {
-        return Err(AdministratorError::ServerSet);
-    }
-    if user.organization.is_some() {
-        return Err(AdministratorError::Outside);
-    }
-    if !valid_principal_id(&user.id) {
-        return Err(AdministratorError::UserId);
-    }
-    if provider.is_some_and(|p| p.disabled) {
-        return Err(AdministratorError::Disabled);
-    }
-    Ok(())
-}
-
-impl SetUpOrganization {
+impl RecoverOrganization {
     /// The provider's spec has checks of its own ([`IdentityProviderSpec::validate`]).
     pub fn validate(&self) -> Result<(), AdministratorError> {
-        checked(&self.user, Some(&self.identity_provider))
-    }
-}
-
-impl RecoverOrganization {
-    /// As [`SetUpOrganization::validate`].
-    pub fn validate(&self) -> Result<(), AdministratorError> {
-        checked(&self.user, self.identity_provider.as_ref())
+        let user = &self.user;
+        if user.provider_uid.or(user.organization_uid).is_some() {
+            return Err(AdministratorError::ServerSet);
+        }
+        if user.organization.is_some() {
+            return Err(AdministratorError::Outside);
+        }
+        if !valid_principal_id(&user.id) {
+            return Err(AdministratorError::UserId);
+        }
+        if self.identity_provider.as_ref().is_some_and(|p| p.disabled) {
+            return Err(AdministratorError::Disabled);
+        }
+        Ok(())
     }
 }
 
@@ -119,14 +90,11 @@ mod tests {
 
     fn setup(user: Value, provider: Value) -> Option<Result<(), AdministratorError>> {
         let body = json!({"user": user, "identity_provider": provider});
-        let read = serde_json::from_value::<SetUpOrganization>(body.clone()).ok();
-        let also = serde_json::from_value::<RecoverOrganization>(body).ok();
-        let (read, also) = (read.map(|r| r.validate()), also.map(|r| r.validate()));
-        assert_eq!(read, also);
-        read
+        let read = serde_json::from_value::<RecoverOrganization>(body).ok();
+        read.map(|r| r.validate())
     }
 
-    /// The first administrator is a person: the body has no place for a group or a service account.
+    /// The administrator is a person: the body has no place for a group or a service account.
     #[test]
     fn an_administrator_is_named_as_a_user_alone() {
         let ann = json!({"provider": "corp", "id": "ann"});

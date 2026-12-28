@@ -294,6 +294,24 @@
         ],
         "type": "object"
       },
+      "ActingService": {
+        "description": "A service account that acts as one of another organization.",
+        "properties": {
+          "account": {
+            "$ref": "#/components/schemas/Name",
+            "description": "Its name there."
+          },
+          "organization": {
+            "$ref": "#/components/schemas/Name",
+            "description": "Its organization."
+          }
+        },
+        "required": [
+          "organization",
+          "account"
+        ],
+        "type": "object"
+      },
       "AdminKeyEntry": {
         "description": "One administrator key. Body of `POST /v1/platform/adminKeys`, and an entry of `AdminKeyList`.",
         "properties": {
@@ -7972,7 +7990,7 @@
         "type": "object"
       },
       "OrganizationAdministrator": {
-        "description": "The answer to both: the provider and the role binding as they are now.",
+        "description": "The answer: the provider and the role binding as they are now.",
         "properties": {
           "identity_provider": {
             "$ref": "#/components/schemas/IdentityProviderView"
@@ -8165,7 +8183,7 @@
         "type": "object"
       },
       "Origin": {
-        "description": "How a role binding was made. Known values: `direct`, `setup`, `setup_code`, `recovery`. A later release may add others.",
+        "description": "How a role binding was made. Known values: `direct`, `setup_code`, `recovery`, `approval`. A later release may add others.",
         "type": "string"
       },
       "OutsideAgreement": {
@@ -9635,7 +9653,7 @@
         "properties": {
           "identity_provider": {
             "$ref": "#/components/schemas/IdentityProviderSpecInput",
-            "description": "The provider to make, when the organization has none of that name. One that it has must be as this says, but for `disabled`."
+            "description": "The provider to make, when the organization has none of that name: only once its emergency account opens. One that it has must be as this says, but for `disabled`."
           },
           "identity_provider_etag": {
             "$ref": "#/components/schemas/Etag",
@@ -9817,6 +9835,14 @@
               {
                 "type": "null"
               }
+            ]
+          },
+          "request": {
+            "description": "The request whose approval made it, when `origin` is `approval`.",
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
             ]
           },
           "uid": {
@@ -10497,7 +10523,7 @@
                 "type": "null"
               }
             ],
-            "description": "Where its keys work; everywhere if absent. A change of it needs the account's etag, and an account cannot change its own."
+            "description": "Where its keys work, and a service account of another organization that acts as it; everywhere if absent. A change of it needs the account's etag, and an account cannot change its own."
           }
         },
         "required": [
@@ -10522,7 +10548,7 @@
                 "type": "null"
               }
             ],
-            "description": "Where its keys work; everywhere if absent. A change of it needs the account's etag, and an account cannot change its own."
+            "description": "Where its keys work, and a service account of another organization that acts as it; everywhere if absent. A change of it needs the account's etag, and an account cannot change its own."
           }
         },
         "type": "object"
@@ -10539,7 +10565,7 @@
             "anyOf": [
               {
                 "additionalProperties": false,
-                "description": "Where the keys of a service account work. Elsewhere they are refused as keys that nobody has.",
+                "description": "Where the keys of a service account work. Elsewhere they are refused as keys that nobody has. A service account of another organization that acts as this one works only from there too, and only from where its own account does.",
                 "properties": {
                   "addresses": {
                     "description": "The ranges that the caller's address is in one of, 1 to 16: the address that the API sees, which is a balancer's when one stands before it and puts its own in place.",
@@ -10555,7 +10581,7 @@
                 "type": "null"
               }
             ],
-            "description": "Where its keys work; everywhere if absent. A change of it needs the account's etag, and an account cannot change its own."
+            "description": "Where its keys work, and a service account of another organization that acts as it; everywhere if absent. A change of it needs the account's etag, and an account cannot change its own."
           }
         },
         "type": "object"
@@ -10638,25 +10664,6 @@
           "expire_time",
           "expires_in",
           "client"
-        ],
-        "type": "object"
-      },
-      "SetUpOrganization": {
-        "additionalProperties": false,
-        "description": "Body of `POST /v1/platform/organizations/{org}:setup`. The organization must be empty: no identity provider, no role binding on it, no project, no service account, no agreement with another organization, no emergency account. Sent again, it is answered as the first time; with other content it is refused.",
-        "properties": {
-          "identity_provider": {
-            "$ref": "#/components/schemas/IdentityProviderSpecInput",
-            "description": "The organization's first identity provider. Not disabled."
-          },
-          "user": {
-            "$ref": "#/components/schemas/Identity",
-            "description": "Who gets the role `admin` on the organization. `provider` is the name that the provider below gets."
-          }
-        },
-        "required": [
-          "user",
-          "identity_provider"
         ],
         "type": "object"
       },
@@ -11478,7 +11485,7 @@
         "type": "object"
       },
       "UsableFrom": {
-        "description": "Where the keys of a service account work. Elsewhere they are refused as keys that nobody has.",
+        "description": "Where the keys of a service account work. Elsewhere they are refused as keys that nobody has. A service account of another organization that acts as this one works only from there too, and only from where its own account does.",
         "properties": {
           "addresses": {
             "description": "The ranges that the caller's address is in one of, 1 to 16: the address that the API sees, which is a balancer's when one stands before it and puts its own in place.",
@@ -11495,7 +11502,7 @@
       },
       "UsableFromInput": {
         "additionalProperties": false,
-        "description": "Where the keys of a service account work. Elsewhere they are refused as keys that nobody has.",
+        "description": "Where the keys of a service account work. Elsewhere they are refused as keys that nobody has. A service account of another organization that acts as this one works only from there too, and only from where its own account does.",
         "properties": {
           "addresses": {
             "description": "The ranges that the caller's address is in one of, 1 to 16: the address that the API sees, which is a balancer's when one stands before it and puts its own in place.",
@@ -12399,6 +12406,17 @@
           },
           {
             "properties": {
+              "acting_for": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ActingService"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The service account of another organization that makes the request as this one. Left out when the account itself does, with a key of its own."
+              },
               "kind": {
                 "const": "service_account",
                 "type": "string"
@@ -12408,7 +12426,7 @@
                 "type": "string"
               },
               "source": {
-                "description": "The address that the API sees the caller at: what `usable_from` of the account is compared with.",
+                "description": "The address that the API sees the caller at: what `usable_from` of the account is compared with, and, with `acting_for`, that of the service account named there too.",
                 "format": "ip",
                 "type": [
                   "string",
@@ -30545,7 +30563,7 @@
             "adminKey": []
           }
         ],
-        "x-torngat-permission": "platform.organizations.setup",
+        "x-torngat-permission": "platform.organizations.newSetupCode",
         "x-torngat-scope": "platform"
       }
     },
@@ -30712,87 +30730,6 @@
         ],
         "x-torngat-access": "admin-key",
         "x-torngat-permission": "platform.organizations.recoverEmergencyAccount",
-        "x-torngat-scope": "platform"
-      }
-    },
-    "/v1/platform/organizations/{org}:setup": {
-      "post": {
-        "operationId": "platform.organizations.setup",
-        "parameters": [
-          {
-            "description": "The organization's name.",
-            "in": "path",
-            "name": "org",
-            "required": true,
-            "schema": {
-              "$ref": "#/components/schemas/Name"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/SetUpOrganization"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/OrganizationAdministrator"
-                }
-              }
-            },
-            "description": "The answer."
-          },
-          "307": {
-            "$ref": "#/components/responses/Error307"
-          },
-          "400": {
-            "$ref": "#/components/responses/Error400"
-          },
-          "401": {
-            "$ref": "#/components/responses/Error401"
-          },
-          "403": {
-            "$ref": "#/components/responses/Error403"
-          },
-          "404": {
-            "$ref": "#/components/responses/Error404"
-          },
-          "405": {
-            "$ref": "#/components/responses/Error405"
-          },
-          "408": {
-            "$ref": "#/components/responses/Error408"
-          },
-          "409": {
-            "$ref": "#/components/responses/Error409"
-          },
-          "429": {
-            "$ref": "#/components/responses/Error429"
-          },
-          "431": {
-            "$ref": "#/components/responses/Error431"
-          },
-          "500": {
-            "$ref": "#/components/responses/Error500"
-          },
-          "503": {
-            "$ref": "#/components/responses/Error503"
-          }
-        },
-        "security": [
-          {
-            "adminKey": []
-          }
-        ],
-        "x-torngat-permission": "platform.organizations.setup",
         "x-torngat-scope": "platform"
       }
     },

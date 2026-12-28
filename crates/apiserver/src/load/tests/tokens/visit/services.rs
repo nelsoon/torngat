@@ -13,7 +13,7 @@ use crate::auth::exchange::MAX_SESSIONS_OF_SERVICE;
 use crate::load::tests::accounts::key;
 
 pub(in super::super) const PROG: &str = "/v1/orgs/acme/serviceAccounts/prog";
-const APP_THERE: &str = "/v1/orgs/partner/serviceAccounts/app";
+pub(in super::super) const APP_THERE: &str = "/v1/orgs/partner/serviceAccounts/app";
 pub(in super::super) const ALLOWED: &str =
     "/v1/orgs/acme/serviceAccounts/prog/outsideOrganizations/partner";
 pub(in super::super) const TRUST: &str = "/v1/orgs/partner/serviceAccounts/app/trusts/acme/prog";
@@ -69,6 +69,7 @@ enum Ended {
     NotTrusted,
     AppDisabled,
     AppDeleted,
+    AppElsewhere,
     LetsIn,
     AcmeGone,
 }
@@ -120,7 +121,7 @@ impl SignedIn {
     }
 
     /// The administrator's change of the account at `uri`, with its etag as it is now.
-    async fn change_account(&self, uri: &str, spec: Value) {
+    pub(in super::super) async fn change_account(&self, uri: &str, spec: Value) {
         let etag = self.e.done("GET", uri, json!({})).await["metadata"]["etag"].clone();
         let body = json!({"etag": etag, "spec": spec});
         self.e.done("PATCH", uri, body).await;
@@ -158,6 +159,7 @@ impl SignedIn {
             Ended::NotTrusted => done("DELETE", TRUST, json!({})).await,
             Ended::AppDisabled => self.change_account(APP_THERE, disabled).await,
             Ended::AppDeleted => done("DELETE", APP_THERE, json!({})).await,
+            Ended::AppElsewhere => self.change_account(APP_THERE, elsewhere).await,
             Ended::LetsIn => done("PUT", LETS_IN, says(false, true)).await,
             Ended::AcmeGone => self.gone(Vec::new()).await,
         }
@@ -178,6 +180,7 @@ async fn a_service_acts_as_the_account_that_trusts_it() {
     let app = s.e.done("GET", APP_THERE, json!({})).await["metadata"]["uid"].clone();
     let who = json!({
         "kind": "service_account", "name": "orgs/partner/serviceAccounts/app", "uid": app,
+        "acting_for": {"organization": "acme", "account": "prog"},
     });
     assert_eq!(v["who"], who);
     assert_eq!(lasts(&v), 3600);
@@ -400,6 +403,7 @@ async fn a_service_s_visit_ends_with_what_it_rests_on() {
         Ended::NotTrusted,
         Ended::AppDisabled,
         Ended::AppDeleted,
+        Ended::AppElsewhere,
         Ended::LetsIn,
         Ended::AcmeGone,
     ] {
@@ -598,6 +602,122 @@ async fn a_service_s_visit_is_used_from_its_addresses_alone() {
     }
     let (status, _, v) = s.send(make(OUTSIDE)).await;
     assert_eq!((status.as_u16(), v), (401, nothing(&s).await));
+    s.end().await;
+}
+
+/// The addresses of the account that it acts as hold it too: a session is made, and each request with it
+/// let in, only from an address that both accounts have. The refusals are those of whatever else is missing,
+/// so nothing is told of the list there, and a list set later counts at the next request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_service_s_visit_is_used_from_the_addresses_of_both_accounts() {
+    const PROG_S: &str = "203.0.113.7:4000";
+    const BOTH: &str = "192.0.2.7:4000";
+    const APP_S: &str = "198.51.100.7:4000";
+    let (s, reference) = SignedIn::with_services().await;
+    let ranges = async |account: &str, ranges: &[&str]| {
+        let from = json!({"usable_from": {"addresses": ranges}});
+        s.change_account(account, from).await;
+    };
+    let asked = async |peer: &str, reference: &str| {
+        let req = by(CI, "POST", VISITS, act_as("partner", "app", reference));
+        let (status, _, v) = s.send(at_address(peer, req)).await;
+        (status.as_u16(), v)
+    };
+    let refused = asked(APP_S, &"00".repeat(16)).await;
+    assert_eq!(refused.0, 403, "{}", refused.1);
+    let (_, made) = asked(APP_S, &reference).await;
+    let token = made["token"].as_str().unwrap();
+    let used = async |peer: Option<&str>, method: &str, uri: &str| {
+        let req = beside(CI, token, method, uri, labels());
+        let req = match peer {
+            Some(peer) => at_address(peer, req),
+            None => req,
+        };
+        let (status, _, v) = s.send(req).await;
+        (status.as_u16(), reason(&v).clone())
+    };
+    let over = (401, json!(SESSION_ENDED));
+
+    // The list there alone, set while the session lasts.
+    ranges(APP_THERE, &["192.0.2.0/24", "198.51.100.0/24"]).await;
+    for peer in [Some(PROG_S), None] {
+        for (method, uri) in [
+            ("GET", SITE),
+            ("PATCH", SITE),
+            ("GET", WHO),
+            ("DELETE", HERE),
+        ] {
+            assert_eq!(used(peer, method, uri).await, over, "{method} {uri}");
+        }
+    }
+    assert_eq!(asked(PROG_S, &reference).await, refused);
+    assert_eq!(s.asks_to_act("partner", "app", &reference).await, refused);
+    for peer in [BOTH, APP_S] {
+        assert_eq!(used(Some(peer), "PATCH", SITE).await.0, 200, "{peer}");
+        assert_eq!(asked(peer, &reference).await.0, 201, "{peer}");
+    }
+
+    // Both lists: what one of them has is not enough.
+    ranges(PROG, &["192.0.2.0/24", "203.0.113.0/24"]).await;
+    for peer in [PROG_S, APP_S] {
+        assert_eq!(used(Some(peer), "GET", SITE).await, over, "{peer}");
+    }
+    assert_eq!(asked(PROG_S, &reference).await, refused);
+    assert_eq!(asked(APP_S, &reference).await, (401, nothing(&s).await));
+    assert_eq!(used(Some(BOTH), "GET", SITE).await.0, 200);
+    assert_eq!(asked(BOTH, &reference).await.0, 201);
+
+    // Without its list the account there takes every address again.
+    s.change_account(APP_THERE, json!({"usable_from": null}))
+        .await;
+    assert_eq!(used(Some(PROG_S), "GET", SITE).await.0, 200);
+    assert_eq!(asked(PROG_S, &reference).await.0, 201);
+    s.end().await;
+}
+
+/// The log says which of the two accounts an address is not one of, for the operator alone.
+#[tokio::test]
+async fn the_log_says_whose_addresses_refused_a_service() {
+    use crate::places::tests::logged;
+    let (s, reference) = SignedIn::with_services().await;
+    let token = s.acts(&reference).await;
+    let uid = async |uri: &str| {
+        let read = s.e.done("GET", uri, json!({})).await;
+        read["metadata"]["uid"].as_str().unwrap().to_owned()
+    };
+    let (app, prog) = (uid(APP_THERE).await, uid(PROG).await);
+    let from = |peer, req| at_address(peer, req);
+    let outside = "203.0.113.7:4000";
+    s.ends_service(Ended::AppElsewhere).await;
+    {
+        let (_set, lines) = logged("the account it would act as does not work from");
+        let ask = by(CI, "POST", VISITS, act_as("partner", "app", &reference));
+        assert_eq!(s.send(from(outside, ask)).await.0, 403);
+        let lines = lines();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains(&app) && lines[0].contains("203.0.113.7"));
+    }
+    for whose in ["the account that it acts as", "its own account"] {
+        if whose == "its own account" {
+            s.change_account(APP_THERE, json!({"usable_from": null}))
+                .await;
+            s.ends_service(Ended::ProgElsewhere).await;
+        }
+        // At most one line in a few seconds, and another test of this process can have had it.
+        let (_set, lines) = logged("an account does not work from");
+        let said = async {
+            while lines().is_empty() {
+                let req = beside(CI, &token, "GET", SITE, json!(null));
+                assert_eq!(s.send(from(outside, req)).await.0, 401);
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        };
+        let waited = tokio::time::timeout(std::time::Duration::from_secs(60), said).await;
+        assert!(waited.is_ok(), "{whose}");
+        let line = &lines()[0];
+        assert!(line.contains(&format!("not_of=\"{whose}\"")), "{line}");
+        assert!(line.contains(&app) && line.contains(&prog), "{line}");
+    }
     s.end().await;
 }
 

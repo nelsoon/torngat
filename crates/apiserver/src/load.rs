@@ -50,7 +50,7 @@ use crate::identity_providers::whole_record;
 use crate::platform::state;
 use crate::tags::tags_at;
 use crate::tenancy::delete::freeze_key;
-use crate::tenancy::{path, read_state, record_key, state_key};
+use crate::tenancy::{read_state, record_key, state_key};
 use crate::{ApiError, freezes};
 
 pub(crate) mod visitor;
@@ -122,7 +122,7 @@ pub(crate) struct Stamp {
 /// A node of the request's path as its decision saw it. The platform has a stamp and no state.
 #[derive(Debug, Clone)]
 pub(crate) struct NodeRead {
-    pub(crate) of: Scope,
+    pub(crate) of: Node,
     pub(crate) stamp: Stamp,
     /// `None`: there is none of the name, or it is the platform.
     pub(crate) state: Option<StateKey>,
@@ -138,7 +138,7 @@ pub(crate) struct Loaded {
     /// The nodes of the facts, in their order.
     pub(crate) nodes: Vec<NodeRead>,
     /// The nodes with a record of tags that were attached to an earlier object of the name.
-    earlier_tags: Vec<Scope>,
+    earlier_tags: Vec<Node>,
     /// The providers' records that cannot be read and were passed over ([`Plan::stops_a_provider`]).
     damaged_providers: Vec<Key>,
     /// What the caller was checked against, as it is now; `None` when it was not looked at.
@@ -259,12 +259,12 @@ impl Loads {
         &self,
         seam: &Seam,
         who: &Who,
-        on: &Scope,
+        on: impl Into<Node>,
         checked: impl Into<CheckedBy<'_>>,
         later: bool,
         asked: impl Into<AskedFor>,
     ) -> Result<Loaded, ApiError> {
-        let (checked, asked) = (checked.into(), asked.into());
+        let (on, checked, asked) = (&on.into(), checked.into(), asked.into());
         let mut plan = Plan::new(who, on, checked, asked.permission)?;
         plan.stops_a_provider = asked.stops_a_provider;
         if plan.nodes.is_empty() && !(later && checked.record.is_some()) {
@@ -299,7 +299,6 @@ impl Loads {
             return Err(unreadable(on, why));
         }
         for of in &found.earlier_tags {
-            let of = path(of);
             if self.first_seen(format!("tags {of}")) {
                 tracing::warn!(%of, "tags of an earlier object of the name are stored: they do not count");
             }
@@ -321,7 +320,7 @@ impl Loads {
     }
 
     /// What [`Loads::read`] finds for `who` on `on` where nothing of `on` is stored, without a read.
-    pub(crate) fn absent(who: &Who, on: &Scope, asked: Permission) -> Result<Loaded, ApiError> {
+    pub(crate) fn absent(who: &Who, on: &Node, asked: Permission) -> Result<Loaded, ApiError> {
         let nothing = SetRead {
             keys: Vec::new(),
             prefixes: Vec::new(),
@@ -340,7 +339,7 @@ impl Loads {
     /// read must be over.
     pub(crate) async fn given(
         &self,
-        on: &Scope,
+        on: &Node,
     ) -> Result<(OwnedSemaphorePermit, Instant), ApiError> {
         let by = self.by();
         let waited = tokio::time::timeout_at(by, self.given.clone().acquire_owned()).await;
@@ -455,10 +454,10 @@ impl Loads {
 
 /// Nothing decided for want of an answer in time. Logged at most once every few seconds: every
 /// request finds it so while it lasts.
-fn unavailable(on: &Scope, why: impl std::fmt::Display) -> ApiError {
+fn unavailable(on: &Node, why: impl std::fmt::Display) -> ApiError {
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     if crate::auth::due(&LAST) {
-        let on = on.segments().join("/");
+        let on = on.to_string();
         tracing::error!(on, error = %why, "what a decision needs was not read in time: refused");
     }
     ApiError::PermissionUnread
@@ -466,10 +465,10 @@ fn unavailable(on: &Scope, why: impl std::fmt::Display) -> ApiError {
 
 /// Nothing decided because of what is stored. Logged apart from [`unavailable`]: neither hides the
 /// other.
-fn unreadable(on: &Scope, why: impl std::fmt::Display) -> ApiError {
+fn unreadable(on: &Node, why: impl std::fmt::Display) -> ApiError {
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     if crate::auth::due(&LAST) {
-        let on = on.segments().join("/");
+        let on = on.to_string();
         tracing::error!(on, error = %why, "what a decision needs cannot be used: refused");
     }
     ApiError::PermissionUnchecked
@@ -482,7 +481,7 @@ struct Plan {
     /// one of the users here.
     user_of: Option<(Owner, Option<Uuid>)>,
     /// The nodes from the root down, each with its state key.
-    nodes: Vec<(Scope, Key)>,
+    nodes: Vec<(Node, Key)>,
     /// For a user in a project: its record, which says the folder it is in.
     record: Option<Key>,
     /// For a user: the tags of each node, in their order; none of the platform.
@@ -516,11 +515,11 @@ struct Plan {
 impl Plan {
     fn new<'a>(
         who: &Who,
-        on: &Scope,
+        on: impl Into<Node>,
         checked: impl Into<CheckedBy<'a>>,
         asked: Option<Permission>,
     ) -> Result<Self, ApiError> {
-        let checked = checked.into();
+        let (on, checked) = (&on.into(), checked.into());
         let at_home = checked.visitor.map(visitor::Keys::new).transpose()?;
         let user_of = match who {
             Who::Key => None,
@@ -535,8 +534,8 @@ impl Plan {
             }
         };
         let is_emergency = matches!(who, Who::User(user) if user.emergency);
-        let emergency = match on {
-            Scope::Organization { org } | Scope::Project { org, .. } if is_emergency => {
+        let emergency = match on.org() {
+            Some(org) if is_emergency => {
                 let (in_account, account) = emergency_account_path(org);
                 let (in_code, code) = emergency_code_path(org);
                 Some([store_key(in_account, &account)?, store_key(in_code, &code)?])
@@ -554,28 +553,32 @@ impl Plan {
             holds: Vec::new(),
             checked_is_provider: false,
             prefixes: Vec::new(),
-            rules: user && *on != Scope::Platform && asked.is_some_and(Permission::deniable),
+            rules: user && on.org().is_some() && asked.is_some_and(Permission::deniable),
             emergency,
             stops_a_provider: false,
             at_home,
         };
         match on {
-            Scope::Platform if user => {
-                plan.nodes.push((Scope::Platform, state::key()?));
+            Node::Platform {} if user => {
+                plan.nodes.push((on.clone(), state::key()?));
             }
-            Scope::Platform => {}
-            Scope::Organization { .. } => plan.nodes.push((on.clone(), state_key(on)?)),
-            Scope::Project { org, .. } => {
-                let org = Scope::Organization { org: org.clone() };
+            Node::Platform {} => {}
+            Node::Organization { .. } => plan.nodes.push((on.clone(), state_key(on)?)),
+            Node::Folder { .. } => {
+                return Err(ApiError::Internal("no folder is read yet".into()));
+            }
+            Node::Project { org, .. } => {
+                let org = Node::Organization { org: org.clone() };
                 let above = state_key(&org)?;
                 plan.nodes = vec![(org, above), (on.clone(), state_key(on)?)];
                 plan.record = user.then(|| record_key(on)).transpose()?;
             }
         }
-        let frozen = plan.nodes.iter().filter(|(of, _)| *of != Scope::Platform);
-        let holds = frozen.map(|(of, _)| Ok::<_, ApiError>((of.clone(), freeze_key(of)?)));
+        let scopes = plan.nodes.iter().filter_map(|(of, _)| of.scope());
+        let frozen = scopes.filter(|of| *of != Scope::Platform);
+        let holds = frozen.map(|of| freeze_key(&of).map(|key| (of, key)));
         plan.holds = holds.collect::<Result<_, _>>()?;
-        if user && *on != Scope::Platform {
+        if user && on.org().is_some() {
             let tags = plan.nodes.iter().map(|(of, _)| tags_at(of));
             plan.tags = tags.collect::<Result<_, _>>()?;
         }
@@ -624,7 +627,7 @@ impl Plan {
         }
         let mut values = read.keys.into_iter();
         let mut rows = read.prefixes.into_iter();
-        let on_platform = matches!(self.nodes.first(), Some((Scope::Platform, _)));
+        let on_platform = matches!(self.nodes.first(), Some((Node::Platform {}, _)));
         let owner = self.user_of.map(|(owner, _)| owner);
         let provider = self.user_of.and_then(|(_, uid)| uid);
         let mut stranger = owner.is_some_and(|o| (o == Owner::Platform) != on_platform);
@@ -633,7 +636,7 @@ impl Plan {
             let value = values.next().flatten();
             let state = match (&of, value.as_ref().filter(|_| !stranger)) {
                 (_, None) => None,
-                (Scope::Platform, Some(v)) => match state::is_whole(&v.value) {
+                (Node::Platform {}, Some(v)) => match state::is_whole(&v.value) {
                     true => None,
                     false => return Err(key),
                 },
@@ -642,7 +645,7 @@ impl Plan {
                     Err(_) => return Err(key),
                 },
             };
-            if let (Some(Owner::Organization(uid)), Scope::Organization { .. }) = (owner, &of) {
+            if let (Some(Owner::Organization(uid)), Node::Organization { .. }) = (owner, &of) {
                 stranger |= state.is_none_or(|s| s.uid != uid);
             }
             let revision = value.map(|v| v.revision);
@@ -702,7 +705,7 @@ impl Plan {
         }
         for n in &found.nodes {
             found.facts.chain.push(NodeFacts {
-                node: node(&n.of),
+                node: n.of.clone(),
                 parent: None,
                 state: n.state,
                 bindings: decoded(rows.next().unwrap_or_default()),
@@ -713,8 +716,8 @@ impl Plan {
         }
         let providers = (!is_guest).then(|| rows.next()).flatten();
         for (key, v) in providers.unwrap_or_default() {
-            let root = found.nodes.first();
-            let read = root.and_then(|n| whole_record(&n.of, last_segment(&key), &v.value));
+            let root = found.nodes.first().and_then(|n| n.of.scope());
+            let read = root.and_then(|of| whole_record(&of, last_segment(&key), &v.value));
             let Some(IdentityProvider { metadata, spec, .. }) = read else {
                 found.damaged_providers.push(key);
                 continue;
@@ -751,11 +754,15 @@ impl Plan {
 /// The prefix of what is given on a node: its role bindings, its providers and the secrets of their
 /// clients, its custom roles or its deny rules (`what`), for a decision to read and for a delete to clear. Each is written out for
 /// the scan of what the serving program touches (`crates/torngatd/tests/store_sides.rs`).
-pub(crate) fn given_on(of: &Scope, what: &str) -> Result<Prefix, ApiError> {
-    let prefix = match of {
-        Scope::Platform => Prefix::new("iam", ["platform", what]),
-        Scope::Organization { org } => Prefix::new("iam", ["orgs", org.as_str(), what]),
-        Scope::Project { org, project } => {
+pub(crate) fn given_on(of: impl Into<Node>, what: &str) -> Result<Prefix, ApiError> {
+    let prefix = match &of.into() {
+        Node::Platform {} => Prefix::new("iam", ["platform", what]),
+        Node::Organization { org } => Prefix::new("iam", ["orgs", org.as_str(), what]),
+        Node::Folder { org, folder } => {
+            let (org, folder) = (org.as_str(), folder.as_str());
+            Prefix::new("iam", ["orgs", org, "folders", folder, what])
+        }
+        Node::Project { org, project } => {
             let (org, project) = (org.as_str(), project.as_str());
             Prefix::new("iam", ["orgs", org, "projects", project, what])
         }
@@ -781,24 +788,14 @@ fn in_no_folder(record: Option<Versioned>, state: Option<StateKey>) -> bool {
     }
 }
 
-pub(crate) fn node(of: &Scope) -> Node {
-    match of.clone() {
-        Scope::Platform => Node::Platform {},
-        Scope::Organization { org } => Node::Organization { org },
-        Scope::Project { org, project } => Node::Project { org, project },
-    }
-}
-
 /// The custom roles in `rows`, which are those of `root`: an organization, or the platform.
 pub(crate) fn custom_roles<'a>(
-    root: &Scope,
+    root: impl Into<Node>,
     rows: impl IntoIterator<Item = &'a (Key, Versioned)>,
 ) -> StoredRoles {
-    let owner = match root {
-        Scope::Platform => CustomOwner::Platform,
-        Scope::Organization { org } | Scope::Project { org, .. } => {
-            CustomOwner::Organization(org.clone())
-        }
+    let owner = match root.into().org() {
+        None => CustomOwner::Platform,
+        Some(org) => CustomOwner::Organization(org.clone()),
     };
     let rows = rows.into_iter();
     decode_roles(&owner, rows.map(|(k, v)| (last_segment(k), &v.value[..])))

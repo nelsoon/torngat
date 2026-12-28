@@ -162,7 +162,7 @@ pub(crate) async fn login(cli: &Cli, a: &LoginArgs) -> Result<(), String> {
     let name = cli.session.as_ref().unwrap_or(organization);
     let place = Place::new(config_file("sessions")?, name.clone());
     // What can be refused is refused before the person is sent to a browser.
-    let api = Client::anonymous(apis, cluster_ca)?;
+    let api = Client::anonymous(apis, None, cluster_ca)?;
     place.is_free_for(&api, organization, replaced)?;
     let there = api.is_there().await;
     there.map_err(|e| format!("the API cannot be used, so nobody was asked to sign in: {e}"))?;

@@ -211,7 +211,7 @@ impl Authorized {
 
     /// Whether what the request is about is the platform's own.
     pub(crate) fn on_platform(&self) -> bool {
-        matches!(self.proof.asked.1, On::Node(Scope::Platform))
+        matches!(self.proof.asked.1, On::Node(Node::Platform {}))
     }
 
     fn needing(&self, needs: Needs) -> Self {
@@ -255,7 +255,7 @@ impl Authorized {
                 return Err(changed(&now.of));
             }
         }
-        let Some(node) = nodes.last().filter(|n| n.of != Scope::Platform) else {
+        let Some(node) = nodes.last().filter(|n| n.of != Node::Platform {}) else {
             return Ok(());
         };
         match (self.proof.needs, resolved(&node.of, node.state)) {
@@ -269,14 +269,18 @@ impl Authorized {
     /// request needs it. Decided from the store as it is now, and only together with the decision
     /// that the request rests on: when a node both read, or what the caller was checked against, has
     /// changed in between, `503` to try again. It is then part of the proof.
-    pub(crate) async fn also(&self, permission: Permission, on: &Scope) -> Result<(), ApiError> {
-        let asked = self.also_as_decided(permission, on).await;
+    pub(crate) async fn also(
+        &self,
+        permission: Permission,
+        on: impl Into<Node>,
+    ) -> Result<(), ApiError> {
+        let asked = self.also_as_decided(permission, on.into()).await;
         asked.map_err(|e| self.as_answer(e))
     }
 
     /// [`Authorized::also`], a refusal as it was decided.
-    async fn also_as_decided(&self, permission: Permission, on: &Scope) -> Result<(), ApiError> {
-        let on = On::Node(on.clone());
+    async fn also_as_decided(&self, permission: Permission, on: Node) -> Result<(), ApiError> {
+        let on = On::Node(on);
         let decided = self.proof.now().decided.clone();
         let too = self.second(&decided, permission, &on).await?;
         let mut now = self.proof.now();
@@ -291,13 +295,13 @@ impl Authorized {
     pub(crate) async fn asking(
         &self,
         permission: Permission,
-        on: &Scope,
+        on: impl Into<Node>,
     ) -> Result<Self, ApiError> {
         let by = match self.proof.needs {
             Needs::NoProof => self.needing(Needs::Nothing),
             _ => self.clone(),
         };
-        let on = On::Node(on.clone());
+        let on = On::Node(on.into());
         {
             let mut now = by.proof.now();
             now.also.retain(|(p, o, _)| (p, o) != (&permission, &on));
@@ -344,9 +348,10 @@ impl Authorized {
     pub(crate) async fn also_now(
         &self,
         permission: Permission,
-        on: &Scope,
+        on: impl Into<Node>,
     ) -> Result<(), ApiError> {
-        match self.also_as_decided(permission, on).await {
+        let on = on.into();
+        match self.also_as_decided(permission, on.clone()).await {
             Err(ApiError::PermissionUnchecked | ApiError::PermissionUnread) => {
                 self.decide_again().await?;
                 self.also(permission, on).await
@@ -748,7 +753,7 @@ impl Authorized {
         let again = Again::answering(move || Ok(same.clone()));
         let asked = (
             Some(Permission::TenancyOrganizationsGet),
-            On::Node(Scope::Platform),
+            On::Node(Node::Platform {}),
         );
         let nothing = Stamp {
             key: torngat_seam::tenancy_state_key(&Scope::Platform).unwrap(),
@@ -757,7 +762,7 @@ impl Authorized {
         let decided = Decided {
             caller,
             nodes: vec![NodeRead {
-                of: Scope::Platform,
+                of: Node::Platform {},
                 stamp: nothing,
                 state: None,
             }],
@@ -771,13 +776,13 @@ impl Authorized {
 /// A request of the test's administrator key on `on`, let in now: for tests that call what is
 /// behind the gate.
 #[cfg(feature = "test-util")]
-pub(crate) async fn let_in(st: &AppState, on: &Scope) -> Result<Authorized, ApiError> {
+pub(crate) async fn let_in(st: &AppState, on: impl Into<Node>) -> Result<Authorized, ApiError> {
     let gate = test_gate(st);
     let key = Some(crate::testing::admin_key().1);
     let again = Again::by(st.clone(), key, KeyCheck::Current);
     let asked = (
         Some(Permission::TenancyOrganizationsGet),
-        On::Node(on.clone()),
+        On::Node(on.into()),
     );
     // The stores of some tests of other crates hold no administrator key.
     let keys = crate::admin_keys::admin_keys_key();

@@ -135,6 +135,7 @@ async fn an_emergency_account_is_nobody_elsewhere() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn no_identity_provider_has_the_emergency_account_s_name() {
     let e = Env::new().await;
+    e.emergency().await;
     let make = async |name: &str| {
         let uri = format!("/v1/orgs/acme/identityProviders?identity_provider_id={name}");
         let new = json!({"spec": {"issuer": "https://new.example", "audiences": ["torngat"]}});

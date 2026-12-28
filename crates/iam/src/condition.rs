@@ -7,6 +7,8 @@
 use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
 use torngat_api::Name;
 use torngat_api::condition::{self, ConditionTag, ConditionTagValue};
 use torngat_api::deny::MAX_DENY_RULES_PER_ORGANIZATION;
@@ -47,6 +49,29 @@ pub struct Formula {
     /// The tags that it names, with the uids that their names had when it was saved: a tag deleted and
     /// made again under its name is another.
     pub tags: Vec<NamedTag>,
+}
+
+/// What [`Formula::until`] has around the end.
+const UNTIL: [&str; 2] = ["request.time < timestamp('", "')"];
+
+impl Formula {
+    /// That it is before `end`, the condition of a role binding that an approval makes. `None`: `end` has
+    /// no form as text.
+    pub fn until(end: OffsetDateTime) -> Option<Self> {
+        let end = end.format(&Rfc3339).ok()?;
+        Some(Self {
+            env: FormulaEnv::Condition1,
+            text: UNTIL.join(&end),
+            tags: Vec::new(),
+        })
+    }
+
+    /// The end, when it is a formula that [`Self::until`] makes and says nothing else.
+    pub fn end(&self) -> Option<OffsetDateTime> {
+        let text = self.text.strip_prefix(UNTIL[0])?;
+        let end = OffsetDateTime::parse(text.strip_suffix(UNTIL[1])?, &Rfc3339).ok()?;
+        (Self::until(end).as_ref() == Some(self)).then_some(end)
+    }
 }
 
 /// What a formula says of the node asked about, once it was asked. One without an answer has none of

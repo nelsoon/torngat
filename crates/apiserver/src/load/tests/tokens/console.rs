@@ -492,16 +492,18 @@ async fn an_open_console_of_a_guest_ends_with_the_session_at_home() {
 }
 
 /// The console of a service account that acts in another organization ends so too, with what either of the
-/// two says of the accounts, with its key and with the role of the account that it acts as.
+/// two says of the accounts, with its key and with the role of the account that it acts as, and as that
+/// account's addresses are changed to others than the caller's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_open_console_of_a_service_ends_with_what_lets_it_act() {
-    use super::visit::services::{ALLOWED, CI, PROG, TRUST};
+    use super::visit::services::{ALLOWED, APP_THERE, CI, PROG, TRUST};
     let key = format!("{PROG}/keys/ci");
     for (taken, why) in [
         (ALLOWED, SIGNED_OUT),
         (TRUST, SIGNED_OUT),
         (&*key, SIGNED_OUT),
         ("role", NOT_ALLOWED),
+        ("address", SIGNED_OUT),
     ] {
         let a = Served::new(SOON, LONG).await;
         let s = &a.s;
@@ -523,8 +525,15 @@ async fn an_open_console_of_a_service_ends_with_what_lets_it_act() {
         let open = a.asked_of(at, &path, Some(&token)).await;
         let mut open = open.unwrap_or_else(|s| panic!("{s}"));
         open.stays_open(SOON * 4).await;
-        let gone = if taken == "role" { &role } else { taken };
-        s.e.done("DELETE", gone, json!({})).await;
+        if taken == "address" {
+            let from = |range: &str| json!({"usable_from": {"addresses": [range]}});
+            s.change_account(APP_THERE, from("127.0.0.0/8")).await;
+            open.stays_open(SOON * 4).await;
+            s.change_account(APP_THERE, from("192.0.2.0/24")).await;
+        } else {
+            let gone = if taken == "role" { &role } else { taken };
+            s.e.done("DELETE", gone, json!({})).await;
+        }
         let end = tokio::time::timeout(Duration::from_secs(5), open.end()).await;
         assert_eq!(end, Ok((1008, why.to_owned())), "{taken}");
         a.s.end().await;
