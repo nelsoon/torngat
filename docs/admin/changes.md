@@ -43,6 +43,23 @@ node; without them no update can be made.
   and `platform.admin`. Nothing makes one yet.
 - Update `torngat` with the controllers: the command that an earlier one prints to follow a delete asks the old address.
 
+## The metadata service reads a file for each instance
+
+What a node's metadata service gives the guests (SSH keys, user data) is in `/run/torngat-meta` in a file for each
+instance, no longer all in `table.json`. The service does not hold it in memory any more, so many instances with
+large user data on one node do not stop it.
+
+There is nothing to do. When the platform extension is updated, the node writes the files, stops the metadata service of
+the version before and starts the new one. A guest that asks meanwhile gets no answer for some seconds, and an
+answer on its way is cut.
+
+**If you go back to an older version**, that version does not know these files and leaves them there, readable by root
+and the metadata service only, until the node restarts. To remove them without a restart, once the older version runs:
+
+```
+find /run/torngat-meta -type f ! -name table.json -delete
+```
+
 ## The customers' API runs in a program of its own (breaking)
 
 A controller has a fourth program, the customers' program: `torngatd tenant`, unit `torngat-controller-tenant.service`,

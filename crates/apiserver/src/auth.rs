@@ -522,7 +522,8 @@ async fn known(
                 log_let_through(&caller, route, &mut req).await;
             }
             req.extensions_mut().insert(caller.principal);
-            if held.is_none() {
+            req.extensions_mut().insert(gate.only);
+            let Some(held) = held else {
                 return Ok(next.run(req).await);
             };
             // The body is read in the request's place: a client that stops sending it, or has
@@ -1080,7 +1081,11 @@ impl On {
 
     fn scope(&self) -> torngat_iam::Scope<'_> {
         use torngat_iam::Scope as InPath;
-        let (Self::Node(of) | Self::PastAFreeze(of) | Self::Elsewhere(of)) = self;
+        let (Self::Node(of)
+        | Self::PastAFreeze(of)
+        | Self::Stop(of)
+        | Self::WithGuests(of)
+        | Self::Elsewhere(of)) = self;
         match of {
             Scope::Platform => InPath::Platform,
             Scope::Organization { org } => InPath::Organization { org: org.as_str() },

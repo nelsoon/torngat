@@ -939,7 +939,7 @@ impl Question<'_> {
         let root = root(self.facts, self.scope)?;
         let holding = self.catalogue.holding(self.permission, kind(self.scope));
         let is_admin_s = holding.iter().any(|r| r.as_str() == "admin");
-        let is_ours = is_somebody(self.who, root, &self.facts.chain);
+        let is_ours = is_somebody(self.who, root, self.facts);
         Ok(match is_admin_s && is_ours {
             true => Outcome::Allow { by: By::Emergency },
             false => self.deny(),
