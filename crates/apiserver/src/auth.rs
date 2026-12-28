@@ -576,7 +576,6 @@ fn makes_a_session(route: &routes::Route) -> bool {
 fn may_have_a_code(gate: &Gate, route: &routes::Route, req: &Request) -> bool {
     let web = gate.tokens.as_ref().and_then(SignIn::web);
     route.access == Access::Exchange
-        && req.extensions().get::<Listener>() == Some(&Listener::Browsers)
         && web.is_some_and(|web| web.is_sign_in(req.headers()))
         && !req.headers().contains_key(header::AUTHORIZATION)
 }

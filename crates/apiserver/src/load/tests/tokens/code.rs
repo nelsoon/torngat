@@ -24,10 +24,11 @@ const CANARY: &str = "canary-of-the-provider";
 
 type Then = Box<dyn FnOnce() -> futures_util::future::BoxFuture<'static, ()> + Send>;
 
-/// The controller's own operations, with `then` done once a secret was opened.
+/// The controller's own operations, with something done once right before a secret is opened, or after.
 struct Secrets {
     its: ProviderSecrets,
     opened: Mutex<usize>,
+    before: Mutex<Option<Then>>,
     then: Mutex<Option<Then>>,
 }
 
@@ -45,6 +46,10 @@ impl ProviderSecretOperations for Secrets {
     fn open_provider_secret(&self, at: ProviderAt) -> OpFuture<'_, Text> {
         Box::pin(async move {
             *self.opened.lock().unwrap() += 1;
+            let before = self.before.lock().unwrap().take();
+            if let Some(before) = before {
+                before().await;
+            }
             let opened = self.its.open_provider_secret(at).await;
             let then = self.then.lock().unwrap().take();
             if let Some(then) = then {
@@ -106,6 +111,7 @@ impl WithCodes {
         let secrets = Arc::new(Secrets {
             its: ProviderSecrets::new(s.e.store.clone(), key),
             opened: Mutex::default(),
+            before: Mutex::default(),
             then: Mutex::default(),
         });
         let seam = s.e.st.seam.clone();
@@ -181,6 +187,20 @@ impl WithCodes {
     }
 }
 
+/// What changes the provider's record so, when it is run.
+fn changes(store: Store, change: impl FnOnce(&mut Value) + Send + 'static) -> Then {
+    Box::new(move || {
+        Box::pin(async move {
+            let stored = store.get(&at(IDP_KEY)).await.unwrap().unwrap();
+            let mut record: Value = serde_json::from_slice(&stored.value).unwrap();
+            change(&mut record);
+            let value = record.to_string().into_bytes();
+            let put = store.put(at(IDP_KEY), value, Precondition::None);
+            put.await.unwrap();
+        })
+    })
+}
+
 /// Long enough for the providers to be read again.
 async fn later() {
     tokio::time::sleep(crate::tokens::KEPT).await;
@@ -198,7 +218,7 @@ async fn a_person_signs_in_with_a_code_and_the_client_s_secret() {
     let w = WithCodes::new().await;
     assert_eq!(w.listed().await["server_finishes"], json!(true));
     let mut req = with_code("acme", sent("idp"));
-    for name in ["host", "referer", "x-forwarded-host"] {
+    for name in [header::HOST, header::REFERER, header::FORWARDED] {
         req.headers_mut()
             .insert(name, HeaderValue::from_static("evil.example"));
     }
@@ -366,8 +386,14 @@ async fn no_such_provider_is_one_answer_and_costs_no_request() {
     w.give(CLIENT_SECRET).await;
     later().await;
     assert_eq!(w.code().await.0, 201);
-    // Taken away within the second that the list is kept: the controller has it no more.
-    w.take_away().await;
+    // Taken away once it was known to be there: the controller has it no more.
+    let store = w.s.e.store.clone();
+    *w.secrets.before.lock().unwrap() = Some(Box::new(move || {
+        Box::pin(async move {
+            let key = at(&WithCodes::secret_key());
+            store.delete(key, Precondition::None).await.unwrap();
+        })
+    }));
     assert_eq!(w.code().await.0, 401);
     assert_eq!((w.asked(), w.opened()), (1, 2));
     w.s.end().await;
@@ -413,20 +439,12 @@ async fn the_secret_goes_by_the_record_that_it_was_opened_for() {
     assert_eq!(w.code().await.0, 201);
     let other = Double::start().await;
     let (store, ca) = (w.s.e.store.clone(), other.ca().to_owned());
-    let then: Then = Box::new(move || {
-        Box::pin(async move {
-            let stored = store.get(&at(IDP_KEY)).await.unwrap().unwrap();
-            let mut record: Value = serde_json::from_slice(&stored.value).unwrap();
-            record["spec"]["ca"] = json!(ca);
-            record["spec"]["audiences"] = json!(["torngat", "torngat-web"]);
-            record["spec"]["web_client_id"] = json!("torngat-web");
-            record["status"]["keys_generation"] = json!(9);
-            let value = record.to_string().into_bytes();
-            let put = store.put(at(IDP_KEY), value, Precondition::None);
-            put.await.unwrap();
-        })
-    });
-    *w.secrets.then.lock().unwrap() = Some(then);
+    *w.secrets.then.lock().unwrap() = Some(changes(store, move |record| {
+        record["spec"]["ca"] = json!(ca);
+        record["spec"]["audiences"] = json!(["torngat", "torngat-web"]);
+        record["spec"]["web_client_id"] = json!("torngat-web");
+        record["status"]["keys_generation"] = json!(9);
+    }));
     // The provider of then is asked, as the client of then, and gives a token. The session rests on the
     // record of now, whose keys nobody has.
     let told = w.code().await;
@@ -445,8 +463,8 @@ async fn the_secret_goes_by_the_record_that_it_was_opened_for() {
     w.give("another-one").await;
     later().await;
     assert_eq!(w.code().await.0, 201);
-    w.s.change(|r| r["spec"]["scopes"] = json!(["profile"]))
-        .await;
+    let scopes = |r: &mut Value| r["spec"]["scopes"] = json!(["profile"]);
+    *w.secrets.before.lock().unwrap() = Some(changes(w.s.e.store.clone(), scopes));
     let before = (w.asked(), w.opened());
     assert_eq!(w.code().await.0, 201);
     assert_eq!((w.asked(), w.opened()), (before.0 + 1, before.1 + 2));
@@ -531,7 +549,8 @@ async fn code_sign_ins_have_places_of_their_own() {
     let wait = Mutex::new(wait);
     let good = w.s.web_token("eve", json!({"nonce": PAGE_NONCE}));
     w.answers(move || {
-        let _ = wait.lock().unwrap().recv();
+        // What else this thread has to do goes to another one.
+        let _ = tokio::task::block_in_place(|| wait.lock().unwrap().recv());
         gives(&good)
     });
     let before = w.s.exact().await;
@@ -554,13 +573,17 @@ async fn code_sign_ins_have_places_of_their_own() {
     assert_eq!(w.asked(), 3);
     drop(go);
     let all_made = async {
-        while w.s.exact().await < before + 3 {
+        while w.s.rows().await.len() < before + 3 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // The places are free again.
+        while w.code().await.0 != 201 {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     };
     let made = tokio::time::timeout(Duration::from_secs(20), all_made);
     made.await.unwrap();
-    assert_eq!(w.code().await.0, 201, "the places are free again");
+    assert_eq!(w.s.exact().await, before + 4);
     w.s.e.store.shutdown().await.unwrap();
 
     let places = Exchanges::default().codes;

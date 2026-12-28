@@ -25,7 +25,7 @@ impl SignedIn {
     }
 
     /// The sessions stored for `acme`, by key.
-    async fn rows(&self) -> Vec<(Key, Versioned)> {
+    pub(super) async fn rows(&self) -> Vec<(Key, Versioned)> {
         let all = Prefix::new("iam", ["orgs", "acme", "sessions"]).unwrap();
         let (rows, _) = self.e.store.read_prefixes(&[all]).await.unwrap();
         rows
