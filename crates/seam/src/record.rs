@@ -12,14 +12,28 @@ use serde::Serialize;
 use serde::de::{DeserializeOwned, Error as _};
 use torngat_api::compute::Instance;
 use torngat_api::identity::IdentityProvider;
-use torngat_api::image::Image;
+use torngat_api::image::{Image, ImagePhase, ImageStatus};
 use torngat_api::network::{HostNetwork, Network, NetworkStatus, ProviderNetwork};
 use torngat_api::node::Node;
+use torngat_api::operation::OperationError;
 use torngat_api::settings::ImageSettings;
 use torngat_api::storage::{StoragePool, Volume, VolumeType};
 use torngat_api::{Name, Object, ObjectMeta, Scope};
 use torngat_store::{Key, KeyError};
 use uuid::Uuid;
+
+/// How the create of the image with this status ended, if it did: with no error once it is ready. For
+/// the leader, which ends the create's operation, and for a delete that comes before its pass.
+pub fn image_create_ended(status: &ImageStatus) -> Option<Option<OperationError>> {
+    match status.phase {
+        ImagePhase::Ready => Some(None),
+        ImagePhase::Failed => Some(Some(OperationError {
+            code: "INTERNAL".into(),
+            message: (status.message.clone()).unwrap_or_else(|| "the import failed".into()),
+        })),
+        _ => None,
+    }
+}
 
 /// `compute/<scope>/instances/<name>`.
 pub fn instance_key(scope: &Scope, name: &Name) -> Result<Key, KeyError> {

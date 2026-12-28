@@ -114,7 +114,7 @@ impl With<'_> {
     /// Whether the operation `id`, on this very object, is recorded in the same transaction.
     fn records(&self, id: Uuid) -> bool {
         let at = crate::operation_key(self.scope, id).ok();
-        // The path of an instance or a volume is its key without the keyspace.
+        // The path of an instance, a volume or an image is its key without the keyspace.
         let path = self.key.as_str().split_once('/').map(|(_, path)| path);
         let mut operations = self.beside.operations.iter();
         operations.any(|(key, o)| Some(*key) == at.as_ref() && Some(o.target.as_str()) == path)
@@ -195,10 +195,16 @@ impl Status for ImageStatus {
         self.node.is_some()
     }
 
-    /// The phase of a mark; and the end of an upload, of an image that waits for one: a downloaded one
+    /// The phase of a mark; the operation of its create, then that of its delete, also later where a marked
+    /// one has none; and the end of an upload, of an image that waits for one: a downloaded one
     /// was checked against its checksum at the size its node read. Another request may have written the
     /// end meanwhile: its size is then what is stored.
     fn take(&mut self, new: &Self, spec: &Self::Spec, with: &With<'_>) {
+        let its_own = new.pending_operation.is_some_and(|id| with.records(id));
+        let lacks = with.marked && self.pending_operation.is_none();
+        if (with.makes || with.marks || lacks) && its_own {
+            self.pending_operation = new.pending_operation;
+        }
         if with.marks {
             if new.phase == ImagePhase::Deleting {
                 self.phase = new.phase;

@@ -26,14 +26,14 @@ use torngat_api::storage::{
     GIB, MAX_VOLUME_GIB, StoragePool, Volume, VolumeOwner, VolumePhase, VolumeSpec, VolumeType,
 };
 use torngat_api::{Name, Scope};
-use torngat_store::{Kv, Precondition, StoreError};
+use torngat_store::{Condition, Kv, Operation, StoreError, Transaction};
 use uuid::Uuid;
 
 use crate::disks::{changed, create_volume, delete_volume, new_volume};
 use crate::one_uid::Unused;
 use crate::scheduler::{ScheduleError, list_all};
 use crate::storage::{PlaceError, all, get, modify, place_volume, rounded, unreadable, usable};
-use crate::{Sched, keys};
+use crate::{Sched, keys, ops};
 
 /// An import that does not move on for this long fails: its node is gone, or it has no room.
 pub const PROGRESS_DEADLINE: Duration = Duration::from_secs(15 * 60);
@@ -248,10 +248,22 @@ async fn step(
             count += delete_volume(kv, v).await?;
         }
         if !left {
+            // Its delete's operation is done in the same write: never while something of it is left.
+            let done = match image.status.pending_operation {
+                Some(id) => ops::finish(kv, ops::Of::image(image), id).await?,
+                None => None,
+            };
+            let (mut conditions, mut writes): (Vec<_>, Vec<_>) = done.into_iter().unzip();
             let key = keys::image(scope, &image.metadata.name)?;
-            match kv.delete(key, Precondition::Revision(revision)).await {
+            conditions.push(Condition::Revision {
+                key: key.clone(),
+                revision,
+            });
+            writes.push(Operation::Delete { key });
+            match kv.transact(Transaction::new(conditions, writes)).await {
                 Ok(_) => count += 1,
-                Err(StoreError::PreconditionFailed { .. }) => {}
+                // It or its operation changed since: the next pass looks again.
+                Err(StoreError::ConditionFailed { .. }) => {}
                 Err(e) => return Err(e.into()),
             }
         }
@@ -386,14 +398,33 @@ async fn step(
                 done.push(own(&target));
             }
             let mut count = 0;
+            // One failure holds the other back in no pass.
+            let ended = end_create(kv, image, revision).await;
             for v in done.into_iter().flatten() {
                 count += delete_volume(kv, v).await?;
             }
-            Ok(count)
+            Ok(count + usize::from(ended?))
         }
         // Set with the delete time, handled above.
         ImagePhase::Deleting => Ok(0),
     }
+}
+
+/// Ends the operation of the create of `image`, read at `revision`, which is ready or failed, and clears
+/// its link, in one write ([`ops::complete_of`]). Whether it did: not when there is none any more.
+async fn end_create(kv: &impl Kv, image: &Image, revision: u64) -> Result<bool, ScheduleError> {
+    let Some(id) = image.status.pending_operation else {
+        return Ok(false);
+    };
+    let Some(error) = torngat_seam::record::image_create_ended(&image.status) else {
+        return Ok(false);
+    };
+    let mut cleared = image.clone();
+    cleared.status.pending_operation = None;
+    cleared.metadata.etag = None;
+    let key = keys::image(&image.metadata.scope, &image.metadata.name)?;
+    let cleared = (key, revision, serde_json::to_vec(&cleared)?);
+    ops::complete_of(kv, cleared, ops::Of::image(image), id, error).await
 }
 
 /// Gives a pending image its node `node`, read as `read`, in one write on the condition that the
@@ -760,6 +791,7 @@ mod tests {
     use super::*;
     use crate::Controller;
     use serde_json::json;
+    use torngat_store::Precondition;
 
     fn obj<T: serde::de::DeserializeOwned>(
         name: &str,
@@ -1199,6 +1231,56 @@ mod tests {
         assert_eq!(images_once(ctl.sched()).await.unwrap(), 2);
         assert_eq!(owners(&store).await, both(image.metadata.uid));
         store.shutdown().await.unwrap();
+    }
+
+    /// A write between the pass's read of an image and its end costs one pass (#555). A first delete that
+    /// gives a marked image its operation: the image is not removed with that left open. A delete of an
+    /// image that just became ready: its create is not said to be done over it, nor its link taken away.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_image_s_operation_is_ended_only_on_the_image_as_read() {
+        use torngat_api::operation::{Operation, OperationVerb};
+        for marked in [true, false] {
+            let (_dir, store, ctl, mut image) = importing().await;
+            let (created, id) = (Uuid::now_v7(), Uuid::now_v7());
+            let put_open = async |id: Uuid, verb| {
+                let target = "platform/images/m".to_owned();
+                let op = Operation::of_platform(id, verb, target, now());
+                let at = keys::operation(&Scope::Platform, id).unwrap();
+                let value = serde_json::to_vec(&op).unwrap();
+                store.put(at, value, Precondition::None).await.unwrap();
+            };
+            let done = async |id: Uuid| {
+                let at = keys::operation(&Scope::Platform, id).unwrap();
+                let read = store.get(&at).await.unwrap().unwrap();
+                serde_json::from_slice::<Operation>(&read.value)
+                    .unwrap()
+                    .done
+            };
+            put_open(created, OperationVerb::Create).await;
+            put_open(id, OperationVerb::Delete).await;
+            if marked {
+                image.status.phase = ImagePhase::Deleting;
+                image.metadata.delete_time = Some(now());
+            } else {
+                image.status.phase = ImagePhase::Ready;
+                image.status.pending_operation = Some(created);
+            }
+            let read = put_image(&store, &image).await;
+            let mut linked = image.clone();
+            linked.status.phase = ImagePhase::Deleting;
+            linked.metadata.delete_time.get_or_insert(now());
+            linked.status.pending_operation = Some(id);
+            let written = put_image(&store, &linked).await;
+
+            assert_eq!(step_as_read(&ctl, &image, read).await, 0, "{marked}");
+            let stored = store.get(&image_key(&image)).await.unwrap().unwrap();
+            assert_eq!(stored.revision, written, "{marked}");
+            assert!(!done(id).await && !done(created).await, "{marked}");
+            images_once(ctl.sched()).await.unwrap();
+            assert!(store.get(&image_key(&image)).await.unwrap().is_none());
+            assert!(done(id).await && !done(created).await, "{marked}");
+            store.shutdown().await.unwrap();
+        }
     }
 
     /// #145: volumes of the names of the image's two, made between the pass's read and its writes,

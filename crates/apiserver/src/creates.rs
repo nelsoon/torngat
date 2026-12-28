@@ -316,13 +316,13 @@ pub(crate) mod tests {
     #![allow(clippy::unwrap_used, clippy::panic)]
     use serde_json::json;
     use torngat_api::Name;
-    use torngat_api::image::ImageSpec;
     use torngat_api::network::{Network, NetworkSpec};
     use torngat_api::storage::VolumeSpec;
     use torngat_store::{MAX_CONDITIONS, MAX_OPERATIONS, Precondition, Prefix, Store};
 
     use super::*;
-    use crate::handlers::RequestRecord;
+    use crate::handlers::{Asked, RequestRecord};
+    use crate::images::ImageRequest;
     use crate::storage::VolumeRequest;
     use crate::tenancy::race_tests::{Meanwhile, change_state};
     use crate::tenancy::resolve;
@@ -395,6 +395,38 @@ pub(crate) mod tests {
             r#""labels":{},"uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b","created":null,"#,
             r#""project_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6c"}"#
         ));
+
+        // An image's: of its URL the SHA-256, or nothing for one that is uploaded.
+        let sum = "0".repeat(64);
+        let text = |url: &str, description: &str| {
+            format!(
+                concat!(
+                    r#"{{"v":1,"target":"orgs/acme/projects/web/images/debian","#,
+                    r#""operation":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b","#,
+                    r#""spec":{{"source":{{"checksum":{{"sha256":"{}"}}}},"volume_type":"fast"{}}},"#,
+                    r#""labels":{{"env":"dev"}},{}"#,
+                    r#""project_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6c"}}"#
+                ),
+                sum, description, url
+            )
+        };
+        let hashed =
+            r#""url_sha256":"4b57d38a1962d5b7c97f7e2c9be6ea2d0e73e1aac7491fcff7e477321e3d5c6e","#;
+        let url = "https://cloud.example/a.raw?signature=x";
+        for (kept, url) in [(hashed, json!(url)), ("", Value::Null)] {
+            let image: ImageRequest = read_and_written(&text(kept, r#","description":"""#));
+            let source = json!({"url": url, "checksum": {"sha256": sum}});
+            let spec = json!({"source": source, "volume_type": "fast"});
+            let input = json!({"spec": spec, "labels": {"env": "dev"}});
+            let input = serde_json::from_value(input).unwrap();
+            let target = "orgs/acme/projects/web/images/debian".to_owned();
+            let again = ImageRequest::new(target, Uuid::now_v7(), &input);
+            assert!(image.asks_as(&again));
+            // One written before a field that has a default asks for the same.
+            let older = text(kept, "");
+            let older = Record::<ImageRequest>::decode(older.as_bytes());
+            assert!(older.unwrap().unwrap().made.asks_as(&again));
+        }
     }
 
     /// A record of another version or shape is an error; one from before the versions is of no
@@ -489,16 +521,11 @@ pub(crate) mod tests {
                     )
                     .await?
                     .map(drop),
-                "image" => crate::images::IMAGES
-                    .create_in::<ImageSpec, torngat_api::image::ImageStatus>(
-                        st,
-                        &within,
-                        (n, new.uid()),
-                        input(json!({"source": {"checksum": sum}, "volume_type": "fast"})),
-                        None,
-                    )
-                    .await?
-                    .map(drop),
+                "image" => {
+                    let spec = json!({"source": {"checksum": sum}, "volume_type": "fast"});
+                    let made = crate::images::create(st.clone(), within, n, input(spec), Some(id));
+                    return made.await.map(drop);
+                }
                 "network" => crate::networks::NETWORKS
                     .create_in::<NetworkSpec, torngat_api::network::NetworkStatus>(
                         st,
@@ -576,7 +603,7 @@ pub(crate) mod tests {
     async fn a_create_that_lost_to_a_refused_delete_is_retried() {
         for (kind, answer, stored) in Env::after(Meanwhile::PutBack).await {
             let keys = match kind {
-                "instance" => 3,
+                "instance" | "image" => 3,
                 "volume by id" => 2,
                 _ => 1,
             };

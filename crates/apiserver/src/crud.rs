@@ -9,6 +9,7 @@ use axum::extract::rejection::QueryRejection;
 use serde::de::{DeserializeOwned, Error as _};
 use serde::{Deserialize, Deserializer, Serialize};
 use torngat_api::meta::Cell;
+use torngat_api::operation::{OperationError, OperationVerb};
 use torngat_api::{Etag, Name, Object, ObjectMeta, Scope};
 use torngat_store::{
     Condition, Key, Operation, Precondition, Prefix, StoreError, Transaction, Versioned,
@@ -20,14 +21,14 @@ use crate::auth::proof::one_failed;
 use crate::constraints::{Asks, held};
 use crate::creates::{Claim, NotMade, create_in, make, with_new_uid};
 use crate::handlers::{
-    DeleteQuery, ListQuery, ListResponse, decode, in_own_task, list, now, query, resource_path,
-    store_key,
+    DeleteQuery, ListQuery, ListResponse, cancelled, decode, delete_op, end_create, in_own_task,
+    list, new_operation, now, op_key, query, resource_path, store_key,
 };
 pub(crate) use crate::merge::Input;
 use crate::merge::Update;
 use crate::pages::Found;
 use crate::revision::{check_etag, etag};
-use crate::tenancy::Resolved;
+use crate::tenancy::{Resolved, uid_now};
 use crate::{ApiError, AppState};
 
 pub(crate) const CAS_RETRIES: usize = 10;
@@ -156,6 +157,33 @@ pub(crate) struct Kind {
     pub(crate) segment: &'static str,
     /// Segment in resource paths.
     pub(crate) path: &'static str,
+}
+
+/// What the delete's operation of what [`Followed::stays`] says while it waits: not on which node.
+const WAITS_FOR_STORAGE: &str = "waiting for its storage to be freed";
+
+/// The status of a kind whose delete answers an operation ([`Kind::delete_followed`]).
+pub(crate) trait Followed: Serialize + DeserializeOwned + Default {
+    type Spec: Serialize + DeserializeOwned;
+    /// What it is, in what the operation of its create says when that is cancelled.
+    const WHAT: &'static str;
+
+    /// The operation that it names.
+    fn link(&self) -> Option<Uuid>;
+    /// Whether something of it is, or may be, on a node, so that the controller removes it.
+    fn stays(&self) -> bool;
+    /// How its create ended, if it did and its operation may still be open.
+    fn create_ended(&self) -> Option<Option<OperationError>> {
+        None
+    }
+    /// Marks it as being deleted by the operation `id`.
+    fn mark(&mut self, id: Uuid);
+    /// Whether its delete is refused; `goes_on` when it is being deleted already.
+    async fn refuses(
+        st: &AppState,
+        of: &Object<Self::Spec, Self>,
+        goes_on: bool,
+    ) -> Result<(), ApiError>;
 }
 
 impl Kind {
@@ -304,10 +332,29 @@ impl Kind {
                 .map(|(obj, _)| Json(obj))
                 .map_err(|_| ApiError::AlreadyExists(full_name));
         }
+        self.create_on_platform(st, by, (n, uid), input, (So::default(), None), between)
+            .await
+    }
+
+    /// Makes the object `n` of the platform with this status, and records its `operation` in the same
+    /// write if it has one.
+    pub(crate) async fn create_on_platform<S, So>(
+        &self,
+        st: &AppState,
+        by: &Authorized,
+        (n, uid): (Name, Uuid),
+        input: Input<S>,
+        (status, operation): (So, Option<Operation>),
+        between: impl AsyncFn(),
+    ) -> Result<Json<Object<S, So>>, ApiError>
+    where
+        S: Serialize + Asks,
+        So: Serialize,
+    {
         let scope = Scope::Platform;
         let full_name = self.full_name(&scope, &n);
         let key = self.key(&scope, &n)?;
-        let mut obj = new_object((scope, n, uid), input, So::default())?;
+        let mut obj = new_object((scope, n, uid), input, status)?;
         let object = (key, serde_json::to_vec(&obj)?);
         let between = &between;
         let write = |conditions, writes| async move {
@@ -315,7 +362,7 @@ impl Kind {
             Ok(by.transact(Transaction::new(conditions, writes)).await)
         };
         let asked = (&Scope::Platform, &obj);
-        let made = make(st, object, None, None, asked, write).await?;
+        let made = make(st, object, operation, None, asked, write).await?;
         let rev = made.map_err(|_| ApiError::AlreadyExists(full_name))?;
         obj.metadata.etag = Some(etag(st.cluster, rev));
         Ok(Json(obj))
@@ -502,31 +549,105 @@ impl Kind {
         Ok(())
     }
 
-    /// The write of a delete and of its operation, which `recorded` records, in one, unless the object
-    /// changed since `revision`: `marked` in its place, or none for its removal.
-    pub(crate) async fn delete_recorded<S: Serialize, So: Serialize>(
+    /// Deletes a volume or an image in two steps, like an instance. One that may have something on a node
+    /// ([`Followed::stays`]) is marked and stays until that is freed; the controller then removes it.
+    /// Another is removed at once. The answer is the delete's operation; a second delete answers the same
+    /// one, whatever etag it has. One that the platform marked by itself has none: the first delete that
+    /// is asked for makes it.
+    ///
+    /// The object is the one of its [`Kind`], at the key that [`Kind::key`] makes of `scope` and `n`; no
+    /// key is taken from what a record says.
+    ///
+    /// The object's change, its operation and the end of a create still in flight are one write, on the
+    /// condition that the object (and that create's operation) is as read. `between` is run in each
+    /// attempt after its reads and before the write (a test's seam for what changes there).
+    pub(crate) async fn delete_followed<So: Followed>(
         &self,
+        st: &AppState,
         by: &Authorized,
         (scope, n): (&Scope, &Name),
-        revision: u64,
-        marked: Option<&Object<S, So>>,
-        recorded: Operation,
-    ) -> Result<(), ApiError> {
+        sent: Option<Etag>,
+        mut between: impl AsyncFnMut(),
+    ) -> Result<torngat_api::Operation, ApiError> {
         let key = self.key(scope, n)?;
-        let as_read = Condition::Revision {
-            key: key.clone(),
-            revision,
-        };
-        let change = match marked {
-            Some(object) => Operation::Put {
-                key,
-                value: serde_json::to_vec(object)?,
-            },
-            None => Operation::Delete { key },
-        };
-        let txn = Transaction::new(vec![as_read], vec![change, recorded]);
-        by.transact(txn).await.map_err(one_failed)?;
-        Ok(())
+        let target = self.full_name(scope, n);
+        let mut attempts = CAS_RETRIES;
+        let mut asked = None;
+        loop {
+            attempts -= 1;
+            let cur = self.find(st, scope, n).await?;
+            let revision = cur.revision;
+            let etag = check_etag(st.cluster, sent.as_ref(), &cur);
+            let mut o: Object<So::Spec, So> = decode(st, cur)?;
+            // Deleted and made again under its name since the first read: not the one asked for.
+            if *asked.get_or_insert(o.metadata.uid) != o.metadata.uid {
+                return Err(ApiError::NotFound(target));
+            }
+            let marked = o.metadata.delete_time.is_some();
+            if marked && let Some(id) = o.status.link() {
+                return delete_op(st, scope, id, target).await;
+            }
+            let stays = o.status.stays();
+            // A deletion that goes on is followed, whatever else is asked of a delete. A mark where
+            // nothing stays is not expected, and nothing goes on there: this delete removes it, as an
+            // unmarked one.
+            let goes_on = marked && stays;
+            if !goes_on {
+                etag?;
+            }
+            So::refuses(st, &o, goes_on).await?;
+            let now = now();
+            // Read after the object, which is written on its revision: a project is deleted only once it
+            // is empty, so this is the uid of the project the object is in.
+            let project = match scope {
+                Scope::Platform => None,
+                _ => uid_now(st, scope).await?,
+            };
+            let (id, verb) = (Uuid::now_v7(), OperationVerb::Delete);
+            let mut op = new_operation(scope, project, id, verb, &target, now);
+            // The end of a create whose operation is open still.
+            let created = match o.status.link() {
+                Some(id) => {
+                    let ended = o.status.create_ended();
+                    let error = ended.unwrap_or_else(|| Some(cancelled(So::WHAT)));
+                    end_create(st, scope, project, id, (error, &target), now).await?
+                }
+                None => None,
+            };
+            let (mut conditions, mut writes): (Vec<_>, Vec<_>) = created.into_iter().unzip();
+            conditions.push(Condition::Revision {
+                key: key.clone(),
+                revision,
+            });
+            if stays {
+                op.message = Some(WAITS_FOR_STORAGE.to_owned());
+                o.metadata.delete_time.get_or_insert(now);
+                o.metadata.etag = None;
+                o.status.mark(id);
+                writes.push(Operation::Put {
+                    key: key.clone(),
+                    value: serde_json::to_vec(&o)?,
+                });
+            } else {
+                op = op.ended(None, now);
+                writes.push(Operation::Delete { key: key.clone() });
+            }
+            writes.push(Operation::Put {
+                key: op_key(scope, id)?,
+                value: serde_json::to_vec(&op)?,
+            });
+            between().await;
+            let written = by.transact(Transaction::new(conditions, writes)).await;
+            match written.map_err(|e| one_failed(e).into()) {
+                Ok(_) => return Ok(op),
+                // It, or its create's operation, changed meanwhile (placed, reported on, marked, gone):
+                // read again.
+                Err(ApiError::Aborted(_)) if attempts > 0 && !by.refused() => {
+                    retry_wait(CAS_RETRIES - attempts).await;
+                }
+                Err(e) => return Err(e),
+            }
+        }
     }
 
     /// Deletes the object unless it changed since `revision`.

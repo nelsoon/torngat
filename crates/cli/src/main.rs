@@ -668,6 +668,7 @@ async fn run_plain(cli: &Cli, body: Option<zeroize::Zeroizing<Vec<u8>>>) -> Resu
         Command::Image(ImageArgs { platform, cmd }) => {
             let kind = if *platform { &PLATFORM_IMAGE } else { &IMAGE };
             match cmd {
+                ImageCmd::Crud(Crud::Delete(a)) => delete(c, cli, (kind, "image"), &a.name).await,
                 ImageCmd::Crud(k) => crud(c, kind, cli, k).await,
                 ImageCmd::Import(a) => create(c, kind, cli, &a.name, image_body(a)?).await,
             }

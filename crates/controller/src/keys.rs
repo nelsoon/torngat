@@ -55,13 +55,18 @@ pub fn after_operations_beside(operation: &Key) -> Result<Key, KeyError> {
     Key::try_from(format!("{}/{last}", beside.map_or("", |(all, _)| all)))
 }
 
-/// The record of the request id `request` of an instance's create in the project of the operation at
-/// the key `operation`, which the API server writes (`RequestId` in `crates/apiserver/src/creates.rs`).
-pub fn request_of(operation: &Key, request: Uuid) -> Result<Key, KeyError> {
+/// The record of the request id `request` of a create of `target` in the project of the operation at the
+/// key `operation`, which the API server writes (`RequestId` in `crates/apiserver/src/creates.rs`): an
+/// image's in a family of its own, else an instance's.
+pub fn request_of(operation: &Key, target: &str, request: Uuid) -> Result<Key, KeyError> {
+    let family = match target.rsplit('/').nth(1) {
+        Some("images") => "imagerequests",
+        _ => "requests",
+    };
     let id = request.hyphenated().to_string();
     let mut segs: Vec<&str> = operation.as_str().split('/').skip(1).collect();
-    if let [family, .., last] = &mut segs[..] {
-        (*family, *last) = ("requests", &id);
+    if let [of, .., last] = &mut segs[..] {
+        (*of, *last) = (family, &id);
     }
     Key::new("ops", segs)
 }

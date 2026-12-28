@@ -365,7 +365,7 @@ fn every_create_and_resize_is_checked() {
         "constraints.rs held: judged",
         "creates.rs create_in: make",
         "creates.rs make: held",
-        "crud.rs create_then: make",
+        "crud.rs create_on_platform: make",
         "crud.rs put_held: held",
         "crud.rs update: put_held",
         "crud.rs update: update_object",
@@ -383,7 +383,7 @@ fn every_create_and_resize_is_checked() {
         "auth/proof.rs transact: .transact",
         "auth/proof.rs write_one: .transact",
         "creates.rs create_in: transact_within",
-        "crud.rs create_then: .transact",
+        "crud.rs create_on_platform: .transact",
         "crud.rs put_held: .transact",
         "tenancy.rs put_within: transact_within",
         "tenancy.rs transact_within: .transact",
@@ -391,7 +391,7 @@ fn every_create_and_resize_is_checked() {
         // Of what is in a project: a mark or a removal by a delete, that an upload is whole, and when
         // the volume of a request id was made.
         "crud.rs delete_later: .put",
-        "crud.rs delete_recorded: .transact",
+        "crud.rs delete_followed: .transact",
         "handlers.rs delete_then: .transact",
         "images.rs finish: .put",
         "storage.rs create_or_find: .put",

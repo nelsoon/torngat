@@ -50,6 +50,26 @@ node; without them no update can be made.
   ([how](cli.md#operations)). `torngat instance delete` prints the command that waits.
 - Update `torngat` with the controllers: the command that an earlier one prints to follow a delete asks the old address.
 
+## The create and the delete of an image answer an operation (breaking)
+
+- `POST` and `DELETE` of an image, of a project and of the platform (`/v1/platform/images`), answer an operation. The
+  create answered the image before, and the delete `{}`. A script that reads the image from the create's answer has to read
+  it with a `GET` of the image.
+- The create's operation is done once the image is ready, or ends with the error `INTERNAL` and the image's message when
+  the import fails. The delete's is done once the image and its storage are gone. Deleting an image whose import is not over
+  ends its create's operation `CANCELLED`.
+- The operations of the platform's images are read at `/v1/platform/operations/{id}`.
+- The create of a project's image takes a `request_id`, as that of an instance does. The platform's takes none: a create
+  sent again answers `409 ALREADY_EXISTS`.
+- An image shows the operation that goes on as `status.pending_operation`.
+- A delete sent again while the image is being deleted answers the same operation, whatever `etag` it has. It was refused before
+  when the etag was old.
+- `torngat image import` prints the operation in place of the image, and `torngat image delete` what happened and the command
+  that waits.
+- Update all controllers together. One of the version before does not know the field: an image that it writes meanwhile loses
+  its operation, which then stays open. If it leads and removes an image that is being deleted, the operation of that delete
+  stays open for good. Look at the image itself then: `404` says that it is gone.
+
 ## The delete of a volume answers an operation (breaking)
 
 - `DELETE .../volumes/{volume}` answers an operation, as that of an instance does, and no longer `{}`. It is done once the

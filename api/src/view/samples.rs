@@ -161,6 +161,7 @@ pub const IMAGE_SHOWN: &[&str] = &[
     "status.download_bytes",
     "status.format",
     "status.message",
+    "status.pending_operation",
     "status.phase",
     "status.progress_time",
     "status.size_bytes",
@@ -563,6 +564,7 @@ pub const CATALOG_IMAGE_HIDDEN: &[&str] = &[
     "status.message",
     "status.node",
     "status.node_uid",
+    "status.pending_operation",
     "status.phase",
     "status.progress_time",
     "status.uploaded",
@@ -855,6 +857,7 @@ pub fn image() -> Image {
             message: Some("downloading".to_owned()),
             uploaded: true,
             progress_time: Some(time(3)),
+            pending_operation: Some(Uuid::from_u128(5)),
         },
     }
 }

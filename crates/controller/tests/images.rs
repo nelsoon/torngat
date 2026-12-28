@@ -14,6 +14,7 @@ use tonic::Code;
 use tonic::transport::Channel;
 use torngat_api::Scope;
 use torngat_api::image::{Image, ImageFormat, ImagePhase};
+use torngat_api::operation::{Operation, OperationVerb};
 use torngat_api::storage::{StoragePool, Volume, VolumeOwner, VolumePhase};
 use torngat_controller::keys;
 use torngat_proto::v1::control_client::ControlClient;
@@ -413,6 +414,149 @@ async fn volumes_of_gone_images_are_deleted() {
             == Some("waiting for a live node with room in its volume type")
     })
     .await;
+}
+
+/// The operation of an image's create ends in the write that clears its link, once the image is ready,
+/// or failed, with an error then; that of its delete ends in the write that removes the image, and not
+/// while a volume of it is there. Also where its record is lost; and one that does not decode holds back
+/// neither the clean-up of its image nor another image.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_image_s_operations_end_with_what_they_wait_for() {
+    let e = common::env_with(Vec::new(), false, false).await;
+    let project = Scope::Project {
+        org: n("acme"),
+        project: n("web"),
+    };
+    let stored = async |at: &Key| -> Option<Operation> { read(&e, at.clone()).await };
+    let pass = async || {
+        let passed = torngat_controller::images_once(e.ctl.sched()).await;
+        passed.unwrap();
+    };
+    for scope in [Scope::Platform, project] {
+        for phase in [ImagePhase::Ready, ImagePhase::Failed] {
+            for record in ["open", "lost", "damaged"] {
+                let what = format!("{scope:?} {phase:?} {record}");
+                // Another one, whose create ends whatever becomes of the first.
+                let mut other = image(&e, &scope, "zz-other").await;
+                let mut img = image(&e, &scope, "debian").await;
+                let (id, other_id) = (Uuid::now_v7(), Uuid::now_v7());
+                let of = |img: &Image, id, verb| {
+                    let name = &img.metadata.name;
+                    let start = time::OffsetDateTime::UNIX_EPOCH;
+                    match &scope {
+                        Scope::Platform => {
+                            let target = format!("platform/images/{name}");
+                            Operation::of_platform(id, verb, target, start)
+                        }
+                        _ => {
+                            let target = format!("orgs/acme/projects/web/images/{name}");
+                            let uid = Uuid::now_v7();
+                            Operation::in_project(&scope, uid, id, verb, target, start)
+                        }
+                    }
+                };
+                let at = keys::operation(&scope, id).unwrap();
+                let other_at = keys::operation(&scope, other_id).unwrap();
+                let open = of(&img, id, OperationVerb::Create);
+                match record {
+                    "open" => put(&e.store, at.clone(), &open).await,
+                    "damaged" => put(&e.store, at.clone(), &json!({"id": 7})).await,
+                    _ => {}
+                }
+                let its = of(&other, other_id, OperationVerb::Create);
+                put(&e.store, other_at.clone(), &its).await;
+                let ikey = keys::image(&scope, &img.metadata.name).unwrap();
+                for (i, id) in [(&mut img, id), (&mut other, other_id)] {
+                    i.status.phase = phase;
+                    i.status.pending_operation = Some(id);
+                    if phase == ImagePhase::Failed {
+                        i.status.message = Some("the checksum does not match".into());
+                    }
+                    put(
+                        &e.store,
+                        keys::image(&scope, &i.metadata.name).unwrap(),
+                        &*i,
+                    )
+                    .await;
+                }
+                // The import's download, which goes once it is over.
+                let staging = object(
+                    "debian-staging",
+                    &scope,
+                    json!({"volume_type": "fast", "size_gib": 1}),
+                    json!({"owner": {"image": img.metadata.uid}}),
+                );
+                let skey = keys::volume(&scope, &n("debian-staging")).unwrap();
+                put(&e.store, skey.clone(), &staging).await;
+
+                pass().await;
+                let error = (phase == ImagePhase::Failed).then(|| {
+                    (
+                        "INTERNAL".to_owned(),
+                        "the checksum does not match".to_owned(),
+                    )
+                });
+                let ended = |op: Operation| {
+                    assert!(op.done, "{what}: {op:?}");
+                    assert_eq!(op.error.map(|e| (e.code, e.message)), error, "{what}");
+                };
+                ended(stored(&other_at).await.unwrap());
+                let now = image_now(&e, &other).await.unwrap();
+                assert_eq!(now.status.pending_operation, None, "{what}");
+                let now = image_now(&e, &img).await.unwrap();
+                assert_eq!(now.status.phase, phase, "{what}");
+                if record == "damaged" {
+                    assert_eq!(now.status.pending_operation, Some(id), "{what}");
+                } else {
+                    assert_eq!(now.status.pending_operation, None, "{what}");
+                    ended(stored(&at).await.unwrap());
+                }
+                assert!(read::<Volume>(&e, skey).await.is_none(), "{what}");
+
+                // Its delete.
+                let volume = object(
+                    "debian-image",
+                    &scope,
+                    json!({"volume_type": "fast", "size_gib": 1}),
+                    json!({"phase": "ready", "owner": {"image": img.metadata.uid},
+                           "pool": {"name": "data", "uid": Uuid::now_v7()}}),
+                );
+                let vkey = keys::volume(&scope, &n("debian-image")).unwrap();
+                put(&e.store, vkey.clone(), &volume).await;
+                let mut deleting = now;
+                let id = Uuid::now_v7();
+                deleting.metadata.delete_time = Some(time::OffsetDateTime::now_utc());
+                deleting.status.phase = ImagePhase::Deleting;
+                deleting.status.pending_operation = Some(id);
+                let at = keys::operation(&scope, id).unwrap();
+                let open = of(&img, id, OperationVerb::Delete);
+                match record {
+                    "open" => put(&e.store, at.clone(), &open).await,
+                    "damaged" => put(&e.store, at.clone(), &json!({"id": 7})).await,
+                    _ => {}
+                }
+                put(&e.store, ikey.clone(), &deleting).await;
+                let before = e.store.get(&at).await.unwrap();
+                for _ in 0..2 {
+                    pass().await;
+                    let left: Volume = read(&e, vkey.clone()).await.unwrap();
+                    assert_eq!(left.status.phase, VolumePhase::Deleting, "{what}");
+                    assert!(image_now(&e, &img).await.is_some(), "{what}");
+                    assert_eq!(e.store.get(&at).await.unwrap(), before, "{what}");
+                }
+                // As the removal of the volume leaves it, once its node freed the blocks.
+                e.store.delete(vkey, Precondition::None).await.unwrap();
+                let writes = e.store.op_counts().1;
+                pass().await;
+                assert_eq!(e.store.op_counts().1 - writes, 1, "{what}");
+                assert!(image_now(&e, &img).await.is_none(), "{what}");
+                let op = stored(&at).await.unwrap();
+                assert!(op.done && op.error.is_none(), "{what}: {op:?}");
+                assert_eq!(op.target, open.target, "{what}");
+            }
+        }
+    }
+    e.store.shutdown().await.unwrap();
 }
 
 /// Sets the placement fields of node `name`'s spec (#167), as an administrator's update does.

@@ -49,12 +49,12 @@ A request counts among those served at once until you have read its answer. If y
 too. Do not close your side of the connection before the answer has come: the rest of it is lost. What the request did
 stays done, so read the object before you send a change again.
 
-To repeat the create of an instance or a volume without reading first, give it `request_id={uuid}` in its query, a new
+To repeat the create of an instance, a volume or an image without reading first, give it `request_id={uuid}` in its query, a new
 UUID for each create, kept for its retries; ids are per project. No other create takes one: read the object before you
 send the create again, as a create goes on to its end, and may be made, although you closed the connection.
 A create sent again with the same `request_id`
-makes nothing twice: it answers what the first one made (for an instance, its operation, for at least 30 days after that
-ended: later the `request_id` counts as new, and makes a second instance if you deleted the first; for a volume, the
+makes nothing twice: it answers what the first one made (for an instance or an image, its operation, for at least 30 days after that
+ended: later the `request_id` counts as new, and makes a second one if you deleted the first; for a volume, the
 volume, or `404 NOT_FOUND` once it was deleted), makes it now if the first one made nothing, or answers `409 ALREADY_EXISTS` if the
 name was taken by another create, not by yours: then your create made nothing. `503 UNAVAILABLE` means that its outcome
 is not known: try again with the same `request_id`. With a `Retry-After` header it says that this try did nothing, but
@@ -157,8 +157,8 @@ A change is a `PATCH` that holds only what you change (a JSON merge patch, RFC 7
 
 ## Following an operation
 
-A create or a delete of an instance, and the delete of a volume, are answered with an operation, which says when the work is over. Its `name` is its
-address:
+A create or a delete of an instance or an image, and the delete of a volume, are answered with an operation, which says when
+the work is over. Its `name` is its address:
 
 ```sh
 torngat api GET /v1/orgs/acme/projects/web/operations/0192f0a0-0000-7000-8000-000000000001
@@ -445,6 +445,14 @@ POST /v1/orgs/acme/projects/web/images?image_id=debian-13
   characters, and the volumes `<image>-staging` (the download, while it is imported) and `<image>-image` must not exist:
   they are made for it.
 - Only `description` can change. To change anything else, delete the image and make it again.
+- The create answers with an operation, which [you can follow](#following-an-operation). It is done once the image is `ready`.
+  If the import fails, the operation ends with an error that says why, and the image stays, `failed`, until you delete it. An
+  image that you upload keeps the operation open until the upload is finished and the image imported.
+- `DELETE` answers with an operation too, done once the image and its storage are gone; an image that was not begun with is
+  gone at once. If the image was still being imported, the operation of its create ends `CANCELLED`. A second `DELETE`
+  meanwhile answers the same operation.
+- If the operator [froze](projects.md#when-the-operator-froze-it) your project or organization after you deleted an image, the
+  image still goes. An instance is different: it waits until the freeze is lifted.
 - `status.phase`: `pending`, `importing`, `ready`, `failed` (`status.message` says why) or `deleting`. `status.size_bytes` is
   the size of the disk it holds (for a raw image, its length rounded up to 512 bytes), and `status.format` what was found.
 - The image's volumes are listed with the project's volumes, with `status.owner.image`. They cannot be changed, deleted or

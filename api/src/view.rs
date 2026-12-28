@@ -615,6 +615,10 @@ pub struct ImageStatusView {
         with = "time::serde::rfc3339::option"
     )]
     pub progress_time: Option<OffsetDateTime>,
+    /// The operation of its create, until the image is ready or failed. While it is being deleted,
+    /// the operation that is done once it is removed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_operation: Option<Uuid>,
 }
 
 impl From<ImageStatus> for ImageStatusView {
@@ -629,6 +633,7 @@ impl From<ImageStatus> for ImageStatusView {
             message,
             uploaded,
             progress_time,
+            pending_operation,
         } = s;
         Self {
             phase,
@@ -638,6 +643,7 @@ impl From<ImageStatus> for ImageStatusView {
             message,
             uploaded,
             progress_time,
+            pending_operation,
         }
     }
 }

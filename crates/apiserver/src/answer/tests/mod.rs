@@ -824,9 +824,17 @@ fn row(route: &Route) -> Option<Row> {
         if route.verb == Verb::Delete {
             let copied = with(|s| s.volumes[0].status.filled = false);
             return Some(
-                nothing(ask(live(), "", ""))
+                operation(ask(live(), "", ""))
                     .refuses(400, ask(copied, "", ""))
                     .refuses(409, ask(live(), &stale, "")),
+            );
+        }
+        if route.verb == Verb::Post && !single {
+            let sent = json!({"spec": new.1, "labels": {"env": "dev"}});
+            let query = format!("image_id=new&request_id={}", Uuid::from_u128(9));
+            return Some(
+                operation(ask(live(), &query, &sent))
+                    .refuses(409, ask(live(), "image_id=debian", &sent)),
             );
         }
         return alike(route.verb, single, shown, &whole.images, new);

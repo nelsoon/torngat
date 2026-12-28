@@ -99,7 +99,16 @@ async fn an_operators_delete_answers_an_empty_object() {
     }
     // The other way round: some name one made before them.
     for (_, one, _) in made.iter().rev() {
-        deleted(&app, one).await;
+        if *one != "images/debian" {
+            deleted(&app, one).await;
+            continue;
+        }
+        // An image's delete answers its operation.
+        let (s, headers, text) = call(&app, "DELETE", &format!("/v1/platform/{one}"), "").await;
+        let op: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!((s, &op["verb"]), (StatusCode::OK, &json!("delete")));
+        assert_eq!(op["target"], "platform/images/debian");
+        assert_eq!(headers["content-type"], "application/json");
     }
     let (_, _, text) = call(&app, "POST", "/v1/platform/joinTokens", "{}").await;
     let token: Value = serde_json::from_str(&text).unwrap();

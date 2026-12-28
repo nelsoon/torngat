@@ -145,6 +145,8 @@ fn the_customers_caller_writes_nothing_in_the_platform_organization() {
             "iam/gone/orgs/acme/x/y",
             "iam/orgs/acme",
             "iam/orgs/acme/x/y",
+            "ops/imagerequests/orgs/acme",
+            "ops/imagerequests/orgs/acme/x/y",
             "ops/operations/orgs/acme",
             "ops/operations/orgs/acme/x/y",
             "ops/requests/orgs/acme",

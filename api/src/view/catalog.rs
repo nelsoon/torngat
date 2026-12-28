@@ -99,6 +99,7 @@ impl CatalogImage {
             message: _,
             uploaded: _,
             progress_time: _,
+            pending_operation: _,
         } = image.status;
         let metadata = CatalogMeta::of(image.metadata)?;
         (phase == ImagePhase::Ready).then_some(Self {

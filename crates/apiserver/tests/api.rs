@@ -4736,6 +4736,7 @@ async fn images() {
         };
         let (s, v) = post("debian", spec("https://cloud.example/debian.qcow2")).await;
         assert_eq!(s, StatusCode::OK, "{v}");
+        let (_, v) = e_get(&e, &format!("{base}/debian")).await;
         assert_eq!(v["status"]["phase"], "pending");
         let mut no_type = spec("https://h/x");
         no_type["volume_type"] = json!("nope");
@@ -4837,6 +4838,284 @@ async fn images() {
     e.store.shutdown().await.unwrap();
 }
 
+/// The create and the delete of an image, of a project and of the platform, answer an operation that is
+/// recorded in the write that makes, marks or removes the image. The delete ends the create's operation
+/// where that is still open, in the same write. Sent again it answers the same one, whatever etag it has,
+/// and writes nothing; one that was marked without an operation gets one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_image_s_create_and_delete_answer_operations() {
+    let e = storage_env().await;
+    let signed = "https://cloud.example/a.raw?signature=marker-signature";
+    let source = json!({"url": signed, "checksum": {"sha256": "a".repeat(64)}});
+    let body = json!({"spec": {"source": source, "volume_type": "fast"}, "labels": {"a": "b"}});
+    let post = async |base: &str, body: &Value| {
+        let uri = format!("{base}?image_id=debian");
+        let (s, op) = call(&e.app, "POST", &uri, Some(body.clone()), true).await;
+        assert_eq!(s, StatusCode::OK, "{op}");
+        op
+    };
+    // Its answer, and how many writes it made.
+    let delete = async |uri: &str| {
+        let writes = e.store.op_counts().1;
+        let (s, op) = call(&e.app, "DELETE", uri, None, true).await;
+        (s, op, e.store.op_counts().1 - writes)
+    };
+    let project = ["orgs", "acme", "projects", "web", "images", "debian"];
+    for (base, path, segs) in [
+        (
+            "/v1/orgs/acme/projects/web/images",
+            "orgs/acme/projects/web/images/debian",
+            &project[..],
+        ),
+        (
+            "/v1/platform/images",
+            "platform/images/debian",
+            &project[4..],
+        ),
+    ] {
+        let one = format!("{base}/debian");
+        // The operation as it is stored is the one `op`, on this image.
+        let followed = async |op: &Value, verb: &str| {
+            let uri = format!("/v1/{}", op["name"].as_str().unwrap());
+            assert_eq!(e_get(&e, &uri).await, (StatusCode::OK, op.clone()));
+            assert_eq!((&op["verb"], &op["target"]), (&json!(verb), &json!(path)));
+            let in_project = path.starts_with("orgs/");
+            assert_eq!(op["project_uid"].is_string(), in_project, "{op}");
+        };
+        let cancelled = async |op: &Value| {
+            let (_, now) = e_get(&e, &format!("/v1/{}", op["name"].as_str().unwrap())).await;
+            assert_eq!((&now["done"], &now["id"]), (&json!(true), &op["id"]));
+            let want = json!({"code": "CANCELLED", "message": "the image was deleted"});
+            assert_eq!(now["error"], want);
+        };
+
+        let made = post(base, &body).await;
+        assert_eq!(made["done"], false, "{made}");
+        assert_eq!(made["message"], "waiting for its import");
+        followed(&made, "create").await;
+        let (_, image) = e_get(&e, &one).await;
+        assert_eq!(image["status"]["pending_operation"], made["id"]);
+        let etag = image["metadata"]["etag"].as_str().unwrap();
+        let old = format!("{one}?etag={}", etag.replace('"', "%22"));
+        let ops = stored_ops(&e.store).await;
+        let uri = format!("{base}?image_id=debian");
+        let (s, said) = call(&e.app, "POST", &uri, Some(body.clone()), true).await;
+        assert_eq!(s, StatusCode::CONFLICT, "{said}");
+        assert_eq!(stored_ops(&e.store).await, ops);
+
+        // On no node: gone at once, and the create is over.
+        let (s, op, writes) = delete(&one).await;
+        assert_eq!((s, writes), (StatusCode::OK, 1), "{op}");
+        assert_eq!((&op["done"], &op["error"]), (&json!(true), &Value::Null));
+        followed(&op, "delete").await;
+        cancelled(&made).await;
+        assert_eq!(e_get(&e, &one).await.0, StatusCode::NOT_FOUND);
+        assert_eq!(delete(&one).await.0, StatusCode::NOT_FOUND);
+
+        let mut upload = body.clone();
+        upload["spec"]["source"]
+            .as_object_mut()
+            .unwrap()
+            .remove("url");
+        let made = post(base, &upload).await;
+        assert_eq!(made["message"], "waiting for its upload, then its import");
+        let place = |v: &mut Value| {
+            v["status"]["phase"] = json!("importing");
+            v["status"]["node"] = json!("n1");
+        };
+        edit(&e.store, segs, "images", place).await;
+        let (s, said, writes) = delete(&old).await;
+        assert_eq!((s, writes), (StatusCode::CONFLICT, 0), "{said}");
+        let (s, op, writes) = delete(&one).await;
+        assert_eq!((s, writes), (StatusCode::OK, 1), "{op}");
+        assert_eq!(op["done"], false, "{op}");
+        assert_eq!(op["message"], "waiting for its storage to be freed");
+        followed(&op, "delete").await;
+        cancelled(&made).await;
+        let (_, v) = e_get(&e, &one).await;
+        assert_eq!(v["status"]["phase"], "deleting");
+        assert_eq!(v["status"]["pending_operation"], op["id"]);
+        for uri in [&one, &old] {
+            assert_eq!(delete(uri).await, (StatusCode::OK, op.clone(), 0), "{uri}");
+        }
+
+        // Marked by an earlier version.
+        let unlinked = |v: &mut Value| {
+            let status = v["status"].as_object_mut().unwrap();
+            status.remove("pending_operation").unwrap();
+        };
+        edit(&e.store, segs, "images", unlinked).await;
+        let (s, again, writes) = delete(&old).await;
+        assert_eq!((s, writes), (StatusCode::OK, 1), "{again}");
+        assert_ne!(again["id"], op["id"]);
+        followed(&again, "delete").await;
+        let (_, now) = e_get(&e, &one).await;
+        assert_eq!(now["metadata"]["delete_time"], v["metadata"]["delete_time"]);
+        assert_eq!(delete(&one).await, (StatusCode::OK, again.clone(), 0));
+
+        // Its operation's record lost: the image is not said to be gone.
+        let mut key = vec!["operations"];
+        key.extend(&segs[..segs.len() - 2]);
+        if key.len() == 1 {
+            key.push("platform");
+        }
+        key.push(again["id"].as_str().unwrap());
+        let key = torngat_store::Key::new("ops", key).unwrap();
+        let none = torngat_store::Precondition::None;
+        e.store.delete(key, none).await.unwrap();
+        let (s, said, writes) = delete(&one).await;
+        let want = (StatusCode::INTERNAL_SERVER_ERROR, 0);
+        assert_eq!((s, writes), want, "{said}");
+        let text = said["error"]["message"].as_str().unwrap();
+        assert!(text.starts_with(&format!("{path} is still being deleted")));
+    }
+    e.store.shutdown().await.unwrap();
+}
+
+/// The leader ends a create at its next pass. A delete before that ends it as it ended, not as cancelled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_delete_of_an_image_ends_a_create_that_is_over_as_it_ended() {
+    let e = storage_env().await;
+    let source = json!({"url": "https://h/a.raw", "checksum": {"sha256": "a".repeat(64)}});
+    let body = json!({"spec": {"source": source, "volume_type": "fast"}});
+    let failed = |message: &str| json!({"code": "INTERNAL", "message": message});
+    let segs = ["images", "debian"];
+    for (phase, message, error) in [
+        ("ready", Value::Null, Value::Null),
+        ("failed", json!("too big"), failed("too big")),
+        ("failed", Value::Null, failed("the import failed")),
+    ] {
+        let uri = "/v1/platform/images?image_id=debian";
+        let (s, made) = call(&e.app, "POST", uri, Some(body.clone()), true).await;
+        assert_eq!(s, StatusCode::OK, "{made}");
+        let ended = |v: &mut Value| {
+            v["status"]["phase"] = json!(phase);
+            v["status"]["message"] = message.clone();
+        };
+        edit(&e.store, &segs, "images", ended).await;
+        let one = "/v1/platform/images/debian";
+        let (s, op) = call(&e.app, "DELETE", one, None, true).await;
+        assert_eq!((s, &op["done"]), (StatusCode::OK, &json!(true)), "{op}");
+        let create = format!("/v1/{}", made["name"].as_str().unwrap());
+        let (_, now) = e_get(&e, &create).await;
+        assert_eq!((&now["done"], &now["error"]), (&json!(true), &error));
+    }
+    e.store.shutdown().await.unwrap();
+}
+
+/// An image that a boot disk is being filled from is not deleted, and no operation is made. One that is
+/// being deleted already is followed, whatever is copied from it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_image_being_copied_is_not_deleted() {
+    let e = storage_env().await;
+    let one = "/v1/platform/images/debian";
+    let source = json!({"url": "https://h/a.raw", "checksum": {"sha256": "a".repeat(64)}});
+    let body = json!({"spec": {"source": source, "volume_type": "fast"}});
+    let uri = "/v1/platform/images?image_id=debian";
+    let (s, v) = call(&e.app, "POST", uri, Some(body), true).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (_, image) = e_get(&e, one).await;
+    edit(&e.store, &["images", "debian"], "images", |v| {
+        v["status"]["node"] = json!("n1");
+    })
+    .await;
+    let uri = format!("{VOLUMES}?volume_id=boot");
+    let b = json!({"spec": {"volume_type": "fast", "size_gib": 1}});
+    let (s, v) = call(&e.app, "POST", &uri, Some(b), true).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let disk = ["orgs", "acme", "projects", "web", "volumes", "boot"];
+    let filled = async |filled: bool| {
+        edit(&e.store, &disk, "storage", |v| {
+            let fill = json!({"image": image["metadata"]["uid"], "volume": UID, "size_bytes": 1});
+            v["status"]["fill"] = fill;
+            v["status"]["owner"] = json!({"instance": UID, "delete_with_it": true});
+            v["status"]["filled"] = json!(filled);
+        })
+        .await;
+    };
+    filled(false).await;
+    let ops = stored_ops(&e.store).await;
+    let (s, v) = call(&e.app, "DELETE", one, None, true).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    let want = "debian is being copied to a boot disk: try again later";
+    assert_eq!(v["error"]["message"], want);
+    assert_eq!(stored_ops(&e.store).await, ops);
+    filled(true).await;
+    let (s, op) = call(&e.app, "DELETE", one, None, true).await;
+    assert_eq!((s, &op["done"]), (StatusCode::OK, &json!(false)), "{op}");
+    filled(false).await;
+    let (s, again) = call(&e.app, "DELETE", one, None, true).await;
+    assert_eq!((s, again), (StatusCode::OK, op));
+    e.store.shutdown().await.unwrap();
+}
+
+/// The request id of a project's image create sent again answers the same operation, also once the
+/// image changed; with anything else asked it is refused. Its record, which outlives the image, keeps a
+/// digest of what was asked: the address can hold a signature. The platform's create takes none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_image_s_request_id_is_a_project_s() {
+    let e = storage_env().await;
+    let rid = "0193a000-0000-7000-8000-000000000021";
+    let base = "/v1/orgs/acme/projects/web/images";
+    let uri = format!("{base}?image_id=debian&request_id={rid}");
+    let signed = "https://cloud.example/a.raw?signature=marker-signature";
+    let body = |url: &str, label: &str| {
+        let source = json!({"url": url, "checksum": {"sha256": "a".repeat(64)}});
+        json!({"spec": {"source": source, "volume_type": "fast"}, "labels": {"a": label}})
+    };
+    let post = async |uri: &str, body: Value| call(&e.app, "POST", uri, Some(body), true).await;
+    let (s, op) = post(&uri, body(signed, "b")).await;
+    assert_eq!(s, StatusCode::OK, "{op}");
+    assert_eq!(op["request_id"], rid);
+    let segs = ["orgs", "acme", "projects", "web", "images", "debian"];
+    edit(&e.store, &segs, "images", |v| {
+        v["metadata"]["labels"] = json!({"a": "c"});
+    })
+    .await;
+    // Every image, operation and request record, with its revision.
+    let stored = async || {
+        let mut all = Vec::new();
+        for keyspace in ["images", "ops"] {
+            let whole = torngat_store::Prefix::new(keyspace, []).unwrap();
+            all.extend(e.store.list(&whole, None, 100).await.unwrap());
+        }
+        all
+    };
+    let before = stored().await;
+    let again = post(&uri, body(signed, "b")).await;
+    assert_eq!(again, (StatusCode::OK, op.clone()));
+    let other = uri.replace("=debian&", "=other&");
+    for (uri, body) in [
+        (&uri, body(signed, "c")),
+        (&uri, body("https://cloud.example/b.raw", "b")),
+        (&other, body(signed, "b")),
+    ] {
+        let (s, said) = post(uri, body).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{said}");
+        let want = "request_id was already used for a different request";
+        assert_eq!(said["error"]["message"], want);
+    }
+    assert_eq!(stored().await, before);
+
+    let of_ops = |k: &torngat_store::Key, below: &str| k.as_str().starts_with(below);
+    let records = before
+        .iter()
+        .filter(|(k, _)| of_ops(k, "ops/imagerequests/"));
+    assert_eq!(records.count(), 1);
+    for (key, v) in before.iter().filter(|(k, _)| of_ops(k, "ops/")) {
+        let text = String::from_utf8(v.value.clone()).unwrap();
+        assert!(!text.contains("marker-signature"), "{key:?}: {text}");
+    }
+
+    let uri = format!("/v1/platform/images?image_id=debian&request_id={rid}");
+    let (s, said) = post(&uri, body(signed, "b")).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{said}");
+    let text = said["error"]["message"].as_str().unwrap();
+    assert!(text.starts_with("an image of the platform takes no request_id"));
+    assert_eq!(stored().await, before);
+    e.store.shutdown().await.unwrap();
+}
+
 /// PUTs raw bytes.
 async fn put_bytes(app: &Router, uri: &str, data: Vec<u8>) -> (StatusCode, Value) {
     let req = Request::builder()
@@ -4871,6 +5150,10 @@ async fn image_uploads() {
     )
     .await;
     assert_eq!(s, StatusCode::OK, "{v}");
+    let link = v["id"].clone();
+    let (s, v) = e_get(&e, &format!("{base}/up")).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert!(v["spec"]["source"].is_object());
     assert!(v["spec"]["source"].get("url").is_none());
     let part = |n: u32| format!("{base}/up/upload/parts/{n}");
 
@@ -4902,6 +5185,8 @@ async fn image_uploads() {
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(v["status"]["uploaded"], true);
     assert_eq!(v["status"]["download_bytes"], 1_000_000);
+    // The create goes on: the image is not imported yet.
+    assert_eq!(v["status"]["pending_operation"], link);
     // Once only.
     assert_eq!(
         put_bytes(&e.app, &part(3), vec![1]).await.0,

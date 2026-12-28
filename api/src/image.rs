@@ -283,6 +283,10 @@ pub struct ImageStatus {
         with = "time::serde::rfc3339::option"
     )]
     pub progress_time: Option<time::OffsetDateTime>,
+    /// The operation of its create until the image is ready or failed, then that of its delete
+    /// (`metadata.delete_time`), done when it is removed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_operation: Option<uuid::Uuid>,
 }
 
 #[cfg(test)]

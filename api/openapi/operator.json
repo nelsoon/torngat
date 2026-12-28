@@ -5192,6 +5192,14 @@
               "null"
             ]
           },
+          "pending_operation": {
+            "description": "The operation of its create until the image is ready or failed, then that of its delete (`metadata.delete_time`), done when it is removed.",
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "phase": {
             "$ref": "#/components/schemas/ImagePhase"
           },
@@ -5247,6 +5255,14 @@
             ]
           },
           "message": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "pending_operation": {
+            "description": "The operation of its create, until the image is ready or failed. While it is being deleted, the operation that is done once it is removed.",
+            "format": "uuid",
             "type": [
               "string",
               "null"
@@ -17282,6 +17298,16 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "description": "A UUID of the client's own for this create: sent again with the same one, the create is not done twice.",
+            "in": "query",
+            "name": "request_id",
+            "required": false,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
           }
         ],
         "requestBody": {
@@ -17314,7 +17340,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ImageView"
+                  "$ref": "#/components/schemas/Operation"
                 }
               }
             },
@@ -17365,6 +17391,7 @@
             "session": []
           }
         ],
+        "x-torngat-long-running": true,
         "x-torngat-permission": "compute.images.create",
         "x-torngat-scope": "project"
       }
@@ -17415,7 +17442,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Empty"
+                  "$ref": "#/components/schemas/Operation"
                 }
               }
             },
@@ -17466,6 +17493,7 @@
             "session": []
           }
         ],
+        "x-torngat-long-running": true,
         "x-torngat-permission": "compute.images.delete",
         "x-torngat-scope": "project"
       },
@@ -27433,7 +27461,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Image"
+                  "$ref": "#/components/schemas/Operation"
                 }
               }
             },
@@ -27481,6 +27509,7 @@
             "adminKey": []
           }
         ],
+        "x-torngat-long-running": true,
         "x-torngat-permission": "platform.images.create",
         "x-torngat-scope": "platform"
       }
@@ -27513,7 +27542,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Empty"
+                  "$ref": "#/components/schemas/Operation"
                 }
               }
             },
@@ -27561,6 +27590,7 @@
             "adminKey": []
           }
         ],
+        "x-torngat-long-running": true,
         "x-torngat-permission": "platform.images.delete",
         "x-torngat-scope": "platform"
       },
