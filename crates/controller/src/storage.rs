@@ -444,7 +444,7 @@ async fn remove_volume(
             return Ok(());
         }
         let done = match cur.status.pending_operation {
-            Some(id) => ops::finish(seam, ops::Of(&cur.metadata, "volumes"), id)
+            Some(id) => ops::finish(seam, ops::Of::volume(&cur), id)
                 .await
                 .map_err(|e| status(e.into()))?,
             None => None,

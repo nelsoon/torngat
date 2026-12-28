@@ -3654,7 +3654,7 @@ const API_OFF_LIST: &[(&str, &str, &str, &str, &str)] = &[
     ),
     (
         "crates/apiserver/src/storage.rs",
-        "delete_volume",
+        "delete_then",
         "Platform",
         "storage",
         ONLY_IN_SYSTEM,

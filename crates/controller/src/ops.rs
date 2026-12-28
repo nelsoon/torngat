@@ -24,6 +24,7 @@ use tokio::task::JoinSet;
 use torngat_api::ObjectMeta;
 use torngat_api::compute::{Instance, InstancePhase, PowerState};
 use torngat_api::operation::{Operation, OperationError, OperationVerb};
+use torngat_api::storage::Volume;
 use torngat_seam::allocations::as_read;
 use torngat_store::{
     Condition, Key, Kv, LeadToken, MAX_LIST, MAX_OPERATIONS, Operation as Write, StoreError,
@@ -76,17 +77,22 @@ pub(crate) fn is_pending(i: &Instance) -> bool {
 
 /// An instance or a volume, as its operations name it: its metadata, and its kind in its path.
 #[derive(Clone, Copy)]
-pub(crate) struct Of<'a>(pub &'a ObjectMeta, pub &'static str);
+pub(crate) struct Of<'a>(&'a ObjectMeta, &'static str);
 
-impl Of<'_> {
+impl<'a> Of<'a> {
+    pub(crate) fn instance(i: &'a Instance) -> Self {
+        Self(&i.metadata, "instances")
+    }
+
+    pub(crate) fn volume(v: &'a Volume) -> Self {
+        Self(&v.metadata, "volumes")
+    }
+
     fn target(self) -> String {
         let Self(of, kind) = self;
         format!("{}/{kind}/{}", of.scope.segments().join("/"), of.name)
     }
 }
-
-/// The path segment of instances.
-pub(crate) const INSTANCES: &str = "instances";
 
 /// Tries of [`complete`] while other writers keep changing the operation; the next pass tries
 /// again.
@@ -232,7 +238,7 @@ async fn complete(
         return Ok(false);
     };
     let error = failure(inst);
-    let of = Of(&inst.metadata, INSTANCES);
+    let of = Of::instance(inst);
     let op_key = keys::operation(&inst.metadata.scope, id)?;
     let mut cleared = inst.clone();
     cleared.status.pending_operation = None;
