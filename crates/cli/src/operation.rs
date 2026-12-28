@@ -161,8 +161,8 @@ async fn ask(c: &Client, path: &str) -> Result<Value, ApiError> {
 fn why_none(e: ApiError) -> String {
     match e.status {
         404 => format!(
-            "{e}. There never was one with this id, it is another project's, or it was removed, as all \
-             of a project's are with the project"
+            "{e}. There never was one with this id, it is another project's, or it was removed: it \
+             ended more than 30 days ago, or its project was deleted"
         ),
         _ => e.into(),
     }

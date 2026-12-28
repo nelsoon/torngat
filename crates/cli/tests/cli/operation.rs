@@ -172,6 +172,8 @@ async fn a_wait_ends_when_the_operation_cannot_be_read() {
         for said in ["error: NOT_FOUND: ", "another project's", "was removed"] {
             assert!(o.stderr.contains(said), "{}", o.stderr);
         }
+        let old = "ended more than 30 days ago";
+        assert!(o.stderr.contains(old), "{}", o.stderr);
         let o = e.exec(&args, "other-key", &e.api).await;
         assert_eq!(o.code, 1, "{}", o.stderr);
         assert!(

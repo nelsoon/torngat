@@ -53,8 +53,9 @@ To repeat the create of an instance or a volume without reading first, give it `
 UUID for each create, kept for its retries; ids are per project. No other create takes one: read the object before you
 send the create again, as a create goes on to its end, and may be made, although you closed the connection.
 A create sent again with the same `request_id`
-makes nothing twice: it answers what the first one made (for an instance, its operation; for a volume, the volume, or
-`404 NOT_FOUND` once it was deleted), makes it now if the first one made nothing, or answers `409 ALREADY_EXISTS` if the
+makes nothing twice: it answers what the first one made (for an instance, its operation, for at least 30 days after that
+ended: later the `request_id` counts as new, and makes a second instance if you deleted the first; for a volume, the
+volume, or `404 NOT_FOUND` once it was deleted), makes it now if the first one made nothing, or answers `409 ALREADY_EXISTS` if the
 name was taken by another create, not by yours: then your create made nothing. `503 UNAVAILABLE` means that its outcome
 is not known: try again with the same `request_id`. With a `Retry-After` header it says that this try did nothing, but
 an earlier one may have made it: send the same `request_id` again too. When very many things are being made at once, your
@@ -192,7 +193,8 @@ does not need the wait: it goes on when that ends early.
 - Whoever has the role `viewer`, `editor` or `admin` on the project or on its organization can read them. A
   [role of your own](access.md#roles-of-your-own) needs `ops.operations.get`, and `ops.operations.list` for the list.
 - `404` says that the project has no such operation: also for one of another project, or of an earlier project of the
-  same name. The operations of a project go with it.
+  same name, or of one that ended more than 30 days ago: these are removed. One that is not done stays, however old
+  it is. The operations of a project go with it.
 
 ## Projects
 

@@ -818,8 +818,8 @@ torngat operation wait ID --project acme/web --timeout 30m
   another command that is renewing the session, does not end the wait either, but can make it last up to about 2 minutes longer
   than `--timeout`: it tries again after a pause that grows to a minute. A session that has ended for good ends the wait: sign
   in again, then run the command again. Ctrl-C at the very moment of a renewal can cost the session: then sign in again.
-- `NOT_FOUND` ends it: the project never had an operation with this id, it is another project's, or it was removed, as all of a
-  project's are with the project.
+- `NOT_FOUND` ends it: the project never had an operation with this id, it is another project's, or it was removed: it ended more
+  than 30 days ago, or its project was deleted.
 
 The [user guide](../user/README.md#following-an-operation) has a script that waits.
 

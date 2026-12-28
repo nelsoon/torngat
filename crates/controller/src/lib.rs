@@ -1382,6 +1382,8 @@ mod control_limits_tests;
 #[cfg(test)]
 mod freeze_tests;
 #[cfg(test)]
+mod lose_answer;
+#[cfg(test)]
 mod write_budget_calls;
 
 #[cfg(test)]

@@ -42,6 +42,30 @@ pub fn operation(scope: &Scope, id: Uuid) -> Result<Key, KeyError> {
     torngat_seam::operation_key(scope, id)
 }
 
+/// Prefix of every operation, of the projects and of the platform.
+pub fn all_operations() -> Result<Prefix, KeyError> {
+    Prefix::new("ops", ["operations"])
+}
+
+/// Past every operation beside the one at the key `operation`, of the same project or of the platform:
+/// at the last id there can be.
+pub fn after_operations_beside(operation: &Key) -> Result<Key, KeyError> {
+    let last = Uuid::max().hyphenated().to_string();
+    let beside = operation.as_str().rsplit_once('/');
+    Key::try_from(format!("{}/{last}", beside.map_or("", |(all, _)| all)))
+}
+
+/// The record of the request id `request` of an instance's create in the project of the operation at
+/// the key `operation`, which the API server writes (`RequestId` in `crates/apiserver/src/creates.rs`).
+pub fn request_of(operation: &Key, request: Uuid) -> Result<Key, KeyError> {
+    let id = request.hyphenated().to_string();
+    let mut segs: Vec<&str> = operation.as_str().split('/').skip(1).collect();
+    if let [family, .., last] = &mut segs[..] {
+        (*family, *last) = ("requests", &id);
+    }
+    Key::new("ops", segs)
+}
+
 /// Credential record of an enrolled node ([`torngat_pki::NodeIdentity`]).
 pub fn node_identity(name: &Name) -> Result<Key, KeyError> {
     Key::new("platform", ["nodeidentities", name.as_str()])
