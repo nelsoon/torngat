@@ -128,6 +128,12 @@ impl WebInterface {
         &self.passkeys
     }
 
+    /// Where a provider sends a person of `org` back to, as the pages of the sign-in name it: of our own
+    /// two origins, nothing that a request says.
+    pub(crate) fn return_address(&self, org: &Name, provider: &Name) -> String {
+        format!("{}/sso/{org}/{provider}", self.login.as_str())
+    }
+
     /// Whether the application's pages sent a request with these headers. One without an `Origin`, or
     /// with several, is nobody's.
     pub(crate) fn is_application(&self, headers: &HeaderMap) -> bool {

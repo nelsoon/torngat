@@ -12,6 +12,8 @@ export interface Provider {
   issuer: string
   client_id: string
   scopes: string[]
+  /** The API asks for the token: the provider wants a secret with the code. */
+  server_finishes?: boolean
 }
 
 interface Way {

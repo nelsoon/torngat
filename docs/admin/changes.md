@@ -749,8 +749,9 @@ of its reads, lists, creates and changes:
   the return address to register at the provider. Update all controllers before you set it: an older one
   goes on without it, and removes it at the next change of the provider.
 - An identity provider can hold the secret of that client, for a provider that wants one: `torngat provider web-secret set`
-  ([the secret of a web client](identity-providers.md#the-secret-of-a-web-client)). The sign-in in a browser does not use it yet. Update all controllers
-  before you set one.
+  ([the secret of a web client](identity-providers.md#the-secret-of-a-web-client)). With one, the platform finishes a sign-in in a browser itself, so
+  people of Google and others like it can sign in there. Update all controllers
+  before you set one, and the pages with them (they come with the host image).
 - An organization has a new setting, how long such a session lasts: `torngat org update ORG --web-session SECONDS`
   ([organizations](organizations.md#how-long-a-session-lasts)). Update all controllers before you set it: an older
   one can remove it at the next change of the organization.

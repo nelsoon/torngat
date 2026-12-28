@@ -20,7 +20,8 @@ pub const SESSION: &str = "The session of a person who signed in, as its token w
 pub const SIGNED_IN: &str = "Asks no permission: for every caller who is known.";
 /// Of the one that gives a session.
 pub const EXCHANGE: &str = "Asks no permission: for people of this organization, with a token of \
-    their identity provider. An administrator's key needs no session.";
+    their identity provider. The grant `provider_code` alone comes without one, from the sign-in pages of \
+    the web interface. An administrator's key needs no session.";
 /// Of those about the caller's own session.
 pub const OWN_SESSION: &str = "Asks no permission: about the session that the request is made with. \
     An administrator's key has none.";

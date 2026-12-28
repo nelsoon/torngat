@@ -85,7 +85,7 @@ impl Stranger {
         let (at, not) = (now(), |why| self.unknown(org, why));
         let of = self.passkeys()?.redeemed(bound_to(org), code, secret, at);
         let of = of.map_err(not)?;
-        let found = read(&self.state, org).await?;
+        let found = read(&self.gate.state, org).await?;
         let account = found.account().ok_or(ApiError::Unauthenticated)?;
         let after = account.redeemed(&of, found.code.as_ref(), at);
         let (after, used) = after.map_err(not)?;

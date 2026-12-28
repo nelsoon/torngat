@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto'
+
 import AxeBuilder from '@axe-core/playwright'
 import { expect, test as base, type Page } from '@playwright/test'
 
@@ -388,6 +390,97 @@ test('a platform that is busy is asked again, with the same token', async ({ pag
   await expect(page).toHaveURL(`${consolePage}/orgs/acme`)
   expect(api.tokens).toHaveLength(2)
   expect(corp.forms).toHaveLength(1)
+})
+
+/** The provider's client has a secret, so the platform is given the code. */
+const withASecret = (corp: Provider): Answer => {
+  const { providers } = waysTo(corp).body as { providers: object[] }
+  return { body: { providers: providers.map((one) => ({ ...one, server_finishes: true })) } }
+}
+
+test('a provider that wants a secret: the platform is given the code', async ({
+  page,
+  api,
+  corp,
+}) => {
+  api.answers['GET signIn'] = withASecret(corp)
+  await choose(page)
+  await press(page, GO)
+  await expect(page).toHaveURL(`${consolePage}/orgs/acme`)
+  const sent = api.body('POST sessions')!
+  expect(sent).toEqual({
+    grant: 'provider_code',
+    client: 'web',
+    provider: 'corp',
+    code: 'code-1',
+    code_verifier: expect.stringMatching(/^[\w-]{43}$/),
+    nonce: corp.query.get('nonce'),
+  })
+  // It is the one that the provider was asked with.
+  const hash = createHash('sha256').update(String(sent.code_verifier)).digest('base64url')
+  expect(hash).toBe(corp.query.get('code_challenge'))
+  // The page asks the provider for nothing, and has no token.
+  expect(corp.forms).toEqual([])
+  expect(api.tokens).toEqual([])
+  expect(`${api.console.join('\n')} ${page.url()}`).not.toContain(sent.code_verifier)
+})
+
+test('the answer to another sign-in is not given to the platform', async ({ page, api, corp }) => {
+  api.answers['GET signIn'] = withASecret(corp)
+  corp.answer = () => ({ code: 'code-1', state: 'x' })
+  await choose(page)
+  await press(page, GO)
+  await expect(trouble(page)).toHaveText(/not begun here/)
+  expect(api.acts()).toEqual(['GET signIn'])
+})
+
+const unfinished = failure(503, 'UNAVAILABLE', { details: [{ reason: 'SIGN_IN_NOT_FINISHED' }] })
+for (const [title, answer, words] of [
+  ['a sign-in that was not finished', unfinished, "tell your organization's administrator"],
+  ['a platform that says nothing of again', failure(503, 'UNAVAILABLE'), 'The platform is busy.'],
+  ['a refused code', refused, 'That took too long'],
+  ['no answer', 'nothing', 'The platform cannot be reached.'],
+] as const) {
+  test(`${title}: the code is not sent again`, async ({ page, api, corp }) => {
+    api.answers['GET signIn'] = withASecret(corp)
+    api.answers['POST sessions'] = answer
+    await choose(page)
+    await press(page, GO)
+    await expect(trouble(page)).toContainText(words)
+    await expect(page.getByRole('link', { name: 'Begin again' })).toBeVisible()
+    // Longer than the wait that a busy platform asks for (below).
+    await page.waitForTimeout(1500)
+    await page.reload()
+    await expect(trouble(page)).toHaveText(/not begun here/)
+    expect(api.acts().filter((act) => act === 'POST sessions')).toHaveLength(1)
+  })
+}
+
+test('a busy platform that did nothing: the same code again, then signed in', async ({
+  page,
+  api,
+  corp,
+}) => {
+  api.answers['GET signIn'] = withASecret(corp)
+  api.answers['POST sessions'] = [busy, { status: 201, body: {} }]
+  await choose(page)
+  await press(page, GO)
+  await expect(page).toHaveURL(`${consolePage}/orgs/acme`)
+  const sent = api.asked.filter(({ act }) => act === 'POST sessions')
+  expect(sent).toHaveLength(2)
+  expect(sent[1]).toEqual(sent[0])
+  expect(corp.forms).toEqual([])
+})
+
+test('a platform that waits for the provider is waited for', async ({ page, api, corp }) => {
+  api.answers['GET signIn'] = withASecret(corp)
+  api.answers['POST sessions'] = 'silence'
+  await choose(page)
+  await press(page, GO)
+  await expect.poll(() => api.acts()).toContain('POST sessions')
+  // Longer than any other request may take.
+  await page.waitForTimeout(16_000)
+  await expect(trouble(page)).toHaveCount(0)
 })
 
 test('too long at the provider', async ({ page, corp }) => {

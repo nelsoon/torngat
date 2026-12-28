@@ -747,8 +747,8 @@ impl Plan {
     }
 }
 
-/// The prefix of what is given on a node: its role bindings, its providers, its custom roles or its
-/// deny rules (`what`), for a decision to read and for a delete to clear. Each is written out for
+/// The prefix of what is given on a node: its role bindings, its providers and the secrets of their
+/// clients, its custom roles or its deny rules (`what`), for a decision to read and for a delete to clear. Each is written out for
 /// the scan of what the serving program touches (`crates/torngatd/tests/store_sides.rs`).
 pub(crate) fn given_on(of: &Scope, what: &str) -> Result<Prefix, ApiError> {
     let prefix = match of {

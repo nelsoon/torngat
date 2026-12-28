@@ -1498,8 +1498,8 @@ instance's link cleared (one transaction).
   `:enrol` and `:confirmEnrolment` (`crates/apiserver/src/auth/emergency/enrolment.rs`). A program is signed in
   with a passkey too (`torngat login --emergency`; `crates/apiserver/src/auth/emergency/program.rs`): it opens the sign-in's page with the
   hash of a secret and the port that it listens on, the page gets a code for the passkey at `emergency:signInProgram` and posts it there, and the
-  program hands code and secret in at `emergency:redeem`, on the listener for programs. These seven and
-  `GET /v1/orgs/{org}/signIn` (below) are the only routes that take a request of nobody known. The same three enrol another passkey, up to four, for
+  program hands code and secret in at `emergency:redeem`, on the listener for programs. These seven,
+  `GET /v1/orgs/{org}/signIn` and the exchange of a provider's code (below) are all that takes a request of nobody known. The same three enrol another passkey, up to four, for
   the account itself, which brings no code but the answer of a passkey that it has. An `admin` removes one at
   `emergency:removePasskey` (`crates/apiserver/src/emergency_account.rs`), never the last. The platform's
   administrator reads at `GET /v1/platform/organizations/{org}/emergency` whether the account opens, since when, by how
@@ -1552,13 +1552,22 @@ instance's link cleared (one transaction).
   none, which the gate takes as it is. One that cannot be read refuses these writes, but for the stop of a provider,
   which leaves it as it is. Each is made on the proof of its request (`crates/apiserver/src/auth/proof.rs`), as an
   organization's are.
-- A web sign-in at a provider that asks our client for a secret (#558, being built): `crates/keys` seals that
+- A web sign-in at a provider that asks our client for a secret (#558): `crates/keys` seals that
   secret under the platform key as it wraps a project's key (`Secret::seal`, `Text`, `src/text.rs`), padded to one
   length and bound to the organization, the provider and a hash of its issuer, web client id and certificate
   (`ProviderBinding`). `crates/oidc` keeps the token endpoint of the discovery document with the keys that it
   fetches (`KeySet::exchanges_codes` says whether there is one that takes a secret in the form), and exchanges a
   code there for an ID token (`ProviderKeys::id_token`, `src/code.rs`): one request, one try, and the token alone is
-  kept, which the caller then checks as any other. Nothing calls that yet.
+  kept, which the caller then checks as any other.
+  The sign-in itself: `server_finishes` of `GET /v1/orgs/{org}/signIn` tells the page to send the code, its PKCE verifier and
+  the `nonce` to the exchange (grant `provider_code`), with no token. The gate lets it in as a request of nobody known
+  (`emergency::let_in`). `SignIn::by_code` (`crates/apiserver/src/tokens/code.rs`) reads the provider once, waits up to 5 s for its keys,
+  has the secret opened for that very record, asks the provider, and checks the token and its `nonce`; from there on
+  it is the exchange of a page's token. All of it from the first wait on is in a task of its own, in places of its own
+  (`crates/apiserver/src/auth/exchange/code.rs`: 2 of an organization, 8 in all). Once the code was sent, and when
+  the provider's keys did not come, what is not the person's fault is `503 SIGN_IN_NOT_FINISHED` without `Retry-After`: the person begins again.
+  What only passes before that (no place, a secret that is not opened now) is a `503` with that header, and the page sends the same request again. A provider with a secret takes no
+  token from a page.
   `POST .../identityProviders/{provider}:setWebClientSecret` hands the secret to the controller program, which holds
   the platform key: `Provider.SealSecret` (`torngat_seam::ProviderSecretOperations`, `crates/controller/src/provider_secrets.rs`)
   reads the provider at the revision that the API read, seals the secret and writes its record on the proof of the

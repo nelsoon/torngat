@@ -371,6 +371,11 @@ pub struct SignInProvider {
     /// What to ask for besides `openid`. A page does not ask for `offline_access`, if it is there: it
     /// keeps nothing to renew a sign-in with.
     pub scopes: Vec<String>,
+    /// The page sends the code that the provider gives it to the API, as the grant `provider_code` of
+    /// `POST /v1/orgs/{org}/sessions`: this client has a secret. Left out when it does not, and then
+    /// the page asks the provider for the token itself.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub server_finishes: bool,
 }
 
 /// The groups that a person's token states, by their identifiers at the provider. Not stated is
@@ -487,6 +492,7 @@ mod tests {
                 issuer: "https://idp.example".into(),
                 client_id: "torngat-web".into(),
                 scopes: vec!["profile".into()],
+                server_finishes: false,
             }],
         };
         let known = concat!(
@@ -496,6 +502,15 @@ mod tests {
         assert_eq!(serde_json::to_string(&told).unwrap(), known);
         assert_eq!(
             serde_json::from_str::<SignInProviders>(known).unwrap(),
+            told
+        );
+        // One whose client has a secret.
+        let mut told = told;
+        told.providers[0].server_finishes = true;
+        let known = known.replace("]}]}", r#"],"server_finishes":true}]}"#);
+        assert_eq!(serde_json::to_string(&told).unwrap(), known);
+        assert_eq!(
+            serde_json::from_str::<SignInProviders>(&known).unwrap(),
             told
         );
     }

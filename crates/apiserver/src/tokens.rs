@@ -52,6 +52,8 @@ use crate::load::{LOAD_WITHIN, Stamp, given_on};
 use crate::tenancy::{read_state, state_key};
 use crate::web::{SignIns, WebInterface};
 
+pub(crate) mod code;
+
 /// Reads of an organization's providers at once in one program, one for each organization. Apart from
 /// the places of the decisions' reads, which only somebody whose token held takes.
 pub const READS: usize = 16;
@@ -131,6 +133,9 @@ struct Inner {
     account_keys: ReadPlaces,
     strangers: ReadPlaces,
     lookups: ReadPlaces,
+    codes: ReadPlaces,
+    /// Codes of a provider that made nobody known.
+    codes_refused: RefusalLimit,
     /// Those that found nothing.
     empty: RefusalLimit,
     enrolments: ReadPlaces,
@@ -148,6 +153,8 @@ pub(crate) enum StrangerAsks {
     WithAProgramsCode,
     /// Which providers the organization's people sign in with.
     ForProviders,
+    /// With the code that a provider gave them.
+    WithAProvidersCode,
 }
 
 /// The providers of one organization, locked while they are read: the others who ask wait for it.
@@ -185,15 +192,7 @@ impl Known {
             Providers::Unreadable => return Err(ApiError::SignInUnchecked),
             Providers::Of { providers, .. } => providers,
         };
-        let of_the_web = |v: &Vouches| {
-            Some(SignInProvider {
-                client_id: v.web_client.clone().filter(|_| !v.provider.disabled)?,
-                name: v.name.clone(),
-                issuer: v.provider.issuer.clone(),
-                scopes: v.scopes.clone(),
-            })
-        };
-        let found: Vec<_> = all.iter().filter_map(of_the_web).collect();
+        let found: Vec<_> = all.iter().filter_map(Vouches::of_the_web).collect();
         match found.is_empty() && self.old {
             true => Err(ApiError::SignInUnchecked),
             false => Ok(found),
@@ -228,6 +227,8 @@ pub(crate) struct Vouches {
     scopes: Vec<String>,
     groups_are_names: bool,
     generation: u64,
+    /// Whether a secret of `web_client` is recorded, of any use or not.
+    has_secret: bool,
     /// The record as it was read.
     stamp: Stamp,
 }
@@ -282,6 +283,8 @@ pub(crate) struct Presented {
     by: SignIn,
     token: Token,
     organization: Name,
+    /// The whole `nonce` that it has to have, where the API knows it.
+    nonce: Option<Arc<str>>,
 }
 
 impl Presented {
@@ -293,7 +296,7 @@ impl Presented {
     pub(crate) async fn check(&self, seam: &Seam, again: bool) -> Result<Checked, ApiError> {
         let org = &self.organization;
         // Before anything is read for it.
-        let token = Unverified::parse(&self.token.0).map_err(|_| ApiError::Unauthenticated)?;
+        self.parsed()?;
         let known = if again {
             Known {
                 providers: Arc::new(read(seam, org).await?),
@@ -302,7 +305,16 @@ impl Presented {
         } else {
             self.by.providers_of(seam, org).await?
         };
-        let checked = self.check_against(&known, &token);
+        self.check_as_known(&known)
+    }
+
+    fn parsed(&self) -> Result<Unverified<'_>, ApiError> {
+        Unverified::parse(&self.token.0).map_err(|_| ApiError::Unauthenticated)
+    }
+
+    /// The same, by the providers `known`.
+    fn check_as_known(&self, known: &Known) -> Result<Checked, ApiError> {
+        let checked = self.check_against(known, &self.parsed()?);
         checked.map_err(|e| match e {
             ApiError::TokenRefused(_) if known.old => ApiError::SignInRefusedForNow,
             ApiError::Unauthenticated if known.old => ApiError::SignInUnchecked,
@@ -329,16 +341,16 @@ impl Presented {
         let vouches = |v: &&Vouches| token.vouched_by(&v.provider).is_ok();
         let by = providers.iter().find(vouches);
         let by = by.ok_or(ApiError::Unauthenticated)?;
-        let record = Record {
-            provider: &by.provider,
-            organization,
-            certificate: by.certificate.as_deref(),
-        };
+        let record = by.record(organization);
         let (keys, asked) = (&self.by.0.keys, std::time::Instant::now());
         let known = || keys.keys(record, asked);
         let signed = verified(token, &by.provider, known, || {
             keys.unknown_key(record, asked)
         })?;
+        if self.nonce.as_ref().is_some_and(|n| !signed.has_nonce(n)) {
+            tracing::info!(%org, provider = %by.name, "a token of another sign-in was refused");
+            return Err(ApiError::Unauthenticated);
+        }
         let of_the_web = by.web_client.as_deref().is_some_and(|c| signed.is_for(c));
         let signed_in_by = match (signed.has_nonce_of(WEB_NONCE_PREFIX), of_the_web) {
             (false, _) => SignedInBy::Program,
@@ -420,6 +432,8 @@ impl SignIn {
             account_keys: ReadPlaces::new(account::READS, READS_EACH),
             strangers: ReadPlaces::new(emergency::AT_ONCE, emergency::AT_ONCE_EACH),
             lookups: ReadPlaces::new(emergency::AT_ONCE, emergency::AT_ONCE_EACH),
+            codes: ReadPlaces::new(emergency::AT_ONCE, emergency::AT_ONCE_EACH),
+            codes_refused: RefusalLimit::default(),
             empty: emergency::providers::MAX_EMPTY.into(),
             enrolments: ReadPlaces::new(emergency::AT_ONCE, emergency::AT_ONCE_EACH),
             programs: ReadPlaces::new(emergency::AT_ONCE, emergency::AT_ONCE_EACH),
@@ -455,6 +469,7 @@ impl SignIn {
             StrangerAsks::WithACode => &self.0.enrolments,
             StrangerAsks::WithAProgramsCode => &self.0.programs,
             StrangerAsks::ForProviders => &self.0.lookups,
+            StrangerAsks::WithAProvidersCode => &self.0.codes,
         };
         places.take(self.1)
     }
@@ -463,6 +478,13 @@ impl SignIn {
     /// `None`: it has no address to count.
     pub(crate) fn lookup(&self) -> Result<Option<Check>, ApiError> {
         let admit = |source| self.0.empty.admit(source, std::time::Instant::now());
+        self.1.map(admit).transpose()
+    }
+
+    /// Lets a provider's code in, unless too many from its address were refused, whoever waited for the
+    /// answers; `None`: it has no address to count.
+    pub(crate) fn code(&self) -> Result<Option<Check>, ApiError> {
+        let admit = |source| (self.0.codes_refused).admit(source, std::time::Instant::now());
         self.1.map(admit).transpose()
     }
 
@@ -476,6 +498,7 @@ impl SignIn {
             by: self.clone(),
             token,
             organization,
+            nonce: None,
         }
     }
 
@@ -552,10 +575,14 @@ impl SignIn {
     }
 }
 
-/// The providers of `org` and its state, in one view of the store.
+/// The providers of `org`, which of them have a client's secret, and its state, in one view of the store.
 async fn read(seam: &Seam, org: &Name) -> Result<Providers, ApiError> {
     let of = Scope::Organization { org: org.clone() };
-    let set = ReadSet::new(vec![state_key(&of)?], vec![given_on(&of, "providers")?])?;
+    let under = vec![
+        given_on(&of, "providers")?,
+        given_on(&of, "providersecrets")?,
+    ];
+    let set = ReadSet::new(vec![state_key(&of)?], under)?;
     let read = seam.read_set(set, Instant::now() + LOAD_WITHIN).await;
     let read = read.map_err(|e| not_read(org, e))?;
     Ok(found(&of, read).unwrap_or_else(|| {
@@ -573,10 +600,17 @@ fn found(of: &Scope, read: SetRead) -> Option<Providers> {
     if matches!(state.state, Life::Gone(_)) {
         return Some(Providers::None);
     }
-    let rows = read.prefixes.into_iter().flatten().map(|(key, v)| {
+    let mut under = read.prefixes.into_iter();
+    let (rows, secrets) = (under.next()?, under.next()?);
+    let has_secret = |uid: Uuid| {
+        let uid = uid.hyphenated().to_string();
+        secrets.iter().any(|(key, _)| last_segment(key) == uid)
+    };
+    let rows = rows.into_iter().map(|(key, v)| {
         let record = whole_record(of, last_segment(&key), &v.value)?;
         let revision = Some(v.revision);
-        Some(Vouches::new(record, Stamp { key, revision }))
+        let has_secret = has_secret(record.metadata.uid);
+        Some(Vouches::new(record, has_secret, Stamp { key, revision }))
     });
     Some(Providers::Of {
         organization: state.uid,
@@ -595,7 +629,7 @@ fn not_read(org: &Name, why: impl fmt::Display) -> ApiError {
 }
 
 impl Vouches {
-    fn new(record: IdentityProvider, stamp: Stamp) -> Self {
+    fn new(record: IdentityProvider, has_secret: bool, stamp: Stamp) -> Self {
         let provider = checks(&record);
         Self {
             provider,
@@ -606,8 +640,32 @@ impl Vouches {
             scopes: record.spec.scopes,
             groups_are_names: record.spec.groups_are_names,
             generation: record.metadata.generation,
+            has_secret,
             stamp,
         }
+    }
+
+    /// For the fetch of its keys, and a request to it.
+    fn record(&self, organization: Uuid) -> Record<'_> {
+        Record {
+            provider: &self.provider,
+            organization,
+            certificate: self.certificate.as_deref(),
+        }
+    }
+
+    /// What a page is told of it; `None`: nobody signs in with it in a browser.
+    fn of_the_web(&self) -> Option<SignInProvider> {
+        Some(SignInProvider {
+            client_id: self
+                .web_client
+                .clone()
+                .filter(|_| !self.provider.disabled)?,
+            name: self.name.clone(),
+            issuer: self.provider.issuer.clone(),
+            scopes: self.scopes.clone(),
+            server_finishes: self.has_secret,
+        })
     }
 }
 

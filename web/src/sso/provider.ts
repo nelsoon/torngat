@@ -3,6 +3,9 @@ import { leave, pathOf, type Chosen, type Provider, type Sent } from '../shared/
 import { Problem } from '../shared/problem'
 import { LONGEST_REQUEST, request, type Waits } from '../shared/request'
 
+/** The platform asks the provider before it answers: longer than all that it waits for. */
+const LONGEST_WITH_CODE = 45_000
+
 /** 256 random bits. */
 const random = () => toText(crypto.getRandomValues(new Uint8Array(32)))
 
@@ -99,9 +102,28 @@ function codeOf(sent: Sent, answer: URLSearchParams): string {
 
 /** Turns the provider's `answer` into a session: from then on the browser has its cookie. */
 export async function finish(sent: Sent, answer: URLSearchParams, waits: Waits) {
+  const code = codeOf(sent, answer)
+  const sessions = `/v1/orgs/${sent.org}/sessions`
+  if (sent.provider.server_finishes) {
+    const asks = {
+      grant: 'provider_code',
+      client: 'web',
+      provider: sent.provider.name,
+      code,
+      code_verifier: sent.verifier,
+      nonce: sent.nonce,
+    }
+    // Sent again only when the API says so, which it does not once it has used the code.
+    const made = request('POST', sessions, { ...waits, longest: LONGEST_WITH_CODE }, asks)
+    await made.catch((error: unknown) => {
+      // The code was used, or is too old.
+      throw error instanceof Problem && error.kind === 'refused' ? new Problem('over') : error
+    })
+    return
+  }
   const { ok, said } = await ask(sent.tokenEndpoint, waits.signal, {
     grant_type: 'authorization_code',
-    code: codeOf(sent, answer),
+    code,
     redirect_uri: back(sent),
     client_id: sent.provider.client_id,
     code_verifier: sent.verifier,
@@ -113,7 +135,7 @@ export async function finish(sent: Sent, answer: URLSearchParams, waits: Waits) 
   // The rest of the token is the API's to check, which has the provider's keys. This it cannot know.
   if (nonceOf(token) !== sent.nonce) throw new Problem('notBegun')
   const asks = { grant: 'provider_token', client: 'web' }
-  await request('POST', `/v1/orgs/${sent.org}/sessions`, waits, asks, false, token)
+  await request('POST', sessions, waits, asks, false, token)
 }
 
 function nonceOf(token: string): unknown {

@@ -29,6 +29,7 @@ const reasons: Record<string, Kind> = {
   FROZEN: 'frozen',
   PERSON_SESSIONS_FULL: 'personFull',
   ORGANIZATION_SESSIONS_FULL: 'organizationFull',
+  SIGN_IN_NOT_FINISHED: 'provider',
 }
 
 interface ErrorAnswer {
@@ -64,12 +65,16 @@ const pause = (seconds: number, signal: AbortSignal) =>
 /**
  * Asks the API, with the session's cookie if there is one. What has a device's answer in it is
  * `once`: its challenge may be spent also when the API says to come again. `token` is an identity
- * provider's, in place of a cookie.
+ * provider's, in place of a cookie. `longest`: for one whose answer may take longer than others.
  */
 export async function request<Answer>(
   method: 'GET' | 'POST' | 'DELETE',
   path: string,
-  { signal: left, onWait }: Pick<Waits, 'signal' | 'onWait'>,
+  {
+    signal: left,
+    onWait,
+    longest = LONGEST_REQUEST,
+  }: Pick<Waits, 'signal' | 'onWait'> & { longest?: number },
   body?: object,
   once = false,
   token?: string,
@@ -79,7 +84,7 @@ export async function request<Answer>(
     throw new Problem('unreachable')
   }
   for (let again = 0; ; again++) {
-    const signal = AbortSignal.any([left, AbortSignal.timeout(LONGEST_REQUEST)])
+    const signal = AbortSignal.any([left, AbortSignal.timeout(longest)])
     const answer = await fetch(api(path), {
       method,
       signal,

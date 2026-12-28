@@ -208,14 +208,15 @@ pub enum Access {
     /// organization. For reads alone.
     SignedIn { scope: Option<ScopeFrom> },
     /// No permission: a person of the organization in the path, with a token of their provider, which
-    /// is exchanged for a session. An administrator's key needs none, and is told so.
+    /// is exchanged for a session. An administrator's key needs none, and is told so. A page of the sign-in
+    /// that has a provider's code comes without a token, and is let in as [`Access::Stranger`] is.
     Exchange,
     /// No permission: a person of the organization in the path, about the session they came with. An
     /// administrator's key has none, and is told so.
     Session,
     /// Nobody known: the sign-in of an organization's emergency account, in a browser and of a program,
     /// and which providers its people sign in with ([`crate::auth::emergency`]). It looks at no credential. No other route takes a caller that is
-    /// not authenticated.
+    /// not authenticated but the exchange, of a code.
     Stranger,
     /// A permission, on the scope the path names.
     Needs(Needs),
@@ -868,6 +869,8 @@ impl Routes {
 
 /// Who the caller is.
 pub(crate) const WHOAMI: &str = "/v1/orgs/{org}/whoami";
+/// The exchange ([`crate::auth::exchange`]).
+pub(crate) const SESSIONS: &str = "/v1/orgs/{org}/sessions";
 
 /// Every route of the API, or those of the side `only`, without the layers ([`crate::router`] adds
 /// them), and their table.
@@ -929,7 +932,6 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
     const ORGANIZATION: &str = "/v1/orgs/{org}";
     const PLATFORM_PROVIDERS: &str = "/v1/platform/identityProviders";
     const PLATFORM_PROVIDER: &str = "/v1/platform/identityProviders/{provider}";
-    const SESSIONS: &str = "/v1/orgs/{org}/sessions";
     const OWN_SESSION: &str = "/v1/orgs/{org}/sessions/current";
     const VISITS: &str = "/v1/orgs/{org}/visits";
     const EMERGENCY_CHALLENGE: &str = "/v1/orgs/{org}/emergency:challenge";

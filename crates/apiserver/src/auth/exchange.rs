@@ -58,17 +58,22 @@ use torngat_store::{
 };
 use zeroize::{Zeroize, Zeroizing};
 
+use super::emergency::Stranger;
 use super::proof::Again;
 use super::session::is_web;
 use super::*;
 use crate::answer::{Answer, Answered, Show};
 use crate::crud::retry_wait;
 use crate::handlers::{body, now, store_key};
+use crate::identity_providers::secret_key;
 use crate::load::LOAD_WITHIN;
 use crate::merge::Tagged;
 use crate::shape::Form;
 use crate::tenancy::{Body, read_state, record_key, state_key};
+use crate::tokens::code::SentCode;
 use crate::web::session_cookie;
+
+pub(crate) mod code;
 
 /// Exchanges at once in one organization. They end one after another on its count in any case: a few
 /// keep the tries few. Chosen, not measured, as [`AT_ONCE`] is.
@@ -110,6 +115,8 @@ pub(crate) struct Exchanges {
     pub(super) arriving: Places,
     /// Of those being made.
     pub(super) made: Places,
+    /// Of those with a code, from before the provider is asked.
+    pub(crate) codes: Places,
 }
 
 impl Default for Exchanges {
@@ -117,6 +124,7 @@ impl Default for Exchanges {
         Self {
             arriving: Places::new(ARRIVING_IN_ORGANIZATION, ARRIVING),
             made: Places::new(AT_ONCE_IN_ORGANIZATION, AT_ONCE),
+            codes: Places::new(code::AT_ONCE_EACH, code::AT_ONCE),
         }
     }
 }
@@ -146,7 +154,8 @@ impl Places {
         self.taken.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Only for a person whose token held: so `org` is an organization that is there.
+    /// Only for an organization that is there: that of a person whose token held, or that has the provider
+    /// whose code came.
     pub(crate) fn take(&self, org: &Name) -> Result<Taken, ApiError> {
         let mut made = self.lock();
         let here = made.get(org).copied().unwrap_or(0);
@@ -183,6 +192,8 @@ pub(crate) struct Exchange {
     source: Option<Source>,
     /// Whether the web interface's pages of the sign-in sent it.
     of_browser: bool,
+    /// Whether they came with a provider's code, for which we asked for the token ourselves.
+    with_a_code: bool,
     /// Held until the request is over.
     _arriving: Arc<Taken>,
 }
@@ -678,6 +689,7 @@ impl Exchange {
             again,
             source,
             of_browser,
+            with_a_code: false,
             _arriving: arriving,
         })
     }
@@ -693,7 +705,8 @@ impl Exchange {
             return Err(ApiError::OtherOrigin);
         }
         let by = self.signed_in_by(web)?;
-        // The web interface's pages compare the whole `nonce` themselves, before they send the token.
+        // The whole `nonce` was compared: by the web interface's pages before they sent the token, or here
+        // with that of a code.
         match secret {
             None if web => {}
             Some(secret) if !web && is_a_secret(&secret) => {
@@ -838,7 +851,13 @@ impl Exchange {
         let stored = Stored::new(&self.gate.state, at);
         // The organization's record says how long a session lasts.
         let says_how_long = record_key(&organization(by.org))?;
-        let rests = vec![by.record.key.clone(), says_how_long.clone()];
+        let mut rests = vec![by.record.key.clone(), says_how_long.clone()];
+        let web = client.as_str() == WEB_CLIENT;
+        let secret = match web && !self.with_a_code {
+            true => Some(secret_key(by.org, by.person.provider_uid)?),
+            false => None,
+        };
+        rests.extend(secret.clone());
         let (found, own) = stored.read(rests, vec![at.of_person(&holder)?]).await?;
         if !found.is_of(by.org, by.uid) || !found.has(by.record) {
             // Who the token names, by the records as they are: refused when it is nobody now, or a
@@ -846,12 +865,20 @@ impl Exchange {
             *caller = self.caller.same(self.again.check().await?)?;
             return Ok(None);
         }
+        // Whose client has a secret signs people in by a code alone (Q830 a): a token of it that a page has
+        // is of no sign-in of ours.
+        if secret.is_some_and(|key| found.at(&key).is_some()) {
+            return Err(ApiError::FailedPrecondition(
+                "this provider's client has a secret: its code is exchanged by the API, begin the \
+                 sign-in again"
+                    .into(),
+            ));
+        }
         let Some(count) = found.sessions() else {
             stored.count_again(&found).await?;
             return Ok(None);
         };
 
-        let web = client.as_str() == WEB_CLIENT;
         let lasts = found.session_length(&says_how_long, (by.org, by.uid), web)?;
         let now = now();
         let from = SignIn {
@@ -1094,17 +1121,44 @@ impl Answered for NewSession {
 }
 
 /// `POST /v1/orgs/{org}/sessions`: a session for the person whom the token of their provider names, or
-/// the one that they have for longer. It needs no role.
+/// the one that they have for longer; or for the one whose code came without a token. It needs no role.
 pub(crate) async fn create_session(
-    Extension(exchange): Extension<Exchange>,
+    exchange: Option<Extension<Exchange>>,
+    stranger: Option<Extension<Stranger>>,
+    Path(org): Path<Name>,
     asked: Body<Tagged<CreateSessionRequest>>,
 ) -> Result<NewSession, ApiError> {
     let Tagged(asked) = body(asked)?;
+    let exchange = exchange
+        .map(|Extension(e)| e)
+        .ok_or(ApiError::Unauthenticated);
     match asked {
         CreateSessionRequest::ProviderToken { client, secret } => {
-            exchange.make(client, secret.map(Zeroizing::new)).await
+            exchange?.make(client, secret.map(Zeroizing::new)).await
         }
-        CreateSessionRequest::Renewal { session } => exchange.renew(&Zeroizing::new(session)).await,
+        CreateSessionRequest::Renewal { session } => {
+            exchange?.renew(&Zeroizing::new(session)).await
+        }
+        CreateSessionRequest::ProviderCode {
+            client,
+            provider,
+            code,
+            code_verifier,
+            nonce,
+        } => {
+            let sent = SentCode {
+                provider,
+                code: Zeroizing::new(code),
+                code_verifier: Zeroizing::new(code_verifier),
+                nonce,
+            };
+            let Some(Extension(by)) = stranger else {
+                return Err(ApiError::InvalidArgument(
+                    "a code comes from a browser, and without a token".into(),
+                ));
+            };
+            code::session_by(by, org, client, sent).await
+        }
     }
 }
 

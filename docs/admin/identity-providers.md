@@ -143,8 +143,8 @@ Then give people the link with your organization's name in it, `https://signin.e
   again. At Keycloak and Okta do not choose "pairwise" subjects.
 - Turn sign-in by device code off for a client id that the web interface has: neither the pages nor `torngat login` use it, and it
   lets somebody else have a person sign them in.
-- Google wants a secret of a web client. You can give it already ([below](#the-secret-of-a-web-client)), but the sign-in in a browser does
-  not use it yet: Google's people use `torngat login`.
+- A provider that wants a secret of a web client, such as Google: register a client of the kind "Web application" with the return address
+  above, and give its client id and [its secret](#the-secret-of-a-web-client).
 - **A provider with a certificate of a private authority** (`--provider-ca`): people's browsers must trust that authority too. The setting
   is for the controllers alone.
 - **Anybody can then ask where the people of an organization sign in**, by the organization's name: the provider's name,
@@ -155,12 +155,12 @@ Then give people the link with your organization's name in it, `https://signin.e
 - When it does not work, the page says "cannot be used from here" and the address to register. The provider does not answer a page
   of another site then (CORS, in the table), is not reached from that browser, wants a secret, or refuses what the page asks for, such as a
   scope. A provider that shows an error itself does not
-  know the address or the client.
+  know the address or the client. With a secret, see also [what can be wrong with it](#the-secret-of-a-web-client).
 - When you change it to another client id, the old one stays among those accepted: give `--client-id` with the ones to keep.
 
 **What to register for a page.** From the providers' documentation or, where the table says so, not confirmed: none of it was
-tried with a real provider yet. The page itself asks the provider for its description and for the token, so the provider must let
-a page of another site read those two answers (CORS):
+tried with a real provider yet. The page itself asks the provider for its description and, unless its client has a secret, for the token, so
+the provider must let a page of another site read those two answers (CORS):
 
 | | Registrations | So that a page can ask (CORS) |
 |---|---|---|
@@ -170,25 +170,35 @@ a page of another site read those two answers (CORS):
 | Kanidm | one public client: each has an issuer of its own, so two do not fit into one record here | the token is allowed for everybody. For the description: not confirmed |
 | Okta | a "Single-Page Application", client authentication "None". Not confirmed that it takes the command line's addresses too: two if yours does not | add that origin to "Trusted Origins" |
 | Zitadel | an application of the type "User Agent". Not confirmed that it takes the command line's addresses too: two if yours does not | allowed for everybody. Not confirmed for your version |
-| Google | none: it wants a secret of a web client. People use `torngat login` | |
+| Google | a "Web application" of its own, beside the one of the command line: it has [a secret](#the-secret-of-a-web-client) | only the description is asked for. Not confirmed |
 
 ### The secret of a web client
 
 Some providers, such as Google, finish a sign-in in a browser only for a client that has a secret. Give it to Torngat, which
-keeps it encrypted and shows it to nobody:
+keeps it encrypted, shows it to nobody and sends it to that provider alone:
 
 ```sh
 torngat provider web-secret set acme/corp --secret-file client-secret.txt
 torngat provider web-secret remove acme/corp
 ```
 
-- **Nothing uses it yet**: the sign-in in a browser with a secret comes in a later release.
+- From then on the platform finishes the sign-in in a browser itself: the page hands it the provider's answer, and it asks the provider
+  who signed in. People see no difference. The command line is not changed by it, and has a client of its own there.
+- **Give a secret only to a client that has one at the provider.** A client without one, a "public" one, goes on without.
+- A provider that the platform finishes a sign-in with is asked from the controllers, so they must reach it: a public address, port 443.
+- **Sign in once in a browser right after you set a secret or replaced one**: only a sign-in shows that the provider takes it.
+- When it does not work, the page says "cannot be used from here". The secret can be `unusable` (below), deleted or past its end at the
+  provider, or the provider did not answer the controllers. Your platform's operator finds which in the log of the customers' API:
+  `a sign-in with a provider's code was not finished`.
+- At most two people of an organization, and eight of the platform, wait for such a provider's answer at once. One more is told that the
+  platform is busy.
 - Without `--secret-file` it is read on standard input, for a password manager's command, say. It is never an argument: other
   users of the computer could read it there. Delete the file afterwards.
 - The provider needs a `--web-client-id`: the secret is that client's. It is 1 to 255 printable ASCII
   characters, spaces among them, on one line.
 - The provider must say in its description that it takes a secret in the form of a request: it needs a `token_endpoint`, an
   `https` address on port 443, and `client_secret_post` in `token_endpoint_auth_methods_supported`. Else the secret is refused.
+  That is what the provider can do; where it has a setting for each client, set this one to "post" too (`client_secret_post`), not "basic".
   When the provider was changed to do so, fetch the description again with `torngat provider update acme/corp --new-keys`. This is
   not checked for a disabled provider, nor when you send the request on the controller itself.
 - `web_client_secret` in the `status` of `torngat provider get` says `set` or `unusable`. **After a change of the

@@ -21,6 +21,10 @@ pub const ORGANIZATION_SESSIONS_FULL: &str = "ORGANIZATION_SESSIONS_FULL";
 /// The reason in a `429` to the web interface: the person has as many sessions as they can, none of
 /// them of a browser. A sign-in in a browser ends no other kind of session.
 pub const PERSON_SESSIONS_FULL: &str = "PERSON_SESSIONS_FULL";
+/// The reason in a `503` to a sign-in with a provider's code: there is no session, and the code may be
+/// used up. A new sign-in, with another code, may do; if not, an administrator of the organization looks
+/// at the provider.
+pub const SIGN_IN_NOT_FINISHED: &str = "SIGN_IN_NOT_FINISHED";
 
 /// The `client` of the web interface. Its session is in a cookie, and works nowhere else.
 pub const WEB_CLIENT: &str = "web";
@@ -57,6 +61,24 @@ pub enum CreateSessionRequest {
         /// The full token text of the session.
         session: String,
     },
+    /// The code that an identity provider of the organization gave the browser, for a provider that
+    /// signs people in only with a client that has a secret: the API asks the provider for the token,
+    /// as `server_finishes` of `GET /v1/orgs/{org}/signIn` says. Without a bearer. For the web
+    /// interface's pages of the sign-in alone. A code works once: it is sent
+    /// again only after an answer with `Retry-After`, any other may have used it up.
+    ProviderCode {
+        /// `web`.
+        client: Name,
+        /// The name of the provider that the browser came back from.
+        provider: Name,
+        /// The code, as it came.
+        code: String,
+        /// Of PKCE (RFC 7636): what the page kept when it sent the browser away, 43 to 128 characters.
+        code_verifier: String,
+        /// The `nonce` that the provider was asked with, which begins with `torngatw1.`: the token has
+        /// to have the same.
+        nonce: String,
+    },
 }
 
 /// No secret, and which grant.
@@ -68,6 +90,13 @@ impl fmt::Debug for CreateSessionRequest {
                 shown.field("client", client).finish_non_exhaustive()
             }
             Self::Renewal { .. } => f.debug_struct("Renewal").finish_non_exhaustive(),
+            Self::ProviderCode {
+                client, provider, ..
+            } => {
+                let mut shown = f.debug_struct("ProviderCode");
+                shown.field("client", client).field("provider", provider);
+                shown.finish_non_exhaustive()
+            }
         }
     }
 }
@@ -197,6 +226,37 @@ mod tests {
         ] {
             assert!(read(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn the_request_with_a_code_known_answer() {
+        let name = |s| Name::new(s).unwrap();
+        let request = CreateSessionRequest::ProviderCode {
+            client: name("web"),
+            provider: name("corp"),
+            code: "s3cret-code".into(),
+            code_verifier: "s3cret-verifier".into(),
+            nonce: "torngatw1.n".into(),
+        };
+        let known = concat!(
+            r#"{"grant":"provider_code","client":"web","provider":"corp","code":"s3cret-code","#,
+            r#""code_verifier":"s3cret-verifier","nonce":"torngatw1.n"}"#
+        );
+        assert_eq!(serde_json::to_string(&request).unwrap(), known);
+        let read = serde_json::from_str::<CreateSessionRequest>;
+        assert_eq!(read(known).unwrap(), request);
+        let shown = format!("{request:?} {request:#?}");
+        assert!(!shown.contains("s3cret"), "{shown}");
+        for field in ["client", "provider", "code", "code_verifier", "nonce"] {
+            let mut without: serde_json::Value = serde_json::from_str(known).unwrap();
+            without.as_object_mut().unwrap().remove(field);
+            let read = serde_json::from_value::<CreateSessionRequest>(without);
+            assert!(read.is_err(), "{field}");
+        }
+        // Where to go with it is nothing that a request says.
+        let more = known.replacen('{', r#"{"redirect_uri":"https://a.example","#, 1);
+        assert!(read(&more).is_err());
+        assert_eq!(SIGN_IN_NOT_FINISHED, "SIGN_IN_NOT_FINISHED");
     }
 
     #[test]

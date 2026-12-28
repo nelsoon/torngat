@@ -124,6 +124,12 @@ as_emergency access grant admin user:corp/ann --org acme >/dev/null
 as_emergency whoami >"$tmp/who" 2>&1
 grep -q '^as the emergency account of acme, until ' "$tmp/who" || { cat "$tmp/who" >&2; echo "sign-in-check: the command does not say who it is" >&2; exit 1; }
 browse real/sso.spec.ts
+# The same with a client that has a secret ("The secret of a web client"): the platform asks for the token.
+as_emergency provider update acme/corp --client-id torngat --client-id torngat-web \
+  --client-id torngat-web-with-secret --web-client-id torngat-web-with-secret >/dev/null
+as_emergency provider web-secret set acme/corp --secret-file "$tmp/provider/secret" >/dev/null
+sleep 2 # The customers' program keeps the list of providers for a second.
+WITH_SECRET=1 browse real/sso.spec.ts
 as_emergency logout >/dev/null
 # What the operator sees then.
 "$torngat" org emergency acme >"$tmp/account"

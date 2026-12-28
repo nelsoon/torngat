@@ -25,7 +25,7 @@ pub(crate) async fn list(
     Path(org): Path<Name>,
 ) -> Result<Show<SignInProviders>, ApiError> {
     let check = by.by.lookup()?;
-    let known = by.by.providers_of(&by.state.seam, &org).await?;
+    let known = by.by.providers_of(&by.gate.state.seam, &org).await?;
     let providers = known.of_the_web()?;
     if let Some(check) = check.filter(|_| providers.is_empty()) {
         check.refused(Instant::now());

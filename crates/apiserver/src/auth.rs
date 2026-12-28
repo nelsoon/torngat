@@ -437,7 +437,8 @@ pub async fn gate(
     let mut admitted = admit(&gate, req.method(), req.extensions()).await?;
     // A customer's organization is an unknown path on the operators' side, by the steps below.
     let operators = gate.only == Some(Side::Platform);
-    if admitted.route.is_some_and(|r| r.access == Access::Stranger)
+    if (admitted.route)
+        .is_some_and(|r| r.access == Access::Stranger || may_have_a_code(&gate, r, &req))
         && !(operators && is_a_customer_s(&mut req).await)
     {
         req.extensions_mut().remove::<ClientKey>();
@@ -568,6 +569,15 @@ fn is_console(route: &routes::Route) -> bool {
 /// visit.
 fn makes_a_session(route: &routes::Route) -> bool {
     route.access == Access::Exchange || is_visit(route)
+}
+
+/// Whether `req` is of nobody known at the exchange: a page of the sign-in that hands over a code
+/// ([`exchange`]) sends no token.
+fn may_have_a_code(gate: &Gate, route: &routes::Route, req: &Request) -> bool {
+    let web = gate.tokens.as_ref().and_then(SignIn::web);
+    route.access == Access::Exchange
+        && web.is_some_and(|web| web.is_sign_in(req.headers()))
+        && !req.headers().contains_key(header::AUTHORIZATION)
 }
 
 fn is_visit(route: &routes::Route) -> bool {
@@ -1003,14 +1013,19 @@ async fn administrator(
 
 /// Who `token` names; `again`: by the providers' records as they are now ([`Presented::check`]).
 async fn signed_in(state: &AppState, token: &Presented, again: bool) -> Result<Caller, ApiError> {
-    let by = token.check(&state.seam, again).await?;
-    Ok(Caller {
-        principal: Principal::User(by.person),
-        checked: Some(by.record),
-        vouched: Some(by.vouched),
-        session: None,
-        key_ends: None,
-    })
+    Ok(token.check(&state.seam, again).await?.into())
+}
+
+impl From<tokens::Checked> for Caller {
+    fn from(by: tokens::Checked) -> Self {
+        Self {
+            principal: Principal::User(by.person),
+            checked: Some(by.record),
+            vouched: Some(by.vouched),
+            session: None,
+            key_ends: None,
+        }
+    }
 }
 
 /// Who calls, from the key the connection proved

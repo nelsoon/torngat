@@ -59,6 +59,7 @@ use crate::tenancy::{
     Body, Resolved, log_change, refuse_for_the_platform_s, transact_within, unreadable, write_at,
 };
 use crate::tokens::SignIn;
+use crate::tokens::code::awaited;
 use crate::{ApiError, AppState};
 
 /// Whose providers: an organization, or the platform; and where the store has them.
@@ -483,7 +484,7 @@ pub(crate) async fn list_of(
 }
 
 /// Where the secret of a provider's web client is.
-fn secret_key(org: &Name, provider: Uuid) -> Result<Key, ApiError> {
+pub(crate) fn secret_key(org: &Name, provider: Uuid) -> Result<Key, ApiError> {
     provider_secret::key(org, provider).map_err(|e| ApiError::Internal(e.to_string()))
 }
 
@@ -953,9 +954,6 @@ pub(crate) const SET_SECRET: &str = ":setWebClientSecret";
 /// The custom method that takes it away again: `{provider}:removeWebClientSecret`.
 pub(crate) const REMOVE_SECRET: &str = ":removeWebClientSecret";
 
-/// How long a request waits for the provider's document, which a new provider's first one asks for.
-const DOCUMENT_WITHIN: std::time::Duration = std::time::Duration::from_secs(5);
-
 /// `POST /v1/orgs/{org}/identityProviders/{provider}:setWebClientSecret`.
 pub(crate) async fn set_web_client_secret(
     State(st): State<AppState>,
@@ -1047,22 +1045,15 @@ fn of_the_store<T>(done: Result<T, OpError>) -> Result<Result<T, StoreError>, Ap
 }
 
 /// Whether `provider` takes a code with a client's secret in the one way it is sent
-/// ([`torngat_oidc::KeySet::exchanges_codes`]), by its own document, which is waited for.
+/// ([`torngat_oidc::KeySet::exchanges_codes`]), by its own document, which is waited for: a new
+/// provider's first request asks for it.
 async fn takes_a_secret(
     tokens: &SignIn,
     organization: Uuid,
     provider: &IdentityProvider,
 ) -> Result<bool, ApiError> {
-    let asked = async {
-        loop {
-            if let Some(takes) = tokens.takes_a_secret(organization, provider) {
-                return takes;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        }
-    };
-    let asked = tokio::time::timeout(DOCUMENT_WITHIN, asked).await;
-    asked.map_err(|_| ApiError::ProviderUnread)
+    let asked = awaited(|| tokens.takes_a_secret(organization, provider));
+    asked.await.ok_or(ApiError::ProviderUnread)
 }
 
 /// `POST /v1/orgs/{org}/identityProviders/{provider}:removeWebClientSecret`. A freeze does not keep it:
