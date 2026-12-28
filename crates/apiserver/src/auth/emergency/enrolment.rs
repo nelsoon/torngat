@@ -143,7 +143,7 @@ impl Stranger {
         }
         let given = self.passkeys()?.is_by_itself(sealed, now());
         given.map_err(|why| self.refused(org, why))?;
-        let found = read(&self.state, org).await?;
+        let found = read(&self.gate.state, org).await?;
         let who = found.account();
         let who = who.and_then(|a| a.adds(found.code.as_ref()).ok());
         Ok(Taken {
@@ -166,7 +166,7 @@ impl Stranger {
     async fn by_code(&self, org: &Name, code: &str) -> Result<Taken, ApiError> {
         let not = || self.refused(org, Refused::Code);
         let code = EnrolmentCode::parse(code).ok_or_else(not)?;
-        let found = read(&self.state, org).await?;
+        let found = read(&self.gate.state, org).await?;
         let record = found.code.clone().ok_or_else(not)?;
         let who = record.takes(&code, &found.account, now());
         let taken = Taken {

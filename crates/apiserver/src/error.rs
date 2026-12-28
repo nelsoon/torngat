@@ -15,7 +15,9 @@ use torngat_api::iam::{
     ACCOUNT_DISABLED, DENIED_BY_RULE, KEY_EXPIRED, MAX_CUSTOM_ROLES_NAMED, MAX_DENY_RULES_NAMED,
     PermissionDenied, RoleName,
 };
-use torngat_api::session::{ORGANIZATION_SESSIONS_FULL, PERSON_SESSIONS_FULL, SESSION_ENDED};
+use torngat_api::session::{
+    ORGANIZATION_SESSIONS_FULL, PERSON_SESSIONS_FULL, SESSION_ENDED, SIGN_IN_NOT_FINISHED,
+};
 use torngat_api::{Name, Scope};
 use torngat_seam::OpError;
 use torngat_seam::holds::Hold;
@@ -266,6 +268,15 @@ pub enum ApiError {
     /// address as a refusal.
     #[error("a sign-in cannot be checked now: retry")]
     SignInRefusedForNow,
+    /// A sign-in with a provider's code that ended without a session, whoever's fault it is: the provider
+    /// did not answer, or something else than a token, or refuses the organization's client, or the platform
+    /// could not go on. Which it is is in the log. Not `Retry-After`: the code may be used up, so to send the
+    /// same request again helps nobody.
+    #[error(
+        "this sign-in could not be finished now: begin it again, and if it stays so, ask an \
+         administrator of the organization"
+    )]
+    SignInNotFinished,
     /// The caller, authenticated, does not have the permission its request needs. Names the
     /// permission and what it was asked on, both from the request itself.
     #[error("{}", .roles.says(*.permission, .resource))]
@@ -477,6 +488,7 @@ kinds! {
     NoVisit: FORBIDDEN PermissionDenied false,
     OtherOrigin: FORBIDDEN PermissionDenied false,
     SignInRefusedForNow: SERVICE_UNAVAILABLE Unavailable true,
+    SignInNotFinished: SERVICE_UNAVAILABLE Unavailable false,
     PermissionDenied: FORBIDDEN PermissionDenied false,
     Frozen: FORBIDDEN PermissionDenied false,
     DeniedAfter: FORBIDDEN PermissionDenied false,
@@ -575,6 +587,7 @@ impl ApiError {
             ApiError::SessionsFull => (ORGANIZATION_SESSIONS_FULL, none),
             ApiError::PersonSessionsFull => (PERSON_SESSIONS_FULL, none),
             ApiError::SessionEnded => (SESSION_ENDED, none),
+            ApiError::SignInNotFinished => (SIGN_IN_NOT_FINISHED, none),
             ApiError::AccountDisabled => (ACCOUNT_DISABLED, none),
             ApiError::KeyExpired => (KEY_EXPIRED, none),
             ApiError::TokenRefused(refusal) => (refusal.public_reason()?, none),
@@ -993,6 +1006,10 @@ mod tests {
             (
                 ApiError::SignInRefusedForNow,
                 r#"{"error":{"code":503,"message":"a sign-in cannot be checked now: retry","status":"UNAVAILABLE"}}"#,
+            ),
+            (
+                ApiError::SignInNotFinished,
+                r#"{"error":{"code":503,"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","domain":"api.torngat","metadata":{},"reason":"SIGN_IN_NOT_FINISHED"}],"message":"this sign-in could not be finished now: begin it again, and if it stays so, ask an administrator of the organization","status":"UNAVAILABLE"}}"#,
             ),
             (
                 ApiError::PermissionDenied {

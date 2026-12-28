@@ -5,9 +5,10 @@
 //! provider ORIGIN CLIENT REDIRECT DIR
 //! ```
 //!
-//! `ORIGIN` is the origin of the pages that may read its answers, `CLIENT` the one client, without a
-//! secret, and `REDIRECT` its one return address, compared to the letter. It writes its authority into
-//! `DIR/ca.pem`, then its address into `DIR/address`.
+//! `ORIGIN` is the origin of the pages that may read its answers, `CLIENT` a client without a secret,
+//! and `REDIRECT` its one return address, compared to the letter. `CLIENT-with-secret` is another at the
+//! same address, which must show the secret in `DIR/secret` with a code. It writes that file and its
+//! authority into `DIR/ca.pem`, then its address into `DIR/address`.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -47,11 +48,22 @@ struct Provider {
     origin: String,
     client: String,
     redirect: String,
+    /// Of the client that has one, made for this run.
+    secret: String,
     /// What was asked with for each code that was not used yet.
     codes: Mutex<HashMap<String, Fields>>,
 }
 
 impl Provider {
+    /// The secret that a client must show: `None` for one that is not known here.
+    fn secret_of(&self, client: &str) -> Option<&str> {
+        match client.strip_prefix(&self.client)? {
+            "" => Some(""),
+            "-with-secret" => Some(&self.secret),
+            _ => None,
+        }
+    }
+
     fn of_page(&self, status: &str, body: &Value) -> Answer {
         let (origin, body) = (&self.origin, body.to_string());
         let head = format!(
@@ -65,7 +77,8 @@ impl Provider {
     /// The person signs in, and the browser goes back with a code.
     fn sign_in(&self, asked: Fields) -> Answer {
         let is = |name: &str, value: &str| asked.get(name).is_some_and(|v| v == value);
-        let fits = is("client_id", &self.client)
+        let client = asked.get("client_id").and_then(|v| self.secret_of(v));
+        let fits = client.is_some()
             && is("redirect_uri", &self.redirect)
             && is("response_type", "code")
             && is("code_challenge_method", "S256");
@@ -82,6 +95,9 @@ impl Provider {
 
     fn token(&self, double: &Double, form: &Fields) -> Answer {
         let of = |name: &str| form.get(name).map_or("", String::as_str);
+        if self.secret_of(of("client_id")) != Some(of("client_secret")) {
+            return self.of_page("401 Unauthorized", &json!({"error": "invalid_client"}));
+        }
         // Used up, also by one who does not have its verifier.
         let mut codes = self.codes.lock().unwrap();
         let asked = codes.insert(of("code").to_owned(), Fields::new());
@@ -90,7 +106,7 @@ impl Provider {
         let hash = digest(&SHA256, of("code_verifier").as_bytes());
         let hash = URL_SAFE_NO_PAD.encode(hash);
         let fits = of("grant_type") == "authorization_code"
-            && of("client_id") == self.client
+            && asked.get("client_id") == form.get("client_id")
             && of("redirect_uri") == self.redirect
             && asked.get("code_challenge") == Some(&hash);
         if !fits {
@@ -101,7 +117,7 @@ impl Provider {
             .unwrap()
             .as_secs();
         let token = double.token(&json!({
-            "iss": ISSUER, "aud": self.client, "sub": "ann", "iat": now, "exp": now + 600,
+            "iss": ISSUER, "aud": of("client_id"), "sub": "ann", "iat": now, "exp": now + 600,
             "nonce": asked.get("nonce"),
         }));
         let given = json!({"id_token": token, "access_token": "none", "token_type": "Bearer"});
@@ -113,10 +129,16 @@ impl Provider {
 async fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let [origin, client, redirect, dir] = <[String; 4]>::try_from(args).expect("four arguments");
+    let dir = std::path::PathBuf::from(dir);
+    let mut secret = [0; 24];
+    aws_lc_rs::rand::fill(&mut secret).unwrap();
+    let secret = URL_SAFE_NO_PAD.encode(secret);
+    std::fs::write(dir.join("secret"), &secret).unwrap();
     let provider = Provider {
         origin,
         client,
         redirect,
+        secret,
         codes: Mutex::default(),
     };
     let double = Double::start().await;
@@ -130,6 +152,7 @@ async fn main() {
                     "token_endpoint": format!("{ISSUER}/token"),
                     "jwks_uri": format!("https://keys.test{KEYS}"),
                     "id_token_signing_alg_values_supported": ["ES256"],
+                    "token_endpoint_auth_methods_supported": ["none", "client_secret_post"],
                 });
                 Some(provider.of_page("200 OK", &described))
             }
@@ -138,7 +161,6 @@ async fn main() {
             _ => None,
         }
     });
-    let dir = std::path::Path::new(&dir);
     std::fs::write(dir.join("ca.pem"), double.ca()).unwrap();
     std::fs::write(dir.join("address"), double.address().to_string()).unwrap();
     std::future::pending::<()>().await;

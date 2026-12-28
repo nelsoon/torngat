@@ -1,8 +1,9 @@
 //! The sign-in of an organization's emergency account (#557), with a passkey, and the account's session.
-//! The use of a code, with which it gets that passkey, is in [`enrolment`]. Their routes, and the
-//! one that says which providers a page can send somebody to ([`providers`]), are the only ones that take a
-//! request of nobody known. The sign-in of a program on the person's computer is in [`program`]. The
-//! checks of the passkey and what is stored of the account are `torngat-accounts`'; this reads, asks it, and writes.
+//! The use of a code, with which it gets that passkey, is in [`enrolment`]. Their routes, the
+//! one that says which providers a page can send somebody to ([`providers`]), and the exchange when it is
+//! handed a provider's code ([`super::exchange::code`]), are the only ones that take a
+//! request of nobody known. The checks of the passkey and what is stored of
+//! the account are `torngat-accounts`'; this reads, asks it, and writes.
 //!
 //! - What a stranger learns is one answer, whether there is no such organization, no account in it, one
 //!   that waits for its recovery's code, or another passkey: `401`. A challenge is given for any name
@@ -36,7 +37,7 @@ use torngat_store::{Key, Operation, ReadSet, StoreError, Transaction};
 use uuid::Uuid;
 
 use super::bounds::ReadPlace;
-use super::exchange::{NewSession, TRIES, as_it_was, organization, told_once};
+use super::exchange::{self, NewSession, TRIES, as_it_was, organization, told_once};
 use super::*;
 use crate::answer::Show;
 use crate::crud::{Params, invalid, retry_wait};
@@ -60,14 +61,14 @@ const MAX_BODY: usize = 16 << 10;
 /// A request of nobody known, let in to its handler.
 #[derive(Debug, Clone)]
 pub(crate) struct Stranger {
-    state: AppState,
+    gate: Gate,
     by: SignIn,
     source: Option<Source>,
     /// Held until the request is over, and what it began in the store.
     _place: Arc<ReadPlace>,
 }
 
-/// The gate for a route that takes nobody known ([`Access::Stranger`]): no credential is looked at,
+/// The gate for a request of nobody known ([`Access::Stranger`], or the exchange without a token): no credential is looked at,
 /// and each is taken off the request (its key by [`gate`]). `401` where nobody can sign in so: on another
 /// listener than the customers' for browsers (for a program that comes for its session: than theirs on the
 /// network), without a web interface, and for an organization of the other side. The body is read before a
@@ -105,22 +106,26 @@ pub(super) async fn let_in(
     }
     let source = req.extensions().get::<Limited>().map(|l| l.source);
     let by = tokens.asked_from(source);
+    let asks = match admitted.route.map(|r| r.path) {
+        Some(providers::PATH) => StrangerAsks::ForProviders,
+        Some(routes::SESSIONS) => StrangerAsks::WithAProvidersCode,
+        Some(path) if enrolment::PATHS.contains(&path) => StrangerAsks::WithACode,
+        _ => StrangerAsks::ToSignIn,
+    };
+    let longest = match asks {
+        StrangerAsks::WithAProvidersCode => exchange::code::MAX_BODY,
+        _ => MAX_BODY,
+    };
     let (mut head, body) = req.into_parts();
     let (body, late) = body_time::within(body, Some(body_time::SIGN_IN_BODY_TIME));
-    let body = axum::body::to_bytes(body, MAX_BODY).await;
+    let body = axum::body::to_bytes(body, longest).await;
     let body = body.map_err(|_| match late.is_late() {
         true => ApiError::BodyTooSlow,
         false => invalid("the body is too long, or was cut"),
     })?;
-    let asks = match path {
-        Some(providers::PATH) => StrangerAsks::ForProviders,
-        Some(program::REDEEM) => StrangerAsks::WithAProgramsCode,
-        Some(path) if enrolment::PATHS.contains(&path) => StrangerAsks::WithACode,
-        _ => StrangerAsks::ToSignIn,
-    };
     let place = by.stranger(asks).ok_or(ApiError::SignInBusy)?;
     head.extensions.insert(Stranger {
-        state: gate.state.clone(),
+        gate: gate.clone(),
         by,
         source,
         _place: Arc::new(place),
@@ -334,6 +339,18 @@ enum Needs {
 }
 
 impl Stranger {
+    pub(super) fn gate(&self) -> &Gate {
+        &self.gate
+    }
+
+    pub(super) fn sign_in(&self) -> &SignIn {
+        &self.by
+    }
+
+    pub(super) fn source(&self) -> Option<Source> {
+        self.source
+    }
+
     fn passkeys(&self) -> Result<&Passkeys, ApiError> {
         let web = self.by.web().ok_or(ApiError::Unauthenticated)?;
         Ok(web.passkeys())
@@ -351,7 +368,7 @@ impl Stranger {
         let (bound, passkeys) = (bound_to(org), self.passkeys()?);
         let asked = passkeys.is_asked(bound, sealed, now());
         asked.map_err(|why| self.refused(org, why))?;
-        let found = read(&self.state, org).await?;
+        let found = read(&self.gate.state, org).await?;
         let at = now();
         // The same work, and the same refusals, where there is nobody.
         let account = found.account();
@@ -436,7 +453,7 @@ impl Stranger {
         for tried in 0..TRIES {
             if tried > 0 {
                 retry_wait(tried).await;
-                let again = read(&self.state, org).await?;
+                let again = read(&self.gate.state, org).await?;
                 if !again.is_as(&found) {
                     return Err(ask_again());
                 }
@@ -445,7 +462,7 @@ impl Stranger {
                 }
                 found = again;
             }
-            if commit(&self.state, &found.stamps, writes.clone()).await? {
+            if commit(&self.gate.state, &found.stamps, writes.clone()).await? {
                 return Ok(());
             }
         }
@@ -457,10 +474,10 @@ impl Stranger {
         let of = organization(org);
         resolved(&of, found.state)?;
         if matches!(needs, Needs::Empty) {
-            refuse_in_use(&self.state, org).await?;
+            refuse_in_use(&self.gate.state, org).await?;
         }
         if !matches!(needs, Needs::Nothing) {
-            refuse_frozen(&self.state, &of).await?;
+            refuse_frozen(&self.gate.state, &of).await?;
         }
         Ok(())
     }
@@ -489,7 +506,7 @@ impl Stranger {
             tracing::warn!(%org, source = ?self.source, "the counter of a passkey of an emergency \
                 account went back: there may be a copy of it");
             let writes = recording(org, &after, &used)?;
-            commit(&self.state, &found.stamps, writes).await?;
+            commit(&self.gate.state, &found.stamps, writes).await?;
         }
         Ok(())
     }

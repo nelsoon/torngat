@@ -46,6 +46,8 @@ The dev server is not under the Content-Security-Policy; the browser tests are.
   answer in it, whose challenge can be spent by then. A browser may still repeat a `POST` that was cut. Each has 15 s.
 - **A device, the API and an identity provider are asked only after a press on a button.** From the address the pages take the
   organization's name, and what a provider sends back, if the person was sent to it from this tab.
+- **A provider's code is used once.** The page asks the provider for the token with it; where the list of providers says
+  `server_finishes`, the page hands it to the API, which has the client's secret, and never sends it again.
 - **The oldest browsers:** Chrome and Edge 116, Firefox 128, Safari 17.4, by the documentation of what is used:
   `AbortSignal.any` (MDN's compatibility data: 116, 124, 17.4) and Tailwind 4 (111, 128, 16.4). The build is for older ones than
   that. The tests run in Chromium alone; the oldest Safari is a lab check.

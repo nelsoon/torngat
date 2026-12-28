@@ -24,7 +24,7 @@ const NAME: &str = "__Host-torngat-session-acme";
 /// What a request from anywhere else is told.
 const OTHER: &str = "this can be asked by the web interface's own pages alone";
 
-fn web_app(st: &AppState, keys: &ProviderKeys) -> axum::Router {
+pub(super) fn web_app(st: &AppState, keys: &ProviderKeys) -> axum::Router {
     web_app_at(st, keys, SIGN_IN)
 }
 

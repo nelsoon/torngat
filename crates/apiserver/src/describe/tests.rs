@@ -729,7 +729,7 @@ fn an_operation_says_what_it_is_called_with() {
         ),
         (
             "POST /v1/orgs/{org}/sessions",
-            json!([{"providerToken": []}]),
+            json!([{"providerToken": []}, {}]),
         ),
         ("DELETE /v1/orgs/{org}/sessions/current", json!([session])),
         ("POST /v1/orgs/{org}/visits", json!([session])),

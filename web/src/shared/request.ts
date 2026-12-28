@@ -29,6 +29,7 @@ const reasons: Record<string, Kind> = {
   FROZEN: 'frozen',
   PERSON_SESSIONS_FULL: 'personFull',
   ORGANIZATION_SESSIONS_FULL: 'organizationFull',
+  SIGN_IN_NOT_FINISHED: 'provider',
 }
 
 interface ErrorAnswer {
@@ -62,9 +63,9 @@ const pause = (seconds: number, signal: AbortSignal) =>
   })
 
 /**
- * Asks the API, with the session's cookie if there is one. What has a device's answer in it is
- * `once`: its challenge may be spent also when the API says to come again. `token` is an identity
- * provider's, in place of a cookie.
+ * Asks the API, with the session's cookie if there is one. What has a device's answer in it, or a
+ * provider's code, is `once`: that may be spent also when the API says to come again. `token` is an
+ * identity provider's, in place of a cookie.
  */
 export async function request<Answer>(
   method: 'GET' | 'POST' | 'DELETE',

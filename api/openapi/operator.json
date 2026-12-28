@@ -1807,6 +1807,45 @@
               "session"
             ],
             "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "The code that an identity provider of the organization gave the browser, for a provider that signs people in only with a client that has a secret: the API asks the provider for the token, as `server_finishes` of `GET /v1/orgs/{org}/signIn` says. Without a bearer. For the web interface's pages of the sign-in alone. It is sent once: a code works once, and an answer `503` without `Retry-After` may have used it up.",
+            "properties": {
+              "client": {
+                "$ref": "#/components/schemas/Name",
+                "description": "`web`."
+              },
+              "code": {
+                "description": "The code, as it came.",
+                "type": "string"
+              },
+              "code_verifier": {
+                "description": "Of PKCE (RFC 7636): what the page kept when it sent the browser away, 43 to 128 characters.",
+                "type": "string"
+              },
+              "grant": {
+                "const": "provider_code",
+                "type": "string"
+              },
+              "nonce": {
+                "description": "The `nonce` that the provider was asked with, which begins with `torngatw1.`: the token has to have the same.",
+                "type": "string"
+              },
+              "provider": {
+                "$ref": "#/components/schemas/Name",
+                "description": "The name of the provider that the browser came back from."
+              }
+            },
+            "required": [
+              "grant",
+              "client",
+              "provider",
+              "code",
+              "code_verifier",
+              "nonce"
+            ],
+            "type": "object"
           }
         ]
       },
@@ -10629,6 +10668,10 @@
               "type": "string"
             },
             "type": "array"
+          },
+          "server_finishes": {
+            "description": "The page sends the code that the provider gives it to the API, as the grant `provider_code` of `POST /v1/orgs/{org}/sessions`: this client has a secret. Left out when it does not, and then the page asks the provider for the token itself.",
+            "type": "boolean"
           }
         },
         "required": [
@@ -24024,7 +24067,7 @@
     },
     "/v1/orgs/{org}/sessions": {
       "post": {
-        "description": "Asks no permission: for people of this organization, with a token of their identity provider. An administrator's key needs no session.",
+        "description": "Asks no permission: for people of this organization, with a token of their identity provider. The grant `provider_code` alone comes without one, from the sign-in pages of the web interface. An administrator's key needs no session.",
         "operationId": "iam.sessions.create",
         "parameters": [
           {
@@ -24098,7 +24141,8 @@
         "security": [
           {
             "providerToken": []
-          }
+          },
+          {}
         ],
         "x-torngat-access": "provider-token",
         "x-torngat-scope": "organization"

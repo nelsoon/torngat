@@ -165,6 +165,10 @@ const KNOWN: &[&str] = &[
     "auth.rs signed_in: to check",
     "auth/emergency/providers.rs list: to providers_of",
     "auth/exchange.rs has_a_role: to read",
+    // Of a sign-in with a provider's code: the providers, and the controller program's opening of the
+    // client's secret, which writes nothing.
+    "auth/exchange/code.rs sign_in: to gate",
+    "auth/exchange/code.rs sign_in: to by_code",
     "platform/admin_keys.rs add_key: to read",
     "platform/admin_keys.rs get_keys: to read",
     "platform/admin_keys.rs remove_key: to read",
@@ -473,7 +477,7 @@ fn every_create_and_resize_is_checked() {
         "platform/settings.rs put_tpm: .put",
         "platform/state.rs write: .transact",
     ];
-    const OTHER: [&str; 6] = [
+    const OTHER: [&str; 7] = [
         // A volume type's delete: its mark, and that taken back.
         "platform/volume_types.rs delete_type_then: .put",
         // A `make` of its own, which makes a backup.
@@ -483,6 +487,7 @@ fn every_create_and_resize_is_checked() {
         // Of its own too, a session's: written by the `commit` above.
         "auth/exchange.rs create_session: make",
         "auth/exchange.rs once: make",
+        "auth/exchange/code.rs sign_in: make",
         // A session too, at another organization (#559), by the same `commit`.
         "auth/visit.rs create_visit: make",
     ];
