@@ -178,6 +178,7 @@ async fn a_service_acts_as_the_account_that_trusts_it() {
     let app = s.e.done("GET", APP_THERE, json!({})).await["metadata"]["uid"].clone();
     let who = json!({
         "kind": "service_account", "name": "orgs/partner/serviceAccounts/app", "uid": app,
+        "acting_for": {"organization": "acme", "account": "prog"},
     });
     assert_eq!(v["who"], who);
     assert_eq!(lasts(&v), 3600);

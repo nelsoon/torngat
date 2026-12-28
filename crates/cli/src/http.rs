@@ -616,11 +616,7 @@ impl Client {
 
     /// For the customers' API at `apis`, without a session, and with the `key` of the token that it is
     /// given ([`Client::rounds`]), if that has one.
-    pub fn anonymous(
-        apis: &[String],
-        key: Option<KeyFile>,
-        ca: ClusterCa,
-    ) -> Result<Self, String> {
+    pub fn anonymous(apis: &[String], key: Option<KeyFile>, ca: ClusterCa) -> Result<Self, String> {
         Self::with((apis, &[]), key, None, ca)
     }
 

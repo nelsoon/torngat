@@ -188,7 +188,7 @@ To try it, or in a script, `torngat` does all of this:
 
 ```sh
 torngat --key-file deploy.pem visit partner --from acme --account backups --reference 00112233445566778899aabbccddeeff
-torngat --session partner whoami                  # orgs/partner/serviceAccounts/backups
+torngat --session partner whoami                  # orgs/partner/serviceAccounts/backups, and in acting_for who acts as it
 torngat --session partner logout
 ```
 

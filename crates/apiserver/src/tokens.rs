@@ -27,7 +27,7 @@ use tokio::time::Instant;
 use torngat_api::identity::{IdentityProvider, SignInProvider, SubjectClaim, TokenAlgorithm};
 use torngat_api::session::{PROGRAM_NONCE_PREFIX, WEB_NONCE_PREFIX};
 use torngat_api::tenancy::State as Life;
-use torngat_api::whoami::WhoAmI;
+use torngat_api::whoami::{ActingService, WhoAmI};
 use torngat_api::{Name, Scope};
 use torngat_iam::{Person, PersonOwner, Principal, Subject};
 use torngat_oidc::{
@@ -720,6 +720,10 @@ pub(crate) fn who(by: Principal, at: &Name) -> WhoAmI {
         Principal::ServiceAccount { account, .. } => WhoAmI::ServiceAccount {
             name: account.owner.full_name(&account.name),
             uid: account.uid,
+            acting_for: account.acting_for.map(|by| ActingService {
+                organization: by.organization,
+                account: by.account,
+            }),
             source: None,
         },
         Principal::User(person) => WhoAmI::User {

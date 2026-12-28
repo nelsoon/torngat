@@ -3,6 +3,7 @@ AccountOwnerInput
 AccountReference
 AccountTrust
 ActAs
+ActingService
 AdminKeyEntry
 AdminKeyEntryInput
 AdminKeyList
