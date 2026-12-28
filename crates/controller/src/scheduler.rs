@@ -11,7 +11,8 @@
 //! pins every placement to the lead that view was built in. The same pass completes the
 //! operations its view holds as due, beside its placements (#157 PR B2, Q357 b); and after a new
 //! lead it places nothing until the nodes that take instances were heard in it, or for at most
-//! the controller's hold ([`crate::PLACEMENT_HOLD`], Q299 b).
+//! the controller's hold ([`crate::PLACEMENT_HOLD`], Q299 b). What it places, it also starts: the
+//! starts that customers ask are answered in the same passes ([`starts`], #145).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -35,6 +36,7 @@ use crate::ops::{COMPLETE_CAP, Completions};
 use crate::{Sched, listening_since};
 
 mod decide;
+mod starts;
 mod view;
 use decide::Candidates;
 use view::{HoldLine, Memory, Slot, Why};
@@ -296,7 +298,7 @@ enum Lane<'a> {
 }
 
 /// The scheduler's loop (spec #157 B, 4.3): a pass, then at once another if it placed or
-/// completed something, else one after `every`. It runs on every controller; a pass on one that does not lead ends at
+/// completed something or answered a start, else one after `every`. It runs on every controller; a pass on one that does not lead ends at
 /// its confirmation. When it ends (dropped with [`crate::Controller::run_scheduler`]), the view and its
 /// feed are dropped.
 pub(crate) async fn run(s: Sched, every: Duration) {
@@ -317,7 +319,7 @@ pub(crate) async fn run(s: Sched, every: Duration) {
         )
         .await;
         match passed {
-            Ok(p) if p.placed + p.completed > 0 => {
+            Ok(p) if p.placed + p.completed + p.started > 0 => {
                 tokio::task::yield_now().await;
                 continue;
             }
@@ -332,11 +334,12 @@ pub(crate) async fn run(s: Sched, every: Duration) {
     }
 }
 
-/// What a pass did: instances placed, operations completed.
+/// What a pass did: instances placed, operations completed, starts answered ([`starts`]).
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Passed {
     pub(crate) placed: usize,
     pub(crate) completed: usize,
+    pub(crate) started: usize,
 }
 
 /// [`pass_counted`]: the number of instances placed.
@@ -401,6 +404,7 @@ async fn pass_counted(
     // Not held: a completion places nothing. Taken first, so that they run while it places.
     let due = s.views.due(number, &lead, COMPLETE_CAP).unwrap_or_default();
     let completing = Completions::start(s, due);
+    let mut started = Ok(0);
     let placed = match held(s, &mut memory, number, clock) {
         Some(since) => {
             let waiting = SchedulerState::Paused {
@@ -413,6 +417,8 @@ async fn pass_counted(
         }
         None => {
             s.views.set_state(SchedulerState::Placing, clock());
+            let from = hold_from(s, &memory);
+            started = starts::answer(s, lead, number, from, COMPLETE_CAP).await;
             place(s, lead, number, nodes, lane, max_per_node, &mut memory).await
         }
     };
@@ -428,7 +434,15 @@ async fn pass_counted(
     Ok(Passed {
         placed: placed?,
         completed,
+        started: started?,
     })
+}
+
+/// The start of the hold that a pass decides over, if there is one: never one read later, so that an
+/// opening of the liveness source since then counts.
+fn hold_from(s: &Sched, memory: &Memory) -> Option<Instant> {
+    s.placement_hold
+        .and(memory.lead.as_ref().map(|l| l.hold.since))
 }
 
 /// Whether the hold after a new lead (#157 PR B2, owner's decisions Q299 b, Q362 b) holds this
@@ -509,10 +523,7 @@ async fn place(
     max_per_node: usize,
     memory: &mut Memory,
 ) -> Result<usize, ScheduleError> {
-    // The start the hold was decided over for, never one read here: an opening since then counts.
-    let from = s
-        .placement_hold
-        .and(memory.lead.as_ref().map(|l| l.hold.since));
+    let from = hold_from(s, memory);
     let counts = &mut memory.counts;
     let handed;
     let world = match lane {

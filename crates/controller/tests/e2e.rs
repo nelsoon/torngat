@@ -435,21 +435,26 @@ async fn instance_lifecycle_through_agent() {
     .await;
     assert!(op2.get("error").is_some());
 
-    // Stop via update: the node stops it and reports the new generation.
-    let (s, _) = call(
-        &e.api,
-        "PATCH",
-        &format!("{BASE}/vm-1"),
-        Some(json!({"spec": {"vcpus": 1, "memory_mib": 256, "power_state": "stopped"}})),
-    )
-    .await;
-    assert_eq!(s, StatusCode::OK);
-    let vm = eventually(&e.api, &format!("{BASE}/vm-1"), "vm-1 stopped", |v| {
-        v["status"]["phase"] == "stopped"
-    })
-    .await;
+    // Stopped: the node stops it and reports the new generation, which ends the operation.
+    let operation = async |method: &str| {
+        let uri = format!("{BASE}/vm-1:{method}");
+        let (s, op) = call(&e.api, "POST", &uri, None).await;
+        assert_eq!((s, &op["verb"]), (StatusCode::OK, &json!(method)), "{op}");
+        let at = format!("/v1/{}", op["name"].as_str().unwrap());
+        let op = eventually(&e.api, &at, method, |v| v["done"] == true).await;
+        assert!(op.get("error").is_none(), "{op}");
+        call(&e.api, "GET", &format!("{BASE}/vm-1"), None).await.1
+    };
+    let vm = operation("stop").await;
+    assert_eq!(vm["status"]["phase"], "stopped");
     assert_eq!(vm["status"]["observed_generation"], 2);
     assert!(runtime.running().await.is_empty());
+    // Started again, on the platform's grant: its operation is done once the node runs it.
+    let vm = operation("start").await;
+    assert_eq!(vm["status"]["phase"], "running");
+    assert_eq!(vm["spec"]["power_state"], "running");
+    assert_eq!(vm["status"]["observed_generation"], 3);
+    assert_eq!(runtime.running().await.len(), 1);
     e.store.shutdown().await.unwrap();
 }
 

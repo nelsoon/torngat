@@ -927,6 +927,8 @@ POST /v1/orgs/{org}/identityProviders/{provider}:enable iam.identityProviders.en
 POST /v1/orgs/{org}/identityProviders/{provider}:removeWebClientSecret iam.identityProviders.removeWebClientSecret
 POST /v1/orgs/{org}/identityProviders/{provider}:setWebClientSecret iam.identityProviders.setWebClientSecret
 POST /v1/orgs/{org}/projects/{project}/images/{image}/upload:finish compute.images.finishUpload
+POST /v1/orgs/{org}/projects/{project}/instances/{instance}:start compute.instances.start
+POST /v1/orgs/{org}/projects/{project}/instances/{instance}:stop compute.instances.stop
 POST /v1/orgs/{org}/projects/{project}/roleBindings iam.projectRoleBindings.create
 POST /v1/orgs/{org}/projects/{project}/tagBindings iam.projectTagBindings.create
 POST /v1/orgs/{org}/roleBindings iam.organizationRoleBindings.create

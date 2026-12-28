@@ -21,7 +21,7 @@ use crate::auth::proof::one_failed;
 use crate::constraints::{Asks, held};
 use crate::creates::{Claim, NotMade, create_in, make, with_new_uid};
 use crate::handlers::{
-    DeleteQuery, ListQuery, ListResponse, cancelled, decode, delete_op, end_create, in_own_task,
+    DeleteQuery, ListQuery, ListResponse, cancelled, decode, delete_op, end_open, in_own_task,
     list, new_operation, now, op_key, query, resource_path, store_key,
 };
 pub(crate) use crate::merge::Input;
@@ -611,7 +611,8 @@ impl Kind {
                 Some(id) => {
                     let ended = o.status.create_ended();
                     let error = ended.unwrap_or_else(|| Some(cancelled(So::WHAT)));
-                    end_create(st, scope, project, id, (error, &target), now).await?
+                    let of = (id, OperationVerb::Create);
+                    end_open(st, scope, project, of, (error, &target), now).await?
                 }
                 None => None,
             };

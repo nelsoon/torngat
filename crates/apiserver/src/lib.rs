@@ -62,6 +62,7 @@ mod outside;
 mod pages;
 pub mod places;
 mod platform;
+mod power;
 mod query;
 pub mod revision;
 mod role_bindings;

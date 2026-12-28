@@ -62,12 +62,15 @@ opened || {
 vuid=$(vol | jq -r .metadata.uid)
 iuid=$(vm | jq -r .metadata.uid)
 phase_is() { [ "$(vm | jq -r .status.phase)" = "$1" ]; }
-power() { # STATE
-  call PATCH "$base/instances/vm" "$(vm | jq -c --arg p "$1" '{etag: .metadata.etag, spec: (.spec + {power_state: $p})}')" >/dev/null
+power() { # start|stop
+  # Its operation before this one is done a moment after its phase says so.
+  until_true "vm has no operation open" 30 idle
+  call POST "$base/instances/vm:$1" >/dev/null
 }
+idle() { [ "$(vm | jq -r .status.pending_operation)" = null ]; }
 # Its disk is blank: it boots nothing. Stopped, it keeps its disk open on the node.
 until_true "running" 60 phase_is running
-power stopped
+power stop
 until_true "stopped" 60 phase_is stopped
 # What an image would hold: an EFI system partition with a loader (systemd-boot), made here.
 esp=$work/esp.img
@@ -80,7 +83,7 @@ opened || fail "the boot disk was closed"
 log=/var/lib/torngat-vm/$iuid/console.log
 # Only what this start writes counts.
 before=$(guest "stat -c %s $log 2>/dev/null || echo 0")
-power running
+power start
 until_true "running again" 60 phase_is running
 # The firmware starts the loader from the disk (a PCI device).
 booted() { guest "tail -c +$((before + 1)) $log | grep -aq 'BdsDxe: starting Boot0001.*PciRoot'"; }

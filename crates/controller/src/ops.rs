@@ -1,7 +1,7 @@
 //! Completes long-running operations from observed state.
 //!
-//! An instance carries `status.pending_operation` until it first reaches its desired power state
-//! (or fails). Its completion writes the operation record (creating it if it is missing) and
+//! An instance carries `status.pending_operation`, of its create, a start or a stop, until it reaches
+//! its desired power state (or fails). Its completion writes the operation record (creating it if it is missing) and
 //! clears the link in one write (#157, owner's decision Q297 a+), so a crash or store error at any
 //! point leaves both or neither, and the next pass does what is left. An instance being deleted
 //! carries its delete's operation there instead, which [`crate::deletes`] finishes.
@@ -48,6 +48,7 @@ pub(crate) const COMPLETE_CAP: usize = 4 * COMPLETE_WINDOW;
 fn failure(i: &Instance) -> Option<OperationError> {
     (i.status.phase == InstancePhase::Failed).then(|| OperationError {
         code: "INTERNAL".into(),
+        reason: None,
         message: i
             .status
             .message
@@ -60,15 +61,24 @@ fn failure(i: &Instance) -> Option<OperationError> {
 /// the delete's, finished by [`crate::deletes`]), and it is finished: the instance failed or is as
 /// wanted. One that is `frozen` (#552) is as wanted once stopped, whatever its customer asked for:
 /// a create under a freeze would otherwise wait without end for an instance nothing starts.
+///
+/// Not while a start is asked: the scheduler answers it first. And what a node said of an earlier
+/// generation says nothing of the stop or the start that came since: it may have been "failed" before,
+/// or "stopped" of a stop before this one.
 pub(crate) fn is_due(i: &Instance, frozen: bool) -> bool {
     let s = &i.status;
     let running = i.spec.power_state == PowerState::Running && !frozen;
+    // The first has no earlier one.
+    let of = i.metadata.generation;
+    let seen = s.node.is_none() || of <= 1 || s.observed_generation >= of;
     let as_wanted = if running {
         s.phase == InstancePhase::Running && s.node.is_some()
     } else {
-        s.phase == InstancePhase::Stopped || s.node.is_none()
+        let wanted = i.spec.power_state == PowerState::Stopped;
+        s.node.is_none() || (s.phase == InstancePhase::Stopped && (seen || !wanted))
     };
-    is_pending(i) && (as_wanted || s.phase == InstancePhase::Failed)
+    let failed = s.phase == InstancePhase::Failed && seen;
+    is_pending(i) && !s.start_asked && (as_wanted || failed)
 }
 
 /// Whether `i` has a pending operation that is not its delete's.
@@ -579,6 +589,41 @@ mod tests {
             only_ended(&store, op, error).await;
             store.shutdown().await.unwrap();
         }
+    }
+
+    /// A stop is done once the node says so of the generation that asked it, and what failed before says
+    /// nothing of a start or a stop; nor is a start that is only asked ever done (#145).
+    #[test]
+    fn a_stop_and_a_start_are_done_by_what_is_said_of_them() {
+        let due = |power: &str, phase: &str, said: u64, asked: bool, node: Option<&str>| {
+            let mut v: Value = serde_json::from_slice(&instance("vm", node, &[])).unwrap();
+            v["metadata"]["generation"] = json!(3);
+            v["spec"]["power_state"] = json!(power);
+            v["status"]["phase"] = json!(phase);
+            v["status"]["observed_generation"] = json!(said);
+            v["status"]["pending_operation"] = json!(Uuid::now_v7());
+            v["status"]["start_asked"] = json!(asked);
+            is_due(&serde_json::from_value(v).unwrap(), false)
+        };
+        let on = Some("n1");
+        for (power, phase, said, want) in [
+            ("stopped", "stopped", 3, true),
+            ("stopped", "stopped", 2, false),
+            ("stopped", "running", 3, false),
+            ("stopped", "failed", 3, true),
+            ("stopped", "failed", 2, false),
+            ("running", "failed", 3, true),
+            ("running", "failed", 2, false),
+            ("running", "running", 3, true),
+            ("running", "stopped", 3, false),
+        ] {
+            let what = format!("{power} {phase} {said}");
+            assert_eq!(due(power, phase, said, false, on), want, "{what}");
+            assert!(!due(power, phase, said, true, on), "{what}, asked");
+        }
+        // On no node there is nothing to wait for, but the answer to a start.
+        assert!(due("stopped", "running", 2, false, None));
+        assert!(!due("stopped", "pending", 3, true, None));
     }
 
     /// The end of a delete keeps what its record said, as a create's completion does; only what it

@@ -886,7 +886,7 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
         allowed,
         auth::emergency::{enrolment, program, providers},
         catalog, console, constraints, custom_limits, custom_roles, deny_rules, emergency_account,
-        freezes, identity_providers, images, networks, outside, role_bindings, roles,
+        freezes, identity_providers, images, networks, outside, power, role_bindings, roles,
         service_accounts, storage, tag_bindings, tags, tenancy, tokens, trusts,
     };
     use Group::*;
@@ -1015,6 +1015,17 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
         Writes,
         project(ComputeInstancesDelete),
         delete_instance,
+    )
+    .add_methods(
+        Post,
+        INSTANCE,
+        Writes,
+        project(ComputeInstancesUpdate).with_methods(&[
+            (power::START, ComputeInstancesUpdate),
+            (power::STOP, ComputeInstancesUpdate),
+        ]),
+        custom(power::START, power::start_instance),
+        vec![custom(power::STOP, power::stop_instance)],
     )
     .add(
         Get,
@@ -3283,6 +3294,8 @@ mod tests {
                 "POST /v1/orgs/{org}/emergency:challenge\n\
                  POST /v1/orgs/{org}/identityProviders/{provider}:removeWebClientSecret\n\
                  POST /v1/orgs/{org}/projects/{project}/images/{image}/upload:finish\n\
+                 POST /v1/orgs/{org}/projects/{project}/instances/{instance}:start\n\
+                 POST /v1/orgs/{org}/projects/{project}/instances/{instance}:stop\n\
                  POST /v1/platform/images/{image}/upload:finish\n\
                  POST /v1/platform/members/{node}:renew"
             )
@@ -3308,6 +3321,8 @@ mod tests {
         // `IdentityProviderView` is a `View<_, IdentityProviderStatusView>`.
         let provider = "IdentityProviderStatusView>";
         let want = [
+            (":start", "start_instance", "-", "Operation"),
+            (":stop", "stop_instance", "-", "Operation"),
             (
                 ":renewalToken",
                 "create_renewal_token",
@@ -3740,6 +3755,9 @@ POST /v1/orgs/{org}/projects/{project}/instances compute.instances.create
 GET /v1/orgs/{org}/projects/{project}/instances/{instance} compute.instances.get
 PATCH /v1/orgs/{org}/projects/{project}/instances/{instance} compute.instances.update
 DELETE /v1/orgs/{org}/projects/{project}/instances/{instance} compute.instances.delete
+POST /v1/orgs/{org}/projects/{project}/instances/{instance} compute.instances.update
+POST /v1/orgs/{org}/projects/{project}/instances/{instance}:start compute.instances.update
+POST /v1/orgs/{org}/projects/{project}/instances/{instance}:stop compute.instances.update
 GET /v1/orgs/{org}/projects/{project}/instances/{instance}/console compute.instances.openConsole
 GET /v1/orgs/{org}/projects/{project}/instances/{instance}/consoleOutput compute.instances.readConsoleOutput
 GET /v1/orgs/{org}/projects/{project}/images compute.images.list
@@ -4201,6 +4219,9 @@ POST /v1/orgs/{org}/projects/{project}/instances: editor, admin
 GET /v1/orgs/{org}/projects/{project}/instances/{instance}: viewer, editor, admin
 PATCH /v1/orgs/{org}/projects/{project}/instances/{instance}: editor, admin
 DELETE /v1/orgs/{org}/projects/{project}/instances/{instance}: editor, admin
+POST /v1/orgs/{org}/projects/{project}/instances/{instance}: editor, admin
+POST /v1/orgs/{org}/projects/{project}/instances/{instance}:start: editor, admin
+POST /v1/orgs/{org}/projects/{project}/instances/{instance}:stop: editor, admin
 GET /v1/orgs/{org}/projects/{project}/instances/{instance}/console: editor, admin
 GET /v1/orgs/{org}/projects/{project}/instances/{instance}/consoleOutput: editor, admin
 GET /v1/orgs/{org}/projects/{project}/images: viewer, editor, admin

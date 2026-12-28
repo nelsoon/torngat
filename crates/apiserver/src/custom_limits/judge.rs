@@ -64,7 +64,6 @@ pub(crate) async fn judged<S: Asks, So>(
         return Ok(judged);
     };
     let old = match old {
-        Some(old) if only_stops(old, new) => return Ok(judged),
         Some(old) => S::seen(old).map(|(_, seen)| seen),
         None => None,
     };
@@ -118,11 +117,6 @@ pub(crate) async fn judged<S: Asks, So>(
         return Err(ApiError::FormulasUnanswered);
     }
     Ok(judged)
-}
-
-/// Whether the change of `old` to `new` only stops it, which no limit is asked about.
-fn only_stops<S: Asks, So>(old: &Object<S, So>, new: &Object<S, So>) -> bool {
-    old.metadata.labels == new.metadata.labels && new.spec.only_stops(&old.spec)
 }
 
 /// The formulas' results on `input`, in the order of `limits`. In a task of its own: the turn with

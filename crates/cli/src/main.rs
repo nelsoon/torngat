@@ -52,7 +52,7 @@ use common::{
     PROVIDER_NETWORK, Read, VOLUME, VOLUME_TYPE, answer, ca_file, config_file, create, crud,
     key_file, parse, patch_read, patch_spec, print, print_json, read,
 };
-use compute::{ImageArgs, ImageCmd, InstanceCmd, image_body, instance_body, parse_ssh_keys, power};
+use compute::{ImageArgs, ImageCmd, InstanceCmd, image_body, instance_body, parse_ssh_keys};
 use custom_limit::CustomLimitCmd;
 use deny_rule::DenyRuleCmd;
 use freeze::FreezeCmd;
@@ -411,6 +411,12 @@ async fn run(cli: &Cli, body: Option<zeroize::Zeroizing<Vec<u8>>>) -> Result<Exi
         Command::Instance(InstanceCmd::Delete(a)) => {
             compute::delete(&client(cli)?, cli, (&INSTANCE, "instance"), a).await
         }
+        Command::Instance(InstanceCmd::Start(a)) => {
+            compute::power(&client(cli)?, cli, "start", a).await
+        }
+        Command::Instance(InstanceCmd::Stop(a)) => {
+            compute::power(&client(cli)?, cli, "stop", a).await
+        }
         Command::Instance(InstanceCmd::Create(a)) => {
             let c = client(cli)?;
             let mut keys = Vec::new();
@@ -670,8 +676,6 @@ async fn run_plain(cli: &Cli, body: Option<zeroize::Zeroizing<Vec<u8>>>) -> Resu
                 .map(drop)
         }
         Command::Instance(InstanceCmd::Read(k)) => read(c, &INSTANCE, cli, k).await,
-        Command::Instance(InstanceCmd::Start(a)) => power(c, cli, &a.name, "running").await,
-        Command::Instance(InstanceCmd::Stop(a)) => power(c, cli, &a.name, "stopped").await,
         Command::Instance(InstanceCmd::Console { name, bytes }) => {
             let mut path = format!("{}/consoleOutput", INSTANCE.item_path(project, name)?);
             if let Some(b) = bytes {
@@ -731,7 +735,12 @@ async fn run_plain(cli: &Cli, body: Option<zeroize::Zeroizing<Vec<u8>>>) -> Resu
         | Command::Operation(_)
         | Command::Image(_)
         | Command::Volume(VolumeCmd::Delete(_))
-        | Command::Instance(InstanceCmd::Delete(_) | InstanceCmd::Create(_))
+        | Command::Instance(
+            InstanceCmd::Delete(_)
+            | InstanceCmd::Create(_)
+            | InstanceCmd::Start(_)
+            | InstanceCmd::Stop(_),
+        )
         | Command::Login(_)
         | Command::Logout
         | Command::Trust { .. }

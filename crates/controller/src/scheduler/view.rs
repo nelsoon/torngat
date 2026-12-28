@@ -41,6 +41,7 @@ use torngat_seam::{Fence, Watch};
 use torngat_store::{Event, Key, LeadToken, Prefix, StoreError};
 use uuid::Uuid;
 
+use super::starts::Start;
 use super::{ScheduleError, Tally, node_of, tally_slots};
 use crate::disks::World;
 use crate::{Sched, keys};
@@ -738,6 +739,34 @@ impl Views {
                 .filter(|(k, (_, inst))| crate::ops::is_due(inst, v.frozen.covers(k)))
                 .take(cap)
                 .map(|(k, (rev, inst))| (k.clone(), *rev, inst.clone()))
+                .collect(),
+        )
+    }
+
+    /// The starts that are asked, at most `cap`, in key order, with what they are answered from: one
+    /// copy from the view `number` if it is of `lead` and settled; none otherwise.
+    pub(super) fn starts(&self, number: u64, lead: &LeadToken, cap: usize) -> Option<Vec<Start>> {
+        let guard = lock(&self.0.view);
+        let v = guard
+            .as_ref()
+            .filter(|v| v.number == number && v.lead == *lead && v.unsettled.is_none())?;
+        let node_of = |inst: &Instance| {
+            let key = keys::node(inst.status.node.as_ref()?).ok()?;
+            let node = v.nodes.get(&key)?;
+            (Some(node.0.metadata.uid) == inst.status.node_uid).then(|| node.clone())
+        };
+        Some(
+            v.ops
+                .iter()
+                .filter(|(_, (_, inst))| inst.status.start_asked)
+                .take(cap)
+                .map(|(key, (revision, inst))| Start {
+                    key: key.clone(),
+                    revision: *revision,
+                    inst: inst.clone(),
+                    frozen: v.frozen.covers(key),
+                    node: node_of(inst),
+                })
                 .collect(),
         )
     }

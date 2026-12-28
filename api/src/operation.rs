@@ -65,6 +65,10 @@ pub struct Operation {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct OperationError {
     pub code: String,
+    /// Why, in one word for a program: `NODE_UNAVAILABLE` or `FROZEN` of a start that the platform
+    /// refused; others can come. Absent when the code says all there is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
     pub message: String,
 }
 
@@ -76,6 +80,8 @@ pub struct OperationError {
 pub enum OperationVerb {
     Create,
     Delete,
+    Start,
+    Stop,
     /// One of a later release.
     #[serde(other)]
     #[cfg_attr(feature = "schema", schemars(skip))]
@@ -154,6 +160,7 @@ impl Operation {
             done: true,
             error: Some(OperationError {
                 code: "CANCELLED".to_owned(),
+                reason: Some("FROZEN".to_owned()),
                 message: "the instance was deleted".to_owned(),
             }),
             message: Some("waiting".to_owned()),
@@ -204,6 +211,7 @@ mod tests {
         );
         let error = OperationError {
             code: "CANCELLED".into(),
+            reason: None,
             message: "the instance was deleted".into(),
         };
         let ended = op.ended(Some(error), later);
@@ -235,15 +243,31 @@ mod tests {
         assert_eq!((op.name, op.project_uid), (Some(name), None));
     }
 
+    /// The reason of an error, at rest: [`the_operation_record_known_answer`] has an error without.
+    #[test]
+    fn an_operation_error_reason_known_answer() {
+        let text = r#"{"code":"UNAVAILABLE","reason":"NODE_UNAVAILABLE","message":"try later"}"#;
+        let error = OperationError {
+            code: "UNAVAILABLE".into(),
+            reason: Some("NODE_UNAVAILABLE".into()),
+            message: "try later".into(),
+        };
+        assert_eq!(serde_json::to_string(&error).unwrap(), text);
+        assert_eq!(serde_json::from_str::<OperationError>(text).unwrap(), error);
+    }
+
     /// The format at rest of an operation: only ever added to.
     #[test]
     fn the_operation_record_known_answer() {
         for (verb, word) in [
             (OperationVerb::Create, "create"),
             (OperationVerb::Delete, "delete"),
+            (OperationVerb::Start, "start"),
+            (OperationVerb::Stop, "stop"),
         ] {
             let mut op = Operation::sample();
             op.verb = Some(verb);
+            op.error.as_mut().unwrap().reason = None;
             let text = format!(
                 r#"{{"id":"00000000-0000-0000-0000-000000000005","name":"orgs/acme/projects/web/operations/5","verb":"{word}","target":"orgs/acme/projects/web/instances/vm","done":true,"error":{{"code":"CANCELLED","message":"the instance was deleted"}},"message":"waiting","project_uid":"00000000-0000-0000-0000-000000000006","create_time":"1970-01-01T00:00:00Z","end_time":"1970-01-01T00:00:00Z","request_id":"00000000-0000-0000-0000-000000000007"}}"#
             );

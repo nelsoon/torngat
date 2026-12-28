@@ -25,6 +25,7 @@ use crate::node_index::tests::{caller, ikey, instance, logged, n, node_uid, okey
 use crate::{Controller, keys};
 
 mod freeze;
+mod starts;
 
 /// `ctl`'s store with the store's own bounds, for the test's own writes and reads: a test gives
 /// the controller's handle short ones (300 ms, 1 s) only for the passes it stalls (#139: through

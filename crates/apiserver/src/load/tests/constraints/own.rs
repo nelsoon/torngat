@@ -287,7 +287,6 @@ async fn without_the_program_only_what_its_limits_are_on_waits() {
             create("images", image(None)),
             create("networks", on("inside")),
             patch("instances", json!({"labels": {"a": "b"}})),
-            patch("instances", json!({"spec": {"power_state": "stopped"}})),
             patch("volumes", json!({"labels": {"a": "b"}})),
             ("GET", format!("{PROJECT}/instances/one"), json!(null)),
             ("DELETE", format!("{PROJECT}/instances/two"), json!(null)),
@@ -295,6 +294,11 @@ async fn without_the_program_only_what_its_limits_are_on_waits() {
         ] {
             let (status, _, said) = e.call(key(), method, &uri, body).await;
             assert_eq!(status, 200, "{method} {uri}: {said}");
+        }
+        // Neither limit reads whether it runs.
+        for method in ["stop", "start"] {
+            let (status, said) = e.power("one", method).await;
+            assert_eq!(status, 200, "{method}: {said}");
         }
         e.store.shutdown().await.unwrap();
     }
@@ -349,9 +353,6 @@ async fn a_change_is_held_to_the_limits_that_read_what_it_changes() {
     let more_memory = json!({"spec": {"memory_mib": 256}});
     let cpus = json!({"spec": {"vcpus": 3}});
     let disk = json!({"spec": {"boot_disk": {"size_gib": 2}}});
-    let start = json!({"spec": {"power_state": "running"}});
-    let stop = json!({"spec": {"power_state": "stopped"}});
-    let stop_and_label = json!({"spec": {"power_state": "stopped"}, "labels": {"a": "d"}});
     for (formula, body, asked) in [
         // What exists stays when a limit is made, and can be changed otherwise.
         ("resource.spec.vcpus <= 2", labels, false),
@@ -368,10 +369,6 @@ async fn a_change_is_held_to_the_limits_that_read_what_it_changes() {
         ("project.name == 'other'", more_memory.clone(), true),
         ("false // no change of any resource.", cpus.clone(), true),
         ("project.name == 'old.'", more_memory, true),
-        // A stop is always let through, with nothing else.
-        ("false", stop_and_label, true),
-        ("resource.spec.power_state == 'running'", stop, false),
-        ("resource.spec.power_state == 'stopped'", start, true),
     ] {
         e.own(&[("x", "instance", UPDATE, formula)]).await;
         let before = program.asked().len();
@@ -379,6 +376,30 @@ async fn a_change_is_held_to_the_limits_that_read_what_it_changes() {
         let want = if asked { (400, 1) } else { (200, 0) };
         let calls = program.asked().len() - before;
         assert_eq!((status, calls), want, "{formula}, {body}: {said}");
+    }
+    // A stop is always let through. A start is held to what it would be once it runs, before anything
+    // is written.
+    for (formula, method, asked, status) in [
+        ("resource.spec.power_state == 'running'", "stop", 0, 200),
+        ("false", "stop", 0, 200),
+        ("resource.spec.power_state == 'stopped'", "start", 1, 400),
+        ("false", "start", 1, 400),
+        ("resource.spec.power_state == 'running'", "start", 1, 200),
+    ] {
+        e.own(&[("x", "instance", UPDATE, formula)]).await;
+        let before = program.asked().len();
+        let answer = e.power("one", method).await;
+        let calls = program.asked().len() - before;
+        assert_eq!((calls, answer.0), (asked, status), "{formula}: {answer:?}");
+        if status == 400 {
+            assert_eq!(violated(&answer), ["custom/x"], "{formula}");
+        }
+        let made = e.made().await;
+        let runs = String::from_utf8(made[0].clone()).unwrap();
+        assert_eq!(
+            runs.contains("start_asked"),
+            method == "start" && status == 200
+        );
     }
     let asked = program.asked();
     let of = asked
@@ -554,9 +575,11 @@ async fn own_limits_that_cannot_be_read_hold_every_create_and_change() {
         }
     }
     assert_eq!(e.made().await, before);
-    let stop = json!({"spec": {"power_state": "stopped"}});
-    let (status, said) = e.patch("instances", "one", stop).await;
+    let (status, said) = e.power("one", "stop").await;
     assert_eq!(status, 200, "{said}");
+    let (status, said) = e.power("one", "start").await;
+    let reason = &said["error"]["details"][0]["reason"];
+    assert_eq!((status, reason), (503, &json!("CUSTOM_LIMITS_UNREADABLE")));
     let one = format!("{PROJECT}/instances/one");
     let (status, said) = e.ask("DELETE", &one, json!(null)).await;
     assert_eq!(status, 200, "{said}");

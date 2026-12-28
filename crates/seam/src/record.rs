@@ -29,6 +29,7 @@ pub fn image_create_ended(status: &ImageStatus) -> Option<Option<OperationError>
         ImagePhase::Ready => Some(None),
         ImagePhase::Failed => Some(Some(OperationError {
             code: "INTERNAL".into(),
+            reason: None,
             message: (status.message.clone()).unwrap_or_else(|| "the import failed".into()),
         })),
         _ => None,

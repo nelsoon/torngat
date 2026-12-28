@@ -123,7 +123,12 @@ pub const INSTANCE_SHOWN: &[&str] = &[
     "status.phase",
 ];
 
-pub const INSTANCE_HIDDEN: &[&str] = &["status.node", "status.node_uid", "status.runtime"];
+pub const INSTANCE_HIDDEN: &[&str] = &[
+    "status.node",
+    "status.node_uid",
+    "status.runtime",
+    "status.start_asked",
+];
 
 pub const VOLUME_SHOWN: &[&str] = &[
     "spec.delete_protection",
@@ -490,6 +495,7 @@ pub const OPERATION_SHOWN: &[&str] = &[
     "end_time",
     "error.code",
     "error.message",
+    "error.reason",
     "id",
     "message",
     "name",
@@ -763,6 +769,7 @@ pub fn instance() -> Instance {
                 ip: Some(Ipv4Addr::new(192, 0, 2, 5)),
             }],
             pending_operation: Some(Uuid::from_u128(5)),
+            start_asked: true,
         },
     }
 }

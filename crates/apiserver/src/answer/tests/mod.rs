@@ -12,7 +12,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use torngat_accounts::testing as passkeys;
-use torngat_api::compute::Instance;
+use torngat_api::compute::{Instance, PowerState};
 use torngat_api::condition::{Condition, ConditionTag, ConditionTagValue};
 use torngat_api::constraints::{Constraints, ConstraintsRecord, ConstraintsSpec};
 use torngat_api::custom_limit::views::VIEW;
@@ -45,6 +45,7 @@ use crate::testing::FormulaProgram;
 use crate::{AppState, Consoles, Listener, testing};
 
 const PROJECT: &str = "/v1/orgs/{org}/projects/{project}";
+const INSTANCE: &str = "/v1/orgs/{org}/projects/{project}/instances/{instance}";
 const PROVIDERS: &str = "/v1/orgs/{org}/identityProviders";
 const PROVIDER: &str = "/v1/orgs/{org}/identityProviders/{provider}";
 const ALLOWED_ORGANIZATION: &str =
@@ -770,6 +771,15 @@ fn row(route: &Route) -> Option<Row> {
         let new = ("instance_id", json!({"vcpus": 1, "memory_mib": 512}));
         let no_disks = json!({"spec": {"disks": []}});
         return Some(match route.verb {
+            // A start: of one that is stopped, with no operation open.
+            Verb::Post if single => {
+                let stopped = with(|s| {
+                    s.instances[0].spec.power_state = PowerState::Stopped;
+                    s.instances[0].status.pending_operation = None;
+                    s.instances[0].status.start_asked = false;
+                });
+                operation(ask(stopped, "", "")).refuses(409, ask(live(), "", ""))
+            }
             Verb::Post => {
                 let sent = json!({"spec": new.1});
                 let id = Uuid::from_u128(9);
@@ -1552,6 +1562,7 @@ async fn no_tenant_route_shows_an_operator_field() {
         let row = row(route).unwrap_or_else(|| panic!("{what}: the walk has no request for it"));
         // Asked with the custom method it is there for.
         let method = match (route.verb, route.path) {
+            (Verb::Post, INSTANCE) => ":start",
             (Verb::Post, PROVIDER) => ":disable",
             (Verb::Post, ALLOWED_ORGANIZATION) => ":newReference",
             _ => "",

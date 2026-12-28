@@ -77,6 +77,22 @@ node; without them no update can be made.
   its operation, which then stays open. If it leads and removes an image that is being deleted, the operation of that delete
   stays open for good. Look at the image itself then: `404` says that it is gone.
 
+## An instance is started and stopped by a request of its own (breaking)
+
+- `POST /v1/orgs/{org}/projects/{project}/instances/{instance}:start` and `:stop`, without a body, answer an operation, with the
+  new verbs `start` and `stop`. A `PATCH` that changes `spec.power_state` is refused with `400`, which names the two: change
+  scripts that send it. One that sends the field as it is, with other changes, is taken as before. An instance is still
+  created stopped with `power_state` `stopped`.
+- The permission is the one of the change, `compute.instances.update`: no role changes.
+- A start can now be refused after it was asked: its operation then ends with an error, whose new field `reason` is
+  `NODE_UNAVAILABLE` (the instance's node is down, or takes no instance) or `FROZEN`, and the instance stays stopped. Before, it
+  waited for its node.
+- `torngat instance start` and `instance stop` print the operation, not the instance, and take `--wait`.
+- An instance has one operation at a time: `409` names the one to wait for. A stop takes the place of a start.
+- Update the controllers and the client together: a client of the version before starts and stops nothing.
+
+See [Starting and stopping an instance](../user/README.md#starting-and-stopping-an-instance).
+
 ## The delete of a volume answers an operation (breaking)
 
 - `DELETE .../volumes/{volume}` answers an operation, as that of an instance does, and no longer `{}`. It is done once the

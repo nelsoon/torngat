@@ -65,8 +65,7 @@ phase_is vm-a running || fail "vm-a not running after the restart"
 echo "ok: instances kept running"
 
 echo "== stop and delete"
-stop=$(jq -c '{etag: .metadata.etag, spec: (.spec + {power_state: "stopped"})}' <<<"$(body "$(api GET "$base/vm-a")")")
-out=$(api PATCH "$base/vm-a" "$stop")
+out=$(api POST "$base/vm-a:stop")
 [ "$(code "$out")" = 200 ] || fail "stop vm-a: $(body "$out")"
 until_true "vm-a stopped" 60 phase_is vm-a stopped
 until_true "unit of vm-a gone" 30 unit_gone "$a"

@@ -586,6 +586,113 @@ async fn an_instance_names_only_an_operation_recorded_with_it() {
     store.shutdown().await.unwrap();
 }
 
+/// #145: this caller asks a start and never grants it. That one is asked goes with an operation of a
+/// start, on one that is wanted stopped and that no operation is open on; a stop goes with its own, and
+/// takes back a start that was asked. Neither is written of a marked one, nor taken away by anything else.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_start_is_asked_and_never_granted() {
+    use torngat_api::operation::OperationVerb::{self, Create, Start, Stop};
+    let dir = TempDir::new().unwrap();
+    let store = open(dir.path()).await;
+    let seam = Seam::serving(store.clone(), None).of_caller(Caller::Tenant);
+    let [kind, ..] = kinds();
+    kind.stored(&store, "b").await;
+    let (key, id, before) = (kind.key("a"), Uuid::now_v7(), Uuid::now_v7());
+    let ours = "orgs/acme/projects/web/instances/a";
+    let of = |verb: OperationVerb, target: &str| {
+        let Operation::Put { key, value } = operation(id, target) else {
+            unreachable!()
+        };
+        let mut op: Value = serde_json::from_slice(&value).unwrap();
+        op["verb"] = json!(verb);
+        let value = op.to_string().into_bytes();
+        Operation::Put { key, value }
+    };
+    let (start, stop) = (|| of(Start, ours), || of(Stop, ours));
+    let free = json!({});
+    let (asked, open) = (
+        json!({"start_asked": true, "pending_operation": before}),
+        json!({"pending_operation": before}),
+    );
+    let (asks, ends) = (
+        json!({"start_asked": true, "pending_operation": id}),
+        json!({"pending_operation": id}),
+    );
+    let (on, off) = ("running", "stopped");
+    // What is stored, what is written, what is recorded with it, and whether it passes.
+    for (was, now, recorded, passes) in [
+        ((off, &free), (off, &asks), Some(start()), true),
+        // The wish is the platform's to turn to running, whatever goes with it.
+        ((off, &free), (on, &free), None, false),
+        ((off, &free), (on, &ends), Some(start()), false),
+        ((off, &free), (on, &asks), Some(start()), false),
+        ((off, &asked), (on, &asked), None, false),
+        // Not beside its operation, or beside another.
+        ((off, &free), (off, &asks), None, false),
+        ((off, &free), (off, &asks), Some(of(Create, ours)), false),
+        ((off, &free), (off, &asks), Some(stop()), false),
+        (
+            (off, &free),
+            (off, &asks),
+            Some(of(Start, "orgs/acme/projects/web/instances/b")),
+            false,
+        ),
+        // One operation at a time, of one that is not wanted running already.
+        ((off, &open), (off, &asks), Some(start()), false),
+        ((off, &asked), (off, &asks), Some(start()), false),
+        ((on, &free), (on, &asks), Some(start()), false),
+        // The operation alone asks nothing.
+        ((off, &free), (off, &ends), Some(start()), false),
+        ((on, &free), (off, &ends), Some(stop()), true),
+        ((on, &open), (off, &ends), Some(stop()), true),
+        ((off, &asked), (off, &ends), Some(stop()), true),
+        ((off, &free), (off, &ends), Some(stop()), false),
+        ((on, &free), (off, &ends), Some(start()), false),
+        ((on, &free), (off, &asks), Some(stop()), false),
+        // A start that was asked is taken back by a stop alone.
+        ((off, &asked), (off, &free), None, false),
+        ((off, &asked), (off, &open), None, false),
+        ((off, &asked), (off, &asked), None, true),
+    ] {
+        let record = |uid, (power, status): (&str, &Value), metadata: &Value| {
+            let record = kind.with_status(uid, metadata, status);
+            let mut record: Value = serde_json::from_slice(&record).unwrap();
+            record["spec"]["power_state"] = json!(power);
+            record.to_string().into_bytes()
+        };
+        let mark = json!({"delete_time": NOW});
+        for marked in [false, true] {
+            let uid = Uuid::now_v7();
+            let was_marked = if marked { &mark } else { &free };
+            let put = record(uid, was, was_marked);
+            let put = store.put(key.clone(), put, Precondition::None).await;
+            let mut metadata = json!({"generation": 3 + u64::from(was.0 != now.0)});
+            if marked {
+                metadata["delete_time"] = json!(NOW);
+            }
+            let mut writes = vec![Operation::Put {
+                key: key.clone(),
+                value: record(uid, now, &metadata),
+            }];
+            writes.extend(recorded.clone());
+            let at = Condition::Revision {
+                key: key.clone(),
+                revision: put.unwrap(),
+            };
+            let answer = seam.transact(Transaction::new(vec![at], writes)).await;
+            // Of a marked one, only what changes nothing of it passes.
+            let passes = passes && (!marked || recorded.is_none());
+            assert_eq!(
+                answer.is_ok(),
+                passes,
+                "{was:?} {now:?} {marked}: {answer:?}"
+            );
+            assert_eq!(refused(answer), !passes);
+        }
+    }
+    store.shutdown().await.unwrap();
+}
+
 /// The operation a volume names is that of its delete, recorded in the same transaction: with the mark,
 /// or later where a marked one has none. It is never another, nor taken away.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

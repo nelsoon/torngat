@@ -607,6 +607,7 @@ fn names_nothing(kind: &str) -> &'static [&'static str] {
             "status.observed_generation",
             "status.phase",
             "status.runtime",
+            "status.start_asked",
         ],
         "Volume" => &[
             "spec.delete_protection",
