@@ -377,6 +377,16 @@ impl v1::operations_server::Operations for Ops {
         .await
     }
 
+    async fn quota_use(
+        &self,
+        r: Request<v1::QuotaUseRequest>,
+    ) -> Result<Response<v1::QuotaUseAnswer>, Status> {
+        self.op(r, Wire::from_wire, |seam, (scope, recount)| async move {
+            seam.quota_use(&scope, recount).await.to_wire()
+        })
+        .await
+    }
+
     type BackupMakeStream = Parts;
 
     async fn backup_make(&self, r: Request<v1::BackupRequest>) -> Result<Response<Parts>, Status> {

@@ -117,6 +117,7 @@ pub const SERVING_CALLS: &[&[&str]] = &[
         "ProjectEnd",
         "UidNew",
         "SchedulerState",
+        "QuotaUse",
         "ProviderSealSecret",
         "ProviderOpenSecret",
     ],
@@ -170,6 +171,7 @@ pub const PLATFORM_CALLS: &[&[&str]] = &[
         "LevelHold",
         "ProjectEnd",
         "SchedulerState",
+        "QuotaUse",
     ],
 ];
 

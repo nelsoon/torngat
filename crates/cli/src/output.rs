@@ -814,6 +814,41 @@ pub const FREEZES: Columns = Columns {
     },
 };
 
+/// What organizations hold (`torngat quota list`).
+pub const QUOTAS: Columns = Columns {
+    headers: &[
+        "ORGANIZATION",
+        "INSTANCES",
+        "VCPUS",
+        "MEMORY MIB",
+        "VOLUMES",
+        "STORAGE GIB",
+        "IMAGES",
+        "NETWORKS",
+        "PROJECTS",
+        "UNREADABLE",
+    ],
+    row: |v| {
+        let of = |name| field(v, &format!("/usage/{name}"));
+        let names = [
+            "instances",
+            "vcpus",
+            "memory_mib",
+            "volumes",
+            "storage_gib",
+            "images",
+            "networks",
+            "projects",
+            "unreadable",
+        ];
+        let used = names.into_iter().map(of);
+        [field(v, "/organization")]
+            .into_iter()
+            .chain(used)
+            .collect()
+    },
+};
+
 pub const IDENTITY_PROVIDERS: Columns = Columns {
     headers: &["NAME", "ISSUER", "CLIENT IDS", "DISABLED"],
     row: |v| {

@@ -292,6 +292,7 @@ wire!(
     platform::placement::PlacementQuery,
     platform::pools::CreatePoolQuery,
     platform::provider_networks::CreateProviderNetworkQuery,
+    platform::quotas::QuotaQuery,
     platform::registrations::CreateQuery,
     platform::removals::RemovalsQuery,
     platform::volume_types::CreateTypeQuery,
@@ -372,6 +373,7 @@ wire!(
 wire!(
     admin::AdminKeyList,
     torngat_api::emergency::EmergencyAccountStatus,
+    torngat_api::quota::OrganizationQuota,
     torngat_api::emergency::EmergencyCode,
     Deleted,
     Empty,

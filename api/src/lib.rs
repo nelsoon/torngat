@@ -35,6 +35,7 @@ pub mod node;
 pub mod operation;
 pub mod outside;
 pub mod placement;
+pub mod quota;
 pub mod read;
 pub mod registration;
 #[cfg(test)]

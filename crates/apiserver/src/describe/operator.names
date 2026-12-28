@@ -263,6 +263,8 @@ OperationList
 OperationVerb
 Organization
 OrganizationList
+OrganizationQuota
+OrganizationQuotaList
 OrganizationSpec
 OrganizationSpecInput
 OrganizationSpecPatch
@@ -309,6 +311,7 @@ ProviderNetworkList
 ProviderNetworkSpec
 ProviderNetworkSpecInput
 ProviderNetworkSpecPatch
+QuotaUsage
 RaftRole
 Reachability
 ReachabilityState

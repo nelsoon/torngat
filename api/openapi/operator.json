@@ -8511,6 +8511,51 @@
         ],
         "type": "object"
       },
+      "OrganizationQuota": {
+        "description": "What the platform's operator sees of an organization's quota: what it holds now. No limit is set or kept yet.",
+        "properties": {
+          "organization": {
+            "$ref": "#/components/schemas/Name"
+          },
+          "usage": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/QuotaUsage"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Left out in a list while the organization's records are still being read: ask again."
+          }
+        },
+        "required": [
+          "organization"
+        ],
+        "type": "object"
+      },
+      "OrganizationQuotaList": {
+        "description": "One page of a list. It can have fewer items than asked for, or none, and not be the last.",
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/OrganizationQuota"
+            },
+            "type": "array"
+          },
+          "next_page_token": {
+            "description": "Given back as `page_token`, it asks for the next page. Absent on the last one only.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
       "OrganizationSpec": {
         "properties": {
           "cli_session_seconds": {
@@ -10174,6 +10219,81 @@
             ]
           }
         },
+        "type": "object"
+      },
+      "QuotaUsage": {
+        "description": "Counted from the records, by those that are there: what is being created or deleted counts too.",
+        "properties": {
+          "images": {
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "instances": {
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "memory_mib": {
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "networks": {
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "projects": {
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "storage_gib": {
+            "description": "Of every volume: boot disks, also those that are not made yet, and the volumes of images are in it.",
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "unreadable": {
+            "description": "How many of all these the server cannot read. Each counts as one above, but what it holds is not known and is in no sum: `vcpus`, `memory_mib` and `storage_gib` may be more than they say.",
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "vcpus": {
+            "description": "Of the instances that are on a node or wanted running, as `memory_mib`.",
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "volumes": {
+            "description": "The volumes that a customer made, and boot disks kept after their instance. The boot disk of an instance and the volumes of an image count with these.",
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "instances",
+          "vcpus",
+          "memory_mib",
+          "volumes",
+          "storage_gib",
+          "images",
+          "networks",
+          "projects",
+          "unreadable"
+        ],
         "type": "object"
       },
       "RaftRole": {
@@ -32855,6 +32975,205 @@
           }
         ],
         "x-torngat-permission": "platform.providerNetworks.update",
+        "x-torngat-scope": "platform"
+      }
+    },
+    "/v1/platform/quotas": {
+      "get": {
+        "operationId": "platform.quotas.list",
+        "parameters": [
+          {
+            "description": "Most objects in a page: 100 if absent, never more than 1000. A page has fewer when more would be over 4 MiB: only a page without `next_page_token` is the last.",
+            "in": "query",
+            "name": "page_size",
+            "required": false,
+            "schema": {
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "The `next_page_token` of the page before; absent for the first page.",
+            "in": "query",
+            "name": "page_token",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "`leader`: a read is answered from the newest state, never from a copy that may be some seconds old.",
+            "in": "query",
+            "name": "consistency",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/Consistency"
+            }
+          },
+          {
+            "description": "A state at least as new as this one is read: an etag that the server gave, without its quotes.",
+            "in": "query",
+            "name": "min_revision",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OrganizationQuotaList"
+                }
+              }
+            },
+            "description": "The answer."
+          },
+          "307": {
+            "$ref": "#/components/responses/Error307"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "405": {
+            "$ref": "#/components/responses/Error405"
+          },
+          "408": {
+            "$ref": "#/components/responses/Error408"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "431": {
+            "$ref": "#/components/responses/Error431"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        },
+        "security": [
+          {
+            "adminKey": []
+          }
+        ],
+        "x-torngat-paged": true,
+        "x-torngat-permission": "platform.quotas.list",
+        "x-torngat-scope": "platform"
+      }
+    },
+    "/v1/platform/quotas/{org}": {
+      "get": {
+        "operationId": "platform.quotas.get",
+        "parameters": [
+          {
+            "description": "The organization's name.",
+            "in": "path",
+            "name": "org",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Name"
+            }
+          },
+          {
+            "description": "`true`: the organization's records are read and counted again, not only what changed since they were.",
+            "in": "query",
+            "name": "recount",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "description": "`leader`: a read is answered from the newest state, never from a copy that may be some seconds old.",
+            "in": "query",
+            "name": "consistency",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/Consistency"
+            }
+          },
+          {
+            "description": "A state at least as new as this one is read: an etag that the server gave, without its quotes.",
+            "in": "query",
+            "name": "min_revision",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OrganizationQuota"
+                }
+              }
+            },
+            "description": "The answer."
+          },
+          "307": {
+            "$ref": "#/components/responses/Error307"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "405": {
+            "$ref": "#/components/responses/Error405"
+          },
+          "408": {
+            "$ref": "#/components/responses/Error408"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "431": {
+            "$ref": "#/components/responses/Error431"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        },
+        "security": [
+          {
+            "adminKey": []
+          }
+        ],
+        "x-torngat-permission": "platform.quotas.get",
         "x-torngat-scope": "platform"
       }
     },

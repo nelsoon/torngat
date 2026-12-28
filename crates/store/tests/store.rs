@@ -2339,11 +2339,16 @@ async fn wait_applied_waits_for_the_position_until_its_deadline() {
 }
 
 /// `local_list` is not linearizable: as `local_view`, only the callers the design allows, by
-/// file. In this version only the store and its tests: API reads served from a member's copy
-/// add their file here by name in the change that wires them (R3).
+/// file: API reads served from a member's copy add their file here by name in the change that wires
+/// them (R3). The ledger of the quotas (#145) reads an organization's records there: after a
+/// confirmation of the lead, whose index its copy must have applied, and with a watch begun before.
 #[test]
 fn local_list_is_called_only_where_allowed() {
-    const ALLOWED: [&str; 2] = ["crates/store/src/lib.rs", "crates/store/tests/store.rs"];
+    const ALLOWED: [&str; 3] = [
+        "crates/store/src/lib.rs",
+        "crates/store/tests/store.rs",
+        "crates/seam/src/ledger.rs",
+    ];
     let found = files_using("local_list");
     assert!(
         found.iter().all(|f| ALLOWED.contains(&f.as_str())),

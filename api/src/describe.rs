@@ -178,6 +178,11 @@ pub const PARAMETERS: &[(&str, &str)] = &[
          enrolment of another passkey; `program`, to sign a program in.",
     ),
     (
+        "recount",
+        "`true`: the organization's records are read and counted again, not only what changed since they \
+         were.",
+    ),
+    (
         "request_id",
         "A UUID of the client's own for this create: sent again with the same one, the create is \
          not done twice.",

@@ -212,6 +212,9 @@ const KNOWN: &[&str] = &[
     "tenancy/delete.rs clear_request: to write_at",
     // On the revision of the list at which the caller's own key was still on it (`still_held`).
     "platform/admin_keys.rs replace: replace_admin_keys",
+    // Writes nothing: what an organization holds, summed in the controller program's memory.
+    "platform/quotas.rs by: quota_use",
+    "platform/quotas.rs get_quota: quota_use",
     // Named operations of the controller program that write only while the proof they are given
     // holds (`Authorized::operate`; the proof is made nowhere else, below).
     "platform/renewal_tokens.rs create_renewal_token: renewal_token",

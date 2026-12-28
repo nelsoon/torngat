@@ -19,6 +19,7 @@ pub(crate) mod organizations;
 pub(crate) mod placement;
 pub(crate) mod pools;
 pub(crate) mod provider_networks;
+pub(crate) mod quotas;
 pub(crate) mod registrations;
 pub(crate) mod removals;
 pub(crate) mod renewal_tokens;

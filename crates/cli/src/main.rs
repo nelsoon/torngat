@@ -23,6 +23,7 @@ mod output;
 mod outside;
 mod placement;
 mod provider;
+mod quota;
 mod service_account;
 mod session;
 mod settings;
@@ -74,6 +75,7 @@ use output::FileArg;
 use outside::OutsideCmd;
 use placement::PlacementCmd;
 use provider::ProviderCmd;
+use quota::QuotaCmd;
 use service_account::ServiceAccountCmd;
 use session::{Chosen, Place, VisitArgs};
 use settings::{
@@ -192,6 +194,10 @@ enum Command {
     /// unless the freeze lets them run
     #[command(subcommand)]
     Freeze(FreezeCmd),
+    /// What organizations hold: instances, vCPUs, memory, volumes, storage, images, networks and
+    /// projects. For the operator
+    #[command(subcommand)]
+    Quota(QuotaCmd),
     /// Identity providers of an organization, or of the platform (--platform), for signing in
     #[command(subcommand)]
     Provider(ProviderCmd),
@@ -494,6 +500,7 @@ async fn run_plain(cli: &Cli, body: Option<zeroize::Zeroizing<Vec<u8>>>) -> Resu
         Command::Org(cmd) => tenancy::org(c, cli, cmd).await,
         Command::Project(cmd) => tenancy::project(c, cli, cmd).await,
         Command::Freeze(cmd) => freeze::freeze(c, cli, cmd).await,
+        Command::Quota(cmd) => quota::quota(c, cli, cmd).await,
         Command::Provider(cmd) => provider::run(c, cli, cmd).await,
         Command::Access(cmd) => access::access(c, cli, cmd).await,
         Command::DenyRule(cmd) => deny_rule::run(c, cli, cmd).await,

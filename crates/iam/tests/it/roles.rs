@@ -128,6 +128,8 @@ platform.freezes.create: platform.admin
 platform.freezes.get: platform.viewer, platform.admin
 platform.freezes.update: platform.admin
 platform.freezes.lift: platform.admin
+platform.quotas.list: platform.viewer, platform.admin
+platform.quotas.get: platform.viewer, platform.admin
 platform.operations.get: platform.viewer, platform.admin
 platform.nodes.list: platform.viewer, platform.admin
 platform.nodes.get: platform.viewer, platform.admin

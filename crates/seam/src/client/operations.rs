@@ -38,7 +38,7 @@ use crate::{AdminKeys, EndWait};
 use crate::{
     BackupFuture, BackupOperations, Certificate, Challenge, FileKeyJoin, FirstCertificates,
     KeyFuture, OpError, OpFuture, Operations, PlatformKeyOperations, Proof, ProviderAt,
-    ProviderSecretOperations, Secret, TpmAnswer, TpmJoin, VolumeKeyAnswer,
+    ProviderSecretOperations, QuotaUse, Secret, TpmAnswer, TpmJoin, VolumeKeyAnswer,
 };
 
 /// What a request over its bound is refused with, unsent.
@@ -122,6 +122,13 @@ impl Client {
             rpc.scheduler_state(r).await
         })
         .await
+    }
+
+    /// `Quota.Use`, as [`crate::Seam::quota_use`].
+    pub async fn quota_use(&self, scope: &Scope, recount: bool) -> Result<QuotaUse, OpError> {
+        let request = (scope.clone(), recount).to_wire();
+        self.operation(request, |mut rpc, r| async move { rpc.quota_use(r).await })
+            .await
     }
 
     /// `Node.RenewalToken`, as [`crate::Seam::renewal_token`]: whether it replaced one.

@@ -108,6 +108,7 @@ described! {
         AccountTrust;
     crate::placement: PlacedKind, Placed<compute::InstancePhase>, Placed<storage::VolumePhase>,
         Placed<image::ImagePhase>;
+    crate::quota: OrganizationQuota, QuotaUsage;
     crate::read: Consistency, ReadParams;
     crate::registration: CreateNodeRegistrationRequest, NodeRegistrationInfo;
     crate::scheduling: ResourceClaimSpec, DeviceRequest, Constraint, ResourceClaimStatus,

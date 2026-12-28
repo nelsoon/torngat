@@ -336,6 +336,28 @@ customer's: an `admin` of the organization sets them. You cannot, with an admini
   or put back, the other version may read them: decide that first. Else
   `torngat custom-limit delete-all ORG` deletes them all, by an `admin` or the emergency account, who then makes them again.
 
+## What an organization holds
+
+```sh
+torngat quota list
+torngat quota usage acme [--recount]
+```
+
+- The first shows every organization, `system` too, and the second one: how many instances, volumes, images, networks and
+  projects it has, and the vCPUs, the memory and the storage that these take. In the API: `GET /v1/platform/quotas` and
+  `GET /v1/platform/quotas/acme`. `platform.viewer` and `platform.admin` may read it.
+- **It only counts.** You cannot set a limit on it yet, and nothing is refused.
+- Everything counts from when it is accepted until it is deleted for good.
+- An instance that is stopped and on no node takes no vCPU and no memory. Its disks take their storage.
+- A boot disk is in the storage, not among the volumes, unless it was kept after its instance. The volumes of an image are in the
+  storage too.
+- `unreadable` is how many records the server cannot read. Each counts as one, but its size is not known, so the organization may
+  hold more than is shown. The controller's log has a line for each, "a record cannot be read", with its key.
+- A large organization takes a moment the first time after a controller started. The list then shows `-` for it, and in the API it
+  has no `usage`; `torngat quota usage` can answer `503`. Ask again.
+- `--recount` reads all of the organization's records again. You should never need it: use it when a number looks wrong, and tell
+  us if it changes.
+
 ## Your own workloads
 
 The organization `system` is yours, the operators'. It is for machines of your own (a wiki, a build server), and the
