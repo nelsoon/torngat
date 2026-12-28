@@ -28,6 +28,7 @@ use http_body_util::Full;
 use hyper::body::Bytes;
 use hyper::{Method, Request, Response, StatusCode};
 use serde::{Deserialize, Serialize};
+use tokio::io::AsyncWriteExt as _;
 use tonic::transport::Channel;
 
 use crate::net::mac_str;
@@ -337,10 +338,13 @@ pub fn confinement() -> Vec<String> {
     p
 }
 
-/// Connections served at once, from one guest at once, and how long one may take.
+/// Connections served at once, from one guest at once, and how long one may take. One counts until the
+/// kernel holds nothing of it any more ([`serve_on`]).
 const MAX_CONNECTIONS: usize = 256;
 const MAX_PER_CLIENT: usize = 8;
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(30);
+/// Connections that the kernel completed and [`serve`] has not taken yet, as `TcpListener::bind` has.
+const BACKLOG: u32 = 128;
 
 /// The table as last read, and the file's inode and modification time then (each write is a new
 /// file, renamed over the old one).
@@ -464,15 +468,42 @@ impl Drop for Counted {
     }
 }
 
+/// The kernel's buffers of one connection, in bytes, which it doubles for its own part. They count for
+/// the unit's memory limit, and left to the kernel they grow to megabytes for a guest that asks for
+/// its user data again and again and does not read it.
+const SENT: u32 = 16 * 1024;
+const RECEIVED: u32 = 16 * 1024;
+
+/// Listens on `addr`, with what its connections have from it:
+/// - fixed buffers: set before it listens, as the window that a connection offers is sized when it is
+///   made;
+/// - one that is not finished when it is closed, by the end of this program too, is reset and the
+///   kernel keeps nothing of it. Closed as usual, what the guest has not taken or acknowledged would
+///   stay there for as long as the guest likes, and count for no one.
+fn listener(addr: SocketAddr) -> std::io::Result<tokio::net::TcpListener> {
+    let socket = tokio::net::TcpSocket::new_v4()?;
+    socket.set_reuseaddr(true)?;
+    socket.set_send_buffer_size(SENT)?;
+    socket.set_recv_buffer_size(RECEIVED)?;
+    socket.set_zero_linger()?;
+    socket.bind(addr)?;
+    socket.listen(BACKLOG)
+}
+
 /// Serves the table at `table` on `listen` until it cannot listen.
 pub async fn serve(listen: SocketAddr, table: &Path) -> std::io::Result<()> {
-    let listener = tokio::net::TcpListener::bind(listen).await?;
+    serve_on(listener(listen)?, table, CONNECTION_TIMEOUT).await;
+    Ok(())
+}
+
+/// [`serve`], each connection for at most `limit`.
+async fn serve_on(listener: tokio::net::TcpListener, table: &Path, limit: Duration) {
     let loaded: Loaded = Arc::default();
     let slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
     let open = Open::default();
     let path = Arc::new(table.to_owned());
     loop {
-        let (stream, peer) = match listener.accept().await {
+        let (mut connection, peer) = match listener.accept().await {
             Ok(a) => a,
             // Out of descriptors, a connection reset before it was taken: go on.
             Err(e) => {
@@ -497,14 +528,37 @@ pub async fn serve(listen: SocketAddr, table: &Path) -> std::io::Result<()> {
                 let table = load(&path, &loaded);
                 async move { Ok::<_, std::convert::Infallible>(answer(&table, peer, &req)) }
             });
-            let conn = hyper::server::conn::http1::Builder::new()
-                .timer(hyper_util::rt::TokioTimer::new())
-                .header_read_timeout(Duration::from_secs(5))
-                .max_buf_size(16 * 1024)
-                .serve_connection(hyper_util::rt::TokioIo::new(stream), service);
-            let _ = tokio::time::timeout(CONNECTION_TIMEOUT, conn).await;
+            let _ = tokio::time::timeout(limit, async {
+                let stream = &mut connection;
+                let conn = hyper::server::conn::http1::Builder::new()
+                    .timer(hyper_util::rt::TokioTimer::new())
+                    .header_read_timeout(Duration::from_secs(5))
+                    .max_buf_size(16 * 1024)
+                    // One answer, so that no guest holds a place without asking.
+                    .keep_alive(false)
+                    // A guest may close its side as soon as it has asked.
+                    .half_close(true)
+                    .serve_connection(hyper_util::rt::TokioIo::new(stream), service);
+                let _ = conn.await;
+                taken(&mut connection).await;
+            })
+            .await;
+            drop(connection);
             drop((slot, counted));
         });
+    }
+}
+
+/// Ends the answer on `stream` and waits until the guest has it and has closed its side.
+async fn taken(stream: &mut tokio::net::TcpStream) {
+    let _ = stream.shutdown().await;
+    let _ = tokio::io::copy(stream, &mut tokio::io::sink()).await;
+    // A guest may close its side before it has read: the kernel knows no peer once all is done,
+    // most often one round trip from here.
+    let mut wait = Duration::from_millis(1);
+    while stream.peer_addr().is_ok() {
+        tokio::time::sleep(wait).await;
+        wait = (2 * wait).min(Duration::from_millis(20));
     }
 }
 
@@ -512,6 +566,7 @@ pub async fn serve(listen: SocketAddr, table: &Path) -> std::io::Result<()> {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+    use rustix::net::sockopt;
 
     #[test]
     fn connections_per_client() {
@@ -628,6 +683,145 @@ mod tests {
             answer(&table, peer, &put).status(),
             StatusCode::METHOD_NOT_ALLOWED
         );
+    }
+
+    /// The service on loopback with `user_data` for its clients, each connection for at most `limit`.
+    async fn served(user_data: String, limit: Duration) -> (SocketAddr, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("table");
+        let table = Table::from([(
+            Ipv4Addr::LOCALHOST,
+            Entry {
+                instance_id: Uuid::nil(),
+                hostname: "vm-1".into(),
+                public_keys: vec![],
+                user_data: Some(user_data),
+            },
+        )]);
+        std::fs::write(&path, serde_json::to_vec(&table).unwrap()).unwrap();
+        let l = listener((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move { serve_on(l, &path, limit).await });
+        (addr, dir)
+    }
+
+    /// A client that asked for its user data and has read nothing yet; its own buffer is the
+    /// smallest there is, so that the answer stays with the service.
+    async fn asked(addr: SocketAddr) -> tokio::net::TcpStream {
+        let s = tokio::net::TcpSocket::new_v4().unwrap();
+        s.set_recv_buffer_size(1).unwrap();
+        let mut s = s.connect(addr).await.unwrap();
+        s.write_all(b"GET /openstack/latest/user_data HTTP/1.1\r\n\r\n")
+            .await
+            .unwrap();
+        s
+    }
+
+    /// Left to the kernel they grow to megabytes, and 256 of them past the unit's memory limit.
+    #[tokio::test]
+    async fn a_connection_s_kernel_buffers_are_fixed() {
+        let l = listener((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+        let _client = asked(l.local_addr().unwrap()).await;
+        let (s, _) = l.accept().await.unwrap();
+        let sizes = (
+            sockopt::socket_send_buffer_size(&s).unwrap(),
+            sockopt::socket_recv_buffer_size(&s).unwrap(),
+        );
+        assert_eq!(sockopt::socket_linger(&s).unwrap(), Some(Duration::ZERO));
+        // The kernel doubles what it is given.
+        assert_eq!(sizes, (2 * SENT as usize, 2 * RECEIVED as usize));
+        // All of them, the program's own part too: the answer (an instance's keys came in one request
+        // of at most 256 KiB), what hyper reads into and one more piece of the kernel's. The table
+        // comes on top.
+        let one = sizes.0 + sizes.1 + 256 * 1024 + 16 * 1024 + 64 * 1024;
+        assert!(confinement().contains(&"MemoryMax=128M".to_owned()));
+        assert!(MAX_CONNECTIONS * one <= 100 << 20, "{one}");
+    }
+
+    /// Closed as usual, the kernel would go on holding it, counted by nobody.
+    #[tokio::test]
+    async fn what_a_guest_has_not_read_in_time_is_thrown_away() {
+        use tokio::io::AsyncReadExt;
+        let (addr, _dir) = served("x".repeat(64 * 1024), Duration::from_millis(300)).await;
+        let mut c = asked(addr).await;
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let mut got = Vec::new();
+        let e = c.read_to_end(&mut got).await.unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::ConnectionReset);
+        assert!(got.len() < 32 * 1024, "{}", got.len());
+    }
+
+    /// Also of a guest that closes its own side first: it still gets the answer.
+    #[tokio::test]
+    async fn a_connection_counts_until_the_guest_has_its_answer() {
+        use tokio::io::AsyncReadExt;
+        // It fits in the kernel's buffer: the service is done with it at once.
+        let (addr, _dir) = served("x".repeat(12 * 1024), Duration::from_secs(60)).await;
+        let mut held = Vec::new();
+        for _ in 0..MAX_PER_CLIENT {
+            held.push(asked(addr).await);
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        for c in &mut held {
+            c.shutdown().await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        // One more is refused, with a reset: closed as usual it would stay in the kernel for as long
+        // as the guest does not acknowledge it, counted by nobody.
+        let mut got = Vec::new();
+        let mut more = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let refused = more.read_to_end(&mut got).await.unwrap_err();
+        assert_eq!(refused.kind(), std::io::ErrorKind::ConnectionReset);
+        for mut c in held {
+            let mut got = Vec::new();
+            c.read_to_end(&mut got).await.unwrap();
+            assert!(got.ends_with(&[b'x'; 12 * 1024]), "{}", got.len());
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let mut c = asked(addr).await;
+        c.read_to_end(&mut got).await.unwrap();
+        assert!(got.ends_with(&[b'x'; 12 * 1024]));
+    }
+
+    /// Its own side closed right after it asked: the answer is larger than the kernel takes at once.
+    #[tokio::test]
+    async fn a_guest_that_closes_its_side_gets_the_whole_answer() {
+        use tokio::io::AsyncReadExt;
+        let (addr, _dir) = served("x".repeat(64 * 1024), Duration::from_secs(60)).await;
+        let mut c = asked(addr).await;
+        c.shutdown().await.unwrap();
+        let mut got = Vec::new();
+        c.read_to_end(&mut got).await.unwrap();
+        assert!(got.ends_with(&[b'x'; 64 * 1024]), "{}", got.len());
+    }
+
+    /// One that asked nothing and closed, and one that has its answer and does not ask again: neither
+    /// holds a place until the limit.
+    #[tokio::test]
+    async fn an_idle_connection_holds_no_place() {
+        use tokio::io::AsyncReadExt;
+        let (addr, _dir) = served("x".into(), Duration::from_secs(60)).await;
+        for asks in [false, true] {
+            for _ in 0..2 * MAX_PER_CLIENT {
+                let mut c = tokio::net::TcpStream::connect(addr).await.unwrap();
+                if asks {
+                    c.write_all(b"GET /openstack/latest/user_data HTTP/1.1\r\n\r\n")
+                        .await
+                        .unwrap();
+                } else {
+                    c.shutdown().await.unwrap();
+                }
+                // It ends by itself, at once: not after the time to ask in.
+                let mut got = Vec::new();
+                tokio::time::timeout(Duration::from_secs(2), c.read_to_end(&mut got))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(got.ends_with(b"x"), asks);
+                drop(c);
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
     }
 
     fn futures_executor<F: std::future::Future>(f: F) -> F::Output {
