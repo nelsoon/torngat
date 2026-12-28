@@ -58,7 +58,7 @@ pub(crate) async fn stop_instance(
 enum Open {
     Nothing,
     /// What the request asks for: its operation is the answer.
-    Same(Operation),
+    Same(Box<Operation>),
     /// A start, or an operation whose record is lost: a stop takes its place.
     Replaced(Uuid),
 }
@@ -76,7 +76,7 @@ async fn open(st: &AppState, inst: &Instance, to: PowerState) -> Result<Open, Ap
     let verb = op.as_ref().and_then(|op| op.verb);
     match (to, verb, op) {
         (PowerState::Running, Some(OperationVerb::Start), Some(op))
-        | (PowerState::Stopped, Some(OperationVerb::Stop), Some(op)) => Ok(Open::Same(op)),
+        | (PowerState::Stopped, Some(OperationVerb::Stop), Some(op)) => Ok(Open::Same(op.into())),
         (PowerState::Stopped, Some(OperationVerb::Start), _) | (PowerState::Stopped, _, None) => {
             Ok(Open::Replaced(id))
         }
@@ -122,7 +122,7 @@ async fn change(
             return Err(ApiError::FailedPrecondition("being deleted".into()));
         }
         let replaced = match open(st, &old, to).await? {
-            Open::Same(op) => return Ok(op),
+            Open::Same(op) => return Ok(*op),
             Open::Replaced(id) => Some(id),
             Open::Nothing => None,
         };

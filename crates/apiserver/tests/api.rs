@@ -1267,7 +1267,7 @@ async fn a_start_is_asked_and_changes_no_wish() {
     assert_eq!(e.store.op_counts().1 - writes, 1, "one write");
     assert_eq!((&op["verb"], &op["done"]), (&json!("start"), &json!(false)));
     assert_eq!(op["target"], "orgs/acme/projects/web/instances/vm-1");
-    assert_eq!(op["project_uid"], uid_of("web").to_string());
+    assert_eq!(op["project_uid"], project_uid(&e).await);
     let (vm, stored) = vm_1_and(&e, &op).await;
     assert_eq!(stored, op);
     assert_eq!(vm["status"]["start_asked"], true);

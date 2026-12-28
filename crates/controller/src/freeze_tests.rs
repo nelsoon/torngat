@@ -89,10 +89,10 @@ fn the_wish_is_never_written() {
     for of in ["controller", "seam", "agent"] {
         sources(&crates.join(of).join("src"), &mut files);
     }
-    /// The file and the line of the grant.
-    const GRANT: (&str, &str) = (
+    /// The file and the line of the grant, its two sides apart: this file is read too.
+    const GRANT: (&str, [&str; 2]) = (
         "controller/src/scheduler/starts.rs",
-        "inst.spec.power_state = PowerState::Running;",
+        ["inst.spec.power_state", "PowerState::Running;"],
     );
     let (mut read, mut granted) = (0, 0);
     for f in files {
@@ -106,7 +106,7 @@ fn the_wish_is_never_written() {
             }
             let before = text[..at].rfind('\n').map_or(0, |i| i + 1);
             let line = text[before..].lines().next().unwrap().trim();
-            let grants = f.ends_with(GRANT.0) && line == GRANT.1;
+            let grants = f.ends_with(GRANT.0) && line == GRANT.1.join(" = ");
             assert!(grants, "{} writes it: {line}", f.display());
             granted += 1;
         }
