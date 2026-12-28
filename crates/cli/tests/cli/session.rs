@@ -1241,6 +1241,43 @@ async fn a_visit_is_renewed_with_the_session_at_home() {
     assert_eq!(paths(s.sent()), want);
 }
 
+/// A wait with a visit goes on as one with a session at home does: while that one cannot be renewed, for
+/// which the provider is asked once, and until three visits were made whose answers are lost.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wait_with_a_visit_goes_on_while_the_session_at_home_is_renewed() {
+    let mut wait = vec!["--session", "partner"];
+    wait.extend(WAIT.map(|arg| {
+        if arg == "acme/web" {
+            "partner/web"
+        } else {
+            arg
+        }
+    }));
+    for lost in [false, true] {
+        let s = Signed::new(3600).await;
+        assert_eq!(s.run(&["visit", "partner"]).await.code, 0);
+        let mut kept = s.visit_kept();
+        kept["until"] = json!(ahead(-5).format(&Rfc3339).unwrap());
+        write_private(&s.path("partner.json"), kept.to_string().as_bytes());
+        s.renews();
+        if lost {
+            s.state().not_yet = [(200, None); 9].into();
+        } else {
+            s.state().sessions.clear();
+            s.keep(&s.session(&session_token(0), ahead(-5)));
+            s.state().not_yet = [(201, None), (201, None)].into();
+        }
+        s.sent();
+        let o = s.run(&wait).await;
+        assert_eq!(o.code, i32::from(lost), "{}", o.stderr);
+        let sent = s.sent();
+        let asked = |what: &str| sent.iter().filter(|(a, ..)| a == what).count();
+        let want = if lost { (0, 3) } else { (3, 1) };
+        assert_eq!((asked(EXCHANGE), asked(VISIT)), want, "{sent:?}");
+        assert_eq!(s.state().forms.len(), usize::from(!lost));
+    }
+}
+
 /// A visit is of one session at home: what is another person's under its name now makes none, nor does a
 /// session that is a visit itself; and it takes the name of nothing else.
 #[tokio::test(flavor = "multi_thread")]

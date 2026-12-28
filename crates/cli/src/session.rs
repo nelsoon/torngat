@@ -26,7 +26,7 @@ use std::io::{ErrorKind, Read as _};
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use http::Method;
@@ -301,7 +301,7 @@ async fn ask(
     loop {
         let asked = OffsetDateTime::now_utc();
         let answer = async {
-            let answer = c.round(&Method::POST, &path, Some(&body), TIMEOUT, Some(id));
+            let answer = c.round(&Method::POST, path, Some(body), TIMEOUT, Some(shown));
             let made = answer.await?.bytes().await;
             made.map_err(|e| (ApiError { status: MADE, ..e }, None))
         };
@@ -336,6 +336,7 @@ async fn ask(
 
 /// The API made a session, whatever became of its answer.
 const MADE: u16 = 201;
+
 /// Whether an exchange that failed so can work later.
 fn is_for_later(e: &ApiError) -> bool {
     e.may_pass() || e.status == MADE
@@ -381,6 +382,9 @@ pub struct Place {
     failed: Mutex<Option<Failed>>,
     /// How many sessions this command had made and did not get.
     lost: AtomicU32,
+    /// Where the session is kept that the visit here is made of: one for the whole command, as what that one's
+    /// renewals came to holds for the next try too.
+    home: Mutex<Option<Arc<Self>>>,
     /// What this command goes on with, as it could not be written.
     unwritten: Mutex<Option<Unwritten>>,
 }
@@ -415,6 +419,7 @@ impl Place {
             unspent: Mutex::new(None),
             failed: Mutex::new(None),
             lost: AtomicU32::new(0),
+            home: Mutex::new(None),
             unwritten: Mutex::new(None),
         }
     }
@@ -727,25 +732,18 @@ impl Place {
         to: &Name,
         need: bool,
     ) -> Result<(Made, OffsetDateTime), ApiError> {
-        // What this session lacks, no later try has.
-        let lacks = |why| ApiError {
-            settled: true,
-            ..local(why)
-        };
-        let path = format!(
-            "/v1/orgs/{}/visits",
-            self.read().map_err(lacks)?.organization
-        );
+        let of = self.read().map_err(settled)?.organization;
+        let path = format!("/v1/orgs/{of}/visits");
         let asked = CreateVisitRequest {
             organization: to.clone(),
         };
-        let body = serde_json::to_vec(&asked).map_err(|e| lacks(e.to_string()))?;
+        let body = serde_json::to_vec(&asked).map_err(|e| settled(e.to_string()))?;
         let body = Bytes::from(body);
-        let token = self.token(c, &path, None).await.map_err(lacks)?;
+        let token = self.token(c, &path, None).await?;
         match ask(c, &path, &body, &token, need).await {
             // Refused before its time: renewed once, as for any request.
             Err(e) if e.status == 401 => {
-                let token = self.token(c, &path, Some(&token)).await.map_err(lacks)?;
+                let token = self.token(c, &path, Some(&token)).await?;
                 ask(c, &path, &body, &token, need).await
             }
             answer => answer,
@@ -753,8 +751,15 @@ impl Place {
     }
 
     /// The session that the visit `s` is made of, if it is still the same person's at the same organization.
-    fn home_of(&self, s: &Session, home: &Home) -> Result<Self, String> {
-        let place = Self::new(self.dir.clone(), home.session.clone());
+    fn home_of(&self, s: &Session, home: &Home) -> Result<Arc<Self>, String> {
+        let place = {
+            let mut place = locked(&self.home);
+            let kept = place.take().filter(|kept| kept.name == home.session);
+            let new = || Self::new(self.dir.clone(), home.session.clone());
+            place
+                .insert(kept.unwrap_or_else(|| Arc::new(new())))
+                .clone()
+        };
         let of = place.read()?;
         if of.home.is_some()
             || of.organization != home.organization
@@ -779,20 +784,28 @@ impl Place {
         refused: Option<&Secret>,
         ended: &mut Ended,
     ) -> Result<(), String> {
-        let unspent = locked(&self.unspent)
-            .take()
-            .filter(|id| issuer::is_ours(s, id));
         let lasted = s.lasts(Duration::ZERO, refused);
-        let mut kept = unspent.is_some();
-        let mut id = unspent;
+        let mut id = None;
+        if s.home.is_none() {
+            let unspent = locked(&self.unspent).take();
+            id = unspent.filter(|id| issuer::is_ours(s, id));
+        }
+        let mut kept = id.is_some();
         let (made, until) = loop {
-            if id.is_none() {
-                id = self.new_token(lock, s, ended).await?;
-            }
-            let Some(token) = &id else {
-                return Ok(());
+            let asked = if let Some(home) = &s.home {
+                let home = self.home_of(s, home)?;
+                // Boxed: it renews that session by this same function.
+                Box::pin(home.visited(c, &s.organization, !lasted)).await
+            } else {
+                if id.is_none() {
+                    id = self.new_token(lock, s, ended).await?;
+                }
+                let Some(token) = &id else {
+                    return Ok(());
+                };
+                exchange(c, &s.organization, token, !lasted).await
             };
-            let e = match exchange(c, &s.organization, token, !lasted).await {
+            let e = match asked {
                 Ok(made) => break made,
                 Err(e) => e,
             };
@@ -1265,6 +1278,7 @@ mod tests {
             token: Secret::new("t".into()),
             until: OffsetDateTime::UNIX_EPOCH,
             refresh: None,
+            home: None,
         };
         let lock = place().lock(Duration::ZERO).await.unwrap().unwrap();
         place().write(&lock, &held).unwrap();

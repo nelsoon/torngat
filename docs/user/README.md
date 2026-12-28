@@ -182,6 +182,8 @@ esac
 when the command line is wrong, with 3 when the operation was not done in time, and with 130 after Ctrl-C. The operation
 does not need the wait: it goes on when that ends early.
 
+- `target` is what it is about, and `verb` what it does to it: `create` or `delete`, and later others. An operation from
+  before the platform recorded this has no `verb`.
 - Ask again until `done` is `true`. With an `error` it failed, or was cancelled; without one it did what was asked.
   Until then `message` can say what it waits for.
 - `GET /v1/orgs/{org}/projects/{project}/operations` lists the project's operations, the oldest first, with `page_size`
