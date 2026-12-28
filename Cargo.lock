@@ -4252,6 +4252,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "torngat-pki",
+ "zeroize",
 ]
 
 [[package]]

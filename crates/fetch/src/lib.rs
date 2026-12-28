@@ -5,12 +5,16 @@
 //!   that was checked: there is no second lookup, which could answer otherwise.
 //! - Loopback, link-local (cloud metadata), multicast, reserved and documentation addresses are
 //!   never reached; private and shared (CGNAT) ones only with [`Reach::Private`].
-//! - One GET ([`Dial::get`]) over TLS, with no cookie, credential or client certificate. A redirect
-//!   is an answer like another: whoever follows one calls again, and the new address is checked.
+//! - One request over TLS, sent once, to which nothing of ours is added, no cookie, credential or
+//!   client certificate: a GET ([`Dial::get`]), or a form ([`Dial::post`]). The form is the caller's
+//!   and can hold a secret, which then goes to whoever answers at that address. A redirect is an
+//!   answer like another: whoever follows one calls again, and the new address is checked.
 //!
 //! The caller bounds what it reads of the answer, and how long all of it may take.
 
 #![forbid(unsafe_code)]
+
+mod form;
 
 #[cfg(all(feature = "test-util", not(debug_assertions)))]
 compile_error!("torngat-fetch/test-util lets loopback be reached: never in a release build");
@@ -20,12 +24,15 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs as _};
 use std::sync::Arc;
 use std::time::Duration;
 
-use http_body_util::Empty;
+use http_body_util::Full;
 use hyper::body::{Bytes, Incoming};
-use hyper::{Request, Response, Uri, header};
+use hyper::{Method, Request, Response, Uri, header};
 use hyper_util::rt::TokioIo;
 use rustls::pki_types::ServerName;
 use tokio::time::timeout;
+use zeroize::Zeroizing;
+
+pub use form::{encode_to, form};
 
 /// Which addresses a request may reach.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -260,6 +267,26 @@ impl Dial<'_> {
         uri: &Uri,
         held: impl Send + 'static,
     ) -> Result<Response<Incoming>, DialError> {
+        self.send(uri, None, held).await
+    }
+
+    /// The answer to a POST of `form` ([`form`]) to `uri`, by the rules of [`Dial::get`]. The form
+    /// is erased once it is sent; what HTTP and TLS copy of it is not.
+    pub async fn post(
+        &self,
+        uri: &Uri,
+        form: Zeroizing<String>,
+        held: impl Send + 'static,
+    ) -> Result<Response<Incoming>, DialError> {
+        self.send(uri, Some(form), held).await
+    }
+
+    async fn send(
+        &self,
+        uri: &Uri,
+        form: Option<Zeroizing<String>>,
+        held: impl Send + 'static,
+    ) -> Result<Response<Incoming>, DialError> {
         let (host, addrs) = self.addresses(uri, held).await?;
         let mut tcp = None;
         for a in &addrs {
@@ -291,11 +318,18 @@ impl Dial<'_> {
             Some(q) if q.starts_with('?') => format!("/{q}"),
             Some(p) => p.to_owned(),
         };
-        let req = Request::get(path)
+        let mut req = Request::get(path)
             .header(header::HOST, authority)
             .header(header::USER_AGENT, "torngat")
-            .header(header::ACCEPT_ENCODING, "identity")
-            .body(Empty::<Bytes>::new())
+            .header(header::ACCEPT_ENCODING, "identity");
+        if form.is_some() {
+            req = req
+                .method(Method::POST)
+                .header(header::ACCEPT, "application/json")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
+        }
+        let req = req
+            .body(Full::new(form.map_or_else(Bytes::new, Bytes::from_owner)))
             .map_err(|e| DialError::Http(e.to_string()))?;
         timeout(self.answer, sender.send_request(req))
             .await
