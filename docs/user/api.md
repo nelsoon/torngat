@@ -99,11 +99,11 @@ api "$P/volumes?volume_id=data&request_id=$request_id" \
 Do not send `metadata`, `status`, `etag` or `uid`: they are refused by name. Labels go in `labels`.
 
 **`request_id`** makes a create safe to send again. It is a UUID, new for each thing you want to make, and the same on
-every retry. Only the creates of instances and volumes take it. Ids are per project.
+every retry. Only the creates of instances, volumes and images take it. Ids are per project.
 
 - A retry makes nothing twice. It answers what the first one made, or makes it now if the first made nothing.
 - The same id with another name, `spec` or labels is refused with `400`.
-- For an instance the answer is its operation. After the operation is removed (see below) the id counts as new.
+- For an instance or an image the answer is its operation. After the operation is removed (see below) the id counts as new.
 - For a volume that you deleted since, the retry answers `404`.
 
 For other creates, read the object before you send the create again.
@@ -143,17 +143,18 @@ read it, quotes included. The platform changes it too, when it writes `status`.
 
 | You delete | The answer |
 |---|---|
-| an instance or a volume | an operation: the delete goes on |
+| an instance, a volume or an image | an operation, which says when it is gone |
 | a project | `{}`, or `{"cleanup": "..."}` if something is left to remove |
-| anything else | `{}`. An image may stay in the phase `deleting` for a while: read it until `404` |
+| anything else | `{}` |
 
-An object that is being deleted cannot be changed: `400 FAILED_PRECONDITION`. Deleting an instance or a volume that is
-still being deleted answers the same operation.
+An object that is being deleted cannot be changed: `400 FAILED_PRECONDITION`. Deleting an instance, a volume or an
+image that is still being deleted answers the same operation, whatever `etag` you give.
 
 ### Waiting for an operation
 
-Creating an instance, and deleting an instance or a volume, answer an operation: `id`, `name`, `verb`, `target`, `done`,
-and later `error` (`code`, `message`). Read it until `done` is `true`. With an `error` it failed or was cancelled.
+Creating or deleting an instance or an image, and deleting a volume, answer an operation: `id`, `name`, `verb`,
+`target`, `done`, and later `error` (`code`, `message`). Read it until `done` is `true`. With an `error` it failed or was
+cancelled. An image's create is done once the image is ready; for an uploaded image that is after its upload.
 
 ```sh
 id=$(api "$P/volumes/data" -X DELETE | jq -er .id) || exit 1

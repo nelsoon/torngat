@@ -23,7 +23,8 @@ Every request says who makes it, in one of two ways, and the command-line client
   session in a cookie that no page can read; a program cannot use that one.
 
 Any other caller is refused with `401 UNAUTHENTICATED`, which always means that nothing was done. A session or a service
-account's key works in its own organization alone. `torngat version` shows which version the server runs.
+account's key works in its own organization alone. `torngat version` shows the client's version;
+the server's is shown only with an administrator's key.
 `GET /v1/orgs/{org}/whoami` answers who your request is made as (`404 NOT_FOUND` if there is no such organization).
 
 Any request can answer `503 UNAVAILABLE` when the platform cannot answer it in time, after up to 10 seconds; a create may
@@ -248,8 +249,8 @@ To stop it, send a `PATCH`:
 - If `status.message` says that the instance's node cannot tell which instances run on it, `status.phase` is the
   last one known: an instance that runs goes on, one that is to start waits. It ends by itself; if it lasts, ask
   the platform's operator.
-- Organization, project and instance names: lowercase letters, digits and `-`, starting with a letter, at
-  most 63 characters.
+- Organization, project and instance names: lowercase letters, digits and `-`, starting with a letter and
+  not ending with `-`, at most 63 characters.
 - The platform changes an object's `etag` too, when it writes its `status`: a change with an `etag` can be refused
   (`409`) though nobody else changed the object. Read it again.
 - An `etag` is text to send back as it was read, quotes included: do not build or change one. One that no longer
@@ -301,12 +302,8 @@ WebSocket client must do what curl does above: connect with `wss://` (TLS) to th
 certificate and key of `key.pem`, accept only a server certificate for `api.torngat` issued by the CA in `ca.pem`,
 and send binary messages. Run it in a raw terminal (`stty raw -echo` before, `stty sane` after).
 
-The address you connect to may answer the opening request with `307 Temporary Redirect` and a `Location` header,
-before any session starts: connect again to the address in `Location`, with the same certificate and key and the
-same checks (`api.torngat`, the CA in `ca.pem`), and the same path and query. Follow at most 3 redirects, and only to
-`https://`. Many WebSocket clients do not follow redirects by themselves: yours must, or be given the address it is
-sent to. `503 UNAVAILABLE` there means no session was opened: try again a few seconds later, or another address of
-the API.
+Your client is not redirected. `503 UNAVAILABLE` to the opening request means that no session was opened: try again
+a few seconds later, or another address of the API.
 
 A session already open is checked again about once a minute: it closes when your key was removed, your sign-in has
 ended, or you may no longer use the console.
@@ -329,8 +326,8 @@ ended, or you may no longer use the console.
 - A session also closes, with code 1012 and "open the session again", when the service that holds it moves
   elsewhere in the platform. That close is 1012 when the service stops holding it, also when the guest's node ended the session first; the
   closes above use 1000. A session cut off by a restart of the platform's
-  own service closes with 1012 too, "the console was cut off: open the session again". A session the guest or node ends now closes up to 1 s later than before. Open it again: the request may be redirected (above), and for a few seconds just after
-  it may answer `503`: try again. What the guest wrote in between is in the console output.
+  own service closes with 1012 too, "the console was cut off: open the session again". A session the guest or node ends now closes up to 1 s later than before. Open it again: for a few seconds just after it may answer `503`: try
+  again, or another address. What the guest wrote in between is in the console output.
 - A session closes with code 1008 when you may no longer use it: "your session or your key has ended, or your key was
   removed or disabled: sign in again", or "you may no longer use this console: open it again to see why" (the answer to the new request says it).
   It closes with code 1013 when that could not be checked for 2 minutes: open it again later.

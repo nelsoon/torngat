@@ -11,8 +11,8 @@ tests.
 ## Name, display name, uid
 
 - The **name** (`web`) is in every address: `/v1/orgs/acme/projects/web/...`, or `acme/web` for the command-line client. It is
-  unique in your organization and never changes. Lowercase letters, digits and `-`, starting with a letter, at most 63
-  characters.
+  unique in your organization and never changes. Lowercase letters, digits and `-`, starting with a letter and not
+  ending with `-`, at most 63 characters.
 - The **display name** is a text for people, at most 128 bytes. It can change, may be empty, and two projects can have the
   same one. So can the description, at most 256 bytes.
 - The **`uid`** (`metadata.uid`) is given by the platform. No other project ever has it, also not one made later with the
