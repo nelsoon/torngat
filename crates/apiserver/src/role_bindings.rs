@@ -533,7 +533,7 @@ impl Administrator {
             principal: Grantee::User(user.clone()),
             create_time: now(),
             created_by: by.author(),
-            origin,
+            origin: Origin::Recovery,
             request: None,
             condition: None,
         };

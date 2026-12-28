@@ -973,11 +973,13 @@ Only the API writes a type's record; the controller's passes read it, whether it
   (`Formula::until`). `decide` treats it as any other with a condition. The format of an eligibility takes a folder, which a
   request for one refuses until role bindings on folders exist.
 
-  The **first administrator of an organization**, and one more for an organization that lost its own
-  (`crates/apiserver/src/platform/administrators.rs`, #556), are named by the operators' API: `POST
-  /v1/platform/organizations/{org}:setup` for an empty organization, and `:recover`, with an administrator's key,
-  for any. Each writes an identity provider and the role binding of a user of it in one transaction, by the same
-  rules as the organization's own routes, on the revision of its state key that was read before them.
+  The **first administrator of an organization** is named by its emergency account, which comes before its first identity
+  provider: a provider is recorded only while that account opens (`emergency_account::comes_first`, #557), on the condition that
+  no code was made since. **One more administrator, for an organization that lost its own**
+  (`crates/apiserver/src/platform/administrators.rs`, #556), is named by the operators' API with an administrator's key: `POST
+  /v1/platform/organizations/{org}:recover`. It writes the identity provider, if it is a new one, and the role binding of a user
+  of it in one transaction, by the same rules as the organization's own routes, on the revision of its state key that was read
+  before them.
 
   `GET .../policy` answers all that counts on an organization or a project in one list: its own role bindings
   and, for who may list those of the organization, the organization's, each with the node it is on.

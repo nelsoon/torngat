@@ -57,7 +57,7 @@ described! {
         EligibilityStatus, Eligibility, AccessRequestKind, Actor, AskedAccess, ApprovedAccess,
         EndCause, EndedAccess, AccessRequestState, AccessRequest, CreateAccessRequest,
         ApproveAccessRequest;
-    crate::administrator: SetUpOrganization, RecoverOrganization, OrganizationAdministrator;
+    crate::administrator: RecoverOrganization, OrganizationAdministrator;
     crate::admin: AdminKeyEntry, AdminKeyList, RemoveAdminKey;
     crate::compute: Capability, PowerState, BootDisk, ImageRef, DiskRef, InstanceSpec,
         InstancePhase, Runtime, InstanceStatus, Instance;
@@ -701,10 +701,7 @@ const OPEN: [(&str, &[&str]); 15] = [
         ],
     ),
     ("OperationVerb", &["create", "delete"]),
-    (
-        "Origin",
-        &["direct", "setup", "setup_code", "recovery", "approval"],
-    ),
+    ("Origin", &["direct", "setup_code", "recovery", "approval"]),
     ("PlacementFrom", &["node", "role", "health"]),
     ("ReachabilityState", &["online", "offline"]),
     ("SchedulerRunState", &["placing", "paused"]),
