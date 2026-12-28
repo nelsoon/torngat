@@ -288,6 +288,32 @@ fn a_service_account_has_its_own_count_and_no_reserve() {
     assert!(take(&crate::testing::principal()).is_ok(), "the reserve");
 }
 
+/// One that acts as accounts of other organizations has one count for all of them and for itself, and
+/// takes none of those accounts'.
+#[test]
+fn a_service_account_is_counted_as_itself_wherever_it_acts() {
+    let p = Places::with(SMALL);
+    let prog = crate::testing::service_account(1);
+    let as_another = |n: u128| {
+        let mut there = crate::testing::service_account(n);
+        if let Principal::ServiceAccount { account, .. } = &mut there {
+            account.acting_for = Some(torngat_iam::ActingFor {
+                organization: Name::new("acme").unwrap(),
+                organization_uid: Uuid::from_u128(9),
+                account: Name::new("prog").unwrap(),
+                account_uid: Uuid::from_u128(1),
+            });
+        }
+        there
+    };
+    let take = |who: &Principal| p.take(Listener::Network, who);
+    let _held = [as_another(2), as_another(3)].map(|who| take(&who).unwrap());
+    for who in [&prog, &as_another(2), &as_another(4)] {
+        assert!(matches!(take(who), Err(ApiError::PrincipalInFlight)));
+    }
+    assert!(take(&crate::testing::service_account(2)).is_ok());
+}
+
 /// A person is counted by their provider and their identifier there, so neither one identifier at
 /// two providers nor two people of one share a count; and takes no place kept for who runs the
 /// platform. The minute's line has what their provider wrote inside quotes.

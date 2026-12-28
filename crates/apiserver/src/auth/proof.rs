@@ -62,7 +62,12 @@ impl Again {
                     Credential::Key(key) => Box::pin(authenticate(&state, *key, check, None)),
                     Credential::KeyThere(sent) => Box::pin(key_there(&state, sent, check)),
                     Credential::Token(token) => Box::pin(signed_in(&state, token, true)),
-                    Credential::Session(sent) => Box::pin(sent.check(&state)),
+                    Credential::Session(sent) => {
+                        type Found<'a> =
+                            Pin<Box<dyn Future<Output = Result<Caller, NotIn>> + Send + 'a>>;
+                        let looking: Found<'_> = Box::pin(session_there(&state, sent, check));
+                        return Ok(looking.await?);
+                    }
                     Credential::NotHere => return Err(ApiError::SignInUnchecked),
                     Credential::OtherOrigin => return Err(ApiError::OtherOrigin),
                     Credential::Nothing => return Err(ApiError::Unauthenticated),
@@ -149,8 +154,8 @@ impl Proof {
         self.now.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Each state key once, and what the caller's check rested on; of a guest also the state key of their
-    /// own organization and the session there.
+    /// Each state key once, and what the caller's check rested on; of a guest also what that rests on in
+    /// their own organization.
     fn conditions(&self) -> Vec<Condition> {
         if self.needs == Needs::NoProof {
             return Vec::new();
@@ -158,7 +163,7 @@ impl Proof {
         let now = self.now();
         let nodes = now.decisions().flat_map(|d| &d.nodes).map(|n| &n.stamp);
         let mut stamps: Vec<&Stamp> = Vec::new();
-        let home = now.decided.at_home.iter().flatten();
+        let home = &now.decided.at_home;
         for stamp in nodes.chain(&now.decided.caller.checked).chain(home) {
             if !stamps.contains(&stamp) {
                 stamps.push(stamp);
@@ -756,7 +761,7 @@ impl Authorized {
                 stamp: nothing,
                 state: None,
             }],
-            at_home: None,
+            at_home: Vec::new(),
             asked_at: None,
         };
         Self::new(test_gate(st), again, asked, decided)

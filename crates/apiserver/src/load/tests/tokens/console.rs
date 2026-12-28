@@ -491,6 +491,46 @@ async fn an_open_console_of_a_guest_ends_with_the_session_at_home() {
     }
 }
 
+/// The console of a service account that acts in another organization ends so too, with what either of the
+/// two says of the accounts, with its key and with the role of the account that it acts as.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_open_console_of_a_service_ends_with_what_lets_it_act() {
+    use super::visit::services::{ALLOWED, CI, PROG, TRUST};
+    let key = format!("{PROG}/keys/ci");
+    for (taken, why) in [
+        (ALLOWED, SIGNED_OUT),
+        (TRUST, SIGNED_OUT),
+        (&*key, SIGNED_OUT),
+        ("role", NOT_ALLOWED),
+    ] {
+        let a = Served::new(SOON, LONG).await;
+        let s = &a.s;
+        testing::write_project(&s.e.store, "partner", "web").await;
+        s.agree().await;
+        let (reference, role) = s.has_services().await;
+        let vm = s.e.raw("compute/orgs/acme/projects/web/instances/vm-1");
+        let mut vm: Value = serde_json::from_slice(&vm.await.value).unwrap();
+        vm["metadata"]["scope"]["org"] = json!("partner");
+        s.e.put("compute/orgs/partner/projects/web/instances/vm-1", vm)
+            .await;
+        let token = s.acts(&reference).await;
+        let proved = testing::proved(Some(torngat_pki::admin::AdminFingerprint([CI; 32])));
+        let at = serve(s.app.clone().layer(axum::Extension(proved)), &a.from).await;
+        let path = CONSOLE.replace("acme", "partner");
+        // The session is none without the key.
+        let refused = a.asked_of(a.at[0], &path, Some(&token)).await;
+        assert_eq!(refused.err(), Some(StatusCode::UNAUTHORIZED));
+        let open = a.asked_of(at, &path, Some(&token)).await;
+        let mut open = open.unwrap_or_else(|s| panic!("{s}"));
+        open.stays_open(SOON * 4).await;
+        let gone = if taken == "role" { &role } else { taken };
+        s.e.done("DELETE", gone, json!({})).await;
+        let end = tokio::time::timeout(Duration::from_secs(5), open.end()).await;
+        assert_eq!(end, Ok((1008, why.to_owned())), "{taken}");
+        a.s.end().await;
+    }
+}
+
 /// A freeze, however far it goes and whether of the project or of its organization, leaves open the
 /// consoles there are, a person's and an administrator's key's, as it lets them open one: a check under
 /// it lets them on, and still ends the console of who lost it otherwise. What it stops, it stops on the

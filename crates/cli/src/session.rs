@@ -964,6 +964,7 @@ impl Place {
         let path = format!("/v1/orgs/{of}/visits");
         let asked = CreateVisitRequest {
             organization: to.clone(),
+            act_as: None,
         };
         let body = serde_json::to_vec(&asked).map_err(|e| settled(e.to_string()))?;
         let body = Bytes::from(body);

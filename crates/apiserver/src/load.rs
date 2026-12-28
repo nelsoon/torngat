@@ -198,8 +198,9 @@ impl Loaded {
     }
 
     /// Of a guest, what a write by them needs unchanged in their own organization.
-    pub(crate) fn stamps_at_home(&self) -> Option<[Stamp; 2]> {
-        self.at_home.as_ref().map(|home| home.stamps.clone())
+    pub(crate) fn stamps_at_home(&self) -> Vec<Stamp> {
+        let home = self.at_home.as_ref();
+        home.map(|home| home.stamps.clone()).unwrap_or_default()
     }
 
     /// The custom roles of these names. What allows a request reads those that a role binding names,

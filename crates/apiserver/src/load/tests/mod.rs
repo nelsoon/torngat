@@ -26,7 +26,7 @@ use torngat_store::{MAX_SET_BYTES, MAX_SET_ROWS, Precondition, Store};
 use tower::ServiceExt as _;
 use uuid::Uuid;
 
-use super::visitor::Visitor;
+use super::visitor::{By, Visitor};
 use super::*;
 use crate::routes::{self, Side};
 use crate::{AppState, testing};
@@ -1160,13 +1160,15 @@ fn the_load_s_worst_case_fits_its_bound() {
         home_uid: Uuid::from_u128(1),
         at: named(),
         at_uid: id,
-        session: torngat_pki::Holder::person(provider_uid, "u")
-            .session(&half)
-            .unwrap(),
-        provider: named(),
-        provider_uid,
-        provider_generation: 1,
         revision: 1,
+        by: By::Person {
+            session: torngat_pki::Holder::person(provider_uid, "u")
+                .session(&half)
+                .unwrap(),
+            provider: named(),
+            provider_uid,
+            provider_generation: 1,
+        },
     });
     let checked = CheckedBy {
         record: Some(&signed_in),
@@ -1178,6 +1180,53 @@ fn the_load_s_worst_case_fits_its_bound() {
     assert_eq!((kept_free, by_guest.prefixes.len()), (2, 4));
     let said = 2 * (torngat_iam::MAX_AGREEMENT_RECORD_LEN + 4 * long.len());
     let of_home = STATE + freeze + session + provider + said;
+    assert!(
+        of_home <= providers,
+        "less than the providers not read: {of_home}"
+    );
+    // A service of another organization: of its own one the state and the freeze, its key and that it may
+    // act there; what the two say of each other; and the account that it acts as.
+    let account = torngat_iam::Account {
+        owner: AccountOwner::Organization { org: named() },
+        owner_uid: Some(id),
+        name: named(),
+        uid: id,
+        acting_for: Some(torngat_iam::ActingFor {
+            organization: home.home.clone(),
+            organization_uid: home.home_uid,
+            account: named(),
+            account_uid: id,
+        }),
+    };
+    let service = Arc::new(Visitor {
+        home: home.home.clone(),
+        home_uid: home.home_uid,
+        at: named(),
+        at_uid: id,
+        revision: 1,
+        by: By::Service {
+            visit: torngat_iam::ServiceVisit {
+                account: account.clone(),
+                reference: torngat_api::outside::AccountReference::new(half.as_str()).unwrap(),
+                key: testing::admin_key().1,
+                key_name: named(),
+            },
+            address: None,
+        },
+    });
+    let checked = CheckedBy {
+        record: Some(&signed_in),
+        visitor: Some(&service),
+    };
+    let by_service = Plan::new(&Who::Account(account), &on, checked, asked).unwrap();
+    let set = by_service.set().unwrap();
+    let kept_free = torngat_store::MAX_SET_KEYS - set.keys().len();
+    assert_eq!((kept_free, by_service.prefixes.len()), (1, 4));
+    // Of an account: who made it, its two keys and its four trusts.
+    let author = testing::person(1, &"\"".repeat(MAX_PRINCIPAL_ID_LEN)).author();
+    let account = 7 * (serde_json::to_string(&author).unwrap().len() + 1024) + 2048;
+    let allowed = torngat_iam::MAX_ALLOWED_RECORD_LEN;
+    let of_home = STATE + freeze + session + allowed + account + said;
     assert!(
         of_home <= providers,
         "less than the providers not read: {of_home}"

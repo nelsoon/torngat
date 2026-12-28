@@ -19,7 +19,7 @@ fn another_address() -> Limited {
     }
 }
 
-fn sent_from(from: &Limited, mut req: Request<Body>) -> Request<Body> {
+pub(super) fn sent_from(from: &Limited, mut req: Request<Body>) -> Request<Body> {
     req.extensions_mut().insert(from.clone());
     req
 }
@@ -254,5 +254,33 @@ async fn off_the_leader_a_session_is_told_to_come_again() {
         }
     }
     assert_eq!(held.entered.load(Ordering::SeqCst), 0);
+    s.end().await;
+}
+
+/// So is a service account of another organization with its session and its key, and anybody with such a
+/// session beside a key that is no administrator's: never `401`, for which it would throw the session away.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_visit_of_a_service_waits_for_the_leader() {
+    use super::visit::WHO;
+    use super::visit::services::{CI, beside};
+    let (s, reference) = SignedIn::with_services().await;
+    let token = s.acts(&reference).await;
+    let peer = Name::new("other").unwrap();
+    let peer = (peer, "192.0.2.7:7000".parse().unwrap());
+    let mut st = s.e.st.clone();
+    st.leader = Leader::new(Sees(Some(2)), Arc::new(move |_| Some(peer.clone())));
+    st.current = Current::new(Sees(Some(2)));
+    assert!(st.current.read_from(Arc::new(Applied)));
+    let app = customers(&st, &s.keys);
+    let from = an_address();
+    for _ in 0..=MAX_REFUSALS {
+        for n in [CI, 9] {
+            let req = sent_from(&from, beside(n, &token, "GET", WHO, json!(null)));
+            let told = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(told.status(), 503, "{n}");
+            assert_eq!(told.headers()["retry-after"], "1");
+            assert!(told.headers().get("location").is_none());
+        }
+    }
     s.end().await;
 }

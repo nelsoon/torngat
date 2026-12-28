@@ -844,8 +844,8 @@ Only the API writes a type's record; the controller's passes read it, whether it
      (`SignedIn`; for reads alone): at all (`GET /v1/roles`), or to the organization in the path
      (`torngat_iam::belongs`: its own users through a provider that is not disabled, its
      service accounts, and the administrator's key; `GET /v1/orgs/{org}/whoami`, and its custom roles), or a person with a
-     provider's token, for a session (`Exchange`: `POST /v1/orgs/{org}/sessions`), or a person about
-     the session they came with (`Session`: `GET` and `DELETE /v1/orgs/{org}/sessions/current`, `POST /v1/orgs/{org}/visits`). A
+     provider's token, for a session (`Exchange`: `POST /v1/orgs/{org}/sessions`), or whoever has a session
+     about that one, and a service account for a visit (`Session`: `GET` and `DELETE /v1/orgs/{org}/sessions/current`, `POST /v1/orgs/{org}/visits`). A
      person, or a service account, calls the routes of an organization and of what is in it, and no other, so not `GET /v1/roles`. The gate
      reads what the decision needs (`load.rs`, below) and the evaluator (`torngat_iam::Evaluator`) decides; only
      an allow goes on, a denial is `403`, a read or an evaluation that fails `503`. Where a role binding or a deny
@@ -897,8 +897,15 @@ Only the API writes a type's record; the controller's passes read it, whether it
 
   A **service** of another organization comes as a service account of this one: `Account::acting_for` says which service acts as
   it. Its roles are the account's; it is somebody only while the other organization is in `Facts::outside`, whose freeze holds
-  it too, and `belongs` never takes it for the organization's own. Its session is a visit without a session at home
-  (`StoredSession::make_service`, `ServiceVisit`), bound to the service's key. No request makes one yet, and the gate lets none in.
+  it too, and `belongs` never takes it for the organization's own. It comes by the same route as a guest, with its key instead of
+  a session, and names the account there and the reference that its own organization has for that one. Its session is a visit
+  without a session at home (`StoredSession::make_service`, `ServiceVisit`), an hour long, bound to the key: every request there
+  is on a connection with that key and has the session as its bearer. `credential` in `auth.rs` takes the two together only for a
+  bearer with a visit's form; an administrator's key is still judged first and alone. A decision about it reads seven keys more:
+  its organization's state and freeze, what each organization says of the other, the record of its key, what its own organization
+  says of it there (`outsideaccounts`), and the account there, whose `trusts` must have it (`says_so` in `trusts.rs`). That is 15 of the 16 keys; a write has one condition more than one of the organization's own, the state of the
+  service's organization, which every change of the key, the account and what is allowed puts again. It has 32 sessions as one
+  account at most, in the places of its organization's visits, and one more ends none.
 
   What each organization says of others (`crates/apiserver/src/outside.rs`, `/v1/orgs/{org}/outsideOrganizations`) is one record
   a side, `iam/orgs/<org>/outside/<other>` (`crates/iam/src/agreement.rs`), written by that organization alone: whether it lets
@@ -909,17 +916,17 @@ Only the API writes a type's record; the controller's passes read it, whether it
   In which other organizations a **service account** may act (`crates/apiserver/src/allowed.rs`,
   `/v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations`) is one record for each,
   `iam/orgs/<org>/outsideaccounts/<account>/<other>` (`crates/iam/src/allowed.rs`), with the account's uid and a reference that the
-  server makes: 16 random bytes, in the clear, as it is no secret. The other organization trusts the account with that reference (below);
-  no decision reads it yet, as the account's requests are still to carry it. Every write puts the organization's state key again, as every
+  server makes: 16 random bytes, in the clear, as it is no secret. The other organization trusts the account with that reference (below),
+  and each decision about a visit of the account reads it. Every write puts the organization's state key again, as every
   write of an account does, so there are 1,024 at most of all accounts together, and none for an account that is gone. An account's
   delete takes them with it: up to 8 in its own write, as a transaction has 16 operations; more are deleted before it, 15 in a write
   (`end_most`), and the account last.
 
-  Which accounts of others one **trusts**, to act as it later, is in its own record (`crates/apiserver/src/trusts.rs`,
+  Which accounts of others one **trusts**, to act as it, is in its own record (`crates/apiserver/src/trusts.rs`,
   `/v1/orgs/{org}/serviceAccounts/{account}/trusts/{other}/{trusted}`): `trusts` of `AccountRecord` (`crates/iam/src/account.rs`), 4 at
   most and left out when there is none, each with both names, both uids and the reference. The server looks the uids up, and makes one
   only while both organizations agree and the other one allows its account here with that reference; the write is on the other's state
-  key too. No decision reads it yet.
+  key too. Each decision about a visit reads it again.
 
   A **deny rule** (`api/src/deny.rs`, `crates/iam/src/deny.rs`; #560) says what an organization's callers may not do in it, whatever their roles give. It is on the organization or
   on one of its projects and reaches all that is below; it names up to 4 principals (all, every user, every service

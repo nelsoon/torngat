@@ -102,16 +102,15 @@ torngat --session acme logout                # leaves acme, and not your own org
   itself. A console that is open there closes within about a minute.
 - `you cannot go to that organization` is one answer for every reason: ask the administrators of both whether each said its
   half (`torngat outside show`), and check the name. From a visit you go nowhere else: use the session at your own.
-- 256 sessions of the people of one organization fit in another, 8 of them yours.
+- 256 sessions of the people and the service accounts of one organization fit in another, 8 of them yours.
 
 ## Before you agree
 
 - **You let in who the other organization says is theirs.** It decides who signs in there, with which provider, and how
   safely. Whoever becomes its administrator can use the agreement too.
-- **It is about people, and later about service accounts too**: a later version lets you trust service accounts of the other
-  organization, one by one. The agreement is the same. Their organization can
-  [prepare it](service-accounts.md#let-it-act-in-another-organization) already, and so can
-  [yours](service-accounts.md#trust-another-organizations-service-account).
+- **It is about people and service accounts.** A service account of the other organization comes only when you
+  [trust it](service-accounts.md#trust-another-organizations-service-account), one by one, and its own organization
+  [allows it](service-accounts.md#let-it-act-in-another-organization).
 - **An agreement gives nobody anything.** What somebody may do in your organization is what a role that you give them there
   allows.
 - **Letting your people out lets them go only where you say**: to that organization, and to no other.

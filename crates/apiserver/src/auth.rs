@@ -65,9 +65,11 @@ pub(crate) mod proof;
 pub(crate) mod session;
 pub(crate) mod visit;
 
+pub(crate) use account::is_from;
 use bounds::{UnknownKey, UnknownKeys};
 use exchange::Exchange;
 use proof::{Again, Proof};
+use session::NotIn;
 use visit::Visit;
 
 /// Refused requests a source may have in one [`REFUSAL_WINDOW`]; past it, it gets `429`.
@@ -589,8 +591,9 @@ fn is_sign_out(route: &routes::Route) -> bool {
     route.access == Access::Session && route.verb == routes::Verb::Delete
 }
 
-/// Whether a guest may call `route`, which asks no permission, as whoever belongs there may: about their
-/// own session, and who they are. Everything else that is for whoever belongs there is not for them.
+/// Whether a guest, or a service account that acts as one here, may call `route`, which asks no
+/// permission, as whoever belongs there may: about their own session, and who they are. Everything else
+/// that is for whoever belongs there is not for them.
 fn is_for_guests(route: &routes::Route) -> bool {
     route.access == Access::Session || route.path == routes::WHOAMI
 }
@@ -602,7 +605,7 @@ fn is_for_guests(route: &routes::Route) -> bool {
 /// the route has a parameter for it.
 async fn log_let_through(caller: &Caller, route: &routes::Route, req: &mut Request) {
     let session = caller.session_id();
-    let (account_uid, key) = account_of(&caller.principal);
+    let (account_uid, acting_uid, key) = account_of(&caller.principal);
     let path = path_for_the_log(route.path, req).await;
     let mut takes = route.query.iter();
     let id = takes.find(|p| p.ends_with("_id") && **p != "request_id");
@@ -611,7 +614,7 @@ async fn log_let_through(caller: &Caller, route: &routes::Route, req: &mut Reque
         let (_, name) = sent.iter().find(|(p, _)| p == id)?;
         Some(format!("{path}/{}", for_the_log(name)))
     });
-    tracing::info!(caller = %caller.principal.name(), account_uid, key, session,
+    tracing::info!(caller = %caller.principal.name(), account_uid, acting_uid, key, session,
         method = %req.method(), %path, new = new.map(tracing::field::display), "a request was allowed");
 }
 
@@ -651,7 +654,8 @@ enum Credential {
     /// The key that its connection proved, an administrator's or a service account's of the
     /// organization in its path.
     KeyThere(account::Sent),
-    /// The session of a person of the organization in its path, or a bearer or a cookie that is none.
+    /// The session of a person of the organization in its path, or a bearer or a cookie that is none. Or a
+    /// visit, that of a service account with the key that its connection proved.
     Session(session::Sent),
     /// A session's cookie, sent by something else than the web interface's pages.
     OtherOrigin,
@@ -674,8 +678,9 @@ impl From<Option<AdminFingerprint>> for Credential {
 /// and at the exchange, there alone, the token of a provider. It is read only
 /// where the gate has what it is checked with ([`Gate::tokens`]), on the network listener, for a
 /// request served here on a route that names an organization which this side serves (#553), and only
-/// when the connection proved no key: a key beside a bearer is judged alone. Every other request is
-/// one without a bearer. In the same place, but at the exchange, a key can be a service account's.
+/// when the connection proved no key, or the bearer has the form of a visit: a key beside any other
+/// bearer is judged alone. Every other request is one without a bearer. In the same place, but at the
+/// exchange, a key can be a service account's.
 ///
 /// On the listener for browsers a provider's token is read at the exchange too, and no other bearer and
 /// no key is anything. There alone the organization's cookie is a session's, but at the exchange and at a
@@ -706,8 +711,13 @@ fn credential(gate: &Gate, admitted: &Admitted<'_>, req: &mut Request) -> Creden
     {
         let by = tokens.asked_from(req.extensions().get::<Limited>().map(|l| l.source));
         match (key, token) {
-            (Some(key), _) if network && !exchange => {
+            (Some(key), token) if network && !exchange => {
                 let address = req.extensions().get::<Peer>().map(|peer| peer.0);
+                let visit = token.and_then(|token| token.session());
+                if let Some(visit @ session::SentToken::Visit(_)) = visit {
+                    let key = session::Proved { key, address };
+                    return Credential::Session(session::Sent::by_key(visit, key, org, by));
+                }
                 return Credential::KeyThere(account::Sent {
                     key,
                     org,
@@ -781,7 +791,7 @@ struct Caller {
     checked: Option<Stamp>,
     /// Of a person: what their provider vouched for them with.
     vouched: Option<Vouched>,
-    /// Of a person who came with a session.
+    /// Of a person who came with a session, or a service account that acts as one here.
     session: Option<Arc<session::Open>>,
     /// Of a service account: when the key that it came with ends.
     key_ends: Option<time::OffsetDateTime>,
@@ -792,11 +802,15 @@ impl Caller {
     fn ends(&self) -> Option<time::OffsetDateTime> {
         match &self.principal {
             Principal::User(person) => Some(person.until),
-            Principal::AdminKey { .. } | Principal::ServiceAccount { .. } => self.key_ends,
+            Principal::AdminKey { .. } | Principal::ServiceAccount { .. } => {
+                let session = self.session.as_ref();
+                let session = session.map(|open| open.stored.expire_time());
+                session.or(self.key_ends)
+            }
         }
     }
 
-    /// Of a person, the id of their session, for the log.
+    /// The id of their session, for the log.
     fn session_id(&self) -> Option<&str> {
         self.session.as_ref().map(|open| open.id.id())
     }
@@ -918,15 +932,15 @@ async fn admit<'g>(
 
 /// The gate's second step ([`gate`]): who calls, from what the request came with. A refusal is
 /// counted as the check (`in_check`) ends: a token's as a key's, for now (#557), and
-/// that of an account's key which nobody recorded, or of a cookie whose session is gone, once
-/// ([`UnknownKeys`]).
+/// that of an account's key which nobody recorded, or of a session that is gone, of a cookie or beside a
+/// key, once ([`UnknownKeys`]).
 async fn identify(
     state: &AppState,
     presented: &Credential,
     check: KeyCheck,
     in_check: Option<Check>,
 ) -> Result<Caller, ApiError> {
-    let key = match presented {
+    let mut key = match presented {
         Credential::KeyThere(sent) => Some(sent.unknown()),
         Credential::Session(sent) => sent.unknown(),
         _ => None,
@@ -940,7 +954,13 @@ async fn identify(
         Credential::Key(key) => return authenticate(state, *key, check, in_check).await,
         Credential::KeyThere(sent) => key_there(state, sent, check).await,
         Credential::Token(token) => signed_in(state, token, false).await,
-        Credential::Session(sent) => sent.check(state).await,
+        Credential::Session(sent) => session_there(state, sent, check).await.map_err(|e| {
+            // Another secret or another key than those of a session that is there is a guess each time.
+            if sent.key().is_some() && matches!(e, NotIn::Why(ApiError::Unauthenticated)) {
+                key = None;
+            }
+            e.into()
+        }),
         Credential::NotHere => return Err(ApiError::SignInUnchecked),
         Credential::OtherOrigin => return Err(ApiError::OtherOrigin),
         Credential::Nothing => return Err(ApiError::Unauthenticated),
@@ -972,11 +992,38 @@ async fn key_there(
     sent: &account::Sent,
     check: KeyCheck,
 ) -> Result<Caller, ApiError> {
-    match administrator(state, &sent.key, check).await? {
+    match administrator_first(state, &sent.key, check).await? {
         Some(caller) => Ok(caller),
-        None if check == KeyCheck::ThisCopy => Err(ApiError::KeyUnchecked),
         None => sent.check(state).await,
     }
+}
+
+/// Whose session `sent` is. One beside a key is looked for as an account's key is ([`key_there`]).
+async fn session_there(
+    state: &AppState,
+    sent: &session::Sent,
+    check: KeyCheck,
+) -> Result<Caller, NotIn> {
+    if let Some(key) = sent.key()
+        && let Some(caller) = administrator_first(state, key, check).await?
+    {
+        return Ok(caller);
+    }
+    sent.check(state).await
+}
+
+/// [`administrator`], where one whose key is none of theirs is looked for in the organization of the
+/// path: only on the leader.
+async fn administrator_first(
+    state: &AppState,
+    key: &AdminFingerprint,
+    check: KeyCheck,
+) -> Result<Option<Caller>, ApiError> {
+    let found = administrator(state, key, check).await?;
+    if found.is_none() && check == KeyCheck::ThisCopy {
+        return Err(ApiError::KeyUnchecked);
+    }
+    Ok(found)
 }
 
 /// The administrator whose key `fingerprint` is, checked as `check` says; `None`: it is none of
@@ -1240,7 +1287,14 @@ async fn permit(
             Ok((caller, None))
         }
         Asked::Session(on) => {
-            if !matches!(caller.principal, Principal::User(_)) {
+            let is_visit = route.is_some_and(is_visit);
+            let has_one = match caller.principal {
+                Principal::User(_) => true,
+                // It asks for a visit with its key.
+                Principal::ServiceAccount { .. } => caller.session.is_some() || is_visit,
+                Principal::AdminKey { .. } => false,
+            };
+            if !has_one {
                 return Err(ApiError::FailedPrecondition(
                     "a key has no session: it was not signed in with".into(),
                 ));
@@ -1248,7 +1302,7 @@ async fn permit(
             let on = on.asked_of(gate.only);
             let decided = authorize(gate, caller, || again.check(), None, &on, None).await?;
             let caller = decided.caller.clone();
-            if route.is_some_and(is_visit) {
+            if is_visit {
                 let source = req.extensions().get::<Limited>().map(|l| l.source);
                 let visit = Visit::new(gate, again, on, decided, source)?;
                 req.extensions_mut().insert(visit);
@@ -1547,8 +1601,8 @@ async fn decide(
                 }
             }
             let session = caller.session_id();
-            let (account_uid, key) = account_of(&caller.principal);
-            tracing::debug!(caller = %caller.principal.name(), account_uid, key, session,
+            let (account_uid, acting_uid, key) = account_of(&caller.principal);
+            tracing::debug!(caller = %caller.principal.name(), account_uid, acting_uid, key, session,
                 %permission, ?scope,
                 by = allowed_by(by, facts), "allowed");
             Ok(Some(Decided {
@@ -1581,14 +1635,22 @@ fn with_custom(
     Ok(with.unwrap_or_else(|| evaluator.clone()))
 }
 
-/// For the log, of a service account: its uid, as its name can have been another one's, and the name
-/// of the key that it came with.
-pub(crate) fn account_of(by: &Principal) -> (Option<DisplayValue<Uuid>>, Option<&str>) {
+/// For the log, of a service account: its uid, as its name can have been another one's, that of the one
+/// of another organization which acts as it, and the name of the key that the caller came with.
+pub(crate) fn account_of(
+    by: &Principal,
+) -> (
+    Option<DisplayValue<Uuid>>,
+    Option<DisplayValue<Uuid>>,
+    Option<&str>,
+) {
     match by {
         Principal::ServiceAccount { account, key } => {
-            (Some(display(account.uid)), Some(key.as_str()))
+            let acting = account.acting_for.as_ref();
+            let acting = acting.map(|by| display(by.account_uid));
+            (Some(display(account.uid)), acting, Some(key.as_str()))
         }
-        Principal::AdminKey { .. } | Principal::User(_) => (None, None),
+        Principal::AdminKey { .. } | Principal::User(_) => (None, None, None),
     }
 }
 
@@ -1646,8 +1708,8 @@ struct Decided {
     caller: Caller,
     /// From the root down; none for the administrator's key on the platform.
     nodes: Vec<NodeRead>,
-    /// Of a guest, what else it rests on in their own organization: its state and their session there.
-    at_home: Option<[Stamp; 2]>,
+    /// Of a guest, what else it rests on in their own organization ([`crate::load::visitor::AtHome`]).
+    at_home: Vec<Stamp>,
     /// When it was decided, if a formula had a say in it ([`Judged::asked_at`]).
     asked_at: Option<tokio::time::Instant>,
 }

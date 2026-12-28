@@ -1,6 +1,6 @@
 //! The other organizations that a service account may act in, as its own organization says (#559):
 //! `iam/orgs/<org>/outsideaccounts/<account>/<other>` ([`StoredAllowed`]), written and read by that
-//! organization alone. No decision reads it yet: by itself it gives nothing.
+//! organization alone. By itself it gives nothing: see [`crate::trusts`].
 //!
 //! Each has a reference, which this server makes and no client chooses, so that no two are the same.
 //! The other organization is to trust the account with it, and the account to send it: a program that
@@ -87,7 +87,7 @@ fn account_path(org: &Name, account: &Name) -> String {
 // Each written out from the keyspace on, for the scan of what a program may touch
 // (`crates/torngatd/tests/store_sides.rs`).
 
-fn stored_at(org: &Name, account: &Name, other: &Name) -> Result<Key, ApiError> {
+pub(crate) fn stored_at(org: &Name, account: &Name, other: &Name) -> Result<Key, ApiError> {
     let (org, account, other) = (org.as_str(), account.as_str(), other.as_str());
     store_key("iam", &["orgs", org, "outsideaccounts", account, other])
 }

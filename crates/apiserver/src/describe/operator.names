@@ -2,6 +2,7 @@ AccountOwner
 AccountOwnerInput
 AccountReference
 AccountTrust
+ActAs
 AdminKeyEntry
 AdminKeyEntryInput
 AdminKeyList

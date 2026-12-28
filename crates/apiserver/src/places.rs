@@ -116,7 +116,9 @@ impl Bounds {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 enum Caller {
     Key(AdminFingerprint),
-    /// A service account, whichever of its keys it came with.
+    /// A service account, whichever of its keys it came with. One that acts as an account of another
+    /// organization is itself wherever it goes: it takes none of that account's, and has no more by going
+    /// to many.
     Account(Uuid),
     /// A person, by the uid of their provider's record and their identifier there.
     User(Uuid, Subject),
@@ -126,7 +128,10 @@ impl From<&Principal> for Caller {
     fn from(principal: &Principal) -> Self {
         match principal {
             Principal::AdminKey { fingerprint, .. } => Self::Key(*fingerprint),
-            Principal::ServiceAccount { account, .. } => Self::Account(account.uid),
+            Principal::ServiceAccount { account, .. } => {
+                let by = account.acting_for.as_ref();
+                Self::Account(by.map_or(account.uid, |by| by.account_uid))
+            }
             Principal::User(person) => Self::User(person.provider_uid, person.subject.clone()),
         }
     }

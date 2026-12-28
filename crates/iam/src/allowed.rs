@@ -1,5 +1,5 @@
 //! Another organization that a service account may act in, as its own organization stores it (#559).
-//! No decision reads it yet.
+//! A decision about the account there reads it, with what that organization says.
 
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;

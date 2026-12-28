@@ -709,7 +709,8 @@ fn a_change_tells_what_only_the_platform_sets() {
 }
 
 /// Who may call it: a person's session where the gate takes one, and it alone for what is asked
-/// about it; the provider's token where a session is made.
+/// about it; the provider's token where a session is made, and a service account's key too where one at
+/// another organization is.
 #[test]
 fn an_operation_says_what_it_is_called_with() {
     let customer = of(Side::Tenant);
@@ -732,7 +733,7 @@ fn an_operation_says_what_it_is_called_with() {
             json!([{"providerToken": []}, {}]),
         ),
         ("DELETE /v1/orgs/{org}/sessions/current", json!([session])),
-        ("POST /v1/orgs/{org}/visits", json!([session])),
+        ("POST /v1/orgs/{org}/visits", json!([key, session])),
         ("POST /v1/orgs/{org}/emergency:signIn", json!([])),
         ("POST /v1/orgs/{org}/emergency:redeem", json!([])),
     ] {
@@ -1149,7 +1150,10 @@ fn an_operation_says_how_it_is_called() {
                 (Some("signed-in"), None) => Some(texts::SIGNED_IN),
                 (Some("signed-in"), Some("organization")) => Some(texts::BELONGS),
                 (Some("provider-token"), Some("organization")) => Some(texts::EXCHANGE),
-                (Some("own-session"), Some("organization")) => Some(texts::OWN_SESSION),
+                (Some("own-session"), Some("organization")) => {
+                    let visit = call == "POST /v1/orgs/{org}/visits";
+                    Some([texts::OWN_SESSION, texts::VISIT][usize::from(visit)])
+                }
                 (Some("nobody-known"), Some("organization")) if call.ends_with(":redeem") => {
                     Some(texts::REDEEM)
                 }

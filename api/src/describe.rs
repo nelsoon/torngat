@@ -8,14 +8,17 @@ pub const VERSION: &str = "v1";
 pub const CUSTOMER: &str = "Torngat API";
 pub const OPERATOR: &str = "Torngat operator API";
 
-pub const ADMIN_KEY: &str = "The key of an administrator, proved by the client's certificate in \
-    the TLS handshake.";
+pub const ADMIN_KEY: &str = "The key of an administrator, or, at the customers' API and for the calls \
+    of its organization, that of a service account: proved by the client's certificate in the TLS \
+    handshake.";
 
 pub const PROVIDER_TOKEN: &str = "The token that an identity provider of the organization gave to a \
     person. Only the customers' API takes one, for a session.";
 pub const SESSION: &str = "The session of a person who signed in, as its token was given when it was \
     made. For the calls of one organization alone: the person's own, or the other one that it was made \
-    for. Only the customers' API takes one.";
+    for. Or that of a service account, made for it at another organization: it works only on a \
+    connection that proves the same key of that account by the client's certificate, both on each \
+    request. Only the customers' API takes one.";
 /// Of a call that asks no permission, whoever the caller is.
 pub const SIGNED_IN: &str = "Asks no permission: for every caller who is known.";
 /// Of the one that gives a session.
@@ -25,6 +28,10 @@ pub const EXCHANGE: &str = "Asks no permission: for people of this organization,
 /// Of those about the caller's own session.
 pub const OWN_SESSION: &str = "Asks no permission: about the session that the request is made with. \
     An administrator's key has none.";
+/// Of the one that gives a session at another organization.
+pub const VISIT: &str = "Asks no permission: for a person of this organization, with their session \
+    here, and for a service account of it, with its key. The answer has a session at the other \
+    organization. An administrator's key gets none.";
 /// Of a call that nobody has to be known for.
 pub const STRANGER: &str = "Asks for no credential, and looks at none: for the sign-in \
     pages of the web interface, which alone may ask it.";

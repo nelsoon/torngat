@@ -2,28 +2,28 @@
 //!
 //! They are to come to act as it, and that is said in its record ([`torngat_iam::AccountRecord`]), so
 //! they end with it and every write of one is a write of the account ([`crate::service_accounts`]).
-//! No decision reads them yet.
 //!
 //! A trust is made only of what holds then: both organizations agree ([`crate::outside`]), and the other
 //! one allows its account in here with the reference that the request has ([`crate::allowed`]). What the
 //! other organization changes later is not written here, so whoever is to act on a trust compares all of it
-//! again.
+//! again ([`says_so`]).
 
 use axum::extract::{Extension, Path, State};
+use torngat_api::iam::AccountOwner;
 use torngat_api::outside::{AccountTrust, TrustAccountRequest};
 use torngat_api::view::Empty;
 use torngat_api::{Etag, Name};
-use torngat_iam::StoredTrust;
-use torngat_store::Condition;
+use torngat_iam::{AccountRecord, ServiceVisit, StoredAllowed, StoredTrust};
+use torngat_store::{Condition, Key, Versioned};
 
-use crate::allowed::allowed_with;
+use crate::allowed::{self, allowed_with};
 use crate::answer::Show;
 use crate::auth::Authorized;
 use crate::crud::Params;
 use crate::handlers::{DeleteQuery, body, name, now, query};
 use crate::outside::{Others, agreed_with};
 use crate::role_bindings::shown_author;
-use crate::service_accounts::{AccountName, Change, kept, write};
+use crate::service_accounts::{AccountName, Change, account_key, kept, write};
 use crate::tenancy::Body;
 use crate::{ApiError, AppState};
 
@@ -86,6 +86,51 @@ impl Trusted {
         };
         Ok((trust, home.as_read()))
     }
+}
+
+/// Where it is said that the service of `visit` may act as its account: what its own organization says of
+/// it and the other one, and the record of the account, which trusts it.
+pub(crate) fn says_so_at(visit: &ServiceVisit) -> Result<[Key; 2], ApiError> {
+    let account = &visit.account;
+    let (AccountOwner::Organization { org }, Some(by)) = (&account.owner, &account.acting_for)
+    else {
+        return Err(ApiError::Internal("nobody acts as this account".into()));
+    };
+    Ok([
+        allowed::stored_at(&by.organization, &by.account, org)?,
+        account_key(org, &account.name)?,
+    ])
+}
+
+/// Whether both organizations say so still, by what is stored at the keys of [`says_so_at`]: of the same
+/// two accounts, by their uids, with the reference of the visit, and the account is not disabled. A record
+/// that cannot be read says nothing.
+pub(crate) fn says_so(
+    visit: &ServiceVisit,
+    allowed: Option<&Versioned>,
+    account: Option<&Versioned>,
+) -> bool {
+    let to = &visit.account;
+    let (AccountOwner::Organization { org }, Some(by)) = (&to.owner, &to.acting_for) else {
+        return false;
+    };
+    let allowed = allowed
+        .and_then(|v| StoredAllowed::decode(by.account.as_str(), org.as_str(), &v.value))
+        .is_some_and(|a| a.account_uid == by.account_uid && a.reference == visit.reference);
+    let account =
+        account.and_then(|v| AccountRecord::decode(&to.owner, to.name.as_str(), &v.value));
+    let trusts = |t: &StoredTrust| {
+        t.names(&by.organization, &by.account)
+            && (t.organization_uid, t.account_uid) == (by.organization_uid, by.account_uid)
+            && t.reference == visit.reference
+    };
+    allowed
+        && account.is_some_and(|a| {
+            a.uid == to.uid
+                && Some(a.owner_uid) == to.owner_uid
+                && !a.disabled
+                && a.trusts.iter().any(trusts)
+        })
 }
 
 /// `trust` as whoever may read the account reads it.

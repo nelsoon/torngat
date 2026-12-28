@@ -7,7 +7,9 @@
 //! 2. A key that nobody recorded counts against its address once in [`REFUSAL_WINDOW`], and after
 //!    [`MAX_ASKS`] refusals in it is answered `429`, it alone, before anything is read for it
 //!    ([`UnknownKeys`]). So does the session in a browser's cookie: a page goes on sending it when it was
-//!    ended elsewhere.
+//!    ended elsewhere. And so does the session of a service account at another organization
+//!    ([`super::visit`]), once it is no longer stored; a stored one with a wrong secret, or another key,
+//!    is a guess each time.
 //!
 //! A credential that ended, or is of a disabled account, was somebody's: it never counts, and has the
 //! share as its bound, as a good one does. An address is what refusals are counted by ([`Source`]).
@@ -103,8 +105,9 @@ impl Drop for ReadPlace {
 pub(super) enum Kept {
     /// A service account's key.
     Key(AdminFingerprint),
-    /// The session of a browser's cookie: the SHA-256 of its text.
-    Cookie([u8; 32]),
+    /// The session of a browser's cookie, or of a service account at another organization: the SHA-256 of
+    /// its text.
+    Session([u8; 32]),
 }
 
 impl From<AdminFingerprint> for Kept {
@@ -113,8 +116,8 @@ impl From<AdminFingerprint> for Kept {
     }
 }
 
-/// A key, or a cookie's session, that is not there in the organization it was sent to: in another it is
-/// another guess.
+/// A key, or a session, that is not there in the organization it was sent to: in another it is another
+/// guess.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct UnknownKey {
     pub(super) key: Kept,

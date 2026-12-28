@@ -199,8 +199,9 @@ pub struct NewReferenceRequest {
 
 /// Another organization that a service account may act in: that is what its own organization says of it.
 ///
-/// By itself it gives nothing, and no request can use it yet. The other organization is to trust the
-/// account too, with this reference, and both have to agree (`outsideOrganizations`).
+/// By itself it gives nothing. The other organization is to trust the account too, with this reference,
+/// and both have to agree (`outsideOrganizations`). The account then gets a session there
+/// (`POST /v1/orgs/{org}/visits`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct AllowedOutside {
@@ -256,8 +257,9 @@ impl TrustAccountRequest {
 
 /// A service account of another organization that a service account trusts.
 ///
-/// By itself it lets nobody in, and no request can use it yet. It says who may come to act as this
-/// service account, with what the roles given to it allow and nothing more.
+/// It says who may come to act as this service account, with what the roles given to it allow and nothing
+/// more. By itself it lets nobody in: both organizations have to agree (`outsideOrganizations`), and the
+/// other one has to allow its account in here with this reference.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct AccountTrust {
