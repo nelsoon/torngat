@@ -880,6 +880,7 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
         renewal_tokens, settings, volume_types,
     };
     use crate::{
+        allowed,
         auth::emergency::{enrolment, program, providers},
         catalog, console, constraints, custom_limits, custom_roles, deny_rules, emergency_account,
         freezes, identity_providers, images, networks, outside, role_bindings, roles,
