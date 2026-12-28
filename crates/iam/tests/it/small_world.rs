@@ -1909,6 +1909,34 @@ fn every_question_with_one_rule_and_services() {
     compared.end(36_936, 6_132);
 }
 
+/// A condition counts for a service as for the account: on what the account has, and on a rule about the
+/// accounts or about `umbrella`.
+#[test]
+fn every_question_with_a_condition_and_a_rule_and_services() {
+    let abouts = [Whom::Accounts, Whom::Outside];
+    let rules = rules(&[Acme, Web], &abouts, &[None]);
+    let of = Size {
+        callers: SERVICES,
+        ..RULED
+    };
+    let mut compared = Compared::default();
+    for asked in [Acme, Web] {
+        for agreed in [false, true] {
+            let sets = rules.iter().flat_map(|r| {
+                let all = |w| everybody().iter().map(|g| when(g, w)).collect::<Vec<_>>();
+                let each = |g| WHENS.map(|w| (all(g), vec![Rule { when: w, ..*r }]));
+                WHENS.map(each).into_iter().flatten()
+            });
+            let case = Case {
+                agreed,
+                ..Case::new(asked, Vec::new())
+            };
+            of.ask_of(case, &states(asked, 0, 0), sets, &mut compared);
+        }
+    }
+    compared.end(30_600, 1_840);
+}
+
 /// I10: a service gives what the account may that it acts as, and never `admin`.
 #[test]
 fn a_service_gives_the_roles_its_account_holds() {

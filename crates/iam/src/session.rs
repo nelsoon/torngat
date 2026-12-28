@@ -19,6 +19,7 @@ use torngat_api::Name;
 use torngat_api::iam::AccountOwner;
 use torngat_api::identity::{Groups, TOKEN_AGE_SECONDS};
 use torngat_api::outside::AccountReference;
+use torngat_api::session::WEB_CLIENT;
 use torngat_pki::admin::AdminFingerprint;
 use torngat_pki::{Holder, PkiError, SessionId, SessionToken};
 use uuid::Uuid;
@@ -158,6 +159,8 @@ struct SessionActingFor {
     organization_uid: Uuid,
     account: Name,
     account_uid: Uuid,
+    /// The name that its key had, for people alone: `bound_key` says which key it is.
+    key: Name,
     reference: AccountReference,
 }
 
@@ -171,6 +174,8 @@ pub struct ServiceVisit {
     pub reference: AccountReference,
     /// The service's key.
     pub key: AdminFingerprint,
+    /// What that key was called when the visit was made. To show and to log, never compared.
+    pub key_name: Name,
 }
 
 /// The organization's emergency account, which no provider vouches for.
@@ -238,7 +243,7 @@ pub enum SessionDamage {
     AnotherOwner,
     #[error("it ends before it begins, is older than its token, or outlasts any token")]
     BadTimes,
-    #[error("it is a service's, and does not say whole who acts as which account, or by which key")]
+    #[error("it is a service's, and a browser's or without who acts as which account by which key")]
     BadService,
     #[error("its {0} is not enforced yet")]
     NotEnforced(&'static str),
@@ -371,7 +376,8 @@ impl StoredSession {
 
     /// The visit of a service at the organization of the account that it acts as, and its token. It lasts
     /// [`SERVICE_SESSION_LIFE`], and never longer than the key, which ends at `key_ends`. None is made for
-    /// an account of a project or of the platform, or one as which no service of another organization acts.
+    /// an account of a project or of the platform, or one as which no service of another organization acts,
+    /// nor for a browser ([`WEB_CLIENT`]).
     pub fn make_service(
         of: &ServiceVisit,
         key_ends: OffsetDateTime,
@@ -393,6 +399,7 @@ impl StoredSession {
             organization_uid: by.organization_uid,
             account: by.account.clone(),
             account_uid: by.account_uid,
+            key: of.key_name.clone(),
             reference: of.reference.clone(),
         };
         let record = Record {
@@ -692,7 +699,8 @@ impl Record {
     }
 
     /// Of a service, all that it says of who acts as which account and by which key. `None`: it is not a
-    /// service's, or does not say that whole, or the two are of one organization.
+    /// service's, or does not say that whole, or the two are of one organization, or it is a browser's: a
+    /// cookie carries no service.
     fn service(&self) -> Option<ServiceVisit> {
         let SessionPrincipal::ServiceAccount(of) = &self.principal else {
             return None;
@@ -705,7 +713,8 @@ impl Record {
         let at = self.owner_uid?;
         let are_two = at != by.organization_uid && of.org != by.organization;
         let uids = [at, of.account_uid, by.organization_uid, by.account_uid];
-        if !are_two || uids.iter().any(Uuid::is_nil) {
+        let is_web = self.client.as_str() == WEB_CLIENT;
+        if !are_two || is_web || uids.iter().any(Uuid::is_nil) {
             return None;
         }
         Some(ServiceVisit {
@@ -725,6 +734,7 @@ impl Record {
             },
             reference: by.reference,
             key: AdminFingerprint::parse(self.bound_key.as_str()?).ok()?,
+            key_name: by.key,
         })
     }
 }

@@ -267,31 +267,44 @@ async fn a_stored_visit_of_a_service_lets_nobody_in_yet() {
     let of = Scope::Organization {
         org: partner.clone(),
     };
-    let [account, prog] = [Uuid::now_v7(), Uuid::now_v7()];
+    let make = "/v1/orgs/partner/serviceAccounts?service_account_id=app";
+    let made = s.e.done("POST", make, json!({})).await;
+    let account = made["metadata"]["uid"].as_str().unwrap().parse().unwrap();
+    let owner = json!({"kind": "organization", "org": "partner"});
+    let to = json!({"kind": "service_account", "owner": owner, "account": "app"});
+    let admin = json!({"spec": {"role": "admin", "principal": to}});
+    s.e.done("POST", "/v1/orgs/partner/roleBindings", admin)
+        .await;
+    let at_partner = uid(&s.e.store, &of).await;
     let visit = torngat_iam::ServiceVisit {
         account: torngat_iam::Account {
             owner: AccountOwner::Organization {
                 org: partner.clone(),
             },
-            owner_uid: Some(uid(&s.e.store, &of).await),
+            owner_uid: Some(at_partner),
             name: Name::new("app").unwrap(),
             uid: account,
             acting_for: Some(torngat_iam::ActingFor {
                 organization: acme.clone(),
                 organization_uid: s.e.acme,
                 account: Name::new("prog").unwrap(),
-                account_uid: prog,
+                account_uid: Uuid::now_v7(),
             }),
         },
         reference: torngat_api::outside::AccountReference::new("00".repeat(16)).unwrap(),
         key: testing::admin_key().1,
+        key_name: Name::new("ci").unwrap(),
     };
     let (ends, cli) = (now() + time::Duration::hours(2), Name::new("cli").unwrap());
     let made = torngat_iam::StoredSession::make_service(&visit, ends, cli, now());
     let (session, stored) = made.unwrap();
     let (keyspace, path) = torngat_iam::visit_path(&partner, &acme, session.id());
     let key = format!("{keyspace}/{}", path.join("/"));
-    s.e.put_raw(&key, stored.encode().unwrap().unwrap()).await;
+    let value = stored.encode().unwrap().unwrap();
+    // It is not refused as damaged.
+    let read = torngat_iam::StoredSession::decode_visit(at_partner, &acme, session.id(), &value);
+    assert_eq!(read.unwrap().service(), Some(visit));
+    s.e.put_raw(&key, value).await;
     assert_eq!(s.visit_rows().await, 1);
 
     let home = acme.clone();

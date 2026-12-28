@@ -176,6 +176,15 @@ fn a_service_is_nobody_once_the_organizations_do_not_agree() {
         );
     }
 
+    // A provider vouches for people: one that its organization stopped changes nothing for a service.
+    let mut stopped = granted();
+    stopped.providers[1].1.disabled = true;
+    assert!(stopped.allows(&prog_as(app()), WRITE, &acme));
+    assert_eq!(
+        is_guest(&stopped.facts(&acme), &prog_as(app()), scope(&acme)),
+        Ok(true)
+    );
+
     // The agreement alone does not do: the account is to be this organization's own, as it is now.
     let w = granted();
     let before = account(&acme, 9, APP);

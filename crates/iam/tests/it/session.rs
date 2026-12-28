@@ -335,7 +335,7 @@ const SERVICE: &str = concat!(
     r#""create_time":"2026-12-23T10:00:05Z","expire_time":"2026-12-23T11:00:05Z","client":"cli","#,
     r#""bound_key":"torngatk1-sha256:0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f","#,
     r#""ceiling":"none","acting_for":{"account":"prog","#,
-    r#""account_uid":"00000000-0000-0000-0000-000000000008","organization":"partner","#,
+    r#""account_uid":"00000000-0000-0000-0000-000000000008","key":"ci","organization":"partner","#,
     r#""organization_uid":"00000000-0000-0000-0000-000000000002","#,
     r#""reference":"00112233445566778899aabbccddeeff"}}"#
 );
@@ -359,6 +359,7 @@ fn service() -> ServiceVisit {
         account: app,
         reference: AccountReference::new("00112233445566778899aabbccddeeff").unwrap(),
         key: AdminFingerprint::parse(&key).unwrap(),
+        key_name: name("ci"),
     }
 }
 
@@ -425,6 +426,9 @@ fn a_service_visit_is_made_of_two_organizations_alone() {
     let own = make(&|a| a.acting_for.as_mut().unwrap().organization_uid = Uuid::from_u128(1));
     let bad = NewSessionError::Damage(SessionDamage::BadService);
     assert_eq!(own.map(|e| e.to_string()), Some(bad.to_string()));
+    // Nor for a browser: its cookie carries no service.
+    let web = StoredSession::make_service(&service(), at(3600), name("web"), at(5)).err();
+    assert_eq!(web.map(|e| e.to_string()), Some(bad.to_string()));
 }
 
 /// It is read as a visit alone, in its place, and whole: whatever it does not say, or says otherwise than
@@ -469,6 +473,9 @@ fn a_service_visit_is_read_whole_or_not_at_all() {
             BadService,
         ),
         (r#""account":"prog","#, "", BadService),
+        (r#""key":"ci","#, "", BadService),
+        (r#""key":"ci""#, r#""key":"C I""#, BadService),
+        (r#""client":"cli""#, r#""client":"web""#, BadService),
         (r#""reference":"00"#, r#""reference":"zz"#, BadService),
         (prog, &app.replace('7', "9"), AnotherHolder),
         (app, &app.replace('7', "9"), AnotherHolder),
@@ -494,7 +501,7 @@ fn a_service_visit_is_read_whole_or_not_at_all() {
     // One of the two alone, and all of it as an array.
     let (head, _) = SERVICE.split_once(r#""acting_for""#).unwrap();
     let array =
-        format!(r#"["partner","{OTHER}","prog","{ACME}","00112233445566778899aabbccddeeff"]"#);
+        format!(r#"["partner","{OTHER}","prog","{ACME}","ci","00112233445566778899aabbccddeeff"]"#);
     for acting_for in ["null", "{}", &array] {
         let value = format!(r#"{head}"acting_for":{acting_for}}}"#);
         assert_eq!(service_at(1, "partner", &value), Err(BadService));
