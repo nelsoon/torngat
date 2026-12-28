@@ -34,6 +34,8 @@ schemars = { version = "=1.2.3", optional = true, features = ["uuid1"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.11"
+# How long a client may leave an answer unread (sending.rs): the version tokio uses.
+socket2 = { version = "0.6", features = ["all"] }
 thiserror.workspace = true
 time.workspace = true
 tokio = { version = "1.35", features = ["net", "rt", "macros", "sync", "time"] }

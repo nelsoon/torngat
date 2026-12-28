@@ -47,8 +47,10 @@ use crate::conditions::{Question, judge};
 use crate::error::WouldDo;
 use crate::handlers::{name, project_scope};
 use crate::load::{AskedFor, Loaded, Loads, NodeRead, Stamp};
+use crate::places::Held;
 use crate::role_bindings::role_as;
 use crate::routes::{self, Access, Place, ScopeFrom, Side};
+use crate::sending::Answers;
 use crate::tenancy::path;
 use crate::tokens::{self, Presented, SignedInBy, Vouched};
 use crate::web::take_cookies;
@@ -406,8 +408,8 @@ pub struct ClientKey(pub Option<AdminFingerprint>);
 /// 3. A request that is served here, but the version, takes a place among those served at once
 ///    ([`crate::places`]), or is answered `429` and its body dropped as below: before anything is
 ///    read for it, its permission included. A caller refused above takes none, nor does a request
-///    that is sent on. The place is held until the handler ends, or the task that ends its work
-///    ([`crate::places::carry`]).
+///    that is sent on. The place is held until the answer is sent ([`crate::sending`]), and
+///    until the task that ends its work does ([`crate::places::carry`]).
 /// 4. What the route asks of its caller ([`crate::routes::Access`]) is decided by the gate's
 ///    [`torngat_iam::Evaluator`], the roles ([`torngat_iam::Roles`]), from the principal, the
 ///    permission, the scope in the path and what is read for the decision ([`crate::load`]), also
@@ -429,7 +431,7 @@ pub async fn gate(
     next: Next,
 ) -> Result<Response, ApiError> {
     let state = &gate.state;
-    let admitted = admit(&gate, req.method(), req.extensions()).await?;
+    let mut admitted = admit(&gate, req.method(), req.extensions()).await?;
     // A customer's organization is an unknown path on the operators' side, by the steps below.
     let operators = gate.only == Some(Side::Platform);
     if admitted.route.is_some_and(|r| r.access == Access::Stranger)
@@ -438,10 +440,10 @@ pub async fn gate(
         req.extensions_mut().remove::<ClientKey>();
         return emergency::let_in(&gate, admitted, req, next).await;
     }
-    let place = admitted.place;
     // The raw key goes no further than this, nor does a token: a handler reads the principal.
     let presented = credential(&gate, &admitted, &mut req);
-    let caller = match identify(state, &presented, admitted.check, admitted.in_check).await {
+    let in_check = admitted.in_check.take();
+    let caller = match identify(state, &presented, admitted.check, in_check).await {
         Ok(caller) => caller,
         Err(e) => {
             if matches!(
@@ -453,7 +455,7 @@ pub async fn gate(
             return Err(e);
         }
     };
-    let held = if place == Place::Here && routes::takes_a_place(admitted.route) {
+    let held = if admitted.place == Place::Here && routes::takes_a_place(admitted.route) {
         // One that names no listener has no part in what is kept for the loopback one.
         let from = req.extensions().get::<Listener>().copied();
         let from = from.unwrap_or(Listener::Network);
@@ -467,9 +469,30 @@ pub async fn gate(
     } else {
         None
     };
+    let answers = req.extensions().get::<Answers>().cloned();
+    let answer = known(&gate, admitted, caller, presented, held.clone(), req, next).await;
+    match held {
+        Some(held) => Ok(answers
+            .unwrap_or_default()
+            .hold(answer.into_response(), held)),
+        None => answer,
+    }
+}
+
+/// The gate's steps from the permission on ([`gate`]), for a request of `caller`, whose place is `held`.
+async fn known(
+    gate: &Gate,
+    admitted: Admitted<'_>,
+    caller: Caller,
+    presented: Credential,
+    held: Option<Arc<Held>>,
+    mut req: Request,
+    next: Next,
+) -> Result<Response, ApiError> {
+    let state = &gate.state;
     // It was let in once: a refusal now is no guess at a key, and is not counted as one.
     let again = Again::by(state.clone(), presented, admitted.check);
-    let (caller, unreadable) = match permit(&gate, admitted.route, caller, again, &mut req).await {
+    let (caller, unreadable) = match permit(gate, admitted.route, caller, again, &mut req).await {
         Ok(permitted) => permitted,
         Err(e) => {
             drain(req.into_body());
@@ -480,7 +503,7 @@ pub async fn gate(
         drain(req.into_body());
         return Err(e);
     }
-    match place {
+    match admitted.place {
         Place::Here => {
             if let Some(answer) = unreadable {
                 return Ok(answer);
@@ -497,9 +520,9 @@ pub async fn gate(
             }
             req.extensions_mut().insert(caller.principal);
             req.extensions_mut().insert(gate.only);
-            if held.is_none() {
+            let Some(held) = held else {
                 return Ok(next.run(req).await);
-            }
+            };
             // The body is read in the request's place: a client that stops sending it, or has
             // vanished, must not keep the place.
             let in_all = match admitted.route {
@@ -510,7 +533,7 @@ pub async fn gate(
             let (head, body) = req.into_parts();
             let (body, late) = body_time::within(body, in_all);
             let req = Request::from_parts(head, body);
-            let answer = places::holding(held, next.run(req)).await;
+            let answer = places::holding(Some(held), next.run(req)).await;
             if late.is_late() {
                 return Err(ApiError::BodyTooSlow);
             }

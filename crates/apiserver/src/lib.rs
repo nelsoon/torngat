@@ -65,6 +65,7 @@ pub mod revision;
 mod role_bindings;
 mod roles;
 pub mod routes;
+mod sending;
 mod service_accounts;
 mod shape;
 mod storage;
@@ -77,9 +78,7 @@ pub mod tokens;
 pub mod web;
 
 use std::net::{IpAddr, SocketAddr};
-use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll};
 use std::time::Duration;
 
 use axum::Router;
@@ -87,7 +86,6 @@ use axum::extract::DefaultBodyLimit;
 use axum::middleware;
 use futures_util::{Stream, StreamExt};
 use hyper_util::rt::{TokioIo, TokioTimer};
-use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio::sync::Semaphore;
 use torngat_iam::{Evaluator, Roles};
@@ -428,7 +426,8 @@ where
 
 /// Serves `pages`, which are no part of the API, as [`serve_tls_until`] does a side of it: with the
 /// same bounds, and each connection closed after [`PAGES_CONNECTION`], whatever is under way. So who
-/// asks for a large file and does not read it holds a place for that long, not for ever.
+/// asks for a large file and reads it slowly holds a place for that long, not for ever. Who reads
+/// nothing of it is cut sooner, as on the API's listeners ([`sending::UNREAD_AT_MOST`]).
 pub async fn serve_pages_until<S>(
     incoming: S,
     pages: Router,
@@ -502,6 +501,8 @@ struct Connections {
     open: Arc<Semaphore>,
     listener: Listener,
     limit: Option<auth::RefusalLimit>,
+    /// How long a client may take nothing of an answer.
+    unread_at_most: Duration,
     stopping: tokio::sync::watch::Sender<Stopping>,
 }
 
@@ -532,6 +533,7 @@ impl Connections {
             open: Arc::new(Semaphore::new(max)),
             listener,
             limit: listener.is_limited().then(auth::RefusalLimit::default),
+            unread_at_most: sending::UNREAD_AT_MOST,
             stopping: tokio::sync::watch::Sender::new(Stopping::No),
         }
     }
@@ -541,7 +543,7 @@ impl Connections {
     /// where they are counted, for [`auth`].
     fn serve<IO>(&self, io: IO, peer: SocketAddr, key: ClientKey)
     where
-        IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        IO: sending::Wire,
     {
         let Ok(permit) = self.open.clone().try_acquire_owned() else {
             tracing::debug!(%peer, "too many API connections: connection dropped");
@@ -552,6 +554,16 @@ impl Connections {
             source: auth::Source::of(peer.ip()),
         });
         let (listener, from) = (self.listener, auth::Peer::of(peer.ip()));
+        let answers = sending::Answers::default();
+        // The permit goes with the connection's IO, so it is held as long as the connection is
+        // open, also once it is upgraded (a WebSocket console takes the IO with it).
+        let io = match sending::OnWire::new(io, answers.clone(), self.unread_at_most, permit) {
+            Ok(io) => io,
+            Err(e) => {
+                tracing::debug!(%peer, error = %e, "API connection dropped");
+                return;
+            }
+        };
         // Told at each request: one is enough for the stop below.
         let asked = Arc::new(tokio::sync::Notify::new());
         let asks = asked.clone();
@@ -564,15 +576,10 @@ impl Connections {
                 req.extensions_mut().insert(key);
                 req.extensions_mut().insert(listener);
                 req.extensions_mut().insert(from);
+                req.extensions_mut().insert(answers.clone());
                 req
             },
         );
-        // The permit goes with the connection's IO, so it is held as long as the connection is
-        // open, also once it is upgraded (a WebSocket console takes the IO with it).
-        let io = Counted {
-            io,
-            _permit: permit,
-        };
         let mut stopping = self.stopping.subscribe();
         tokio::spawn(async move {
             let mut http = hyper::server::conn::http1::Builder::new();
@@ -634,52 +641,6 @@ impl Connections {
 async fn reached(stopping: &mut tokio::sync::watch::Receiver<Stopping>, step: Stopping) {
     if stopping.wait_for(|s| *s >= step).await.is_err() {
         std::future::pending::<()>().await;
-    }
-}
-
-/// A connection's IO and its place among the open connections, released when the IO is dropped.
-struct Counted<IO> {
-    io: IO,
-    _permit: tokio::sync::OwnedSemaphorePermit,
-}
-
-impl<IO: AsyncRead + Unpin> AsyncRead for Counted<IO> {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut tokio::io::ReadBuf<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.io).poll_read(cx, buf)
-    }
-}
-
-impl<IO: AsyncWrite + Unpin> AsyncWrite for Counted<IO> {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<std::io::Result<usize>> {
-        Pin::new(&mut self.io).poll_write(cx, buf)
-    }
-
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.io).poll_flush(cx)
-    }
-
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.io).poll_shutdown(cx)
-    }
-
-    fn poll_write_vectored(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        bufs: &[std::io::IoSlice<'_>],
-    ) -> Poll<std::io::Result<usize>> {
-        Pin::new(&mut self.io).poll_write_vectored(cx, bufs)
-    }
-
-    fn is_write_vectored(&self) -> bool {
-        self.io.is_write_vectored()
     }
 }
 
@@ -759,7 +720,8 @@ mod tests {
         }
     }
 
-    /// Who asks the pages for more than they read holds a place for a time, not for ever.
+    /// Who reads the pages slowly, too fast to be cut for it ([`sending`]), holds a place for a time, not
+    /// for ever.
     #[tokio::test(start_paused = true)]
     async fn a_connection_to_the_pages_ends() {
         for (listener, ends) in [(Listener::Pages, true), (Listener::Network, false)] {
@@ -769,7 +731,10 @@ mod tests {
             c.write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
                 .await
                 .unwrap();
-            tokio::time::sleep(PAGES_CONNECTION - Duration::from_secs(1)).await;
+            for _ in 1..PAGES_CONNECTION.as_secs() {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                assert_ne!(c.read(&mut [0; 4096]).await.unwrap(), 0, "{listener:?}");
+            }
             assert_eq!(conns.open.available_permits(), 0, "{listener:?}");
             tokio::time::sleep(Duration::from_secs(2)).await;
             let free = conns.open.available_permits() == 1;
@@ -844,5 +809,102 @@ mod tests {
             .await
             .unwrap();
         assert!(answer(&mut third).await.starts_with("HTTP/1.1 200 OK"));
+    }
+
+    /// What [`sending`] does not cut; the rest of its tests are in `places/tests/answers.rs`.
+    mod answers {
+        use super::*;
+        use axum::Extension;
+        use axum::body::Bytes;
+        use axum::extract::ws::WebSocketUpgrade;
+        use axum::routing::post;
+
+        /// More than any clock of a connection.
+        const LONG: Duration = Duration::from_secs(300);
+
+        /// Only what waits for the client counts: not a handler, nor a body that is still to come.
+        #[tokio::test(start_paused = true)]
+        async fn an_answer_that_has_not_begun_is_waited_for() {
+            let app = Router::new()
+                .route("/slow", get(|| tokio::time::sleep(LONG)))
+                .route("/upload", post(|body: Bytes| async move { body }));
+            let conns = Connections::new(app, 2, Listener::Network);
+            let mut got = [0; 12];
+            let mut c = connect(&conns);
+            c.write_all(b"GET /slow HTTP/1.1\r\nHost: x\r\n\r\n")
+                .await
+                .unwrap();
+            c.read_exact(&mut got).await.unwrap();
+            assert_eq!(&got, b"HTTP/1.1 200");
+            let mut c = connect(&conns);
+            c.write_all(b"POST /upload HTTP/1.1\r\nHost: x\r\nContent-Length: 4\r\n\r\n")
+                .await
+                .unwrap();
+            for _ in 0..4 {
+                tokio::time::sleep(LONG).await;
+                c.write_all(b"x").await.unwrap();
+            }
+            c.read_exact(&mut got).await.unwrap();
+            assert_eq!(&got, b"HTTP/1.1 200");
+        }
+
+        /// What a console sends at once in [`console`].
+        const SENT: usize = 64 << 10;
+
+        /// A connection of which `buffer` bytes fit unread, that asked for a console, and its server. The
+        /// console keeps one of `sessions`.
+        async fn console(buffer: usize, sessions: Arc<Semaphore>) -> (DuplexStream, Connections) {
+            type Answers = Extension<sending::Answers>;
+            let places = places::Places::default();
+            let open = |ws: WebSocketUpgrade, Extension(answers): Answers| async move {
+                let place = places.take(Listener::Network, &testing::principal());
+                let session = sessions.try_acquire_owned().unwrap();
+                let answer = ws.on_upgrade(|mut s| async move {
+                    s.send(vec![b'x'; SENT].into()).await.unwrap();
+                    while let Some(Ok(_)) = s.recv().await {}
+                    drop(session);
+                });
+                answers.hold(answer, Arc::new(place.unwrap()))
+            };
+            let app = Router::new().route("/ws", get(open));
+            let conns = Connections::new(app, 1, Listener::Network);
+            let (mut c, served) = tokio::io::duplex(buffer);
+            conns.serve(served, ([192, 0, 2, 1], 1).into(), ClientKey(None));
+            c.write_all(
+                b"GET /ws HTTP/1.1\r\nHost: x\r\nConnection: upgrade\r\nUpgrade: websocket\r\n\
+                  Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            (c, conns)
+        }
+
+        /// A console has a time of its own ([`crate::console`]) once the client's side has its `101`: its
+        /// connection is not cut for what waits.
+        #[tokio::test(start_paused = true)]
+        async fn a_console_that_is_not_read_keeps_its_connection() {
+            let (mut c, _conns) = console(4096, Arc::new(Semaphore::new(1))).await;
+            tokio::time::sleep(LONG).await;
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(c.read_u8().await.unwrap());
+            }
+            assert!(head.starts_with(b"HTTP/1.1 101"));
+            // The message, and the ten bytes ahead of it.
+            c.read_exact(&mut [0; SENT + 10]).await.unwrap();
+        }
+
+        /// A `101` that waits for its client is an answer as any other: the console has not begun, and
+        /// what it was opened with, its session on the node, goes with the connection.
+        #[tokio::test(start_paused = true)]
+        async fn a_console_whose_101_is_not_read_ends() {
+            let sessions = Arc::new(Semaphore::new(1));
+            let (_c, conns) = console(64, sessions.clone()).await;
+            let free = || (conns.open.available_permits(), sessions.available_permits());
+            tokio::time::sleep(sending::UNREAD_AT_MOST - Duration::from_secs(1)).await;
+            assert_eq!(free(), (0, 0));
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            assert_eq!(free(), (1, 1));
+        }
     }
 }

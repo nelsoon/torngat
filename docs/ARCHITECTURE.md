@@ -1177,7 +1177,12 @@ Only the API writes a type's record; the controller's passes read it, whether it
   listener and 32 for callers that run the platform (the last 16 of those for administrator keys), and at most 128 for
   one key from the network; the operators' side has 128 of its own, 32 for its loopback listener and 16 for
   administrator keys, and at most 64 for one key. The gate takes it after the key matched and before the
-  permission; it is given back when the request, or the task that finishes its work, ends. The version takes none.
+  permission; it is given back once the system took the last byte of the answer or the connection ended, and not before
+  the task that finishes the request's work ends. The version takes none. A connection is reset once
+  whatever is written to it, an answer without a place too, has waited 30 s for its client (`sending.rs`), the `101`
+  that opens a console too; once that is taken the console's own time counts. The system takes little ahead of the client
+  on these connections (`TCP_NOTSENT_LOWAT`), so a client that reads slowly shows and is not cut. One that closes its own
+  side before its answer is written loses the rest.
   Such a request's body has 30 s, an image part's 30 s without a byte (`body_time.rs`), then `408`.
 - The API answers on every voting controller, and on a controller that is a learner while it is promoted (it runs
   the controller's services before it votes; it does not lead, so it answers as any controller that does not lead). Every route is registered with its group
@@ -2205,7 +2210,8 @@ S2-3c's operations are: plain functions in `crates/seam`) and Q399 (what the rem
   progress requests waiting per watch, and 2,048 writes and operations running per socket, every
   connection together, also those of a connection that was cut (so a client that reconnects
   gets no room past them); one over is refused at once (`RESOURCE_EXHAUSTED`), and the client
-  waits on its side. A call holds its place until its answer is sent, not only until it is made;
+  waits on its side. A call holds its place until HTTP/2 has taken the last chunk of its answer, not only
+  until it is made (that chunk can then still wait for the client; the connection's streams bound such answers);
   the client's write holds its own until the write ends, also when its caller goes away, so that
   a write of a client of this version is not refused while both sides give their places back
   together; an operation likewise (S2-5c), each refusal inside its answer, never a status (no
@@ -2688,7 +2694,8 @@ no socket to another program, no call outward, nothing of a person. A browser ta
   in `/etc/torngat/names`.
 - *Which name* is asked comes from `Host`, exactly; for any other the answer is `421`. `GET` and `HEAD` alone.
 - *Its listener* has the bounds of the API's (`serve_pages_until`) but for a smaller head, with small buffers in the kernel
-  (`tls::listen_for_browsers`, the API's listener for browsers too), and a connection ends after two minutes, so that nobody holds a
+  (`tls::listen_for_browsers`, the API's listener for browsers too), and a connection ends after two minutes, or
+  30 s in which its client reads nothing, so that nobody holds a
   place by not reading. There is no bound for one address.
 - *Its certificate* is the operator's (`sites.rs`), of the two names and not good for the API's. Until there is one no port is open, and
   it is looked for each minute.

@@ -100,6 +100,15 @@ What else changes:
 - To go back to the previous version, move the two options back to `torngat-controller-serve.service`. Uploads that are not
   `ready` are lost again.
 
+## A request counts until its answer is read
+
+- A request takes one of the [requests that the API serves at once](install.md#too-many-requests-at-once) until its answer
+  was sent, not only until it was made. A script that sends many requests and reads the answers later can now be answered
+  `429` with `Retry-After`: read each answer, or send fewer at a time.
+- The API closes a connection whose client takes nothing of an answer for 30 seconds. One that nearly stops
+  reading (less than about 10 KiB a second) is cut too. A program that starts to download a backup and pauses for longer
+  has to start again.
+
 ## People and service accounts can use the customers' API
 
 - People of an organization can [sign in](../user/sign-in.md) with their own account, once you have recorded their

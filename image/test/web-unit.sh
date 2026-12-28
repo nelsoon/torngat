@@ -106,7 +106,7 @@ status() { sed -n "s/^$1:[[:space:]]*//p" "/proc/$pid/status"; }
 [ "$(cat "/sys/fs/cgroup$(prop ControlGroup)/memory.max")" = 402653184 ] || fail "the kernel's memory limit is not 384 MiB"
 # Its memory limit holds with about as many connections as it takes, each of a client that asks for the
 # largest file with a head of 56 KB, which it refuses, or with one of 15 KB, then goes on sending and reads
-# nothing: what waits in the kernel counts too. It ends one that does nothing for 10 s, so on a slow machine they are not all open at once.
+# nothing: what waits in the kernel counts too. It ends one that does nothing for 10 s, or reads nothing for 30 s, so on a slow machine they are not all open at once.
 began=$SECONDS
 python3 -I - "$port" "$own/etc/tls/pages/cert.pem" <<'PY' || fail "it does not hold 1000 connections of clients that do not read"
 import resource, select, socket, ssl, sys, time
@@ -124,6 +124,7 @@ for i in range(2000):
         still("heads of 56 KB")
         while kept: kept.pop().close()
         time.sleep(1)
+        opened = time.monotonic()
     s = socket.socket()
     s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
     s.settimeout(5)
@@ -139,6 +140,9 @@ for i in range(2000):
         if much == 15000: raise
     kept.append(s)
     if time.monotonic() > end: sys.exit(f"five minutes are over, at client {i} of 2000")
+took = time.monotonic() - opened
+print(f"web-unit: NOTE: the second 1000 connections took {took:.0f} s to open" +
+      (": over 30 s, so they were not all open at once, and the memory below is of fewer" if took > 30 else ""))
 time.sleep(2)
 still("heads of 15 KB")
 PY
