@@ -699,6 +699,11 @@
             "const": "enrolment",
             "description": "To begin the enrolment of another passkey.",
             "type": "string"
+          },
+          {
+            "const": "program",
+            "description": "To sign a program in, the one whose secret has the hash in the query's `program`.",
+            "type": "string"
           }
         ]
       },
@@ -2196,6 +2201,26 @@
         "required": [
           "name",
           "create_time"
+        ],
+        "type": "object"
+      },
+      "EmergencyProgramCode": {
+        "description": "The answer to `POST /v1/orgs/{org}/emergency:signInProgram`, whose body is that of `emergency:signIn`: what the page hands to the program. It is worth nothing without that program's secret, and does once.",
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "expires_in": {
+            "description": "The seconds it can be used in.",
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "code",
+          "expires_in"
         ],
         "type": "object"
       },
@@ -5267,6 +5292,24 @@
         },
         "required": [
           "items"
+        ],
+        "type": "object"
+      },
+      "RedeemEmergencyProgramCode": {
+        "additionalProperties": false,
+        "description": "Body of `POST /v1/orgs/{org}/emergency:redeem`. Its answer is that of `POST /v1/orgs/{org}/sessions`, with the session's token.",
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "secret": {
+            "description": "The secret of this sign-in, 43 characters of base64url: the challenge was asked for with its SHA-256, in base64url too, as `S256` of RFC 7636 has it.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "secret"
         ],
         "type": "object"
       },
@@ -9179,7 +9222,16 @@
             }
           },
           {
-            "description": "What the answer to the challenge is for: `sign_in`, also if absent; `enrolment`, to begin the enrolment of another passkey.",
+            "description": "With the purpose `program`, and only then: the SHA-256 of the secret that the program made for this sign-in, of its 43 characters, in base64url without padding.",
+            "in": "query",
+            "name": "program",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "What the answer to the challenge is for: `sign_in`, also if absent; `enrolment`, to begin the enrolment of another passkey; `program`, to sign a program in.",
             "in": "query",
             "name": "purpose",
             "required": false,
@@ -9397,6 +9449,84 @@
         "x-torngat-scope": "organization"
       }
     },
+    "/v1/orgs/{org}/emergency:redeem": {
+      "post": {
+        "description": "Asks for no credential, and looks at none: for a program, with the code that the sign-in's page handed to it. Not answered on the address for browsers.",
+        "operationId": "iam.emergency.redeem",
+        "parameters": [
+          {
+            "description": "The organization's name.",
+            "in": "path",
+            "name": "org",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Name"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RedeemEmergencyProgramCode"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CreateSessionResponse"
+                }
+              }
+            },
+            "description": "The answer."
+          },
+          "307": {
+            "$ref": "#/components/responses/Error307"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "405": {
+            "$ref": "#/components/responses/Error405"
+          },
+          "408": {
+            "$ref": "#/components/responses/Error408"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "431": {
+            "$ref": "#/components/responses/Error431"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        },
+        "security": [],
+        "x-torngat-access": "nobody-known",
+        "x-torngat-scope": "organization"
+      }
+    },
     "/v1/orgs/{org}/emergency:removePasskey": {
       "post": {
         "operationId": "iam.emergency.removePasskey",
@@ -9512,6 +9642,84 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/CreateSessionResponse"
+                }
+              }
+            },
+            "description": "The answer."
+          },
+          "307": {
+            "$ref": "#/components/responses/Error307"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "405": {
+            "$ref": "#/components/responses/Error405"
+          },
+          "408": {
+            "$ref": "#/components/responses/Error408"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "431": {
+            "$ref": "#/components/responses/Error431"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        },
+        "security": [],
+        "x-torngat-access": "nobody-known",
+        "x-torngat-scope": "organization"
+      }
+    },
+    "/v1/orgs/{org}/emergency:signInProgram": {
+      "post": {
+        "description": "Asks for no credential, and looks at none: for the sign-in pages of the web interface, which alone may ask it.",
+        "operationId": "iam.emergency.signInProgram",
+        "parameters": [
+          {
+            "description": "The organization's name.",
+            "in": "path",
+            "name": "org",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Name"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EmergencySignInRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EmergencyProgramCode"
                 }
               }
             },

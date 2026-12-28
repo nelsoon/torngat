@@ -49,7 +49,8 @@ pub(super) async fn login(
                 WAIT.as_secs() / 60
             ));
         };
-        let kept = place.keep_emergency(&api, organization, &code?, &secret);
+        let code = code?;
+        let kept = place.keep_emergency(&api, organization, &code, &secret);
         match kept.await {
             Ok(told) => break told.until,
             Err(NotSignedIn::ByAny(why)) => return Err(why),
