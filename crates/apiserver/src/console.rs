@@ -465,17 +465,9 @@ pub async fn console_session(
             let within = st.consoles.within;
             let refused = refused(&by, let_in, within);
             let leads = || leads(&st, since);
-            let (end, typed, shown) =
-                relay(socket, session, cut, q.mode, within, leads, refused).await;
+            let end = relay(socket, session, cut, q.mode, within, leads, refused).await;
             drop(share);
-            // What was typed is never logged: only how much.
-            tracing::info!(
-                instance = %what, mode = ?q.mode, seconds = started.elapsed().as_secs(),
-                bytes_in = typed, bytes_out = shown, end, "console session closed"
-            );
-            if let Some(ended) = &st.consoles.ended {
-                ended(end);
-            }
+            closed(started, end);
         });
     Ok(Upgrade(upgraded))
 }

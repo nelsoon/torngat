@@ -2763,6 +2763,11 @@ the scheduler's state, which are the operators'.
   new place. As the operators' side does, it follows the leader (`follow_leader`) to say where to send a request.
   On the leader it asks a confirmation of the lead each second itself (`torngat_members::leader::confirm_lead`), which in the
   serving program the node index does: a console of a leader cut off from its quorum ends by it.
+- *Its listener for browsers* (`tenant/browsers.rs`, #558), 8446 by default (`--api-browsers`), is there only where the operator wrote
+  the names of a web interface (`sites.rs`: `/etc/torngat/names`), and presents the certificate that they put beside them, not
+  the cluster's. It asks for no client certificate and is open only while this controller leads (`is_open`), since a browser goes on to
+  another address of a name after a refused connection and not after an answer. The lead lost, it closes with every
+  connection within `STOP_GRACE`. A certificate or an address that cannot be used is said and tried again, and ends nothing.
 - *Its consoles* it asks of the serving program (`Consoles::by_channel`, the local channel, above). It counts them by
   organization (`crates/apiserver/src/shares.rs`: 16 sessions, 4 outputs), as that program is not told for whom it asks.
 
