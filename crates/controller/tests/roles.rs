@@ -680,6 +680,8 @@ async fn compute_given_back_starts_what_was_held() {
 struct Seen {
     /// The names of the instances of its last pass.
     last: Option<Vec<String>>,
+    /// The names and generations of the instances it was last to forget the others of.
+    kept: Option<Vec<(String, u64)>>,
     /// While set, its passes are not done.
     refuses: bool,
     /// Its tables emptied since that pass.
@@ -711,7 +713,6 @@ impl torngat_agent::net::Network for Recording {
         &mut self,
         instances: &[torngat_api::compute::Instance],
         _: &torngat_api::network::NodeNetworks,
-        _: &torngat_agent::metadata::Guests,
     ) -> bool {
         let mut seen = self.0.lock().unwrap();
         seen.last = Some(
@@ -722,6 +723,13 @@ impl torngat_agent::net::Network for Recording {
         );
         seen.cleared = false;
         !seen.refuses
+    }
+
+    fn forget_guests(&mut self, instances: &[torngat_api::compute::Instance]) {
+        let each = instances
+            .iter()
+            .map(|i| (i.metadata.name.to_string(), i.metadata.generation));
+        self.0.lock().unwrap().kept = Some(each.collect());
     }
 
     async fn clear(&mut self) -> Result<(), String> {
@@ -917,6 +925,52 @@ async fn the_datapath_waits_while_it_is_not_known_whose_an_interface_is() {
     g.runtime.unlisted(false);
     g.shows(&["vm-2"]).await;
     assert_eq!((g.runtime.starts(uid), g.runtime.starts(other)), (1, 0));
+    running.abort();
+    g.e.store.shutdown().await.unwrap();
+}
+
+/// What the guest of an instance of before got from the metadata service (it can hold a key removed
+/// since) is forgotten as a pass takes its view, also in one that does not get to the datapath: here
+/// two instances have one name for their interfaces, and it is not known which runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_an_older_generation_gave_is_forgotten_before_the_rest_of_the_pass() {
+    let g = Guests::new().await;
+    let running = g.agent();
+    let uid = g.runs("vm-1").await;
+    g.twin("vm-2", uid).await;
+    in_phase(&g.api, "vm-2", "failed").await;
+    running.abort();
+    let _ = running.await;
+    power(&g.api, "vm-1", "stopped").await;
+    let mut want = Vec::new();
+    for id in ["vm-1", "vm-2"] {
+        let (_, vm) = call(&g.api, "GET", &format!("{BASE}/{id}"), None).await;
+        let generation = vm["metadata"]["generation"].as_u64().unwrap();
+        assert!(id != "vm-1" || generation > 1, "{vm}");
+        want.push((id.to_owned(), generation));
+    }
+
+    g.runtime.unlisted(true);
+    g.datapath.0.lock().unwrap().last = None;
+    let looks = g.runtime.looks();
+    let running = g.agent();
+    let deadline = Instant::now() + Duration::from_secs(20) + torngat_agent::STORAGE_RETRY;
+    loop {
+        let mut kept = g.datapath.0.lock().unwrap().kept.clone();
+        // In no order that counts.
+        kept.iter_mut().for_each(|k| k.sort());
+        if kept.as_ref() == Some(&want) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "never told: {kept:?}, {want:?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // The first pass ended once the second began: it did not get to the datapath.
+    while g.runtime.looks() < looks + 2 {
+        assert!(Instant::now() < deadline, "no second pass");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(g.datapath.last(), None);
     running.abort();
     g.e.store.shutdown().await.unwrap();
 }

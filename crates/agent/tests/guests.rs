@@ -27,7 +27,7 @@ use std::process::Command;
 use std::time::Duration;
 
 use serde_json::json;
-use torngat_agent::metadata::{self, Guests};
+use torngat_agent::metadata;
 use torngat_agent::net::{self, Ovs, System};
 use torngat_agent::qemu::{QemuConfig, QemuRuntime};
 use torngat_agent::{Disk, Runtime};
@@ -197,6 +197,12 @@ async fn guests_reach_the_internet() {
     .unwrap();
     let leases = run.path().join("leases.json");
     let table = run.path().join("meta/table.json");
+    // As the agent's unit makes it.
+    ok(&format!(
+        "install -d -m 2750 -o root -g {} {}",
+        metadata::META_USER,
+        run.path().join("meta").display()
+    ));
     let key = dir.path().join("key");
     ok(&format!(
         "ssh-keygen -q -t ed25519 -N '' -C test -f {}",
@@ -271,19 +277,6 @@ async fn guests_reach_the_internet() {
     let a = inst("a", "lan", lan, Ipv4Addr::new(10, 9, 0, 2));
     let d = inst("d", "wan", wan, direct);
     let instances = vec![a.clone(), d.clone()];
-    // As the agent fetches them from the controller.
-    let mut guests = Guests::default();
-    for i in &instances {
-        guests.insert(
-            i,
-            torngat_proto::v1::GuestConfig {
-                ssh_keys: i.spec.ssh_keys.clone(),
-                user_data: i.spec.user_data.clone(),
-                generation: i.metadata.generation,
-            },
-        );
-    }
-
     let rt = QemuRuntime::new(QemuConfig {
         stop_timeout: Duration::from_secs(20),
         ..Default::default()
@@ -302,14 +295,27 @@ async fn guests_reach_the_internet() {
     let mut ovs = Ovs::new(
         System {
             leases,
-            metadata: table.clone(),
+            metadata: table,
         },
         Some(exe),
     );
-    ovs.reconcile(&instances, &nets, &guests).await.unwrap();
-    // Root and the metadata process only.
-    let mode = ok(&format!("stat -c '%a %G' {}", table.display()));
-    assert_eq!(mode.trim(), format!("640 {}", metadata::META_USER));
+    // As the agent fetches them from the controller.
+    for i in &instances {
+        let config = torngat_proto::v1::GuestConfig {
+            ssh_keys: i.spec.ssh_keys.clone(),
+            user_data: i.spec.user_data.clone(),
+            generation: i.metadata.generation,
+        };
+        ovs.write_guest(i, &config);
+    }
+    ovs.reconcile(&instances, &nets).await.unwrap();
+    // Root and the metadata process only: the index and a file for each instance.
+    let modes = ok(&format!(
+        "stat -c '%a %G' {}/*",
+        run.path().join("meta").display()
+    ));
+    let expected = format!("640 {}", metadata::META_USER);
+    assert_eq!(modes.lines().collect::<Vec<_>>(), [expected.as_str(); 3]);
 
     let (ra, rd) = (
         report(&rt, a.metadata.uid).await,
@@ -369,7 +375,7 @@ async fn guests_reach_the_internet() {
         !Path::new("/sys/class/net").join(&kept).exists(),
         "persistent tap {kept} left"
     );
-    ovs.reconcile(&[], &nets, &Guests::default()).await.unwrap();
+    ovs.reconcile(&[], &nets).await.unwrap();
     // After the reconcile, which keeps the node's services running.
     let _ = sh(&format!("systemctl stop {units}"));
     for i in [&a, &d] {

@@ -596,6 +596,9 @@ mod tests {
         fn write_metadata(&self, _: &[u8]) -> std::io::Result<()> {
             Ok(())
         }
+        fn write_guest(&self, _: &str, _: &[u8]) -> std::io::Result<()> {
+            Ok(())
+        }
         fn metadata_path(&self) -> &std::path::Path {
             std::path::Path::new("/nonexistent")
         }

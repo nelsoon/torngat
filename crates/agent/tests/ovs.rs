@@ -16,7 +16,7 @@ use std::process::Command;
 use std::time::Duration;
 
 use serde_json::json;
-use torngat_agent::metadata::{self, Guests};
+use torngat_agent::metadata;
 use torngat_agent::net::{self, Ovs, System};
 use torngat_api::compute::Instance;
 use torngat_api::network::{NodeEgress, NodeNetworks, mac_of};
@@ -141,6 +141,12 @@ async fn guests_get_their_address_and_only_it() {
         std::os::unix::fs::PermissionsExt::from_mode(0o755),
     )
     .unwrap();
+    // As the agent's unit makes it.
+    ok(&format!(
+        "install -d -m 2750 -o root -g {} {}",
+        metadata::META_USER,
+        dir.path().join("meta").display()
+    ));
     let leases = dir.path().join("leases.json");
     let exe = std::env::var_os("TORNGATD").map(PathBuf::from);
     let in_test = exe.is_none();
@@ -194,9 +200,7 @@ async fn guests_get_their_address_and_only_it() {
         inst(&b, "b", lan, "10.9.0.3"),
         inst(&c, "c", other, "10.9.0.4"),
     ];
-    ovs.reconcile(&instances, &nets, &Guests::default())
-        .await
-        .unwrap();
+    ovs.reconcile(&instances, &nets).await.unwrap();
     let server = in_test.then(|| {
         let leases = leases.clone();
         tokio::spawn(async move { torngat_agent::dhcp::serve(net::DHCP_PORT, &leases).await })
@@ -243,9 +247,7 @@ async fn guests_get_their_address_and_only_it() {
 
     // b goes: its port leaves the bridge, a no longer gets answers meant for it.
     drop(b);
-    ovs.reconcile(&instances[..1], &nets, &Guests::default())
-        .await
-        .unwrap();
+    ovs.reconcile(&instances[..1], &nets).await.unwrap();
     let ports = ok("ovs-vsctl list-ports br-int");
     assert!(
         !ports.contains(&net::port_name(instances[1].metadata.uid, 0)),
@@ -307,6 +309,12 @@ async fn private_networks_go_out_by_nat_and_provider_networks_directly() {
         std::os::unix::fs::PermissionsExt::from_mode(0o755),
     )
     .unwrap();
+    // As the agent's unit makes it.
+    ok(&format!(
+        "install -d -m 2750 -o root -g {} {}",
+        metadata::META_USER,
+        dir.path().join("meta").display()
+    ));
     let leases = dir.path().join("leases.json");
     let mut ovs = Ovs::new(
         System {
@@ -374,9 +382,7 @@ async fn private_networks_go_out_by_nat_and_provider_networks_directly() {
         inst(&a, "a", "lan", lan, "10.9.0.2"),
         inst(&d, "d", "wan", wan, "203.0.113.11"),
     ];
-    ovs.reconcile(&instances, &nets, &Guests::default())
-        .await
-        .unwrap();
+    ovs.reconcile(&instances, &nets).await.unwrap();
     let server = {
         let leases = leases.clone();
         tokio::spawn(async move { torngat_agent::dhcp::serve(net::DHCP_PORT, &leases).await })
@@ -427,7 +433,7 @@ async fn private_networks_go_out_by_nat_and_provider_networks_directly() {
 
     // Nothing left: routers, egress and uplink go.
     drop((a, d));
-    ovs.reconcile(&[], &nets, &Guests::default()).await.unwrap();
+    ovs.reconcile(&[], &nets).await.unwrap();
     let left = ok("ip netns list");
     assert!(
         !left.contains("tgr-") && !left.contains("tg-egress"),
