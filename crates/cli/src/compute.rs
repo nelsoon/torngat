@@ -4,6 +4,7 @@ use crate::Cli;
 use crate::common::{Crud, INSTANCE, NameArg, parse_name, patch_spec};
 use crate::http::Client;
 use crate::input::path_arg;
+use crate::operation::wait_command;
 use crate::output;
 use clap::{Args, Subcommand};
 use serde_json::{Value, json};
@@ -179,10 +180,10 @@ pub(crate) fn instance_delete_text(name: &Name, op: &Value) -> String {
             .as_str()
             .map(|m| format!(": {m}"))
             .unwrap_or_default();
-        let at = op["name"].as_str().unwrap_or("?");
+        let follow = wait_command(op["name"].as_str().unwrap_or("?"));
         format!(
             "instance {name} is being deleted (operation {id}{wait}); follow it with: \
-             torngat api GET /v1/{at}"
+             {follow}"
         )
     };
     output::sanitize(text.as_bytes())
@@ -276,8 +277,8 @@ mod tests {
             instance_delete_text(&n("vm-1"), &waiting),
             format!(
                 "instance vm-1 is being deleted (operation {id}: waiting for the instance's \
-                 node to stop it); follow it with: torngat api GET \
-                 /v1/orgs/acme/projects/web/operations/{id}"
+                 node to stop it); follow it with: torngat operation wait {id} \
+                 --project acme/web"
             )
         );
         // An operation that is done with an error is not "removed".

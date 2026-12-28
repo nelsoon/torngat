@@ -45,14 +45,15 @@ pub struct Renewed {
 pub enum NotRenewed {
     /// The provider takes the refresh token no more.
     Refused,
-    /// The refresh token was not used: another try may work.
-    Failed(String),
+    /// The refresh token was not used; `may_pass`: a later try may work without a change.
+    Failed { why: String, may_pass: bool },
     /// The refresh token was sent, and it is not known what came of it: it may be used up.
     Unknown(String),
 }
 
-fn failed(what: String) -> NotRenewed {
-    NotRenewed::Failed(format!("cannot renew the session now: {what}"))
+fn failed(what: String, may_pass: bool) -> NotRenewed {
+    let why = format!("cannot renew the session now: {what}");
+    NotRenewed::Failed { why, may_pass }
 }
 
 /// The codes a provider refuses with (RFC 6749, 4.1.2.1 and 5.2; OpenID Connect Core, 3.1.2.6).
@@ -109,14 +110,14 @@ pub async fn renew(s: &Session) -> Result<Renewed, NotRenewed> {
     if let Some(secret) = &refresh.client_secret {
         fields.push(("client_secret", secret.expose()));
     }
-    let tls = tls(refresh.issuer_ca.as_deref()).map_err(failed)?;
+    let tls = tls(refresh.issuer_ca.as_deref()).map_err(|e| failed(e, false))?;
     let answer = request(&tls, &refresh.token_endpoint, Some(form(&fields))).await;
     let unknown = |what: &str| NotRenewed::Unknown(format!("the session was not renewed: {what}"));
     let (status, body) = answer.map_err(|e| {
         if e.sent {
             unknown(e.why)
         } else {
-            failed(e.why.into())
+            failed(e.why.into(), true)
         }
     })?;
     if status != StatusCode::OK {
@@ -124,7 +125,7 @@ pub async fn renew(s: &Session) -> Result<Renewed, NotRenewed> {
             "invalid_grant" => NotRenewed::Refused,
             // Refused, or not taken in. Any other may be a gateway's, for an answer it lost.
             _ if status.is_client_error() || status == StatusCode::SERVICE_UNAVAILABLE => {
-                failed(answered(status))
+                failed(answered(status), matches!(status.as_u16(), 408 | 429 | 503))
             }
             _ => unknown(&answered(status)),
         });

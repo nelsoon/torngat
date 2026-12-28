@@ -17,6 +17,7 @@ mod login_file;
 mod members;
 mod network;
 mod nodes;
+mod operation;
 mod output;
 mod outside;
 mod placement;
@@ -70,6 +71,7 @@ use nodes::{
     NodeCmd, label_map, labels_arg, member_address_note, placement_change, relabelled,
     removal_notes, renewal_token, role_notes,
 };
+use operation::OperationCmd;
 use output::FileArg;
 use outside::OutsideCmd;
 use placement::PlacementCmd;
@@ -233,6 +235,9 @@ enum Command {
     /// Instances (needs --project)
     #[command(subcommand)]
     Instance(InstanceCmd),
+    /// What creates and deletes began in the project, and whether it is over (needs --project)
+    #[command(subcommand)]
+    Operation(OperationCmd),
     /// Images (the project's, or the platform's with --platform)
     Image(ImageArgs),
     /// Networks (the project's, or host or provider networks with --kind)
@@ -396,7 +401,16 @@ fn client(cli: &Cli) -> Result<Client, String> {
     }
 }
 
-async fn run(cli: &Cli, body: Option<zeroize::Zeroizing<Vec<u8>>>) -> Result<(), String> {
+/// Runs the command: its exit status, or why it failed (exit status 1).
+async fn run(cli: &Cli, body: Option<zeroize::Zeroizing<Vec<u8>>>) -> Result<ExitCode, String> {
+    match &cli.command {
+        Command::Operation(cmd) => operation::run(&client(cli)?, cli, cmd).await,
+        _ => run_plain(cli, body).await.map(|()| ExitCode::SUCCESS),
+    }
+}
+
+/// [`run`] of a command that has no exit status of its own.
+async fn run_plain(cli: &Cli, body: Option<zeroize::Zeroizing<Vec<u8>>>) -> Result<(), String> {
     match &cli.command {
         // Works without a key or a reachable server: the client's version is always known.
         Command::Version => {
@@ -711,6 +725,7 @@ async fn run(cli: &Cli, body: Option<zeroize::Zeroizing<Vec<u8>>>) -> Result<(),
         Command::Whoami { organization } => session::whoami(c, organization.as_ref()).await,
         Command::Visit(a) => session::visit(c, a).await,
         Command::Version
+        | Command::Operation(_)
         | Command::Login(_)
         | Command::Logout
         | Command::Trust { .. }
@@ -769,7 +784,7 @@ async fn main() -> ExitCode {
         Err(e) => Err(e),
     };
     match result {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(status) => status,
         Err(e) => {
             // Error text may echo what a tenant wrote.
             eprintln!("error: {}", output::one_line(&e));

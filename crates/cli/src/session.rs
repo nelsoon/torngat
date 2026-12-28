@@ -25,8 +25,8 @@ use std::fs::{File, TryLockError};
 use std::io::{ErrorKind, Read as _};
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use http::Method;
@@ -41,7 +41,7 @@ use zeroize::Zeroizing;
 
 use crate::Cli;
 use crate::common::{config_file, make_folder_of, parse, print, print_json, write_new_private};
-use crate::http::{ApiError, Client, ClusterCa, TIMEOUT, local};
+use crate::http::{ApiError, Client, ClusterCa, TIMEOUT, local, settled};
 use crate::issuer::{self, NotRenewed, Renewed};
 use crate::login_file::LoginFile;
 use crate::output::{self, FileArg};
@@ -249,20 +249,34 @@ fn busy_wait(after: Duration, tries: u32, random: u8, left: Duration) -> Option<
     (wait < left).then_some(wait)
 }
 
-/// Whether the API may answer otherwise a little later: it is busy, fails, or was not reached.
-fn may_pass(e: &ApiError) -> bool {
-    !e.settled && matches!(e.status, 0 | 429 | 500..)
+/// How long a renewal that failed keeps a command from the next one, after `before` that failed in a
+/// row: a second, then twice as long each time, a minute at most.
+fn renewal_pause(before: u32) -> Duration {
+    Duration::from_secs((1 << before.min(6)).min(60))
+}
+
+/// The renewal that failed last, for a reason that may pass.
+#[derive(Debug)]
+struct Failed {
+    /// How many failed in a row before it.
+    before: u32,
+    /// No other before this.
+    until: tokio::time::Instant,
+    why: String,
 }
 
 /// Why there is no session to go on with, and what the person can do, if this client knows.
 struct Ended {
     why: String,
     advice: Option<&'static str>,
+    /// A later try may give one, without the person.
+    may_pass: bool,
 }
 
 /// Hands the provider's token `id` to the API for a session: that, and until when it lasts by this
 /// machine's clock. It takes [`LONG`] at most, in which a busy API is asked again; or [`SHORT`] and one
-/// try, if the caller does not `need` it now.
+/// try, if the caller does not `need` it now. An answer that cannot be read is an error with the status
+/// [`MADE`].
 async fn exchange(
     c: &Client,
     organization: &Name,
@@ -288,20 +302,23 @@ async fn ask(
         let asked = OffsetDateTime::now_utc();
         let answer = async {
             let answer = c.round(&Method::POST, path, Some(body), TIMEOUT, Some(shown));
-            answer.await?.bytes().await.map_err(|e| (e, None))
+            let made = answer.await?.bytes().await;
+            made.map_err(|e| (ApiError { status: MADE, ..e }, None))
         };
         let answer = tokio::time::timeout_at(deadline, answer).await;
         let late = |_| Err((local(LATE.into()), None));
         let (e, after) = match answer.unwrap_or_else(late) {
             Ok(made) => {
-                let made: Made = serde_json::from_slice(&made)
-                    .map_err(|_| local("the API's answer is not a session".into()))?;
+                let made: Made = serde_json::from_slice(&made).map_err(|_| ApiError {
+                    status: MADE,
+                    ..local("the API's answer is not a session".into())
+                })?;
                 let lasts = time::Duration::seconds(made.session.expires_in.into());
                 return Ok((made, asked.saturating_add(lasts)));
             }
             Err(failed) => failed,
         };
-        let is_busy = after.is_some() || (e.status != 0 && may_pass(&e));
+        let is_busy = after.is_some() || (e.status != 0 && e.may_pass());
         if !need || !is_busy {
             return Err(e);
         }
@@ -317,6 +334,16 @@ async fn ask(
     }
 }
 
+/// The API made a session, whatever became of its answer.
+const MADE: u16 = 201;
+
+/// Whether an exchange that failed so can work later.
+fn is_for_later(e: &ApiError) -> bool {
+    e.may_pass() || e.status == MADE
+}
+
+/// The sessions that a command has made at most without getting them.
+const MOST_LOST: u32 = 3;
 const LATE: &str = "the API did not answer in time";
 
 /// Ends the session of `token` at the API, `within` that time. One that it does not know has ended.
@@ -345,12 +372,19 @@ fn whoami_path(organization: &Name) -> String {
 pub struct Place {
     dir: PathBuf,
     name: Name,
-    /// A renewal gave nothing: this command asks for no other.
+    /// A renewal gave nothing: this command asks for no other while the session lasts.
     gave_up: AtomicBool,
     /// This command renewed a session that the API refused: it does that once.
     renewed_refused: AtomicBool,
     /// A token of the provider that the API was too busy to take: this command asks for no other.
     unspent: Mutex<Option<Secret>>,
+    /// What keeps this command from the next renewal for a while.
+    failed: Mutex<Option<Failed>>,
+    /// How many sessions this command had made and did not get.
+    lost: AtomicU32,
+    /// Where the session is kept that the visit here is made of: one for the whole command, as what that one's
+    /// renewals came to holds for the next try too.
+    home: Mutex<Option<Arc<Self>>>,
     /// What this command goes on with, as it could not be written.
     unwritten: Mutex<Option<Unwritten>>,
 }
@@ -383,6 +417,9 @@ impl Place {
             gave_up: AtomicBool::new(false),
             renewed_refused: AtomicBool::new(false),
             unspent: Mutex::new(None),
+            failed: Mutex::new(None),
+            lost: AtomicU32::new(0),
+            home: Mutex::new(None),
             unwritten: Mutex::new(None),
         }
     }
@@ -510,14 +547,15 @@ impl Place {
 
     /// The token to send a request for `path` with: the one held, or a new session's when the API takes
     /// it for less than [`EARLY`] or has `refused` it. While the API takes the one held, a renewal that
-    /// would have to wait, or that fails, stops nothing: that one is used.
+    /// would have to wait, or that fails, stops nothing: that one is used. The error says whether a
+    /// later try may give one ([`ApiError::may_pass`]).
     pub async fn token(
         &self,
         c: &Client,
         path: &str,
         refused: Option<&Secret>,
-    ) -> Result<Secret, String> {
-        let s = self.read_for(c, path)?;
+    ) -> Result<Secret, ApiError> {
+        let s = self.read_for(c, path).map_err(settled)?;
         if s.lasts(EARLY, refused) {
             return Ok(s.token);
         }
@@ -526,33 +564,40 @@ impl Place {
         if lasts && (self.gave_up.load(Ordering::Relaxed) || self.has_unspent()) {
             return Ok(s.token);
         }
+        let now = tokio::time::Instant::now();
+        if let Some(failed) = locked(&self.failed).as_ref().filter(|f| now < f.until) {
+            return Err(local(failed.why.clone()));
+        }
         let wait = if lasts { Duration::ZERO } else { LOCK_WAIT };
         let lock = match self.lock(wait).await {
             Ok(Some(lock)) => lock,
             Ok(None) if lasts => return Ok(s.token),
-            Ok(None) => return Err(self.in_use()),
+            Ok(None) => return Err(local(self.in_use())),
             Err(e) if lasts => return Ok(self.not_renewed(s, &e)),
-            Err(e) => return Err(e),
+            Err(e) => return Err(settled(e)),
         };
         // Another command may have renewed it meanwhile, or put another session there.
-        let mut s = self.read_for(c, path)?;
+        let mut s = self.read_for(c, path).map_err(settled)?;
         let mut ended = Ended {
             why: format!("the session {} has ended", self.name),
             advice: Some("sign in again"),
+            may_pass: false,
         };
         if s.until <= OffsetDateTime::now_utc() {
             ended.why.push_str(" by this machine's clock");
         }
         if !s.lasts(EARLY, refused)
-            && !self.gave_up.load(Ordering::Relaxed)
             && (refused != Some(&s.token) || !self.renewed_refused.swap(true, Ordering::Relaxed))
         {
             if let Err(e) = self.renew(c, &lock, &mut s, refused, &mut ended).await {
                 return if s.lasts(Duration::ZERO, refused) {
                     Ok(self.not_renewed(s, &e))
                 } else {
-                    Err(e)
+                    Err(settled(e))
                 };
+            }
+            if ended.may_pass {
+                self.renewed_refused.store(false, Ordering::Relaxed);
             }
             let may = s.lasts(EARLY, refused) || self.has_unspent();
             self.gave_up.store(!may, Ordering::Relaxed);
@@ -566,16 +611,28 @@ impl Place {
                 }
             }
         }
+        let mut failed = locked(&self.failed);
+        let before = failed.take().map_or(0, |f| f.before + 1);
         if s.lasts(Duration::ZERO, refused) {
             return Ok(s.token);
         }
-        Err(match ended.advice {
+        let why = match ended.advice {
             Some(advice) => format!("{}: {advice}", ended.why),
             None => ended.why,
-        })
+        };
+        if !ended.may_pass {
+            return Err(settled(why));
+        }
+        *failed = Some(Failed {
+            before,
+            until: tokio::time::Instant::now() + renewal_pause(before),
+            why: why.clone(),
+        });
+        Err(local(why))
     }
 
-    /// The token of `s`, which still lasts and cannot be renewed: this command does not try again.
+    /// The token of `s`, which still lasts and cannot be renewed: this command does not try again
+    /// while it does.
     fn not_renewed(&self, s: Session, why: &str) -> Secret {
         self.gave_up.store(true, Ordering::Relaxed);
         eprintln!("note: the session {} is not renewed: {why}", self.name);
@@ -613,20 +670,20 @@ impl Place {
     }
 
     /// Asks the provider for a new token of `s`, and stores what `s` is renewed with next. Without a
-    /// token, says `why`. The file is written before the provider is asked: where it cannot be, nobody
+    /// token, says why in `ended`. The file is written before the provider is asked: where it cannot be, nobody
     /// is asked, and that is the error. A command that is stopped before the provider's answer is stored leaves a refresh token
     /// that may be used up: the person signs in again when the session ends.
     async fn new_token(
         &self,
         lock: &File,
         s: &mut Session,
-        why: &mut String,
+        ended: &mut Ended,
     ) -> Result<Option<Secret>, String> {
         let Some(refresh) = &mut s.refresh else {
             return Ok(None);
         };
         if refresh.sent {
-            *why = "a renewal of the session was cut short, and cannot be repeated".into();
+            ended.why = "a renewal of the session was cut short, and cannot be repeated".into();
             s.refresh = None;
             // Where that fails, the next command finds the same.
             let _ = self.write(lock, s);
@@ -639,14 +696,20 @@ impl Place {
                 let text = "the identity provider gave no new token for this session";
                 (Some(new), text.into())
             }
-            Err(NotRenewed::Failed(text)) => (Some(Renewed::default()), text),
+            Err(NotRenewed::Failed { why, may_pass }) => {
+                if may_pass {
+                    ended.advice = Some("try again later, or sign in again");
+                    ended.may_pass = true;
+                }
+                (Some(Renewed::default()), why)
+            }
             Err(NotRenewed::Unknown(text)) => (None, text),
             Err(NotRenewed::Refused) => {
                 let text = "the identity provider does not renew this session any more";
                 (None, text.into())
             }
         };
-        *why = text;
+        ended.why = text;
         let mut id = None;
         if let (Some(new), Some(refresh)) = (new, &mut s.refresh) {
             refresh.sent = false;
@@ -669,25 +732,18 @@ impl Place {
         to: &Name,
         need: bool,
     ) -> Result<(Made, OffsetDateTime), ApiError> {
-        // What this session lacks, no later try has.
-        let lacks = |why| ApiError {
-            settled: true,
-            ..local(why)
-        };
-        let path = format!(
-            "/v1/orgs/{}/visits",
-            self.read().map_err(lacks)?.organization
-        );
+        let of = self.read().map_err(settled)?.organization;
+        let path = format!("/v1/orgs/{of}/visits");
         let asked = CreateVisitRequest {
             organization: to.clone(),
         };
-        let body = serde_json::to_vec(&asked).map_err(|e| lacks(e.to_string()))?;
+        let body = serde_json::to_vec(&asked).map_err(|e| settled(e.to_string()))?;
         let body = Bytes::from(body);
-        let token = self.token(c, &path, None).await.map_err(lacks)?;
+        let token = self.token(c, &path, None).await?;
         match ask(c, &path, &body, &token, need).await {
             // Refused before its time: renewed once, as for any request.
             Err(e) if e.status == 401 => {
-                let token = self.token(c, &path, Some(&token)).await.map_err(lacks)?;
+                let token = self.token(c, &path, Some(&token)).await?;
                 ask(c, &path, &body, &token, need).await
             }
             answer => answer,
@@ -695,8 +751,15 @@ impl Place {
     }
 
     /// The session that the visit `s` is made of, if it is still the same person's at the same organization.
-    fn home_of(&self, s: &Session, home: &Home) -> Result<Self, String> {
-        let place = Self::new(self.dir.clone(), home.session.clone());
+    fn home_of(&self, s: &Session, home: &Home) -> Result<Arc<Self>, String> {
+        let place = {
+            let mut place = locked(&self.home);
+            let kept = place.take().filter(|kept| kept.name == home.session);
+            let new = || Self::new(self.dir.clone(), home.session.clone());
+            place
+                .insert(kept.unwrap_or_else(|| Arc::new(new())))
+                .clone()
+        };
         let of = place.read()?;
         if of.home.is_some()
             || of.organization != home.organization
@@ -722,37 +785,48 @@ impl Place {
         ended: &mut Ended,
     ) -> Result<(), String> {
         let lasted = s.lasts(Duration::ZERO, refused);
-        let mut unspent = None;
-        let asked = if let Some(home) = &s.home {
-            let home = self.home_of(s, home)?;
-            // Boxed: it renews that session by this same function.
-            Box::pin(home.visited(c, &s.organization, !lasted)).await
-        } else {
-            unspent = locked(&self.unspent)
-                .take()
-                .filter(|id| issuer::is_ours(s, id));
-            if unspent.is_none() {
-                unspent = self.new_token(lock, s, &mut ended.why).await?;
-            }
-            let Some(id) = &unspent else {
-                return Ok(());
-            };
-            exchange(c, &s.organization, id, !lasted).await
-        };
-        let (made, until) = match asked {
-            Ok(made) => made,
-            Err(e) => {
-                ended.why = format!("the API gives no new session ({e})");
-                if may_pass(&e) {
-                    // The next command can renew the session.
-                    ended.advice = Some("try again later");
-                    *locked(&self.unspent) = unspent;
-                } else if e.status != 401 {
-                    // Only the API's own text says what helps.
-                    ended.advice = None;
+        let mut id = None;
+        if s.home.is_none() {
+            let unspent = locked(&self.unspent).take();
+            id = unspent.filter(|id| issuer::is_ours(s, id));
+        }
+        let mut kept = id.is_some();
+        let (made, until) = loop {
+            let asked = if let Some(home) = &s.home {
+                let home = self.home_of(s, home)?;
+                // Boxed: it renews that session by this same function.
+                Box::pin(home.visited(c, &s.organization, !lasted)).await
+            } else {
+                if id.is_none() {
+                    id = self.new_token(lock, s, ended).await?;
                 }
-                return Ok(());
+                let Some(token) = &id else {
+                    return Ok(());
+                };
+                exchange(c, &s.organization, token, !lasted).await
+            };
+            let e = match asked {
+                Ok(made) => break made,
+                Err(e) => e,
+            };
+            // One that was kept may have ended since.
+            if e.status == 401 && std::mem::take(&mut kept) {
+                id = None;
+                continue;
             }
+            ended.why = format!("the API gives no new session ({e})");
+            let lost = u32::from(e.status == MADE);
+            let lost = lost + self.lost.fetch_add(lost, Ordering::Relaxed);
+            if is_for_later(&e) {
+                // The next command can renew the session.
+                ended.advice = Some("try again later");
+                ended.may_pass = lost < MOST_LOST;
+                *locked(&self.unspent) = id;
+            } else if e.status != 401 {
+                // Only the API's own text says what helps.
+                ended.advice = None;
+            }
+            return Ok(());
         };
         let old = std::mem::replace(&mut s.token, made.token);
         s.until = until;
@@ -857,7 +931,7 @@ impl Place {
         self.is_free(c, &new.organization, replaced, Some(&new))?;
         let made = exchange(c, &new.organization, id, true).await;
         let (made, until) = made.map_err(|e| {
-            if may_pass(&e) {
+            if is_for_later(&e) {
                 format!("this sign-in is not kept: {e}: try again later")
             } else {
                 format!("this sign-in is not kept, the API does not take it: {e}")
@@ -1162,6 +1236,12 @@ mod tests {
         assert_eq!(busy_wait(Duration::ZERO, 0, 0, Duration::ZERO), None);
     }
 
+    #[test]
+    fn the_pauses_between_renewals_grow_to_a_minute() {
+        let pauses = [0, 1, 2, 5, 6, u32::MAX].map(|n| renewal_pause(n).as_secs());
+        assert_eq!(pauses, [1, 2, 4, 32, 60, 60]);
+    }
+
     #[tokio::test]
     async fn logout_says_that_the_file_is_there_when_another_command_holds_it() {
         let dir = tempfile::tempdir().unwrap();
@@ -1173,6 +1253,78 @@ mod tests {
         assert!(e.contains("another torngat command"), "{e}");
         assert!(e.ends_with("is still there"), "{e}");
         assert!(file.path().exists());
+    }
+
+    /// Another command that renews an ended session may be done a little later; a session that is not
+    /// there stays so.
+    #[tokio::test(start_paused = true)]
+    async fn a_renewal_by_another_command_may_pass() {
+        let ca = torngat_pki::Ca::generate().unwrap();
+        let ca = ClusterCa::of(ca.cert_pem().as_bytes(), FileArg::default("ca".into())).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let private = std::os::unix::fs::PermissionsExt::from_mode(0o700);
+        std::fs::set_permissions(dir.path(), private).unwrap();
+        let place = || Place::new(dir.path().to_owned(), Name::new("acme").unwrap());
+        let apis = ["https://127.0.0.1:1".to_owned()];
+        let held = Session {
+            version: VERSION,
+            ca: ca.pem().into(),
+            cluster: String::new(),
+            apis: apis.to_vec(),
+            organization: Name::new("acme").unwrap(),
+            issuer: "https://idp.test".into(),
+            client_id: "torngat-cli".into(),
+            subject: "ada".into(),
+            token: Secret::new("t".into()),
+            until: OffsetDateTime::UNIX_EPOCH,
+            refresh: None,
+            home: None,
+        };
+        let lock = place().lock(Duration::ZERO).await.unwrap().unwrap();
+        place().write(&lock, &held).unwrap();
+        let c = Client::signed_in((&apis, &[]), place(), ca).unwrap();
+        let asked = async || {
+            let answer = c.request("GET", "/v1/orgs/acme/projects", None).await;
+            answer.unwrap_err()
+        };
+        let e = asked().await;
+        assert!(e.may_pass() && e.text.contains("is renewing"), "{e}");
+
+        // A provider that is not reached: asked less and less often, once a minute in the end.
+        let refresh = Refresh {
+            token: Secret::new("r".into()),
+            sent: false,
+            token_endpoint: "https://127.0.0.1:1/token".into(),
+            scopes: Vec::new(),
+            client_secret: None,
+            issuer_ca: Some(held.ca.clone()),
+        };
+        let renewed = Session {
+            refresh: Some(refresh),
+            ..held.clone()
+        };
+        place().write(&lock, &renewed).unwrap();
+        drop(lock);
+        let begun = tokio::time::Instant::now();
+        while begun.elapsed() < Duration::from_secs(600) {
+            let e = asked().await;
+            assert!(e.may_pass() && e.text.contains("try again later"), "{e}");
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
+        let failed = |p: &Place| locked(&p.failed).as_ref().map(|f| f.before + 1);
+        let tries = failed(c.session().unwrap()).unwrap();
+        assert!((12..=18).contains(&tries), "{tries}");
+
+        // The person signed in without a renewal, long ago.
+        let lock = place().lock(Duration::ZERO).await.unwrap().unwrap();
+        place().write(&lock, &held).unwrap();
+        drop(lock);
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        let e = asked().await;
+        assert!(!e.may_pass() && e.text.contains("sign in again"), "{e}");
+        std::fs::remove_file(place().file("json").path()).unwrap();
+        let e = asked().await;
+        assert!(!e.may_pass() && e.text.contains("sign in first"), "{e}");
     }
 
     #[test]

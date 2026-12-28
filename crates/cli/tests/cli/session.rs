@@ -49,7 +49,8 @@ struct State {
     /// The visits, by their token, with that of the session each was made of.
     visits: HashMap<String, String>,
     /// What the API answers to the next sign-ins handed in, before it makes a session of one: a
-    /// status, with a `Retry-After` or, for [`FULL`], a reason; 0 for no answer, and 201 for one that is cut.
+    /// status, with a `Retry-After` or, for [`FULL`], a reason; 0 for no answer, 201 for one that is cut, and
+    /// 200 for a `201` that cannot be read.
     not_yet: VecDeque<(u16, Option<&'static str>)>,
     /// The API does not end a session: it fails.
     ends_none: bool,
@@ -303,6 +304,7 @@ fn api_double(state: Arc<Mutex<State>>) -> axum::Router {
                 .map(|after| [(RETRY_AFTER, after)]);
             return match status {
                 0 => (HELD, "").into_response(),
+                200 => (StatusCode::CREATED, "{").into_response(),
                 201 => (code, [(CONTENT_LENGTH, "9")], "{").into_response(),
                 _ => (code, after, axum::Json(error)).into_response(),
             };
@@ -347,6 +349,11 @@ fn api_double(state: Arc<Mutex<State>>) -> axum::Router {
         }
         if req.uri.path() == WHOAMI {
             return axum::Json(who).into_response();
+        }
+        // An operation is done once the API made a session: a wait sees that with a renewed one only.
+        if req.uri.path().contains("/operations/") {
+            let op = json!({"id": "1", "target": "vm", "done": s.made > 0});
+            return axum::Json(op).into_response();
         }
         ([(CONTENT_TYPE, "application/json")], OBJECT).into_response()
     };
@@ -773,6 +780,112 @@ async fn a_session_without_a_refresh_token_ends_with_its_token() {
     assert!(o.stderr.contains("by this machine's clock"), "{}", o.stderr);
     assert!(o.stderr.contains("sign in again"), "{}", o.stderr);
     assert_eq!((s.sent().len(), s.state().forms.len()), (1, 0));
+    // A wait for an operation ends with it, and not at its limit.
+    let id = "0192f0a0-0000-7000-8000-000000000001";
+    let wait = ["operation", "wait", id, "--project", "acme/web"];
+    let o = s.run(&[&wait[..], &["--timeout", "2s"]].concat()).await;
+    assert_eq!(o.code, 1, "{}", o.stderr);
+    assert!(o.stderr.contains("sign in again"), "{}", o.stderr);
+    assert!(!o.stderr.contains("asking again"), "{}", o.stderr);
+}
+
+const WAIT: [&str; 7] = [
+    "operation",
+    "wait",
+    "0192f0a0-0000-7000-8000-000000000001",
+    "--project",
+    "acme/web",
+    "--timeout",
+    "1m",
+];
+
+/// The API is away when a session has ended, or has just refused it, and comes back: a wait goes on,
+/// and the provider is asked once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wait_goes_on_when_the_api_comes_back_after_the_session_ended() {
+    for left in [-5, 3600] {
+        let s = Signed::new(left).await;
+        s.renews();
+        if left > 0 {
+            s.state().sessions.clear();
+        }
+        s.state().not_yet = [(201, None), (201, None)].into();
+        let o = s.run(&WAIT).await;
+        assert_eq!(o.code, 0, "{}", o.stderr);
+        assert_eq!(o.stderr.matches("asking again").count(), 1, "{}", o.stderr);
+        let state = s.state();
+        assert_eq!((state.made, state.forms.len()), (1, 1));
+    }
+}
+
+/// The provider's token that the API could not take ends before the API is back: the provider is asked
+/// for another, once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_kept_token_that_has_ended_is_replaced_once() {
+    for good in [true, false] {
+        let s = Signed::new(-5).await;
+        s.renews();
+        s.state().not_yet = [(201, None)].into();
+        let later = async {
+            until(|| s.state().not_yet.is_empty()).await;
+            let token = s.token("3", "https://idp.test");
+            let mut state = s.state();
+            state.takes.clear();
+            if good {
+                state.takes.insert(token.clone(), ahead(3600));
+            }
+            state.renewal = (200, json!({"id_token": token}));
+        };
+        let (o, ()) = tokio::join!(s.run(&WAIT), later);
+        assert_eq!(o.code, i32::from(!good), "{}", o.stderr);
+        assert_eq!(o.stderr.contains("sign in again"), !good, "{}", o.stderr);
+        let state = s.state();
+        let handed_in = state.api.iter().filter(|(a, ..)| a == EXCHANGE).count();
+        assert_eq!((handed_in, state.forms.len()), (3, 2));
+    }
+}
+
+/// An API that makes sessions whose answers are lost makes three for a command at most: a person has a
+/// few, and one more ends the oldest.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wait_ends_after_three_sessions_whose_answers_are_lost() {
+    let s = Signed::new(-5).await;
+    s.renews();
+    s.state().not_yet = [(200, None); 9].into();
+    let o = s.run(&WAIT).await;
+    assert_eq!(o.code, 1, "{}", o.stderr);
+    assert!(o.stderr.contains("try again later"), "{}", o.stderr);
+    let state = s.state();
+    assert_eq!((state.not_yet.len(), state.forms.len()), (6, 1));
+}
+
+/// A provider that is away when the session is about to end, and still when it has, does not end a
+/// wait. It is asked once while the session lasts, then again after a pause.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wait_goes_on_when_the_provider_comes_back() {
+    let s = Signed::new(2).await;
+    s.renews_with(503, json!({}));
+    let back = async {
+        let asked_again = until(|| s.state().forms.len() == 2);
+        let within = Duration::from_secs(30);
+        let asked_again = tokio::time::timeout(within, asked_again).await;
+        asked_again.expect("the provider was not asked again");
+        s.renews();
+    };
+    let (o, ()) = tokio::join!(s.run(&WAIT), back);
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert_eq!(o.stderr.matches("asking again").count(), 1, "{}", o.stderr);
+    assert_eq!(s.state().made, 1);
+    assert_eq!(s.state().forms.len(), 3);
+
+    // One that says no has ended the session.
+    let ended = s.session(&session_token(0), ahead(-1));
+    s.keep(&ended);
+    s.renews_with(400, json!({"error": "invalid_grant"}));
+    let o = s.run(&WAIT).await;
+    assert_eq!(o.code, 1, "{}", o.stderr);
+    assert!(!o.stderr.contains("asking again"), "{}", o.stderr);
+    assert_eq!(s.state().forms.len(), 4);
 }
 
 /// The API says for how long the session lasts: that this machine's clock is ahead, so that the time
@@ -1126,6 +1239,43 @@ async fn a_visit_is_renewed_with_the_session_at_home() {
         step(&get, visit_token(4)),
     ];
     assert_eq!(paths(s.sent()), want);
+}
+
+/// A wait with a visit goes on as one with a session at home does: while that one cannot be renewed, for
+/// which the provider is asked once, and until three visits were made whose answers are lost.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wait_with_a_visit_goes_on_while_the_session_at_home_is_renewed() {
+    let mut wait = vec!["--session", "partner"];
+    wait.extend(WAIT.map(|arg| {
+        if arg == "acme/web" {
+            "partner/web"
+        } else {
+            arg
+        }
+    }));
+    for lost in [false, true] {
+        let s = Signed::new(3600).await;
+        assert_eq!(s.run(&["visit", "partner"]).await.code, 0);
+        let mut kept = s.visit_kept();
+        kept["until"] = json!(ahead(-5).format(&Rfc3339).unwrap());
+        write_private(&s.path("partner.json"), kept.to_string().as_bytes());
+        s.renews();
+        if lost {
+            s.state().not_yet = [(200, None); 9].into();
+        } else {
+            s.state().sessions.clear();
+            s.keep(&s.session(&session_token(0), ahead(-5)));
+            s.state().not_yet = [(201, None), (201, None)].into();
+        }
+        s.sent();
+        let o = s.run(&wait).await;
+        assert_eq!(o.code, i32::from(lost), "{}", o.stderr);
+        let sent = s.sent();
+        let asked = |what: &str| sent.iter().filter(|(a, ..)| a == what).count();
+        let want = if lost { (0, 3) } else { (3, 1) };
+        assert_eq!((asked(EXCHANGE), asked(VISIT)), want, "{sent:?}");
+        assert_eq!(s.state().forms.len(), usize::from(!lost));
+    }
 }
 
 /// A visit is of one session at home: what is another person's under its name now makes none, nor does a

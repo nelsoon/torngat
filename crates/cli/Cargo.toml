@@ -37,7 +37,7 @@ zeroize = "1.9"
 
 [dev-dependencies]
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
-tokio = { version = "1.35", features = ["rt-multi-thread", "macros"] }
+tokio = { version = "1.35", features = ["rt-multi-thread", "macros", "test-util"] }
 torngat-apiserver = { path = "../apiserver", features = ["test-util"] }
 torngat-controller = { path = "../controller" }
 torngat-keys = { path = "../keys" }

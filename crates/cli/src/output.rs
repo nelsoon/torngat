@@ -1200,6 +1200,28 @@ pub const INSTANCES: Columns = Columns {
     },
 };
 
+/// `MESSAGE` is of the error, or what an operation that is not done waits for.
+pub const OPERATIONS: Columns = Columns {
+    headers: &[
+        "ID", "CREATED", "VERB", "TARGET", "DONE", "ERROR", "MESSAGE",
+    ],
+    row: |v| {
+        let message = match v.pointer("/error/message") {
+            Some(_) => "/error/message",
+            None => "/message",
+        };
+        vec![
+            field(v, "/id"),
+            field(v, "/create_time"),
+            field(v, "/verb"),
+            field(v, "/target"),
+            field(v, "/done"),
+            field(v, "/error/code"),
+            field(v, message),
+        ]
+    },
+};
+
 /// The project of an object, as `--project` takes it, or `platform`.
 fn project(v: &Value) -> String {
     match field(v, "/project") {
