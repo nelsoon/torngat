@@ -11563,6 +11563,14 @@
             ],
             "description": "What the platform made it for, if it made it."
           },
+          "pending_operation": {
+            "description": "While it is being deleted, the operation that is done once it is removed. Absent where the platform deletes it by itself, until a delete is asked for.",
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "phase": {
             "$ref": "#/components/schemas/VolumePhase"
           },
@@ -20833,7 +20841,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Empty"
+                  "$ref": "#/components/schemas/Operation"
                 }
               }
             },
@@ -20884,6 +20892,7 @@
             "session": []
           }
         ],
+        "x-torngat-long-running": true,
         "x-torngat-permission": "storage.volumes.delete",
         "x-torngat-scope": "project"
       },
