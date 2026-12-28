@@ -8921,6 +8921,16 @@
           "kind": {
             "$ref": "#/components/schemas/PlacedKind"
           },
+          "memory_mib": {
+            "description": "Of an instance. The memory that it holds of its node's, unless it is `parked`: then what a start needs there.",
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "name": {
             "$ref": "#/components/schemas/Name"
           },
@@ -9016,6 +9026,16 @@
           "uid": {
             "format": "uuid",
             "type": "string"
+          },
+          "vcpus": {
+            "description": "Of an instance. Its virtual CPUs.",
+            "format": "uint32",
+            "maximum": 4294967295,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
           }
         },
         "required": [
@@ -9096,6 +9116,16 @@
           },
           "kind": {
             "$ref": "#/components/schemas/PlacedKind"
+          },
+          "memory_mib": {
+            "description": "Of an instance. The memory that it holds of its node's, unless it is `parked`: then what a start needs there.",
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "name": {
             "$ref": "#/components/schemas/Name"
@@ -9192,6 +9222,16 @@
           "uid": {
             "format": "uuid",
             "type": "string"
+          },
+          "vcpus": {
+            "description": "Of an instance. Its virtual CPUs.",
+            "format": "uint32",
+            "maximum": 4294967295,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
           }
         },
         "required": [
@@ -9276,6 +9316,16 @@
           },
           "kind": {
             "$ref": "#/components/schemas/PlacedKind"
+          },
+          "memory_mib": {
+            "description": "Of an instance. The memory that it holds of its node's, unless it is `parked`: then what a start needs there.",
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "name": {
             "$ref": "#/components/schemas/Name"
@@ -9372,6 +9422,16 @@
           "uid": {
             "format": "uuid",
             "type": "string"
+          },
+          "vcpus": {
+            "description": "Of an instance. Its virtual CPUs.",
+            "format": "uint32",
+            "maximum": 4294967295,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
           }
         },
         "required": [

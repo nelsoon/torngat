@@ -2,7 +2,8 @@
 //! (`GET /v1/platform/placement/...`).
 //!
 //! It is a list of its own, not the stored object: what a customer wrote (an instance's user data
-//! and SSH keys, labels, a description, an image's URL) is not in it, and a field added to a stored
+//! and SSH keys, labels, a description, an image's URL) is not in it, but for the names and an
+//! instance's size, which the operator needs to make room on a node; and a field added to a stored
 //! object is not until it is added here.
 
 use serde::{Deserialize, Serialize};
@@ -53,6 +54,13 @@ pub struct Placed<P> {
     /// Of an instance. It is stopped and holds none of its node's memory.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parked: Option<bool>,
+    /// Of an instance. Its virtual CPUs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vcpus: Option<u32>,
+    /// Of an instance. The memory that it holds of its node's, unless it is `parked`: then what a start
+    /// needs there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_mib: Option<u64>,
     /// Of a volume. The storage pool that it is in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pool: Option<PoolRef>,
@@ -97,6 +105,8 @@ impl<P> Placed<P> {
             node_uid: None,
             runtime: None,
             parked: None,
+            vcpus: None,
+            memory_mib: None,
             pool: None,
             size_bytes: None,
             granted_bytes: None,
@@ -114,6 +124,8 @@ impl From<Instance> for PlacedInstance {
             node_uid: i.status.node_uid,
             runtime: i.status.runtime,
             parked: Some(i.status.parked),
+            vcpus: Some(i.spec.vcpus),
+            memory_mib: Some(i.spec.memory_mib),
             ..Self::new(PlacedKind::Instance, i.metadata, i.status.phase)
         }
     }
@@ -156,7 +168,7 @@ mod tests {
     const CUSTOMER: &str = "marker-customer";
 
     /// `placed` has the fields of `want`, with those every kind has, and none more; it holds
-    /// nothing a customer wrote but the names.
+    /// nothing a customer wrote but the names and an instance's size.
     fn check<P>(placed: Placed<P>, mut want: Value)
     where
         P: std::fmt::Debug + PartialEq + Serialize + DeserializeOwned,
@@ -187,7 +199,7 @@ mod tests {
         i.spec.ssh_keys = vec![CUSTOMER.to_owned()];
         let want = json!({"kind": "instance", "name": "vm", "uid": uid(1), "phase": "running",
             "node": "marker-node", "node_uid": marker, "runtime": "cloud_hypervisor",
-            "parked": true});
+            "parked": true, "vcpus": 2, "memory_mib": 2048});
         check(PlacedInstance::from(i), want);
 
         let mut v = samples::volume();
