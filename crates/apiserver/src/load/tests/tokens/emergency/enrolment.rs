@@ -216,7 +216,7 @@ async fn the_operator_sees_whether_an_emergency_account_opens() {
     assert!(waits.is_string());
     shows(json!({"state": "none", "passkey_count": 0, "code_expire_time": waits})).await;
 
-    let (made, v) = m.enrol("fresh", &code, &mut Device::es256()).await;
+    let (made, v) = m.enrol("fresh", &code, &mut passkeys::device(2)).await;
     assert_eq!(made, 200, "{v}");
     let since = first().await;
     shows(json!({"state": "open", "open_since": since, "passkey_count": 1})).await;
@@ -245,11 +245,11 @@ async fn the_operator_sees_whether_an_emergency_account_opens() {
     e.put_raw("iam/emergency/orgs/fresh", b"{}".to_vec()).await;
     shows(json!({"state": "blocked", "passkey_count": 0})).await;
 
-    for (who, org, code) in [
-        ("vera", "acme", 403),
-        ("olga", "none", 404),
-        ("olga", "system", 400),
-    ] {
+    // The platform's own organization has none, as any other can have none.
+    crate::ensure_platform_organization(&e.store).await.unwrap();
+    let nothing = json!({"state": "none", "passkey_count": 0});
+    assert_eq!(status("olga", "system").await, (200, nothing));
+    for (who, org, code) in [("vera", "acme", 403), ("olga", "none", 404)] {
         let (told, v) = status(who, org).await;
         assert_eq!(told, code, "{who} {org}: {v}");
     }

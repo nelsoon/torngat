@@ -891,11 +891,8 @@ async fn tags_that_cannot_be_read_are_the_key_s_to_take_off() {
             axum::extract::Path(names),
             Ok(axum::extract::Query::try_from_uri(&all.parse().unwrap()).unwrap()),
         );
-        let refused = asked.await.err().unwrap();
-        assert!(
-            matches!(refused, ApiError::KeyOrEmergencyOnly),
-            "{refused:?}"
-        );
+        let why = asked.await.err().unwrap();
+        assert!(matches!(why, ApiError::KeyOrEmergencyOnly), "{why:?}");
         assert_eq!(items(&e, tags).await, 1);
         e.does("DELETE", &all, json!({})).await;
         assert_eq!(items(&e, tags).await, 0);

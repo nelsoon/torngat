@@ -874,10 +874,10 @@ pub(crate) const WHOAMI: &str = "/v1/orgs/{org}/whoami";
 pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
     use crate::handlers::*;
     use crate::platform::{
-        self, admin_keys, administrators, backup, emergency_codes, freezes as platform_freezes,
-        host_networks, identity_providers as operators, join_tokens, members, nodes, operations,
-        organizations, placement, pools, provider_networks, registrations, removals,
-        renewal_tokens, settings, volume_types,
+        self, admin_keys, administrators, backup, emergency_codes, emergency_status,
+        freezes as platform_freezes, host_networks, identity_providers as operators, join_tokens,
+        members, nodes, operations, organizations, placement, pools, provider_networks,
+        registrations, removals, renewal_tokens, settings, volume_types,
     };
     use crate::{
         allowed,
@@ -1685,7 +1685,7 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
         EMERGENCY_STATUS,
         Reads,
         platform(PlatformOrganizationsGetEmergencyAccount),
-        emergency_account::get_emergency_account_status,
+        emergency_status::get_emergency_account_status,
     )
     .add(
         Get,
@@ -3027,6 +3027,7 @@ mod tests {
 /v1/platform/operations/{operation}
 /v1/platform/organizations
 /v1/platform/organizations/{org}
+/v1/platform/organizations/{org}/emergency
 /v1/platform/placement/images
 /v1/platform/placement/instances
 /v1/platform/placement/volumes
@@ -3450,13 +3451,14 @@ mod tests {
     /// case of one, that the description must tell of: by the mark ([`Call::key_alone`]) or in a text.
     #[test]
     fn the_refusal_for_the_key_alone_is_made_in_three_places() {
-        // In two parts, or this line would be found.
-        let refusal = ["AdminKey", "Only"].concat();
+        // In two parts, or this line would be found. The second lets the emergency account in beside it.
+        let refusals = ["AdminKey", "KeyOrEmergency"].map(|who| format!("{who}Only"));
         let mut found = Vec::new();
         // `error` defines it.
         for (module, code) in sources().iter().filter(|(module, _)| module != "error") {
             let lines = code.lines().map(str::trim);
-            let made = lines.filter(|l| l.contains(&refusal) && !l.starts_with("//"));
+            let made =
+                lines.filter(|l| refusals.iter().any(|r| l.contains(r)) && !l.starts_with("//"));
             // A test that looks at an answer.
             let made = made.filter(|l| !l.starts_with("assert!(matches!("));
             found.extend(made.map(|_| module.clone()));
@@ -3464,7 +3466,7 @@ mod tests {
         found.sort();
         // The gate, of a role that holds nothing yet and is given by someone else; and `author`,
         // which the calls with the mark ask; and the removal of all the tags of a node, whose
-        // parameter `all` says it.
+        // parameter `all` says it, and which is the emergency account's too.
         assert_eq!(found, ["auth", "platform::admin_keys", "tag_bindings"]);
     }
 

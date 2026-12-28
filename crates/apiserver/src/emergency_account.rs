@@ -2,17 +2,12 @@
 //! account: whether it opens, its passkeys by their names, and how often it was used. Where the passkeys
 //! are kept is nobody else's to know, so it is not in what every viewer reads of the organization.
 //! `POST /v1/orgs/{org}/emergency:removePasskey` takes one away; how it gets one is
-//! [`crate::auth::emergency::enrolment`].
-//!
-//! `GET /v1/platform/organizations/{org}/emergency` is what the platform's operator sees: whether it
-//! opens, and nothing that the organization knows of its passkeys.
+//! [`crate::auth::emergency::enrolment`]. What the platform's operator sees: [`crate::platform::emergency_status`].
 
 use axum::Extension;
-use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::State;
 use torngat_api::emergency::{
-    EmergencyAccount, EmergencyAccountStatus, EmergencyPasskey, EmergencyState,
-    RemoveEmergencyPasskey,
+    EmergencyAccount, EmergencyPasskey, EmergencyState, RemoveEmergencyPasskey,
 };
 use torngat_api::view::Empty;
 use torngat_api::{Name, Scope};
@@ -21,8 +16,8 @@ use torngat_store::StoreError;
 use crate::answer::Show;
 use crate::auth::{Authorized, emergency};
 use crate::crud::{CAS_RETRIES, retry_wait};
-use crate::handlers::{body, name, now};
-use crate::tenancy::{Body, changed, path, refuse_for_the_platform_s, transact_within};
+use crate::handlers::{body, now};
+use crate::tenancy::{Body, changed, transact_within};
 use crate::{ApiError, AppState};
 
 pub(crate) async fn get_emergency_account(
@@ -48,30 +43,8 @@ pub(crate) async fn get_emergency_account(
     }))
 }
 
-/// For the operator, of any organization there is.
-pub(crate) async fn get_emergency_account_status(
-    State(st): State<AppState>,
-    Path(org): Path<String>,
-) -> Result<Json<EmergencyAccountStatus>, ApiError> {
-    let org = name("organization", &org)?;
-    refuse_for_the_platform_s(&org, "its people are the platform's operators")?;
-    let found = emergency::read(&st, &org).await?;
-    if found.owner().is_none() {
-        return Err(ApiError::NotFound(path(&Scope::Organization { org })));
-    }
-    let (state, code_expire_time) = opens(&found);
-    let open = found.account().filter(|_| state == EmergencyState::Open);
-    let passkeys = || open.into_iter().flat_map(|a| a.labels());
-    Ok(Json(EmergencyAccountStatus {
-        state,
-        open_since: passkeys().map(|(_, enrol_time, _)| enrol_time).min(),
-        passkey_count: passkeys().map(|_| 1).sum(),
-        code_expire_time,
-    }))
-}
-
 /// Whether the account opens, and until when a code waits that it did not answer.
-fn opens(found: &emergency::Found) -> (EmergencyState, Option<time::OffsetDateTime>) {
+pub(crate) fn opens(found: &emergency::Found) -> (EmergencyState, Option<time::OffsetDateTime>) {
     let code = found.code.as_ref();
     let is_open = (found.account()).is_some_and(|a| a.opened_by(code).is_ok());
     let state = match &found.account {
