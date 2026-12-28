@@ -14,7 +14,7 @@ use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 static KEY: std::sync::LazyLock<(String, String)> = std::sync::LazyLock::new(common::admin_key);
@@ -246,6 +246,9 @@ struct Node {
     browsers: String,
     platform_api_tls: String,
     join: String,
+    /// The key file of a service account of `acme` that has the role `admin` there, once there is one
+    /// ([`Node::gets_a_customer`]).
+    customer: Arc<OnceLock<String>>,
 }
 
 impl Node {
@@ -258,6 +261,7 @@ impl Node {
             browsers: free(),
             platform_api_tls: free(),
             join: free(),
+            customer: Arc::default(),
         }
     }
 
@@ -464,28 +468,93 @@ impl Node {
         self.call("GET", "/v1/platform/nodes/n1", None).1
     }
 
-    /// The API's answer to the administrator: its status and body.
+    /// The API's whole answer to `request`: in a customer's organization, once there is one, to a
+    /// service account of theirs, on the network; anywhere else to the administrator.
+    fn exchange(&self, request: &[u8]) -> Vec<u8> {
+        let ca = std::fs::read(self.a.join("identity/ca.pem")).unwrap();
+        let head = String::from_utf8_lossy(&request[..request.len().min(80)]);
+        match self.customer.get() {
+            Some(key) if head.contains(" /v1/orgs/acme") => {
+                common::exchange(&self.api_tls, &ca, Some(key), request)
+            }
+            _ => self.api.exchange(&ca, Some(&KEY.0), request),
+        }
+    }
+
+    /// The API's answer to such a request: its status and body.
     fn call(
         &self,
         method: &str,
         uri: &str,
         body: Option<serde_json::Value>,
     ) -> (u16, serde_json::Value) {
-        let ca = std::fs::read(self.a.join("identity/ca.pem")).unwrap();
         let body = body.map(|b| b.to_string()).unwrap_or_default();
         let request = format!(
             "{method} {uri} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\
              Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
             body.len()
         );
-        let got = self.api.exchange(&ca, Some(&KEY.0), request.as_bytes());
-        let end = got.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
-        let head = String::from_utf8_lossy(&got[..end]);
-        let status = head.split(' ').nth(1).unwrap().parse().unwrap();
-        (
-            status,
-            serde_json::from_slice(&got[end..]).unwrap_or_default(),
-        )
+        answer(&self.exchange(request.as_bytes()))
+    }
+
+    /// Makes the organization `acme`, if it is not there, and its project `web` as a customer does:
+    /// with the operator's code a passkey is made on the sign-in's page, the emergency account signs in
+    /// with it, and makes a service account with the role `admin`, whose key does the rest
+    /// ([`Node::exchange`]). `trusted`: of [`Node::open_to_browsers`], before the program started. The
+    /// headers of the account's session, for what no service account may do.
+    fn gets_a_customer(&self, trusted: &[u8]) -> String {
+        use serde_json::json;
+        // Asked again while a controller that has just begun to lead is not ready.
+        let end = Instant::now() + Duration::from_secs(60);
+        let until_ready = |ask: &dyn Fn() -> Option<Vec<u8>>, what: &str| loop {
+            let got = ask();
+            let told = got.as_deref().map(answer);
+            if let (Some(got), Some((200 | 201 | 409, v))) = (got, told.clone()) {
+                return (v, got);
+            }
+            let not_ready = told.as_ref().is_none_or(|(status, _)| *status == 503);
+            assert!(not_ready && Instant::now() < end, "{what}: {told:?}");
+            std::thread::sleep(Duration::from_millis(100));
+        };
+        let operator = |uri: &str| {
+            let body = r#"{"spec": {}}"#;
+            let body = if uri.contains('?') { body } else { "{}" };
+            let ask = post(uri, "", body);
+            until_ready(&|| Some(self.exchange(ask.as_bytes())), uri).0
+        };
+        operator("/v1/platform/organizations?organization_id=acme");
+        let code = operator("/v1/platform/organizations/acme:newSetupCode");
+        let page = |headers: &str, uri: &str, body: &serde_json::Value| {
+            let ask = post(&format!("/v1/orgs/acme{uri}"), headers, &body.to_string());
+            let sent = || {
+                let tcp = TcpStream::connect(&self.browsers).ok()?;
+                common::over(tcp, BROWSERS_NAME, trusted, None, ask.as_bytes()).ok()
+            };
+            until_ready(&sent, uri)
+        };
+        let from = "Origin: https://login.example\r\n";
+        let step = |step: &str, body| page(from, &format!("/emergency:{step}"), &body);
+        let code = code["code"].as_str().unwrap();
+        let key = torngat_apiserver::testing::use_emergency_code(code, |of, body| step(of, body).0);
+        let asked = step("challenge", json!({})).0;
+        let (_, told) = step("signIn", key.answer(&asked));
+        let told = String::from_utf8(told).unwrap();
+        let (_, cookie) = told.split_once("set-cookie: ").unwrap();
+        let (cookie, _) = cookie.split_once(';').unwrap();
+
+        let of = format!("Origin: https://console.example\r\nCookie: {cookie}\r\n");
+        let made = |uri: &str, body| drop(page(&of, uri, &body));
+        let (key, fingerprint) = torngat_pki::admin::new_admin_key("ops").unwrap();
+        made("/serviceAccounts?service_account_id=ops", json!({}));
+        let first = json!({"name": "first", "fingerprint": fingerprint.to_string()});
+        made("/serviceAccounts/ops/keys", first);
+        let ops = json!({"kind": "service_account", "account": "ops",
+            "owner": {"kind": "organization", "org": "acme"}});
+        let admin = json!({"spec": {"role": "admin", "principal": ops}});
+        made("/roleBindings", admin);
+        self.customer.set(key.to_string()).unwrap();
+        made("/projects?project_id=web", json!({"spec": {}}));
+        of
     }
 
     /// Waits up to a minute until the node's record says `what`.
@@ -723,8 +792,16 @@ fn the_customers_program_serves_the_customers_listeners() {
     assert!(tenant.running(), "{}", tenant.stderr());
 }
 
+/// A request that posts `body`, with `headers` of its own (each a line).
+fn post(uri: &str, headers: &str, body: &str) -> String {
+    format!(
+        "POST {uri} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n{headers}\
+         Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    )
+}
+
 /// The status and the body of `got`, a whole answer.
-#[cfg(feature = "test-util")]
 fn answer(got: &[u8]) -> (u16, serde_json::Value) {
     let end = got.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
     let head = String::from_utf8_lossy(&got[..end]);
@@ -733,19 +810,6 @@ fn answer(got: &[u8]) -> (u16, serde_json::Value) {
         status,
         serde_json::from_slice(&got[end..]).unwrap_or_default(),
     )
-}
-
-/// Opens the emergency account of `acme`, which comes before its identity provider: with a code of the
-/// operator's, by the three steps of the page at `ask`, which answers a POST from the sign-in's origin.
-#[cfg(feature = "test-util")]
-fn open_emergency_account(n: &Node, ask: impl Fn(&str, &serde_json::Value) -> serde_json::Value) {
-    let uri = "/v1/platform/organizations/acme:newSetupCode";
-    let (status, v) = n.call("POST", uri, Some(serde_json::json!({})));
-    assert_eq!(status, 200, "{v}");
-    let code = v["code"].as_str().unwrap();
-    torngat_apiserver::testing::use_emergency_code(code, |step, body| {
-        ask(&format!("/v1/orgs/acme/emergency:{step}"), &body)
-    });
 }
 
 /// N1, with the real programs: on the customers' network listener a person exchanges their provider's
@@ -806,23 +870,17 @@ fn a_person_and_a_service_account_are_served_by_the_customers_program() {
         "audiences": ["torngat"], "web_client_id": "torngat", "ca": idp.ca()}});
     let (status, v) = n.call("POST", idp_s, Some(provider.clone()));
     assert_eq!(status, 400, "before its emergency account: {v}");
-    open_emergency_account(&n, |uri, body| {
-        let told = page(browsers, &format!("POST {uri}"), &from, &body.to_string());
-        let (status, v) = answer(told.as_bytes());
-        assert_eq!(status, 200, "{uri}: {told}");
-        v
-    });
+    let emergency = n.gets_a_customer(&of_browsers);
     done(idp_s, provider);
-    ask_for(&n, 0..0);
     done(
         "/v1/orgs/acme/serviceAccounts?service_account_id=app",
         json!({}),
     );
     let (app, fingerprint) = torngat_pki::admin::new_admin_key("app").unwrap();
-    done(
-        "/v1/orgs/acme/serviceAccounts/app/keys",
-        json!({"name": "ci", "fingerprint": fingerprint.to_string()}),
-    );
+    let first = json!({"name": "ci", "fingerprint": fingerprint.to_string()}).to_string();
+    let keys = "POST /v1/orgs/acme/serviceAccounts/app/keys";
+    let told = page(browsers, keys, &emergency, &first);
+    assert!(told.starts_with("HTTP/1.1 200 "), "{told}");
 
     let ask = |listener: (&String, &'static str), who: (Option<&str>, &str), what: (&str, &str)| {
         let ((addr, name), (key, bearer), (method, uri)) = (listener, who, what);
@@ -1874,23 +1932,24 @@ fn eventually(
     }
 }
 
-const INSTANCES: &str = "/v1/orgs/acme/projects/web/instances";
+const INSTANCES: &str = "/v1/orgs/system/projects/web/instances";
 
-/// Asks for the instances `vm-<i>` of `range`, in their project, made first if it is not there.
+/// Asks for the instances `vm-<i>` of `range`, in a project of the platform's own organization, made
+/// first if it is not there.
 fn ask_for(n: &Node, range: std::ops::Range<usize>) {
-    for uri in [
-        "/v1/platform/organizations?organization_id=acme",
-        "/v1/orgs/acme/projects?project_id=web",
-    ] {
-        let (s, v) = n.call("POST", uri, Some(serde_json::json!({"spec": {}})));
-        assert!(s == 200 || s == 409, "{uri}: {s} {v}");
-    }
+    let uri = "/v1/orgs/system/projects?project_id=web";
+    let (s, v) = n.call("POST", uri, Some(serde_json::json!({"spec": {}})));
+    assert!(s == 200 || s == 409, "{uri}: {s} {v}");
     for i in range {
-        let uri = format!("{INSTANCES}?instance_id=vm-{i}");
-        let body = serde_json::json!({"spec": {"vcpus": 1, "memory_mib": 64}});
-        let (s, v) = n.call("POST", &uri, Some(body));
-        assert_eq!(s, 200, "{v}");
+        make_instance(n, INSTANCES, &format!("vm-{i}"));
     }
+}
+
+fn make_instance(n: &Node, instances: &str, name: &str) {
+    let uri = format!("{instances}?instance_id={name}");
+    let body = serde_json::json!({"spec": {"vcpus": 1, "memory_mib": 64}});
+    let (s, v) = n.call("POST", &uri, Some(body));
+    assert_eq!(s, 200, "{v}");
 }
 
 /// The scheduler's state as the API shows it on the node `r`: its state and reason.
@@ -2407,11 +2466,10 @@ fn the_customers_and_the_serving_program_serve_each_other_s_socket() {
 /// The image that [`upload`] makes.
 const UP: &str = "/v1/orgs/acme/projects/web/images/up";
 
-/// Makes the image `up` in a project, on a pool of `worker`, and sends its bytes, all in one part, not
+/// Makes the image `up` in a customer's project, which is there, on a pool of `worker`, and sends its bytes, all in one part, not
 /// finished yet. How many they are.
 fn upload(n: &Node, worker: &Worker) -> usize {
     const GIB: u64 = 1 << 30;
-    ask_for(n, 0..0);
     std::fs::create_dir_all(worker.root.join("pools/data")).unwrap();
     let make = |uri: &str, spec: serde_json::Value| {
         let (s, v) = n.call("POST", uri, Some(serde_json::json!({"spec": spec})));
@@ -2445,8 +2503,7 @@ fn upload(n: &Node, worker: &Worker) -> usize {
     )
     .into_bytes();
     put.extend(&disk);
-    let ca = std::fs::read(n.a.join("identity/ca.pem")).unwrap();
-    let got = n.api.exchange(&ca, Some(&KEY.0), &put);
+    let got = n.exchange(&put);
     let got = String::from_utf8_lossy(&got).into_owned();
     assert!(got.starts_with("HTTP/1.1 200 OK"), "{got}");
     disk.len()
@@ -2468,8 +2525,10 @@ fn a_project_s_upload_is_read_by_a_node_through_the_customers_program() {
     let n = Node::new(init_with(dir.path(), &["--roles", "controller"]));
     let mut agent = n.agent();
     n.wait_socket(&mut agent);
+    let trusted = n.open_to_browsers();
     let mut program = n.program();
     n.wait_api(&mut program);
+    n.gets_a_customer(&trusted);
     let worker = Worker::join(&rt, dir.path(), &n, "w1");
     let size = upload(&n, &worker);
     let kept = |of: &Path| std::fs::read_dir(of.join("uploads")).unwrap().count();
@@ -2500,8 +2559,10 @@ fn a_read_begun_before_the_customers_program_started_ends_with_a_ready_image() {
     n.wait_socket(&mut agent);
     let _controller = n.controller();
     let (mut serving, _scheduling) = (n.serve(), n.schedule());
+    let trusted = n.open_to_browsers();
     let tenant = n.customers();
     n.wait_api(&mut serving);
+    n.gets_a_customer(&trusted);
     let mut worker = Worker::join(&rt, dir.path(), &n, "w1");
     let size = upload(&n, &worker);
     worker.stop();
@@ -2532,7 +2593,10 @@ fn a_read_begun_before_the_customers_program_started_ends_with_a_ready_image() {
     assert!(!given_up, "another read: {}", serving.stderr());
 }
 
-/// A console session of `vm-0`, as a customer has it: a WebSocket.
+/// The instance of a customer whose console is opened.
+const VM: &str = "/v1/orgs/acme/projects/web/instances/vm-0";
+
+/// A console session of [`VM`], as the customer has it: a WebSocket.
 struct Console {
     ws: rustls::StreamOwned<rustls::ClientConnection, TcpStream>,
     /// What came after the answer's head: the frames of the server, which have no mask.
@@ -2542,11 +2606,16 @@ struct Console {
 impl Console {
     /// The session, or why there is none: the answer, or how the connection ended.
     fn open(n: &Node, ca: &[u8], mode: &str) -> Result<Self, String> {
-        let tcp = TcpStream::connect(&n.api.customers).map_err(|e| e.to_string())?;
+        let tcp = TcpStream::connect(&n.api_tls).map_err(|e| e.to_string())?;
         tcp.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
-        let mut ws = common::tls_over(tcp, torngat_pki::API_NAME, ca, Some(&KEY.0));
+        let mut ws = common::tls_over(
+            tcp,
+            torngat_pki::API_NAME,
+            ca,
+            n.customer.get().map(String::as_str),
+        );
         let ask = format!(
-            "GET {INSTANCES}/vm-0/console?mode={mode} HTTP/1.1\r\nHost: x\r\n\
+            "GET {VM}/console?mode={mode} HTTP/1.1\r\nHost: x\r\n\
              Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
              Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
         );
@@ -2649,12 +2718,13 @@ fn a_console_crosses_the_two_programs() {
     let mut controller = n.controller();
     let mut serving = n.serve();
     let _scheduling = n.schedule();
+    let trusted = n.open_to_browsers();
     let mut tenant = n.customers();
     n.wait_api(&mut serving);
+    n.gets_a_customer(&trusted);
     let _worker = Worker::join(&rt, dir.path(), &n, "w1");
-    ask_for(&n, 0..1);
-    let vm = format!("{INSTANCES}/vm-0");
-    let vm = |of: &str| format!("{vm}{of}");
+    make_instance(&n, VM.strip_suffix("/vm-0").unwrap(), "vm-0");
+    let vm = |of: &str| format!("{VM}{of}");
     let got = eventually(&n, &vm(""), "running", |i| {
         i["status"]["phase"] == "running"
     });
@@ -2666,7 +2736,7 @@ fn a_console_crosses_the_two_programs() {
             "GET {} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
             vm("/consoleOutput")
         );
-        let got = n.api.exchange(&ca, Some(&KEY.0), ask.as_bytes());
+        let got = n.exchange(ask.as_bytes());
         String::from_utf8_lossy(&got).into_owned()
     };
     let got = output();
@@ -3025,6 +3095,7 @@ fn the_listener_for_browsers_moves_with_the_lead() {
 fn a_controller_stopped_for_its_customers_program_leaves_the_lead_to_another() {
     let dir = tempfile::tempdir().unwrap();
     let nodes = three_controllers(dir.path());
+    let trusted: Vec<_> = nodes.iter().map(Node::open_to_browsers).collect();
     let mut agents: Vec<_> = nodes.iter().map(|n| Some(n.agent())).collect();
     for (n, agent) in nodes.iter().zip(&mut agents) {
         n.wait_socket(agent.as_mut().unwrap());
@@ -3053,21 +3124,10 @@ fn a_controller_stopped_for_its_customers_program_leaves_the_lead_to_another() {
     agents[first] = None;
     drop((scheduling, serving, controller));
     let rest: Vec<_> = (0..3).filter(|i| *i != first).collect();
-    let n = &nodes[leads(&rest)];
-    // Made and read there: 503 until the new leader is ready to answer.
-    let end = Instant::now() + Duration::from_secs(30);
-    let made = |uri: &str| {
-        loop {
-            let (status, said) = n.call("POST", uri, Some(serde_json::json!({"spec": {}})));
-            if status == 200 {
-                return;
-            }
-            assert!(status == 503 && Instant::now() < end, "{status} {said}");
-            std::thread::sleep(Duration::from_millis(200));
-        }
-    };
-    made("/v1/platform/organizations?organization_id=acme");
-    made("/v1/orgs/acme/projects?project_id=web");
+    let next = leads(&rest);
+    let n = &nodes[next];
+    // Made and read there, by a customer.
+    n.gets_a_customer(&trusted[next]);
     let (status, web) = n.call("GET", "/v1/orgs/acme/projects/web", None);
     assert_eq!(status, 200, "{web}");
 }

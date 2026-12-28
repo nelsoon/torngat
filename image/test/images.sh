@@ -62,7 +62,7 @@ is() { [ "$(phase "$1" "$2")" = "$3" ]; }
 show() { call GET "$1/$2" | jq -c .status >&2; guest journalctl -u torngatd --no-pager -b | grep -iE "image|qemu-img" | tail -n 20 >&2; }
 
 echo "== refused"
-project=/v1/orgs/acme/projects/web/images
+project=/v1/orgs/system/projects/web/images
 image "$project" bad "$base/$file" "{\"sha512\": \"$(printf '0%.0s' $(seq 128))\"}"
 image "$project" private "https://10.0.2.2/x.qcow2" "{\"sha256\": \"$(printf '0%.0s' $(seq 64))\"}"
 for _ in $(seq 120); do is "$project" private failed && break; sleep 1; done
@@ -104,7 +104,7 @@ until_true "volumes closed" 60 closed
 echo "ok: one volume left, closed"
 
 echo "== boot from it"
-base=/v1/orgs/acme/projects/web
+base=/v1/orgs/system/projects/web
 call POST "$base/instances?instance_id=vm" '{"spec": {"vcpus": 2, "memory_mib": 1024,
   "boot_disk": {"volume_type": "fast", "size_gib": 3, "image": {"name": "debian", "platform": true}}}}' >/dev/null
 vm() { call GET "$base/instances/vm"; }
@@ -150,7 +150,7 @@ sum=$(sha256sum "$work/up.raw" | cut -d' ' -f1)
 image "$project" up "" "{\"sha256\": \"$sum\"}"
 upload() { # PART FILE
   curl -s -m 60 -X PUT -o /dev/null -w '%{http_code}' \
-    "${api_tls[@]}" --data-binary "@$2" "$api_url$project/up/upload/parts/$1"
+    "${api_tls[@]}" --data-binary "@$2" "$platform_url$project/up/upload/parts/$1"
 }
 head -c 2000000 "$work/up.raw" >"$work/p1"
 tail -c 1000000 "$work/up.raw" >"$work/p2"

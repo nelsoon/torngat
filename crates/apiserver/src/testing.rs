@@ -195,44 +195,68 @@ pub async fn open_emergency_account(store: &Store, org: &str) {
     }
 }
 
+/// A security key in software that holds a passkey of an emergency account.
+pub struct SecurityKey(torngat_accounts::testing::Device);
+
+impl std::fmt::Debug for SecurityKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SecurityKey(..)")
+    }
+}
+
+/// What a security key is asked, from the API's answer `v`.
+fn asked_of_a_key(v: &Value) -> torngat_accounts::Asked {
+    torngat_accounts::Asked {
+        options: serde_json::json!({"publicKey": {"challenge": v["challenge"]}}),
+        sealed: v["sealed"].as_str().unwrap().to_owned(),
+    }
+}
+
+impl SecurityKey {
+    /// The answer to `v`, a challenge of the API, as the sign-in's page sends it.
+    pub fn answer(&self, v: &Value) -> Value {
+        use base64::Engine as _;
+        let text = |b: Vec<u8>| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b);
+        let signed = self.0.signed(&asked_of_a_key(v));
+        serde_json::json!({
+            "sealed": v["sealed"],
+            "credential_id": text(signed.credential_id),
+            "client_data_json": text(signed.client_data_json),
+            "authenticator_data": text(signed.authenticator_data),
+            "signature": text(signed.signature),
+            "user_handle": text(signed.user_handle),
+        })
+    }
+}
+
 /// Makes the first passkey of the emergency account of `acme` with `code`, by the three steps of the
 /// sign-in's page at `https://login.example`: `ask` gives the answer to a step and its body.
-pub fn use_emergency_code(code: &str, ask: impl Fn(&str, serde_json::Value) -> serde_json::Value) {
+pub fn use_emergency_code(code: &str, ask: impl Fn(&str, Value) -> Value) -> SecurityKey {
     use base64::Engine as _;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64;
-    use serde_json::{Value, json};
+    use serde_json::json;
     use torngat_accounts::testing::{Device, ORIGIN};
 
-    let asked = |v: &Value| torngat_accounts::Asked {
-        options: json!({"publicKey": {"challenge": v["challenge"]}}),
-        sealed: v["sealed"].as_str().unwrap().to_owned(),
-    };
     let mut device = Device::es256();
     device.name = "login.example";
     device.client = |text| text.replace(ORIGIN, "https://login.example");
 
     let v = ask("beginEnrolment", json!({"code": code}));
     device.account = BASE64.decode(v["user_id"].as_str().unwrap()).unwrap();
-    let made = device.enrolled(&asked(&v));
+    let made = device.enrolled(&asked_of_a_key(&v));
     let body = json!({
         "code": code, "sealed": v["sealed"],
         "client_data_json": BASE64.encode(made.client_data_json),
         "attestation_object": BASE64.encode(made.attestation_object),
     });
     let v = ask("enrol", body);
-    let signed = device.signed(&asked(&v));
-    let answer = json!({
-        "sealed": v["sealed"],
-        "credential_id": BASE64.encode(signed.credential_id),
-        "client_data_json": BASE64.encode(signed.client_data_json),
-        "authenticator_data": BASE64.encode(signed.authenticator_data),
-        "signature": BASE64.encode(signed.signature),
-        "user_handle": BASE64.encode(signed.user_handle),
-    });
+    let key = SecurityKey(device);
+    let answer = key.answer(&v);
     ask(
         "confirmEnrolment",
         json!({"code": code, "name": "safe", "answer": answer}),
     );
+    key
 }
 
 /// Writes an operation that is done in the project `web` of the organization `org`, which is there: its

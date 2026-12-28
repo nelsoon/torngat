@@ -325,9 +325,10 @@ checked by `scripts/test-release-workflow.sh`.
 `crates/loadtest` (`torngat-loadtest`, test tooling: in no image and no release) plays many nodes
 against a real `torngatd` controller, over the real control protocol and mTLS, and checks what
 they are sent. Build it with `cargo build --release -p torngat-loadtest`; it needs only the
-controller's addresses, its CA certificate (`identity/ca.pem`) and an administrator's key file
+controller's addresses, its CA certificate (`identity/ca.pem`), an administrator's key file
 (`torngat admin-key new`, its fingerprint given to `init --admin-key` or added with `torngat
-admin-key add`; read from the file, never printed). The controller must allow file keys
+admin-key add`; read from the file, never printed) and, for instances in a customer's project, the key file of a
+[service account](user/service-accounts.md) of theirs. The controller must allow file keys
 (`torngatd init --tpm optional --peer-address <address> --admin-key <fingerprint>`). Run it on machines other than
 the controller's, and raise the open-file limit (`ulimit -n 65536`) on both sides: each fake node holds one connection.
 
@@ -356,7 +357,7 @@ one address that does not lead, every call fails with the redirect.
    token: the API refuses a token for a node name in use until that node is removed, so use a
    fresh `--prefix` or remove those nodes first.
 2. `torngat-loadtest run --prefix ld --count 2500 --dir nodes --control HOST:7443 --api HOST:8443
-   --platform-api HOST:8444 --ca-file ca.pem --key-file admin.pem --project load/p1 --out run.jsonl
+   --platform-api HOST:8444 --ca-file ca.pem --key-file admin.pem --project system/load --out run.jsonl
    --phase-file phase` plays them (`--api` and `--platform-api` may be repeated, as above; they, `--ca-file` and `--key-file` also give each node the role
    `compute` through the API once it registers; without them the nodes have no role, a warning says so,
    and nothing is placed on them), as `torngat_agent::session` does: connect (TLS sessions resumed
@@ -368,7 +369,8 @@ one address that does not lead, every call fails with the redirect.
    counted as `report_instance.refused`), and the agent's own backoff before every connection
    attempt, the first included (the same code and policy: a random wait under a cap of 1 s that
    doubles to 20 s, back to 1 s only after a session that got its set and lasted 2 minutes). Nodes
-   start evenly over `--ramp-secs`.
+   start evenly over `--ramp-secs`. For a customer's project add `--project-key-file app.pem`, as in 3 below:
+   without it the run is refused at its start.
 
    As the agent since #503, a node reads its `Sync` stream beside its reports: a reader takes
    every message as it comes (each set is checked and timed when it arrives) and a worker sends
@@ -390,9 +392,10 @@ one address that does not lead, every call fails with the redirect.
    in flight: the session ends once that pass does, as the agent's). Unlike the agent, a fake node takes its stream from the leader only,
    never from a voter (`platform/settings/nodestreams`).
 3. `torngat-loadtest api --api HOST:8443 --platform-api HOST:8444 --ca-file ca.pem --key-file admin.pem --project
-   load/p1 create --prefix i- --count 25000` creates instances (64 GiB, one vCPU) through the
-   API, 32 at once, and the project `load/p1` and its organization first if there is none;
-   `api ... touch --count 1000` gives 1,000 of them a new generation (vCPUs 1 and 2 in turn).
+   system/load create --prefix i- --count 25000` creates instances (64 GiB, one vCPU) through the operators'
+   API, 32 at once, and the project `system/load` first if there is none. To measure the customers' API, give a
+   customer's project, which is there already, and `--project-key-file app.pem`, the key of a service account with the
+   role `editor` on it: `--project acme/load --project-key-file app.pem`. `api ... touch --count 1000` gives 1,000 of them a new generation (vCPUs 1 and 2 in turn).
 
 A call of the tool to the API that is answered `429` with `Retry-After` (nothing was done) is sent again after that
 time and up to as much again, five times in all at most. The report counts each `429` (`api.<call>.429`) and each time
