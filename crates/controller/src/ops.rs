@@ -76,9 +76,7 @@ fn failure(i: &Instance, op: Option<&Operation>) -> Option<OperationError> {
 pub(crate) fn is_due(i: &Instance, frozen: bool) -> bool {
     let s = &i.status;
     let running = i.spec.power_state == PowerState::Running && !frozen;
-    // The first has no earlier one.
-    let of = i.metadata.generation;
-    let seen = s.node.is_none() || of <= 1 || s.observed_generation >= of;
+    let seen = torngat_seam::is_said_of_now(i);
     let as_wanted = if running {
         s.phase == InstancePhase::Running && s.node.is_some()
     } else {

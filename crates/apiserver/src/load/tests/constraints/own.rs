@@ -332,6 +332,14 @@ async fn a_start_that_is_asked_holds_the_changes_after_it() {
         .patch("instances", "one", json!({"labels": {"a": "b"}}))
         .await;
     assert_eq!(status, 200, "{said}");
+    // It is judged as one that runs, and not written so: the wish is still the platform's to change.
+    let stored = |all: Vec<Vec<u8>>| -> Value { serde_json::from_slice(&all[0]).unwrap() };
+    let (was, now) = (stored(before), stored(e.made().await));
+    assert_eq!(now["metadata"]["labels"], json!({"a": "b"}));
+    assert_eq!(now["spec"], was["spec"]);
+    assert_eq!(now["spec"]["power_state"], "stopped");
+    assert_eq!(now["status"]["start_asked"], true);
+    assert_eq!(now["metadata"]["generation"], was["metadata"]["generation"]);
     e.store.shutdown().await.unwrap();
 }
 

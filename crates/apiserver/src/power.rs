@@ -92,12 +92,15 @@ async fn open(st: &AppState, inst: &Instance, to: PowerState) -> Result<Open, Ap
     }
 }
 
-/// Whether `inst` is `to` already, by what its node says of it.
+/// Whether `inst` is `to` already, by what its node says of it, as a completion judges it (`is_due` of
+/// `crates/controller/src/ops.rs`).
 fn is(inst: &Instance, to: PowerState) -> bool {
     let (on_a_node, phase) = (inst.status.node.is_some(), inst.status.phase);
     match to {
         PowerState::Running => on_a_node && phase == InstancePhase::Running,
-        PowerState::Stopped => !on_a_node || phase == InstancePhase::Stopped,
+        PowerState::Stopped => {
+            !on_a_node || (phase == InstancePhase::Stopped && torngat_seam::is_said_of_now(inst))
+        }
     }
 }
 
@@ -144,7 +147,8 @@ async fn change(
         let uid = uid_now(st, &scope).await?;
         let mut op = new_operation(&scope, uid, id, verb, &target, now);
         let (mut conditions, mut writes) = (vec![as_read], Vec::new());
-        let error = torngat_seam::failure(&old).filter(|_| !is(&old, to));
+        let error = torngat_seam::failure(&old)
+            .filter(|_| !is(&old, to) && torngat_seam::is_said_of_now(&old));
         let wanted = replaced.is_none() && old.spec.power_state == to;
         if wanted && (error.is_some() || is(&old, to)) {
             // Nothing is written of the instance. One that failed is tried again by its node all the same.

@@ -127,6 +127,13 @@ pub fn operation_key(scope: &Scope, id: Uuid) -> Result<Key, KeyError> {
     Key::new("ops", segs)
 }
 
+/// Whether what is said of `i` is of its present generation, or of nothing before it: it is on no node, or
+/// was never changed.
+pub fn is_said_of_now(i: &Instance) -> bool {
+    let of = i.metadata.generation;
+    i.status.node.is_none() || of <= 1 || i.status.observed_generation >= of
+}
+
 /// The error that ends an open operation of `i`, and a start or a stop asked of it now, if its node says
 /// that it failed. The API and the controller both take it from here.
 pub fn failure(i: &Instance) -> Option<OperationError> {

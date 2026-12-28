@@ -288,8 +288,8 @@ torngat instance start vm-1 --project acme/web --wait
   for a machine to run on is still being created: to give up, delete it.
 - A stop can be asked while a start goes on: it takes its place, and the start ends `CANCELLED`.
 - What is so already is done at once: a stop of a stopped instance answers an operation that is `done`. What is wanted
-  already and is not so yet waits as any other, and says the error if it failed: a start of an instance that keeps ending, for
-  example.
+  already and is not so yet waits as any other, and says the error if it failed. So a start of an instance whose guest keeps
+  ending stays open until it runs, fails or is stopped.
 
 ### Deleting an instance
 

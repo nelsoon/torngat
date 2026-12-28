@@ -1427,6 +1427,29 @@ async fn a_start_and_a_stop_are_done_only_once_the_instance_is_so() {
         e.store.shutdown().await.unwrap();
     }
 
+    // What its node said of an earlier generation, of a change before, ends nothing.
+    for (power, method, phase) in [
+        ("running", "start", "failed"),
+        ("stopped", "stop", "failed"),
+        ("stopped", "stop", "stopped"),
+    ] {
+        let e = settled(power).await;
+        for (observed, done) in [(2, false), (3, true)] {
+            edit(&e.store, &instance_segs("vm-1"), "compute", |v| {
+                v["metadata"]["generation"] = json!(3);
+                v["status"]["phase"] = json!(phase);
+                v["status"]["observed_generation"] = json!(observed);
+                let status = v["status"].as_object_mut().unwrap();
+                status.remove("pending_operation");
+            })
+            .await;
+            let (_, op) = asks(&e, method).await;
+            assert_eq!(op["done"], done, "{method} {phase} of {observed}: {op}");
+            assert_eq!(op["error"].is_object(), done && phase == "failed", "{op}");
+        }
+        e.store.shutdown().await.unwrap();
+    }
+
     // On no node nothing of it runs, whatever its phase says.
     let e = settled("stopped").await;
     edit(&e.store, &instance_segs("vm-1"), "compute", |v| {
