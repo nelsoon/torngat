@@ -18,7 +18,7 @@ use crate::auth::exchange::{ARRIVING_IN_ORGANIZATION, MAX_SESSIONS_PER_PERSON};
 use crate::auth::visit::{MAX_VISITS, clear};
 use crate::body_time::{BODY_TIME, SIGN_IN_BODY_TIME};
 
-const VISITS: &str = "/v1/orgs/acme/visits";
+pub(super) const VISITS: &str = "/v1/orgs/acme/visits";
 /// Whose person somebody is there, and their session there.
 const WHO: &str = "/v1/orgs/partner/whoami";
 const HERE: &str = "/v1/orgs/partner/sessions/current";

@@ -234,9 +234,14 @@ fn the_renewable_session_record_known_answer() {
         let cli = Name::new("cli").unwrap();
         StoredSession::make(&renewable(person, 0), cli, now)
     };
+    // What is made is that record, but for its random secret and its end, which counts from the token's issue.
     let (token, made) = make(&person, at(5)).unwrap();
     let value = String::from_utf8(made.encode().unwrap().unwrap()).unwrap();
-    assert_eq!(value.replace(&token.secret_sha256(), SECRET_SHA256), known);
+    let from_issue = known.replace("23T18:00:05Z", "23T18:00:00Z");
+    assert_eq!(
+        value.replace(&token.secret_sha256(), SECRET_SHA256),
+        from_issue
+    );
 
     assert_eq!(
         (read.until(), read.person().unwrap().until),
@@ -257,10 +262,19 @@ fn the_renewable_session_record_known_answer() {
 
     // A token that lasts longer than the session does not make it longer.
     person.until = at(20 * 3600);
+    let end = at(EIGHT_HOURS);
     let (_, made) = make(&person, at(5)).unwrap();
-    assert_eq!((made.until(), made.expire_time()), (whole, whole));
+    assert_eq!((made.until(), made.expire_time()), (end, end));
     let late = make(&ann(Groups::NotStated), at(3600)).unwrap_err();
     assert!(matches!(late, NewSessionError::Ended));
+    // The same token later makes none that ends later, and none once that end has passed.
+    let (_, again) = make(&person, end - a_moment).unwrap();
+    assert_eq!(again.expire_time(), end);
+    let late = make(&person, end).unwrap_err();
+    assert!(matches!(late, NewSessionError::Ended));
+    // By a provider whose clock is ahead it is no longer than it should be.
+    let (_, ahead) = make(&person, at(-50)).unwrap();
+    assert_eq!(ahead.expire_time(), at(EIGHT_HOURS - 50));
 }
 
 /// A renewal moves how long the provider vouches, and takes the groups of the new token. The session's
@@ -326,6 +340,15 @@ fn a_session_is_renewed_by_its_own_person_alone() {
     assert_eq!(of(&person, 0, 4, 10), Err(NotRenewed::Ended));
     assert_eq!(of(&person, -1, 3, 10), Err(NotRenewed::OlderToken));
     assert_eq!(of(&person, 0, 3, 3600), Err(NotRenewed::TokenEnded));
+    // Of a provider whose clock is ahead, near the end.
+    let mut last = person.clone();
+    last.until = at(EIGHT_HOURS + 3600);
+    let whole = EIGHT_HOURS + 5;
+    assert!(of(&last, whole - 1, 3, whole - 10).is_ok());
+    for iat in [whole, whole + 40] {
+        let refused = of(&last, iat, 3, whole - 10);
+        assert_eq!(refused, Err(NotRenewed::Ended), "{iat}");
+    }
 
     let web = decode(STORED).unwrap();
     let visit = visit_at(2, "acme", VISIT).unwrap();

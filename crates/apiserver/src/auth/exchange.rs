@@ -46,9 +46,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use time::OffsetDateTime;
 use torngat_api::Name;
 use torngat_api::session::{CreateSessionRequest, CreateSessionResponse, SessionInfo, WEB_CLIENT};
-use torngat_api::tenancy::{
-    Organization, OrganizationSpec, OrganizationStatus, StateKey, Unreadable,
-};
+use torngat_api::tenancy::{Organization, StateKey, Unreadable};
 use torngat_iam::{
     NewSessionError, NotRenewed, Owner, Person, PersonOwner, SessionCount, SignIn, StoredSession,
     session_count_path, session_path, visit_count_path, visit_path,
@@ -69,7 +67,7 @@ use crate::handlers::{body, now, store_key};
 use crate::load::LOAD_WITHIN;
 use crate::merge::Tagged;
 use crate::shape::Form;
-use crate::tenancy::{Body, find, read_state, state_key};
+use crate::tenancy::{Body, read_state, record_key, state_key};
 use crate::web::session_cookie;
 
 /// Exchanges at once in one organization. They end one after another on its count in any case: a few
@@ -300,21 +298,25 @@ impl At<'_> {
         over.map(|(key, _)| key).take(REMOVED).collect()
     }
 
-    /// Of the person's own sessions, those to remove for one more: those that are over, and the oldest
-    /// others past [`MAX_SESSIONS_PER_PERSON`], of a browser alone when the new one is (`web`). No more
-    /// than that many in all: there never are.
+    /// Of the person's own sessions, those to remove for `new`: those that are over, also by another
+    /// generation of their provider's settings than its own, and of the others those past
+    /// [`MAX_SESSIONS_PER_PERSON`], of a browser alone when it is: first those that let nobody in until
+    /// they are renewed, then the oldest. No more than that many in all: there never are.
     fn no_longer_kept(
         &self,
         own: Rows,
-        web: bool,
+        new: &StoredSession,
         now: OffsetDateTime,
     ) -> Result<(Vec<Key>, Vec<Key>), ApiError> {
+        let (web, generation) = (is_web(new), new.provider_generation());
+        let goes_on = |s: &StoredSession| !s.is_over(now) && s.provider_generation() == generation;
         // `None`, for one that is over, comes first.
         let mut own: Vec<_> = own
             .into_iter()
             .map(|(key, v)| {
-                let going = self.session_at(&key, &v).filter(|s| !s.is_over(now));
-                (going.map(|s| (s.create_time(), is_web(&s))), key)
+                let going = self.session_at(&key, &v).filter(goes_on);
+                let going = going.map(|s| (!s.ended(now), s.create_time(), is_web(&s)));
+                (going, key)
             })
             .collect();
         own.sort();
@@ -322,7 +324,7 @@ impl At<'_> {
         let past = (lasting.len() + 1).saturating_sub(MAX_SESSIONS_PER_PERSON);
         let may_go = lasting
             .into_iter()
-            .filter(|(made, _)| !web || made.is_some_and(|(_, of_web)| of_web));
+            .filter(|(made, _)| !web || made.is_some_and(|(.., of_web)| of_web));
         let oldest: Vec<_> = may_go.map(|(_, key)| key).take(past).collect();
         if oldest.len() < past {
             return Err(ApiError::PersonSessionsFull);
@@ -364,6 +366,27 @@ impl Found {
     pub(super) fn at(&self, key: &Key) -> Option<&Versioned> {
         let (_, v) = self.rests.iter().find(|(k, _)| k == key)?;
         v.as_ref()
+    }
+
+    /// How long the organization `org` with the `uid`, whose record is at `key`, lets a session last, of the
+    /// web interface (`web`) or of a program.
+    pub(super) fn session_length(
+        &self,
+        key: &Key,
+        (org, uid): (&Name, Uuid),
+        web: bool,
+    ) -> Result<time::Duration, ApiError> {
+        let read = self.at(key);
+        let read = read.and_then(|v| serde_json::from_slice::<Organization>(&v.value).ok());
+        let read = read.filter(|o| o.metadata.uid == uid).ok_or_else(|| {
+            tracing::error!(%org, "the record of an organization cannot be read: no session is made there");
+            ApiError::SignInUnreadable
+        })?;
+        let seconds = match web {
+            true => read.spec.web_session(),
+            false => read.spec.cli_session(),
+        };
+        Ok(time::Duration::seconds(seconds.into()))
     }
 
     /// That the organization's state and all that the try rests on are as they were read.
@@ -439,18 +462,18 @@ impl<'a> Stored<'a> {
         Ok((found, own))
     }
 
-    /// What goes for the new session `token`, of a browser if `web`, of a person whose own are `own`.
-    /// `None`: the count says fewer than there are, so they were counted again.
+    /// What goes for the new session, of a person whose own are `own`. `None`: the count says fewer than
+    /// there are, so they were counted again.
     pub(super) async fn room(
         &self,
         found: &Found,
         count: u32,
         own: Rows,
-        (token, web): (&SessionToken, bool),
+        (token, session): (&SessionToken, &StoredSession),
         now: OffsetDateTime,
     ) -> Result<Option<Room>, ApiError> {
         let id = token.id();
-        let (mut ended, oldest) = self.at.no_longer_kept(own, web, now)?;
+        let (mut ended, oldest) = self.at.no_longer_kept(own, session, now)?;
         // Read after the count: a session removed since is not in it or moved the count, and the
         // write then fails. The part is one in 256, by what is random in the new session's name.
         let part = self.at.under(&[&id.id()[..2]])?;
@@ -813,7 +836,9 @@ impl Exchange {
             visits: None,
         };
         let stored = Stored::new(&self.gate.state, at);
-        let rests = vec![by.record.key.clone()];
+        // The organization's record says how long a session lasts.
+        let says_how_long = record_key(&organization(by.org))?;
+        let rests = vec![by.record.key.clone(), says_how_long.clone()];
         let (found, own) = stored.read(rests, vec![at.of_person(&holder)?]).await?;
         if !found.is_of(by.org, by.uid) || !found.has(by.record) {
             // Who the token names, by the records as they are: refused when it is nobody now, or a
@@ -827,10 +852,7 @@ impl Exchange {
         };
 
         let web = client.as_str() == WEB_CLIENT;
-        let Some(lasts) = self.session_length(&by, web).await? else {
-            return Ok(None);
-        };
-
+        let lasts = found.session_length(&says_how_long, (by.org, by.uid), web)?;
         let now = now();
         let from = SignIn {
             person: by.person,
@@ -841,11 +863,13 @@ impl Exchange {
         };
         let made = StoredSession::make(&from, client.clone(), now);
         let (token, session) = made.map_err(|e| match e {
-            // Within the minute that a token is accepted for after its end.
+            // Within the minute that a token is accepted for after its end, or it was issued longer ago than
+            // a session lasts.
             NewSessionError::Ended => ApiError::TokenRefused(Refusal::TokenExpired),
             e => ApiError::Internal(e.to_string()),
         })?;
-        let room = stored.room(&found, count, own, (&token, web), now).await?;
+        let new = (&token, &session);
+        let room = stored.room(&found, count, own, new, now).await?;
         let Some(room) = room else { return Ok(None) };
         let full = room.is_past(MAX_SESSIONS)
             || room.is_past(MAX_SESSIONS - KEPT_FOR_ROLES)
@@ -853,32 +877,8 @@ impl Exchange {
                     Some(has) => !has,
                     None => return Ok(None),
                 };
-        let made = stored
-            .add(&found, room, full, (&token, &session), now)
-            .await?;
+        let made = stored.add(&found, room, full, new, now).await?;
         Ok(made.then_some((token, session)))
-    }
-
-    /// How long the organization lets a session last, of the web interface (`web`) or of a program, as it
-    /// says now. `None`: it is another one, or gone.
-    async fn session_length(
-        &self,
-        by: &SignedInNow<'_>,
-        web: bool,
-    ) -> Result<Option<time::Duration>, ApiError> {
-        let of = organization(by.org);
-        let found = find::<OrganizationSpec, OrganizationStatus>(&self.gate.state, &of).await;
-        let found: Organization = match found {
-            Ok(found) => found,
-            Err(ApiError::NotFound(_)) => return Ok(None),
-            Err(e) => return Err(unread(by.org, e)),
-        };
-        let seconds = match web {
-            true => found.spec.web_session(),
-            false => found.spec.cli_session(),
-        };
-        let lasts = time::Duration::seconds(seconds.into());
-        Ok((found.metadata.uid == by.uid).then_some(lasts))
     }
 
     /// Whether the person has a role on the organization itself, a custom one too: one that reads it,

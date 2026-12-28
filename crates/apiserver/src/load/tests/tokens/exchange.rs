@@ -37,7 +37,7 @@ impl SignedIn {
     }
 
     /// The count says how many there are: how many.
-    async fn exact(&self) -> usize {
+    pub(super) async fn exact(&self) -> usize {
         let rows = self.rows().await.len();
         assert_eq!(self.count().await, Some(rows as u32));
         rows
@@ -173,7 +173,7 @@ async fn a_provider_token_is_exchanged_for_a_session() {
     assert!((590..=600).contains(&left), "{left}");
     let lasts = session.until() - session.token_iat();
     assert_eq!(lasts, time::Duration::seconds(600));
-    let whole = session.expire_time() - session.create_time();
+    let whole = session.expire_time() - session.token_iat();
     assert_eq!(whole, time::Duration::hours(8));
     let left = v["session"]["renewable_for"].as_u64().unwrap();
     assert!((28_790..=28_800).contains(&left), "{left}");
@@ -230,8 +230,9 @@ async fn a_session_makes_no_session() {
     for asked in [
         json!({}),
         json!({"grant": "account_key", "client": "cli"}),
-        json!({"grant": "provider_token", "client": "cli", "home": "acme"}),
-        json!({"grant": "provider_token", "client": "not a name"}),
+        json!({"grant": "account_key", "client": "cli", "secret": SECRET}),
+        json!({"grant": "provider_token", "client": "cli", "secret": SECRET, "home": "acme"}),
+        json!({"grant": "provider_token", "client": "not a name", "secret": SECRET}),
     ] {
         let told = s
             .send(request("POST", SESSIONS, &s.token("ann"), asked))
@@ -239,7 +240,7 @@ async fn a_session_makes_no_session() {
         assert_eq!(told.0, 400, "{}", told.2);
     }
     // Its body is strict as every create's is, and what was sent is not repeated.
-    let known = r#""grant": "provider_token", "client": "cli""#;
+    let known = format!(r#""grant": "provider_token", "client": "cli", "secret": "{SECRET}""#);
     for more in ["uid", "etag", "metadata", "status", "client", "s3cret"] {
         let mut asked = exchange(&s.token("ann"));
         *asked.body_mut() = format!(r#"{{{known}, "{more}": "s3cret"}}"#).into();
@@ -248,6 +249,12 @@ async fn a_session_makes_no_session() {
         assert!(!v.to_string().contains("s3cret"), "{v}");
     }
     assert_eq!(s.exact().await, 1);
+    // What they all have in common is right by itself.
+    let mut asked = exchange(&s.token("ann"));
+    *asked.body_mut() = format!("{{{known}}}").into();
+    let (status, _, v) = s.send(asked).await;
+    assert_eq!(status, 201, "{v}");
+    assert_eq!(s.exact().await, 2);
     s.end().await;
 }
 
@@ -773,17 +780,20 @@ async fn a_session_is_of_the_organization_at_its_commit() {
     let another = Uuid::now_v7();
     let meanwhile = async {
         held.until_entered(1).await;
-        // Its own record too, which says how long a session lasts.
-        let key = crate::tenancy::record_key(&org()).unwrap();
-        let mut record: Value = serde_json::from_slice(&s.e.raw(key.as_str()).await.value).unwrap();
-        record["metadata"]["uid"] = json!(another);
-        s.e.put(key.as_str(), record).await;
+        // By its state alone, which is enough to keep the first try from its commit.
         let state = StateKey {
             uid: another,
             state: Life::Active,
         };
         let key = state_key(&org()).unwrap();
         s.e.put_raw(key.as_str(), state.encode().unwrap()).await;
+        held.go.add_permits(1);
+        held.until_entered(2).await;
+        // Its own record too, which says how long a session lasts.
+        let key = crate::tenancy::record_key(&org()).unwrap();
+        let mut record: Value = serde_json::from_slice(&s.e.raw(key.as_str()).await.value).unwrap();
+        record["metadata"]["uid"] = json!(another);
+        s.e.put(key.as_str(), record).await;
         held.go.add_permits(20);
     };
     let ((status, _, v), ()) = tokio::join!(s.exchange(&ann), meanwhile);

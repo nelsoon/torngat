@@ -7,6 +7,7 @@ use torngat_pki::SessionToken;
 
 use super::exchange::COUNT_KEY;
 use super::session::{key_of, nothing};
+use super::visit::VISITS;
 use super::web::{APP, from};
 use super::*;
 
@@ -126,6 +127,118 @@ async fn a_lapsed_session_waits_for_its_renewal() {
     let there = s.e.store.get(&at(&key_of(&ann))).await.unwrap();
     assert!(there.is_none(), "the next sign-in removes it");
     assert_eq!(s.get(WHOAMI, &other).await.0, 200);
+    s.end().await;
+}
+
+/// Who signs out after their token's end is signed out: the session, which could still be renewed, is
+/// gone. It is taken for nothing else, and only of who has its secret.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lapsed_session_can_be_signed_out() {
+    let s = SignedIn::agreed().await;
+    let nothing = nothing(&s).await;
+    let ann = s.signed("ann").await;
+    s.signed("bob").await;
+    s.passes_for(&ann, 3600).await;
+    let ended = |(status, _, v): Answered| {
+        assert_eq!((status.as_u16(), reason(&v)), (401, &json!(SESSION_ENDED)));
+    };
+    ended(s.get(CURRENT, &ann).await);
+    ended(s.get(WHOAMI, &ann).await);
+    let to = json!({"organization": "partner"});
+    ended(s.send(request("POST", VISITS, &ann, to)).await);
+    let sign_out = async |session: &str| {
+        s.send(request("DELETE", CURRENT, session, json!(null)))
+            .await
+    };
+    let guess = format!("{}.{}", ann.rsplit_once('.').unwrap().0, "5a".repeat(32));
+    let (status, _, v) = sign_out(&guess).await;
+    assert_eq!((status.as_u16(), &v), (401, &nothing));
+    assert_eq!(s.exact().await, 2);
+
+    let (status, _, v) = sign_out(&ann).await;
+    assert_eq!(status, 200, "{v}");
+    let there = s.e.store.get(&at(&key_of(&ann))).await.unwrap();
+    assert!(there.is_none());
+    assert_eq!(s.exact().await, 1);
+    let (status, _, v) = s.renews(&s.refreshed("ann", json!({})), &ann).await;
+    assert_eq!((status.as_u16(), &v), (401, &nothing));
+
+    // One that nothing renews any more has nothing to end.
+    let ann = s.signed("ann").await;
+    s.passes_for(&ann, 8 * 3600).await;
+    ended(sign_out(&ann).await);
+    s.end().await;
+}
+
+/// A session's length counts from the sign-in as its token dates it, so the same token and secret sent
+/// again give none that ends later, and none once that length has passed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_same_token_again_makes_no_longer_session() {
+    let s = SignedIn::new().await;
+    let change = json!({"spec": {"cli_session_seconds": 900}});
+    assert_eq!(s.e.by_key("PATCH", "/v1/orgs/acme", change).await.0, 200);
+    let at = now().unix_timestamp();
+    let token = s.token_with(json!({"iat": at - 600, "exp": at + 1200}));
+    for time in ["first", "again"] {
+        let (status, _, v) = s.exchange(&token).await;
+        assert_eq!(status, 201, "{time}: {v}");
+        assert_eq!(v["session"]["renewable_until"], time_of(at + 300), "{time}");
+        assert_eq!(v["session"]["expire_time"], time_of(at + 300), "{time}");
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+    }
+    let old = s.token_with(json!({"iat": at - 900, "exp": at + 1200}));
+    let (status, _, v) = s.exchange(&old).await;
+    assert_eq!(
+        (status.as_u16(), reason(&v)),
+        (401, &json!("TOKEN_EXPIRED"))
+    );
+    assert_eq!(s.exact().await, 2);
+    s.end().await;
+}
+
+/// A ninth sign-in ends a session that lapsed before one that is in use, also when that one is older; and
+/// with none that lapsed, the oldest.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_ninth_session_ends_a_lapsed_one_first() {
+    let s = SignedIn::new().await;
+    let in_use = s.signed("ann").await;
+    s.passes_for(&in_use, 7200).await;
+    let next = s.refreshed("ann", json!({}));
+    assert_eq!(s.renews(&next, &in_use).await.0, 201);
+    let lapsed = s.signed("ann").await;
+    s.passes_for(&lapsed, 3600).await;
+    for _ in 0..6 {
+        s.signed("ann").await;
+    }
+    assert_eq!(s.exact().await, 8);
+    for (goes, stays) in [(&lapsed, Some(&in_use)), (&in_use, None)] {
+        s.signed("ann").await;
+        assert_eq!(s.exact().await, 8);
+        let there = s.e.store.get(&at(&key_of(goes))).await.unwrap();
+        assert!(there.is_none());
+        if let Some(stays) = stays {
+            assert_eq!(s.get(WHOAMI, stays).await.0, 200);
+        }
+    }
+    s.end().await;
+}
+
+/// After "everybody signs in again" a person's sessions of before, which nothing renews, keep none of
+/// their places: the next sign-in removes them, and those of nobody else.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sessions_of_the_provider_s_former_settings_keep_no_place() {
+    let s = SignedIn::new().await;
+    for _ in 0..8 {
+        s.signed("ann").await;
+    }
+    let bob = s.signed("bob").await;
+    s.change(|r| r["spec"]["max_token_age_seconds"] = json!(3000))
+        .await;
+    tokio::time::sleep(crate::tokens::KEPT).await;
+    let ann = s.signed("ann").await;
+    assert_eq!(s.exact().await, 2);
+    s.stored(&bob).await;
+    assert_eq!(s.get(WHOAMI, &ann).await.0, 200);
     s.end().await;
 }
 
@@ -301,24 +414,72 @@ async fn a_renewal_brings_nothing_old_back() {
     s.end().await;
 }
 
-/// `a_stop_during_an_exchange_wins`, of a renewal: also a sign-out between its read and its write, after
-/// which the session is not there again.
+/// Two renewals of one session at once, with a token each: the newer one's end and groups stay, whichever
+/// is written first. The older one may be refused, while the session goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn of_two_renewals_at_once_the_newer_token_stays() {
+    let mut s = SignedIn::new().await;
+    let at = now().unix_timestamp();
+    let ann = s.exchanged(&s.token_with(json!({"iat": at - 60}))).await;
+    let held = s.held_after_reading();
+    let of = |ago, group| {
+        let claims = json!({"iat": at - ago, "exp": at + 900 - ago, "groups": [group]});
+        s.refreshed("ann", claims)
+    };
+    let (older, newer) = (of(30, "before"), of(0, "after"));
+    let both_read = async {
+        held.until_entered(2).await;
+        held.go.add_permits(20);
+    };
+    let (by_older, by_newer, ()) =
+        tokio::join!(s.renews(&older, &ann), s.renews(&newer, &ann), both_read);
+    assert_eq!(by_newer.0, 201, "{}", by_newer.2);
+    let (status, _, v) = by_older;
+    assert!(
+        status == 201 || status == 400 && v["error"]["status"] == "FAILED_PRECONDITION",
+        "{status} {v}"
+    );
+    let (_, _, shown) = s.get(CURRENT, &ann).await;
+    assert_eq!(shown["expire_time"], time_of(at + 900));
+    let (status, _, who) = s.get(WHOAMI, &ann).await;
+    assert_eq!((status.as_u16(), &who["groups"]), (200, &json!(["after"])));
+    s.end().await;
+}
+
+/// `a_stop_during_an_exchange_wins`, of a renewal: also the organization's end by its state alone, another
+/// setting of the provider, after which the session is over, and a sign-out between its read and its
+/// write, after which the session is not there again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn what_ends_a_session_during_its_renewal_wins() {
-    let mut s = SignedIn::new().await;
-    let ann = s.signed("ann").await;
-    let was = s.stored(&ann).await;
-    let held = s.held_after_reading();
-    let next = s.refreshed("ann", json!({}));
-    let stop = async {
-        held.until_entered(1).await;
-        s.change(|r| r["spec"]["disabled"] = json!(true)).await;
-        held.go.add_permits(2);
-    };
-    let ((status, _, v), ()) = tokio::join!(s.renews(&next, &ann), stop);
-    assert_eq!(status, 401, "{v}");
-    assert_eq!(s.stored(&ann).await, was);
-    s.end().await;
+    for what in ["disabled", "settings", "gone"] {
+        let mut s = SignedIn::new().await;
+        let ann = s.signed("ann").await;
+        let was = s.stored(&ann).await;
+        let held = s.held_after_reading();
+        let next = s.refreshed("ann", json!({}));
+        let stop = async {
+            held.until_entered(1).await;
+            match what {
+                "disabled" => s.change(|r| r["spec"]["disabled"] = json!(true)).await,
+                "settings" => {
+                    // By its record alone, whose keys are known, so that nothing but this refuses the token.
+                    let mut record = s.record(&org(), IDP);
+                    record["metadata"]["generation"] = json!(2);
+                    s.e.put(IDP_KEY, record).await;
+                }
+                _ => s.gone(Vec::new()).await,
+            }
+            // Another setting is found by the try after the one that looks who they are now.
+            held.go.add_permits(3);
+        };
+        let ((status, _, v), ()) = tokio::join!(s.renews(&next, &ann), stop);
+        assert_eq!(status, 401, "{what}: {v}");
+        if what == "settings" {
+            assert_eq!(reason(&v), &json!(SESSION_ENDED));
+        }
+        assert_eq!(s.stored(&ann).await, was, "{what}");
+        s.end().await;
+    }
 
     let mut s = SignedIn::new().await;
     let ann = s.signed("ann").await;

@@ -452,6 +452,8 @@ async fn a_web_token_is_refused_for_the_cli() {
         let (status, _, v) = s.send(asked).await;
         assert_eq!(status, 400, "{v}");
         assert_eq!(v["error"]["status"], "FAILED_PRECONDITION");
+        let said = v["error"]["message"].as_str().unwrap();
+        assert!(said.contains("another kind of client"), "{said}");
     }
     assert!(s.e.store.get(&at(COUNT_KEY)).await.unwrap().is_none());
     assert_eq!(s.exchange(&s.token("ann")).await.0, 201);

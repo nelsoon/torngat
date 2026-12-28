@@ -320,8 +320,10 @@ impl StoredSession {
     /// A new session of a person whose provider vouched for them, and its token. It ends when what they
     /// signed in with does ([`Person::until`]), or after [`SignIn::lasts`] and at most
     /// [`MAX_SESSION_LIFE`] from the token's issue; nothing moves that end. None is made for who
-    /// signed in with what has ended. One that is [`SignIn::renewable`] ends after `lasts` too, and
-    /// lets nobody in after the token's end until it is renewed.
+    /// signed in with what has ended. One that is [`SignIn::renewable`] ends `lasts` after the token's
+    /// issue (after `now`, if the provider's clock is ahead), so that the same token makes none that ends
+    /// later, and none at all once that has passed; and it lets nobody in after the token's end until it is
+    /// renewed.
     pub fn make(
         from: &SignIn<'_>,
         client: Name,
@@ -333,8 +335,15 @@ impl StoredSession {
         }
         let expire_time = from.lasts.map_or(person.until, |lasts| {
             let latest = from.token_iat.saturating_add(MAX_SESSION_LIFE);
-            now.saturating_add(lasts).min(latest)
+            let since = match from.renewable {
+                true => from.token_iat.min(now),
+                false => now,
+            };
+            since.saturating_add(lasts).min(latest)
         });
+        if now >= expire_time {
+            return Err(NewSessionError::Ended);
+        }
         let holder = Holder::person(person.provider_uid, person.subject.as_str());
         let token = SessionToken::generate(holder)?;
         let (at, owner) = match &person.owner {
@@ -378,7 +387,11 @@ impl StoredSession {
         if user.provider_uid != person.provider_uid || user.subject != person.subject.as_str() {
             return Err(NotRenewed::AnotherPerson);
         }
-        if self.is_over(now) || user.provider_generation != from.provider_generation {
+        // A token dated past the session's end, by a provider whose clock is ahead, is no more of it.
+        if self.is_over(now)
+            || from.token_iat >= record.expire_time
+            || user.provider_generation != from.provider_generation
+        {
             return Err(NotRenewed::Ended);
         }
         if now >= person.until {

@@ -21,14 +21,11 @@
 
 use axum::extract::Extension;
 use torngat_api::session::CreateVisitRequest;
-use torngat_api::tenancy::{Organization, State as Life};
+use torngat_api::tenancy::State as Life;
 use torngat_iam::{NewSessionError, StoredSession};
 use torngat_pki::VisitToken;
-use torngat_store::Key;
 
-use super::exchange::{
-    At, Found, MADE_WITHIN, NewSession, Stored, TRIES, Taken, organization, told_once,
-};
+use super::exchange::{At, MADE_WITHIN, NewSession, Stored, TRIES, Taken, organization, told_once};
 use super::proof::Again;
 use super::session::{Open, is_web};
 use super::*;
@@ -182,7 +179,7 @@ impl Visit {
             return Ok(None);
         };
 
-        let lasts = says_how_long.map(|key| web_session(&found, &key, to));
+        let lasts = says_how_long.map(|key| found.session_length(&key, (to, there.uid), web));
         let lasts = lasts.transpose()?;
         let now = now();
         let made = open.stored.visit(&open.id, there.uid, lasts, now);
@@ -191,12 +188,11 @@ impl Visit {
             NewSessionError::NoVisitor => self.refused(to),
             e => ApiError::Internal(e.to_string()),
         })?;
-        let room = stored.room(&found, count, own, (&token, web), now).await?;
+        let new = (&token, &visit);
+        let room = stored.room(&found, count, own, new, now).await?;
         let Some(room) = room else { return Ok(None) };
         let full = room.is_past(MAX_VISITS);
-        let made = stored
-            .add(&found, room, full, (&token, &visit), now)
-            .await?;
+        let made = stored.add(&found, room, full, new, now).await?;
         let home = self.org.clone();
         Ok(made.then(|| {
             (
@@ -228,17 +224,6 @@ impl Visit {
             "a session at another organization was refused");
         ApiError::NoVisit
     }
-}
-
-/// How long the organization `org`, whose record is at `key`, lets a session in a browser last.
-fn web_session(found: &Found, key: &Key, org: &Name) -> Result<time::Duration, ApiError> {
-    let read = found.at(key);
-    let read = read.and_then(|v| serde_json::from_slice::<Organization>(&v.value).ok());
-    let read = read.ok_or_else(|| {
-        tracing::error!(%org, "the record of an organization cannot be read: nobody visits it");
-        ApiError::SignInUnreadable
-    })?;
-    Ok(time::Duration::seconds(read.spec.web_session().into()))
 }
 
 /// Removes the visits of the people of each of the two organizations at the other that were made before

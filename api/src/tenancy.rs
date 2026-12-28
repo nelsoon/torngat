@@ -107,8 +107,9 @@ pub struct OrganizationSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub web_session_seconds: Option<u32>,
     /// How long a session of the command line, or of any other program that a person signs in with, can
-    /// be renewed from its sign-in, in seconds: 900 (15 minutes) to 86400 (24 hours), 28800 (8 hours)
-    /// when there is none. Then they sign in again. A change is for the sign-ins after it.
+    /// be renewed from its sign-in, as the provider's token dates it, in seconds: 900 (15 minutes) to
+    /// 86400 (24 hours), 28800 (8 hours) when there is none. Then they sign in again. A change is for the
+    /// sign-ins after it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cli_session_seconds: Option<u32>,
 }

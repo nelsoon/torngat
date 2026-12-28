@@ -574,6 +574,11 @@ fn is_visit(route: &routes::Route) -> bool {
     route.access == Access::Session && route.verb == routes::Verb::Post
 }
 
+/// Whether `route` ends the caller's own session, and does nothing else.
+fn is_sign_out(route: &routes::Route) -> bool {
+    route.access == Access::Session && route.verb == routes::Verb::Delete
+}
+
 /// Whether a guest may call `route`, which asks no permission, as whoever belongs there may: about their
 /// own session, and who they are. Everything else that is for whoever belongs there is not for them.
 fn is_for_guests(route: &routes::Route) -> bool {
@@ -681,6 +686,7 @@ fn credential(gate: &Gate, admitted: &Admitted<'_>, req: &mut Request) -> Creden
     let access = admitted.route.map(|r| r.access);
     let exchange = access == Some(Access::Exchange);
     let of_sessions = exchange || access == Some(Access::Session);
+    let signs_out = admitted.route.is_some_and(is_sign_out);
     if let (Some(tokens), true) = (&gate.tokens, network || browsers)
         && admitted.route.is_some_and(takes_people)
         && let Some(org) = organization_in(req.uri().path())
@@ -708,7 +714,8 @@ fn credential(gate: &Gate, admitted: &Admitted<'_>, req: &mut Request) -> Creden
                 return Credential::Token(by.presented(token, org));
             }
             (None, Some(token)) if network && here => {
-                return Credential::Session(session::Sent::new(token.session(), false, org, by));
+                let sent = session::Sent::new(token.session(), false, signs_out, org, by);
+                return Credential::Session(sent);
             }
             (None, None)
                 if browsers
@@ -722,7 +729,10 @@ fn credential(gate: &Gate, admitted: &Admitted<'_>, req: &mut Request) -> Creden
                     return match web.is_application(req.headers()) {
                         false => Credential::OtherOrigin,
                         true if !here => Credential::NotHere,
-                        true => Credential::Session(session::Sent::new(session, true, org, by)),
+                        true => {
+                            let sent = session::Sent::new(session, true, signs_out, org, by);
+                            Credential::Session(sent)
+                        }
                     };
                 }
             }

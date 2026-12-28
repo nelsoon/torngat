@@ -4575,7 +4575,7 @@
       "OrganizationSpec": {
         "properties": {
           "cli_session_seconds": {
-            "description": "How long a session of the command line, or of any other program that a person signs in with, can be renewed from its sign-in, in seconds: 900 (15 minutes) to 86400 (24 hours), 28800 (8 hours) when there is none. Then they sign in again. A change is for the sign-ins after it.",
+            "description": "How long a session of the command line, or of any other program that a person signs in with, can be renewed from its sign-in, as the provider's token dates it, in seconds: 900 (15 minutes) to 86400 (24 hours), 28800 (8 hours) when there is none. Then they sign in again. A change is for the sign-ins after it.",
             "format": "uint32",
             "maximum": 4294967295,
             "minimum": 0,
@@ -4613,7 +4613,7 @@
         "additionalProperties": false,
         "properties": {
           "cli_session_seconds": {
-            "description": "How long a session of the command line, or of any other program that a person signs in with, can be renewed from its sign-in, in seconds: 900 (15 minutes) to 86400 (24 hours), 28800 (8 hours) when there is none. Then they sign in again. A change is for the sign-ins after it.",
+            "description": "How long a session of the command line, or of any other program that a person signs in with, can be renewed from its sign-in, as the provider's token dates it, in seconds: 900 (15 minutes) to 86400 (24 hours), 28800 (8 hours) when there is none. Then they sign in again. A change is for the sign-ins after it.",
             "format": "uint32",
             "maximum": 4294967295,
             "minimum": 0,
@@ -5808,7 +5808,7 @@
         "type": "object"
       },
       "SessionInfo": {
-        "description": "A session as the API shows it. One of the web interface lasts as long as its organization says (`web_session_seconds`), and at most a day from the issue of the token it was made from. Any other is taken until the provider's token ends, and can be renewed for as long as the organization says (`cli_session_seconds`). A visit never lasts longer than the session that it was made with did then.",
+        "description": "A session as the API shows it. One of the web interface lasts as long as its organization says (`web_session_seconds`), and at most a day from the issue of the token it was made from. Any other is taken until the provider's token ends, and can be renewed for as long as the organization says (`cli_session_seconds`) from the sign-in, as the provider's token dates it. A visit never lasts longer than the session that it was made with did then.",
         "properties": {
           "client": {
             "$ref": "#/components/schemas/Name"
