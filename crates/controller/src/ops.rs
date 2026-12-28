@@ -21,8 +21,10 @@ use serde::Deserialize;
 use time::OffsetDateTime;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
+use torngat_api::ObjectMeta;
 use torngat_api::compute::{Instance, InstancePhase, PowerState};
 use torngat_api::operation::{Operation, OperationError, OperationVerb};
+use torngat_api::storage::Volume;
 use torngat_seam::allocations::as_read;
 use torngat_store::{
     Condition, Key, Kv, LeadToken, MAX_LIST, MAX_OPERATIONS, Operation as Write, StoreError,
@@ -73,55 +75,65 @@ pub(crate) fn is_pending(i: &Instance) -> bool {
     i.metadata.delete_time.is_none() && i.status.pending_operation.is_some()
 }
 
-/// The resource path that an instance's operations name.
-fn target(inst: &Instance) -> String {
-    format!(
-        "{}/instances/{}",
-        inst.metadata.scope.segments().join("/"),
-        inst.metadata.name
-    )
+/// An instance or a volume, as its operations name it: its metadata, and its kind in its path.
+#[derive(Clone, Copy)]
+pub(crate) struct Of<'a>(&'a ObjectMeta, &'static str);
+
+impl<'a> Of<'a> {
+    pub(crate) fn instance(i: &'a Instance) -> Self {
+        Self(&i.metadata, "instances")
+    }
+
+    pub(crate) fn volume(v: &'a Volume) -> Self {
+        Self(&v.metadata, "volumes")
+    }
+
+    fn target(self) -> String {
+        let Self(of, kind) = self;
+        format!("{}/{kind}/{}", of.scope.segments().join("/"), of.name)
+    }
 }
 
 /// Tries of [`complete`] while other writers keep changing the operation; the next pass tries
 /// again.
 const TRIES: usize = 8;
 
-/// The operation `id` of `inst`, ended now with `error`: the `stored` one, its other fields kept.
-/// One that is lost (not stored, or not to be read) is made again, of what `inst` waits for now; its
+/// The operation `id` of `of`, ended now with `error`: the `stored` one, its other fields kept.
+/// One that is lost (not stored, or not to be read) is made again, of what `of` waits for now; its
 /// project's uid is not known here, so its owner does not find it.
 fn ended(
     stored: Option<Operation>,
-    inst: &Instance,
+    of: Of<'_>,
     id: Uuid,
     error: Option<OperationError>,
 ) -> Operation {
     let now = OffsetDateTime::now_utc();
     let lost = || {
         tracing::warn!(operation = %id, "an operation's record is lost: made again, without its project");
-        let verb = match inst.metadata.delete_time {
+        let verb = match of.0.delete_time {
             Some(_) => OperationVerb::Delete,
             None => OperationVerb::Create,
         };
-        Operation::of_unknown_project(&inst.metadata.scope, id, verb, target(inst), now)
+        Operation::of_unknown_project(&of.0.scope, id, verb, of.target(), now)
     };
     stored.unwrap_or_else(lost).ended(error, now)
 }
 
-/// What ends the operation `id` of `inst`'s delete: its record done, on the condition that it is as
+/// What ends the operation `id` of `of`'s delete: its record done, on the condition that it is as
 /// read; nothing if it is done already. One that does not decode is made again, as one that is
-/// missing: it must not keep its instance from being removed.
+/// missing: it must not keep what is deleted from being removed.
 pub(crate) async fn finish(
     kv: &impl Kv,
-    inst: &Instance,
+    of: Of<'_>,
     id: Uuid,
 ) -> Result<Option<(Condition, Write)>, ScheduleError> {
-    let key = keys::operation(&inst.metadata.scope, id)?;
+    let key = keys::operation(&of.0.scope, id)?;
     let read = kv.get(&key).await?;
     let stored = read.as_ref().and_then(decoded);
     if stored.as_ref().is_some_and(|op| op.done) {
         return Ok(None);
     }
-    let value = serde_json::to_vec(&ended(stored, inst, id, None))?;
+    let value = serde_json::to_vec(&ended(stored, of, id, None))?;
     let as_read = as_read(&key, read.as_ref());
     Ok(Some((as_read, Write::Put { key, value })))
 }
@@ -226,6 +238,7 @@ async fn complete(
         return Ok(false);
     };
     let error = failure(inst);
+    let of = Of::instance(inst);
     let op_key = keys::operation(&inst.metadata.scope, id)?;
     let mut cleared = inst.clone();
     cleared.status.pending_operation = None;
@@ -246,7 +259,7 @@ async fn complete(
         if !stored.as_ref().is_some_and(|op| op.done) {
             writes.push(Write::Put {
                 key: op_key.clone(),
-                value: serde_json::to_vec(&ended(stored, inst, id, error.clone()))?,
+                value: serde_json::to_vec(&ended(stored, of, id, error.clone()))?,
             });
         }
         let at = Condition::Revision {

@@ -568,6 +568,7 @@ fn named(kind: &str) -> Vec<(&'static str, Named)> {
             ("status.fill.volume", ByTheServer),
             ("status.owner.image", ByTheServer),
             ("status.owner.instance", ByTheServer),
+            ("status.pending_operation", ByTheServer),
             ("status.pool.name", ByTheServer),
             ("status.pool.uid", ByTheServer),
         ],

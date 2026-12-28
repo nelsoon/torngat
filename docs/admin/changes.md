@@ -50,6 +50,20 @@ node; without them no update can be made.
   ([how](cli.md#operations)). `torngat instance delete` prints the command that waits.
 - Update `torngat` with the controllers: the command that an earlier one prints to follow a delete asks the old address.
 
+## The delete of a volume answers an operation (breaking)
+
+- `DELETE .../volumes/{volume}` answers an operation, as that of an instance does, and no longer `{}`. It is done once the
+  volume is gone: its node freed the storage, and its key is destroyed. A volume that was never used is gone at once.
+- Sent again while the volume is being deleted, it answers the same operation, whatever `etag` it has. It was refused before
+  when the etag was old.
+- A volume shows the operation of its delete as `status.pending_operation`.
+- `torngat volume delete` prints what happened and the command that waits, and with `-o json` the operation.
+- Update all controllers together. One of the version before does not know the field. A volume that it writes meanwhile loses its
+  operation, which then stays open: send the delete again to get one that ends. A volume that it removes leaves its operation
+  open too, for good: a `404` on the volume then means that it is gone.
+- If the record of the operation is lost while the volume is still there, a delete sent again answers `500` and says so. The
+  delete goes on: read the volume until it is `404`. The same holds for an instance; it was `404` before.
+
 ## A page of a list ends at 4 MiB
 
 A list of the API, the customers' and the operators', ends a page before its objects come to more than 4 MiB of JSON. A page

@@ -820,8 +820,8 @@ async fn a_project_made_again_finds_nothing_of_the_old_one() {
     e.empty().await;
     let mut operations = e.stored().await;
     operations.retain(|(k, ..)| k.starts_with("ops/operations/"));
-    // Of the create, cancelled, and of the delete.
-    assert_eq!(operations.len(), 2, "{operations:?}");
+    // Of the instance's create, cancelled, and of its delete and the volume's.
+    assert_eq!(operations.len(), 3, "{operations:?}");
     assert!(
         operations
             .iter()

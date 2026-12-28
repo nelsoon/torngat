@@ -641,6 +641,10 @@ pub struct VolumeStatus {
     pub filled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+    /// The operation of its delete (`metadata.delete_time`), done when it is removed. None where the
+    /// platform deletes it by itself, until a delete is asked for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_operation: Option<Uuid>,
 }
 
 #[cfg(test)]

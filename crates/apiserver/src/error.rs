@@ -358,6 +358,12 @@ pub enum ApiError {
     /// and each request removes a part. It was not made, `503` with `Retry-After`.
     #[error("what the deleted {0} left is still being removed: retry")]
     NotCleared(String),
+    /// What this path names is being deleted, and the record of its delete's operation is not there: not
+    /// a `404`, which would say that the deleted thing is gone.
+    #[error(
+        "{0} is still being deleted, but the record of its operation is lost: read it until it is gone"
+    )]
+    OperationLost(String),
     /// Details are logged, never returned to the client.
     #[error("internal error")]
     Internal(String),
@@ -481,6 +487,7 @@ kinds! {
     DenyRulesUnreadable: SERVICE_UNAVAILABLE Unavailable true,
     ConditionUnanswered: SERVICE_UNAVAILABLE Unavailable true,
     NotCleared: SERVICE_UNAVAILABLE Unavailable true,
+    OperationLost: INTERNAL_SERVER_ERROR Internal false,
     Internal: INTERNAL_SERVER_ERROR Internal false,
 }
 
@@ -1063,6 +1070,10 @@ mod tests {
                 r#"{"error":{"code":503,"message":"what the deleted project left is still being removed: retry","status":"UNAVAILABLE"}}"#,
             ),
             (
+                ApiError::OperationLost(s("orgs/acme/projects/web/volumes/data")),
+                r#"{"error":{"code":500,"message":"orgs/acme/projects/web/volumes/data is still being deleted, but the record of its operation is lost: read it until it is gone","status":"INTERNAL"}}"#,
+            ),
+            (
                 ApiError::Internal(s("not said")),
                 r#"{"error":{"code":500,"message":"internal error","status":"INTERNAL"}}"#,
             ),
@@ -1171,7 +1182,7 @@ mod tests {
                 "NotCleared",
             ]
         );
-        assert_eq!(ApiError::kinds().len(), 58);
+        assert_eq!(ApiError::kinds().len(), 59);
     }
 
     /// What an open console waits for: a store that does not answer, in each form that a check of a

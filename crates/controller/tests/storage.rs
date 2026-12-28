@@ -9,6 +9,7 @@ use serde::Serialize;
 use serde_json::json;
 use tonic::Code;
 use tonic::transport::Channel;
+use torngat_api::operation::{Operation, OperationVerb};
 use torngat_api::storage::{StoragePool, Volume, VolumeOwner, VolumePhase};
 use torngat_api::{Name, Scope};
 use torngat_controller::storage::{PlaceError, place_volume};
@@ -3260,6 +3261,81 @@ async fn placement_growth_and_deletion_write_in_their_order() {
         let gone = format!("{} gone", keys::volume(&scope(), &n("d")).unwrap().as_str());
         let order = ["reserved None", "key destroyed", &gone];
         assert_eq!(writes(&mut w, uid), order, "reserved before: {held}");
+    }
+    e.store.shutdown().await.unwrap();
+}
+
+/// The operation of a volume's delete is done in the write that removes the volume, after its space was
+/// given back and its key destroyed, and is open as long as the volume is there. A record of it that is
+/// lost or does not decode is made again and holds up nothing; one that is done stays as it is; a
+/// volume that names none goes without.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_volume_s_removal_ends_its_delete_s_operation() {
+    let e = env_with(Vec::new(), false, false).await;
+    let mut n1 = node(&e, "n1", "active").await;
+    let p = made_pool(&e, "p1", 4).await;
+    for stored in ["open", "missing", "corrupt", "done", "no link"] {
+        let v = volume(&e, &scope(), "d", &p).await;
+        let uid = v.metadata.uid;
+        let (id, project) = (Uuid::now_v7(), Uuid::now_v7());
+        let at = keys::operation(&scope(), id).unwrap();
+        let target = "orgs/acme/projects/web/volumes/d".to_owned();
+        let start = time::OffsetDateTime::UNIX_EPOCH;
+        let verb = OperationVerb::Delete;
+        let mut op = Operation::in_project(&scope(), project, id, verb, target.clone(), start);
+        if stored == "done" {
+            op = op.ended(None, start);
+        }
+        match stored {
+            "missing" => {}
+            "corrupt" => put(&e.store, at.clone(), &json!({"id": 7})).await,
+            _ => put(&e.store, at.clone(), &op).await,
+        }
+        change_volume(&e, "d", |v| {
+            v.status.phase = VolumePhase::Deleting;
+            v.metadata.delete_time = now();
+            v.status.pending_operation = (stored != "no link").then_some(id);
+        })
+        .await;
+        let before = e.store.get(&at).await.unwrap();
+        let mut report = async |deleted: bool| {
+            let report = VolumeReport {
+                org: "acme".into(),
+                project: "web".into(),
+                name: "d".into(),
+                uid: uid.to_string(),
+                deleted,
+                ..Default::default()
+            };
+            n1.report_volume(report).await
+        };
+        // Its blocks are still there.
+        report(false).await.unwrap();
+        // Its key may not be destroyed: a volume of the platform has the same uid.
+        let real = Name::new("real").unwrap();
+        let mut of_platform = v.clone();
+        of_platform.metadata.name = real.clone();
+        save(&e, &Scope::Platform, &of_platform).await;
+        report(true).await.unwrap_err();
+        assert!(volume_now(&e, "d").await.is_some(), "{stored}");
+        assert_eq!(e.store.get(&at).await.unwrap(), before, "{stored}");
+        let real = keys::volume(&Scope::Platform, &real).unwrap();
+        e.store.delete(real, Precondition::None).await.unwrap();
+
+        let writes = e.store.op_counts().1;
+        report(true).await.unwrap();
+        // The pool, the key's tombstone, the volume with its operation.
+        assert_eq!(e.store.op_counts().1 - writes, 3, "{stored}");
+        assert!(volume_now(&e, "d").await.is_none(), "{stored}");
+        if ["done", "no link"].contains(&stored) {
+            assert_eq!(e.store.get(&at).await.unwrap(), before, "{stored}");
+            continue;
+        }
+        let done: Operation = read(&e, at).await.unwrap();
+        assert!(done.done && done.error.is_none() && done.end_time.is_some());
+        assert_eq!((done.id, done.verb, done.target), (id, Some(verb), target));
+        // One made again does not say whose it is: the log has a warning.
+        assert_eq!(done.project_uid, (stored == "open").then_some(project));
     }
     e.store.shutdown().await.unwrap();
 }

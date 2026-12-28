@@ -4111,6 +4111,167 @@ async fn a_deleted_volume_is_not_made_again_by_its_request() {
     e.store.shutdown().await.unwrap();
 }
 
+/// The delete of a volume answers its operation, recorded in the one write that removes the volume, or
+/// marks it where it has a pool. Sent again it answers the same one, whatever etag it has, and writes
+/// nothing. One that was marked without an operation gets one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_volume_s_delete_answers_its_operation() {
+    let e = storage_env().await;
+    let one = format!("{VOLUMES}/v1");
+    let segs = ["orgs", "acme", "projects", "web", "volumes", "v1"];
+    let make = async || {
+        let b = json!({"spec": {"volume_type": "fast", "size_gib": 1}});
+        let uri = format!("{VOLUMES}?volume_id=v1");
+        let (s, v) = call(&e.app, "POST", &uri, Some(b), true).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        let etag = v["metadata"]["etag"].as_str().unwrap();
+        etag.replace('"', "%22")
+    };
+    // Its answer, and how many writes it made.
+    let delete = async |uri: &str| {
+        let writes = e.store.op_counts().1;
+        let (s, op) = call(&e.app, "DELETE", uri, None, true).await;
+        (s, op, e.store.op_counts().1 - writes)
+    };
+    let followed = async |op: &Value| {
+        let uri = format!("/v1/{}", op["name"].as_str().unwrap());
+        assert_eq!(e_get(&e, &uri).await, (StatusCode::OK, op.clone()));
+        assert_eq!(op["verb"], "delete");
+        assert_eq!(op["target"], "orgs/acme/projects/web/volumes/v1");
+        assert!(op["project_uid"].is_string(), "{op}");
+    };
+
+    // It holds nothing yet: gone at once.
+    make().await;
+    let (s, op, writes) = delete(&one).await;
+    assert_eq!((s, writes), (StatusCode::OK, 1), "{op}");
+    assert_eq!(op["done"], true, "{op}");
+    followed(&op).await;
+    assert_eq!(e_get(&e, &one).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(delete(&one).await.0, StatusCode::NOT_FOUND);
+
+    let first = make().await;
+    let place = |v: &mut Value| {
+        v["status"]["phase"] = json!("ready");
+        v["status"]["pool"] = json!({"name": "n1-data", "uid": uuid::Uuid::now_v7()});
+        v["spec"]["delete_protection"] = json!(true);
+    };
+    edit(&e.store, &segs, "storage", place).await;
+    let ops = stored_ops(&e.store).await;
+    let old = format!("{one}?etag={first}");
+    // Refused: no mark, and no operation.
+    assert_eq!(delete(&one).await.0, StatusCode::BAD_REQUEST);
+    let free = |v: &mut Value| v["spec"]["delete_protection"] = json!(false);
+    edit(&e.store, &segs, "storage", free).await;
+    let (s, _, writes) = delete(&old).await;
+    assert_eq!((s, writes), (StatusCode::CONFLICT, 0));
+    assert_eq!(stored_ops(&e.store).await, ops);
+
+    let (s, op, writes) = delete(&one).await;
+    assert_eq!((s, writes), (StatusCode::OK, 1), "{op}");
+    assert_eq!(op["done"], false, "{op}");
+    assert_eq!(op["message"], "waiting for its storage to be freed");
+    followed(&op).await;
+    let (_, v) = e_get(&e, &one).await;
+    assert_eq!(v["status"]["phase"], "deleting");
+    assert_eq!(v["status"]["pending_operation"], op["id"]);
+    for uri in [&one, &old] {
+        assert_eq!(delete(uri).await, (StatusCode::OK, op.clone(), 0), "{uri}");
+    }
+
+    // As the platform marks a boot disk by itself. That one was not to be deleted by a client.
+    let by_itself = |v: &mut Value| {
+        v["status"]
+            .as_object_mut()
+            .unwrap()
+            .remove("pending_operation");
+        v["spec"]["delete_protection"] = json!(true);
+    };
+    edit(&e.store, &segs, "storage", by_itself).await;
+    let (s, made, writes) = delete(&old).await;
+    assert_eq!((s, writes), (StatusCode::OK, 1), "{made}");
+    assert_ne!(made["id"], op["id"]);
+    followed(&made).await;
+    let (_, now) = e_get(&e, &one).await;
+    assert_eq!(now["metadata"]["delete_time"], v["metadata"]["delete_time"]);
+    assert_eq!(now["status"]["pending_operation"], made["id"]);
+    assert_eq!(delete(&one).await, (StatusCode::OK, made, 0));
+
+    // One that is marked and has neither a pool nor an operation is not expected: nothing goes on, so
+    // this delete removes it, and is refused what any other is.
+    let no_pool = |v: &mut Value| {
+        by_itself(v);
+        v["status"].as_object_mut().unwrap().remove("pool");
+    };
+    edit(&e.store, &segs, "storage", no_pool).await;
+    let (s, said, writes) = delete(&old).await;
+    assert_eq!((s, writes), (StatusCode::CONFLICT, 0), "{said}");
+    let (s, said, writes) = delete(&one).await;
+    assert_eq!((s, writes), (StatusCode::BAD_REQUEST, 0), "{said}");
+    let attached = |v: &mut Value| {
+        free(v);
+        v["status"]["attached_to"] = json!(uuid::Uuid::now_v7());
+    };
+    edit(&e.store, &segs, "storage", attached).await;
+    let (s, said, writes) = delete(&one).await;
+    assert_eq!((s, writes), (StatusCode::BAD_REQUEST, 0), "{said}");
+    let detached = |v: &mut Value| {
+        v["status"].as_object_mut().unwrap().remove("attached_to");
+    };
+    edit(&e.store, &segs, "storage", detached).await;
+    let (s, op, writes) = delete(&one).await;
+    assert_eq!((s, writes, &op["done"]), (StatusCode::OK, 1, &json!(true)));
+    assert_eq!(e_get(&e, &one).await.0, StatusCode::NOT_FOUND);
+
+    // An image's is the image's to delete, marked or not.
+    make().await;
+    edit(&e.store, &segs, "storage", place).await;
+    edit(&e.store, &segs, "storage", free).await;
+    assert_eq!(delete(&one).await.0, StatusCode::OK);
+    let of_image = |v: &mut Value| {
+        by_itself(v);
+        v["status"]["owner"] = json!({"image": uuid::Uuid::now_v7()});
+    };
+    edit(&e.store, &segs, "storage", of_image).await;
+    let (s, said, writes) = delete(&one).await;
+    assert_eq!((s, writes), (StatusCode::BAD_REQUEST, 0), "{said}");
+    e.store.shutdown().await.unwrap();
+}
+
+/// A delete sent again whose operation's record is lost is no `404`, which would say that the instance or
+/// the volume is gone: it says that the delete goes on. Nothing is written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_delete_whose_operation_is_lost_does_not_say_gone() {
+    let e = storage_env().await;
+    let volume = format!("{VOLUMES}/v1");
+    let b = json!({"spec": {"volume_type": "fast", "size_gib": 1}});
+    let uri = format!("{VOLUMES}?volume_id=v1");
+    let (s, v) = call(&e.app, "POST", &uri, Some(b), true).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let segs = ["orgs", "acme", "projects", "web", "volumes", "v1"];
+    let place = |v: &mut Value| {
+        v["status"]["pool"] = json!({"name": "n1-data", "uid": uuid::Uuid::now_v7()});
+    };
+    edit(&e.store, &segs, "storage", place).await;
+    created(&e, true).await;
+    for uri in [volume, format!("{BASE}/vm-1")] {
+        let (s, op) = call(&e.app, "DELETE", &uri, None, true).await;
+        assert_eq!((s, &op["done"]), (StatusCode::OK, &json!(false)), "{op}");
+        let key = op_key(op["id"].as_str().unwrap());
+        let none = torngat_store::Precondition::None;
+        e.store.delete(key, none).await.unwrap();
+        let writes = e.store.op_counts().1;
+        let (s, said) = call(&e.app, "DELETE", &uri, None, true).await;
+        assert_eq!(s, StatusCode::INTERNAL_SERVER_ERROR, "{said}");
+        let text = said["error"]["message"].as_str().unwrap();
+        let target = op["target"].as_str().unwrap();
+        assert!(text.starts_with(&format!("{target} is still being deleted")));
+        assert_eq!(e.store.op_counts().1, writes);
+        assert_eq!(e_get(&e, &uri).await.0, StatusCode::OK);
+    }
+    e.store.shutdown().await.unwrap();
+}
+
 /// An attempt that finds the volume its request recorded when it comes to undo the one it saw
 /// keeps it and answers it: the client deleted the volume this attempt created, the request's
 /// volume was made again and recorded (by an earlier version: a retry answers `404` now, Q664 a),

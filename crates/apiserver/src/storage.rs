@@ -7,11 +7,12 @@ use axum::extract::rejection::JsonRejection;
 use axum::extract::{Extension, Path, State};
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
+use torngat_api::operation::{Operation, OperationVerb};
 use torngat_api::storage::{StorageError, Volume, VolumePhase, VolumeSpec};
-use torngat_api::view::{Empty, VolumeView};
-use torngat_api::{Name, Object, Scope};
+use torngat_api::view::VolumeView;
+use torngat_api::{Etag, Name, Object, Scope};
 use torngat_seam::NewUid;
-use torngat_store::{Condition, Key, Precondition, StoreError};
+use torngat_store::{Condition, Key, Operation as Write, Precondition, StoreError};
 use uuid::Uuid;
 
 use crate::answer::Show;
@@ -19,10 +20,12 @@ use crate::auth::Authorized;
 use crate::creates::{NotMade, RequestId, with_new_uid};
 use crate::crud::{CAS_RETRIES, Input, Kind, Params, invalid, retry_wait};
 use crate::handlers::{
-    DeleteQuery, ListQuery, ListResponse, body, decode, in_own_task, name, project_scope, query,
+    DeleteQuery, ListQuery, ListResponse, body, decode, delete_op, in_own_task, name,
+    new_operation, now, op_key, project_scope, query, resource_path,
 };
 use crate::merge::Update;
-use crate::tenancy::Resolved;
+use crate::revision::check_etag;
+use crate::tenancy::{Resolved, uid_now};
 use crate::{ApiError, AppState};
 
 type Body<T> = Result<Json<T>, JsonRejection>;
@@ -367,27 +370,103 @@ pub async fn update_volume(
         .map(Into::into)
 }
 
+/// Deletes a volume in two steps, like an instance. One that has a pool is marked and stays until its
+/// node freed its blocks; the controller then gives its space back, destroys its key and removes it.
+/// One without a pool holds nothing and is removed at once. The answer is the delete's operation; a
+/// second delete answers the same one, whatever etag it has. One that the platform marked by itself (a
+/// boot disk whose instance is gone) has none: the first delete that is asked for makes it.
+///
+/// The volume's change and its operation are one write, on the condition that the volume is as read.
 pub async fn delete_volume(
     State(st): State<AppState>,
     Extension(by): Extension<Authorized>,
     Path((org, project, volume)): Path<(String, String, String)>,
     q: Params<DeleteQuery>,
-) -> Result<Show<Empty>, ApiError> {
+) -> Result<Show<Operation>, ApiError> {
     let scope = project_scope(&org, &project)?;
     let n = name("volume", &volume)?;
-    let cur = VOLUMES.find_for_delete(&st, &scope, &n, query(q)?).await?;
-    let rev = cur.revision;
-    let mut v: Volume = decode(&st, cur)?;
-    if let Some(e) = delete_refusal(&v) {
-        return Err(e);
-    }
-    if v.status.pool.is_some() {
-        // Its blocks, then its reservation, are released first.
-        v.status.phase = VolumePhase::Deleting;
-        VOLUMES.delete_later(&by, &scope, &n, rev, v).await?;
-        return Ok(Show(Empty {}));
-    }
-    // A pool chosen after this read changes the revision, so the delete fails.
-    VOLUMES.delete(&by, &scope, &n, rev).await?;
-    Ok(Show(Empty {}))
+    let sent = query(q)?.etag.map(Etag);
+    delete_then(&st, &by, &scope, &n, sent, async || {})
+        .await
+        .map(Show)
 }
+
+/// What a delete's operation says while it waits: not on which node.
+const WAITING: &str = "waiting for its storage to be freed";
+
+/// [`delete_volume`] of the volume `n` in `scope`, with `between` run in each attempt after its reads
+/// and before the write (a test's seam for what changes there).
+async fn delete_then(
+    st: &AppState,
+    by: &Authorized,
+    scope: &Scope,
+    n: &Name,
+    sent: Option<Etag>,
+    mut between: impl AsyncFnMut(),
+) -> Result<Operation, ApiError> {
+    let target = resource_path(scope, VOLUMES.path, n);
+    let mut attempts = CAS_RETRIES;
+    let mut asked = None;
+    loop {
+        attempts -= 1;
+        let cur = VOLUMES.find(st, scope, n).await?;
+        let rev = cur.revision;
+        let etag = check_etag(st.cluster, sent.as_ref(), &cur);
+        let mut v: Volume = decode(st, cur)?;
+        // Deleted and made again under its name since the first read: not the one asked for.
+        if *asked.get_or_insert(v.metadata.uid) != v.metadata.uid {
+            return Err(ApiError::NotFound(target));
+        }
+        let marked = v.metadata.delete_time.is_some();
+        if marked && let Some(id) = v.status.pending_operation {
+            return delete_op(st, scope, id, target).await;
+        }
+        let stays = v.status.pool.is_some();
+        // A deletion that goes on is followed, whatever else is asked of a delete. A mark without a pool
+        // is not expected, and nothing goes on there: this delete removes it, as an unmarked one.
+        let refusal = if marked && stays {
+            image_volume(&v)
+        } else {
+            etag?;
+            delete_refusal(&v)
+        };
+        if let Some(e) = refusal {
+            return Err(e);
+        }
+        let now = now();
+        // Read after the volume, which is written on its revision: a project is deleted only once it
+        // is empty, so this is the uid of the project the volume is in.
+        let project = uid_now(st, scope).await?;
+        let (id, verb) = (Uuid::now_v7(), OperationVerb::Delete);
+        let mut op = new_operation(scope, project, id, verb, &target, now);
+        if stays {
+            // Its blocks, its reservation and its key go first.
+            op.message = Some(WAITING.to_owned());
+            v.metadata.delete_time.get_or_insert(now);
+            v.metadata.etag = None;
+            v.status.phase = VolumePhase::Deleting;
+            v.status.pending_operation = Some(id);
+        } else {
+            op = op.ended(None, now);
+        }
+        let recorded = Write::Put {
+            key: op_key(scope, id)?,
+            value: serde_json::to_vec(&op)?,
+        };
+        between().await;
+        // A pool chosen after this read changes the revision, so a removal fails.
+        let marked = stays.then_some(&v);
+        let written = VOLUMES.delete_recorded(by, (scope, n), rev, marked, recorded);
+        match written.await {
+            Ok(()) => return Ok(op),
+            // It changed meanwhile (placed, reported on, marked, gone): read again.
+            Err(ApiError::Aborted(_)) if attempts > 0 && !by.refused() => {
+                retry_wait(CAS_RETRIES - attempts).await;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+#[cfg(all(test, feature = "test-util"))]
+mod tests;

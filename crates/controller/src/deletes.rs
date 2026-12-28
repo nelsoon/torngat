@@ -132,7 +132,7 @@ async fn finish_one(
     let op = inst.status.pending_operation;
     let with = async {
         let done = match op {
-            Some(id) => ops::finish(seam, inst, id).await?,
+            Some(id) => ops::finish(seam, ops::Of::instance(inst), id).await?,
             None => None,
         };
         let (mut conditions, writes): (Vec<_>, Vec<_>) = done.into_iter().unzip();

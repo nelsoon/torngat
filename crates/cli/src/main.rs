@@ -53,8 +53,7 @@ use common::{
     parse, patch_read, patch_spec, print, print_json,
 };
 use compute::{
-    ImageArgs, ImageCmd, InstanceCmd, image_body, instance_body, instance_delete_text,
-    parse_ssh_keys, power,
+    ImageArgs, ImageCmd, InstanceCmd, delete, image_body, instance_body, parse_ssh_keys, power,
 };
 use custom_limit::CustomLimitCmd;
 use deny_rule::DenyRuleCmd;
@@ -628,6 +627,9 @@ async fn run_plain(cli: &Cli, body: Option<zeroize::Zeroizing<Vec<u8>>>) -> Resu
             let body = type_body(pools, description.as_deref());
             create(c, &VOLUME_TYPE, cli, name, body).await
         }
+        Command::Volume(VolumeCmd::Crud(Crud::Delete(a))) => {
+            delete(c, cli, (&VOLUME, "volume"), &a.name).await
+        }
         Command::Volume(VolumeCmd::Crud(k)) => crud(c, &VOLUME, cli, k).await,
         Command::Volume(VolumeCmd::Create {
             name,
@@ -641,14 +643,7 @@ async fn run_plain(cli: &Cli, body: Option<zeroize::Zeroizing<Vec<u8>>>) -> Resu
                 .map(drop)
         }
         Command::Instance(InstanceCmd::Crud(Crud::Delete(a))) => {
-            let path = INSTANCE.item_path(project, &a.name)?;
-            let op = parse(&c.request("DELETE", &path, None).await?)?;
-            if cli.output == Some(Format::Json) {
-                print_json(&op);
-            } else {
-                print(&format!("{}\n", instance_delete_text(&a.name, &op)));
-            }
-            Ok(())
+            delete(c, cli, (&INSTANCE, "instance"), &a.name).await
         }
         Command::Instance(InstanceCmd::Crud(k)) => crud(c, &INSTANCE, cli, k).await,
         Command::Instance(InstanceCmd::Create(a)) => {

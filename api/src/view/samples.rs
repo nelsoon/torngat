@@ -136,6 +136,7 @@ pub const VOLUME_SHOWN: &[&str] = &[
     "status.owner.delete_with_it",
     "status.owner.image",
     "status.owner.instance",
+    "status.pending_operation",
     "status.phase",
     "status.size_bytes",
 ];
@@ -810,6 +811,7 @@ pub fn volume() -> Volume {
             }),
             filled: true,
             message: Some("waiting".to_owned()),
+            pending_operation: Some(Uuid::from_u128(5)),
         },
     }
 }

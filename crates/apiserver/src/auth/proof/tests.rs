@@ -375,7 +375,7 @@ fn every_create_and_resize_is_checked() {
         "platform/nodes.rs update_node: update_object",
         "tenancy.rs update: update_object",
     ];
-    const DIRECT: [&str; 74] = [
+    const DIRECT: [&str; 75] = [
         // What the ways above write with.
         "auth/proof.rs transact: .transact",
         "auth/proof.rs write_one: .transact",
@@ -388,6 +388,7 @@ fn every_create_and_resize_is_checked() {
         // Of what is in a project: a mark or a removal by a delete, that an upload is whole, and when
         // the volume of a request id was made.
         "crud.rs delete_later: .put",
+        "crud.rs delete_recorded: .transact",
         "handlers.rs delete_then: .transact",
         "images.rs finish: .put",
         "storage.rs create_or_find: .put",

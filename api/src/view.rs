@@ -500,6 +500,10 @@ pub struct VolumeStatusView {
     pub filled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+    /// While it is being deleted, the operation that is done once it is removed. Absent where the
+    /// platform deletes it by itself, until a delete is asked for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_operation: Option<Uuid>,
 }
 
 impl From<VolumeStatus> for VolumeStatusView {
@@ -517,6 +521,7 @@ impl From<VolumeStatus> for VolumeStatusView {
             fill,
             filled,
             message,
+            pending_operation,
         } = s;
         Self {
             phase,
@@ -526,6 +531,7 @@ impl From<VolumeStatus> for VolumeStatusView {
             fill: fill.map(Into::into),
             filled,
             message,
+            pending_operation,
         }
     }
 }

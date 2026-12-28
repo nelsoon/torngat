@@ -184,7 +184,7 @@ something else with the id is refused. It holds the project's uid and counts for
 project of the name, or from before the format had a version, is replaced by the create that uses the id. An id is used
 only by a create that made something. What `creates::parts` makes stays at least two conditions and two writes under the
 store's limits, room for quotas. An operation holds its project's uid: a create's from the project it was made in; a
-delete's read after the instance, whose revision then proves it. The scheduler makes volumes in a project on the
+delete's read after the instance or the volume, whose revision then proves it. The scheduler makes volumes in a project on the
 condition of their owner's record, not of the project.
 
 **What names a volume type** (an instance's boot disk, a volume, an image, also one of the platform). The create reads the
@@ -548,7 +548,8 @@ Only the API writes a type's record; the controller's passes read it, whether it
   write, #240 RR-6), the leader's repair open of a removal of `compute` (conditioned on the
   node record as read), the API server's creation of an instance with its operation (conditioned
   on the name being free), its delete of an instance with the delete's operation and the end of a
-  create still pending (conditioned on both as read) and the leader's completion of an operation with its instance's link
+  create still pending (conditioned on both as read), its delete of a volume and the removal that ends it, each with the
+  delete's operation, and the leader's completion of an operation with its instance's link
   cleared (conditioned on the instance as read, #157), with no gate: the operator must update every controller to a release that
   reads the entry before the next of them (alpha: all are updated together); nothing checks it. A member on a build before #408 refuses the appends that
   hold it: if they are half or more of the voters, nothing commits from the first join on until
@@ -1331,6 +1332,11 @@ Only the API writes a type's record; the controller's passes read it, whether it
   never places it and counts it on its node. A node that does not answer keeps the instance
   deleting, with all of that held; nothing forces it yet. An instance with no node runs nowhere
   and is removed at once.
+- A volume is deleted in the same two steps, and its `DELETE` answers an operation too, recorded in the write that
+  marks the volume (`status.pending_operation`; phase `deleting`) or, where it has no pool yet, removes it. Its node
+  frees the blocks and reports it; the serving program then gives the space back, has the key destroyed and removes the
+  record, with the operation done in that last write (`remove_volume`, `crates/controller/src/storage.rs`). A volume that
+  the platform marks by itself, such as a boot disk, has no operation until a `DELETE` asks for one.
 - Storage, network and device drivers talk to the agent over versioned gRPC contracts, so drivers
   can live outside this repository.
 

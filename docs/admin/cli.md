@@ -755,6 +755,11 @@ torngat volume delete data-1 --project acme/web
 `volume delete` needs `--project` on the command line, as the data is gone with the volume. With `TORNGAT_PROJECT` alone it
 is refused before anything is sent (exit code 2).
 
+It prints the [operation](#operations) and how to wait for it: `volume data-1 is being deleted (operation ID: waiting for its
+storage to be freed); follow it with: torngat operation wait ID --project acme/web`. The volume stays, with the phase
+`deleting`, until its node has freed its storage. One that was never used is removed at once. With `-o json` the operation is
+printed.
+
 `volume resize` sets the new size. The API refuses a size below what the volume was already given, so it
 cannot shrink a volume that was grown.
 
@@ -790,7 +795,7 @@ torngat instance delete vm-1 --project acme/web
 
 ## Operations
 
-A create or a delete of an instance answers with an operation: what it began, and whether it is over.
+A create or a delete of an instance, and the delete of a volume, answer with an operation: what it began, and whether it is over.
 
 ```sh
 torngat operation list --project acme/web
