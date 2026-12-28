@@ -369,7 +369,8 @@ one address that does not lead, every call fails with the redirect.
    counted as `report_instance.refused`), and the agent's own backoff before every connection
    attempt, the first included (the same code and policy: a random wait under a cap of 1 s that
    doubles to 20 s, back to 1 s only after a session that got its set and lasted 2 minutes). Nodes
-   start evenly over `--ramp-secs`.
+   start evenly over `--ramp-secs`. For a customer's project add `--project-key-file app.pem`, as in 3 below:
+   without it the run is refused at its start.
 
    As the agent since #503, a node reads its `Sync` stream beside its reports: a reader takes
    every message as it comes (each set is checked and timed when it arrives) and a worker sends

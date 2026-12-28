@@ -498,7 +498,9 @@ fn backup_and_restore() {
 /// A backup carries the organizations and the projects with what the platform keeps beside them:
 /// after a restore they are as they were, with their uids, a name in use is still in use, and a
 /// create sent again with its request id from before the backup answers the same organization. So
-/// is the platform's own organization, which `init` made (#553).
+/// is the platform's own organization, which `init` made (#553). A customer's project is written into
+/// the store, as an administrator's key is not to make one: the record and the state of a project
+/// that the API made.
 #[test]
 fn a_backup_carries_the_tenancy_keyspace() {
     const WEB: &str = "/v1/orgs/system/projects/web";
@@ -522,6 +524,32 @@ fn a_backup_carries_the_tenancy_keyspace() {
     r.post("/v1/orgs/system/projects?project_id=web", r#"{"spec": {}}"#);
     let before = [WEB, WHOLE, SYSTEM].map(|p| parsed(&r.get(p)));
     assert_eq!(before[2]["status"]["phase"], "active");
+    drop(r);
+
+    let rows = |org: &str| {
+        let record = ["orgs", org, "projects", "web"];
+        let state = ["state", "orgs", org, "projects", "web"];
+        [&record[..], &state]
+            .map(|k| torngat_store::Key::new("tenancy", k.iter().copied()).unwrap())
+    };
+    let read = async |s: &torngat_store::Store, org: &str| {
+        let [record, state] = rows(org);
+        let record = s.get(&record).await.unwrap().expect("no record");
+        let state = s.get(&state).await.unwrap().expect("no state");
+        [record, state].map(|row| String::from_utf8(row.value.to_vec()).unwrap())
+    };
+    let uid = before[0]["metadata"]["uid"].as_str().unwrap();
+    let theirs = "0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6c";
+    let customers = in_store(&a, vec![], async |s| {
+        let made = read(s, "system").await.map(|row| row.replace(uid, theirs));
+        for (key, row) in rows("acme").into_iter().zip(made) {
+            let none = torngat_store::Precondition::None;
+            s.put(key, row.into_bytes(), none).await.unwrap();
+        }
+        read(s, "acme").await
+    });
+    assert!(customers[0].contains(theirs), "{customers:?}");
+    let r = run(&a);
     let file = dir.path().join("backup");
     std::fs::write(&file, r.backup()).unwrap();
     drop(r);
@@ -529,6 +557,8 @@ fn a_backup_carries_the_tenancy_keyspace() {
     let b = dir.path().join("b");
     let confirmed = format!("{first}\nyes\n");
     ok(torngatd_with(&restore_args(&file), &b, &confirmed));
+    let restored = in_store(&b, vec![], async |s| read(s, "acme").await);
+    assert_eq!(restored, customers);
     let r = run(&b);
     assert_eq!([WEB, WHOLE, SYSTEM].map(|p| parsed(&r.get(p))), before);
     let create = |path: &str| r.send(Some(&r.key), "POST", path, asked);

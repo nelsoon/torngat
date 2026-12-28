@@ -177,9 +177,13 @@ struct RunArgs {
     ca_file: Option<PathBuf>,
     #[arg(long)]
     key_file: Option<PathBuf>,
-    /// `org/project` whose instances are checked.
+    /// `org/project` whose instances are checked: one of the organization `system`, or a customer's
+    /// with `--project-key-file`.
     #[arg(long)]
     project: Option<String>,
+    /// The key file of a service account that may read the project, a customer's.
+    #[arg(long, requires = "project")]
+    project_key_file: Option<PathBuf>,
     /// How long the sets may take to match the API at the end of a phase.
     #[arg(long, default_value_t = 60)]
     settle_secs: u64,
@@ -396,12 +400,16 @@ fn not_after(pem: &[u8]) -> Option<time::OffsetDateTime> {
 }
 
 async fn run(args: RunArgs) -> Res<()> {
+    let project_key = args.project_key_file.as_deref();
+    if let Some(project) = &args.project {
+        needs_a_key(project, project_key)?;
+    }
     let stats = Arc::new(Stats::default());
     stats.rotate("start");
     let api = match (&args.api[..], &args.ca_file, &args.key_file) {
         ([_, ..], Some(c), Some(t)) => {
             let given = (&args.api[..], &args.platform_api[..]);
-            Some(Api::new(given, c, t, None, stats.clone())?)
+            Some(Api::new(given, c, t, project_key, stats.clone())?)
         }
         _ => None,
     };
@@ -1197,6 +1205,29 @@ mod tests {
         assert_eq!(Target::File(f.clone()).pid().unwrap(), 1234);
         std::fs::remove_file(&f).unwrap();
         assert!(Target::File(f).pid().is_err());
+    }
+
+    /// A customer's project without a key of theirs is refused before anything is read or a node
+    /// starts, not at the first check that asks the API.
+    #[tokio::test]
+    async fn a_run_on_a_customer_s_project_needs_a_key_at_its_start() {
+        let of = |project: &str| {
+            let line = format!(
+                "x run --prefix p --count 1 --dir /nonexistent --control c --out o --phase-file f \
+                 --project {project}"
+            );
+            match Cli::try_parse_from(line.split_whitespace()).unwrap().cmd {
+                Cmd::Run(args) => args,
+                _ => unreachable!("the command is `run`"),
+            }
+        };
+        let refused = run(of("acme/load")).await.unwrap_err().to_string();
+        assert!(refused.contains("--project-key-file"), "{refused}");
+        // With a key, and for a project of the platform's, the run goes on to its nodes' files.
+        for project in ["acme/load --project-key-file app.pem", "system/load"] {
+            let past = run(of(project)).await.unwrap_err();
+            assert!(past.is::<std::io::Error>(), "{project}: {past}");
+        }
     }
 
     /// The process id on the command line is one of 2 or more that fits `pid_t`: a larger value
