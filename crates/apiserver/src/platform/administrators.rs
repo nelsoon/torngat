@@ -16,8 +16,7 @@ use axum::{Extension, Json};
 use torngat_api::administrator::{
     AdministratorError, OrganizationAdministrator, RecoverOrganization,
 };
-use torngat_api::iam::{Identity, Node, Origin};
-use torngat_api::identity::IdentityProviderSpec;
+use torngat_api::iam::{Identity, Node};
 use torngat_api::{Etag, Name, Scope};
 use torngat_iam::Principal;
 use torngat_store::StoreError;
@@ -120,50 +119,16 @@ impl Plan {
             uid,
             at,
         };
-        let there = match asked.act {
-            Act::SetUp => what_is_in(st, org).await?,
-            Act::Recover => None,
+        let named = (org, &asked.user.provider);
+        let new = asked.identity_provider.as_ref();
+        let etag = asked.identity_provider_etag.as_ref();
+        let provider = to_sign_in(st, &within, named, new, etag).await?;
+        let user = Identity {
+            provider_uid: Some(provider.record.metadata.uid),
+            ..asked.user.clone()
         };
-        let origin = match asked.act {
-            Act::SetUp => Origin::Setup,
-            Act::Recover => Origin::Recovery,
-        };
-        if asked.act == Act::SetUp && there.is_none() {
-            refuse_frozen(st, &of).await?;
-        }
-        let planned = async {
-            // Where something is there, a setup makes nothing: what it asked for is compared below.
-            let spec = asked.provider.as_ref().filter(|_| there.is_none());
-            let named = (org, &asked.user.provider);
-            let provider = to_sign_in(st, &within, named, spec, asked.etag.as_ref()).await?;
-            let user = Identity {
-                provider_uid: Some(provider.record.metadata.uid),
-                ..asked.user.clone()
-            };
-            let on = (&Node::from(&of), state);
-            let administrator =
-                Administrator::to_name(st, by.principal(), on, &user, origin).await?;
-            Ok::<_, ApiError>((provider, administrator))
-        };
-        let (provider, administrator) = match (there, planned.await) {
-            (None, planned) => planned?,
-            // The same setup sent again, whatever was added since.
-            (Some(_), Ok((provider, administrator)))
-                if asked.provider.as_ref() == Some(&provider.record.spec)
-                    && administrator.is_there_by(origin) =>
-            {
-                (provider, administrator)
-            }
-            (Some(_), Err(e)) if e.is_the_server_s() => return Err(e),
-            (Some(there), _) => {
-                return Err(ApiError::NameTaken(format!(
-                    "{} is not empty, it has {there}: only an empty organization is set up. With an \
-                     administrator's key, {RECOVER} names an administrator of any",
-                    path(&of)
-                )));
-            }
-        };
-        let administrator = Administrator::to_name(st, by.principal(), (&of, state), &user).await?;
+        let on = (&Node::from(&of), state);
+        let administrator = Administrator::to_name(st, by.principal(), on, &user).await?;
         Ok(Self {
             of,
             uid,
