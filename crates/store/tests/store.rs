@@ -2442,8 +2442,10 @@ fn wait_applied_is_called_only_where_allowed() {
 /// A change that adds a caller adds its file here by name.
 #[test]
 fn transact_is_called_only_where_allowed() {
-    const ALLOWED: [&str; 47] = [
+    const ALLOWED: [&str; 48] = [
         "crates/store/src/lib.rs",
+        // A session that its browser binds to a key (#558), on the condition that it is as read.
+        "crates/apiserver/src/auth/browser.rs",
         // A start or a stop with its operation (#145), on the condition that the instance is as read.
         "crates/apiserver/src/power.rs",
         // The removal of a deleted image, with the operation of its delete done (#555).
@@ -2601,6 +2603,7 @@ fn a_transaction_entry_is_made_only_where_allowed() {
             || f == "crates/apiserver/src/auth/proof.rs"
             || f == "crates/apiserver/src/load/tests/proof.rs"
             || f == "crates/apiserver/src/auth/exchange.rs"
+            || f == "crates/apiserver/src/auth/browser.rs"
             || f == "crates/apiserver/src/load/tests/tokens/exchange.rs"
             || f == "crates/apiserver/src/auth/emergency.rs"
             || f == "crates/apiserver/src/load/tests/tokens/emergency.rs"
