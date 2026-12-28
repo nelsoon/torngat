@@ -170,8 +170,7 @@ impl Principal {
 
 /// A caller's name for people: an administrator key's name, or `serviceAccount:` and the account's
 /// full name, its owner in it, with ` for ` and that of the service of another organization that acts as it,
-/// or what a [`Person`] is shown as. No key's name has a `:`, so none
-/// passes for an account or a person.
+/// or what a [`Person`] is shown as. No key's name has a `:`, so none passes for an account or a person.
 #[derive(Debug)]
 pub struct Label<'a>(&'a Principal);
 

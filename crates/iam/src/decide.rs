@@ -705,7 +705,8 @@ fn from_outside(who: &Who, root: &NodeFacts) -> Option<Uuid> {
 }
 
 /// What was read of the organization that `who` comes from, if they are a guest where the first node is
-/// `root`, or a service that acts as an account; of anybody else, nothing. An emergency account is never a guest: it is there for its own organization.
+/// `root`, or a service that acts as an account; of anybody else, nothing. An emergency account is never a
+/// guest: it is there for its own organization.
 fn guest_of<'a>(
     who: &Who,
     root: &'a NodeFacts,

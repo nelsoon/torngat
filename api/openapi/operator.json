@@ -1982,7 +1982,7 @@
             "type": "object"
           },
           {
-            "description": "Every service account.",
+            "description": "Every service account, whoever acts as it. In `except`: the organization's own programs alone, as a service of another organization that acts as one is let through only by that account's name or by `outside`.",
             "properties": {
               "kind": {
                 "const": "service_accounts",
@@ -2157,7 +2157,7 @@
           },
           {
             "additionalProperties": false,
-            "description": "Every service account.",
+            "description": "Every service account, whoever acts as it. In `except`: the organization's own programs alone, as a service of another organization that acts as one is let through only by that account's name or by `outside`.",
             "properties": {
               "kind": {
                 "const": "service_accounts",

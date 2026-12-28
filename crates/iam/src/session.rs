@@ -485,11 +485,7 @@ impl StoredSession {
 
     /// The one way to have a session.
     fn checked(record: Record, owner: Owner, id: &SessionId) -> Result<Self, SessionDamage> {
-        let service = record.service();
         let is_service = record.is_service();
-        if is_service && service.is_none() {
-            return Err(SessionDamage::BadService);
-        }
         for (field, unused) in [
             ("bound_key", is_service || record.bound_key.is_null()),
             ("ceiling", record.ceiling == "none"),
@@ -506,16 +502,23 @@ impl StoredSession {
         {
             return Err(SessionDamage::AnotherOwner);
         }
-        let by = service.and_then(|s| s.account.acting_for);
-        let (from, by) =
-            by.map_or_else(Default::default, |by| (by.organization_uid, by.account_uid));
-        let home = match &record.principal {
-            SessionPrincipal::ServiceAccount(_) => Owner::Organization(from),
-            SessionPrincipal::User(user) => match user.owner {
-                ProviderOwner::Platform {} => Owner::Platform,
-                ProviderOwner::Organization { uid, .. } => Owner::Organization(uid),
-            },
-            SessionPrincipal::Emergency(of) => Owner::Organization(of.uid),
+        let (home, holder) = match &record.principal {
+            SessionPrincipal::User(user) => {
+                let home = match user.owner {
+                    ProviderOwner::Platform {} => Owner::Platform,
+                    ProviderOwner::Organization { uid, .. } => Owner::Organization(uid),
+                };
+                (home, Holder::person(user.provider_uid, &user.subject))
+            }
+            SessionPrincipal::Emergency(of) => {
+                (Owner::Organization(of.uid), Holder::emergency(&of.org))
+            }
+            SessionPrincipal::ServiceAccount(of) => {
+                let by = record.service().and_then(|s| s.account.acting_for);
+                let by = by.ok_or(SessionDamage::BadService)?;
+                let holder = Holder::service(by.account_uid, of.account_uid);
+                (Owner::Organization(by.organization_uid), holder)
+            }
         };
         // A person of one organization with a session at another: a visit, which says so.
         match &record.home_session {
@@ -542,7 +545,7 @@ impl StoredSession {
             SessionPrincipal::Emergency(of) => {
                 !of.account.is_nil() && torngat_pki::unhex::<8>(&of.code).is_some()
             }
-            // As far as [`Record::service`] did not look.
+            // [`Record::service`] looked.
             SessionPrincipal::ServiceAccount(_) => true,
         };
         if torngat_pki::unhex::<32>(&record.secret_sha256).is_none()
@@ -551,11 +554,6 @@ impl StoredSession {
         {
             return Err(SessionDamage::BadIdentity);
         }
-        let holder = match &record.principal {
-            SessionPrincipal::User(user) => Holder::person(user.provider_uid, &user.subject),
-            SessionPrincipal::Emergency(of) => Holder::emergency(&of.org),
-            SessionPrincipal::ServiceAccount(of) => Holder::service(by, of.account_uid),
-        };
         let is_another =
             matches!(&record.principal, SessionPrincipal::Emergency(of) if of.id != id.id());
         if holder != *id.holder() || is_another {
