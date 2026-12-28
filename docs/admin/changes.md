@@ -281,9 +281,10 @@ What else changes:
 ## An organization begins with its emergency account
 
 - **No identity provider is recorded in an organization before its emergency account opens**: `torngat provider create` and
-  `torngat org recover --issuer` are refused (`400`) until then, and say what to do. The providers that are there go on
-  working. A program that makes organizations and their providers makes the code first, and waits until the customer used it: see
-  [its first administrator](organizations.md#its-first-administrator).
+  `torngat org recover --issuer` are refused (`400`) until then, and say what to do. A program that makes organizations and their
+  providers makes the code first, and waits until the customer used it: see [its first administrator](organizations.md#its-first-administrator).
+- **Write the names of the web interface before your first customer** ([Browsers](install.md#browsers)): the passkey of the
+  account is made on its pages and nowhere else, so without them no organization can record an identity provider.
 - `torngat org emergency-code` makes the code with which somebody of an empty organization enrols a passkey, and
   `torngat org emergency` shows the account to the organization's own people. `torngat org emergency-status`, new, tells the
   platform's operator whether it opens, by how many passkeys and since when, and whether a code waits. It is for `platform.admin`
@@ -291,8 +292,8 @@ What else changes:
   See [its emergency account](organizations.md#its-emergency-account). The pages
   where a code is used are in the web interface (next).
 - **The first code is for an empty organization**: one with a provider, a role, a project, a service account or an agreement about
-  [people of other organizations](../user/other-organizations.md) is not. A code that you handed out before stops working when one
-  of these was made since.
+  [people of other organizations](../user/other-organizations.md) is not. A code that you handed out before does not work
+  while one of these is there.
 - With `--recover` it ends every passkey of the account at once, takes an administrator's key, and writes a warning with
   `event=operator_recovery` in the log. It also makes the account for an organization that is in use and has none.
 - `torngat login --emergency --organization ORG --sign-in URL` signs the command-line client in with a passkey of the account, for an hour, with

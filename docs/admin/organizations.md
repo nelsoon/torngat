@@ -58,7 +58,8 @@ torngat project update acme/web --description "public site"
 A new organization has nobody in it, and its **emergency account comes first**: no identity provider is recorded in an
 organization until that account opens, so there is always a way in that needs no provider. The order is:
 
-1. [The emergency account](#its-emergency-account): you make a code, and the customer makes a passkey with it.
+1. [The emergency account](#its-emergency-account): you make a code, and the customer makes a passkey with it. That is done on the
+   pages of the web interface and nowhere else, so [write its names](install.md#browsers) before your first customer.
 2. The identity provider of its people, which the customer records with that account, or you do with an administrator's key.
 3. The first person with `admin`, from the same account or from you.
 
@@ -222,7 +223,7 @@ torngat org emergency-code acme --recover --out acme-code
    freeze.
 
 If the command ends without an answer (a lost connection), **the recovery may have taken effect**, and its code is lost:
-`torngat org emergency-status acme` then says `blocked`, with a `code_expire_time`. Send it again, for a code that you have.
+`torngat org emergency-status acme` then says `blocked`, or `none` where there never was an account, with a `code_expire_time`. Send it again, for a code that you have.
 
 **After a restore from a backup that is older than a recovery, recover again.** The restore brings back the account as it was
 then, with the passkeys that the recovery ended.

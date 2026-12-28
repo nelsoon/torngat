@@ -111,7 +111,7 @@ platform.organizations.list: platform.viewer, platform.admin
 platform.organizations.create: platform.admin
 platform.organizations.get: platform.viewer, platform.admin
 platform.organizations.delete: platform.admin
-platform.organizations.setup: platform.admin
+platform.organizations.newSetupCode: platform.admin
 platform.organizations.recover: the administrator's key only
 platform.organizations.recoverEmergencyAccount: the administrator's key only
 platform.organizations.getEmergencyAccount: platform.admin

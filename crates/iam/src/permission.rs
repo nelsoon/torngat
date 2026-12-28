@@ -114,7 +114,7 @@ catalogue! {
     PlatformOrganizationsCreate = "platform.organizations.create",
     PlatformOrganizationsGet = "platform.organizations.get",
     PlatformOrganizationsDelete = "platform.organizations.delete",
-    PlatformOrganizationsSetup = "platform.organizations.setup",
+    PlatformOrganizationsNewSetupCode = "platform.organizations.newSetupCode",
     PlatformOrganizationsRecover = "platform.organizations.recover",
     PlatformOrganizationsRecoverEmergencyAccount =
         "platform.organizations.recoverEmergencyAccount",
@@ -301,7 +301,7 @@ mod tests {
             "platform.organizations.create",
             "platform.organizations.get",
             "platform.organizations.delete",
-            "platform.organizations.setup",
+            "platform.organizations.newSetupCode",
             "platform.organizations.recover",
             "platform.organizations.recoverEmergencyAccount",
             "platform.organizations.getEmergencyAccount",

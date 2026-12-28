@@ -285,7 +285,8 @@ async fn a_first_code_asks_for_an_empty_organization() {
         let (status, v) = f.refused(FIRST_CODE, json!({})).await;
         assert_eq!(status, 409, "{key}: {v}");
         assert!(why(&v).contains(&format!("it has {what}:")), "{key}: {v}");
-        assert!(why(&v).contains(":recoverEmergencyAccount"), "{key}: {v}");
+        let how = "`torngat org emergency-code fresh --recover --out FILE`";
+        assert!(why(&v).contains(how), "{key}: {v}");
         f.e.delete(key).await;
     }
     // Those of another organization, whose name begins the same, are not its own.
@@ -744,9 +745,14 @@ async fn a_provider_waits_for_the_emergency_account() {
         for (uri, body) in each_new_provider() {
             let (status, v) = f.refused(&uri, body.clone()).await;
             assert_eq!(status, 400, "{its:?} {uri}: {v}");
-            for said in [says, "`torngat org emergency-code fresh`", "--recover"] {
+            let how = "the platform's operator makes a code for a passkey, `torngat org emergency-code \
+                       fresh --out FILE`, with --recover";
+            for said in [says, how] {
                 assert!(why(&v).contains(said), "{its:?} {uri}: {v}");
             }
+            let waits = matches!(its, Its::FirstCodeWaits | Its::RecoveryWaits);
+            let said = why(&v).contains("have the waiting code used, or ");
+            assert_eq!(said, waits, "{its:?} {uri}: {v}");
         }
         f.end().await;
     }
@@ -764,6 +770,31 @@ async fn a_provider_waits_for_the_emergency_account() {
         assert!(f.administers(f.named(&v)).await);
         f.end().await;
     }
+}
+
+/// A recovery is written on what it read of the organization: the person whom it names was given `admin`
+/// since, and gets no second role binding.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_recovery_is_written_on_what_it_read() {
+    let f = Fresh::new().await;
+    let (_, uri, body) = new_provider("corp");
+    f.ok("POST", &uri, body).await;
+    let bindings = given_on(&fresh(), "bindings").unwrap();
+    let (read, go) = f.e.store.pause_after_next_list(bindings);
+    let meanwhile = async {
+        read.await.unwrap();
+        let ann = json!({"kind": "user", "provider": "corp", "id": "ann"});
+        let role = json!({"spec": {"role": "admin", "principal": ann}});
+        f.ok("POST", BINDINGS, role).await;
+        drop(go);
+    };
+    let asked = ("POST", RECOVER, names_only("ann"));
+    let (status, v) = f.e.call_beside(Roles::default(), asked, meanwhile).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(f.e.ids(&fresh()).await.len(), 1, "{v}");
+    let v: Value = serde_json::from_str(&v).unwrap();
+    assert_eq!(v["role_binding"]["metadata"]["origin"], "direct", "{v}");
+    f.end().await;
 }
 
 /// The account that a request for a provider found open is recovered before the provider is written: it is

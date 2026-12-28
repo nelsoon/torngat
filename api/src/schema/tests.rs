@@ -681,7 +681,7 @@ const OPEN: [(&str, &[&str]); 12] = [
         ],
     ),
     ("OperationVerb", &["create", "delete"]),
-    ("Origin", &["direct", "setup", "setup_code", "recovery"]),
+    ("Origin", &["direct", "setup_code", "recovery"]),
     ("PlacementFrom", &["node", "role", "health"]),
     ("ReachabilityState", &["online", "offline"]),
     ("SchedulerRunState", &["placing", "paused"]),

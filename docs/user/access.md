@@ -310,7 +310,8 @@ the passkey of a phone or a computer.
 - **It does its work with the command-line client**, for an hour at a time: `torngat login --emergency`
   ([how](sign-in.md#the-emergency-account)). Try it once before you need it. The pages of the sign-in only add passkeys.
 - An `admin` and an `auditor` can see whether it opens, its passkeys by name, and how often it was used:
-  `torngat org emergency ORG`, or `GET /v1/orgs/ORG/emergency`. Look at it now and then: a use that nobody can explain is a reason to call the operator.
+  `torngat org emergency ORG`, or `GET /v1/orgs/ORG/emergency`. Look at it now and then: a use that nobody can explain is a reason to call the operator. So is an
+  account that none of you made: the operator can make one for an organization that has none, and nothing else tells you.
 - **Have a second passkey, kept in another place.** The account can have four. On the sign-in's page, use the one that you have, then
   add the other. While the platform's operator has frozen the organization, none can be added.
 - When the platform changes the controller that leads just while you sign in, the page asks you to touch your key once more.

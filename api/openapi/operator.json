@@ -8183,7 +8183,7 @@
         "type": "object"
       },
       "Origin": {
-        "description": "How a role binding was made. Known values: `direct`, `setup`, `setup_code`, `recovery`. A later release may add others.",
+        "description": "How a role binding was made. Known values: `direct`, `setup_code`, `recovery`. A later release may add others.",
         "type": "string"
       },
       "OutsideAgreement": {
@@ -30480,7 +30480,7 @@
     },
     "/v1/platform/organizations/{org}:newSetupCode": {
       "post": {
-        "operationId": "platform.organizations.setup",
+        "operationId": "platform.organizations.newSetupCode",
         "parameters": [
           {
             "description": "The organization's name.",
@@ -30555,7 +30555,7 @@
             "adminKey": []
           }
         ],
-        "x-torngat-permission": "platform.organizations.setup",
+        "x-torngat-permission": "platform.organizations.newSetupCode",
         "x-torngat-scope": "platform"
       }
     },

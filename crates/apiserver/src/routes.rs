@@ -1660,9 +1660,9 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
         Post,
         PLATFORM_ORGANIZATION,
         Security,
-        platform(PlatformOrganizationsSetup).with_methods(&[
+        platform(PlatformOrganizationsNewSetupCode).with_methods(&[
             (administrators::RECOVER, PlatformOrganizationsRecover),
-            (emergency_codes::FIRST, PlatformOrganizationsSetup),
+            (emergency_codes::FIRST, PlatformOrganizationsNewSetupCode),
             (
                 emergency_codes::RECOVERY,
                 PlatformOrganizationsRecoverEmergencyAccount,
@@ -3764,9 +3764,9 @@ GET /v1/platform/organizations platform.organizations.list
 POST /v1/platform/organizations platform.organizations.create
 GET /v1/platform/organizations/{org} platform.organizations.get
 DELETE /v1/platform/organizations/{org} platform.organizations.delete
-POST /v1/platform/organizations/{org} platform.organizations.setup
+POST /v1/platform/organizations/{org} platform.organizations.newSetupCode
 POST /v1/platform/organizations/{org}:recover platform.organizations.recover
-POST /v1/platform/organizations/{org}:newSetupCode platform.organizations.setup
+POST /v1/platform/organizations/{org}:newSetupCode platform.organizations.newSetupCode
 POST /v1/platform/organizations/{org}:recoverEmergencyAccount platform.organizations.recoverEmergencyAccount
 GET /v1/platform/organizations/{org}/emergency platform.organizations.getEmergencyAccount
 GET /v1/platform/identityProviders platform.identityProviders.list

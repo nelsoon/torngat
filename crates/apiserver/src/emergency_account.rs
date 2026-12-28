@@ -48,23 +48,23 @@ pub(crate) async fn get_emergency_account(
 /// record is not in it: each sign-in writes that one.
 pub(crate) async fn comes_first(st: &AppState, org: &Name) -> Result<Condition, ApiError> {
     let found = emergency::read(st, org).await?;
-    let code = found.code.as_ref();
-    if found.account().is_some_and(|a| a.opened_by(code).is_ok()) {
-        return Ok(found.code_as_read());
-    }
-    let (has, how) = match &found.account {
-        torngat_accounts::Found::Nothing => (
+    let (state, waits) = opens(&found);
+    let (has, recover) = match state {
+        EmergencyState::Open => return Ok(found.code_as_read()),
+        EmergencyState::None => (
             "no emergency account yet",
-            "makes the code for its first passkey, with --recover once the organization is in use",
+            ", with --recover once the organization is in use",
         ),
         _ => (
             "an emergency account that does not open",
-            "makes, with --recover, the code for a new passkey",
+            ", with --recover",
         ),
     };
+    let waiting = waits.map_or("", |_| "have the waiting code used, or ");
     Err(ApiError::FailedPrecondition(format!(
-        "orgs/{org} has {has}, and an identity provider is recorded only when it opens: `torngat org \
-         emergency-code {org}` {how}"
+        "orgs/{org} has {has}, and an identity provider is recorded only when it opens: {waiting}the \
+         platform's operator makes a code for a passkey, `torngat org emergency-code {org} --out FILE`\
+         {recover}"
     )))
 }
 

@@ -13,7 +13,6 @@ use torngat_store::{KeyError, Prefix};
 use super::delete::freeze_key;
 use super::path;
 use crate::load::given_on;
-use crate::platform::emergency_codes::RECOVERY;
 use crate::{ApiError, AppState, freezes};
 
 /// Refuses what only an empty organization gets once `org` has something. Asked of the keys: what cannot
@@ -41,7 +40,8 @@ pub(crate) async fn refuse_in_use(st: &AppState, org: &Name) -> Result<(), ApiEr
         if !st.seam.list(&at, None, 1).await?.is_empty() {
             return Err(ApiError::NameTaken(format!(
                 "{} is not empty, it has {what}: a first code is for an empty organization only. With \
-                 an administrator's key, {RECOVERY} makes one for any",
+                 an administrator's key, `torngat org emergency-code {org} --recover --out FILE` makes one \
+                 for any",
                 path(&of)
             )));
         }
