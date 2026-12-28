@@ -329,6 +329,7 @@ impl Session {
 
 /// What a request is sent with. A renewal leaves the token and moves the time: both tell whether the
 /// file has changed since.
+#[derive(Clone)]
 pub struct Shown {
     pub token: Secret,
     until: OffsetDateTime,
