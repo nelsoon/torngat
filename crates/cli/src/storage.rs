@@ -47,6 +47,7 @@ pub(crate) enum TypeCmd {
 pub(crate) enum VolumeCmd {
     #[command(flatten)]
     Read(Read),
+    /// Delete a volume; its answer is an operation
     Delete(DeleteArgs),
     Create {
         #[arg(value_parser = parse_name)]

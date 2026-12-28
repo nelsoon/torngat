@@ -28,7 +28,7 @@ const ASK_WITHIN: Duration = Duration::from_secs(10);
 /// How long a wait lasts at most, if it is not said.
 const DEFAULT_LIMIT: &str = "10m";
 
-/// Of a command whose answer is an operation.
+// Of a command whose answer is an operation. Not a doc comment: clap would show it as that command's help.
 #[derive(Args, Debug)]
 pub(crate) struct WaitArgs {
     /// Wait until it is done, as `torngat operation wait` does, and exit as that does: with 0 when it
@@ -116,10 +116,8 @@ pub(crate) async fn follow(
     };
     let path = format!("{}/operations/{id}", kind.within(cli.project.as_deref())?);
     if op["done"] != true {
-        let again = wait_command(place(&path));
-        note(&format!(
-            "operation {id} began; to wait for it again: {again}"
-        ));
+        let (how, again) = way_back(place(&path));
+        note(&format!("operation {id} began; to {how} again: {again}"));
     }
     wait(c, cli, &path, Some(op), limit).await
 }
@@ -140,9 +138,9 @@ pub(crate) async fn wait(
     let name = place(path);
     let id = name.rsplit('/').next().unwrap_or(name);
     let goes_on = |why: &str| {
-        let again = wait_command(name);
+        let (how, again) = way_back(name);
         note(&format!(
-            "{why}. Operation {id} goes on without this command; to wait for it: {again}"
+            "{why}. Operation {id} goes on without this command; to {how}: {again}"
         ));
     };
     let done = tokio::select! {
@@ -245,14 +243,20 @@ fn note(text: &str) {
 
 /// The command that waits for the operation `name`, or that reads it when it is no project's.
 pub(crate) fn wait_command(name: &str) -> String {
+    way_back(name).1
+}
+
+/// [`wait_command`], and what it does: one that reads does so once, and exits with 0 whatever it reads.
+fn way_back(name: &str) -> (&'static str, String) {
     if let ["orgs", org, "projects", project, "operations", id] =
         name.split('/').collect::<Vec<_>>()[..]
         && org_and_project(&format!("{org}/{project}")).is_some()
         && parse_uuid(id).is_ok()
     {
-        return format!("torngat operation wait {id} --project {org}/{project}");
+        let wait = format!("torngat operation wait {id} --project {org}/{project}");
+        return ("wait for it", wait);
     }
-    format!("torngat api GET /v1/{name}")
+    ("read it", format!("torngat api GET /v1/{name}"))
 }
 
 #[cfg(test)]
@@ -264,6 +268,20 @@ mod tests {
     use clap::Parser as _;
 
     const ID: &str = "0192f0a0-0000-7000-8000-000000000001";
+
+    /// What the flattened arguments say of themselves is not the help of the command.
+    #[test]
+    fn a_command_that_can_wait_has_a_help_of_its_own() {
+        let cli = <Cli as clap::CommandFactory>::command();
+        let instance = cli.find_subcommand("instance").unwrap();
+        for (command, help) in [
+            ("create", "Create an instance; its answer is an operation"),
+            ("delete", "Delete an instance; its answer is an operation"),
+        ] {
+            let about = instance.find_subcommand(command).unwrap().get_about();
+            assert_eq!(about.unwrap().to_string(), help);
+        }
+    }
 
     #[test]
     fn the_command_to_wait_with_is_one_that_is_taken() {

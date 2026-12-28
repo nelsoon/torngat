@@ -218,7 +218,9 @@ async fn make_type(e: &Env) {
 /// The one operation of the project that is not done.
 async fn open(e: &Env) -> Value {
     let all = Prefix::new("ops", ["operations"]).unwrap();
+    let end = Instant::now() + Duration::from_secs(30);
     loop {
+        assert!(Instant::now() < end, "the command began no operation");
         let stored = e.store.list(&all, None, 100).await.unwrap();
         let ops = stored.iter().map(|(_, v)| serde_json::from_slice(&v.value));
         let mut open = ops
@@ -334,7 +336,9 @@ async fn a_change_that_waits_ends_as_a_wait_does() {
     of_platform.extend(["--timeout", "0"]);
     let o = e.run(&of_platform).await;
     assert_eq!((o.code, &o.json()["done"]), (3, &json!(false)));
-    let read = o.stderr.trim_end().rsplit_once("torngat ").unwrap().1;
+    assert!(o.stderr.contains(" began; to read it again: torngat api "));
+    let read = o.stderr.trim_end().rsplit_once("to read it: torngat ");
+    let read = read.unwrap().1;
     let read: Vec<_> = read.split(' ').collect();
     assert_eq!(read[..2], ["api", "GET"]);
     assert_eq!(e.ok(&read).await.json(), o.json());

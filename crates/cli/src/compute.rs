@@ -20,7 +20,9 @@ use torngat_api::image::{Checksum, ImageSource, ImageSpec};
 pub(crate) enum InstanceCmd {
     #[command(flatten)]
     Read(Read),
+    /// Delete an instance; its answer is an operation
     Delete(DeleteArgs),
+    /// Create an instance; its answer is an operation
     Create(Box<InstanceCreate>),
     Start(NameArg),
     Stop(NameArg),
@@ -79,6 +81,7 @@ pub(crate) struct ImageArgs {
 pub(crate) enum ImageCmd {
     #[command(flatten)]
     Read(Read),
+    /// Delete an image; its answer is an operation
     Delete(DeleteArgs),
     /// Import an image from an https URL
     #[command(alias = "create")]

@@ -843,7 +843,9 @@ torngat instance delete vm-1 --project acme/web --wait --timeout 30m
   of what the command prints without `--wait`, standard output has what `operation wait` prints.
 - Standard error first names the operation and the command that waits for it again: `note: operation ID began; to wait for it
   again: ...`. Keep it: it is what you need if the connection to your own machine breaks. What is over at once (the delete of
-  an instance that is on no node) is not waited for, and has no such line.
+  an instance that is on no node) is not waited for, and has no such line. For a platform's image it is `to read it again:
+  torngat api GET ...`, as no command waits for that operation again: it reads once, and exits with 0 also while `done` is
+  `false`.
 - With exit code 1, that line says which of two it is. With it, the operation began and then failed, or could not be followed
   to its end (the session ended, for example) and goes on. Without it, the change was refused and nothing began, and nothing
   is on standard output; or it was not answered at all: then look whether it was made, as without `--wait`.
