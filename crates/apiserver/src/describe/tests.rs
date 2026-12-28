@@ -732,6 +732,7 @@ fn an_operation_says_what_it_is_called_with() {
         ("DELETE /v1/orgs/{org}/sessions/current", json!([session])),
         ("POST /v1/orgs/{org}/visits", json!([session])),
         ("POST /v1/orgs/{org}/emergency:signIn", json!([])),
+        ("POST /v1/orgs/{org}/emergency:redeem", json!([])),
     ] {
         assert_eq!(told(call), want, "{call}");
     }
@@ -792,6 +793,7 @@ fn a_new_session_is_told_as_201() {
     });
     let other: Vec<_> = good.filter(|told| !told.ends_with(" 200")).collect();
     let made = [
+        "POST /v1/orgs/{org}/emergency:redeem 201",
         "POST /v1/orgs/{org}/emergency:signIn 201",
         "POST /v1/orgs/{org}/sessions 201",
         "POST /v1/orgs/{org}/visits 201",
@@ -914,7 +916,9 @@ POST /v1/orgs/{org}/emergency:beginEnrolment iam.emergency.beginEnrolment
 POST /v1/orgs/{org}/emergency:challenge iam.emergency.challenge
 POST /v1/orgs/{org}/emergency:confirmEnrolment iam.emergency.confirmEnrolment
 POST /v1/orgs/{org}/emergency:enrol iam.emergency.enrol
+POST /v1/orgs/{org}/emergency:redeem iam.emergency.redeem
 POST /v1/orgs/{org}/emergency:signIn iam.emergency.signIn
+POST /v1/orgs/{org}/emergency:signInProgram iam.emergency.signInProgram
 POST /v1/orgs/{org}/identityProviders/{provider}:disable iam.identityProviders.disable
 POST /v1/orgs/{org}/identityProviders/{provider}:enable iam.identityProviders.enable
 POST /v1/orgs/{org}/identityProviders/{provider}:removeWebClientSecret iam.identityProviders.removeWebClientSecret
@@ -1144,6 +1148,9 @@ fn an_operation_says_how_it_is_called() {
                 (Some("signed-in"), Some("organization")) => Some(texts::BELONGS),
                 (Some("provider-token"), Some("organization")) => Some(texts::EXCHANGE),
                 (Some("own-session"), Some("organization")) => Some(texts::OWN_SESSION),
+                (Some("nobody-known"), Some("organization")) if call.ends_with(":redeem") => {
+                    Some(texts::REDEEM)
+                }
                 (Some("nobody-known"), Some("organization")) => Some(texts::STRANGER),
                 (Some("admin-key"), Some("platform")) => Some(texts::KEY_ALONE),
                 other => panic!("{call}: {other:?}"),

@@ -1,3 +1,6 @@
+import { createServer } from 'node:http'
+import type { AddressInfo } from 'node:net'
+
 import AxeBuilder from '@axe-core/playwright'
 import { expect, test as base, type Page } from '@playwright/test'
 
@@ -9,8 +12,10 @@ import {
   consolePage,
   enrolment,
   failure,
+  hash,
   over,
   plugIn,
+  programCode,
   refused,
   signInPage,
 } from './played'
@@ -130,6 +135,101 @@ test('a passkey adds another one, on another device', async ({ page, api }) => {
   expect(api.body('POST emergency:beginEnrolment')).toHaveProperty('answer.credential_id', held)
   expect(api.body('POST emergency:enrol')).not.toHaveProperty('code')
   expect(api.body('POST emergency:confirmEnrolment')).not.toHaveProperty('code')
+})
+
+/** A program on this computer that waits for a code: what was sent to it. */
+async function listens(api: Api) {
+  const got: Record<'method' | 'url' | 'type' | 'body', string | undefined>[] = []
+  const server = createServer((request, response) => {
+    let body = ''
+    request.on('data', (part) => (body += part))
+    request.on('end', () => {
+      const { method, url, headers } = request
+      if (url === '/') got.push({ method, url, type: headers['content-type'], body })
+      response.end('<!doctype html><title>x</title>Go back')
+    })
+  })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const { port } = server.address() as AddressInfo
+  api.sites.push(`http://127.0.0.1:${port}`)
+  return { port, got, end: () => server.close() }
+}
+
+test('a program is let in by a form that this computer alone gets', async ({ page, api }) => {
+  await plugIn(page)
+  await makeByCode(page)
+  await press(page, 'Show the new passkey')
+  await expect(heading(page)).toHaveText('The passkey is ready')
+  const program = await listens(api)
+  api.asked.length = 0
+  const addresses: string[] = []
+  page.on('request', (request) => addresses.push(request.url()))
+  await page.goto('about:blank')
+  await page.goto(`${signInPage}/#acme/program/${program.port}/${hash}`)
+  await expect(heading(page)).toHaveText('Let the torngat command into acme?')
+  await expect(page.getByRole('main')).toContainText(
+    'The torngat command on this computer gets full control of acme for one hour. It signs in as the emergency account.',
+  )
+  await expect(page.getByRole('main')).toContainText(
+    'Close this page if you did not just type torngat login --emergency.',
+  )
+  // Nothing else can be done here.
+  await expect(page.getByRole('main').getByRole('button')).toHaveText([
+    'Let it in with the passkey',
+  ])
+  expect(api.acts()).toEqual([])
+  expect((await new AxeBuilder({ page }).analyze()).violations).toEqual([])
+
+  api.answers['POST emergency:signInProgram'] = [
+    refused,
+    { body: { code: programCode, expires_in: 60 } },
+  ]
+  await press(page, 'Let it in with the passkey')
+  await expect(trouble(page)).toHaveText(/did not open the emergency account of acme/)
+  expect(program.got).toEqual([])
+  await press(page, 'Let it in with the passkey')
+  await expect(page).toHaveURL(`http://127.0.0.1:${program.port}/`)
+  const type = 'application/x-www-form-urlencoded'
+  expect(program.got).toEqual([{ method: 'POST', url: '/', type, body: `code=${programCode}` }])
+  expect(api.acts().slice(-2)).toEqual([
+    `challenge?purpose=program&program=${hash}`,
+    'signInProgram',
+  ])
+  // The code is in no address.
+  expect(addresses.join('\n')).not.toContain(programCode)
+  program.end()
+})
+
+test('the page takes three parts or none', async ({ page, api }) => {
+  await page.addInitScript(() => {
+    if (navigator.credentials) navigator.credentials.get = () => Promise.reject(new Error('asked'))
+  })
+  for (const wrong of [
+    'acme/program',
+    'acme/program/4000',
+    `acme/program/80/${hash}`,
+    `acme/program/65536/${hash}`,
+    `acme/program/04000/${hash}`,
+    `acme/program/4000/${hash}x`,
+    `acme/program/4000/${hash}/more`,
+    `acme/program/4000@example.com/${hash}`,
+    `acme/other/4000/${hash}`,
+    `Acme/program/4000/${hash}`,
+    `/program/4000/${hash}`,
+  ]) {
+    await page.goto('about:blank')
+    await page.goto(`${signInPage}/#${wrong}`)
+    await expect(heading(page), wrong).toHaveText('Sign in')
+    await expect(page.getByLabel('Organization'), wrong).toHaveValue('')
+  }
+  // Another address in the same page shows what that one is for.
+  await page.evaluate((to) => (location.hash = to), `acme/program/4000/${hash}`)
+  await expect(heading(page)).toHaveText('Let the torngat command into acme?')
+  await page.evaluate((to) => (location.hash = to), `beta/program/4000/${hash}`)
+  await expect(heading(page)).toHaveText('Let the torngat command into beta?')
+  await page.evaluate(() => (location.hash = 'acme'))
+  await expect(page.getByLabel('Organization')).toHaveValue('acme')
+  expect(api.acts()).toEqual([])
 })
 
 test('nothing is asked of the API or of a device before a press', async ({ page, api }) => {

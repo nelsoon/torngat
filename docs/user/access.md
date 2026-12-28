@@ -308,8 +308,9 @@ the passkey of a phone or a computer.
 - **It starts with a code of the platform's operator.** Ask them for one before anything else is set up: today only an empty
   organization can get the account. The code is used once, on the sign-in's pages, and makes your passkey the account's:
   [step by step](sign-in.md#the-emergency-account). Give the passkey a name that says where it is kept, not whose it is.
-- **Today it can sign in and get more passkeys, and nothing else.** It cannot change anything yet, so it does not help on the day that it is for:
-  call the operator then. Make it now all the same, as an organization in use cannot get one.
+- **It does its work with the command-line client**, for an hour at a time: `torngat login --emergency`
+  ([how](sign-in.md#the-emergency-account)). Try it once before you need it. The pages of the sign-in only add passkeys. An organization
+  in use cannot get the account, so make it first.
 - An `admin` and an `auditor` can see whether it opens, its passkeys by name, and how often it was used:
   `torngat org emergency ORG`, or `GET /v1/orgs/ORG/emergency`. Look at it now and then: a use that nobody can explain is a reason to call the operator.
 - **Have a second passkey, kept in another place.** The account can have four. On the sign-in's page, use the one that you have, then

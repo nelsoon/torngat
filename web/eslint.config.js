@@ -37,12 +37,16 @@ const rawHtml =
 const storage = 'localStorage|indexedDB|caches|cookieStore|cookie|serviceWorker|getDirectory'
 const documents = '/^(document|ownerDocument|contentDocument)$/'
 const elsewhere = '/(https?|wss?):\\u002F\\u002F|^\\u002F\\u002F/i'
+/** The same but for this computer, and a port that is filled in. */
+const elsewhereOrHere =
+  '/^(?!http:\\u002F\\u002F127\\.0\\.0\\.1:$)[^]*(https?|wss?):\\u002F\\u002F|^\\u002F\\u002F/i'
 
 /**
- * What a shipped file does not have, `storage` the names of the browser's.
+ * What a shipped file does not have, `storage` the names of the browser's, `elsewhere` the addresses.
  * @param {string} storage
+ * @param {string} elsewhere
  */
-const banned = (storage) => [
+const banned = (storage, elsewhere) => [
   ...banNames('No raw HTML: render text as React children.', rawHtml, 'i'),
   ...ban(
     'No raw HTML: render text as React children.',
@@ -143,12 +147,19 @@ export default defineConfig(
       'no-implied-eval': 'error',
       'no-new-func': 'error',
       'no-script-url': 'error',
-      'no-restricted-syntax': ['error', ...banned(`${storage}|sessionStorage`)],
+      'no-restricted-syntax': ['error', ...banned(`${storage}|sessionStorage`, elsewhere)],
     },
   },
   {
     // What a sign-in leaves for its next page, in its own tab: this file, and only there.
     files: ['src/shared/journey.ts'],
-    rules: { 'no-restricted-syntax': ['error', ...banned(storage)] },
+    rules: { 'no-restricted-syntax': ['error', ...banned(storage, elsewhere)] },
+  },
+  {
+    // A program on this computer that a passkey lets in gets its code from this file, and only here.
+    files: ['src/sign-in/program.ts'],
+    rules: {
+      'no-restricted-syntax': ['error', ...banned(`${storage}|sessionStorage`, elsewhereOrHere)],
+    },
   },
 )

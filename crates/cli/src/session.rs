@@ -198,6 +198,14 @@ pub struct SignedIn {
     pub refresh: Option<Refresh>,
 }
 
+/// Why no session was kept for a code of the emergency account.
+pub enum NotSignedIn {
+    /// Another code may give one.
+    ByThis(String),
+    /// No code will.
+    ByAny(String),
+}
+
 /// Whose session was kept, and until when, for the person.
 pub struct Told {
     pub subject: String,
@@ -286,6 +294,31 @@ fn is_of_unknown_kind(bytes: &[u8]) -> bool {
 }
 
 impl Session {
+    /// The one that the API of `c` `made` at a sign-in.
+    fn of(
+        c: &Client,
+        organization: Name,
+        whose: Whose,
+        refresh: Option<Refresh>,
+        made: &Made,
+    ) -> Self {
+        let mut s = Self {
+            version: VERSION,
+            ca: c.ca().pem().to_owned(),
+            cluster: c.ca().cluster().to_string(),
+            apis: c.addresses(),
+            organization,
+            whose,
+            token: made.token.clone(),
+            until: made.until,
+            ends: None,
+            refresh,
+            home: None,
+        };
+        s.is_now(made);
+        s
+    }
+
     /// `bytes` as a session. An error never shows them.
     fn parse(bytes: &[u8]) -> Result<Self, String> {
         const BAD: &str = "is not a session file: sign in again";
@@ -450,16 +483,16 @@ async fn exchange(
         Grant::Renewal { session } => Some(*session),
         Grant::ProviderToken { .. } => None,
     };
-    ask(c, &path, &Bytes::from_owner(body), id, kept, need).await
+    ask(c, &path, &Bytes::from_owner(body), Some(id), kept, need).await
 }
 
-/// Asks for a session with `body` at `path`, with the token `shown`, in the time that [`exchange`] says.
+/// Asks for a session with `body` at `path`, with the token `shown` if one is wanted, in the time that [`exchange`] says.
 /// An answer without a token is of the session whose token is `kept`.
 async fn ask(
     c: &Client,
     path: &str,
     body: &Bytes,
-    shown: &Secret,
+    shown: Option<&Secret>,
     kept: Option<&Secret>,
     need: bool,
 ) -> Result<Made, ApiError> {
@@ -468,7 +501,7 @@ async fn ask(
     loop {
         let asked = OffsetDateTime::now_utc();
         let answer = async {
-            let answer = c.round(&Method::POST, path, Some(body), TIMEOUT, Some(shown));
+            let answer = c.round(&Method::POST, path, Some(body), TIMEOUT, shown);
             let made = answer.await?.bytes().await;
             made.map_err(|e| (ApiError { status: MADE, ..e }, None))
         };
@@ -509,6 +542,27 @@ async fn ask(
 
 /// The API made or renewed a session, whatever became of its answer.
 const MADE: u16 = 201;
+
+/// Where a code for a passkey of the emergency account is handed in.
+fn redeem_path(organization: &Name) -> String {
+    format!("/v1/orgs/{organization}/emergency:redeem")
+}
+
+/// Refuses where the API takes no such code, and where nothing answers. Asked with no code: where one is
+/// taken, that is a `400`, which counts against nobody.
+pub async fn takes_codes(c: &Client, organization: &Name) -> Result<(), String> {
+    let path = redeem_path(organization);
+    match c.request("POST", &path, Some(b"{}".to_vec())).await {
+        Err(e) if e.status == 0 => Err(format!("the API cannot be used: {e}")),
+        Err(e) if e.status == 401 => Err(format!(
+            "the API at {} lets no command in with a passkey. Its address on a controller itself does \
+             not: give the one on the network, --api https://<controller>:8443. If you gave that one, \
+             the platform has no web interface, so nobody uses an emergency account",
+            c.addresses().join(", ")
+        )),
+        _ => Ok(()),
+    }
+}
 
 /// Whether an exchange that failed so can work later.
 fn is_for_later(e: &ApiError) -> bool {
@@ -914,11 +968,11 @@ impl Place {
         let body = serde_json::to_vec(&asked).map_err(|e| settled(e.to_string()))?;
         let body = Bytes::from(body);
         let shown = self.token(c, &path, None).await?;
-        match ask(c, &path, &body, &shown.token, None, need).await {
+        match ask(c, &path, &body, Some(&shown.token), None, need).await {
             // Refused before its time: renewed once, as for any request.
             Err(e) if e.status == 401 => {
                 let shown = self.token(c, &path, Some(&shown)).await?;
-                ask(c, &path, &body, &shown.token, None, need).await
+                ask(c, &path, &body, Some(&shown.token), None, need).await
             }
             answer => answer,
         }
@@ -1053,9 +1107,10 @@ impl Place {
             Ok(s) if s.organization != *organization => {
                 format!("of the organization {}", s.organization)
             }
-            Ok(s) if new.is_some_and(|new| !s.whose.is(new)) => {
-                "of another person than the one who signed in now".into()
-            }
+            Ok(s) if new.is_some_and(|new| !s.whose.is(new)) => match new {
+                Some(Whose::Emergency {}) => "that is not the emergency account's".into(),
+                _ => "of another person than the one who signed in now".into(),
+            },
             _ => return Ok(()),
         };
         Err(self.taken(&other))
@@ -1124,22 +1179,87 @@ impl Place {
                 format!("this sign-in is not kept, the API does not take it: {e}")
             }
         })?;
-        let mut s = Session {
-            version: VERSION,
-            ca: c.ca().pem().to_owned(),
-            cluster: c.ca().cluster().to_string(),
-            apis: c.addresses(),
-            organization: new.organization,
-            whose,
-            token: made.token.clone(),
-            until: made.until,
-            ends: None,
-            refresh: new.refresh,
-            home: None,
-        };
-        s.is_now(&made);
+        let s = Session::of(c, new.organization, whose, new.refresh, &made);
         self.put(c, &lock, &s).await?;
         made.told(&s)
+    }
+
+    /// Refuses a sign-in as the emergency account of `organization` at the API of `c` where another session is
+    /// kept, as [`Place::is_free_for`].
+    pub fn is_free_for_the_emergency_account(
+        &self,
+        c: &Client,
+        organization: &Name,
+    ) -> Result<(), String> {
+        self.has_folder()?;
+        self.is_free(c, organization, None, Some(&Whose::Emergency {}))
+    }
+
+    /// Hands the `code` for a passkey of the emergency account and the `secret` that it was asked with to the
+    /// API, and keeps the session made for them, as [`Place::keep`].
+    pub async fn keep_emergency(
+        &self,
+        c: &Client,
+        organization: &Name,
+        code: &Secret,
+        secret: &Secret,
+    ) -> Result<Told, NotSignedIn> {
+        #[derive(Serialize)]
+        struct Redeem<'a> {
+            code: &'a Secret,
+            secret: &'a Secret,
+        }
+        let no = NotSignedIn::ByAny;
+        make_folder_of(&self.file("json")).map_err(no)?;
+        self.has_folder().map_err(no)?;
+        let lock = self.lock(LOCK_WAIT).await.map_err(no)?;
+        let lock = lock.ok_or_else(|| no(self.in_use()))?;
+        let whose = Whose::Emergency {};
+        self.is_free(c, organization, None, Some(&whose))
+            .map_err(no)?;
+        let path = redeem_path(organization);
+        // With room for the longest code that is waited for, so that no part is left behind.
+        let mut body = Zeroizing::new(Vec::with_capacity(16 << 10));
+        serde_json::to_writer(&mut *body, &Redeem { code, secret })
+            .map_err(|e| no(e.to_string()))?;
+        let made = ask(c, &path, &Bytes::from_owner(body), None, None, true).await;
+        let made = made.map_err(|e| {
+            let why = format!("no session was given for this passkey: {e}");
+            // Anybody on this machine can send a code that does not hold.
+            if is_for_later(&e) || matches!(e.status, 400 | 401) {
+                NotSignedIn::ByThis(why)
+            } else {
+                no(why)
+            }
+        })?;
+        let s = Session::of(c, organization.clone(), whose, None, &made);
+        self.put(c, &lock, &s).await.map_err(no)?;
+        made.told(&s).map_err(no)
+    }
+
+    pub fn name(&self) -> &Name {
+        &self.name
+    }
+
+    /// Whether the session kept is an emergency account's.
+    fn is_the_emergency_account_s(&self) -> bool {
+        self.read()
+            .is_ok_and(|s| matches!(s.whose, Whose::Emergency {}))
+    }
+
+    /// Says so where the session is an emergency account's: it can do everything, and is no person's.
+    pub fn say_if_emergency(&self) -> Result<(), String> {
+        let s = self.read()?;
+        if matches!(s.whose, Whose::Emergency {}) {
+            let until = s.until.to_offset(time::UtcOffset::UTC);
+            eprintln!(
+                "as the emergency account of {}, until {:02}:{:02} UTC",
+                s.organization,
+                until.hour(),
+                until.minute()
+            );
+        }
+        Ok(())
     }
 
     /// Goes to the organization `to` with the session `home`, and keeps the session made there, in place of
@@ -1298,27 +1418,47 @@ fn private(file: &FileArg, m: &std::fs::Metadata, mode: &str) -> Result<(), Stri
     Ok(())
 }
 
-/// The one session of `dir`; `None` if there is none.
+/// The one session of `dir`; `None` if there is none. An emergency account's counts only where there is no other:
+/// a person's commands go on as that person.
 fn only(dir: PathBuf) -> Result<Option<Place>, String> {
     let entries = match std::fs::read_dir(&dir) {
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
         entries => entries.map_err(|e| format!("cannot read {}: {e}", dir.display()))?,
     };
-    let mut names: Vec<Name> = entries
+    let mut places: Vec<Place> = entries
         .filter_map(|e| {
             let file = e.ok()?.file_name();
             Name::new(file.to_str()?.strip_suffix(".json")?).ok()
         })
+        .map(|name| Place::new(dir.clone(), name))
         .collect();
-    if names.len() > 1 {
-        names.sort();
-        let names: Vec<_> = names.iter().map(ToString::to_string).collect();
+    places.sort_by(|a, b| a.name.cmp(&b.name));
+    let names: Vec<_> = places.iter().map(|p| p.name.to_string()).collect();
+    if places.len() > 1 {
+        let of_people = |p: &Place| !p.is_the_emergency_account_s();
+        if places.iter().any(of_people) {
+            places.retain(of_people);
+        }
+    }
+    if places.len() > 1 {
         return Err(format!(
             "there are several sessions ({}): choose one with --session or TORNGAT_SESSION",
             names.join(", ")
         ));
     }
-    Ok(names.pop().map(|name| Place::new(dir, name)))
+    Ok(places.pop())
+}
+
+/// Where the session of the emergency account of `organization` is kept: by the name given, or one that no
+/// person's session has.
+pub(crate) fn of_the_emergency_account(cli: &Cli, organization: &Name) -> Result<Place, String> {
+    let name = match &cli.session {
+        Some(name) => name.clone(),
+        None => Name::new(format!("{organization}-emergency")).map_err(|_| {
+            format!("the name of {organization} is too long to name the session after: give --session NAME")
+        })?,
+    };
+    Ok(Place::new(config_file("sessions")?, name))
 }
 
 /// The session to act with: the one named, else none if there is a key file, else the only one. Of

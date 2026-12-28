@@ -5,6 +5,11 @@
 //! (`POST /v1/orgs/{org}/emergency:challenge`), has the browser answer it, and hands the answer in
 //! (`POST /v1/orgs/{org}/emergency:signIn`) for a session.
 //!
+//! A program on the person's computer is signed in on the same pages. It makes a secret and gives the page the
+//! secret's hash, for which the page asks for the challenge (`?purpose=program&program=`); the answer handed
+//! in (`emergency:signInProgram`) gives a code, no session. The page hands the code to the program, which
+//! sends it with the secret (`POST /v1/orgs/{org}/emergency:redeem`) for its session.
+//!
 //! The platform's operator makes a code ([`EmergencyCode`]) and hands it over. On the same pages it is
 //! used in three requests, each with the code: `emergency:beginEnrolment` asks for a challenge,
 //! `emergency:enrol` hands in what `navigator.credentials.create()` answered, and
@@ -42,6 +47,8 @@ pub enum ChallengePurpose {
     SignIn,
     /// To begin the enrolment of another passkey.
     Enrolment,
+    /// To sign a program in, the one whose secret has the hash in the query's `program`.
+    Program,
 }
 
 /// The answer to `POST /v1/orgs/{org}/emergency:challenge`: what a page gives to
@@ -78,6 +85,28 @@ pub struct EmergencySignInRequest {
     pub signature: String,
     /// `response.userHandle`.
     pub user_handle: String,
+}
+
+/// The answer to `POST /v1/orgs/{org}/emergency:signInProgram`, whose body is that of `emergency:signIn`:
+/// what the page hands to the program. It is worth nothing without that program's secret, and does once.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct EmergencyProgramCode {
+    pub code: String,
+    /// The seconds it can be used in.
+    pub expires_in: u64,
+}
+
+/// Body of `POST /v1/orgs/{org}/emergency:redeem`. Its answer is that of `POST /v1/orgs/{org}/sessions`,
+/// with the session's token.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct RedeemEmergencyProgramCode {
+    pub code: String,
+    /// The secret of this sign-in, 43 characters of base64url: the challenge was asked for with its
+    /// SHA-256, in base64url too, as `S256` of RFC 7636 has it.
+    pub secret: String,
 }
 
 /// Body of `POST /v1/platform/organizations/{org}:newSetupCode` and of `:recoverEmergencyAccount`.
@@ -297,6 +326,8 @@ macro_rules! shows_nothing {
 shows_nothing!(
     EmergencyChallenge,
     EmergencySignInRequest,
+    EmergencyProgramCode,
+    RedeemEmergencyProgramCode,
     EmergencyCode,
     BeginEmergencyEnrolment,
     EmergencyEnrolment,
@@ -346,6 +377,28 @@ mod tests {
 
         let shown = format!("{challenge:?} {answer:?}");
         let nothing = "EmergencyChallenge { .. } EmergencySignInRequest { .. }";
+        assert_eq!(shown, nothing);
+    }
+
+    #[test]
+    fn a_program_s_sign_in_known_answers() {
+        let s = |s: &str| s.to_owned();
+        let given = EmergencyProgramCode {
+            code: s("c2VhbGVk.dGFn"),
+            expires_in: 60,
+        };
+        known(&given, r#"{"code":"c2VhbGVk.dGFn","expires_in":60}"#);
+        let sent = RedeemEmergencyProgramCode {
+            code: s("c2VhbGVk.dGFn"),
+            secret: s("c2VjcmV0"),
+        };
+        let text = r#"{"code":"c2VhbGVk.dGFn","secret":"c2VjcmV0"}"#;
+        known(&sent, text);
+        let more = text.replacen('{', r#"{"more":1,"#, 1);
+        assert!(serde_json::from_str::<RedeemEmergencyProgramCode>(&more).is_err());
+        known(&ChallengePurpose::Program, r#""program""#);
+        let shown = format!("{given:?} {sent:?}");
+        let nothing = "EmergencyProgramCode { .. } RedeemEmergencyProgramCode { .. }";
         assert_eq!(shown, nothing);
     }
 

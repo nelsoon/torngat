@@ -134,6 +134,7 @@ struct Inner {
     /// Those that found nothing.
     empty: RefusalLimit,
     enrolments: ReadPlaces,
+    programs: ReadPlaces,
 }
 
 /// What somebody who is not known asks.
@@ -143,6 +144,8 @@ pub(crate) enum StrangerAsks {
     ToSignIn,
     /// To use a code, or to enrol a passkey without one.
     WithACode,
+    /// For a program's session, with the code that its passkey gave.
+    WithAProgramsCode,
     /// Which providers the organization's people sign in with.
     ForProviders,
 }
@@ -419,6 +422,7 @@ impl SignIn {
             lookups: ReadPlaces::new(emergency::AT_ONCE, emergency::AT_ONCE_EACH),
             empty: emergency::providers::MAX_EMPTY.into(),
             enrolments: ReadPlaces::new(emergency::AT_ONCE, emergency::AT_ONCE_EACH),
+            programs: ReadPlaces::new(emergency::AT_ONCE, emergency::AT_ONCE_EACH),
         };
         Self(Arc::new(inner), None)
     }
@@ -449,6 +453,7 @@ impl SignIn {
         let places = match asks {
             StrangerAsks::ToSignIn => &self.0.strangers,
             StrangerAsks::WithACode => &self.0.enrolments,
+            StrangerAsks::WithAProgramsCode => &self.0.programs,
             StrangerAsks::ForProviders => &self.0.lookups,
         };
         places.take(self.1)

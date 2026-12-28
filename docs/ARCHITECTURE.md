@@ -1494,7 +1494,10 @@ instance's link cleared (one transaction).
   (`crates/apiserver/src/auth/emergency.rs`), for one session at a fixed key. The operators' API makes the
   codes (`:newSetupCode` for an organization with nothing in it, `:recoverEmergencyAccount`;
   `crates/apiserver/src/platform/emergency_codes.rs`), and a code is used at `emergency:beginEnrolment`,
-  `:enrol` and `:confirmEnrolment` (`crates/apiserver/src/auth/emergency/enrolment.rs`). These five and
+  `:enrol` and `:confirmEnrolment` (`crates/apiserver/src/auth/emergency/enrolment.rs`). A program is signed in
+  with a passkey too (`torngat login --emergency`; `crates/apiserver/src/auth/emergency/program.rs`): it opens the sign-in's page with the
+  hash of a secret and the port that it listens on, the page gets a code for the passkey at `emergency:signInProgram` and posts it there, and the
+  program hands code and secret in at `emergency:redeem`, on the listener for programs. These seven and
   `GET /v1/orgs/{org}/signIn` (below) are the only routes that take a request of nobody known. The same three enrol another passkey, up to four, for
   the account itself, which brings no code but the answer of a passkey that it has. An `admin` removes one at
   `emergency:removePasskey` (`crates/apiserver/src/emergency_account.rs`), never the last.
@@ -2809,7 +2812,8 @@ no socket to another program, no call outward, nothing of a person. A browser ta
 `web/` (#558), two builds of one source, as each name has pages of its own and shares no file with the other.
 
 - *Sign-in* (`src/sign-in/`): where a person's organization signs in, the emergency account's sign-in, its first passkey with a code, one more with one that it has. One page,
-  whose steps are not in the address: `/#acme` fills in the organization, and nothing else is taken from there. It asks the API by
+  whose steps are not in the address: `/#acme` fills in the organization. `/#acme/program/<port>/<hash>` is for a program that waits for a passkey of
+  the emergency account (`src/sign-in/program.ts`): the page then does that alone. Nothing else is taken from there. It asks the API by
   `emergency:*`, gets the session's cookie from it and goes to the application's page of that organization.
 - *The way to an identity provider and back* (`src/sso/`, at `/sso/<org>/<provider>`): a page of its own, as it alone may ask other
   sites (`connect-src https:`) and it may use no passkeys: a mistake in one page then does little in the other. It is no boundary, as
@@ -2826,8 +2830,8 @@ no socket to another program, no call outward, nothing of a person. A browser ta
   page's own. Sent again by itself only with `Retry-After`, which says that nothing was done, and never with a passkey's answer in it: its
   challenge can be spent before the API says that it is busy. A browser itself can repeat a `POST` that was cut, so after the last step
   the page says that the passkey may be ready all the same. A request is given up after 15 s, a device once its challenge is over.
-- *The limit of today*: the emergency account can sign in, see that it is, and add a passkey. It can change nothing: these pages
-  have no action, and the command line cannot sign it in yet.
+- *The limit of today*: the emergency account can sign in, see that it is, and add a passkey. It can change nothing here: these pages
+  have no action. With `torngat login --emergency` it does everything.
 - *Tests*: the built files as `torngatd web` serves them, an API that the test plays and holds to `api/openapi/customer.json`, and
   Chromium's made-up security key. `scripts/sign-in-check.sh` (workflow `sign-in`) does the whole way with the real programs: a code, two
   passkeys, in and out, with the sign-in and the last step sent twice, one after the other.

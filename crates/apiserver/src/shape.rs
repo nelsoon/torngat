@@ -345,6 +345,7 @@ wire!(
     node::WithdrawForce,
     registration::CreateNodeRegistrationRequest,
     torngat_api::emergency::EmergencySignInRequest,
+    torngat_api::emergency::RedeemEmergencyProgramCode,
     torngat_api::emergency::NewEmergencyCode,
     torngat_api::emergency::BeginEmergencyEnrolment,
     torngat_api::emergency::EnrolEmergencyPasskey,

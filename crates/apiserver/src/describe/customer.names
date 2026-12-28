@@ -71,6 +71,7 @@ EmergencyAccount
 EmergencyChallenge
 EmergencyEnrolment
 EmergencyPasskey
+EmergencyProgramCode
 EmergencySignInRequest
 EmergencyState
 Empty
@@ -174,6 +175,7 @@ ProjectSpecPatch
 ProjectStatusView
 ProjectView
 ProjectViewList
+RedeemEmergencyProgramCode
 RemoveEmergencyPasskey
 RoleBinding
 RoleBindingList

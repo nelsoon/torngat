@@ -27,6 +27,7 @@ use torngat_iam::{Class, Permission};
 
 use self::ids::SHARED;
 use crate::ApiError;
+use crate::auth::emergency::program::REDEEM;
 use crate::merge::{Flat, Input, Only, Tagged, Update};
 use crate::routes::{Access, Call, Credential, ScopeFrom, Side, Table, Verb};
 use crate::shape::{BYTES, Form, MERGE_PATCH};
@@ -599,6 +600,7 @@ fn operation(table: &Table, call: &Call, writer: &mut Writer) -> Result<Value, S
         Access::Exchange | Access::Session | Access::Stranger => {
             let (access, text) = match call.access {
                 Access::Exchange => ("provider-token", texts::EXCHANGE),
+                Access::Stranger if call.path == REDEEM => ("nobody-known", texts::REDEEM),
                 Access::Stranger => ("nobody-known", texts::STRANGER),
                 _ => ("own-session", texts::OWN_SESSION),
             };

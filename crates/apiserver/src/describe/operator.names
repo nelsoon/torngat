@@ -99,6 +99,7 @@ EmergencyChallenge
 EmergencyCode
 EmergencyEnrolment
 EmergencyPasskey
+EmergencyProgramCode
 EmergencySignInRequest
 EmergencyState
 Empty
@@ -297,6 +298,7 @@ RaftRole
 Reachability
 ReachabilityState
 RecoverOrganization
+RedeemEmergencyProgramCode
 RemovalHolder
 RemovalState
 RemoveEmergencyPasskey

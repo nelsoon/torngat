@@ -16,7 +16,7 @@ use uuid::Uuid;
 
 use crate::code::answers;
 use crate::stored::{VERSION, version};
-use crate::{Enrolling, EnrolmentCode, LIFETIME, Passkey, Refused};
+use crate::{Enrolling, EnrolmentCode, ForProgram, LIFETIME, Passkey, Refused};
 
 /// Passkeys of one account.
 pub const MAX_PASSKEYS: usize = 4;
@@ -121,7 +121,8 @@ pub struct Use {
 #[serde(rename_all = "snake_case")]
 pub enum What {
     SignIn,
-    /// A passkey was shown for another one to be enrolled, which may not have come.
+    /// A passkey was shown for what may not have come: another one to be enrolled, or the sign-in of a
+    /// program.
     Proved,
     /// The signature held and the counter had not risen.
     CounterBack,
@@ -375,6 +376,24 @@ impl Account {
     /// The same of a proof ([`crate::Passkeys::finish_proof`]), which is counted among the sign-ins.
     pub fn proved(&self, passkey: Passkey, now: OffsetDateTime) -> Result<(Self, Use), Refused> {
         self.used(passkey, What::Proved, now)
+    }
+
+    /// The account after the sign-in of a program by the code that `of` is of ([`crate::Passkeys::redeemed`]).
+    /// Refused once anything was done with the account since that code was given, this sign-in too: what
+    /// makes it do once is that the account is written with the program's session, as it was read.
+    pub fn redeemed(
+        &self,
+        of: &ForProgram,
+        code: Option<&CodeRecord>,
+        now: OffsetDateTime,
+    ) -> Result<(Self, Use), Refused> {
+        if *of != ForProgram::of(self, code, &of.credential_id)? {
+            return Err(Refused::Code);
+        }
+        let mut held = self.passkeys.iter();
+        let held = held.find(|h| h.passkey.credential_id() == of.credential_id);
+        let passkey = held.ok_or(Refused::NotTheAccounts)?.passkey.clone();
+        self.signed_in(passkey, now)
     }
 
     fn used(

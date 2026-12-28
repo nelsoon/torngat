@@ -1,8 +1,7 @@
 # User guide
 
-Pre-alpha: there is an API and a [command-line client](../admin/cli.md). The web interface can only sign in an organization's
-[emergency account](sign-in.md#the-emergency-account) yet. A
-person [signs in](sign-in.md), and a program uses the key of a service account. Instances can be given networks: private networks (with NAT) and provider networks, which nodes connect.
+Pre-alpha: there is an API and a [command-line client](../admin/cli.md). The web interface can only sign people in
+yet. A person [signs in](sign-in.md), and a program uses the key of a service account. Instances can be given networks: private networks (with NAT) and provider networks, which nodes connect.
 
 To write a program or a script, read the [rules that hold for the whole API](api.md) too.
 

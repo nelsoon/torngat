@@ -27,6 +27,9 @@ pub const OWN_SESSION: &str = "Asks no permission: about the session that the re
 /// Of a call that nobody has to be known for.
 pub const STRANGER: &str = "Asks for no credential, and looks at none: for the sign-in \
     pages of the web interface, which alone may ask it.";
+/// Of the one that a program asks.
+pub const REDEEM: &str = "Asks for no credential, and looks at none: for a program, with the code that \
+    the sign-in's page handed to it. Not answered on the address for browsers.";
 /// Of one that also asks that they belong to the organization in the path.
 pub const BELONGS: &str = "Asks no permission: for people who are signed in to this organization, \
     whatever their roles, and for an administrator's key.";
@@ -137,6 +140,11 @@ pub const PARAMETERS: &[(&str, &str)] = &[
         "A permission's name: only the roles that give it are listed.",
     ),
     ("pool", "The storage pool's name."),
+    (
+        "program",
+        "With the purpose `program`, and only then: the SHA-256 of the secret that the program made for this \
+         sign-in, of its 43 characters, in base64url without padding.",
+    ),
     ("project", "The project's name."),
     ("project_id", "The name of the new project."),
     ("provider", "The identity provider's name."),
@@ -147,7 +155,7 @@ pub const PARAMETERS: &[(&str, &str)] = &[
     (
         "purpose",
         "What the answer to the challenge is for: `sign_in`, also if absent; `enrolment`, to begin the \
-         enrolment of another passkey.",
+         enrolment of another passkey; `program`, to sign a program in.",
     ),
     (
         "request_id",
