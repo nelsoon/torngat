@@ -109,13 +109,15 @@ until_done "the API is not open to browsers" python3 -I -c "import socket; socke
 until_done "the pages are not served" python3 -I -c "import socket; socket.create_connection(('$at', $pages), 1)"
 
 mkdir "$tmp/home"
-export TRUSTED=$trusted CODE_FILE=$tmp/acme-code RESULTS=$tmp/results TORNGAT=$torngat COMMAND_HOME=$tmp/home
+export TRUSTED=$trusted CODE_FILE=$tmp/acme-code RESULTS=$tmp/results TORNGAT=$torngat
+# The network's address: the one of this machine alone takes administrators' keys and no session.
+export COMMAND_HOME=$tmp/home COMMAND_API=https://$at:$api_tls
 export WHERE="MAP signin.example.com:443 $at:$pages,MAP console.example.com:443 $at:$pages,MAP api.example.com:8446 $at:$browsers,MAP idp.test:443 $providers"
 browse() { (cd web && corepack pnpm exec playwright test --config real/playwright.config.ts "$1"); }
 browse real/sign-in.spec.ts
 # The emergency account goes on in the command that it let in: the provider (docs/admin/identity-providers.md, "For
-# the web interface"), and the first administrator. The operator's key does nothing for that organization any more.
-as_emergency() { HOME=$tmp/home "$torngat" --session acme-emergency "$@"; }
+# the web interface"), and the first administrator.
+as_emergency() { HOME=$COMMAND_HOME TORNGAT_API=$COMMAND_API "$torngat" --session acme-emergency "$@"; }
 as_emergency provider create acme/corp --issuer https://idp.test --client-id torngat --web-client-id torngat-web \
   --provider-ca "$tmp/provider/ca.pem" >/dev/null
 as_emergency access grant admin user:corp/ann --org acme >/dev/null

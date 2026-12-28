@@ -1,6 +1,6 @@
 //! The sign-in of a program on the person's computer (`torngat login --emergency`), in two requests. The
 //! program makes a secret and opens the sign-in's page with that secret's hash. The page has a passkey answer
-//! a challenge that was given for this program ([`sign_in`]) and gets a code, no session, which it hands to
+//! a challenge that was given for this program ([`give_code`]) and gets a code, no session, which it hands to
 //! the program; that sends it with its secret for the session ([`redeem`]). The rules of [`super`] hold here
 //! too.
 //!
@@ -27,7 +27,7 @@ pub(crate) const REDEEM: &str = "/v1/orgs/{org}/emergency:redeem";
 const CLIENT: &str = "cli";
 
 /// `POST /v1/orgs/{org}/emergency:signInProgram`: a code for the program that the challenge was given for.
-pub(crate) async fn sign_in(
+pub(crate) async fn give_code(
     Extension(by): Extension<Stranger>,
     Path(org): Path<Name>,
     asked: Body<EmergencySignInRequest>,

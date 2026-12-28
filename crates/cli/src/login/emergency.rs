@@ -14,14 +14,13 @@ use tokio::time::{Instant, timeout_at};
 use super::*;
 use crate::session::{self, NotSignedIn};
 
-/// Signs in as the emergency account of `organization`, on the page `sign_in`.
+/// Signs in as the emergency account of `organization`, on the sign-in's `page` ([`page_at`]).
 pub(super) async fn login(
     cli: &Cli,
     a: &LoginArgs,
     organization: &Name,
-    sign_in: &str,
+    page: &str,
 ) -> Result<(), String> {
-    let page = page_at(sign_in)?;
     let place = session::of_the_emergency_account(cli, organization)?;
     // What can be refused is refused before the person is sent to a browser.
     let api = Client::anonymous(&cli.api, ClusterCa::read(&ca_file(cli))?)?;
@@ -68,9 +67,9 @@ pub(super) async fn login(
 }
 
 /// The origin of the sign-in page `text`, an `https` one with nothing after it.
-fn page_at(text: &str) -> Result<String, String> {
+pub(super) fn page_at(text: &str) -> Result<String, String> {
     let bad = || {
-        "--sign-in must be the address of the platform's sign-in page, as https://NAME or \
+        "it must be the address of the platform's sign-in page, as https://NAME or \
          https://NAME:PORT"
             .to_owned()
     };

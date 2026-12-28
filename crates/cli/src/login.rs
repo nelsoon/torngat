@@ -95,7 +95,7 @@ pub(crate) struct LoginArgs {
     ])]
     emergency: bool,
     /// The address of the platform's sign-in page, as your operator told you
-    #[arg(long, value_name = "URL", requires = "emergency")]
+    #[arg(long, value_name = "URL", requires = "emergency", value_parser = emergency::page_at)]
     sign_in: Option<String>,
     /// The identity provider's address, exactly as the organization recorded it
     #[arg(long, required_unless_present_any = ["file", "emergency"])]

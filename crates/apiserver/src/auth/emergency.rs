@@ -1,8 +1,8 @@
 //! The sign-in of an organization's emergency account (#557), with a passkey, and the account's session.
 //! The use of a code, with which it gets that passkey, is in [`enrolment`]. Their routes, and the
 //! one that says which providers a page can send somebody to ([`providers`]), are the only ones that take a
-//! request of nobody known. The sign-in of a program on the person's computer is in [`program`]. The checks of the passkey and what is stored of
-//! the account are `torngat-accounts`'; this reads, asks it, and writes.
+//! request of nobody known. The sign-in of a program on the person's computer is in [`program`]. The
+//! checks of the passkey and what is stored of the account are `torngat-accounts`'; this reads, asks it, and writes.
 //!
 //! - What a stranger learns is one answer, whether there is no such organization, no account in it, one
 //!   that waits for its recovery's code, or another passkey: `401`. A challenge is given for any name
@@ -70,7 +70,8 @@ pub(crate) struct Stranger {
 /// The gate for a route that takes nobody known ([`Access::Stranger`]): no credential is looked at,
 /// and each is taken off the request (its key by [`gate`]). `401` where nobody can sign in so: on another
 /// listener than the customers' for browsers (of a program that comes for its session: on that one),
-/// without a web interface, and for an organization of the other side. The body is read before a place is taken, so that a slow one holds none.
+/// without a web interface, and for an organization of the other side. The body is read before a place
+/// is taken, so that a slow one holds none.
 pub(super) async fn let_in(
     gate: &Gate,
     admitted: Admitted<'_>,

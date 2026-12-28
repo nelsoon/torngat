@@ -213,8 +213,8 @@ pub enum Access {
     /// No permission: a person of the organization in the path, about the session they came with. An
     /// administrator's key has none, and is told so.
     Session,
-    /// Nobody known: the sign-in of an organization's emergency account, in a browser and of a program, and which providers its people
-    /// sign in with ([`crate::auth::emergency`]). It looks at no credential. No other route takes a caller that is
+    /// Nobody known: the sign-in of an organization's emergency account, in a browser and of a program,
+    /// and which providers its people sign in with ([`crate::auth::emergency`]). It looks at no credential. No other route takes a caller that is
     /// not authenticated.
     Stranger,
     /// A permission, on the scope the path names.
@@ -1851,7 +1851,7 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
         program::SIGN_IN,
         Writes,
         Access::Stranger,
-        program::sign_in,
+        program::give_code,
     )
     .add(
         Post,

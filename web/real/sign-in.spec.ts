@@ -87,7 +87,11 @@ test('the emergency account: its first passkey by the code, a second one, in and
   // The command: it opens no browser here, and says where to go. Its session is for the script's next steps.
   const args = ['login', '--emergency', '--organization', 'acme', '--sign-in', signInPage]
   const command = spawn(process.env.TORNGAT!, [...args, '--no-browser'], {
-    env: { ...process.env, HOME: process.env.COMMAND_HOME },
+    env: {
+      ...process.env,
+      HOME: process.env.COMMAND_HOME,
+      TORNGAT_API: process.env.COMMAND_API,
+    },
   })
   let said = ''
   for (const stream of [command.stdout, command.stderr]) stream.on('data', (part) => (said += part))
@@ -100,6 +104,7 @@ test('the emergency account: its first passkey by the code, a second one, in and
   await press(page, 'Let it in with the passkey')
   await expect(page.getByText('Go back to the terminal')).toBeVisible()
   expect(page.url()).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/$/)
-  expect(await ended, said).toBe(0)
-  expect(said).toContain('signed in to acme as its emergency account, session acme-emergency')
+  const signedIn = 'signed in to acme as its emergency account, session acme-emergency'
+  await expect.poll(() => said).toContain(signedIn)
+  expect(await ended).toBe(0)
 })

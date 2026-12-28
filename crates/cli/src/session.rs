@@ -1433,7 +1433,7 @@ fn only(dir: PathBuf) -> Result<Option<Place>, String> {
 pub(crate) fn of_the_emergency_account(cli: &Cli, organization: &Name) -> Result<Place, String> {
     let name = match &cli.session {
         Some(name) => name.clone(),
-        None => Name::new(&format!("{organization}-emergency")).map_err(|_| {
+        None => Name::new(format!("{organization}-emergency")).map_err(|_| {
             format!("the name of {organization} is too long to name the session after: give --session NAME")
         })?,
     };

@@ -1148,6 +1148,9 @@ fn an_operation_says_how_it_is_called() {
                 (Some("signed-in"), Some("organization")) => Some(texts::BELONGS),
                 (Some("provider-token"), Some("organization")) => Some(texts::EXCHANGE),
                 (Some("own-session"), Some("organization")) => Some(texts::OWN_SESSION),
+                (Some("nobody-known"), Some("organization")) if call.ends_with(":redeem") => {
+                    Some(texts::REDEEM)
+                }
                 (Some("nobody-known"), Some("organization")) => Some(texts::STRANGER),
                 (Some("admin-key"), Some("platform")) => Some(texts::KEY_ALONE),
                 other => panic!("{call}: {other:?}"),

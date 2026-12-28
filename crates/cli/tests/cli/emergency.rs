@@ -38,13 +38,6 @@ impl Signed {
         self.state().codes.insert(code.to_owned(), hash);
     }
 
-    fn kept_as(&self, name: &str) -> Value {
-        let file = self.path(&format!("{name}.json"));
-        let mode = std::fs::metadata(&file).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o600);
-        serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap()
-    }
-
     /// Signs in as the emergency account, whole.
     fn signs_in_as_emergency(&self, more: &[&str]) -> Out {
         let w = self.emergency(more);
@@ -120,7 +113,8 @@ async fn the_emergency_sign_in_leaves_the_person_s_file() {
     assert_eq!(s.kept(), before);
     let kept = s.kept_as("acme-emergency");
     let whole = json!({"version": 3, "ca": before["ca"], "apis": [s.api], "organization": "acme",
-        "whose": {"kind": "emergency"}, "token": session_token(1), "until": kept["until"]});
+        "whose": {"kind": "emergency"}, "token": session_token(1), "until": kept["until"],
+        "refresh": null});
     assert_eq!(kept, whole);
     assert_eq!(s.sent(), [(REDEEM.to_owned(), String::new(), false)]);
 }

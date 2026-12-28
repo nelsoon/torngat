@@ -232,14 +232,16 @@ impl Signed {
     }
 
     fn kept(&self) -> Value {
-        let mode = std::fs::metadata(self.path("acme.json")).unwrap();
-        assert_eq!(mode.permissions().mode() & 0o777, 0o600);
-        serde_json::from_slice(&std::fs::read(self.path("acme.json")).unwrap()).unwrap()
+        self.kept_as("acme")
     }
 
     /// The session kept as `partner`.
     fn visit_kept(&self) -> Value {
-        let file = self.path("partner.json");
+        self.kept_as("partner")
+    }
+
+    fn kept_as(&self, name: &str) -> Value {
+        let file = self.path(&format!("{name}.json"));
         let mode = std::fs::metadata(&file).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
         serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap()

@@ -37,7 +37,7 @@ fn every_answer_has_these_headers_and_no_other() {
     );
     let refusal = ("text/plain", "no-store");
     for (method, host, path, status, policy, passkeys, (kind, kept)) in [
-        ("GET", SIGN_IN, "/", 200, &first, own_page, html),
+        ("GET", SIGN_IN, "/", 200, first.as_str(), own_page, html),
         (
             "GET",
             SIGN_IN,
