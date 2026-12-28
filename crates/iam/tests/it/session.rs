@@ -2,12 +2,16 @@
 
 use time::{Duration, OffsetDateTime};
 use torngat_api::Name;
+use torngat_api::iam::AccountOwner;
 use torngat_api::identity::Groups;
+use torngat_api::outside::AccountReference;
 use torngat_iam::{
-    EMERGENCY_SESSION_LIFE, MAX_SESSION_LIFE, MAX_SESSION_RECORD_LEN, NewSessionError, Owner,
-    Person, PersonOwner, SessionCount, SessionDamage, SignIn, StoredSession, Subject,
+    Account, ActingFor, EMERGENCY_SESSION_LIFE, MAX_SESSION_LIFE, MAX_SESSION_RECORD_LEN,
+    NewSessionError, Owner, Person, PersonOwner, SERVICE_SESSION_LIFE, ServiceVisit, SessionCount,
+    SessionDamage, SignIn, StoredSession, Subject,
 };
-use torngat_pki::{SessionId, SessionToken};
+use torngat_pki::admin::AdminFingerprint;
+use torngat_pki::{Holder, SessionId, SessionToken};
 use uuid::Uuid;
 
 const HOLDER: &str = "8affd3fbc3028d0e54b22a9e377e530f8e24ad7461e3917c01a5b7669f633a22";
@@ -321,6 +325,189 @@ fn a_visit_is_read_only_as_one_and_in_its_place() {
     assert_eq!(refused, Some(BadIdentity));
     let shown = format!("{:?}", visit_at(2, "acme", VISIT).unwrap());
     assert!(!shown.contains("0505") && !shown.contains("ann"));
+}
+
+/// The visit of `prog` of `partner` at `acme`, as `app`: a format, so what it has here never changes.
+const SERVICE: &str = concat!(
+    r#"{"v":1,"secret_sha256":"8c0cc17a04942cc4f8e0fe0b302606d3108860c126428ba2ceeb5f9ed41c2b05","#,
+    r#""owner_uid":"00000000-0000-0000-0000-000000000001","principal":{"kind":"service_account","#,
+    r#""org":"acme","account":"app","account_uid":"00000000-0000-0000-0000-000000000007"},"#,
+    r#""create_time":"2026-12-23T10:00:05Z","expire_time":"2026-12-23T11:00:05Z","client":"cli","#,
+    r#""bound_key":"torngatk1-sha256:0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f","#,
+    r#""ceiling":"none","acting_for":{"account":"prog","#,
+    r#""account_uid":"00000000-0000-0000-0000-000000000008","key":"ci","organization":"partner","#,
+    r#""organization_uid":"00000000-0000-0000-0000-000000000002","#,
+    r#""reference":"00112233445566778899aabbccddeeff"}}"#
+);
+
+fn service() -> ServiceVisit {
+    let name = |s| Name::new(s).unwrap();
+    let app = Account {
+        owner: AccountOwner::Organization { org: name("acme") },
+        owner_uid: Some(Uuid::from_u128(1)),
+        name: name("app"),
+        uid: Uuid::from_u128(7),
+        acting_for: Some(ActingFor {
+            organization: name("partner"),
+            organization_uid: Uuid::from_u128(2),
+            account: name("prog"),
+            account_uid: Uuid::from_u128(8),
+        }),
+    };
+    let key = format!("torngatk1-sha256:{}", "0f".repeat(32));
+    ServiceVisit {
+        account: app,
+        reference: AccountReference::new("00112233445566778899aabbccddeeff").unwrap(),
+        key: AdminFingerprint::parse(&key).unwrap(),
+        key_name: name("ci"),
+    }
+}
+
+fn service_at(at: u128, home: &str, value: &str) -> Result<StoredSession, SessionDamage> {
+    let id = Holder::service(Uuid::from_u128(8), Uuid::from_u128(7)).session(&"05".repeat(16));
+    let home = Name::new(home).unwrap();
+    StoredSession::decode_visit(Uuid::from_u128(at), &home, &id.unwrap(), value.as_bytes())
+}
+
+/// What a service's visit says is what it was made of; it is no person's, and lasts an hour, or as long as
+/// the key when that is less.
+#[test]
+fn the_service_visit_record_known_answer() {
+    let read = service_at(1, "partner", SERVICE).unwrap();
+    assert_eq!(read.encode().unwrap().unwrap(), SERVICE.as_bytes());
+    assert_eq!(read.service(), Some(service()));
+
+    let make = |ends, now| {
+        let cli = Name::new("cli").unwrap();
+        StoredSession::make_service(&service(), ends, cli, now)
+    };
+    let (token, made) = make(at(86_400), at(5)).unwrap();
+    let value = String::from_utf8(made.encode().unwrap().unwrap()).unwrap();
+    assert_eq!(
+        value.replace(&token.secret_sha256(), SECRET_SHA256),
+        SERVICE
+    );
+    assert!(made.person().is_none() && made.home().is_none() && made.answered_code().is_none());
+    assert_eq!(made.provider_generation(), 0);
+    assert_eq!(SERVICE_SESSION_LIFE, Duration::hours(1));
+    let (_, short) = make(at(65), at(5)).unwrap();
+    assert_eq!(short.expire_time(), at(65));
+    for now in [65, 66] {
+        let ended = make(at(65), at(now)).unwrap_err();
+        assert!(matches!(ended, NewSessionError::Ended), "{now}");
+    }
+    let shown = format!("{:?}", service_at(1, "partner", SERVICE).unwrap());
+    assert!(!shown.contains("0505") && !shown.contains("prog"));
+}
+
+/// None is made where no service of another organization acts, nor for an account that is not an
+/// organization's own.
+#[test]
+fn a_service_visit_is_made_of_two_organizations_alone() {
+    let name = |s| Name::new(s).unwrap();
+    let make = |change: &dyn Fn(&mut Account)| {
+        let mut of = service();
+        change(&mut of.account);
+        StoredSession::make_service(&of, at(3600), name("cli"), at(5)).err()
+    };
+    assert!(make(&|_| ()).is_none());
+    let nobody = make(&|a| a.acting_for = None);
+    assert!(matches!(nobody, Some(NewSessionError::NoVisitor)));
+    let of_project = make(&|a| {
+        let (org, project) = (name("acme"), name("web"));
+        a.owner = AccountOwner::Project { org, project };
+    });
+    assert!(matches!(of_project, Some(NewSessionError::NoVisitor)));
+    let of_platform = make(&|a| {
+        a.owner = AccountOwner::Platform {};
+        a.owner_uid = None;
+    });
+    assert!(matches!(of_platform, Some(NewSessionError::NoVisitor)));
+    let own = make(&|a| a.acting_for.as_mut().unwrap().organization_uid = Uuid::from_u128(1));
+    let bad = NewSessionError::Damage(SessionDamage::BadService);
+    assert_eq!(own.map(|e| e.to_string()), Some(bad.to_string()));
+    // Nor for a browser: its cookie carries no service.
+    let web = StoredSession::make_service(&service(), at(3600), name("web"), at(5)).err();
+    assert_eq!(web.map(|e| e.to_string()), Some(bad.to_string()));
+}
+
+/// It is read as a visit alone, in its place, and whole: whatever it does not say, or says otherwise than
+/// the server writes it, makes it nobody's. What narrows it is still refused.
+#[test]
+fn a_service_visit_is_read_whole_or_not_at_all() {
+    use SessionDamage::{
+        AnotherHolder, AnotherOwner, BadIdentity, BadService, BadTimes, NotEnforced, Unreadable,
+    };
+    let holder = Holder::service(Uuid::from_u128(8), Uuid::from_u128(7));
+    let its = holder.session(&"05".repeat(16)).unwrap();
+    // Never as the session of anybody at home, in either organization.
+    for owner in [1, 2] {
+        let owner = Owner::Organization(Uuid::from_u128(owner));
+        let read = StoredSession::decode(owner, &its, SERVICE.as_bytes());
+        assert_eq!(read, Err(AnotherOwner));
+    }
+    assert_eq!(service_at(2, "partner", SERVICE), Err(AnotherOwner));
+    assert_eq!(service_at(1, "acme", SERVICE), Err(AnotherOwner));
+    // Under the holder of another, `ann`.
+    assert_eq!(visit_at(1, "partner", SERVICE), Err(AnotherHolder));
+
+    let with = |from: &str, to: &str| {
+        assert!(SERVICE.contains(from), "{from}");
+        service_at(1, "partner", &SERVICE.replace(from, to)).err()
+    };
+    let nil = Uuid::nil().to_string();
+    let (app, prog) = (
+        r#""account_uid":"00000000-0000-0000-0000-000000000007""#,
+        r#""account_uid":"00000000-0000-0000-0000-000000000008""#,
+    );
+    let key = "torngatk1-sha256:0f";
+    for (from, to, want) in [
+        (key, "torngatk1-sha256:0F", BadService),
+        (key, "sha256:0f", BadService),
+        (OTHER, ACME, BadService),
+        (OTHER, &*nil, BadService),
+        (r#""partner""#, r#""acme""#, BadService),
+        (
+            r#""account":"prog""#,
+            r#""account":"prog","until":1"#,
+            BadService,
+        ),
+        (r#""account":"prog","#, "", BadService),
+        (r#""key":"ci","#, "", BadService),
+        (r#""key":"ci""#, r#""key":"C I""#, BadService),
+        (r#""client":"cli""#, r#""client":"web""#, BadService),
+        (r#""reference":"00"#, r#""reference":"zz"#, BadService),
+        (prog, &app.replace('7', "9"), AnotherHolder),
+        (app, &app.replace('7', "9"), AnotherHolder),
+        (
+            r#""account":"app""#,
+            r#""account":"app","key":"ci""#,
+            Unreadable,
+        ),
+        (
+            r#""ceiling":"none""#,
+            r#""ceiling":"read""#,
+            NotEnforced("ceiling"),
+        ),
+        ("T11:00:05Z", "T11:00:06Z", BadTimes),
+        (
+            r#"ddeeff"}}"#,
+            r#"ddeeff"},"home_session":"05050505050505050505050505050505"}"#,
+            BadIdentity,
+        ),
+    ] {
+        assert_eq!(with(from, to), Some(want), "{from} {to}");
+    }
+    // One of the two alone, and all of it as an array.
+    let (head, _) = SERVICE.split_once(r#""acting_for""#).unwrap();
+    let array =
+        format!(r#"["partner","{OTHER}","prog","{ACME}","ci","00112233445566778899aabbccddeeff"]"#);
+    for acting_for in ["null", "{}", &array] {
+        let value = format!(r#"{head}"acting_for":{acting_for}}}"#);
+        assert_eq!(service_at(1, "partner", &value), Err(BadService));
+    }
+    let bound = format!(r#""torngatk1-sha256:{}""#, "0f".repeat(32));
+    assert_eq!(with(&bound, "null"), Some(BadService));
 }
 
 /// A session is nobody's at another organization, at one made again under the name, and across to

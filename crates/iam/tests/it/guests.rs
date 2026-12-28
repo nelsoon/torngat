@@ -370,6 +370,7 @@ fn the_platform_and_its_organization_have_no_guest_and_are_none() {
         owner_uid: Some(uid(2)),
         name: name("ann"),
         uid: uid(THEIRS),
+        acting_for: None,
     });
     assert!(w.allows(&guest(), WRITE, &org("acme")));
     for p in Permission::ALL {

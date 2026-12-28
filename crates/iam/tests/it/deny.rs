@@ -377,6 +377,7 @@ fn robot() -> Who {
         owner_uid: Some(uid(1)),
         name: name("robot"),
         uid: uid(50),
+        acting_for: None,
     })
 }
 

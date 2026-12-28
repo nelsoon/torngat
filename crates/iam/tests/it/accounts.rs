@@ -63,6 +63,7 @@ fn account(owner: &Node, id: u128) -> Account {
         owner_uid: object.and_then(|n| n.2).map(|s| s.uid),
         name: name("app"),
         uid: uid(id),
+        acting_for: None,
     }
 }
 

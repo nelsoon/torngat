@@ -58,6 +58,7 @@ pub fn service_account(uid: u128) -> torngat_iam::Principal {
             owner_uid: None,
             name: test(),
             uid: uuid::Uuid::from_u128(uid),
+            acting_for: None,
         },
         key: test(),
     }

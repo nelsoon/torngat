@@ -54,10 +54,10 @@ use torngat_api::iam::{
 use torngat_api::identity::Groups;
 use torngat_api::tenancy::{State, StateKey};
 use torngat_iam::{
-    Account, Answer, BindingRecord, By, Catalogue, CustomOwner, DenyRuleRecord, Facts, Format,
-    FormulaOf, Give, Gives as Given, NodeFacts, Outcome, Outside, Owner, Permission, Provider,
-    StoredBinding, StoredDenyRule, StoredRole, Tags, Undecided, User, Who, decide, decode_roles,
-    formulas_asked, may_give,
+    Account, ActingFor, Answer, BindingRecord, By, Catalogue, CustomOwner, DenyRuleRecord, Facts,
+    Format, FormulaOf, Give, Gives as Given, NodeFacts, Outcome, Outside, Owner, Permission,
+    Provider, StoredBinding, StoredDenyRule, StoredRole, Tags, Undecided, User, Who, decide,
+    decode_roles, formulas_asked, may_give,
 };
 
 use crate::model::means;
@@ -167,6 +167,8 @@ enum Caller {
     AnnBefore,
     /// The account `app` of this owner; whether that owner is an earlier object of its name.
     App(Place, bool),
+    /// The same, as which a service account of `umbrella` acts.
+    Service(Place, bool),
     /// The emergency account of this organization; whether of an earlier one of its name.
     Emergency(Place, bool),
     /// That of `acme`, where its flag was forgotten.
@@ -385,15 +387,20 @@ impl Case {
             Caller::App(owner, before) => {
                 !before && self.path().contains(&owner) && self.is_there(owner)
             }
+            // And for a service of another organization, while that one may come.
+            Caller::Service(owner, before) => {
+                let its = !before && self.path().contains(&owner) && self.is_there(owner);
+                its && self.is_guest()
+            }
         };
         belongs && is_in_something
     }
 
-    /// I3: a person of `umbrella` is somebody in `acme` too, once both agree and while `acme` is there.
+    /// I3: who is of `umbrella` is somebody in `acme` too, once both agree and while `acme` is there.
     fn is_guest(&self) -> bool {
         let of_umbrella = matches!(
             self.caller,
-            Caller::Ann(Umbrella, _) | Caller::AnnSilent(Umbrella)
+            Caller::Ann(Umbrella, _) | Caller::AnnSilent(Umbrella) | Caller::Service(..)
         );
         self.agreed && of_umbrella && self.asked.home() == Acme && self.is_there(Acme)
     }
@@ -520,9 +527,10 @@ impl Case {
 
     /// Whether a rule's `whom` is the caller. `in_doubt`: whether who does not state their groups is
     /// in one of their provider, an account is the one of its uid and another owner, and a person the one
-    /// of their provider and another organization, or one of `users` from another organization.
+    /// of their provider and another organization, or one of `users` or `service_accounts` from another
+    /// organization.
     fn is_named(&self, whom: Whom, in_doubt: bool) -> bool {
-        let is_account = matches!(self.caller, Caller::App(..));
+        let is_account = self.is_account();
         // As the rule would name them were they of the organization that it says.
         let whom = match (whom, self.caller) {
             (Whom::One(to), Caller::Ann(home, _) | Caller::AnnSilent(home)) => {
@@ -545,7 +553,7 @@ impl Case {
             (_, Caller::Emergency(..)) => false,
             (Whom::All, _) => true,
             (Whom::Users, _) => !is_account && (in_doubt || !self.is_guest()),
-            (Whom::Accounts, _) => is_account,
+            (Whom::Accounts, _) => is_account && (in_doubt || !self.is_guest()),
             (Whom::Outside, _) => self.is_guest(),
             (Whom::One(To::User(p, id)), Caller::Ann(home, _) | Caller::AnnSilent(home)) => {
                 id == "ann" && p == home.first_provider()
@@ -558,7 +566,7 @@ impl Case {
             }
             // Every `app` has the same uid here, which no two accounts have elsewhere: a rule whose
             // owner is not the caller's is a doubt.
-            (Whom::One(To::Account(of, id)), Caller::App(owner, _)) => {
+            (Whom::One(To::Account(of, id)), Caller::App(owner, _) | Caller::Service(owner, _)) => {
                 id == APP && (in_doubt || of == owner)
             }
             (Whom::One(_), _) => false,
@@ -567,7 +575,11 @@ impl Case {
 
     /// Q714 a: an account never adds a key to an account, whatever its role.
     fn is_withheld(&self) -> bool {
-        matches!(self.caller, Caller::App(..)) && WITHHELD.contains(&self.permission)
+        self.is_account() && WITHHELD.contains(&self.permission)
+    }
+
+    fn is_account(&self) -> bool {
+        matches!(self.caller, Caller::App(..) | Caller::Service(..))
     }
 
     /// Whether this grant gives the caller the permission, its condition aside.
@@ -596,7 +608,7 @@ impl Case {
             }
             // S-R22: the platform's on the platform, an organization's in it, a project's in that
             // project only.
-            (To::Account(of, id), Caller::App(owner, _)) => {
+            (To::Account(of, id), Caller::App(owner, _) | Caller::Service(owner, _)) => {
                 let may_be_there = match owner {
                     Web | Db => g.on == owner,
                     _ => g.on.home() == owner,
@@ -747,7 +759,22 @@ impl Caller {
                 owner_uid: owner.uid().map(|id| uid(if before { BEFORE } else { id })),
                 name: name("app"),
                 uid: uid(APP),
+                acting_for: None,
             }),
+            Self::Service(owner, before) => {
+                let Who::Account(app) = Self::App(owner, before).who() else {
+                    unreachable!()
+                };
+                Who::Account(Account {
+                    acting_for: Some(ActingFor {
+                        organization: name("umbrella"),
+                        organization_uid: uid(UMBRELLA.1),
+                        account: name("app"),
+                        account_uid: uid(APP),
+                    }),
+                    ..app
+                })
+            }
         }
     }
 }
@@ -1799,6 +1826,136 @@ fn a_guest_gives_the_roles_they_hold() {
         }
     }
     compared.end(29_120, 1_900);
+}
+
+/// As which a service of `umbrella` acts, and the same accounts themselves.
+const SERVICES: &[Caller] = &[
+    Caller::App(Acme, false),
+    Caller::App(Web, false),
+    Caller::Service(Platform, false),
+    Caller::Service(Acme, false),
+    Caller::Service(Acme, true),
+    Caller::Service(Web, false),
+    Caller::Service(Web, true),
+    Caller::Service(Db, false),
+    Caller::Service(Umbrella, false),
+];
+
+/// S-R22, I3: a service of `umbrella` has what the account has as which it acts, while the two agree, and
+/// nothing without that; nor does a grant to anybody of `umbrella` give it anything.
+#[test]
+fn every_question_with_one_grant_and_services() {
+    let of = Size {
+        to: &[
+            To::Account(Platform, APP),
+            To::Account(Acme, APP),
+            To::Account(Acme, APP_BEFORE),
+            To::Account(Web, APP),
+            To::Account(Db, APP),
+            To::Account(Umbrella, APP),
+            To::TheirUser(20, "ann"),
+        ],
+        callers: SERVICES,
+        ..ONE
+    };
+    let mut compared = Compared::default();
+    for asked in PLACES {
+        let states = [states(asked, 0, 0), states(asked, 1, 0)].concat();
+        for agreed in [false, true] {
+            let case = Case {
+                agreed,
+                ..Case::new(asked, Vec::new())
+            };
+            let one = of.grants(above(asked)).into_iter().map(|g| vec![g]);
+            let sets = one.map(|g| (g, vec![]));
+            of.ask_of(case, &states, sets, &mut compared);
+        }
+    }
+    compared.end(324_324, 612);
+}
+
+/// I15: a rule about the accounts, about `umbrella` or about the account itself refuses it to a service, and
+/// so does one about all; an exception for the accounts lets no service through.
+#[test]
+fn every_question_with_one_rule_and_services() {
+    let abouts = [
+        Whom::All,
+        Whom::Users,
+        Whom::Accounts,
+        Whom::Outside,
+        Whom::One(To::Account(Acme, APP)),
+        Whom::One(To::Account(Web, APP)),
+        Whom::One(To::Account(Acme, APP_BEFORE)),
+        Whom::One(To::TheirUser(20, "ann")),
+    ];
+    let but_for = abouts[1..].iter().map(|a| Some(*a));
+    let excepts: Vec<_> = [None].into_iter().chain(but_for).collect();
+    let rules = rules(&[Acme, Web], &abouts, &excepts);
+    let of = Size {
+        callers: SERVICES,
+        ..RULED
+    };
+    let mut compared = Compared::default();
+    for asked in [Acme, Web] {
+        for agreed in [false, true] {
+            let sets = rules.iter().map(|r| (everybody(), vec![*r]));
+            let case = Case {
+                agreed,
+                ..Case::new(asked, Vec::new())
+            };
+            of.ask_of(case, &states(asked, 0, 0), sets, &mut compared);
+        }
+    }
+    compared.end(36_936, 6_132);
+}
+
+/// A condition counts for a service as for the account: on what the account has, and on a rule about the
+/// accounts or about `umbrella`.
+#[test]
+fn every_question_with_a_condition_and_a_rule_and_services() {
+    let abouts = [Whom::Accounts, Whom::Outside];
+    let rules = rules(&[Acme, Web], &abouts, &[None]);
+    let of = Size {
+        callers: SERVICES,
+        ..RULED
+    };
+    let mut compared = Compared::default();
+    for asked in [Acme, Web] {
+        for agreed in [false, true] {
+            let sets = rules.iter().flat_map(|r| {
+                let all = |w| everybody().iter().map(|g| when(g, w)).collect::<Vec<_>>();
+                let each = |g| WHENS.map(|w| (all(g), vec![Rule { when: w, ..*r }]));
+                WHENS.map(each).into_iter().flatten()
+            });
+            let case = Case {
+                agreed,
+                ..Case::new(asked, Vec::new())
+            };
+            of.ask_of(case, &states(asked, 0, 0), sets, &mut compared);
+        }
+    }
+    compared.end(30_600, 1_840);
+}
+
+/// I10: a service gives what the account may that it acts as, and never `admin`.
+#[test]
+fn a_service_gives_the_roles_its_account_holds() {
+    let of = Size {
+        to: &[To::Account(Acme, APP), To::Account(Web, APP)],
+        ..ONE
+    };
+    let mut compared = Compared::default();
+    for asked in [Acme, Web] {
+        for agreed in [false, true] {
+            let grants = of.grants(above(asked)).into_iter();
+            let cases = grants.map(|g| Case {
+                agreed,
+                ..Case::new(asked, vec![g])
+            });
+            ask_giving(asked, SERVICES, cases, &mut compared);
+        }
+    }
+    compared.end(26_208, 105);
 }
 
 /// Asks in each of these cases, about `asked`, of each caller whether they may give each role there.

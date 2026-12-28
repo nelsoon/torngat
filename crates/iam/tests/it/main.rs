@@ -11,6 +11,7 @@ mod grants;
 mod guests;
 mod model;
 mod roles;
+mod services;
 mod session;
 mod small_world;
 mod tags;

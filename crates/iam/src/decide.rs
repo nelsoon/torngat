@@ -24,6 +24,10 @@
 //! read that the two agree ([`Facts::outside`]): then they are a *guest*, and have there what the role
 //! bindings give that name them with their organization, as anybody has (owner's decision Q818). The
 //! deny rules and the freeze hold a guest too, and so does a freeze of their own organization.
+//!
+//! A service account of another organization comes only as one of this one's ([`Account::acting_for`]):
+//! it has what that one has, while the two organizations agree, and no role names it. The deny rules know
+//! that it is from outside, and a freeze of its own organization holds it too.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -109,8 +113,9 @@ pub struct Facts {
     pub providers: Vec<Provider>,
     /// What the operator froze of the chain.
     pub frozen: Frozen,
-    /// The other organizations whose people may come to that one: each is there, and the administrators
-    /// of both agree. The people of one that is not here are nobody, so to leave one out allows nothing.
+    /// The other organizations whose people and services may come to that one: each is there, and the
+    /// administrators of both agree. Those of one that is not here are nobody, so to leave one out allows
+    /// nothing.
     /// None counts for the platform and for its own organization.
     pub outside: Vec<Outside>,
     /// Every deny rule stored for that organization, those on its projects and one that does not
@@ -125,7 +130,7 @@ pub struct Facts {
     pub answers: BTreeMap<Formula, Answer>,
 }
 
-/// Another organization whose people may come ([`Facts::outside`]).
+/// Another organization whose people and services may come ([`Facts::outside`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Outside {
     pub name: Name,
@@ -339,7 +344,8 @@ pub fn formulas_asked<'a>(
 /// Whether `who` belongs where `scope` is, for what asks them no permission: a user of the
 /// organization (or the platform) that it is or is in, through a provider that is there and is not
 /// disabled, its emergency account, a service account whose owner is there, or an administrator's key.
-/// It says nothing of whether they have a role there. A guest does not belong there.
+/// It says nothing of whether they have a role there. A guest does not belong there, nor does a service
+/// of another organization, whichever account it acts as: what it has there is that account's roles.
 pub fn belongs(facts: &Facts, who: &Who, scope: Scope<'_>) -> Result<bool, Undecided> {
     if *who == Who::Key {
         return Ok(true);
@@ -351,20 +357,21 @@ pub fn belongs(facts: &Facts, who: &Who, scope: Scope<'_>) -> Result<bool, Undec
         Who::User(user) if user.emergency => true,
         Who::User(user) => is_disabled(&facts.providers, user.provider_uid) == Some(false),
         // By its key, which the gate looked at.
-        Who::Key | Who::Account(_) => true,
+        Who::Account(account) => account.acting_for.is_none(),
+        Who::Key => true,
     };
     Ok(vouched_for && is_somebody(who, root, facts))
 }
 
 /// Whether `who` is a guest where `scope` is: a person of another organization whose people may come
-/// ([`Facts::outside`]), through a provider of theirs that is there and is not disabled. As
-/// [`belongs`], it says nothing of a role.
+/// ([`Facts::outside`]), through a provider of theirs that is there and is not disabled; or a service of
+/// one, whose key the gate looked at. As [`belongs`], it says nothing of a role.
 pub fn is_guest(facts: &Facts, who: &Who, scope: Scope<'_>) -> Result<bool, Undecided> {
     let root = root(facts, scope)?;
-    let Who::User(user) = who else {
-        return Ok(false);
+    let is_vouched_for = |o: &Outside| match who {
+        Who::User(user) => is_disabled(&o.providers, user.provider_uid) == Some(false),
+        Who::Key | Who::Account(_) => true,
     };
-    let is_vouched_for = |o: &Outside| is_disabled(&o.providers, user.provider_uid) == Some(false);
     Ok(is_somebody(who, root, facts) && guest_of(who, root, facts).any(is_vouched_for))
 }
 
@@ -684,20 +691,22 @@ fn outside_of<'a>(
     })
 }
 
-/// The uid of the organization of `who`, a person, when it is not the one that `root` is. It does not
-/// say whether they may come there.
+/// The uid of the organization that `who` comes from: of a person, theirs, when it is not the one that
+/// `root` is; of an account, that of the service that acts as it. It does not say whether they may come.
 fn from_outside(who: &Who, root: &NodeFacts) -> Option<Uuid> {
     match who {
         Who::User(user) if !is_at_home(user, root) => match user.owner {
             Owner::Organization(uid) => Some(uid),
             Owner::Platform => None,
         },
-        _ => None,
+        Who::Account(account) => account.acting_for.as_ref().map(|by| by.organization_uid),
+        Who::Key | Who::User(_) => None,
     }
 }
 
-/// What was read of the organization of `who`, if they are a guest where the first node is `root`; of
-/// anybody else, nothing. An emergency account is never a guest: it is there for its own organization.
+/// What was read of the organization that `who` comes from, if they are a guest where the first node is
+/// `root`, or a service that acts as an account; of anybody else, nothing. An emergency account is never a
+/// guest: it is there for its own organization.
 fn guest_of<'a>(
     who: &Who,
     root: &'a NodeFacts,
@@ -719,13 +728,17 @@ impl Account {
     }
 }
 
-/// Whether `who` belongs where the chain is, whose first node is `root`, or is a guest there. Never so
-/// the administrator's key, which needs no place.
+/// Whether `who` belongs where the chain is, whose first node is `root`, or is a guest there. A service
+/// that acts as an account needs both: the account's owner there, and that its own organization may come.
+/// Never so the administrator's key, which needs no place.
 fn is_somebody(who: &Who, root: &NodeFacts, facts: &Facts) -> bool {
+    let is_let_in = || guest_of(who, root, facts).next().is_some();
     let has_a_place = match who {
         Who::Key => false,
-        Who::User(user) => is_at_home(user, root) || guest_of(who, root, facts).next().is_some(),
-        Who::Account(account) => account.is_at_home(&facts.chain),
+        Who::User(user) => is_at_home(user, root) || is_let_in(),
+        Who::Account(account) => {
+            account.is_at_home(&facts.chain) && (account.acting_for.is_none() || is_let_in())
+        }
     };
     // Whoever is asking has nothing in an organization that is gone, or not there: a project that
     // is still there does not keep its accounts. A folder that is not there is a broken chain.
@@ -875,7 +888,8 @@ impl Steps {
 }
 
 impl Question<'_> {
-    /// What the freezes refuse the caller: those here and, of a guest, those of their organization.
+    /// What the freezes refuse the caller: those here and, of a guest or a service, those of the
+    /// organization that they come from.
     fn frozen(&self) -> Result<Frozen, Undecided> {
         let here = self.facts.frozen;
         if self.facts.outside.is_empty() {
@@ -1228,6 +1242,7 @@ mod tests {
             owner_uid: Some(Uuid::from_u128(2)),
             name: name("app"),
             uid: Uuid::from_u128(9),
+            acting_for: None,
         };
         assert!(dev.is_at_home(&[acme(), on(project("dev"), 2)]));
         assert!(!dev.is_at_home(&[acme(), on(project("dev"), 3)]));

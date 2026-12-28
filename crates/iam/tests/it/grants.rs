@@ -7,7 +7,7 @@ use torngat_api::iam::{
 };
 use torngat_api::identity::Groups;
 use torngat_iam::{
-    Account, BindingRecord, Catalogue, Condition, ConditionBound, Format, FormulaEnv,
+    Account, ActingFor, BindingRecord, Catalogue, Condition, ConditionBound, Format, FormulaEnv,
     MAX_CONDITION_LEN, MAX_FORMULA_LEN, NamedTag, NamedValue, Principal as Caller, Provider,
     StoredBinding, room_for, standing,
 };
@@ -270,15 +270,27 @@ fn the_longest_role_binding_of_plain_text_fits_its_record() {
         account: long.clone(),
         account_uid: Some(Uuid::max()),
     };
-    let by_account = Caller::ServiceAccount {
+    let account_of = |owner, acting_for| Caller::ServiceAccount {
         account: Account {
             owner,
             owner_uid: Some(Uuid::max()),
             name: long.clone(),
             uid: Uuid::max(),
+            acting_for,
         },
         key: long.clone(),
     };
+    let by_account = account_of(owner, None);
+    // As which a service of another organization acts.
+    let by_service = account_of(
+        AccountOwner::Organization { org: long.clone() },
+        Some(ActingFor {
+            organization: long.clone(),
+            organization_uid: Uuid::max(),
+            account: long.clone(),
+            account_uid: Uuid::max(),
+        }),
+    );
     let by_person = |id: &str| person(1, id, Groups::NotStated);
     let id = "u".repeat(MAX_PRINCIPAL_ID_LEN);
     let accented = "\u{e9}".repeat(MAX_PRINCIPAL_ID_LEN / 2);
@@ -289,7 +301,7 @@ fn the_longest_role_binding_of_plain_text_fits_its_record() {
         who.organization_uid = Some(Uuid::max());
     }
     for (to, by) in [
-        (outside, by_person(&id)),
+        (outside.clone(), by_person(&id)),
         (to_user(&id), by_person(&id)),
         (to_user(&accented), by_person(&accented)),
         (to_user(&id), by_account),
@@ -300,6 +312,14 @@ fn the_longest_role_binding_of_plain_text_fits_its_record() {
         let value = encoded(&record).unwrap();
         assert_eq!(read(&value), Some(record));
     }
+    // A service's author has its longest names already.
+    let record = BindingRecord {
+        node,
+        created_by: by_service.author(),
+        ..longest(outside, &by_service)
+    };
+    let value = encoded(&record).unwrap();
+    assert_eq!(read(&value), Some(record));
     let quoted = "\"".repeat(MAX_PRINCIPAL_ID_LEN);
     assert_eq!(
         encoded(&longest(to_user(&quoted), &by_person(&quoted))),
