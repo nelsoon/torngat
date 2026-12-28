@@ -53,7 +53,7 @@ torngat tag detach env --project acme/web
 
 If the tags of a place cannot be read, requests there are refused with `503`. Ask those who run the platform: with an
 administrator's key they can take all of them off, and you attach them again. Your organization's
-[emergency account](access.md#the-emergency-account) is not refused and may take them off too, from when it can change things.
+[emergency account](access.md#the-emergency-account) is not refused and may take them off too.
 
 ## The API
 

@@ -110,7 +110,7 @@ described! {
     crate::scheduling: ResourceClaimSpec, DeviceRequest, Constraint, ResourceClaimStatus,
         Allocation, ResourceClaim;
     crate::emergency: ChallengePurpose, EmergencyChallenge, EmergencySignInRequest, NewEmergencyCode, EmergencyCode,
-        BeginEmergencyEnrolment, EmergencyEnrolment, EnrolEmergencyPasskey,
+        EmergencyProgramCode, RedeemEmergencyProgramCode, BeginEmergencyEnrolment, EmergencyEnrolment, EnrolEmergencyPasskey,
         ConfirmEmergencyEnrolment, RemoveEmergencyPasskey, EmergencyAccount, EmergencyAccountStatus,
         EmergencyState, EmergencyPasskey;
     crate::session: CreateSessionRequest, CreateVisitRequest, SessionInfo, CreateSessionResponse;
