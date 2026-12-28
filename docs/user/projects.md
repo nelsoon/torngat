@@ -235,7 +235,7 @@ Your settings stay: the instances that should run start again by themselves then
   They can also take away the secret of its web client (`torngat provider web-secret remove`), and give none before the lift.
   They can also end an agreement with [another organization](other-organizations.md) (`torngat outside delete`), in both
   directions at once, and not agree again before the lift, and take back that a service account may act in another organization
-  (`torngat service-account outside delete`).
+  (`torngat service-account outside delete`), or that one of yours trusts another organization's (`torngat service-account trust delete`).
 - An instance that was being deleted when the freeze came is stopped, at both levels, and stays until the lift, or until the operator allows deletes, then
   goes by itself; its
   operation still says "waiting for the instance's node to stop it". A volume or an image

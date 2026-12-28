@@ -101,6 +101,8 @@ iam.serviceAccounts.delete: admin
 iam.serviceAccountKeys.create: admin, service-account-key-admin
 iam.serviceAccountKeys.delete: admin, service-account-key-admin
 iam.serviceAccounts.allowOutside: admin
+iam.serviceAccounts.trust: admin
+iam.serviceAccounts.deleteTrust: admin
 iam.outsideOrganizations.list: admin, auditor
 iam.outsideOrganizations.get: admin, auditor
 iam.outsideOrganizations.set: admin

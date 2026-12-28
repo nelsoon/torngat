@@ -11,6 +11,7 @@ use serde_json::Value;
 use time::OffsetDateTime;
 use torngat_api::Name;
 use torngat_api::iam::{AccountOwner, MAX_ACCOUNT_KEYS, UsableFrom};
+use torngat_api::outside::{AccountReference, MAX_ACCOUNT_TRUSTS};
 use torngat_pki::admin::AdminFingerprint;
 use uuid::Uuid;
 
@@ -29,6 +30,38 @@ pub struct AccountKey {
     #[serde(with = "time::serde::rfc3339")]
     pub expire_time: OffsetDateTime,
     pub created_by: String,
+}
+
+/// A service account of another organization that may come to act as the account whose record this is
+/// in. Both uids are the server's: one made again under either name is another one, and not trusted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StoredTrust {
+    pub organization: Name,
+    pub organization_uid: Uuid,
+    /// No other trust of the account names it, in that organization.
+    pub account: Name,
+    pub account_uid: Uuid,
+    /// What its organization had for this one when the trust was made.
+    pub reference: AccountReference,
+    #[serde(with = "time::serde::rfc3339")]
+    pub create_time: OffsetDateTime,
+    pub created_by: String,
+}
+
+impl StoredTrust {
+    /// Whether it is of `account` of `organization`, by name.
+    pub fn names(&self, organization: &Name, account: &Name) -> bool {
+        self.organization == *organization && self.account == *account
+    }
+
+    /// Whether it says what `other` does, whoever made each and when.
+    pub fn is_as(&self, other: &Self) -> bool {
+        self.names(&other.organization, &other.account)
+            && self.organization_uid == other.organization_uid
+            && self.account_uid == other.account_uid
+            && self.reference == other.reference
+    }
 }
 
 /// A service account as stored, at-rest format version 1: JSON with these fields and no other.
@@ -52,6 +85,9 @@ pub struct AccountRecord {
     /// Where its keys work; left out for everywhere.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usable_from: Option<UsableFrom>,
+    /// At most [`MAX_ACCOUNT_TRUSTS`]; left out for none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trusts: Vec<StoredTrust>,
 }
 
 impl AccountRecord {
@@ -66,8 +102,19 @@ impl AccountRecord {
             AdminFingerprint::parse(&k.fingerprint).is_ok() && !read.keys[..at].iter().any(same)
         };
         let can_be = read.keys.len() <= MAX_ACCOUNT_KEYS && read.keys.iter().enumerate().all(good);
-        let can_be = can_be && good_from(read.usable_from.as_ref());
+        let can_be = can_be && good_from(read.usable_from.as_ref()) && read.can_trust();
         (its_own && can_be).then_some(read)
+    }
+
+    /// Whether an account can have these trusts: not too many, none twice, each of another organization.
+    fn can_trust(&self) -> bool {
+        let good = |(at, t): (usize, &StoredTrust)| {
+            let twice = |other: &StoredTrust| other.names(&t.organization, &t.account);
+            let there = !t.organization_uid.is_nil() && !t.account_uid.is_nil();
+            let outside = self.owner.node().org() != Some(&t.organization);
+            there && outside && !self.trusts[..at].iter().any(twice)
+        };
+        self.trusts.len() <= MAX_ACCOUNT_TRUSTS && self.trusts.iter().enumerate().all(good)
     }
 
     /// What is stored under the fingerprint of `key`, one of this account's.
@@ -174,6 +221,8 @@ mod tests {
     /// With the addresses that its keys work from.
     const RANGED: &str = r#"{"v":1,"uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b","owner":{"kind":"organization","org":"acme"},"owner_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6e","name":"app","disabled":false,"keys":[{"name":"ci","fingerprint":"torngatk1-sha256:0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f","create_time":"2026-12-23T10:00:00Z","expire_time":"2027-03-23T10:00:00Z","created_by":"laptop"}],"create_time":"2026-12-23T09:00:00Z","created_by":"laptop","usable_from":{"addresses":["203.0.113.0/24","2001:db8:12::/48"]}}"#;
     const RANGED_KEY: &str = r#"{"v":1,"owner":{"kind":"organization"},"organization_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6e","account":"app","account_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b","key":"ci","expire_time":"2027-03-23T10:00:00Z","disabled":false,"usable_from":{"addresses":["203.0.113.0/24","2001:db8:12::/48"]}}"#;
+    /// With an account of another organization that it trusts.
+    const TRUSTING: &str = r#"{"v":1,"uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b","owner":{"kind":"organization","org":"acme"},"owner_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6e","name":"app","disabled":false,"keys":[{"name":"ci","fingerprint":"torngatk1-sha256:0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f","create_time":"2026-12-23T10:00:00Z","expire_time":"2027-03-23T10:00:00Z","created_by":"laptop"}],"create_time":"2026-12-23T09:00:00Z","created_by":"laptop","trusts":[{"organization":"partner","organization_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a70","account":"prog","account_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a71","reference":"00112233445566778899aabbccddeeff","create_time":"2026-12-27T10:00:00Z","created_by":"laptop"}]}"#;
     const COUNT: &str = r#"{"v":1,"keys":3}"#;
 
     /// Times are stored to the nanosecond.
@@ -239,6 +288,66 @@ mod tests {
             };
             assert_eq!(account(&with(ACCOUNT)), None, "{bad}");
             assert_eq!(AccountKeyRecord::decode(&with(KEY)), None, "{bad}");
+        }
+    }
+
+    /// So with those that it trusts, which its keys' records do not have. An account without any has no
+    /// such field, as before there were trusts ([`ACCOUNT`]). One that no request can store refuses the
+    /// record whole.
+    #[test]
+    fn the_stored_trusts_known_answer() {
+        let read = account(TRUSTING.as_bytes()).unwrap();
+        assert_eq!(serde_json::to_string(&read).unwrap(), TRUSTING);
+        let key = read.key_record(&read.keys[0]);
+        assert_eq!(serde_json::to_string(&key).unwrap(), KEY);
+        assert!(account(ACCOUNT.as_bytes()).unwrap().trusts.is_empty());
+
+        let good: Value = serde_json::from_str(TRUSTING).unwrap();
+        let one = &good["trusts"][0];
+        let other = |field: &str, value: Value| {
+            let mut other = one.clone();
+            other[field] = value;
+            other
+        };
+        let is_read = |trusts: Value| {
+            let mut record = good.clone();
+            record["trusts"] = trusts;
+            account(record.to_string().as_bytes()).is_some()
+        };
+        let named = |n: usize| -> Vec<_> {
+            let one = |i| other("account", json!(format!("p{i}")));
+            (0..n).map(one).collect()
+        };
+        assert!(is_read(json!(named(MAX_ACCOUNT_TRUSTS))));
+        assert!(is_read(json!([one, other("organization", json!("third"))])));
+        let mut less = one.clone();
+        less.as_object_mut().unwrap().remove("created_by");
+        for bad in [
+            json!(null),
+            json!([]),
+            json!(named(MAX_ACCOUNT_TRUSTS + 1)),
+            // Twice, also with another uid.
+            json!([one, other("account_uid", json!(Uuid::from_u128(1)))]),
+            json!([less]),
+            json!([other("until", json!("2027-01-01T00:00:00Z"))]),
+            json!([other("organization", json!("acme"))]),
+            json!([other("organization_uid", json!(Uuid::nil()))]),
+            json!([other("account_uid", json!(Uuid::nil()))]),
+            json!([other("reference", json!("0011"))]),
+        ] {
+            assert!(!is_read(bad.clone()), "{bad}");
+        }
+
+        // The account of a project is of the project's organization.
+        let owner = json!({"kind": "project", "org": "acme", "project": "web"});
+        let of_project: AccountOwner = serde_json::from_value(owner.clone()).unwrap();
+        for (trusts, can_be) in [("partner", true), ("acme", false)] {
+            let mut record = good.clone();
+            record["owner"] = owner.clone();
+            record["trusts"] = json!([other("organization", json!(trusts))]);
+            let value = record.to_string();
+            let read = AccountRecord::decode(&of_project, "app", value.as_bytes());
+            assert_eq!(read.is_some(), can_be, "{trusts}");
         }
     }
 

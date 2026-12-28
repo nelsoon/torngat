@@ -47,7 +47,9 @@ use crate::network::{
     Cidr, InterfaceRef, InterfaceStatus, IpPool, IpRange, Network, NetworkSpec, NetworkStatus,
     PoolScope, ProviderNetwork, ProviderNetworkSpec,
 };
-use crate::outside::{AccountReference, AgreementState, AllowedOutside, OutsideAgreement};
+use crate::outside::{
+    AccountReference, AccountTrust, AgreementState, AllowedOutside, OutsideAgreement,
+};
 use crate::storage::{
     Burst, DiskLimits, Fill, Limit, PoolRef, Volume, VolumeOwner, VolumePhase, VolumeSpec,
     VolumeStatus, VolumeType, VolumeTypeSpec,
@@ -468,6 +470,11 @@ pub const SERVICE_ACCOUNT_SHOWN: &[&str] = &[
     "status.keys[].expire_time",
     "status.keys[].fingerprint",
     "status.keys[].name",
+    "status.trusts[].account",
+    "status.trusts[].create_time",
+    "status.trusts[].created_by",
+    "status.trusts[].organization",
+    "status.trusts[].reference",
     "status.unreadable",
 ];
 
@@ -1321,7 +1328,20 @@ pub fn role() -> Role {
     }
 }
 
-/// A disabled service account with a key.
+/// A service account of another organization that one trusts: its fields are among
+/// [`SERVICE_ACCOUNT_SHOWN`].
+pub fn account_trust() -> AccountTrust {
+    let reference = AccountReference::new("0123456789abcdef".repeat(2));
+    AccountTrust {
+        organization: name("partner"),
+        account: name("prog"),
+        reference: reference.unwrap_or_else(|e| unreachable!("{e}")),
+        create_time: time(1),
+        created_by: "test".to_owned(),
+    }
+}
+
+/// A disabled service account with a key, which trusts another organization's.
 pub fn service_account() -> ServiceAccount {
     let key = ServiceAccountKey {
         name: name("ci"),
@@ -1353,6 +1373,7 @@ pub fn service_account() -> ServiceAccount {
         }),
         status: ServiceAccountStatus {
             keys: vec![key],
+            trusts: vec![account_trust()],
             unreadable: true,
         },
     }

@@ -109,7 +109,8 @@ torngat --session acme logout                # leaves acme, and not your own org
   safely. Whoever becomes its administrator can use the agreement too.
 - **It is about people, and later about service accounts too**: a later version lets you trust service accounts of the other
   organization, one by one. The agreement is the same. Their organization can
-  [prepare it](service-accounts.md#let-it-act-in-another-organization) already.
+  [prepare it](service-accounts.md#let-it-act-in-another-organization) already, and so can
+  [yours](service-accounts.md#trust-another-organizations-service-account).
 - **An agreement gives nobody anything.** What somebody may do in your organization is what a role that you give them there
   allows.
 - **Letting your people out lets them go only where you say**: to that organization, and to no other.

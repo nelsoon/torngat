@@ -9,7 +9,8 @@
 //! Every write is one transaction on the organization's state key as it was read before all else,
 //! active, and puts it again. So the writes of an organization's accounts come one after the other,
 //! and what one was decided from (how many there are, whose a fingerprint is) still holds when it is
-//! made. What other organizations an account may act in is written so too ([`crate::allowed`]).
+//! made. What other organizations an account may act in is written so too ([`crate::allowed`]). Which
+//! accounts of others it trusts is in its own record ([`crate::trusts`]).
 //!
 //! The gate takes a recorded key ([`crate::auth`]) only on [`crate::customers_router`], the customers'
 //! listener on the network.
@@ -27,6 +28,7 @@ use torngat_api::iam::{
     ServiceAccountSpec, ServiceAccountStatus, UsableFrom,
 };
 use torngat_api::network::IpRange;
+use torngat_api::outside::{MAX_ACCOUNT_TRUSTS, TrustAccountRequest};
 use torngat_api::view::Empty;
 use torngat_api::{Etag, Name};
 use torngat_iam::{
@@ -50,17 +52,18 @@ use crate::revision::{check_etag, etag};
 use crate::role_bindings::{shown_author, still_there};
 use crate::tenancy::delete::state_as;
 use crate::tenancy::{Body, changed, log_change, resolved, unreadable, write_at};
+use crate::trusts::{self, Trusted};
 use crate::{ApiError, AppState, admin_keys};
 
 /// An account by its organization's name and its own.
 #[derive(Clone)]
-struct AccountName {
-    org: Name,
+pub(crate) struct AccountName {
+    pub(crate) org: Name,
     name: Name,
 }
 
 impl AccountName {
-    fn parse(org: &str, account: &str) -> Result<Self, ApiError> {
+    pub(crate) fn parse(org: &str, account: &str) -> Result<Self, ApiError> {
         Ok(Self {
             org: name("organization", org)?,
             name: name("service account", account)?,
@@ -187,13 +190,17 @@ pub(crate) fn as_read(key: Key, found: Option<&Versioned>) -> Condition {
 // ---------- the writes ----------
 
 /// A change of an account.
-enum Change {
+pub(crate) enum Change {
     Create(CreateServiceAccountRequest),
     Update(Update<ServiceAccountSpec>),
     Delete(Option<Etag>),
     AddKey(CreateServiceAccountKeyRequest),
     /// With the etag of the account that it was seen in.
     RemoveKey(Name, Option<Etag>),
+    /// It trusts one of another organization ([`crate::trusts`]).
+    Trust(Trusted, TrustAccountRequest),
+    /// With the etag of the account that it was seen in.
+    EndTrust(Trusted, Option<Etag>),
 }
 
 /// A change as decided on what was read.
@@ -210,7 +217,7 @@ struct Decided {
 
 /// Makes `change` in a task of its own, and answers the account after it, `None` once deleted, with
 /// the revision of its record.
-async fn write(
+pub(crate) async fn write(
     st: &AppState,
     by: Authorized,
     a: AccountName,
@@ -254,7 +261,10 @@ async fn write_in(
             (change, Some(v)) => {
                 let sent = match change {
                     Change::Update(asked) => asked.etag(),
-                    Change::Delete(sent) | Change::RemoveKey(_, sent) => sent.as_ref(),
+                    Change::Delete(sent)
+                    | Change::RemoveKey(_, sent)
+                    | Change::EndTrust(_, sent) => sent.as_ref(),
+                    Change::Trust(_, asked) => asked.etag.as_ref(),
                     Change::Create(_) | Change::AddKey(_) => None,
                 };
                 check_etag(st.cluster, sent, v)?;
@@ -345,6 +355,7 @@ async fn create(
             create_time: now(),
             created_by: by.principal().author(),
             usable_from: spec.usable_from.clone(),
+            trusts: Vec::new(),
         }),
         uid,
         said: "created".into(),
@@ -450,6 +461,31 @@ async fn decide(
             let said = key_said("added", &key);
             account.keys.push(key);
             (said, conditions, writes)
+        }
+        Change::Trust(of, asked) => {
+            let at = account.trusts.iter().position(|t| of.is(t));
+            if at.is_none() && account.trusts.len() >= MAX_ACCOUNT_TRUSTS {
+                return Err(ApiError::FailedPrecondition(format!(
+                    "{} trusts {MAX_ACCOUNT_TRUSTS} service accounts of other organizations, the \
+                     most it can: take one of them back first",
+                    a.path()
+                )));
+            }
+            let (trust, as_read) = of.looked_up(st, &a.org, by, asked).await?;
+            match at.map(|at| &mut account.trusts[at]) {
+                Some(old) if old.is_as(&trust) => return Ok(None),
+                Some(old) => *old = trust,
+                None => account.trusts.push(trust),
+            }
+            let said = format!("changed, it trusts {}", of.path());
+            (said, vec![as_read], Vec::new())
+        }
+        Change::EndTrust(of, _) => {
+            let at = account.trusts.iter().position(|t| of.is(t));
+            let none = || ApiError::NotFound(format!("the trust of {} in {}", a.path(), of.path()));
+            account.trusts.remove(at.ok_or_else(none)?);
+            let said = format!("changed, it no longer trusts {}", of.path());
+            (said, Vec::new(), Vec::new())
         }
     };
     Ok(Some(Decided {
@@ -597,6 +633,7 @@ fn stored(st: &AppState, a: &AccountName, v: &Versioned) -> ServiceAccount {
         spec: None,
         status: ServiceAccountStatus {
             keys: Vec::new(),
+            trusts: Vec::new(),
             unreadable: true,
         },
     }
@@ -614,6 +651,7 @@ fn shown(st: &AppState, account: AccountRecord, revision: u64) -> ServiceAccount
         disabled: _,
         usable_from: _,
         keys,
+        trusts,
         create_time,
         created_by,
     } = account;
@@ -630,6 +668,7 @@ fn shown(st: &AppState, account: AccountRecord, revision: u64) -> ServiceAccount
         spec: Some(spec),
         status: ServiceAccountStatus {
             keys: keys.into_iter().map(shown_key).collect(),
+            trusts: trusts.into_iter().map(trusts::shown).collect(),
             unreadable: false,
         },
     }
@@ -653,7 +692,7 @@ fn shown_key(key: AccountKey) -> ServiceAccountKey {
 }
 
 /// The account after a change that keeps it.
-fn kept(account: Option<AccountRecord>) -> Result<AccountRecord, ApiError> {
+pub(crate) fn kept(account: Option<AccountRecord>) -> Result<AccountRecord, ApiError> {
     account.ok_or_else(|| ApiError::Internal("an account gone by a change that keeps it".into()))
 }
 

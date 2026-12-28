@@ -87,6 +87,8 @@ impl Permission {
             | Self::IamServiceAccountKeysDelete
             | Self::IamEmergencyRemovePasskey
             | Self::IamServiceAccountsAllowOutside
+            | Self::IamServiceAccountsTrust
+            | Self::IamServiceAccountsDeleteTrust
             | Self::IamOutsideOrganizationsSet
             | Self::IamOutsideOrganizationsDelete => UnderFreeze::Refused,
             Self::ComputeInstancesDelete
@@ -258,6 +260,8 @@ iam.serviceAccounts.delete: Refused
 iam.serviceAccountKeys.create: Refused
 iam.serviceAccountKeys.delete: Refused
 iam.serviceAccounts.allowOutside: Refused
+iam.serviceAccounts.trust: Refused
+iam.serviceAccounts.deleteTrust: Refused
 iam.outsideOrganizations.list: Stays
 iam.outsideOrganizations.get: Stays
 iam.outsideOrganizations.set: Refused

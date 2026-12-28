@@ -225,6 +225,53 @@ pub struct AllowedOutside {
     pub unreadable: bool,
 }
 
+/// Most service accounts of other organizations that one service account may trust.
+pub const MAX_ACCOUNT_TRUSTS: usize = 4;
+
+/// The body of the `PUT` that makes a service account trust one of another organization. The same again
+/// changes nothing; another reference takes the place of the one before.
+///
+/// Refused, with one text for every reason, unless both organizations have agreed that the other's people
+/// may come here (`outsideOrganizations`) and the other one has allowed its service account in here with
+/// this reference.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct TrustAccountRequest {
+    /// As the other organization's administrator gave it.
+    pub reference: AccountReference,
+    /// Of this organization's service account, as it was read: refused if it has changed since. Send it:
+    /// without it, a request that arrives late makes a trust again that somebody has ended meanwhile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub etag: Option<Etag>,
+}
+
+impl TrustAccountRequest {
+    /// Checks that a service account of `org` can trust one of `other`. Whether there is such an
+    /// organization is not told.
+    pub fn validate_between(org: &Name, other: &Name) -> Result<(), OutsideError> {
+        two_customers(org, other)
+    }
+}
+
+/// A service account of another organization that a service account trusts.
+///
+/// By itself it lets nobody in, and no request can use it yet. It says who may come to act as this
+/// service account, with what the roles given to it allow and nothing more.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct AccountTrust {
+    /// The other organization's name.
+    pub organization: Name,
+    /// Its service account's name.
+    pub account: Name,
+    pub reference: AccountReference,
+    #[cfg_attr(feature = "schema", schemars(with = "crate::schema::Time"))]
+    #[serde(with = "time::serde::rfc3339")]
+    pub create_time: OffsetDateTime,
+    pub created_by: String,
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {

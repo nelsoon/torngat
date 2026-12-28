@@ -36,7 +36,9 @@ use torngat_api::iam::{AccountOwner, Node, NotApplied, RoleName, RoleOwner};
 use torngat_pki::admin::AdminFingerprint;
 use uuid::Uuid;
 
-pub use account::{AccountKey, AccountKeyCount, AccountKeyRecord, AccountRecord, KeyOwner};
+pub use account::{
+    AccountKey, AccountKeyCount, AccountKeyRecord, AccountRecord, KeyOwner, StoredTrust,
+};
 pub use agreement::{AgreementDamage, MAX_AGREEMENT_RECORD_LEN, StoredAgreement};
 pub use allowed::{MAX_ALLOWED_RECORD_LEN, StoredAllowed};
 pub use class::Class;

@@ -245,6 +245,36 @@
         "pattern": "^[0-9a-f]{32}$",
         "type": "string"
       },
+      "AccountTrust": {
+        "description": "A service account of another organization that a service account trusts.",
+        "properties": {
+          "account": {
+            "$ref": "#/components/schemas/Name",
+            "description": "Its service account's name."
+          },
+          "create_time": {
+            "$ref": "#/components/schemas/Time"
+          },
+          "created_by": {
+            "type": "string"
+          },
+          "organization": {
+            "$ref": "#/components/schemas/Name",
+            "description": "The other organization's name."
+          },
+          "reference": {
+            "$ref": "#/components/schemas/AccountReference"
+          }
+        },
+        "required": [
+          "organization",
+          "account",
+          "reference",
+          "create_time",
+          "created_by"
+        ],
+        "type": "object"
+      },
       "AgreementState": {
         "description": "Whether the other organization says its half too. Known values: `agreed`, `waiting`. A later release may add others.",
         "type": "string"
@@ -5714,6 +5744,13 @@
             },
             "type": "array"
           },
+          "trusts": {
+            "description": "The service accounts of other organizations that may come to act as this one, four at most.",
+            "items": {
+              "$ref": "#/components/schemas/AccountTrust"
+            },
+            "type": "array"
+          },
           "unreadable": {
             "description": "What is stored cannot be read: none of its keys works, and only its name, its owner and its etag are known. It can be deleted.",
             "type": "boolean"
@@ -6130,6 +6167,31 @@
           "ML-DSA-87"
         ],
         "type": "string"
+      },
+      "TrustAccountRequest": {
+        "additionalProperties": false,
+        "description": "The body of the `PUT` that makes a service account trust one of another organization. The same again changes nothing; another reference takes the place of the one before.",
+        "properties": {
+          "etag": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Etag"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Of this organization's service account, as it was read: refused if it has changed since. Send it: without it, a request that arrives late makes a trust again that somebody has ended meanwhile."
+          },
+          "reference": {
+            "$ref": "#/components/schemas/AccountReference",
+            "description": "As the other organization's administrator gave it."
+          }
+        },
+        "required": [
+          "reference"
+        ],
+        "type": "object"
       },
       "Upload": {
         "description": "What has arrived of an image that is uploaded.",
@@ -17928,6 +17990,225 @@
           }
         ],
         "x-torngat-permission": "iam.serviceAccounts.allowOutside",
+        "x-torngat-scope": "organization"
+      }
+    },
+    "/v1/orgs/{org}/serviceAccounts/{account}/trusts/{other}/{trusted}": {
+      "delete": {
+        "operationId": "iam.serviceAccounts.deleteTrust",
+        "parameters": [
+          {
+            "description": "The organization's name.",
+            "in": "path",
+            "name": "org",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Name"
+            }
+          },
+          {
+            "description": "The service account's name.",
+            "in": "path",
+            "name": "account",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Name"
+            }
+          },
+          {
+            "description": "The other organization's name.",
+            "in": "path",
+            "name": "other",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Name"
+            }
+          },
+          {
+            "description": "The name of the other organization's service account.",
+            "in": "path",
+            "name": "trusted",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Name"
+            }
+          },
+          {
+            "description": "The object's `metadata.etag` as it was read: refused if the object has changed since.",
+            "in": "query",
+            "name": "etag",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Empty"
+                }
+              }
+            },
+            "description": "The answer."
+          },
+          "307": {
+            "$ref": "#/components/responses/Error307"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "405": {
+            "$ref": "#/components/responses/Error405"
+          },
+          "408": {
+            "$ref": "#/components/responses/Error408"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "431": {
+            "$ref": "#/components/responses/Error431"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        },
+        "security": [
+          {
+            "adminKey": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "x-torngat-permission": "iam.serviceAccounts.deleteTrust",
+        "x-torngat-scope": "organization"
+      },
+      "put": {
+        "operationId": "iam.serviceAccounts.trust",
+        "parameters": [
+          {
+            "description": "The organization's name.",
+            "in": "path",
+            "name": "org",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Name"
+            }
+          },
+          {
+            "description": "The service account's name.",
+            "in": "path",
+            "name": "account",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Name"
+            }
+          },
+          {
+            "description": "The other organization's name.",
+            "in": "path",
+            "name": "other",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Name"
+            }
+          },
+          {
+            "description": "The name of the other organization's service account.",
+            "in": "path",
+            "name": "trusted",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Name"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TrustAccountRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AccountTrust"
+                }
+              }
+            },
+            "description": "The answer."
+          },
+          "307": {
+            "$ref": "#/components/responses/Error307"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "405": {
+            "$ref": "#/components/responses/Error405"
+          },
+          "408": {
+            "$ref": "#/components/responses/Error408"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "431": {
+            "$ref": "#/components/responses/Error431"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        },
+        "security": [
+          {
+            "adminKey": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "x-torngat-permission": "iam.serviceAccounts.trust",
         "x-torngat-scope": "organization"
       }
     },

@@ -873,8 +873,8 @@ Only the API writes a type's record; the controller's passes read it, whether it
   names it for the log), as a binding only ever gives. The order is
   fixed: what refuses everyone (nothing for now), the organization's deny rules, the credential's own ceiling, the
   administrator's key, grants, else refused. The ceiling has one rule: `WITHHELD_FROM_ACCOUNTS`, what no service account
-  has whatever its role, `iam.serviceAccountKeys.create` alone. So an account that is `admin` adds no key, and gives
-  `admin` to nobody, as it does not hold all of it. `may_give` says whether someone holds all of a role they want to
+  has whatever its role: `iam.serviceAccountKeys.create` and `iam.serviceAccounts.trust`. So an account that is `admin` adds
+  no key, makes no account trust another organization's, and gives `admin` to nobody, as it does not hold all of it. `may_give` says whether someone holds all of a role they want to
   give, and `standing` why a stored grant gives nothing.
 
   A **guest** is a person of one organization in another that lets them in, once both organizations' administrators agree
@@ -903,11 +903,17 @@ Only the API writes a type's record; the controller's passes read it, whether it
   In which other organizations a **service account** may act (`crates/apiserver/src/allowed.rs`,
   `/v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations`) is one record for each,
   `iam/orgs/<org>/outsideaccounts/<account>/<other>` (`crates/iam/src/allowed.rs`), with the account's uid and a reference that the
-  server makes: 16 random bytes, in the clear, as it is no secret. No decision reads it yet: the other organization is to trust the
-  account with that reference, and the account's requests to carry it. Every write puts the organization's state key again, as every
+  server makes: 16 random bytes, in the clear, as it is no secret. The other organization trusts the account with that reference (below);
+  no decision reads it yet, as the account's requests are still to carry it. Every write puts the organization's state key again, as every
   write of an account does, so there are 1,024 at most of all accounts together, and none for an account that is gone. An account's
   delete takes them with it: up to 8 in its own write, as a transaction has 16 operations; more are deleted before it, 15 in a write
   (`end_most`), and the account last.
+
+  Which accounts of others one **trusts**, to act as it later, is in its own record (`crates/apiserver/src/trusts.rs`,
+  `/v1/orgs/{org}/serviceAccounts/{account}/trusts/{other}/{trusted}`): `trusts` of `AccountRecord` (`crates/iam/src/account.rs`), 4 at
+  most and left out when there is none, each with both names, both uids and the reference. The server looks the uids up, and makes one
+  only while both organizations agree and the other one allows its account here with that reference; the write is on the other's state
+  key too. No decision reads it yet.
 
   A **deny rule** (`api/src/deny.rs`, `crates/iam/src/deny.rs`; #560) says what an organization's callers may not do in it, whatever their roles give. It is on the organization or
   on one of its projects and reaches all that is below; it names up to 4 principals (all, every user, every service

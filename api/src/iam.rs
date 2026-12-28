@@ -27,7 +27,7 @@ use uuid::Uuid;
 
 use crate::condition::{Condition, ConditionError, NewCondition};
 use crate::network::IpRange;
-use crate::outside::{OutsideError, two_customers};
+use crate::outside::{AccountTrust, OutsideError, two_customers};
 use crate::{Etag, Name};
 
 /// Longest identifier of a user or a group, in bytes.
@@ -1024,6 +1024,11 @@ pub struct ServiceAccountStatus {
     /// [`MAX_ACCOUNT_KEYS`].
     #[serde(default)]
     pub keys: Vec<ServiceAccountKey>,
+    /// The service accounts of other organizations that may come to act as this one, four at most.
+    ///
+    /// [`crate::outside::MAX_ACCOUNT_TRUSTS`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trusts: Vec<AccountTrust>,
     /// What is stored cannot be read: none of its keys works, and only its name, its owner and its
     /// etag are known. It can be deleted.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

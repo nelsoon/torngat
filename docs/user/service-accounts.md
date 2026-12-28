@@ -124,7 +124,7 @@ torngat service-account enable acme/deploy
 ## Let it act in another organization
 
 **It does nothing yet**: no service account can go to another organization. You can prepare it, if your program is to work for others,
-your customers for example. A later version lets the other organization trust the account.
+your customers for example. The other organization then [trusts the account](#trust-another-organizations-service-account).
 
 ```sh
 torngat service-account outside allow acme/deploy partner            # prints the reference for partner
@@ -149,6 +149,41 @@ In the API it is `GET`, `PUT` (with the body `{}`) and `DELETE` of
 `/v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations/{other}`, `POST` with `:newReference` after it, and `GET` without
 `/{other}` for all of them.
 
+## Trust another organization's service account
+
+**It does nothing yet**: no service account can come from another organization. You can prepare it, if somebody else's program is to work
+in your organization, a vendor's for example. It is to act as a service account of yours, and may do what the roles that you give that
+one allow, and nothing more.
+
+1. Make a service account for it, and give it a role: `torngat service-account create acme/backups`.
+2. [Agree](other-organizations.md) with the other organization: you let its people in, and it lets them out. The agreement is for its
+   service accounts too.
+3. Its administrator [allows their account](#let-it-act-in-another-organization) into your organization, and gives you the name of
+   the account and the reference.
+4. Trust it:
+
+```sh
+torngat service-account trust add acme/backups vendor/agent --reference 00112233445566778899aabbccddeeff
+torngat service-account get acme/backups                             # shows it, under trusts
+torngat service-account trust delete acme/backups vendor/agent
+```
+
+- **"cannot be trusted … with this reference"**: something of the steps above is missing, or the reference is not the one for your
+  organization. You are not told which, as that is the other organization's to say. Ask them, and check your side of the agreement.
+- **Make a service account for each vendor**, with a role on what the vendor needs. With one account for all of them you cannot stop one
+  of them alone by its roles, nor see from a change whose it was.
+- When they make a new reference, run `trust add` with it. It takes the place of the old one.
+- An account of theirs that is deleted and made again under the same name is another one, and is not trusted.
+- A service account can trust four. An account that you delete ends its trusts.
+- `trust add` takes a person with `admin` of your organization: a service account cannot, whatever its role. `trust delete` takes
+  `admin` too, also of a service account, or a role of your own with `iam.serviceAccounts.deleteTrust`. While your organization is
+  frozen, `add` is refused; `delete` still works.
+- `trust add` reads the account first: when somebody changes it meanwhile, it is refused with a conflict, and you run it again.
+
+In the API it is `PUT` (with the body `{"reference": "...", "etag": "..."}`) and `DELETE` of
+`/v1/orgs/{org}/serviceAccounts/{account}/trusts/{other}/{trusted}`; `GET` of the account shows them in `status.trusts`. The etag is that
+of your account as you read it: without it, a request that arrives late would bring back a trust that was ended meanwhile.
+
 ## All commands
 
 | To | Run |
@@ -157,6 +192,7 @@ In the API it is `GET`, `PUT` (with the body `{}`) and `DELETE` of
 | See one | `torngat service-account get acme/deploy` |
 | Set the addresses that its keys work from | `torngat service-account usable-from acme/deploy 203.0.113.0/24` |
 | See where it may act in [other organizations](#let-it-act-in-another-organization) | `torngat service-account outside list acme/deploy` |
+| See whom it [trusts](#trust-another-organizations-service-account) in other organizations | `torngat service-account get acme/deploy` |
 | Delete one, with its keys and where it may act outside | `torngat service-account delete acme/deploy` |
 
 - `delete` asks you to type the account's name (`--confirm NAME` without a terminal). An account that you make later under the same
