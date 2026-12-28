@@ -1495,7 +1495,10 @@ instance's link cleared (one transaction).
   (`crates/apiserver/src/auth/emergency.rs`), for one session at a fixed key. The operators' API makes the
   codes (`:newSetupCode` for an organization with nothing in it, `:recoverEmergencyAccount`;
   `crates/apiserver/src/platform/emergency_codes.rs`), and a code is used at `emergency:beginEnrolment`,
-  `:enrol` and `:confirmEnrolment` (`crates/apiserver/src/auth/emergency/enrolment.rs`). These five,
+  `:enrol` and `:confirmEnrolment` (`crates/apiserver/src/auth/emergency/enrolment.rs`). A program is signed in
+  with a passkey too (`torngat login --emergency`; `crates/apiserver/src/auth/emergency/program.rs`): it opens the sign-in's page with the
+  hash of a secret and the port that it listens on, the page gets a code for the passkey at `emergency:signInProgram` and posts it there, and the
+  program hands code and secret in at `emergency:redeem`, on the listener for programs. These seven,
   `GET /v1/orgs/{org}/signIn` and the exchange of a provider's code (below) are all that takes a request of nobody known. The same three enrol another passkey, up to four, for
   the account itself, which brings no code but the answer of a passkey that it has. An `admin` removes one at
   `emergency:removePasskey` (`crates/apiserver/src/emergency_account.rs`), never the last. The platform's

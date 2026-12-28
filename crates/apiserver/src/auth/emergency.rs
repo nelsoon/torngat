@@ -1,9 +1,9 @@
 //! The sign-in of an organization's emergency account (#557), with a passkey, and the account's session.
-//! The use of a code, with which it gets that passkey, is in [`enrolment`]. Their routes, the
-//! one that says which providers a page can send somebody to ([`providers`]), and the exchange when it is
-//! handed a provider's code ([`super::exchange::code`]), are the only ones that take a
-//! request of nobody known. The checks of the passkey and what is stored of
-//! the account are `torngat-accounts`'; this reads, asks it, and writes.
+//! The use of a code, with which it gets that passkey, is in [`enrolment`]; the sign-in of a program
+//! on the person's computer is in [`program`]. Their routes, the one that says which providers a page can
+//! send somebody to ([`providers`]), and the exchange when it is handed a provider's code
+//! ([`super::exchange::code`]), are the only ones that take a request of nobody known. The
+//! checks of the passkey and what is stored of the account are `torngat-accounts`'; this reads, asks it, and writes.
 //!
 //! - What a stranger learns is one answer, whether there is no such organization, no account in it, one
 //!   that waits for its recovery's code, or another passkey: `401`. A challenge is given for any name
@@ -106,8 +106,9 @@ pub(super) async fn let_in(
     }
     let source = req.extensions().get::<Limited>().map(|l| l.source);
     let by = tokens.asked_from(source);
-    let asks = match admitted.route.map(|r| r.path) {
+    let asks = match path {
         Some(providers::PATH) => StrangerAsks::ForProviders,
+        Some(program::REDEEM) => StrangerAsks::WithAProgramsCode,
         Some(routes::SESSIONS) => StrangerAsks::WithAProvidersCode,
         Some(path) if enrolment::PATHS.contains(&path) => StrangerAsks::WithACode,
         _ => StrangerAsks::ToSignIn,
