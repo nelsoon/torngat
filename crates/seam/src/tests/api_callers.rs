@@ -181,6 +181,7 @@ fn the_operators_caller_writes_an_administrator_of_an_organization_alone() {
         "iam/orgs/acme/eligible/e1",
         "iam/orgs/acme/local/emergency/account",
         "iam/orgs/acme/projects/bindings/b1",
+        "iam/orgs/acme/requests/r1",
         "iam/orgs/acme/projects/web/bindings/b1",
         "iam/orgs/acme/projects/web/providers/corp",
         "iam/orgs/acme/roles/ops",

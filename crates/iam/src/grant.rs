@@ -3,7 +3,8 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use time::OffsetDateTime;
+use time::{Duration, OffsetDateTime};
+use torngat_api::access::MAX_ACCESS_SECONDS;
 use torngat_api::iam::{
     MAX_ROLE_BINDING_RECORD_LEN, Node, Origin, Principal, RoleName, RoleOwner, present,
 };
@@ -97,14 +98,19 @@ impl BindingRecord {
     }
 
     /// Whether it is one that its origin makes. An approval's names its request, is for one person of the
-    /// organization itself, and ends at a time: one that does not would give its role for good.
+    /// organization itself, and ends after it was made, within the longest time that can be asked for: one
+    /// that does not would give its role for good.
     fn is_as_made(&self) -> bool {
         match (self.origin, self.request) {
             (Origin::Other, _) | (Origin::Approval, None) => false,
             (Origin::Approval, Some(request)) => {
                 !request.is_nil()
                     && matches!(&self.principal, Principal::User(who) if who.organization.is_none())
-                    && self.formula().is_some_and(|f| f.end().is_some())
+                    && self.formula().and_then(Formula::end).is_some_and(|end| {
+                        let lasts = end - self.create_time;
+                        lasts.is_positive()
+                            && lasts <= Duration::seconds(i64::from(MAX_ACCESS_SECONDS))
+                    })
             }
             (_, request) => request.is_none(),
         }

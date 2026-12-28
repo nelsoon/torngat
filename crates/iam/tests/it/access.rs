@@ -2,7 +2,9 @@
 
 use serde_json::{Value, json};
 use time::OffsetDateTime;
-use torngat_api::access::{AccessError, EndCause, EndedAccess, MAX_APPROVERS, Member};
+use torngat_api::access::{
+    AccessError, AccessRequestKind, Actor, EndCause, EndedAccess, MAX_APPROVERS, Member,
+};
 use torngat_api::iam::{Identity, MAX_PRINCIPAL_ID_LEN, Node, RoleOwner};
 use torngat_api::identity::Groups;
 use torngat_iam::{
@@ -28,17 +30,23 @@ const ELIGIBLE: [&str; 3] = [
 /// somebody; one that nobody answered; and one of support, given less. Only ever added to.
 const REQUESTS: [&str; 4] = [
     r#"{"v":1,"uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b","org_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6c","request_time":"2026-12-28T10:00:00Z","kind":"member","asker":{"kind":"user","provider":"corp","provider_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6d","id":"ann"},"eligibility":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6e","reason":"the disk is full","reference":"T-12","asked":{"role":"admin","node":{"kind":"organization","org":"acme"},"node_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6c","seconds":3600},"answer_by":"2026-12-29T10:00:00Z"}"#,
-    r#"{"v":1,"uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b","org_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6c","request_time":"2026-12-28T10:00:00Z","kind":"member","asker":{"kind":"user","provider":"corp","provider_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6d","id":"ann"},"eligibility":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6e","reason":"the disk is full","asked":{"role":"billing","role_owner":"organization","role_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a71","node":{"kind":"organization","org":"acme"},"node_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6c","seconds":3600},"answer_by":"2026-12-29T10:00:00Z","approved":{"by":"bob","time":"2026-12-28T10:05:00Z","role":"billing","node":{"kind":"project","org":"acme","project":"web"},"node_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6f","seconds":1800,"until":"2026-12-28T10:35:00Z","binding":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a70"},"ended":{"cause":"ended","by":"ann","time":"2026-12-28T10:20:00Z"}}"#,
+    r#"{"v":1,"uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b","org_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6c","request_time":"2026-12-28T10:00:00Z","kind":"member","asker":{"kind":"user","provider":"corp","provider_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6d","id":"ann"},"eligibility":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6e","reason":"the disk is full","asked":{"role":"billing","role_owner":"organization","role_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a71","node":{"kind":"organization","org":"acme"},"node_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6c","seconds":3600},"answer_by":"2026-12-29T10:00:00Z","approved":{"by":"bob","who":{"kind":"user","provider":"corp","provider_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6d","id":"bob"},"time":"2026-12-28T10:05:00Z","role":"billing","node":{"kind":"project","org":"acme","project":"web"},"node_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6f","seconds":1800,"until":"2026-12-28T10:35:00Z","binding":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a70"},"ended":{"cause":"ended","by":"ann","who":{"kind":"user","provider":"corp","provider_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6d","id":"ann"},"time":"2026-12-28T10:20:00Z"}}"#,
     r#"{"v":1,"uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b","org_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6c","request_time":"2026-12-28T10:00:00Z","kind":"member","asker":{"kind":"user","provider":"corp","provider_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6d","id":"ann"},"eligibility":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6e","reason":"the disk is full","asked":{"role":"editor","node":{"kind":"folder","org":"acme","folder":"eng"},"node_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a70","seconds":3600},"answer_by":"2026-12-29T10:00:00Z","ended":{"cause":"unanswered","time":"2026-12-29T10:00:00Z"}}"#,
-    r#"{"v":1,"uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b","org_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6c","request_time":"2026-12-28T10:00:00Z","kind":"support","asker":{"kind":"admin_key","label":"laptop","fingerprint":"torngatk1-sha256:0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f"},"reason":"your ticket","asked":{"role":"editor","node":{"kind":"project","org":"acme","project":"web"},"node_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6f","seconds":3600},"answer_by":"2027-01-01T10:00:00Z","approved":{"by":"bob","time":"2026-12-28T10:05:00Z","role":"viewer","node":{"kind":"project","org":"acme","project":"web"},"node_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6f","seconds":3600,"until":"2026-12-28T11:05:00Z","binding":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a70"}}"#,
+    r#"{"v":1,"uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b","org_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6c","request_time":"2026-12-28T10:00:00Z","kind":"support","asker":{"kind":"admin_key","label":"laptop","fingerprint":"torngatk1-sha256:0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f"},"reason":"your ticket","asked":{"role":"editor","node":{"kind":"project","org":"acme","project":"web"},"node_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6f","seconds":3600},"answer_by":"2027-01-01T10:00:00Z","approved":{"by":"bob","who":{"kind":"user","provider":"corp","provider_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6d","id":"bob"},"time":"2026-12-28T10:05:00Z","role":"viewer","node":{"kind":"project","org":"acme","project":"web"},"node_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6f","seconds":3600,"until":"2026-12-28T11:05:00Z","binding":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a70"}}"#,
 ];
 
 fn eligibility(value: &str) -> Result<EligibilityRecord, AccessDamage> {
     EligibilityRecord::decode("acme", ID, value.as_bytes())
 }
 
+/// Read from the key of its kind.
 fn request(value: &str) -> Result<AccessRequestRecord, AccessDamage> {
-    AccessRequestRecord::decode("acme", ID, value.as_bytes())
+    let support = value.contains(r#""kind":"support""#);
+    let kind = match support {
+        true => AccessRequestKind::Support,
+        false => AccessRequestKind::Member,
+    };
+    AccessRequestRecord::decode("acme", kind, ID, value.as_bytes())
 }
 
 /// `known` with `value` at `at`; with `None`, without what is there.
@@ -115,6 +123,8 @@ fn a_record_of_access_is_read_whole_or_refused() {
     for at in [
         "/asker/until",
         "/asked/until",
+        "/approved/who/until",
+        "/ended/who/until",
         "/approved/until2",
         "/ended/until",
     ] {
@@ -123,8 +133,16 @@ fn a_record_of_access_is_read_whole_or_refused() {
     }
     let elsewhere = EligibilityRecord::decode("other", ID, ELIGIBLE[0].as_bytes());
     assert_eq!(elsewhere, Err(AccessDamage::Elsewhere));
-    let elsewhere = AccessRequestRecord::decode("other", ID, REQUESTS[0].as_bytes());
-    assert_eq!(elsewhere, Err(AccessDamage::Elsewhere));
+    let (member, support) = (AccessRequestKind::Member, AccessRequestKind::Support);
+    for (org, kind, known) in [
+        ("other", member, REQUESTS[0]),
+        // Under the key of the other kind: the operators' program writes support's alone.
+        ("acme", support, REQUESTS[0]),
+        ("acme", member, REQUESTS[3]),
+    ] {
+        let elsewhere = AccessRequestRecord::decode(org, kind, ID, known.as_bytes());
+        assert_eq!(elsewhere, Err(AccessDamage::Elsewhere));
+    }
 
     // A record at its bound is read, and one byte more is not.
     let too_long = Err(AccessDamage::Misread(Misread::TooLong));
@@ -203,6 +221,22 @@ fn an_eligibility_that_nobody_could_make_is_refused() {
 fn a_request_that_nobody_could_make_is_refused() {
     let [waits, approved, _, support] = REQUESTS;
     let project = |org: &str| json!({"kind": "project", "org": org, "project": "web"});
+    let db = json!({"kind": "project", "org": "acme", "project": "db"});
+    let key = json!({"kind": "admin_key", "label": "laptop",
+        "fingerprint": format!("torngatk1-sha256:{}", "0f".repeat(32))});
+    let guest = json!({"kind": "user", "organization": "partner", "organization_uid": uid(8),
+        "provider": "corp", "provider_uid": uid(9), "id": "eve"});
+    // Longer than was asked, to the end that this makes.
+    let longer = changed(
+        approved,
+        "/approved/until",
+        Some(json!("2026-12-28T11:05:01Z")),
+    );
+    let bot = json!({"kind": "service_account", "account": "ci", "account_uid": uid(18),
+        "owner": {"kind": "organization", "org": "acme"}});
+    let refused = changed(approved, "/ended/cause", Some(json!("refused")));
+    let refused = changed(&refused, "/approved", None);
+    assert!(request(&refused).is_ok());
     let words = |e| AccessDamage::OutOfBounds(e);
     for (known, at, value, want) in [
         (
@@ -229,6 +263,14 @@ fn a_request_that_nobody_could_make_is_refused() {
             "/asked/role_uid",
             Some(json!(uid(9))),
             AccessDamage::Uid,
+        ),
+        // The organization itself has one uid.
+        (waits, "/org_uid", Some(json!(uid(9))), AccessDamage::Uid),
+        (
+            waits,
+            "/answer_by",
+            Some(json!("2026-12-28T10:00:00Z")),
+            AccessDamage::AnswerBy,
         ),
         (waits, "/eligibility", None, AccessDamage::Asker),
         (waits, "/kind", Some(json!("support")), AccessDamage::Asker),
@@ -260,7 +302,7 @@ fn a_request_that_nobody_could_make_is_refused() {
             AccessDamage::Approved,
         ),
         (
-            approved,
+            &longer,
             "/approved/seconds",
             Some(json!(3601)),
             AccessDamage::Approved,
@@ -290,6 +332,32 @@ fn a_request_that_nobody_could_make_is_refused() {
             Some(json!(uid(0))),
             AccessDamage::Approved,
         ),
+        // Who approved is somebody of the organization, told from any other for good.
+        (
+            approved,
+            "/approved/who/provider_uid",
+            None,
+            AccessDamage::Approved,
+        ),
+        (
+            approved,
+            "/approved/who",
+            Some(guest.clone()),
+            AccessDamage::Approved,
+        ),
+        (
+            approved,
+            "/approved/who",
+            Some(key.clone()),
+            AccessDamage::Approved,
+        ),
+        (
+            approved,
+            "/approved/who",
+            Some(bot.clone()),
+            AccessDamage::Approved,
+        ),
+        (support, "/approved/node", Some(db), AccessDamage::Approved),
         // Support asked for a project alone.
         (
             support,
@@ -305,6 +373,10 @@ fn a_request_that_nobody_could_make_is_refused() {
         ),
         // Who did it is said exactly when somebody did, and what was approved is not refused.
         (approved, "/ended/by", None, AccessDamage::Ended),
+        (approved, "/ended/who", None, AccessDamage::Ended),
+        (&refused, "/ended/who", Some(guest), AccessDamage::Ended),
+        (&refused, "/ended/who", Some(key), AccessDamage::Ended),
+        (&refused, "/ended/who", Some(bot), AccessDamage::Ended),
         (
             approved,
             "/ended/cause",
@@ -335,6 +407,80 @@ fn a_request_that_nobody_could_make_is_refused() {
         let other = changed(known, at, Some(json!("later")));
         let unreadable = AccessDamage::Misread(Misread::Unreadable);
         assert_eq!(request(&other), Err(unreadable), "{other}");
+    }
+}
+
+/// The emergency account approves, refuses and ends as a person does; a service account, a guest and an
+/// administrator's key end. Each by what tells it from any other.
+#[test]
+fn a_request_says_who_approved_and_who_ended_it() {
+    let [_, approved, _, support] = REQUESTS;
+    let emergency = json!({"kind": "emergency_account"});
+    let key = |digits: usize| {
+        json!({"kind": "admin_key", "label": "laptop",
+        "fingerprint": format!("torngatk1-sha256:{}", "0".repeat(digits))})
+    };
+    let bot = |uid: Uuid| {
+        json!({"kind": "service_account", "account": "ci", "account_uid": uid,
+        "owner": {"kind": "organization", "org": "acme"}})
+    };
+    let guest = |of: Uuid| {
+        json!({"kind": "user", "organization": "partner", "organization_uid": of,
+            "provider": "corp", "provider_uid": uid(9), "id": "eve"})
+    };
+    for known in [approved, support] {
+        let other = changed(known, "/approved/who", Some(emergency.clone()));
+        assert_eq!(
+            request(&other).unwrap().approved.unwrap().who,
+            Actor::EmergencyAccount {}
+        );
+    }
+    for (who, is_read) in [
+        (emergency, true),
+        (key(64), true),
+        (key(63), false),
+        (bot(uid(18)), true),
+        (guest(uid(8)), true),
+        (guest(uid(0)), false),
+        (bot(uid(0)), false),
+    ] {
+        let other = changed(approved, "/ended/who", Some(who));
+        assert_eq!(request(&other).is_ok(), is_read, "{other}");
+    }
+}
+
+/// A folder of the organization is a lesser place than the organization, or than a folder: whether it is in
+/// that folder a record does not say.
+#[test]
+fn a_request_is_approved_for_a_folder_too() {
+    let [_, approved, ..] = REQUESTS;
+    let eng = json!({"kind": "folder", "org": "acme", "folder": "eng"});
+    let ops = json!({"kind": "folder", "org": "acme", "folder": "ops"});
+    let of_other = json!({"kind": "folder", "org": "other", "folder": "eng"});
+    let organization = json!({"kind": "organization", "org": "acme"});
+    let project = json!({"kind": "project", "org": "acme", "project": "web"});
+    // Of a predefined role, which every kind of place has.
+    let known = ["/asked/role_owner", "/asked/role_uid"]
+        .into_iter()
+        .fold(approved.replace("billing", "editor"), |k, at| {
+            changed(&k, at, None)
+        });
+    for (asked, to, is_read) in [
+        (&organization, &eng, true),
+        (&eng, &ops, true),
+        (&eng, &project, true),
+        (&organization, &of_other, false),
+        (&eng, &organization, false),
+        (&project, &eng, false),
+    ] {
+        let other = changed(&known, "/asked/node", Some(asked.clone()));
+        let other = changed(&other, "/approved/node", Some(to.clone()));
+        let want = if is_read {
+            Ok(())
+        } else {
+            Err(AccessDamage::Approved)
+        };
+        assert_eq!(request(&other).map(|_| ()), want, "{other}");
     }
 }
 
@@ -369,7 +515,7 @@ fn the_longest_record_of_access_fits() {
     assert_eq!(EligibilityRecord::decode(&long, ID, &value), Ok(longest));
 
     let mut longest = request(REQUESTS[1]).unwrap();
-    longest.asker = torngat_api::access::Asker::User(who(0));
+    longest.asker = Actor::User(who(0));
     longest.reason = "\"".repeat(500);
     longest.reference = Some("\"".repeat(64));
     longest.asked.role = role(&long);
@@ -378,14 +524,17 @@ fn the_longest_record_of_access_fits() {
     approved.until += time - approved.time;
     approved.time = time;
     approved.by = author.clone();
+    approved.who = Actor::User(who(1));
     approved.role = role(&long);
     approved.node = node;
     approved.node_uid = longest.asked.node_uid;
     longest.ended = Some(EndedAccess {
         cause: EndCause::BindingRemoved,
         by: Some(author),
+        who: Some(Actor::User(who(2))),
         time,
     });
     let value = longest.encode().unwrap();
-    assert_eq!(AccessRequestRecord::decode(&long, ID, &value), Ok(longest));
+    let read = AccessRequestRecord::decode(&long, longest.kind, ID, &value);
+    assert_eq!(read, Ok(longest));
 }

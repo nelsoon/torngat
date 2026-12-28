@@ -330,7 +330,7 @@ fn the_longest_role_binding_of_plain_text_fits_its_record() {
     record.request = Some(Uuid::max());
     record.condition = Some(Condition {
         title: "t".repeat(64),
-        formula: Formula::until(record.create_time).unwrap(),
+        formula: Formula::until(record.create_time + time::Duration::DAY).unwrap(),
     });
     let value = encoded(&record).unwrap();
     assert_eq!(read(&value), Some(record));
@@ -596,6 +596,9 @@ fn an_approval_s_role_binding_always_ends() {
         ("/principal/kind", json!("group")),
         ("/condition/formula/text", json!("true")),
         ("/condition/formula/text", until("never")),
+        // As it was made, and a second more than the longest time that can be asked for.
+        ("/condition/formula/text", until("2026-12-28T10:05:00Z")),
+        ("/condition/formula/text", until("2026-12-29T10:05:01Z")),
         (
             "/condition/formula/text",
             until("2026-12-28T10:35:00+00:00"),
@@ -617,6 +620,9 @@ fn an_approval_s_role_binding_always_ends() {
         *other.pointer_mut(at).unwrap() = value;
         refused(other);
     }
+    let mut longest = known.clone();
+    longest["condition"]["formula"]["text"] = until("2026-12-29T10:05:00Z");
+    assert!(read(longest.to_string().as_bytes()).is_some());
     let mut guest = known.clone();
     guest["principal"]["organization"] = json!("partner");
     guest["principal"]["organization_uid"] = of_other;

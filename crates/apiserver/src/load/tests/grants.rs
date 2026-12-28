@@ -1299,6 +1299,7 @@ async fn an_approval_s_role_binding_names_its_request() {
     let mut record = grant(id, &org(), Some(e.acme), "viewer", "ann");
     record["origin"] = json!("approval");
     record["request"] = json!(request);
+    record["create_time"] = json!("2026-12-28T10:05:00Z");
     let mut endless = record.clone();
     endless["uid"] = json!(forever);
     let text = "request.time < timestamp('2026-12-28T10:35:00Z')";

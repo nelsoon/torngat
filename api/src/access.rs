@@ -9,17 +9,15 @@
 //! knows.
 
 use serde::{Deserialize, Serialize};
-use time::{Duration, OffsetDateTime};
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::iam::{
-    Identity, Node, NodeKind, Principal, RoleBindingError, RoleBindingStatus, RoleName, RoleOwner,
+    AccountRef, Identity, Node, NodeKind, RoleBindingError, RoleBindingStatus, RoleName, RoleOwner,
     present, valid_principal_id,
 };
 use crate::{Etag, Name};
 
-/// Most eligibilities of an organization, those on its projects among them.
-pub const MAX_ELIGIBILITIES_PER_ORGANIZATION: usize = 256;
 /// Most approvers that an eligibility names; it has at least one.
 pub const MAX_APPROVERS: usize = 8;
 /// The shortest time that a role is asked for, in seconds.
@@ -30,11 +28,6 @@ pub const MAX_ACCESS_SECONDS: u32 = 86_400;
 pub const MAX_ACCESS_REASON_LEN: usize = 500;
 /// Longest reference of a request, in bytes.
 pub const MAX_ACCESS_REFERENCE_LEN: usize = 64;
-/// How long a member's request waits for an answer.
-pub const MEMBER_REQUEST_WAITS: Duration = Duration::hours(24);
-/// How long a request of the platform's support waits for an answer.
-pub const SUPPORT_REQUEST_WAITS: Duration = Duration::days(4);
-
 /// What is wrong with an eligibility or a request. No message repeats a text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum AccessError {
@@ -68,6 +61,8 @@ pub enum AccessError {
 }
 
 /// People of the organization: one of them, or those of a group. Never a service account.
+///
+/// Stored as it is, whole or not at all: a new field, or a check that takes less, changes what is stored.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -85,19 +80,11 @@ impl Member {
     }
 }
 
-/// As a role binding names them.
-impl From<Member> for Principal {
-    fn from(member: Member) -> Self {
-        match member {
-            Member::User(who) => Self::User(who),
-            Member::Group(who) => Self::Group(who),
-        }
-    }
-}
-
 /// Who may ask for a role, and who may approve it.
 ///
 /// In a request without the uids, which the server sets.
+///
+/// Stored as it is, whole or not at all: a new field, or a check that takes less, changes what is stored.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
@@ -234,6 +221,8 @@ pub struct Eligibility {
 }
 
 /// Whose request it is.
+///
+/// Stored as it is, but for a word that is not known.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[cfg_attr(feature = "schema", schemars(transform = crate::schema::open))]
@@ -249,14 +238,20 @@ pub enum AccessRequestKind {
     Other,
 }
 
-/// Who asked.
+/// Who asked, approved or ended.
 ///
-/// A kind that is not known is refused, as a role binding's principal is.
+/// A kind that is not known is refused, as a role binding's principal is. Of those here a request is asked
+/// by a user or an administrator's key, and answered by a user or the emergency account.
+///
+/// Stored as it is, whole or not at all: a new field, or a check that takes less, changes what is stored.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum Asker {
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Actor {
     User(Identity),
+    /// The organization's own, of which there is one.
+    EmergencyAccount {},
+    ServiceAccount(AccountRef),
     /// The platform's operator, with an administrator's key.
     AdminKey {
         /// The key's name. Shown, and never used to decide.
@@ -268,9 +263,10 @@ pub enum Asker {
 }
 
 /// What was asked. It never changes.
+///
+/// Stored as it is, whole or not at all: a new field, or a check that takes less, changes what is stored.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(deny_unknown_fields)]
 pub struct AskedAccess {
     pub role: RoleName,
     /// Whose role it is; absent for a predefined role.
@@ -298,12 +294,15 @@ pub struct AskedAccess {
 }
 
 /// What was approved: as asked or less.
+///
+/// Stored as it is, whole or not at all: a new field, or a check that takes less, changes what is stored.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(deny_unknown_fields)]
 pub struct ApprovedAccess {
     /// Who approved it, as a role binding says who gave the role.
     pub by: String,
+    /// The same, for who may read and end it: also when the eligibility that named them is gone.
+    pub who: Actor,
     #[cfg_attr(feature = "schema", schemars(with = "crate::schema::Time"))]
     #[serde(with = "time::serde::rfc3339")]
     pub time: OffsetDateTime,
@@ -321,6 +320,8 @@ pub struct ApprovedAccess {
 }
 
 /// Why a request is over.
+///
+/// Stored as it is, but for a word that is not known.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[cfg_attr(feature = "schema", schemars(transform = crate::schema::open))]
@@ -357,9 +358,10 @@ impl EndCause {
 }
 
 /// How a request ended.
+///
+/// Stored as it is, whole or not at all: a new field, or a check that takes less, changes what is stored.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(deny_unknown_fields)]
 pub struct EndedAccess {
     pub cause: EndCause,
     /// Who did it; absent when it came with the time.
@@ -370,6 +372,14 @@ pub struct EndedAccess {
         deserialize_with = "present"
     )]
     pub by: Option<String>,
+    /// The same; there when `by` is.
+    #[cfg_attr(feature = "schema", schemars(with = "Actor"))]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub who: Option<Actor>,
     #[cfg_attr(feature = "schema", schemars(with = "crate::schema::Time"))]
     #[serde(with = "time::serde::rfc3339")]
     pub time: OffsetDateTime,
@@ -408,7 +418,7 @@ pub struct AccessRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<AccessRequestKind>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub asker: Option<Asker>,
+    pub asker: Option<Actor>,
     /// The eligibility that a member asked by.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub eligibility: Option<Uuid>,
@@ -768,7 +778,7 @@ mod tests {
     #[test]
     fn an_answered_request_known_answer() {
         const KNOWN: [&str; 3] = [
-            r#"{"uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b","etag":"5","state":"ended","kind":"member","asker":{"kind":"user","provider":"corp","provider_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6d","id":"ann"},"eligibility":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6e","reason":"the disk is full","reference":"T-12","asked":{"role":"admin","node":{"kind":"organization","org":"acme"},"node_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6c","seconds":3600},"request_time":"2026-12-28T10:00:00Z","answer_by":"2026-12-29T10:00:00Z","approved":{"by":"bob","time":"2026-12-28T10:05:00Z","role":"admin","node":{"kind":"project","org":"acme","project":"web"},"node_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6f","seconds":1800,"until":"2026-12-28T10:35:00Z","binding":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a70"},"ended":{"cause":"ended","by":"ann","time":"2026-12-28T10:20:00Z"}}"#,
+            r#"{"uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b","etag":"5","state":"ended","kind":"member","asker":{"kind":"user","provider":"corp","provider_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6d","id":"ann"},"eligibility":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6e","reason":"the disk is full","reference":"T-12","asked":{"role":"admin","node":{"kind":"organization","org":"acme"},"node_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6c","seconds":3600},"request_time":"2026-12-28T10:00:00Z","answer_by":"2026-12-29T10:00:00Z","approved":{"by":"bob","who":{"kind":"user","provider":"corp","provider_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6d","id":"bob"},"time":"2026-12-28T10:05:00Z","role":"admin","node":{"kind":"project","org":"acme","project":"web"},"node_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6f","seconds":1800,"until":"2026-12-28T10:35:00Z","binding":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a70"},"ended":{"cause":"ended","by":"ann","who":{"kind":"user","provider":"corp","provider_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6d","id":"ann"},"time":"2026-12-28T10:20:00Z"}}"#,
             r#"{"uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b","etag":"5","state":"waiting","kind":"support","asker":{"kind":"admin_key","label":"laptop","fingerprint":"torngatk1-sha256:0f0f"},"reason":"ticket","asked":{"role":"viewer","node":{"kind":"organization","org":"acme"},"node_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6c","seconds":3600},"request_time":"2026-12-28T10:00:00Z","answer_by":"2027-01-01T10:00:00Z"}"#,
             r#"{"uid":"x","etag":"5","state":"unreadable"}"#,
         ];
@@ -777,8 +787,18 @@ mod tests {
             assert_eq!(serde_json::to_string(&read).unwrap(), known);
             let mut later: Value = serde_json::from_str(known).unwrap();
             later["state"] = json!("of_a_later_release");
+            // A field of a later release is passed over, wherever an answer has it.
+            for part in ["", "/asked", "/approved", "/ended"] {
+                if let Some(part) = later.pointer_mut(part) {
+                    part["of_a_later_release"] = json!(1);
+                }
+            }
             let later: AccessRequest = serde_json::from_value(later).unwrap();
-            assert_eq!(later.state, AccessRequestState::Other);
+            let want = AccessRequest {
+                state: AccessRequestState::Other,
+                ..read
+            };
+            assert_eq!(later, want);
         }
     }
 }

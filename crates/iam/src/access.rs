@@ -10,7 +10,7 @@
 use serde::{Deserialize, Serialize};
 use time::{Duration, OffsetDateTime};
 use torngat_api::access::{
-    AccessError, AccessRequestKind, ApprovedAccess, AskedAccess, Asker, EligibilitySpec, EndCause,
+    AccessError, AccessRequestKind, Actor, ApprovedAccess, AskedAccess, EligibilitySpec, EndCause,
     EndedAccess, check_member, check_node, check_seconds, check_words,
 };
 use torngat_api::iam::{Node, NodeKind, RoleOwner, present};
@@ -34,15 +34,17 @@ const SUPPORT_ROLES: [&str; 2] = ["viewer", "editor"];
 pub enum AccessDamage {
     #[error(transparent)]
     Misread(#[from] Misread),
-    #[error("it states another id, or another organization, than its key's")]
+    #[error("it states another id, organization or kind of request than its key's")]
     Elsewhere,
-    #[error("a uid is missing")]
+    #[error("a uid is missing, or is not the organization's")]
     Uid,
     #[error(transparent)]
     OutOfBounds(#[from] AccessError),
     #[error("who asked, and by what, are not of one kind of request")]
     Asker,
-    #[error("more was approved than was asked")]
+    #[error("the time for an answer is over when it is asked")]
+    AnswerBy,
+    #[error("more was approved than was asked, or by nobody who can")]
     Approved,
     #[error("how it ended is not how a request ends")]
     Ended,
@@ -97,6 +99,9 @@ impl EligibilityRecord {
 }
 
 /// A request as stored, at-rest format version 1: JSON with these fields and no other.
+///
+/// A member's is under `orgs/<org>/requests/<uid>` and support's under `orgs/<org>/supportrequests/<uid>`,
+/// so that the operators' program can be let write those alone.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AccessRequestRecord {
@@ -108,7 +113,7 @@ pub struct AccessRequestRecord {
     #[serde(with = "time::serde::rfc3339")]
     pub request_time: OffsetDateTime,
     pub kind: AccessRequestKind,
-    pub asker: Asker,
+    pub asker: Actor,
     /// What a member asked by; absent for support.
     #[serde(
         default,
@@ -143,11 +148,16 @@ pub struct AccessRequestRecord {
 }
 
 impl AccessRequestRecord {
-    /// The record stored in the organization `org` under the id `id`.
-    pub fn decode(org: &str, id: &str, value: &[u8]) -> Result<Self, AccessDamage> {
+    /// The record stored in the organization `org`, among the requests of `kind`, under the id `id`.
+    pub fn decode(
+        org: &str,
+        kind: AccessRequestKind,
+        id: &str,
+        value: &[u8],
+    ) -> Result<Self, AccessDamage> {
         let read: Self = exactly(value, MAX_ACCESS_REQUEST_RECORD_LEN)?;
         read.check()?;
-        if read.uid.to_string() != id || !is_in(&read.asked.node, org) {
+        if read.kind != kind || read.uid.to_string() != id || !is_in(&read.asked.node, org) {
             return Err(AccessDamage::Elsewhere);
         }
         Ok(read)
@@ -170,14 +180,20 @@ impl AccessRequestRecord {
         }
         .map_err(AccessError::from)?;
         let uids = [self.uid, self.org_uid, asked.node_uid];
-        if uids.iter().any(Uuid::is_nil) || !role_is_named(asked.role_owner, asked.role_uid) {
+        if uids.iter().any(Uuid::is_nil)
+            || asked.node.kind() == NodeKind::Organization && asked.node_uid != self.org_uid
+            || !role_is_named(asked.role_owner, asked.role_uid)
+        {
             return Err(AccessDamage::Uid);
+        }
+        if self.answer_by <= self.request_time {
+            return Err(AccessDamage::AnswerBy);
         }
         self.check_asker()?;
         if (self.approved.as_ref()).is_some_and(|a| !self.is_within(a)) {
             return Err(AccessDamage::Approved);
         }
-        if (self.ended.as_ref()).is_some_and(|e| !is_an_end(e, self.approved.is_some())) {
+        if (self.ended.as_ref()).is_some_and(|e| !self.is_an_end(e)) {
             return Err(AccessDamage::Ended);
         }
         Ok(())
@@ -187,31 +203,32 @@ impl AccessRequestRecord {
     /// one of the roles that every organization has.
     fn check_asker(&self) -> Result<(), AccessDamage> {
         let is_of_kind = match (self.kind, &self.asker) {
-            (AccessRequestKind::Member, Asker::User(who)) => {
+            (AccessRequestKind::Member, Actor::User(who)) => {
                 check_member(who)?;
                 is_there(who.provider_uid) && is_there(self.eligibility)
             }
-            (AccessRequestKind::Support, Asker::AdminKey { fingerprint, .. }) => {
+            (AccessRequestKind::Support, Actor::AdminKey { .. }) => {
                 self.eligibility.is_none()
                     && self.asked.role_owner.is_none()
                     && SUPPORT_ROLES.contains(&self.asked.role.as_str())
-                    && AdminFingerprint::parse(fingerprint).is_ok()
+                    && self.is_somebody(&self.asker)
             }
             _ => false,
         };
         is_of_kind.then_some(()).ok_or(AccessDamage::Asker)
     }
 
-    /// Whether what was approved is what was asked or less, by all that the two say. Whether a project
-    /// is in the folder that was asked they do not say.
+    /// Whether what was approved is what was asked or less, by all that the two say, and by somebody of
+    /// the organization. A folder or a project counts as less than any folder of its organization:
+    /// whether it is in the one that was asked the two do not say, and the handler that approves checks it.
     fn is_within(&self, approved: &ApprovedAccess) -> bool {
         let asked = &self.asked;
         let (from, to) = (&asked.node, &approved.node);
         let place = if from == to {
             asked.node_uid == approved.node_uid
         } else {
-            from.kind() != NodeKind::Project
-                && to.kind() == NodeKind::Project
+            matches!(from.kind(), NodeKind::Organization | NodeKind::Folder)
+                && matches!(to.kind(), NodeKind::Folder | NodeKind::Project)
                 && from.org() == to.org()
         };
         // Of support alone, less: a member's role is the eligibility's.
@@ -221,19 +238,51 @@ impl AccessRequestRecord {
         let lasts = Duration::seconds(i64::from(approved.seconds));
         place
             && role
+            && self.can_answer(&approved.who)
             && check_seconds(approved.seconds).is_ok()
             && approved.seconds <= asked.seconds
             && approved.time.checked_add(lasts) == Some(approved.until)
             && !approved.node_uid.is_nil()
             && !approved.binding.is_nil()
     }
-}
 
-/// Whether what waited, or what was approved, ends so.
-fn is_an_end(end: &EndedAccess, is_approved: bool) -> bool {
-    end.cause != EndCause::Other
-        && end.cause.is_after_approval() == is_approved
-        && end.cause.is_by_somebody() == end.by.is_some()
+    /// Whether what waited, or what was approved, ends so.
+    fn is_an_end(&self, end: &EndedAccess) -> bool {
+        end.cause != EndCause::Other
+            && end.cause.is_after_approval() == self.approved.is_some()
+            && end.cause.is_by_somebody() == end.by.is_some()
+            && match &end.who {
+                None => end.by.is_none(),
+                Some(who) if end.cause == EndCause::Refused => {
+                    end.by.is_some() && self.can_answer(who)
+                }
+                Some(who) => end.by.is_some() && self.is_somebody(who),
+            }
+    }
+
+    /// Whether `who` can answer a request: a person of the organization, or its emergency account.
+    fn can_answer(&self, who: &Actor) -> bool {
+        match who {
+            Actor::User(person) => person.organization.is_none() && self.is_somebody(who),
+            Actor::EmergencyAccount {} => true,
+            Actor::ServiceAccount(_) | Actor::AdminKey { .. } => false,
+        }
+    }
+
+    /// Whether `who` has what tells them from any other. A guest who has a role can end what was
+    /// approved.
+    fn is_somebody(&self, who: &Actor) -> bool {
+        match who {
+            Actor::User(who) => {
+                who.is_proper_in(self.asked.node.org())
+                    && !who.id.is_empty()
+                    && is_there(who.provider_uid)
+            }
+            Actor::EmergencyAccount {} => true,
+            Actor::ServiceAccount(account) => is_there(account.account_uid),
+            Actor::AdminKey { fingerprint, .. } => AdminFingerprint::parse(fingerprint).is_ok(),
+        }
+    }
 }
 
 fn is_there(uid: Option<Uuid>) -> bool {

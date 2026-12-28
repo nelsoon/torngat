@@ -54,7 +54,7 @@ type St = crate::compute::InstanceStatus;
 // Every type of the crate that is read or written as JSON, but `NOT_DESCRIBED`.
 described! {
     crate::access: Member, EligibilitySpec, CreateEligibilityRequest, EligibilityMeta,
-        EligibilityStatus, Eligibility, AccessRequestKind, Asker, AskedAccess, ApprovedAccess,
+        EligibilityStatus, Eligibility, AccessRequestKind, Actor, AskedAccess, ApprovedAccess,
         EndCause, EndedAccess, AccessRequestState, AccessRequest, CreateAccessRequest,
         ApproveAccessRequest;
     crate::administrator: SetUpOrganization, RecoverOrganization, OrganizationAdministrator;
