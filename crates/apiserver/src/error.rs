@@ -267,10 +267,11 @@ pub enum ApiError {
     NoVisit,
     /// The same, to a service account: also when its own organization does not allow it there, when the
     /// account that it named is not there or is disabled, and when that one does not trust it with this
-    /// reference.
+    /// reference or does not work from the caller's address.
     #[error(
         "this service account cannot act there as that account: the two organizations must have agreed, \
-         its own must allow it there, and the account there must trust it with this reference"
+         its own must allow it there, and the account there must trust it with this reference and work \
+         from the address that this one calls from"
     )]
     NoServiceVisit,
     /// With a cookie, or for a session of the web interface, from anything but its own pages: any page
@@ -1033,7 +1034,7 @@ mod tests {
             ),
             (
                 ApiError::NoServiceVisit,
-                r#"{"error":{"code":403,"message":"this service account cannot act there as that account: the two organizations must have agreed, its own must allow it there, and the account there must trust it with this reference","status":"PERMISSION_DENIED"}}"#,
+                r#"{"error":{"code":403,"message":"this service account cannot act there as that account: the two organizations must have agreed, its own must allow it there, and the account there must trust it with this reference and work from the address that this one calls from","status":"PERMISSION_DENIED"}}"#,
             ),
             (
                 ApiError::OtherOrigin,

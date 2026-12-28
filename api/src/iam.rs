@@ -976,7 +976,9 @@ pub struct ServiceAccountMeta {
     pub created_by: Option<String>,
 }
 
-/// Where the keys of a service account work. Elsewhere they are refused as keys that nobody has.
+/// Where the keys of a service account work. Elsewhere they are refused as keys that nobody has. A
+/// service account of another organization that acts as this one works only from there too, and only
+/// from where its own account does.
 ///
 /// A field of a later release is refused, not left out: it would say that they work in fewer places.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1015,8 +1017,8 @@ pub struct ServiceAccountSpec {
     /// While it is set, its keys do not work.
     #[serde(default)]
     pub disabled: bool,
-    /// Where its keys work; everywhere if absent. A change of it needs the account's etag, and an
-    /// account cannot change its own.
+    /// Where its keys work, and a service account of another organization that acts as it; everywhere if
+    /// absent. A change of it needs the account's etag, and an account cannot change its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usable_from: Option<UsableFrom>,
 }
