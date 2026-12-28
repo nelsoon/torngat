@@ -20,8 +20,8 @@ use crate::auth::Authorized;
 use crate::creates::{NotMade, RequestId, with_new_uid};
 use crate::crud::{CAS_RETRIES, Input, Kind, Params, invalid, retry_wait};
 use crate::handlers::{
-    DeleteQuery, ListQuery, ListResponse, body, decode, get_op, in_own_task, name, new_operation,
-    now, op_key, project_scope, query, resource_path,
+    DeleteQuery, ListQuery, ListResponse, body, decode, delete_op, in_own_task, name,
+    new_operation, now, op_key, project_scope, query, resource_path,
 };
 use crate::merge::Update;
 use crate::revision::check_etag;
@@ -419,9 +419,12 @@ async fn delete_then(
         }
         let marked = v.metadata.delete_time.is_some();
         if marked && let Some(id) = v.status.pending_operation {
-            return get_op(st, scope, id).await;
+            return delete_op(st, scope, id, target).await;
         }
-        let refusal = if marked {
+        let stays = v.status.pool.is_some();
+        // A deletion that goes on is followed, whatever else is asked of a delete. A mark without a pool
+        // is not expected, and nothing goes on there: this delete removes it, as an unmarked one.
+        let refusal = if marked && stays {
             image_volume(&v)
         } else {
             etag?;
@@ -436,7 +439,6 @@ async fn delete_then(
         let project = uid_now(st, scope).await?;
         let (id, verb) = (Uuid::now_v7(), OperationVerb::Delete);
         let mut op = new_operation(scope, project, id, verb, &target, now);
-        let stays = v.status.pool.is_some();
         if stays {
             // Its blocks, its reservation and its key go first.
             op.message = Some(WAITING.to_owned());

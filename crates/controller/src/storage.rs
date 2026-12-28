@@ -425,11 +425,13 @@ async fn grow(kv: &impl Kv, v: &Volume) -> Result<bool, PlaceError> {
 /// The last step of a deletion: no key for the uid again (`Volume.DestroyKey`, which checks that
 /// the volume is being deleted), then the object goes, and in the same write its delete's operation
 /// is done, if it has one: never while the volume is still there. Both writes give back: never refused
-/// by the node's write budget (#158).
+/// by the node's write budget (#158). `between` runs in each try after its reads and before the write (a
+/// test's seam for what changes there).
 async fn remove_volume(
     seam: &Seam,
     v: &Volume,
     spend: crate::write_budget::Spend<'_>,
+    mut between: impl AsyncFnMut(),
 ) -> Result<(), tonic::Status> {
     spend.exempt();
     seam.destroy_volume_key(&v.metadata.scope, &v.metadata.name, v.metadata.uid)
@@ -455,6 +457,7 @@ async fn remove_volume(
             revision: rev,
         });
         writes.push(Operation::Delete { key: key.clone() });
+        between().await;
         spend.exempt();
         match seam.transact(Transaction::new(conditions, writes)).await {
             Ok(_) => return Ok(()),
@@ -730,7 +733,7 @@ pub(crate) async fn report_volume(
         })
         .await
         .map_err(status)?;
-        return remove_volume(seam, &v, spend).await;
+        return remove_volume(seam, &v, spend, async || {}).await;
     }
     let key = volume_key(&v).map_err(crate::service::internal)?;
     let mut refusal = None;

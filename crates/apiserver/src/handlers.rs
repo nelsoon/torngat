@@ -593,7 +593,7 @@ async fn delete_then(
             let Some(id) = inst.status.pending_operation else {
                 return Err(ApiError::Internal("a delete without its operation".into()));
             };
-            return get_op(st, scope, id).await;
+            return delete_op(st, scope, id, target).await;
         }
         etag?;
         let now = now();
@@ -743,6 +743,22 @@ pub(crate) async fn get_op(st: &AppState, scope: &Scope, id: Uuid) -> Result<Ope
         .await?
         .ok_or_else(|| no_operation(id))?;
     Ok(serde_json::from_slice(&v.value)?)
+}
+
+/// The operation `id` that `target`, which is being deleted, names.
+pub(crate) async fn delete_op(
+    st: &AppState,
+    scope: &Scope,
+    id: Uuid,
+    target: String,
+) -> Result<Operation, ApiError> {
+    match get_op(st, scope, id).await {
+        Err(ApiError::NotFound(_)) => {
+            tracing::error!(operation = %id, %target, "a delete goes on, its operation's record is lost");
+            Err(ApiError::OperationLost(target))
+        }
+        found => found,
+    }
 }
 
 /// The id of an operation in a path, or in a page token (`what`).

@@ -58,8 +58,11 @@ node; without them no update can be made.
   when the etag was old.
 - A volume shows the operation of its delete as `status.pending_operation`.
 - `torngat volume delete` prints what happened and the command that waits, and with `-o json` the operation.
-- Update all controllers together. One of the version before does not know the field: a volume that it writes meanwhile loses its
-  operation, which then stays open. Send the delete again to get one that ends.
+- Update all controllers together. One of the version before does not know the field. A volume that it writes meanwhile loses its
+  operation, which then stays open: send the delete again to get one that ends. A volume that it removes leaves its operation
+  open too, for good: a `404` on the volume then means that it is gone.
+- If the record of the operation is lost while the volume is still there, a delete sent again answers `500` and says so. The
+  delete goes on: read the volume until it is `404`. The same holds for an instance; it was `404` before.
 
 ## The metadata service reads a file for each instance
 

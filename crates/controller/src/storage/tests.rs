@@ -1,6 +1,6 @@
 //! Steps of the storage pass at moments a whole pass does not let a test choose.
 
-#![allow(clippy::unwrap_used)]
+#![allow(clippy::unwrap_used, clippy::panic)]
 
 use std::sync::Arc;
 
@@ -93,6 +93,87 @@ fn the_sweep_reads_no_pool() {
     assert!(body.contains("all::<Volume>(kv, &keys::all_volumes()?)"));
     assert_eq!(body.matches("kv.").count(), 1);
     assert!(body.contains("kv.put(key, "));
+}
+
+/// A first delete that gives the volume its operation between the removal's reads and its write is seen:
+/// the removal reads again and ends that operation. A removal that stops once the key is destroyed,
+/// before its last write, leaves the volume and its operation open, and the next report ends both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_volume_s_removal_ends_the_operation_it_has_when_it_goes() {
+    let (_dir, store) = store().await;
+    let seam = Seam::serving(store.clone(), None);
+    let budget = crate::write_budget::WriteBudget::default();
+    let node = crate::identity::Caller {
+        name: n("n1"),
+        uid: Uuid::now_v7(),
+    };
+    let spend = crate::write_budget::Spend {
+        budget: &budget,
+        node: &node,
+    };
+    let p = pool([]);
+    for stops in [false, true] {
+        let mut v = volume(1, "deleting", &p);
+        v.metadata.delete_time = Some(time::OffsetDateTime::UNIX_EPOCH);
+        let (scope, uid, id) = (v.metadata.scope.clone(), v.metadata.uid, Uuid::now_v7());
+        let mut linked = v.clone();
+        linked.status.pending_operation = Some(id);
+        let key = volume_key(&v).unwrap();
+        let at = keys::operation(&scope, id).unwrap();
+        let target = "orgs/acme/projects/web/volumes/a".to_owned();
+        let verb = torngat_api::operation::OperationVerb::Delete;
+        let start = time::OffsetDateTime::UNIX_EPOCH;
+        let open = torngat_api::operation::Operation::in_project(
+            &scope,
+            Uuid::now_v7(),
+            id,
+            verb,
+            target,
+            start,
+        );
+        let link = async || {
+            put(&store, at.clone(), &open).await;
+            put(&store, key.clone(), &linked).await;
+        };
+        let stored = async || -> torngat_api::operation::Operation {
+            let read = store.get(&at).await.unwrap().unwrap();
+            serde_json::from_slice(&read.value).unwrap()
+        };
+        let mut tries = 0;
+        if stops {
+            link().await;
+            let reached = tokio::sync::Notify::new();
+            let held = async || {
+                reached.notify_one();
+                std::future::pending::<()>().await;
+            };
+            tokio::select! {
+                r = remove_volume(&seam, &linked, spend, held) => panic!("not held: {r:?}"),
+                () = reached.notified() => {}
+            }
+            // Its key is destroyed, and nothing says yet that it is gone.
+            let tombstone = store.get(&keys::volume_key(uid).unwrap()).await.unwrap();
+            assert!(tombstone.is_some());
+            assert!(store.get(&key).await.unwrap().is_some());
+            assert_eq!(stored().await, open);
+            tries += 1;
+        } else {
+            put(&store, key.clone(), &v).await;
+        }
+        let between = async || {
+            tries += 1;
+            if tries == 1 {
+                link().await;
+            }
+        };
+        remove_volume(&seam, &v, spend, between).await.unwrap();
+        assert_eq!(tries, 2, "stops: {stops}");
+        assert!(store.get(&key).await.unwrap().is_none());
+        let ended = stored().await;
+        assert!(ended.done && ended.error.is_none(), "stops: {stops}");
+        assert_eq!(ended.project_uid, open.project_uid);
+    }
+    store.shutdown().await.unwrap();
 }
 
 /// A stated limit, as it is today: a growth taken back after its space was reserved and before it
