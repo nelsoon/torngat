@@ -1176,6 +1176,12 @@ Only the API writes a type's record; the controller's passes read it, whether it
   sessions, a page at a time, while nobody can add or remove one. A restore brings back neither sessions nor counts, and a
   recovery deletes them (`drop_sessions` in `crates/torngatd/src/recover.rs`).
 
+  **What is asked on** (`On` in `crates/apiserver/src/auth.rs`), and each node of the path that a decision reads, is a
+  `Node`: the platform, an organization, a folder or a project. A resource is in a `Scope`, which a folder is not: what
+  serves a resource takes its scope from the node (`Resolved::scope`, `Authorized::scope_there`), and so do what
+  reads a freeze and the delete of an organization or a project. No route is on a folder yet, and the reads for a
+  decision and the delete refuse one.
+
   **What a decision reads** (`crates/apiserver/src/load.rs`) is one `Store.ReadSet` for the request,
   and nothing of it is kept for another: for the administrator's key the state keys of the
   organization and the project in the path; for a user also the role

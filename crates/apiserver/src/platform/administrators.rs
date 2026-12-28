@@ -16,7 +16,7 @@ use axum::{Extension, Json};
 use torngat_api::administrator::{
     AdministratorError, OrganizationAdministrator, RecoverOrganization,
 };
-use torngat_api::iam::Identity;
+use torngat_api::iam::{Identity, Node};
 use torngat_api::{Etag, Name, Scope};
 use torngat_iam::Principal;
 use torngat_store::StoreError;
@@ -127,7 +127,8 @@ impl Plan {
             provider_uid: Some(provider.record.metadata.uid),
             ..asked.user.clone()
         };
-        let administrator = Administrator::to_name(st, by.principal(), (&of, state), &user).await?;
+        let on = (&Node::from(&of), state);
+        let administrator = Administrator::to_name(st, by.principal(), on, &user).await?;
         Ok(Self {
             of,
             uid,

@@ -12,6 +12,7 @@
 use std::collections::BTreeSet;
 
 use axum::extract::{Extension, Path, State};
+use torngat_api::iam::Node;
 use torngat_api::tag::{
     CreateTagKeyRequest, MAX_TAG_KEYS_PER_ORGANIZATION, MAX_TAG_VALUES_PER_KEY, NewTagValue,
     TagError, TagKey, TagValue,
@@ -69,9 +70,9 @@ impl Named {
     }
 
     /// The key `key` of the organization `root`.
-    pub(crate) fn of(root: &Scope, key: Name) -> Result<Self, ApiError> {
+    pub(crate) fn of(root: &Node, key: Name) -> Result<Self, ApiError> {
         match root {
-            Scope::Organization { org } => {
+            Node::Organization { org } => {
                 let org = org.clone();
                 Ok(Self { org, key })
             }
@@ -108,11 +109,12 @@ impl Named {
 }
 
 /// The record of the tags attached to an organization or a project.
-pub(crate) fn tags_at(of: &Scope) -> Result<Key, ApiError> {
-    match of {
-        Scope::Platform => Err(ApiError::Internal("the platform has no tags".into())),
-        Scope::Organization { org } => store_key("iam", &["orgs", org.as_str(), "tags"]),
-        Scope::Project { org, project } => {
+pub(crate) fn tags_at(of: impl Into<Node>) -> Result<Key, ApiError> {
+    match &of.into() {
+        Node::Platform {} => Err(ApiError::Internal("the platform has no tags".into())),
+        Node::Folder { .. } => Err(ApiError::Internal("a folder has no tags".into())),
+        Node::Organization { org } => store_key("iam", &["orgs", org.as_str(), "tags"]),
+        Node::Project { org, project } => {
             let (org, project) = (org.as_str(), project.as_str());
             store_key("iam", &["orgs", org, "projects", project, "tags"])
         }

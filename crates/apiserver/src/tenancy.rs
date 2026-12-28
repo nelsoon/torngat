@@ -21,6 +21,7 @@ use axum::extract::rejection::JsonRejection;
 use axum::extract::{Extension, Path, State};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use torngat_api::iam::Node;
 use torngat_api::tenancy::{
     Organization, OrganizationSpec, OrganizationStatus, Project, ProjectSpec, ProjectStatus,
     State as Life, StateKey, TenancyError, TenancyKind, TenancyPhase, Unreadable,
@@ -65,6 +66,11 @@ const PROJECTS: Kind = Kind {
     segment: "projects",
     path: "projects",
 };
+const FOLDERS: Kind = Kind {
+    keyspace: "tenancy",
+    segment: "folders",
+    path: "folders",
+};
 
 impl From<TenancyError> for ApiError {
     fn from(e: TenancyError) -> Self {
@@ -74,20 +80,26 @@ impl From<TenancyError> for ApiError {
 
 // ---------- the state key ----------
 
-/// The path of an organization or a project, for messages and the log.
-pub(crate) fn path(of: &Scope) -> String {
-    of.segments().join("/")
+/// The path of a node, for messages and the log.
+pub(crate) fn path(of: impl Into<Node>) -> String {
+    of.into().to_string()
 }
 
-/// Where the record of an organization or a project is: its kind, the scope it is in, its name.
-fn record_of(of: &Scope) -> Result<(&'static Kind, Scope, &Name), ApiError> {
+/// The scope of the resources in `of`. No route of a resource is on a folder, as none lives in one.
+pub(crate) fn scope_of(of: &Node) -> Result<Scope, ApiError> {
+    let none = || ApiError::Internal(format!("{of}: nothing lives in a folder"));
+    of.scope().ok_or_else(none)
+}
+
+/// Where the record of an organization, a folder or a project is: its kind, the scope it is in, its
+/// name.
+fn record_of(of: &Node) -> Result<(&'static Kind, Scope, &Name), ApiError> {
+    let within = |org: &Name| Scope::Organization { org: org.clone() };
     match of {
-        Scope::Platform => Err(ApiError::Internal("the platform has no record".into())),
-        Scope::Organization { org } => Ok((&ORGANIZATIONS, Scope::Platform, org)),
-        Scope::Project { org, project } => {
-            let org = Scope::Organization { org: org.clone() };
-            Ok((&PROJECTS, org, project))
-        }
+        Node::Platform {} => Err(ApiError::Internal("the platform has no record".into())),
+        Node::Organization { org } => Ok((&ORGANIZATIONS, Scope::Platform, org)),
+        Node::Folder { org, folder } => Ok((&FOLDERS, within(org), folder)),
+        Node::Project { org, project } => Ok((&PROJECTS, within(org), project)),
     }
 }
 
@@ -98,13 +110,15 @@ fn state_segments<'a>(kind: &Kind, scope: &'a Scope) -> Vec<&'a str> {
     segs
 }
 
-/// The key of the record of an organization or a project.
-pub(crate) fn record_key(of: &Scope) -> Result<Key, ApiError> {
+/// The key of the record of an organization, a folder or a project.
+pub(crate) fn record_key(of: impl Into<Node>) -> Result<Key, ApiError> {
+    let of = &of.into();
     let (kind, scope, n) = record_of(of)?;
     kind.key(&scope, n)
 }
 
-pub(crate) fn state_key(of: &Scope) -> Result<Key, ApiError> {
+pub(crate) fn state_key(of: impl Into<Node>) -> Result<Key, ApiError> {
+    let of = &of.into();
     record_of(of)?;
     torngat_seam::tenancy_state_key(of).map_err(|e| ApiError::Internal(e.to_string()))
 }
@@ -116,21 +130,22 @@ pub(crate) fn unreadable(of: &str, why: impl std::fmt::Display) -> ApiError {
     ApiError::Unavailable
 }
 
-/// The state key of the organization or project `of`.
-pub(crate) fn read_state(of: &Scope, v: &Versioned) -> Result<StateKey, Unreadable> {
-    let kind = match of {
-        Scope::Project { .. } => TenancyKind::Project,
-        _ => TenancyKind::Organization,
+/// The state key of the organization, folder or project `of`.
+pub(crate) fn read_state(of: impl Into<Node>, v: &Versioned) -> Result<StateKey, Unreadable> {
+    let kind = match of.into() {
+        Node::Project { .. } => TenancyKind::Project,
+        Node::Folder { .. } => TenancyKind::Folder,
+        Node::Platform {} | Node::Organization { .. } => TenancyKind::Organization,
     };
     StateKey::decode(kind, &v.value)
 }
 
-fn decode_state(of: &Scope, v: &Versioned) -> Result<StateKey, ApiError> {
+fn decode_state(of: &Node, v: &Versioned) -> Result<StateKey, ApiError> {
     read_state(of, v).map_err(|e| unreadable(&path(of), e))
 }
 
 /// The record of `of`. Why it does not decode is not said, as that may quote its texts.
-fn decode_record<S, So>(st: &AppState, of: &Scope, v: Versioned) -> Result<Object<S, So>, ApiError>
+fn decode_record<S, So>(st: &AppState, of: &Node, v: Versioned) -> Result<Object<S, So>, ApiError>
 where
     S: DeserializeOwned,
     So: DeserializeOwned + Default,
@@ -142,7 +157,7 @@ where
 /// write that the request makes in it is on that condition too ([`crate::auth::proof`]).
 #[derive(Debug, Clone)]
 pub(crate) struct Resolved {
-    pub(crate) of: Scope,
+    pub(crate) of: Node,
     pub(crate) uid: Uuid,
     /// What its writes are made with.
     pub(crate) by: Authorized,
@@ -154,8 +169,9 @@ pub(crate) struct Resolved {
 /// never "none".
 pub(crate) async fn state_now(
     st: &AppState,
-    of: &Scope,
+    of: impl Into<Node>,
 ) -> Result<Option<(StateKey, u64)>, ApiError> {
+    let of = &of.into();
     let Some(v) = st.seam.get(&state_key(of)?).await? else {
         return Ok(None);
     };
@@ -163,9 +179,14 @@ pub(crate) async fn state_now(
 }
 
 impl Resolved {
-    pub(crate) fn new(of: Scope, uid: Uuid, by: Authorized) -> Self {
+    pub(crate) fn new(of: Node, uid: Uuid, by: Authorized) -> Self {
         let again = false;
         Self { of, uid, by, again }
+    }
+
+    /// The scope of the resources that are made in it.
+    pub(crate) fn scope(&self) -> Result<Scope, ApiError> {
+        scope_of(&self.of)
     }
 
     /// The write made in it puts the state key again, as it is: it moves its revision. For a write
@@ -181,7 +202,8 @@ impl Resolved {
 
 /// The uid of the organization or project `of`, to write in it or on it, from its state as read:
 /// refused when there is none (`NOT_FOUND`) and while it is being deleted (`FAILED_PRECONDITION`).
-pub(crate) fn resolved(of: &Scope, state: Option<StateKey>) -> Result<Uuid, ApiError> {
+pub(crate) fn resolved(of: impl Into<Node>, state: Option<StateKey>) -> Result<Uuid, ApiError> {
+    let of = &of.into();
     let missing = || ApiError::NotFound(path(of));
     let state = state.ok_or_else(missing)?;
     match state.state {
@@ -196,24 +218,24 @@ pub(crate) fn resolved(of: &Scope, state: Option<StateKey>) -> Result<Uuid, ApiE
 
 /// The organization or project `of` as a request of the test's administrator finds it now.
 #[cfg(feature = "test-util")]
-pub(crate) async fn resolve(st: &AppState, of: &Scope) -> Result<Resolved, ApiError> {
+pub(crate) async fn resolve(st: &AppState, of: impl Into<Node>) -> Result<Resolved, ApiError> {
     crate::auth::proof::let_in(st, of).await?.within()
 }
 
 /// The uid of the organization or project that has the name `of` now, also while it is being
 /// deleted; `None`: there is none. For a write that makes nothing in it, which [`resolved`]'s
 /// refusals are not for. A state key that cannot be read is an error, never "none".
-pub(crate) async fn uid_now(st: &AppState, of: &Scope) -> Result<Option<Uuid>, ApiError> {
+pub(crate) async fn uid_now(st: &AppState, of: impl Into<Node>) -> Result<Option<Uuid>, ApiError> {
     let now = state_now(st, of).await?;
     Ok(now.and_then(|(s, _)| (!matches!(s.state, Life::Gone(_))).then_some(s.uid)))
 }
 
 /// Another object has the name `of` now.
-pub(crate) fn changed(of: &Scope) -> ApiError {
-    ApiError::Aborted(changed_text(of))
+pub(crate) fn changed(of: impl Into<Node>) -> ApiError {
+    ApiError::Aborted(changed_text(&of.into()))
 }
 
-fn changed_text(of: &Scope) -> String {
+fn changed_text(of: &Node) -> String {
     format!("{} changed: read it again", path(of))
 }
 
@@ -245,7 +267,7 @@ pub(crate) async fn transact_within(
 /// for what an object that is gone left, which is nobody's.
 pub(crate) async fn write_at(
     kv: &impl torngat_store::Kv,
-    of: &Scope,
+    of: impl Into<Node>,
     at: Option<u64>,
     more: impl IntoIterator<Item = Condition>,
     operations: Vec<Operation>,
@@ -311,7 +333,7 @@ fn shown<S, So: Phased>(mut obj: Object<S, So>, state: Life) -> Option<Object<S,
 }
 
 /// The object `of` names now, from its record and its state key read in one view.
-async fn load<S, So>(st: &AppState, of: &Scope) -> Result<Option<Object<S, So>>, ApiError>
+async fn load<S, So>(st: &AppState, of: &Node) -> Result<Option<Object<S, So>>, ApiError>
 where
     S: DeserializeOwned,
     So: DeserializeOwned + Default + Phased,
@@ -345,11 +367,15 @@ where
     }
 }
 
-pub(crate) async fn find<S, So>(st: &AppState, of: &Scope) -> Result<Object<S, So>, ApiError>
+pub(crate) async fn find<S, So>(
+    st: &AppState,
+    of: impl Into<Node>,
+) -> Result<Object<S, So>, ApiError>
 where
     S: DeserializeOwned,
     So: DeserializeOwned + Default + Phased,
 {
+    let of = &of.into();
     let found = load(st, of).await?;
     found.ok_or_else(|| ApiError::NotFound(path(of)))
 }
@@ -362,7 +388,7 @@ pub(crate) async fn list_shown<S, So>(
     kind: &Kind,
     scope: &Scope,
     q: ListQuery,
-    of: impl Fn(&Name) -> Scope,
+    of: impl Fn(&Name) -> Node,
 ) -> Result<Json<ListResponse<Object<S, So>>>, ApiError>
 where
     S: DeserializeOwned + Serialize,
@@ -370,7 +396,7 @@ where
 {
     let token = q.page_token.as_deref();
     let mut after = token
-        .map(|t| name("page_token", t).and_then(|n| state_key(&of(&n))))
+        .map(|t| name("page_token", t).and_then(|n| state_key(of(&n))))
         .transpose()?;
     let records = page(st, q, &kind.prefix(scope)?, |n| kind.key(scope, n)).await?;
     let read = records.map(|(key, v)| {
@@ -412,7 +438,7 @@ where
 
 /// The write of the new object `of`: its record and its state key, where neither is.
 pub(crate) fn write_of_new<S: Serialize, So: Serialize>(
-    of: &Scope,
+    of: &Node,
     obj: &Object<S, So>,
 ) -> Result<(Vec<Condition>, Vec<Operation>), ApiError> {
     let (kind, scope, n) = record_of(of)?;
@@ -435,7 +461,7 @@ pub(crate) fn write_of_new<S: Serialize, So: Serialize>(
 /// "created", "changed", "deleted", or a step of a delete.
 pub(crate) fn log_write<T>(
     by: &Principal,
-    of: &Scope,
+    of: &Node,
     uid: Uuid,
     change: &'static str,
     done: &Result<T, StoreError>,
@@ -489,7 +515,7 @@ pub(crate) fn created<S, So: Phased>(
 }
 
 /// Why `of` was not created: its state key is there, or its record without one.
-pub(crate) async fn taken<S, So>(st: &AppState, of: &Scope) -> Result<ApiError, ApiError>
+pub(crate) async fn taken<S, So>(st: &AppState, of: &Node) -> Result<ApiError, ApiError>
 where
     S: DeserializeOwned,
     So: DeserializeOwned + Default + Phased,
@@ -501,7 +527,7 @@ where
         return Ok(ApiError::Aborted(format!("{what} changed: try again")));
     };
     Ok(match (state.state, of) {
-        (Life::Deleting(_), Scope::Project { .. }) => {
+        (Life::Deleting(_), Node::Folder { .. } | Node::Project { .. }) => {
             ApiError::NameTaken(format!("{what} is being deleted: finish its delete first"))
         }
         (Life::Gone(_), _) => ApiError::NameTaken(format!(
@@ -529,7 +555,7 @@ where
 {
     // The record of a project is read for each decision about it.
     let within = match within.of {
-        Scope::Project { .. } => within.put_again(),
+        Node::Project { .. } => within.put_again(),
         _ => within,
     };
     let of = &within.of;
@@ -642,8 +668,8 @@ pub(crate) async fn create_project_in(
     (org, project): (Name, Name),
     input: Input<ProjectSpec>,
 ) -> Result<Json<Project>, ApiError> {
-    let object = (within.of.clone(), project.clone(), Uuid::now_v7());
-    let of = Scope::Project { org, project };
+    let object = (within.scope()?, project.clone(), Uuid::now_v7());
+    let of = Node::Project { org, project };
     let obj: Project = new_object(object, input, ProjectStatus::default())?;
     delete::clear_before_create(st, &of).await?;
     let (conditions, writes) = write_of_new(&of, &obj)?;
@@ -685,7 +711,7 @@ pub async fn list_projects(
     let q = query(q)?;
     // An organization that is not there has no list, not an empty one.
     find::<OrganizationSpec, OrganizationStatus>(&st, &scope).await?;
-    let of = |n: &Name| Scope::Project {
+    let of = |n: &Name| Node::Project {
         org: org.clone(),
         project: n.clone(),
     };
@@ -754,8 +780,7 @@ pub(crate) mod race_tests {
             Meanwhile::PutBack => state(uid, Life::Active),
             Meanwhile::DeleteBegan => state(uid, Life::Deleting(at)),
             Meanwhile::MadeAgain => {
-                let (kind, scope, n) = record_of(of).unwrap();
-                let key = kind.key(&scope, n).unwrap();
+                let key = record_key(of).unwrap();
                 let v = seam.get(&key).await.unwrap().unwrap();
                 let mut again: serde_json::Value = serde_json::from_slice(&v.value).unwrap();
                 let uid = Uuid::now_v7();
@@ -766,8 +791,7 @@ pub(crate) mod race_tests {
             }
             Meanwhile::Unreadable => br#"{"v":2}"#.to_vec(),
             Meanwhile::Deleted => {
-                let (kind, scope, n) = record_of(of).unwrap();
-                for key in [kind.key(&scope, n).unwrap(), state_key(of).unwrap()] {
+                for key in [record_key(of).unwrap(), state_key(of).unwrap()] {
                     seam.delete(key, Precondition::None).await.unwrap();
                 }
                 return;
@@ -887,8 +911,7 @@ pub(crate) mod race_tests {
             let changed = update(&st, &by, within, upd, project_view, check).await;
             let what = format!("orgs/{org}/projects/web");
             assert_eq!(answer(changed), want(&what, "two"));
-            let (kind, scope, name) = record_of(&web).unwrap();
-            let v = st.seam.get(&kind.key(&scope, name).unwrap()).await.unwrap();
+            let v = st.seam.get(&record_key(&web).unwrap()).await.unwrap();
             let stored = v.map(|v| {
                 let p: Project = serde_json::from_slice(&v.value).unwrap();
                 p.spec.display_name

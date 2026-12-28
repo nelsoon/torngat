@@ -150,7 +150,7 @@ pub async fn list_freezes(
 ) -> Result<Show<ListResponse<FreezeView>>, ApiError> {
     let q = query(q)?;
     // A key is the prefix of itself, and of what is below it: the projects' freezes.
-    let of_org = Prefix::from(&freeze_key(authorized.there()?)?);
+    let of_org = Prefix::from(&freeze_key(&authorized.scope_there()?)?);
     let found = page(&st, &of_org, q.page_size, q.page_token.as_deref()).await?;
     Ok(Show(pages::shown(found.page())))
 }

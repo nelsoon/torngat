@@ -8,9 +8,10 @@
 //!
 //! What takes a condition away asks the program nothing.
 
+use torngat_api::Name;
 use torngat_api::condition::NewCondition;
 use torngat_api::custom_limit::{MAX_DEPTH, MAX_NODES};
-use torngat_api::{Name, Scope};
+use torngat_api::iam::Node;
 use torngat_formula_client::message::NamedTag as InFormula;
 use torngat_formula_client::{CheckedCondition, Reason};
 use torngat_iam::{Condition, Formula, FormulaEnv, NamedTag, NamedValue};
@@ -62,7 +63,7 @@ impl Checked {
     /// that is not there. The write that stores it is to be made on the organization's state key as it
     /// was read before this, and to put it again: the delete of a tag looks for what names it by that key.
     pub(crate) async fn with_uids(&self, st: &AppState, org: &Name) -> Result<Condition, ApiError> {
-        let root = Scope::Organization { org: org.clone() };
+        let root = Node::Organization { org: org.clone() };
         let mut tags = Vec::with_capacity(self.tags.len());
         for InFormula { key, values } in &self.tags {
             let not_there = || no_such("tag key", key, &path(&root));

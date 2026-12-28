@@ -193,7 +193,7 @@ async fn create_or_find(
     mut request: RequestId,
     uid: NewUid,
 ) -> Result<Volume, ApiError> {
-    let scope = &within.of;
+    let scope = &within.scope()?;
     let target = VOLUMES.full_name(scope, n);
     let new = || VolumeRequest {
         target: target.clone(),
@@ -344,7 +344,7 @@ pub async fn list_volumes(
     Extension(authorized): Extension<Authorized>,
     q: Params<ListQuery>,
 ) -> Result<Show<ListResponse<VolumeView>>, ApiError> {
-    let page: Json<ListResponse<Volume>> = VOLUMES.list(&st, authorized.there()?, q).await?;
+    let page: Json<ListResponse<Volume>> = VOLUMES.list(&st, &authorized.scope_there()?, q).await?;
     Ok(page.into())
 }
 
