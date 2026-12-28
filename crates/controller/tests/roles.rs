@@ -49,16 +49,23 @@ async fn call(
     (s, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
 }
 
-/// A node that really joined (token, CSR, certificate) and runs an agent on `runtime`.
+/// A node that really joined (token, CSR, certificate) and runs an agent, on `runtime` while the roles
+/// it keeps and its instances have it run guests, else on none, as `torngatd` chooses it. An agent with a
+/// runtime that its roles do not give it ends at each comparison, and soon has no sync stream left to
+/// open (#139).
 async fn join_and_run(e: &Env, name: &str, runtime: FakeRuntime) -> AgentConfig {
     let cfg = joined(e, name).await;
     // As `torngatd` runs it, keeping its roles and started again when they change: it reports
     // its compute side, without which its `compute` takes no instance (#167 PR 6). At most 8
     // times: a test whose agent keeps stopping fails on that and does not spin.
     let kept = common::keeping(e, cfg.clone(), name);
+    let dir = kept.follow.as_ref().unwrap().dir.clone();
     tokio::spawn(async move {
         for _ in 0..8 {
-            if start(&kept, runtime.clone()).await.ok() != Some(Stopped::Roles) {
+            let roles = torngat_agent::roles::read(&dir);
+            let guests = torngat_agent::roles::guests(roles.as_ref(), &runtime.instances_kept());
+            let runtime = guests.run().then(|| runtime.clone());
+            if start(&kept, runtime).await.ok() != Some(Stopped::Roles) {
                 return;
             }
         }
@@ -336,7 +343,8 @@ async fn register_cannot_carry_or_keep_roles() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn register_cannot_set_a_boot_check() {
     let e = env(Vec::new(), false).await;
-    let cfg = join_and_run(&e, "n2", FakeRuntime::default()).await;
+    // No agent runs: its own report would take the claim's place before it is read (#139).
+    let cfg = joined(&e, "n2").await;
     let mut c = torngat_agent::connect(&cfg).await.unwrap();
     let claim = json!({"agent_version": "9.9.9", "boot": {"time": "2026-12-01T10:00:00Z",
         "result": "passed", "pcr7": "00".repeat(32), "pcr11": "00".repeat(32)}});
