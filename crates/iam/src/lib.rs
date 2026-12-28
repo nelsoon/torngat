@@ -166,6 +166,12 @@ impl Principal {
             Self::ServiceAccount { .. } | Self::User(_) => None,
         }
     }
+
+    /// Whether it is the emergency account of an organization. Which one's is not said: a request that
+    /// was let in is on its own, as it has nothing elsewhere.
+    pub fn is_emergency(&self) -> bool {
+        matches!(self, Self::User(person) if person.emergency)
+    }
 }
 
 /// A caller's name for people: an administrator key's name, or `serviceAccount:` and the account's

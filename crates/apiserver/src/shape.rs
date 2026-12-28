@@ -374,6 +374,7 @@ wire!(
 wire!(
     admin::AdminKeyList,
     administrator::OrganizationAdministrator,
+    torngat_api::emergency::EmergencyAccountStatus,
     torngat_api::emergency::EmergencyCode,
     Deleted,
     Empty,

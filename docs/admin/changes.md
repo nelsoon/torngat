@@ -281,7 +281,10 @@ What else changes:
 ## An organization can have an emergency account
 
 - `torngat org emergency-code` makes the code with which somebody of an empty organization enrols a passkey, and
-  `torngat org emergency` shows the account: see [its emergency account](organizations.md#its-emergency-account). The pages
+  `torngat org emergency` shows the account to the organization's own people. `torngat org emergency-status`, new, tells the
+  platform's operator whether it opens, by how many passkeys and since when, and whether a code waits. It is for `platform.admin`
+  (permission `platform.organizations.getEmergencyAccount`), not `platform.viewer`.
+  See [its emergency account](organizations.md#its-emergency-account). The pages
   where a code is used are in the web interface (next).
 - With `--recover` it ends every passkey of the account at once, takes an administrator's key, and writes a warning with
   `event=operator_recovery` in the log.
@@ -817,8 +820,9 @@ of its reads, lists, creates and changes:
 - A tag key that cannot be read cannot be deleted either while something may have it. `GET .../tagBindings` shows such a
   tag with a `key_uid` and no `key`: take it off with `DELETE .../tagBindings?key_uid=<uid>`, then delete the key.
 - A project's tags go with it: one that is deleted and made again under its name has none of its own.
-- When the tags of an organization or a project cannot be read, everyone but an administrator's key is refused there with
-  `503`. With such a key, `DELETE .../tagBindings?all=true` takes all of them off; then attach them again.
+- When the tags of an organization or a project cannot be read, everyone but the organization's
+  [emergency account](organizations.md#its-emergency-account) and an administrator's key is refused there with `503`. By either
+  of the two, `DELETE .../tagBindings?all=true` takes all of them off; then attach them again.
 - A role of your own that is given to someone cannot be deleted: remove its role bindings first. One that is shown as
   `unreadable` gives nothing: remove the role bindings that name it, delete it, make it again and give it again.
 - A permission of your own role that this version does not let such a role hold is in `inactive_permissions` and gives

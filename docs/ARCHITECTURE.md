@@ -1130,7 +1130,8 @@ Only the API writes a type's record; the controller's passes read it, whether it
   count on the node, inherited ones too, each with the node it is on. `POST {key, value}` takes the place of another
   value of the key. `iam.tagBindings.create` and `delete` are asked on the organization, for a project's tags too.
   `DELETE .../tagBindings/{key}` takes off one, `?key_uid=<uid>` one whose key is gone or cannot be read, and
-  `?all=true` all of them, for the administrator's key alone; any other query is refused. Each write is made on the
+  `?all=true` all of them, for the organization's emergency account and the administrator's key alone; any other
+  query is refused. Each write is made on the
   revisions of the organization's state key, which it puts again, of the project's and of the node's tags. The key's
   record needs no condition: its writers put the organization's state key, which is read first.
 
@@ -1500,7 +1501,9 @@ instance's link cleared (one transaction).
   program hands code and secret in at `emergency:redeem`, on the listener for programs. These seven and
   `GET /v1/orgs/{org}/signIn` (below) are the only routes that take a request of nobody known. The same three enrol another passkey, up to four, for
   the account itself, which brings no code but the answer of a passkey that it has. An `admin` removes one at
-  `emergency:removePasskey` (`crates/apiserver/src/emergency_account.rs`), never the last.
+  `emergency:removePasskey` (`crates/apiserver/src/emergency_account.rs`), never the last. The platform's
+  administrator reads at `GET /v1/platform/organizations/{org}/emergency` whether the account opens, since when, by how
+  many passkeys, and until when a code waits; no more.
 - An organization's identity providers (`api/src/identity.rs`, `crates/apiserver/src/identity_providers.rs`):
   recorded, changed and deleted at `/v1/orgs/{org}/identityProviders`. One of a provider's client ids can be
   the web interface's (`web_client_id`): `GET /v1/orgs/{org}/signIn` tells a page of the sign-in, before anybody is

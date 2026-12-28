@@ -331,6 +331,11 @@ pub enum ApiError {
     /// The change is an administrator key's alone, and its caller is somebody else.
     #[error("only an administrator key can make this change")]
     AdminKeyOnly,
+    /// The same, in an organization that can repair it itself: its emergency account may too.
+    #[error(
+        "only the organization's emergency account or an administrator key can make this change"
+    )]
+    KeyOrEmergencyOnly,
     /// Whether the caller has the permission could not be decided (logged): nothing was done,
     /// `503` with `Retry-After`. Never an allow.
     #[error("the permission this request needs cannot be checked now: retry")]
@@ -482,6 +487,7 @@ kinds! {
     KeyRecorded: CONFLICT AlreadyExists false,
     WouldLockOut: CONFLICT WouldLockOut false,
     AdminKeyOnly: FORBIDDEN PermissionDenied false,
+    KeyOrEmergencyOnly: FORBIDDEN PermissionDenied false,
     PermissionUnchecked: SERVICE_UNAVAILABLE Unavailable true,
     PermissionUnread: SERVICE_UNAVAILABLE Unavailable true,
     DenyRulesUnreadable: SERVICE_UNAVAILABLE Unavailable true,
@@ -1048,6 +1054,10 @@ mod tests {
             (
                 ApiError::AdminKeyOnly,
                 r#"{"error":{"code":403,"message":"only an administrator key can make this change","status":"PERMISSION_DENIED"}}"#,
+            ),
+            (
+                ApiError::KeyOrEmergencyOnly,
+                r#"{"error":{"code":403,"message":"only the organization's emergency account or an administrator key can make this change","status":"PERMISSION_DENIED"}}"#,
             ),
             (
                 ApiError::PermissionUnchecked,

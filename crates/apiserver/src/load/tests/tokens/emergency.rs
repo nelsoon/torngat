@@ -193,6 +193,47 @@ async fn the_emergency_account_signs_in_with_its_passkey() {
     m.s.end().await;
 }
 
+/// Tags that cannot be read keep out everybody of the organization but its emergency account, which takes
+/// them all off: nobody of the platform is needed. Not while the organization is frozen.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_emergency_account_takes_off_tags_that_cannot_be_read() {
+    let m = Emergency::new().await;
+    let e = &m.s.e;
+    e.grant(&org(), "admin", "ada").await;
+    let ada = m.s.signed("ada").await;
+    let cookie = m.cookie().await;
+    let take_off = async |uri: &str| {
+        let req = cooked("DELETE", uri, &cookie, json!(null));
+        let (status, _, v) = m.s.send(req).await;
+        (status.as_u16(), v)
+    };
+    for (key, tags) in [
+        ("iam/orgs/acme/tags", "/v1/orgs/acme/tagBindings"),
+        (
+            "iam/orgs/acme/projects/web/tags",
+            "/v1/orgs/acme/projects/web/tagBindings",
+        ),
+    ] {
+        let all = format!("{tags}?all=true");
+        e.put_raw(key, b"[]".to_vec()).await;
+        assert_eq!(m.s.get(NETWORKS, &ada).await.0, 503, "{key}");
+        let by_ada = request("DELETE", &all, &ada, json!(null));
+        let (status, _, v) = m.s.send(by_ada).await;
+        assert!([403, 503].contains(&status.as_u16()), "{status}: {v}");
+        let (status, v) = take_off(&format!("{tags}/env")).await;
+        let says = v["error"]["message"].as_str().unwrap();
+        assert!(status == 400 && says.contains("emergency account"), "{v}");
+
+        let freeze = e.freeze_to(&org(), "changes").await;
+        assert_eq!(take_off(&all).await.0, 403);
+        e.lift(&freeze).await;
+        assert_eq!(take_off(&all).await, (200, json!({})));
+        assert!(e.store.get(&at(key)).await.unwrap().is_none());
+        assert_eq!(m.s.get(NETWORKS, &ada).await.0, 200, "{key}");
+    }
+    m.s.end().await;
+}
+
 /// N1: a stranger is told the same, in the same form, of an organization that is not there, one without
 /// such an account, one whose account waits for a recovery's code, and another passkey or signature.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

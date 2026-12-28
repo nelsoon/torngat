@@ -1456,6 +1456,12 @@ async fn a_code_for_the_emergency_account_goes_to_a_file() {
     e.ok(&["org", "create", "acme"]).await;
     let state = async || e.ok(&["org", "emergency", "acme"]).await.json()["state"].clone();
     assert_eq!(state().await, "none");
+    let status = async || {
+        let shown = e.ok(&["org", "emergency-status", "acme"]).await;
+        shown.json()
+    };
+    let nothing = serde_json::json!({"state": "none", "passkey_count": 0});
+    assert_eq!(status().await, nothing);
     let dir = tempfile::TempDir::new().unwrap();
     let out = dir.path().join("code");
     let file = out.to_str().unwrap();
@@ -1467,6 +1473,7 @@ async fn a_code_for_the_emergency_account_goes_to_a_file() {
     let mode = std::fs::metadata(&out).unwrap().permissions().mode();
     assert_eq!(mode & 0o777, 0o600);
     assert!(!format!("{}{}", o.stdout, o.stderr).contains(code.trim()));
+    assert!(status().await["code_expire_time"].is_string(), "it waits");
     // The file stays as it is.
     assert_eq!(e.run(&new).await.code, 1);
     assert_eq!(std::fs::read_to_string(&out).unwrap(), code);

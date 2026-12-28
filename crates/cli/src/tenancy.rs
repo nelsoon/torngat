@@ -248,7 +248,14 @@ pub(crate) enum OrgCmd {
         #[arg(long, value_parser = parse_name)]
         confirm: Option<Name>,
     },
-    /// The emergency account of an organization: whether it opens, its passkeys, and how often it was used
+    /// Whether the emergency account of an organization opens, how many passkeys do it, and whether a code
+    /// waits to be used: for the platform's operators
+    EmergencyStatus {
+        #[arg(value_parser = parse_name)]
+        name: Name,
+    },
+    /// The emergency account of an organization, for its own administrators: whether it opens, its
+    /// passkeys, and how often it was used
     Emergency {
         #[arg(value_parser = parse_name)]
         name: Name,
@@ -508,11 +515,8 @@ pub(crate) async fn org(c: &Client, cli: &Cli, cmd: &OrgCmd) -> Result<(), Strin
             }
             recover(c, name, &admin.user.provider, body, confirmed.as_ref()).await
         }
-        OrgCmd::Emergency { name } => {
-            let path = format!("/v1/orgs/{name}/emergency");
-            print_json(&parse(&c.request("GET", &path, None).await?)?);
-            Ok(())
-        }
+        OrgCmd::EmergencyStatus { name } => show(c, &format!("{ORGS_PATH}/{name}/emergency")).await,
+        OrgCmd::Emergency { name } => show(c, &format!("/v1/orgs/{name}/emergency")).await,
         OrgCmd::RemoveEmergencyPasskey { name, passkey } => {
             let path = format!("/v1/orgs/{name}/emergency:removePasskey");
             let body = json!({"name": passkey}).to_string().into_bytes();
@@ -545,7 +549,7 @@ pub(crate) async fn org(c: &Client, cli: &Cli, cmd: &OrgCmd) -> Result<(), Strin
                 if *recover && lost {
                     eprintln!(
                         "The account may be blocked already, by a code that is lost. Look at it with \
-                         `torngat org emergency {name}`, then run this again for another code."
+                         `torngat org emergency-status {name}`, then run this again for another code."
                     );
                 }
             })?;

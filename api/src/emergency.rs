@@ -270,6 +270,34 @@ pub struct EmergencyAccount {
     pub counter_back_time: Option<OffsetDateTime>,
 }
 
+/// What the platform's operator sees of an organization's emergency account, as
+/// `GET /v1/platform/organizations/{org}/emergency` answers: whether somebody can sign in with it. What
+/// its passkeys are called and when they were used is the organization's own.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct EmergencyAccountStatus {
+    pub state: EmergencyState,
+    /// While it is `open`, a time from which on it was: when the oldest passkey that it still has was
+    /// enrolled. It can have been open before, by one that was removed.
+    #[cfg_attr(feature = "schema", schemars(with = "Option<crate::schema::Time>"))]
+    #[serde(
+        default,
+        with = "time::serde::rfc3339::option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub open_since: Option<OffsetDateTime>,
+    /// How many passkeys sign in: none unless it is `open`.
+    pub passkey_count: u32,
+    /// Until when the newest code can be used, if it was not used.
+    #[cfg_attr(feature = "schema", schemars(with = "Option<crate::schema::Time>"))]
+    #[serde(
+        default,
+        with = "time::serde::rfc3339::option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub code_expire_time: Option<OffsetDateTime>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
@@ -560,5 +588,19 @@ mod tests {
             r#""last_use_time":"1970-01-01T00:00:00Z"}],"uses":2,"changes":1}"#
         );
         known(&account, text);
+
+        let mut status = EmergencyAccountStatus {
+            state: EmergencyState::Open,
+            open_since: Some(at),
+            passkey_count: 2,
+            code_expire_time: None,
+        };
+        let text = r#"{"state":"open","open_since":"1970-01-01T00:00:00Z","passkey_count":2}"#;
+        known(&status, text);
+        (status.state, status.open_since) = (EmergencyState::None, None);
+        (status.passkey_count, status.code_expire_time) = (0, Some(at));
+        let text =
+            r#"{"state":"none","passkey_count":0,"code_expire_time":"1970-01-01T00:00:00Z"}"#;
+        known(&status, text);
     }
 }

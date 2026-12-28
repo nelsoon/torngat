@@ -315,6 +315,9 @@ fn predefined_roles() -> [Role; 7] {
         P::PlatformOrganizationsCreate,
         P::PlatformOrganizationsDelete,
         P::PlatformOrganizationsSetup,
+        // Not the viewer's: it says which organizations have no way in of their own, and when a code
+        // waits to be used.
+        P::PlatformOrganizationsGetEmergencyAccount,
         P::PlatformIdentityProvidersCreate,
         P::PlatformIdentityProvidersUpdate,
         P::PlatformIdentityProvidersDelete,

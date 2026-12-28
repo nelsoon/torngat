@@ -98,7 +98,7 @@ If somebody hostile is in the organization, keep them out before you let anybody
    everything**: whoever may do it can still disable a provider or a service account, which can hold your recovery back.
 2. With the administrator's key, disable every provider that you do not trust (`torngat provider disable acme/corp`) and every
    service account that you do not know (`torngat service-account disable acme/deploy`). Neither stops the organization's
-   [emergency account](#its-emergency-account), if it has one (`torngat org emergency acme`): stop it with
+   [emergency account](#its-emergency-account), if it has one (`torngat org emergency-status acme`): stop it with
    `torngat org emergency-code acme --recover --out acme-code`. Its passkeys and its session are over from then on, until the
    code is used: keep the code to yourself until step 4, or delete the file and make another code then. Now nobody hostile can
    sign in.
@@ -137,7 +137,7 @@ another name none signs in, and each organization needs a recovery.
 
 ```sh
 torngat org emergency-code acme --out acme-code
-torngat org emergency acme
+torngat org emergency-status acme
 ```
 
 - The first writes the code to a new file that you alone can read. It can be used for a day, or as long as `--ttl-seconds` says,
@@ -147,10 +147,18 @@ torngat org emergency acme
   they choose "I have a code": [what they do](../user/sign-in.md#the-emergency-account).
 - The organization must be **empty** and not frozen when the code is made and when it is used, so use it before anything else is
   recorded, a service account too. An organization in use that has no emergency account cannot get one yet.
-- The second shows whether the account opens (`open`), its passkeys and how often it was used. An `admin` and an `auditor` of the
-  organization can read it too, at `/v1/orgs/acme/emergency`.
-- The code is made with the role `platform.admin` or an administrator's key. The account is not shown to `platform.admin`: only
-  to an administrator's key, and to those of the organization.
+- The second shows whether the account opens, and nothing else of the organization:
+
+  | `state` | It means |
+  |---|---|
+  | `none` | there is no account. With a `code_expire_time`, a code waits to be used until then |
+  | `open` | `passkey_count` passkeys sign in. It has been open since `open_since` at least: that is when the oldest passkey that it still has was made |
+  | `blocked` | none signs in. With a `code_expire_time`, a recovery's code waits until then. Without one, that code is over, or the account cannot be read: recover it, as below |
+
+- Both take the role `platform.admin` or an administrator's key. The role `platform.viewer` does not see the status: it says which
+  organizations have no way in of their own, and when a code is about.
+- What the passkeys are called, when they were used and how often is the organization's own: an `admin` and an `auditor` of it read that
+  with `torngat org emergency acme`, or at `/v1/orgs/acme/emergency`. Ask them when you need it.
 
 **A new customer** does the rest without you, from the code to the first `admin`:
 
@@ -176,7 +184,8 @@ torngat org emergency acme
 **A customer without an identity provider** begins like this:
 
 1. You make the organization and the code (above). They make their passkey, sign in with it once, and add a second one that they keep
-   elsewhere. `torngat org emergency acme` then says `open` and shows both. Do this first: nothing else may be recorded before.
+   elsewhere. `torngat org emergency-status acme` then says `open`, with a `passkey_count` of 2. Do this first:
+   nothing else may be recorded before.
 2. Until people can have accounts of the platform's own, what works in that organization is a program, or a person with a program's key. With your
    administrator's key you make a project and a [service account](../user/service-accounts.md), give it a role **on that project**,
    and record the fingerprint of a key that they made on their machine. **Take the fingerprint over a way that you both trust**, such
@@ -222,7 +231,7 @@ torngat org emergency-code acme --recover --out acme-code
    freeze.
 
 If the command ends without an answer (a lost connection), **the recovery may have taken effect**, and its code is lost:
-`torngat org emergency acme` then says `blocked`, with a `code_expire_time`. Send it again, for a code that you have.
+`torngat org emergency-status acme` then says `blocked`, with a `code_expire_time`. Send it again, for a code that you have.
 
 **After a restore from a backup that is older than a recovery, recover again.** The restore brings back the account as it was
 then, with the passkeys that the recovery ended.

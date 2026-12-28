@@ -114,6 +114,7 @@ platform.organizations.delete: platform.admin
 platform.organizations.setup: platform.admin
 platform.organizations.recover: the administrator's key only
 platform.organizations.recoverEmergencyAccount: the administrator's key only
+platform.organizations.getEmergencyAccount: platform.admin
 platform.identityProviders.list: platform.viewer, platform.admin
 platform.identityProviders.create: platform.admin
 platform.identityProviders.get: platform.viewer, platform.admin

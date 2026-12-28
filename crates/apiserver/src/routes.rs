@@ -935,6 +935,7 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
     const EMERGENCY_CHALLENGE: &str = "/v1/orgs/{org}/emergency:challenge";
     const EMERGENCY_SIGN_IN: &str = "/v1/orgs/{org}/emergency:signIn";
     const EMERGENCY_ACCOUNT: &str = "/v1/orgs/{org}/emergency";
+    const EMERGENCY_STATUS: &str = "/v1/platform/organizations/{org}/emergency";
     const IDENTITY_PROVIDERS: &str = "/v1/orgs/{org}/identityProviders";
     const IDENTITY_PROVIDER: &str = "/v1/orgs/{org}/identityProviders/{provider}";
     const FREEZES: &str = "/v1/platform/freezes";
@@ -1678,6 +1679,13 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
                 emergency_codes::recover_emergency_account,
             ),
         ],
+    )
+    .add(
+        Get,
+        EMERGENCY_STATUS,
+        Reads,
+        platform(PlatformOrganizationsGetEmergencyAccount),
+        emergency_account::get_emergency_account_status,
     )
     .add(
         Get,
@@ -3765,6 +3773,7 @@ POST /v1/platform/organizations/{org}:setup platform.organizations.setup
 POST /v1/platform/organizations/{org}:recover platform.organizations.recover
 POST /v1/platform/organizations/{org}:newSetupCode platform.organizations.setup
 POST /v1/platform/organizations/{org}:recoverEmergencyAccount platform.organizations.recoverEmergencyAccount
+GET /v1/platform/organizations/{org}/emergency platform.organizations.getEmergencyAccount
 GET /v1/platform/identityProviders platform.identityProviders.list
 POST /v1/platform/identityProviders platform.identityProviders.create
 GET /v1/platform/identityProviders/{provider} platform.identityProviders.get
@@ -4096,6 +4105,7 @@ POST /v1/platform/organizations/{org}:setup: platform.admin
 POST /v1/platform/organizations/{org}:recover: the administrator's key only
 POST /v1/platform/organizations/{org}:newSetupCode: platform.admin
 POST /v1/platform/organizations/{org}:recoverEmergencyAccount: the administrator's key only
+GET /v1/platform/organizations/{org}/emergency: platform.admin
 GET /v1/platform/identityProviders: platform.viewer, platform.admin
 POST /v1/platform/identityProviders: platform.admin
 GET /v1/platform/identityProviders/{provider}: platform.viewer, platform.admin
