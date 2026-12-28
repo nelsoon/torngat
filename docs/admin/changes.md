@@ -50,6 +50,13 @@ node; without them no update can be made.
   ([how](cli.md#operations)). `torngat instance delete` prints the command that waits.
 - Update `torngat` with the controllers: the command that an earlier one prints to follow a delete asks the old address.
 
+## `torngat` waits for what it began, with `--wait`
+
+- `torngat instance create`, `instance delete`, `volume delete`, `image import` and `image delete` take `--wait`, and
+  `--timeout` with it. They then exit as `torngat operation wait` does ([how](cli.md#operations)). Without `--wait` nothing changes.
+- `torngat operation wait -o json` prints the operation as it was read last also when it ends because the operation cannot be
+  read any more (exit code 1). It printed nothing then.
+
 ## The create and the delete of an image answer an operation (breaking)
 
 - `POST` and `DELETE` of an image, of a project and of the platform (`/v1/platform/images`), answer an operation. The

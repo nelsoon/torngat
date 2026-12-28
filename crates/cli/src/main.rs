@@ -49,12 +49,10 @@ use backup::BackupCmd;
 use catalog::CatalogCmd;
 use common::{
     Crud, HOST_NETWORK, IMAGE, INSTANCE, NETWORK, NODE, NODE_REGISTRATION, PLATFORM_IMAGE, POOL,
-    PROVIDER_NETWORK, VOLUME, VOLUME_TYPE, answer, ca_file, config_file, create, crud, key_file,
-    parse, patch_read, patch_spec, print, print_json,
+    PROVIDER_NETWORK, Read, VOLUME, VOLUME_TYPE, answer, ca_file, config_file, create, crud,
+    key_file, parse, patch_read, patch_spec, print, print_json, read,
 };
-use compute::{
-    ImageArgs, ImageCmd, InstanceCmd, delete, image_body, instance_body, parse_ssh_keys, power,
-};
+use compute::{ImageArgs, ImageCmd, InstanceCmd, image_body, instance_body, parse_ssh_keys, power};
 use custom_limit::CustomLimitCmd;
 use deny_rule::DenyRuleCmd;
 use freeze::FreezeCmd;
@@ -369,11 +367,11 @@ fn parse_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<Cli, cla
     cli.api_given = matches.value_source("api") != Some(ValueSource::DefaultValue);
     let needs_typed = matches!(
         cli.command,
-        Command::Volume(VolumeCmd::Crud(Crud::Delete(_)))
-            | Command::Instance(InstanceCmd::Crud(Crud::Delete(_)))
+        Command::Volume(VolumeCmd::Delete(_))
+            | Command::Instance(InstanceCmd::Delete(_))
             | Command::Image(ImageArgs {
                 platform: false,
-                cmd: ImageCmd::Crud(Crud::Delete(_)),
+                cmd: ImageCmd::Delete(_),
             })
     );
     if needs_typed && !cli.project_typed {
@@ -404,6 +402,35 @@ fn client(cli: &Cli) -> Result<Client, String> {
 async fn run(cli: &Cli, body: Option<zeroize::Zeroizing<Vec<u8>>>) -> Result<ExitCode, String> {
     match &cli.command {
         Command::Operation(cmd) => operation::run(&client(cli)?, cli, cmd).await,
+        Command::Volume(VolumeCmd::Delete(a)) => {
+            compute::delete(&client(cli)?, cli, (&VOLUME, "volume"), a).await
+        }
+        Command::Instance(InstanceCmd::Delete(a)) => {
+            compute::delete(&client(cli)?, cli, (&INSTANCE, "instance"), a).await
+        }
+        Command::Instance(InstanceCmd::Create(a)) => {
+            let c = client(cli)?;
+            let mut keys = Vec::new();
+            for f in &a.ssh_key_files {
+                let text = std::fs::read_to_string(f)
+                    .map_err(|e| format!("cannot read the file given to --ssh-key-file: {e}"))?;
+                keys.extend(parse_ssh_keys(&text));
+            }
+            let instance = (&a.name, instance_body(a, keys)?);
+            compute::create(&c, cli, &INSTANCE, instance, &a.wait).await
+        }
+        Command::Image(ImageArgs { platform, cmd }) => {
+            let c = client(cli)?;
+            let kind = if *platform { &PLATFORM_IMAGE } else { &IMAGE };
+            match cmd {
+                ImageCmd::Read(cmd) => read(&c, kind, cli, cmd).await.map(|()| ExitCode::SUCCESS),
+                ImageCmd::Delete(a) => compute::delete(&c, cli, (kind, "image"), a).await,
+                ImageCmd::Import(a) => {
+                    let image = (&a.name, image_body(a)?);
+                    compute::create(&c, cli, kind, image, &a.wait).await
+                }
+            }
+        }
         _ => run_plain(cli, body).await.map(|()| ExitCode::SUCCESS),
     }
 }
@@ -555,7 +582,7 @@ async fn run_plain(cli: &Cli, body: Option<zeroize::Zeroizing<Vec<u8>>>) -> Resu
             create(c, &NODE_REGISTRATION, cli, name, body).await
         }
         Command::Node(NodeCmd::Registrations) => {
-            crud(c, &NODE_REGISTRATION, cli, &Crud::List).await
+            read(c, &NODE_REGISTRATION, cli, &Read::List).await
         }
         Command::Node(NodeCmd::Unregister { name }) => {
             let path = NODE_REGISTRATION.item_path(None, name)?;
@@ -627,10 +654,7 @@ async fn run_plain(cli: &Cli, body: Option<zeroize::Zeroizing<Vec<u8>>>) -> Resu
             let body = type_body(pools, description.as_deref());
             create(c, &VOLUME_TYPE, cli, name, body).await
         }
-        Command::Volume(VolumeCmd::Crud(Crud::Delete(a))) => {
-            delete(c, cli, (&VOLUME, "volume"), &a.name).await
-        }
-        Command::Volume(VolumeCmd::Crud(k)) => crud(c, &VOLUME, cli, k).await,
+        Command::Volume(VolumeCmd::Read(k)) => read(c, &VOLUME, cli, k).await,
         Command::Volume(VolumeCmd::Create {
             name,
             volume_type,
@@ -642,19 +666,7 @@ async fn run_plain(cli: &Cli, body: Option<zeroize::Zeroizing<Vec<u8>>>) -> Resu
                 .await
                 .map(drop)
         }
-        Command::Instance(InstanceCmd::Crud(Crud::Delete(a))) => {
-            delete(c, cli, (&INSTANCE, "instance"), &a.name).await
-        }
-        Command::Instance(InstanceCmd::Crud(k)) => crud(c, &INSTANCE, cli, k).await,
-        Command::Instance(InstanceCmd::Create(a)) => {
-            let mut keys = Vec::new();
-            for f in &a.ssh_key_files {
-                let text = std::fs::read_to_string(f)
-                    .map_err(|e| format!("cannot read the file given to --ssh-key-file: {e}"))?;
-                keys.extend(parse_ssh_keys(&text));
-            }
-            create(c, &INSTANCE, cli, &a.name, instance_body(a, keys)?).await
-        }
+        Command::Instance(InstanceCmd::Read(k)) => read(c, &INSTANCE, cli, k).await,
         Command::Instance(InstanceCmd::Start(a)) => power(c, cli, &a.name, "running").await,
         Command::Instance(InstanceCmd::Stop(a)) => power(c, cli, &a.name, "stopped").await,
         Command::Instance(InstanceCmd::Console { name, bytes }) => {
@@ -664,14 +676,6 @@ async fn run_plain(cli: &Cli, body: Option<zeroize::Zeroizing<Vec<u8>>>) -> Resu
             }
             print(&output::sanitize(&c.request("GET", &path, None).await?));
             Ok(())
-        }
-        Command::Image(ImageArgs { platform, cmd }) => {
-            let kind = if *platform { &PLATFORM_IMAGE } else { &IMAGE };
-            match cmd {
-                ImageCmd::Crud(Crud::Delete(a)) => delete(c, cli, (kind, "image"), &a.name).await,
-                ImageCmd::Crud(k) => crud(c, kind, cli, k).await,
-                ImageCmd::Import(a) => create(c, kind, cli, &a.name, image_body(a)?).await,
-            }
         }
         Command::Network(NetworkArgs { kind, cmd }) => {
             let k = match kind {
@@ -722,6 +726,9 @@ async fn run_plain(cli: &Cli, body: Option<zeroize::Zeroizing<Vec<u8>>>) -> Resu
         Command::Visit(a) => session::visit(c, a).await,
         Command::Version
         | Command::Operation(_)
+        | Command::Image(_)
+        | Command::Volume(VolumeCmd::Delete(_))
+        | Command::Instance(InstanceCmd::Delete(_) | InstanceCmd::Create(_))
         | Command::Login(_)
         | Command::Logout
         | Command::Trust { .. }

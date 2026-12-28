@@ -164,25 +164,27 @@ the work is over. Its `name` is its address:
 torngat api GET /v1/orgs/acme/projects/web/operations/0192f0a0-0000-7000-8000-000000000001
 ```
 
-`torngat operation list`, `get` and `wait` do the same with an id and `--project`. A script that deletes an instance and
-waits until it is gone (it reads the id with `jq`):
+`torngat operation list`, `get` and `wait` do the same with an id and `--project`. Creating an instance, importing an image,
+and deleting an instance, a volume or an image can wait for their own operation, with `--wait`. A script that deletes an
+instance and waits until it is gone:
 
 ```sh
 #!/bin/sh
 project=acme/web
-id=$(torngat instance delete vm-1 --project "$project" -o json | jq -er .id) || exit 1
-torngat operation wait "$id" --project "$project" --timeout 30m
+torngat instance delete vm-1 --project "$project" --wait --timeout 30m
 case $? in
   0) echo "vm-1 is deleted" ;;
   3) echo "vm-1 is not deleted after 30 minutes; the delete goes on"; exit 3 ;;
   130) echo "stopped waiting; the delete goes on"; exit 130 ;;
-  *) echo "the delete failed, or cannot be followed: see the error above"; exit 1 ;;
+  *) echo "the delete was refused or failed, or cannot be followed: see the error above"; exit 1 ;;
 esac
 ```
 
-`wait` exits with 0 when the operation did what was asked, with 1 when it failed, was cancelled or cannot be read, with 2
+`--wait` and `operation wait` exit with 0 when the operation did what was asked, with 1 when it failed, was cancelled or cannot be read, with 2
 when the command line is wrong, with 3 when the operation was not done in time, and with 130 after Ctrl-C. The operation
-does not need the wait: it goes on when that ends early.
+does not need the wait: it goes on when that ends early. `--wait` first writes the operation's id, and the command that waits
+for it again, to standard error. With `-o json` standard output holds the operation as it was read last, also when the exit
+code is 1 or 3; it is empty when nothing began.
 
 - `target` is what it is about, and `verb` what it does to it: `create` or `delete`, and later others. An operation from
   before the platform recorded this has no `verb`.
@@ -462,7 +464,7 @@ POST /v1/orgs/acme/projects/web/images?image_id=debian-13
 - The operator publishes platform images for every project: see [what the platform offers](#what-the-platform-offers).
 - With the [command-line client](../admin/cli.md#images):
   `torngat --project acme/web image import debian-13 --url https://cloud.example/debian-13-genericcloud-amd64.qcow2 --sha512 <128 hex digits> --type fast`,
-  then `image list`, `image show debian-13` and `image delete debian-13 --project acme/web`. Images that are uploaded, not downloaded, are not in the client yet.
+  with `--wait` to wait until it is ready, then `image list`, `image show debian-13` and `image delete debian-13 --project acme/web`. Images that are uploaded, not downloaded, are not in the client yet.
 - Without `source.url`, the image is uploaded instead, in parts (resumable):
 
   ```

@@ -1,4 +1,5 @@
-use crate::common::{Crud, parse_name};
+use crate::common::{Crud, Read, parse_name};
+use crate::operation::DeleteArgs;
 use clap::{Subcommand, ValueEnum};
 use serde_json::{Value, json};
 use torngat_api::Name;
@@ -45,7 +46,8 @@ pub(crate) enum TypeCmd {
 #[derive(Subcommand, Debug)]
 pub(crate) enum VolumeCmd {
     #[command(flatten)]
-    Crud(Crud),
+    Read(Read),
+    Delete(DeleteArgs),
     Create {
         #[arg(value_parser = parse_name)]
         name: Name,

@@ -22,10 +22,17 @@ pub(crate) struct NameArg {
 
 /// What every kind has.
 #[derive(Subcommand, Debug)]
-pub(crate) enum Crud {
+pub(crate) enum Read {
     List,
     #[command(visible_alias = "show")]
     Get(NameArg),
+}
+
+/// What a kind has whose delete is over once it is answered.
+#[derive(Subcommand, Debug)]
+pub(crate) enum Crud {
+    #[command(flatten)]
+    Read(Read),
     Delete(NameArg),
 }
 
@@ -121,13 +128,17 @@ pub(crate) const NETWORK: Kind = Kind {
 };
 
 impl Kind {
-    pub(crate) fn collection_path(&self, project: Option<&str>) -> Result<String, String> {
-        let base = if self.project {
-            project_path(project)?
+    /// The path of the project, or of the platform, that the kind's objects are in.
+    pub(crate) fn within(&self, project: Option<&str>) -> Result<String, String> {
+        if self.project {
+            project_path(project)
         } else {
-            "/v1/platform".to_string()
-        };
-        Ok(format!("{base}/{}", self.collection))
+            Ok("/v1/platform".to_string())
+        }
+    }
+
+    pub(crate) fn collection_path(&self, project: Option<&str>) -> Result<String, String> {
+        Ok(format!("{}/{}", self.within(project)?, self.collection))
     }
 
     pub(crate) fn item_path(&self, project: Option<&str>, name: &Name) -> Result<String, String> {
@@ -207,18 +218,25 @@ pub(crate) fn say_of_variable(doing: &str, path: &str) {
     eprintln!("{doing} {} (project of TORNGAT_PROJECT)", place(path));
 }
 
-pub(crate) async fn crud(c: &Client, kind: &Kind, cli: &Cli, cmd: &Crud) -> Result<(), String> {
+pub(crate) async fn read(c: &Client, kind: &Kind, cli: &Cli, cmd: &Read) -> Result<(), String> {
     let project = cli.project.as_deref();
     match cmd {
-        Crud::List => {
+        Read::List => {
             show_list(c, cli, &kind.collection_path(project)?, kind.columns).await?;
         }
-        Crud::Get(a) => {
+        Read::Get(a) => {
             let path = kind.item_path(project, &a.name)?;
             print_json(&parse(&c.request("GET", &path, None).await?)?);
         }
+    }
+    Ok(())
+}
+
+pub(crate) async fn crud(c: &Client, kind: &Kind, cli: &Cli, cmd: &Crud) -> Result<(), String> {
+    match cmd {
+        Crud::Read(cmd) => read(c, kind, cli, cmd).await?,
         Crud::Delete(a) => {
-            let path = kind.item_path(project, &a.name)?;
+            let path = kind.item_path(cli.project.as_deref(), &a.name)?;
             if kind.project && !cli.project_typed {
                 say_of_variable("deleting", &path);
             }
@@ -235,16 +253,25 @@ pub(crate) async fn create(
     name: &Name,
     body: Value,
 ) -> Result<(), String> {
+    answer(&send_create(c, kind, cli, name, body).await?);
+    Ok(())
+}
+
+/// Sends a create: what it answered.
+pub(crate) async fn send_create(
+    c: &Client,
+    kind: &Kind,
+    cli: &Cli,
+    name: &Name,
+    body: Value,
+) -> Result<Vec<u8>, String> {
     let path = format!(
         "{}?{}={name}",
         kind.collection_path(cli.project.as_deref())?,
         kind.id_param
     );
-    answer(
-        &c.request("POST", &path, Some(body.to_string().into_bytes()))
-            .await?,
-    );
-    Ok(())
+    let body = body.to_string().into_bytes();
+    Ok(c.request("POST", &path, Some(body)).await?)
 }
 
 /// What a change answered (an operation, an object), if anything.
