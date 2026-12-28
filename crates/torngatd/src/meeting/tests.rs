@@ -1268,27 +1268,10 @@ async fn an_old_side_that_removed_the_recovered_controller_does_not_stop_it() {
     t.m[0].stop().await;
     // A write committed first: a new leader changes no membership before its own first entry is.
     put(&t.stores(&[2, 3]), "elected").await;
-    let l = leader_of(&t.stores(&[2, 3]), None).await;
-    let s = t.m[l as usize - 1].store().clone();
-    s.change_voters_if([2, 3].into(), s.membership().id)
-        .await
-        .unwrap();
-    let removed = torngat_members::Record {
-        state: MemberState::Removed,
-        ..t.m[0].record()
-    };
-    s.put(
-        torngat_members::record_key(1).unwrap(),
-        torngat_members::encode(&removed).unwrap(),
-        Precondition::None,
-    )
-    .await
-    .unwrap();
-    let last = put(&[&s], "removed-c1").await;
-    for id in [2, 3] {
-        applied(t.m[id - 1].store(), last).await;
-    }
+    t.remove(1, &[2, 3]).await;
     t.recover_c1().await;
+    // It calls nobody before its records were read for the first time since its start.
+    within("c1's records are read", || t.m[0].holds(1)).await;
     let to = Old {
         id: 2,
         node: t.m[1].node.clone(),
@@ -2131,7 +2114,8 @@ impl Three {
     }
 
     /// Ends member `id` on the leader of `side` (`id` stopped, so its replica sees none of it):
-    /// out of Raft's membership, then its record `removed`, applied on all of `side`.
+    /// out of Raft's membership, then its record `removed`, applied on all of `side` and in the
+    /// copy of the records that each decides from.
     async fn remove(&self, id: NodeId, side: &[NodeId]) {
         // A write of the leader's term committed first: Raft refuses a membership change until the
         // leader's own blank entry is committed (a leader just handed over may not have it yet).
@@ -2166,7 +2150,9 @@ impl Three {
         .unwrap();
         let last = put(&self.stores(side), &format!("removed-{id}")).await;
         for i in side {
-            applied(self.m[*i as usize - 1].store(), last).await;
+            let one = &self.m[*i as usize - 1];
+            applied(one.store(), last).await;
+            within("its records say so", || one.holds_removed(id) == Some(true)).await;
         }
     }
 }
@@ -2370,6 +2356,8 @@ async fn an_old_side_that_removed_the_recovered_controller_refuses_it_as_removed
     put(&t.stores(&[2, 3]), "elected").await;
     t.remove(1, &[2, 3]).await;
     t.recover_c1().await;
+    // It calls nobody before its records were read for the first time since its start.
+    within("c1's records are read", || t.m[0].holds(1)).await;
     let f = torngat_peer::recovered::tell(
         &t.m[0].wired().dialer,
         &torngat_peer::recovered::Recorded {
@@ -2458,13 +2446,17 @@ impl Member {
         self.store().progress().1
     }
 
-    /// Whether its records hold member `id`.
+    /// Whether its records hold member `id`. They are a copy, read again after the change that its
+    /// replica applied (`torngat_peer`'s `StoredRoster`): once that is applied, wait for this.
     fn holds(&self, id: NodeId) -> bool {
+        self.holds_removed(id).is_some()
+    }
+
+    /// Whether the record of member `id` is a removed one, if its records hold it.
+    fn holds_removed(&self, id: NodeId) -> Option<bool> {
         use torngat_peer::Roster;
-        self.wired()
-            .roster
-            .members()
-            .is_some_and(|m| m.iter().any(|r| r.id == id))
+        let records = self.wired().roster.members()?;
+        records.iter().find(|r| r.id == id).map(|r| r.removed)
     }
 }
 
@@ -2883,7 +2875,8 @@ async fn a_standby_cut_off_while_a_new_controller_was_added_catches_up() {
     let last = put(&t.stores(&[1, 2, 3, 5]), "standby-away").await;
     t.start(4).await;
     applied(t.m[3].store(), last).await;
-    assert!(t.m[3].holds(5));
+    within("its records hold the new controller", || t.m[3].holds(5)).await;
+    assert_eq!(t.m[3].holds_removed(5), Some(false));
     t.stop().await;
 }
 

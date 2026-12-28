@@ -114,6 +114,15 @@ pub enum ApiFake {
     Refused,
 }
 
+/// A loopback address where nothing listens for as long as the socket is kept: that one has the port and
+/// does not listen, so a connection is refused. A port picked and let go could be given to the test's own
+/// next listener (#139).
+pub fn closed() -> (SocketAddr, tokio::net::TcpSocket) {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+    (socket.local_addr().unwrap(), socket)
+}
+
 /// A fake customers' API on a loopback address, HTTP/1.1 over TLS; the requests it read.
 pub async fn api(pki: &Pki, does: ApiFake) -> (SocketAddr, Arc<AtomicU64>) {
     api_of(pki, torngat_pki::ServerRole::Api, does).await

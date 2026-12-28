@@ -936,7 +936,7 @@ mod tests {
         assert_eq!(counts.get("report_instance.refused"), Some(&1));
     }
 
-    use crate::fake::{Fake, Mode, Pki, controllers, instance};
+    use crate::fake::{Fake, Mode, Pki, closed, controllers, instance};
     use torngat_proto::v1::Kind;
 
     /// Fake node `name` dialing `control`, its view and its stats; keep the sender alive (a
@@ -1042,12 +1042,6 @@ mod tests {
         assert_eq!(a.reports(), (2, 2));
     }
 
-    /// An address nothing listens on.
-    async fn closed() -> std::net::SocketAddr {
-        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        l.local_addr().unwrap()
-    }
-
     /// As the agent (#503): once the stream ended, the report pass in flight ends and no other
     /// begins, though a set came during that pass.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1072,7 +1066,8 @@ mod tests {
             instance("n1", "b", two),
         );
         until("the change is read", || holds(&view, two)).await;
-        a.set_mode(Mode::Moved(closed().await));
+        let (nobody, _kept) = closed();
+        a.set_mode(Mode::Moved(nobody));
         until("the node read the stream's end", || {
             stats.counted("session.end_waits_for_report") == 1
         })
