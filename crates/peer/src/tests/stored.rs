@@ -825,9 +825,14 @@ async fn a_background_refresh_that_panics_frees_its_flag() {
     let gate =
         Arc::new(Authority::new(store.clone(), c.uid, r.roster.clone()).with_clock(c.skew.clock()));
     let from = r.reads.load(Ordering::SeqCst);
-    // The first miss: its refresh panics before it reads.
+    // The first miss: its refresh panics before it reads. The flag is set when the miss returns, so
+    // it is free only once that refresh ended.
     assert!(!gate.admits_source(ip(9)));
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while r.roster.soon_running() {
+        assert!(Instant::now() < deadline, "the flag was never freed");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     assert_eq!(r.reads.load(Ordering::SeqCst), from, "no read: it panicked");
     // The next miss starts a refresh, which reads.
     assert!(!gate.admits_source(ip(9)));
