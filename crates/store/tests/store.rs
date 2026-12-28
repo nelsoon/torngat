@@ -2442,8 +2442,10 @@ fn wait_applied_is_called_only_where_allowed() {
 /// A change that adds a caller adds its file here by name.
 #[test]
 fn transact_is_called_only_where_allowed() {
-    const ALLOWED: [&str; 46] = [
+    const ALLOWED: [&str; 47] = [
         "crates/store/src/lib.rs",
+        // A start or a stop with its operation (#145), on the condition that the instance is as read.
+        "crates/apiserver/src/power.rs",
         // The removal of a deleted image, with the operation of its delete done (#555).
         "crates/controller/src/images.rs",
         // The removal of a deleted volume, with the operation of its delete done (#555).
@@ -2604,6 +2606,8 @@ fn a_transaction_entry_is_made_only_where_allowed() {
             || f == "crates/apiserver/src/load/tests/tokens/emergency.rs"
             || f == "crates/controller/tests/freeze.rs"
             || f == "crates/members/src/proved.rs"
+            || f == "crates/apiserver/src/power.rs"
+            || f == "crates/controller/src/scheduler/starts.rs"
     };
     for ident in ["Command::Transaction", "Transaction::new"] {
         let found = files_using(ident);
@@ -2638,8 +2642,10 @@ fn a_transaction_entry_is_made_only_where_allowed() {
 /// A change that adds a caller adds its file here by name.
 #[test]
 fn transact_in_is_called_only_where_allowed() {
-    const ALLOWED: [&str; 8] = [
+    const ALLOWED: [&str; 9] = [
         "crates/store/src/lib.rs",
+        // The grant of a start whose instance has no node yet (#145).
+        "crates/controller/src/scheduler/starts.rs",
         "crates/controller/src/node_refs.rs",
         "crates/seam/src/lib.rs",
         "crates/seam/src/tests/scheduling.rs",

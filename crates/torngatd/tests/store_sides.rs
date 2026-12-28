@@ -819,6 +819,11 @@ const KEYLESS: &[(&str, &str, &str)] = &[
         "the prefix of its caller, a pass",
     ),
     (
+        "crates/controller/src/scheduler/starts.rs",
+        "answer",
+        "an instance's key, held from the pass's view",
+    ),
+    (
         "crates/controller/src/service.rs",
         "assigned_instance",
         "an instance's key, from the report handler",
