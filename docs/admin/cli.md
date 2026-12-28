@@ -508,6 +508,7 @@ torngat org show acme
 torngat org update acme --display-name "Acme Group" [--description TEXT] [--web-session SECONDS|unset] [--cli-session SECONDS|unset]
 torngat org setup acme --admin user:corp/00u1ab2cd --issuer URL --client-id ID [--confirm acme]
 torngat org recover acme --admin user:corp/00u1ab2cd [--issuer URL --client-id ID] [--confirm corp]
+torngat org emergency-status acme
 torngat org emergency acme
 torngat org emergency-code acme --out FILE [--ttl-seconds N] [--recover [--confirm acme]]
 torngat org remove-emergency-passkey acme "safe, head office"
@@ -540,7 +541,9 @@ torngat project delete acme/web [--uid UID]
   a provider that is disabled it asks for the provider's name, or takes it from `--confirm`, and enables it.
 - `org emergency-code` writes a code for the [emergency account](organizations.md#its-emergency-account) of an organization to a new
   file, with mode `0600`, and never to the terminal. With `--recover` every passkey the account has stops at once: it asks for the
-  organization's name, or takes it from `--confirm`, and needs an administrator's key. `org emergency` shows the account, and
+  organization's name, or takes it from `--confirm`, and needs an administrator's key. `org emergency-status` says whether
+  the account opens, by how many passkeys, and whether a code waits; it is for the platform's operators. `org emergency` shows the
+  account to the organization's own `admin` and `auditor`, with the passkeys' names, and
   `org remove-emergency-passkey` takes away one of its passkeys, by name, but not the last.
 - `--request-id` takes a UUID that you make: the same command sent again with it makes nothing twice, and prints the
   organization the first one made. With another name or other texts, the same id is refused.
@@ -737,7 +740,8 @@ torngat tag detach --all --project acme/web
 - A key that cannot be read is not deleted while something has its tag, or may have it. In this order: `tag list` in the
   places that the refusal names, `tag detach --key-uid UID` there, `tag key delete`.
 - `detach --all` takes all the tags of the organization or the project off, also when they cannot be read. With `--org` it
-  takes the organization's own, not those of its projects. It needs an administrator's key, and asks for the name of the
+  takes the organization's own, not those of its projects. It needs the organization's emergency
+  account or an administrator's key, and asks for the name of the
   organization or the project; `--confirm` gives it without a terminal. Give `--org` or `--project` on the command line: the
   project of `TORNGAT_PROJECT` is not taken for it. Attach the tags again after.
 

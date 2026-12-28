@@ -339,8 +339,9 @@ async fn its_tag_is_read(
     Ok(Some(match tags {
         Some(_) => format!("{what} has tags that deny rules read, take them off first: {read}"),
         None => format!(
-            "{what} has tags that cannot be read, and deny rules read tags: an administrator's key \
-             can take all of them off, with DELETE {what}/tagBindings?all=true"
+            "{what} has tags that cannot be read, and deny rules read tags: the organization's \
+             emergency account or an administrator's key can take all of them off, with \
+             DELETE {what}/tagBindings?all=true"
         ),
     }))
 }

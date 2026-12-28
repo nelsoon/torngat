@@ -95,6 +95,7 @@ DiskLimitsInput
 DiskRef
 DiskRefInput
 EmergencyAccount
+EmergencyAccountStatus
 EmergencyChallenge
 EmergencyCode
 EmergencyEnrolment

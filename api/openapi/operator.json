@@ -2854,6 +2854,48 @@
         ],
         "type": "object"
       },
+      "EmergencyAccountStatus": {
+        "description": "What the platform's operator sees of an organization's emergency account, as `GET /v1/platform/organizations/{org}/emergency` answers: whether somebody can sign in with it. What its passkeys are called and when they were used is the organization's own.",
+        "properties": {
+          "code_expire_time": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Until when the newest code can be used, if it was not used."
+          },
+          "open_since": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "While it is `open`, a time from which on it was: when the oldest passkey that it still has was enrolled. It can have been open before, by one that was removed."
+          },
+          "passkey_count": {
+            "description": "How many passkeys sign in: none unless it is `open`.",
+            "format": "uint32",
+            "maximum": 4294967295,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "state": {
+            "$ref": "#/components/schemas/EmergencyState"
+          }
+        },
+        "required": [
+          "state",
+          "passkey_count"
+        ],
+        "type": "object"
+      },
       "EmergencyChallenge": {
         "description": "The answer to `POST /v1/orgs/{org}/emergency:challenge`: what a page gives to `navigator.credentials.get()`. It lists no passkey, and is the same whether there is such an organization or account.",
         "properties": {
@@ -20480,7 +20522,7 @@
             }
           },
           {
-            "description": "`true`: all the tags are taken off, also those that cannot be read. In place of `key_uid`, and only with an administrator's key.",
+            "description": "`true`: all the tags are taken off, also those that cannot be read. In place of `key_uid`, and only for the organization's emergency account and an administrator's key.",
             "in": "query",
             "name": "all",
             "required": false,
@@ -24322,7 +24364,7 @@
             }
           },
           {
-            "description": "`true`: all the tags are taken off, also those that cannot be read. In place of `key_uid`, and only with an administrator's key.",
+            "description": "`true`: all the tags are taken off, also those that cannot be read. In place of `key_uid`, and only for the organization's emergency account and an administrator's key.",
             "in": "query",
             "name": "all",
             "required": false,
@@ -30257,6 +30299,95 @@
           }
         ],
         "x-torngat-permission": "platform.organizations.get",
+        "x-torngat-scope": "platform"
+      }
+    },
+    "/v1/platform/organizations/{org}/emergency": {
+      "get": {
+        "operationId": "platform.organizations.getEmergencyAccount",
+        "parameters": [
+          {
+            "description": "The organization's name.",
+            "in": "path",
+            "name": "org",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Name"
+            }
+          },
+          {
+            "description": "`leader`: a read is answered from the newest state, never from a copy that may be some seconds old.",
+            "in": "query",
+            "name": "consistency",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/Consistency"
+            }
+          },
+          {
+            "description": "A state at least as new as this one is read: an etag that the server gave, without its quotes.",
+            "in": "query",
+            "name": "min_revision",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EmergencyAccountStatus"
+                }
+              }
+            },
+            "description": "The answer."
+          },
+          "307": {
+            "$ref": "#/components/responses/Error307"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "405": {
+            "$ref": "#/components/responses/Error405"
+          },
+          "408": {
+            "$ref": "#/components/responses/Error408"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "431": {
+            "$ref": "#/components/responses/Error431"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        },
+        "security": [
+          {
+            "adminKey": []
+          }
+        ],
+        "x-torngat-permission": "platform.organizations.getEmergencyAccount",
         "x-torngat-scope": "platform"
       }
     },

@@ -255,7 +255,7 @@ impl Found {
     }
 
     /// The uid of the organization.
-    fn owner(&self) -> Option<Uuid> {
+    pub(crate) fn owner(&self) -> Option<Uuid> {
         self.state.map(|s| s.uid)
     }
 

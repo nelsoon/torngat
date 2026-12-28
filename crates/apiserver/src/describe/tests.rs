@@ -214,8 +214,9 @@ fn the_customers_description_holds_no_operator_route_or_type() {
 /// organization has of its own and the platform has too, shown alike (`IdentityProviderView` and
 /// what is in it); an operation, of which a tenant reads all that is recorded (`Operation`); and the role
 /// binding of an organization's administrator, which the operator names
-/// (`RoleBinding` and what is in it): the customer lists it too.
-const SHARED_TYPES: [&str; 49] = [
+/// (`RoleBinding` and what is in it): the customer lists it too. Whether an emergency account opens
+/// (`EmergencyState`) both are told.
+const SHARED_TYPES: [&str; 50] = [
     "AccountOwner",
     "Burst",
     "Checksum",
@@ -225,6 +226,7 @@ const SHARED_TYPES: [&str; 49] = [
     "ConditionTagValue",
     "Deleted",
     "DiskLimits",
+    "EmergencyState",
     "Empty",
     "Etag",
     "FreezeDeletes",

@@ -8,7 +8,7 @@ const REMOVE: &str = "/v1/orgs/acme/emergency:removePasskey";
 /// What the account's first passkey is called.
 const FIRST: &str = "blue key";
 
-fn device(id: u8) -> Device {
+pub(super) fn device(id: u8) -> Device {
     let mut device = Device::es256();
     device.id = vec![id; 32];
     device

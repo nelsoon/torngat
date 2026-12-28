@@ -846,8 +846,9 @@ async fn items(e: &Env, tags: &str) -> usize {
 }
 
 /// Tags that cannot be read are never taken for none: a user is refused everything there, and
-/// nothing is attached beside them. The administrator's key alone takes all of them off. Those of an
-/// earlier object of the name are none.
+/// nothing is attached beside them. The administrator's key takes all of them off, and beside it only the
+/// emergency account (`the_emergency_account_takes_off_tags_that_cannot_be_read`). Those of an earlier
+/// object of the name are none.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tags_that_cannot_be_read_are_the_key_s_to_take_off() {
     for (of, tags) in [(org(), ACME_TAGS), (web(), WEB_TAGS)] {
@@ -877,7 +878,7 @@ async fn tags_that_cannot_be_read_are_the_key_s_to_take_off() {
         e.tagged(&of, &env, "prod", Some(Uuid::from_u128(80))).await;
         assert_eq!(items(&e, tags).await, 0);
         e.does("POST", tags, tag("env", "dev")).await;
-        // All of them are the key's alone to take off, also when they can be read: whoever else was
+        // All of them are nobody else's to take off, also when they can be read: whoever else was
         // let in is refused.
         let mut names = std::collections::BTreeMap::from([("org".into(), "acme".into())]);
         if of == web() {
@@ -890,8 +891,8 @@ async fn tags_that_cannot_be_read_are_the_key_s_to_take_off() {
             axum::extract::Path(names),
             Ok(axum::extract::Query::try_from_uri(&all.parse().unwrap()).unwrap()),
         );
-        let refused = asked.await.err().unwrap();
-        assert!(matches!(refused, ApiError::AdminKeyOnly), "{refused:?}");
+        let why = asked.await.err().unwrap();
+        assert!(matches!(why, ApiError::KeyOrEmergencyOnly), "{why:?}");
         assert_eq!(items(&e, tags).await, 1);
         e.does("DELETE", &all, json!({})).await;
         assert_eq!(items(&e, tags).await, 0);

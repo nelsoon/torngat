@@ -126,6 +126,7 @@ impl Permission {
             | Self::PlatformOrganizationsList
             | Self::PlatformOrganizationsCreate
             | Self::PlatformOrganizationsGet
+            | Self::PlatformOrganizationsGetEmergencyAccount
             | Self::PlatformIdentityProvidersList
             | Self::PlatformIdentityProvidersGet
             | Self::PlatformOrganizationsDelete
@@ -280,6 +281,7 @@ platform.organizations.delete: Open
 platform.organizations.setup: PredefinedOnly
 platform.organizations.recover: KeyOnly
 platform.organizations.recoverEmergencyAccount: KeyOnly
+platform.organizations.getEmergencyAccount: Open
 platform.identityProviders.list: Open
 platform.identityProviders.create: PredefinedOnly
 platform.identityProviders.get: Open

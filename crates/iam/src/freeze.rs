@@ -103,6 +103,7 @@ impl Permission {
             | Self::PlatformOrganizationsSetup
             | Self::PlatformOrganizationsRecover
             | Self::PlatformOrganizationsRecoverEmergencyAccount
+            | Self::PlatformOrganizationsGetEmergencyAccount
             | Self::PlatformIdentityProvidersList
             | Self::PlatformIdentityProvidersCreate
             | Self::PlatformIdentityProvidersGet

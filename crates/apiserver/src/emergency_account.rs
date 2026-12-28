@@ -2,7 +2,7 @@
 //! account: whether it opens, its passkeys by their names, and how often it was used. Where the passkeys
 //! are kept is nobody else's to know, so it is not in what every viewer reads of the organization.
 //! `POST /v1/orgs/{org}/emergency:removePasskey` takes one away; how it gets one is
-//! [`crate::auth::emergency::enrolment`].
+//! [`crate::auth::emergency::enrolment`]. What the platform's operator sees: [`crate::platform::emergency_status`].
 
 use axum::Extension;
 use axum::extract::State;
@@ -24,16 +24,9 @@ pub(crate) async fn get_emergency_account(
     State(st): State<AppState>,
     Extension(by): Extension<Authorized>,
 ) -> Result<Show<EmergencyAccount>, ApiError> {
-    let org = the_organization(&by)?;
-    let found = emergency::read(&st, org).await?;
-    let (account, code) = (found.account(), found.code.as_ref());
-    let is_open = account.is_some_and(|a| a.opened_by(code).is_ok());
-    let state = match &found.account {
-        torngat_accounts::Found::Nothing => EmergencyState::None,
-        _ if is_open => EmergencyState::Open,
-        _ => EmergencyState::Blocked,
-    };
-    let until = code.filter(|_| !is_open).map(|c| c.expire_time());
+    let found = emergency::read(&st, the_organization(&by)?).await?;
+    let account = found.account();
+    let (state, code_expire_time) = opens(&found);
     let passkeys = account.into_iter().flat_map(|a| a.labels());
     let passkeys = passkeys.map(|(name, create_time, last_use_time)| EmergencyPasskey {
         name: name.to_owned(),
@@ -42,12 +35,25 @@ pub(crate) async fn get_emergency_account(
     });
     Ok(Show(EmergencyAccount {
         state,
-        code_expire_time: until.filter(|until| *until > now()),
+        code_expire_time,
         passkeys: passkeys.collect(),
         uses: account.map_or(0, |a| a.uses()),
         changes: account.map_or(0, |a| a.changes()),
         counter_back_time: account.and_then(|a| a.counter_back_time()),
     }))
+}
+
+/// Whether the account opens, and until when a code can be used.
+pub(crate) fn opens(found: &emergency::Found) -> (EmergencyState, Option<time::OffsetDateTime>) {
+    let code = found.code.as_ref();
+    let is_open = (found.account()).is_some_and(|a| a.opened_by(code).is_ok());
+    let state = match &found.account {
+        torngat_accounts::Found::Nothing => EmergencyState::None,
+        _ if is_open => EmergencyState::Open,
+        _ => EmergencyState::Blocked,
+    };
+    let code = code.filter(|c| c.waits(&found.account, now()));
+    (state, code.map(|c| c.expire_time()))
 }
 
 pub(crate) const REMOVE: &str = "/v1/orgs/{org}/emergency:removePasskey";
