@@ -102,17 +102,18 @@ pub(crate) fn says_so_at(visit: &ServiceVisit) -> Result<[Key; 2], ApiError> {
     ])
 }
 
-/// Whether both organizations say so still, by what is stored at the keys of [`says_so_at`]: of the same
-/// two accounts, by their uids, with the reference of the visit, and the account is not disabled. A record
-/// that cannot be read says nothing.
+/// The account that the service of `visit` acts as, while both organizations say so still, by what is stored
+/// at the keys of [`says_so_at`]: of the same two accounts, by their uids, with the reference of the visit,
+/// and the account is not disabled. A record that cannot be read says nothing. Where the account is used
+/// from is for the caller to ask.
 pub(crate) fn says_so(
     visit: &ServiceVisit,
     allowed: Option<&Versioned>,
     account: Option<&Versioned>,
-) -> bool {
+) -> Option<AccountRecord> {
     let to = &visit.account;
     let (AccountOwner::Organization { org }, Some(by)) = (&to.owner, &to.acting_for) else {
-        return false;
+        return None;
     };
     let allowed = allowed
         .and_then(|v| StoredAllowed::decode(by.account.as_str(), org.as_str(), &v.value))
@@ -124,13 +125,13 @@ pub(crate) fn says_so(
             && (t.organization_uid, t.account_uid) == (by.organization_uid, by.account_uid)
             && t.reference == visit.reference
     };
-    allowed
-        && account.is_some_and(|a| {
-            a.uid == to.uid
-                && Some(a.owner_uid) == to.owner_uid
-                && !a.disabled
-                && a.trusts.iter().any(trusts)
-        })
+    account.filter(|a| {
+        allowed
+            && a.uid == to.uid
+            && Some(a.owner_uid) == to.owner_uid
+            && !a.disabled
+            && a.trusts.iter().any(trusts)
+    })
 }
 
 /// `trust` as whoever may read the account reads it.

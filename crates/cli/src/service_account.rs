@@ -94,13 +94,14 @@ pub(crate) enum ServiceAccountCmd {
         /// None of its keys works until it is enabled
         #[arg(long)]
         disabled: bool,
-        /// Its keys work only from these addresses: `203.0.113.0/24`, `2001:db8:12::/48`. Give it once
-        /// for each range, at most 16 times
+        /// Its keys, and a service of another organization that acts as it, work only from these
+        /// addresses: `203.0.113.0/24`, `2001:db8:12::/48`. Give it once for each range, at most 16 times
         #[arg(long, value_name = "RANGE", value_parser = IpRange::parse)]
         usable_from: Vec<IpRange>,
     },
     /// Set the addresses that the keys of a service account work from, in place of those set before.
-    /// From any other they are refused, without a reason
+    /// From any other they are refused, without a reason. So is a service of another organization that
+    /// acts as the account: add its addresses
     UsableFrom {
         #[command(flatten)]
         one: One,
@@ -276,7 +277,8 @@ pub(crate) async fn run(c: &Client, cli: &Cli, cmd: &ServiceAccountCmd) -> Resul
             send(c, "PATCH", &one.path(), &body).await?;
             if !ranges.is_empty() {
                 eprintln!(
-                    "From any other address the keys of {} are refused with 401, without a reason.",
+                    "From any other address the keys of {} are refused with 401, without a reason. So is a \
+                     service of another organization that acts as it.",
                     one.name
                 );
             }

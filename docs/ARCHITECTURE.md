@@ -1066,7 +1066,9 @@ Only the API writes a type's record; the controller's passes read it, whether it
   whose it is, by the uid of the account and of the organization (`organization_uid`), its end, whether the
   account is disabled, and the addresses that it works from), and how many there are (`orgs/<org>/accountkeycount`).
   Those addresses (`usable_from`, up to 16 ranges) are compared with the connection's own, which each listener puts on its
-  requests (`auth::Peer`), when the key is checked: outside them it is a key that nobody has. No header is asked.
+  requests (`auth::Peer`), when the key is checked: outside them it is a key that nobody has. No header is asked. A service of
+  another organization that acts as the account is held by them too, beside those of its own account (`work_from` in
+  `load/visitor.rs`).
   Every write is one transaction on the organization's state key, active, and puts it again; a key's record is
   written only with its account's. So the limits are exact: 256 accounts and 2,048 keys an organization, 2 keys an
   account, ended ones among them. An account whose record cannot be read is listed as `unreadable`, and takes no

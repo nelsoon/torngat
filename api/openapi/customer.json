@@ -5856,7 +5856,7 @@
                 "type": "null"
               }
             ],
-            "description": "Where its keys work; everywhere if absent. A change of it needs the account's etag, and an account cannot change its own."
+            "description": "Where its keys work, and a service account of another organization that acts as it; everywhere if absent. A change of it needs the account's etag, and an account cannot change its own."
           }
         },
         "required": [
@@ -5881,7 +5881,7 @@
                 "type": "null"
               }
             ],
-            "description": "Where its keys work; everywhere if absent. A change of it needs the account's etag, and an account cannot change its own."
+            "description": "Where its keys work, and a service account of another organization that acts as it; everywhere if absent. A change of it needs the account's etag, and an account cannot change its own."
           }
         },
         "type": "object"
@@ -5898,7 +5898,7 @@
             "anyOf": [
               {
                 "additionalProperties": false,
-                "description": "Where the keys of a service account work. Elsewhere they are refused as keys that nobody has.",
+                "description": "Where the keys of a service account work. Elsewhere they are refused as keys that nobody has. A service account of another organization that acts as this one works only from there too, and only from where its own account does.",
                 "properties": {
                   "addresses": {
                     "description": "The ranges that the caller's address is in one of, 1 to 16: the address that the API sees, which is a balancer's when one stands before it and puts its own in place.",
@@ -5914,7 +5914,7 @@
                 "type": "null"
               }
             ],
-            "description": "Where its keys work; everywhere if absent. A change of it needs the account's etag, and an account cannot change its own."
+            "description": "Where its keys work, and a service account of another organization that acts as it; everywhere if absent. A change of it needs the account's etag, and an account cannot change its own."
           }
         },
         "type": "object"
@@ -6446,7 +6446,7 @@
         "type": "object"
       },
       "UsableFrom": {
-        "description": "Where the keys of a service account work. Elsewhere they are refused as keys that nobody has.",
+        "description": "Where the keys of a service account work. Elsewhere they are refused as keys that nobody has. A service account of another organization that acts as this one works only from there too, and only from where its own account does.",
         "properties": {
           "addresses": {
             "description": "The ranges that the caller's address is in one of, 1 to 16: the address that the API sees, which is a balancer's when one stands before it and puts its own in place.",
@@ -6463,7 +6463,7 @@
       },
       "UsableFromInput": {
         "additionalProperties": false,
-        "description": "Where the keys of a service account work. Elsewhere they are refused as keys that nobody has.",
+        "description": "Where the keys of a service account work. Elsewhere they are refused as keys that nobody has. A service account of another organization that acts as this one works only from there too, and only from where its own account does.",
         "properties": {
           "addresses": {
             "description": "The ranges that the caller's address is in one of, 1 to 16: the address that the API sees, which is a balancer's when one stands before it and puts its own in place.",
@@ -6952,7 +6952,7 @@
                 "type": "string"
               },
               "source": {
-                "description": "The address that the API sees the caller at: what `usable_from` of the account is compared with, or, with `acting_for`, that of the service account named there and not of this one.",
+                "description": "The address that the API sees the caller at: what `usable_from` of the account is compared with, and, with `acting_for`, that of the service account named there too.",
                 "format": "ip",
                 "type": [
                   "string",

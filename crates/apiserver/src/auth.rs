@@ -1306,7 +1306,8 @@ async fn permit(
             let caller = decided.caller.clone();
             if is_visit {
                 let source = req.extensions().get::<Limited>().map(|l| l.source);
-                let visit = Visit::new(gate, again, on, decided, source)?;
+                let address = req.extensions().get::<Peer>().map(|peer| peer.0);
+                let visit = Visit::new(gate, again, on, decided, (source, address))?;
                 req.extensions_mut().insert(visit);
                 return Ok((caller, None));
             }

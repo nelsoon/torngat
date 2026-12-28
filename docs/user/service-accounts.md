@@ -81,9 +81,10 @@ torngat service-account usable-from acme/deploy --anywhere      # from every add
 - They count at once, for every key of the account. **From any other address a key is refused with `401`, without a reason**, as one
   that nobody knows.
 - Another program on the same machine, or behind the same translation, has the same address.
-- **They hold this account's own keys, not another organization's service that [acts as it](#trust-another-organizations-service-account).**
-  That one is held by the addresses that its own organization set on its account. For it, `whoami` has `acting_for`, and `source` is
-  the address that is compared with those.
+- **They hold another organization's service that [acts as this account](#trust-another-organizations-service-account) too.** Add the
+  addresses that it calls from: a list without them stops it at its next request.
+- When this account acts in another organization, the addresses of the account there count as well: a request must come from one that
+  both accounts have. An account without addresses takes every one.
 - A service account cannot change its own, also with `admin`. A person with `admin` can, from anywhere.
 
 ## Put a new key in place of an old one
@@ -206,8 +207,9 @@ its end. The key stays in its file, which must stay where it is: the session is 
 
 | You see | It means |
 |---|---|
-| `403` when you ask for a session, "cannot act there as that account" | The two organizations did not agree, your account is not allowed there, or theirs does not trust it with this reference or is disabled. You are not told which: check your side, then ask them. |
+| `403` when you ask for a session, "cannot act there as that account" | The two organizations did not agree, your account is not allowed there, or theirs does not trust it with this reference, is disabled, or has [addresses](#let-its-keys-work-from-your-addresses-only) without yours. You are not told which: check your side, then ask them. |
 | `401` `SESSION_ENDED`, and then a new session | The session was over. Go on. |
+| `401` `SESSION_ENDED`, and then that `403` | Something of the `403` above is not so any more. If your program works from one machine and not from another, give the customer both addresses: `whoami` at your own organization, asked on each, shows them in `source`. |
 | `401` `SESSION_ENDED`, and then a plain `401` at your own organization | The key is not good any more, or it comes from an [address](#let-its-keys-work-from-your-addresses-only) that your account does not have. `whoami` at your own organization, from a machine where the key works, shows in `source` the address that the platform sees. |
 | `401` without a reason, in the customer's organization | The session is not known there: it ended and is gone, or the request did not come with the key that it was made with. Ask for a new one, once. |
 
@@ -235,8 +237,10 @@ torngat service-account trust delete acme/backups vendor/agent
   organization. You are not told which, as that is the other organization's to say. Ask them, and check your side of the agreement.
 - **Make a service account for each vendor**, with a role on what the vendor needs. With one account for all of them you cannot stop one
   of them alone by its roles, nor see from a change whose it was.
-- **The addresses that you set on your account do not hold the vendor's program**, only those that the vendor set on its own account do.
-  Ask them to [set them](#let-its-keys-work-from-your-addresses-only).
+- **With [addresses](#let-its-keys-work-from-your-addresses-only) on your account, the vendor's program works from those only.** Ask the
+  vendor which addresses its program calls from, as the platform sees them, and add these. With a wrong list, or an old one after the
+  vendor moved, the program stops at its next request. The vendor is not told why, so look at your list first when they ask. The
+  vendor can set addresses on its own account too: the program then works only from those that both accounts have.
 - When they make a new reference, run `trust add` with it. It takes the place of the old one.
 - An account of theirs that is deleted and made again under the same name is another one, and is not trusted.
 - A service account can trust four. An account that you delete ends its trusts.

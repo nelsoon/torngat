@@ -53,7 +53,7 @@ pub enum WhoAmI {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         acting_for: Option<ActingService>,
         /// The address that the API sees the caller at: what `usable_from` of the account is compared
-        /// with, or, with `acting_for`, that of the service account named there and not of this one.
+        /// with, and, with `acting_for`, that of the service account named there too.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         source: Option<IpAddr>,
     },
