@@ -211,6 +211,7 @@ fn predefined_roles() -> [Role; 7] {
         P::StorageVolumesGet,
         P::NetworkNetworksList,
         P::NetworkNetworksGet,
+        P::OpsOperationsList,
         P::OpsOperationsGet,
     ];
     // The console output is data, not a description: boot logs hold secrets.
@@ -291,6 +292,7 @@ fn predefined_roles() -> [Role; 7] {
         P::PlatformIdentityProvidersGet,
         P::PlatformFreezesList,
         P::PlatformFreezesGet,
+        P::PlatformOperationsGet,
         P::PlatformNodesList,
         P::PlatformNodesGet,
         P::PlatformMembersList,

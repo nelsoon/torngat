@@ -406,8 +406,8 @@ pub fn may_give_role(
     owner: Option<RoleOwner>,
     scope: Scope<'_>,
 ) -> Result<Give, Undecided> {
-    let role = kind(scope).and_then(|k| catalogue.find(role, owner).filter(|r| r.is_for(k)));
-    let Some(role) = role.filter(|r| r.is_of(scope)) else {
+    let role = catalogue.find(role, owner);
+    let Some(role) = role.filter(|r| r.is_for(kind(scope)) && r.is_of(scope)) else {
         return Ok(Give::NoSuchRole);
     };
     if *who != Who::Key {
@@ -633,14 +633,13 @@ impl NodeFacts {
     }
 }
 
-/// The kind of node a permission is asked on; `None` for an operation, whose node is not known.
-fn kind(scope: Scope<'_>) -> Option<NodeKind> {
+/// The kind of node a permission is asked on.
+fn kind(scope: Scope<'_>) -> NodeKind {
     match scope {
-        Scope::Platform => Some(NodeKind::Platform),
-        Scope::Organization { .. } => Some(NodeKind::Organization),
-        Scope::Folder { .. } => Some(NodeKind::Folder),
-        Scope::Project { .. } => Some(NodeKind::Project),
-        Scope::Operation { .. } => None,
+        Scope::Platform => NodeKind::Platform,
+        Scope::Organization { .. } => NodeKind::Organization,
+        Scope::Folder { .. } => NodeKind::Folder,
+        Scope::Project { .. } => NodeKind::Project,
     }
 }
 
@@ -746,7 +745,7 @@ fn is_somebody(who: &Who, root: &NodeFacts, facts: &Facts) -> bool {
 /// nothing.
 fn rules_about<'a>(facts: &'a Facts, who: &Who, scope: Scope<'_>) -> About<'a> {
     let is_above = *who == Who::Key || is_emergency(who);
-    if is_above || matches!(scope, Scope::Platform | Scope::Operation { .. }) {
+    if is_above || scope == Scope::Platform {
         return Ok(Vec::new());
     }
     let (root, chain) = (root(facts, scope)?, &facts.chain);
@@ -887,10 +886,11 @@ impl Question<'_> {
     }
 
     fn deny(&self) -> Outcome {
-        let kind = kind(self.scope).filter(|_| !self.is_withheld());
-        let mut held_by = kind
-            .map(|k| self.catalogue.holding(self.permission, k))
-            .unwrap_or_default();
+        let mut held_by = if self.is_withheld() {
+            Vec::new()
+        } else {
+            self.catalogue.holding(self.permission, kind(self.scope))
+        };
         if matches!(self.who, Who::Account(_)) {
             held_by.retain(|role| role.is_for_accounts(None));
         }
@@ -937,8 +937,8 @@ impl Question<'_> {
     /// refuses. A role binding that names it gives nothing.
     fn by_emergency(&self) -> Result<Outcome, Undecided> {
         let root = root(self.facts, self.scope)?;
-        let holding = kind(self.scope).map(|k| self.catalogue.holding(self.permission, k));
-        let is_admin_s = holding.is_some_and(|h| h.iter().any(|r| r.as_str() == "admin"));
+        let holding = self.catalogue.holding(self.permission, kind(self.scope));
+        let is_admin_s = holding.iter().any(|r| r.as_str() == "admin");
         let is_ours = is_somebody(self.who, root, self.facts);
         Ok(match is_admin_s && is_ours {
             true => Outcome::Allow { by: By::Emergency },
@@ -994,9 +994,6 @@ fn giving<'a>(
     permission: Permission,
     scope: Scope<'_>,
 ) -> Result<Vec<&'a BindingRecord>, Undecided> {
-    if let Scope::Operation { .. } = scope {
-        return Ok(Vec::new());
-    }
     let (root, chain) = (root(facts, scope)?, &facts.chain);
     if !is_somebody(who, root, facts) || is_emergency(who) {
         return Ok(Vec::new());

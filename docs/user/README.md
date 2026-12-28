@@ -153,6 +153,27 @@ A change is a `PATCH` that holds only what you change (a JSON merge patch, RFC 7
 - A role that your organization made has no `spec` and no labels: its `PATCH` names `title`, `description`, `permissions`
   and `etag` directly. What you leave out stays, the list of permissions is replaced whole, and `null` is refused.
 
+## Following an operation
+
+A create or a delete of an instance is answered with an operation, which says when the work is over. Its `name` is its
+address:
+
+```sh
+torngat api GET /v1/orgs/acme/projects/web/operations/0192f0a0-0000-7000-8000-000000000001
+```
+
+- `target` is what it is about, and `verb` what it does to it: `create` or `delete`, and later others. An operation from
+  before the platform recorded this has no `verb`.
+- Ask again until `done` is `true`. With an `error` it failed, or was cancelled; without one it did what was asked.
+  Until then `message` can say what it waits for.
+- `GET /v1/orgs/{org}/projects/{project}/operations` lists the project's operations, the oldest first, with `page_size`
+  and `page_token` as every list. A page can have fewer than `page_size`, or none, while there is a `next_page_token`:
+  go on until there is none. One that began while you were reading the pages may be missing: ask again.
+- Whoever has the role `viewer`, `editor` or `admin` on the project or on its organization can read them. A
+  [role of your own](access.md#roles-of-your-own) needs `ops.operations.get`, and `ops.operations.list` for the list.
+- `404` says that the project has no such operation: also for one of another project, or of an earlier project of the
+  same name. The operations of a project go with it.
+
 ## Projects
 
 Instances, volumes, images and networks are in a project of your organization: `/v1/orgs/{org}/projects/{project}/...`.
@@ -185,7 +206,7 @@ To stop it, send a `PATCH`:
 {"spec": {"power_state": "stopped"}}
 ```
 
-- A create and a delete answer with an operation; `GET /v1/operations/{id}` follows it. Changing answers at
+- A create and a delete answer with an operation, which [you can follow](#following-an-operation). Changing answers at
   once, and the instance takes a moment to follow: `status.phase` is `pending`, `scheduled`, `starting`,
   `running`, `stopping`, `stopped`, `failed` or `deleting` (see [Deleting an instance](#deleting-an-instance)).
 - While its `power_state` is `running`, an instance whose virtual machine ends (its guest shuts itself down, or it

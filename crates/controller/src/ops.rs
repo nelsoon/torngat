@@ -17,7 +17,7 @@ use time::OffsetDateTime;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use torngat_api::compute::{Instance, InstancePhase, PowerState};
-use torngat_api::operation::{Operation, OperationError};
+use torngat_api::operation::{Operation, OperationError, OperationVerb};
 use torngat_seam::allocations::as_read;
 use torngat_store::{Condition, Key, Kv, Operation as Write, StoreError, Transaction, Versioned};
 use uuid::Uuid;
@@ -79,8 +79,8 @@ fn target(inst: &Instance) -> String {
 const TRIES: usize = 8;
 
 /// The operation `id` of `inst`, ended now with `error`: the `stored` one, its other fields kept.
-/// One that is not stored (recorded by an earlier version, at another key) is made, with no
-/// project uid.
+/// One that is lost (not stored, or not to be read) is made again, of what `inst` waits for now; its
+/// project's uid is not known here, so its owner does not find it.
 fn ended(
     stored: Option<Operation>,
     inst: &Instance,
@@ -88,9 +88,15 @@ fn ended(
     error: Option<OperationError>,
 ) -> Operation {
     let now = OffsetDateTime::now_utc();
-    stored
-        .unwrap_or_else(|| Operation::in_project(&inst.metadata.scope, None, id, target(inst), now))
-        .ended(error, now)
+    let lost = || {
+        tracing::warn!(operation = %id, "an operation's record is lost: made again, without its project");
+        let verb = match inst.metadata.delete_time {
+            Some(_) => OperationVerb::Delete,
+            None => OperationVerb::Create,
+        };
+        Operation::of_unknown_project(&inst.metadata.scope, id, verb, target(inst), now)
+    };
+    stored.unwrap_or_else(lost).ended(error, now)
 }
 
 /// What ends the operation `id` of `inst`'s delete: its record done, on the condition that it is as
@@ -106,9 +112,6 @@ pub(crate) async fn finish(
     let stored = read.as_ref().and_then(decoded);
     if stored.as_ref().is_some_and(|op| op.done) {
         return Ok(None);
-    }
-    if read.is_some() && stored.is_none() {
-        tracing::warn!(operation = %id, "a delete's operation does not decode: made again");
     }
     let value = serde_json::to_vec(&ended(stored, inst, id, None))?;
     let as_read = as_read(&key, read.as_ref());
@@ -287,8 +290,8 @@ mod tests {
     fn pending(id: Uuid) -> Operation {
         let target = "orgs/o/projects/p/instances/vm".into();
         let began = OffsetDateTime::UNIX_EPOCH;
-        let uid = Some(Uuid::now_v7());
-        let mut op = Operation::in_project(&projects()[0], uid, id, target, began);
+        let (uid, verb) = (Uuid::now_v7(), OperationVerb::Create);
+        let mut op = Operation::in_project(&projects()[0], uid, id, verb, target, began);
         op.request_id = Some(Uuid::now_v7());
         op
     }

@@ -179,9 +179,10 @@ pub(crate) fn instance_delete_text(name: &Name, op: &Value) -> String {
             .as_str()
             .map(|m| format!(": {m}"))
             .unwrap_or_default();
+        let at = op["name"].as_str().unwrap_or("?");
         format!(
             "instance {name} is being deleted (operation {id}{wait}); follow it with: \
-             torngat api GET /v1/operations/{id}"
+             torngat api GET /v1/{at}"
         )
     };
     output::sanitize(text.as_bytes())
@@ -268,13 +269,15 @@ mod tests {
             instance_delete_text(&n("vm-1"), &done),
             format!("instance vm-1 removed at once (operation {id}, done)")
         );
-        let waiting = json!({"id": id, "target": "t", "done": false,
+        let name = format!("orgs/acme/projects/web/operations/{id}");
+        let waiting = json!({"id": id, "name": name, "target": "t", "done": false,
             "message": "waiting for the instance's node to stop it"});
         assert_eq!(
             instance_delete_text(&n("vm-1"), &waiting),
             format!(
                 "instance vm-1 is being deleted (operation {id}: waiting for the instance's \
-                 node to stop it); follow it with: torngat api GET /v1/operations/{id}"
+                 node to stop it); follow it with: torngat api GET \
+                 /v1/orgs/acme/projects/web/operations/{id}"
             )
         );
         // An operation that is done with an error is not "removed".

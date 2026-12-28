@@ -13,6 +13,7 @@ pub(crate) mod join_tokens;
 pub(crate) mod members;
 pub(crate) mod node_records;
 pub(crate) mod nodes;
+pub(crate) mod operations;
 pub(crate) mod organizations;
 pub(crate) mod placement;
 pub(crate) mod pools;

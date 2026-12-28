@@ -5,8 +5,8 @@
 //!
 //! The API has two sides, each with addresses and a name of its own (#571, [`Side`]): a request for
 //! `/v1/platform/...`, or for the platform's own organization (`/v1/orgs/system`, #553), goes to the
-//! operators' (`platform.torngat`), any other to the customers' (`api.torngat`); the version and an
-//! operation are asked of the operators' after the customers' ([`Client::either`]). Neither name is taken
+//! operators' (`platform.torngat`), any other to the customers' (`api.torngat`); the version is
+//! asked of the operators' after the customers' ([`Client::version`]). Neither name is taken
 //! on the other side's address, so that whoever holds one side's key cannot answer for the other.
 //!
 //! It takes the API addresses of several controllers and tries them in order: the next one only
@@ -654,26 +654,15 @@ impl Client {
         if self.session.is_some() {
             return self.request("GET", path, None).await;
         }
-        let answer = self.either(&Method::GET, path, TIMEOUT).await?;
-        Ok(answer.bytes().await?.to_vec())
-    }
-
-    /// A read of `path` from the customers' API or, when no answer came from there or it does not have
-    /// it, from the operators' ([`neither`] says how both fail).
-    async fn either(
-        &self,
-        method: &Method,
-        path: &str,
-        within: Duration,
-    ) -> Result<Answer, ApiError> {
-        let ask = |apis| self.rounds_at(apis, method, path, None, within, None);
-        match ask(&self.customers).await {
+        let ask = |apis| self.rounds_at(apis, &Method::GET, path, None, TIMEOUT, None);
+        let answer = match ask(&self.customers).await {
             Err(first) if matches!(first.status, 0 | 404) => {
                 let second = ask(&self.operators).await;
                 second.map_err(|e| neither(first, e))
             }
             answered => answered,
-        }
+        }?;
+        Ok(answer.bytes().await?.to_vec())
     }
 
     /// Sends a request to the side that has its path ([`Client::rounds`]). With a session, its token
@@ -696,10 +685,6 @@ impl Client {
         let body = body.map(Bytes::from);
         let body = body.as_ref();
         let Some(session) = &self.session else {
-            // Its path does not say whose it is: each side finds its own (until #555 R3-4b).
-            if is_read(&method) && path.starts_with("/v1/operations/") {
-                return self.either(&method, path, within).await;
-            }
             return self.rounds(&method, path, body, within, None).await;
         };
         let token = session.token(self, path, None).await.map_err(local)?;
@@ -1552,12 +1537,14 @@ mod tests {
             "/v1/orgs/system?uid=1",
             "/v1/orgs/system:undelete",
             "/v1/orgs/system/projects/tools/instances/vm:stop",
+            "/v1/orgs/system/projects/tools/operations/0197",
+            "/v1/platform/operations/0197",
         ] {
             assert_eq!(Side::of(path), Side::Operators, "{path}");
         }
         for path in [
             "/v1/version",
-            "/v1/operations/0197",
+            "/v1/orgs/acme/projects/web/operations/0197",
             "/v1/orgs/acme/projects",
             "/v1/orgs/acme/projects/system",
             "/v1/orgs/system2/projects",

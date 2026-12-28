@@ -776,7 +776,7 @@ torngat instance delete vm-1 --project acme/web
 - `instance delete` needs `--project` on the command line, also when the boot disk stays (`keep`). With `TORNGAT_PROJECT`
   alone it is refused before anything is sent (exit code 2).
 - `instance delete` does not remove an instance that is on a node at once: it prints `instance vm-1 is being deleted
-  (operation ID: waiting for the instance's node to stop it)` and how to follow the operation. The instance stays, with
+  (operation ID: waiting for the instance's node to stop it)` and the command that follows the operation (`torngat api GET /v1/orgs/ORG/projects/PROJECT/operations/ID`). The instance stays, with
   the phase `deleting` in `instance list` and `instance get`, until its node has stopped it. An instance that was on no node
   is removed at once: `instance vm-1 removed at once (operation ID, done)`. With `-o json` the operation is printed.
   If the node is down, the instance stays `deleting` until it is back: see [troubleshooting](troubleshooting.md).

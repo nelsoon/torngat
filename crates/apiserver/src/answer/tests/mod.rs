@@ -74,7 +74,7 @@ const NAMES: [(&str, &str); 18] = [
     ("{key}", "env"),
     ("{value}", "prod"),
     // `Operation::sample`'s.
-    ("{id}", "00000000-0000-0000-0000-000000000005"),
+    ("{operation}", "00000000-0000-0000-0000-000000000005"),
 ];
 
 /// The sample's, in the path of a service account.
@@ -551,7 +551,8 @@ impl Stored {
         );
         let count = AccountKeyCount { v: Format, keys: 1 };
         put_iam("accountkeycount", &[], json_of(&count));
-        let op = Operation::sample();
+        let mut op = Operation::sample();
+        op.project_uid = Some(self.project.metadata.uid);
         let id = op.id.to_string();
         put(
             "ops",
@@ -1141,7 +1142,11 @@ fn row(route: &Route) -> Option<Row> {
             row.all = Some(row.shown.iter().map(empty).collect());
             row
         }
-        (Verb::Get, "/v1/operations/{id}") => {
+        (
+            Verb::Get,
+            "/v1/orgs/{org}/projects/{project}/operations"
+            | "/v1/orgs/{org}/projects/{project}/operations/{operation}",
+        ) => {
             let mut row = operation(ask(live(), "", ""));
             row.all = Some(row.shown.clone());
             row
@@ -1307,6 +1312,40 @@ fn is_refused(what: &str, status: u16, (got, headers, body): (u16, HeaderMap, By
     v
 }
 
+/// What the walk below puts in each parameter of a path is what the published description says may be
+/// there, on both sides. Each parameter of a tenant's route is looked at, and each name of [`NAMES`].
+#[cfg(feature = "describe")]
+#[test]
+fn what_is_in_a_path_fits_its_published_schema() {
+    use crate::routes::Side;
+    let names = BTreeMap::from(NAMES);
+    let mut used = BTreeSet::new();
+    for side in [Side::Tenant, Side::Platform] {
+        let document = crate::describe::document(&table(), side).unwrap();
+        for (path, methods) in document["paths"].as_object().unwrap() {
+            for (method, call) in methods.as_object().unwrap() {
+                let all = call["parameters"].as_array().into_iter().flatten();
+                for p in all.filter(|p| p["in"] == "path") {
+                    let param = format!("{{{}}}", p["name"].as_str().unwrap());
+                    let what = format!("{method} {path} {param}");
+                    let Some(name) = names.get(param.as_str()) else {
+                        assert!(side == Side::Platform, "{what}: not in `NAMES`");
+                        continue;
+                    };
+                    used.insert(param);
+                    let value = match name.parse::<u32>() {
+                        Ok(number) => json!(number),
+                        Err(_) => json!(name),
+                    };
+                    let fits = torngat_api::validate::validate(&document, &p["schema"], &value);
+                    assert!(fits.is_ok(), "{what}: {fits:?}");
+                }
+            }
+        }
+    }
+    assert!(names.keys().all(|n| used.contains(*n)), "{used:?}");
+}
+
 /// #145: what every tenant's route answers holds no field outside the pinned list of what a tenant
 /// reads, and nothing that only the operator may read: when it does what it is asked (every page of
 /// a list), and when it refuses it.
@@ -1411,7 +1450,8 @@ async fn no_tenant_route_shows_an_operator_field() {
         if let Some(last) = params.rfind(|p| !is_any(p)) {
             let mut elsewhere = names.clone();
             let nil = Uuid::nil().to_string();
-            elsewhere.insert(last, if last == "{id}" { &nil } else { "none" });
+            let is_id = last == "{operation}";
+            elsewhere.insert(last, if is_id { &nil } else { "none" });
             let nowhere = uri(route.path, &elsewhere) + method;
             is_refused(&what, 404, e.send(route, &nowhere, &ask, false).await);
         } else {

@@ -212,9 +212,10 @@ fn the_customers_description_holds_no_operator_route_or_type() {
 /// a tenant's own object of the kind shows too (`ImageSpec`, `VolumePhase`, ...); of a freeze, what
 /// the customer is told of it (`FreezeLevel`, `FreezeDeletes`); and the identity providers, which an
 /// organization has of its own and the platform has too, shown alike (`IdentityProviderView` and
-/// what is in it); and the role binding of an organization's administrator, which the operator names
+/// what is in it); an operation, of which a tenant reads all that is recorded (`Operation`); and the role
+/// binding of an organization's administrator, which the operator names
 /// (`RoleBinding` and what is in it): the customer lists it too.
-const SHARED_TYPES: [&str; 45] = [
+const SHARED_TYPES: [&str; 48] = [
     "AccountOwner",
     "Burst",
     "Checksum",
@@ -241,6 +242,9 @@ const SHARED_TYPES: [&str; 45] = [
     "Limit",
     "Name",
     "NotApplied",
+    "Operation",
+    "OperationError",
+    "OperationVerb",
     "OrganizationSpec",
     "Origin",
     "PoolScope",
@@ -711,10 +715,13 @@ fn an_operation_says_what_it_is_called_with() {
     let session = json!({"session": []});
     for (call, want) in [
         ("GET /v1/version", json!([key])),
-        ("GET /v1/operations/{id}", json!([key])),
         ("GET /v1/orgs/{org}/whoami", json!([key, session])),
         (
             "GET /v1/orgs/{org}/projects/{project}/volumes",
+            json!([key, session]),
+        ),
+        (
+            "GET /v1/orgs/{org}/projects/{project}/operations/{operation}",
             json!([key, session]),
         ),
         (
@@ -1153,8 +1160,11 @@ fn an_operation_says_how_it_is_called() {
         [of("instance_id"), of("request_id")],
         [json!(true), json!(false)]
     );
-    let read = operation(&customer, "GET /v1/operations/{id}");
-    assert_eq!(read["x-torngat-scope"], "operation");
+    let read = operation(
+        &customer,
+        "GET /v1/orgs/{org}/projects/{project}/operations/{operation}",
+    );
+    assert_eq!(read["x-torngat-scope"], "project");
     assert!(read["x-torngat-long-running"].is_null());
 }
 

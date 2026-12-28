@@ -47,7 +47,7 @@ use crate::conditions::{Question, judge};
 use crate::error::WouldDo;
 use crate::handlers::{name, project_scope};
 use crate::load::visitor::{CheckedBy, Visitor};
-use crate::load::{AskedFor, Loaded, Loads, NodeRead, Stamp};
+use crate::load::{AskedFor, Loads, NodeRead, Stamp};
 use crate::places::Held;
 use crate::role_bindings::role_as;
 use crate::routes::{self, Access, Place, ScopeFrom, Side};
@@ -1043,8 +1043,6 @@ enum On {
     /// A node that the operators' side serves, asked of the customers' (#553): answered as one that
     /// is not there, and nothing of it is read. An administrator's key alone is told where it is.
     Elsewhere(Scope),
-    /// An operation, whose node its path does not say.
-    Operation(String),
 }
 
 impl On {
@@ -1060,7 +1058,6 @@ impl On {
             InPath::Folder { .. } => {
                 return Err(ApiError::Internal("no route is on a folder yet".into()));
             }
-            InPath::Operation { id } => return Ok(Self::Operation(id.to_owned())),
         }))
     }
 
@@ -1084,19 +1081,17 @@ impl On {
 
     fn scope(&self) -> torngat_iam::Scope<'_> {
         use torngat_iam::Scope as InPath;
-        match self {
-            Self::Operation(id) => InPath::Operation { id },
-            Self::Node(of)
-            | Self::PastAFreeze(of)
-            | Self::Stop(of)
-            | Self::WithGuests(of)
-            | Self::Elsewhere(of) => match of {
-                Scope::Platform => InPath::Platform,
-                Scope::Organization { org } => InPath::Organization { org: org.as_str() },
-                Scope::Project { org, project } => InPath::Project {
-                    org: org.as_str(),
-                    project: project.as_str(),
-                },
+        let (Self::Node(of)
+        | Self::PastAFreeze(of)
+        | Self::Stop(of)
+        | Self::WithGuests(of)
+        | Self::Elsewhere(of)) = self;
+        match of {
+            Scope::Platform => InPath::Platform,
+            Scope::Organization { org } => InPath::Organization { org: org.as_str() },
+            Scope::Project { org, project } => InPath::Project {
+                org: org.as_str(),
+                project: project.as_str(),
             },
         }
     }
@@ -1311,9 +1306,6 @@ async fn belongs(
         On::Node(node) | On::PastAFreeze(node) | On::Stop(node) | On::WithGuests(node) => node,
         On::Elsewhere(_) if who == Who::Key => return Err(ApiError::OnOperatorsSide),
         On::Elsewhere(_) => return Err(refused()),
-        On::Operation(_) => {
-            return Err(ApiError::Internal("nobody belongs to an operation".into()));
-        }
     };
     // As in [`decide`].
     if is_of_no_organization(&who) {
@@ -1389,7 +1381,6 @@ async fn decide(
                 .await?
         }
         On::Elsewhere(on) => Loads::absent(&who, on, permission)?,
-        On::Operation(_) => Loaded::default(),
     };
     if read
         .checked
@@ -1664,11 +1655,19 @@ impl Authorized {
     /// there is none. Not asked for one object, nor for a delete: what a project that is gone left
     /// behind can still be read and deleted by its name.
     pub(crate) fn there(&self) -> Result<&Scope, ApiError> {
-        let node = self.node()?;
-        match node.state {
-            Some(s) if !matches!(s.state, Life::Gone(_)) => Ok(&node.of),
-            _ => Err(ApiError::NotFound(path(&node.of))),
+        let of = &self.node()?.of;
+        match self.uid()? {
+            Some(_) => Ok(of),
+            None => Err(ApiError::NotFound(path(of))),
         }
+    }
+
+    /// The uid of the organization or project in the request's path, also while it is being deleted;
+    /// `None`: there is none.
+    pub(crate) fn uid(&self) -> Result<Option<Uuid>, ApiError> {
+        let state = self.node()?.state;
+        let there = state.filter(|s| !matches!(s.state, Life::Gone(_)));
+        Ok(there.map(|s| s.uid))
     }
 }
 
@@ -3573,8 +3572,13 @@ mod tests {
                 ),
                 (
                     Method::GET,
-                    "/v1/operations/7".into(),
-                    "ops.operations.get operations/7",
+                    "/v1/orgs/a/projects/b/operations/7".into(),
+                    "ops.operations.get orgs/a/projects/b",
+                ),
+                (
+                    Method::GET,
+                    "/v1/platform/operations/7".into(),
+                    "platform.operations.get platform",
                 ),
                 (
                     Method::POST,

@@ -164,7 +164,7 @@ fn web_state() -> Key {
 
 /// The address of the operation `op`.
 fn operation(op: &Value) -> String {
-    format!("/v1/operations/{}", op["id"].as_str().unwrap())
+    format!("/v1/{}", op["name"].as_str().unwrap())
 }
 
 /// Every create in a project: its address, without a request id, and its body. Those that take a

@@ -615,9 +615,9 @@ fn a_refusal_names_no_custom_role_to_a_stranger() {
         let key = custom_roles_for(&catalogue, &facts, &Who::Key, WRITE, scope(on));
         assert_eq!(key, []);
     }
-    // What was read for another node tells nothing, nor does an operation.
+    // What was read for another node tells nothing.
     let facts = w.facts(&org("acme"));
-    for elsewhere in [scope(&there[2]), Scope::Operation { id: "7" }] {
+    for elsewhere in [scope(&there[2]), scope(&there[1])] {
         let told = custom_roles_for(&catalogue, &facts, &of_acme("ann"), WRITE, elsewhere);
         assert_eq!(told, []);
     }

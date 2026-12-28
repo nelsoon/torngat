@@ -1027,6 +1027,88 @@ async fn a_guest_s_write_does_not_rest_on_an_old_answer() {
     s.end().await;
 }
 
+/// The operations of a project are read by a guest as by anybody (#555): with a role there alone, one whose
+/// condition is true, and by no rule that takes it from who comes from their organization; under a freeze
+/// of either organization too. Without one, an operation that is there is told as one that is not. A create
+/// of theirs is followed at the name that it answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_guest_follows_the_operations_of_a_project() {
+    let mut s = SignedIn::agreed().await;
+    let _program = s.e.judged_by(|asked| {
+        let all = asked["formulas"].as_array().unwrap().iter();
+        Some(all.map(|f| json!({"value": f == "yes"})).collect())
+    });
+    s.app = customers(&s.e.st, &s.keys);
+    let of = uid(&s.e.store, &site()).await;
+    s.e.operation(&site(), 1, Some(of)).await;
+    let all = "/v1/orgs/partner/projects/web/operations";
+    let one = format!("{all}/{}", Uuid::from_u128(1));
+    let none = format!("{all}/{}", Uuid::from_u128(2));
+    let read = async |visit: &str| {
+        let mut told = Vec::new();
+        for uri in [all, &one, &none] {
+            told.push(s.get(uri, visit).await.0.as_u16());
+        }
+        told
+    };
+    let visitor = async |who: &str| s.visits(&s.signed(who).await).await;
+
+    let bob = visitor("bob").await;
+    assert_eq!(read(&bob).await, [403, 403, 403]);
+    assert_eq!(s.get(&one, &bob).await.2, s.get(&none, &bob).await.2);
+    for (who, want) in [("yes", [200, 200, 404]), ("no", [403, 403, 403])] {
+        s.grant_guest_under(&site(), "viewer", who, Some(cond(who)))
+            .await;
+        assert_eq!(read(&visitor(who).await).await, want, "{who}");
+    }
+
+    s.grant_guest(&site(), "editor", "ann").await;
+    let ann = visitor("ann").await;
+    let id = Uuid::now_v7();
+    let new = format!("/v1/orgs/partner/projects/web/instances?instance_id=vm&request_id={id}");
+    let body = json!({"spec": {"vcpus": 1, "memory_mib": 64}});
+    let mut made = Vec::new();
+    for _ in 0..2 {
+        let (status, _, v) = s.send(request("POST", &new, &ann, body.clone())).await;
+        assert_eq!(status, 200, "{v}");
+        made.push(v);
+    }
+    assert_eq!(made[0], made[1], "sent again");
+    let name = made[0]["name"].as_str().unwrap();
+    let (status, _, followed) = s.get(&format!("/v1/{name}"), &ann).await;
+    assert_eq!((status.as_u16(), &followed), (200, &made[0]));
+    let (_, _, list) = s.get(all, &ann).await;
+    assert_eq!(list["items"].as_array().unwrap().len(), 2, "{list}");
+
+    // The place is held until the answer, a list too, is sent.
+    let asks = request("GET", all, &ann, json!(null));
+    let unread = s.app.clone().oneshot(asks).await.unwrap();
+    assert_eq!(s.e.st.places.in_flight(), 1);
+    drop(unread);
+    assert_eq!(s.e.st.places.in_flight(), 0);
+
+    for frozen in ["partner", "acme"] {
+        let freeze = json!({"organization": frozen, "level": "stopped", "reason": "unpaid"});
+        s.e.done("POST", "/v1/platform/freezes", freeze).await;
+        assert_eq!(read(&ann).await, [200, 200, 404], "{frozen} is frozen");
+    }
+
+    let mut rule = s.e.rule_on(&site(), "quiet").await;
+    let outside = json!({
+        "kind": "outside", "organization": "acme", "organization_uid": s.e.acme,
+    });
+    rule["spec"]["principals"] = json!([outside]);
+    rule["spec"]["permissions"] = json!(["ops.operations.get", "ops.operations.list"]);
+    rule["spec"]["sets"] = json!([]);
+    let key = at("iam/orgs/partner/denyrules/quiet");
+    let value = rule.to_string().into_bytes();
+    let org = Name::new("partner").unwrap();
+    let put = Operation::Put { key, value };
+    s.e.moves(&Scope::Organization { org }, vec![put]).await;
+    assert_eq!(read(&ann).await, [403, 403, 403]);
+    s.end().await;
+}
+
 /// The place of a request for a visit, and of one with a visit, is held until its answer is sent, as every
 /// other's (`crate::sending`).
 #[tokio::test]

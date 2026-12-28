@@ -367,10 +367,10 @@ impl Kind {
 fn operation(id: Uuid, target: &str) -> Operation {
     let at = crate::operation_key(&project("acme"), id).unwrap();
     let now = time::OffsetDateTime::UNIX_EPOCH;
-    let o = torngat_api::operation::Operation::in_project(
+    let o = torngat_api::operation::Operation::of_unknown_project(
         &project("acme"),
-        None,
         id,
+        torngat_api::operation::OperationVerb::Create,
         target.into(),
         now,
     );

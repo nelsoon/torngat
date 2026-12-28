@@ -10,7 +10,7 @@ use torngat_api::iam::{
 use torngat_api::identity::Groups;
 use torngat_iam::{
     Account, By, Catalogue, ConditionBound, DenyRuleDamage, DenyRuleRecord, Format, FormulaOf,
-    Give, Gives, MAX_DENY_RULE_RECORD_LEN, Misread, Outcome, Owner, Permission, Provider, Scope,
+    Give, Gives, MAX_DENY_RULE_RECORD_LEN, Misread, Outcome, Owner, Permission, Provider,
     StoredDenyRule, Undecided, User, Who, decide, first_lacking, formulas_asked, may_give,
     room_for, unusable_rules,
 };
@@ -812,7 +812,7 @@ fn a_customer_s_rule_does_not_name_the_key() {
 }
 
 /// Whoever is refused without the rule gets the same refusal with it: they are not told that there
-/// is one. So does whoever asks about an operation.
+/// is one. So does whoever asks about the platform.
 #[test]
 fn a_rule_is_named_only_to_who_a_grant_would_allow() {
     let everyone = vec![rule("all", on_acme(), &[DenyPrincipal::All {}], &[])];
@@ -830,9 +830,7 @@ fn a_rule_is_named_only_to_who_a_grant_would_allow() {
         }
         assert_eq!(w.ask(&ann(), WRITE, &on), refused_by(&["all"]));
     }
-    let facts = w.facts(&org("acme"));
-    let operation = Scope::Operation { id: "7" };
-    let asked = decide(&Catalogue::predefined(), &facts, &ann(), WRITE, operation);
+    let asked = w.ask(&ann(), WRITE, &Node::Platform {});
     assert!(matches!(asked, Ok(Outcome::Deny { rules, .. }) if rules.is_empty()));
 }
 

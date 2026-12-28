@@ -30,6 +30,19 @@ it again, under a new name. On a controller, [restore](backup.md) a backup.
 Keep the signing keys safe and backed up. Who has them can make an image that unlocks every
 node; without them no update can be made.
 
+## An operation is read under its project (breaking)
+
+- `GET /v1/operations/{id}` is gone. An operation is read at its own name, which it has always said since it is kept
+  with its project: `GET /v1/orgs/{org}/projects/{project}/operations/{operation}`. `GET` on the same path without the
+  id lists the project's operations. Change scripts that use the old address: it answers `404`.
+- Until now only an administrator's key could read an operation. Now who has `viewer`, `editor` or `admin` on the
+  project or its organization can, people and service accounts too (permissions `ops.operations.get` and
+  `ops.operations.list`). A role of an organization's own has them only when somebody adds them.
+- An operation says what it does (`verb`: `create` or `delete`). One recorded before this version does not.
+- An operation of the platform has its own address, `GET /v1/platform/operations/{operation}`, for `platform.viewer`
+  and `platform.admin`. Nothing makes one yet.
+- Update `torngat` with the controllers: the command that an earlier one prints to follow a delete asks the old address.
+
 ## The metadata service reads a file for each instance
 
 What a node's metadata service gives the guests (SSH keys, user data) is in `/run/torngat-meta` in a file for each
@@ -556,7 +569,8 @@ of its reads, lists, creates and changes:
 ## Operations are kept with their project (breaking)
 
 - An operation now says its own name (`name`), when it began and ended (`create_time`, `end_time`), and the
-  `request_id` of the create that made it, if it had one. Its address, `/v1/operations/{id}`, is the same.
+  `request_id` of the create that made it, if it had one. Its address was `/v1/operations/{id}` then; a later
+  change [moved it under the project](#an-operation-is-read-under-its-project-breaking).
 - No migration: an operation recorded before the update can no longer be read (`404`). Its record stays in the store,
   unused. An instance that was being created or deleted during the update still finishes. Until then, a second
   delete of an instance already `deleting` answers `404` for its operation; the first delete goes on.

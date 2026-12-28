@@ -746,7 +746,7 @@ async fn create_get_update_delete() {
     let (s, o) = call(
         &e.app,
         "GET",
-        &format!("/v1/operations/{}", op["id"].as_str().unwrap()),
+        &format!("/v1/{}", op["name"].as_str().unwrap()),
         None,
         true,
     )
@@ -937,8 +937,8 @@ async fn a_cancelled_create_is_never_left_pending() {
 }
 
 /// What the record of a pending create is never holds up its instance's delete: one that is
-/// missing or does not decode is made again, cancelled, with no project uid; one already done
-/// stays as it is.
+/// missing or does not decode is made again, cancelled, and is read under its project as any other;
+/// one already done stays as it is.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_delete_goes_on_whatever_the_creates_record_is() {
     for record in ["missing", "corrupt", "done"] {
@@ -965,8 +965,17 @@ async fn a_delete_goes_on_whatever_the_creates_record_is() {
             assert_eq!(now, done);
         } else {
             assert_eq!(now["error"]["code"], "CANCELLED", "{record}: {now}");
-            assert!(now.get("project_uid").is_none(), "{record}: {now}");
+            assert_eq!(now["project_uid"], project_uid(&e).await, "{record}: {now}");
+            assert_eq!(
+                (&now["verb"], &op["verb"]),
+                (&json!("create"), &json!("delete"))
+            );
         }
+        let uri = format!("/v1/{}", create["name"].as_str().unwrap());
+        assert_eq!(
+            call(&e.app, "GET", &uri, None, true).await,
+            (StatusCode::OK, now)
+        );
         e.store.shutdown().await.unwrap();
     }
 }
@@ -1041,22 +1050,23 @@ async fn a_delete_that_races_another_write_looks_again() {
     }
 }
 
-/// The address with an id alone finds an operation under any project, for the administrator's key
-/// alone: by its whole id, which must be a UUID, past the first page of them too, and not one
-/// stored under no project, as earlier versions did.
+/// The operation of a create is found at the address in its name, by its whole id, which must be a
+/// UUID, and not without a key of the administrator's or a sign-in. One stored under no project, as
+/// earlier versions did, is not found.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_operation_is_found_by_its_whole_id_for_the_administrator_alone() {
+async fn an_operation_is_found_under_its_project_by_its_whole_id() {
     let e = env().await;
     let create = created(&e, false).await;
-    let id = create["id"].as_str().unwrap();
-    let uri = format!("/v1/operations/{id}");
+    let under = "/v1/orgs/acme/projects/web/operations";
+    let uri = format!("{under}/{}", create["id"].as_str().unwrap());
+    assert_eq!(uri, format!("/v1/{}", create["name"].as_str().unwrap()));
     let (s, v) = call(&e.app, "GET", &uri, None, true).await;
     assert_eq!((s, &v), (StatusCode::OK, &create));
     for key in [ClientKey(None), other_key()] {
         let (s, v) = call_as(&e.app, "GET", &uri, None, key).await;
         assert_eq!(s, StatusCode::UNAUTHORIZED, "{v}");
     }
-    let (s, _) = call(&e.app, "GET", "/v1/operations/web", None, true).await;
+    let (s, _) = call(&e.app, "GET", &format!("{under}/web"), None, true).await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
 
     let put = |segs: &[&str], v: &Value| {
@@ -1067,36 +1077,14 @@ async fn an_operation_is_found_by_its_whole_id_for_the_administrator_alone() {
     // An id that only ends a longer segment is not it.
     let other = "0193a000-0000-7000-8000-00000000abcd";
     let longer = format!("x{other}");
-    let dev = ["operations", "orgs", "acme", "projects", "dev"];
-    fn under<'a>(project: &[&'a str], id: &'a str) -> Vec<&'a str> {
-        [project, &[id]].concat()
-    }
-    put(&under(&dev, &longer), &json!({})).await.unwrap();
-    put(&["operations", other], &json!({})).await.unwrap();
-    let (s, _) = call(
-        &e.app,
-        "GET",
-        &format!("/v1/operations/{other}"),
-        None,
-        true,
-    )
-    .await;
+    let web = ["operations", "orgs", "acme", "projects", "web"];
+    put(&[&web[..], &[&longer]].concat(), &create)
+        .await
+        .unwrap();
+    put(&["operations", other], &create).await.unwrap();
+    let (s, _) = call(&e.app, "GET", &format!("{under}/{other}"), None, true).await;
     assert_eq!(s, StatusCode::NOT_FOUND);
 
-    // A page and more of another project's, before it in key order.
-    let mut puts = tokio::task::JoinSet::new();
-    for _ in 0..1001 {
-        let id = uuid::Uuid::now_v7().to_string();
-        let key = torngat_store::Key::new("ops", under(&dev, &id)).unwrap();
-        let store = e.store.clone();
-        let absent = torngat_store::Precondition::Absent;
-        puts.spawn(async move { store.put(key, b"{}".to_vec(), absent).await });
-    }
-    while let Some(put) = puts.join_next().await {
-        put.unwrap().unwrap();
-    }
-    let (s, v) = call(&e.app, "GET", &uri, None, true).await;
-    assert_eq!((s, &v), (StatusCode::OK, &create));
     e.store.shutdown().await.unwrap();
 }
 
@@ -1141,7 +1129,7 @@ async fn deleting_an_instance_on_a_node_marks_it_and_one_without_is_removed_at_o
     let (s, got) = call(
         &e.app,
         "GET",
-        &format!("/v1/operations/{}", op["id"].as_str().unwrap()),
+        &format!("/v1/{}", op["name"].as_str().unwrap()),
         None,
         true,
     )
@@ -1169,7 +1157,7 @@ async fn deleting_an_instance_on_a_node_marks_it_and_one_without_is_removed_at_o
     let (_, c) = call(
         &e.app,
         "GET",
-        &format!("/v1/operations/{}", create["id"].as_str().unwrap()),
+        &format!("/v1/{}", create["name"].as_str().unwrap()),
         None,
         true,
     )
@@ -1226,7 +1214,7 @@ async fn deleting_an_instance_on_a_node_marks_it_and_one_without_is_removed_at_o
     let (s, got) = call(
         &e.app,
         "GET",
-        &format!("/v1/operations/{}", op2["id"].as_str().unwrap()),
+        &format!("/v1/{}", op2["name"].as_str().unwrap()),
         None,
         true,
     )
@@ -1306,7 +1294,7 @@ async fn a_refused_delete_changes_nothing() {
     assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
     let (_, vm) = call(&e.app, "GET", &one, None, true).await;
     assert!(vm["metadata"].get("delete_time").is_none(), "not marked");
-    let create_uri = format!("/v1/operations/{}", create["id"].as_str().unwrap());
+    let create_uri = format!("/v1/{}", create["name"].as_str().unwrap());
     let (_, c) = call(&e.app, "GET", &create_uri, None, true).await;
     assert_eq!(c, create, "still pending");
     assert_eq!(vm["status"]["pending_operation"], create["id"]);
@@ -1390,7 +1378,7 @@ async fn replay_of_a_claim_without_its_operation_answers_already_exists() {
     let (s, _) = call(
         &e.app,
         "GET",
-        &format!("/v1/operations/{op_id}"),
+        &format!("/v1/orgs/acme/projects/web/operations/{op_id}"),
         None,
         true,
     )
@@ -4516,7 +4504,7 @@ async fn an_instance_whose_boot_volume_does_not_decode_is_not_removed() {
     let (s, _) = call(&e.app, "GET", &one, None, true).await;
     assert_eq!(s, StatusCode::OK);
     // Nothing was done: its create still runs.
-    let create = format!("/v1/operations/{}", create["id"].as_str().unwrap());
+    let create = format!("/v1/{}", create["name"].as_str().unwrap());
     let (_, c) = call(&e.app, "GET", &create, None, true).await;
     assert_eq!(c["done"], false, "{c}");
     e.store.delete(vkey, none).await.unwrap();

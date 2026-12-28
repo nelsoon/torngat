@@ -355,7 +355,8 @@ async fn a_controller_that_does_not_lead_sends_on_to_the_same_side() {
     );
     let on_standby = (standby_at, three.platform(leader), nodes, orgs);
     for (at, led, own, other) in [customers, operators, on_standby] {
-        for path in [own, other, "/v1/nothing", "/v1/operations/x1"] {
+        let operation = "/v1/orgs/acme/projects/web/operations/x1";
+        for path in [own, other, "/v1/nothing", operation] {
             let (a, hops) = three.follow(at, "GET", path, None).await;
             assert_eq!(hops, [led], "{at} {path}");
             let nobody = three.call(at, None, "GET", path, None).await;

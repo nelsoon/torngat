@@ -691,8 +691,8 @@ const KEYLESS: &[(&str, &str, &str)] = &[
     ),
     (
         "crates/apiserver/src/handlers.rs",
-        "page",
-        "the prefix of its caller, `list`'s too: a `Kind`'s, the instances', the nodes'",
+        "page_after",
+        "the prefix of its caller, `list`'s too: a `Kind`'s, the instances', the nodes', a project's operations",
     ),
     (
         "crates/apiserver/src/platform/nodes.rs",
@@ -4319,7 +4319,6 @@ const READS_THE_SYSTEM_ORGANIZATION_S_NAME: &[(&str, &str)] = &[
     ("crates/apiserver/src/auth.rs", "credential"),
     ("crates/apiserver/src/auth.rs", "is_a_customer_s"),
     ("crates/apiserver/src/auth/emergency.rs", "let_in"),
-    ("crates/apiserver/src/handlers.rs", "get_operation"),
     ("crates/apiserver/src/identity_providers.rs", "new_provider"),
     ("crates/apiserver/src/platform/administrators.rs", "give"),
     ("crates/apiserver/src/platform/emergency_codes.rs", "make"),
