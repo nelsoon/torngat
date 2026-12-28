@@ -205,8 +205,14 @@ fn a_recovery_needs_one_record_at_most() {
         assert!(new.passkeys(Some(&record)).is_ok());
         assert_eq!(new.uid() == uid, known.is_some() || at == Some(&account));
     }
+    // Where there never was an account, its code makes one, of a new uid.
     let made = CodeRecord::recovery(ORG, None, &Found::Nothing, DAY, now());
-    assert_eq!(made.err(), Some(Refused::NotTheAccounts));
+    let (code, record) = made.unwrap();
+    let (new, _) = record
+        .enrolled(&code, &Found::Nothing, key, "blue key", now())
+        .unwrap();
+    assert!(new.passkeys(Some(&record)).is_ok());
+    assert_ne!(new.uid(), uid);
 }
 
 /// What cannot be read is not nothing: a first code does not go over it. A recovery's does, and as

@@ -559,11 +559,6 @@ impl ApiError {
         (kind.code, kind.status.name())
     }
 
-    /// Whether nothing is wrong with the request, as far as was seen (a `5xx`).
-    pub(crate) fn is_the_server_s(&self) -> bool {
-        self.kind().code.is_server_error()
-    }
-
     /// Whether a caller may do something was not told because the store or the program that runs the
     /// conditions did not answer, or was not asked for want of a place: asking again later helps, and
     /// nothing says that they may not.

@@ -1,5 +1,4 @@
 use std::fmt::Write as _;
-use std::io::IsTerminal as _;
 
 use clap::{Args, Subcommand};
 use serde_json::{Value, json};
@@ -16,7 +15,7 @@ use crate::input::path_arg;
 use crate::members::confirm;
 use crate::nodes::made_secret;
 use crate::output;
-use crate::provider::{MayBeNew, NewProvider, collection};
+use crate::provider::{MayBeNew, collection};
 
 const ORGS_PATH: &str = "/v1/platform/organizations";
 
@@ -230,7 +229,7 @@ pub(crate) enum OrgCmd {
         #[command(flatten)]
         admin: Administrator,
         #[command(flatten)]
-        new: MayBeNew,
+        new: Box<MayBeNew>,
         /// Enable the provider if it is disabled, without a terminal: the provider's name again
         #[arg(long, value_parser = parse_name)]
         confirm: Option<Name>,

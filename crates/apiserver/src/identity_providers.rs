@@ -640,7 +640,7 @@ async fn new_provider(
     };
     let object = (p.owner.scope.clone(), p.name.clone(), Uuid::now_v7());
     let record: IdentityProvider = new_object(object, input, status)?;
-    let way_in = way_in(st, &p.owner).await?;
+    let way_in = way_in(st, within, &p.owner).await?;
 
     // The turn is read before the other providers: none is made or deleted between the two that its
     // condition does not see. Its refusal comes last: waiting does not help against the others.
@@ -666,10 +666,21 @@ async fn new_provider(
 
 /// Refuses a new provider of an organization whose emergency account does not open. The condition that no
 /// code blocked it since; for the platform's there is none.
-async fn way_in(st: &AppState, owner: &Owner) -> Result<Option<Condition>, ApiError> {
-    match &owner.scope {
-        Scope::Organization { org } => emergency_account::comes_first(st, org).await.map(Some),
-        _ => Ok(None),
+async fn way_in(
+    st: &AppState,
+    within: &Within,
+    owner: &Owner,
+) -> Result<Option<Condition>, ApiError> {
+    let Scope::Organization { org } = &owner.scope else {
+        return Ok(None);
+    };
+    match emergency_account::comes_first(st, org).await {
+        Ok(as_read) => Ok(Some(as_read)),
+        Err(refused) => {
+            // An organization that is gone, or made again, since the request was let in is told as that.
+            within.by().decide_again().await?;
+            Err(refused)
+        }
     }
 }
 
@@ -691,7 +702,7 @@ pub(crate) async fn create_in(
             Ok(Show(obj.into()))
         }
         Err(StoreError::ConditionFailed { .. }) => {
-            way_in(st, &p.owner).await?;
+            way_in(st, &within, &p.owner).await?;
             has_room(st, &p, &obj.spec.issuer).await?;
             Err(changed_meanwhile(&p.owner))
         }
@@ -1424,6 +1435,7 @@ mod race_tests {
             for call in ["create", "update", "delete"] {
                 let org = format!("{call}{i}");
                 crate::testing::write_project(&store, &org, "web").await;
+                crate::testing::open_emergency_account(&store, &org).await;
                 let of = idp(&org).owner.scope;
                 let uid = resolve(&st, &of).await.unwrap().uid;
                 let within = within(&st, &of).await;
@@ -1486,6 +1498,7 @@ mod race_tests {
         let dir = tempfile::TempDir::new().unwrap();
         let store = testing::open_store(dir.path()).await;
         testing::write_project(&store, "acme", "web").await;
+        testing::open_emergency_account(&store, "acme").await;
         let of_platform = crate::platform::identity_providers::keys().unwrap();
         let of_platform = Owner::new(Scope::Platform, of_platform).provider("idp");
         for (side, p) in [
@@ -1539,6 +1552,7 @@ mod race_tests {
         let st = crate::testing::state_of(crate::routes::Side::Tenant, &store, dir.path());
         let by = crate::testing::principal();
         crate::testing::write_project(&store, "acme", "web").await;
+        crate::testing::open_emergency_account(&store, "acme").await;
         let p = idp("acme");
         let within = async || within(&st, &p.owner.scope).await;
         let input = json!({"spec": {"issuer": "https://idp.example", "audiences": ["torngat"],

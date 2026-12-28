@@ -24,6 +24,8 @@ const LAST: &str = "orgs/acme/providerchange";
 struct Env {
     app: Router,
     store: Store,
+    /// The emergency accounts of the organizations and their codes, two records for each.
+    accounts: torngat_store::Rows,
     _dir: TempDir,
 }
 
@@ -47,16 +49,22 @@ fn ago(seconds: i64) -> String {
 }
 
 impl Env {
-    /// With the organizations `acme` and `other`.
+    /// With the organizations `acme` and `other`, whose emergency accounts open.
     async fn new() -> Self {
         let dir = TempDir::new().unwrap();
         let store = testing::open_store(dir.path()).await;
         for org in ["acme", "other"] {
             testing::write_project(&store, org, "web").await;
+            testing::open_emergency_account(&store, org).await;
         }
+        // Nothing else is in the keyspace yet.
+        let all = Prefix::new("iam", []).unwrap();
+        let accounts = store.list(&all, None, 1000).await.unwrap();
+        assert_eq!(accounts.len(), 4);
         let app = testing::both_sides(testing::state(&store, dir.path()));
         Self {
             app,
+            accounts,
             store,
             _dir: dir,
         }
@@ -137,12 +145,18 @@ impl Env {
         v["status"]["keys_generation"].as_u64().unwrap()
     }
 
-    /// Every key of the keyspace with its value.
+    /// Every key of the keyspace with its value, but the emergency accounts and their codes: those two of
+    /// each organization are there, and nothing that is done here changes them.
     async fn stored(&self) -> Vec<(String, Value)> {
         let all = Prefix::new("iam", []).unwrap();
         let rows = self.store.list(&all, None, 1000).await.unwrap();
+        let emergency = |k: &str| k.contains("/emergency/");
+        let (accounts, others): (Vec<_>, Vec<_>) =
+            rows.into_iter().partition(|(k, _)| emergency(k.as_str()));
+        assert_eq!(accounts, self.accounts);
         let read = |v: Vec<u8>| serde_json::from_slice(&v).unwrap();
-        rows.into_iter()
+        others
+            .into_iter()
             .map(|(k, v)| (k.as_str().to_owned(), read(v.value)))
             .collect()
     }

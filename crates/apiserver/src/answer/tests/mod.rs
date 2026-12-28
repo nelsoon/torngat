@@ -267,6 +267,8 @@ impl Stored {
             volumes: first(s.volumes),
             images: first(s.images),
             networks: first(s.networks),
+            // As a new provider asks for.
+            emergency: true,
             ..s
         }
     }
@@ -1110,16 +1112,15 @@ fn row(route: &Route) -> Option<Row> {
         // There is none. What is told of one: `an_empty_organization_gets_its_emergency_account`.
         let none = ["passkeys"];
         let shown = [samples::EMERGENCY_ACCOUNT_SHOWN, &none];
-        let mut row = Row::new(&shown, ask(live(), "", ""));
+        let mut row = Row::new(&shown, ask(with(|s| s.emergency = false), "", ""));
         row.all = Some(set(&["changes", "passkeys", "state", "uses"]));
         return (route.verb == Verb::Get).then_some(row);
     }
 
     if route.path == crate::emergency_account::REMOVE {
-        let stored = || with(|s| s.emergency = true);
-        let of = |name: &str| ask(stored(), "", json!({"name": name}));
+        let of = |name: &str| ask(live(), "", json!({"name": name}));
         let row = nothing(of("safe")).refuses(404, of("cellar"));
-        return Some(row.refuses(400, ask(stored(), "", "{}")));
+        return Some(row.refuses(400, ask(live(), "", "{}")));
     }
 
     if route.path.ends_with("/policy") {

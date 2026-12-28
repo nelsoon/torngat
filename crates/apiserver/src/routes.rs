@@ -3329,12 +3329,6 @@ mod tests {
             (":renew", "renew", "-", "MemberStatus"),
             (":forget", "forget", "ForgetMember", "RoleRemoval"),
             (
-                ":setup",
-                "set_up_organization",
-                "SetUpOrganization",
-                "OrganizationAdministrator",
-            ),
-            (
                 ":recover",
                 "recover_organization",
                 "RecoverOrganization",
@@ -3771,7 +3765,6 @@ POST /v1/platform/organizations platform.organizations.create
 GET /v1/platform/organizations/{org} platform.organizations.get
 DELETE /v1/platform/organizations/{org} platform.organizations.delete
 POST /v1/platform/organizations/{org} platform.organizations.setup
-POST /v1/platform/organizations/{org}:setup platform.organizations.setup
 POST /v1/platform/organizations/{org}:recover platform.organizations.recover
 POST /v1/platform/organizations/{org}:newSetupCode platform.organizations.setup
 POST /v1/platform/organizations/{org}:recoverEmergencyAccount platform.organizations.recoverEmergencyAccount
@@ -4103,7 +4096,6 @@ POST /v1/platform/organizations: platform.admin
 GET /v1/platform/organizations/{org}: platform.viewer, platform.admin
 DELETE /v1/platform/organizations/{org}: platform.admin
 POST /v1/platform/organizations/{org}: platform.admin
-POST /v1/platform/organizations/{org}:setup: platform.admin
 POST /v1/platform/organizations/{org}:recover: the administrator's key only
 POST /v1/platform/organizations/{org}:newSetupCode: platform.admin
 POST /v1/platform/organizations/{org}:recoverEmergencyAccount: the administrator's key only

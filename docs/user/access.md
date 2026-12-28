@@ -115,9 +115,8 @@ them all that it gives your own.
   and at least one of them a person, not a group: a group that nobody is in still counts as one.
 - **This does not protect the grants of a disabled identity provider**: they count for nothing, and the last `admin` among
   them goes without a refusal. Before you take them back, give `admin` to somebody of another provider.
-- **Who gave a role is not always one of you.** The platform's operator can make somebody `admin` of your organization: the
-  first one, when it is set up, and one more when nobody administers it any more. Such a role has `metadata.origin` `setup` or
-  `recovery`, and you can take it back as any other.
+- **Who gave a role is not always one of you.** The platform's operator can make somebody `admin` of your organization when nobody
+  administers it any more. Such a role has `metadata.origin` `recovery`, and you can take it back as any other.
 - The same role given twice to the same user or group in one place, under the same formula or both without one (`ALREADY_EXISTS`, with the ID of the first).
 
 ## Deny rules: what nobody may do, whatever their roles
@@ -299,18 +298,17 @@ deleted and made again under the same name has another. They are set for you: a 
 
 ## The emergency account
 
-An organization can have one account that needs no identity provider. It is for the day when nobody can sign in the usual way:
+The first account of your organization needs no identity provider. You begin with it, and after that it is for the day when nobody can sign in the usual way:
 the provider is down, was set up wrongly, or a deny rule keeps everybody out. It signs in with a **passkey**: a security key, or
 the passkey of a phone or a computer.
 
 - **Whoever has the passkey is `admin` of the whole organization.** No deny rule holds the account, and it needs no role. Keep the
   passkey in a safe place, and its PIN somewhere else.
-- **It starts with a code of the platform's operator.** Ask them for one before anything else is set up: today only an empty
-  organization can get the account. The code is used once, on the sign-in's pages, and makes your passkey the account's:
+- **It starts with a code of the platform's operator.** This comes before anything else: **no identity provider can be
+  recorded until the account opens**. The code is used once, on the sign-in's pages, and makes your passkey the account's:
   [step by step](sign-in.md#the-emergency-account). Give the passkey a name that says where it is kept, not whose it is.
 - **It does its work with the command-line client**, for an hour at a time: `torngat login --emergency`
-  ([how](sign-in.md#the-emergency-account)). Try it once before you need it. The pages of the sign-in only add passkeys. An organization
-  in use cannot get the account, so make it first.
+  ([how](sign-in.md#the-emergency-account)). Try it once before you need it. The pages of the sign-in only add passkeys.
 - An `admin` and an `auditor` can see whether it opens, its passkeys by name, and how often it was used:
   `torngat org emergency ORG`, or `GET /v1/orgs/ORG/emergency`. Look at it now and then: a use that nobody can explain is a reason to call the operator.
 - **Have a second passkey, kept in another place.** The account can have four. On the sign-in's page, use the one that you have, then
@@ -320,7 +318,8 @@ the passkey of a phone or a computer.
   `torngat org remove-emergency-passkey ORG NAME`, or `POST /v1/orgs/ORG/emergency:removePasskey`. The last one stays.
 - **When one was stolen, look at the whole list**: whoever has a passkey can add another.
 - **When you have none left, or do not know which are yours**, ask the operator for a recovery. From then on no passkey of the account signs in, and their
-  new code makes one new passkey its only one.
+  new code makes one new passkey its only one. Until it is used you cannot record another identity provider; those that you have go
+  on working.
 
 ## Keep access small
 

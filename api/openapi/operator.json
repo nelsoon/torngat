@@ -7990,7 +7990,7 @@
         "type": "object"
       },
       "OrganizationAdministrator": {
-        "description": "The answer to both: the provider and the role binding as they are now.",
+        "description": "The answer: the provider and the role binding as they are now.",
         "properties": {
           "identity_provider": {
             "$ref": "#/components/schemas/IdentityProviderView"
@@ -9653,7 +9653,7 @@
         "properties": {
           "identity_provider": {
             "$ref": "#/components/schemas/IdentityProviderSpecInput",
-            "description": "The provider to make, when the organization has none of that name. One that it has must be as this says, but for `disabled`."
+            "description": "The provider to make, when the organization has none of that name: only once its emergency account opens. One that it has must be as this says, but for `disabled`."
           },
           "identity_provider_etag": {
             "$ref": "#/components/schemas/Etag",
@@ -10656,25 +10656,6 @@
           "expire_time",
           "expires_in",
           "client"
-        ],
-        "type": "object"
-      },
-      "SetUpOrganization": {
-        "additionalProperties": false,
-        "description": "Body of `POST /v1/platform/organizations/{org}:setup`. The organization must be empty: no identity provider, no role binding on it, no project, no service account, no agreement with another organization, no emergency account. Sent again, it is answered as the first time; with other content it is refused.",
-        "properties": {
-          "identity_provider": {
-            "$ref": "#/components/schemas/IdentityProviderSpecInput",
-            "description": "The organization's first identity provider. Not disabled."
-          },
-          "user": {
-            "$ref": "#/components/schemas/Identity",
-            "description": "Who gets the role `admin` on the organization. `provider` is the name that the provider below gets."
-          }
-        },
-        "required": [
-          "user",
-          "identity_provider"
         ],
         "type": "object"
       },
@@ -30499,7 +30480,7 @@
     },
     "/v1/platform/organizations/{org}:newSetupCode": {
       "post": {
-        "operationId": "platform.organizations.newSetupCode",
+        "operationId": "platform.organizations.setup",
         "parameters": [
           {
             "description": "The organization's name.",
@@ -30741,87 +30722,6 @@
         ],
         "x-torngat-access": "admin-key",
         "x-torngat-permission": "platform.organizations.recoverEmergencyAccount",
-        "x-torngat-scope": "platform"
-      }
-    },
-    "/v1/platform/organizations/{org}:setup": {
-      "post": {
-        "operationId": "platform.organizations.setup",
-        "parameters": [
-          {
-            "description": "The organization's name.",
-            "in": "path",
-            "name": "org",
-            "required": true,
-            "schema": {
-              "$ref": "#/components/schemas/Name"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/SetUpOrganization"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/OrganizationAdministrator"
-                }
-              }
-            },
-            "description": "The answer."
-          },
-          "307": {
-            "$ref": "#/components/responses/Error307"
-          },
-          "400": {
-            "$ref": "#/components/responses/Error400"
-          },
-          "401": {
-            "$ref": "#/components/responses/Error401"
-          },
-          "403": {
-            "$ref": "#/components/responses/Error403"
-          },
-          "404": {
-            "$ref": "#/components/responses/Error404"
-          },
-          "405": {
-            "$ref": "#/components/responses/Error405"
-          },
-          "408": {
-            "$ref": "#/components/responses/Error408"
-          },
-          "409": {
-            "$ref": "#/components/responses/Error409"
-          },
-          "429": {
-            "$ref": "#/components/responses/Error429"
-          },
-          "431": {
-            "$ref": "#/components/responses/Error431"
-          },
-          "500": {
-            "$ref": "#/components/responses/Error500"
-          },
-          "503": {
-            "$ref": "#/components/responses/Error503"
-          }
-        },
-        "security": [
-          {
-            "adminKey": []
-          }
-        ],
-        "x-torngat-permission": "platform.organizations.setup",
         "x-torngat-scope": "platform"
       }
     },

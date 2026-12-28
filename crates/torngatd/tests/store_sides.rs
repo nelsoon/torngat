@@ -3558,7 +3558,7 @@ const API_OFF_LIST: &[(&str, &str, &str, &str, &str)] = &[
         "to_name",
         "Tenant",
         "iam/platform",
-        "of the operators' `:setup` and `:recover` only, which name an administrator of an organization",
+        "of the operators' `:recover` only, which names an administrator of an organization",
     ),
     (
         "crates/apiserver/src/tokens.rs",
@@ -3569,7 +3569,7 @@ const API_OFF_LIST: &[(&str, &str, &str, &str, &str)] = &[
     ),
     (
         "crates/apiserver/src/tenancy/empty.rs",
-        "what_is_in",
+        "refuse_in_use",
         "Tenant",
         "iam/platform",
         "by the function that names any scope's: only an organization is asked about",

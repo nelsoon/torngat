@@ -939,7 +939,6 @@ POST /v1/platform/freezes:lift platform.freezes.liftUnreadable
 POST /v1/platform/identityProviders/{provider}:disable platform.identityProviders.disable
 POST /v1/platform/identityProviders/{provider}:enable platform.identityProviders.enable
 POST /v1/platform/images/{image}/upload:finish platform.images.finishUpload
-POST /v1/platform/organizations/{org}:newSetupCode platform.organizations.newSetupCode
 PUT /v1/orgs/{org}/projects/{project}/images/{image}/upload/parts/{part} compute.images.uploadPart
 PUT /v1/platform/images/{image}/upload/parts/{part} platform.images.uploadPart";
     assert_eq!(found, known.lines().collect::<Vec<_>>());

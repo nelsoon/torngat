@@ -53,7 +53,7 @@ type St = crate::compute::InstanceStatus;
 
 // Every type of the crate that is read or written as JSON, but `NOT_DESCRIBED`.
 described! {
-    crate::administrator: SetUpOrganization, RecoverOrganization, OrganizationAdministrator;
+    crate::administrator: RecoverOrganization, OrganizationAdministrator;
     crate::admin: AdminKeyEntry, AdminKeyList, RemoveAdminKey;
     crate::compute: Capability, PowerState, BootDisk, ImageRef, DiskRef, InstanceSpec,
         InstancePhase, Runtime, InstanceStatus, Instance;

@@ -33,7 +33,7 @@ use torngat_iam::{
     emergency_use_path,
 };
 use torngat_pki::Holder;
-use torngat_store::{Key, Operation, ReadSet, StoreError, Transaction};
+use torngat_store::{Condition, Key, Operation, ReadSet, StoreError, Transaction};
 use uuid::Uuid;
 
 use super::bounds::ReadPlace;
@@ -525,7 +525,7 @@ pub(crate) fn removal(
     org: &Name,
     found: &Found,
     name: &str,
-) -> Result<(Vec<torngat_store::Condition>, Vec<Operation>, usize), ApiError> {
+) -> Result<(Vec<Condition>, Vec<Operation>, usize), ApiError> {
     let none = || ApiError::NotFound(format!("orgs/{org}/emergency: the passkey"));
     let account = found.account().ok_or_else(none)?;
     let (after, used) = account.removed(name, now()).map_err(|why| match why {
