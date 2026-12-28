@@ -23,7 +23,9 @@ pub enum OutsideError {
     Neither,
     #[error("an organization lets in and out people of others, not its own")]
     Itself,
-    #[error("the platform's own organization, {SYSTEM_ORGANIZATION}, has no such agreement")]
+    #[error(
+        "neither the platform nor the platform's own organization, {SYSTEM_ORGANIZATION}, has such an agreement"
+    )]
     System,
 }
 

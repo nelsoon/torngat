@@ -15,7 +15,11 @@
 //! A record that cannot be read lets nobody in or out. It is listed as that, and is replaced or
 //! deleted by its name.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use axum::extract::{Extension, Path, State};
+use tokio::time::Instant;
+use torngat_api::identity::IdentityProvider;
 use torngat_api::outside::{
     AgreementState, MAX_LET_IN, MAX_LET_OUT, OutsideAgreement, OutsideError,
     PutOutsideAgreementRequest,
@@ -23,8 +27,11 @@ use torngat_api::outside::{
 use torngat_api::tenancy::State as Life;
 use torngat_api::view::Empty;
 use torngat_api::{Etag, Name, Scope};
-use torngat_iam::{Format, Principal, StoredAgreement};
-use torngat_store::{Condition, Key, MAX_SET_KEYS, Operation, Prefix, ReadSet, Versioned};
+use torngat_iam::{Format, Frozen, Outside, Principal, Provider, StoredAgreement};
+use torngat_store::{
+    Condition, Key, MAX_SET_KEYS, Operation, Prefix, ReadSet, StoreError, Versioned,
+};
+use uuid::Uuid;
 
 use crate::answer::Show;
 use crate::auth::{Authorized, visit};
@@ -33,10 +40,13 @@ use crate::handlers::{
     DeleteQuery, ListQuery, ListResponse, MAX_PAGE, body, in_own_task, last_segment, name, now,
     page, query, store_key,
 };
+use crate::identity_providers::{no_such_provider, uid_to_name, whole_record};
 use crate::merge::Flat;
 use crate::revision::{check_etag, etag};
 use crate::role_bindings::{still_there, write_on};
-use crate::tenancy::{Body, changed, log_change, path, read_state, resolved, state_key};
+use crate::tenancy::{
+    Body, changed, log_change, path, read_state, resolved, state_key, unreadable,
+};
 use crate::{ApiError, AppState};
 
 impl From<OutsideError> for ApiError {
@@ -97,6 +107,156 @@ pub(crate) fn agreed_since(
     agreed.then_some(lets_in.revision.max(lets_out.revision))
 }
 
+/// Another organization whose people may come to the one that names some of them, in a role binding or a
+/// deny rule: as read in one view with that both agreed to it, and with those of its providers that are
+/// named.
+pub(crate) struct Agreed {
+    name: Name,
+    uid: Uuid,
+    /// That its state key is as it was read. It is put again by whoever changes one of its providers or
+    /// its half of the agreement, and by its delete. So what is written on this alone names nothing of it
+    /// that is over.
+    at: Condition,
+    /// Those that are there. `None`: the record cannot be read, or was not.
+    providers: BTreeMap<Name, Option<IdentityProvider>>,
+}
+
+/// The organizations that are named, each with the providers of it that are.
+pub(crate) type Others = BTreeMap<Name, BTreeSet<Name>>;
+
+impl Agreed {
+    pub(crate) fn uid(&self) -> Uuid {
+        self.uid
+    }
+
+    pub(crate) fn as_read(&self) -> Condition {
+        self.at.clone()
+    }
+
+    /// Whether the record of one of its named providers cannot be read.
+    pub(crate) fn has_unread(&self) -> bool {
+        self.providers.values().any(Option::is_none)
+    }
+
+    /// The uid of its provider `name`, for something new to name it, as of one of the organization's own.
+    pub(crate) fn provider(&self, name: &Name) -> Result<Uuid, ApiError> {
+        let what = format!("{name} of orgs/{}", self.name);
+        let found = self.providers.get(name);
+        let found = found.ok_or_else(|| no_such_provider(&what))?;
+        uid_to_name(&what, found.as_ref())
+    }
+
+    /// For what is said of a role binding. Whether the operator froze it is not read: a role binding
+    /// gives its role then too.
+    pub(crate) fn outside(&self) -> Outside {
+        let read = self.providers.values().flatten();
+        let providers = read.map(|p| Provider {
+            uid: p.metadata.uid,
+            disabled: p.spec.disabled,
+        });
+        Outside {
+            name: self.name.clone(),
+            uid: self.uid,
+            providers: providers.collect(),
+            frozen: Frozen::No,
+        }
+    }
+}
+
+/// Those of `others` whose people may come to `at` now, read by `by`, all of it. One that is not among them
+/// is so for any reason there can be, and nobody is told which ([`not_agreed`]). Each is one view, and a
+/// few are in one read. Of one of them no more providers are read than fit beside what was agreed, which is
+/// more than it can have: the others count as ones that cannot be read.
+pub(crate) async fn agreed_with(
+    st: &AppState,
+    at: &Name,
+    others: &Others,
+    by: Instant,
+) -> Result<BTreeMap<Name, Agreed>, ApiError> {
+    /// Its state, and what each says of the other.
+    const EACH: usize = 3;
+    const MOST: usize = MAX_SET_KEYS - EACH;
+    let mut agreed = BTreeMap::new();
+    let asked: Vec<_> = others.iter().collect();
+    let mut left = asked.as_slice();
+    while !left.is_empty() {
+        let mut keys = Vec::with_capacity(MAX_SET_KEYS);
+        let mut taken = 0;
+        for (home, providers) in left {
+            if keys.len() + EACH + providers.len().min(MOST) > MAX_SET_KEYS {
+                break;
+            }
+            keys.push(state_key(&of(home))?);
+            keys.extend(both(at, home)?);
+            for name in providers.iter().take(MOST) {
+                keys.push(store_key(
+                    "iam",
+                    &["orgs", home.as_str(), "providers", name.as_str()],
+                )?);
+            }
+            taken += 1;
+        }
+        let (these, later) = left.split_at(taken);
+        left = later;
+        let set = ReadSet::new(keys.clone(), Vec::new())?;
+        let read = match st.seam.read_set(set, by).await {
+            // As only records that this server did not write are: nobody comes by them.
+            Err(e @ StoreError::SetTooLarge(_)) => {
+                unreadable("what other organizations agreed to", e);
+                continue;
+            }
+            read => read?.keys,
+        };
+        let mut read = keys.into_iter().zip(read);
+        for (home, providers) in these {
+            let its = EACH + providers.len().min(MOST);
+            let its: Vec<_> = read.by_ref().take(its).collect();
+            let [(key, state), (_, lets_in), (_, lets_out), records @ ..] = its.as_slice() else {
+                return Err(ApiError::Internal("a read without its keys".into()));
+            };
+            let since = agreed_since((at, lets_in.as_ref()), (home, lets_out.as_ref()));
+            let (Some(state), Some(_)) = (state, since) else {
+                continue;
+            };
+            let Ok(now) = read_state(&of(home), state) else {
+                continue;
+            };
+            if now.state != Life::Active {
+                continue;
+            }
+            let records = providers.iter().zip(records).filter_map(|(name, (_, v))| {
+                let record = whole_record(&of(home), name.as_str(), &v.as_ref()?.value);
+                Some((name.clone(), record))
+            });
+            let beyond = providers.iter().skip(MOST).map(|name| (name.clone(), None));
+            let one = Agreed {
+                name: (*home).clone(),
+                uid: now.uid,
+                at: Condition::Revision {
+                    key: key.clone(),
+                    revision: state.revision,
+                },
+                providers: records.chain(beyond).collect(),
+            };
+            agreed.insert((*home).clone(), one);
+        }
+    }
+    Ok(agreed)
+}
+
+fn of(org: &Name) -> Scope {
+    Scope::Organization { org: org.clone() }
+}
+
+/// Refuses to name somebody of `home` in `at`: one answer, whether `at` said nothing, or `home`, or there is
+/// no such organization.
+pub(crate) fn not_agreed(at: &Name, home: &Name) -> ApiError {
+    ApiError::FailedPrecondition(format!(
+        "orgs/{at} and orgs/{home} have not both agreed that the people of orgs/{home} may come to \
+         orgs/{at}: each says it of the other in its outsideOrganizations"
+    ))
+}
+
 fn all_of(org: &Name) -> Result<Prefix, ApiError> {
     Prefix::new("iam", ["orgs", org.as_str(), "outside"])
         .map_err(|e| ApiError::Internal(e.to_string()))
@@ -109,7 +269,6 @@ async fn said_of(
     org: &Name,
     others: &[Name],
 ) -> Result<Vec<Option<StoredAgreement>>, ApiError> {
-    let of = |other: &Name| Scope::Organization { org: other.clone() };
     let mut said = Vec::with_capacity(others.len());
     for some in others.chunks(MAX_SET_KEYS / 2) {
         let mut keys = Vec::with_capacity(MAX_SET_KEYS);

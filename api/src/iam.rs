@@ -27,6 +27,7 @@ use uuid::Uuid;
 
 use crate::condition::{Condition, ConditionError, NewCondition};
 use crate::network::IpRange;
+use crate::outside::{OutsideError, two_customers};
 use crate::{Etag, Name};
 
 /// Longest identifier of a user or a group, in bytes.
@@ -92,8 +93,9 @@ pub enum RoleBindingError {
         "principal.provider_uid, principal.organization_uid, principal.account_uid and role_uid are set by the server"
     )]
     ServerSet,
-    #[error("principal.organization: people of another organization cannot be given a role yet")]
-    Outside,
+    /// The platform itself counts as its own organization.
+    #[error("principal.organization: {0}")]
+    Outside(#[from] OutsideError),
     #[error("role_owner is \"organization\" or \"platform\", or left out for a predefined role")]
     RoleOwner,
     #[error("a role with a role_owner is named as other objects are, without a \".\"")]
@@ -316,7 +318,8 @@ pub enum Principal {
 #[serde(deny_unknown_fields)]
 pub struct Identity {
     /// The organization they belong to, whose provider it is, when that is another than the one of the
-    /// role or the rule. Left out: its own. Refused in a request: not supported yet.
+    /// role or the rule. Left out: its own. In a request, both must have agreed that its people may come
+    /// (`outsideOrganizations`).
     ///
     /// Never the organization itself: such a record is not read.
     #[cfg_attr(feature = "schema", schemars(with = "Name"))]
@@ -523,10 +526,15 @@ impl CreateRoleBindingRequest {
     /// or account, only the server knows.
     pub fn validate_on(&self, node: &Node) -> Result<(), RoleBindingError> {
         self.validate(node.kind())?;
-        match &self.spec.principal {
-            Principal::ServiceAccount(account) => account.owner.check_on(node),
-            Principal::User(_) | Principal::Group(_) => Ok(()),
-        }
+        let who = match &self.spec.principal {
+            Principal::ServiceAccount(account) => return account.owner.check_on(node),
+            Principal::User(who) | Principal::Group(who) => who,
+        };
+        let Some(other) = &who.organization else {
+            return Ok(());
+        };
+        let own = node.org().ok_or(OutsideError::System)?;
+        Ok(two_customers(own, other)?)
     }
 
     /// What the kind of node is enough to check. Not public: it does not say whether a service
@@ -552,9 +560,6 @@ impl CreateRoleBindingRequest {
         };
         if role_uid.is_some() || principal_uid.is_some() {
             return Err(RoleBindingError::ServerSet);
-        }
-        if who.is_some_and(|who| who.organization.is_some()) {
-            return Err(RoleBindingError::Outside);
         }
         if who.is_some_and(|who| !valid_principal_id(&who.id)) {
             return Err(RoleBindingError::PrincipalId);
@@ -1207,22 +1212,46 @@ mod tests {
         );
     }
 
-    /// Until people of another organization can come, no request names one; and a client never says
-    /// that organization's uid.
+    /// A request names a person or a group of another customer, on a customer's organization or in it:
+    /// never of the platform's own organization nor in it, nor one's own people as if they were
+    /// another's. A client never says that organization's uid.
     #[test]
-    fn a_request_that_names_another_organization_is_refused() {
+    fn a_request_names_another_organization_by_its_name_alone() {
         for kind in ["user", "group"] {
-            let ask = |more: serde_json::Value| {
+            let ask_on = |org: &str, more: serde_json::Value| {
                 let mut who = json!({"kind": kind, "provider": "corp", "id": "u"});
                 let fields = who.as_object_mut().unwrap();
                 fields.extend(more.as_object().unwrap().clone());
                 let body = json!({"spec": {"role": "viewer", "principal": who}});
+                let on = [
+                    json!({"kind": "organization", "org": org}),
+                    json!({"kind": "project", "org": org, "project": "web"}),
+                ];
+                let on = on.map(|on| serde_json::from_value::<Node>(on).unwrap());
                 let read = serde_json::from_value::<CreateRoleBindingRequest>(body);
-                read.map(|r| r.validate(NodeKind::Project))
+                read.map(|r| {
+                    let said = on.map(|on| r.validate_on(&on));
+                    assert_eq!(said[0], said[1]);
+                    said[0]
+                })
             };
+            let ask = |more| ask_on("acme", more);
             let named = json!({"organization": "partner"});
             assert_eq!(ask(json!({})).unwrap(), Ok(()));
-            assert_eq!(ask(named).unwrap(), Err(RoleBindingError::Outside));
+            assert_eq!(ask(named.clone()).unwrap(), Ok(()));
+            let system = RoleBindingError::Outside(OutsideError::System);
+            assert_eq!(ask_on("system", named.clone()).unwrap(), Err(system));
+            let of_system = json!({"organization": "system"});
+            assert_eq!(ask(of_system).unwrap(), Err(system));
+            let of_acme = json!({"organization": "acme"});
+            let own = RoleBindingError::Outside(OutsideError::Itself);
+            assert_eq!(ask(of_acme).unwrap(), Err(own));
+            let who =
+                json!({"kind": kind, "organization": "partner", "provider": "corp", "id": "u"});
+            let on_platform = json!({"spec": {"role": "platform.viewer", "principal": who}});
+            let on_platform: CreateRoleBindingRequest =
+                serde_json::from_value(on_platform).unwrap();
+            assert_eq!(on_platform.validate_on(&Node::Platform {}), Err(system));
             for with_uid in [
                 json!({"organization_uid": UID}),
                 json!({"organization": "partner", "organization_uid": UID}),

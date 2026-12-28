@@ -427,14 +427,20 @@ async fn an_open_console_ends_with_what_let_it_in() {
 }
 
 /// The console of a guest at another organization ends in the same way with what their visit rests on at
-/// home, though nothing changed where it is open.
+/// home, though nothing changed where it is open; and with their role there, or by a rule about them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_open_console_of_a_guest_ends_with_the_session_at_home() {
     let there = Scope::Project {
         org: Name::new("partner").unwrap(),
         project: Name::new("web").unwrap(),
     };
-    for sign_out in [true, false] {
+    for (taken, why) in [
+        ("sign-out", SIGNED_OUT),
+        ("provider", SIGNED_OUT),
+        ("agreement", SIGNED_OUT),
+        ("role", NOT_ALLOWED),
+        ("rule", NOT_ALLOWED),
+    ] {
         let a = Served::new(SOON, LONG).await;
         let s = &a.s;
         testing::write_project(&s.e.store, "partner", "web").await;
@@ -444,21 +450,43 @@ async fn an_open_console_of_a_guest_ends_with_the_session_at_home() {
         vm["metadata"]["scope"] = json!(there);
         s.e.put("compute/orgs/partner/projects/web/instances/vm-1", vm)
             .await;
-        s.grant_guest(&there, "editor", "ann").await;
+        let who = json!({"kind": "user", "organization": "acme", "provider": "idp", "id": "ann"});
+        let role = json!({"spec": {"role": "editor", "principal": who}});
+        let roles = "/v1/orgs/partner/projects/web/roleBindings";
+        let role = s.e.done("POST", roles, role).await;
+        let role = role["metadata"]["uid"].as_str().unwrap();
         let ann = s.signed("ann").await;
         let visit = s.visits(&ann).await;
         let path = CONSOLE.replace("acme", "partner");
         let open = a.asked_of(a.at[0], &path, Some(&visit)).await;
         let mut open = open.unwrap_or_else(|s| panic!("{s}"));
         open.stays_open(SOON * 4).await;
-        if sign_out {
-            let out = request("DELETE", CURRENT, &ann, json!(null));
-            assert_eq!(s.send(out).await.0, 200);
-        } else {
-            s.change(|r| r["spec"]["disabled"] = json!(true)).await;
+        match taken {
+            "sign-out" => {
+                let out = request("DELETE", CURRENT, &ann, json!(null));
+                assert_eq!(s.send(out).await.0, 200);
+            }
+            "provider" => s.change(|r| r["spec"]["disabled"] = json!(true)).await,
+            "agreement" => {
+                let ours = "/v1/orgs/acme/outsideOrganizations/partner";
+                s.e.done("DELETE", ours, json!({})).await;
+            }
+            "role" => {
+                let role = format!("{roles}/{role}");
+                s.e.done("DELETE", &role, json!({})).await;
+            }
+            _ => {
+                let on = json!({"kind": "organization", "org": "partner"});
+                let everybody = json!([{"kind": "outside", "organization": "acme"}]);
+                let rule = json!({
+                    "node": on, "spec": {"principals": everybody, "sets": ["changes"]},
+                });
+                let new = "/v1/orgs/partner/denyRules?deny_rule_id=quiet";
+                s.e.done("POST", new, rule).await;
+            }
         }
         let end = tokio::time::timeout(Duration::from_secs(5), open.end()).await;
-        assert_eq!(end, Ok((1008, SIGNED_OUT.to_owned())), "{sign_out}");
+        assert_eq!(end, Ok((1008, why.to_owned())), "{taken}");
         a.s.end().await;
     }
 }

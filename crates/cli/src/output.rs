@@ -933,8 +933,7 @@ pub fn lifted_line(lifted: &Value, left: Option<&[Value]>) -> String {
     sanitize(line.as_bytes())
 }
 
-/// Who a role is given to, as `torngat access grant` takes it, but for one of another organization,
-/// which it does not take yet.
+/// Who a role is given to, as `torngat access grant` takes it.
 fn given_to(who: Principal) -> String {
     // No provider's name has a `:`, so one of another organization is not taken for one's own.
     let of = |who: Identity| match who.organization {

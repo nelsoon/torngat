@@ -104,10 +104,12 @@ fn account_named(s: &str) -> Option<AccountRef> {
     })
 }
 
-/// `user:PROVIDER/ID`, `group:PROVIDER/ID`, or a service account by its full name. The identifier is
-/// all that follows the first `/`: it can hold anything.
+/// `user:PROVIDER/ID`, `group:PROVIDER/ID`, or a service account by its full name. `ORG:` before the
+/// provider is another organization, whose people they are. The identifier is all that follows the first
+/// `/`: it can hold anything.
 pub(crate) fn parse_principal(s: &str) -> Result<Principal, &'static str> {
-    const FORM: &str = "user:PROVIDER/ID, group:PROVIDER/ID or orgs/ORG/serviceAccounts/ACCOUNT";
+    const FORM: &str = "user:PROVIDER/ID, group:PROVIDER/ID or orgs/ORG/serviceAccounts/ACCOUNT, \
+                        and user:ORG:PROVIDER/ID or group:ORG:PROVIDER/ID of another organization";
     if let Some(account) = account_named(s) {
         return Ok(Principal::ServiceAccount(account));
     }
@@ -116,8 +118,12 @@ pub(crate) fn parse_principal(s: &str) -> Result<Principal, &'static str> {
     if id.is_empty() {
         return Err(FORM);
     }
+    let (organization, provider) = match provider.split_once(':') {
+        Some((org, provider)) => (Some(Name::new(org).map_err(|_| FORM)?), provider),
+        None => (None, provider),
+    };
     let who = Identity {
-        organization: None,
+        organization,
         organization_uid: None,
         provider: Name::new(provider).map_err(|_| FORM)?,
         provider_uid: None,
@@ -245,7 +251,9 @@ pub(crate) enum AccessCmd {
         #[arg(long, value_parser = ["organization"])]
         role_owner: Option<String>,
         /// user:PROVIDER/ID or group:PROVIDER/ID, with the identifier exactly as the identity
-        /// provider gives it: never an e-mail address or a display name for a user. A service account of
+        /// provider gives it: never an e-mail address or a display name for a user. Of another
+        /// organization, once both agreed that its people may come: user:ORG:PROVIDER/ID or
+        /// group:ORG:PROVIDER/ID, with the name of its provider. A service account of
         /// the organization: orgs/ORG/serviceAccounts/ACCOUNT, as `torngat access list` shows it
         #[arg(value_parser = parse_principal)]
         principal: Principal,
@@ -413,6 +421,14 @@ async fn ask_of_group(
     who: &Identity,
     confirmed: Option<&Name>,
 ) -> Result<(), String> {
+    if let Some(home) = &who.organization {
+        eprintln!(
+            "note: who is in this group is for {home} to say, not for you: whoever runs its identity \
+             provider {} can put anyone in it",
+            who.provider
+        );
+        return Ok(());
+    }
     let org = path.split('/').nth(3).unwrap_or_default();
     if !names_groups_by_name(c, org, &who.provider).await? {
         return Ok(());
@@ -666,7 +682,18 @@ mod tests {
             json!(ops),
             json!({"kind": "group", "provider": "corp", "id": "/ops"})
         );
+        // Of another organization, as `torngat access list` shows it too.
+        for kind in ["user", "group"] {
+            let theirs = parse_principal(&format!("{kind}:partner:corp/a:b/c")).unwrap();
+            let want =
+                json!({"kind": kind, "organization": "partner", "provider": "corp", "id": "a:b/c"});
+            assert_eq!(json!(theirs), want);
+        }
         for bad in [
+            "user::corp/a",
+            "user:partner:/a",
+            "user:a:b:corp/a",
+            "user:partner:corp",
             "ann",
             "corp/ann",
             "user:ann",

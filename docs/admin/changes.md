@@ -180,7 +180,12 @@ What else changes:
 - An `admin` says whose people may come into their organization, and to which others its own may go: `torngat outside set`,
   `/v1/orgs/{org}/outsideOrganizations`. See [people of other organizations](../user/other-organizations.md).
 - Once both say so, a person of one can go to the other with the session they have: `torngat visit ORG`,
-  `POST /v1/orgs/{org}/visits`. **They may do nothing there yet**: a role cannot name them before a later version.
+  `POST /v1/orgs/{org}/visits`.
+- They may do there what a role allows that names them: `torngat access grant editor user:ORG:PROVIDER/ID`, in the API
+  `organization` in the principal of a role binding. It gives them what it gives the organization's own people, `admin` too, but
+  that they are never the last `admin`. A deny rule can name them too, or everybody who comes from an organization
+  (`outside:ORG`). A client that reads principals must look at `organization`: without it, somebody of another organization looks
+  like one of its own.
 - `GET /v1/orgs/{org}/whoami` says `"guest": true` to such a person, with their own organization in `organization`. For
   everybody else the answer is as before.
 - A freeze of an organization also stops what its people change in others.

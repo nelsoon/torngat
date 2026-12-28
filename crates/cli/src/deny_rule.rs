@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use torngat_api::Name;
 use torngat_api::deny::{
     CreateDenyRuleRequest, DenyPrincipal, MAX_DENY_RULES_PER_ORGANIZATION, NewDenyRuleSpec,
-    PermissionSet,
+    OutsideOrganization, PermissionSet,
 };
 use torngat_api::iam::{Node, Principal};
 
@@ -62,7 +62,14 @@ fn collection(org: &Name) -> String {
 
 fn parse_who(s: &str) -> Result<DenyPrincipal, &'static str> {
     const FORM: &str = "all, users, service_accounts, user:PROVIDER/ID, group:PROVIDER/ID or \
-                        orgs/ORG/serviceAccounts/ACCOUNT";
+                        orgs/ORG/serviceAccounts/ACCOUNT, and outside:ORG, user:ORG:PROVIDER/ID or \
+                        group:ORG:PROVIDER/ID of another organization";
+    if let Some(org) = s.strip_prefix("outside:") {
+        return Ok(DenyPrincipal::Outside(OutsideOrganization {
+            organization: Name::new(org).map_err(|_| FORM)?,
+            organization_uid: None,
+        }));
+    }
     Ok(match s {
         "all" => DenyPrincipal::All {},
         "users" => DenyPrincipal::Users {},
@@ -94,7 +101,9 @@ pub(crate) enum DenyRuleCmd {
         #[arg(long)]
         whole_org: bool,
         /// Who it is about: all, users, service_accounts, user:PROVIDER/ID, group:PROVIDER/ID or
-        /// orgs/ORG/serviceAccounts/ACCOUNT. Several (at most 4): the option again
+        /// orgs/ORG/serviceAccounts/ACCOUNT. Of another organization, once both agreed that its people
+        /// may come: outside:ORG for everybody who comes from it, user:ORG:PROVIDER/ID or
+        /// group:ORG:PROVIDER/ID. Several (at most 4): the option again
         #[arg(long = "for", value_name = "WHO", value_parser = parse_who, required = true)]
         principals: Vec<DenyPrincipal>,
         /// Whom of them it lets through, written the same way. Several (at most 4): the option again
@@ -175,7 +184,8 @@ fn warnings(org: &Name, rules: &[Value]) -> Vec<String> {
 /// made: what cannot be read is said, and fails nothing.
 async fn warn_of_names(c: &Client, org: &Name, except: &[DenyPrincipal]) {
     let groups = except.iter().filter_map(|p| match p {
-        DenyPrincipal::Group(who) => Some(&who.provider),
+        // Of another organization's provider that is not for this one to read.
+        DenyPrincipal::Group(who) if who.organization.is_none() => Some(&who.provider),
         _ => None,
     });
     for provider in groups.collect::<BTreeSet<_>>() {
@@ -262,7 +272,17 @@ mod tests {
             json!(parse_who("orgs/acme/serviceAccounts/app").unwrap()),
             json!({"kind": "service_account", "owner": owner, "account": "app"})
         );
+        assert_eq!(
+            json!(parse_who("outside:partner").unwrap()),
+            json!({"kind": "outside", "organization": "partner"})
+        );
+        let theirs =
+            json!({"kind": "group", "organization": "partner", "provider": "corp", "id": "ops"});
+        assert_eq!(json!(parse_who("group:partner:corp/ops").unwrap()), theirs);
         for bad in [
+            "outside",
+            "outside:",
+            "outside:partner/x",
             "",
             "All",
             "all:",

@@ -505,7 +505,7 @@ async fn a_provider_that_a_deny_rule_names_is_not_deleted() {
 }
 
 /// A rule about a user or a group of another organization's provider is not about the organization's own
-/// of that name. No request makes one yet: it is stored here as a later release would.
+/// of that name. It is stored here as a request for one stores it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_rule_about_another_organization_s_provider_does_not_keep_one_of_that_name() {
     let e = Env::new().await;

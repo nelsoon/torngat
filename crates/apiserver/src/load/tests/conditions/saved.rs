@@ -23,7 +23,7 @@ fn compared(text: &str) -> Option<(&str, &str)> {
 
 /// Judges the formulas [`compared`] reads, by the tags that are sent, and takes them to be saved; any
 /// other is judged by [`said`]. `fails WHY` cannot be saved, for that reason and at its third character.
-fn knows_tags(request: &Value) -> Option<Value> {
+pub(in crate::load::tests) fn knows_tags(request: &Value) -> Option<Value> {
     let check = |text: &str| {
         if let Some(why) = text.strip_prefix("fails ") {
             return Some(json!({"failed": why, "at": 2}));

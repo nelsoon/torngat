@@ -6,8 +6,7 @@ machines, for example. Each says its half, and neither can say both:
 - the organization that they come **to** lets them in;
 - their **own** organization lets them out.
 
-**The people who come can do nothing yet.** Both organizations can say their half, and then the people of one can go to the
-other. To give them a role there comes in a later version.
+Then the people of the one can go to the other, where they may do what a role allows that they are given there.
 
 ```sh
 # At acme, whose machines the people of partner are to run:
@@ -33,6 +32,55 @@ torngat outside delete acme/partner
   too. `set` does not: while you are frozen you cannot end one direction alone, nor agree again.
 
 An organization can let in the people of 32 others, and let its own out to 1,024.
+
+## Give them a role
+
+Once both have agreed, an `admin` of the organization that they come to gives them roles, as to its own people
+([who may do what](access.md)). The name of their organization and a `:` go before the provider, which is the one that they
+sign in with **there**:
+
+```sh
+torngat access grant editor user:partner:corp/00u1ab2cd --project acme/web
+torngat access grant viewer group:partner:corp/9a1c7f40-ops --org acme
+torngat access list --project acme/web
+torngat access revoke 5b1d7c34-2f0a-4c0e-9c59-7a4a0b8d2e61 --project acme/web
+```
+
+- Ask the other organization for the provider's name and the identifier: you cannot look them up, and a person is never named by
+  an e-mail address. A provider that is not there is refused. **An identifier that nobody has is not**: check what you were given.
+- `FAILED_PRECONDITION`, `have not both agreed`, is one answer for every reason, as `waiting` is.
+- **Give a role on one project, not on the organization, and `editor` or less.** A role gives a person of another
+  organization all that it gives your own. An `admin` of your organization can let in others, change your identity providers and take
+  away the roles of your people, all but the last `admin`. Give it only to who is meant to run your organization.
+- **What they made stays when they go**: service accounts and their keys, roles they gave, identity providers, deny rules. After you end
+  an agreement with an organization whose people had `admin`, look through these.
+- **A role for a group is for whoever the other organization puts in it.** Who runs its identity provider can put anyone there.
+- They never count as your last `admin`: you always need one of your own.
+- COUNTS in `access list` says `no` once their people may not come any more (`outside_not_allowed`), or the provider there is disabled
+  or gone. The role stays, and counts again when they may come again or the provider is enabled: take it back if you do not want that.
+  A provider that is gone does not come back, also when one is made again under its name: give the role again.
+- To hold all of them at once, make a [deny rule](access.md#deny-rules-what-nobody-may-do-whatever-their-roles) for `outside:partner`.
+  Rules for `all` and `users` hold them too.
+
+```sh
+torngat deny-rule create acme/partner-reads-prod --project acme/prod --for outside:partner --changes
+```
+
+The API takes them in the same places as your own people, with `organization` beside the provider. The body of
+`POST /v1/orgs/acme/projects/web/roleBindings`:
+
+```json
+{"spec": {"role": "editor", "principal": {"kind": "user", "organization": "partner", "provider": "corp", "id": "00u1ab2cd"}}}
+```
+
+The rule above is `POST /v1/orgs/acme/denyRules?deny_rule_id=partner-reads-prod`:
+
+```json
+{
+  "node": {"kind": "project", "org": "acme", "project": "prod"},
+  "spec": {"principals": [{"kind": "outside", "organization": "partner"}], "sets": ["changes"]}
+}
+```
 
 ## Go to another organization
 
@@ -62,7 +110,7 @@ torngat --session acme logout                # leaves acme, and not your own org
 - **It is about people, and later about service accounts too**: a later version lets you trust service accounts of the other
   organization, one by one. The agreement is the same.
 - **An agreement gives nobody anything.** What somebody may do in your organization is what a role that you give them there
-  allows, once that can be done.
+  allows.
 - **Letting your people out lets them go only where you say**: to that organization, and to no other.
 - **You cannot keep them in, nor see who is there.** They are out when their own organization puts them out: when they sign
   out there, or it changes its identity provider. While the platform's operator has frozen their organization, they read and

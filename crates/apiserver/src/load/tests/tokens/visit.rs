@@ -1,5 +1,7 @@
 //! Visits: a person of `acme` with a session at `partner`, which both agreed to (`crate::auth::visit`).
 
+mod roles;
+
 use torngat_api::session::{ORGANIZATION_SESSIONS_FULL, SESSION_ENDED};
 use torngat_iam::SessionCount;
 use torngat_pki::{SessionToken, VisitToken};
