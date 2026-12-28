@@ -302,7 +302,11 @@ impl Sent {
         let (stored, revision) = match self.cookie.as_ref().filter(|_| !self.alone) {
             Some(beside) => {
                 let at = (&self.org, &key, token.id());
-                let admits = beside.admits(state, at, stored, revision).await?;
+                let home = match sent {
+                    SentToken::Own(_) => None,
+                    SentToken::Visit(visit) => Some(&visit.home),
+                };
+                let admits = beside.admits(state, at, home, stored, revision).await?;
                 let Some(admitted) = admits else {
                     return Ok(None);
                 };

@@ -62,8 +62,9 @@ impl Emergency {
 
     /// The token of a program that signed in.
     async fn program(&self) -> String {
-        let (status, _, v) = self.redeem(&self.given().await).await;
+        let (status, head, v) = self.redeem(&self.given().await).await;
         assert_eq!(status, 201, "{v}");
+        assert!(!head.contains_key(REGISTRATION), "it is no browser's");
         v["token"].as_str().unwrap().to_owned()
     }
 }

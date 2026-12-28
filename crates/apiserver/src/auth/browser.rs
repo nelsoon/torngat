@@ -1,7 +1,7 @@
 //! A session of the web interface that its browser binds to a key of its own ("Device Bound Session
 //! Credentials", a W3C draft that Chrome has; #558), so that a copy of its cookie is worth nothing elsewhere.
-//! For the people of an organization at their own: neither a visit nor the emergency account's session has
-//! an offer yet.
+//! A person's at their own organization, a visit, which is another session and gets another key, and the
+//! emergency account's.
 //!
 //! - The answer to a sign-in has an offer ([`registration`]). A browser that knows how answers it by itself,
 //!   seconds later, with a new key ([`register`]), and gets a pass: a second cookie, good for
@@ -26,14 +26,15 @@ use torngat_api::Name;
 use torngat_api::session::BrowserSession;
 use torngat_iam::StoredSession;
 use torngat_pki::SessionId;
-use torngat_store::{Condition, Key, Operation, StoreError, Transaction};
+use torngat_store::{Condition, Key, Operation, ReadSet, StoreError, Transaction, Versioned};
 use zeroize::Zeroizing;
 
-use super::exchange::{TRIES, encoded, organization};
-use super::session::{Current, NotIn, Open, Sent, still_vouched};
+use super::exchange::{TRIES, as_it_was, encoded, organization};
+use super::session::{Current, NotIn, Open, Sent, is_web, still_vouched};
 use super::*;
 use crate::answer::{Answer, Answered, Show};
 use crate::handlers::{in_own_task, now};
+use crate::outside::{agreed_since, both};
 use crate::shape::Form;
 use crate::web::{Cookies, WebInterface, pass_cookie, secret_header};
 
@@ -60,15 +61,18 @@ pub(super) fn registration(org: &Name, offer: &Offer) -> Result<HeaderValue, Api
     ))
 }
 
-/// The session `made` just now, whose id is `id`, with an offer for its browser.
+/// The session `made` just now, whose id is `id`: of a browser with an offer for it, and any other as it is.
 pub(super) fn offered(
-    made: &StoredSession,
+    made: StoredSession,
     id: &SessionId,
-) -> Result<(StoredSession, Offer), ApiError> {
+) -> Result<(StoredSession, Option<Offer>), ApiError> {
+    if !is_web(&made) {
+        return Ok((made, None));
+    }
     let offer = Offer::make().map_err(|_| ApiError::Internal("no offer was made".into()))?;
     let offered = made.offered(id, &offer.sha256(), now() + OFFER_LIFETIME);
     let offered = offered.map_err(|e| ApiError::Internal(e.to_string()))?;
-    Ok((offered, offer))
+    Ok((offered, Some(offer)))
 }
 
 /// What a request had beside its session's cookie, and when it came.
@@ -116,11 +120,12 @@ impl Beside {
     ///
     /// A pass that is none, or of another session of this browser, is passed over until the session is
     /// bound. Then who has none is refused, and nobody pays for it: they have the session's own cookie. By
-    /// no clock: only a request that was let in already goes on without one.
+    /// no clock: only a request that was let in already goes on without one. `home`: that of a visit.
     pub(super) async fn admits(
         &self,
         state: &AppState,
         (org, key, id): (&Name, &Key, &SessionId),
+        home: Option<&Name>,
         stored: StoredSession,
         revision: Option<u64>,
     ) -> Result<Option<(StoredSession, Option<u64>)>, ApiError> {
@@ -148,7 +153,9 @@ impl Beside {
         let (Some(bound), Some(read)) = (bound, revision) else {
             return Err(ApiError::Internal("a session cannot be bound".into()));
         };
-        let Some(written) = replace(state, key, read, &bound).await? else {
+        let Some(written) =
+            replace(state, (key, read), &bound, home.map(|home| (org, home))).await?
+        else {
             return Ok(None);
         };
         tracing::info!(session = id.id(), %org, "a session now needs its browser");
@@ -158,29 +165,57 @@ impl Beside {
 
 /// Writes `session` over the one read at `key` with the `revision`: its new one. `None`: it changed since,
 /// or is gone, and nothing is written.
+///
+/// A visit is one at the first and from the second organization of `visit`. It is told by the revision of its
+/// record whether it was made before they agreed again ([`agreed_since`]), and this gives it a newer one: so
+/// it is written only while it stands by what they say, or the write would bring back one that is over.
 pub(crate) async fn replace(
     state: &AppState,
-    key: &Key,
-    revision: u64,
+    (key, revision): (&Key, u64),
     session: &StoredSession,
+    visit: Option<(&Name, &Name)>,
 ) -> Result<Option<u64>, ApiError> {
     let (key, value) = (key.clone(), encoded(session)?);
-    let as_read = Condition::Revision {
-        key: key.clone(),
-        revision,
-    };
-    let txn = Transaction::new(vec![as_read], vec![Operation::Put { key, value }]);
+    let mut as_read = vec![as_it_was(key.clone(), Some(revision))];
+    if let Some(visit) = visit {
+        as_read.extend(still_agreed(state, visit, revision).await?);
+    }
+    let txn = Transaction::new(as_read, vec![Operation::Put { key, value }]);
     match state.seam.transact(txn).await {
         Ok(revision) => Ok(Some(revision)),
         Err(StoreError::ConditionFailed { .. }) => Ok(None),
-        Err(e) => {
-            static LAST: Mutex<Option<Instant>> = Mutex::new(None);
-            if due(&LAST) {
-                tracing::error!(error = %e, "a session's binding was not written");
-            }
-            Err(ApiError::SignInUnchecked)
-        }
+        Err(e) => Err(unwritten(&e)),
     }
+}
+
+/// That what the two organizations of a visit say of each other is as it is now. Refused when the visit, of
+/// the `revision`, is over by it.
+async fn still_agreed(
+    state: &AppState,
+    (at, home): (&Name, &Name),
+    revision: u64,
+) -> Result<[Condition; 2], ApiError> {
+    let keys = both(at, home)?;
+    let set = ReadSet::new(keys.to_vec(), Vec::new())?;
+    let read = state.seam.read_set(set, state.loads.by()).await;
+    let mut values = read.map_err(|e| unwritten(&e))?.keys.into_iter();
+    let (lets_in, lets_out) = (values.next().flatten(), values.next().flatten());
+    match agreed_since((at, lets_in.as_ref()), (home, lets_out.as_ref())) {
+        Some(since) if since < revision => {}
+        _ => return Err(ApiError::SessionEnded),
+    }
+    let [says_in, says_out] = keys;
+    let was = |key, v: Option<Versioned>| as_it_was(key, v.map(|v| v.revision));
+    Ok([was(says_in, lets_in), was(says_out, lets_out)])
+}
+
+/// Logged at most once every few seconds.
+fn unwritten(why: &StoreError) -> ApiError {
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    if due(&LAST) {
+        tracing::error!(error = %why, "a session's binding was not written");
+    }
+    ApiError::SignInUnchecked
 }
 
 /// One of a browser's two requests, of a session that its cookie proved.
@@ -331,9 +366,12 @@ impl Asked {
             let (Some(registered), Some(revision)) = (registered, *revision) else {
                 return Err(ApiError::Internal("a session cannot be registered".into()));
             };
-            let written = replace(&self.state, key, revision, &registered).await?;
-            if written.is_some() {
-                return self.pass(&secret);
+            let visit = caller.visitor().map(|visit| (&visit.at, &visit.home));
+            match replace(&self.state, (key, revision), &registered, visit).await {
+                Ok(Some(_)) => return self.pass(&secret),
+                Ok(None) => {}
+                Err(e) if is_over(&e) => return over(),
+                Err(e) => return Err(e),
             }
             match self.again().await? {
                 Some(now) => caller = now,

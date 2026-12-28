@@ -222,7 +222,8 @@ Good to know:
   is none either, and the log says why, with the line. The command line and other programs are served all the same.
 - Put nothing else on the API's name, and no page that a customer writes anywhere under your domain.
 - **A session in Chrome can be tied to its browser**, with nothing to set up: a copied cookie is then refused elsewhere. Chrome makes at most six
-  signatures in about nine minutes for all the sites under one domain together, and a session needs one about every ten minutes. If other
+  signatures in about nine minutes for all the sites under one domain together, and each session in use needs one about every ten minutes: a
+  person who works in three organizations at once has three. If other
   applications under your domain use the same function ("Device Bound Session Credentials"), people can be asked to wait for some
   minutes, and such an application can make them sign in again: use a domain of its own for the platform.
 - **Cookies that other sites set for your whole domain** (`Domain=example.com`) go to these names too. If the head of a

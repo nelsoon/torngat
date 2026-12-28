@@ -9,6 +9,7 @@ const sibling = 'https://blog.example.com'
 const current = `${api}/v1/orgs/acme/sessions/current`
 const session = '__Host-torngat-session-acme'
 const pass = '__Host-torngat-pass-acme'
+const passThere = '__Host-torngat-pass-partner'
 
 const press = (page: Page, name: string) => page.getByRole('button', { name, exact: true }).click()
 
@@ -16,12 +17,15 @@ async function cookie(context: BrowserContext, name: string) {
   return (await context.cookies(api)).find((one) => one.name === name)
 }
 
-/** What a page of the console is answered about its own session. */
-function asks(page: Page) {
-  return page.evaluate(async (current) => {
-    const told = await fetch(current, { credentials: 'include' })
-    return { status: told.status, bound: told.ok ? (await told.json()).browser_bound : undefined }
-  }, current)
+/** What a page of the console is answered about its own session at `org`. */
+function asks(page: Page, org = 'acme') {
+  return page.evaluate(
+    async (current) => {
+      const told = await fetch(current, { credentials: 'include' })
+      return { status: told.status, bound: told.ok ? (await told.json()).browser_bound : undefined }
+    },
+    current.replace('/acme/', `/${org}/`),
+  )
 }
 
 /** What this Chrome says that it did with the session, in order. */
@@ -53,15 +57,20 @@ async function signIn(page: Page, events: string[]) {
   await press(page, 'Go to idp.test')
   await expect(page).toHaveURL(`${consolePage}/orgs/acme`)
   await expect(page.getByText('ann, of corp')).toBeVisible()
+  await given(page, pass, events, before)
+}
+
+/** Waits until the browser has the pass `name`, by what it says that it did since `before`. */
+async function given(page: Page, name: string, events: string[], before: number) {
   for (let tried = 0; tried < 50; tried++) {
-    if (await cookie(page.context(), pass)) return
+    if (await cookie(page.context(), name)) return
     await page.waitForTimeout(200)
   }
   const since = events.slice(before).join(' ')
   throw new Error(
     since
-      ? `this Chrome answered the offer of the sign-in, and did not take our answer: ${since}`
-      : 'this Chrome never answered the offer of the sign-in: its features changed, or it does not read our offer',
+      ? `this Chrome answered the offer of the session, and did not take our answer: ${since}`
+      : 'this Chrome never answered the offer of the session: its features changed, or it does not read our offer',
   )
 }
 
@@ -140,4 +149,39 @@ test('a site of the same domain cannot end the session by an offer for our route
   await context.clearCookies({ name: pass })
   expect(await asks(page), events.join(' ')).toEqual({ status: 200, bound: true })
   expect(await cookie(context, pass)).toBeDefined()
+})
+
+test('a visit is bound beside the session at home, each by its own key', async ({
+  page,
+  browser,
+}) => {
+  test.setTimeout(90_000)
+  const context = page.context()
+  const events = await said(page)
+  await signIn(page, events)
+  const before = events.length
+  const made = await page.evaluate(async (visits) => {
+    const body = JSON.stringify({ organization: 'partner' })
+    const headers = { 'content-type': 'application/json' }
+    const told = await fetch(visits, { method: 'POST', credentials: 'include', headers, body })
+    return told.status
+  }, `${api}/v1/orgs/acme/visits`)
+  expect(made).toBe(201)
+  await given(page, passThere, events, before)
+  const isBound = async () => {
+    for (const org of ['partner', 'acme']) {
+      expect(await asks(page, org), events.join(' ')).toEqual({ status: 200, bound: true })
+    }
+  }
+  await isBound()
+
+  const thief = await browser.newContext()
+  await thief.addCookies([(await cookie(context, '__Host-torngat-session-partner'))!])
+  const theirs = await thief.newPage()
+  await theirs.goto(consolePage)
+  expect((await asks(theirs, 'partner')).status).toBe(503)
+  await thief.close()
+
+  for (const name of [pass, passThere]) await context.clearCookies({ name })
+  await isBound()
 })

@@ -914,13 +914,7 @@ impl Exchange {
             NewSessionError::Ended => ApiError::TokenRefused(Refusal::TokenExpired),
             e => ApiError::Internal(e.to_string()),
         })?;
-        let (session, offer) = match web {
-            true => {
-                let (session, offer) = browser::offered(&session, token.id())?;
-                (session, Some(offer))
-            }
-            false => (session, None),
-        };
+        let (session, offer) = browser::offered(session, token.id())?;
         let new = (&token, &session);
         let room = stored.room(&found, count, own, new, now).await?;
         let Some(room) = room else { return Ok(None) };
@@ -996,10 +990,7 @@ impl Exchange {
         let (person, source) = (by.name(), self.source);
         tracing::info!(%person, session = id, %client, ?source, "signed in: a session was made");
         let org = SignedInNow::of(&self.caller)?.org;
-        let mut told = told_once(by, org, (id, token.encode()), session)?;
-        let offer = offer.map(|offer| browser::registration(org, &offer));
-        told.offer = offer.transpose()?;
-        Ok(told)
+        told_once(by, org, (id, token.encode()), session, offer)
     }
 
     /// The answer to a renewal, whose caller has the session's text.
@@ -1052,22 +1043,25 @@ pub(super) fn encoded(session: &StoredSession) -> Result<Vec<u8>, ApiError> {
     value.ok_or_else(|| ApiError::Internal("a session is too long".into()))
 }
 
-/// The answer that gives `by` their new session `id` at `org`, whose `text` is in no other.
+/// The answer that gives `by` their new session `id` at `org`, whose `text` is in no other, as is the
+/// `offer` to its browser.
 pub(super) fn told_once(
     by: Principal,
     org: &Name,
     (id, mut text): (&str, Zeroizing<String>),
     session: &StoredSession,
+    offer: Option<Offer>,
 ) -> Result<NewSession, ApiError> {
     let mut told = told(by, org, id, session);
     let cookie = is_web(session)
         .then(|| session_cookie(org, &text, told.session.expires_in))
         .transpose()?;
     told.token = cookie.is_none().then(|| std::mem::take(&mut *text));
+    let offer = offer.map(|offer| browser::registration(org, &offer));
     Ok(NewSession {
         told,
         cookie,
-        offer: None,
+        offer: offer.transpose()?,
     })
 }
 

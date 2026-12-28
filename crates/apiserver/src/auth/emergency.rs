@@ -37,7 +37,7 @@ use torngat_store::{Condition, Key, Operation, ReadSet, StoreError, Transaction}
 use uuid::Uuid;
 
 use super::bounds::ReadPlace;
-use super::exchange::{self, NewSession, TRIES, as_it_was, organization, told_once};
+use super::exchange::{self, NewSession, TRIES, as_it_was, encoded, organization, told_once};
 use super::*;
 use crate::answer::Show;
 use crate::crud::{Params, invalid, retry_wait};
@@ -438,8 +438,8 @@ impl Stranger {
         let named = Name::new(client).map_err(|e| ApiError::Internal(e.to_string()))?;
         let made = StoredSession::make_emergency(org, owner, after.uid(), code, named, at);
         let (token, session) = made.map_err(|e| ApiError::Internal(e.to_string()))?;
-        let value = session.encode()?;
-        let value = value.ok_or_else(|| ApiError::Internal("a session is too long".into()))?;
+        let (session, offer) = browser::offered(session, token.id())?;
+        let value = encoded(&session)?;
         let mut writes = recording(org, &after, &used)?;
         let key = session_key(org)?;
         writes.push(Operation::Put { key, value });
@@ -449,7 +449,7 @@ impl Stranger {
             "the emergency account of an organization signed in");
         let person = session.person().ok_or(ApiError::Unauthenticated)?;
         let told = (token.id().id(), token.encode());
-        told_once(Principal::User(person), org, told, &session)
+        told_once(Principal::User(person), org, told, &session, offer)
     }
 
     /// Writes `writes` over what was `found`, in an organization that is as `needs` says, if at all. The

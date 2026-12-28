@@ -1,0 +1,233 @@
+//! The binding of the sessions that are not of a person at home: a guest's, a visit, and the emergency
+//! account's.
+
+use super::super::emergency::{Emergency, SESSION_KEY};
+use super::super::visit::{LETS_IN_KEY, LETS_OUT_KEY, VISITS, WHO};
+use super::*;
+
+const REFRESH_THERE: &str = "/v1/orgs/partner/sessions/current:refresh";
+
+fn both(made: &Made, pass: &str) -> String {
+    format!("{}; {pass}", made.cookie)
+}
+
+/// Asserts that a request is told that its session ended.
+fn ended(told: &Answered) {
+    let said = (told.0.as_u16(), reason(&told.2));
+    assert_eq!(said, (401, &json!(SESSION_ENDED)));
+}
+
+/// The session `record`, bound long enough ago that its cookie alone is told that it ended.
+fn bound_before(record: &[u8]) -> Value {
+    let mut record: Value = serde_json::from_slice(record).unwrap();
+    assert!(record["bound_key"]["bound_time"].is_string());
+    record["bound_key"]["bound_time"] = json!(time_of(now().unix_timestamp() - 2 * MINUTE));
+    record
+}
+
+impl SignedIn {
+    /// `acme` and `partner`, which agreed, with a web interface.
+    async fn agreed_with_web() -> Self {
+        let mut s = Self::agreed().await;
+        s.opens_to_browsers().await;
+        s
+    }
+
+    /// The answer to somebody with the cookies `home` who asks for a visit.
+    async fn goes_with(&self, home: &str) -> Answered {
+        let to = json!({"organization": "partner"});
+        self.send(from(Some(APP), cooked("POST", VISITS, home, to)))
+            .await
+    }
+
+    /// A visit that its browser may bind.
+    async fn visit_offered(&self, home: &str) -> Made {
+        let told = self.goes_with(home).await;
+        assert_eq!(told.0, 201, "{}", told.2);
+        assert_eq!(told.2["session"]["browser_bound"], false);
+        made_at("partner", &told)
+    }
+
+    async fn there(&self, cookie: &str) -> Answered {
+        self.send(get(WHO, cookie)).await
+    }
+
+    /// The key of the visit in `made`, and its record.
+    async fn visit_record(&self, made: &Made) -> (String, torngat_store::Versioned) {
+        let visit = torngat_pki::VisitToken::parse(text_of(&made.cookie)).unwrap();
+        let partner = Name::new("partner").unwrap();
+        let (keyspace, path) = torngat_iam::visit_path(&partner, &visit.home, visit.session.id());
+        let key = format!("{keyspace}/{}", path.join("/"));
+        let record = self.e.raw(&key).await;
+        (key, record)
+    }
+
+    /// Ends the agreement in the half at `key` and has it there again: by hand, so that nothing removes the
+    /// visits from before.
+    async fn agrees_anew(&self, key: &str) {
+        let was = self.e.raw(key).await.value;
+        self.e.delete(key).await;
+        self.e.put_raw(key, was).await;
+    }
+}
+
+/// A visit is a session of its own: another cookie, another key and another pass than those of the session
+/// at home, and neither opens the other. A copy of the cookie of one that is bound at home makes none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_visit_is_bound_to_a_key_of_its_own() {
+    let s = SignedIn::agreed_with_web().await;
+    let (home, home_both) = s.bound(&Browser::new()).await;
+    assert_eq!(s.goes_with(&home).await.0, 503, "without a pass");
+    let made = s.visit_offered(&home_both).await;
+    assert_eq!(s.there(&made.cookie).await.0, 200, "it has no pass yet");
+
+    let browser = Browser::new();
+    let pass = pass_at("partner", &s.registers(&made, &browser).await);
+    assert_eq!(s.there(&both(&made, &pass)).await.0, 200);
+    assert_eq!(s.there(&made.cookie).await.0, 503);
+    let of_home = home_both.split_once("; ").unwrap().1;
+    let borrowed = of_home.replace("pass-acme", "pass-partner");
+    assert_ne!(of_home, borrowed);
+    assert_eq!(s.there(&both(&made, &borrowed)).await.0, 503);
+    let (key, record) = s.visit_record(&made).await;
+    let record = bound_before(&record.value);
+    let its = record["bound_key"]["key"].clone();
+    assert_eq!(its, torngat_pki::hex(&browser.key()));
+    assert_ne!(its, s.binding(&home).await["key"]);
+    s.e.put(&key, record).await;
+    ended(&s.there(&made.cookie).await);
+
+    let asked = s.send(asks(REFRESH_THERE, &made.cookie, None)).await;
+    assert_eq!(asked.0, 403);
+    let shown = browser.answers(&challenge_at("partner", &asked));
+    let told = s
+        .send(asks(REFRESH_THERE, &made.cookie, Some(&shown)))
+        .await;
+    let next = both(&made, &pass_at("partner", &told));
+    assert_eq!(s.there(&next).await.0, 200);
+    // It ends with the session at home, for its browser too.
+    let out = cooked("DELETE", CURRENT, &home, json!({}));
+    assert_eq!(s.send(out).await.0, 200);
+    ended(&s.there(&next).await);
+    let told = s.send(asks(REFRESH_THERE, &made.cookie, None)).await;
+    over_at("partner", &told);
+    s.end().await;
+}
+
+/// The revision of its record says that a visit was made after the two agreed, and each of the two writes of
+/// a binding gives it a newer one: neither brings back a visit from before they agreed again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_binding_brings_back_a_visit_from_before_an_agreement() {
+    let s = SignedIn::agreed_with_web().await;
+    let home = s.cookie("ann").await;
+    for key in [LETS_OUT_KEY, LETS_IN_KEY] {
+        let browser = Browser::new();
+        let offered = s.visit_offered(&home).await;
+        let registered = s.visit_offered(&home).await;
+        let pass = pass_at("partner", &s.registers(&registered, &browser).await);
+        let with_a_pass = both(&registered, &pass);
+        s.agrees_anew(key).await;
+        let mut before = Vec::new();
+        for made in [&offered, &registered] {
+            before.push((made, s.visit_record(made).await.1.revision));
+        }
+        over_at("partner", &s.registers(&offered, &browser).await);
+        for cookie in [&with_a_pass, &registered.cookie, &offered.cookie] {
+            ended(&s.there(cookie).await);
+        }
+        for (made, before) in before {
+            let now = s.visit_record(made).await.1.revision;
+            assert_eq!(now, before, "{key}: it was written");
+        }
+        // One that is made now is good, and is bound.
+        let made = s.visit_offered(&home).await;
+        let pass = pass_at("partner", &s.registers(&made, &browser).await);
+        assert_eq!(s.there(&both(&made, &pass)).await.0, 200, "{key}");
+    }
+    s.end().await;
+}
+
+/// The agreement ends between the read of it and each of the two writes, and is there again before the next
+/// look: nothing is written, and the visit is over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_agreement_that_ends_while_a_visit_is_bound_wins() {
+    for (is_registered, key) in [
+        (false, LETS_OUT_KEY),
+        (false, LETS_IN_KEY),
+        (true, LETS_OUT_KEY),
+        (true, LETS_IN_KEY),
+    ] {
+        let mut s = SignedIn::agreed_with_web().await;
+        let home = s.cookie("ann").await;
+        let made = s.visit_offered(&home).await;
+        let browser = Browser::new();
+        // A registration reads the agreement for its decision first.
+        let (req, reads) = match is_registered {
+            true => {
+                let pass = pass_at("partner", &s.registers(&made, &browser).await);
+                (get(WHO, &both(&made, &pass)), 0)
+            }
+            false => {
+                let shown = browser.registers(&made.challenge, &made.offer);
+                (asks(&made.register, &made.cookie, Some(&shown)), 1)
+            }
+        };
+        let before = s.visit_record(&made).await.1.revision;
+        let held = s.held_after_reading_of(LETS_IN_KEY);
+        s.app = web_app(&s.e.st, &s.keys);
+        held.go.add_permits(reads);
+        let meanwhile = async {
+            held.until_entered(reads + 1).await;
+            s.agrees_anew(key).await;
+            held.go.add_permits(50);
+        };
+        let (told, ()) = tokio::join!(s.send(req), meanwhile);
+        match is_registered {
+            true => ended(&told),
+            false => over_at("partner", &told),
+        }
+        let now = s.visit_record(&made).await.1.revision;
+        assert_eq!(now, before, "{key} {is_registered}: it was written");
+        ended(&s.there(&made.cookie).await);
+        s.end().await;
+    }
+}
+
+/// The emergency account's is bound by the answer to its passkey, and its cookie alone opens the
+/// organization no more. Its next sign-in is another session with another key, and a recovery ends it for its
+/// browser too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_emergency_account_s_session_is_bound_too() {
+    let m = Emergency::new().await;
+    let (s, browser) = (&m.s, Browser::new());
+    let signs_in = async || {
+        let told = m.sign_in().await;
+        assert_eq!(told.0, 201, "{}", told.2);
+        assert_eq!(told.2["session"]["browser_bound"], false);
+        made_at("acme", &told)
+    };
+    let made = signs_in().await;
+    let pass = pass_of(&s.registers(&made, &browser).await);
+    let first = both(&made, &pass);
+    assert_eq!(s.who(&first).await, 200);
+    assert_eq!(s.who(&made.cookie).await, 503);
+    let record = s.e.raw(SESSION_KEY).await.value;
+    s.e.put(SESSION_KEY, bound_before(&record)).await;
+    ended(&s.send(get(WHOAMI, &made.cookie)).await);
+    let creates = |cookie: &str| cooked("POST", NEW_NETWORK, cookie, network());
+    ended(&s.send(creates(&made.cookie)).await);
+    assert_eq!(s.send(creates(&first)).await.0, 200);
+
+    let second = signs_in().await;
+    assert_eq!(s.who(&first).await, 401);
+    over(&s.send(asks(REFRESH, &made.cookie, None)).await);
+    over(&s.registers(&made, &browser).await);
+    assert_eq!(s.who(&second.cookie).await, 200, "it has no key yet");
+    let pass = pass_of(&s.registers(&second, &browser).await);
+    let second_both = both(&second, &pass);
+    assert_eq!(s.who(&second_both).await, 200);
+    m.recover(Vec::new()).await;
+    ended(&s.send(get(WHOAMI, &second_both)).await);
+    over(&s.send(asks(REFRESH, &second.cookie, None)).await);
+    m.s.end().await;
+}

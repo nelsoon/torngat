@@ -138,7 +138,11 @@ as_emergency provider update acme/corp --client-id torngat --client-id torngat-w
 as_emergency provider web-secret set acme/corp --secret-file "$tmp/provider/secret" >/dev/null
 sleep 2 # The customers' program keeps the list of providers for a second.
 WITH_SECRET=1 browse real/sso.spec.ts
-# The session of a person in Chrome, which binds it to a key.
+# The session of a person in Chrome, which binds it to a key, and of the same person at another organization that
+# lets the people of theirs in (docs/user/other-organizations.md).
+"$torngat" org create partner >/dev/null
+"$torngat" outside set acme/partner --lets-out >/dev/null
+"$torngat" outside set partner/acme --lets-in >/dev/null
 (cd web && corepack pnpm exec playwright test --config real/chrome/playwright.config.ts)
 # Its work in the organization, on the customers' API: what the lab's scripts do in `system`.
 as_emergency project create acme/web >/dev/null
