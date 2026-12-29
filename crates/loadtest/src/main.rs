@@ -150,8 +150,8 @@ enum ApiOp {
         #[arg(long, default_value_t = 65536)]
         memory_mib: u64,
     },
-    /// Change the spec (vcpus 1 <-> 2) of `count` instances spread over the project: a new
-    /// generation each, to time how fast it reaches its node.
+    /// Change the spec (user data set or cleared) of `count` instances spread over the project: a
+    /// new generation each, to time how fast it reaches its node.
     Touch {
         #[arg(long)]
         count: usize,
@@ -875,15 +875,15 @@ async fn api_op(
             let stride = (all.len() / count.max(1)).max(1);
             let picked: Vec<serde_json::Value> =
                 all.into_iter().step_by(stride).take(count).collect();
-            each(picked, concurrency, move |mut i| {
+            each(picked, concurrency, move |i| {
                 let api = api.clone();
                 let path = format!(
                     "{base}/instances/{}",
                     i["metadata"]["name"].as_str().unwrap_or_default()
                 );
-                let vcpus = if i["spec"]["vcpus"] == 1 { 2 } else { 1 };
-                i["spec"]["vcpus"] = vcpus.into();
-                let body = serde_json::json!({"spec": i["spec"]})
+                // Of an instance that runs too: its size changes only while it is stopped.
+                let touched = i["spec"]["user_data"].is_null().then_some("touched");
+                let body = serde_json::json!({"spec": {"user_data": touched}})
                     .to_string()
                     .into_bytes();
                 async move {

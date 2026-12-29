@@ -795,6 +795,8 @@ torngat instance delete vm-1 --project acme/web
 - `instance start` and `instance stop` print the [operation](#operations) that they began; `--wait` waits until it is done. A start
   that cannot be is an operation that failed: the command that waits for it says why and exits with 1. A stop takes the
   place of a start that is not done.
+- `vcpus` and `memory_mib` change only while the instance is stopped: `instance stop vm-1 --wait`, then `torngat api PATCH` with
+  the new size, then `instance start` (see [Changing the size of an instance](../user/README.md#changing-the-size-of-an-instance)).
 - `volume resize` sends the one field it changes and reads nothing first: what
   someone else changes at the same moment stays, and of the same field the last change holds.
 - `console` prints the end of the serial console log. Control characters are shown as `^X`, so that a guest cannot
@@ -895,10 +897,11 @@ storage pool. `placement` shows it, for every project and the platform, or for t
   is not on this one: it is in the list without `--node` only. If the node is removed while the list is being read, the
   list ends early.
 - `-o json` prints for each object its `kind`, `organization`, `project`, `name`, `uid`, `generation`, `cell` and
-  `phase`; for an instance or an image `node` and `node_uid`; for an instance `runtime` and
-  `parked` (stopped, and holding none of its node's memory); for a volume `pool`,
+  `phase`; for an instance or an image `node` and `node_uid`; for an instance `runtime`, `vcpus`,
+  `memory_mib` and `parked` (stopped, and holding none of its node's memory); for a volume `pool`,
   `granted_bytes`, `formatted`, `open` (its node has it open) and `attached_to`; for a volume or an image `size_bytes`.
-  What a customer wrote is not there but for the names: no user data, SSH keys, labels, descriptions or image URLs.
+  What a customer wrote is not there but for the names and an instance's size: no user data, SSH keys, labels, descriptions
+  or image URLs.
 - Only the platform's administrator reads it (`platform.admin`), not its viewer.
 - The API: `GET /v1/platform/placement/instances`, `.../volumes` and `.../images`, with `org`, `project` (with its `org`),
   `name`, `uid`, `node`, `pool` (volumes only), `page_size` and `page_token` in the query. A page can hold fewer than

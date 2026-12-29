@@ -26,7 +26,8 @@ pub(crate) enum InstanceCmd {
     /// Start an instance; its answer is an operation, which says why if it cannot be started now
     Start(OneArgs),
     /// Stop an instance; its answer is an operation, which is done once it is stopped. It takes the
-    /// place of a start that is not done
+    /// place of a start that is not done. The size (`vcpus`, `memory_mib`) changes only while it is
+    /// stopped: with `torngat api PATCH`
     Stop(OneArgs),
     /// Print the end of the serial console log
     Console {

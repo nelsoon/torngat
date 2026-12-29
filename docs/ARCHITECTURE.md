@@ -1469,7 +1469,10 @@ pass, which leave their room alone (it is counted beside the view), and an answe
 a grant in flight, unsettles the view as a placement does. A start that found its room taken by another of the same
 pass waits for the next: the other may not have landed. One that was asked before the instance was parked kept its memory
 all along and is granted without asking. Only a start that a person asks can fail so: an instance that is wanted
-running holds its memory, whatever its guest, its node or a freeze does.
+running holds its memory, whatever its guest, its node or a freeze does. Its size (`vcpus`, `memory_mib`) changes only
+on the same proof, or on no node, and with no start asked (`Instance::may_resize`): the API checks it on the record that
+its write is conditioned on, and the controller program checks it again of the customers' caller, so what is counted for
+a machine is what it was started with.
 
 After a new lead (a restart, a change of leader) its liveness table is empty: placing at once
 would put everything on the first nodes back. So the loop places nothing until every `active`

@@ -712,6 +712,56 @@ async fn a_start_is_asked_and_never_granted() {
     store.shutdown().await.unwrap();
 }
 
+/// Q845: this caller changes the size of an instance only while nothing of it can run: its node said that
+/// it is stopped, at its present generation, and no start is asked; or it is on no node. Not in the write
+/// of a stop either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_size_is_written_only_of_an_instance_at_rest() {
+    let dir = TempDir::new().unwrap();
+    let store = open(dir.path()).await;
+    let seam = Seam::serving(store.clone(), None).of_caller(Caller::Tenant);
+    let [kind, ..] = kinds();
+    let key = kind.key("a");
+    let at = |phase: &str, observed: u64| json!({"node": "n1", "phase": phase, "observed_generation": observed});
+    let mut asked = at("stopped", 2);
+    asked["start_asked"] = json!(true);
+    let (on, off) = ("running", "stopped");
+    for ((was, status), now, may) in [
+        ((off, at("stopped", 2)), off, true),
+        ((on, json!({})), on, true),
+        ((on, at("running", 2)), on, false),
+        ((on, at("stopped", 2)), on, false),
+        ((on, at("running", 2)), off, false),
+        ((off, at("running", 2)), off, false),
+        ((off, at("stopped", 1)), off, false),
+        ((off, asked), off, false),
+    ] {
+        for (field, value) in [("vcpus", 2), ("memory_mib", 128)] {
+            let uid = Uuid::now_v7();
+            let record = |power: &str, generation: u64| {
+                let record = kind.with_status(uid, &json!({"generation": generation}), &status);
+                let mut record: Value = serde_json::from_slice(&record).unwrap();
+                record["spec"]["power_state"] = json!(power);
+                record
+            };
+            let put = record(was, 2).to_string().into_bytes();
+            let put = store.put(key.clone(), put, Precondition::None).await;
+            let mut new = record(now, 3);
+            new["spec"][field] = json!(value);
+            let on = Precondition::Revision(put.unwrap());
+            let new = new.to_string().into_bytes();
+            let answer = seam.put(key.clone(), new, on).await;
+            assert_eq!(
+                answer.is_ok(),
+                may,
+                "{was} {status} {now} {field}: {answer:?}"
+            );
+            assert_eq!(refused(answer), !may);
+        }
+    }
+    store.shutdown().await.unwrap();
+}
+
 /// The operation a volume names is that of its delete, recorded in the same transaction: with the mark,
 /// or later where a marked one has none. It is never another, nor taken away.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
