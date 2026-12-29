@@ -145,7 +145,12 @@ impl Counts {
             Self::Volume { gib, .. } => [gib, 0, 0],
             _ => [0; 3],
         };
-        was.is_none_or(|was| size(self).iter().zip(size(was)).any(|(now, was)| *now > was))
+        was.is_none_or(|was| {
+            size(self)
+                .iter()
+                .zip(size(was))
+                .any(|(now, was)| *now > was)
+        })
     }
 }
 
