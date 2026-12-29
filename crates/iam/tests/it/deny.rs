@@ -10,7 +10,7 @@ use torngat_api::iam::{
 use torngat_api::identity::Groups;
 use torngat_iam::{
     Account, By, Catalogue, ConditionBound, DenyRuleDamage, DenyRuleRecord, Format, FormulaOf,
-    Give, Gives, MAX_DENY_RULE_RECORD_LEN, Misread, Outcome, Owner, Permission, Provider,
+    Give, Gives, MAX_DENY_RULE_RECORD_LEN, Misread, Outcome, Owner, Permission, Provider, Reach,
     StoredDenyRule, Undecided, User, Who, decide, first_lacking, formulas_asked, may_give,
     room_for, unusable_rules,
 };
@@ -986,14 +986,20 @@ fn each_formula_is_asked_of_where_it_is_first_stored() {
     let mut with_c = BTreeMap::from(always.clone());
     with_c.insert("rule on another".to_owned(), FormulaOf::Rules);
     let always = BTreeMap::from(always);
-    let of = |r: &str| Gives::Role(role(r), None);
+    let of = |r: &str| Gives::Role(role(r), None, Reach::Others);
     for (gives, want) in [
         (None, &always),
         (Some(of("viewer")), &always),
         (Some(of("no-such-role")), &always),
         (Some(of("editor")), &with_c),
-        (Some(Gives::Permissions([READ].into())), &always),
-        (Some(Gives::Permissions([READ, WRITE].into())), &with_c),
+        (
+            Some(Gives::Permissions([READ].into(), Reach::Others)),
+            &always,
+        ),
+        (
+            Some(Gives::Permissions([READ, WRITE].into(), Reach::Others)),
+            &with_c,
+        ),
     ] {
         let got: BTreeMap<_, _> = asked(gives.as_ref());
         assert_eq!(&got, want, "{gives:?}");

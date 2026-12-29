@@ -127,6 +127,8 @@ them all that it gives your own.
 
 - **You can only give a role of which you hold everything yourself, in that place.** The answer names what you lack, and the
   roles that would do.
+- **What you hold only for a time, you give to others and not to yourself**: [what that means](#approve-deny-or-end-it). What you hold under a
+  condition of another kind, you give to nobody.
 - **You can only make a role of what you hold yourself on the organization**, and add to one only what you hold there. What
   you hold on a project alone does not count.
 - **The last `admin` of the organization cannot be taken away**: give `admin` to someone else first. With only one, `grant`
@@ -392,16 +394,23 @@ torngat access request revoke 0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b --org acme
   answers their own request. One approval is enough. An approver needs no role.
 - When a group may ask, look whether the person is still in it before you approve: somebody who left it after they asked can still be
   approved.
-- **An hour of `admin` is `admin`.** The person can give no role to anybody while they have theirs for a time, but some of what an `admin`
-  can do stays when the hour is over, and can let them in again:
-  - a **trust** of a service account: an account of another organization then acts as it, with no end;
-  - a **key** of a service account, for 366 days at most;
-  - an **identity provider** that they add or change: whoever controls it can later sign in as anybody of it, a permanent `admin` or an
-    approver included;
-  - a **deny rule** that they remove, which held them or somebody else.
+- **An hour of `admin` is `admin`.** Approve it as you would give `admin`, or make an eligibility for a role that can do less.
+- **Who has a role for a time can give it to others, and those keep it** when the time is over: a role, an eligibility, or a new role of your
+  own. They cannot give it to themselves. Refused is what names them or a group that they are in, also as an approver, and a permission added
+  to a role of your own that is there: they make a new role and give that to others. When their sign-in does not say which groups they are in, they
+  cannot name any group of their identity provider: they name users, or sign in again so that it says them.
+- Some of what an `admin` does for an hour stays, and can let them in again:
+  - a **service account** that they give a role: with a **key** of it, for 366 days at most, or a **trust**, with no end, by which an account of
+    another organization acts as it. The same with a service account that has a role already;
+  - an **identity provider** that they add, change or enable again: whoever controls it can later sign in as anybody of it, a permanent `admin`
+    or an approver included;
+  - a **deny rule** that they remove, which held them or somebody else;
+  - a **tag** that they change, so that a condition on a role of theirs becomes true;
+  - an agreement with **another organization** that they make again: the roles that its people had come back;
+  - **somebody else** to whom they gave a role, who can give them one.
 
-  Approve it as you would give `admin`, or make an eligibility for a role that can do less. Afterwards look at the organization's role
-  bindings, eligibilities, service account keys and trusts, identity providers and deny rules.
+  Afterwards look at the organization's role bindings, eligibilities, own roles, service accounts with their keys and trusts, identity
+  providers, tags, other organizations and deny rules.
 - A person with an account at two of your identity providers is two people here: nobody can tell that they approve their own request.
   Choose approvers of the provider that who asks signs in with.
 - You can give less than was asked: a shorter time with `--for`, one project of the organization with `--project`. Never more.

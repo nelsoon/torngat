@@ -99,21 +99,11 @@ impl Evaluator for As {
         &self,
         facts: &Facts,
         who: &Who,
-        role: &torngat_api::iam::RoleName,
-        owner: Option<torngat_api::iam::RoleOwner>,
+        permission: Permission,
+        gives: &torngat_iam::Gives,
         scope: torngat_iam::Scope<'_>,
     ) -> Result<torngat_iam::Give, Undecided> {
-        self.1.may_give(facts, who, role, owner, scope)
-    }
-
-    fn first_lacking(
-        &self,
-        facts: &Facts,
-        who: &Who,
-        permissions: &BTreeSet<Permission>,
-        scope: torngat_iam::Scope<'_>,
-    ) -> Result<Option<Permission>, Undecided> {
-        self.1.first_lacking(facts, who, permissions, scope)
+        self.1.may_give(facts, who, permission, gives, scope)
     }
 
     fn decide_for_giving(

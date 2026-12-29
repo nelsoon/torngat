@@ -56,8 +56,8 @@ use torngat_api::tenancy::{State, StateKey};
 use torngat_iam::{
     Account, ActingFor, Answer, BindingRecord, By, Catalogue, CustomOwner, DenyRuleRecord, Facts,
     Format, FormulaOf, Give, Gives as Given, NodeFacts, Outcome, Outside, Owner, Permission,
-    Provider, StoredBinding, StoredDenyRule, StoredRole, Tags, Undecided, User, Who, decide,
-    decode_roles, formulas_asked, may_give,
+    Provider, Reach, StoredBinding, StoredDenyRule, StoredRole, Tags, Undecided, User, Who, decide,
+    decode_roles, formulas_asked, may_give, may_give_this,
 };
 
 use crate::model::means;
@@ -147,12 +147,30 @@ enum When {
     NoTag,
     /// Its formula has no answer.
     Open,
+    /// Of a grant that an approval made, whose end is its condition: before the end, after it, and without
+    /// an answer.
+    Approved,
+    Ended,
+    ApprovedOpen,
 }
 
 impl When {
     /// Whether a rule with it refuses.
     fn refuses(self) -> bool {
         matches!(self, Self::Always | Self::True | Self::NoTag)
+    }
+
+    /// What a grant with it is to who gives what they hold by it: as one with this, or as none.
+    fn to_give(self) -> Option<Self> {
+        match self {
+            Self::Always | Self::Approved => Some(Self::Always),
+            Self::ApprovedOpen => Some(Self::Open),
+            Self::True | Self::False | Self::NoTag | Self::Open | Self::Ended => None,
+        }
+    }
+
+    fn is_an_approval_s(self) -> bool {
+        matches!(self, Self::Approved | Self::Ended | Self::ApprovedOpen)
     }
 }
 
@@ -683,9 +701,9 @@ impl Case {
         };
         let answer = |when, of: String, tag: String| {
             let answer = match when {
-                When::Always | When::Open => return None,
-                When::True => Answer::True,
-                When::False => Answer::False,
+                When::Always | When::Open | When::ApprovedOpen => return None,
+                When::True | When::Approved => Answer::True,
+                When::False | When::Ended => Answer::False,
                 When::NoTag => Answer::NoTag([name(&tag)].into()),
             };
             Some((condition(&of).formula, answer))
@@ -823,8 +841,11 @@ impl Grant {
             },
             create_time: OffsetDateTime::UNIX_EPOCH,
             created_by: "laptop".to_owned(),
-            origin: Origin::Direct,
-            request: None,
+            origin: match self.when.is_an_approval_s() {
+                true => Origin::Approval,
+                false => Origin::Direct,
+            },
+            request: self.when.is_an_approval_s().then(|| uid(id)),
             condition: (self.when != When::Always).then(|| condition(&format!("grant {id}"))),
         });
         match self.gives {
@@ -1977,8 +1998,9 @@ fn ask_giving(
     });
     for mut case in cases {
         let facts = case.facts();
-        // What is held under a condition is as if it was not there.
-        case.grants.retain(|g| g.when == When::Always);
+        // What is held under a condition is as if it was not there, unless an approval gave it.
+        let to_give = |g: &Grant| g.when.to_give().map(|w| when(g, w));
+        case.grants = case.grants.iter().filter_map(to_give).collect();
         for caller in callers {
             case.caller = *caller;
             let who = caller.who();
@@ -1998,7 +2020,7 @@ fn ask_giving(
                 let got = may_give(&catalogue, &facts, &who, &role(called), scope(&node));
                 // No role of the other side is given, not by the key either.
                 // The answers to what is asked for it are all that it needs, for who may make one.
-                let given = Given::Role(role(called), None);
+                let given = Given::Role(role(called), None, Reach::Others);
                 let make = Permission::IamRoleBindingsCreate;
                 let on = scope(&node);
                 let asked = formulas_asked(&catalogue, &facts, &who, make, Some(&given), on);
@@ -2036,6 +2058,99 @@ fn a_role_is_given_by_who_holds_all_of_it() {
         ask_giving(asked, ONE.callers, one, &mut compared);
     }
     compared.end(157_339, 6_531);
+}
+
+/// Every two grants to `ann`, of approvals and others, before the end and after it.
+fn approved(asked: Place) -> impl Iterator<Item = Case> {
+    let of = Size {
+        gives: &[
+            Gives::Predefined("viewer"),
+            Gives::Predefined("editor"),
+            Gives::Predefined("auditor"),
+            Gives::Predefined("admin"),
+        ],
+        to: &[To::User(10, "ann")],
+        ..TWO
+    };
+    let mut grants = of.grants(above(asked));
+    grants.retain(|g| !g.before);
+    const EACH: [When; 5] = [
+        When::Always,
+        When::True,
+        When::Approved,
+        When::Ended,
+        When::ApprovedOpen,
+    ];
+    let sets = twos(&grants).collect::<Vec<_>>().into_iter();
+    sets.flat_map(move |two| {
+        let each = |a| EACH.map(|b| Case::new(asked, vec![when(&two[0], a), when(&two[1], b)]));
+        EACH.map(each).concat()
+    })
+}
+
+/// I10: what an approval gave somebody they give too, until its end, and what another condition gave them
+/// they do not.
+#[test]
+fn a_role_is_given_by_who_holds_it_by_an_approval() {
+    let mut compared = Compared::default();
+    for asked in [Acme, Web] {
+        ask_giving(asked, TWO.callers, approved(asked), &mut compared);
+    }
+    compared.end(56_000, 5_756);
+}
+
+/// What can come back to who gives it, they give only when they would hold all of it, and could give it,
+/// without any approval.
+#[test]
+fn what_an_approval_gave_does_not_come_back() {
+    let make = Permission::IamRoleBindingsCreate;
+    let mut compared = Compared::default();
+    for asked in [Acme, Web] {
+        let catalogue = catalogue(asked, &[WRITES[0]]);
+        let node = asked.node();
+        let ann = Caller::Ann(Acme, true);
+        let who = ann.who();
+        let gives = |called, reach| Given::Role(role(called), None, reach);
+        for mut case in approved(asked) {
+            let facts = case.facts();
+            case.caller = ann;
+            let stored = case.grants.clone();
+            for called in PREDEFINED {
+                let ask = |reach| {
+                    let gives = gives(called, reach);
+                    may_give_this(&catalogue, &facts, &who, make, &gives, scope(&node))
+                };
+                let plain = may_give(&catalogue, &facts, &who, &role(called), scope(&node));
+                case.grants = (stored.iter().copied())
+                    .filter(|g| g.when == When::Always)
+                    .collect();
+                let mut holds = |p: &Permission| {
+                    case.permission = *p;
+                    !means(called, p.name(), node.kind()) || case.expected()
+                };
+                let holds_all = Permission::ALL.iter().all(&mut holds);
+                case.grants = (stored.iter().copied())
+                    .filter(|g| !g.when.is_an_approval_s())
+                    .collect();
+                case.permission = make;
+                let keeps = holds_all && case.expected();
+                let mut agrees = ask(Reach::Others) == plain;
+                for reach in [Reach::PerhapsGiver, Reach::Giver, Reach::StoredRole] {
+                    agrees &= match (&plain, ask(reach)) {
+                        (Ok(Give::Yes), Ok(Give::Yes)) => keeps,
+                        (Ok(Give::Yes), Ok(Give::OnlyForATime(_, of))) => !keeps && of == reach,
+                        (Ok(Give::Yes), _) => false,
+                        (plain, got) => *plain == got,
+                    };
+                }
+                let allowed = keeps && plain == Ok(Give::Yes);
+                compared.one(case.size(), agrees, allowed, || {
+                    format!("{stored:#?}\nto give {called} on {asked:?}: {allowed}\nto others: {plain:?}")
+                });
+            }
+        }
+    }
+    compared.end(28_000, 1_679);
 }
 
 /// The same of what is held by two grants together, as `editor` and `auditor`: each has what the other

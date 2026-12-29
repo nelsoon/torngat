@@ -16,12 +16,12 @@ use torngat_api::access::{
     AccessError, CreateEligibilityRequest, Eligibility, EligibilityMeta, EligibilityStatus,
     MAX_ELIGIBILITIES_PER_ORGANIZATION, Member,
 };
-use torngat_api::iam::{Node, NotApplied, Origin, RoleBindingStatus};
+use torngat_api::iam::{NotApplied, Origin, Principal as Grantee, RoleBindingStatus};
 use torngat_api::tenancy::StateKey;
 use torngat_api::view::Empty;
 use torngat_api::{Name, Scope};
 use torngat_iam::{
-    BindingRecord, EligibilityRecord, Format, Gives, NodeFacts, Permission, Principal,
+    BindingRecord, EligibilityRecord, Format, Gives, NodeFacts, Permission, Principal, Reach,
     StoredBinding, Who,
 };
 use torngat_store::{Condition, Key, Operation, Prefix, Versioned};
@@ -295,20 +295,24 @@ async fn create_in(
     asked: CreateEligibilityRequest,
 ) -> Result<Show<Eligibility>, ApiError> {
     let project = project_of(&asked.node)?;
-    let gives = Gives::Role(asked.spec.role.clone(), asked.spec.role_owner);
+    // Who may ask, and who may give it to those.
+    let named = std::iter::once(&asked.spec.principal).chain(&asked.spec.approvers);
+    let named: Vec<_> = named.cloned().map(Grantee::from).collect();
+    let reach = Reach::of(by, org, &named);
+    let gives = Gives::Role(asked.spec.role.clone(), asked.spec.role_owner, reach);
     match &project {
-        None => authorized.giving(gives).await?,
+        None => authorized.giving(gives.clone()).await?,
         Some(of) => {
             let now = state_now(st, of).await?;
             resolved(of, now.map(|(state, _)| state))?;
             let create = Permission::IamEligibilitiesCreate;
-            authorized.giving_in(create, of, gives).await?;
+            authorized.giving_in(create, of, gives.clone()).await?;
         }
     }
     // It lets others give the role there, so whoever may give none there, by a deny rule for one, makes
     // none of these either.
     let give = Permission::IamRoleBindingsCreate;
-    authorized.also_now(give, &asked.node).await?;
+    authorized.giving_in(give, place, gives).await?;
     let uid = Uuid::now_v7();
     let id = uid.to_string();
     let (key, what) = (eligibility_key(org, &id)?, eligibility_path(org, &id));

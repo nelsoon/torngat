@@ -26,7 +26,8 @@ pub(crate) enum RequestCmd {
         on: On,
     },
     /// Give the role that was asked for, until its time is over: for the approvers that the eligibility
-    /// names, and never for who asked. `--for` and `--project` give less
+    /// names, and never for who asked. `--for` and `--project` give less.
+    /// Who gets `admin` can give roles to others meanwhile, and those keep them
     Approve {
         /// The ID that `torngat access request list` shows
         #[arg(value_parser = clap::builder::NonEmptyStringValueParser::new())]

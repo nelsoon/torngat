@@ -115,6 +115,23 @@ fn same_as(id: Option<&str>) -> String {
         .unwrap_or_default()
 }
 
+/// What who has something only for a time may do with it.
+fn only_to_others(reach: torngat_iam::Reach) -> &'static str {
+    use torngat_iam::Reach;
+    match reach {
+        Reach::StoredRole => {
+            "you add no permission to a role that is there. Make a new role, and give that to others"
+        }
+        Reach::PerhapsGiver => {
+            "you give it to others, not to yourself, and your sign-in does not say whether you are in a \
+             group that you name. Sign in again, so that it says your groups, or name users"
+        }
+        Reach::Giver | Reach::Others => {
+            "you give it to others, not to yourself or a group that you are in, and are no approver of it"
+        }
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ApiError {
     #[error("{0}")]
@@ -412,6 +429,17 @@ pub enum ApiError {
         resource: String,
         roles: Box<WouldDo>,
     },
+    /// The caller has this permission there only for a time, by an approval, and what they give can come back
+    /// to them.
+    #[error(
+        "you have {permission} on {resource} only for a time, by an access request: {}",
+        only_to_others(*.reach)
+    )]
+    HeldForATime {
+        permission: torngat_iam::Permission,
+        resource: String,
+        reach: torngat_iam::Reach,
+    },
     /// The same role is given to the same user, group or account there already: by the role binding
     /// `id`, which only a caller who may list them there is told.
     #[error("{what} already exists{}", same_as(.id.as_deref()))]
@@ -601,6 +629,7 @@ kinds! {
     NotNamed: FORBIDDEN PermissionDenied false,
     RoleNotHeld: FORBIDDEN PermissionDenied false,
     PermissionNotHeld: FORBIDDEN PermissionDenied false,
+    HeldForATime: FORBIDDEN PermissionDenied false,
     AlreadyGiven: CONFLICT AlreadyExists false,
     KeyRecorded: CONFLICT AlreadyExists false,
     WouldLockOut: CONFLICT WouldLockOut false,
@@ -1247,6 +1276,14 @@ mod tests {
                 r#"{"error":{"code":403,"details":[{"@type":"api.torngat/PermissionDenied","decided_by":[],"permission":"compute.instances.get","resource":"orgs/acme","roles":["viewer"]}],"message":"a role is made only of what its maker holds: compute.instances.get is not granted on orgs/acme","status":"PERMISSION_DENIED"}}"#,
             ),
             (
+                ApiError::HeldForATime {
+                    permission: torngat_iam::Permission::IamRoleBindingsCreate,
+                    resource: s("orgs/acme"),
+                    reach: torngat_iam::Reach::StoredRole,
+                },
+                r#"{"error":{"code":403,"message":"you have iam.roleBindings.create on orgs/acme only for a time, by an access request: you add no permission to a role that is there. Make a new role, and give that to others","status":"PERMISSION_DENIED"}}"#,
+            ),
+            (
                 ApiError::AlreadyGiven {
                     what: s("x"),
                     id: Some(s("b1")),
@@ -1429,7 +1466,7 @@ mod tests {
                 "NotCleared",
             ]
         );
-        assert_eq!(ApiError::kinds().len(), 70);
+        assert_eq!(ApiError::kinds().len(), 65);
     }
 
     /// What an open console waits for: a store that does not answer, in each form that a check of a

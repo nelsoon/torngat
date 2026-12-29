@@ -30,7 +30,8 @@ use torngat_api::view::Empty;
 use torngat_api::{Name, Scope};
 use torngat_iam::{
     AccountRecord, BindingRecord, Catalogue, ConditionBound, Format, Formula, Gives, NodeFacts,
-    Permission, Principal, Provider, StoredBinding, is_last_administrator, room_for, standing,
+    Permission, Principal, Provider, Reach, StoredBinding, is_last_administrator, room_for,
+    standing,
 };
 use torngat_store::{
     Condition, Key, MAX_SET_KEYS, Operation, Prefix, ReadSet, Rows, StoreError, Versioned,
@@ -1113,10 +1114,12 @@ async fn create_in(
     on: &NodeRead,
     CreateRoleBindingRequest { mut spec }: CreateRoleBindingRequest,
 ) -> Result<Show<RoleBinding>, ApiError> {
-    let gives = Gives::Role(spec.role.clone(), spec.role_owner);
-    authorized.giving(gives.clone()).await?;
-    let org = on.of.org();
+    let root = node(&on.of);
+    let org = root.org();
     let org = org.ok_or_else(|| ApiError::Internal("not of the platform".into()))?;
+    let reach = Reach::of(by, org, [&spec.principal]);
+    let gives = Gives::Role(spec.role.clone(), spec.role_owner, reach);
+    authorized.giving(gives.clone()).await?;
     let asked = Checked::of(st, org, spec.condition.take()).await?;
     let uid = Uuid::now_v7();
     let key = binding_key(&on.of, &uid.to_string())?;

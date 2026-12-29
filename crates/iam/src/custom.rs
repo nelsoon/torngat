@@ -282,7 +282,7 @@ mod tests {
     use torngat_api::tenancy::{State, StateKey};
 
     use super::*;
-    use crate::decide::first_lacking_implied;
+    use crate::decide::{Counts, lacking_by};
     use crate::{
         BindingRecord, Catalogue, Class, Facts, Give, NodeFacts, Outcome, Owner, Provider,
         StoredBinding, User, Who, decide, may_give_role,
@@ -369,7 +369,15 @@ mod tests {
         let narrow = Catalogue::default().with(stored()).unwrap();
         for (implies, lacking) in [(TEST_IMPLIES, Some(PART)), (IMPLIES, None)] {
             let split = [SPLIT].into();
-            let got = first_lacking_implied(&narrow, &facts, &who, &split, ACME, implies);
+            let got = lacking_by(
+                &narrow,
+                &facts,
+                &who,
+                &split,
+                ACME,
+                implies,
+                Counts::TO_GIVE,
+            );
             assert_eq!(got, Ok(lacking));
         }
         let mut other = stored().remove(0);

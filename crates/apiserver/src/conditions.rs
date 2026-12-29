@@ -25,8 +25,8 @@ use torngat_api::iam::{Node, RoleName, RoleOwner};
 use torngat_formula_client::message::{Failed, Truth};
 use torngat_formula_client::{CallError, Evaluated, MAX_CONDITIONS, Reason};
 use torngat_iam::{
-    Answer, Evaluator, Facts, Formula, FormulaOf, Give, Gives, Outcome, Permission, Scope, Tags,
-    Undecided, Who,
+    Answer, Evaluator, Facts, Formula, FormulaOf, Give, Gives, Outcome, Permission, Reach, Scope,
+    Tags, Undecided, Who,
 };
 use uuid::Uuid;
 
@@ -113,13 +113,7 @@ impl Decision {
         // The administrator's key holds everything, and gives any role there is; no custom role is read
         // for it: whether this one is there is what the write is made on.
         let gives = gives.filter(|_| allowed && *who != Who::Key);
-        let gives = gives.map(|gives| match gives {
-            Gives::Role(role, owner) => evaluator.may_give(facts, who, role, *owner, scope),
-            Gives::Permissions(given) => {
-                let lacks = evaluator.first_lacking(facts, who, given, scope)?;
-                Ok(lacks.map_or(Give::Yes, |lacks| Give::NotHeld(Some(lacks))))
-            }
-        });
+        let gives = gives.map(|gives| evaluator.may_give(facts, who, permission, gives, scope));
         Self { outcome, gives }
     }
 
@@ -139,11 +133,14 @@ impl Judged<'_> {
 
     /// Whether the organization has a custom role of this name.
     pub(crate) fn has_own_role(&self, role: &RoleName) -> bool {
-        let Question { who, scope, .. } = self.question;
-        let owner = Some(RoleOwner::Organization);
-        let gives = self
-            .evaluator
-            .may_give(self.facts, who, role, owner, *scope);
+        let &Question {
+            who,
+            permission,
+            scope,
+            ..
+        } = self.question;
+        let own = Gives::Role(role.clone(), Some(RoleOwner::Organization), Reach::Others);
+        let gives = (self.evaluator).may_give(self.facts, who, permission, &own, scope);
         !matches!(gives, Ok(Give::NoSuchRole))
     }
 
