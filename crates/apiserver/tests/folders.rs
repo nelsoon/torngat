@@ -307,6 +307,7 @@ async fn what_a_create_of_a_folder_refuses() {
     let (s, why) = e.not_made("x", parent).await;
     assert_eq!(s, 400);
     assert!(why.contains("4 folders deep, the most"), "{why}");
+    assert!(why.contains("create it higher up"), "{why}");
     let (s, why) = e.not_made("d2", None).await;
     assert_eq!(s, 409, "{why}");
     // In one of another organization, which this one has not.
@@ -668,6 +669,59 @@ async fn on_a_damaged_tree_nothing_is_made_or_deleted() {
         assert_eq!(e.not_made("x", parent).await.0, 503, "{parent:?}");
     }
     assert_eq!(e.refused("DELETE", &of_team, None).await.0, 503);
+    assert_eq!(e.stored().await, before);
+    e.store.shutdown().await.unwrap();
+}
+
+/// A tree that is lost is not taken for one without folders: a new one would have only the folder that
+/// is made then. Without any folder there is none, and the first is made.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tree_that_is_lost_is_not_an_empty_one() {
+    let e = Env::new().await;
+    e.make("eng", None).await;
+    e.make("team", Some("eng")).await;
+    let of_team = e.delete_of("team").await;
+    let lost = e.store.delete(key(TREE), Precondition::None);
+    lost.await.unwrap();
+    let before = e.stored().await;
+    for parent in [None, Some("eng")] {
+        assert_eq!(e.not_made("x", parent).await.0, 503, "{parent:?}");
+    }
+    assert_eq!(e.refused("DELETE", &of_team, None).await.0, 503);
+    let team = e.get(&format!("{FOLDERS}/team")).await;
+    assert_eq!(team["status"], json!({"phase": "active"}));
+    assert_eq!(e.stored().await, before);
+    e.store.shutdown().await.unwrap();
+}
+
+/// A name that the tree has and that no folder has: a create of it does not ask for another try for
+/// ever, and other folders are made.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_name_that_only_the_tree_has_is_damage() {
+    let e = Env::new().await;
+    e.make("eng", None).await;
+    for key in [record("eng"), state("eng")] {
+        e.store.delete(key, Precondition::None).await.unwrap();
+    }
+    let before = e.stored().await;
+    assert_eq!(e.not_made("eng", None).await.0, 503);
+    assert_eq!(e.stored().await, before);
+    e.make("ops", None).await;
+    e.store.shutdown().await.unwrap();
+}
+
+/// A project whose record cannot be read may be in the folder: the delete is refused, and says which one
+/// it is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_project_that_cannot_be_read_keeps_every_folder() {
+    let e = Env::new().await;
+    e.make("eng", None).await;
+    let of_eng = e.delete_of("eng").await;
+    e.put(key("tenancy/orgs/acme/projects/web"), "[").await;
+    let before = e.stored().await;
+    let (s, why) = e.refused("DELETE", &of_eng, None).await;
+    assert_eq!(s, 503);
+    assert!(why.contains("orgs/acme/projects/web"), "{why}");
     assert_eq!(e.stored().await, before);
     e.store.shutdown().await.unwrap();
 }

@@ -136,6 +136,36 @@ async fn a_parent_that_is_no_name_or_there_twice_is_refused_before_a_decision() 
     e.store.shutdown().await.unwrap();
 }
 
+/// A deny rule of the organization holds for its folders too: an `admin` reads them, and makes, changes
+/// and deletes none while the rule is there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deny_rule_of_the_organization_holds_for_its_folders() {
+    let e = Env::new().await;
+    let spec = json!({"spec": {}});
+    e.done("POST", &new_in("eng", None), spec.clone()).await;
+    e.grant(&org(), "admin", "ada").await;
+    let one = format!("{FOLDERS}/eng");
+    let gone = format!("{one}?uid={}", e.uid_of_folder("eng").await);
+    e.rule(&org(), "no-changes").await;
+    for (method, uri) in [
+        ("POST", new_in("x", None)),
+        ("POST", new_in("x", Some("eng"))),
+        ("PATCH", one.clone()),
+        ("DELETE", gone.clone()),
+    ] {
+        let (status, v) = e.answers("ada", method, &uri, spec.clone()).await;
+        assert_eq!(status, 403, "{method} {uri}: {v}");
+        assert!(v.to_string().contains("denyRules/no-changes"), "{v}");
+    }
+    for uri in [FOLDERS, &one, &format!("{FOLDERS}?parent=eng")] {
+        let (status, v) = e.answers("ada", "GET", uri, spec.clone()).await;
+        assert_eq!(status, 200, "{uri}: {v}");
+    }
+    e.no_rule("no-changes").await;
+    assert_eq!(e.answers("ada", "DELETE", &gone, json!({})).await.0, 200);
+    e.store.shutdown().await.unwrap();
+}
+
 /// A freeze of the organization refuses that a folder is made or changed, and lets it be read; it is
 /// deleted only where the freeze lets things be deleted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

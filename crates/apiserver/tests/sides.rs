@@ -119,6 +119,37 @@ async fn the_operators_side_serves_the_platform_organization_and_no_other() {
     store.shutdown().await.unwrap();
 }
 
+/// #559: the operators' side makes folders in the platform's own organization, one in another, and
+/// deletes them, within the lists of what its program may write.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_operators_side_makes_and_deletes_folders_of_the_platform_organization() {
+    let dir = TempDir::new().unwrap();
+    let store = testing::open_store(dir.path()).await;
+    torngat_apiserver::ensure_platform_organization(&store)
+        .await
+        .unwrap();
+    let app = testing::router_of(Side::Platform, testing::state(&store, dir.path()));
+    let folders = "/v1/orgs/system/folders";
+    let mut made = Vec::new();
+    for (folder, uri) in [
+        ("tools", format!("{folders}?folder_id=tools")),
+        ("ci", format!("{folders}?folder_id=ci&parent=tools")),
+    ] {
+        let (status, body) = call(&app, &Method::POST, &uri, true).await;
+        assert_eq!(status, StatusCode::OK, "{uri}: {body:?}");
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let uid = v["metadata"]["uid"].as_str().unwrap().to_owned();
+        made.push(format!("{folders}/{folder}?uid={uid}"));
+    }
+    for uri in made.iter().rev() {
+        let (status, body) = call(&app, &Method::DELETE, uri, true).await;
+        assert_eq!(status, StatusCode::OK, "{uri}: {body:?}");
+    }
+    let tree = torngat_store::Key::new("tenancy", ["orgs", "system", "tree"]).unwrap();
+    assert!(store.get(&tree).await.unwrap().is_none());
+    store.shutdown().await.unwrap();
+}
+
 /// #553: an operation is found on the side that serves its organization, and is not there on the
 /// other.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

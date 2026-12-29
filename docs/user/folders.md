@@ -38,6 +38,8 @@ torngat folder delete acme/team
   missing, the platform could not read where the folders are: read the folder again, and tell the operator if it stays so.
 - `409 ABORTED` with "the folders of orgs/... kept changing" means that others made or deleted folders at the same moment: send
   it again.
+- `400 FAILED_PRECONDITION` with "4 folders deep" means that the folder you named as `parent` can have none in it: create the new
+  one higher up.
 
 ## Who may
 
@@ -54,5 +56,6 @@ A [role of your own](access.md) has what you add to it: `tenancy.folders.list`, 
 
 Delete what is in it first: while a folder is directly in it, the delete is refused with `400 FAILED_PRECONDITION`, which says
 what is left, and the folder stays as it was. Send its `uid`: `torngat folder delete` reads it for you, and prints it. If no
-answer comes, or `503`, or an answer with a `cleanup` text, send the same delete again; `404 NOT_FOUND` then means that it was
-done. The name is free again, and a folder made with it is another one, with another `uid`.
+answer comes, or `503` without the name of a project, or an answer with a `cleanup` text, send the same delete again; `404 NOT_FOUND` then means that it was
+done. A `503` that names a project says that the platform cannot read that project, which may be in the folder: tell the operator,
+as no folder of your organization can be deleted until it is repaired. The name is free again, and a folder made with it is another one, with another `uid`.

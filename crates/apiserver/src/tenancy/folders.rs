@@ -52,7 +52,20 @@ impl Tree {
     async fn read(st: &AppState, org: &Name) -> Result<Self, ApiError> {
         let (keyspace, at) = folder_tree_path(org);
         let key = store_key(keyspace, &at)?;
-        let stored = st.seam.get(&key).await?;
+        let mut stored = st.seam.get(&key).await?;
+        if stored.is_none() {
+            let of = FOLDERS.prefix(&Scope::Organization { org: org.clone() })?;
+            if !st.seam.list(&of, None, 1).await?.is_empty() {
+                // The first one was made since, or the tree is lost.
+                stored = st.seam.get(&key).await?;
+                if stored.is_none() {
+                    return Err(unreadable(
+                        key.as_str(),
+                        "there is none, and there is a folder",
+                    ));
+                }
+            }
+        }
         let revision = stored.as_ref().map(|v| v.revision);
         let folders = match stored.map(|v| FolderTree::decode(&v.value)).transpose() {
             Ok(folders) => folders.unwrap_or_default(),
@@ -169,6 +182,7 @@ async fn create_folder_in(
     };
     let obj: Folder = new_object(object, input, FolderStatus::default())?;
     clear_before_create(st, &of).await?;
+    let mut only_in_the_tree = false;
     for failed in 0..CAS_RETRIES {
         if failed > 0 {
             retry_wait(failed).await;
@@ -188,15 +202,16 @@ async fn create_folder_in(
         match tree.folders.add(folder.clone(), uid, parent.clone()) {
             Ok(()) => {}
             Err(BadTree::Taken) => {
-                if state_now(st, &of).await?.is_none() {
-                    // Its delete ended since the tree was read.
+                only_in_the_tree = state_now(st, &of).await?.is_none();
+                if only_in_the_tree {
+                    // Its delete ended since the tree was read; unless it stays so.
                     continue;
                 }
                 return Err(taken::<FolderSpec, FolderStatus>(st, &of).await?);
             }
             Err(BadTree::TooDeep) => {
                 return Err(ApiError::FailedPrecondition(format!(
-                    "{} is {MAX_FOLDER_DEPTH} folders deep, the most there can be",
+                    "{} is {MAX_FOLDER_DEPTH} folders deep, the most there can be: create it higher up",
                     path(&within.of)
                 )));
             }
@@ -218,12 +233,21 @@ async fn create_folder_in(
             Ok(revision) => return Ok(created(st, obj, revision)),
             // Another folder was made or deleted.
             Err(StoreError::ConditionFailed { failed })
-                if failed.iter().all(|f| f.position == of_the_tree) => {}
+                if failed.iter().all(|f| f.position == of_the_tree) =>
+            {
+                only_in_the_tree = false;
+            }
             Err(StoreError::ConditionFailed { .. }) => {
                 return Err(taken::<FolderSpec, FolderStatus>(st, &of).await?);
             }
             Err(e) => return Err(e.into()),
         }
+    }
+    if only_in_the_tree {
+        return Err(unreadable(
+            &path(&of),
+            "the tree has it, and it has no state",
+        ));
     }
     Err(keeps_changing(&org))
 }
@@ -372,7 +396,8 @@ async fn has_a_project(st: &AppState, org: &Name, folder: &Name) -> Result<bool,
                 org: org.clone(),
                 project: name("project", last_segment(&key))?,
             };
-            let project: torngat_api::tenancy::Project = decode_record(st, &of, v)?;
+            let project: torngat_api::tenancy::Project =
+                decode_record(st, &of, v).map_err(|_| ApiError::ProjectUnreadable(path(&of)))?;
             if project.spec.parent.as_ref() == Some(folder) {
                 return Ok(true);
             }

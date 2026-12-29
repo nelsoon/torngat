@@ -8,6 +8,8 @@ from a program such as a billing system.
 
 - **No project can be put in a folder yet.** Every project is directly under its organization. Folders can be made, and one in
   another: see [folders](../user/folders.md).
+- **A damaged record of an organization's folders cannot be repaired by a command.** Until it is, no folder of that organization
+  is made or deleted, and so an organization with folders cannot be deleted either: see [Troubleshooting](troubleshooting.md).
 - **There are no accounts for tenants here**, but for one [emergency account](#its-emergency-account) for each. Their people sign in with the
   organization's own [identity provider](identity-providers.md) and need a [role](cli.md#roles-and-access). [How the first
   of them gets both](#its-first-administrator).

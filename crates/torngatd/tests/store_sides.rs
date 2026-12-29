@@ -803,11 +803,6 @@ const KEYLESS: &[(&str, &str, &str)] = &[
         "the record's key of the organization or project deleted, of its `Kind` (`record_of`)",
     ),
     (
-        "crates/apiserver/src/tenancy/folders.rs",
-        "read",
-        "the tree of an organization's folders (`folder_tree_path` of `torngat_iam`)",
-    ),
-    (
         "crates/apiserver/src/tenancy/platform.rs",
         "ensure_platform_organization",
         "the record's key and the state key of the platform's own organization (`record_key`, `state_key`)",
