@@ -2,7 +2,7 @@
 
 /// The ids of the calls that share a permission or need none. Every other call is named after its
 /// permission.
-pub(super) const SHARED: [(&str, &str); 88] = [
+pub(super) const SHARED: [(&str, &str); 90] = [
     (
         "PATCH /v1/orgs/{org}/projects/{project}/instances/{instance}",
         "compute.instances.update",
@@ -20,6 +20,11 @@ pub(super) const SHARED: [(&str, &str); 88] = [
     ("GET /v1/roles/{role}", "iam.predefinedRoles.get"),
     ("GET /v1/orgs/{org}/roles", "iam.roles.list"),
     ("GET /v1/orgs/{org}/roles/{role}", "iam.roles.get"),
+    ("GET /v1/orgs/{org}/eligibilities", "iam.eligibilities.list"),
+    (
+        "GET /v1/orgs/{org}/eligibilities/{eligibility}",
+        "iam.eligibilities.get",
+    ),
     ("GET /v1/orgs/{org}/policy", "iam.organizationPolicy.get"),
     (
         "GET /v1/orgs/{org}/projects/{project}/policy",

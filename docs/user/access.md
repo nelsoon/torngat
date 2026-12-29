@@ -12,7 +12,7 @@ administrator key can do everything, whatever the roles.
 | `viewer` | read the projects and what is in them; no console, and no console output |
 | `editor` | all of that, and create projects; create, change and delete what is in them; use consoles |
 | `admin` | all that an editor can do, and change and delete projects, manage the identity providers and the [tag](tags.md) keys, attach tags and take them off, set the [limits](projects.md#limits-of-the-organization) of the organization, give and take back roles, and make and delete deny rules. An `admin` of one project alone can neither make tag keys nor attach tags |
-| `auditor` | read the projects' settings, the identity providers, who has which role, the deny rules, and the organization's emergency account; not what is in the projects |
+| `auditor` | read the projects' settings, the identity providers, who has which role, who may ask for one, the deny rules, and the organization's emergency account; not what is in the projects |
 | `service-account-key-admin` | read the [service accounts](service-accounts.md), and make and delete their keys; nothing else |
 
 **Whoever has `service-account-key-admin` can act as any service account of the organization**, one that is `admin` too: they
@@ -296,6 +296,41 @@ and nothing is known of a condition. A role with a condition has no `status.appl
 `tags` are the [tag](tags.md) keys and values that the formula names, with the identifiers they had when the condition was saved: one
 deleted and made again under the same name has another. They are set for you: a request that has `tags` is refused.
 
+## Say who may get a role for a time
+
+Instead of an `admin` all the time, a person can be **eligible**: they may ask for the role when they need it, for an hour for
+example, and somebody whom you named before approves. This first part says who may ask and who approves. Asking and approving are
+not there yet: until then an eligibility gives nothing.
+
+```sh
+torngat access eligible add --org acme --role admin --user corp/00u1ab2cd \
+  --approver user:corp/00u9xy8zw --approver group:corp/3f0c9a4e-6d1b-4c55-9f1e-2f6a1b7c8d90 --for-at-most 1h
+torngat access eligible list --org acme
+torngat access eligible remove 0f8c2f0e-6c1d-4a55-8a53-0d8f0c7f9b11 --org acme
+```
+
+- **An eligibility is as strong as its weakest approver.** Any one of them is enough to let the person have the role, and they
+  need no role for that themselves. Name people whom you would let give it.
+- **Name two approvers or more**, up to 8. With one, nobody can approve while they are away.
+  Nobody approves what they ask for themself, so the person who may ask cannot be the only approver: that is refused.
+- You can only make one for a role of which you hold everything yourself, in that place, as when you give it. An `admin` of the
+  organization can; the `admin` of one project alone cannot. A deny rule that keeps you from giving roles there
+  (`iam.roleBindings.create`) keeps you from this too. You are asked when you make it, and not again: it stays when you lose the role
+  later.
+- With `--project acme/web` the role is for that project. With `--group` in place of `--user`, each person of the group may ask, for
+  themselves alone. All of them are people of your own organization: no service account, and nobody of another organization.
+- The time is 5 minutes (`5m`) to 24 hours (`24h`) at most.
+- An `admin` and an `auditor` see all of them, also one from another organization to whom you gave that role. Everybody else in your
+  organization sees those that name them, as who may ask or as an approver, with the others whom they name.
+- `(no: provider_disabled)` or `(no: provider_gone)` beside a name in the list says that the person or the group no longer counts, and why.
+  Whether somebody has left, only your identity provider knows: look at the list now and then.
+- Beside who may ask, the reason can also be the role or the project: `unknown_role` (the role was deleted), `role_replaced` (deleted, and
+  another made with its name) or `another_incarnation` (the project was deleted, also when another has its name now). Such an eligibility never counts again: remove it, and make
+  another if you still want one.
+- An eligibility cannot be changed: remove it, and make another. A second one for the same person or group, role and place is refused.
+- An organization can have 256, those on its projects included. One whose project was deleted stays in the list, and counts, until you
+  remove it.
+
 ## The emergency account
 
 The first account of your organization needs no identity provider. You begin with it, and after that it is for the day when nobody can sign in the usual way:
@@ -346,6 +381,8 @@ the passkey of a phone or a computer.
 
 | Operation | Request |
 |---|---|
+| Who may ask for a role for a time: make, list | `POST /v1/orgs/{org}/eligibilities`, `GET` on the same |
+| Read, remove one | `GET`, `DELETE /v1/orgs/{org}/eligibilities/{id}` |
 | Give a role | `POST /v1/orgs/{org}/roleBindings`, `POST /v1/orgs/{org}/projects/{project}/roleBindings` |
 | List | `GET` on the same |
 | Read, take back | `GET`, `DELETE .../roleBindings/{id}` |

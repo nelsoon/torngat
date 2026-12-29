@@ -5,13 +5,16 @@ use clap::{Args, Subcommand};
 use serde_json::{Value, json};
 use torngat_api::Name;
 use torngat_api::condition::NewCondition;
-use torngat_api::iam::{AccountOwner, AccountRef, Identity, Principal, RoleBindingError, RoleName};
+use torngat_api::iam::{
+    AccountOwner, AccountRef, Identity, Node, Principal, RoleBindingError, RoleName,
+};
 
 use crate::Cli;
 use crate::common::{
     RMW_TRIES, answer, encode, list_all, org_and_project, parse, parse_name, print_json,
     project_path, say_of_variable, show_items, show_list,
 };
+use crate::eligible::{self, EligibleCmd};
 use crate::http::Client;
 use crate::members::confirm;
 use crate::output;
@@ -36,6 +39,17 @@ impl On {
             return Err("give --org or --project, not both".into());
         }
         Ok(format!("/v1/orgs/{org}"))
+    }
+
+    /// The organization or the project, as [`On::path`] takes it.
+    pub(crate) fn node(&self, cli: &Cli) -> Result<Node, String> {
+        self.path(cli)?;
+        if let Some(org) = self.org.clone() {
+            return Ok(Node::Organization { org });
+        }
+        let named = cli.project.as_deref().and_then(org_and_project);
+        let (org, project) = named.ok_or("--project must be ORG/PROJECT, with valid names")?;
+        Ok(Node::Project { org, project })
     }
 
     /// Whether the place is the project of the environment, which the command line does not show.
@@ -136,7 +150,7 @@ pub(crate) fn parse_principal(s: &str) -> Result<Principal, &'static str> {
     }
 }
 
-fn parse_role(s: &str) -> Result<RoleName, RoleBindingError> {
+pub(crate) fn parse_role(s: &str) -> Result<RoleName, RoleBindingError> {
     RoleName::new(s)
 }
 
@@ -266,6 +280,9 @@ pub(crate) enum AccessCmd {
         #[arg(long, value_parser = parse_name)]
         confirm: Option<Name>,
     },
+    /// Who may ask for a role for a time, and who approves it
+    #[command(subcommand)]
+    Eligible(EligibleCmd),
     /// Take a role back
     Revoke {
         /// The ID that `torngat access list` shows
@@ -501,6 +518,7 @@ pub(crate) async fn access(c: &Client, cli: &Cli, cmd: &AccessCmd) -> Result<(),
             }
             Ok(())
         }
+        AccessCmd::Eligible(cmd) => eligible::run(c, cli, cmd).await,
         AccessCmd::Revoke { id, on } => {
             let roles = format!("{}/roleBindings", on.path(cli)?);
             let path = format!("{roles}/{}", encode(id));

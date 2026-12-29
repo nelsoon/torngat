@@ -870,6 +870,9 @@ impl Routes {
 
 /// Who the caller is.
 pub(crate) const WHOAMI: &str = "/v1/orgs/{org}/whoami";
+/// Who may ask for a role for a time, and one of them ([`crate::eligibilities`]).
+pub(crate) const ELIGIBILITIES: &str = "/v1/orgs/{org}/eligibilities";
+pub(crate) const ELIGIBILITY: &str = "/v1/orgs/{org}/eligibilities/{eligibility}";
 /// The exchange ([`crate::auth::exchange`]).
 pub(crate) const SESSIONS: &str = "/v1/orgs/{org}/sessions";
 
@@ -887,9 +890,10 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
         allowed,
         auth::browser,
         auth::emergency::{enrolment, program, providers},
-        catalog, console, constraints, custom_limits, custom_roles, deny_rules, emergency_account,
-        freezes, identity_providers, images, networks, outside, power, role_bindings, roles,
-        service_accounts, storage, tag_bindings, tags, tenancy, tokens, trusts,
+        catalog, console, constraints, custom_limits, custom_roles, deny_rules, eligibilities,
+        emergency_account, freezes, identity_providers, images, networks, outside, power,
+        role_bindings, roles, service_accounts, storage, tag_bindings, tags, tenancy, tokens,
+        trusts,
     };
     use Group::*;
     use Verb::*;
@@ -2129,6 +2133,35 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
         organization(IamDenyRulesDelete),
         deny_rules::delete_deny_rule,
     )
+    // Who has no permission for all of them reads those that name them.
+    .add(
+        Get,
+        ELIGIBILITIES,
+        Reads,
+        signed_in_to_it,
+        eligibilities::list_eligibilities,
+    )
+    .add(
+        Post,
+        ELIGIBILITIES,
+        Writes,
+        organization(IamEligibilitiesCreate),
+        eligibilities::create_eligibility,
+    )
+    .add(
+        Get,
+        ELIGIBILITY,
+        Reads,
+        signed_in_to_it,
+        eligibilities::get_eligibility,
+    )
+    .add(
+        Delete,
+        ELIGIBILITY,
+        Writes,
+        organization(IamEligibilitiesDelete).with_past_a_freeze(&[""]),
+        eligibilities::delete_eligibility,
+    )
     .add(
         Get,
         TAG_KEYS,
@@ -2777,6 +2810,7 @@ mod tests {
                 || r.path == "/v1/orgs/{org}/roles/{role}"
                 || r.path == "/v1/orgs/{org}/denyRules"
                 || r.path == "/v1/orgs/{org}/denyRules/{rule}"
+                || r.path.starts_with("/v1/orgs/{org}/eligibilities")
                 || r.path.starts_with("/v1/orgs/{org}/tagKeys")
                 || r.path.starts_with("/v1/orgs/{org}/serviceAccounts")
                 || r.path == "/v1/orgs/{org}/outsideOrganizations"
@@ -2826,6 +2860,8 @@ mod tests {
                 ("/v1/orgs/{org}/whoami", there),
                 ("/v1/orgs/{org}/roles", there),
                 ("/v1/orgs/{org}/roles/{role}", there),
+                ("/v1/orgs/{org}/eligibilities", there),
+                ("/v1/orgs/{org}/eligibilities/{eligibility}", there),
             ]
         );
         assert_eq!(exchange, [(Verb::Post, "/v1/orgs/{org}/sessions")]);
@@ -2855,6 +2891,10 @@ mod tests {
         let after_the_body = [
             // `making_a_controller_is_the_administrator_key_s_alone`
             Permission::PlatformNodesMakeController,
+            // Not the body: without them, whoever is named still reads theirs
+            // (`who_an_eligibility_names_reads_it`).
+            Permission::IamEligibilitiesList,
+            Permission::IamEligibilitiesGet,
         ];
         for p in after_the_body {
             assert!(used.insert(p), "{p}: a route names it");
@@ -2998,6 +3038,8 @@ mod tests {
 /v1/orgs/{org}/roles/{role}
 /v1/orgs/{org}/denyRules
 /v1/orgs/{org}/denyRules/{rule}
+/v1/orgs/{org}/eligibilities
+/v1/orgs/{org}/eligibilities/{eligibility}
 /v1/orgs/{org}/signIn
 /v1/orgs/{org}/emergency:challenge
 /v1/orgs/{org}/emergency:signIn
@@ -3114,11 +3156,12 @@ mod tests {
     /// turning off (`a_frozen_customer_can_still_turn_an_account_off`).
     #[test]
     fn what_passes_a_freeze_known_answer() {
-        const KNOWN: [&str; 9] = [
+        const KNOWN: [&str; 10] = [
             "GET /v1/orgs/{org}/projects/{project}/images/{image}/upload",
             "POST /v1/orgs/{org}/emergency:removePasskey",
             "POST /v1/orgs/{org}/identityProviders/{provider}:disable",
             "POST /v1/orgs/{org}/identityProviders/{provider}:removeWebClientSecret",
+            "DELETE /v1/orgs/{org}/eligibilities/{eligibility}",
             "PATCH /v1/orgs/{org}/serviceAccounts/{account}",
             "DELETE /v1/orgs/{org}/serviceAccounts/{account}/keys/{key}",
             "DELETE /v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations/{other}",
@@ -3129,7 +3172,7 @@ mod tests {
         // passes. A change that comes here is decided as one of `KNOWN`: those that are here make a
         // session, as a frozen customer's people still sign in and read, its emergency account too, also
         // at another organization that agreed, where they change nothing either, and end one's own.
-        const NO_PERMISSION: [&str; 20] = [
+        const NO_PERMISSION: [&str; 22] = [
             "GET /v1/version",
             "GET /v1/roles",
             "GET /v1/roles/{role}",
@@ -3155,6 +3198,8 @@ mod tests {
             "POST /v1/orgs/{org}/emergency:confirmEnrolment",
             "GET /v1/orgs/{org}/roles",
             "GET /v1/orgs/{org}/roles/{role}",
+            "GET /v1/orgs/{org}/eligibilities",
+            "GET /v1/orgs/{org}/eligibilities/{eligibility}",
         ];
         let (mut found, mut refused) = (Vec::new(), 0);
         let mut no_permission = Vec::new();
@@ -3262,7 +3307,7 @@ mod tests {
         assert_eq!(calls.next(), None);
         // A caller who is only signed in is said so, never as any caller.
         let signed_in = |c: &&Call| matches!(c.access, Access::SignedIn { .. });
-        assert_eq!(table.calls().iter().filter(signed_in).count(), 5);
+        assert_eq!(table.calls().iter().filter(signed_in).count(), 7);
 
         let named = |of: &dyn Fn(&&Call) -> bool| {
             let found = table.calls().iter().filter(of);
@@ -3861,6 +3906,10 @@ GET /v1/orgs/{org}/denyRules iam.denyRules.list
 POST /v1/orgs/{org}/denyRules iam.denyRules.create
 GET /v1/orgs/{org}/denyRules/{rule} iam.denyRules.get
 DELETE /v1/orgs/{org}/denyRules/{rule} iam.denyRules.delete
+GET /v1/orgs/{org}/eligibilities signed-in
+POST /v1/orgs/{org}/eligibilities iam.eligibilities.create
+GET /v1/orgs/{org}/eligibilities/{eligibility} signed-in
+DELETE /v1/orgs/{org}/eligibilities/{eligibility} iam.eligibilities.delete
 GET /v1/orgs/{org}/tagKeys iam.tagKeys.list
 POST /v1/orgs/{org}/tagKeys iam.tagKeys.create
 GET /v1/orgs/{org}/tagKeys/{key} iam.tagKeys.list
@@ -4196,6 +4245,10 @@ GET /v1/orgs/{org}/denyRules: admin, auditor
 POST /v1/orgs/{org}/denyRules: admin
 GET /v1/orgs/{org}/denyRules/{rule}: admin, auditor
 DELETE /v1/orgs/{org}/denyRules/{rule}: admin
+GET /v1/orgs/{org}/eligibilities: who belongs
+POST /v1/orgs/{org}/eligibilities: admin
+GET /v1/orgs/{org}/eligibilities/{eligibility}: who belongs
+DELETE /v1/orgs/{org}/eligibilities/{eligibility}: admin
 GET /v1/orgs/{org}/tagKeys: viewer, editor, admin, auditor
 POST /v1/orgs/{org}/tagKeys: admin
 GET /v1/orgs/{org}/tagKeys/{key}: viewer, editor, admin, auditor

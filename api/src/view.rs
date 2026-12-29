@@ -108,6 +108,7 @@ use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+use crate::access::Eligibility;
 use crate::compute::{InstancePhase, InstanceSpec, InstanceStatus};
 use crate::constraints::Constraints;
 use crate::custom_limit::{CustomLimitView, TestCustomLimitResult};
@@ -174,6 +175,7 @@ shown!(
     Policy,
     Role,
     DenyRule,
+    Eligibility,
     TagKey,
     TagBinding,
     OutsideAgreement,

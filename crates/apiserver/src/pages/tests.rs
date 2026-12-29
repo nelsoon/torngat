@@ -219,6 +219,7 @@ fn what_is_read_with_no_bound_of_bytes_is_no_page() {
         "custom_roles.rs create_in: list",
         "deny_rules.rs all_of: list",
         "deny_rules.rs create_in: list",
+        "eligibilities.rs create_in: list",
         "identity_providers.rs has_room: list",
         "identity_providers.rs to_sign_in: list",
         "outside.rs has_room: list",

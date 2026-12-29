@@ -307,6 +307,17 @@ What else changes:
   shows it as `unreadable`, and can neither disable it nor remove a key of it, though its keys go on working. Do not delete it for
   that: on an updated controller it is whole again.
 
+## An organization can say who may get a role for a time
+
+- An `admin` of an organization says who may ask for a role for a time, and who may approve it: `torngat access eligible add`,
+  `list` and `remove`, `/v1/orgs/{org}/eligibilities`. Asking and approving come with a later version: until then it gives nothing to
+  anyone. See the [guide](../user/access.md#say-who-may-get-a-role-for-a-time).
+- Who may give no roles somewhere, by a deny rule about `iam.roleBindings.create`, makes none there either.
+- `admin` has the permissions `iam.eligibilities.list`, `.get`, `.create` and `.delete`, and `auditor` the first two. A role of an
+  organization's own has them only when somebody adds them.
+- The answers about role bindings have a new field, `metadata.request`, and `metadata.origin` a new word, `approval`: for those that an
+  approval will make. There are none yet.
+
 ## An organization begins with its emergency account
 
 - **No identity provider is recorded in an organization before its emergency account opens**: `torngat provider create` and

@@ -5,11 +5,11 @@ use time::OffsetDateTime;
 use torngat_api::access::{
     AccessError, AccessRequestKind, Actor, EndCause, EndedAccess, MAX_APPROVERS, Member,
 };
-use torngat_api::iam::{Identity, MAX_PRINCIPAL_ID_LEN, Node, RoleOwner};
+use torngat_api::iam::{Identity, MAX_PRINCIPAL_ID_LEN, Node, RoleName, RoleOwner};
 use torngat_api::identity::Groups;
 use torngat_iam::{
     AccessDamage, AccessRequestRecord, EligibilityRecord, MAX_ACCESS_REQUEST_RECORD_LEN,
-    MAX_ELIGIBILITY_RECORD_LEN, Misread,
+    MAX_ELIGIBILITY_RECORD_LEN, Misread, Owner, User, Who,
 };
 use uuid::Uuid;
 
@@ -550,4 +550,66 @@ fn the_longest_record_of_access_fits() {
     let value = longest.encode().unwrap();
     let read = AccessRequestRecord::decode(&long, longest.kind, ID, &value);
     assert_eq!(read, Ok(longest));
+}
+
+/// Two say the same by whom they let ask, for which role and where, each by its uid: not by who
+/// approves, how long it is for, who made it or when.
+#[test]
+fn which_eligibilities_say_the_same() {
+    let known = eligibility(ELIGIBLE[1]).unwrap();
+    let with = |change: fn(&mut EligibilityRecord)| {
+        let mut other = known.clone();
+        change(&mut other);
+        known.lets_as(&other)
+    };
+    assert!(with(|r| {
+        r.uid = Uuid::from_u128(1);
+        r.created_by = "another".into();
+        r.create_time += time::Duration::HOUR;
+        r.spec.max_seconds = 300;
+        r.spec.approvers.truncate(1);
+        r.spec.approvers[0].identity_mut().id = "another".into();
+    }));
+    let differs: [fn(&mut EligibilityRecord); 6] = [
+        |r| r.node_uid = Uuid::from_u128(1),
+        |r| r.spec.role = RoleName::new("another").unwrap(),
+        |r| r.spec.role_owner = None,
+        |r| r.spec.role_uid = Some(Uuid::from_u128(1)),
+        |r| r.spec.principal.identity_mut().id = "another".into(),
+        |r| r.spec.principal.identity_mut().provider_uid = Some(Uuid::from_u128(1)),
+    ];
+    for (i, change) in differs.into_iter().enumerate() {
+        assert!(!with(change), "{i}");
+    }
+}
+
+/// An eligibility names a person by the uid of their provider and their identifier there, and whoever
+/// states a group of it. Nobody else: not who states no groups, the administrator's key, a service
+/// account, or the emergency account.
+#[test]
+fn whom_an_eligibility_names() {
+    let known = eligibility(ELIGIBLE[0]).unwrap();
+    let corp = known.spec.principal.identity().provider_uid.unwrap();
+    let stated = |groups: &[&str]| Groups::Stated(groups.iter().map(|g| (*g).into()).collect());
+    for (provider_uid, id, groups, named) in [
+        (corp, "ann", Groups::NotStated, true),
+        (corp, "bob", stated(&[]), true),
+        (corp, "x", stated(&["dev", "leads"]), true),
+        (corp, "x", stated(&["dev"]), false),
+        (corp, "x", Groups::NotStated, false),
+        (corp, "leads", stated(&["ann"]), false),
+        (Uuid::from_u128(8), "ann", stated(&["leads"]), false),
+    ] {
+        let mut who = User {
+            owner: Owner::Organization(Uuid::from_u128(1)),
+            provider_uid,
+            id: id.into(),
+            groups,
+            emergency: false,
+        };
+        assert_eq!(known.names(&Who::User(who.clone())), named, "{who:?}");
+        who.emergency = true;
+        assert!(!known.names(&Who::User(who)));
+    }
+    assert!(!known.names(&Who::Key));
 }

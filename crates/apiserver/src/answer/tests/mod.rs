@@ -29,9 +29,9 @@ use torngat_api::tenancy::{Organization, Project, State, StateKey};
 use torngat_api::view::samples::{self, MARKERS, paths};
 use torngat_api::{Name, Object, Operation};
 use torngat_iam::{
-    AccountKeyCount, AccountRecord, BindingRecord, DenyRuleRecord, Format, Formula, FormulaEnv,
-    NamedTag, NamedValue, StoredAgreement, StoredAllowed, StoredRole, StoredTagKey, StoredTagValue,
-    StoredTrust, Tags, encode_tags,
+    AccountKeyCount, AccountRecord, BindingRecord, DenyRuleRecord, EligibilityRecord, Format,
+    Formula, FormulaEnv, NamedTag, NamedValue, StoredAgreement, StoredAllowed, StoredRole,
+    StoredTagKey, StoredTagValue, StoredTrust, Tags, encode_tags,
 };
 use torngat_seam::holds::{self, Hold};
 use torngat_store::{Key, Precondition, Prefix, Store};
@@ -59,7 +59,7 @@ const GUEST: &[u8] = b"login: ";
 const PART: &str = "hello";
 const ACCOUNT_TRUST: &str = "/v1/orgs/{org}/serviceAccounts/{account}/trusts/{other}/{trusted}";
 /// In each parameter of a path: the names of the samples.
-const NAMES: [(&str, &str); 19] = [
+const NAMES: [(&str, &str); 20] = [
     ("{other}", "partner"),
     ("{trusted}", "prog"),
     ("{limit}", "prod-size"),
@@ -76,6 +76,8 @@ const NAMES: [(&str, &str); 19] = [
     ("{role}", "viewer"),
     ("{account}", "app"),
     ("{rule}", "freeze"),
+    // Its uid ([`samples::eligibility`]).
+    ("{eligibility}", "00000000-0000-0000-0000-000000000013"),
     // A tag's; a service account's is [`ACCOUNT_KEY`].
     ("{key}", "env"),
     ("{value}", "prod"),
@@ -466,6 +468,18 @@ impl Stored {
         };
         let rule = rule.encode().unwrap();
         put("iam", &["orgs", "acme", "denyrules", "freeze"], rule);
+        let one = samples::eligibility();
+        let record = EligibilityRecord {
+            v: Format,
+            uid: one.metadata.uid.parse().unwrap(),
+            node: one.metadata.node.unwrap(),
+            node_uid: self.project.metadata.uid,
+            spec: one.spec.unwrap(),
+            create_time: time,
+            created_by: MARKERS[0].to_owned(),
+        };
+        let at = ["orgs", "acme", "eligible", &one.metadata.uid];
+        put("iam", &at, record.encode().unwrap());
         if let Some(limits) = self.limits.clone() {
             let Constraints {
                 update_time: Some(at),
@@ -967,6 +981,30 @@ fn row(route: &Route) -> Option<Row> {
                 .refuses(400, ask(live(), "deny_rule_id=new", "{"))
                 .refuses(409, ask(live(), "deny_rule_id=freeze", &asked)),
             Verb::Delete => nothing(ask(live(), "", "")).refuses(409, ask(live(), &stale, "")),
+            _ => return None,
+        });
+    }
+
+    if route.path.starts_with("/v1/orgs/{org}/eligibilities") {
+        let row = |ok| Row::new(&[samples::ELIGIBILITY_SHOWN], ok);
+        let named = |id: &str| json!({"kind": "user", "provider": "corp", "id": id});
+        let asked = json!({
+            "node": {"kind": "organization", "org": "acme"},
+            "spec": {
+                "role": "viewer", "max_seconds": 3600,
+                "principal": named("ann"), "approvers": [named("bob")],
+            },
+        });
+        let enabled = with(|s| s.providers[0].spec.disabled = false);
+        return Some(match route.verb {
+            Verb::Get => Row {
+                all: Some(set(samples::ELIGIBILITY_SHOWN)),
+                ..row(ask(live(), "", ""))
+            },
+            Verb::Post => row(ask(enabled, "", &asked))
+                .refuses(400, ask(live(), "", &asked))
+                .refuses(400, ask(live(), "", "{")),
+            Verb::Delete => nothing(ask(live(), "", "")),
             _ => return None,
         });
     }

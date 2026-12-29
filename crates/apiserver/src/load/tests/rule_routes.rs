@@ -39,14 +39,23 @@ fn group(provider: &str) -> Value {
 
 impl Env {
     /// The answer to `who`, which is to be `status`.
-    async fn gets(&self, who: As, (method, uri, body): (&str, &str, Value), status: u16) -> Value {
+    pub(super) async fn gets(
+        &self,
+        who: As,
+        (method, uri, body): (&str, &str, Value),
+        status: u16,
+    ) -> Value {
         let (got, v) = self.asked(who, method, uri, body).await;
         assert_eq!(got, status, "{method} {uri}: {v}");
         v
     }
 
     /// The same of the administrator's key.
-    async fn key_gets(&self, (method, uri, body): (&str, &str, Value), status: u16) -> Value {
+    pub(super) async fn key_gets(
+        &self,
+        (method, uri, body): (&str, &str, Value),
+        status: u16,
+    ) -> Value {
         let (got, _, said) = self.call(Roles::default(), method, uri, body).await;
         assert_eq!(got, status, "{method} {uri}: {said}");
         parsed(&said)
@@ -58,11 +67,11 @@ impl Env {
     }
 }
 
-fn get(uri: &str) -> (&str, &str, Value) {
+pub(super) fn get(uri: &str) -> (&str, &str, Value) {
     ("GET", uri, json!({}))
 }
 
-fn why(v: &Value) -> &str {
+pub(super) fn why(v: &Value) -> &str {
     v["error"]["message"].as_str().unwrap()
 }
 

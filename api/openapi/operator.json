@@ -1716,6 +1716,24 @@
         ],
         "type": "object"
       },
+      "CreateEligibilityRequest": {
+        "additionalProperties": false,
+        "description": "Body of a `POST` on an organization's `eligibilities`. The caller must have every permission of the role there, as to give it.",
+        "properties": {
+          "node": {
+            "$ref": "#/components/schemas/GrantNodeInput",
+            "description": "The organization itself, or a project of it."
+          },
+          "spec": {
+            "$ref": "#/components/schemas/EligibilitySpecInput"
+          }
+        },
+        "required": [
+          "node",
+          "spec"
+        ],
+        "type": "object"
+      },
       "CreateFreezeRequest": {
         "additionalProperties": false,
         "description": "Body of `POST /v1/platform/freezes`.",
@@ -3013,6 +3031,210 @@
         },
         "required": [
           "volume"
+        ],
+        "type": "object"
+      },
+      "Eligibility": {
+        "description": "Who may ask for a role for a time, and who may say yes. By itself it gives nothing.",
+        "properties": {
+          "metadata": {
+            "$ref": "#/components/schemas/EligibilityMeta"
+          },
+          "spec": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/EligibilitySpec"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Absent when what is stored cannot be read; the status then says so."
+          },
+          "status": {
+            "$ref": "#/components/schemas/EligibilityStatus"
+          }
+        },
+        "required": [
+          "metadata",
+          "status"
+        ],
+        "type": "object"
+      },
+      "EligibilityList": {
+        "description": "One page of a list. It can have fewer items than asked for, or none, and not be the last.",
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/Eligibility"
+            },
+            "type": "array"
+          },
+          "next_page_token": {
+            "description": "Given back as `page_token`, it asks for the next page. Absent on the last one only.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
+      "EligibilityMeta": {
+        "description": "What the server says of an eligibility beside what was asked: of one that cannot be read, only its id.",
+        "properties": {
+          "create_time": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Time"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "created_by": {
+            "description": "Who made it, as a role binding says who gave the role.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "node": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/GrantNode"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Where the role is."
+          },
+          "node_uid": {
+            "description": "The uid that the organization or the project had when it was made: of another one of the name it says nothing.",
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "uid": {
+            "description": "The eligibility's id, in paths too. Never used again.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "uid"
+        ],
+        "type": "object"
+      },
+      "EligibilitySpec": {
+        "description": "Who may ask for a role, and who may approve it.",
+        "properties": {
+          "approvers": {
+            "description": "Who may approve, 1 to 8. Any one of them is enough, and nobody approves what they asked for themself. They need no role.",
+            "items": {
+              "$ref": "#/components/schemas/Member"
+            },
+            "type": "array"
+          },
+          "max_seconds": {
+            "description": "The longest that they may ask for: 300 to 86,400 seconds.",
+            "format": "uint32",
+            "maximum": 4294967295,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "principal": {
+            "$ref": "#/components/schemas/Member",
+            "description": "Who may ask. Of a group, each of its users for themself."
+          },
+          "role": {
+            "$ref": "#/components/schemas/RoleName"
+          },
+          "role_owner": {
+            "$ref": "#/components/schemas/RoleOwner",
+            "description": "Whose role it is; left out for a predefined role."
+          },
+          "role_uid": {
+            "description": "Set by the server, and refused in a request: the uid of a custom role. One made again under its name is another, which this does not name.",
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "role",
+          "principal",
+          "max_seconds",
+          "approvers"
+        ],
+        "type": "object"
+      },
+      "EligibilitySpecInput": {
+        "additionalProperties": false,
+        "description": "Who may ask for a role, and who may approve it.",
+        "properties": {
+          "approvers": {
+            "description": "Who may approve, 1 to 8. Any one of them is enough, and nobody approves what they asked for themself. They need no role.",
+            "items": {
+              "$ref": "#/components/schemas/MemberInput"
+            },
+            "type": "array"
+          },
+          "max_seconds": {
+            "description": "The longest that they may ask for: 300 to 86,400 seconds.",
+            "format": "uint32",
+            "maximum": 4294967295,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "principal": {
+            "$ref": "#/components/schemas/MemberInput",
+            "description": "Who may ask. Of a group, each of its users for themself."
+          },
+          "role": {
+            "$ref": "#/components/schemas/RoleName"
+          },
+          "role_owner": {
+            "$ref": "#/components/schemas/RoleOwner",
+            "description": "Whose role it is; left out for a predefined role."
+          },
+          "role_uid": {
+            "description": "Set by the server, and refused in a request: the uid of a custom role. One made again under its name is another, which this does not name.",
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "role",
+          "principal",
+          "max_seconds",
+          "approvers"
+        ],
+        "type": "object"
+      },
+      "EligibilityStatus": {
+        "description": "Whether an eligibility counts now. Computed when it is read, never stored.",
+        "properties": {
+          "approvers": {
+            "description": "Whether each approver counts, in the order of the approvers. That somebody is still known to their identity provider is not said: only the provider knows.",
+            "items": {
+              "$ref": "#/components/schemas/RoleBindingStatus"
+            },
+            "type": "array"
+          },
+          "principal": {
+            "$ref": "#/components/schemas/RoleBindingStatus",
+            "description": "Whether who it names can ask, and why not, as a role binding says it of the same role, place and people."
+          }
+        },
+        "required": [
+          "principal",
+          "approvers"
         ],
         "type": "object"
       },
@@ -6540,6 +6762,88 @@
         },
         "type": "object"
       },
+      "Member": {
+        "anyOf": [
+          {
+            "description": "A user or a group of an identity provider.",
+            "properties": {
+              "id": {
+                "description": "The user's or the group's identifier, exactly as the provider gives it: compared byte for byte. Never an e-mail address or a display name for a user.",
+                "type": "string"
+              },
+              "kind": {
+                "const": "user",
+                "type": "string"
+              },
+              "organization": {
+                "$ref": "#/components/schemas/Name",
+                "description": "The organization they belong to, whose provider it is, when that is another than the one of the role or the rule. Left out: its own. In a request, both must have agreed that its people may come (`outsideOrganizations`)."
+              },
+              "organization_uid": {
+                "description": "Set by the server, and refused in a request: that organization's uid. There exactly when `organization` is.",
+                "format": "uuid",
+                "type": "string"
+              },
+              "provider": {
+                "$ref": "#/components/schemas/Name",
+                "description": "The provider's name when the role was granted. Shown, and never used to decide."
+              },
+              "provider_uid": {
+                "description": "Set by the server, and refused in a request: the provider's uid. A provider deleted and made again under its name is another one, and gets none of the first one's roles.",
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "provider",
+              "id"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Every user of a group, each for themself.",
+            "properties": {
+              "id": {
+                "description": "The user's or the group's identifier, exactly as the provider gives it: compared byte for byte. Never an e-mail address or a display name for a user.",
+                "type": "string"
+              },
+              "kind": {
+                "const": "group",
+                "type": "string"
+              },
+              "organization": {
+                "$ref": "#/components/schemas/Name",
+                "description": "The organization they belong to, whose provider it is, when that is another than the one of the role or the rule. Left out: its own. In a request, both must have agreed that its people may come (`outsideOrganizations`)."
+              },
+              "organization_uid": {
+                "description": "Set by the server, and refused in a request: that organization's uid. There exactly when `organization` is.",
+                "format": "uuid",
+                "type": "string"
+              },
+              "provider": {
+                "$ref": "#/components/schemas/Name",
+                "description": "The provider's name when the role was granted. Shown, and never used to decide."
+              },
+              "provider_uid": {
+                "description": "Set by the server, and refused in a request: the provider's uid. A provider deleted and made again under its name is another one, and gets none of the first one's roles.",
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "provider",
+              "id"
+            ],
+            "type": "object"
+          },
+          {
+            "type": "object"
+          }
+        ],
+        "description": "People of the organization: one of them, or those of a group. Never a service account."
+      },
       "MemberHealth": {
         "description": "One member of `MemberList`: its record, and what the leader's Raft says of it.",
         "properties": {
@@ -6656,6 +6960,87 @@
           "since"
         ],
         "type": "object"
+      },
+      "MemberInput": {
+        "description": "People of the organization: one of them, or those of a group. Never a service account.",
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "description": "A user or a group of an identity provider.",
+            "properties": {
+              "id": {
+                "description": "The user's or the group's identifier, exactly as the provider gives it: compared byte for byte. Never an e-mail address or a display name for a user.",
+                "type": "string"
+              },
+              "kind": {
+                "const": "user",
+                "type": "string"
+              },
+              "organization": {
+                "$ref": "#/components/schemas/Name",
+                "description": "The organization they belong to, whose provider it is, when that is another than the one of the role or the rule. Left out: its own. In a request, both must have agreed that its people may come (`outsideOrganizations`)."
+              },
+              "organization_uid": {
+                "description": "Set by the server, and refused in a request: that organization's uid. There exactly when `organization` is.",
+                "format": "uuid",
+                "type": "string"
+              },
+              "provider": {
+                "$ref": "#/components/schemas/Name",
+                "description": "The provider's name when the role was granted. Shown, and never used to decide."
+              },
+              "provider_uid": {
+                "description": "Set by the server, and refused in a request: the provider's uid. A provider deleted and made again under its name is another one, and gets none of the first one's roles.",
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "provider",
+              "id"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Every user of a group, each for themself.",
+            "properties": {
+              "id": {
+                "description": "The user's or the group's identifier, exactly as the provider gives it: compared byte for byte. Never an e-mail address or a display name for a user.",
+                "type": "string"
+              },
+              "kind": {
+                "const": "group",
+                "type": "string"
+              },
+              "organization": {
+                "$ref": "#/components/schemas/Name",
+                "description": "The organization they belong to, whose provider it is, when that is another than the one of the role or the rule. Left out: its own. In a request, both must have agreed that its people may come (`outsideOrganizations`)."
+              },
+              "organization_uid": {
+                "description": "Set by the server, and refused in a request: that organization's uid. There exactly when `organization` is.",
+                "format": "uuid",
+                "type": "string"
+              },
+              "provider": {
+                "$ref": "#/components/schemas/Name",
+                "description": "The provider's name when the role was granted. Shown, and never used to decide."
+              },
+              "provider_uid": {
+                "description": "Set by the server, and refused in a request: the provider's uid. A provider deleted and made again under its name is another one, and gets none of the first one's roles.",
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "provider",
+              "id"
+            ],
+            "type": "object"
+          }
+        ]
       },
       "MemberKind": {
         "description": "What a member of the group that keeps the store's copies may do. Known values: `controller`, `non_voting`. A later release may add others.",
@@ -14800,6 +15185,385 @@
           }
         ],
         "x-torngat-permission": "iam.denyRules.get",
+        "x-torngat-scope": "organization"
+      }
+    },
+    "/v1/orgs/{org}/eligibilities": {
+      "get": {
+        "description": "For people who are signed in to this organization, whatever their roles, and for an administrator's key. Without the permission `iam.eligibilities.list`, or `iam.eligibilities.get` for one, it answers only those that name the caller, as who may ask or as an approver, and `403` for any other, whether it is there or not. Somebody of another organization needs the permission.",
+        "operationId": "iam.eligibilities.list",
+        "parameters": [
+          {
+            "description": "The organization's name.",
+            "in": "path",
+            "name": "org",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Name"
+            }
+          },
+          {
+            "description": "Most objects in a page: 100 if absent, never more than 1000. A page has fewer when more would be over 4 MiB: only a page without `next_page_token` is the last.",
+            "in": "query",
+            "name": "page_size",
+            "required": false,
+            "schema": {
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "The `next_page_token` of the page before; absent for the first page.",
+            "in": "query",
+            "name": "page_token",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "`leader`: a read is answered from the newest state, never from a copy that may be some seconds old.",
+            "in": "query",
+            "name": "consistency",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/Consistency"
+            }
+          },
+          {
+            "description": "A state at least as new as this one is read: an etag that the server gave, without its quotes.",
+            "in": "query",
+            "name": "min_revision",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EligibilityList"
+                }
+              }
+            },
+            "description": "The answer."
+          },
+          "307": {
+            "$ref": "#/components/responses/Error307"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "405": {
+            "$ref": "#/components/responses/Error405"
+          },
+          "408": {
+            "$ref": "#/components/responses/Error408"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "431": {
+            "$ref": "#/components/responses/Error431"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        },
+        "security": [
+          {
+            "adminKey": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "x-torngat-access": "signed-in",
+        "x-torngat-paged": true,
+        "x-torngat-scope": "organization"
+      },
+      "post": {
+        "operationId": "iam.eligibilities.create",
+        "parameters": [
+          {
+            "description": "The organization's name.",
+            "in": "path",
+            "name": "org",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Name"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateEligibilityRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Eligibility"
+                }
+              }
+            },
+            "description": "The answer."
+          },
+          "307": {
+            "$ref": "#/components/responses/Error307"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "405": {
+            "$ref": "#/components/responses/Error405"
+          },
+          "408": {
+            "$ref": "#/components/responses/Error408"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "431": {
+            "$ref": "#/components/responses/Error431"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        },
+        "security": [
+          {
+            "adminKey": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "x-torngat-permission": "iam.eligibilities.create",
+        "x-torngat-scope": "organization"
+      }
+    },
+    "/v1/orgs/{org}/eligibilities/{eligibility}": {
+      "delete": {
+        "operationId": "iam.eligibilities.delete",
+        "parameters": [
+          {
+            "description": "The organization's name.",
+            "in": "path",
+            "name": "org",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Name"
+            }
+          },
+          {
+            "description": "The eligibility's id: its `metadata.uid`.",
+            "in": "path",
+            "name": "eligibility",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Empty"
+                }
+              }
+            },
+            "description": "The answer."
+          },
+          "307": {
+            "$ref": "#/components/responses/Error307"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "405": {
+            "$ref": "#/components/responses/Error405"
+          },
+          "408": {
+            "$ref": "#/components/responses/Error408"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "431": {
+            "$ref": "#/components/responses/Error431"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        },
+        "security": [
+          {
+            "adminKey": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "x-torngat-permission": "iam.eligibilities.delete",
+        "x-torngat-scope": "organization"
+      },
+      "get": {
+        "description": "For people who are signed in to this organization, whatever their roles, and for an administrator's key. Without the permission `iam.eligibilities.list`, or `iam.eligibilities.get` for one, it answers only those that name the caller, as who may ask or as an approver, and `403` for any other, whether it is there or not. Somebody of another organization needs the permission.",
+        "operationId": "iam.eligibilities.get",
+        "parameters": [
+          {
+            "description": "The organization's name.",
+            "in": "path",
+            "name": "org",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Name"
+            }
+          },
+          {
+            "description": "The eligibility's id: its `metadata.uid`.",
+            "in": "path",
+            "name": "eligibility",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "`leader`: a read is answered from the newest state, never from a copy that may be some seconds old.",
+            "in": "query",
+            "name": "consistency",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/Consistency"
+            }
+          },
+          {
+            "description": "A state at least as new as this one is read: an etag that the server gave, without its quotes.",
+            "in": "query",
+            "name": "min_revision",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Eligibility"
+                }
+              }
+            },
+            "description": "The answer."
+          },
+          "307": {
+            "$ref": "#/components/responses/Error307"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "405": {
+            "$ref": "#/components/responses/Error405"
+          },
+          "408": {
+            "$ref": "#/components/responses/Error408"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "431": {
+            "$ref": "#/components/responses/Error431"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        },
+        "security": [
+          {
+            "adminKey": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "x-torngat-access": "signed-in",
         "x-torngat-scope": "organization"
       }
     },

@@ -390,7 +390,7 @@ fn every_create_and_resize_is_checked() {
         "platform/nodes.rs update_node: update_object",
         "tenancy.rs update: update_object",
     ];
-    const DIRECT: [&str; 78] = [
+    const DIRECT: [&str; 79] = [
         // What the ways above write with.
         "auth/proof.rs transact: .transact",
         "auth/proof.rs write_one: .transact",
@@ -417,6 +417,7 @@ fn every_create_and_resize_is_checked() {
         "custom_roles.rs write: write_on",
         "deny_rules.rs create_in: write_on",
         "deny_rules.rs delete_in: write_on",
+        "eligibilities.rs delete_in: write_on",
         "identity_providers.rs create_in: write_in",
         "identity_providers.rs delete_in: write_in",
         "identity_providers.rs put: write_in",
@@ -611,10 +612,84 @@ mod stored {
             .unwrap();
         let read = {
             let now = by.proof.now();
-            let too = now.also[0].2.as_ref().unwrap();
+            let too = now.also[0].decided.as_ref().unwrap();
             (now.times, too.nodes[0].stamp.revision)
         };
         assert_eq!(read, (2, Some(moved)));
+        store.shutdown().await.unwrap();
+    }
+
+    /// What a request gives in a place stays asked when the permission alone is asked there too: each is
+    /// decided again before the write. Asked first, the permission alone is in it and goes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn what_is_given_is_not_taken_for_the_permission_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::testing::open_store(dir.path()).await;
+        crate::testing::write_project(&store, "acme", "web").await;
+        let st = crate::testing::state(&store, dir.path());
+        let org = torngat_api::Name::new("acme").unwrap();
+        let project = torngat_api::Name::new("web").unwrap();
+        let acme = Scope::Organization { org: org.clone() };
+        let web = Scope::Project { org, project };
+        let by = let_in(&st, &acme).await.unwrap();
+        let give = Permission::IamRoleBindingsCreate;
+        let gives = || Gives::Role(torngat_api::iam::RoleName::new("editor").unwrap(), None);
+        let asked = || {
+            let now = by.proof.now();
+            let also = now
+                .also
+                .iter()
+                .map(|a| (a.gives.clone(), a.decided.clone()));
+            also.map(|(gives, decided)| (gives, decided.unwrap().nodes))
+                .collect::<Vec<_>>()
+        };
+        by.also(give, &web).await.unwrap();
+        by.giving_in(give, &web, gives()).await.unwrap();
+        by.also(give, &web).await.unwrap();
+        by.also(give, &web).await.unwrap();
+        let before = asked();
+        let what: Vec<_> = before.iter().map(|(gives, _)| gives.clone()).collect();
+        assert_eq!(what, [Some(gives()), None]);
+
+        let state = crate::tenancy::state_key(&web).unwrap();
+        let value = store.get(&state).await.unwrap().unwrap().value;
+        let moves = store.put(state, value, Precondition::None);
+        moves.await.unwrap();
+        let key = Key::new("platform", ["settings", "images"]).unwrap();
+        by.put(key, b"{}".to_vec(), Precondition::None)
+            .await
+            .unwrap();
+        for ((gave, was), (gives, now)) in before.iter().zip(asked()) {
+            assert_eq!(*gave, gives);
+            let stamp = |nodes: &[NodeRead]| nodes.last().unwrap().stamp.revision;
+            assert!(stamp(&now) > stamp(was));
+        }
+        store.shutdown().await.unwrap();
+    }
+
+    /// The same for a write that asks one more permission: what is given there stays asked, and the
+    /// permission alone is asked once, however often.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn asking_for_a_permission_leaves_what_is_given_there_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::testing::open_store(dir.path()).await;
+        crate::testing::write_project(&store, "acme", "web").await;
+        let st = crate::testing::state(&store, dir.path());
+        let org = torngat_api::Name::new("acme").unwrap();
+        let project = torngat_api::Name::new("web").unwrap();
+        let acme = Scope::Organization { org: org.clone() };
+        let web = Scope::Project { org, project };
+        let by = let_in(&st, &acme).await.unwrap();
+        let give = Permission::IamRoleBindingsCreate;
+        let gives = || Gives::Role(torngat_api::iam::RoleName::new("editor").unwrap(), None);
+        by.giving_in(give, &web, gives()).await.unwrap();
+        for _ in 0..2 {
+            let asking = by.asking(give, &web).await.unwrap();
+            let now = asking.proof.now();
+            assert!(now.also.iter().all(|a| a.decided.is_some()));
+            let what: Vec<_> = now.also.iter().map(|a| a.gives.clone()).collect();
+            assert_eq!(what, [Some(gives()), None]);
+        }
         store.shutdown().await.unwrap();
     }
 
@@ -827,7 +902,7 @@ mod stored {
                 {
                     let mut now = by.proof.now();
                     match is_also {
-                        true => now.also[0].2.as_mut().unwrap().asked_at = asked_at,
+                        true => now.also[0].decided.as_mut().unwrap().asked_at = asked_at,
                         false => now.decided.asked_at = asked_at,
                     }
                 }

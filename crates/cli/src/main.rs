@@ -8,6 +8,7 @@ mod common;
 mod compute;
 mod custom_limit;
 mod deny_rule;
+mod eligible;
 mod freeze;
 mod http;
 mod input;

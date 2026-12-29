@@ -321,6 +321,15 @@ fn policy_shown_fields() {
 }
 
 #[test]
+fn eligibility_shown_fields() {
+    fn is_shown(_: &impl Shown) {}
+    let one = samples::eligibility();
+    is_shown(&one);
+    let seen = paths(&to_json(&one));
+    assert!(seen.iter().eq(samples::ELIGIBILITY_SHOWN), "{seen:?}");
+}
+
+#[test]
 fn deny_rule_shown_fields() {
     fn is_shown(_: &impl Shown) {}
     let rule = samples::deny_rule();

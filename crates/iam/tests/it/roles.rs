@@ -107,6 +107,10 @@ iam.outsideOrganizations.list: admin, auditor
 iam.outsideOrganizations.get: admin, auditor
 iam.outsideOrganizations.set: admin
 iam.outsideOrganizations.delete: admin
+iam.eligibilities.list: admin, auditor
+iam.eligibilities.get: admin, auditor
+iam.eligibilities.create: admin
+iam.eligibilities.delete: admin
 platform.organizations.list: platform.viewer, platform.admin
 platform.organizations.create: platform.admin
 platform.organizations.get: platform.viewer, platform.admin

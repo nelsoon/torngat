@@ -374,6 +374,10 @@ iam.outsideOrganizations.list: deniable
 iam.outsideOrganizations.get: deniable
 iam.outsideOrganizations.set: changes
 iam.outsideOrganizations.delete: changes
+iam.eligibilities.list: deniable
+iam.eligibilities.get: deniable
+iam.eligibilities.create: changes
+iam.eligibilities.delete: changes
 ";
         let mut found = String::new();
         for p in Permission::ALL {

@@ -13,10 +13,13 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::iam::{
-    AccountRef, Identity, Node, NodeKind, RoleBindingError, RoleBindingStatus, RoleName, RoleOwner,
-    present, valid_principal_id,
+    AccountRef, Identity, Node, NodeKind, Principal, RoleBindingError, RoleBindingStatus, RoleName,
+    RoleOwner, present, valid_principal_id,
 };
 use crate::{Etag, Name};
+
+/// Most eligibilities of an organization, those on its projects among them.
+pub const MAX_ELIGIBILITIES_PER_ORGANIZATION: usize = 256;
 
 // These bound what is stored too: a record beyond one is not read, and a role binding that lasts longer
 // gives nothing. To allow less, give the check of a request a limit of its own and leave these.
@@ -46,6 +49,8 @@ pub enum AccessError {
     ApproverCount,
     #[error("an approver is there twice")]
     ApproverTwice,
+    #[error("nobody approves what they ask for themself: name another approver")]
+    OwnApprover,
     #[error("a user's or a group's id is not one a provider can give")]
     PrincipalId,
     #[error("only people of the organization itself are eligible, or approve")]
@@ -80,6 +85,22 @@ impl Member {
     pub fn identity(&self) -> &Identity {
         match self {
             Self::User(who) | Self::Group(who) => who,
+        }
+    }
+
+    pub fn identity_mut(&mut self) -> &mut Identity {
+        match self {
+            Self::User(who) | Self::Group(who) => who,
+        }
+    }
+}
+
+/// As a role binding names them.
+impl From<Member> for Principal {
+    fn from(member: Member) -> Self {
+        match member {
+            Member::User(who) => Self::User(who),
+            Member::Group(who) => Self::Group(who),
         }
     }
 }
@@ -164,7 +185,14 @@ impl CreateEligibilityRequest {
         if self.spec.role_uid.is_some() || members.any(|m| m.identity().provider_uid.is_some()) {
             return Err(AccessError::ServerSet);
         }
-        self.spec.check_on(&self.node)
+        self.spec.check_on(&self.node)?;
+        // Of a group that approves for itself, one approves what another asks for.
+        match (&self.spec.principal, &self.spec.approvers[..]) {
+            (Member::User(who), [Member::User(only)]) if who == only => {
+                Err(AccessError::OwnApprover)
+            }
+            _ => Ok(()),
+        }
     }
 }
 
@@ -704,6 +732,26 @@ mod tests {
             ),
         ] {
             assert_eq!(create(at, value.clone()), Err(error), "{at} {value}");
+        }
+    }
+
+    /// Nobody approves what they ask for themself, so nobody could approve one whose only approver may
+    /// ask. With another approver, or of a group, whose people approve for each other, somebody can.
+    #[test]
+    fn an_eligibility_has_an_approver_who_is_not_who_asks() {
+        let who = |kind: &str, provider: &str, id: &str| json!({"kind": kind, "provider": provider, "id": id});
+        let ann = who("user", "corp", "ann");
+        let ops = who("group", "corp", "ops");
+        for (principal, approvers, want) in [
+            (&ann, json!([ann]), Err(AccessError::OwnApprover)),
+            (&ann, json!([ann, who("user", "corp", "bob")]), Ok(())),
+            (&ann, json!([who("user", "other", "ann")]), Ok(())),
+            (&ann, json!([who("group", "corp", "ann")]), Ok(())),
+            (&ops, json!([ops]), Ok(())),
+        ] {
+            let spec = json!({"role": "admin", "max_seconds": 3600, "principal": principal,
+                "approvers": approvers});
+            assert_eq!(create("/spec", spec.clone()), want, "{spec}");
         }
     }
 

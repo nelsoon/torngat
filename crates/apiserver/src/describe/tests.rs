@@ -896,6 +896,8 @@ GET /v1/orgs/{org}/catalog/volumeTypes catalog.volumeTypes.list
 GET /v1/orgs/{org}/catalog/volumeTypes/{type} catalog.volumeTypes.get
 GET /v1/orgs/{org}/constraints/custom tenancy.customLimits.list
 GET /v1/orgs/{org}/constraints/custom/{limit} tenancy.customLimits.get
+GET /v1/orgs/{org}/eligibilities iam.eligibilities.list
+GET /v1/orgs/{org}/eligibilities/{eligibility} iam.eligibilities.get
 GET /v1/orgs/{org}/policy iam.organizationPolicy.get
 GET /v1/orgs/{org}/projects/{project}/images/{image}/upload compute.images.getUpload
 GET /v1/orgs/{org}/projects/{project}/policy iam.projectPolicy.get
@@ -1159,6 +1161,9 @@ fn an_operation_says_how_it_is_called() {
             let text = match (access, on) {
                 (None, Some(_)) | (Some("any-caller"), None) => None,
                 (Some("signed-in"), None) => Some(texts::SIGNED_IN),
+                (Some("signed-in"), Some("organization")) if call.contains("/eligibilities") => {
+                    Some(texts::ELIGIBILITIES)
+                }
                 (Some("signed-in"), Some("organization")) => Some(texts::BELONGS),
                 (Some("provider-token"), Some("organization")) => Some(texts::EXCHANGE),
                 (Some("own-session"), Some("organization")) => Some(match &*call {
