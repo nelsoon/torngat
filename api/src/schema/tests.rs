@@ -700,7 +700,7 @@ const OPEN: [(&str, &[&str]); 15] = [
             "outside_not_allowed",
         ],
     ),
-    ("OperationVerb", &["create", "delete"]),
+    ("OperationVerb", &["create", "delete", "start", "stop"]),
     ("Origin", &["direct", "setup_code", "recovery", "approval"]),
     ("PlacementFrom", &["node", "role", "health"]),
     ("ReachabilityState", &["online", "offline"]),

@@ -127,8 +127,8 @@ POST /v1/orgs/acme/constraints/custom?custom_limit_id=prod-size
 - **What exists stays as it is** when a limit is made. A change of it is checked by the limits on `update` that read a field
   it changes: with the limit above, an instance of 16 vCPUs can get another label or less memory. A limit that reads nothing of the
   object, only the project, is checked at every change. To make smaller what is over a limit, compare with `old`, as above.
-- A stop, a delete and a read are never checked. A start is a change of `power_state`, so a limit can refuse to start a
-  stopped instance; and one can refuse to turn a volume's `delete_protection` off. An `admin` of the organization can always
+- A stop, a delete and a read are never checked. A start is an update: `resource` is the instance as it is once it runs, with
+  `resource.spec.power_state` `running`, so a limit that reads that field, or none, can refuse to start a stopped instance; and one can refuse to turn a volume's `delete_protection` off. An `admin` of the organization can always
   delete the limit, and then it can be done.
 - A formula reads `resource`, the object as it would be stored (`name`, `labels`, `spec`), `old`, the same before an update,
   `project` (`name`, `tags`) and `request.method`. The fields in `spec` have the names they have in the API, and are always there:

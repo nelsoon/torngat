@@ -329,12 +329,34 @@ async fn cli_against_the_api() {
         spec(e.ok(&run(&["instance", "get", "vm"])).await),
         "stopped"
     );
-    e.ok(&run(&["instance", "start", "vm"])).await;
+    // Its create is done once the platform says so, which nothing does here.
+    let key = ["orgs", "acme", "projects", "web", "instances", "vm"];
+    let key = Key::new("compute", key).unwrap();
+    let stored = e.store.get(&key).await.unwrap().unwrap().value;
+    let mut stored: Value = serde_json::from_slice(&stored).unwrap();
+    let status = stored["status"].as_object_mut().unwrap();
+    status.remove("pending_operation");
+    let stored = stored.to_string().into_bytes();
+    let put = e.store.put(key, stored, Precondition::None);
+    put.await.unwrap();
+    // Asked, not granted: it is wanted stopped until the platform starts it.
+    let start = e.ok(&run(&["instance", "start", "vm"])).await.json();
+    assert_eq!(
+        (&start["verb"], &start["done"]),
+        (&json!("start"), &json!(false))
+    );
     assert_eq!(
         spec(e.ok(&run(&["instance", "get", "vm"])).await),
-        "running"
+        "stopped"
     );
-    e.ok(&run(&["instance", "stop", "vm"])).await;
+    let stop = e.ok(&run(&["instance", "stop", "vm"])).await.json();
+    assert_eq!(stop["verb"], "stop");
+    // The start that it took the place of failed, and so does the wait for it.
+    let id = start["id"].as_str().unwrap();
+    let o = e.run(&["operation", "wait", id, p[0], p[1]]).await;
+    assert_eq!(o.code, 1, "{}", o.stderr);
+    let why = "failed: CANCELLED: the instance was stopped";
+    assert!(o.stderr.contains(why), "{}", o.stderr);
     assert_eq!(
         spec(e.ok(&run(&["instance", "get", "vm"])).await),
         "stopped"

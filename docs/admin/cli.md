@@ -774,8 +774,8 @@ torngat instance create vm-1 --vcpus 2 --memory-mib 2048 \
   --boot-type fast --boot-size-gib 20 --image debian --platform-image \
   --disk data-1 --ssh-key-file ~/.ssh/id_ed25519.pub
 torngat instance list
-torngat instance stop vm-1
-torngat instance start vm-1
+torngat instance stop vm-1 [--wait [--timeout 10m]]
+torngat instance start vm-1 [--wait [--timeout 10m]]
 torngat instance console vm-1 --bytes 65536
 torngat instance delete vm-1 --project acme/web
 ```
@@ -792,7 +792,10 @@ torngat instance delete vm-1 --project acme/web
   the phase `deleting` in `instance list` and `instance get`, until its node has stopped it. An instance that was on no node
   is removed at once: `instance vm-1 removed at once (operation ID, done)`. With `-o json` the operation is printed.
   If the node is down, the instance stays `deleting` until it is back: see [troubleshooting](troubleshooting.md).
-- `instance start`, `instance stop` and `volume resize` send the one field they change and read nothing first: what
+- `instance start` and `instance stop` print the [operation](#operations) that they began; `--wait` waits until it is done. A start
+  that cannot be is an operation that failed: the command that waits for it says why and exits with 1. A stop takes the
+  place of a start that is not done.
+- `volume resize` sends the one field it changes and reads nothing first: what
   someone else changes at the same moment stays, and of the same field the last change holds.
 - `console` prints the end of the serial console log. Control characters are shown as `^X`, so that a guest cannot
   drive your terminal.

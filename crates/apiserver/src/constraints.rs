@@ -19,7 +19,7 @@ use axum::Json;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Extension, Path, State};
 use serde::Serialize;
-use torngat_api::compute::{InstanceSpec, PowerState};
+use torngat_api::compute::InstanceSpec;
 use torngat_api::constraints::{
     self as limits, Constraints, ConstraintsRecord, ConstraintsSpec, ProjectImages,
     PutConstraintsRequest, Unreadable, Violation,
@@ -77,11 +77,6 @@ pub(crate) trait Asks: Sized {
     /// The kind that a custom limit names for it, and the object `of` as its formula reads it.
     /// `None`: no custom limit is ever on it.
     fn seen<So>(of: &Object<Self, So>) -> Option<(LimitedKind, Seen<Self::View>)>;
-
-    /// Whether all that it changes of `old` is that it stops.
-    fn only_stops(&self, _old: &Self) -> bool {
-        false
-    }
 }
 
 /// `ask` of `new`, if that is more than there was.
@@ -109,14 +104,6 @@ impl Asks for InstanceSpec {
 
     fn seen<So>(of: &Object<Self, So>) -> Option<(LimitedKind, Seen<InstanceView>)> {
         Some((LimitedKind::Instance, of.into()))
-    }
-
-    fn only_stops(&self, old: &Self) -> bool {
-        let stopped = Self {
-            power_state: PowerState::Stopped,
-            ..old.clone()
-        };
-        *self == stopped
     }
 }
 

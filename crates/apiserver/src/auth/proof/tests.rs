@@ -364,7 +364,7 @@ fn nothing_removes_a_node_before_a_proved_commit() {
 /// (`put::<T>(..)`), or a second call of the same name in a function that is listed.
 #[test]
 fn every_create_and_resize_is_checked() {
-    const CHECKED: [&str; 14] = [
+    const CHECKED: [&str; 15] = [
         // The fixed limits and the organization's own, for whatever `held` is asked.
         "constraints.rs held: judged",
         "creates.rs create_in: make",
@@ -377,12 +377,14 @@ fn every_create_and_resize_is_checked() {
         "handlers.rs update_then: update_object",
         "platform/provider_networks.rs update_provider_network: put_held",
         "platform/provider_networks.rs update_provider_network: update_object",
+        // A start, held as the instance that runs.
+        "power.rs change: held",
         // The records of an organization or a project, a provider and a node: no limit is on them.
         "identity_providers.rs update_in: update_object",
         "platform/nodes.rs update_node: update_object",
         "tenancy.rs update: update_object",
     ];
-    const DIRECT: [&str; 76] = [
+    const DIRECT: [&str; 77] = [
         // What the ways above write with.
         "auth/proof.rs transact: .transact",
         "auth/proof.rs write_one: .transact",
@@ -399,6 +401,8 @@ fn every_create_and_resize_is_checked() {
         "handlers.rs delete_then: .transact",
         "images.rs finish: .put",
         "storage.rs create_or_find: .put",
+        // A start that is asked, on the condition that the limits are as `held` read them; and a stop.
+        "power.rs change: .transact",
         // The limits themselves, the organizations, the projects, their providers, role bindings, custom
         // roles, deny rules and tags.
         "constraints.rs put_constraints: transact_within",

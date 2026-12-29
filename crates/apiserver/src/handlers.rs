@@ -97,7 +97,7 @@ pub(crate) const INSTANCES: Kind = Kind {
     path: "instances",
 };
 
-fn instance_key(scope: &Scope, n: &Name) -> Result<Key, ApiError> {
+pub(crate) fn instance_key(scope: &Scope, n: &Name) -> Result<Key, ApiError> {
     let mut segs = scope.segments();
     segs.extend(["instances", n.as_str()]);
     store_key("compute", &segs)
@@ -557,9 +557,19 @@ async fn update_then(
     between: impl AsyncFn(),
 ) -> Result<Json<Instance>, ApiError> {
     let by = by.changing()?;
-    let check =
-        async |old: Instance, new: InstanceSpec| Ok(old.spec.validate_update(&old.status, &new)?);
-    let write = async |change: Change<Instance>| {
+    let check = async |old: Instance, new: InstanceSpec| {
+        if old.spec.power_state != new.power_state {
+            return Err(ApiError::InvalidArgument(POWER_BY_METHOD.into()));
+        }
+        Ok(old.spec.validate_update(&old.status, &new)?)
+    };
+    let write = async |mut change: Change<Instance>| {
+        // A start that is asked was held to the limits as the instance that runs, and is not held to
+        // them again as it is granted: until then the instance changes as one that runs (#145).
+        if change.old.status.start_asked {
+            change.old.spec.power_state = PowerState::Running;
+            change.new.spec.power_state = PowerState::Running;
+        }
         between().await;
         put_held(st, &by, scope, change).await
     };
@@ -568,6 +578,10 @@ async fn update_then(
     let at = INSTANCES.at(scope, n)?;
     update_object(st, at, upd, (&by, show), read, check, write).await
 }
+
+/// Said of a change of `spec.power_state`.
+const POWER_BY_METHOD: &str = "spec.power_state does not change by a PATCH: send \
+     POST .../instances/{instance}:start or POST .../instances/{instance}:stop";
 
 #[derive(Debug, Deserialize)]
 #[cfg_attr(feature = "describe", derive(schemars::JsonSchema))]
@@ -666,7 +680,8 @@ async fn delete_then(
             let created = match pending {
                 Some(id) => {
                     let end = (Some(cancelled("instance")), &*target);
-                    end_create(st, scope, project, id, end, now).await?
+                    let of = (id, OperationVerb::Create);
+                    end_open(st, scope, project, of, end, now).await?
                 }
                 None => None,
             };
@@ -718,9 +733,9 @@ async fn delete_then(
     }
 }
 
-/// What a delete's operation says while it waits. It does not name the node: tenants are not told
-/// where their instances run.
-const WAITING: &str = "waiting for the instance's node to stop it";
+/// What the operation of a delete or a stop says while it waits. It does not name the node: tenants are
+/// not told where their instances run.
+pub(crate) const WAITING: &str = "waiting for the instance's node to stop it";
 
 /// A new operation, not done, of the project `scope` with this uid, or with none where no project is; or
 /// of the platform.
@@ -748,19 +763,20 @@ pub(crate) fn new_operation(
 pub(crate) fn cancelled(what: &str) -> OperationError {
     OperationError {
         code: "CANCELLED".into(),
+        reason: None,
         message: format!("the {what} was deleted"),
     }
 }
 
-/// What a delete writes to end the create operation `id` with this `error`, on the condition that it is
-/// as read; nothing if it already finished. One that is missing (recorded by an earlier version, at
-/// another key) or does not decode is made again, of the project `uid`, which the delete read after what it
-/// deletes: neither holds up the delete.
-pub(crate) async fn end_create(
+/// What a delete or a stop writes to end the operation `id` still open on its target with this `error`,
+/// on the condition that it is as read; nothing if it already finished. One that is missing (recorded by
+/// an earlier version, at another key) or does not decode is made again, as one of `verb` in the project
+/// `uid`, which was read after the target: neither holds up what takes its place.
+pub(crate) async fn end_open(
     st: &AppState,
     scope: &Scope,
     uid: Option<Uuid>,
-    id: Uuid,
+    (id, verb): (Uuid, OperationVerb),
     (error, target): (Option<OperationError>, &str),
     now: OffsetDateTime,
 ) -> Result<Option<(Condition, Write)>, ApiError> {
@@ -773,11 +789,11 @@ pub(crate) async fn end_create(
         return Ok(None);
     }
     if read.is_some() && stored.is_none() {
-        tracing::warn!(operation = %id, "a create's operation does not decode: made again, ended");
+        tracing::warn!(operation = %id, "an open operation does not decode: made again, ended");
     }
     let as_read = torngat_seam::allocations::as_read(&key, read.as_ref());
     let op = stored
-        .unwrap_or_else(|| new_operation(scope, uid, id, OperationVerb::Create, target, now))
+        .unwrap_or_else(|| new_operation(scope, uid, id, verb, target, now))
         .ended(error, now);
     let value = serde_json::to_vec(&op)?;
     Ok(Some((as_read, Write::Put { key, value })))

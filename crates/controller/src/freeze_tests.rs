@@ -64,8 +64,9 @@ async fn a_removal_waits_for_a_frozen_instance_whatever_was_reported() {
     s.shutdown().await.unwrap();
 }
 
-/// Nothing in the controller, its store handle or the agent writes a customer's wish: what a
-/// freeze stops is wanted as before once it is lifted. A scan of text: it sees an assignment to the
+/// Nothing in the controller, its store handle or the agent writes a customer's wish, but the one line
+/// that grants a start its customer asked ([`GRANT`], #145): what a freeze stops is wanted as before once
+/// it is lifted. A scan of text: it sees an assignment to the
 /// field (`x.spec.power_state` before a `=`), not a struct written with the field (`InstanceSpec {
 /// power_state: .. }`), a JSON value's (`v["power_state"] = ..`), a value moved in whole
 /// (`x.spec = ..`), nor a write through a reference or in another crate.
@@ -88,15 +89,28 @@ fn the_wish_is_never_written() {
     for of in ["controller", "seam", "agent"] {
         sources(&crates.join(of).join("src"), &mut files);
     }
-    let mut read = 0;
+    /// The file and the line of the grant, its two sides apart: this file is read too.
+    const GRANT: (&str, [&str; 2]) = (
+        "controller/src/scheduler/starts.rs",
+        ["inst.spec.power_state", "PowerState::Running;"],
+    );
+    let (mut read, mut granted) = (0, 0);
     for f in files {
         let text = std::fs::read_to_string(&f).unwrap();
         for (at, name) in text.match_indices("power_state") {
             read += 1;
             let mut rest = text[at + name.len()..].trim_start().chars();
             let written = rest.next() == Some('=') && !matches!(rest.next(), Some('=' | '>'));
-            assert!(!written, "{} writes it", f.display());
+            if !written {
+                continue;
+            }
+            let before = text[..at].rfind('\n').map_or(0, |i| i + 1);
+            let line = text[before..].lines().next().unwrap().trim();
+            let grants = f.ends_with(GRANT.0) && line == GRANT.1.join(" = ");
+            assert!(grants, "{} writes it: {line}", f.display());
+            granted += 1;
         }
     }
+    assert_eq!(granted, 1, "the grant, and once");
     assert!(read > 5, "the scan finds what reads it: {read}");
 }

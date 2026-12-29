@@ -1,10 +1,10 @@
 //! Completes long-running operations from observed state.
 //!
-//! An instance carries `status.pending_operation` until it first reaches its desired power state
-//! (or fails). Its completion writes the operation record (creating it if it is missing) and
-//! clears the link in one write (#157, owner's decision Q297 a+), so a crash or store error at any
-//! point leaves both or neither, and the next pass does what is left. An instance being deleted
-//! carries its delete's operation there instead, which [`crate::deletes`] finishes.
+//! An instance carries `status.pending_operation`, of its create, a start or a stop, until it reaches
+//! its desired power state (or fails). Its completion writes the operation record (creating it if it
+//! is missing) and clears the link in one write (#157, owner's decision Q297 a+), so a crash or store
+//! error at any point leaves both or neither, and the next pass does what is left. An instance being
+//! deleted carries its delete's operation there instead, which [`crate::deletes`] finishes.
 //!
 //! The scheduler's pass completes the operations its view holds as due, several in flight through
 //! a window of their own beside its placements (#157 PR B2, owner's decision Q357 b): they place
@@ -44,31 +44,47 @@ pub(crate) const COMPLETE_WINDOW: usize = torngat_seam::bounds::COMPLETE_WINDOW;
 /// at once, takes the rest.
 pub(crate) const COMPLETE_CAP: usize = 4 * COMPLETE_WINDOW;
 
-/// The error `i`'s pending operation ends with, once it is finished ([`is_due`]).
-fn failure(i: &Instance) -> Option<OperationError> {
-    (i.status.phase == InstancePhase::Failed).then(|| OperationError {
-        code: "INTERNAL".into(),
-        message: i
-            .status
-            .message
-            .clone()
-            .unwrap_or_else(|| "instance failed".into()),
+/// What a start ends with that a freeze keeps from running.
+pub(crate) fn frozen() -> OperationError {
+    OperationError {
+        code: "FAILED_PRECONDITION".into(),
+        reason: Some("FROZEN".into()),
+        message: "the project or its organization is frozen".into(),
+    }
+}
+
+/// The error the pending operation `op` of `i` ends with, once it is finished ([`is_due`]).
+fn failure(i: &Instance, op: Option<&Operation>) -> Option<OperationError> {
+    torngat_seam::failure(i).or_else(|| {
+        // Finished without running: only a freeze does that to one that is wanted running.
+        let kept = i.spec.power_state == PowerState::Running
+            && i.status.phase != InstancePhase::Running
+            && op.is_some_and(|op| op.verb == Some(OperationVerb::Start));
+        kept.then(frozen)
     })
 }
 
 /// Whether `i`'s pending operation is due: it has one, it is not being deleted (its operation is
 /// the delete's, finished by [`crate::deletes`]), and it is finished: the instance failed or is as
 /// wanted. One that is `frozen` (#552) is as wanted once stopped, whatever its customer asked for:
-/// a create under a freeze would otherwise wait without end for an instance nothing starts.
+/// a create under a freeze would otherwise wait without end for an instance nothing starts. A start says
+/// then that it was frozen ([`failure`]).
+///
+/// Not while a start is asked: the scheduler answers it first. And what a node said of an earlier
+/// generation says nothing of the stop or the start that came since: it may have been "failed" before,
+/// or "stopped" of a stop before this one.
 pub(crate) fn is_due(i: &Instance, frozen: bool) -> bool {
     let s = &i.status;
     let running = i.spec.power_state == PowerState::Running && !frozen;
+    let seen = torngat_seam::is_said_of_now(i);
     let as_wanted = if running {
         s.phase == InstancePhase::Running && s.node.is_some()
     } else {
-        s.phase == InstancePhase::Stopped || s.node.is_none()
+        let wanted = i.spec.power_state == PowerState::Stopped;
+        s.node.is_none() || (s.phase == InstancePhase::Stopped && (seen || !wanted))
     };
-    is_pending(i) && (as_wanted || s.phase == InstancePhase::Failed)
+    let failed = s.phase == InstancePhase::Failed && seen;
+    is_pending(i) && !s.start_asked && (as_wanted || failed)
 }
 
 /// Whether `i` has a pending operation that is not its delete's.
@@ -246,17 +262,18 @@ async fn complete(
     cleared.status.pending_operation = None;
     cleared.metadata.etag = None;
     let cleared = (key, rev, serde_json::to_vec(&cleared)?);
-    complete_of(kv, cleared, Of::instance(inst), id, failure(inst)).await
+    complete_of(kv, cleared, Of::instance(inst), id, |op| failure(inst, op)).await
 }
 
-/// Ends the create's operation `id` of the instance or image `of`, with this `error`, and writes in its
-/// place at `key`, where it was read at `rev`, what clears its link: one write. Whether it did.
+/// Ends the operation `id` of the instance or image `of`, with the `error` of it as it is stored, and
+/// writes in its place at `key`, where it was read at `rev`, what clears its link: one write. Whether it
+/// did.
 pub(crate) async fn complete_of(
     kv: &impl Kv,
     (key, rev, cleared): (Key, u64, Vec<u8>),
     of: Of<'_>,
     id: Uuid,
-    error: Option<OperationError>,
+    error: impl Fn(Option<&Operation>) -> Option<OperationError>,
 ) -> Result<bool, ScheduleError> {
     let op_key = keys::operation(&of.0.scope, id)?;
     for _ in 0..TRIES {
@@ -274,7 +291,10 @@ pub(crate) async fn complete_of(
         if !stored.as_ref().is_some_and(|op| op.done) {
             writes.push(Write::Put {
                 key: op_key.clone(),
-                value: serde_json::to_vec(&ended(stored, of, id, error.clone()))?,
+                value: {
+                    let error = error(stored.as_ref());
+                    serde_json::to_vec(&ended(stored, of, id, error))?
+                },
             });
         }
         let at = Condition::Revision {
@@ -579,6 +599,41 @@ mod tests {
             only_ended(&store, op, error).await;
             store.shutdown().await.unwrap();
         }
+    }
+
+    /// A stop is done once the node says so of the generation that asked it, and what failed before says
+    /// nothing of a start or a stop; nor is a start that is only asked ever done (#145).
+    #[test]
+    fn a_stop_and_a_start_are_done_by_what_is_said_of_them() {
+        let due = |power: &str, phase: &str, said: u64, asked: bool, node: Option<&str>| {
+            let mut v: Value = serde_json::from_slice(&instance("vm", node, &[])).unwrap();
+            v["metadata"]["generation"] = json!(3);
+            v["spec"]["power_state"] = json!(power);
+            v["status"]["phase"] = json!(phase);
+            v["status"]["observed_generation"] = json!(said);
+            v["status"]["pending_operation"] = json!(Uuid::now_v7());
+            v["status"]["start_asked"] = json!(asked);
+            is_due(&serde_json::from_value(v).unwrap(), false)
+        };
+        let on = Some("n1");
+        for (power, phase, said, want) in [
+            ("stopped", "stopped", 3, true),
+            ("stopped", "stopped", 2, false),
+            ("stopped", "running", 3, false),
+            ("stopped", "failed", 3, true),
+            ("stopped", "failed", 2, false),
+            ("running", "failed", 3, true),
+            ("running", "failed", 2, false),
+            ("running", "running", 3, true),
+            ("running", "stopped", 3, false),
+        ] {
+            let what = format!("{power} {phase} {said}");
+            assert_eq!(due(power, phase, said, false, on), want, "{what}");
+            assert!(!due(power, phase, said, true, on), "{what}, asked");
+        }
+        // On no node there is nothing to wait for, but the answer to a start.
+        assert!(due("stopped", "running", 2, false, None));
+        assert!(!due("stopped", "pending", 3, true, None));
     }
 
     /// The end of a delete keeps what its record said, as a create's completion does; only what it

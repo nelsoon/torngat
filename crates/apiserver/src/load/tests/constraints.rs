@@ -104,6 +104,19 @@ impl Env {
         let uri = format!("{PROJECT}/{kind}?{id}={new}");
         self.ask("POST", &uri, json!({"spec": spec})).await
     }
+
+    /// The administrator's `method` (`start`, `stop`) of the instance `name`, once the platform is done
+    /// with what was asked of it before.
+    async fn power(&self, name: &str, method: &str) -> (u16, Value) {
+        let key = format!("compute/orgs/acme/projects/web/instances/{name}");
+        let read = self.store.get(&at(&key)).await.unwrap().unwrap();
+        let mut record: Value = serde_json::from_slice(&read.value).unwrap();
+        let status = record["status"].as_object_mut().unwrap();
+        status.remove("pending_operation");
+        self.put(&key, record).await;
+        let uri = format!("{PROJECT}/instances/{name}:{method}");
+        self.ask("POST", &uri, json!(null)).await
+    }
 }
 
 /// The fields and the names of the limits that `answer` says the request goes over.
@@ -272,11 +285,14 @@ async fn a_constraint_is_checked_when_its_field_rises() {
         let uri = format!("{PROJECT}/{kind}/old");
         e.ask("PATCH", &uri, body).await
     };
-    let mut stopped = instance(8, 8192, 20);
-    stopped["power_state"] = json!("stopped");
+    // Stopped, it is started again above them too.
+    for method in ["stop", "start"] {
+        let asked = e.power("old", method).await;
+        assert_eq!(asked.0, 200, "{method}: {}", asked.1);
+    }
     for (kind, body) in [
         ("instances", json!({"labels": {"env": "dev"}})),
-        ("instances", json!({"spec": stopped})),
+        ("instances", json!({"spec": instance(8, 8192, 20)})),
         ("instances", json!({"spec": instance(4, 8192, 20)})),
         ("volumes", json!({"labels": {"env": "dev"}})),
         ("volumes", json!({"spec": volume(15)})),

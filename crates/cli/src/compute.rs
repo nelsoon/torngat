@@ -2,12 +2,11 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use crate::common::{
-    INSTANCE, Kind, NameArg, Read, answer, parse, parse_name, patch_spec, print, print_json,
-    send_create,
+    INSTANCE, Kind, Read, answer, parse, parse_name, print, print_json, send_create,
 };
 use crate::http::Client;
 use crate::input::path_arg;
-use crate::operation::{DeleteArgs, WaitArgs, follow, wait_command};
+use crate::operation::{OneArgs, WaitArgs, follow, wait_command};
 use crate::output;
 use crate::{Cli, Format};
 use clap::{Args, Subcommand};
@@ -21,11 +20,14 @@ pub(crate) enum InstanceCmd {
     #[command(flatten)]
     Read(Read),
     /// Delete an instance; its answer is an operation
-    Delete(DeleteArgs),
+    Delete(OneArgs),
     /// Create an instance; its answer is an operation
     Create(Box<InstanceCreate>),
-    Start(NameArg),
-    Stop(NameArg),
+    /// Start an instance; its answer is an operation, which says why if it cannot be started now
+    Start(OneArgs),
+    /// Stop an instance; its answer is an operation, which is done once it is stopped. It takes the
+    /// place of a start that is not done
+    Stop(OneArgs),
     /// Print the end of the serial console log
     Console {
         #[arg(value_parser = parse_name)]
@@ -82,7 +84,7 @@ pub(crate) enum ImageCmd {
     #[command(flatten)]
     Read(Read),
     /// Delete an image; its answer is an operation
-    Delete(DeleteArgs),
+    Delete(OneArgs),
     /// Import an image from an https URL
     #[command(alias = "create")]
     Import(ImageImport),
@@ -191,10 +193,21 @@ pub(crate) async fn create(
     wait: &WaitArgs,
 ) -> Result<ExitCode, String> {
     let op = send_create(c, kind, cli, name, body).await?;
+    began(c, cli, kind, &op, wait).await
+}
+
+/// Prints the operation `op` that a change to something of `kind` answered, or waits for it if asked to.
+async fn began(
+    c: &Client,
+    cli: &Cli,
+    kind: &Kind,
+    op: &[u8],
+    wait: &WaitArgs,
+) -> Result<ExitCode, String> {
     if let Some(limit) = wait.limit() {
-        return follow(c, cli, kind, &op, limit).await;
+        return follow(c, cli, kind, op, limit).await;
     }
-    answer(&op);
+    answer(op);
     Ok(ExitCode::SUCCESS)
 }
 
@@ -203,7 +216,7 @@ pub(crate) async fn delete(
     c: &Client,
     cli: &Cli,
     (kind, what): (&Kind, &str),
-    DeleteArgs { name, wait }: &DeleteArgs,
+    OneArgs { name, wait }: &OneArgs,
 ) -> Result<ExitCode, String> {
     let path = kind.item_path(cli.project.as_deref(), name)?;
     let op = c.request("DELETE", &path, None).await?;
@@ -239,16 +252,16 @@ fn delete_text(what: &str, name: &Name, op: &Value) -> String {
     output::sanitize(text.as_bytes())
 }
 
+/// Starts or stops an instance (`method`).
 pub(crate) async fn power(
     c: &Client,
     cli: &Cli,
-    name: &Name,
-    state: &'static str,
-) -> Result<(), String> {
+    method: &'static str,
+    OneArgs { name, wait }: &OneArgs,
+) -> Result<ExitCode, String> {
     let path = INSTANCE.item_path(cli.project.as_deref(), name)?;
-    patch_spec(c, &path, json!({"power_state": state}))
-        .await
-        .map(drop)
+    let op = c.request("POST", &format!("{path}:{method}"), None).await?;
+    began(c, cli, &INSTANCE, &op, wait).await
 }
 
 #[cfg(test)]

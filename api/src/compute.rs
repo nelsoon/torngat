@@ -90,6 +90,8 @@ pub struct InstanceSpec {
     pub memory_mib: u64,
     #[serde(default)]
     pub capabilities: BTreeSet<Capability>,
+    /// Whether it is to run. It is chosen at the create; afterwards `:start` and `:stop` alone change it,
+    /// and a `PATCH` that changes it is refused.
     #[serde(default)]
     pub power_state: PowerState,
     /// Claims (by name, in the same project) for devices this instance needs. Not available yet:
@@ -302,15 +304,43 @@ pub struct InstanceStatus {
     /// What its interfaces got, in the order of `spec.interfaces`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub interfaces: Vec<crate::network::InterfaceStatus>,
-    /// Operation to complete when the instance first reaches its desired power state; while it is
-    /// being deleted (`metadata.delete_time`), the delete's, completed when it is removed.
+    /// Operation to complete when the instance reaches its desired power state: of its create, its
+    /// start or its stop. While it is being deleted (`metadata.delete_time`), the delete's, completed
+    /// when it is removed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_operation: Option<uuid::Uuid>,
+    /// A start was asked and the platform has not answered it yet: `power_state` is `stopped` until it
+    /// grants it. Server-set.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub start_asked: bool,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A start that was asked, at rest: left out when there is none, as in the record of an earlier
+    /// release.
+    #[test]
+    fn an_instance_status_start_asked_known_answer() {
+        let of = |start_asked| InstanceStatus {
+            start_asked,
+            ..InstanceStatus::default()
+        };
+        for (status, text) in [
+            (of(false), r#"{"phase":"pending","observed_generation":0}"#),
+            (
+                of(true),
+                r#"{"phase":"pending","observed_generation":0,"start_asked":true}"#,
+            ),
+        ] {
+            let written = serde_json::to_string(&status).unwrap_or_else(|e| unreachable!("{e}"));
+            assert_eq!(written, text);
+            let read: InstanceStatus =
+                serde_json::from_str(text).unwrap_or_else(|e| unreachable!("{e}"));
+            assert_eq!(read, status);
+        }
+    }
 
     /// #181: `node_uid` on the wire, a known answer added: written as a string beside the node,
     /// left out when empty, and a status of an earlier release (without it) still read.

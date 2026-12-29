@@ -1225,6 +1225,268 @@ async fn deleting_an_instance_on_a_node_marks_it_and_one_without_is_removed_at_o
     e.store.shutdown().await.unwrap();
 }
 
+/// Asks `method` of `vm-1`.
+async fn asks(e: &Env, method: &str) -> (StatusCode, Value) {
+    let uri = format!("{BASE}/vm-1:{method}");
+    call(&e.app, "POST", &uri, None, true).await
+}
+
+/// `vm-1` and the operation `op`, as stored.
+async fn vm_1_and(e: &Env, op: &Value) -> (Value, Value) {
+    let of_vm = torngat_store::Key::new("compute", instance_segs("vm-1")).unwrap();
+    let mut read = Vec::new();
+    for key in [of_vm, op_key(op["id"].as_str().unwrap())] {
+        let v = e.store.get(&key).await.unwrap().unwrap();
+        read.push(serde_json::from_slice(&v.value).unwrap());
+    }
+    let [vm, op] = <[Value; 2]>::try_from(read).unwrap();
+    (vm, op)
+}
+
+/// `vm-1` on `n1`, wanted `power` and so, with no operation open.
+async fn settled(power: &str) -> Env {
+    let e = env().await;
+    created(&e, true).await;
+    edit(&e.store, &instance_segs("vm-1"), "compute", |v| {
+        v["spec"]["power_state"] = json!(power);
+        v["status"]["phase"] = json!(power);
+        let status = v["status"].as_object_mut().unwrap();
+        status.remove("pending_operation");
+    })
+    .await;
+    e
+}
+
+/// #145: a start is asked, in the write that records its operation: the wish is the scheduler's to write.
+/// Sent again it answers the same operation, and writes nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_start_is_asked_and_changes_no_wish() {
+    let e = settled("stopped").await;
+    let (_, writes) = e.store.op_counts();
+    let (s, op) = asks(&e, "start").await;
+    assert_eq!(s, StatusCode::OK, "{op}");
+    assert_eq!(e.store.op_counts().1 - writes, 1, "one write");
+    assert_eq!((&op["verb"], &op["done"]), (&json!("start"), &json!(false)));
+    assert_eq!(op["target"], "orgs/acme/projects/web/instances/vm-1");
+    assert_eq!(op["project_uid"], project_uid(&e).await);
+    let (vm, stored) = vm_1_and(&e, &op).await;
+    assert_eq!(stored, op);
+    assert_eq!(vm["status"]["start_asked"], true);
+    assert_eq!(vm["status"]["pending_operation"], op["id"]);
+    assert_eq!(vm["spec"]["power_state"], "stopped");
+    assert_eq!(vm["metadata"]["generation"], 1);
+    // Its owner reads the operation, and not how it is asked.
+    let (_, shown) = call(&e.app, "GET", &format!("{BASE}/vm-1"), None, true).await;
+    assert_eq!(shown["status"]["pending_operation"], op["id"]);
+    assert!(shown["status"].get("start_asked").is_none(), "{shown}");
+
+    let (_, writes) = e.store.op_counts();
+    assert_eq!(asks(&e, "start").await, (StatusCode::OK, op.clone()));
+    assert_eq!(e.store.op_counts().1, writes, "nothing written");
+
+    // Deleted meanwhile: it ends cancelled, and the instance goes as any other.
+    let (s, delete) = call(&e.app, "DELETE", &format!("{BASE}/vm-1"), None, true).await;
+    assert_eq!(s, StatusCode::OK, "{delete}");
+    let (vm, ended) = vm_1_and(&e, &op).await;
+    assert_eq!(vm["status"]["pending_operation"], delete["id"]);
+    assert_eq!(ended["error"]["code"], "CANCELLED");
+    for method in ["start", "stop"] {
+        let (s, v) = asks(&e, method).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+        assert_eq!(v["error"]["status"], "FAILED_PRECONDITION", "{v}");
+    }
+    e.store.shutdown().await.unwrap();
+}
+
+/// A stop writes the wish and its operation in one write. One that takes the place of a start, asked or
+/// granted, ends that cancelled in the same write.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_takes_the_place_of_a_start() {
+    for granted in [false, true] {
+        let e = settled("stopped").await;
+        let (_, start) = asks(&e, "start").await;
+        if granted {
+            edit(&e.store, &instance_segs("vm-1"), "compute", |v| {
+                v["spec"]["power_state"] = json!("running");
+                v["metadata"]["generation"] = json!(2);
+                v["status"].as_object_mut().unwrap().remove("start_asked");
+            })
+            .await;
+        }
+        let (_, writes) = e.store.op_counts();
+        let (s, stop) = asks(&e, "stop").await;
+        assert_eq!(s, StatusCode::OK, "{stop}");
+        assert_eq!(e.store.op_counts().1 - writes, 1, "one write");
+        assert_eq!(
+            (&stop["verb"], &stop["done"]),
+            (&json!("stop"), &json!(false))
+        );
+        let (vm, ended) = vm_1_and(&e, &start).await;
+        assert_eq!(ended["done"], true);
+        let error = json!({"code": "CANCELLED", "message": "the instance was stopped"});
+        assert_eq!(ended["error"], error);
+        assert_eq!(vm["spec"]["power_state"], "stopped");
+        assert!(vm["status"].get("start_asked").is_none(), "{vm}");
+        assert_eq!(vm["status"]["pending_operation"], stop["id"]);
+        // The wish changed only where the start was granted.
+        let generation = if granted { 3 } else { 1 };
+        assert_eq!(vm["metadata"]["generation"], generation);
+
+        // Again: the same operation. A start waits until it is stopped, and is told for what.
+        assert_eq!(asks(&e, "stop").await, (StatusCode::OK, stop.clone()));
+        let (s, v) = asks(&e, "start").await;
+        assert_eq!(s, StatusCode::CONFLICT, "{v}");
+        let said = v["error"]["message"].as_str().unwrap();
+        assert!(said.contains(stop["name"].as_str().unwrap()), "{said}");
+        e.store.shutdown().await.unwrap();
+    }
+}
+
+/// While an instance is being created neither is taken: the delete is the way out. What is as asked
+/// already answers an operation that is done, and is not written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_start_and_a_stop_wait_for_the_create_and_are_done_where_nothing_changes() {
+    let e = env().await;
+    let create = created(&e, false).await;
+    for method in ["start", "stop"] {
+        let (s, v) = asks(&e, method).await;
+        assert_eq!(s, StatusCode::CONFLICT, "{v}");
+        let said = v["error"]["message"].as_str().unwrap();
+        assert!(said.contains(create["name"].as_str().unwrap()), "{said}");
+    }
+    e.store.shutdown().await.unwrap();
+
+    for (power, method) in [("running", "start"), ("stopped", "stop")] {
+        let e = settled(power).await;
+        let key = torngat_store::Key::new("compute", instance_segs("vm-1")).unwrap();
+        let before = e.store.get(&key).await.unwrap().unwrap().revision;
+        let (s, op) = asks(&e, method).await;
+        assert_eq!((s, &op["done"]), (StatusCode::OK, &json!(true)), "{op}");
+        assert!(op.get("error").is_none() && op["end_time"].is_string());
+        assert_eq!(vm_1_and(&e, &op).await.1, op, "it can be read");
+        let after = e.store.get(&key).await.unwrap().unwrap().revision;
+        assert_eq!(after, before, "{method}: the instance is not written");
+        e.store.shutdown().await.unwrap();
+    }
+    let e = env().await;
+    assert_eq!(asks(&e, "start").await.0, StatusCode::NOT_FOUND);
+    e.store.shutdown().await.unwrap();
+}
+
+/// What is asked is the wish already, and the instance is not so: where its node says that it failed, the
+/// operation says so, and until then it waits. Neither changes the wish.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_start_and_a_stop_are_done_only_once_the_instance_is_so() {
+    for (power, method, between) in [
+        ("running", "start", "starting"),
+        ("stopped", "stop", "stopping"),
+    ] {
+        let e = settled(power).await;
+        let of_vm = instance_segs("vm-1");
+        edit(&e.store, &of_vm, "compute", |v| {
+            v["status"]["phase"] = json!("failed");
+            v["status"]["message"] = json!("it broke");
+        })
+        .await;
+        let (_, before) = call(&e.app, "GET", &format!("{BASE}/vm-1"), None, true).await;
+        let (s, op) = asks(&e, method).await;
+        assert_eq!((s, &op["done"]), (StatusCode::OK, &json!(true)), "{op}");
+        let error = json!({"code": "INTERNAL", "message": "it broke"});
+        assert_eq!(op["error"], error, "{method}");
+        assert_eq!(vm_1_and(&e, &op).await.1, op);
+        let (_, after) = call(&e.app, "GET", &format!("{BASE}/vm-1"), None, true).await;
+        assert_eq!(after, before, "{method}: the instance is not written");
+
+        edit(&e.store, &of_vm, "compute", |v| {
+            v["status"]["phase"] = json!(between);
+        })
+        .await;
+        let (s, op) = asks(&e, method).await;
+        assert_eq!((s, &op["done"]), (StatusCode::OK, &json!(false)), "{op}");
+        let (vm, stored) = vm_1_and(&e, &op).await;
+        assert_eq!(stored, op);
+        assert_eq!(vm["status"]["pending_operation"], op["id"]);
+        assert!(vm["status"].get("start_asked").is_none(), "{vm}");
+        assert_eq!(vm["spec"]["power_state"], power);
+        assert_eq!(vm["metadata"]["generation"], 1);
+        assert_eq!(asks(&e, method).await, (StatusCode::OK, op.clone()));
+
+        // Its record lost, or not to be read: a stop with nothing to stop waits as a start does.
+        for damaged in [true, false] {
+            use torngat_store::Precondition;
+            let key = op_key(op["id"].as_str().unwrap());
+            if damaged {
+                let put = e.store.put(key, b"{".to_vec(), Precondition::None);
+                put.await.unwrap();
+            } else {
+                e.store.delete(key, Precondition::None).await.unwrap();
+            }
+            let (s, v) = asks(&e, method).await;
+            assert_eq!(s, StatusCode::CONFLICT, "{method}: {v}");
+        }
+        e.store.shutdown().await.unwrap();
+    }
+
+    // What its node said of an earlier generation, of a change before, ends nothing.
+    for (power, method, phase) in [
+        ("running", "start", "failed"),
+        ("stopped", "stop", "failed"),
+        ("stopped", "stop", "stopped"),
+    ] {
+        let e = settled(power).await;
+        for (observed, done) in [(2, false), (3, true)] {
+            edit(&e.store, &instance_segs("vm-1"), "compute", |v| {
+                v["metadata"]["generation"] = json!(3);
+                v["status"]["phase"] = json!(phase);
+                v["status"]["observed_generation"] = json!(observed);
+                let status = v["status"].as_object_mut().unwrap();
+                status.remove("pending_operation");
+            })
+            .await;
+            let (_, op) = asks(&e, method).await;
+            assert_eq!(op["done"], done, "{method} {phase} of {observed}: {op}");
+            assert_eq!(op["error"].is_object(), done && phase == "failed", "{op}");
+        }
+        e.store.shutdown().await.unwrap();
+    }
+
+    // On no node nothing of it runs, whatever its phase says.
+    let e = settled("stopped").await;
+    edit(&e.store, &instance_segs("vm-1"), "compute", |v| {
+        v["status"] = json!({"phase": "failed", "message": "it broke"});
+    })
+    .await;
+    let (_, op) = asks(&e, "stop").await;
+    assert_eq!(op["done"], true);
+    assert!(op.get("error").is_none(), "{op}");
+    e.store.shutdown().await.unwrap();
+}
+
+/// A start and a stop go by their methods alone: a `PATCH` that changes the wish is refused and names
+/// them, whatever else it changes; one that sends the wish as it is changes the rest.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_patch_changes_no_wish() {
+    let uri = format!("{BASE}/vm-1");
+    for (power, other) in [("running", "stopped"), ("stopped", "running")] {
+        let e = settled(power).await;
+        for body in [
+            json!({"spec": {"power_state": other}}),
+            json!({"spec": {"power_state": other}, "labels": {"a": "b"}}),
+        ] {
+            let (_, before) = call(&e.app, "GET", &uri, None, true).await;
+            let (s, v) = call(&e.app, "PATCH", &uri, Some(body), true).await;
+            assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+            let said = v["error"]["message"].as_str().unwrap();
+            assert!(said.contains(":start") && said.contains(":stop"), "{said}");
+            assert_eq!(call(&e.app, "GET", &uri, None, true).await.1, before);
+        }
+        let same = json!({"spec": {"power_state": power, "vcpus": 3}});
+        let (s, v) = call(&e.app, "PATCH", &uri, Some(same), true).await;
+        assert_eq!((s, &v["spec"]["vcpus"]), (StatusCode::OK, &json!(3)), "{v}");
+        e.store.shutdown().await.unwrap();
+    }
+}
+
 /// Clients cannot mark an instance deleted, nor set its generation: a create or an update with
 /// `metadata` in its body is refused, as with every server-set field.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4527,13 +4789,17 @@ async fn instance_disks() {
     // Stopped: they can.
     let mut stopped = bigger.clone();
     stopped["power_state"] = json!("stopped");
-    assert_eq!(patch(stopped.clone()).await.0, StatusCode::OK);
-    edit(
-        &e.store,
-        &["orgs", "acme", "projects", "web", "instances", "web"],
-        "compute",
-        |v| v["status"]["phase"] = json!("stopped"),
-    )
+    let of_web = ["orgs", "acme", "projects", "web", "instances", "web"];
+    edit(&e.store, &of_web, "compute", |v| {
+        let status = v["status"].as_object_mut().unwrap();
+        status.remove("pending_operation");
+    })
+    .await;
+    let (s, v) = call(&e.app, "POST", &format!("{one}:stop"), None, true).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    edit(&e.store, &of_web, "compute", |v| {
+        v["status"]["phase"] = json!("stopped");
+    })
     .await;
     stopped["disks"] = json!([]);
     let (s, v) = patch(stopped).await;

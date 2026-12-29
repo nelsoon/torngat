@@ -466,16 +466,24 @@ async fn in_phase(api: &axum::Router, id: &str, phase: &str) -> Value {
     }
 }
 
-/// Sets instance `id`'s power state through the API.
+/// Asks through the API that instance `id` is started or stopped, once the operation before is done.
 async fn power(api: &axum::Router, id: &str, state: &str) {
-    let (s, v) = call(
-        api,
-        "PATCH",
-        &format!("{BASE}/{id}"),
-        Some(json!({"spec": {"vcpus": 1, "memory_mib": 256, "power_state": state}})),
-    )
-    .await;
-    assert_eq!(s, StatusCode::OK, "{v}");
+    let method = match state {
+        "running" => "start",
+        "stopped" => "stop",
+        _ => panic!("{state}"),
+    };
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let (s, v) = call(api, "POST", &format!("{BASE}/{id}:{method}"), None).await;
+        if s == StatusCode::OK {
+            assert_eq!(v["verb"], method, "{v}");
+            return;
+        }
+        assert_eq!(s, StatusCode::CONFLICT, "{v}");
+        assert!(Instant::now() < deadline, "{id} is never free: {v}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 /// Puts instance `id` of `acme/web` on `node`, `scheduled`, in the store itself, as the

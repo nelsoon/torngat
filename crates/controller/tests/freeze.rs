@@ -425,6 +425,30 @@ async fn an_instance_stopped_as_its_freeze_is_lifted_did_not_end() {
     p.e.store.shutdown().await.unwrap();
 }
 
+/// A start that is asked is the controllers' to grant (#145): a node that is sent it, as with any change
+/// of the record, starts nothing before the instance is wanted running.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_start_that_is_only_asked_starts_nothing_on_the_node() {
+    use torngat_api::compute::PowerState;
+    let mut p = Passes::new().await;
+    p.inst.spec.power_state = PowerState::Stopped;
+    p.inst.status.start_asked = true;
+    p.inst.status.pending_operation = Some(Uuid::now_v7());
+    // The first pass stops it, the second finds it stopped: the one start is that of `Passes`.
+    for _ in 0..2 {
+        assert_eq!(p.pass(|| Standing::Free).await.0, "stopped");
+        assert!(p.runtime.running().await.is_empty());
+        assert_eq!(p.runtime.starts(p.inst.metadata.uid), 1);
+    }
+    p.inst.spec.power_state = PowerState::Running;
+    p.inst.status.start_asked = false;
+    // Granted, it is to be started: only the test's own refusal of a start holds it.
+    let now = p.pass(|| Standing::Free).await;
+    let why = torngat_agent::runtime::COMPUTE_BEING_REMOVED;
+    assert_eq!((now.0.as_str(), now.1.as_deref()), ("failed", Some(why)));
+    p.e.store.shutdown().await.unwrap();
+}
+
 /// The record of a freeze at `level`, as the API writes it.
 fn record(level: &str) -> Vec<u8> {
     let record = json!({

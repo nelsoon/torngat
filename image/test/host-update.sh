@@ -518,7 +518,7 @@ scenario_1() {
   ok "$V is marked good (its entry has no counter): $(echo $ENTRIES)"
   expect_last "confirmed $V -" "kept" 300
   if [ -n "$instance" ]; then
-    "$cli" instance start "$instance" >/dev/null || fail "starting the instance $instance"
+    "$cli" instance start "$instance" --wait >/dev/null || fail "starting the instance $instance"
     instance_phase running
     ok "the instance $instance runs again on $V"
   else

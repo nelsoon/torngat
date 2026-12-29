@@ -5544,7 +5544,8 @@
             "type": "integer"
           },
           "power_state": {
-            "$ref": "#/components/schemas/PowerState"
+            "$ref": "#/components/schemas/PowerState",
+            "description": "Whether it is to run. It is chosen at the create; afterwards `:start` and `:stop` alone change it, and a `PATCH` that changes it is refused."
           },
           "ssh_keys": {
             "description": "SSH public keys (`authorized_keys` lines without options) the guest gets at its first boot.",
@@ -5622,7 +5623,8 @@
             "type": "integer"
           },
           "power_state": {
-            "$ref": "#/components/schemas/PowerStateInput"
+            "$ref": "#/components/schemas/PowerStateInput",
+            "description": "Whether it is to run. It is chosen at the create; afterwards `:start` and `:stop` alone change it, and a `PATCH` that changes it is refused."
           },
           "ssh_keys": {
             "description": "SSH public keys (`authorized_keys` lines without options) the guest gets at its first boot.",
@@ -5756,7 +5758,8 @@
             "type": "integer"
           },
           "power_state": {
-            "$ref": "#/components/schemas/PowerStateInput"
+            "$ref": "#/components/schemas/PowerStateInput",
+            "description": "Whether it is to run. It is chosen at the create; afterwards `:start` and `:stop` alone change it, and a `PATCH` that changes it is refused."
           },
           "ssh_keys": {
             "description": "SSH public keys (`authorized_keys` lines without options) the guest gets at its first boot.",
@@ -7937,6 +7940,13 @@
           },
           "message": {
             "type": "string"
+          },
+          "reason": {
+            "description": "Why, in one word for a program, such as `FROZEN` of a start that the platform refused; others can come. Absent when the code says all there is.",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -7968,7 +7978,7 @@
         "type": "object"
       },
       "OperationVerb": {
-        "description": "What an operation does to its target. Known values: `create`, `delete`. A later release may add others.",
+        "description": "What an operation does to its target. Known values: `create`, `delete`, `start`, `stop`. A later release may add others.",
         "type": "string"
       },
       "Organization": {
@@ -19236,6 +19246,192 @@
           }
         ],
         "x-torngat-permission": "compute.instances.readConsoleOutput",
+        "x-torngat-scope": "project"
+      }
+    },
+    "/v1/orgs/{org}/projects/{project}/instances/{instance}:start": {
+      "post": {
+        "operationId": "compute.instances.start",
+        "parameters": [
+          {
+            "description": "The organization's name.",
+            "in": "path",
+            "name": "org",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Name"
+            }
+          },
+          {
+            "description": "The project's name.",
+            "in": "path",
+            "name": "project",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Name"
+            }
+          },
+          {
+            "description": "The instance's name.",
+            "in": "path",
+            "name": "instance",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Name"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Operation"
+                }
+              }
+            },
+            "description": "The answer."
+          },
+          "307": {
+            "$ref": "#/components/responses/Error307"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "405": {
+            "$ref": "#/components/responses/Error405"
+          },
+          "408": {
+            "$ref": "#/components/responses/Error408"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "431": {
+            "$ref": "#/components/responses/Error431"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        },
+        "security": [
+          {
+            "adminKey": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "x-torngat-long-running": true,
+        "x-torngat-permission": "compute.instances.update",
+        "x-torngat-scope": "project"
+      }
+    },
+    "/v1/orgs/{org}/projects/{project}/instances/{instance}:stop": {
+      "post": {
+        "operationId": "compute.instances.stop",
+        "parameters": [
+          {
+            "description": "The organization's name.",
+            "in": "path",
+            "name": "org",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Name"
+            }
+          },
+          {
+            "description": "The project's name.",
+            "in": "path",
+            "name": "project",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Name"
+            }
+          },
+          {
+            "description": "The instance's name.",
+            "in": "path",
+            "name": "instance",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Name"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Operation"
+                }
+              }
+            },
+            "description": "The answer."
+          },
+          "307": {
+            "$ref": "#/components/responses/Error307"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "405": {
+            "$ref": "#/components/responses/Error405"
+          },
+          "408": {
+            "$ref": "#/components/responses/Error408"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "431": {
+            "$ref": "#/components/responses/Error431"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        },
+        "security": [
+          {
+            "adminKey": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "x-torngat-long-running": true,
+        "x-torngat-permission": "compute.instances.update",
         "x-torngat-scope": "project"
       }
     },

@@ -160,15 +160,16 @@ A change is a `PATCH` that holds only what you change (a JSON merge patch, RFC 7
 
 ## Following an operation
 
-A create or a delete of an instance or an image, and the delete of a volume, are answered with an operation, which says when
-the work is over. Its `name` is its address:
+A create, a start, a stop or a delete of an instance, a create or a delete of an image, and the delete of a volume are
+answered with an operation, which says when the work is over. Its `name` is its address:
 
 ```sh
 torngat api GET /v1/orgs/acme/projects/web/operations/0192f0a0-0000-7000-8000-000000000001
 ```
 
-`torngat operation list`, `get` and `wait` do the same with an id and `--project`. Creating an instance, importing an image,
-and deleting an instance, a volume or an image can wait for their own operation, with `--wait`. A script that deletes an
+`torngat operation list`, `get` and `wait` do the same with an id and `--project`. Creating, starting or stopping an
+instance, importing an image, and deleting an instance, a volume or an image can wait for their own operation, with
+`--wait`. A script that deletes an
 instance and waits until it is gone:
 
 ```sh
@@ -189,10 +190,11 @@ Ctrl-C. The operation does not need the wait: it goes on when that ends early. `
 the command that waits for it again, to standard error. With `-o json` standard output holds the operation as it was read
 last, also when the exit code is 1 or 3; it is empty when nothing began.
 
-- `target` is what it is about, and `verb` what it does to it: `create` or `delete`, and later others. An operation from
+- `target` is what it is about, and `verb` what it does to it: `create`, `delete`, `start` or `stop`, and later others. An operation from
   before the platform recorded this has no `verb`.
 - Ask again until `done` is `true`. With an `error` it failed, or was cancelled; without one it did what was asked.
-  Until then `message` can say what it waits for.
+  Until then `message` can say what it waits for. An `error` has a `code` and a `message`, and where a program can do
+  something about it a `reason`, one word: see [Starting and stopping](#starting-and-stopping-an-instance).
 - `GET /v1/orgs/{org}/projects/{project}/operations` lists the project's operations, the oldest first, with `page_size`
   and `page_token` as every list. A page can have fewer than `page_size`, or none, while there is a `next_page_token`:
   go on until there is none. One that began while you were reading the pages may be missing: ask again.
@@ -218,6 +220,7 @@ Make the project first: a create in a project that does not exist answers `404 N
 | Create | `POST /v1/orgs/{org}/projects/{project}/instances?instance_id={name}` |
 | List, read | `GET .../instances`, `GET .../instances/{name}` |
 | Change | `PATCH .../instances/{name}` with what changes ([Changing an object](#changing-an-object)) |
+| Start, stop | `POST .../instances/{name}:start`, `POST .../instances/{name}:stop`, without a body ([Starting and stopping](#starting-and-stopping-an-instance)) |
 | Delete | `DELETE .../instances/{name}` |
 | Console output | `GET .../instances/{name}/consoleOutput?bytes={n}` |
 | Console session | `GET .../instances/{name}/console?mode=interactive\|watch` (WebSocket) |
@@ -228,21 +231,15 @@ To create one:
 {"spec": {"vcpus": 2, "memory_mib": 2048}}
 ```
 
-To stop it, send a `PATCH`:
-
-```json
-{"spec": {"power_state": "stopped"}}
-```
-
-- A create and a delete answer with an operation, which [you can follow](#following-an-operation). Changing answers at
+- A create, a start, a stop and a delete answer with an operation, which [you can follow](#following-an-operation). Changing answers at
   once, and the instance takes a moment to follow: `status.phase` is `pending`, `scheduled`, `starting`,
   `running`, `stopping`, `stopped`, `failed` or `deleting` (see [Deleting an instance](#deleting-an-instance)).
 - While its `power_state` is `running`, an instance whose virtual machine ends (its guest shuts itself down, or it
   crashes) is started again, within about 10 seconds: `status.phase` is `starting` and `status.message` says that its
   process ended, until it has run for a while. One that ends again and again is started at most once every 10
   seconds, less often while it keeps ending (up to 5 minutes apart), and is `starting` for as long: after a restart,
-  the guest already runs while it shows `starting`. To keep it off, set `power_state` to `stopped`. To start it at
-  once, set `power_state` to `stopped`, wait until `status.phase` is `stopped`, then set it to `running`.
+  the guest already runs while it shows `starting`. To keep it off, [stop it](#starting-and-stopping-an-instance). To start it
+  at once, stop it, wait until that operation is done, then start it.
   If the platform's software on the node restarts between the end and the new start (an update, for example), the
   instance is started again without `status.message` saying so, and the time between two starts begins again at 10
   seconds.
@@ -260,6 +257,40 @@ To stop it, send a `PATCH`:
   again and retry.
 - Memory is 64 MiB or more.
 
+### Starting and stopping an instance
+
+```sh
+torngat instance stop vm-1 --project acme/web --wait
+torngat instance start vm-1 --project acme/web --wait
+```
+
+- `POST .../instances/{name}:stop` and `:start` answer an operation, with the `verb` `stop` or `start`. A stop is done once the
+  instance is stopped: its guest is asked to shut down, and turned off if it does not. A start is done once it runs.
+- `spec.power_state` is what the instance is to be, `running` or `stopped`. You choose it when you create the instance, and
+  only these two change it afterwards: a `PATCH` that changes it is refused with `400`.
+- **A start can be refused**, by its operation: the request is answered with `200`, and the operation then ends with an
+  `error`. The instance stays as it was, stopped, and its `status.message` says why. The `reason` is one of these, and others can
+  come:
+
+  | `code` | `reason` | What to do |
+  |---|---|---|
+  | `UNAVAILABLE` | `NODE_UNAVAILABLE` | the machine that holds your instance cannot start it now: it is down, or its software is not ready. Start it again later; if it lasts, ask your operator |
+  | `FAILED_PRECONDITION` | `FROZEN` | the operator [froze](projects.md#when-the-operator-froze-it) your project or organization just then. Start it after the lift |
+
+- A limit of your organization can refuse a start, at the request itself (`400`). Until the start is granted, a change of the
+  instance is held to the limits as if it ran.
+- **A start that fails is not a start that was refused.** Its `code` is `INTERNAL`, its `message` is what the machine said,
+  and the instance is wanted `running` from then on: the platform goes on trying. Stop it if you want it off.
+- A stop waits for the machine that holds the instance: while that machine is down, its operation stays open, and a start is
+  refused with `409` until it is back.
+- An instance has one operation at a time. The same request again answers the one that goes on. A start while it is being stopped,
+  and either while it is being created, is refused with `409 ABORTED`, which names the operation to wait for. An instance that waits
+  for a machine to run on is still being created: to give up, delete it.
+- A stop can be asked while a start goes on: it takes its place, and the start ends `CANCELLED`.
+- What is so already is done at once: a stop of a stopped instance answers an operation that is `done`. What is wanted
+  already and is not so yet waits as any other, and says the error if it failed. So a start of an instance whose guest keeps
+  ending stays open until it runs, fails or is stopped.
+
 ### Deleting an instance
 
 `DELETE .../instances/{name}` (or `torngat instance delete {name} --project ORG/PROJECT`) answers an operation.
@@ -269,13 +300,13 @@ The command wants the project typed; the one of `TORNGAT_PROJECT` is not taken f
   stopped it. Then it disappears and its operation is done. Until then the operation is not done and its `message`
   says "waiting for the instance's node to stop it". If the operator [froze](projects.md#when-the-operator-froze-it) your
   project or organization meanwhile, the message is the same, and the instance goes once the freeze is lifted.
-- While it is `deleting` nothing can change it: a `PATCH` (including a power change) is refused with
+- While it is `deleting` nothing can change it: a `PATCH`, a start and a stop are refused with
   `FAILED_PRECONDITION` ("being deleted").
 - A second delete of an instance that is `deleting` changes nothing and answers the same operation.
 - Its network address and its volumes stay yours, and cannot be given to another instance, until it is gone. Then they
   are free. Its boot disk is deleted with it, unless its `boot_disk` says `"keep": true` when you delete it.
 - An instance that was never placed on a node runs nowhere: it is removed at once and the operation is already done.
-- If the instance was still being created, the create operation ends `CANCELLED`.
+- If the instance was still being created, started or stopped, that operation ends `CANCELLED`.
 - If the instance does not go, ask your operator: its node may be down. It leaves when the node is back.
 
 ### Console output

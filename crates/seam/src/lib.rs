@@ -82,8 +82,10 @@ use std::time::Duration;
 
 use openraft::async_runtime::WatchReceiver as _;
 use time::OffsetDateTime;
+use torngat_api::compute::{Instance, InstancePhase};
 use torngat_api::iam::Node;
 use torngat_api::node::MemberKind;
+use torngat_api::operation::OperationError;
 use torngat_api::{Name, Scope};
 use torngat_members::Record;
 use torngat_members::cleared::Mark;
@@ -124,6 +126,23 @@ pub fn operation_key(scope: &Scope, id: Uuid) -> Result<Key, KeyError> {
     segs.extend(scope.segments());
     segs.push(&id);
     Key::new("ops", segs)
+}
+
+/// Whether what is said of `i` is of its present generation, or of nothing before it: it is on no node, or
+/// was never changed.
+pub fn is_said_of_now(i: &Instance) -> bool {
+    let of = i.metadata.generation;
+    i.status.node.is_none() || of <= 1 || i.status.observed_generation >= of
+}
+
+/// The error that ends an open operation of `i`, and a start or a stop asked of it now, if its node says
+/// that it failed. The API and the controller both take it from here.
+pub fn failure(i: &Instance) -> Option<OperationError> {
+    (i.status.phase == InstancePhase::Failed).then(|| OperationError {
+        code: "INTERNAL".into(),
+        reason: None,
+        message: (i.status.message.clone()).unwrap_or_else(|| "instance failed".into()),
+    })
 }
 
 /// Where the state key ([`torngat_api::tenancy::StateKey`]) of the organization, folder or project

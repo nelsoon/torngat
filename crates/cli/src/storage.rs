@@ -1,5 +1,5 @@
 use crate::common::{Crud, Read, parse_name};
-use crate::operation::DeleteArgs;
+use crate::operation::OneArgs;
 use clap::{Subcommand, ValueEnum};
 use serde_json::{Value, json};
 use torngat_api::Name;
@@ -48,7 +48,7 @@ pub(crate) enum VolumeCmd {
     #[command(flatten)]
     Read(Read),
     /// Delete a volume; its answer is an operation
-    Delete(DeleteArgs),
+    Delete(OneArgs),
     Create {
         #[arg(value_parser = parse_name)]
         name: Name,

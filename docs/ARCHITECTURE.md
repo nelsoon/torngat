@@ -1421,6 +1421,16 @@ when it places again. Instances with disks are placed by the same loop, from the
 round reads and hands it (used by one pass, dropped if read in another lead); one that the
 `World` does not list yet waits. They still go one at a time, their volumes attached first.
 
+A start is asked, and granted by the same passes (#145, `scheduler/starts.rs`): `:start` records
+`status.start_asked` and its operation and leaves the wish, `spec.power_state`, at `stopped`. Before its
+placements, and only when the hold below does not hold it, a pass answers what was asked, up to 256: it
+writes the wish, a new generation and the phase `scheduled`, in one transaction on the node's record and the
+instance as the view holds them, pinned to the lead; or, where the instance's node is gone, silent or cannot run
+instances, or the project is frozen, it ends the operation with why and writes nothing else but the message. An
+instance on no node is wanted running from then on and placed as any other. The agent never reads
+`start_asked`: it goes by the wish. A `:stop` writes the wish itself. Both operations end as a create's does
+(below), but only on what the node reports of the generation that the stop or the grant made.
+
 After a new lead (a restart, a change of leader) its liveness table is empty: placing at once
 would put everything on the first nodes back. So the loop places nothing until every `active`
 node that takes instances (`Node::takes_instances`) was heard since its first confirmation of

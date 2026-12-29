@@ -11,16 +11,18 @@
 //!   mark stays.
 //! - Its status is the one stored, or its kind's default in a new record, but for what [`Status::take`]
 //!   lets through.
+//! - An instance that is there is never wanted running by this caller ([`Status::may_want`]): it asks a
+//!   start, and the scheduling program grants it.
 //! - A record goes only while nothing of it can be on a node ([`Status::stays`]): the others are the
 //!   controller's to remove, once their node let go of them.
 //! - A new record says a uid that this program gave ([`crate::issued`]), once. That is checked whatever
 //!   is stored, which may go before the write arrives.
 
-use torngat_api::compute::{InstanceSpec, InstanceStatus};
+use torngat_api::compute::{InstanceSpec, InstanceStatus, PowerState};
 use torngat_api::image::{ImagePhase, ImageSpec, ImageStatus};
 use torngat_api::meta::Cell;
 use torngat_api::network::{NetworkSpec, NetworkStatus};
-use torngat_api::operation::Operation as OperationRecord;
+use torngat_api::operation::{Operation as OperationRecord, OperationVerb};
 use torngat_api::storage::{VolumeOwner, VolumePhase, VolumeSpec, VolumeStatus};
 use torngat_api::{Object, ObjectMeta, Scope};
 use torngat_store::{
@@ -113,11 +115,18 @@ struct With<'a> {
 impl With<'_> {
     /// Whether the operation `id`, on this very object, is recorded in the same transaction.
     fn records(&self, id: Uuid) -> bool {
+        self.recorded(id).is_some()
+    }
+
+    /// The operation `id`, on this very object, that the same transaction records.
+    fn recorded(&self, id: Uuid) -> Option<&OperationRecord> {
         let at = crate::operation_key(self.scope, id).ok();
         // The path of an instance, a volume or an image is its key without the keyspace.
         let path = self.key.as_str().split_once('/').map(|(_, path)| path);
         let mut operations = self.beside.operations.iter();
-        operations.any(|(key, o)| Some(*key) == at.as_ref() && Some(o.target.as_str()) == path)
+        let found = operations
+            .find(|(key, o)| Some(*key) == at.as_ref() && Some(o.target.as_str()) == path);
+        found.map(|(_, o)| o)
     }
 }
 
@@ -133,8 +142,14 @@ trait Status: Clone + Default + PartialEq {
     /// Whether the record is the controller's to remove: something of it is, or may be, on a node.
     fn stays(&self) -> bool;
 
-    /// Takes over from `new` what the customers' API may write; `spec` is the record's as stored.
-    fn take(&mut self, new: &Self, spec: &Self::Spec, with: &With<'_>);
+    /// Whether the customers' API may change the spec `was` to `now`.
+    fn may_want(_was: &Self::Spec, _now: &Self::Spec) -> bool {
+        true
+    }
+
+    /// Takes over from `new` what the customers' API may write; the specs are the record's as stored
+    /// and as written, the same of one that is made.
+    fn take(&mut self, new: &Self, specs: (&Self::Spec, &Self::Spec), with: &With<'_>);
 }
 
 impl Status for InstanceStatus {
@@ -146,12 +161,34 @@ impl Status for InstanceStatus {
         self.node.is_some()
     }
 
-    /// The operation of its create, then that of its delete.
-    fn take(&mut self, new: &Self, _: &Self::Spec, with: &With<'_>) {
-        let its_own = new.pending_operation.is_some_and(|id| with.records(id));
-        if (with.makes || with.marks) && its_own {
+    fn may_want(was: &InstanceSpec, now: &InstanceSpec) -> bool {
+        was.power_state == now.power_state || now.power_state == PowerState::Stopped
+    }
+
+    /// The operation of its create, then that of its delete. Between them, where none is open: that of a
+    /// start, which is asked of an instance that is wanted stopped, and of one that is wanted running
+    /// already only waits for that; and that of a stop. A stop that changes the wish, or takes back a
+    /// start that was asked, also takes the place of any that is open. That the same write ends that one
+    /// is not checked.
+    fn take(&mut self, new: &Self, specs: (&InstanceSpec, &InstanceSpec), with: &With<'_>) {
+        let Some(op) = new.pending_operation.and_then(|id| with.recorded(id)) else {
+            return;
+        };
+        let stopped = |spec: &InstanceSpec| spec.power_state == PowerState::Stopped;
+        let (was, now) = (stopped(specs.0), stopped(specs.1));
+        let free = self.pending_operation.is_none();
+        if with.makes || with.marks {
             self.pending_operation = new.pending_operation;
+            return;
         }
+        let asks = match op.verb {
+            _ if with.marked => return,
+            Some(OperationVerb::Start) if free && was == now => was,
+            Some(OperationVerb::Stop) if now && (!was || self.start_asked || free) => false,
+            _ => return,
+        };
+        self.start_asked = asks;
+        self.pending_operation = new.pending_operation;
     }
 }
 
@@ -166,7 +203,7 @@ impl Status for VolumeStatus {
     /// The phase of a mark; the operation of its delete, with the mark or later where a marked one has
     /// none; and whose a boot volume is, beside the removal of its instance
     /// ([`crate::remove_instance`]).
-    fn take(&mut self, new: &Self, _: &Self::Spec, with: &With<'_>) {
+    fn take(&mut self, new: &Self, _: (&VolumeSpec, &VolumeSpec), with: &With<'_>) {
         if with.marks && new.phase == VolumePhase::Deleting {
             self.phase = new.phase;
         }
@@ -199,7 +236,7 @@ impl Status for ImageStatus {
     /// one has none; and the end of an upload, of an image that waits for one: a downloaded one
     /// was checked against its checksum at the size its node read. Another request may have written the
     /// end meanwhile: its size is then what is stored.
-    fn take(&mut self, new: &Self, spec: &Self::Spec, with: &With<'_>) {
+    fn take(&mut self, new: &Self, (spec, _): (&ImageSpec, &ImageSpec), with: &With<'_>) {
         let its_own = new.pending_operation.is_some_and(|id| with.records(id));
         let lacks = with.marked && self.pending_operation.is_none();
         if (with.makes || with.marks || lacks) && its_own {
@@ -233,7 +270,7 @@ impl Status for NetworkStatus {
         !self.allocations.is_empty()
     }
 
-    fn take(&mut self, _: &Self, _: &Self::Spec, _: &With<'_>) {}
+    fn take(&mut self, _: &Self, _: (&NetworkSpec, &NetworkSpec), _: &With<'_>) {}
 }
 
 /// Whether `new` keeps what the customers' API may not change of the metadata of `old`, its uid and the
@@ -397,6 +434,9 @@ impl Written<'_> {
             if !keeps_metadata(old, &new) {
                 return Err(self.refused("metadata"));
             }
+            if !So::may_want(&old.spec, &new.spec) {
+                return Err(self.refused("spec"));
+            }
             with.marks = was.delete_time != now.delete_time;
             with.marked = was.delete_time.is_some();
             (status, spec) = (old.status.clone(), &old.spec);
@@ -410,7 +450,7 @@ impl Written<'_> {
                 return Err(self.refused("metadata"));
             }
         }
-        status.take(&new.status, spec, &with);
+        status.take(&new.status, (spec, &new.spec), &with);
         if status != new.status {
             return Err(self.refused("status"));
         }

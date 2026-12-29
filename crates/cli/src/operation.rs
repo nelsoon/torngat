@@ -48,7 +48,7 @@ impl WaitArgs {
 }
 
 #[derive(Args, Debug)]
-pub(crate) struct DeleteArgs {
+pub(crate) struct OneArgs {
     #[arg(value_parser = parse_name)]
     pub(crate) name: Name,
     #[command(flatten)]

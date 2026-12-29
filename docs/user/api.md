@@ -167,9 +167,11 @@ image that is still being deleted answers the same operation, whatever `etag` yo
 
 ### Waiting for an operation
 
-Creating or deleting an instance or an image, and deleting a volume, answer an operation: `id`, `name`, `verb`,
-`target`, `done`, and later `error` (`code`, `message`). Read it until `done` is `true`. With an `error` it failed or was
-cancelled. An image's create is done once the image is ready; for an uploaded image that is after its upload.
+Creating or deleting an instance or an image, deleting a volume, and starting or stopping an instance (`POST` to its path
+with `:start` or `:stop`), answer an operation: `id`, `name`, `verb`, `target`, `done`, and later `error` (`code`,
+`message`, and for some a `reason`, one word for a program). Read it until `done` is `true`. With an `error` it failed or was
+cancelled. A start that was answered with `200` can still be refused, by the `error` of its operation: see
+[Starting and stopping an instance](README.md#starting-and-stopping-an-instance). An image's create is done once the image is ready; for an uploaded image that is after its upload.
 
 ```sh
 id=$(api "$P/volumes/data" -X DELETE | jq -er .id) || exit 1
