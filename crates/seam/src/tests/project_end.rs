@@ -371,6 +371,85 @@ async fn an_empty_project_without_a_key_gets_a_tombstone() {
     w.close().await;
 }
 
+/// The end takes a project out of the list of its folder (#559), by its record as it is at the write: of
+/// the entries of its name, the one of the folder that the record names. When the record cannot be read,
+/// or is not there, the project ends all the same, and each entry of its name in the organization goes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_end_takes_a_project_out_of_its_folder() {
+    let w = World::new().await;
+    let entry = |org: &str, folder: &str, project: &str| {
+        format!("tenancy/orgs/{org}/infolder/{folder}/{project}")
+    };
+    let record = |parent: Option<&str>| {
+        let mut project = torngat_api::view::samples::project();
+        project.spec.parent = parent.map(n);
+        serde_json::to_vec(&project).unwrap()
+    };
+    let of_others = [
+        entry("acme", "eng", "web2"),
+        entry("acme2", "eng", "web"),
+        entry("acme", "web", "api"),
+    ];
+    let of_web = ["eng", "ops", "team"].map(|folder| entry("acme", folder, "web"));
+    let at = "tenancy/orgs/acme/projects/web";
+    let is_there = async |at: &str| w.store.get(&key(at)).await.unwrap().is_some();
+    for (stored, ended) in [
+        (Some(record(Some("ops"))), [false, true, false]),
+        (Some(record(None)), [false; 3]),
+        (Some(b"[".to_vec()), [true; 3]),
+        (None, [true; 3]),
+    ] {
+        let (uid, marked) = w.marked("web").await;
+        match stored {
+            Some(stored) => {
+                w.put(at, stored).await;
+            }
+            None => w.remove(at).await,
+        }
+        for entry in of_web.iter().chain(&of_others) {
+            w.put(entry, "{}").await;
+        }
+        w.end("web", uid, marked).await;
+        for (entry, ended) in of_web.iter().zip(ended) {
+            assert_eq!(is_there(entry).await, !ended, "{entry}");
+        }
+        for entry in &of_others {
+            assert!(is_there(entry).await, "{entry}");
+        }
+    }
+
+    // Put in another folder between the end's reads and its write: it is read again.
+    let (uid, marked) = w.marked("web").await;
+    w.put(at, record(Some("ops"))).await;
+    for entry in &of_web {
+        w.put(entry, "{}").await;
+    }
+    let mut moved = false;
+    let between = async || {
+        if !std::mem::replace(&mut moved, true) {
+            w.put(at, record(Some("team"))).await;
+        }
+    };
+    w.end_while(uid, marked, between).await.unwrap();
+    assert!(!is_there(&of_web[2]).await);
+    assert!(is_there(&of_web[1]).await);
+
+    // More of them than one write has room for: the project ends all the same, and the others stay.
+    let (uid, marked) = w.marked("web").await;
+    w.put(at, b"[".to_vec()).await;
+    let many: Vec<_> = (10..25)
+        .map(|i| entry("acme", &format!("d{i}"), "web"))
+        .collect();
+    for entry in many.iter().chain(&of_web) {
+        w.put(entry, "{}").await;
+    }
+    w.end("web", uid, marked).await;
+    for (i, entry) in many.iter().enumerate() {
+        assert_eq!(is_there(entry).await, i >= 13, "{entry}");
+    }
+    w.close().await;
+}
+
 /// #553: a project that carries the uid of one of the platform's own organization, which has no key
 /// yet, is ended and leaves no tombstone under it (owner's decision Q665 b), also when that one is on
 /// a second page. A state key there that cannot be read stops nobody, and a project of that

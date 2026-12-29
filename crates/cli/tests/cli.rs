@@ -847,9 +847,35 @@ async fn folders_against_the_api() {
         &["folder", "show", "acme/team/x"],
         &["folder", "create", "acme/x", "--parent", "eng&x=y"],
         &["folder", "list", "--org", "acme", "--parent", "acme/eng"],
+        &["project", "create", "acme/x", "--parent", "eng&x=y"],
+        &["project", "list", "--org", "acme", "--parent", "acme/eng"],
     ] {
         let o = e.run(bad).await;
         assert_eq!(o.code, 2, "{bad:?}: {}", o.stderr);
+    }
+
+    // A project in one, and one in none.
+    let api = ["project", "create", "acme/api", "--parent", "team"];
+    let api = e.ok(&api).await.json();
+    assert_eq!(api["spec"]["parent"], "team");
+    let web = e.ok(&["project", "create", "acme/web"]).await.json();
+    let want = format!(
+        "NAME  PARENT  UID{space}PHASE   DISPLAY NAME\n\
+         api   team    {}  active  \n\
+         web   -       {}  active  \n",
+        uid(&api),
+        uid(&web),
+    );
+    let list = ["project", "list", "--org", "acme"];
+    assert_eq!(e.ok(&list).await.stdout, want);
+    let of = |parent| [&list[..], &["--parent", parent, "-o", "json"]].concat();
+    let below = e.ok(&of("team")).await.json();
+    assert_eq!(below[0]["metadata"]["name"], "api");
+    assert_eq!(below.as_array().unwrap().len(), 1);
+    assert_eq!(e.ok(&of("eng")).await.json(), json!([]));
+    for (name, project) in [("acme/api", &api), ("acme/web", &web)] {
+        e.ok(&["project", "delete", name, "--uid", &uid(project)])
+            .await;
     }
 
     let o = e.run(&["folder", "delete", "acme/eng"]).await;

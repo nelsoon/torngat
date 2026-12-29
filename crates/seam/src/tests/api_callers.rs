@@ -208,9 +208,22 @@ fn the_operators_caller_names_nobody_in_an_organization() {
     }
     assert_eq!(
         with_star,
-        [(Caller::Platform, "tenancy/state/orgs/*/projects")]
+        [
+            (Caller::Platform, "tenancy/state/orgs/*/projects"),
+            (Caller::Platform, "tenancy/orgs/*/infolder"),
+        ]
     );
     // One segment, neither none nor two.
+    let deletes = Caller::Platform.deletes_only();
+    assert!(deletes.holds_key("tenancy/orgs/acme/infolder/eng/web"));
+    for k in [
+        "tenancy/orgs/acme/projects/web",
+        "tenancy/orgs/infolder/eng/web",
+        "tenancy/orgs/acme/x/infolder/eng/web",
+        "tenancy/orgs/acme/infolderx/eng/web",
+    ] {
+        assert!(!deletes.holds_key(k), "{k}");
+    }
     for (k, held) in [
         ("tenancy/state/orgs/acme/projects/web", true),
         ("tenancy/state/orgs/acme/folders/eng", false),

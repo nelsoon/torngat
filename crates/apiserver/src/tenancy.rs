@@ -12,7 +12,7 @@
 //! again after a restore.
 //!
 //! The deletes are in [`delete`], the folders in [`folders`], the platform's own organization in
-//! [`platform`]. No project is made in a folder yet: its `parent` is refused.
+//! [`platform`]. A project is made in the folder that the query names, and stays there.
 
 use std::collections::HashMap;
 
@@ -48,6 +48,7 @@ use crate::{ApiError, AppState};
 pub(crate) mod delete;
 pub(crate) mod empty;
 pub(crate) mod folders;
+mod in_folder;
 mod platform;
 
 pub(crate) use platform::refuse_for_the_platform_s;
@@ -354,9 +355,24 @@ where
         if k == key {
             record = Some(v);
         } else if k == skey {
-            state = Some(decode_state(of, &v)?);
+            state = Some(v);
         }
     }
+    joined(st, of, record, state)
+}
+
+/// The object `of` of what was read of it in one view.
+fn joined<S, So>(
+    st: &AppState,
+    of: &Node,
+    record: Option<Versioned>,
+    state: Option<Versioned>,
+) -> Result<Option<Object<S, So>>, ApiError>
+where
+    S: DeserializeOwned,
+    So: DeserializeOwned + Default + Phased,
+{
+    let state = state.map(|v| decode_state(of, &v)).transpose()?;
     match (record, state) {
         (None, None) => Ok(None),
         (None, Some(s)) if matches!(s.state, Life::Gone(_)) => Ok(None),
@@ -654,26 +670,22 @@ pub async fn update_organization(
 #[cfg_attr(feature = "describe", derive(schemars::JsonSchema))]
 pub struct CreateProjectQuery {
     project_id: String,
+    parent: Option<String>,
 }
 
 pub async fn create_project(
     State(st): State<AppState>,
     Extension(by): Extension<Principal>,
     Extension(authorized): Extension<Authorized>,
-    Path(org): Path<String>,
     q: Params<CreateProjectQuery>,
     b: Body<Input<ProjectSpec>>,
 ) -> Result<Show<ProjectView>, ApiError> {
-    let org = name("organization", &org)?;
-    let n = name("project", &query(q)?.project_id)?;
-    let input = body(b)?;
+    let q = query(q)?;
+    let n = name("project", &q.project_id)?;
+    let (org, parent) = folders::place_of(&authorized, q.parent.as_deref())?;
+    let mut input = body(b)?;
     input.spec.validate()?;
-    if input.spec.parent.is_some() {
-        return Err(invalid(
-            "parent: this version makes no project in a folder yet, only directly under its \
-             organization",
-        ));
-    }
+    folders::made_in("project", &mut input.spec.parent, parent)?;
     in_own_task(async move {
         let within = authorized.within()?;
         create_project_in(&st, &by, within, (org, n), input).await
@@ -682,7 +694,17 @@ pub async fn create_project(
     .map(Into::into)
 }
 
-/// The rest of [`create_project`], in its organization as resolved.
+/// [`write_of_new`] of the project `of`, with its entry in the list of the folder that it is in.
+pub(crate) fn writes_of_new_project(
+    of: &Node,
+    obj: &Project,
+) -> Result<(Vec<Condition>, Vec<Operation>), ApiError> {
+    let (conditions, mut writes) = write_of_new(of, obj)?;
+    writes.extend(in_folder::write_of(obj)?);
+    Ok((conditions, writes))
+}
+
+/// The rest of [`create_project`], in `within`, the organization or the folder that `input` names.
 pub(crate) async fn create_project_in(
     st: &AppState,
     by: &Principal,
@@ -690,11 +712,13 @@ pub(crate) async fn create_project_in(
     (org, project): (Name, Name),
     input: Input<ProjectSpec>,
 ) -> Result<Json<Project>, ApiError> {
-    let object = (within.scope()?, project.clone(), Uuid::now_v7());
+    folders::is_placed(st, &org, &within).await?;
+    let scope = Scope::Organization { org: org.clone() };
+    let object = (scope, project.clone(), Uuid::now_v7());
     let of = Node::Project { org, project };
     let obj: Project = new_object(object, input, ProjectStatus::default())?;
     delete::clear_before_create(st, &of).await?;
-    let (conditions, writes) = write_of_new(&of, &obj)?;
+    let (conditions, writes) = writes_of_new_project(&of, &obj)?;
     let done = transact_within(&within, conditions, writes).await?;
     log_write(by, &of, obj.metadata.uid, "created", &done);
     match done {
@@ -710,29 +734,48 @@ pub async fn get_project(
     State(st): State<AppState>,
     Path((org, p)): Path<(String, String)>,
 ) -> Result<Show<ProjectView>, ApiError> {
-    let found: Project = find(&st, &project_scope(&org, &p)?).await?;
-    Ok(Show(project_view(found)))
+    let found = find(&st, &project_scope(&org, &p)?).await?;
+    in_folder::look_for_its_entry(&st, &found).await?;
+    Ok(Show(project_view(&st, found).await?))
 }
 
-/// A project as a `GET` answers it.
-fn project_view(mut p: Project) -> ProjectView {
-    // Directly under the organization: no folder above it. Not said of a record that names one.
-    if p.spec.parent.is_none() {
-        p.status.ancestors = Some(Vec::new());
-    }
-    p.into()
+/// A project as a `GET` answers it, with the folders above it ([`folders::above`]).
+async fn project_view(st: &AppState, mut p: Project) -> Result<ProjectView, ApiError> {
+    p.status.ancestors =
+        folders::above(st, &p.metadata.scope, p.spec.parent.as_ref(), None).await?;
+    Ok(p.into())
 }
 
+/// The query of a list of what is in the organization, or directly in a folder of it.
+#[derive(Debug, Deserialize)]
+#[cfg_attr(feature = "describe", derive(schemars::JsonSchema))]
+pub struct ListInQuery {
+    page_size: Option<usize>,
+    page_token: Option<String>,
+    parent: Option<String>,
+}
+
+/// Every project of the organization, or those directly in the `parent` of the query.
 pub async fn list_projects(
     State(st): State<AppState>,
-    Path(org): Path<String>,
-    q: Params<ListQuery>,
+    Extension(authorized): Extension<Authorized>,
+    q: Params<ListInQuery>,
 ) -> Result<Show<ListResponse<ProjectView>>, ApiError> {
-    let org = name("organization", &org)?;
-    let scope = Scope::Organization { org: org.clone() };
     let q = query(q)?;
-    // An organization that is not there has no list, not an empty one.
-    find::<OrganizationSpec, OrganizationStatus>(&st, &scope).await?;
+    let (org, parent) = folders::place_of(&authorized, q.parent.as_deref())?;
+    // What is not there has no list, not an empty one.
+    authorized.there()?;
+    let (page_size, page_token) = (q.page_size, q.page_token);
+    if let Some(folder) = parent {
+        let of = (&org, &folder);
+        let page = in_folder::list(&st, of, page_size, page_token.as_deref()).await?;
+        return Ok(Json(page).into());
+    }
+    let scope = Scope::Organization { org: org.clone() };
+    let q = ListQuery {
+        page_size,
+        page_token,
+    };
     let of = |n: &Name| Node::Project {
         org: org.clone(),
         project: n.clone(),
@@ -754,7 +797,7 @@ pub async fn update_project(
     };
     in_own_task(async move {
         let within = authorized.within()?;
-        let view = async |p: Project| Ok(project_view(p));
+        let view = async |p: Project| project_view(&st, p).await;
         update(&st, &by, within, upd, view, check).await
     })
     .await
@@ -925,7 +968,7 @@ pub(crate) mod race_tests {
             change_state(&st, &web, uid, change).await;
             let upd = serde_json::from_value(json!({"spec": {"display_name": "two"}})).unwrap();
             let check = async |_: Project, _: ProjectSpec| Ok(());
-            let view = async |p: Project| Ok(project_view(p));
+            let view = async |p: Project| project_view(&st, p).await;
             let changed = update(&st, &by, within, upd, view, check).await;
             let what = format!("orgs/{org}/projects/web");
             assert_eq!(answer(changed), want(&what, "two"));

@@ -5,9 +5,9 @@ one, up to four deep, and an organization has at most 256.
 
 ## What does not work yet
 
-- No [project](projects.md) can be put in a folder.
 - No role can be given on a folder.
-- A folder cannot be moved: delete it while it is empty, and create it where it should be.
+- A folder cannot be moved: delete it while it is empty, and create it where it should be. Nor can a project be moved into a
+  folder or out of one: it stays where it was created.
 
 ## Use folders
 
@@ -28,6 +28,13 @@ torngat folder list --org acme
 torngat folder show acme/team
 torngat folder update acme/team --description "the team's own"
 torngat folder delete acme/team
+```
+
+To create a [project](projects.md) in a folder, and to list the projects directly in it:
+
+```sh
+torngat project create acme/web --parent team
+torngat project list --org acme --parent team
 ```
 
 - The **name** is unique in your organization, not only in the folder it is in, and never changes. The rules for it, and for
@@ -54,8 +61,9 @@ A [role of your own](access.md) has what you add to it: `tenancy.folders.list`, 
 
 ## Delete a folder
 
-Delete what is in it first: while a folder is directly in it, the delete is refused with `400 FAILED_PRECONDITION`, which says
+Delete what is in it first: while a folder or a project is directly in it, the delete is refused with `400 FAILED_PRECONDITION`, which says
 what is left, and the folder stays as it was. Send its `uid`: `torngat folder delete` reads it for you, and prints it. If no
 answer comes, or `503` without the name of a project, or an answer with a `cleanup` text, send the same delete again; `404 NOT_FOUND` then means that it was
-done. A `503` that names a project says that the platform cannot read that project, which may be in the folder: tell the operator,
-as no folder of your organization can be deleted until it is repaired. The name is free again, and a folder made with it is another one, with another `uid`.
+done. A delete that was cut short can leave the folder in the phase `deleting`, and nothing can be created in it: sending the delete again
+finishes it, or makes the folder `active` again when something is in it. A `503` that names a project says that the
+platform cannot read that project, which may be in the folder: tell the operator, as no folder of your organization can be deleted until it is repaired. The name is free again, and a folder made with it is another one, with another `uid`.

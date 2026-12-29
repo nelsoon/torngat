@@ -51,7 +51,7 @@ use torngat_store::{Condition, Key, MAX_OPERATIONS, Operation, Prefix, StoreErro
 use uuid::Uuid;
 
 use super::{
-    changed, changed_text, folders, log_write, organization, path, record_key,
+    changed, changed_text, empty, folders, in_folder, log_write, organization, path, record_key,
     refuse_for_the_platform_s, scope_of, state_key, state_now, unreadable, write_at,
 };
 use crate::answer::Show;
@@ -83,27 +83,35 @@ const LEFT: [(&str, &str); 4] = [
 const OPERATIONS: &str = "operations";
 const LIFTED: &str = "ended";
 
-/// What `iam` holds of `of`, each with what is there before the object's path. Of a project the
-/// role bindings on it and its tags; of a folder the role bindings on it; of an organization
+/// What `iam` holds of `of`, and the entries of folders' lists that are of no project any more
+/// ([`in_folder`]), each with what is there before the object's path. Of a project the role bindings on it
+/// and its tags; of a folder the role bindings on it; of an organization
 /// everything: its identity providers, the role bindings on it and in it, the names of its deleted
 /// providers, and its emergency account with the code. It keeps no object from being deleted, and goes
 /// after it, before the rows of [`LEFT`]. Written out for the scan of what the serving program touches
 /// (`crates/torngatd/tests/store_sides.rs`).
 fn access_of(of: &Node) -> Result<Vec<(Prefix, &'static str)>, ApiError> {
     let org = match of {
-        Node::Organization { org } => org.as_str(),
-        Node::Folder { .. } => return Ok(vec![(given_on(of, "bindings")?, "")]),
+        Node::Organization { org } => org,
+        Node::Folder { org, folder } => {
+            let entries = in_folder::entries(org, Some(folder))?;
+            return Ok(vec![(given_on(of, "bindings")?, ""), (entries, "")]);
+        }
         Node::Project { .. } | Node::Platform {} => {
             // The tags are one record, whose key is the prefix itself.
             let own = [given_on(of, "bindings"), given_on(of, "tags")];
             return own.into_iter().map(|p| Ok((p?, ""))).collect();
         }
     };
+    let entries = (in_folder::entries(org, None)?, "");
+    let org = org.as_str();
     let kept = Prefix::new("iam", ["orgs", org]).map(|p| (p, ""));
     let gone = Prefix::new("iam", ["gone", "orgs", org]).map(|p| (p, "gone"));
     let code = Prefix::new("iam", ["emergency", "orgs", org]).map(|p| (p, "emergency"));
     let all = [kept, gone, code].into_iter().collect::<Result<_, _>>();
-    all.map_err(|e| ApiError::Internal(e.to_string()))
+    let mut all: Vec<_> = all.map_err(|e| ApiError::Internal(e.to_string()))?;
+    all.push(entries);
+    Ok(all)
 }
 
 /// The freezes on `org` and on its projects that were lifted. They go with the organization, as the
@@ -169,7 +177,9 @@ async fn to_delete(
 ) -> Result<(StateKey, u64), ApiError> {
     let gone = match state_now(st, of).await? {
         // Resources without a project, from before projects were objects: their records are theirs.
-        None if !matches!(of, Node::Folder { .. }) && !what_is_in(st, of).await?.is_empty() => {
+        None if !matches!(of, Node::Folder { .. })
+            && !what_is_in(st, of, Look::First).await?.is_empty() =>
+        {
             return Err(ApiError::NotFound(path(of)));
         }
         None => None,
@@ -223,7 +233,7 @@ pub(crate) async fn delete(
                 to_delete(st, of, Some(uid)).await?;
                 return Err(frozen(of));
             }
-            let left = what_is_in(st, of).await?;
+            let left = what_is_in(st, of, Look::First).await?;
             if !left.is_empty() {
                 // Unless it is in another object, which got the name since.
                 to_delete(st, of, Some(uid)).await?;
@@ -255,7 +265,15 @@ pub(crate) async fn delete(
             }
             continue;
         }
-        let left = what_is_in(st, of).await?;
+        let left = match what_is_in(st, of, Look::Last).await {
+            Err(e @ ApiError::ProjectUnreadable(_)) => {
+                if put_back(st, &by, of, (uid, mark), marked, NOT_EMPTY).await? {
+                    return Err(e);
+                }
+                continue;
+            }
+            left => left?,
+        };
         if !left.is_empty() {
             if put_back(st, &by, of, (uid, mark), marked, NOT_EMPTY).await? {
                 return Err(not_empty(of, &left));
@@ -451,28 +469,40 @@ async fn record_at(st: &AppState, of: &Node, sent: &Etag) -> Result<Option<Condi
     Ok(Some(Condition::Revision { key, revision }))
 }
 
+/// When a delete looks for what is in an object: the projects of a folder are looked for in all the records
+/// of the organization once only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Look {
+    /// Before anything is written: what is found refuses the delete, and nothing found proves nothing yet.
+    First,
+    /// Under the mark: what is not found now is not there.
+    Last,
+}
+
 /// The collections in `of` that are not empty, by their path in it (`volumes`). Of an organization
 /// its own; when it has none, those of projects that are only names (from before #555). Of a folder the
 /// folders and projects directly in it.
-async fn what_is_in(st: &AppState, of: &Node) -> Result<Vec<String>, ApiError> {
-    let own: &[&str] = match of {
-        Node::Folder { org, folder } => return folders::what_is_in(st, org, folder).await,
-        Node::Organization { .. } => &["tenancy"],
-        Node::Project { .. } | Node::Platform {} => &[],
+async fn what_is_in(st: &AppState, of: &Node, look: Look) -> Result<Vec<String>, ApiError> {
+    let collection = |key: &Key| {
+        let segs: Vec<&str> = key.as_str().split('/').collect();
+        // Without the keyspace, the path of `of`, and the object's name.
+        let collection = segs.get(1 + of.segments().len()..segs.len() - 1);
+        collection.unwrap_or_default().join("/")
     };
-    let mut left = Vec::new();
-    for keyspaces in [own, &PROJECT_KEYSPACES] {
-        for keyspace in keyspaces {
-            let prefix = under(keyspace, of.segments())?;
-            if let Some((key, _)) = st.seam.list(&prefix, None, 1).await?.first() {
-                let segs: Vec<&str> = key.as_str().split('/').collect();
-                // Without the keyspace, the path of `of`, and the object's name.
-                let collection = segs.get(1 + of.segments().len()..segs.len() - 1);
-                left.push(collection.unwrap_or_default().join("/"));
+    match of {
+        Node::Folder { org, folder } => return folders::what_is_in(st, org, folder, look).await,
+        Node::Organization { org } => {
+            if let Some(key) = empty::an_object_of(st, org).await? {
+                return Ok(vec![collection(&key)]);
             }
         }
-        if !left.is_empty() {
-            break;
+        Node::Project { .. } | Node::Platform {} => {}
+    }
+    let mut left = Vec::new();
+    for keyspace in PROJECT_KEYSPACES {
+        let prefix = under(keyspace, of.segments())?;
+        if let Some((key, _)) = st.seam.list(&prefix, None, 1).await?.first() {
+            left.push(collection(key));
         }
     }
     Ok(left)
@@ -629,6 +659,8 @@ fn owner_of(key: &Key, family: &str) -> Result<Node, ApiError> {
     let segs = segs.strip_prefix(&[family]).unwrap_or(&segs);
     let owner = match segs {
         ["orgs", org, "folders", folder, _, ..] => return folders::folder_of(org, folder),
+        // An entry of the folder's list, whoever clears it.
+        ["orgs", org, "infolder", folder, _] => return folders::folder_of(org, folder),
         ["orgs", org, "projects", project, _, ..] => project_scope(org, project),
         ["orgs", org, _, ..] => organization(org),
         // One record for each, at the organization's own path.

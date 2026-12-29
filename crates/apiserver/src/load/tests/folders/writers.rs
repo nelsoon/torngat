@@ -1,7 +1,8 @@
 //! Who writes what a decision about a user reads: the two reads of a chain are one view only as each of
 //! these writes puts a state key again.
 
-use torngat_store::Watch;
+use torngat_seam::in_folder::InFolder;
+use torngat_store::{Event, Watch};
 
 use super::super::accounts::{is_disabled, key};
 use super::super::grants::give;
@@ -43,6 +44,11 @@ fn moves_with(key: &str) -> Vec<Key> {
         ["iam", "orgs", _, family, ..] if NOT_BY_STATE.contains(&family) => return Vec::new(),
         // A folder's texts and its parent for people: a decision reads its state and the tree.
         ["tenancy", "orgs", _, "folders", _] => return Vec::new(),
+        // Of a project that is in a folder: no decision reads it, and it goes with the project's own.
+        ["tenancy", "orgs", org, "infolder", _, project] => {
+            let (org, project) = (name(org), name(project));
+            return vec![state_key(Node::Project { org, project }).unwrap()];
+        }
         ["iam" | "holds" | "tenancy", "orgs", org, kind, of, ..] => {
             let (org, of) = (name(org), || name(of));
             let own = match kind {
@@ -100,6 +106,11 @@ struct Writers {
     written: BTreeSet<String>,
     /// The folders of `acme`, as the last write left them.
     tree: FolderTree,
+    /// The entry that each project of `acme` in a folder is to have, by the project's name, as its record
+    /// says.
+    to_have: BTreeMap<String, (String, Uuid)>,
+    /// The entries that are there.
+    entries: BTreeMap<String, Uuid>,
 }
 
 impl Writers {
@@ -118,8 +129,38 @@ impl Writers {
             ann,
             bob,
             tree: FolderTree::default(),
+            to_have: BTreeMap::new(),
+            entries: BTreeMap::new(),
             e,
         }
+    }
+
+    /// Takes over what the transaction `group` wrote of the projects of `acme` and of the entries of its
+    /// folders' lists, which are to say the same after each one.
+    fn agree_after(&mut self, group: &[Event], what: &str) {
+        for of in group {
+            let key = of.key.as_str();
+            if let Some(project) = key.strip_prefix("tenancy/orgs/acme/projects/") {
+                self.to_have.remove(project);
+                let Some(v) = &of.value else { continue };
+                let v: torngat_api::tenancy::Project = serde_json::from_slice(v).unwrap();
+                if let Some(folder) = v.spec.parent {
+                    let entry = format!("tenancy/orgs/acme/infolder/{folder}/{project}");
+                    let entry = (entry, v.metadata.uid);
+                    self.to_have.insert(project.to_owned(), entry);
+                }
+            } else if key.starts_with("tenancy/orgs/acme/infolder/") {
+                match &of.value {
+                    Some(v) => {
+                        let entry = InFolder::decode(v).unwrap();
+                        self.entries.insert(key.to_owned(), entry.uid)
+                    }
+                    None => self.entries.remove(key),
+                };
+            }
+        }
+        let to_have: BTreeMap<_, _> = self.to_have.values().cloned().collect();
+        assert_eq!(self.entries, to_have, "{what}");
     }
 
     /// Sends it as the administrator, and looks at each transaction that it made.
@@ -144,6 +185,7 @@ impl Writers {
         while let Some(group) = self.changes.try_next_group() {
             groups += 1;
             let group = group.unwrap();
+            self.agree_after(&group, &format!("{method} {uri}"));
             for of in &group {
                 if of.key.as_str() == TREE {
                     // Every folder that has another place now, with its own state key.
@@ -292,6 +334,22 @@ impl Writers {
         self.post(&new, json!({"spec": {}})).await;
         let texts = json!({"spec": {"display_name": "Team", "parent": "eng"}});
         self.done("PATCH", &format!("{folders}/team"), texts).await;
+        // A project in one, changed, refused where it is there already, and deleted. `api` is made again
+        // under the organization.
+        let api = &format!("{ACME}/projects/api");
+        let new = |parent: &str| format!("{ACME}/projects?project_id=api{parent}");
+        for parent in ["&parent=team", ""] {
+            let made = self.post(&new(parent), json!({"spec": {}})).await;
+            let parent = made["spec"]["parent"].clone();
+            let texts = json!({"spec": {"display_name": "Api", "parent": parent}});
+            self.done("PATCH", api, texts).await;
+            let eng = &new("&parent=eng");
+            let (status, _) = self.e.by_key("POST", eng, json!({"spec": {}})).await;
+            assert_eq!(status, StatusCode::CONFLICT);
+            assert_eq!(self.entries.len(), usize::from(parent == "team"));
+            let of = made["metadata"]["uid"].as_str().unwrap();
+            self.delete(&format!("{api}?uid={of}")).await;
+        }
         self.e.grant_in("team", "viewer", "vera", None).await;
         for folder in ["team", "eng"] {
             let state = self.e.value(&state_at(folder)).await.unwrap();
@@ -402,6 +460,7 @@ async fn every_writer_of_what_a_decision_reads_moves_a_state_key() {
     w.of_folders().await;
     w.of_service_accounts().await;
     w.of_the_operator().await;
+    assert_eq!(w.entries, BTreeMap::new());
 
     // So that this does not pass for want of a name.
     for family in [
@@ -421,6 +480,7 @@ async fn every_writer_of_what_a_decision_reads_moves_a_state_key() {
         "holds/orgs/acme",
         "holds/orgs/acme/projects/web",
         "tenancy/orgs/acme/projects/web",
+        "tenancy/orgs/acme/infolder/team/api",
         TREE,
         "iam/orgs/acme/folders/team/bindings/",
     ] {

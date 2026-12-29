@@ -286,10 +286,13 @@ pub(crate) fn parse_project(s: &str) -> Result<ProjectName, &'static str> {
 
 #[derive(Subcommand, Debug)]
 pub(crate) enum ProjectCmd {
-    /// The projects of an organization
+    /// The projects of an organization, each with the folder that it is in
     List {
         #[arg(long, value_parser = parse_name)]
         org: Name,
+        /// Only the projects directly in this folder
+        #[arg(long, value_name = "FOLDER", value_parser = parse_name)]
+        parent: Option<Name>,
     },
     #[command(visible_alias = "show")]
     Get {
@@ -302,6 +305,9 @@ pub(crate) enum ProjectCmd {
         /// ORG/PROJECT
         #[arg(value_parser = parse_project)]
         name: ProjectName,
+        /// The folder to create it in, instead of directly under the organization
+        #[arg(long, value_name = "FOLDER", value_parser = parse_name)]
+        parent: Option<Name>,
         #[command(flatten)]
         texts: Texts,
     },
@@ -504,17 +510,30 @@ pub(crate) async fn org(c: &Client, cli: &Cli, cmd: &OrgCmd) -> Result<(), Strin
     }
 }
 
+/// `path` with the folder `parent` in its query, after `sep`.
+fn in_parent(mut path: String, sep: char, parent: &Option<Name>) -> String {
+    if let Some(parent) = parent {
+        let _ = write!(path, "{sep}parent={parent}");
+    }
+    path
+}
+
 pub(crate) async fn project(c: &Client, cli: &Cli, cmd: &ProjectCmd) -> Result<(), String> {
     let path = |n: &ProjectName| format!("/v1/orgs/{}/projects/{}", n.org, n.project);
     match cmd {
-        ProjectCmd::List { org } => {
-            let path = format!("/v1/orgs/{org}/projects");
+        ProjectCmd::List { org, parent } => {
+            let path = in_parent(format!("/v1/orgs/{org}/projects"), '?', parent);
             show_list(c, cli, &path, &output::ORG_PROJECTS).await
         }
         ProjectCmd::Get { name } => show(c, &path(name)).await,
-        ProjectCmd::Create { name, texts } => {
+        ProjectCmd::Create {
+            name,
+            parent,
+            texts,
+        } => {
             let ProjectName { org, project } = name;
             let path = format!("/v1/orgs/{org}/projects?project_id={project}");
+            let path = in_parent(path, '&', parent);
             answer(&c.request("POST", &path, Some(texts.create_body())).await?);
             Ok(())
         }
@@ -530,10 +549,7 @@ pub(crate) async fn folder(c: &Client, cli: &Cli, cmd: &FolderCmd) -> Result<(),
     let path = |n: &FolderName| format!("/v1/orgs/{}/folders/{}", n.org, n.folder);
     match cmd {
         FolderCmd::List { org, parent } => {
-            let mut path = format!("/v1/orgs/{org}/folders");
-            if let Some(parent) = parent {
-                let _ = write!(path, "?parent={parent}");
-            }
+            let path = in_parent(format!("/v1/orgs/{org}/folders"), '?', parent);
             show_list(c, cli, &path, &output::ORG_FOLDERS).await
         }
         FolderCmd::Get { name } => show(c, &path(name)).await,
@@ -543,10 +559,8 @@ pub(crate) async fn folder(c: &Client, cli: &Cli, cmd: &FolderCmd) -> Result<(),
             texts,
         } => {
             let FolderName { org, folder } = name;
-            let mut path = format!("/v1/orgs/{org}/folders?folder_id={folder}");
-            if let Some(parent) = parent {
-                let _ = write!(path, "&parent={parent}");
-            }
+            let path = format!("/v1/orgs/{org}/folders?folder_id={folder}");
+            let path = in_parent(path, '&', parent);
             answer(&c.request("POST", &path, Some(texts.create_body())).await?);
             Ok(())
         }

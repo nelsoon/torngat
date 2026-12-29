@@ -23,11 +23,11 @@ use torngat_seam::OpError;
 use torngat_store::{Condition, Key, Operation, StoreError};
 use uuid::Uuid;
 
-use super::delete::{DeleteTenancyQuery, clear_before_create, delete_named};
+use super::delete::{DeleteTenancyQuery, Look, clear_before_create, delete_named};
 use super::{
-    Body, FOLDERS, PROJECTS, Resolved, changed, changed_text, created, decode_record, find,
-    list_shown, log_write, path, record_key, resolved, state_key, state_now, stays_in, taken,
-    transact_within, unreadable, update, write_at, write_of_new,
+    Body, FOLDERS, ListInQuery, PROJECTS, Resolved, changed, changed_text, created, decode_record,
+    find, in_folder, list_shown, log_write, path, record_key, resolved, state_key, state_now,
+    stays_in, taken, transact_within, unreadable, update, write_at, write_of_new,
 };
 use crate::answer::Show;
 use crate::auth::Authorized;
@@ -92,17 +92,66 @@ impl Tree {
         })
     }
 
-    /// The folders above `folder`, nearest first, if it has that one with `uid`.
-    fn above(&self, folder: &Name, uid: Uuid) -> Option<Vec<Name>> {
-        let mut chain = self.folders.down_to(folder)?;
-        chain.pop().filter(|(_, there)| *there == uid)?;
-        Some(chain.into_iter().rev().map(|(n, _)| n.clone()).collect())
+    /// That `within`, if it is a folder, is in it.
+    async fn has(&self, st: &AppState, within: &Resolved) -> Result<(), ApiError> {
+        let Node::Folder { folder, .. } = &within.of else {
+            return Ok(());
+        };
+        let chain = self.folders.down_to(folder);
+        let there = chain.and_then(|chain| chain.last().map(|(_, uid)| *uid));
+        if there == Some(within.uid) {
+            return Ok(());
+        }
+        // Deleted since, or made again; or the tree and the folder's state do not agree.
+        let now = state_now(st, &within.of).await?.map(|(state, _)| state);
+        Err(if resolved(&within.of, now)? == within.uid {
+            unreadable(self.key.as_str(), "it does not have a folder that is there")
+        } else {
+            changed(&within.of)
+        })
     }
+}
 
-    /// The uid that it has of `folder`.
-    fn uid_of(&self, folder: &Name) -> Option<Uuid> {
-        self.folders.down_to(folder)?.last().map(|(_, uid)| *uid)
+/// That something can be made in `within`: a folder has its place in the tree of `org`, or nobody could
+/// be let in to what is made in it. It is not a condition of the write: a folder's place, and that it is
+/// there, change with its state key.
+pub(super) async fn is_placed(
+    st: &AppState,
+    org: &Name,
+    within: &Resolved,
+) -> Result<(), ApiError> {
+    if matches!(within.of, Node::Folder { .. }) {
+        Tree::read(st, org).await?.has(st, within).await?;
     }
+    Ok(())
+}
+
+/// The folders above what is directly in `parent` of `scope`, nearest first, as a `GET` says them: `folder`,
+/// if it is one. `None` when the tree does not say, as it is damaged, or changed since the record was read.
+pub(super) async fn above(
+    st: &AppState,
+    scope: &Scope,
+    parent: Option<&Name>,
+    folder: Option<(&Name, Uuid)>,
+) -> Result<Option<Vec<Name>>, ApiError> {
+    let (Some(parent), Scope::Organization { org }) = (parent, scope) else {
+        return Ok(Some(Vec::new()));
+    };
+    let tree = match Tree::read(st, org).await {
+        Ok(tree) => tree,
+        // It is logged. Whoever repairs an organization reads what is in it all the same.
+        Err(ApiError::Unavailable) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let above = || {
+        let mut chain = tree.folders.down_to(folder.map_or(parent, |(n, _)| n))?;
+        if let Some((_, uid)) = folder {
+            chain.pop().filter(|(_, there)| *there == uid)?;
+        }
+        let above: Vec<_> = chain.into_iter().rev().map(|(n, _)| n.clone()).collect();
+        (above.first() == Some(parent)).then_some(above)
+    };
+    Ok(above())
 }
 
 pub(super) fn folder_of(org: &str, folder: &str) -> Result<Node, ApiError> {
@@ -114,11 +163,14 @@ pub(super) fn folder_of(org: &str, folder: &str) -> Result<Node, ApiError> {
 
 /// The organization that the request is about, and the folder of it that `asked`, the query, names as the
 /// parent: the gate decided on that one.
-fn place_of(by: &Authorized, asked: Option<&str>) -> Result<(Name, Option<Name>), ApiError> {
+pub(super) fn place_of(
+    by: &Authorized,
+    asked: Option<&str>,
+) -> Result<(Name, Option<Name>), ApiError> {
     let (org, parent) = match &by.node()?.of {
         Node::Organization { org } => (org, None),
         Node::Folder { org, folder } => (org, Some(folder)),
-        of => return Err(ApiError::Internal(format!("{of}: no folder is in it"))),
+        of => return Err(ApiError::Internal(format!("{of}: it is no parent"))),
     };
     if parent.map(Name::as_str) != asked {
         return Err(ApiError::Internal(
@@ -126,6 +178,22 @@ fn place_of(by: &Authorized, asked: Option<&str>) -> Result<(Name, Option<Name>)
         ));
     }
     Ok((org.clone(), parent.cloned()))
+}
+
+/// Puts `parent`, the one of the query, in the spec of a new `kind` of object, whose own `sent` is no
+/// other.
+pub(super) fn made_in(
+    kind: &str,
+    sent: &mut Option<Name>,
+    parent: Option<Name>,
+) -> Result<(), ApiError> {
+    if sent.is_some() && *sent != parent {
+        return Err(invalid(format!(
+            "parent: the folder that the new {kind} is created in is named in the query, with ?parent="
+        )));
+    }
+    *sent = parent;
+    Ok(())
 }
 
 #[derive(Debug, Deserialize)]
@@ -147,12 +215,7 @@ pub async fn create_folder(
     let (org, parent) = place_of(&authorized, q.parent.as_deref())?;
     let mut input = body(b)?;
     input.spec.validate()?;
-    if input.spec.parent.is_some() && input.spec.parent != parent {
-        return Err(invalid(
-            "parent: the folder that the new one is made in is named in the query, with ?parent=",
-        ));
-    }
-    input.spec.parent = parent;
+    made_in("folder", &mut input.spec.parent, parent)?;
     in_own_task(async move {
         let within = authorized.within()?;
         let made = create_folder_in(&st, &by, &within, (org, n), input).await?;
@@ -188,17 +251,7 @@ async fn create_folder_in(
             retry_wait(failed).await;
         }
         let mut tree = Tree::read(st, &org).await?;
-        if let Some(parent) = &parent
-            && tree.uid_of(parent) != Some(within.uid)
-        {
-            // Deleted since, or made again; or the tree and the folder's state do not agree.
-            let now = state_now(st, &within.of).await?.map(|(state, _)| state);
-            return Err(if resolved(&within.of, now)? == within.uid {
-                unreadable(tree.key.as_str(), "it does not have a folder that is there")
-            } else {
-                changed(&within.of)
-            });
-        }
+        tree.has(st, within).await?;
         match tree.folders.add(folder.clone(), uid, parent.clone()) {
             Ok(()) => {}
             Err(BadTree::Taken) => {
@@ -267,27 +320,11 @@ pub async fn get_folder(
     Ok(Show(as_read_alone(&st, found).await?))
 }
 
-/// A folder as a `GET` answers it, with the folders above it, nearest first. Without them when the tree
-/// does not say, as it is damaged, or changed since the folder was read.
+/// A folder as a `GET` answers it, with the folders above it ([`above`]).
 async fn as_read_alone(st: &AppState, mut f: Folder) -> Result<FolderView, ApiError> {
-    f.status.ancestors = match (&f.spec.parent, &f.metadata.scope) {
-        (Some(_), Scope::Organization { org }) => match Tree::read(st, org).await {
-            Ok(tree) => tree.above(&f.metadata.name, f.metadata.uid),
-            // It is logged. Whoever repairs an organization reads the folder all the same.
-            Err(ApiError::Unavailable) => None,
-            Err(e) => return Err(e),
-        },
-        _ => Some(Vec::new()),
-    };
+    let (meta, parent) = (&f.metadata, f.spec.parent.as_ref());
+    f.status.ancestors = above(st, &meta.scope, parent, Some((&meta.name, meta.uid))).await?;
     Ok(f.into())
-}
-
-#[derive(Debug, Deserialize)]
-#[cfg_attr(feature = "describe", derive(schemars::JsonSchema))]
-pub struct ListFoldersQuery {
-    page_size: Option<usize>,
-    page_token: Option<String>,
-    parent: Option<String>,
 }
 
 /// Every folder of the organization, or those directly in the `parent` of the query. A page of these has
@@ -296,7 +333,7 @@ pub struct ListFoldersQuery {
 pub async fn list_folders(
     State(st): State<AppState>,
     Extension(authorized): Extension<Authorized>,
-    q: Params<ListFoldersQuery>,
+    q: Params<ListInQuery>,
 ) -> Result<Show<ListResponse<FolderView>>, ApiError> {
     let q = query(q)?;
     let (org, parent) = place_of(&authorized, q.parent.as_deref())?;
@@ -367,18 +404,29 @@ pub async fn delete_folder(
 }
 
 /// What is directly in `folder`, by the collection it is in: other folders, as the tree says, and
-/// projects, as their records say.
+/// projects. At the first look those that the index finds, so that a folder in use is refused at once; at
+/// the last as every record of the organization says: a project whose entry is lost would else be in the
+/// next folder of the name.
 pub(super) async fn what_is_in(
     st: &AppState,
     org: &Name,
     folder: &Name,
+    look: Look,
 ) -> Result<Vec<String>, ApiError> {
     let mut left = Vec::new();
     let tree = Tree::read(st, org).await?;
     if tree.folders.children(Some(folder)).next().is_some() {
         left.push(FOLDERS.path.to_owned());
     }
-    if has_a_project(st, org, folder).await? {
+    let has_a_project = match look {
+        Look::First => {
+            let found = in_folder::list(st, (org, folder), Some(1), None).await;
+            // One that cannot be read is named at the last look.
+            found.is_ok_and(|found| !found.items.is_empty())
+        }
+        Look::Last => has_a_project(st, org, folder).await?,
+    };
+    if has_a_project {
         left.push(PROJECTS.path.to_owned());
     }
     Ok(left)
@@ -399,6 +447,7 @@ async fn has_a_project(st: &AppState, org: &Name, folder: &Name) -> Result<bool,
             let project: torngat_api::tenancy::Project =
                 decode_record(st, &of, v).map_err(|_| ApiError::ProjectUnreadable(path(&of)))?;
             if project.spec.parent.as_ref() == Some(folder) {
+                in_folder::look_for_its_entry(st, &project).await?;
                 return Ok(true);
             }
         }

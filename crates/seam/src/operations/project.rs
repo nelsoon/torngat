@@ -3,15 +3,18 @@
 use serde::Deserialize;
 use serde_json::Value;
 use time::OffsetDateTime;
-use torngat_api::Scope;
-use torngat_api::tenancy::{State, StateKey, TenancyKind};
-use torngat_store::{Condition, Key, MAX_LIST, Operation, Prefix, Store, StoreError, Transaction};
+use torngat_api::tenancy::{Project, State, StateKey, TenancyKind};
+use torngat_api::{Name, Scope};
+use torngat_store::{
+    Condition, Key, MAX_LIST, MAX_OPERATIONS, Operation, Prefix, Store, StoreError, Transaction,
+    Versioned,
+};
 use uuid::Uuid;
 
 use super::volume::{TRIES, VolumeKeyRecord};
 use super::{OpError, volume};
-use crate::holds;
 use crate::project_key::{self, ProjectKeyRecord};
+use crate::{holds, in_folder};
 
 /// What a second `Project.End` asked while one runs on the socket is refused with.
 pub(crate) const PROJECT_END_BUSY: &str =
@@ -32,8 +35,8 @@ pub(crate) const PROJECT_END_BUSY: &str =
 ///    refuses too, unless it is damaged in today's form and names neither ([`is_another_s`]);
 /// 4. the write, on the condition that the state key is still at `marked`, that there is still no
 ///    freeze and that the project's key record is as read: a tombstone in the key record's place,
-///    also where there was none, and the project's record and its state key deleted. The name is
-///    then free.
+///    also where there was none, and the project's record, its state key and its entry in the list of
+///    its folder deleted ([`entries_of`], with the record as it was read). The name is then free.
 ///
 /// Reading 3 in pages is enough: a volume key record is made only on the state key's revision while
 /// it says active (`Volume.Key`), so none is made while it stays at `marked`, and none ever gets its
@@ -159,14 +162,20 @@ pub(crate) async fn end_between(
                 revision: v.revision,
             },
         };
-        let mut writes = vec![
-            Operation::Delete {
+        let record = store.get(&record_at).await?;
+        let entries = entries_of(store, (org, project), record.as_ref()).await?;
+        let record_as_read = match &record {
+            None => Condition::Absent {
                 key: record_at.clone(),
             },
-            Operation::Delete {
-                key: state_at.clone(),
+            Some(v) => Condition::Revision {
+                key: record_at.clone(),
+                revision: v.revision,
             },
-        ];
+        };
+        let gone = [record_at.clone(), state_at.clone()].into_iter();
+        let gone = gone.chain(entries).map(|key| Operation::Delete { key });
+        let mut writes: Vec<_> = gone.collect();
         if tombstone {
             let destroyed = ProjectKeyRecord::Destroyed {
                 id: key_id,
@@ -178,7 +187,8 @@ pub(crate) async fn end_between(
             });
         }
         between().await;
-        let txn = Transaction::new(vec![still_marked, unfrozen, key_as_read], writes);
+        let conditions = vec![still_marked, unfrozen, key_as_read, record_as_read];
+        let txn = Transaction::new(conditions, writes);
         match store.transact(txn).await {
             Ok(_) => {
                 tracing::info!(project_uid = %uid, key_id = key_id.map(tracing::field::display),
@@ -196,8 +206,42 @@ pub(crate) async fn end_between(
         }
     }
     Err(OpError::Conflict(format!(
-        "the key record or the freeze of {path} kept changing; retry"
+        "the record, the key record or the freeze of {path} kept changing; retry"
     )))
+}
+
+/// Most entries that the end of a project removes: with the record, the state key and the tombstone they
+/// fit one transaction.
+const MOST_ENTRIES: usize = MAX_OPERATIONS - 3;
+
+/// The entries of a project in the lists of folders ([`in_folder`]): that of the folder which `record`
+/// names. When it cannot be read, or is not there, each entry of the name in the organization: the project
+/// ends all the same, and one that would stay is of a uid that is gone, so no list shows it.
+async fn entries_of(
+    store: &Store,
+    (org, project): (&Name, &Name),
+    record: Option<&Versioned>,
+) -> Result<Vec<Key>, OpError> {
+    if let Some(record) = record.and_then(|v| serde_json::from_slice::<Project>(&v.value).ok()) {
+        let entry = (record.spec.parent.iter()).map(|f| in_folder::key(org, f, project));
+        return Ok(entry.collect::<Result<_, _>>()?);
+    }
+    let (all, mut after, mut found) = (in_folder::all(org)?, None, Vec::new());
+    loop {
+        let rows = store.list(&all, after.as_ref(), MAX_LIST).await?;
+        let of_it = |key: &&Key| last(key) == project.as_str();
+        found.extend(rows.iter().map(|(key, _)| key).filter(of_it).cloned());
+        after = rows.last().map(|(key, _)| key.clone());
+        if rows.len() < MAX_LIST {
+            if found.len() > MOST_ENTRIES {
+                let left = found.len() - MOST_ENTRIES;
+                tracing::warn!(%org, %project, left,
+                    "a project ends, and entries of its name stay in lists of folders");
+            }
+            found.truncate(MOST_ENTRIES);
+            return Ok(found);
+        }
+    }
 }
 
 /// A volume key record in the form this version writes, whole or damaged: what it says of whose key

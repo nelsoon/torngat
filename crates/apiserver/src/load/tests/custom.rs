@@ -555,7 +555,12 @@ fn damaged_roles_and_role_bindings_do_not_hide_each_other() {
         let seen = |n: &i32| loads.first_seen(format!("{of}{n}"));
         (0..100).filter(seen).count()
     };
-    for (first, then) in [(OF_A_ROLE, "orgs/a "), ("orgs/a ", OF_A_ROLE)] {
+    for (first, then) in [
+        (OF_A_ROLE, "orgs/a "),
+        ("orgs/a ", OF_A_ROLE),
+        (OF_AN_ENTRY, "orgs/a "),
+        ("orgs/a ", OF_AN_ENTRY),
+    ] {
         let loads = Loads::default();
         assert_eq!(logged(&loads, first), DAMAGED_LOGGED);
         assert_eq!(logged(&loads, then), DAMAGED_LOGGED);

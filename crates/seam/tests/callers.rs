@@ -114,6 +114,7 @@ fn the_callers_lists_known_answer() {
         "ops/operations/orgs",
         "ops/requests/orgs",
         "ops/volumerequests/orgs",
+        "tenancy/orgs/*/infolder",
     ];
     let tenant_reads = [
         "compute/orgs",

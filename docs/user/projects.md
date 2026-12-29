@@ -6,7 +6,7 @@ tests.
 
 ## What does not work yet
 
-- **No project can be put in a [folder](folders.md) yet.** A project with a `parent` is refused.
+- **A project cannot be moved.** It stays in the [folder](folders.md) it was created in, or directly under the organization.
 
 ## Name, display name, uid
 
@@ -22,8 +22,9 @@ tests.
 
 | Operation | Request |
 |---|---|
-| Create | `POST /v1/orgs/{org}/projects?project_id={name}` |
-| List, read | `GET /v1/orgs/{org}/projects`, `GET /v1/orgs/{org}/projects/{name}` |
+| Create | `POST /v1/orgs/{org}/projects?project_id={name}`, with `&parent={folder}` to create it in a [folder](folders.md) |
+| List | `GET /v1/orgs/{org}/projects` for all, `?parent={folder}` for those directly in one folder |
+| Read | `GET /v1/orgs/{org}/projects/{name}` |
 | Change | `PATCH /v1/orgs/{org}/projects/{name}` with what changes |
 | Delete | `DELETE /v1/orgs/{org}/projects/{name}?uid={uid}` |
 | Read, change your organization | `GET /v1/orgs/{org}`, `PATCH /v1/orgs/{org}` with what changes |
@@ -38,7 +39,9 @@ With the command-line client:
 
 ```sh
 torngat project create acme/web --display-name "Website"
+torngat project create acme/api --parent team
 torngat project list --org acme
+torngat project list --org acme --parent team
 torngat project show acme/web
 torngat project update acme/web --description "public site"
 torngat project delete acme/web
@@ -50,8 +53,12 @@ torngat project delete acme/web
   exist answers `404 NOT_FOUND`, naming the project. So does listing them there.
 - A `PATCH` holds only what changes: a text you leave out stays, and `""` empties one. See
   [Changing an object](README.md#changing-an-object).
-- `status.phase` is `active`, or `deleting` while the project is being deleted. `status.ancestors`, in the answer when you read one project, lists the folders above it: always
-  empty for now.
+- `status.phase` is `active`, or `deleting` while the project is being deleted. `status.ancestors`, in the answer when you read one project, lists the folders above it,
+  the nearest first: none when it is directly under the organization. If it is missing, the platform could not read where the
+  folders are: read the project again, and tell the operator if it stays so.
+- `spec.parent` is the folder that it is in, or `null`. When you create one, `parent` in the address decides; if `spec.parent`
+  is in the body too, it must be the same.
+- The list of a folder has the projects directly in it, not those in the folders below it.
 - A list has 100 projects a page, or `page_size` (at most 1000). While the answer has a `next_page_token`, ask again with
   `page_token` set to it. A page can have fewer than you asked for and not be the last.
 

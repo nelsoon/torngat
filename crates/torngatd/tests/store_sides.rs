@@ -808,9 +808,9 @@ const KEYLESS: &[(&str, &str, &str)] = &[
         "the record's key and the state key of the platform's own organization (`record_key`, `state_key`)",
     ),
     (
-        "crates/apiserver/src/tenancy/delete.rs",
-        "what_is_in",
-        "the keyspaces of a project (`PROJECT_KEYSPACES`) and `tenancy`, under the path deleted",
+        "crates/apiserver/src/tenancy/in_folder.rs",
+        "found",
+        "the entries of a folder's list, as `list` read them, and the records and state keys of their projects (`record_key`, `state_key`)",
     ),
     (
         "crates/controller/src/node_index.rs",
