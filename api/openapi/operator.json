@@ -10815,11 +10815,18 @@
             "$ref": "#/components/schemas/Name"
           },
           "organization_limits": {
-            "$ref": "#/components/schemas/QuotaLimits",
-            "description": "The limits of the whole organization, which all its projects share. This is not room that the project has: the other projects may hold a part of it, which is not said here. One that is left out cannot be read; without `usage` none is said."
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/QuotaLimits"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The limits of the whole organization, which all its projects share. This is not room that the project has: the other projects may hold a part of it, which is not said here. One that is left out of them cannot be read. All of them are left out when `usage` is, for the same reason."
           },
           "over": {
-            "description": "What the project holds more of than its own limits allow, as after one was lowered. Nothing of it is deleted or stopped, and nothing more of it can be made.",
+            "description": "What the project holds more of than its own limits allow, as after one was lowered. Nothing of it is deleted or stopped, and nothing more of it can be made. Left out when there is nothing, and when `usage` is: only with `usage` does that mean that the project is within its limits.",
             "items": {
               "$ref": "#/components/schemas/QuotaName"
             },
@@ -10841,14 +10848,13 @@
                 "type": "null"
               }
             ],
-            "description": "Of this project alone. Left out only in the answer to a change, when it is not known at that moment."
+            "description": "Of this project alone. Left out only in the answer to a change: the change is made, but who made it has no `tenancy.projectQuotas.get` on the project, or what is held is not known at that moment."
           }
         },
         "required": [
           "organization",
           "project",
           "limits",
-          "organization_limits",
           "etag"
         ],
         "type": "object"

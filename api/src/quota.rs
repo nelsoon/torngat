@@ -81,16 +81,19 @@ pub struct ProjectQuotaView {
     /// lower one decides.
     pub limits: ProjectQuotaLimits,
     /// What the project holds more of than its own limits allow, as after one was lowered. Nothing of it is
-    /// deleted or stopped, and nothing more of it can be made.
+    /// deleted or stopped, and nothing more of it can be made. Left out when there is nothing, and when
+    /// `usage` is: only with `usage` does that mean that the project is within its limits.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub over: Vec<QuotaName>,
-    /// Of this project alone. Left out only in the answer to a change, when it is not known at that moment.
+    /// Of this project alone. Left out only in the answer to a change: the change is made, but who made it
+    /// has no `tenancy.projectQuotas.get` on the project, or what is held is not known at that moment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<ProjectQuotaUsage>,
     /// The limits of the whole organization, which all its projects share. This is not room that the
     /// project has: the other projects may hold a part of it, which is not said here. One that is left out
-    /// cannot be read; without `usage` none is said.
-    pub organization_limits: QuotaLimits,
+    /// of them cannot be read. All of them are left out when `usage` is, for the same reason.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub organization_limits: Option<QuotaLimits>,
     /// To send back with a change of `limits`.
     pub etag: Etag,
     /// The limits of this project cannot be read: nothing that adds to what it holds can be made until an

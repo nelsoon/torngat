@@ -109,7 +109,8 @@ fn limits_key(org: &Name, project: &Name) -> Result<Key, ApiError> {
     stored::project_key(org, project).map_err(|e| ApiError::Internal(e.to_string()))
 }
 
-/// The answer on the project `project` of `org`, whose own limits are `own`.
+/// The answer on the project `project` of `org`, whose own limits are `own`. Without `quota` nothing is said
+/// but these.
 fn view(org: Name, project: Name, own: Record, quota: Option<Quota>) -> ProjectQuotaView {
     let limits = own.limits.unwrap_or_default();
     let used = quota.as_ref().map(|q| usage(q.used));
@@ -129,7 +130,7 @@ fn view(org: Name, project: Name, own: Record, quota: Option<Quota>) -> ProjectQ
             networks: used.networks,
             unreadable: used.unreadable,
         }),
-        organization_limits: quota.map(|q| q.in_force).unwrap_or_default(),
+        organization_limits: quota.map(|q| q.in_force),
         etag: own.etag,
         unreadable: own.limits.is_none(),
     }
@@ -163,7 +164,14 @@ pub(crate) async fn put_project_quota(
 ) -> Result<Show<ProjectQuotaView>, ApiError> {
     let PutProjectQuotaRequest { limits, etag } = body(b)?;
     let limits = limits.into();
-    change(st, by, of, Some(PutQuotaRequest { limits, etag })).await
+    change(
+        st,
+        by,
+        of,
+        Some(PutQuotaRequest { limits, etag }),
+        async || {},
+    )
+    .await
 }
 
 /// Takes the limits of one project off, whatever they are, also when they cannot be read.
@@ -172,16 +180,18 @@ pub(crate) async fn delete_project_quota(
     Extension(by): Extension<Authorized>,
     Path(of): Path<(String, String)>,
 ) -> Result<Show<ProjectQuotaView>, ApiError> {
-    change(st, by, of, None).await
+    change(st, by, of, None, async || {}).await
 }
 
 /// Writes the limits of a project, or removes them, on the condition that the project's record is as it was
-/// read: one that is gone is left none ([`crate::tenancy::delete`]).
-async fn change(
+/// read: one that is gone is left none ([`crate::tenancy::delete`]). `between` runs after that read and
+/// before the write (a test's seam for what changes there).
+pub(crate) async fn change(
     st: AppState,
     by: Authorized,
     (org, project): (String, String),
     asked: Option<PutQuotaRequest>,
+    between: impl AsyncFn(),
 ) -> Result<Show<ProjectQuotaView>, ApiError> {
     let scope = project_scope(&org, &project)?;
     by.also(Permission::TenancyProjectQuotasUpdate, &scope)
@@ -195,10 +205,16 @@ async fn change(
     }
     let of = found.metadata;
     let write = write(st.cluster, &scope, &org, &of, asked)?;
-    let at = st.clone();
-    let own = in_own_task(async move { write.made(&at, &by).await }).await?;
-    // The change is made: what is not known now is left out.
-    let quota = quota(&st, &scope).await.ok();
+    between().await;
+    let (at, writer) = (st.clone(), by.clone());
+    let own = in_own_task(async move { write.made(&at, &writer).await }).await?;
+    // The change is made, so what is asked now refuses nothing of it: what the caller may not read, or what
+    // is not known now, is left out.
+    let get = Permission::TenancyProjectQuotasGet;
+    let quota = match by.also_now(get, &scope).await {
+        Ok(()) => quota(&st, &scope).await.ok(),
+        Err(_) => None,
+    };
     Ok(Show(view(org, of.name, own, quota)))
 }
 

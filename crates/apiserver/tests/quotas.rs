@@ -597,6 +597,66 @@ async fn fast(store: &Store) {
     put.await.unwrap();
 }
 
+/// A start, by the vCPUs and by the memory that it takes again, and a volume that grows are held to the
+/// limits of the project while its organization has room. What is refused stays as it was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_start_and_a_grow_are_held_to_the_limits_of_a_project() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, app) = acme(dir.path()).await;
+    fast(&store).await;
+    let vm = json!({"vcpus": 2, "memory_mib": 1024, "power_state": "stopped"});
+    let mut vm: Value = serde_json::from_slice(&object("vm", vm)).unwrap();
+    vm["status"] = json!({"phase": "stopped", "node": "n1", "parked": true});
+    let vm = vm.to_string().into_bytes();
+    put(&store, "compute", "instances", "vm", vm).await;
+    let held = get(&app, WEB_QUOTA).await.1["usage"].clone();
+    assert_eq!(
+        (&held["instances"], &held["vcpus"], &held["memory_mib"]),
+        (&json!(1), &json!(0), &json!(0))
+    );
+    let vm = format!("{WEB}/instances/vm");
+    let before = get(&app, &vm).await;
+    let start = format!("{vm}:start");
+    for (limits, want) in [
+        (json!({"vcpus": 1}), &["project vcpus 1"][..]),
+        (json!({"memory_mib": 512}), &["project memory_mib 512"]),
+        (
+            json!({"vcpus": 1, "memory_mib": 512}),
+            &["project vcpus 1", "project memory_mib 512"],
+        ),
+    ] {
+        assert_eq!(set(&app, WEB_QUOTA, limits).await.0, 200);
+        let (status, said) = call(&app, "POST", &start, None).await;
+        assert_eq!(status, 403, "{said}");
+        assert_eq!(over(&said), want, "{said}");
+        assert_eq!(get(&app, &vm).await, before);
+    }
+    let room = json!({"vcpus": 2, "memory_mib": 1024, "storage_gib": 2});
+    assert_eq!(set(&app, WEB_QUOTA, room).await.0, 200);
+    let started = call(&app, "POST", &start, None).await;
+    assert!(started.0 < 300, "{started:?}");
+
+    let disk = json!({"spec": {"volume_type": "fast", "size_gib": 1}});
+    let made = format!("{WEB}/volumes?volume_id=disk");
+    let made = call(&app, "POST", &made, Some(disk)).await;
+    assert!(made.0 < 300, "{made:?}");
+    let disk = format!("{WEB}/volumes/disk");
+    let grow = async |size_gib: u64| {
+        let now = get(&app, &disk).await.1;
+        let mut spec = now["spec"].clone();
+        spec["size_gib"] = json!(size_gib);
+        let body = json!({"etag": now["metadata"]["etag"], "spec": spec});
+        call(&app, "PATCH", &disk, Some(body)).await
+    };
+    let (status, said) = grow(3).await;
+    assert_eq!(status, 403, "{said}");
+    assert_eq!(over(&said), ["project storage_gib 2"], "{said}");
+    assert_eq!(get(&app, &disk).await.1["spec"]["size_gib"], 1);
+    let grown = grow(2).await;
+    assert_eq!(grown.0, 200, "{grown:?}");
+    store.shutdown().await.unwrap();
+}
+
 /// With as many volumes as it may have, a customer makes no instance whose boot disk is to be kept, and
 /// has none of an instance kept that was not to be; one that is not kept is let in.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

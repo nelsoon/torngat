@@ -591,7 +591,7 @@ pub fn project_quota() -> crate::quota::ProjectQuotaView {
             networks: 7,
             unreadable: 8,
         }),
-        organization_limits: organization_quota().limits,
+        organization_limits: Some(organization_quota().limits),
         etag: serde_json::from_str(r#""opaque""#).unwrap_or_else(|e| unreachable!("{e}")),
         unreadable: true,
     }

@@ -241,7 +241,7 @@ What happens at a limit:
   disk without `keep` and the volumes of an image count for `storage_gib` alone.
 - When a limit is lowered, what you have stays and runs on. You can change and delete it, but make nothing more of it.
 - `503` with the reason `QUOTA_UNREADABLE`: the limits cannot be read, and sending the request again does not help. The message says
-  whose they are. Tell the operator, or set those of the project again.
+  whose they are. Tell the operator, or, if they are the project's, ask an `admin` of the organization to set them again.
 
 <a id="quota-of-a-project"></a>
 
@@ -265,6 +265,10 @@ torngat project quota reset acme/web
 - In the API: `PUT` and `DELETE /v1/orgs/acme/projects/web/quota`. A `PUT` replaces all limits, with the `etag` of the answer that you
   read before. They need `tenancy.projectQuotas.update` **on the organization**, which its `admin` has and a custom role can have. An
   `admin` of the project alone can read the limits and not change them.
+- `torngat project quota set` reads the limits first, so it needs `tenancy.projectQuotas.get` too. Give both in a custom role. Without
+  `get`, the answer to a change has the limits alone, and not `usage`, `over` or `organization_limits`.
+- They limit a project, not a person. Who may create projects can make another one, which has no limits of its own until you set
+  some, and use what the organization may have. So can an `admin` of the project who may create projects: they delete it and make it again.
 - While the project or the organization is frozen, they cannot be changed. They go with the project when it is deleted.
 
 ## When the operator froze it

@@ -4,6 +4,7 @@
 use super::custom::give_own;
 use super::grants::{ACME, WEB, parsed};
 use super::*;
+use crate::auth::proof::let_in_as;
 
 const QUOTA: &str = "/v1/orgs/acme/projects/web/quota";
 const LIMITS_KEY: &str = "quotas/projects/acme/web";
@@ -71,9 +72,115 @@ async fn the_limits_of_a_project_are_set_from_the_organization() {
     e.store.shutdown().await.unwrap();
 }
 
+/// Who changes the limits and may not read them, by their role or by a deny rule on the project, changes
+/// them and is told these alone: not what the project holds, nor what of it is too much, nor the limits of
+/// its organization.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn who_may_not_read_a_quota_is_told_none_of_it_after_a_change() {
+    let e = Env::filled().await;
+    e.grant(&org(), "admin", "ann").await;
+    e.role("caps", 1, SETS).await;
+    e.give_own(ACME, "caps", "cat").await;
+    let told = async |who: &str, reads: bool| {
+        for (method, limits) in [("PUT", json!({"networks": 0})), ("DELETE", json!({}))] {
+            let mut body = e.limits().await;
+            body["limits"] = limits.clone();
+            let (status, _, said) = e.call(e.user(who), method, QUOTA, body).await;
+            assert_eq!(status, StatusCode::OK, "{who} {method}: {said}");
+            let said = parsed(&said);
+            assert_eq!(said["limits"], limits, "{who} {method}: {said}");
+            assert!(said["etag"].is_string(), "{who} {method}: {said}");
+            for (field, there) in [
+                ("usage", reads),
+                ("organization_limits", reads),
+                ("over", reads && method == "PUT"),
+            ] {
+                let is = said.get(field).is_some();
+                assert_eq!(is, there, "{who} {method} {field}: {said}");
+            }
+        }
+    };
+    told("ann", true).await;
+    let read = e.call(e.user("cat"), "GET", QUOTA, json!({})).await;
+    assert_eq!(read.0, StatusCode::FORBIDDEN, "{}", read.2);
+    told("cat", false).await;
+
+    let mut rule = e.rule_on(&web(), "unread").await;
+    rule["spec"]["sets"] = json!([]);
+    rule["spec"]["permissions"] = json!(["tenancy.projectQuotas.get"]);
+    e.put_rule("unread", rule.to_string().into_bytes()).await;
+    told("ann", false).await;
+    e.no_rule("unread").await;
+    told("ann", true).await;
+    e.store.shutdown().await.unwrap();
+}
+
+/// A freeze or a deny rule that is made after the request was let in and before its write refuses it too,
+/// on the organization and on the project, which the route itself does not ask about: the limits stay as
+/// they were. A change there that takes nothing from who asks does not refuse it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_freeze_or_a_rule_made_meanwhile_keeps_the_limits_of_a_project() {
+    let e = Env::new().await;
+    e.grant(&org(), "admin", "ann").await;
+    let first = e.limits().await;
+    let first = e.call(e.user("ann"), "PUT", QUOTA, first).await;
+    assert_eq!(first.0, StatusCode::OK, "{}", first.2);
+    let before = e.web_limits().await;
+    assert!(before.is_some());
+    // The answer to `method`, during which `what` is made on `on`.
+    let changed = async |method: &str, what: &str, on: &Scope| {
+        let asked = match method {
+            "PUT" => Some(serde_json::from_value(e.limits().await).unwrap()),
+            _ => None,
+        };
+        let sets = Permission::TenancyProjectQuotasUpdate;
+        let by = let_in_as(&e.st, e.user("ann"), sets, &org()).await.unwrap();
+        // The freeze's uid.
+        let made = std::cell::RefCell::new(Vec::new());
+        let between = async || {
+            let mut freeze = String::new();
+            match what {
+                "rule" => e.rule(on, "kept").await,
+                "nothing" => e.moves(on, Vec::new()).await,
+                level => freeze = e.freeze_to(on, level).await,
+            }
+            made.borrow_mut().push(freeze);
+        };
+        let of = ("acme".to_owned(), "web".to_owned());
+        let answer = crate::quotas::change(e.st.clone(), by, of, asked, between).await;
+        let [made] = <[String; 1]>::try_from(made.into_inner()).unwrap();
+        (answer.map(drop), made)
+    };
+    for on in [web(), org()] {
+        for method in ["PUT", "DELETE"] {
+            for what in super::freeze::LEVELS.into_iter().chain(["rule"]) {
+                let case = format!("{method} {what} on {on:?}");
+                let (said, made) = changed(method, what, &on).await;
+                assert!(said.is_err(), "{case}");
+                let said = said.unwrap_err();
+                let frozen = matches!(said, ApiError::Frozen { .. });
+                assert_eq!(frozen, what != "rule", "{case}: {said:?}");
+                match frozen {
+                    true => e.lift(&made).await,
+                    false => e.no_rule("kept").await,
+                }
+                let status = axum::response::IntoResponse::into_response(said).status();
+                assert_eq!(status, StatusCode::FORBIDDEN, "{case}");
+                assert_eq!(e.web_limits().await, before, "{case}");
+            }
+        }
+    }
+    for method in ["PUT", "DELETE"] {
+        for on in [web(), org()] {
+            changed(method, "nothing", &on).await.0.unwrap();
+        }
+    }
+    assert_eq!(e.web_limits().await, None);
+    e.store.shutdown().await.unwrap();
+}
+
 /// A freeze and a deny rule hold for them wherever they are: on the organization, and on the project,
-/// where the route itself does not ask. That one made after the request was let in holds too is what
-/// `the_proof_takes_at_most_seven_conditions` says: both state keys are in the proof.
+/// where the route itself does not ask.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_freeze_or_a_rule_on_either_keeps_the_limits_of_a_project() {
     let e = Env::new().await;
