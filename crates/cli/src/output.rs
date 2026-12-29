@@ -1043,7 +1043,7 @@ fn actor_of(who: &Value) -> String {
 
 /// The requests for a role for a time. What was approved is shown in the place of what was asked.
 pub const ACCESS_REQUESTS: Columns = Columns {
-    headers: &["ID", "STATE", "WHO", "ROLE", "ON", "FOR", "REASON"],
+    headers: &["ID", "STATE", "WHO", "ROLE", "ON", "FOR", "UNTIL", "REASON"],
     row: |v| {
         let given = match &v["approved"] {
             Value::Null => &v["asked"],
@@ -1064,6 +1064,7 @@ pub const ACCESS_REQUESTS: Columns = Columns {
             role_in(&v["asked"]),
             node_in(given),
             lasting(&given["seconds"]),
+            field(v, "/approved/until"),
             reason,
         ]
     },
@@ -1091,13 +1092,24 @@ pub const ELIGIBILITIES: Columns = Columns {
     },
 };
 
+/// When the role binding ends that the approval of a request made: its condition says that and no more.
+fn end_of(binding: &Value) -> Option<&str> {
+    let is_approval_s = binding["metadata"]["origin"] == "approval";
+    let formula = binding.pointer("/spec/condition/formula")?.as_str()?;
+    let end = formula.strip_prefix("request.time < timestamp('")?;
+    end.strip_suffix("')").filter(|_| is_approval_s)
+}
+
 pub const ROLE_BINDINGS: Columns = Columns {
     headers: &["ID", "ROLE", "GIVEN TO", "ON", "COUNTS"],
     row: |v| {
         let counts = match v["status"]["applies"].as_bool() {
             Some(true) => "yes".into(),
             Some(false) => format!("no: {}", field(v, "/status/reason")),
-            None if !v["spec"]["condition"].is_null() => "conditional".into(),
+            None if !v["spec"]["condition"].is_null() => match end_of(v) {
+                Some(end) => format!("until {end}"),
+                None => "conditional".into(),
+            },
             // A provider's record cannot be read.
             None => "unknown".into(),
         };
@@ -1546,6 +1558,12 @@ mod tests {
             json!({"spec": spec, "status": {}})
         };
         let rule = |title: &str| of(json!({"title": title, "formula": "a == 'b'", "tags": []}));
+        let ends = |origin: &str| {
+            let formula = "request.time < timestamp('2026-12-28T10:00:00Z')";
+            let mut v = of(json!({"title": "Request", "formula": formula, "tags": []}));
+            v["metadata"] = json!({"origin": origin});
+            v
+        };
         let mut off = rule("Off");
         off["status"] = json!({"applies": false, "reason": "provider_disabled"});
         let mut later = rule("Later");
@@ -1561,6 +1579,17 @@ mod tests {
             ),
             // The server answers the same while the record of its provider cannot be read.
             (rule(""), "conditional", "a == 'b'"),
+            (
+                ends("approval"),
+                "  until 2026-12-28T10:00:00Z  ",
+                r#""Request": request.time < timestamp('2026-12-28T10:00:00Z')"#,
+            ),
+            // A customer's own says what it says, and may be about more.
+            (
+                ends("direct"),
+                "  conditional  ",
+                r#""Request": request.time < timestamp('2026-12-28T10:00:00Z')"#,
+            ),
             (untold, "unknown", "-"),
             (off, "no: provider_disabled", r#""Off": a == 'b'"#),
             (of(json!({"later": 1})), "conditional", "unknown"),
@@ -1645,7 +1674,7 @@ mod tests {
         ] {
             assert!(shown.contains(says), "{says}: {shown}");
         }
-        v["approved"] = json!({"role": "ops", "seconds": 1800,
+        v["approved"] = json!({"role": "ops", "seconds": 1800, "until": "2026-12-28T10:30:00Z",
             "node": {"kind": "project", "org": "acme", "project": "web"}});
         v["state"] = json!("ended");
         v["ended"] = json!({"cause": "expired"});
@@ -1653,7 +1682,7 @@ mod tests {
         for says in [
             "  ended (expired)  ",
             "  orgs/acme/projects/web  ",
-            "  30m  ",
+            "  30m  2026-12-28T10:30:00Z  ",
         ] {
             assert!(shown.contains(says), "{says}: {shown}");
         }

@@ -12,6 +12,7 @@ ActorView
 AgreementState
 AllowedOutside
 AllowedOutsideList
+ApproveAccessRequest
 ApprovedAccessView
 AskedAccess
 BeginEmergencyEnrolment

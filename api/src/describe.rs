@@ -62,6 +62,18 @@ pub const ACCESS_REQUESTS: &str = "For people who are signed in to this organiza
 pub const ASK_FOR_ACCESS: &str = "For the people whom the eligibility names as who may ask, whatever \
     their roles: no permission lets anyone else ask, and an administrator's key cannot. It gives nothing \
     until one of the approvers approves it. Refused while the organization, or the project, is frozen.";
+/// Of the answer yes to one.
+pub const APPROVE_ACCESS_REQUEST: &str = "For the approvers whom the eligibility names, whatever their \
+    roles, and never for the person who asked: no permission lets anyone else approve, and an \
+    administrator's key cannot. It gives what was asked, or the less that the body says, as a role binding \
+    that ends at its time. Refused while the organization, or the project, is frozen.";
+/// Of the denial.
+pub const DENY_ACCESS_REQUEST: &str = "For the approvers whom the eligibility names, and never for the \
+    person who asked. It gives nothing, so it is answered while the organization is frozen too.";
+/// Of the end of what was approved.
+pub const REVOKE_ACCESS_REQUEST: &str = "For whoever asked, for the approvers whom the eligibility names \
+    and for whoever has the permission `iam.accessRequests.revoke`. It removes the role binding of an \
+    active request. It only takes away, so it is answered while the organization is frozen too.";
 /// Of the cancelling of one.
 pub const CANCEL_ACCESS_REQUEST: &str = "For whoever asked, for the approvers whom the eligibility names \
     and for whoever has the permission `iam.accessRequests.cancel`, which one that cannot be read needs. It \

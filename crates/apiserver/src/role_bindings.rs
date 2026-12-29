@@ -15,6 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use axum::extract::{Extension, Path, State};
 use serde::Deserialize;
+use time::OffsetDateTime;
 use tokio::sync::OwnedSemaphorePermit;
 use tokio::time::Instant;
 use torngat_api::iam::{
@@ -36,6 +37,7 @@ use torngat_store::{
 };
 use uuid::Uuid;
 
+use crate::access_requests::without_its_binding;
 use crate::answer::Show;
 use crate::auth::{Authorized, Own, no_such_role};
 use crate::conditions::save::Checked;
@@ -62,7 +64,7 @@ impl From<RoleBindingError> for ApiError {
 
 /// Written out for the scan of what the serving program touches
 /// (`crates/torngatd/tests/store_sides.rs`).
-fn binding_key(of: &Node, id: &str) -> Result<Key, ApiError> {
+pub(crate) fn binding_key(of: &Node, id: &str) -> Result<Key, ApiError> {
     match of {
         Node::Platform {} => Err(ApiError::Internal("no route is for the platform's".into())),
         Node::Organization { org } => store_key("iam", &["orgs", org.as_str(), "bindings", id]),
@@ -434,10 +436,31 @@ impl Given {
         Ok((grantee(who), at))
     }
 
+    /// Those that approvals made and whose time is over at `now`, `most` of them, to be removed: they are not
+    /// among these any more.
+    pub(crate) fn without_run_out(
+        &mut self,
+        now: OffsetDateTime,
+        most: usize,
+    ) -> Vec<StoredBinding> {
+        let ran_out = |b: &mut StoredBinding| {
+            let read = b.binding.as_ref().filter(|b| b.origin == Origin::Approval);
+            let end = read.and_then(|b| b.formula()?.end());
+            end.is_some_and(|end| end <= now)
+        };
+        let gone = self.on.bindings.extract_if(.., ran_out);
+        gone.take(most).collect()
+    }
+
+    /// The key of the role binding `id` here.
+    pub(crate) fn key_of(&self, id: &str) -> Result<Key, ApiError> {
+        binding_key(&self.of, id)
+    }
+
     /// Refuses `new` where one that gives its role gives the same, and where there are as many as
     /// a node can have. Every one that is stored counts, whatever it gives, as each is read for
     /// every decision about a user.
-    fn takes(&self, new: &BindingRecord) -> Result<(), ApiError> {
+    pub(crate) fn takes(&self, new: &BindingRecord) -> Result<(), ApiError> {
         let providers = self.providers();
         let same = self.on.bindings.iter().find(|b| {
             b.binding.as_ref().is_some_and(|b| b.gives_as(new))
@@ -552,7 +575,7 @@ fn full(of: &Node) -> ApiError {
     ))
 }
 
-fn too_long() -> ApiError {
+pub(crate) fn too_long() -> ApiError {
     invalid(format!(
         "the role binding is longer than {MAX_ROLE_BINDING_RECORD_LEN} bytes as stored"
     ))
@@ -707,7 +730,7 @@ async fn resting(
     st: &AppState,
     root: &Scope,
     rests: impl Fn(&BindingRecord) -> bool,
-) -> Result<Vec<String>, ApiError> {
+) -> Result<Vec<(Node, StoredBinding)>, ApiError> {
     let mut places = vec![given_on(root, "bindings")?];
     if let Scope::Organization { org } = root {
         let below = Prefix::new("iam", ["orgs", org.as_str(), "projects"]);
@@ -725,12 +748,12 @@ async fn resting(
                 let Some(of) = node_of(root, key) else {
                     continue;
                 };
-                let id = last_segment(key);
-                let Some(binding) = StoredBinding::decode(id, &v.value).binding else {
+                let stored = StoredBinding::decode(last_segment(key), &v.value);
+                let Some(binding) = &stored.binding else {
                     damaged += 1;
                     continue;
                 };
-                if !rests(&binding) {
+                if !rests(binding) {
                     continue;
                 }
                 let there = match &last {
@@ -743,7 +766,7 @@ async fn resting(
                     }
                 };
                 if there == Some(binding.node_uid) {
-                    found.push(binding_path(&of, id));
+                    found.push((of.clone(), stored));
                     if found.len() > NAMED {
                         return Ok(found);
                     }
@@ -816,7 +839,21 @@ async fn searched(
     rests: impl Fn(&BindingRecord) -> bool,
 ) -> Result<Vec<String>, ApiError> {
     let _turn = turn(st, root)?;
-    resting(st, root, rests).await
+    let found = resting(st, root, rests).await?;
+    let paths = found.iter().map(|(of, b)| binding_path(of, &b.id));
+    Ok(paths.collect())
+}
+
+/// The role binding that the approval of the request `id` made, looked for in all of `root`: for a request
+/// that cannot be read, which would say where it is. One that cannot be read itself gives nothing.
+pub(crate) async fn of_request(
+    st: &AppState,
+    root: &Scope,
+    id: Uuid,
+) -> Result<Option<StoredBinding>, ApiError> {
+    let _turn = turn(st, root)?;
+    let found = resting(st, root, |b| b.request == Some(id)).await?;
+    Ok(found.into_iter().next().map(|(_, binding)| binding))
 }
 
 /// The turn to search `root` for what rests on what is being deleted ([`crate::load::Loads::search`]).
@@ -914,7 +951,7 @@ fn conditional(binding: &BindingRecord) -> &'static str {
 }
 
 /// Logs that `binding`, on `of`, was made or removed (`change`), or may have been.
-fn log(
+pub(crate) fn log(
     by: &Principal,
     of: &Node,
     binding: &StoredBinding,
@@ -1203,8 +1240,16 @@ async fn delete_in(
         }
         let key = binding_key(&on.of, id)?;
         let logged = |done: &_| log(by, &on.of, &found, "removed", done);
-        let gone = Operation::Delete { key };
-        let done = given.write(authorized, Vec::new(), vec![gone], logged);
+        // What an approval gave is over, and its request says so.
+        let request = without_its_binding(st, by, &given.org, &found).await?;
+        let (was, marked) = request.unzip();
+        let gone = [Operation::Delete { key }].into_iter().chain(marked);
+        let done = given.write(
+            authorized,
+            was.into_iter().collect(),
+            gone.collect(),
+            logged,
+        );
         if done.await? {
             return Ok(Show(Empty {}));
         }

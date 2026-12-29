@@ -568,6 +568,23 @@ fn an_approval_s_role_binding_known_answer() {
     assert_eq!(record.formula().unwrap().end(), Some(end));
 }
 
+/// The end of an approval, as the server writes it, is among the formulas that the real program is run on
+/// (`formulas/internal/formula/testdata`), at 2027-03-01T00:00:00Z: a nanosecond before the end it is true,
+/// at the end it is not.
+#[test]
+fn the_end_of_an_approval_is_a_formula_that_runs() {
+    const VECTORS: &str = include_str!(
+        "../../../../formulas/internal/formula/testdata/conditions/vectors/approval-end-1.json"
+    );
+    let vectors: Vec<Value> = serde_json::from_str(VECTORS).unwrap();
+    let asked_at = time::OffsetDateTime::from_unix_timestamp(1_803_859_200).unwrap();
+    for (nanoseconds, runs) in [(-1, false), (0, false), (1, true), (123_456_789, true)] {
+        let until = Formula::until(asked_at + time::Duration::nanoseconds(nanoseconds)).unwrap();
+        let mut said = vectors.iter().filter(|v| v["formula"] == *until.text);
+        assert_eq!(said.next().unwrap()["answer"], runs, "{}", until.text);
+    }
+}
+
 /// One that an approval made and that does not end, that names no request, or that is for others than one
 /// person of the organization, is neither read nor written; nor is one with a request that nobody's
 /// approval made.

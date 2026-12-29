@@ -6,6 +6,8 @@ use torngat_api::view::samples::{ACCESS_REQUEST_SHOWN, paths};
 
 use super::*;
 
+mod approvals;
+
 const ELIGIBLE: &str = "/v1/orgs/acme/eligibilities";
 const ALL: &str = "/v1/orgs/acme/accessRequests";
 

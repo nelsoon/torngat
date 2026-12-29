@@ -284,6 +284,7 @@ fn predefined_roles() -> [Role; 7] {
         P::IamEligibilitiesCreate,
         P::IamEligibilitiesDelete,
         P::IamAccessRequestsCancel,
+        P::IamAccessRequestsRevoke,
     ];
     // These four and no other (owner's decision Q733 b): an account's keys are read with it. Not to
     // change an account, which says where its keys work.

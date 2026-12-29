@@ -279,7 +279,8 @@ Join them with `&&` (and), `||` (or), `!` (not) and brackets. Nothing else can b
   shorter formula. When you do not know which one it is, ask the platform's operator: their log names it.
 
 `torngat access list` and `torngat deny-rule list` have a column CONDITION when something they list has one: the formula, after its title in
-quotes. `-` is no condition; `unknown` means that it cannot be told, which is not the same. For a role, COUNTS says `conditional`, also when it
+quotes. `-` is no condition; `unknown` means that it cannot be told, which is not the same. For a role, COUNTS says `conditional`, or `until`
+and a time for one [that was approved for a time](#approve-deny-or-end-it), also when it
 cannot be told now whether the rest of it counts; `no` with a reason means that it gives nothing, whatever the formula says. For a deny rule,
 STATE says `active`. **An older `torngat` shows a deny rule with a condition as one that always refuses, and can miss that the only `admin` left has one**: update every one that you use first.
 
@@ -316,7 +317,7 @@ deleted and made again under the same name has another. They are set for you: a 
 ## Say who may get a role for a time
 
 Instead of an `admin` all the time, a person can be **eligible**: they may ask for the role when they need it, for an hour for
-example, and somebody whom you named before approves. Approving is not there yet: until then an eligibility, and a request, give nothing.
+example, and somebody whom you named before approves. The role then ends by itself.
 
 ```sh
 torngat access eligible add --org acme --role admin --user corp/00u1ab2cd \
@@ -361,6 +362,9 @@ torngat access request cancel 0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b --org acme
 - You ask for the eligibility's role, where the eligibility is and for as long as it allows. For less, add `--for`, or
   `--project acme/web` for that project alone when the eligibility is on the organization.
 - **A request gives you nothing until somebody approves it.** Without an answer it is over after 24 hours: ask again.
+- When it is approved you have the role at once, without a new sign-in, until the time that the list shows as UNTIL. It then ends by itself. To
+  go on, ask again.
+- You are the only one who has it, also when a group of yours let you ask.
 - You see your own requests, and an approver those that they can answer. An `admin` and an `auditor` see all of them.
 - `cancel` takes a request back. The person who asked can, an approver, and an `admin`. It also works while the operator has frozen the
   organization; asking does not.
@@ -369,6 +373,48 @@ torngat access request cancel 0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b --org acme
 - A request that cannot be read is shown as `unreadable`, and counts as open: an `admin` removes it with `cancel`.
 - 512 requests that are over stay in the list. When new ones are made, the oldest that nobody approved go first, and one that was
   approved only when no other is left.
+
+### Approve, deny, or end it
+
+```sh
+torngat access request approve 0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b --org acme
+torngat access request approve 0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b --project acme/web --for 10m
+torngat access request deny 0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b --org acme
+torngat access request revoke 0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b --org acme
+```
+
+- **Only an approver whom the eligibility names can approve or deny**, themself or by a group. An `admin` who is not named cannot, and nobody
+  answers their own request. One approval is enough. An approver needs no role.
+- When a group may ask, look whether the person is still in it before you approve: somebody who left it after they asked can still be
+  approved.
+- **An hour of `admin` is `admin`.** The person can give no role to anybody while they have theirs for a time, but some of what an `admin`
+  can do stays when the hour is over, and can let them in again:
+  - a **trust** of a service account: an account of another organization then acts as it, with no end;
+  - a **key** of a service account, for 366 days at most;
+  - an **identity provider** that they add or change: whoever controls it can later sign in as anybody of it, a permanent `admin` or an
+    approver included;
+  - a **deny rule** that they remove, which held them or somebody else.
+
+  Approve it as you would give `admin`, or make an eligibility for a role that can do less. Afterwards look at the organization's role
+  bindings, eligibilities, service account keys and trusts, identity providers and deny rules.
+- A person with an account at two of your identity providers is two people here: nobody can tell that they approve their own request.
+  Choose approvers of the provider that who asks signs in with.
+- You can give less than was asked: a shorter time with `--for`, one project of the organization with `--project`. Never more.
+- An approval makes a role binding for that person, which `torngat access list` shows with the others; COUNTS says `until` and the time
+  when it ends. It goes some time after that, when another request there is approved. Until then it counts among the role bindings
+  of its place, and among the 32 there that can have a condition, which it shares with your own. When there are 32, nothing more is
+  approved there: remove one.
+- `revoke` ends the role before its time. The person who has it can, an approver, and an `admin`. Removing the role binding with
+  `torngat access revoke` does the same, but not while the organization is frozen.
+- Removing the eligibility ends no role that was approved: revoke that too.
+- A deny rule about giving roles (`iam.roleBindings.create`) stops no approval: who approves gives by the eligibility. Remove the
+  eligibility too.
+- The end is as exact as the clocks of the platform's servers. A role of your own that was changed after the request is given as it is
+  when it is approved. When the operator restores a backup, a role that was revoked after it is there again, until its time.
+- When a request that was approved cannot be read any more, `cancel` by an `admin` removes it and ends the role that it gave.
+- A request for a project that was deleted, or made again, cannot be approved: deny it. When a project is deleted while a role on it
+  runs, the role gives nothing, and its request is shown as `active` until its time is over.
+- While the operator has frozen the organization nothing is approved. `deny`, `cancel` and `revoke` work.
 
 ## The emergency account
 
@@ -424,6 +470,7 @@ the passkey of a phone or a computer.
 | Read, remove one | `GET`, `DELETE /v1/orgs/{org}/eligibilities/{id}` |
 | Ask for a role for a time; list the requests | `POST /v1/orgs/{org}/accessRequests`, `GET` on the same |
 | Read one; take it back | `GET /v1/orgs/{org}/accessRequests/{id}`, `POST /v1/orgs/{org}/accessRequests/{id}:cancel` |
+| Approve a request; deny it; end the role | `POST /v1/orgs/{org}/accessRequests/{id}:approve`, `:deny`, `:revoke` |
 | Give a role | `POST /v1/orgs/{org}/roleBindings`, `POST /v1/orgs/{org}/projects/{project}/roleBindings` |
 | List | `GET` on the same |
 | Read, take back | `GET`, `DELETE .../roleBindings/{id}` |
@@ -448,6 +495,9 @@ To ask for a role for a time, with the time in seconds; `node`, `seconds` and `r
   "reference": "T-1"
 }
 ```
+
+The body of `:approve` is `{}` for all that was asked, or less of it: `{"seconds": 600, "node": {"kind": "project", "org": "acme",
+"project": "web"}}`.
 
 For a role of your own, add `"role_owner": "organization"` beside `role`. To make one:
 

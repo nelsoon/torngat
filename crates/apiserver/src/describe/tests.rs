@@ -915,7 +915,10 @@ GET /v1/roles/{role} iam.predefinedRoles.get
 GET /v1/version version.get
 PATCH /v1/orgs/{org}/constraints/custom/{limit} tenancy.customLimits.update
 POST /v1/orgs/{org}/accessRequests iam.accessRequests.create
+POST /v1/orgs/{org}/accessRequests/{request}:approve iam.accessRequests.approve
 POST /v1/orgs/{org}/accessRequests/{request}:cancel iam.accessRequests.cancel
+POST /v1/orgs/{org}/accessRequests/{request}:deny iam.accessRequests.deny
+POST /v1/orgs/{org}/accessRequests/{request}:revoke iam.accessRequests.revoke
 POST /v1/orgs/{org}/constraints/custom tenancy.customLimits.create
 POST /v1/orgs/{org}/constraints/custom:test tenancy.customLimits.test
 POST /v1/orgs/{org}/emergency:beginEnrolment iam.emergency.beginEnrolment
@@ -1166,10 +1169,17 @@ fn an_operation_says_how_it_is_called() {
                     Some(texts::ACCESS_REQUESTS)
                 }
                 (Some("signed-in"), Some("organization")) => Some(texts::BELONGS),
-                (Some("named"), Some("organization")) if call.ends_with(":cancel") => {
-                    Some(texts::CANCEL_ACCESS_REQUEST)
+                (Some("named"), Some("organization")) => {
+                    let how = call.rsplit_once("}:").map(|(_, how)| how);
+                    Some(match how {
+                        None => texts::ASK_FOR_ACCESS,
+                        Some("approve") => texts::APPROVE_ACCESS_REQUEST,
+                        Some("deny") => texts::DENY_ACCESS_REQUEST,
+                        Some("cancel") => texts::CANCEL_ACCESS_REQUEST,
+                        Some("revoke") => texts::REVOKE_ACCESS_REQUEST,
+                        Some(other) => panic!("{call}: {other}"),
+                    })
                 }
-                (Some("named"), Some("organization")) => Some(texts::ASK_FOR_ACCESS),
                 (Some("provider-token"), Some("organization")) => Some(texts::EXCHANGE),
                 (Some("own-session"), Some("organization")) => Some(match &*call {
                     "POST /v1/orgs/{org}/visits" => texts::VISIT,

@@ -27,7 +27,7 @@ use torngat_iam::{Class, Permission};
 
 use self::ids::SHARED;
 use crate::ApiError;
-use crate::access_requests::CANCEL;
+use crate::access_requests::{APPROVE, CANCEL, DENY, REVOKE};
 use crate::auth::browser::{REFRESH, REGISTER};
 use crate::auth::emergency::program::REDEEM;
 use crate::merge::{Flat, Input, Only, Tagged, Update};
@@ -614,7 +614,10 @@ fn operation(table: &Table, call: &Call, writer: &mut Writer) -> Result<Value, S
             operation["x-torngat-access"] = "named".into();
             operation["x-torngat-scope"] = scope(by.scope).into();
             operation["description"] = match call.suffix {
+                APPROVE => texts::APPROVE_ACCESS_REQUEST,
+                DENY => texts::DENY_ACCESS_REQUEST,
                 CANCEL => texts::CANCEL_ACCESS_REQUEST,
+                REVOKE => texts::REVOKE_ACCESS_REQUEST,
                 _ => texts::ASK_FOR_ACCESS,
             }
             .into();

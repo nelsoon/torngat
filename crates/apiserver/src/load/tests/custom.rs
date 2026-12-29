@@ -616,9 +616,12 @@ fn a_grant_s_role_is_printed_with_its_owner() {
         "eligibilities.rs: role_as(&spec.role, spec.role_owner),",
         "eligibilities.rs: role_as(&spec.role, spec.role_owner)",
         "access_requests.rs: role_as(&asked.role, asked.role_owner),",
+        "approve.rs: role_as(&approved.role, made.role_owner),",
         // No text.
         "role_bindings.rs: role: b.role,",
         "access_requests.rs: role: spec.role,",
+        "approve.rs: role: made.role,",
+        "approve.rs: let (_, role) = given.role(&asked.role, asked.role_owner)?;",
         "role_bindings.rs: let (role_uid, role) = given.role(&spec.role, spec.role_owner)?;",
         "eligibilities.rs: let (role_uid, role) = given.role(&record.spec.role, record.spec.role_owner)?;",
         "role_bindings.rs: spec.is_some_and(|s| (&s.role, s.role_owner) == (role, q.role_owner))",

@@ -1,0 +1,6 @@
+[
+  {"formula": "request.time < timestamp('2027-02-28T23:59:59.999999999Z')", "reads": ["request.time"], "tags": [], "answer": false},
+  {"formula": "request.time < timestamp('2027-03-01T00:00:00Z')", "reads": ["request.time"], "tags": [], "answer": false},
+  {"formula": "request.time < timestamp('2027-03-01T00:00:00.000000001Z')", "reads": ["request.time"], "tags": [], "answer": true},
+  {"formula": "request.time < timestamp('2027-03-01T00:00:00.123456789Z')", "reads": ["request.time"], "tags": [], "answer": true}
+]

@@ -351,13 +351,15 @@ What else changes:
 - An `admin` of an organization says who may ask for a role for a time, and who may approve it: `torngat access eligible add`,
   `list` and `remove`, `/v1/orgs/{org}/eligibilities`. Those people ask with
   `torngat access request create` (`/v1/orgs/{org}/accessRequests`), see the requests with `torngat access request list` and take one back with
-  `torngat access request cancel`. Approving comes with a later version: until then a request gives nothing to anyone, and ends after a day. See the [guide](../user/access.md#say-who-may-get-a-role-for-a-time).
+  `torngat access request cancel`. The approvers answer with
+  `torngat access request approve` or `deny`: the person then has the role until its time is over, or until `torngat access request revoke`.
+  An approver needs no role, and the operator's key does not approve. See the [guide](../user/access.md#say-who-may-get-a-role-for-a-time).
 - Who may give no roles somewhere, by a deny rule about `iam.roleBindings.create`, makes none there either.
 - `admin` has the permissions `iam.eligibilities.list`, `.get`, `.create` and `.delete`, and `auditor` the first two;
-  the same for `iam.accessRequests.list`, `.get` and `.cancel`. Nobody needs a permission to ask, or to see and end what they asked for. A role of an
+  the same for `iam.accessRequests.list`, `.get`, `.cancel` and `.revoke`. Nobody needs a permission to ask, or to see and end what they asked for. A role of an
   organization's own has them only when somebody adds them.
 - The answers about role bindings have a new field, `metadata.request`, and `metadata.origin` a new word, `approval`: for those that an
-  approval will make. There are none yet.
+  approval made. They end by themselves, and `torngat access list` says when.
 
 ## An organization begins with its emergency account
 

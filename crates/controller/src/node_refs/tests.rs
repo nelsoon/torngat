@@ -558,6 +558,11 @@ const BY_NAME: &[(&str, &str, &str)] = &[
         MEMBER,
     ),
     (
+        "crates/apiserver/src/access_requests/approve.rs",
+        "let is_the_same = less.node.as_ref().is_none_or(|n| *n == asked.node);",
+        PLACE,
+    ),
+    (
         "crates/members/src/recovery.rs",
         "let others = |r: &crate::Record| r.node != node;",
         MEMBER,
@@ -604,6 +609,10 @@ const BY_NAME: &[(&str, &str, &str)] = &[
 /// and the key pinned for that id; the name is for people and for finding the node's report.
 const MEMBER: &str = "a member record names its node by name on purpose (Q184 a): a member is \
                       its Raft id and its pinned key";
+
+/// The reason of a line whose `node` is no host: the organization or the project of a role.
+const PLACE: &str = "an organization or a project, not a host; whether it is still the same one is \
+                     decided by its uid (#557)";
 
 /// Whether `line` compares a field `node` (a stored reference's `status.node` or `spec.node`, a
 /// member or removal record's `node`; not `node_uid`, `nodes` or a method `node(..)`) with `==`

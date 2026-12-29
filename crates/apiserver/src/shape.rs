@@ -312,6 +312,7 @@ wire!(
     custom_limit::CreateCustomLimitRequest,
     custom_limit::TestCustomLimitRequest,
     custom_limit::UpdateCustomLimitRequest,
+    access::ApproveAccessRequest,
     access::CreateAccessRequest,
     access::CreateEligibilityRequest,
     deny::CreateDenyRuleRequest,

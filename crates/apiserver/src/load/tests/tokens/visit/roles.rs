@@ -529,6 +529,45 @@ async fn a_guest_asks_for_no_role() {
     s.end().await;
 }
 
+/// A guest who has the role `admin` ends a role that an approval gave, and one without a role does not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_guest_administrator_revokes_a_role_for_a_time() {
+    let s = SignedIn::agreed().await;
+    s.provider_at("partner").await;
+    let own = |id: &str| json!({"kind": "user", "provider": "idp", "id": id});
+    let to = json!({
+        "node": {"kind": "organization", "org": "partner"},
+        "spec": {"role": "viewer", "principal": own("olga"), "max_seconds": 300,
+            "approvers": [own("otto")]},
+    });
+    let made = s.e.done("POST", "/v1/orgs/partner/eligibilities", to).await;
+    let session = async |id: &str| {
+        let (status, _, v) = s.signs_in_at("partner", id).await;
+        assert_eq!(status, 201, "{v}");
+        v["token"].as_str().unwrap().to_owned()
+    };
+    let asks = async |by: &str, uri: &str, body: Value, status: u16| {
+        let (got, _, v) = s.send(request("POST", uri, by, body)).await;
+        assert_eq!(got, status, "{uri}: {v}");
+        v
+    };
+    let all = "/v1/orgs/partner/accessRequests";
+    let ask = json!({"eligibility": made["metadata"]["uid"], "reason": "full"});
+    let asked = asks(&session("olga").await, all, ask, 200).await;
+    let one = |how: &str| format!("{all}/{}:{how}", asked["uid"].as_str().unwrap());
+    let given = asks(&session("otto").await, &one("approve"), json!({}), 200).await;
+    let binding = given["approved"]["binding"].as_str().unwrap();
+    let binding = at(&format!("iam/orgs/partner/bindings/{binding}"));
+    let visit = s.visits(&s.signed("ann").await).await;
+    asks(&visit, &one("revoke"), json!({}), 403).await;
+    assert!(s.e.store.get(&binding).await.unwrap().is_some());
+    s.e.done("POST", ON_ORG, role("admin", ann())).await;
+    let ended = asks(&visit, &one("revoke"), json!({}), 200).await;
+    assert_eq!(ended["ended"]["who"]["organization"], "acme");
+    assert!(s.e.store.get(&binding).await.unwrap().is_none());
+    s.end().await;
+}
+
 /// A rule by request about everybody who comes from another organization, or one person of it, holds
 /// them and nobody else, and lets through whom it excepts. It stays when the agreement ends, and holds
 /// again whoever comes by a new one.

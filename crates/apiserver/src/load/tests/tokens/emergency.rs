@@ -740,3 +740,34 @@ async fn the_emergency_account_asks_for_no_role_and_cancels() {
     assert_eq!(v["ended"]["cause"], "cancelled");
     m.s.end().await;
 }
+
+/// The emergency account ends a role that an approval gave, as an administrator does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_emergency_account_revokes_a_role_for_a_time() {
+    const REQUESTS: &str = "/v1/orgs/acme/accessRequests";
+    let m = Emergency::new().await;
+    let named = |id: &str| json!({"kind": "user", "provider": "idp", "id": id});
+    let body = json!({"node": {"kind": "organization", "org": "acme"}, "spec": {
+        "role": "viewer", "principal": named("ann"), "max_seconds": 3600, "approvers": [named("bob")],
+    }});
+    let uri = "/v1/orgs/acme/eligibilities";
+    let by = m.s.e.done("POST", uri, body).await;
+    let asked = json!({"eligibility": by["metadata"]["uid"], "reason": "the disk is full"});
+    let ann = m.s.signed("ann").await;
+    let (_, _, made) = m.s.send(request("POST", REQUESTS, &ann, asked)).await;
+    let one = |how: &str| format!("{REQUESTS}/{}:{how}", made["uid"].as_str().unwrap());
+    let bob = m.s.signed("bob").await;
+    let approve = request("POST", &one("approve"), &bob, json!({}));
+    let (status, _, given) = m.s.send(approve).await;
+    assert_eq!(status, 200, "{given}");
+    let binding = given["approved"]["binding"].as_str().unwrap();
+    let binding = at(&format!("iam/orgs/acme/bindings/{binding}"));
+    assert!(m.s.e.store.get(&binding).await.unwrap().is_some());
+    let cookie = m.cookie().await;
+    let revoke = cooked("POST", &one("revoke"), &cookie, json!({}));
+    let (status, _, v) = m.s.send(revoke).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["ended"]["who"], json!({"kind": "emergency_account"}));
+    assert!(m.s.e.store.get(&binding).await.unwrap().is_none());
+    m.s.end().await;
+}
