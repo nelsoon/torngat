@@ -13,14 +13,14 @@ use torngat_api::access::{
     AccessError, AccessRequestKind, Actor, ApprovedAccess, AskedAccess, EligibilitySpec, EndCause,
     EndedAccess, Member, check_member, check_node, check_seconds, check_words,
 };
-use torngat_api::iam::{Node, NodeKind, RoleOwner, present};
+use torngat_api::iam::{AccountRef, Identity, Node, NodeKind, RoleOwner, present};
 use torngat_api::identity::Groups;
 use torngat_pki::admin::AdminFingerprint;
 use uuid::Uuid;
 
-use crate::Format;
 use crate::decide::Who;
 use crate::record::{Misread, exactly, written};
+use crate::{Format, PersonOwner, Principal};
 
 /// Longest eligibility as stored, in bytes: every one that a request can ask for fits.
 pub const MAX_ELIGIBILITY_RECORD_LEN: usize = 8 * 1024;
@@ -89,10 +89,18 @@ impl EligibilityRecord {
 
     /// Whether `who` is one of those it names, as who may ask or as an approver.
     pub fn names(&self, who: &Who) -> bool {
-        let mut members = [&self.spec.principal]
-            .into_iter()
-            .chain(&self.spec.approvers);
-        members.any(|m| is_member(m, who))
+        self.lets_ask(who) || self.lets_approve(who)
+    }
+
+    /// Whether `who` is the one who may ask by it, or one of that group.
+    pub fn lets_ask(&self, who: &Who) -> bool {
+        is_member(&self.spec.principal, who)
+    }
+
+    /// Whether `who` is one of its approvers. Never of what they asked for themself, which the request
+    /// says.
+    pub fn lets_approve(&self, who: &Who) -> bool {
+        self.spec.approvers.iter().any(|m| is_member(m, who))
     }
 
     /// Whether both let the same ask for the same role in the same place, for however long and whoever
@@ -188,6 +196,36 @@ impl AccessRequestRecord {
         Ok(written(self, MAX_ACCESS_REQUEST_RECORD_LEN)?)
     }
 
+    /// How it is over at `now`, stored or by the time alone: nobody writes that. `None`: it waits for an
+    /// answer, or what was approved runs.
+    pub fn over(&self, now: OffsetDateTime) -> Option<EndedAccess> {
+        if self.ended.is_some() {
+            return self.ended.clone();
+        }
+        let (cause, time) = match &self.approved {
+            Some(approved) => (EndCause::Expired, approved.until),
+            None => (EndCause::Unanswered, self.answer_by),
+        };
+        (now >= time).then_some(EndedAccess {
+            cause,
+            by: None,
+            who: None,
+            time,
+        })
+    }
+
+    pub fn is_asked_by(&self, who: &Who) -> bool {
+        is_actor(&self.asker, who)
+    }
+
+    /// Whether `who` asked, approved or ended it.
+    pub fn is_of(&self, who: &Who) -> bool {
+        let approved = self.approved.iter().map(|a| &a.who);
+        let ended = self.ended.iter().filter_map(|e| e.who.as_ref());
+        let mut theirs = [&self.asker].into_iter().chain(approved).chain(ended);
+        theirs.any(|a| is_actor(a, who))
+    }
+
     fn check(&self) -> Result<(), AccessDamage> {
         check_words(&self.reason, self.reference.as_deref())?;
         let asked = &self.asked;
@@ -273,7 +311,7 @@ impl AccessRequestRecord {
             && end.cause.is_by_somebody() == end.by.is_some()
             && match &end.who {
                 None => end.by.is_none(),
-                Some(who) if end.cause == EndCause::Refused => {
+                Some(who) if end.cause == EndCause::Denied => {
                     end.by.is_some() && self.can_answer(who)
                 }
                 Some(who) => end.by.is_some() && self.is_somebody(who),
@@ -315,6 +353,52 @@ impl AccessRequestRecord {
             }
             Actor::AdminKey { fingerprint, .. } => AdminFingerprint::parse(fingerprint).is_ok(),
         }
+    }
+}
+
+/// Who `by` is, for a record of the organization that has the uid `org`: a person or a service account by
+/// their uids, a guest with their own organization, an administrator's key by its fingerprint. The emergency
+/// account, which is a person to the rest of the code, never as one. `None`: a person of the platform, of
+/// whom no record says anything yet.
+pub fn actor(by: &Principal, org: Uuid) -> Option<Actor> {
+    match by {
+        Principal::AdminKey { name, fingerprint } => Some(Actor::AdminKey {
+            label: name.clone(),
+            fingerprint: fingerprint.to_string(),
+        }),
+        Principal::ServiceAccount { account, .. } => Some(Actor::ServiceAccount(AccountRef {
+            owner: account.owner.clone(),
+            account: account.name.clone(),
+            account_uid: Some(account.uid),
+        })),
+        Principal::User(person) if person.emergency => Some(Actor::EmergencyAccount {}),
+        Principal::User(person) => match &person.owner {
+            PersonOwner::Platform => None,
+            PersonOwner::Organization { name, uid } => {
+                let home = (*uid != org).then(|| (name.clone(), *uid));
+                let (organization, organization_uid) = home.unzip();
+                Some(Actor::User(Identity {
+                    organization,
+                    organization_uid,
+                    provider: person.provider.clone(),
+                    provider_uid: Some(person.provider_uid),
+                    id: person.subject.as_str().to_owned(),
+                }))
+            }
+        },
+    }
+}
+
+/// Whether `who` is the person, the account or the emergency account that `actor` says, by uid. No key
+/// is, as whoever has one reads all there is.
+fn is_actor(actor: &Actor, who: &Who) -> bool {
+    match (actor, who) {
+        (Actor::User(one), Who::User(user)) => {
+            !user.emergency && one.provider_uid == Some(user.provider_uid) && one.id == user.id
+        }
+        (Actor::EmergencyAccount {}, Who::User(user)) => user.emergency,
+        (Actor::ServiceAccount(one), Who::Account(account)) => one.account_uid == Some(account.uid),
+        _ => false,
     }
 }
 

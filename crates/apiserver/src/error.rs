@@ -319,6 +319,10 @@ pub enum ApiError {
     /// The caller does not belong to the organization of the path, whether it is there or not.
     #[error("only who is signed in to {0} can ask this")]
     NotOf(String),
+    /// No record names the caller for what they ask, or there is none: which of the two is not told
+    /// ([`crate::routes::Access::Named`]).
+    #[error("{0}")]
+    NotNamed(&'static str),
     /// The caller gives a role of which they lack this permission there themselves. What it says is
     /// what [`ApiError::PermissionDenied`] says.
     #[error(
@@ -525,6 +529,7 @@ kinds! {
     Frozen: FORBIDDEN PermissionDenied false,
     DeniedAfter: FORBIDDEN PermissionDenied false,
     NotOf: FORBIDDEN PermissionDenied false,
+    NotNamed: FORBIDDEN PermissionDenied false,
     RoleNotHeld: FORBIDDEN PermissionDenied false,
     PermissionNotHeld: FORBIDDEN PermissionDenied false,
     AlreadyGiven: CONFLICT AlreadyExists false,
@@ -1093,6 +1098,10 @@ mod tests {
                 r#"{"error":{"code":403,"message":"only who is signed in to orgs/acme can ask this","status":"PERMISSION_DENIED"}}"#,
             ),
             (
+                ApiError::NotNamed("no record names you"),
+                r#"{"error":{"code":403,"message":"no record names you","status":"PERMISSION_DENIED"}}"#,
+            ),
+            (
                 ApiError::RoleNotHeld {
                     role: s("editor"),
                     permission: torngat_iam::Permission::ComputeInstancesGet,
@@ -1273,7 +1282,7 @@ mod tests {
                 "NotCleared",
             ]
         );
-        assert_eq!(ApiError::kinds().len(), 65);
+        assert_eq!(ApiError::kinds().len(), 66);
     }
 
     /// What an open console waits for: a store that does not answer, in each form that a check of a

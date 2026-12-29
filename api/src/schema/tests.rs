@@ -135,6 +135,7 @@ described! {
         InstanceStatusView, InterfaceStatusView, VolumeStatusView, VolumeOwnerView, FillView,
         ImageStatusView, NetworkStatusView, OrganizationStatusView, FolderStatusView,
         ProjectStatusView, IdentityProviderStatusView, FreezeView,
+        ActorView, ApprovedAccessView, EndedAccessView, AccessRequestView,
         View<compute::InstanceSpec, InstanceStatusView>, InstanceView, VolumeView, ImageView,
         NetworkView, OrganizationView, FolderView, ProjectView, IdentityProviderView,
         CatalogMeta, CatalogImage, CatalogImageSpec, CatalogImageStatus, CatalogVolumeType,
@@ -663,7 +664,7 @@ const OPEN: [(&str, &[&str]); 15] = [
     ("AccessRequestKind", &["member", "support"]),
     (
         "AccessRequestState",
-        &["waiting", "active", "ended", "unreadable"],
+        &["pending", "active", "ended", "unreadable"],
     ),
     ("AgreementState", &["agreed", "waiting"]),
     ("ComputeState", &["active", "held", "off"]),
@@ -671,8 +672,8 @@ const OPEN: [(&str, &[&str]); 15] = [
     (
         "EndCause",
         &[
-            "refused",
-            "withdrawn",
+            "denied",
+            "cancelled",
             "unanswered",
             "expired",
             "ended",

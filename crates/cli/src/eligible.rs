@@ -3,7 +3,7 @@
 use clap::Subcommand;
 use serde_json::json;
 use torngat_api::Name;
-use torngat_api::access::{CreateEligibilityRequest, EligibilitySpec, Member};
+use torngat_api::access::{CreateEligibilityRequest, EligibilitySpec, Member, check_seconds};
 use torngat_api::iam::{Principal, RoleName, RoleOwner};
 
 use crate::Cli;
@@ -82,9 +82,9 @@ fn parse_group(s: &str) -> Result<Box<Member>, &'static str> {
         .map_err(|_| "PROVIDER/ID")
 }
 
-/// A number of minutes or hours, `30m` or `8h`, in seconds.
-fn parse_time(s: &str) -> Result<u32, &'static str> {
-    const FORM: &str = "a time in minutes or hours, such as 30m or 8h";
+/// A number of minutes or hours, `30m` or `8h`, in seconds: as long as a role can be asked for.
+pub(crate) fn parse_time(s: &str) -> Result<u32, &'static str> {
+    const FORM: &str = "a time in minutes or hours, such as 30m or 8h, from 5m to 24h";
     let (number, unit) = match (s.strip_suffix('m'), s.strip_suffix('h')) {
         (Some(number), _) => (number, 60),
         (_, Some(number)) => (number, 3600),
@@ -94,7 +94,8 @@ fn parse_time(s: &str) -> Result<u32, &'static str> {
         return Err(FORM);
     }
     let number: u32 = number.parse().map_err(|_| FORM)?;
-    number.checked_mul(unit).ok_or(FORM)
+    let seconds = number.checked_mul(unit).ok_or(FORM)?;
+    check_seconds(seconds).map(|()| seconds).map_err(|_| FORM)
 }
 
 /// What is said when one person alone approves: never a refusal.
@@ -174,6 +175,8 @@ mod tests {
             "1.5h",
             "1h30m",
             "4294967295h",
+            "4m",
+            "25h",
         ] {
             assert!(parse_time(bad).is_err(), "{bad}");
         }

@@ -1,12 +1,19 @@
+AccessRequestKind
+AccessRequestState
+AccessRequestView
+AccessRequestViewList
 AccountOwner
 AccountOwnerInput
 AccountReference
 AccountTrust
 ActAs
 ActingService
+ActorView
 AgreementState
 AllowedOutside
 AllowedOutsideList
+ApprovedAccessView
+AskedAccess
 BeginEmergencyEnrolment
 BootDisk
 BootDiskInput
@@ -46,6 +53,7 @@ ConstraintViolated
 Constraints
 ConstraintsSpec
 ConstraintsSpecInput
+CreateAccessRequest
 CreateCustomLimitRequest
 CreateDenyRuleRequest
 CreateEligibilityRequest
@@ -90,6 +98,8 @@ EmergencySignInRequest
 EmergencyState
 Empty
 EnableIdentityProvider
+EndCause
+EndedAccessView
 EnrolEmergencyPasskey
 ErrorBody
 ErrorDetail

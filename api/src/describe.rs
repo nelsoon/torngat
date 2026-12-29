@@ -52,6 +52,20 @@ pub const ELIGIBILITIES: &str = "For people who are signed in to this organizati
     `iam.eligibilities.get` for one, it answers only those that name the caller, as who may ask or as \
     an approver, and `403` for any other, whether it is there or not. Somebody of another organization \
     needs the permission.";
+/// Of the reads of the requests for a role for a time, whose handler asks for the permission.
+pub const ACCESS_REQUESTS: &str = "For people who are signed in to this organization, whatever \
+    their roles, and for an administrator's key. Without the permission `iam.accessRequests.list`, or \
+    `iam.accessRequests.get` for one, it answers only those that concern the caller: what they asked for \
+    or answered, and what was asked by an eligibility that names them as an approver. For any other it is \
+    `403`, whether it is there or not. Somebody of another organization needs the permission.";
+/// Of the request for a role for a time.
+pub const ASK_FOR_ACCESS: &str = "For the people whom the eligibility names as who may ask, whatever \
+    their roles: no permission lets anyone else ask, and an administrator's key cannot. It gives nothing \
+    until one of the approvers approves it. Refused while the organization, or the project, is frozen.";
+/// Of the cancelling of one.
+pub const CANCEL_ACCESS_REQUEST: &str = "For whoever asked, for the approvers whom the eligibility names \
+    and for whoever has the permission `iam.accessRequests.cancel`, which one that cannot be read needs. It \
+    only takes away, so it is answered while the organization is frozen too.";
 /// Of a call for an administrator's key alone: no role holds its permission, or its handler refuses
 /// everyone else.
 pub const KEY_ALONE: &str = "Only an administrator's key can make this call: anyone else is \
@@ -182,6 +196,7 @@ pub const PARAMETERS: &[(&str, &str)] = &[
         "`true`: the organization's records are read and counted again, not only what changed since they \
          were.",
     ),
+    ("request", "The access request's id: its `uid`."),
     (
         "request_id",
         "A UUID of the client's own for this create: sent again with the same one, the create is \

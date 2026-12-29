@@ -712,3 +712,31 @@ async fn an_emergency_sign_in_is_logged_without_its_secrets() {
     }
     m.s.end().await;
 }
+
+/// The emergency account asks for no role, as no eligibility names it and it has all; as an administrator it
+/// cancels a request, which says that it was the account and not a person.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_emergency_account_asks_for_no_role_and_cancels() {
+    const REQUESTS: &str = "/v1/orgs/acme/accessRequests";
+    let m = Emergency::new().await;
+    let named = |id: &str| json!({"kind": "user", "provider": "idp", "id": id});
+    let body = json!({"node": {"kind": "organization", "org": "acme"}, "spec": {
+        "role": "viewer", "principal": named("ann"), "max_seconds": 3600, "approvers": [named("bob")],
+    }});
+    let uri = "/v1/orgs/acme/eligibilities";
+    let by = m.s.e.done("POST", uri, body).await;
+    let asked = json!({"eligibility": by["metadata"]["uid"], "reason": "the disk is full"});
+    let cookie = m.cookie().await;
+    let ask = cooked("POST", REQUESTS, &cookie, asked.clone());
+    let (status, _, v) = m.s.send(ask).await;
+    assert_eq!(status, 403, "{v}");
+    let ann = m.s.signed("ann").await;
+    let (status, _, made) = m.s.send(request("POST", REQUESTS, &ann, asked)).await;
+    assert_eq!(status, 200, "{made}");
+    let one = format!("{REQUESTS}/{}:cancel", made["uid"].as_str().unwrap());
+    let (status, _, v) = m.s.send(cooked("POST", &one, &cookie, json!({}))).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["ended"]["who"], json!({"kind": "emergency_account"}));
+    assert_eq!(v["ended"]["cause"], "cancelled");
+    m.s.end().await;
+}

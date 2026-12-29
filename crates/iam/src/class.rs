@@ -126,6 +126,9 @@ impl Permission {
             | Self::IamEligibilitiesGet
             | Self::IamEligibilitiesCreate
             | Self::IamEligibilitiesDelete
+            | Self::IamAccessRequestsList
+            | Self::IamAccessRequestsGet
+            | Self::IamAccessRequestsCancel
             | Self::PlatformOrganizationsList
             | Self::PlatformOrganizationsCreate
             | Self::PlatformOrganizationsGet
@@ -283,6 +286,9 @@ iam.eligibilities.list: Open
 iam.eligibilities.get: Open
 iam.eligibilities.create: Open
 iam.eligibilities.delete: Open
+iam.accessRequests.list: Open
+iam.accessRequests.get: Open
+iam.accessRequests.cancel: Open
 platform.organizations.list: Open
 platform.organizations.create: Open
 platform.organizations.get: Open

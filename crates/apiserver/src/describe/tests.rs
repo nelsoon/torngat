@@ -877,6 +877,8 @@ DELETE /v1/orgs/{org}/sessions/current iam.sessions.deleteCurrent
 DELETE /v1/orgs/{org}/tagBindings iam.organizationTagBindings.deleteMany
 DELETE /v1/orgs/{org}/tagBindings/{key} iam.organizationTagBindings.delete
 DELETE /v1/orgs/{org}/tagKeys/{key}/values/{value} iam.tagValues.delete
+GET /v1/orgs/{org}/accessRequests iam.accessRequests.list
+GET /v1/orgs/{org}/accessRequests/{request} iam.accessRequests.get
 GET /v1/orgs/{org}/catalog/images catalog.images.list
 GET /v1/orgs/{org}/catalog/images/{image} catalog.images.get
 GET /v1/orgs/{org}/catalog/networks catalog.networks.list
@@ -912,6 +914,8 @@ GET /v1/roles iam.predefinedRoles.list
 GET /v1/roles/{role} iam.predefinedRoles.get
 GET /v1/version version.get
 PATCH /v1/orgs/{org}/constraints/custom/{limit} tenancy.customLimits.update
+POST /v1/orgs/{org}/accessRequests iam.accessRequests.create
+POST /v1/orgs/{org}/accessRequests/{request}:cancel iam.accessRequests.cancel
 POST /v1/orgs/{org}/constraints/custom tenancy.customLimits.create
 POST /v1/orgs/{org}/constraints/custom:test tenancy.customLimits.test
 POST /v1/orgs/{org}/emergency:beginEnrolment iam.emergency.beginEnrolment
@@ -1142,7 +1146,12 @@ fn an_operation_says_how_it_is_called() {
             let free = matches!(
                 access,
                 Some(
-                    "any-caller" | "signed-in" | "provider-token" | "own-session" | "nobody-known"
+                    "any-caller"
+                        | "signed-in"
+                        | "named"
+                        | "provider-token"
+                        | "own-session"
+                        | "nobody-known"
                 )
             );
             assert_eq!(free, o["x-torngat-permission"].is_null(), "{call}");
@@ -1153,7 +1162,14 @@ fn an_operation_says_how_it_is_called() {
                 (Some("signed-in"), Some("organization")) if call.contains("/eligibilities") => {
                     Some(texts::ELIGIBILITIES)
                 }
+                (Some("signed-in"), Some("organization")) if call.contains("/accessRequests") => {
+                    Some(texts::ACCESS_REQUESTS)
+                }
                 (Some("signed-in"), Some("organization")) => Some(texts::BELONGS),
+                (Some("named"), Some("organization")) if call.ends_with(":cancel") => {
+                    Some(texts::CANCEL_ACCESS_REQUEST)
+                }
+                (Some("named"), Some("organization")) => Some(texts::ASK_FOR_ACCESS),
                 (Some("provider-token"), Some("organization")) => Some(texts::EXCHANGE),
                 (Some("own-session"), Some("organization")) => Some(match &*call {
                     "POST /v1/orgs/{org}/visits" => texts::VISIT,

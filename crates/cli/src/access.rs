@@ -10,6 +10,7 @@ use torngat_api::iam::{
 };
 
 use crate::Cli;
+use crate::access_request::{self, RequestCmd};
 use crate::common::{
     RMW_TRIES, answer, encode, list_all, org_and_project, parse, parse_name, print_json,
     project_path, say_of_variable, show_items, show_list,
@@ -283,6 +284,9 @@ pub(crate) enum AccessCmd {
     /// Who may ask for a role for a time, and who approves it
     #[command(subcommand)]
     Eligible(EligibleCmd),
+    /// Requests for a role for a time, by an eligibility
+    #[command(subcommand)]
+    Request(RequestCmd),
     /// Take a role back
     Revoke {
         /// The ID that `torngat access list` shows
@@ -521,6 +525,7 @@ pub(crate) async fn access(c: &Client, cli: &Cli, cmd: &AccessCmd) -> Result<(),
             Ok(())
         }
         AccessCmd::Eligible(cmd) => eligible::run(c, cli, cmd).await,
+        AccessCmd::Request(cmd) => access_request::run(c, cli, cmd).await,
         AccessCmd::Revoke { id, on } => {
             let roles = format!("{}/roleBindings", on.path(cli)?);
             let path = format!("{roles}/{}", encode(id));

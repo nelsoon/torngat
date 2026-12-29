@@ -1378,6 +1378,8 @@ fn the_kinds_checked_are_every_kind_a_client_writes() {
                 | "/v1/orgs/{org}/roles/{role}"
                 | "/v1/orgs/{org}/denyRules"
                 | "/v1/orgs/{org}/eligibilities"
+                | "/v1/orgs/{org}/accessRequests"
+                | "/v1/orgs/{org}/accessRequests/{request}"
                 | "/v1/orgs/{org}/constraints/custom"
                 | "/v1/orgs/{org}/constraints/custom/{limit}"
                 | "/v1/orgs/{org}/constraints/custom:test"

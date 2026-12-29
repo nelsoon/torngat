@@ -605,10 +605,15 @@ fn is_sign_out(route: &routes::Route) -> bool {
 /// whose handler asks for a permission itself, and refuses a guest who lacks it. Everything else that is
 /// for whoever belongs there is not for them.
 fn is_for_guests(route: &routes::Route) -> bool {
-    let asked_by_its_handler = [routes::ELIGIBILITIES, routes::ELIGIBILITY];
+    let asked_by_its_handler = [
+        routes::ELIGIBILITIES,
+        routes::ELIGIBILITY,
+        routes::ACCESS_REQUESTS,
+        routes::ACCESS_REQUEST,
+    ];
     match route.access {
         Access::Session => true,
-        Access::SignedIn { .. } => {
+        Access::SignedIn { .. } | Access::Named(_) => {
             route.path == routes::WHOAMI || asked_by_its_handler.contains(&route.path)
         }
         _ => false,
@@ -1135,6 +1140,8 @@ enum On {
     Stop(Node),
     /// The same, on a route for whoever belongs there that is for guests too ([`is_for_guests`]).
     WithGuests(Node),
+    /// The same, by a method of [`Access::Named`] that a freeze refuses.
+    UnlessFrozen(Node),
     /// A node that the operators' side serves, asked of the customers' (#553): answered as one that
     /// is not there, and nothing of it is read. An administrator's key alone is told where it is.
     Elsewhere(Node),
@@ -1163,7 +1170,11 @@ impl On {
                 && (of.org()).is_some_and(|org| Side::of_organization(org.as_str()) != Side::Tenant)
         };
         match self {
-            Self::Node(of) | Self::PastAFreeze(of) | Self::Stop(of) | Self::WithGuests(of)
+            Self::Node(of)
+            | Self::PastAFreeze(of)
+            | Self::Stop(of)
+            | Self::WithGuests(of)
+            | Self::UnlessFrozen(of)
                 if elsewhere(&of) =>
             {
                 Self::Elsewhere(of)
@@ -1178,6 +1189,7 @@ impl On {
         | Self::PastAFreeze(of)
         | Self::Stop(of)
         | Self::WithGuests(of)
+        | Self::UnlessFrozen(of)
         | Self::Elsewhere(of)) = self;
         match of {
             Node::Platform {} => InPath::Platform,
@@ -1199,7 +1211,7 @@ enum Asked {
     /// Nothing more than to be authenticated; or it matched no route: no handler is there, and it
     /// is answered `404` or `405`.
     Nothing,
-    /// A permission, or with none only to belong there ([`Access::SignedIn`]).
+    /// A permission, or with none only to belong there ([`Access::SignedIn`], [`Access::Named`]).
     For(Option<Permission>, On),
     /// To have come with a provider's token, for a session.
     Exchange,
@@ -1230,6 +1242,7 @@ async fn needs_of(route: Option<&routes::Route>, req: &mut Request) -> Result<As
     let asked = match access {
         Access::Needs(needs) => needs.of(&params).map(|(p, scope)| (Some(p), scope)),
         Access::SignedIn { scope } => scope.and_then(named),
+        Access::Named(by) => named(by.scope),
         Access::Session => named(ScopeFrom::Organization),
         Access::AnyCaller | Access::Exchange | Access::Stranger => None,
     };
@@ -1240,6 +1253,7 @@ async fn needs_of(route: Option<&routes::Route>, req: &mut Request) -> Result<As
         (On::Node(on), Access::Needs(needs)) if needs.passes_a_freeze(&params) => {
             On::PastAFreeze(on)
         }
+        (On::Node(on), Access::Named(by)) if !by.passes_a_freeze(&params) => On::UnlessFrozen(on),
         (On::Node(on), _) if route.is_some_and(is_for_guests) => On::WithGuests(on),
         (on, _) => on,
     };
@@ -1408,7 +1422,11 @@ async fn belongs(
         ApiError::NotOf(on.scope().to_string())
     };
     let node = match on {
-        On::Node(node) | On::PastAFreeze(node) | On::Stop(node) | On::WithGuests(node) => node,
+        On::Node(node)
+        | On::PastAFreeze(node)
+        | On::Stop(node)
+        | On::WithGuests(node)
+        | On::UnlessFrozen(node) => node,
         On::Elsewhere(_) if who == Who::Key => return Err(ApiError::OnOperatorsSide),
         On::Elsewhere(_) => return Err(refused()),
     };
@@ -1430,6 +1448,12 @@ async fn belongs(
         _ => torngat_iam::belongs,
     };
     match is_let_in(&read.facts, &who, on.scope()) {
+        Ok(true) if matches!(on, On::UnlessFrozen(_)) && read.is_frozen() => {
+            let (of, hold) = read.named_freeze(false).ok_or_else(|| {
+                ApiError::Internal("a refusal by a freeze that was not read".into())
+            })?;
+            Err(ApiError::frozen(&of, hold))
+        }
         Ok(true) => Ok(Some(Decided {
             caller: caller.clone(),
             at_home: read.stamps_at_home(),
@@ -1488,7 +1512,11 @@ async fn decide(
     }
     let checked = caller.checked.as_ref();
     let mut read = match on {
-        On::Node(of) | On::PastAFreeze(of) | On::Stop(of) | On::WithGuests(of) => {
+        On::Node(of)
+        | On::PastAFreeze(of)
+        | On::Stop(of)
+        | On::WithGuests(of)
+        | On::UnlessFrozen(of) => {
             let loads = &state.loads;
             let asked = AskedFor {
                 permission: Some(permission),
@@ -3205,6 +3233,11 @@ mod tests {
                         // There is no organization `org`, and no role `role`.
                         let one = scope.is_some() || r.path.ends_with("/{role}");
                         let want = if one { 404 } else { 200 };
+                        assert_eq!(answer.0.status(), want, "{r:?}");
+                    } else if let Access::Named(_) = r.access {
+                        // Nothing is asked with an empty body, and a request has custom methods alone.
+                        let one = r.path.ends_with("/{request}");
+                        let want = if one { 404 } else { 400 };
                         assert_eq!(answer.0.status(), want, "{r:?}");
                     } else if matches!(r.access, Access::Exchange | Access::Session) {
                         // An administrator's key needs no session, and has none.

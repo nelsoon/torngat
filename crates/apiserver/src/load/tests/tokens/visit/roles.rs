@@ -476,6 +476,59 @@ async fn a_guest_reads_who_may_ask_for_a_role_by_a_role_alone() {
     s.end().await;
 }
 
+/// A guest asks for no role for a time, whatever role they have there and though an eligibility names
+/// somebody of their identifier: it is somebody of that organization. With a role they read the requests
+/// of others, and end one, also under a freeze.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_guest_asks_for_no_role() {
+    let s = SignedIn::agreed().await;
+    s.provider_at("partner").await;
+    let own = |id: &str| json!({"kind": "user", "provider": "idp", "id": id});
+    let to = json!({
+        "node": {"kind": "organization", "org": "partner"},
+        "spec": {"role": "viewer", "principal": own("ann"), "max_seconds": 300,
+            "approvers": [own("bob")]},
+    });
+    let made = s.e.done("POST", "/v1/orgs/partner/eligibilities", to).await;
+    let by = made["metadata"]["uid"].clone();
+    let provider_uid = made["spec"]["principal"]["provider_uid"].clone();
+    let all = "/v1/orgs/partner/accessRequests";
+    let id = Uuid::now_v7();
+    let org_uid = uid(&s.e.store, &partner()).await;
+    let there = json!({
+        "v": 1, "uid": id, "org_uid": org_uid, "kind": "member", "eligibility": by,
+        "asker": {"kind": "user", "provider": "idp", "provider_uid": provider_uid, "id": "ann"},
+        "reason": "full", "request_time": "2026-12-28T10:00:00Z", "answer_by": "2999-12-28T10:00:00Z",
+        "asked": {"role": "viewer", "node": {"kind": "organization", "org": "partner"},
+            "node_uid": org_uid, "seconds": 300},
+    });
+    s.e.put(&format!("iam/orgs/partner/requests/{id}"), there)
+        .await;
+    let (one, end) = (format!("{all}/{id}"), format!("{all}/{id}:cancel"));
+    let visit = s.visits(&s.signed("ann").await).await;
+    let asks = async |method: &str, uri: &str, body: Value, status: u16| {
+        let (got, _, v) = s.send(request(method, uri, &visit, body)).await;
+        assert_eq!(got, status, "{method} {uri}: {v}");
+        v
+    };
+    let ask = || json!({"eligibility": by, "reason": "full"});
+    asks("POST", all, ask(), 403).await;
+    for uri in [all, &one] {
+        asks("GET", uri, json!(null), 403).await;
+    }
+    asks("POST", &end, json!({}), 403).await;
+    s.e.done("POST", ON_ORG, role("admin", ann())).await;
+    asks("POST", all, ask(), 403).await;
+    let read = asks("GET", all, json!(null), 200).await;
+    assert_eq!(read["items"][0]["uid"], json!(id));
+    asks("GET", &one, json!(null), 200).await;
+    s.e.freeze_to(&partner(), "changes").await;
+    let ended = asks("POST", &end, json!({}), 200).await;
+    // Who they are, with where they are from.
+    assert_eq!(ended["ended"]["who"]["organization"], "acme");
+    s.end().await;
+}
+
 /// A rule by request about everybody who comes from another organization, or one person of it, holds
 /// them and nobody else, and lets through whom it excepts. It stays when the agreement ends, and holds
 /// again whoever comes by a new one.

@@ -108,7 +108,10 @@ use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use crate::access::Eligibility;
+use crate::access::{
+    AccessRequest, AccessRequestKind, AccessRequestState, Actor, ApprovedAccess, AskedAccess,
+    Eligibility, EndCause, EndedAccess,
+};
 use crate::compute::{InstancePhase, InstanceSpec, InstanceStatus};
 use crate::constraints::Constraints;
 use crate::custom_limit::{CustomLimitView, TestCustomLimitResult};
@@ -117,7 +120,10 @@ use crate::emergency::{
     EmergencyAccount, EmergencyChallenge, EmergencyEnrolment, EmergencyProgramCode,
 };
 use crate::freeze::{Freeze, FreezeDeletes, FreezeLevel};
-use crate::iam::{Policy, Role, RoleBinding, ServiceAccount, ServiceAccountKey};
+use crate::iam::{
+    AccountRef, Identity, Node, Policy, Role, RoleBinding, RoleName, ServiceAccount,
+    ServiceAccountKey,
+};
 use crate::identity::{
     IdentityProviderSpec, IdentityProviderStatus, SignInProviders, WebClientSecret,
 };
@@ -176,6 +182,7 @@ shown!(
     Role,
     DenyRule,
     Eligibility,
+    AccessRequestView,
     TagKey,
     TagBinding,
     OutsideAgreement,
@@ -302,6 +309,214 @@ impl From<Freeze> for FreezeView {
             time,
             enforced,
             not_enforced_yet,
+        }
+    }
+}
+
+/// Who asked, approved or ended a request for access, as the customer reads it.
+///
+/// Of the platform's operator only that it was them, as a role binding says who made it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ActorView {
+    /// A person of the organization, or of another one that has a role in it.
+    User(Identity),
+    /// The organization's own, of which there is one.
+    EmergencyAccount {},
+    ServiceAccount(AccountRef),
+    /// The platform itself.
+    Platform {},
+}
+
+impl From<Actor> for ActorView {
+    fn from(who: Actor) -> Self {
+        match who {
+            Actor::User(who) => Self::User(who),
+            Actor::EmergencyAccount {} => Self::EmergencyAccount {},
+            Actor::ServiceAccount(account) => Self::ServiceAccount(account),
+            Actor::AdminKey {
+                label: _,
+                fingerprint: _,
+            } => Self::Platform {},
+        }
+    }
+}
+
+/// The text beside `who`, which has the label of an administrator's key.
+fn shown_by(by: String, who: &ActorView) -> String {
+    match who {
+        ActorView::Platform {} => "platform".to_owned(),
+        ActorView::User(_) | ActorView::EmergencyAccount {} | ActorView::ServiceAccount(_) => by,
+    }
+}
+
+/// What was approved of a request for access: as asked or less.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ApprovedAccessView {
+    /// Who approved it, as a role binding says who gave the role.
+    pub by: String,
+    pub who: ActorView,
+    #[cfg_attr(feature = "schema", schemars(with = "crate::schema::Time"))]
+    #[serde(with = "time::serde::rfc3339")]
+    pub time: OffsetDateTime,
+    /// Of the owner that was asked, if any.
+    pub role: RoleName,
+    pub node: Node,
+    pub node_uid: Uuid,
+    pub seconds: u32,
+    /// When the role ends.
+    #[cfg_attr(feature = "schema", schemars(with = "crate::schema::Time"))]
+    #[serde(with = "time::serde::rfc3339")]
+    pub until: OffsetDateTime,
+    /// The id of the role binding that the approval made.
+    pub binding: Uuid,
+}
+
+impl From<ApprovedAccess> for ApprovedAccessView {
+    fn from(a: ApprovedAccess) -> Self {
+        let ApprovedAccess {
+            by,
+            who,
+            time,
+            role,
+            node,
+            node_uid,
+            seconds,
+            until,
+            binding,
+        } = a;
+        let who = who.into();
+        Self {
+            by: shown_by(by, &who),
+            who,
+            time,
+            role,
+            node,
+            node_uid,
+            seconds,
+            until,
+            binding,
+        }
+    }
+}
+
+/// How a request for access ended.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct EndedAccessView {
+    pub cause: EndCause,
+    /// Who did it; absent when it came with the time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
+    /// The same; there when `by` is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub who: Option<ActorView>,
+    #[cfg_attr(feature = "schema", schemars(with = "crate::schema::Time"))]
+    #[serde(with = "time::serde::rfc3339")]
+    pub time: OffsetDateTime,
+}
+
+impl From<EndedAccess> for EndedAccessView {
+    fn from(e: EndedAccess) -> Self {
+        let EndedAccess {
+            cause,
+            by,
+            who,
+            time,
+        } = e;
+        let who = who.map(ActorView::from);
+        // One without the other is not stored, and says nothing.
+        let by = by.zip(who.as_ref()).map(|(by, who)| shown_by(by, who));
+        Self {
+            cause,
+            by,
+            who,
+            time,
+        }
+    }
+}
+
+/// A request for a role for a time, with what became of it.
+///
+/// Of one that cannot be read, only its id and its state are there. As the customer reads it: of the
+/// platform's operator only that it was them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct AccessRequestView {
+    /// The request's id, in paths too. Never used again.
+    pub uid: String,
+    pub etag: Etag,
+    /// Computed when it is read, never stored.
+    pub state: AccessRequestState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<AccessRequestKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asker: Option<ActorView>,
+    /// The eligibility that a member asked by.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eligibility: Option<Uuid>,
+    /// Why, in the words of who asked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// What who asked refers to, a ticket's number for example.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asked: Option<AskedAccess>,
+    #[cfg_attr(feature = "schema", schemars(with = "Option<crate::schema::Time>"))]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "time::serde::rfc3339::option"
+    )]
+    pub request_time: Option<OffsetDateTime>,
+    /// Without an answer by then, it is over.
+    #[cfg_attr(feature = "schema", schemars(with = "Option<crate::schema::Time>"))]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "time::serde::rfc3339::option"
+    )]
+    pub answer_by: Option<OffsetDateTime>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved: Option<ApprovedAccessView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended: Option<EndedAccessView>,
+}
+
+impl From<AccessRequest> for AccessRequestView {
+    fn from(r: AccessRequest) -> Self {
+        let AccessRequest {
+            uid,
+            etag,
+            state,
+            kind,
+            asker,
+            eligibility,
+            reason,
+            reference,
+            asked,
+            request_time,
+            answer_by,
+            approved,
+            ended,
+        } = r;
+        Self {
+            uid,
+            etag,
+            state,
+            kind,
+            asker: asker.map(Into::into),
+            eligibility,
+            reason,
+            reference,
+            asked,
+            request_time,
+            answer_by,
+            approved: approved.map(Into::into),
+            ended: ended.map(Into::into),
         }
     }
 }

@@ -8,6 +8,7 @@ use time::format_description::well_known::Rfc3339;
 use torngat_api::condition::Condition;
 use torngat_api::deny::DenyPrincipal;
 use torngat_api::iam::{Identity, Node, Principal};
+use torngat_api::view::ActorView;
 
 /// A file as a message names it. One the user gave is named by the option it was given to, never
 /// by its path: what was given there could be key text pasted by mistake, which is never printed.
@@ -984,8 +985,13 @@ fn given_to(who: Principal) -> String {
 
 /// The role of a role binding or an eligibility, with its owner when it is not a predefined one.
 fn role_of(v: &Value) -> String {
-    let role = field(v, "/spec/role");
-    match v.pointer("/spec/role_owner").and_then(Value::as_str) {
+    role_in(&v["spec"])
+}
+
+/// The same of what has the role itself.
+fn role_in(v: &Value) -> String {
+    let role = field(v, "/role");
+    match v["role_owner"].as_str() {
         Some(owner) => format!("{role} ({owner}'s)"),
         None => role,
     }
@@ -993,7 +999,11 @@ fn role_of(v: &Value) -> String {
 
 /// Where a role binding or an eligibility is.
 fn node_of(v: &Value) -> String {
-    let node = serde_json::from_value(v["metadata"]["node"].clone());
+    node_in(&v["metadata"])
+}
+
+fn node_in(v: &Value) -> String {
+    let node = serde_json::from_value(v["node"].clone());
     node.map_or_else(|_| "-".into(), |n: Node| n.to_string())
 }
 
@@ -1009,6 +1019,55 @@ fn not_counted(status: &Value) -> String {
         None => " (unknown)".into(),
     }
 }
+
+/// A number of seconds, in hours or minutes when it is a whole number of them.
+fn lasting(seconds: &Value) -> String {
+    match seconds.as_u64() {
+        None => "-".into(),
+        Some(s) if s % 3600 == 0 => format!("{}h", s / 3600),
+        Some(s) if s % 60 == 0 => format!("{}m", s / 60),
+        Some(s) => format!("{s}s"),
+    }
+}
+
+/// Who did something with a request for a role for a time.
+fn actor_of(who: &Value) -> String {
+    match serde_json::from_value(who.clone()) {
+        Ok(ActorView::User(who)) => quoted(given_to(Principal::User(who))),
+        Ok(ActorView::ServiceAccount(a)) => quoted(given_to(Principal::ServiceAccount(a))),
+        Ok(ActorView::EmergencyAccount {}) => "the emergency account".into(),
+        Ok(ActorView::Platform {}) => "the platform".into(),
+        Err(_) => "-".into(),
+    }
+}
+
+/// The requests for a role for a time. What was approved is shown in the place of what was asked.
+pub const ACCESS_REQUESTS: Columns = Columns {
+    headers: &["ID", "STATE", "WHO", "ROLE", "ON", "FOR", "REASON"],
+    row: |v| {
+        let given = match &v["approved"] {
+            Value::Null => &v["asked"],
+            approved => approved,
+        };
+        let state = match v["ended"]["cause"].as_str() {
+            Some(cause) => format!("{} ({cause})", field(v, "/state")),
+            None => field(v, "/state"),
+        };
+        let reason = match v["reference"].as_str() {
+            Some(reference) => format!("{} [{reference}]", field(v, "/reason")),
+            None => field(v, "/reason"),
+        };
+        vec![
+            field(v, "/uid"),
+            state,
+            actor_of(&v["asker"]),
+            role_in(&v["asked"]),
+            node_in(given),
+            lasting(&given["seconds"]),
+            reason,
+        ]
+    },
+};
 
 /// Who may ask for a role for a time, and who approves it.
 pub const ELIGIBILITIES: Columns = Columns {
@@ -1026,14 +1085,7 @@ pub const ELIGIBILITIES: Columns = Columns {
             role_of(v),
             node_of(v),
             quoted(who_of(&v["spec"]["principal"])) + &not_counted(&status["principal"]),
-            v["spec"]["max_seconds"].as_u64().map_or_else(
-                || "-".into(),
-                |s| match s % 3600 {
-                    0 => format!("{}h", s / 3600),
-                    _ if s % 60 == 0 => format!("{}m", s / 60),
-                    _ => format!("{s}s"),
-                },
-            ),
+            lasting(&v["spec"]["max_seconds"]),
             joined(approvers),
         ]
     },
@@ -1569,6 +1621,45 @@ mod tests {
         let unreadable = json!({"metadata": {"uid": "e2"}, "status": {"approvers": [],
             "principal": {"applies": false, "reason": "unreadable"}}});
         assert!(line(&unreadable).contains("(no: unreadable)"));
+    }
+
+    /// A request's line has who asks, for what, for how long and why; once it is approved, what was given.
+    #[test]
+    fn an_access_request_is_shown_with_what_was_given() {
+        let mut v = json!({
+            "uid": "r1", "state": "pending", "kind": "member",
+            "asker": {"kind": "user", "provider": "corp", "id": "ann"},
+            "asked": {"role": "ops", "role_owner": "organization", "seconds": 7200,
+                "node": {"kind": "organization", "org": "acme"}},
+            "reason": "the disk is full", "reference": "T-1",
+        });
+        let line = |v: &Value| render(&ACCESS_REQUESTS, std::slice::from_ref(v));
+        let shown = line(&v);
+        for says in [
+            "  pending  ",
+            "  user:corp/ann  ",
+            "  ops (organization's)  ",
+            "  orgs/acme  ",
+            "  2h  ",
+            "the disk is full [T-1]",
+        ] {
+            assert!(shown.contains(says), "{says}: {shown}");
+        }
+        v["approved"] = json!({"role": "ops", "seconds": 1800,
+            "node": {"kind": "project", "org": "acme", "project": "web"}});
+        v["state"] = json!("ended");
+        v["ended"] = json!({"cause": "expired"});
+        let shown = line(&v);
+        for says in [
+            "  ended (expired)  ",
+            "  orgs/acme/projects/web  ",
+            "  30m  ",
+        ] {
+            assert!(shown.contains(says), "{says}: {shown}");
+        }
+        let unreadable = json!({"uid": "r2", "state": "unreadable"});
+        assert!(line(&unreadable).contains("  unreadable  -  "));
+        assert_eq!(actor_of(&json!({"kind": "platform"})), "the platform");
     }
 
     /// Who is of another organization is never shown as the organization's own user of that name.
