@@ -33,8 +33,11 @@ node; without them no update can be made.
 ## Folders
 
 - An organization can have folders, one in another, up to 256 and four deep: `torngat folder create`, `list`, `show`,
-  `update` and `delete`, and `/v1/orgs/{org}/folders` in the API ([how](../user/folders.md)). No role is given on one
-  yet, and a folder cannot be moved.
+  `update` and `delete`, and `/v1/orgs/{org}/folders` in the API ([how](../user/folders.md)). A folder cannot
+  be moved yet.
+- A role can be given on a folder, and counts in all below it: `torngat access grant`, `list` and `revoke` with
+  `--folder ORG/FOLDER`, and `roleBindings` and `policy` under `/v1/orgs/{org}/folders/{folder}` in the API. Nobody has one until
+  it is given. An identity provider, a role of an organization's own or a tag that one names is not deleted.
 - A project can be created in a folder: `torngat project create --parent`, `?parent=` in the API. `torngat project list` has a new
   column, PARENT, the second: change scripts that read its text by position. A project stays where it was created.
 - The permissions are new: `tenancy.folders.list` and `.get` in `viewer`, `editor`, `admin` and `auditor`, `.create` and
@@ -953,7 +956,7 @@ of its reads, lists, creates and changes:
   stops an administrator's key. An identity provider cannot be deleted while a rule is about one of its users or groups.
 - The last `admin` of an organization cannot be taken away (`409 WOULD_LOCK_OUT`): give `admin` to someone else first.
   Those of a disabled or deleted provider do not count, and are taken away without a refusal.
-- An organization or a project can have 256 of them. Give roles to groups when there are many users.
+- An organization, a folder or a project can have 256 of them. Give roles to groups when there are many users.
 - An identity provider cannot be deleted while a role is given to one of its users or groups. The answer names the first
   ten: remove them, and send the delete again. The provider can be disabled at any time.
 - One that cannot be read is in the list with the reason `unreadable`. It gives nothing; delete it, and give the role

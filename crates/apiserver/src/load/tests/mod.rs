@@ -1470,17 +1470,24 @@ async fn a_path_part_that_is_no_name_is_refused_before_the_read() {
 
 /// Decides by the roles, and takes the caller, whoever it is, for a service account.
 #[derive(Debug)]
-struct AsAccount(AccountOwner);
+struct AsAccount(torngat_iam::Account);
+
+impl AsAccount {
+    /// The account `app` of `owner`, by these uids.
+    fn of(owner: AccountOwner, owner_uid: Uuid, uid: Uuid) -> Self {
+        Self(torngat_iam::Account {
+            owner_uid: (owner != AccountOwner::Platform {}).then_some(owner_uid),
+            owner,
+            name: Name::new("app").unwrap(),
+            uid,
+            acting_for: None,
+        })
+    }
+}
 
 impl Evaluator for AsAccount {
     fn who(&self, _: &Principal) -> Who {
-        Who::Account(torngat_iam::Account {
-            owner: self.0.clone(),
-            owner_uid: (self.0 != AccountOwner::Platform {}).then(|| Uuid::from_u128(9)),
-            name: Name::new("app").unwrap(),
-            uid: Uuid::from_u128(1),
-            acting_for: None,
-        })
+        Who::Account(self.0.clone())
     }
 
     fn decide(
@@ -1515,7 +1522,7 @@ async fn a_service_account_is_refused_and_not_told_to_retry() {
             "/v1/platform/operations/1",
         ] {
             for owner in &owners {
-                let who = AsAccount(owner.clone());
+                let who = AsAccount::of(owner.clone(), Uuid::from_u128(9), Uuid::from_u128(1));
                 let (status, _, body) = e.call(who, "GET", uri, json!({})).await;
                 assert_eq!(status, StatusCode::FORBIDDEN, "{owner:?} {uri}: {body}");
             }

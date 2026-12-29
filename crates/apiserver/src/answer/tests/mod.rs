@@ -627,8 +627,17 @@ impl Stored {
         let acme = Node::Organization {
             org: Name::new("acme").unwrap(),
         };
+        let sites = Node::Folder {
+            org: Name::new("acme").unwrap(),
+            folder: self.folder.metadata.name.clone(),
+        };
         for (of, node, uid) in [
             (&WEB[..2], acme, self.organization.metadata.uid),
+            (
+                &["orgs", "acme", "folders", "sites"],
+                sites,
+                self.folder.metadata.uid,
+            ),
             (
                 &WEB[..],
                 samples::role_binding().metadata.node,
@@ -1259,7 +1268,15 @@ fn row(route: &Route) -> Option<Row> {
     }
 
     if route.path.ends_with("/policy") {
-        let mut row = Row::new(&[samples::POLICY_SHOWN], ask(live(), "", ""));
+        // The project is in the folder.
+        let of_folder = ["bindings[].metadata.node.folder", "node.folder"];
+        let of_folder = match &route.path {
+            path if path.starts_with(FOLDER) => &of_folder[..],
+            path if path.starts_with(PROJECT) => &of_folder[..1],
+            _ => &[],
+        };
+        let shown = [samples::POLICY_SHOWN, of_folder];
+        let mut row = Row::new(&shown, ask(live(), "", ""));
         let mut all = row.shown.clone();
         all.remove("bindings[].metadata.request");
         if !route.path.starts_with(PROJECT) {
@@ -1271,7 +1288,12 @@ fn row(route: &Route) -> Option<Row> {
     }
 
     if route.path.contains("/roleBindings") {
-        let row = |ok| Row::new(&[samples::ROLE_BINDING_SHOWN], ok);
+        let of_folder: &[_] = match route.path.starts_with(FOLDER) {
+            true => &["metadata.node.folder"],
+            false => &[],
+        };
+        let shown = [samples::ROLE_BINDING_SHOWN, of_folder];
+        let row = |ok| Row::new(&shown, ok);
         let give = |id: &str| {
             let principal = json!({"kind": "user", "provider": "corp", "id": id});
             json!({"spec": {"role": "viewer", "principal": principal}})
@@ -1279,7 +1301,7 @@ fn row(route: &Route) -> Option<Row> {
         let enabled = || with(|s| s.providers[0].spec.disabled = false);
         return Some(match route.verb {
             Verb::Get => {
-                let mut all = set(samples::ROLE_BINDING_SHOWN);
+                let mut all = set(&shown.concat());
                 // `an_approval_s_role_binding_names_its_request`.
                 all.remove("metadata.request");
                 if !route.path.starts_with(PROJECT) {

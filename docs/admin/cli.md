@@ -661,12 +661,13 @@ torngat access revoke 5b1d7c34-2f0a-4c0e-9c59-7a4a0b8d2e61 --project acme/web
 torngat role delete acme/ops
 torngat access grant admin user:corp/00u1ab2cd --org acme
 torngat access list --org acme
+torngat access grant viewer user:corp/00u1ab2cd --folder acme/team
 torngat access list --project acme/web --inherited
 torngat access revoke 0f8c2f0e-6c1d-4a55-8a53-0d8f0c7f9b11 --org acme
 ```
 
-- `--org` is the organization itself, `--project` (or `TORNGAT_PROJECT`) one project. Give one of them: both on the
-  command line are refused. With `--org`, `TORNGAT_PROJECT` is not used.
+- `--org` is the organization itself, `--folder` a folder with all below it, `--project` (or `TORNGAT_PROJECT`) one project.
+  Give one of them: two on the command line are refused. With `--org` or `--folder`, `TORNGAT_PROJECT` is not used.
 - Whom a role is for is written `user:PROVIDER/ID` or `group:PROVIDER/ID`, with the identifier as the provider gives it, or
   `orgs/ORG/serviceAccounts/ACCOUNT` for a service account of the organization. Of another organization, once both agreed, it is
   `user:ORG:PROVIDER/ID` or `group:ORG:PROVIDER/ID`; lists show it so too. In a deny rule `outside:ORG` is everybody who comes from it.
@@ -682,7 +683,7 @@ torngat access revoke 0f8c2f0e-6c1d-4a55-8a53-0d8f0c7f9b11 --org acme
 - `grant` gives the predefined role of a name. For one of the organization's own, add `--role-owner organization`.
 - `access list --role ROLE` shows only the grants of that role: the predefined one of the name, or with
   `--role-owner organization` the organization's own; a note says so when there is none. With `--project` alone they are
-  those given on the project. Add `--inherited` for everyone who has the role in the project, also from the organization.
+  those given on the project. Add `--inherited` for everyone who has the role in the project, also from a folder above or the organization.
   A grant that cannot be read is in no such list, only in the whole one. One that gives nothing is shown, with `no` under
   COUNTS.
 - `role delete` is refused while somebody has the role: revoke its grants first.

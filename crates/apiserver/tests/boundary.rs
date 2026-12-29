@@ -853,6 +853,8 @@ fn creates() -> Vec<(String, Value)> {
             "/v1/orgs/acme/roleBindings".into(),
             json!({"spec": {"role": "viewer", "principal": ann}}),
         ),
+        // In the folder of `kinds`, which is made first.
+        ("/v1/orgs/acme/folders/eng/roleBindings".into(), own.clone()),
         (format!("{PROJECT}/roleBindings"), own),
         (
             "/v1/orgs/acme/serviceAccounts?service_account_id=bot".into(),
@@ -1381,6 +1383,7 @@ fn the_kinds_checked_are_every_kind_a_client_writes() {
         if matches!(
             path,
             "/v1/orgs/{org}/roleBindings"
+                | "/v1/orgs/{org}/folders/{folder}/roleBindings"
                 | "/v1/orgs/{org}/projects/{project}/roleBindings"
                 | "/v1/orgs/{org}/roles"
                 | "/v1/orgs/{org}/roles/{role}"

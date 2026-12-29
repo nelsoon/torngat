@@ -1,7 +1,7 @@
 //! Projects in a stored tree of folders (#559): what is decided there and answered, and the two reads
-//! that it is decided from. No route moves a folder or a project or gives a role on a folder yet: that is
-//! written into the store by hand, and here the folders and the place of a project too. [`objects`] has
-//! the routes of folders, [`projects`] those that make a project in one.
+//! that it is decided from. No route moves a folder or a project yet: that is written into the store by
+//! hand, and here the folders, the place of a project and the roles on folders too. [`objects`] has the
+//! routes of folders, [`projects`] those that make a project in one, [`given`] those of role bindings.
 
 use std::collections::VecDeque;
 
@@ -18,6 +18,7 @@ use super::*;
 use crate::load::visitor::AtHome;
 use crate::routes::Verb;
 
+mod given;
 mod objects;
 mod projects;
 mod writers;
@@ -402,9 +403,9 @@ async fn a_folder_is_decided_on_with_those_above_it() {
     e.delete(TREE).await;
     let refused = reads("vera", "team").await;
     assert!(matches!(refused, Err(ApiError::PermissionUnchecked)));
-    // What is above a folder is not asked of what reads it for a project's policy.
+    // What is above it is not asked of the organization.
     let nothing = Loads::absent(&Who::Key, &folder("team"), asked).unwrap();
-    let above = super::super::folders::above(&e.st.loads, &e.st.seam, &nothing.nodes[1]);
+    let above = super::super::folders::above(&e.st.loads, &e.st.seam, &nothing.nodes[0]);
     assert!(matches!(above.await, Err(ApiError::Internal(_))));
     e.store.shutdown().await.unwrap();
 }
@@ -804,7 +805,8 @@ async fn a_project_s_conditions_do_not_hold_up_a_folder_s() {
 }
 
 /// All the conditions that the chain of a project in four folders can have are asked in one decision, in
-/// requests that the program takes: the four folders' in two, and then the project's.
+/// requests that the program takes: the organization's and the deny rules' together, then each folder's
+/// from the top in one of its own, and the project's last.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_conditions_on_every_folder_are_asked() {
     let mut e = Env::new().await;
@@ -834,9 +836,16 @@ async fn the_conditions_on_every_folder_are_asked() {
         .await;
     assert_eq!(status, 403, "{body}");
     let asked = program.asked();
-    let mut each: Vec<_> = asked.iter().map(|r| texts(r).len()).collect();
-    each.sort_unstable();
-    assert_eq!(each, [32, 32, 32, 32, 96]);
+    let each: Vec<_> = asked.iter().map(|r| texts(r).len()).collect();
+    assert_eq!(each, [32; 7]);
+    // The first two are asked at once. In each round above the organization's was made first, the
+    // project's next and then the folders'.
+    for (request, place) in asked[2..].iter().zip([3, 4, 5, 6, 2]) {
+        let its = |round: usize| format!("{} == 0", round * 6 + place);
+        let want: BTreeSet<_> = (0..MAX_CONDITIONS_PER_NODE).map(its).collect();
+        let got: BTreeSet<_> = texts(request).into_iter().map(str::to_owned).collect();
+        assert_eq!(got, want);
+    }
     let all: BTreeSet<_> = asked.iter().flat_map(texts).collect();
     assert_eq!(all.len(), MAX_FORMULAS_ASKED);
     e.store.shutdown().await.unwrap();

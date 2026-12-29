@@ -201,7 +201,7 @@ async fn answer(
     // In their order ([`FormulaOf`]): of two that contradict each other, the first one counts.
     let mut asked: Vec<_> = asked.into_iter().map(|(f, of)| (of, f.clone())).collect();
     asked.sort();
-    let on_project = asked.iter().any(|(of, _)| *of >= FormulaOf::Folders);
+    let on_project = asked.iter().any(|(of, _)| *of > FormulaOf::Rules);
     match state.formulas.waits(&org, on_project) {
         // The place among the reads is given back here.
         Ok(to_wait) => *places = to_wait,
@@ -226,14 +226,15 @@ async fn answer(
     });
 
     // Each text once, in the first place that has it.
-    let mut texts: [Vec<String>; 4] = Default::default();
+    let mut texts: BTreeMap<FormulaOf, Vec<String>> = BTreeMap::new();
     let mut seen = BTreeSet::new();
     for (of, formula) in &asked {
         if seen.insert(&formula.text) {
-            texts[*of as usize].push(formula.text.clone());
+            texts.entry(*of).or_default().push(formula.text.clone());
         }
     }
-    let [root, rules, folders, project] = texts;
+    let [root, rules] =
+        [FormulaOf::Root, FormulaOf::Rules].map(|of| texts.remove(&of).unwrap_or_default());
     let ask = |on_project, texts| results(&state.formulas, &org, on_project, texts, &of, by);
     let (mut said, of_rules) = tokio::join!(ask(false, root), ask(false, rules));
     said.extend(of_rules);
@@ -251,8 +252,8 @@ async fn answer(
         }
     };
     put(&said, facts);
-    let folders = folders.chunks(MAX_CONDITIONS);
-    for some in folders.chain(project.chunks(MAX_CONDITIONS)) {
+    // Those of each folder, from the top, and of the project: a request has those of one place alone.
+    for some in texts.values().flat_map(|of| of.chunks(MAX_CONDITIONS)) {
         if !Decision::of(evaluator, facts, question).is_open() {
             break;
         }

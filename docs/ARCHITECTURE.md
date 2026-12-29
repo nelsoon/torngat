@@ -160,7 +160,7 @@ When its answer is lost, the project may be gone, so nothing is put back: the de
 again under the name has another uid, so another key.
 
 **Folders** (`crates/apiserver/src/tenancy/folders.rs`, #559) are made, read, listed, changed and deleted; none is moved
-and no role is given on one through the API yet. Where a folder is, the tree says; the `parent` in
+yet. Where a folder is, the tree says; the `parent` in
 its own record is for people, and who writes one writes the other. A create writes the record, the state key and the
 tree in one transaction, on the state of the folder it is made in and on the tree as it was read, so that of two at once
 the second reads the tree again, ten times at most, then answers `409`. The tree refuses more than 256 folders and a
@@ -1091,8 +1091,8 @@ Only the API writes a type's record; the controller's passes read it, whether it
   operator recovered it (`:recoverEmergencyAccount`, `crates/apiserver/src/platform/emergency_codes.rs`): the operators' API names nobody
   in an organization, and its caller may write no provider and no role binding there (`PLATFORM_WRITES`).
 
-  `GET .../policy` answers all that counts on an organization or a project in one list: its own role bindings
-  and, for who may list those of the organization, the organization's, each with the node it is on.
+  `GET .../policy` answers all that counts on an organization, a folder or a project in one list: its own role
+  bindings and, for who may list them there, those of each node above it, each with the node it is on.
   Otherwise `inherited_hidden` is `true`. Its etag is of the node's state key, so it changes with the node's
   own role bindings and not with those above.
 
@@ -1164,8 +1164,8 @@ Only the API writes a type's record; the controller's passes read it, whether it
   3. The tags of the node are put under the names that these formulas have for them, found by the uids in their records.
   4. Those of the organization's role bindings and those of its deny rules are asked at the same time, in a request
      each. Then the evaluator is asked again; only while it is still open are those of the role bindings on the
-     folders above the project asked, and then those on the project, 96 in a request, one request after the
-     other.
+     folders asked, from the top one down, and those on the project last: each folder and the project in a request of
+     its own, one after the other, and none once it is decided.
   5. What the program says goes into `Facts::answers`, and the evaluator decides with it. A formula without an answer
      is not there.
 
@@ -1334,8 +1334,8 @@ Only the API writes a type's record; the controller's passes read it, whether it
   refuse with `503` too. The folders go into the chain between the organization and the project, so their state keys
   are conditions of the request's write; the tree is none, as a move puts the state key of what it moves again. The
   second read has places of its own, 16 in one program, asked for while the first's is held. The administrator's key
-  and the emergency account need no role binding: one read, without the tree. The policy of a project reads the
-  folders for them, and is refused with `503` where it cannot.
+  and the emergency account need no role binding: one read, without the tree. The policy of a project or a folder reads
+  the folders above it for them, and is refused with `503` where it cannot.
   The handler gets an `Authorized`: the caller, and the nodes of the path with their state and the
   revision (or absence) of each state key. A create takes the project it writes in from there
   (`within`) and so reads it once, a list its scope (`there`: `404` when the project is not there),
