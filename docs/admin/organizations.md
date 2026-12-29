@@ -123,8 +123,7 @@ You make a code, and somebody of the organization uses it, once, to make their p
 
 It gets its passkeys on the pages of the [web interface](install.md#browsers), and does its work with the command-line client
 ([`torngat login --emergency`](../user/sign-in.md#the-emergency-account)), for an hour at a time. In Chrome its session can be tied to
-the browser that signed in ([Browsers](install.md#browsers)). Make it with each new organization, before anything
-else, as it can be made for an empty one alone.
+the browser that signed in ([Browsers](install.md#browsers)).
 
 **Before the first code, be sure of the name in [`SIGN_IN`](install.md#browsers), and open that address in a browser.** Every passkey is bound to it for ever: under
 another name none signs in, and each organization needs a recovery.

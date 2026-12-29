@@ -139,9 +139,10 @@ as_emergency provider web-secret set acme/corp --secret-file "$tmp/provider/secr
 sleep 2 # The customers' program keeps the list of providers for a second.
 WITH_SECRET=1 browse real/sso.spec.ts
 # The session of a person in Chrome, which binds it to a key, and of the same person at another organization that
-# lets the people of theirs in (docs/user/other-organizations.md).
+# lets the people of theirs in (docs/user/other-organizations.md). That one has no account of its own here, so the
+# administrator's key does what is its own.
 "$torngat" org create partner >/dev/null
-"$torngat" outside set acme/partner --lets-out >/dev/null
+as_emergency outside set acme/partner --lets-out >/dev/null
 "$torngat" outside set partner/acme --lets-in >/dev/null
 (cd web && corepack pnpm exec playwright test --config real/chrome/playwright.config.ts)
 # Its work in the organization, on the customers' API: what the lab's scripts do in `system`.
@@ -150,11 +151,7 @@ as_emergency instance create vm --project acme/web --vcpus 1 --memory-mib 128 >/
 as_emergency instance get vm --project acme/web >"$tmp/vm"
 grep -q '"name": "vm"' "$tmp/vm" || { cat "$tmp/vm" >&2; echo "sign-in-check: the session makes no instance" >&2; exit 1; }
 # A service account goes to another organization with its key (docs/user/service-accounts.md, "Use it in your program").
-# Nobody signs in at that one here, so the administrator's key does what is its own.
-"$torngat" org create partner >/dev/null
 "$torngat" project create partner/web >/dev/null
-as_emergency outside set acme/partner --lets-out >/dev/null
-"$torngat" outside set partner/acme --lets-in >/dev/null
 as_emergency service-account create acme/agent >/dev/null
 as_emergency service-account key create acme/agent ci --out "$tmp/agent.pem" >/dev/null
 reference=$(as_emergency service-account outside allow acme/agent partner | grep -oE '\b[0-9a-f]{32}\b' | head -1)
