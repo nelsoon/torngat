@@ -178,6 +178,13 @@ pub enum ApiError {
          administrator deletes them all and makes them again"
     )]
     CustomLimitsUnreadable(torngat_api::Name),
+    /// The record of this project cannot be read, so it may be in the folder that was to be deleted:
+    /// `503` without `Retry-After`, as it stays so until the record is repaired.
+    #[error(
+        "the record of {0} cannot be read, and it may be in this folder: the folder is not deleted. \
+         Tell the operator of the platform"
+    )]
+    ProjectUnreadable(String),
     /// The program that checks customers' formulas gave no answer: it does not run now, or was busy
     /// all along ([`crate::formulas`]). Nothing was done: `503` with `Retry-After`.
     #[error("a formula cannot be checked now, so nothing was made or changed: retry")]
@@ -503,6 +510,7 @@ kinds! {
     ConstraintFailed: BAD_REQUEST ConstraintFailed false,
     LimitsUnreadable: SERVICE_UNAVAILABLE Unavailable false,
     CustomLimitsUnreadable: SERVICE_UNAVAILABLE Unavailable false,
+    ProjectUnreadable: SERVICE_UNAVAILABLE Unavailable false,
     FormulasUnanswered: SERVICE_UNAVAILABLE Unavailable true,
     ProviderUnread: SERVICE_UNAVAILABLE Unavailable true,
     Unavailable: SERVICE_UNAVAILABLE Unavailable false,
@@ -985,6 +993,10 @@ mod tests {
                 r#"{"error":{"code":503,"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","domain":"api.torngat","metadata":{},"reason":"CUSTOM_LIMITS_UNREADABLE"}],"message":"the custom limits of orgs/acme cannot be read, so nothing was made or changed: its administrator deletes them all and makes them again","status":"UNAVAILABLE"}}"#,
             ),
             (
+                ApiError::ProjectUnreadable(s("orgs/acme/projects/web")),
+                r#"{"error":{"code":503,"message":"the record of orgs/acme/projects/web cannot be read, and it may be in this folder: the folder is not deleted. Tell the operator of the platform","status":"UNAVAILABLE"}}"#,
+            ),
+            (
                 ApiError::FormulasUnanswered,
                 r#"{"error":{"code":503,"message":"a formula cannot be checked now, so nothing was made or changed: retry","status":"UNAVAILABLE"}}"#,
             ),
@@ -1282,7 +1294,7 @@ mod tests {
                 "NotCleared",
             ]
         );
-        assert_eq!(ApiError::kinds().len(), 66);
+        assert_eq!(ApiError::kinds().len(), 67);
     }
 
     /// What an open console waits for: a store that does not answer, in each form that a check of a

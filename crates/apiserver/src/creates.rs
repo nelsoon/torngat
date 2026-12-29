@@ -357,6 +357,28 @@ pub(crate) mod tests {
         assert!(writes.len() + 2 <= MAX_OPERATIONS);
     }
 
+    /// The largest create of a folder (#559), a guest's in the third of a chain: the state keys of the
+    /// organization and of the three, what the caller was checked against, a guest's two, and its own:
+    /// that no record and no state is there, and the tree as it was read.
+    #[test]
+    fn the_largest_create_of_a_folder_known_answer() {
+        use torngat_api::iam::Node;
+        use torngat_api::tenancy::MAX_FOLDER_DEPTH;
+        let folder = torngat_api::view::samples::folder();
+        let Scope::Organization { org } = &folder.metadata.scope else {
+            panic!("a folder is in an organization");
+        };
+        let of = Node::Folder {
+            org: org.clone(),
+            folder: folder.metadata.name.clone(),
+        };
+        let (own, writes) = crate::tenancy::write_of_new(&of, &folder).unwrap();
+        let of_the_tree = 1;
+        let proof = 1 + (MAX_FOLDER_DEPTH - 1) + 1 + 2;
+        assert_eq!(own.len() + of_the_tree + proof, 10);
+        assert_eq!(writes.len() + of_the_tree, 3);
+    }
+
     /// The record `bytes`, checked to be written as it was read, byte for byte.
     fn read_and_written<T: DeserializeOwned + Serialize>(bytes: &str) -> T {
         let record = Record::<T>::decode(bytes.as_bytes()).unwrap().unwrap();

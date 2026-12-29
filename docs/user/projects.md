@@ -6,7 +6,7 @@ tests.
 
 ## What does not work yet
 
-- **There are no folders** to group projects in. A project with a `parent` is refused.
+- **No project can be put in a [folder](folders.md) yet.** A project with a `parent` is refused.
 
 ## Name, display name, uid
 

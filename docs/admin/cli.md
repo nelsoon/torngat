@@ -520,6 +520,12 @@ torngat org constraints show acme
 torngat org constraints set acme [--max-vcpus N] [--max-memory-mib N] [--max-volume-gib N]
                                  [--project-images any|uploads_only|none] [--external-networks true|false] [--replace]
 
+torngat folder create acme/team [--parent eng] [--display-name TEXT] [--description TEXT]
+torngat folder list --org acme [--parent eng]
+torngat folder show acme/team
+torngat folder update acme/team --description "the team's own"
+torngat folder delete acme/team [--uid UID]
+
 torngat project create acme/web [--display-name TEXT] [--description TEXT]
 torngat project list --org acme
 torngat project show acme/web
@@ -527,12 +533,14 @@ torngat project update acme/web --description "public site"
 torngat project delete acme/web [--uid UID]
 ```
 
-- A project is written `ORG/PROJECT`. These commands do not use `--project`.
+- A project is written `ORG/PROJECT`, a folder `ORG/FOLDER`. These commands do not use `--project`.
+- `--parent` is the name of a folder of the same organization. `folder list` without it shows every folder with the one it
+  is in: see [folders](../user/folders.md).
 - `torngat service-account` works on the service accounts of an organization and their keys: see
   [service accounts](../user/service-accounts.md).
 - `torngat outside` works on what an organization says of others: see
   [people of other organizations](../user/other-organizations.md).
-- A delete is refused while something is in the object. Without `--uid`, a project's delete is of the project that has the
+- A delete is refused while something is in the object. Without `--uid`, the delete of a project or a folder is of the one that has the
   name now; give it in a script that may send the delete again.
 - `org delete` asks you to type the organization's name before it sends anything, because that name can never be used
   again. `--confirm <name>` gives the same name; without a terminal it is needed. With another name nothing is sent.

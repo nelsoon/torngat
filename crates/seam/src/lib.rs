@@ -240,17 +240,19 @@ pub enum Mode {
 }
 
 /// A list of key prefixes, by whole segments (`platform/nodes` holds `platform/nodes/n1`, not
-/// `platform/nodesx`): a key is on it when it lies under one of `allowed` and under none of `but`.
+/// `platform/nodesx`): a key is on it when it lies under one of `allowed` and under none of `but`. In
+/// a prefix of `allowed`, `*` is any one segment; the operators' lists alone have one.
 #[derive(Debug)]
 pub struct List {
     pub allowed: &'static [&'static str],
     pub but: &'static [&'static str],
 }
 
-/// Whether `path` is `rule` or lies under it, by whole segments.
+/// Whether `path` is `rule` or lies under it, by whole segments; `*` in `rule` is any one segment.
 fn under(path: &str, rule: &str) -> bool {
     let mut path = path.split('/');
-    rule.split('/').all(|r| path.next() == Some(r))
+    rule.split('/')
+        .all(|r| path.next().is_some_and(|p| r == "*" || r == p))
 }
 
 /// The call of [`Seam::renew_certificate`].
@@ -563,8 +565,9 @@ pub const PLATFORM_WRITES: List = List {
         "tenancy/requests",
         "tenancy/state/organizations",
         // A project's, only to put it again as it is, beside a freeze of it (#552): the list says where,
-        // [`organization_state`] that nothing else is taken.
-        "tenancy/state/orgs",
+        // [`organization_state`] that nothing else is taken. Not a folder's.
+        "tenancy/state/orgs/*/projects",
+        "tenancy/state/orgs/system",
     ],
     but: SERVING_WRITES.but,
 };

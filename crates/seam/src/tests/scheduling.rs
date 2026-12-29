@@ -101,9 +101,9 @@ impl Form {
     }
 }
 
-/// One key under each prefix of `list`.
+/// One key under each prefix of `list`; for `*`, a segment.
 pub(super) fn under(list: &[&str]) -> Vec<Key> {
-    let one = |p: &&str| key(&format!("{p}/x"));
+    let one = |p: &&str| key(&format!("{}/x", p.replace('*', "any")));
     list.iter().map(one).collect()
 }
 

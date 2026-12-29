@@ -35,21 +35,54 @@ const OF_NOTHING_READ: [&str; 10] = [
 ];
 
 /// The state keys of which a write of `key` is to put one again, that of its own node first, if a decision
-/// about a user can rest on what is there. A key that is not known here is taken for one of these.
+/// about a user can rest on what is there. A key that is not known here is taken for one of these. The
+/// tree of an organization's folders is not asked for here ([`placed_anew`]).
 fn moves_with(key: &str) -> Vec<Key> {
     let parts: Vec<_> = key.split('/').collect();
-    let (org, of_project) = match parts[..] {
+    let (org, own) = match parts[..] {
         ["iam", "orgs", _, family, ..] if NOT_BY_STATE.contains(&family) => return Vec::new(),
-        ["iam" | "holds" | "tenancy", "orgs", org, "projects", of, ..] => (name(org), Some(of)),
+        // A folder's texts and its parent for people: a decision reads its state and the tree.
+        ["tenancy", "orgs", _, "folders", _] => return Vec::new(),
+        ["iam" | "holds" | "tenancy", "orgs", org, kind, of, ..] => {
+            let (org, of) = (name(org), || name(of));
+            let own = match kind {
+                "projects" => Some(Node::Project {
+                    org: org.clone(),
+                    project: of(),
+                }),
+                "folders" => Some(Node::Folder {
+                    org: org.clone(),
+                    folder: of(),
+                }),
+                _ => None,
+            };
+            (org, own)
+        }
         ["iam" | "holds" | "tenancy", "orgs", org, ..] => (name(org), None),
         _ => return Vec::new(),
     };
-    let project = of_project.map(|project| Scope::Project {
-        org: org.clone(),
-        project: name(project),
-    });
-    let on = project.into_iter().chain([Scope::Organization { org }]);
-    on.map(|on| state_key(&on).unwrap()).collect()
+    let on = own.into_iter().chain([Node::Organization { org }]);
+    on.map(|on| state_key(on).unwrap()).collect()
+}
+
+/// The folders of `acme` that are not in `new` where they are in `old`, or not there as the same one.
+fn placed_anew(old: &FolderTree, new: &FolderTree) -> Vec<Name> {
+    let place = |tree: &FolderTree, folder: &Name| {
+        let chain = tree.down_to(folder)?;
+        let parent = chain.iter().rev().nth(1).map(|(name, _)| (*name).clone());
+        Some((chain.last()?.1, parent))
+    };
+    let mut anew = BTreeSet::new();
+    for tree in [old, new] {
+        let mut all: Vec<_> = tree.children(None).collect();
+        while let Some(folder) = all.pop() {
+            all.extend(tree.children(Some(folder)));
+            if place(old, folder) != place(new, folder) {
+                anew.insert(folder.clone());
+            }
+        }
+    }
+    anew.into_iter().collect()
 }
 
 struct Writers {
@@ -65,6 +98,8 @@ struct Writers {
     called: Vec<(String, String)>,
     /// Each key that a decision reads and one of the calls wrote.
     written: BTreeSet<String>,
+    /// The folders of `acme`, as the last write left them.
+    tree: FolderTree,
 }
 
 impl Writers {
@@ -82,6 +117,7 @@ impl Writers {
             app,
             ann,
             bob,
+            tree: FolderTree::default(),
             e,
         }
     }
@@ -109,6 +145,21 @@ impl Writers {
             groups += 1;
             let group = group.unwrap();
             for of in &group {
+                if of.key.as_str() == TREE {
+                    // Every folder that has another place now, with its own state key.
+                    let new = of.value.as_ref().map(|v| FolderTree::decode(v).unwrap());
+                    let new = new.unwrap_or_default();
+                    let anew = placed_anew(&self.tree, &new);
+                    assert!(!anew.is_empty(), "{method} {uri}: the tree as it was");
+                    for placed in anew {
+                        let state = state_key(folder(placed.as_str())).unwrap();
+                        let moves = group.iter().any(|with| with.key == state);
+                        assert!(moves, "{method} {uri}: {placed} alone in the tree");
+                    }
+                    self.written.insert(TREE.to_owned());
+                    self.tree = new;
+                    continue;
+                }
                 let states = moves_with(of.key.as_str());
                 let Some(own) = states.first() else {
                     continue;
@@ -232,6 +283,23 @@ impl Writers {
         self.delete(&format!("{keys}/env")).await;
     }
 
+    /// Two folders, one in the other, and a role binding on that one for its delete to clear.
+    async fn of_folders(&mut self) {
+        let folders = &format!("{ACME}/folders");
+        let new = format!("{folders}?folder_id=eng");
+        self.post(&new, json!({"spec": {}})).await;
+        let new = format!("{folders}?folder_id=team&parent=eng");
+        self.post(&new, json!({"spec": {}})).await;
+        let texts = json!({"spec": {"display_name": "Team", "parent": "eng"}});
+        self.done("PATCH", &format!("{folders}/team"), texts).await;
+        self.e.grant_in("team", "viewer", "vera", None).await;
+        for folder in ["team", "eng"] {
+            let state = self.e.value(&state_at(folder)).await.unwrap();
+            let uid = StateKey::decode(TenancyKind::Folder, &state).unwrap().uid;
+            self.delete(&format!("{folders}/{folder}?uid={uid}")).await;
+        }
+    }
+
     /// The service accounts, and what two organizations say of each other's.
     async fn of_service_accounts(&mut self) {
         let accounts = format!("{ACME}/serviceAccounts");
@@ -331,6 +399,7 @@ impl Writers {
 async fn every_writer_of_what_a_decision_reads_moves_a_state_key() {
     let mut w = Writers::new().await;
     w.of_an_organization().await;
+    w.of_folders().await;
     w.of_service_accounts().await;
     w.of_the_operator().await;
 
@@ -352,6 +421,8 @@ async fn every_writer_of_what_a_decision_reads_moves_a_state_key() {
         "holds/orgs/acme",
         "holds/orgs/acme/projects/web",
         "tenancy/orgs/acme/projects/web",
+        TREE,
+        "iam/orgs/acme/folders/team/bindings/",
     ] {
         let found = w.written.iter().any(|key| key.starts_with(family));
         assert!(found, "{family}: {:?}", w.written);

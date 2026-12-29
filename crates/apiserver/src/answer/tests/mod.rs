@@ -25,7 +25,7 @@ use torngat_api::network::{Network, ProviderNetwork};
 use torngat_api::outside::AccountTrust;
 use torngat_api::storage::{Volume, VolumeType};
 use torngat_api::tag::TagValue;
-use torngat_api::tenancy::{Organization, Project, State, StateKey};
+use torngat_api::tenancy::{Folder, Organization, Project, State, StateKey};
 use torngat_api::view::samples::{self, MARKERS, paths};
 use torngat_api::{Name, Object, Operation};
 use torngat_iam::{
@@ -45,6 +45,7 @@ use crate::routes::{Access, Route, Verb, table};
 use crate::testing::FormulaProgram;
 use crate::{AppState, Consoles, Listener, testing};
 
+const FOLDER: &str = "/v1/orgs/{org}/folders/{folder}";
 const PROJECT: &str = "/v1/orgs/{org}/projects/{project}";
 const INSTANCE: &str = "/v1/orgs/{org}/projects/{project}/instances/{instance}";
 const PROVIDERS: &str = "/v1/orgs/{org}/identityProviders";
@@ -60,7 +61,8 @@ const GUEST: &[u8] = b"login: ";
 const PART: &str = "hello";
 const ACCOUNT_TRUST: &str = "/v1/orgs/{org}/serviceAccounts/{account}/trusts/{other}/{trusted}";
 /// In each parameter of a path: the names of the samples.
-const NAMES: [(&str, &str); 21] = [
+const NAMES: [(&str, &str); 22] = [
+    ("{folder}", "sites"),
     ("{other}", "partner"),
     ("{trusted}", "prog"),
     ("{limit}", "prod-size"),
@@ -118,6 +120,8 @@ const ERROR_SHOWN: [&str; 18] = [
 /// The objects there are when a request is sent.
 struct Stored {
     organization: Organization,
+    /// The one that the project is in, itself in another.
+    folder: Folder,
     project: Project,
     providers: Vec<IdentityProvider>,
     instances: Vec<Instance>,
@@ -231,6 +235,7 @@ impl Stored {
     fn whole() -> Self {
         Self {
             organization: samples::organization(),
+            folder: samples::folder(),
             project: samples::project(),
             providers: named(samples::identity_providers()),
             instances: named(samples::instances()),
@@ -269,6 +274,7 @@ impl Stored {
         }
         let mut s = Self::whole();
         s.organization.metadata.delete_time = None;
+        s.folder.metadata.delete_time = None;
         s.project.metadata.delete_time = None;
         Self {
             providers: first(s.providers),
@@ -369,6 +375,11 @@ impl Stored {
                 json_of(&self.organization),
                 self.organization.metadata.uid,
             ),
+            (
+                &["orgs", "acme", "folders", "sites"],
+                json_of(&self.folder),
+                self.folder.metadata.uid,
+            ),
             (&WEB[..], json_of(&self.project), self.project.metadata.uid),
         ] {
             let state = StateKey {
@@ -382,20 +393,22 @@ impl Stored {
                 state.encode().unwrap(),
             );
         }
-        // The folder that the project is in.
-        if let Some(folder) = &self.project.spec.parent {
-            let (org, uid) = (Name::new("acme").unwrap(), Uuid::from_u128(6));
-            let mut tree = FolderTree::default();
-            tree.add(folder.clone(), uid, None).unwrap();
-            let (keyspace, path) = folder_tree_path(&org);
-            put(keyspace, &path, tree.encode().unwrap().unwrap());
-            let state = StateKey {
-                uid,
-                state: State::Active,
-            };
-            let at = ["state", "orgs", "acme", "folders", folder.as_str()];
-            put("tenancy", &at, state.encode().unwrap());
-        }
+        // Where the folder is, and the state of the one above it.
+        let (org, uid) = (Name::new("acme").unwrap(), Uuid::from_u128(6));
+        let (folder, above) = (&self.folder.metadata, &self.folder.spec.parent);
+        let mut tree = FolderTree::default();
+        tree.add(above.clone().unwrap(), uid, None).unwrap();
+        let placed = tree.add(folder.name.clone(), folder.uid, above.clone());
+        placed.unwrap();
+        let (keyspace, path) = folder_tree_path(&org);
+        put(keyspace, &path, tree.encode().unwrap().unwrap());
+        let state = StateKey {
+            uid,
+            state: State::Active,
+        };
+        let above = above.as_ref().unwrap().as_str();
+        let at = ["state", "orgs", "acme", "folders", above];
+        put("tenancy", &at, state.encode().unwrap());
         if self.emergency {
             let (site, mut first) = (passkeys::site(), passkeys::Device::es256());
             let (at, uid) = (crate::handlers::now(), self.organization.metadata.uid);
@@ -1381,6 +1394,26 @@ fn row(route: &Route) -> Option<Row> {
             let shown = samples::ORGANIZATION_SHOWN;
             let new = ("organization_id", json!({}));
             alike(route.verb, single, shown, &[whole.organization], new)?
+        }
+        (Verb::Get | Verb::Post, "/v1/orgs/{org}/folders") | (Verb::Get | Verb::Patch, FOLDER) => {
+            let new = ("folder_id", json!({}));
+            alike(
+                route.verb,
+                single,
+                samples::FOLDER_SHOWN,
+                &[whole.folder],
+                new,
+            )?
+        }
+        (Verb::Delete, FOLDER) => {
+            let empty = || with(|s| s.project.spec.parent = None);
+            let uid = format!("uid={}", whole.folder.metadata.uid);
+            let other = format!("uid={}", Uuid::from_u128(9));
+            Row::new(&[&[""], samples::DELETED_SHOWN], ask(empty(), &uid, ""))
+                .refuses(400, ask(empty(), "", ""))
+                .refuses(400, ask(live(), &uid, ""))
+                .refuses(409, ask(empty(), &other, ""))
+                .refuses(409, ask(empty(), &format!("{uid}&{stale}"), ""))
         }
         (Verb::Get | Verb::Post, "/v1/orgs/{org}/projects")
         | (Verb::Get | Verb::Patch, PROJECT) => {

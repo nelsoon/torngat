@@ -119,7 +119,7 @@ from the attributes `serde` uses; those of the types read by code of our own, an
 read a value they do not know, are in `api/src/schema.rs`. See docs/TESTING.md.
 
 **Organizations and projects** (`crates/apiserver/src/tenancy.rs`, types in `api/src/tenancy.rs`; #555, being built: made,
-read, changed and deleted; no folder yet). Four names are reserved, refused by the function that writes an
+read, changed and deleted; the folders below). Four names are reserved, refused by the function that writes an
 organization; no code treats an organization by its name but the platform's own, `system` (#553, `tenancy/platform.rs`):
 made empty by `init`, by `restore` and by the serving program of a leader that finds none, never deleted, and with no
 identity provider of its own; one marked for deletion is made active again; a damaged one is logged and left, and fails
@@ -131,6 +131,8 @@ side the others and not this one (below, the sides). In the keyspace `tenancy`:
 |---|---|
 | `organizations/<org>`, `orgs/<org>/projects/<project>` | the object, its status left empty |
 | `state/organizations/<org>`, `state/orgs/<org>/projects/<project>` | its *state key*: the uid of the object that has the name, and whether it is being deleted or, an organization, gone |
+| `orgs/<org>/folders/<folder>`, `state/orgs/<org>/folders/<folder>` | the same two of a folder |
+| `orgs/<org>/tree` | the tree of the organization's folders: each one's uid and the folder it is in; no record when there is none |
 | `requests/organizations/<request id>` | what an organization's create with this id asked (name, spec, labels) and the uid it got; it goes with the organization |
 
 A create writes them in one transaction, on the condition that none is there; a change of an organization writes the object only, a change of a project also its state key, as it is,
@@ -155,6 +157,19 @@ transaction, on its own checks ([the three programs](#the-controllers-three-prog
 key of a volume of the project is not destroyed, the API puts the project back to active and answers with the reason.
 When its answer is lost, the project may be gone, so nothing is put back: the delete sent again finds out. A project made
 again under the name has another uid, so another key.
+
+**Folders** (`crates/apiserver/src/tenancy/folders.rs`, #559) are made, read, listed, changed and deleted; none is moved,
+no project is in one and no role is given on one through the API yet. Where a folder is, the tree says; the `parent` in
+its own record is for people, and who writes one writes the other. A create writes the record, the state key and the
+tree in one transaction, on the state of the folder it is made in and on the tree as it was read, so that of two at once
+the second reads the tree again, ten times at most, then answers `409`. The tree refuses more than 256 folders and a
+fifth one down. A change of a folder's texts writes its record alone, as no decision reads it. A delete has the steps of
+a project's: refused while a folder or a project is directly in it, then the mark, the same look again, and an *end* that
+takes the record, the state key and the place in the tree in one write; it has no key and no freeze of its own. The role
+bindings on it go after the end, in pages, however many there are, and a create of the name clears first what a cut
+delete left. With a tree that cannot be read none is made or deleted (`503`); the administrator's key still reads and
+changes one, and the answer then has no `ancestors`. A list with `parent` reads on until its page is full, so its token
+is the name of a folder that the page shows.
 
 **A record is what its key says** (`crates/seam/src/record.rs`; #571). The keys of instances, volumes, images and
 networks are built, and read back, in one place, and the controller and the seam's operations decode such a record only
@@ -1247,8 +1262,10 @@ Only the API writes a type's record; the controller's passes read it, whether it
   **What is asked on** (`On` in `crates/apiserver/src/auth.rs`), and each node of the path that a decision reads, is a
   `Node`: the platform, an organization, a folder or a project. A resource is in a `Scope`, which a folder is not: what
   serves a resource takes its scope from the node (`Resolved::scope`, `Authorized::scope_there`), and so do what
-  reads a freeze and the delete of an organization or a project. No route is on a folder yet, and the delete
-  refuses one.
+  reads a freeze and the delete of an organization or a project. A route is about what its path names, with one exception: where
+  its query takes a `parent` (`Route::takes_a_parent`: the create and the list of folders), the permission is asked on
+  the folder that this names, so the gate reads that one parameter, strictly, before the decision
+  (`the_routes_that_take_a_parent_known_answer`).
 
   **What a decision reads** (`crates/apiserver/src/load.rs`) is one `Store.ReadSet` for the request,
   and nothing of it is kept for another: for the administrator's key the state keys of the
@@ -1265,7 +1282,7 @@ Only the API writes a type's record; the controller's passes read it, whether it
 
   **The folders above** (`crates/apiserver/src/load/folders.rs`, #559) are in one record for each organization that
   has any, its tree (`tenancy/orgs/<org>/tree`; `FolderTree` in `crates/iam/src/tree.rs`, format version 1): each
-  folder's parent and uid, at most 256 folders, four deep. No route makes a folder yet. The set of a user who asks
+  folder's parent and uid, at most 256 folders, four deep. The set of a user who asks
   about a project or a folder has the tree in it. It is looked at only when the project's record names a folder, or a
   folder is asked about: then a **second** `Store.ReadSet` has the states and the role bindings of the folders above,
   and again the state keys, the tree and the caller's records of the first. Both are one view when each of these is at

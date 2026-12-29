@@ -134,10 +134,19 @@ fn the_customers_caller_writes_nothing_in_the_platform_organization() {
             "holds/orgs/acme/x/y",
             "tenancy/organizations/acme",
             "tenancy/state/organizations/acme",
-            "tenancy/state/orgs/acme",
-            "tenancy/state/orgs/acme/x/y",
         ]
     );
+    // Of the state keys in it, its projects' alone, never a folder's (#559): the operators freeze no
+    // folder.
+    for (k, held) in [
+        ("tenancy/state/orgs/acme/projects/web", true),
+        ("tenancy/state/orgs/acme/folders/eng", false),
+        ("tenancy/state/orgs/acme/projectsx/web", false),
+        ("tenancy/state/orgs/system/folders/eng", true),
+    ] {
+        assert_eq!(platform.writes().holds_key(k), held, "{k}");
+        assert!(!platform.deletes_only().holds_key(k), "{k}");
+    }
     assert_eq!(
         of_acme(platform.deletes_only()),
         [
@@ -184,7 +193,8 @@ fn the_operators_caller_names_nobody_in_an_organization() {
     ] {
         assert!(!writes.holds_key(k), "{k}");
     }
-    // A segment is a name as it is: none stands for any other.
+    // A segment is a name as it is, and none stands for any other, but for the organization of these.
+    let mut with_star = Vec::new();
     for caller in [
         Caller::Serving,
         Caller::Scheduling,
@@ -192,9 +202,23 @@ fn the_operators_caller_names_nobody_in_an_organization() {
         Caller::Platform,
     ] {
         for list in [caller.reads(), caller.writes(), caller.deletes_only()] {
-            let mut all = list.allowed.iter().chain(list.but);
-            assert!(all.all(|p| !p.contains('*')), "{list:?}");
+            let all = list.allowed.iter().chain(list.but);
+            with_star.extend(all.filter(|p| p.contains('*')).map(|p| (caller, *p)));
         }
+    }
+    assert_eq!(
+        with_star,
+        [(Caller::Platform, "tenancy/state/orgs/*/projects")]
+    );
+    // One segment, neither none nor two.
+    for (k, held) in [
+        ("tenancy/state/orgs/acme/projects/web", true),
+        ("tenancy/state/orgs/acme/folders/eng", false),
+        ("tenancy/state/orgs/acme/projectsx/web", false),
+        ("tenancy/state/orgs/projects/web", false),
+        ("tenancy/state/orgs/acme/x/projects/web", false),
+    ] {
+        assert_eq!(writes.holds_key(k), held, "{k}");
     }
 }
 
@@ -623,9 +647,11 @@ async fn a_side_of_the_api_reads_and_writes_only_its_lists() {
         ),
         (
             Caller::Platform,
-            "tenancy/state/orgs/",
+            // Of any organization but `system`, whose own the operators' caller writes whole.
+            "tenancy/state/orgs/any/projects/",
             &["platform/raft/peerkeys/1", "platform/synchistory/n1"],
             &[
+                "tenancy/state/orgs/acme/folders/eng",
                 "compute/orgs/acme/x",
                 "storage/orgs/acme/x",
                 "iam/platform/bindings/b1",

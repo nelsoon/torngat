@@ -1,0 +1,61 @@
+# Folders
+
+A **folder** groups what belongs together in your organization: a department, a product, a team. A folder can be in another
+one, up to four deep, and an organization has at most 256.
+
+## What does not work yet
+
+- No [project](projects.md) can be put in a folder.
+- No role can be given on a folder.
+- A folder cannot be moved: delete it while it is empty, and create it where it should be.
+
+## Use folders
+
+| Operation | Request |
+|---|---|
+| Create | `POST /v1/orgs/{org}/folders?folder_id={name}`, with `&parent={folder}` to create it in another |
+| List | `GET /v1/orgs/{org}/folders` for all, `?parent={folder}` for those directly in one |
+| Read | `GET /v1/orgs/{org}/folders/{name}` |
+| Change | `PATCH /v1/orgs/{org}/folders/{name}` with what changes |
+| Delete | `DELETE /v1/orgs/{org}/folders/{name}?uid={uid}` |
+
+With the command-line client:
+
+```sh
+torngat folder create acme/eng --display-name "Engineering"
+torngat folder create acme/team --parent eng
+torngat folder list --org acme
+torngat folder show acme/team
+torngat folder update acme/team --description "the team's own"
+torngat folder delete acme/team
+```
+
+- The **name** is unique in your organization, not only in the folder it is in, and never changes. The rules for it, and for
+  the display name, the description and the `uid`, are [those of a project](projects.md#name-display-name-uid).
+- `spec.parent` is the folder that it is in, or `null` directly under the organization. When you create one, `parent` in the
+  address decides; if `spec.parent` is in the body too, it must be the same.
+- `status.ancestors`, in the answer when you read one folder, lists the folders above it, the nearest first. If it is
+  missing, the platform could not read where the folders are: read the folder again, and tell the operator if it stays so.
+- `409 ABORTED` with "the folders of orgs/... kept changing" means that others made or deleted folders at the same moment: send
+  it again.
+- `400 FAILED_PRECONDITION` with "4 folders deep" means that the folder you named as `parent` can have none in it: create the new
+  one higher up.
+
+## Who may
+
+| Role on the organization | What it may do |
+|---|---|
+| `viewer`, `auditor` | list and read folders |
+| `editor` | also create and change them |
+| `admin` | also delete them |
+
+A [role of your own](access.md) has what you add to it: `tenancy.folders.list`, `tenancy.folders.get`,
+`tenancy.folders.create`, `tenancy.folders.update`, `tenancy.folders.delete`.
+
+## Delete a folder
+
+Delete what is in it first: while a folder is directly in it, the delete is refused with `400 FAILED_PRECONDITION`, which says
+what is left, and the folder stays as it was. Send its `uid`: `torngat folder delete` reads it for you, and prints it. If no
+answer comes, or `503` without the name of a project, or an answer with a `cleanup` text, send the same delete again; `404 NOT_FOUND` then means that it was
+done. A `503` that names a project says that the platform cannot read that project, which may be in the folder: tell the operator,
+as no folder of your organization can be deleted until it is repaired. The name is free again, and a folder made with it is another one, with another `uid`.

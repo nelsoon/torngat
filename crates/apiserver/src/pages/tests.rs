@@ -236,6 +236,7 @@ fn what_is_read_with_no_bound_of_bytes_is_no_page() {
         "tags.rs attached: list",
         "tenancy/delete.rs what_is_in: list",
         "tenancy/empty.rs refuse_in_use: list",
+        "tenancy/folders.rs read: list",
         // To delete.
         "allowed.rs end_most: list",
         "auth/exchange.rs clear: list",

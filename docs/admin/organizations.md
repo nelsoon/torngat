@@ -6,7 +6,10 @@ from a program such as a billing system.
 
 ## What does not work yet
 
-- **There are no folders** to group projects in. Every project is directly under its organization.
+- **No project can be put in a folder yet.** Every project is directly under its organization. Folders can be made, and one in
+  another: see [folders](../user/folders.md).
+- **A damaged record of an organization's folders cannot be repaired by a command.** Until it is, no folder of that organization
+  is made or deleted, and so an organization with folders cannot be deleted either: see [Troubleshooting](troubleshooting.md).
 - **There are no accounts for tenants here**, but for one [emergency account](#its-emergency-account) for each. Their people sign in with the
   organization's own [identity provider](identity-providers.md) and need a [role](cli.md#roles-and-access). [How the first
   of them gets both](#its-first-administrator).
@@ -194,7 +197,7 @@ torngat org emergency-status acme
 - Tell them the address too, by another way: the one in `SIGN_IN` with the organization's name, such as `https://signin.example.com/#acme`. There
   they choose "I have a code": [what they do](../user/sign-in.md#the-emergency-account).
 - The organization must be **empty** and not frozen when the code is made and when it is used: without an identity provider, a role
-  given on it, a project, a service account, or an agreement with [another organization](../user/other-organizations.md), damaged
+  given on it, a folder, a project, a service account, or an agreement with [another organization](../user/other-organizations.md), damaged
   ones too. So have it used before you make anything else there. For an organization that is in use and has no emergency account, or
   lost it, an administrator's key makes a code with `--recover` ([below](#when-every-passkey-is-lost)).
 - The second shows whether the account opens, and nothing else of the organization:

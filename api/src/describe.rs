@@ -136,6 +136,8 @@ pub const PARAMETERS: &[(&str, &str)] = &[
         "fingerprint",
         "The fingerprint that the key must have: another key of the same name stays.",
     ),
+    ("folder", "The folder's name."),
+    ("folder_id", "The name of the new folder."),
     ("host_network_id", "The name of the new host network."),
     ("id", "The id."),
     (
@@ -179,6 +181,12 @@ pub const PARAMETERS: &[(&str, &str)] = &[
     (
         "page_token",
         "The `next_page_token` of the page before; absent for the first page.",
+    ),
+    (
+        "parent",
+        "The folder that the new object is made in, or whose own objects are listed: only what is \
+         directly in it. The permission is asked on that folder. If absent, a new object is directly \
+         under the organization, and a list has all of the organization's.",
     ),
     ("part", "The part's number."),
     (

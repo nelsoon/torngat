@@ -85,7 +85,7 @@ use settings::{
 };
 use storage::{PoolCmd, TypeCmd, VolumeCmd, pool_body, type_body, volume_body};
 use tag::TagCmd;
-use tenancy::{OrgCmd, ProjectCmd};
+use tenancy::{FolderCmd, OrgCmd, ProjectCmd};
 
 #[derive(Parser)]
 #[command(
@@ -188,6 +188,9 @@ enum Command {
     /// Organizations
     #[command(subcommand)]
     Org(OrgCmd),
+    /// Folders of an organization, in which other folders are
+    #[command(subcommand)]
+    Folder(FolderCmd),
     /// Projects of an organization
     #[command(subcommand)]
     Project(ProjectCmd),
@@ -499,6 +502,7 @@ async fn run_plain(cli: &Cli, body: Option<zeroize::Zeroizing<Vec<u8>>>) -> Resu
     let project = cli.project.as_deref();
     match &cli.command {
         Command::Org(cmd) => tenancy::org(c, cli, cmd).await,
+        Command::Folder(cmd) => tenancy::folder(c, cli, cmd).await,
         Command::Project(cmd) => tenancy::project(c, cli, cmd).await,
         Command::Freeze(cmd) => freeze::freeze(c, cli, cmd).await,
         Command::Quota(cmd) => quota::quota(c, cli, cmd).await,

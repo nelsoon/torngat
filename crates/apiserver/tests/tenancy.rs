@@ -362,7 +362,7 @@ async fn a_list_shows_each_uid() {
 }
 
 /// What a create and a change refuse: a name that is none or is reserved, a text over its bound,
-/// a field they do not know, a missing spec, and a `parent`, as there are no folders.
+/// a field they do not know, a missing spec, and a `parent`, as no project is in a folder yet.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn what_an_organization_and_a_project_refuse() {
     let e = Env::new().await;
@@ -413,7 +413,7 @@ async fn what_an_organization_and_a_project_refuse() {
         "POST",
         &new_project,
         parent(),
-        "parent: there are no folders",
+        "parent: this version makes no project in a folder yet",
     )
     .await;
     refused("PATCH", WEB, parent(), ":move").await;

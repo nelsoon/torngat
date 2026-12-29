@@ -266,6 +266,9 @@ pub struct Needs {
     pub past_a_freeze: &'static [&'static str],
 }
 
+/// The parameter of a query that names the folder a route is about ([`Route::takes_a_parent`]).
+pub(crate) const PARENT: &str = "parent";
+
 /// Where a route's scope is in its path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScopeFrom {
@@ -302,11 +305,11 @@ impl Access {
     pub(crate) fn credential(&self) -> Credential {
         match self {
             Self::Needs(Needs {
-                scope: ScopeFrom::Organization | ScopeFrom::Project,
+                scope: ScopeFrom::Organization | ScopeFrom::Folder | ScopeFrom::Project,
                 ..
             })
             | Self::SignedIn {
-                scope: Some(ScopeFrom::Organization | ScopeFrom::Project),
+                scope: Some(ScopeFrom::Organization | ScopeFrom::Folder | ScopeFrom::Project),
             }
             | Self::Named(Named {
                 scope: ScopeFrom::Organization | ScopeFrom::Project,
@@ -336,6 +339,10 @@ impl Access {
 
     const fn organization(permission: Permission) -> Self {
         Self::needs(ScopeFrom::Organization, permission)
+    }
+
+    const fn folder(permission: Permission) -> Self {
+        Self::needs(ScopeFrom::Folder, permission)
     }
 
     const fn project(permission: Permission) -> Self {
@@ -482,9 +489,20 @@ impl Route {
         sides_of(self.path)
     }
 
-    /// Who may call it: an organization's and a project's routes take a person's session too, every
-    /// other the administrator's key only (the predefined roles', whose paths
-    /// name no organization, and for now a folder's). The gate asks it of every person.
+    /// Whether the folder that its query names in [`PARENT`] is what it is about, and not the
+    /// organization of its path: it lists what is in that folder, or makes something there. The gate asks
+    /// its permission on that folder (`the_routes_that_take_a_parent_known_answer`).
+    pub(crate) fn takes_a_parent(&self) -> bool {
+        let on = match self.access {
+            Access::Needs(needs) => Some(needs.scope),
+            _ => None,
+        };
+        on == Some(ScopeFrom::Organization) && self.query.contains(&PARENT)
+    }
+
+    /// Who may call it: an organization's, a folder's and a project's routes take a person's session
+    /// too, every other the administrator's key only (the predefined roles', whose paths
+    /// name no organization). The gate asks it of every person.
     pub fn credential(&self) -> Credential {
         self.access.credential()
     }
@@ -953,8 +971,8 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
     use Group::*;
     use Verb::*;
     use torngat_iam::Permission::*;
-    let (platform, project) = (Access::platform, Access::project);
-    let organization = Access::organization;
+    let (platform, organization) = (Access::platform, Access::organization);
+    let (folder, project) = (Access::folder, Access::project);
     let signed_in = Access::SignedIn { scope: None };
     let signed_in_to_it = Access::SignedIn {
         scope: Some(ScopeFrom::Organization),
@@ -1047,6 +1065,8 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
     const OUTSIDE_ORGANIZATION: &str = "/v1/orgs/{org}/outsideOrganizations/{other}";
     const PROJECTS: &str = "/v1/orgs/{org}/projects";
     const PROJECT: &str = "/v1/orgs/{org}/projects/{project}";
+    const FOLDERS: &str = "/v1/orgs/{org}/folders";
+    const FOLDER: &str = "/v1/orgs/{org}/folders/{folder}";
     let r = Routes {
         router: Router::new(),
         table: Table::default(),
@@ -2575,6 +2595,41 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
     )
     .add(
         Get,
+        FOLDERS,
+        Reads,
+        organization(TenancyFoldersList),
+        tenancy::folders::list_folders,
+    )
+    .add(
+        Post,
+        FOLDERS,
+        Writes,
+        organization(TenancyFoldersCreate),
+        tenancy::folders::create_folder,
+    )
+    .add(
+        Get,
+        FOLDER,
+        Reads,
+        folder(TenancyFoldersGet),
+        tenancy::folders::get_folder,
+    )
+    .add(
+        Patch,
+        FOLDER,
+        Writes,
+        folder(TenancyFoldersUpdate),
+        tenancy::folders::update_folder,
+    )
+    .add(
+        Delete,
+        FOLDER,
+        Writes,
+        folder(TenancyFoldersDelete),
+        tenancy::folders::delete_folder,
+    )
+    .add(
+        Get,
         PROJECTS,
         Reads,
         organization(TenancyProjectsList),
@@ -2839,14 +2894,13 @@ mod tests {
         assert!(!lacks(Verb::Post, "/v1/orgs/{org}/projects", organization));
     }
 
-    /// A person's token is taken on the routes of an organization and of a project: a folder's take
-    /// the administrator's key alone until they are there.
+    /// A person's token is taken on the routes of an organization, of a folder and of a project.
     #[test]
     fn the_credential_of_each_scope_known_answer() {
         for (scope, want) in [
             (ScopeFrom::Platform, Credential::Administrator),
             (ScopeFrom::Organization, Credential::TenantOrAdministrator),
-            (ScopeFrom::Folder, Credential::Administrator),
+            (ScopeFrom::Folder, Credential::TenantOrAdministrator),
             (ScopeFrom::Project, Credential::TenantOrAdministrator),
         ] {
             let route = Route {
@@ -2861,6 +2915,21 @@ mod tests {
             };
             assert_eq!(route.credential(), want, "{scope:?}");
         }
+    }
+
+    /// The routes whose permission is asked on the folder that `?parent=` names and not on the
+    /// organization of the path. A route that takes a `parent` for anything else, or one more of these,
+    /// fails here until someone has looked at it.
+    #[test]
+    fn the_routes_that_take_a_parent_known_answer() {
+        let table = table();
+        let with = table.routes().iter().filter(|r| r.query.contains(&PARENT));
+        let with: Vec<_> = with.map(|r| (r.verb, r.path, r.takes_a_parent())).collect();
+        let folders = "/v1/orgs/{org}/folders";
+        assert_eq!(
+            with,
+            [(Verb::Get, folders, true), (Verb::Post, folders, true)]
+        );
     }
 
     /// N1 (#554): every route says what it asks of its caller. The routes that ask for no
@@ -2914,6 +2983,7 @@ mod tests {
             let want = if r.path.starts_with("/v1/platform/") {
                 Scope::Platform
             } else if r.path == "/v1/orgs/{org}"
+                || r.path == "/v1/orgs/{org}/folders"
                 || r.path == "/v1/orgs/{org}/projects"
                 || r.path == "/v1/orgs/{org}/freezes"
                 || r.path == "/v1/orgs/{org}/identityProviders"
@@ -2940,11 +3010,16 @@ mod tests {
                 // a rule on the project could otherwise be lifted by its own administrator.
                 || r.path.contains("/tagBindings") && r.verb != Verb::Get
             {
-                // The organization itself, the collection of its projects, the freezes in it, its
+                // The organization itself, the collections of its folders and its projects, the freezes in it, its
                 // identity providers, its limits, its emergency account, its own roles, its deny rules and tag keys, the role
                 // bindings on it, its service accounts, what it says of other organizations, the catalog
                 // as it is read in it.
                 Scope::Organization { org: "a-org" }
+            } else if r.path == "/v1/orgs/{org}/folders/{folder}" {
+                Scope::Folder {
+                    org: "a-org",
+                    folder: "a-folder",
+                }
             } else {
                 let below = r.path.strip_prefix("/v1/orgs/{org}/projects/{project}");
                 let in_it = below.is_some_and(|b| b.is_empty() || b.starts_with('/'));
@@ -3149,6 +3224,8 @@ mod tests {
 /v1/orgs/{org}/freezes
 /v1/orgs/{org}/identityProviders
 /v1/orgs/{org}/identityProviders/{provider}
+/v1/orgs/{org}/folders
+/v1/orgs/{org}/folders/{folder}
 /v1/orgs/{org}/projects
 /v1/orgs/{org}/projects/{project}
 /v1/orgs/{org}/projects/{project}/images
@@ -4158,6 +4235,11 @@ GET /v1/orgs/{org}/outsideOrganizations iam.outsideOrganizations.list
 GET /v1/orgs/{org}/outsideOrganizations/{other} iam.outsideOrganizations.get
 PUT /v1/orgs/{org}/outsideOrganizations/{other} iam.outsideOrganizations.set
 DELETE /v1/orgs/{org}/outsideOrganizations/{other} iam.outsideOrganizations.delete
+GET /v1/orgs/{org}/folders tenancy.folders.list
+POST /v1/orgs/{org}/folders tenancy.folders.create
+GET /v1/orgs/{org}/folders/{folder} tenancy.folders.get
+PATCH /v1/orgs/{org}/folders/{folder} tenancy.folders.update
+DELETE /v1/orgs/{org}/folders/{folder} tenancy.folders.delete
 GET /v1/orgs/{org}/projects tenancy.projects.list
 POST /v1/orgs/{org}/projects tenancy.projects.create
 GET /v1/orgs/{org}/projects/{project} tenancy.projects.get
@@ -4516,6 +4598,11 @@ GET /v1/orgs/{org}/outsideOrganizations: admin, auditor
 GET /v1/orgs/{org}/outsideOrganizations/{other}: admin, auditor
 PUT /v1/orgs/{org}/outsideOrganizations/{other}: admin
 DELETE /v1/orgs/{org}/outsideOrganizations/{other}: admin
+GET /v1/orgs/{org}/folders: viewer, editor, admin, auditor
+POST /v1/orgs/{org}/folders: editor, admin
+GET /v1/orgs/{org}/folders/{folder}: viewer, editor, admin, auditor
+PATCH /v1/orgs/{org}/folders/{folder}: editor, admin
+DELETE /v1/orgs/{org}/folders/{folder}: admin
 GET /v1/orgs/{org}/projects: viewer, editor, admin, auditor
 POST /v1/orgs/{org}/projects: editor, admin
 GET /v1/orgs/{org}/projects/{project}: viewer, editor, admin, auditor

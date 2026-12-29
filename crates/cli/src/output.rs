@@ -757,6 +757,16 @@ pub const ORGS: Columns = Columns {
 /// As the organizations': of one organization, so without its name.
 pub const ORG_PROJECTS: Columns = ORGS;
 
+/// The same, with the folder that each is directly in.
+pub const ORG_FOLDERS: Columns = Columns {
+    headers: &["NAME", "PARENT", "UID", "PHASE", "DISPLAY NAME"],
+    row: |v| {
+        let mut row = (ORG_PROJECTS.row)(v);
+        row.insert(1, field(v, "/spec/parent"));
+        row
+    },
+};
+
 /// What a freeze leaves to the customer.
 const STILL_ALLOWED: &str = "Its people can still read what is in it, and disable an identity \
     provider; every other change is refused.";

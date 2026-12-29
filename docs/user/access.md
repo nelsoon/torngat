@@ -25,10 +25,10 @@ They run the machines that your instances and disks are on: this is about the pl
 
 | Role | What it allows |
 |---|---|
-| `viewer` | read the projects and what is in them; no console, and no console output |
-| `editor` | all of that, and create projects; create, change and delete what is in them; use consoles |
-| `admin` | all that an editor can do, and change and delete projects, manage the identity providers and the [tag](tags.md) keys, attach tags and take them off, set the [limits](projects.md#limits-of-the-organization) of the organization, give and take back roles, and make and delete deny rules. An `admin` of one project alone can neither make tag keys nor attach tags |
-| `auditor` | read the projects' settings, the identity providers, who has which role, who may ask for one, the deny rules, and the organization's emergency account; not what is in the projects |
+| `viewer` | read the projects and what is in them, and the [folders](folders.md); no console, and no console output |
+| `editor` | all of that, and create projects; create and change [folders](folders.md); create, change and delete what is in projects; use consoles |
+| `admin` | all that an editor can do, and change and delete projects, delete folders, manage the identity providers and the [tag](tags.md) keys, attach tags and take them off, set the [limits](projects.md#limits-of-the-organization) of the organization, give and take back roles, and make and delete deny rules. An `admin` of one project alone can neither make tag keys nor attach tags |
+| `auditor` | read the projects' settings, the folders, the identity providers, who has which role, who may ask for one, the deny rules, and the organization's emergency account; not what is in the projects |
 | `service-account-key-admin` | read the [service accounts](service-accounts.md), and make and delete their keys; nothing else |
 
 **Whoever has `service-account-key-admin` can act as any service account of the organization**, one that is `admin` too: they

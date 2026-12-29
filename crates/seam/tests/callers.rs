@@ -103,7 +103,8 @@ fn the_callers_lists_known_answer() {
         "tenancy/orgs/system",
         "tenancy/requests",
         "tenancy/state/organizations",
-        "tenancy/state/orgs",
+        "tenancy/state/orgs/*/projects",
+        "tenancy/state/orgs/system",
     ];
     let platform_deletes = [
         "iam/gone/orgs",

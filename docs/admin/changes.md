@@ -30,6 +30,17 @@ it again, under a new name. On a controller, [restore](backup.md) a backup.
 Keep the signing keys safe and backed up. Who has them can make an image that unlocks every
 node; without them no update can be made.
 
+## Folders
+
+- An organization can have folders, one in another, up to 256 and four deep: `torngat folder create`, `list`, `show`,
+  `update` and `delete`, and `/v1/orgs/{org}/folders` in the API ([how](../user/folders.md)). No project can be put in one
+  yet, no role is given on one, and a folder cannot be moved.
+- The permissions are new: `tenancy.folders.list` and `.get` in `viewer`, `editor`, `admin` and `auditor`, `.create` and
+  `.update` in `editor` and `admin`, `.delete` in `admin`. A role of an organization's own has them only when somebody
+  adds them.
+- An organization with a folder is not empty: it is not deleted, nor gets a first code of its emergency account, until its folders
+  are deleted.
+
 ## An administrator's key does nothing in a customer's organization (breaking)
 
 **Before you update, look that every organization has a way in of its own:**

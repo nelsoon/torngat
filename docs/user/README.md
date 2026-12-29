@@ -208,7 +208,7 @@ last, also when the exit code is 1 or 3; it is empty when nothing began.
 
 Instances, volumes, images and networks are in a project of your organization: `/v1/orgs/{org}/projects/{project}/...`.
 Make the project first: a create in a project that does not exist answers `404 NOT_FOUND`. See
-[Projects](projects.md) to create, list and change projects, and [Who may do what](access.md) to give people roles in them.
+[Projects](projects.md) to create, list and change projects, [Folders](folders.md) to group things in the organization, and [Who may do what](access.md) to give people roles in them.
 [Tags](tags.md) are keys and values that an organization attaches to itself and to its projects.
 [Service accounts](service-accounts.md) for programs: make one, give it a key, replace the key.
 [Other organizations](other-organizations.md): agree with one that its people may come into yours, and give them roles there.

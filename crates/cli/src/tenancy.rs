@@ -16,7 +16,7 @@ use crate::output;
 
 const ORGS_PATH: &str = "/v1/platform/organizations";
 
-/// The texts of an organization or a project.
+/// The texts of an organization, a folder or a project.
 #[derive(Args, Debug)]
 pub(crate) struct Texts {
     /// A name for people, at most 128 bytes: it may change, and need not be unique
@@ -326,6 +326,67 @@ pub(crate) enum ProjectCmd {
     },
 }
 
+/// `ORG/FOLDER`.
+#[derive(Debug, Clone)]
+pub(crate) struct FolderName {
+    org: Name,
+    folder: Name,
+}
+
+fn parse_folder(s: &str) -> Result<FolderName, &'static str> {
+    let (org, folder) = org_and_project(s).ok_or("ORG/FOLDER, with valid names")?;
+    Ok(FolderName { org, folder })
+}
+
+#[derive(Subcommand, Debug)]
+pub(crate) enum FolderCmd {
+    /// The folders of an organization, each with the one that it is in
+    List {
+        #[arg(long, value_parser = parse_name)]
+        org: Name,
+        /// Only the folders directly in this one
+        #[arg(long, value_name = "FOLDER", value_parser = parse_name)]
+        parent: Option<Name>,
+    },
+    /// Show a folder, with every folder above it
+    #[command(visible_alias = "show")]
+    Get {
+        /// ORG/FOLDER
+        #[arg(value_parser = parse_folder)]
+        name: FolderName,
+    },
+    /// Create a folder in an organization, or in another folder of it
+    Create {
+        /// ORG/FOLDER
+        #[arg(value_parser = parse_folder)]
+        name: FolderName,
+        /// The folder to create it in. Without it, the new one is directly under the organization
+        #[arg(long, value_name = "FOLDER", value_parser = parse_name)]
+        parent: Option<Name>,
+        #[command(flatten)]
+        texts: Texts,
+    },
+    /// Change the display name or the description
+    Update {
+        /// ORG/FOLDER
+        #[arg(value_parser = parse_folder)]
+        name: FolderName,
+        #[command(flatten)]
+        texts: Texts,
+    },
+    /// Delete a folder in which there is no folder and no project any more. Its name can be used again
+    Delete {
+        /// ORG/FOLDER
+        #[arg(value_parser = parse_folder)]
+        name: FolderName,
+        /// The folder's `metadata.uid`; without it, that of the folder of this name now, which is
+        /// printed. A script that may send the delete again gives it: another folder can have the
+        /// name by then
+        #[arg(long, value_parser = parse_uuid)]
+        uid: Option<String>,
+    },
+}
+
 async fn show(c: &Client, path: &str) -> Result<(), String> {
     print_json(&parse(&c.request("GET", path, None).await?)?);
     Ok(())
@@ -459,30 +520,73 @@ pub(crate) async fn project(c: &Client, cli: &Cli, cmd: &ProjectCmd) -> Result<(
         }
         ProjectCmd::Update { name, texts } => texts.update(c, &path(name)).await,
         ProjectCmd::Delete { name, uid } => {
-            let path = path(name);
-            let ProjectName { org, project } = name;
-            let again = format!("torngat project delete {org}/{project} --uid");
-            let uid = match uid {
-                Some(uid) => uid.clone(),
-                None => {
-                    // What it left may still be there: only a delete that names the uid goes on.
-                    let found = c.request("GET", &path, None).await.map_err(|e| match e {
-                        e if e.status == 404 => format!(
-                            "{e}\nIf it was deleted and its clean-up was cut short, send the \
-                             delete again with the uid it printed: {again} UID"
-                        ),
-                        e => e.into(),
-                    })?;
-                    let found = parse(&found)?;
-                    let uid = found["metadata"]["uid"].as_str().unwrap_or_default();
-                    let uid = parse_uuid(uid).map_err(|e| format!("the project's uid is {e}"))?;
-                    eprintln!("deleting it; to send this delete again: {again} {uid}");
-                    uid
-                }
-            };
-            delete(c, &format!("{path}?uid={uid}")).await
+            let named = format!("{}/{}", name.org, name.project);
+            delete_by_uid(c, "project", &named, &path(name), uid.as_deref()).await
         }
     }
+}
+
+pub(crate) async fn folder(c: &Client, cli: &Cli, cmd: &FolderCmd) -> Result<(), String> {
+    let path = |n: &FolderName| format!("/v1/orgs/{}/folders/{}", n.org, n.folder);
+    match cmd {
+        FolderCmd::List { org, parent } => {
+            let mut path = format!("/v1/orgs/{org}/folders");
+            if let Some(parent) = parent {
+                let _ = write!(path, "?parent={parent}");
+            }
+            show_list(c, cli, &path, &output::ORG_FOLDERS).await
+        }
+        FolderCmd::Get { name } => show(c, &path(name)).await,
+        FolderCmd::Create {
+            name,
+            parent,
+            texts,
+        } => {
+            let FolderName { org, folder } = name;
+            let mut path = format!("/v1/orgs/{org}/folders?folder_id={folder}");
+            if let Some(parent) = parent {
+                let _ = write!(path, "&parent={parent}");
+            }
+            answer(&c.request("POST", &path, Some(texts.create_body())).await?);
+            Ok(())
+        }
+        FolderCmd::Update { name, texts } => texts.update(c, &path(name)).await,
+        FolderCmd::Delete { name, uid } => {
+            let named = format!("{}/{}", name.org, name.folder);
+            delete_by_uid(c, "folder", &named, &path(name), uid.as_deref()).await
+        }
+    }
+}
+
+/// Deletes the `kind` at `path`, which the command line calls `named`: the one that has `uid`, or the one
+/// that has the name now, whose uid is printed.
+async fn delete_by_uid(
+    c: &Client,
+    kind: &str,
+    named: &str,
+    path: &str,
+    uid: Option<&str>,
+) -> Result<(), String> {
+    let again = format!("torngat {kind} delete {named} --uid");
+    let uid = match uid {
+        Some(uid) => uid.to_owned(),
+        None => {
+            // What it left may still be there: only a delete that names the uid goes on.
+            let found = c.request("GET", path, None).await.map_err(|e| match e {
+                e if e.status == 404 => format!(
+                    "{e}\nIf it was deleted and its clean-up was cut short, send the delete again \
+                     with the uid it printed: {again} UID"
+                ),
+                e => e.into(),
+            })?;
+            let found = parse(&found)?;
+            let uid = found["metadata"]["uid"].as_str().unwrap_or_default();
+            let uid = parse_uuid(uid).map_err(|e| format!("the {kind}'s uid is {e}"))?;
+            eprintln!("deleting it; to send this delete again: {again} {uid}");
+            uid
+        }
+    };
+    delete(c, &format!("{path}?uid={uid}")).await
 }
 
 #[cfg(test)]

@@ -805,6 +805,69 @@ async fn organizations_and_projects_against_the_api() {
     e.store.shutdown().await.unwrap();
 }
 
+/// Folders made in one another, listed with the one each is in, changed and deleted by their uid, against
+/// the API itself.
+#[tokio::test(flavor = "multi_thread")]
+async fn folders_against_the_api() {
+    let e = Env::new().await;
+    e.ok(&["org", "create", "acme"]).await;
+    let texts = ["--display-name", "Engineering"];
+    let eng = [&["folder", "create", "acme/eng"][..], &texts].concat();
+    let eng = e.ok(&eng).await.json();
+    assert_eq!(eng["spec"]["parent"], Value::Null);
+    let team = ["folder", "create", "acme/team", "--parent", "eng"];
+    let team = e.ok(&team).await.json();
+    assert_eq!(team["spec"]["parent"], "eng");
+    let shown = e.ok(&["folder", "show", "acme/team"]).await.json();
+    assert_eq!(shown["status"]["ancestors"], json!(["eng"]));
+
+    let uid = |v: &Value| v["metadata"]["uid"].as_str().unwrap().to_owned();
+    let space = " ".repeat(35);
+    let want = format!(
+        "NAME  PARENT  UID{space}PHASE   DISPLAY NAME\n\
+         eng   -       {}  active  Engineering\n\
+         team  eng     {}  active  \n",
+        uid(&eng),
+        uid(&team),
+    );
+    let list = ["folder", "list", "--org", "acme"];
+    assert_eq!(e.ok(&list).await.stdout, want);
+    let of = |parent| [&list[..], &["--parent", parent, "-o", "json"]].concat();
+    let below = e.ok(&of("eng")).await.json();
+    assert_eq!(below[0]["metadata"]["name"], "team");
+    assert_eq!(below.as_array().unwrap().len(), 1);
+    assert_eq!(e.ok(&of("team")).await.json(), json!([]));
+
+    let text = ["folder", "update", "acme/team", "--description", "ours"];
+    let changed = e.ok(&text).await.json();
+    let spec = json!({"display_name": "", "description": "ours", "parent": "eng"});
+    assert_eq!(changed["spec"], spec);
+    for bad in [
+        &["folder", "show", "acme"][..],
+        &["folder", "show", "acme/team/x"],
+        &["folder", "create", "acme/x", "--parent", "eng&x=y"],
+        &["folder", "list", "--org", "acme", "--parent", "acme/eng"],
+    ] {
+        let o = e.run(bad).await;
+        assert_eq!(o.code, 2, "{bad:?}: {}", o.stderr);
+    }
+
+    let o = e.run(&["folder", "delete", "acme/eng"]).await;
+    let why = "orgs/acme/folders/eng is not empty, delete what is in it first: folders";
+    assert!(o.stderr.contains(why), "{}", o.stderr);
+    let by_name = ["folder", "delete", "acme/team"];
+    let o = e.ok(&by_name).await;
+    let again = "torngat folder delete acme/team --uid";
+    let with = format!("{again} {}", uid(&team));
+    assert!(o.stderr.contains(&with), "{}", o.stderr);
+    let o = e.run(&by_name).await;
+    assert!(o.stderr.contains(&format!("{again} UID")), "{}", o.stderr);
+    let by_uid = ["folder", "delete", "acme/eng", "--uid", &uid(&eng)];
+    e.ok(&by_uid).await;
+    e.ok(&["org", "delete", "acme", "--confirm", "acme"]).await;
+    e.store.shutdown().await.unwrap();
+}
+
 /// Without a terminal and without `--confirm`, or with another name in it, the delete of an
 /// organization is refused before anything is sent, also with the name on standard input; it says
 /// that the name is lost, and how to confirm.
