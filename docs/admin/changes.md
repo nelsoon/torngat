@@ -413,7 +413,7 @@ What else changes:
 - What passes a limit is refused with `403`, reason `QUOTA_EXCEEDED`.
 - New permissions: `platform.quotas.list` and `platform.quotas.get`, which `platform.viewer` and `platform.admin` have, and
   `platform.quotas.update`, `platform.quotaSettings.get` and `platform.quotaSettings.update`, which `platform.admin` has.
-- An organization's own people read its quota with `torngat org quota ORG`, and what a project holds with `torngat project quota ORG/PROJECT`.
+- An organization's own people read its quota with `torngat org quota get ORG`, and what a project holds with `torngat project quota get ORG/PROJECT`.
   The roles `viewer`, `editor`, `admin` and `auditor` have the new permissions for it, `tenancy.organizationQuotas.get` and
   `tenancy.projectQuotas.get`. Custom roles do not, until an administrator of the organization adds them.
 

@@ -2,6 +2,10 @@
 //! records, also those that cannot be read.
 #![allow(clippy::unwrap_used)]
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::time::{Duration, Instant};
+
 use axum::Router;
 use axum::body::Body;
 use axum::http::Request;
@@ -287,6 +291,43 @@ async fn a_customer_reads_its_quota_and_a_project_only_what_it_holds() {
         let (status, said) = get(&app, uri).await;
         assert_eq!(status, want, "{uri}: {said}");
     }
+    store.shutdown().await.unwrap();
+}
+
+/// A customer whose organization takes long to count is told to ask again after the wait, and the others
+/// are answered meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_quota_that_is_not_counted_in_time_is_a_503_and_keeps_no_other_waiting() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, _) = acme(dir.path()).await;
+    testing::write_project(&store, "beta", "web").await;
+    let goes = Arc::new(AtomicBool::new(false));
+    let held = goes.clone();
+    let mut state = testing::state(&store, dir.path());
+    state.seam = state.seam.with_held_counts(Arc::new(move |org| {
+        let until = Instant::now() + Duration::from_secs(60);
+        while org.as_str() == "beta" && !held.load(SeqCst) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }));
+    let app = testing::both_sides(state);
+    let begun = Instant::now();
+    let (slow, other) = tokio::join!(get(&app, "/v1/orgs/beta/quota"), async {
+        let other = get(&app, "/v1/orgs/acme/quota").await;
+        (other, begun.elapsed())
+    });
+    assert_eq!(slow.0, 503, "{slow:?}");
+    assert!(begun.elapsed() >= Duration::from_secs(10));
+    let ((status, said), took) = other;
+    assert_eq!(status, 200, "{said}");
+    assert!(took < Duration::from_secs(8), "{took:?}");
+    goes.store(true, SeqCst);
+    let (status, counted) = get(&app, "/v1/orgs/beta/quota").await;
+    assert_eq!(
+        (status, &counted["usage"]["projects"]),
+        (200, &json!(1)),
+        "{counted}"
+    );
     store.shutdown().await.unwrap();
 }
 

@@ -212,20 +212,21 @@ An organization can have only so many instances, vCPUs, memory, volumes, storage
 projects together. The platform's operator sets how many.
 
 ```sh
-torngat org quota acme
-torngat project quota acme/web
+torngat org quota get acme
+torngat project quota get acme/web
 ```
 
 - The first shows the limits (`in_force`), what the organization holds (`usage`) and what it holds more of than it may (`over`). The
-  limits that the operator set for your organization alone are in `limits`; the others are the platform's defaults.
+  limits that the operator set for your organization alone are in `limits`. One that is not there is the platform's default, or
+  cannot be read, when `in_force` does not have it either.
 - The second shows what one project holds, and the same limits as `organization_limits`: **all projects of the organization share
   them**, so what is left for this one can be less than the difference.
 - In the API: `GET /v1/orgs/acme/quota` and `GET /v1/orgs/acme/projects/web/quota`. The roles `viewer`, `editor`, `admin` and
   `auditor` on the organization may read both, and on a project the second. A custom role needs `tenancy.organizationQuotas.get`
   or `tenancy.projectQuotas.get`.
-- A limit that is not there cannot be read now, and nothing more of it can be made: tell the operator. `unreadable` in `usage`
-  counts the things that the platform cannot read, whose size is not in the sums.
-- `503`: the platform still counts, or cannot answer now. Ask again.
+- A name that is missing from `in_force` (or from `organization_limits`) cannot be read now, and nothing more of it can be made:
+  tell the operator. `unreadable` in `usage` counts the things that the platform cannot read, whose size is not in the sums.
+- `503`: the platform still counts, as it may the first time that you ask, or cannot answer now. Ask again.
 
 What happens at a limit:
 

@@ -90,6 +90,9 @@ fn defaults() -> Result<Prefix, StoreError> {
     prefix("platform", &["settings", "quotas"])
 }
 
+#[cfg(any(test, feature = "test-util"))]
+pub(crate) type BeforePage = Arc<dyn Fn(&Name) + Send + Sync>;
+
 /// What a test makes smaller, and where it holds a build.
 #[derive(Clone)]
 struct Limits {
@@ -98,8 +101,8 @@ struct Limits {
     page: usize,
     answer_within: Duration,
     /// Called before each page of a build, on its thread.
-    #[cfg(test)]
-    before_page: Arc<dyn Fn(&Name) + Send + Sync>,
+    #[cfg(any(test, feature = "test-util"))]
+    before_page: BeforePage,
 }
 
 impl Default for Limits {
@@ -109,7 +112,7 @@ impl Default for Limits {
             kept: KEPT,
             page: PAGE,
             answer_within: ANSWER_WITHIN,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-util"))]
             before_page: Arc::new(|_| ()),
         }
     }
@@ -200,6 +203,15 @@ enum Goes {
 }
 
 impl Ledger {
+    /// One that calls `before_page` before each page of a count, on the thread that reads.
+    #[cfg(feature = "test-util")]
+    pub(crate) fn held(before_page: BeforePage) -> Self {
+        Self::with(Limits {
+            before_page,
+            ..Limits::default()
+        })
+    }
+
     fn with(limits: Limits) -> Self {
         Self {
             task: Mutex::default(),
@@ -221,11 +233,27 @@ impl Ledger {
             .unwrap_or(Err(StoreError::Unavailable))
     }
 
-    /// The same for the customers' API, which waits for no count and has [`CUSTOMERS`] questions at once:
-    /// a program taken over keeps no write waiting behind its questions.
+    /// The same for the customers' API, which waits for no count and has [`CUSTOMERS`] questions at once.
+    ///
+    /// Only an organization whose record this replica has is counted for it, so that names made up neither
+    /// stay here nor keep others from being counted. Of any other the answer is that it is not known now: it
+    /// may have been made a moment ago.
     pub(crate) async fn customers_quota(&self, store: &Store, of: Of) -> Result<Quota, StoreError> {
         let one = self.customers.try_acquire();
         let _one = one.map_err(|_| StoreError::Unavailable)?;
+        let own = Key::new("tenancy", ["organizations", of.org.as_str()]);
+        let own = own.map_err(|e| StoreError::Refused(e.to_string()))?;
+        let read = tokio::task::spawn_blocking({
+            let store = store.clone();
+            move || store.local_get(&own)
+        });
+        // An error of the join: it panicked, or the program stops.
+        let read = read.await.unwrap_or(Err(StoreError::Unavailable))?;
+        if read.into_stale_value().is_none() {
+            // Of the leader alone: another replica says that it does not lead.
+            store.confirm_leader().await?;
+            return Err(StoreError::Unavailable);
+        }
         self.quota(store, of, QuotaAsk::AtOnce).await
     }
 
@@ -676,7 +704,7 @@ fn read_copy(
         let prefix = prefix(keyspace, &["orgs", org.as_str()])?;
         let mut after: Option<Key> = None;
         loop {
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-util"))]
             (limits.before_page)(org);
             if given_up.has_changed().is_err() {
                 return Err(StoreError::Unavailable);

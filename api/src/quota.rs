@@ -54,8 +54,8 @@ pub struct OrganizationQuota {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct OrganizationQuotaView {
     pub organization: Name,
-    /// The limits that the provider set for this organization. What is left out follows the platform's
-    /// defaults.
+    /// The limits that were set for this organization alone. What is left out follows the platform's
+    /// defaults, or cannot be read, when `in_force` lacks it too.
     pub limits: QuotaLimits,
     /// The limit of each now, its own or the default. One that is left out cannot be read: nothing more of
     /// it can be made until it is set again.

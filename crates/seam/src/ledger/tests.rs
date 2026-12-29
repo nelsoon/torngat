@@ -755,12 +755,49 @@ async fn who_asks_second_waits_for_the_same_build() {
     store.shutdown().await.unwrap();
 }
 
+/// Stores a record of its own for `org`.
+async fn organization(store: &Store, org: &str) {
+    let own = key(&format!("tenancy/organizations/{org}"));
+    let made = store.put(own, b"{}".to_vec(), Precondition::Absent).await;
+    made.unwrap();
+}
+
+/// A question of the customers' API about a name that is no organization begins no count and leaves nothing
+/// in memory; made, the organization is counted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_name_that_is_no_organization_is_not_counted_for_the_customers() {
+    let dir = TempDir::new().unwrap();
+    let store = open(dir.path()).await;
+    let held = Held::new("beta");
+    let ledger = held.ledger(Limits::default());
+    for name in ["beta", "gamma", "delta", "beta"] {
+        let now = ledger.customers_quota(&store, org(name)).await;
+        assert!(matches!(now, Err(StoreError::Unavailable)), "{now:?}");
+    }
+    // The task that has the counts was not even begun.
+    assert!(ledger.task.lock().unwrap().is_none());
+    organization(&store, "beta").await;
+    while held.pages.load(SeqCst) == 0 {
+        let now = ledger.customers_quota(&store, org("beta")).await;
+        assert!(matches!(now, Err(StoreError::Unavailable)), "{now:?}");
+    }
+    held.go();
+    let used = ledger.used(&store, org("beta"), Wait).await;
+    assert_eq!(used.unwrap(), QuotaUse::default());
+    let quota = ledger.customers_quota(&store, org("beta")).await;
+    assert_eq!(quota.unwrap().used, QuotaUse::default());
+    store.shutdown().await.unwrap();
+}
+
 /// The customers' questions wait for no count, and one more than their number at once is refused at once.
-/// That keeps no write from its place, and no operator from an answer.
+/// While they are at their number, another organization's write has its place and the operator an answer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_customers_questions_are_few_and_wait_for_no_count() {
     let dir = TempDir::new().unwrap();
     let store = open(dir.path()).await;
+    for org in ["acme", "other"] {
+        organization(&store, org).await;
+    }
     let held = Held::new("acme");
     let ledger = held.ledger(Limits::default());
     for _ in 0..2 * CUSTOMERS {
@@ -1202,6 +1239,8 @@ fn only_the_watch_and_a_build_change_an_entry() {
             "pub use ledger::{Quota, QuotaAsk, QuotaUse};",
             "ledger: Arc<ledger::Ledger>,",
             "ledger: Arc::default(),",
+            // In tests alone (`with_held_counts`).
+            "h.ledger = Arc::new(ledger::Ledger::held(before_page));",
             "Scope::Organization { org } => ledger::Of { org, project: None },",
             "Scope::Project { org, project } => ledger::Of {",
             "h.ledger.customers_quota(&h.store, of).await?",

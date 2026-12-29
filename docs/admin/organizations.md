@@ -368,7 +368,7 @@ torngat quota defaults set --instances 50
 
 - `list` shows every organization, each number as `used/limit`, and `get` one. `set` changes the limits that you name and keeps
   the others: a number, `unlimited`, or `default`. `reset` gives the organization the defaults for all of them.
-- The organization's own people see its limits and what it holds with `torngat org quota acme`, but not who set them.
+- The organization's own people see its limits and what it holds with `torngat org quota get acme`, but not who set them.
 - `defaults set` changes them for every organization that has no limit of its own for that number, at once, also those that
   are there already.
 - `platform.viewer` and `platform.admin` may read quotas; only `platform.admin` may set them, and read the defaults by

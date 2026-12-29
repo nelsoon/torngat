@@ -147,6 +147,11 @@ async fn the_customers_caller_reads_the_quota_and_waits_for_nothing() {
     let shipped = |name| Some(crate::quotas::shipped(name));
     let own = key("quotas/orgs/acme");
     let set = |value| store.put(own.clone(), value, Precondition::None);
+    for org in ["acme", "system"] {
+        let of = key(&format!("tenancy/organizations/{org}"));
+        let made = store.put(of, b"{}".to_vec(), Precondition::Absent).await;
+        made.unwrap();
+    }
     for seam in [&here, &over.seam] {
         for ask in [QuotaAsk::Wait, QuotaAsk::Recount] {
             let refused = seam.quota_use(&acme, ask).await;

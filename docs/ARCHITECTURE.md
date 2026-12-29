@@ -222,7 +222,8 @@ projects. It is the count that [quotas](#quotas) are checked against.
 - An organization's own people read it at `GET /v1/orgs/{org}/quota`, and a project's at
   `GET /v1/orgs/{org}/projects/{project}/quota` (`quotas.rs`), with the limits as the ledger enforces them (`Quota`). The customers'
   API asks without waiting for a count too, again for up to 10 seconds, then answers `503`. The controller program lets in 8 of its
-  questions at once and refuses it a recount.
+  questions at once and refuses it a recount. It begins a count for them only of an organization whose record is in its copy; for
+  another name it answers "not known now", which is asked again, so one made just before is answered a moment later.
 
 <a id="quotas"></a>
 **Quotas** (`crates/seam/src/ledger/places.rs`, `crates/seam/src/quotas.rs`; #145). The operator limits each of those numbers

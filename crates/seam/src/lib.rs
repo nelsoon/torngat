@@ -1001,6 +1001,16 @@ impl Seam {
         self
     }
 
+    /// Tests: each count of the quotas calls `before_page` with the organization's name before each page
+    /// that it reads, on the thread that reads; in the second form unchanged.
+    #[cfg(feature = "test-util")]
+    pub fn with_held_counts(mut self, before_page: Arc<dyn Fn(&Name) + Send + Sync>) -> Self {
+        if let Some(h) = self.here_mut() {
+            h.ledger = Arc::new(ledger::Ledger::held(before_page));
+        }
+        self
+    }
+
     /// Tests: this handle as `caller`'s, with what it was given; in the second form unchanged.
     #[cfg(feature = "test-util")]
     pub fn of_caller(mut self, caller: Caller) -> Self {
