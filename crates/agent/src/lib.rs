@@ -2079,15 +2079,17 @@ impl Hold {
 
     /// Holds back what follows after the failure `e`: for the wait that a refusal for the write budget
     /// asks ([`budget`]), else, where the failure passes by itself, for the next of the waits between
-    /// connections, so that a store that does not answer is not asked by every node at once. Whether it
-    /// does: any other failure would come again as soon, and what it refuses waits for the next look.
+    /// connections, so that a store that does not answer is not asked by every node at once.
+    /// `Unknown` passes too: tonic gives it for one call cut short on a connection that lives on (an h2
+    /// error without a listed reason, an answer without `grpc-status`). Returns whether it holds: any
+    /// other failure would come again as soon, and what it refuses waits for the next look.
     fn failed(&mut self, e: &tonic::Status) -> bool {
-        use tonic::Code::{Aborted, Cancelled, DeadlineExceeded, Internal, Unavailable};
+        use tonic::Code::{Aborted, Cancelled, DeadlineExceeded, Internal, Unavailable, Unknown};
         let seed = backoff::spread_seed();
         let refused = budget::wait_after(e, seed);
         let wait = match (refused, e.code()) {
             (Some(wait), _) => wait,
-            (None, Aborted | Cancelled | DeadlineExceeded | Internal | Unavailable) => {
+            (None, Aborted | Cancelled | DeadlineExceeded | Internal | Unavailable | Unknown) => {
                 self.waits.next(None, seed)
             }
             (None, _) => {
@@ -4571,6 +4573,9 @@ mod tests {
         let mut held = Hold::new(policy);
         assert!(!held.failed(&tonic::Status::invalid_argument("malformed")));
         assert!(held.until.is_none());
+        // One call cut short, as tonic says it.
+        assert!(held.failed(&tonic::Status::unknown("h2 protocol error")));
+        assert!(held.until.is_some());
     }
 
     /// RR-5 (#240, round 2): roles taken again unchanged (as each message of the controller

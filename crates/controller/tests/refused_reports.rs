@@ -37,6 +37,8 @@ struct Refusing {
     register_rule: Arc<Mutex<(usize, tonic::Status)>>,
     /// Registrations let through before the rule applies.
     register_skip: Arc<Mutex<usize>>,
+    /// As `register_rule`, of the registrations that carry disks (a full look's).
+    disks_rule: Arc<Mutex<(usize, tonic::Status)>>,
     /// Each `Register` that arrived: when, whether it was refused, the node's address (its
     /// connection), and how many devices its status carries.
     registers: Arc<Mutex<Vec<Arrival>>>,
@@ -162,6 +164,7 @@ impl tower::Service<Http<tonic::body::Body>> for Refusing {
                     .and_then(|i| i.get_ref().remote_addr());
             let at = Instant::now();
             let registers = self.registers.clone();
+            let disks_rule = self.disks_rule.clone();
             // The body is read to see what the status carries, then handed on as it was.
             let mut inner = self.inner.clone();
             return Box::pin(async move {
@@ -169,6 +172,8 @@ impl tower::Service<Http<tonic::body::Body>> for Refusing {
                 let (parts, body) = req.into_parts();
                 let body = body.collect().await.map(|b| b.to_bytes()).ok();
                 let devices = body.as_deref().and_then(devices_in);
+                let disks = devices.filter(|d| *d > 0);
+                let refusal = refusal.or_else(|| disks.and_then(|_| take(&disks_rule)));
                 registers
                     .lock()
                     .unwrap()
@@ -250,6 +255,7 @@ async fn refusing(e: &Env) -> (Refusing, AgentConfig) {
         reports: Arc::default(),
         register_rule: Arc::new(Mutex::new((0, tonic::Status::ok("")))),
         register_skip: Arc::default(),
+        disks_rule: Arc::new(Mutex::new((0, tonic::Status::ok("")))),
         registers: Arc::default(),
         cut_sync: Arc::new(tokio::sync::watch::Sender::new(None)),
         cut_requests: Arc::new(tokio::sync::watch::Sender::new(None)),
@@ -1011,8 +1017,8 @@ async fn a_failed_full_look_is_made_again_soon() {
     let disks = one_disk();
     let e = env_with(Vec::new(), false, false).await;
     let (fake, cfg) = refusing(&e).await;
-    // The session's own `Register` is taken; the next, the full look's, fails.
-    fake.refuse_registers_after(1, 1, tonic::Status::unavailable("store unavailable, retry"));
+    // The first `Register` that carries the disk, the full look's, fails; any other is taken.
+    *fake.disks_rule.lock().unwrap() = (1, tonic::Status::unavailable("store unavailable, retry"));
     let s = session_kept(
         cfg,
         &FakeRuntime::default(),
