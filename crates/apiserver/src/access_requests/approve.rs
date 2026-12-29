@@ -26,7 +26,7 @@ use crate::custom_roles::as_read;
 use crate::handlers::{body, in_own_task, name, now};
 use crate::load::NodeRead;
 use crate::merge::Tagged;
-use crate::role_bindings::{Given, role_as, still_there, too_long, write_on};
+use crate::role_bindings::{self, Given, role_as, shown_as, still_there, too_long, write_on};
 use crate::routes::Target;
 use crate::tenancy::delete::state_as;
 use crate::tenancy::empty::refuse_frozen;
@@ -132,7 +132,10 @@ async fn approve_in(
         };
         let mut given = Given::read(st, project.as_ref().unwrap_or(on), false).await?;
         counts(&given.status(&stored), "what was asked for")?;
-        let mut changes = given.without_run_out(now, REMOVED_AT_ONCE)?;
+        let ran_out = given.without_run_out(now, REMOVED_AT_ONCE);
+        let keys = ran_out.iter().map(|b| given.key_of(&b.id));
+        let gone = keys.map(|key| Ok(Operation::Delete { key: key? }));
+        let mut changes = gone.collect::<Result<Vec<_>, ApiError>>()?;
         given.takes(&made).map_err(|e| match e {
             // Who approves need not see the role bindings.
             ApiError::AlreadyGiven { what, .. } => ApiError::AlreadyGiven { what, id: None },
@@ -172,12 +175,19 @@ async fn approve_in(
             binding,
         };
         let said = format!(
-            "approved: {} on {node_uid} for {seconds} seconds, by the role binding {binding}",
-            role_as(&approved.role, made.role_owner)
+            "approved: {} to {} on {node_uid} for {seconds} seconds, by the role binding {binding}",
+            role_as(&approved.role, made.role_owner),
+            shown_as(&made.principal)
         );
         record.approved = Some(approved);
         changes.push(put(&key, &record)?);
-        let log = |done: &_| log_change(by, KIND, &what, record.uid, &said, done);
+        let place = project.as_ref().unwrap_or(on);
+        let log = |done: &_| {
+            log_change(by, KIND, &what, record.uid, &said, done);
+            for one in &ran_out {
+                role_bindings::log(by, &place.of, one, "removed, as its time was over", done);
+            }
+        };
         if let Some(revision) = write_on(authorized, &on.of, at, was, changes, log).await? {
             return Ok(Show(shown(st, (id, revision), Some(record), now)));
         }

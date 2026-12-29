@@ -362,7 +362,7 @@ async fn a_binding_removed_marks_its_request() {
 }
 
 /// While the organization is frozen nothing is approved, and a request is still denied, and what was approved
-/// revoked. A freeze of the project alone refuses an approval there.
+/// revoked, though not by the delete of its role binding. A freeze of the project alone refuses an approval there.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn nothing_is_approved_under_a_freeze() {
     let t = Timed::new().await;
@@ -373,7 +373,8 @@ async fn nothing_is_approved_under_a_freeze() {
         s.requested("ann", &by).await,
         s.requested("ann", &by).await,
     ];
-    s.approves("bob", &ids[0], 200).await;
+    let given = s.approves("bob", &ids[0], 200).await;
+    s.e.grant(&org(), "admin", "ada").await;
     let freeze = s.e.freeze_to(&org(), "changes").await;
     let refused = s.approves("bob", &ids[1], 403).await;
     assert_eq!(*reason(&refused), "FROZEN");
@@ -382,6 +383,12 @@ async fn nothing_is_approved_under_a_freeze() {
     let refused = s.says("bob", (&ids[1], "approve"), bad, 403).await;
     assert_eq!(*reason(&refused), "FROZEN");
     s.says("bob", (&ids[1], "deny"), json!({}), 200).await;
+    // The role binding is removed by the revoke alone: its own delete is a change of roles as any other.
+    let binding = format!("{ON_ORG}/{}", text(&given, "/approved/binding"));
+    let ada = s.signed("ada").await;
+    let refused = s.has(&ada, ("DELETE", &binding), json!({}), 403).await;
+    assert_eq!(*reason(&refused), "FROZEN");
+    assert_eq!(s.approved_at(ON_ORG).await.len(), 1);
     s.says("ann", (&ids[0], "revoke"), json!({}), 200).await;
     assert_eq!(s.networks("ann").await, 403);
     s.e.lift(&freeze).await;
@@ -447,6 +454,37 @@ async fn an_approver_whose_provider_is_off_does_not_count() {
     let uri = format!("{ALL}/{id}:approve");
     s.has(&bob, ("POST", &uri), json!({}), 401).await;
     assert_eq!(s.approved_at(ON_ORG).await.len(), 0);
+
+    // Who asked signed in with another provider than the approver, and that one is off.
+    s.change(|record| record["spec"]["disabled"] = json!(false))
+        .await;
+    let providers = "/v1/orgs/acme/identityProviders";
+    let make = json!({"spec": {"issuer": "https://corp.example", "audiences": ["torngat"]}});
+    let new = format!("{providers}?identity_provider_id=corp");
+    let corp = s.e.done("POST", &new, make).await;
+    let who = json!({"kind": "user", "provider": "corp", "id": "ann"});
+    let by = s.eligible(&org(), "viewer", who).await;
+    let mut stored = s.stored_request(&id).await;
+    stored["eligibility"] = json!(by);
+    stored["asker"]["provider"] = json!("corp");
+    stored["asker"]["provider_uid"] = corp["metadata"]["uid"].clone();
+    for (is_off, status) in [(false, 200), (true, 400)] {
+        let id = Uuid::now_v7().to_string();
+        stored["uid"] = json!(id);
+        s.e.put(&stored_at(&id), stored.clone()).await;
+        if is_off {
+            let uri = format!("{providers}/corp:disable");
+            s.e.done("POST", &uri, json!({})).await;
+        }
+        let v = s.approves("bob", &id, status).await;
+        if is_off {
+            let said = text(&v, "/error/message");
+            assert!(said.contains("provider_disabled"), "{said}");
+        } else {
+            s.says("bob", (&id, "revoke"), json!({}), 200).await;
+        }
+        assert_eq!(s.approved_at(ON_ORG).await.len(), 0);
+    }
     t.s.end().await;
 }
 
@@ -475,6 +513,7 @@ async fn role_bindings_that_ran_out_go() {
         s.e.put(&format!("iam/orgs/acme/bindings/{uid}"), one.clone())
             .await;
     }
+    let there = uid(&s.e.store, &web()).await;
     // As many as a place can have.
     assert_eq!(s.approved_at(ON_ORG).await.len(), 31);
     let id = s.requested("ann", &by).await;
@@ -482,6 +521,26 @@ async fn role_bindings_that_ran_out_go() {
     assert_eq!(s.approved_at(ON_ORG).await.len(), 28);
     let first = format!("{ON_ORG}/{}", Uuid::from_u128(1));
     s.e.done("GET", &first, json!(null)).await;
+
+    // Those of the customer's own count too, and none of them is removed for an approval.
+    for n in 101..=132_u128 {
+        let uid = Uuid::from_u128(n);
+        own["uid"] = json!(uid);
+        let on_web = format!("iam/orgs/acme/projects/web/bindings/{uid}");
+        own["node"] = json!(node(&web()));
+        own["node_uid"] = json!(there);
+        s.e.put(&on_web, own.clone()).await;
+    }
+    let by = s.eligible(&web(), "viewer", named("user", "ann")).await;
+    let id = s.requested("ann", &by).await;
+    let v = s.approves("bob", &id, 400).await;
+    let said = text(&v, "/error/message");
+    let why = "there are 32 role bindings with a condition on orgs/acme/projects/web";
+    assert!(said.contains(why), "{said}");
+    assert_eq!(s.stored_request(&id).await["approved"], json!(null));
+    let one = format!("{ON_WEB}/{}", Uuid::from_u128(101));
+    s.e.done("DELETE", &one, json!({})).await;
+    s.approves("bob", &id, 200).await;
     t.s.end().await;
 }
 
@@ -550,5 +609,91 @@ async fn a_request_that_its_eligibility_does_not_allow_is_not_approved() {
     assert_eq!(s.approved_at(ON_WEB).await, [] as [Value; 0]);
     s.e.put(&stored_at(&id), stored).await;
     s.approves("bob", &id, 200).await;
+    t.s.end().await;
+}
+
+/// An approval and a cancel at once: one of them counts and the other is told why not. There is a role binding
+/// exactly when it was approved.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_approval_and_a_cancel_at_once_make_one() {
+    let t = Timed::new().await;
+    let s = &t.s;
+    let by = s.eligible(&web(), "viewer", named("user", "ann")).await;
+    let (ann, bob) = (s.signed("ann").await, s.signed("bob").await);
+    for _ in 0..4 {
+        let id = s.requested("ann", &by).await;
+        let approve = format!("{ALL}/{id}:approve");
+        let (approved, cancelled) = tokio::join!(
+            s.send(request("POST", &approve, &bob, json!({}))),
+            s.send(request("POST", &cancel_of(&id), &ann, json!({}))),
+        );
+        let told = (approved.0.as_u16(), cancelled.0.as_u16());
+        let is_approved = told == (200, 400);
+        assert!(
+            is_approved || told == (400, 200),
+            "{approved:?} {cancelled:?}"
+        );
+        assert_eq!(s.approved_at(ON_WEB).await.len(), usize::from(is_approved));
+        if is_approved {
+            s.says("ann", (&id, "revoke"), json!({}), 200).await;
+        }
+    }
+    t.s.end().await;
+}
+
+/// Somebody who has `admin` for a time does what an administrator does, and gives no role to anybody, nor
+/// makes an eligibility: what is held under a condition is not given.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_temporary_admin_gives_no_role() {
+    let t = Timed::new().await;
+    let s = &t.s;
+    let by = s.eligible(&org(), "admin", named("user", "ann")).await;
+    let id = s.requested("ann", &by).await;
+    s.approves("bob", &id, 200).await;
+    let ann = s.signed("ann").await;
+    s.has(&ann, ("POST", NEW_NETWORK), network(), 200).await;
+    for who in ["ann", "zoe"] {
+        let role = json!({"spec": {"role": "viewer", "principal": named("user", who)}});
+        let v = s.has(&ann, ("POST", ON_ORG), role, 403).await;
+        assert_eq!(v["error"]["status"], "PERMISSION_DENIED", "{v}");
+        let to = json!({"node": node(&org()), "spec": {
+            "role": "viewer", "principal": named("user", who), "max_seconds": 300,
+            "approvers": [named("user", "bob")],
+        }});
+        s.has(&ann, ("POST", ELIGIBLE), to, 403).await;
+    }
+    let all = s.e.done("GET", ON_ORG, json!(null)).await;
+    assert_eq!(all["items"].as_array().unwrap().len(), 1);
+    t.s.end().await;
+}
+
+/// A request that was approved and cannot be read any more leaves no role behind: the cancel that removes it
+/// finds its role binding and takes it away too, for who may revoke. A revoke says so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_that_cannot_be_read_leaves_no_role() {
+    let t = Timed::new().await;
+    let s = &t.s;
+    s.e.grant(&org(), "admin", "ada").await;
+    s.e.role("ends", 43, &["iam.accessRequests.cancel"]).await;
+    s.e.give_own(ON_ORG, "ends", "cid").await;
+    for (on, uri) in [(org(), ON_ORG), (web(), ON_WEB)] {
+        let by = s.eligible(&on, "viewer", named("user", "ann")).await;
+        let id = s.requested("ann", &by).await;
+        s.approves("bob", &id, 200).await;
+        s.e.put(&stored_at(&id), json!({"v": 7})).await;
+        assert_eq!(s.networks("ann").await, 200);
+        let v = s.says("ada", (&id, "revoke"), json!({}), 400).await;
+        let said = text(&v, "/error/message");
+        assert!(said.contains("ends the role that it gave"), "{said}");
+        // Who may cancel and not revoke ends no role by it.
+        s.says("cid", (&id, "cancel"), json!({}), 403).await;
+        assert_eq!(s.networks("ann").await, 200);
+        let freeze = s.e.freeze_to(&org(), "changes").await;
+        s.says("ada", (&id, "cancel"), json!({}), 200).await;
+        s.e.lift(&freeze).await;
+        assert_eq!(s.networks("ann").await, 403);
+        assert_eq!(s.approved_at(uri).await.len(), 0);
+        assert_eq!(s.stored_requests().await.len(), 0);
+    }
     t.s.end().await;
 }

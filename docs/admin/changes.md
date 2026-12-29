@@ -359,7 +359,7 @@ What else changes:
   the same for `iam.accessRequests.list`, `.get`, `.cancel` and `.revoke`. Nobody needs a permission to ask, or to see and end what they asked for. A role of an
   organization's own has them only when somebody adds them.
 - The answers about role bindings have a new field, `metadata.request`, and `metadata.origin` a new word, `approval`: for those that an
-  approval will make. There are none yet.
+  approval made. They end by themselves, and `torngat access list` says when.
 
 ## An organization begins with its emergency account
 

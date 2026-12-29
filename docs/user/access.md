@@ -279,7 +279,8 @@ Join them with `&&` (and), `||` (or), `!` (not) and brackets. Nothing else can b
   shorter formula. When you do not know which one it is, ask the platform's operator: their log names it.
 
 `torngat access list` and `torngat deny-rule list` have a column CONDITION when something they list has one: the formula, after its title in
-quotes. `-` is no condition; `unknown` means that it cannot be told, which is not the same. For a role, COUNTS says `conditional`, also when it
+quotes. `-` is no condition; `unknown` means that it cannot be told, which is not the same. For a role, COUNTS says `conditional`, or `until`
+and a time for one [that was approved for a time](#approve-deny-or-end-it), also when it
 cannot be told now whether the rest of it counts; `no` with a reason means that it gives nothing, whatever the formula says. For a deny rule,
 STATE says `active`. **An older `torngat` shows a deny rule with a condition as one that always refuses, and can miss that the only `admin` left has one**: update every one that you use first.
 
@@ -361,7 +362,7 @@ torngat access request cancel 0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b --org acme
 - You ask for the eligibility's role, where the eligibility is and for as long as it allows. For less, add `--for`, or
   `--project acme/web` for that project alone when the eligibility is on the organization.
 - **A request gives you nothing until somebody approves it.** Without an answer it is over after 24 hours: ask again.
-- When it is approved you have the role at once, without a new sign-in, until the time that the list shows. It then ends by itself. To
+- When it is approved you have the role at once, without a new sign-in, until the time that the list shows as UNTIL. It then ends by itself. To
   go on, ask again.
 - You are the only one who has it, also when a group of yours let you ask.
 - You see your own requests, and an approver those that they can answer. An `admin` and an `auditor` see all of them.
@@ -386,17 +387,34 @@ torngat access request revoke 0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b --org acme
   answers their own request. One approval is enough. An approver needs no role.
 - When a group may ask, look whether the person is still in it before you approve: somebody who left it after they asked can still be
   approved.
-- **An hour of `admin` is `admin`.** In that time the person can give roles to others and make keys for service accounts, and those
-  stay when the hour is over. Approve it as you would give `admin`, or make an eligibility for a role that can do less.
+- **An hour of `admin` is `admin`.** The person can give no role to anybody while they have theirs for a time, but some of what an `admin`
+  can do stays when the hour is over, and can let them in again:
+  - a **trust** of a service account: an account of another organization then acts as it, with no end;
+  - a **key** of a service account, for 366 days at most;
+  - an **identity provider** that they add or change: whoever controls it can later sign in as anybody of it, a permanent `admin` or an
+    approver included;
+  - a **deny rule** that they remove, which held them or somebody else.
+
+  Approve it as you would give `admin`, or make an eligibility for a role that can do less. Afterwards look at the organization's role
+  bindings, eligibilities, service account keys and trusts, identity providers and deny rules.
+- A person with an account at two of your identity providers is two people here: nobody can tell that they approve their own request.
+  Choose approvers of the provider that who asks signs in with.
 - You can give less than was asked: a shorter time with `--for`, one project of the organization with `--project`. Never more.
-- An approval makes a role binding for that person, which `torngat access list` shows with the others. Its condition is the time when it
-  ends. It counts among those that a place can have, and goes some time after it ended, when another request there is approved.
+- An approval makes a role binding for that person, which `torngat access list` shows with the others; COUNTS says `until` and the time
+  when it ends. It goes some time after that, when another request there is approved. Until then it counts among the role bindings
+  of its place, and among the 32 there that can have a condition, which it shares with your own. When there are 32, nothing more is
+  approved there: remove one.
 - `revoke` ends the role before its time. The person who has it can, an approver, and an `admin`. Removing the role binding with
-  `torngat access revoke` does the same.
+  `torngat access revoke` does the same, but not while the organization is frozen.
 - Removing the eligibility ends no role that was approved: revoke that too.
+- A deny rule about giving roles (`iam.roleBindings.create`) stops no approval: who approves gives by the eligibility. Remove the
+  eligibility too.
+- The end is as exact as the clocks of the platform's servers. A role of your own that was changed after the request is given as it is
+  when it is approved. When the operator restores a backup, a role that was revoked after it is there again, until its time.
+- When a request that was approved cannot be read any more, `cancel` by an `admin` removes it and ends the role that it gave.
 - A request for a project that was deleted, or made again, cannot be approved: deny it. When a project is deleted while a role on it
   runs, the role gives nothing, and its request is shown as `active` until its time is over.
-- While the operator has frozen the organization nothing is approved. `deny` and `revoke` work.
+- While the operator has frozen the organization nothing is approved. `deny`, `cancel` and `revoke` work.
 
 ## The emergency account
 

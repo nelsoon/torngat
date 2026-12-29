@@ -616,7 +616,7 @@ fn a_grant_s_role_is_printed_with_its_owner() {
         "eligibilities.rs: role_as(&spec.role, spec.role_owner),",
         "eligibilities.rs: role_as(&spec.role, spec.role_owner)",
         "access_requests.rs: role_as(&asked.role, asked.role_owner),",
-        "approve.rs: role_as(&approved.role, made.role_owner)",
+        "approve.rs: role_as(&approved.role, made.role_owner),",
         // No text.
         "role_bindings.rs: role: b.role,",
         "access_requests.rs: role: spec.role,",

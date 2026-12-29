@@ -1000,7 +1000,7 @@ Only the API writes a type's record; the controller's passes read it, whether it
   and of its requests. An eligibility (`iam/orgs/<org>/eligible/<uid>`) says who may ask for which role, where and
   for how long at most, and who may approve it, who needs no role for that. A request (`iam/orgs/<org>/requests/<uid>`,
   one of the platform's support `iam/orgs/<org>/supportrequests/<uid>`)
-  keeps what was asked, what was approved and how it ended. Neither gives anything: an approval is to make an ordinary role
+  keeps what was asked, what was approved and how it ended. Neither gives anything: an approval makes an ordinary role
   binding for the person, of the origin `approval`, that names the request and ends at a time by its condition
   (`Formula::until`). `decide` treats it as any other with a condition. The format of an eligibility takes a folder, which a
   request for one refuses until role bindings on folders exist.

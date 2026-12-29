@@ -14,9 +14,9 @@ use std::collections::BTreeSet;
 use axum::extract::{Extension, Path, State};
 use time::{Duration, OffsetDateTime};
 use torngat_api::access::{
-    AccessRequest, AccessRequestKind, AccessRequestState, Actor, ApprovedAccess, AskedAccess,
-    CreateAccessRequest, EndCause, EndedAccess, MAX_ELIGIBILITIES_PER_ORGANIZATION,
-    MAX_OPEN_ACCESS_REQUESTS, MAX_OPEN_ACCESS_REQUESTS_OF_ONE,
+    AccessRequest, AccessRequestKind, AccessRequestState, Actor, AskedAccess, CreateAccessRequest,
+    EndCause, EndedAccess, MAX_ELIGIBILITIES_PER_ORGANIZATION, MAX_OPEN_ACCESS_REQUESTS,
+    MAX_OPEN_ACCESS_REQUESTS_OF_ONE,
 };
 use torngat_api::iam::{Node, NotApplied, RoleBindingStatus};
 use torngat_api::view::AccessRequestView;
@@ -43,7 +43,7 @@ use crate::load::{NodeRead, Stamp};
 use crate::merge::Tagged;
 use crate::pages;
 use crate::revision::etag;
-use crate::role_bindings::{Given, binding_key, role_as, still_there, write_on};
+use crate::role_bindings::{Given, binding_key, of_request, role_as, still_there, write_on};
 use crate::routes::Target;
 use crate::tenancy::delete::state_as;
 use crate::tenancy::empty::refuse_frozen;
@@ -583,7 +583,7 @@ async fn end(
     in_own_task(async move { end_in(&st, &by, &within.by, &on, (&org, &id), how).await }).await
 }
 
-/// The rest of [`end`]. One that cannot be read is removed when it is cancelled.
+/// The rest of [`end`]. One that cannot be read is removed when it is cancelled, and the role that it gave.
 async fn end_in(
     st: &AppState,
     by: &Principal,
@@ -625,12 +625,29 @@ async fn end_in(
         let Some(mut record) = record else {
             if how != How::Cancel {
                 return Err(ApiError::FailedPrecondition(format!(
-                    "{what} cannot be read: cancel it, which removes it"
+                    "{what} cannot be read: cancel it, which removes it and ends the role that it gave"
                 )));
             }
-            let gone = vec![Operation::Delete { key: key.clone() }];
-            let said = "removed: it cannot be read";
-            let log = |done: &_| log_change(by, KIND, &what, Uuid::nil(), said, done);
+            let mut gone = vec![Operation::Delete { key: key.clone() }];
+            let mut said = "removed: it cannot be read".to_owned();
+            // It cannot say whether it was approved: the role binding does, which would go on without it.
+            let given = match id.parse() {
+                Ok(id) => of_request(st, &on.of, id).await?,
+                Err(_) => None,
+            };
+            if let Some((id, given)) = given.and_then(|b| Some((b.id, b.binding?))) {
+                let revoke = Permission::IamAccessRequestsRevoke;
+                if let Some(refused) = authorized.lacks_past_a_freeze(revoke, &on.of).await? {
+                    return Err(authorized.denied(refused));
+                }
+                let node_uid = given.node_uid.unwrap_or_default();
+                let place = (&given.node, node_uid);
+                let (on_it, changes) = without_binding(st, &on.of, place, &id).await?;
+                was.extend(on_it);
+                gone.extend(changes);
+                said += &format!(", with its role binding {id} on {node_uid}");
+            }
+            let log = |done: &_| log_change(by, KIND, &what, Uuid::nil(), &said, done);
             if let Some(revision) = write_on(authorized, &on.of, at, was, gone, log).await? {
                 return Ok(Show(shown(st, (id, revision), None, now)));
             }
@@ -639,7 +656,9 @@ async fn end_in(
         is_open(&what, &record, now, how != How::Revoke)?;
         let mut changes = Vec::new();
         if let Some(approved) = &record.approved {
-            let (on_it, gone) = without_binding(st, &on.of, approved).await?;
+            let place = (&approved.node, approved.node_uid);
+            let binding = approved.binding.to_string();
+            let (on_it, gone) = without_binding(st, &on.of, place, &binding).await?;
             was.extend(on_it);
             changes.extend(gone);
         }
@@ -708,28 +727,26 @@ async fn is_to_answer(
     Ok(approves)
 }
 
-/// The removal of the role binding of `approved`, and what it is on. Neither when it is gone, or its project
-/// is, which took it with it.
+/// The removal of `binding`, which an approval made on `node`, and what it is on. Neither when it is gone, or
+/// its project is, which took it with it.
 async fn without_binding(
     st: &AppState,
     org: &Scope,
-    approved: &ApprovedAccess,
+    (node, node_uid): (&Node, Uuid),
+    binding: &str,
 ) -> Result<(Vec<Condition>, Vec<Operation>), ApiError> {
-    let project = project_of(&approved.node)?;
+    let project = project_of(node)?;
     let (mut was, mut changes) = (Vec::new(), Vec::new());
     if let Some(of) = &project {
         let now = state_now(st, of).await?;
-        let Some((state, at)) = now.filter(|(s, _)| s.uid == approved.node_uid) else {
+        let Some((state, at)) = now.filter(|(s, _)| s.uid == node_uid) else {
             return Ok((was, changes));
         };
         // Also of one that is being deleted: it is put again as it is.
         was.push(as_read(state_key(of)?, at));
         changes.push(state_as(of, state.uid, state.state)?);
     }
-    let key = binding_key(
-        project.as_ref().unwrap_or(org),
-        &approved.binding.to_string(),
-    )?;
+    let key = binding_key(project.as_ref().unwrap_or(org), binding)?;
     if let Some(there) = st.seam.get(&key).await? {
         was.push(as_read(key.clone(), there.revision));
         changes.push(Operation::Delete { key });
