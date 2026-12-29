@@ -3,6 +3,7 @@
 use torngat_api::access::MAX_OPEN_SUPPORT_REQUESTS;
 use torngat_api::view::samples::SUPPORT_REQUEST_SHOWN;
 use torngat_api::view::{SUPPORT_EDITOR_NOTICE, SUPPORT_VIEWER_NOTICE};
+use torngat_iam::MAX_ACCESS_REQUEST_RECORD_LEN;
 
 use super::approvals::{ON_ORG, ON_WEB, Timed};
 use super::support::{assert_refused, by_key, labels, reads};
@@ -545,6 +546,183 @@ async fn a_revoke_ends_the_access_of_a_request_that_cannot_be_read() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_revoke_ends_the_access_of_a_request_that_is_gone() {
     a_revoke_ends_it(None).await;
+}
+
+/// How somebody ends an access of support.
+#[derive(Debug, Clone, Copy)]
+enum Ending {
+    /// `:revoke`, on the operators' side.
+    ByOperators,
+    /// `:revoke`, on the customers' side.
+    ByCustomer,
+    /// The delete of its role binding.
+    OfBinding,
+}
+
+/// Its name, what support asks for, where the role binding is, and what is changed in the request.
+type Forgery = (&'static str, Value, &'static str, fn(&mut Value));
+
+/// Lengthens the text at `at`, so that all of `record` is just under what is read.
+fn lengthen(record: &mut Value, at: &str) {
+    let room = MAX_ACCESS_REQUEST_RECORD_LEN - serde_json::to_vec(record).unwrap().len() - 8;
+    let text = record.pointer_mut(at).unwrap();
+    *text = json!(format!("{}{}", text.as_str().unwrap(), "x".repeat(room)));
+}
+
+/// Another uid, the same at each `at`.
+fn other_uid(record: &mut Value, at: &[&str]) {
+    let uid = json!(Uuid::now_v7());
+    for at in at {
+        *record.pointer_mut(at).unwrap() = uid.clone();
+    }
+}
+
+/// What the operators' program wrote into a request never decides whether the access ends: not when it leaves
+/// no room to say how it ended, nor when it names another organization or place. Every forgery is tried, and
+/// all that went wrong is said at the end.
+async fn a_forged_request_ends(ending: Ending) {
+    let t = Timed::new().await;
+    let s = &t.s;
+    s.e.grant(&org(), "admin", "ada").await;
+    let everywhere = || json!({"reason": "a look around"});
+    let forgeries: [Forgery; 5] = [
+        ("by", everywhere(), ON_ORG, |r| lengthen(r, "/approved/by")),
+        ("who", everywhere(), ON_ORG, |r| {
+            lengthen(r, "/approved/who/id")
+        }),
+        ("organization", everywhere(), ON_ORG, |r| {
+            other_uid(r, &["/org_uid", "/asked/node_uid", "/approved/node_uid"])
+        }),
+        ("project", on_web("viewer"), ON_WEB, |r| {
+            other_uid(r, &["/org_uid"]);
+            other_uid(r, &["/asked/node_uid", "/approved/node_uid"]);
+        }),
+        ("folder", everywhere(), ON_ORG, |r| {
+            r["approved"]["node"] = json!({"kind": "folder", "org": "acme", "folder": "eng"});
+        }),
+    ];
+    let mut wrong = Vec::new();
+    for (forged, body, on, forge) in forgeries {
+        let id = s.supports(body).await;
+        s.says("ada", (&id, "approve"), json!({}), 200).await;
+        let binding = s.approved_at(on).await.remove(0);
+        let binding = format!("{on}/{}", text(&binding, "/metadata/uid"));
+        let mut stored = s.stored_support(&id).await;
+        forge(&mut stored);
+        s.e.put(&asks_at(&id), stored).await;
+        assert_eq!(reads(s, NETWORKS).await.0, 200, "{forged}");
+
+        let customers = async |method: &str, uri: &str| {
+            let ada = s.signed("ada").await;
+            let (status, _, v) = s.send(request(method, uri, &ada, json!({}))).await;
+            (status.as_u16(), v.to_string())
+        };
+        let (status, said) = match ending {
+            Ending::ByOperators => {
+                let uri = format!("{ASKS}/{id}:revoke");
+                let all = Roles::default();
+                let (status, _, v) = s.e.call(all, "POST", &uri, json!({})).await;
+                (status.as_u16(), v)
+            }
+            Ending::ByCustomer => customers("POST", &format!("{ALL}/{id}:revoke")).await,
+            Ending::OfBinding => customers("DELETE", &binding).await,
+        };
+        let is_left = !s.approved_at(on).await.is_empty();
+        if status != 200 || is_left {
+            wrong.push(format!("{forged}: {status}, left: {is_left}: {said}"));
+        }
+        // For the next one.
+        s.e.delete(&asks_at(&id)).await;
+        if is_left {
+            assert_eq!(customers("DELETE", &binding).await.0, 200, "{forged}");
+        }
+        assert_refused(s, ("GET", NETWORKS), json!(null)).await;
+        assert_eq!(s.networks("ada").await, 200, "{forged}");
+    }
+    assert!(wrong.is_empty(), "{ending:?}: {wrong:#?}");
+    t.s.end().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_revoke_by_the_operators_ends_the_access_of_a_forged_request() {
+    a_forged_request_ends(Ending::ByOperators).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_revoke_by_the_customer_ends_the_access_of_a_forged_request() {
+    a_forged_request_ends(Ending::ByCustomer).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_delete_of_the_role_binding_ends_the_access_of_a_forged_request() {
+    a_forged_request_ends(Ending::OfBinding).await;
+}
+
+/// An id is taken in the one form that it is given out in: in another it is no request, and nothing ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_revoke_takes_the_id_in_one_form() {
+    let t = Timed::new().await;
+    let s = &t.s;
+    s.e.grant(&org(), "admin", "ada").await;
+    let id = s.supports(on_web("viewer")).await;
+    s.says("ada", (&id, "approve"), json!({}), 200).await;
+    for (other, status) in [(id.replace('-', ""), 404), (id.to_uppercase(), 400)] {
+        s.says("ada", (&other, "revoke"), json!({}), status).await;
+        let end = format!("{ASKS}/{other}:revoke");
+        s.operators(("POST", &end), json!({}), status).await;
+    }
+    assert_eq!(s.approved_at(ON_WEB).await.len(), 1);
+    s.says("ada", (&id, "revoke"), json!({}), 200).await;
+    assert_eq!(s.approved_at(ON_WEB).await.len(), 0);
+    t.s.end().await;
+}
+
+/// The role binding that a request names is looked at first, so an access ends while others search the
+/// organization, which goes in turns. When the request names another one, it is searched for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_revoke_waits_for_no_search() {
+    let t = Timed::new().await;
+    let s = &t.s;
+    s.e.grant(&org(), "admin", "ada").await;
+    let id = s.supports(on_web("viewer")).await;
+    s.says("ada", (&id, "approve"), json!({}), 200).await;
+    let turn = s.e.st.loads.search(&org()).unwrap();
+    let stored = s.stored_support(&id).await;
+    let mut forged = stored.clone();
+    other_uid(&mut forged, &["/approved/binding"]);
+    s.e.put(&asks_at(&id), forged).await;
+    s.says("ada", (&id, "revoke"), json!({}), 429).await;
+    s.e.put(&asks_at(&id), stored).await;
+    s.says("ada", (&id, "revoke"), json!({}), 200).await;
+    assert_eq!(s.approved_at(ON_WEB).await.len(), 0);
+    drop(turn);
+    t.s.end().await;
+}
+
+/// The log says of a revocation whether its request was there: one that is gone is not one that cannot be
+/// read.
+#[tokio::test]
+async fn a_revoke_says_what_became_of_the_request() {
+    let t = Timed::new().await;
+    let s = &t.s;
+    s.e.grant(&org(), "admin", "ada").await;
+    for (is_gone, said) in [(true, "its request is gone"), (false, "it cannot be read")] {
+        let id = s.supports(on_web("viewer")).await;
+        s.says("ada", (&id, "approve"), json!({}), 200).await;
+        match is_gone {
+            true => s.e.delete(&asks_at(&id)).await,
+            false => s.e.put(&asks_at(&id), json!({"v": 7})).await,
+        }
+        let (_set, lines) = crate::places::tests::logged("with its role binding");
+        s.says("ada", (&id, "revoke"), json!({}), 200).await;
+        let lines = lines();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            lines[0].contains(said) && lines[0].contains(&id),
+            "{lines:?}"
+        );
+    }
+    t.s.end().await;
 }
 
 /// A request that was approved and is made to look as if it waited gives no second access, and the one that

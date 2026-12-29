@@ -13,8 +13,11 @@ use torngat_api::access::{
     AccessError, AccessRequestKind, Actor, ApprovedAccess, AskedAccess, EligibilitySpec, EndCause,
     EndedAccess, Member, check_member, check_node, check_seconds, check_words,
 };
-use torngat_api::iam::{AccountRef, Identity, Node, NodeKind, RoleOwner, present};
+use torngat_api::iam::{
+    AccountRef, Identity, Node, NodeKind, RoleOwner, present, valid_principal_id,
+};
 use torngat_api::identity::Groups;
+use torngat_api::is_hidden;
 use torngat_pki::admin::AdminFingerprint;
 use uuid::Uuid;
 
@@ -26,6 +29,8 @@ use crate::{Format, PersonOwner, Principal};
 pub const MAX_ELIGIBILITY_RECORD_LEN: usize = 8 * 1024;
 /// Longest request as stored, in bytes: every one fits, with all that can become of it.
 pub const MAX_ACCESS_REQUEST_RECORD_LEN: usize = 8 * 1024;
+/// Longest text of who approved or ended a request, in bytes: every [`Principal::author`] fits.
+pub const MAX_ACCESS_AUTHOR_LEN: usize = 768;
 
 /// The roles that support asks for, the lesser first.
 pub(crate) const SUPPORT_ROLES: [&str; 2] = ["viewer", "editor"];
@@ -319,6 +324,7 @@ impl AccessRequestRecord {
         let lasts = Duration::seconds(i64::from(approved.seconds));
         place
             && role
+            && is_author(&approved.by)
             && self.can_answer(&approved.who)
             && !self.is_asker(&approved.who)
             && check_seconds(approved.seconds).is_ok()
@@ -333,6 +339,7 @@ impl AccessRequestRecord {
         end.cause != EndCause::Other
             && end.cause.is_after_approval() == self.approved.is_some()
             && end.cause.is_by_somebody() == end.by.is_some()
+            && end.by.as_deref().is_none_or(is_author)
             && match &end.who {
                 None => end.by.is_none(),
                 Some(who) if end.cause == EndCause::Denied => {
@@ -368,7 +375,7 @@ impl AccessRequestRecord {
         match who {
             Actor::User(who) => {
                 who.is_proper_in(self.asked.node.org())
-                    && !who.id.is_empty()
+                    && valid_principal_id(&who.id)
                     && is_there(who.provider_uid)
             }
             Actor::EmergencyAccount {} => true,
@@ -378,6 +385,12 @@ impl AccessRequestRecord {
             Actor::AdminKey { fingerprint, .. } => AdminFingerprint::parse(fingerprint).is_ok(),
         }
     }
+}
+
+/// Whether `text` can be what a record says of who did something. With a bound, what is stored of a request
+/// that was approved leaves room for how it ends.
+fn is_author(text: &str) -> bool {
+    text.len() <= MAX_ACCESS_AUTHOR_LEN && !text.contains(is_hidden)
 }
 
 /// Who `by` is, for a record of the organization that has the uid `org`: a person or a service account by

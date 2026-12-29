@@ -848,7 +848,9 @@ pub(crate) async fn end_in(
                 (gave, false)
             }
             _ => {
-                let made = of_request(st, &of, id, is_support).await?;
+                let approved = record.as_ref().and_then(|r| r.approved.as_ref());
+                let named = approved.map(|a| (&a.node, a.binding));
+                let made = of_request(st, &of, (id, is_support), named).await?;
                 let goes_on = made.as_ref().is_some_and(|b| !b.ran_out(now));
                 let gave = made.map(|b| (b.node, b.node_uid.unwrap_or_default(), b.uid));
                 (gave, goes_on)
@@ -886,9 +888,12 @@ pub(crate) async fn end_in(
             changes.extend(gone);
             said = format!(", with its role binding {id} on {node_uid}");
         }
-        let Some(mut record) = record else {
+        let Some(record) = record else {
+            let said = match &old {
+                Some(_) => format!("removed: it cannot be read{said}"),
+                None => format!("{}: its request is gone{said}", how.said()),
+            };
             changes.extend(old.is_some().then_some(Operation::Delete { key }));
-            let said = format!("removed: it cannot be read{said}");
             let log = |done: &_| log_change(by, KIND, &what, Uuid::nil(), &said, done);
             if let Some(revision) = write_on(authorized, &node, at, was, changes, log).await? {
                 return Ok(shown(st, (id, revision), None, now));
@@ -898,7 +903,7 @@ pub(crate) async fn end_in(
         let ended_by = actor(by, org_uid);
         let ended_by = ended_by
             .ok_or_else(|| ApiError::Internal("somebody of the platform ends a request".into()))?;
-        record.ended = Some(EndedAccess {
+        let end = EndedAccess {
             // Of one that says it waits, though it gave a role.
             cause: match (how, &record.approved) {
                 (How::Revoke, None) => EndCause::Cancelled,
@@ -907,23 +912,36 @@ pub(crate) async fn end_in(
             by: Some(by.author()),
             who: Some(ended_by),
             time: now,
-        });
-        changes.push(put(&key, &record)?);
-        let said = format!("{}{said}", how.said());
-        let log = |done: &_| log_change(by, KIND, &what, record.uid, &said, done);
+        };
+        let uid = record.uid;
+        let (change, record) = over_by(key, record, end);
+        changes.push(change);
+        let removed = match &record {
+            Some(_) => "",
+            None => ", and removed: it cannot be written with its end",
+        };
+        let said = format!("{}{said}{removed}", how.said());
+        let log = |done: &_| log_change(by, KIND, &what, uid, &said, done);
         if let Some(revision) = write_on(authorized, &node, at, was, changes, log).await? {
-            return Ok(shown(st, (id, revision), Some(record), now));
+            return Ok(shown(st, (id, revision), record, now));
         }
     }
     Err(changed(&of))
 }
 
-fn put(key: &Key, record: &AccessRequestRecord) -> Result<Operation, ApiError> {
-    let value = record.encode();
-    Ok(Operation::Put {
-        key: key.clone(),
-        value: value.map_err(|e| ApiError::Internal(e.to_string()))?,
-    })
+/// The write that says at `key` that `record` is over by `end`, and the record as it is then. It is removed when
+/// it cannot be written so: what is in it, which is the operators' program's when support asked, never decides
+/// whether an access ends.
+fn over_by(
+    key: Key,
+    mut record: AccessRequestRecord,
+    end: EndedAccess,
+) -> (Operation, Option<AccessRequestRecord>) {
+    record.ended = Some(end);
+    match record.encode() {
+        Ok(value) => (Operation::Put { key, value }, Some(record)),
+        Err(_) => (Operation::Delete { key }, None),
+    }
 }
 
 /// Refuses what is done to a request that is over; and to one that is pending, or that was approved, unless
@@ -1041,18 +1059,73 @@ pub(crate) async fn without_its_binding(
                 .as_ref()
                 .is_some_and(|a| a.binding == binding.uid)
     };
-    let Some(mut record) = decoded(org, kind, &id, &old.value).filter(is_of_it) else {
+    let Some(record) = decoded(org, kind, &id, &old.value).filter(is_of_it) else {
         return Ok(None);
     };
-    let Some(who) = actor(by, record.org_uid) else {
+    // The uid that the organization has, whatever the request says.
+    let now_there = state_now(st, &Node::Organization { org: org.clone() }).await?;
+    let Some(who) = now_there.and_then(|(state, _)| actor(by, state.uid)) else {
         return Ok(None);
     };
-    record.ended = Some(EndedAccess {
+    let end = EndedAccess {
         cause: EndCause::BindingRemoved,
         by: Some(by.author()),
         who: Some(who),
         time: now,
-    });
-    let put = put(&key, &record)?;
-    Ok(Some((as_read(key, old.revision), put)))
+    };
+    let was = as_read(key.clone(), old.revision);
+    Ok(Some((was, over_by(key, record, end).0)))
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use torngat_iam::MAX_ACCESS_REQUEST_RECORD_LEN;
+
+    use super::*;
+
+    /// A request that leaves no room for how it ended is removed, so that its access ends all the same.
+    #[test]
+    fn a_request_that_has_no_room_for_its_end_is_removed() {
+        let (org, time) = (Name::new("acme").unwrap(), now());
+        let record = |reason: String| AccessRequestRecord {
+            v: Format,
+            uid: Uuid::max(),
+            org_uid: Uuid::max(),
+            request_time: time,
+            kind: AccessRequestKind::Support,
+            asker: Actor::AdminKey {
+                label: Name::new("laptop").unwrap(),
+                fingerprint: format!("torngatk1-sha256:{}", "0f".repeat(32)),
+            },
+            eligibility: None,
+            reason,
+            reference: None,
+            asked: AskedAccess {
+                role: RoleName::new("viewer").unwrap(),
+                role_owner: None,
+                role_uid: None,
+                node: Node::Organization { org: org.clone() },
+                node_uid: Uuid::max(),
+                seconds: 3600,
+            },
+            answer_by: time + time::Duration::HOUR,
+            approved: None,
+            ended: None,
+        };
+        let end = EndedAccess {
+            cause: EndCause::Cancelled,
+            by: Some("ada".into()),
+            who: Some(Actor::EmergencyAccount {}),
+            time,
+        };
+        let key = request_key(&org, AccessRequestKind::Support, "a").unwrap();
+        let over = |reason: String| over_by(key.clone(), record(reason), end.clone());
+        let (change, left) = over("a look around".into());
+        assert_eq!(left.unwrap().ended.as_ref(), Some(&end));
+        assert!(matches!(change, Operation::Put { key: k, .. } if k == key));
+        let (change, left) = over("x".repeat(MAX_ACCESS_REQUEST_RECORD_LEN));
+        assert!(left.is_none());
+        assert!(matches!(change, Operation::Delete { key: k } if k == key));
+    }
 }

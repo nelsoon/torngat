@@ -474,8 +474,9 @@ torngat access request revoke 0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b --org acme
   again. Through the API, send the `etag` that you read.
 - Give less with `--project` for one project, `--for` for a shorter time, and `--role viewer`. Never more than was asked.
 - **An `admin` of the organization answers, or its [emergency account](#the-emergency-account)**: so support can be let in also when nobody can
-  sign in. In a role of your own the permission is `iam.accessRequests.approveSupport`, with `iam.accessRequests.list` to see
-  the requests, and you can only approve what you hold yourself. Someone of another organization and a service account cannot answer.
+  sign in. In a role of your own the permission is `iam.accessRequests.approveSupport`, with `iam.accessRequests.list` and
+  `iam.accessRequests.get` to see the requests, and you can only approve what you hold yourself. Someone of another organization and a
+  service account cannot answer.
 - While it runs, all administrators of the platform have the access. You read that it was the platform; which of them asked is in the
   operator's records, so ask them.
 - An approval makes a role binding for the platform's support, which `torngat access list` shows with the others. Support can give nobody a role.

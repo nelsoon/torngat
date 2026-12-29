@@ -883,12 +883,7 @@ async fn resting(
                 }
                 let there = match &last {
                     Some((node, there)) if *node == of => *there,
-                    _ if of == Node::Platform {} => Some(None),
-                    _ => {
-                        let state = state_now(st, &of).await?.map(|(s, _)| s);
-                        let there = state.filter(|s| !matches!(s.state, Life::Gone(_)));
-                        there.map(|s| Some(s.uid))
-                    }
+                    _ => node_uid_now(st, &of).await?,
                 };
                 if there == Some(binding.node_uid) {
                     found.push((of.clone(), stored));
@@ -909,6 +904,16 @@ async fn resting(
             "role bindings that cannot be read do not hold back a delete");
     }
     Ok(found)
+}
+
+/// What a role binding on `of` has as the node's uid, if that is there: the platform has none.
+async fn node_uid_now(st: &AppState, of: &Node) -> Result<Option<Option<Uuid>>, ApiError> {
+    if *of == (Node::Platform {}) {
+        return Ok(Some(None));
+    }
+    let state = state_now(st, of).await?.map(|(s, _)| s);
+    let there = state.filter(|s| !matches!(s.state, Life::Gone(_)));
+    Ok(there.map(|s| Some(s.uid)))
 }
 
 /// The node, `root` or in it, of the role binding at `key`; `None`: it is no role binding's.
@@ -971,20 +976,36 @@ async fn searched(
     Ok(paths.collect())
 }
 
-/// The role binding that the approval of the request `id`, one of support when `is_support`, made, looked for
-/// in all of `root`: for a request that cannot be read, which would say where it is, or whose word is not
-/// taken for it. One that cannot be read itself gives nothing.
+/// The role binding that the approval of the request `id`, one of support when `is_support`, made: for a
+/// request that cannot be read, which would say where it is, or whose word is not taken for it. One that cannot
+/// be read itself gives nothing.
 ///
-/// It waits a little for its turn, as an access that is to end must not go on for another search.
+/// The one that the request says it is, `named` on its node, is looked at first, and taken only if it says the
+/// same; else all of `root` is searched. That waits a little for its turn, as an access that is to end must not
+/// go on for another search.
 pub(crate) async fn of_request(
     st: &AppState,
     root: &Scope,
-    id: &str,
-    is_support: bool,
+    (id, is_support): (&str, bool),
+    named: Option<(&Node, Uuid)>,
 ) -> Result<Option<BindingRecord>, ApiError> {
-    let Ok(id) = id.parse::<Uuid>() else {
+    // In another form it is the key of no request.
+    let Some(id) = id.parse::<Uuid>().ok().filter(|i| i.to_string() == id) else {
         return Ok(None);
     };
+    let is_its = |b: &BindingRecord| {
+        b.request == Some(id) && matches!(b.principal, Grantee::PlatformSupport {}) == is_support
+    };
+    if let Some((of, binding)) = named {
+        let binding = binding.to_string();
+        let there = st.seam.get(&binding_key(of, &binding)?).await?;
+        let there = there.and_then(|v| StoredBinding::decode(&binding, &v.value).binding);
+        if let Some(b) = there.filter(is_its)
+            && node_uid_now(st, of).await? == Some(b.node_uid)
+        {
+            return Ok(Some(b));
+        }
+    }
     let mut failed = 0;
     let _turn = loop {
         failed += 1;
@@ -993,10 +1014,7 @@ pub(crate) async fn of_request(
             turn => break turn?,
         }
     };
-    let theirs = |b: &BindingRecord| {
-        b.request == Some(id) && matches!(b.principal, Grantee::PlatformSupport {}) == is_support
-    };
-    let found = resting(st, root, theirs).await?;
+    let found = resting(st, root, is_its).await?;
     Ok(found.into_iter().find_map(|(_, stored)| stored.binding))
 }
 

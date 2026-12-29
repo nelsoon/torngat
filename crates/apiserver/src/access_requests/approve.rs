@@ -21,7 +21,7 @@ use torngat_store::{Condition, Operation};
 use uuid::Uuid;
 
 use super::{
-    Found, KIND, counts, found, is_open, is_to_answer, place, put, request_path, shown, stays,
+    Found, KIND, counts, found, is_open, is_to_answer, place, request_path, shown, stays,
     still_counts,
 };
 use crate::answer::Show;
@@ -129,7 +129,7 @@ async fn approve_in(
             None => {
                 // What the request says of it is the operators' program's.
                 let of = Scope::Organization { org: org.clone() };
-                if of_request(st, &of, id, true).await?.is_some() {
+                if of_request(st, &of, (id, true), None).await?.is_some() {
                     return Err(ApiError::FailedPrecondition(format!(
                         "{what} has a role binding already, and is approved once: cancel it, which \
                          removes both"
@@ -222,7 +222,9 @@ async fn approve_in(
             shown_as(&made.principal)
         );
         record.approved = Some(approved);
-        changes.push(put(&key, &record)?);
+        let value = record.encode();
+        let value = value.map_err(|e| ApiError::Internal(e.to_string()))?;
+        changes.push(Operation::Put { key, value });
         let place = project.as_ref().unwrap_or(on);
         let log = |done: &_| {
             log_change(by, KIND, &what, record.uid, &said, done);
