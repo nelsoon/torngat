@@ -357,6 +357,7 @@ iam.roleBindings.create: changes
 iam.roleBindings.get: deniable
 iam.roleBindings.delete: changes
 iam.policy.get: deniable
+iam.policyTroubleshooter.get: deniable
 iam.emergency.get: deniable
 iam.emergency.removePasskey: changes
 iam.roles.create: changes

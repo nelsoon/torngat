@@ -37,7 +37,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use torngat_api::Name;
-use torngat_api::iam::{AccountOwner, Node, NotApplied, RoleName, RoleOwner};
+use torngat_api::iam::{AccountOwner, Node, NotApplied, Principal as Grantee, RoleName, RoleOwner};
 use torngat_pki::admin::AdminFingerprint;
 use uuid::Uuid;
 
@@ -61,9 +61,10 @@ pub use custom::{
     Custom, CustomOwner, DamagedRole, Format, RoleDamage, StoredRole, StoredRoles, decode_roles,
 };
 pub use decide::{
-    By, Facts, Frozen, Give, NodeFacts, Outcome, Outside, Owner, Provider, Undecided, User,
-    WITHHELD_FROM_ACCOUNTS, Who, belongs, custom_roles_for, damaged, decide, decide_for_giving,
-    first_lacking, formulas_asked, gives_admin, has_administrator, is_guest, is_last_administrator,
+    Access, BindingEffect, By, Explained, ExplainedBinding, ExplainedRule, Facts, Frozen, Give,
+    MAX_EXPLAINED_BINDINGS, NodeFacts, Outcome, Outside, Owner, Provider, Said, Undecided,
+    Unexplained, User, WITHHELD_FROM_ACCOUNTS, Who, belongs, custom_roles_for, damaged, decide,
+    decide_for_giving, explain, first_lacking, formulas_asked, is_guest, is_last_administrator,
     may_give, may_give_role, may_give_this, standing, unusable_rules,
 };
 pub use deny::{
@@ -349,6 +350,19 @@ pub trait Evaluator: fmt::Debug + Send + Sync {
         Ok(BTreeMap::new())
     }
 
+    /// What `outcome` was made from ([`explain`]). An evaluator that does not say accounts for nothing.
+    fn explain<'a>(
+        &self,
+        _facts: &'a Facts,
+        _who: &Who,
+        _asked: &Grantee,
+        _permission: Permission,
+        _scope: Scope<'_>,
+        _outcome: &Result<Outcome, Undecided>,
+    ) -> Result<Explained<'a>, Unexplained> {
+        Err(Unexplained::Unaccounted)
+    }
+
     /// The custom roles to name to `who` in a refusal of `permission` ([`custom_roles_for`]).
     fn custom_roles(&self, _: &Facts, _: &Who, _: Permission, _: Scope<'_>) -> Vec<RoleName> {
         Vec::new()
@@ -426,6 +440,18 @@ impl Evaluator for Roles {
         scope: Scope<'_>,
     ) -> Result<BTreeMap<&'a Formula, FormulaOf>, Undecided> {
         formulas_asked(&self.0, facts, who, permission, gives, scope)
+    }
+
+    fn explain<'a>(
+        &self,
+        facts: &'a Facts,
+        who: &Who,
+        asked: &Grantee,
+        permission: Permission,
+        scope: Scope<'_>,
+        outcome: &Result<Outcome, Undecided>,
+    ) -> Result<Explained<'a>, Unexplained> {
+        explain(&self.0, facts, who, asked, permission, scope, outcome)
     }
 
     fn custom_roles(

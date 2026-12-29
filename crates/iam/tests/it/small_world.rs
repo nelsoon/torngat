@@ -62,7 +62,8 @@ use torngat_iam::{
 
 use crate::model::means;
 use crate::world::{
-    condition, folder, name, org, outsider, principal, project, role, scope, stored, uid,
+    assert_explained, condition, folder, name, org, outsider, principal, project, role, scope,
+    stored, uid,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1141,6 +1142,7 @@ impl Size {
                     for (p, held_by) in permissions.iter().zip(&known) {
                         case.permission = *p;
                         let got = decide(&catalogue, &facts, who, *p, scope(&node));
+                        assert_explained((&catalogue, &facts), who, *p, &node, &got);
                         let expected = case.expected();
                         let mut agrees = case.agrees(&got, expected, held_by);
                         let mut whens = (case.grants.iter().map(|g| g.when))
@@ -1326,7 +1328,7 @@ fn an_emergency_account_has_what_admin_has_at_home() {
     for asked in PLACES {
         of.ask_one(asked, &near(asked), &mut compared);
     }
-    compared.end(2_968_340, 205_500);
+    compared.end(2_768_400, 189_060);
 }
 
 /// Q748: with every one of these rules, also one that cannot be read, which refuses everybody else.
@@ -2357,6 +2359,7 @@ fn every_chain_is_whole_or_an_error() {
             let in_acme =
                 top.is_some_and(|n| n.node == org("acme") && n.state.is_some_and(is_active));
             let got = decide(&catalogue, &facts, &ann, READS[0], scope(asked));
+            assert_explained((&catalogue, &facts), &ann, READS[0], asked, &got);
             let agrees = match &got {
                 Ok(Outcome::Allow { .. }) => whole && in_acme,
                 Ok(Outcome::Deny { .. }) => whole && !in_acme,

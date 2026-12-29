@@ -130,6 +130,7 @@ impl Permission {
             | Self::IamRoleBindingsGet
             | Self::IamRoleBindingsDelete
             | Self::IamPolicyGet
+            | Self::IamPolicyTroubleshooterGet
             | Self::IamEmergencyGet
             | Self::IamRolesCreate
             | Self::IamRolesUpdate
@@ -297,6 +298,7 @@ iam.roleBindings.create: Open
 iam.roleBindings.get: Open
 iam.roleBindings.delete: Open
 iam.policy.get: Open
+iam.policyTroubleshooter.get: Open
 iam.emergency.get: Open
 iam.emergency.removePasskey: PredefinedOnly
 iam.roles.create: Open

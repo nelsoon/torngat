@@ -33,11 +33,13 @@
 //! which only an approval there makes, and nothing else. The freeze holds it as everybody; the organization's
 //! deny rules are not about it.
 
+mod explain;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use time::OffsetDateTime;
 use torngat_api::Name;
-use torngat_api::deny::MAX_DENY_RULES_PER_ORGANIZATION;
+use torngat_api::deny::{DenyPrincipal, MAX_DENY_RULES_PER_ORGANIZATION};
 use torngat_api::iam::{
     Identity, MAX_ROLE_BINDINGS_PER_NODE, Node, NodeKind, NotApplied, Origin, Principal as Grantee,
     RoleName, RoleOwner,
@@ -45,6 +47,11 @@ use torngat_api::iam::{
 use torngat_api::identity::Groups;
 use torngat_api::tenancy::{MAX_FOLDER_DEPTH, SYSTEM_ORGANIZATION, State, StateKey};
 use uuid::Uuid;
+
+pub use explain::{
+    Access, BindingEffect, Explained, ExplainedBinding, ExplainedRule, MAX_EXPLAINED_BINDINGS,
+    Said, Unexplained, explain,
+};
 
 use crate::custom::{IMPLIES, Implies, imply};
 use crate::local::local_uid;
@@ -1092,6 +1099,15 @@ impl Question<'_> {
     }
 
     fn deny(&self) -> Outcome {
+        Outcome::Deny {
+            held_by: self.held_by(),
+            rules: Vec::new(),
+            missing_tags: BTreeSet::new(),
+        }
+    }
+
+    /// The predefined roles that would do ([`Outcome::Deny`]).
+    fn held_by(&self) -> Vec<RoleName> {
         let mut held_by = if self.is_withheld() {
             Vec::new()
         } else {
@@ -1100,11 +1116,7 @@ impl Question<'_> {
         if matches!(self.who, Who::Account(_)) {
             held_by.retain(|role| role.is_for_accounts(None));
         }
-        Outcome::Deny {
-            held_by,
-            rules: Vec::new(),
-            missing_tags: BTreeSet::new(),
-        }
+        held_by
     }
 
     /// The refusal by those of `rules`, which deny the caller the permission here, whose conditions are
@@ -1236,23 +1248,42 @@ fn gives<'a>(
     }
     let b = stored.binding.as_ref()?;
     let role = catalogue.find(&b.role, b.role_owner)?;
+    // The caller last: a user can be in many groups.
+    let gives = role.permissions.contains(&permission)
+        && names_caller(&b.principal, who, root) == Named::Yes;
+    gives.then_some(b)
+}
+
+/// Whether a role binding names someone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Named {
+    Yes,
+    No,
+    /// It names a group of their provider, and their groups are not stated: they are not named.
+    GroupNotStated,
+}
+
+/// Whether `principal`, of a role binding, names `who`. The caller asks where the first node is `root`.
+fn names_caller(principal: &Grantee, who: &Who, root: &NodeFacts) -> Named {
     let is_of = |to: &Identity, user: &User| {
         to.provider_uid == Some(user.provider_uid) && to.organization_uid == from_outside(who, root)
     };
-    // The caller last: a user can be in many groups.
-    let gives = role.permissions.contains(&permission)
-        && match (&b.principal, who) {
-            (Grantee::User(to), Who::User(user)) => is_of(to, user) && to.id == user.id,
-            (Grantee::Group(to), Who::User(user)) => {
-                is_of(to, user) && matches!(&user.groups, Groups::Stated(g) if g.contains(&to.id))
-            }
-            (Grantee::ServiceAccount(to), Who::Account(account)) => {
-                to.account_uid == Some(account.uid) && to.owner == account.owner
-            }
-            (Grantee::PlatformSupport {}, Who::Support) => true,
-            _ => false,
-        };
-    gives.then_some(b)
+    let is_named = match (principal, who) {
+        (Grantee::User(to), Who::User(user)) => is_of(to, user) && to.id == user.id,
+        (Grantee::Group(to), Who::User(user)) => {
+            is_of(to, user)
+                && match &user.groups {
+                    Groups::NotStated => return Named::GroupNotStated,
+                    Groups::Stated(groups) => groups.contains(&to.id),
+                }
+        }
+        (Grantee::ServiceAccount(to), Who::Account(account)) => {
+            to.account_uid == Some(account.uid) && to.owner == account.owner
+        }
+        (Grantee::User(_) | Grantee::Group(_), Who::Key | Who::Account(_))
+        | (Grantee::ServiceAccount(_), Who::Key | Who::User(_)) => false,
+    };
+    if is_named { Named::Yes } else { Named::No }
 }
 
 /// The first node of the chain, once the chain is known to be the scope's: from the

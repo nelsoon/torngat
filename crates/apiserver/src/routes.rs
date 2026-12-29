@@ -3339,6 +3339,9 @@ mod tests {
         for p in after_the_body {
             assert!(used.insert(p), "{p}: a route names it");
         }
+        // The route of the access troubleshooter comes next (#560), and then this goes.
+        let without_a_route = Permission::IamPolicyTroubleshooterGet;
+        assert!(used.insert(without_a_route), "it has a route now");
         let all: BTreeSet<_> = Permission::ALL.iter().copied().collect();
         assert_eq!(used, all, "a permission that no route needs");
     }
