@@ -268,6 +268,38 @@ async fn a_rule_by_a_project_s_tag_does_not_hold_the_folder_around_it() {
     e.store.shutdown().await.unwrap();
 }
 
+/// Who has `admin` where a tag has a value moves nothing by it: they could move something to where they have a
+/// role for good, and keep it when the tag is changed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_role_under_a_condition_on_a_tag_moves_nothing() {
+    let mut e = Env::filled().await;
+    let _program = e.judged_by(knows_tags);
+    e.done("POST", KEYS, env_key()).await;
+    let dev = json!({"key": "env", "value": "dev"});
+    e.done("POST", "/v1/orgs/acme/tagBindings", dev).await;
+    e.has_web_in(&["a"]).await;
+    e.has_folders(&[("b", None)]).await;
+    let mut under = give("admin", "user", "ada");
+    under["spec"]["condition"] = json!({"formula": "resource.tags.env == 'dev'"});
+    e.done("POST", "/v1/orgs/acme/roleBindings", under).await;
+    e.grant_in("b", "admin", "ada", None).await;
+    assert_eq!(e.reads_networks("ada").await, 200);
+    let folder = &move_of("a");
+    for (uri, on) in [
+        (MOVE_WEB, "tenancy.projects.move on orgs/acme/projects/web"),
+        (folder, "tenancy.folders.move on orgs/acme/folders/a"),
+    ] {
+        let (status, why) = e.tries_to_move("ada", uri, Some("b")).await;
+        let said = why.contains(on) && why.contains("under a condition");
+        assert!(status == DENIED && said, "{status} {why}");
+    }
+    e.grant(&org(), "admin", "ada").await;
+    for uri in [MOVE_WEB, folder] {
+        assert_eq!(e.tries_to_move("ada", uri, Some("b")).await.0, 200);
+    }
+    e.store.shutdown().await.unwrap();
+}
+
 /// A project that is moved is under the roles of where it is from then on, and not of where it was. Its own
 /// role bindings, deny rules and all that is in it stay, under the same paths and as they were written. It is
 /// in the list of its new folder alone, and the one it left can be deleted.

@@ -1006,6 +1006,62 @@ fn each_formula_is_asked_of_where_it_is_first_stored() {
     }
 }
 
+/// Who gives a role is asked for the ends of the approvals that gave it to them too. With all of those that a
+/// project in four folders can have above it, and every deny rule under a condition, that is no more than one
+/// decision asks: each formula once, those of a folder at its level.
+#[test]
+fn who_gives_by_approvals_on_every_folder_asks_no_more_than_the_bound() {
+    let (acme, web) = (org("acme"), project("acme", "web"));
+    let folders: Vec<_> = (1..=MAX_FOLDER_DEPTH).map(|n| format!("f{n}")).collect();
+    let mut w = with(Vec::new());
+    w.nodes = vec![(acme.clone(), None, active(1))];
+    let mut above = None;
+    for (n, of) in (20..).zip(&folders) {
+        w.nodes.push((folder("acme", of), above, active(n)));
+        above = Some(name(of));
+    }
+    w.nodes.push((web.clone(), above, active(30)));
+    let mut chain = vec![(FormulaOf::Root, acme)];
+    let levels = (1..).zip(&folders);
+    chain.extend(levels.map(|(n, of)| (FormulaOf::Folder(n), folder("acme", of))));
+    chain.push((FormulaOf::Below, web.clone()));
+    let mut want = BTreeMap::new();
+    let mut next = |of| {
+        let text = format!("{} == 0", want.len());
+        want.insert(text.clone(), of);
+        condition(&text)
+    };
+    for (of, on) in &chain {
+        for n in 0..MAX_CONDITIONS_PER_NODE {
+            let id = 1000 + n as u128;
+            // An `editor` gives no role, so its end is asked only for what is given.
+            let gave = if n % 2 == 0 { "admin" } else { "editor" };
+            w.grant(id, on, gave, principal(CORP, "bob"));
+            let binding = w.bindings.last_mut().unwrap();
+            binding.origin = Origin::Approval;
+            binding.condition = Some(next(*of));
+        }
+    }
+    for n in 0..MAX_DENY_RULES_PER_ORGANIZATION {
+        let named = format!("r{n}");
+        let made = rule(&named, (web.clone(), 30), &[users()], &[]);
+        let mut record = made.rule.unwrap().record().clone();
+        record.condition = Some(next(FormulaOf::Rules));
+        let stored = StoredDenyRule::decode(&named, &record.encode().unwrap());
+        w.rules.push(stored);
+    }
+    let bob = user("bob", Groups::Stated(Vec::new()));
+    let gives = Gives::Role(role("admin"), None, Reach::Others);
+    let give = Permission::IamRoleBindingsCreate;
+    let facts = w.facts(&web);
+    let catalogue = Catalogue::predefined();
+    let asked = formulas_asked(&catalogue, &facts, &bob, give, Some(&gives), scope(&web));
+    let asked = asked.unwrap().into_iter();
+    let asked: BTreeMap<_, _> = asked.map(|(f, of)| (f.text.clone(), of)).collect();
+    assert_eq!(asked.len(), MAX_FORMULAS_ASKED);
+    assert_eq!(asked, want);
+}
+
 /// A rule holds back giving a role as a missing permission does: nobody lets someone else in with
 /// what they are refused themselves. The refusal of that permission says which rule it was. The account,
 /// whom the rule is not about, lacks for `admin` what no account has (Q714 a), and no more.

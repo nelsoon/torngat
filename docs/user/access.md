@@ -271,8 +271,8 @@ Join them with `&&` (and), `||` (or), `!` (not) and brackets. Nothing else can b
 - To say what holds for projects that have no tag of their own, attach one to the organization: `torngat tag attach env=dev --org acme`.
 - **You cannot change a condition**, as nothing else of a grant or a rule: make another one, then delete the first.
 - A role that somebody has without a condition is theirs, whatever the conditions of the same role say. Revoke it first.
-- **A role with a condition never counts as the last `admin` of the organization, nor for giving a role to others.** The one exception, for
-  giving, is a role that [was approved for a time](#approve-deny-or-end-it).
+- **A role with a condition never counts as the last `admin` of the organization, nor for giving a role to others, nor for
+  [moving](folders.md#move-a-folder-or-a-project) a folder or a project.** The one exception, for giving, is a role that [was approved for a time](#approve-deny-or-end-it).
 - Access that ends at a time ends from the next request on. A change that was on its way can still be made in the first seconds, and an open
   console closes about a minute later.
 - A key or a value that a formula names must be there, and cannot be deleted while the formula names it.
@@ -401,6 +401,9 @@ torngat access request revoke 0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b --org acme
   to a role of your own that is there: they make a new role and give that to others. When their sign-in does not say which groups they are in, they
   cannot name any group of their identity provider: they name users, or sign in again so that it says them.
   This also holds for a role that they have for good, when they may give roles only for a time.
+- **Who has `admin` for a time moves no folder and no project.** A move changes who has access, them included, so it needs `admin` that does not
+  end [in three places](folders.md#move-a-folder-or-a-project). `admin` under a [condition](#conditions-when-a-role-or-a-deny-rule-counts) of
+  your own does not count either.
 - Some of what an `admin` does for an hour stays, and can let them in again:
   - a **service account** that they give a role: with a **key** of it, for 366 days at most, or a **trust**, with no end, by which an account of
     another organization acts as it. The same with a service account that has a role already. **An account with `admin` can then give them a
@@ -413,13 +416,15 @@ torngat access request revoke 0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b --org acme
     make again, so that the roles that its people had come back;
   - a **group** that they join later, or had joined after they signed in, when they gave it a role or named it in an eligibility as who may ask
     or who approves;
+  - a **project** or a **folder** that they create in a folder where they have a role that does not end: they have that role in it too;
   - **somebody else** to whom they gave a role, who can give them one.
 
   What they made or changed on **resources** stays too: an instance with their SSH key or their user data keeps running. That lets them into
   the instance, not into the API.
 
   Afterwards look at the organization's role bindings, eligibilities, own roles, service accounts with their keys and trusts, identity
-  providers, tags, other organizations and deny rules, at who is in the groups named there, and at the instances made in that time.
+  providers, tags, other organizations and deny rules, at who is in the groups named there, at the projects and folders created in that time in
+  a folder where they have a role that does not end, and at the instances made in that time.
 - A person with an account at two of your identity providers is two people here: nobody can tell that they approve their own request.
   Choose approvers of the provider that who asks signs in with.
 - You can give less than was asked: a shorter time with `--for`, one project of the organization with `--project`. Never more.

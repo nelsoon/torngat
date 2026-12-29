@@ -400,8 +400,8 @@ pub enum Give {
     /// The role holds a permission that is set aside ([`crate::Custom::inactive`]), so whether the
     /// caller holds all of it cannot be said: another controller may give that permission.
     InactivePermission,
-    /// The caller has this permission there only by an approval, so for a time, and what they give can come
-    /// back to them, as it says: they would keep it.
+    /// The caller has this permission there only by an approval, so for a time (for a move, or under another
+    /// condition), and what they give can come back to them, as it says: they would keep it.
     OnlyForATime(Permission, Reach),
 }
 
@@ -447,7 +447,9 @@ pub fn may_give_role(
 
 /// Whether `who`, who has `permission` on `scope`, may give there what `gives` says: they hold all of it
 /// ([`may_give_role`], [`first_lacking`]), and what they give by an approval cannot come back to them. That
-/// is so when they hold a part of it, or `permission` itself, by nothing else.
+/// is so when they hold a part of it, or `permission` itself, by nothing else. Of a move `permission` is all
+/// that is looked at, and no condition counts for it: not an approval's, and not the customer's either, which
+/// can end as well.
 pub fn may_give_this(
     catalogue: &Catalogue,
     facts: &Facts,
@@ -456,7 +458,15 @@ pub fn may_give_this(
     gives: &Gives,
     scope: Scope<'_>,
 ) -> Result<Give, Undecided> {
+    let only_for_a_time = |counts| {
+        let kept = ask(catalogue, facts, who, permission, scope, counts)?;
+        Ok((!matches!(kept, Outcome::Allow { .. })).then_some(permission))
+    };
     let (given, reach) = match gives {
+        Gives::Place => {
+            let only = only_for_a_time(Counts::TO_GIVE_FOR_GOOD)?;
+            return Ok(only.map_or(Give::Yes, |p| Give::OnlyForATime(p, Reach::Place)));
+        }
         Gives::Role(role, owner, reach) => {
             match may_give_role(catalogue, facts, who, role, *owner, scope)? {
                 Give::Yes => {}
@@ -478,8 +488,7 @@ pub fn may_give_this(
     let kept = Counts::TO_GIVE_FOR_GOOD;
     let mut only = lacking_by(catalogue, facts, who, given, scope, IMPLIES, kept)?;
     if only.is_none() {
-        let kept = ask(catalogue, facts, who, permission, scope, Counts::FOR_GOOD)?;
-        only = (!matches!(kept, Outcome::Allow { .. })).then_some(permission);
+        only = only_for_a_time(Counts::FOR_GOOD)?;
     }
     Ok(only.map_or(Give::Yes, |p| Give::OnlyForATime(p, reach)))
 }

@@ -2100,7 +2100,7 @@ fn a_role_is_given_by_who_holds_it_by_an_approval() {
 }
 
 /// What can come back to who gives it, they give only when they would hold all of it, and could give it,
-/// without any approval.
+/// without any approval. A move they make only by what they hold without any condition.
 #[test]
 fn what_an_approval_gave_does_not_come_back() {
     let make = Permission::IamRoleBindingsCreate;
@@ -2115,6 +2115,15 @@ fn what_an_approval_gave_does_not_come_back() {
             let facts = case.facts();
             case.caller = ann;
             let stored = case.grants.clone();
+            // A move counts only what they hold under no condition at all.
+            let go = Permission::TenancyProjectsMove;
+            let moves = may_give_this(&catalogue, &facts, &who, go, &Given::Place, scope(&node));
+            case.grants.retain(|g| g.when == When::Always);
+            case.permission = go;
+            let lasting = match case.expected() {
+                true => Give::Yes,
+                false => Give::OnlyForATime(go, Reach::Place),
+            };
             for called in PREDEFINED {
                 let ask = |reach| {
                     let gives = gives(called, reach);
@@ -2134,7 +2143,7 @@ fn what_an_approval_gave_does_not_come_back() {
                     .collect();
                 case.permission = make;
                 let keeps = holds_all && case.expected();
-                let mut agrees = ask(Reach::Others) == plain;
+                let mut agrees = ask(Reach::Others) == plain && moves == Ok(lasting.clone());
                 for reach in [Reach::PerhapsGiver, Reach::Giver, Reach::StoredRole] {
                     agrees &= match (&plain, ask(reach)) {
                         (Ok(Give::Yes), Ok(Give::Yes)) => keeps,

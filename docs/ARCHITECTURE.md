@@ -184,7 +184,7 @@ no project agrees with is logged, in no list, and removed after the end of its f
 
 **A move** (`:move`, `crates/apiserver/src/tenancy/moves.rs`, #559) puts a folder or a project into another folder of its
 organization, or directly under it (`"parent": null`). The permission is asked on the thing, on its present place and on
-the new one, and the write rests on all three, on the record as it was read (else `409`, with no other try) and on the
+the new one, where no role of an approval or under a condition counts, and the write rests on all three, on the record as it was read (else `409`, with no other try) and on the
 state of the new place. A project's move writes its record and state key, and takes its entry from one folder's list to the
 other's; a folder's writes its record, its state key and the tree, tried again when another change of the tree came first.
 Nothing below is written: a decision about a project reads the tree, so it finds the new chain. The largest move, a

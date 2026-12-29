@@ -115,6 +115,14 @@ fn same_as(id: Option<&str>) -> String {
         .unwrap_or_default()
 }
 
+/// By what somebody has it only for a time: for a move no condition counts.
+fn only_by(reach: torngat_iam::Reach) -> &'static str {
+    match reach {
+        torngat_iam::Reach::Place => " or under a condition",
+        _ => ", by an access request",
+    }
+}
+
 /// What who has something only for a time may do with it.
 fn only_to_others(reach: torngat_iam::Reach) -> &'static str {
     use torngat_iam::Reach;
@@ -125,6 +133,10 @@ fn only_to_others(reach: torngat_iam::Reach) -> &'static str {
         Reach::PerhapsGiver => {
             "you give it to others, not to yourself, and your sign-in does not say whether you are in a \
              group that you name. Sign in again, so that it says your groups, or name users"
+        }
+        Reach::Place => {
+            "a move changes who has access, so you need a role that does not end and has no \
+             condition: on what you move, on where it is and on where it goes"
         }
         Reach::Giver | Reach::Others => {
             "you give it to others, not to yourself or a group that you are in, and are no approver of it"
@@ -429,10 +441,11 @@ pub enum ApiError {
         resource: String,
         roles: Box<WouldDo>,
     },
-    /// The caller has this permission there only for a time, by an approval, and what they give can come back
-    /// to them.
+    /// The caller has this permission there only for a time, by an approval (for a move, or under another
+    /// condition), and what they give can come back to them.
     #[error(
-        "you have {permission} on {resource} only for a time, by an access request: {}",
+        "you have {permission} on {resource} only for a time{}: {}",
+        only_by(*.reach),
         only_to_others(*.reach)
     )]
     HeldForATime {
