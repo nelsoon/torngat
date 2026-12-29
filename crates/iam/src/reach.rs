@@ -18,6 +18,8 @@ pub enum Reach {
     Giver,
     /// A role that is there: they may have it, or others may give it to them.
     StoredRole,
+    /// Whoever has a role where something is moved to, which they can be.
+    Place,
 }
 
 impl Reach {

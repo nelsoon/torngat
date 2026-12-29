@@ -16,7 +16,7 @@ use torngat_api::access::{
     AccessError, CreateEligibilityRequest, Eligibility, EligibilityMeta, EligibilityStatus,
     MAX_ELIGIBILITIES_PER_ORGANIZATION, Member,
 };
-use torngat_api::iam::{NotApplied, Origin, Principal as Grantee, RoleBindingStatus};
+use torngat_api::iam::{Node, NotApplied, Origin, Principal as Grantee, RoleBindingStatus};
 use torngat_api::tenancy::StateKey;
 use torngat_api::view::Empty;
 use torngat_api::{Name, Scope};
@@ -312,7 +312,7 @@ async fn create_in(
     // It lets others give the role there, so whoever may give none there, by a deny rule for one, makes
     // none of these either.
     let give = Permission::IamRoleBindingsCreate;
-    authorized.giving_in(give, place, gives).await?;
+    authorized.giving_in(give, &asked.node, gives).await?;
     let uid = Uuid::now_v7();
     let id = uid.to_string();
     let (key, what) = (eligibility_key(org, &id)?, eligibility_path(org, &id));

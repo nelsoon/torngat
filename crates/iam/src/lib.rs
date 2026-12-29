@@ -264,6 +264,8 @@ pub enum Gives {
     Role(RoleName, Option<RoleOwner>, Reach),
     /// Permissions, to a role that is made or changed.
     Permissions(BTreeSet<Permission>, Reach),
+    /// What is moved, to those who have a role where it goes.
+    Place,
 }
 
 /// Decides whether a caller has a permission. Only `Ok(Outcome::Allow { .. })` lets a request go on.

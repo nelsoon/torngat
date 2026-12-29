@@ -312,7 +312,12 @@ pub fn formulas_asked<'a>(
     };
     let stored_on = |binding: &BindingRecord| match &binding.node {
         Node::Platform {} | Node::Organization { .. } => FormulaOf::Root,
-        Node::Folder { .. } | Node::Project { .. } => FormulaOf::Below,
+        // Found on the chain, below the organization.
+        of @ Node::Folder { .. } => {
+            let level = facts.chain.iter().position(|on| on.node == *of);
+            FormulaOf::Folder(level.unwrap_or(facts.chain.len()))
+        }
+        Node::Project { .. } => FormulaOf::Below,
     };
     for binding in giving {
         if let Some(formula) = binding.formula() {
@@ -320,7 +325,7 @@ pub fn formulas_asked<'a>(
         }
     }
     let mut permissions = match gives {
-        None => BTreeSet::new(),
+        None | Some(Gives::Place) => BTreeSet::new(),
         Some(Gives::Permissions(given, _)) => given.clone(),
         Some(Gives::Role(role, owner, _)) => {
             let role = catalogue.find(role, *owner);

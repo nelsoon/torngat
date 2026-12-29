@@ -133,7 +133,8 @@ struct Move<'a> {
 }
 
 impl<'a> Move<'a> {
-    /// Asks `permission` on both places too, the folders `from` and `to`, or for `None` the organization.
+    /// Asks `permission`, without what an approval gives, on what is moved and on both places: the folders
+    /// `from` and `to`, or for `None` the organization.
     async fn asked(
         st: &'a AppState,
         by: &'a Principal,
@@ -171,7 +172,9 @@ impl<'a> Move<'a> {
     /// `done`, whose refusal names the place that it is moved from only to who may read that, also where the
     /// request names the same: that would confirm a guess.
     async fn told<T>(&self, mut done: Result<T, ApiError>) -> Result<T, ApiError> {
-        if let Err(ApiError::PermissionDenied { resource, .. }) = &mut done
+        if let Err(
+            ApiError::PermissionDenied { resource, .. } | ApiError::HeldForATime { resource, .. },
+        ) = &mut done
             && *resource == path(&self.from)
             && !matches!(self.within.by.may_read().await, Ok(true))
         {

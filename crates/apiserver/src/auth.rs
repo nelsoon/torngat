@@ -1565,7 +1565,7 @@ async fn decide(
     let with = |stored| with_custom(state, evaluator, stored).map_err(|e| unchecked(&e));
     let given = match gives {
         Some(Gives::Role(role, ..)) => Some(role.as_str()),
-        Some(Gives::Permissions(..)) | None => None,
+        Some(Gives::Permissions(..) | Gives::Place) | None => None,
     };
     let stored = read.roles(|name| given == Some(name) || read.binds(name));
     let unread = stored

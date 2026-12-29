@@ -1114,8 +1114,7 @@ async fn create_in(
     on: &NodeRead,
     CreateRoleBindingRequest { mut spec }: CreateRoleBindingRequest,
 ) -> Result<Show<RoleBinding>, ApiError> {
-    let root = node(&on.of);
-    let org = root.org();
+    let org = on.of.org();
     let org = org.ok_or_else(|| ApiError::Internal("not of the platform".into()))?;
     let reach = Reach::of(by, org, [&spec.principal]);
     let gives = Gives::Role(spec.role.clone(), spec.role_owner, reach);
