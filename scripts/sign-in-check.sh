@@ -33,9 +33,9 @@ end() {
 }
 trap end EXIT
 mkdir "$tmp/log"
-read -r control api api_tls browsers operators operators_tls join pages sibling < <(python3 -I -c '
+read -r control api browsers operators operators_tls join pages sibling < <(python3 -I -c '
 import socket
-held = [socket.create_server(("127.0.0.1", 0)) for _ in range(9)]
+held = [socket.create_server(("127.0.0.1", 0)) for _ in range(8)]
 print(*(s.getsockname()[1] for s in held))')
 at=127.0.0.1
 
@@ -102,7 +102,7 @@ keep controller controller --control "$at:$control" --data "$data-controller" --
 keep serve serve --control "$at:$control" --join "$at:$join" --platform-api "$at:$operators" \
   --platform-api-tls "$at:$operators_tls" --data "$data-controller-serve" --seam-dir "$seam"
 keep schedule schedule --seam-dir "$seam"
-keep tenant tenant --api "$at:$api" --api-tls "$at:$api_tls" --api-browsers "$at:$browsers" --sites "$sites" \
+keep tenant tenant --api-tls "$at:$api" --api-browsers "$at:$browsers" --sites "$sites" \
   --seam-dir "$seam" --data "$data-controller-tenant" --providers-at "$providers"
 keep web web --sites "$sites" --pages web/dist --listen "$at:$pages"
 
@@ -117,8 +117,7 @@ until_done "the pages are not served" python3 -I -c "import socket; socket.creat
 
 mkdir "$tmp/home"
 export TRUSTED=$trusted CODE_FILE=$tmp/acme-code RESULTS=$tmp/results TORNGAT=$torngat
-# The network's address: the one of this machine alone takes administrators' keys and no session.
-export COMMAND_HOME=$tmp/home COMMAND_API=https://$at:$api_tls
+export COMMAND_HOME=$tmp/home COMMAND_API=$TORNGAT_API
 export WHERE="MAP signin.example.com:443 $at:$pages,MAP console.example.com:443 $at:$pages,MAP api.example.com:8446 $at:$browsers,MAP idp.test:443 $providers,MAP blog.example.com:443 $at:$sibling"
 export SIBLING_PORT=$sibling SIBLING_FILES=$tmp/sibling
 browse() { (cd web && corepack pnpm exec playwright test --config real/playwright.config.ts "$1"); }
@@ -139,11 +138,13 @@ as_emergency provider web-secret set acme/corp --secret-file "$tmp/provider/secr
 sleep 2 # The customers' program keeps the list of providers for a second.
 WITH_SECRET=1 browse real/sso.spec.ts
 # The session of a person in Chrome, which binds it to a key, and of the same person at another organization that
-# lets the people of theirs in (docs/user/other-organizations.md). That one has no account of its own here, so the
-# administrator's key does what is its own.
+# lets the people of theirs in (docs/user/other-organizations.md). Its own emergency account does what is its own.
 "$torngat" org create partner >/dev/null
+"$torngat" org emergency-code partner --out "$tmp/partner-code" >/dev/null
+CODE_FILE=$tmp/partner-code browse real/partner.spec.ts
+as_partner() { HOME=$COMMAND_HOME TORNGAT_API=$COMMAND_API "$torngat" --session partner-emergency "$@"; }
 as_emergency outside set acme/partner --lets-out >/dev/null
-"$torngat" outside set partner/acme --lets-in >/dev/null
+as_partner outside set partner/acme --lets-in >/dev/null
 (cd web && corepack pnpm exec playwright test --config real/chrome/playwright.config.ts)
 # Its work in the organization, on the customers' API: what the lab's scripts do in `system`.
 as_emergency project create acme/web >/dev/null
@@ -151,13 +152,13 @@ as_emergency instance create vm --project acme/web --vcpus 1 --memory-mib 128 >/
 as_emergency instance get vm --project acme/web >"$tmp/vm"
 grep -q '"name": "vm"' "$tmp/vm" || { cat "$tmp/vm" >&2; echo "sign-in-check: the session makes no instance" >&2; exit 1; }
 # A service account goes to another organization with its key (docs/user/service-accounts.md, "Use it in your program").
-"$torngat" project create partner/web >/dev/null
+as_partner project create partner/web >/dev/null
 as_emergency service-account create acme/agent >/dev/null
 as_emergency service-account key create acme/agent ci --out "$tmp/agent.pem" >/dev/null
 reference=$(as_emergency service-account outside allow acme/agent partner | grep -oE '\b[0-9a-f]{32}\b' | head -1)
-"$torngat" service-account create partner/backups >/dev/null
-"$torngat" access grant viewer orgs/partner/serviceAccounts/backups --project partner/web >/dev/null
-"$torngat" service-account trust add partner/backups acme/agent --reference "$reference" >/dev/null
+as_partner service-account create partner/backups >/dev/null
+as_partner access grant viewer orgs/partner/serviceAccounts/backups --project partner/web >/dev/null
+as_partner service-account trust add partner/backups acme/agent --reference "$reference" >/dev/null
 at_partner() { env -u TORNGAT_KEY_FILE HOME="$COMMAND_HOME" TORNGAT_API="$COMMAND_API" "$torngat" --session partner "$@"; }
 visit() {
   HOME=$COMMAND_HOME TORNGAT_API=$COMMAND_API TORNGAT_KEY_FILE=$tmp/agent.pem "$torngat" visit partner --from acme \
@@ -172,7 +173,7 @@ done
 # An administrator's key in the place of the service account's lets nobody in.
 mv "$tmp/agent.pem" "$tmp/agent-key.pem"
 cp "$tmp/admin.pem" "$tmp/agent.pem"
-if at_partner whoami >"$tmp/who" 2>&1 || ! grep -q 'gives no new session .*a key has no session' "$tmp/who"; then
+if at_partner whoami >"$tmp/who" 2>&1 || ! grep -q "gives no new session .*an administrator's key does nothing" "$tmp/who"; then
   cat "$tmp/who" >&2
   echo "sign-in-check: an administrator's key is used with a service account's session" >&2
   exit 1
@@ -184,6 +185,12 @@ for name in 'safe in the office' 'at home'; do
   grep -qF "$name" "$tmp/account" || { cat "$tmp/account" >&2; echo "sign-in-check: the account has no passkey '$name'" >&2; exit 1; }
 done
 as_emergency logout >/dev/null
+# The operator's key opens nothing there (docs/admin/organizations.md).
+if "$torngat" project list --org acme >"$tmp/said" 2>&1 || ! grep -q "an administrator's key does nothing" "$tmp/said"; then
+  cat "$tmp/said" >&2
+  echo "sign-in-check: the operator's key is not refused in the organization" >&2
+  exit 1
+fi
 # What the operator sees then.
 "$torngat" org emergency-status acme >"$tmp/status"
 grep -q '"state": "open"' "$tmp/status" || { cat "$tmp/status" >&2; echo "sign-in-check: the account does not open" >&2; exit 1; }

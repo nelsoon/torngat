@@ -1112,8 +1112,8 @@ struct Found {
 /// One whose record cannot be read is deleted when the request names that very record by its etag,
 /// which the refusal of one without gives: nothing else shows it. Role bindings do not hold that
 /// back, as such a record keeps every user of its owner out; they give nothing after it. A
-/// deny rule does: after the delete it would be about nobody. As only an administrator's key acts
-/// there then, that key deletes the rule first, and it is made again for the next provider.
+/// deny rule does: after the delete it would be about nobody. As only the emergency account of an
+/// organization acts there then, it deletes the rule first, which is made again for the next provider.
 async fn to_delete(
     st: &AppState,
     within: &Within,

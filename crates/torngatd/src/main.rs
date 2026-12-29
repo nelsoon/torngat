@@ -88,7 +88,7 @@ const API_BROWSERS_PORT: u16 = 8446;
 const PAGES_PORT: u16 = 443;
 const PLATFORM_TLS_PORT: u16 = torngat_members::PLATFORM_PORT;
 
-/// `run --api` and `--platform-api`: the API's loopback listeners, which have no refusal limit; any other address is
+/// `--platform-api`: the operators' loopback listener, which has no refusal limit; any other address is
 /// refused.
 fn parse_loopback(s: &str) -> Result<SocketAddr, String> {
     let addr: SocketAddr = s
@@ -106,7 +106,7 @@ fn parse_loopback(s: &str) -> Result<SocketAddr, String> {
     if !addr.ip().is_loopback() {
         return Err(format!(
             "{addr} is not a loopback address: this listener has no limit on refused requests \
-             (use --api-tls, or --platform-api-tls, for the network)"
+             (use --platform-api-tls for the network)"
         ));
     }
     Ok(addr)
@@ -116,9 +116,9 @@ fn parse_loopback(s: &str) -> Result<SocketAddr, String> {
 /// address that an operator chose must not silently stop being used.
 fn moved_to_tenant(_: &str) -> Result<std::convert::Infallible, String> {
     Err(
-        "the customers' API has a program of its own: give --api and --api-tls to `torngatd \
-         tenant`, in a drop-in of torngat-controller-tenant.service, and take them out of the one \
-         of torngat-controller-serve.service"
+        "the customers' API has a program of its own: give --api-tls to `torngatd tenant`, \
+         in a drop-in of torngat-controller-tenant.service, and take it out of the one of \
+          torngat-controller-serve.service"
             .into(),
     )
 }
@@ -442,7 +442,7 @@ enum Cmd {
         #[arg(long, default_value_t = SocketAddr::from(([0, 0, 0, 0], CONTROL_PORT)))]
         control: SocketAddr,
         /// Tests only, refused as root: the controller program runs as a child process of this
-        /// one, as its user, in the directory beside --data, with --api, --api-tls, --platform-api,
+        /// one, as its user, in the directory beside --data, with --api-tls, --platform-api,
         /// --platform-api-tls, --control and --join below.
         #[arg(long, hide = true)]
         controller_child: bool,
@@ -451,9 +451,6 @@ enum Cmd {
         /// a child, and serves the socket beside --data.
         #[arg(long, hide = true, conflicts_with = "controller_child")]
         controller_external: bool,
-        /// With --controller-child only: the customers' program's --api.
-        #[arg(long, value_parser = parse_loopback, requires = "controller_child", hide = true)]
-        api: Option<SocketAddr>,
         /// With --controller-child only: the customers' program's --api-tls.
         #[arg(long, value_name = "ADDR", requires = "controller_child", hide = true)]
         api_tls: Option<SocketAddr>,
@@ -511,9 +508,6 @@ enum Cmd {
         data: PathBuf,
         /// Moved to `torngatd tenant`: refused here.
         #[arg(long, hide = true, value_parser = moved_to_tenant)]
-        api: Option<std::convert::Infallible>,
-        /// Moved to `torngatd tenant`: refused here.
-        #[arg(long, hide = true, value_parser = moved_to_tenant)]
         api_tls: Option<std::convert::Infallible>,
         /// The operators' API's listener on this machine (`/v1/platform/...`), with TLS: a loopback
         /// address only, with no limit on refused requests.
@@ -558,13 +552,8 @@ enum Cmd {
         /// Its state directory: its server key and certificate, image uploads.
         #[arg(long, default_value = tenant::DATA)]
         data: PathBuf,
-        /// The customers' API's listener on this machine (`/v1/orgs/...`), with TLS: a loopback
-        /// address only, with no limit on refused requests.
-        #[arg(long, default_value = "127.0.0.1:8080", value_parser = parse_loopback)]
-        api: SocketAddr,
-        /// The customers' API's listener for clients on other machines, with TLS; it cannot be
-        /// turned off. Both listeners present `tls/api.pem`, from the cluster CA, for `api.torngat`
-        /// (made at start if missing).
+        /// The customers' API's listener (`/v1/orgs/...`), with TLS; it cannot be turned off. It
+        /// presents `tls/api.pem`, from the cluster CA, for `api.torngat` (made at start if missing).
         #[arg(long, value_name = "ADDR",
               default_value_t = SocketAddr::from(([0, 0, 0, 0], API_TLS_PORT)))]
         api_tls: SocketAddr,
@@ -2003,7 +1992,7 @@ fn systemd_supervisor(
 /// given, the program's defaults for the rest.
 fn child_flags(
     control: SocketAddr,
-    others: [(&str, Option<SocketAddr>); 5],
+    others: [(&str, Option<SocketAddr>); 4],
 ) -> Vec<std::ffi::OsString> {
     let mut flags = vec!["--control".into(), control.to_string().into()];
     for (flag, addr) in others {
@@ -3611,7 +3600,6 @@ async fn main_async() -> Res<()> {
             control,
             controller_child,
             controller_external,
-            api,
             api_tls,
             platform_api,
             platform_api_tls,
@@ -3620,7 +3608,6 @@ async fn main_async() -> Res<()> {
             fake_storage_gib,
         } => {
             let listen = [
-                ("--api", api),
                 ("--api-tls", api_tls),
                 ("--platform-api", platform_api),
                 ("--platform-api-tls", platform_api_tls),
@@ -3652,7 +3639,6 @@ async fn main_async() -> Res<()> {
         }
         Cmd::Serve {
             data,
-            api: _,
             api_tls: _,
             platform_api,
             platform_api_tls,
@@ -3689,7 +3675,6 @@ async fn main_async() -> Res<()> {
         Cmd::ServeWipe { data } => serve_wipe::wipe(&data),
         Cmd::Tenant {
             data,
-            api,
             api_tls,
             api_browsers,
             sites,
@@ -3700,7 +3685,6 @@ async fn main_async() -> Res<()> {
         } => {
             tenant::tenant(tenant::Args {
                 data,
-                api,
                 api_tls,
                 api_browsers,
                 sites,
@@ -4879,14 +4863,14 @@ mod tests {
         assert!(torngat_controller::STOP_GRACE + store < STOP_LIMIT);
     }
 
-    /// `torngatd tenant ARGS`'s listeners, the customers' API's, or the parse error.
-    fn api_listeners(args: &[&str]) -> Result<(SocketAddr, SocketAddr), String> {
+    /// `torngatd tenant ARGS`'s listener for the network, or the parse error.
+    fn api_listener(args: &[&str]) -> Result<SocketAddr, String> {
         let cli = Cli::try_parse_from(["torngatd", "tenant"].iter().chain(args))
             .map_err(|e| e.to_string())?;
-        let Cmd::Tenant { api, api_tls, .. } = cli.cmd else {
+        let Cmd::Tenant { api_tls, .. } = cli.cmd else {
             unreachable!()
         };
-        Ok((api, api_tls))
+        Ok(api_tls)
     }
 
     /// The network listener's default is every address (it followed `serve --control` while the
@@ -4894,45 +4878,45 @@ mod tests {
     #[test]
     fn the_api_listens_with_tls_by_default_on_the_network() {
         let addr = |s: &str| s.parse::<SocketAddr>().unwrap();
-        let lo = addr("127.0.0.1:8080");
         // As the unit runs it: no flag.
-        assert_eq!(api_listeners(&[]), Ok((lo, addr("0.0.0.0:8443"))));
-        assert!(api_listeners(&["--control", "192.0.2.10:7443"]).is_err());
+        assert_eq!(api_listener(&[]), Ok(addr("0.0.0.0:8443")));
+        assert!(api_listener(&["--control", "192.0.2.10:7443"]).is_err());
         assert_eq!(
-            api_listeners(&["--api-tls", "[fd00::1]:9443"]),
-            Ok((lo, addr("[fd00::1]:9443")))
+            api_listener(&["--api-tls", "[fd00::1]:9443"]),
+            Ok(addr("[fd00::1]:9443"))
         );
+        // It has no other: the one on loopback was for administrators' keys, which it refuses.
+        assert!(api_listener(&["--api", "127.0.0.1:8080"]).is_err());
         // The network listener cannot be turned off: an address, nothing else.
         for v in ["off", "OFF", "8443", ""] {
-            assert!(api_listeners(&["--api-tls", v]).is_err(), "{v:?}");
+            assert!(api_listener(&["--api-tls", v]).is_err(), "{v:?}");
         }
     }
 
     /// #571: a drop-in from before the customers' API had a program of its own does not lose the
     /// address its operator chose without a word: `serve` refuses the flag, whatever its value, and
-    /// says where it goes. Neither flag is shown by its `--help`.
+    /// says where it goes. Its `--help` does not show the flag.
     #[test]
     fn a_flag_of_the_customers_listeners_stops_the_serving_program_with_its_new_place() {
-        for flag in tenant::FLAGS {
-            for value in ["192.0.2.10:8443", "127.0.0.1:8080", "x"] {
-                let given = Cli::try_parse_from(["torngatd", "serve", flag, value]);
-                let e = given.err().expect(flag).to_string();
-                for says in [flag, "torngat-controller-tenant.service", "drop-in"] {
-                    assert!(e.contains(says), "{flag} {value}: {e}");
-                }
+        let flag = tenant::FLAG;
+        for value in ["192.0.2.10:8443", "127.0.0.1:8080", "x"] {
+            let given = Cli::try_parse_from(["torngatd", "serve", flag, value]);
+            let e = given.err().expect(flag).to_string();
+            for says in [flag, "torngat-controller-tenant.service", "drop-in"] {
+                assert!(e.contains(says), "{flag} {value}: {e}");
             }
         }
         let cli = <Cli as clap::CommandFactory>::command();
         let serve = cli.find_subcommand("serve").unwrap();
         let moved = serve
             .get_arguments()
-            .filter(|a| tenant::FLAGS.contains(&&*format!("--{}", a.get_long().unwrap())));
-        assert_eq!(moved.filter(|a| a.is_hide_set()).count(), 2);
+            .filter(|a| format!("--{}", a.get_long().unwrap()) == flag);
+        assert_eq!(moved.filter(|a| a.is_hide_set()).count(), 1);
     }
 
     /// `torngatd serve` and `torngatd tenant` have no flag that serves an API without TLS: their
     /// flags are these, the addresses of their listeners among them, all with TLS (`serve` refuses
-    /// `--api` and `--api-tls`). A flag added is looked at here.
+    /// `--api-tls`). A flag added is looked at here.
     #[test]
     fn serve_has_no_flag_for_an_api_without_tls() {
         let cli = <Cli as clap::CommandFactory>::command();
@@ -4945,7 +4929,6 @@ mod tests {
         };
         let of_a_node = [
             "data",
-            "api",
             "api_tls",
             "api_browsers",
             "sites",
@@ -4962,7 +4945,6 @@ mod tests {
         let flags = flags("serve");
         let want = [
             "data",
-            "api",
             "api_tls",
             "platform_api",
             "platform_api_tls",
@@ -5052,7 +5034,8 @@ mod tests {
         );
     }
 
-    /// #571: the operators' loopback listener is one, whatever is given for it, as the customers'.
+    /// #571: the operators' loopback listener, which has no refusal limit, is refused on any other address
+    /// (the TLS form of the old check that plain HTTP stays on loopback).
     #[test]
     fn the_operators_loopback_flag_takes_a_loopback_address_only() {
         let given = |args: &[&str]| {
@@ -5068,14 +5051,22 @@ mod tests {
         };
         let lo = "127.0.0.1:8081".parse().unwrap();
         assert_eq!(given(&[]), Ok((lo, None)));
+        for a in ["127.0.0.2:9000", "[::1]:8081"] {
+            assert_eq!(given(&["--platform-api", a]).unwrap().0, a.parse().unwrap());
+        }
         let network = Some("192.0.2.10:8444".parse().unwrap());
         assert_eq!(
             given(&["--platform-api-tls", "192.0.2.10:8444"]),
             Ok((lo, network))
         );
-        for bad in ["192.0.2.10:8081", "0.0.0.0:8081", "[::ffff:127.0.0.1]:8081"] {
-            assert!(given(&["--platform-api", bad]).is_err(), "{bad}");
+        for bad in ["192.0.2.10:8081", "0.0.0.0:8081", "[::]:0"] {
+            let e = given(&["--platform-api", bad]).unwrap_err();
+            assert!(e.contains("not a loopback address"), "{bad}: {e}");
         }
+        // The IPv4-mapped form of loopback too, with what to write.
+        let e = given(&["--platform-api", "[::ffff:127.0.0.1]:8081"]).unwrap_err();
+        assert!(e.contains("IPv4-mapped"), "{e}");
+        assert!(e.contains("127.0.0.1:8081"), "{e}");
         assert!(given(&["--platform-api-tls", "off"]).is_err());
     }
 
@@ -5151,27 +5142,6 @@ mod tests {
             unreachable!()
         };
         assert_eq!(controller.as_deref(), Some("10.0.0.2"));
-    }
-
-    /// The loopback listener, which has no refusal limit, is refused on any other address (the
-    /// TLS form of the old check that plain HTTP stays on loopback).
-    #[test]
-    fn the_loopback_listener_is_refused_off_loopback() {
-        for a in ["0.0.0.0:0", "192.0.2.1:8080", "[::]:0"] {
-            let e = api_listeners(&["--api", a]).unwrap_err();
-            assert!(e.contains("not a loopback address"), "{a}: {e}");
-        }
-        for a in ["127.0.0.1:8080", "127.0.0.2:9000", "[::1]:8080"] {
-            assert_eq!(api_listeners(&["--api", a]).unwrap().0, a.parse().unwrap());
-        }
-    }
-
-    /// The IPv4-mapped form of loopback is refused too, with a message that says what to write.
-    #[test]
-    fn a_mapped_loopback_address_is_refused_with_the_plain_form_named() {
-        let e = api_listeners(&["--api", "[::ffff:127.0.0.1]:8080"]).unwrap_err();
-        assert!(e.contains("IPv4-mapped"), "{e}");
-        assert!(e.contains("127.0.0.1:8080"), "{e}");
     }
 
     /// The platform key at a controller's start: the file must hold the key the store records;
@@ -5884,7 +5854,7 @@ mod tests {
         assert!(its(asks) < its(&load("Api")));
         assert_eq!(customers.matches("load_or_issue(").count(), 1);
         assert_eq!(customers.matches("Asker::").count(), 1);
-        for opened in ["bind_uploads(", "api_listeners((a.api, a.api_tls),"] {
+        for opened in ["bind_uploads(", "network_listener(a.api_tls,"] {
             assert!(its(&load("Api")) < its(opened), "{opened}");
         }
         // S6-N3: it says that it serves only with its pairs loaded and its listeners open (the
@@ -5955,7 +5925,7 @@ mod tests {
         let customers = item(code_of(&text), "\nasync fn services(");
         let its = |s: &str| customers.find(s).expect(s);
         let temporary = its("let uploads = crate::serve::uploads(&a.data).await?;");
-        let (source, listeners) = (its("current.read_from("), its("api_listeners("));
+        let (source, listeners) = (its("current.read_from("), its("network_listener("));
         let runs = its("run_for_projects(seam, current, uploads, UPLOADS_EVERY).await;");
         assert!(temporary < listeners && source < runs && listeners < runs);
         its("\"upload clean-up stopped\"");

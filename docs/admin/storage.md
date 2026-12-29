@@ -307,7 +307,7 @@ root file system also keeps a twentieth for `root`):
   where the format was writing): a known limit, which keeps the volume rather than risk wiping data. Such a volume
   is never wiped automatically: look at the device by hand on the node, on a copy of its first 16 MiB (cryptsetup
   may rewrite a damaged header even when asked only to read it) and, if it held nothing (for a volume that was never
-  reported `formatted`, nothing was written to it), delete the volume. A volume with the record whose key is gone
+  reported `formatted`, nothing was written to it), have its customer delete the volume (one of `system`: you). A volume with the record whose key is gone
   (a restore from a backup that lacks it) is left alone with the error "the volume's key is gone". A volume being
   formatted is deleted, detached or grown only once its format ended; until then its `message` says it waits for the
   format to end, and its size stays as it was.

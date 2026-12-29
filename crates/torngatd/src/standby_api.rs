@@ -47,7 +47,6 @@ use std::time::Duration;
 use time::OffsetDateTime;
 use tokio::sync::watch;
 use tokio::time::Instant;
-use torngat_apiserver::routes::Side;
 use torngat_apiserver::{AppState, Listener};
 use torngat_controller::{CertSlot, Stop};
 use torngat_pki::ServerRole;
@@ -362,7 +361,7 @@ async fn keep_up(
     loop {
         let open = |addr| {
             let (slot, state) = (slot.clone(), state.clone());
-            let serves = crate::serve::Serves::AdministratorKeys(Side::Platform, which);
+            let serves = crate::serve::Serves::Operators(which);
             crate::serve::api_listener(addr, serves, slot, state, stop.clone())
         };
         let wrong = match addr().map(|a| (a, open(a))) {

@@ -267,43 +267,40 @@ async fn each_pair_of_a_key_and_a_bearer_is_judged_by_one_rule() {
             };
             let what = format!("{key} key, {bearer}: {is:?}");
             let third = json!({"organization": "third"});
-            let known = is != Is::Nobody;
-            let want = if known { 200 } else { 401 };
+            let known = ![Is::Nobody, Is::Administrator].contains(&is);
+            // An administrator's key is known, and does nothing on the customers' API.
+            let refused = if is == Is::Administrator { 403 } else { 401 };
+            let want = if known { 200 } else { refused };
             assert_eq!(ask("GET", SITE, json!(null)).await.0, want, "{what}");
             assert_eq!(ask("PATCH", SITE, labels()).await.0, want, "{what}");
             let (status, v) = ask("GET", WHO, json!(null)).await;
             assert_eq!(status, want, "{what}");
             let kind = match is {
-                Is::Nobody => json!(null),
-                Is::Administrator => json!("admin_key"),
+                Is::Nobody | Is::Administrator => json!(null),
                 Is::Service | Is::App => json!("service_account"),
                 Is::Guest => json!("user"),
             };
             assert_eq!(v["kind"], kind, "{what}");
             let session = match is {
-                Is::Nobody => 401,
-                Is::Administrator | Is::App => 400,
+                Is::Nobody | Is::Administrator => refused,
+                Is::App => 400,
                 Is::Service | Is::Guest => 200,
             };
             assert_eq!(ask("GET", HERE, json!(null)).await.0, session, "{what}");
             let visit = match is {
-                Is::Nobody => 401,
-                Is::Administrator | Is::App => 400,
+                Is::Nobody | Is::Administrator => refused,
+                Is::App => 400,
                 Is::Service | Is::Guest => 403,
             };
             let (status, v) = ask("POST", "/v1/orgs/partner/visits", third).await;
             assert_eq!(status, visit, "{what}: {v}");
-            let platform = match is {
-                Is::Administrator => 200,
-                _ => 401,
-            };
-            // Of no organization.
+            // Of no organization, and no path here.
             let version = ask("GET", "/v1/version", json!(null)).await;
-            assert_eq!(version.0, platform, "{what}");
+            assert_eq!(version.0, refused, "{what}");
             let_in += usize::from(known);
         }
     }
-    assert_eq!(let_in, 6 + 1 + 1 + 3);
+    assert_eq!(let_in, 1 + 1 + 3);
     // Beside a key that is nobody's, or another one, nothing more is told of a session that is over.
     s.ends_service(Ended::NotTrusted).await;
     let (status, v) = s.with_both((CI, &service), WHO).await;

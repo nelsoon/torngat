@@ -133,13 +133,9 @@ fn an_expired_node_comes_back_with_torngatd_renew() {
         common::PEER_ADDRESS[0],
         common::PEER_ADDRESS[1],
     ]));
-    // The API's network listener cannot be turned off: on a free port, not 8443.
-    let api_tls = free();
     let _controller = run(
         &a,
         &[
-            "--api",
-            &api.customers,
             "--platform-api",
             &api.operators,
             "--control",
@@ -147,7 +143,7 @@ fn an_expired_node_comes_back_with_torngatd_renew() {
             "--join",
             &join,
             "--api-tls",
-            &api_tls,
+            &api.customers,
         ],
     );
     let api = Api {

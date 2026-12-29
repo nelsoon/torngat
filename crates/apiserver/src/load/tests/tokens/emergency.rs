@@ -15,6 +15,7 @@ use torngat_iam::EMERGENCY_SESSION_LIFE;
 use torngat_pki::SessionToken;
 use torngat_store::Transaction;
 
+use super::super::custom::{READS, give_own};
 use super::super::freeze::LEVELS;
 use super::super::grants::parsed;
 use super::bound::REGISTRATION;
@@ -226,7 +227,8 @@ async fn the_emergency_account_takes_off_tags_that_cannot_be_read() {
         assert!([403, 503].contains(&status.as_u16()), "{status}: {v}");
         let (status, v) = take_off(&format!("{tags}/env")).await;
         let says = v["error"]["message"].as_str().unwrap();
-        assert!(status == 400 && says.contains("emergency account"), "{v}");
+        let who = "emergency account (in `system`, an administrator's key)";
+        assert!(status == 400 && says.contains(who), "{v}");
 
         let freeze = e.freeze_to(&org(), "changes").await;
         assert_eq!(take_off(&all).await.0, 403);
@@ -577,6 +579,61 @@ async fn the_emergency_account_stops_and_starts_a_provider_unasked() {
     let etag = &read["metadata"]["etag"];
     let started = send("enable", json!({ "etag": etag })).await;
     assert_eq!(started["spec"]["disabled"], false);
+    m.s.end().await;
+}
+
+/// A provider whose record cannot be read keeps everybody else of the organization out, and an
+/// administrator's key does nothing there (Q839): the emergency account deletes it, by the etag that the
+/// refusal gives.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_emergency_account_deletes_a_provider_that_cannot_be_read() {
+    let m = Emergency::new().await;
+    m.s.e.grant(&org(), "admin", "ada").await;
+    let ada = m.s.signed("ada").await;
+    let cookie = m.cookie().await;
+    let damage = |r: &mut Value| r["spec"]["issuer"] = json!("not an address");
+    m.s.change(damage).await;
+    assert_eq!(m.s.get(NETWORKS, &ada).await.0, 503);
+    assert_eq!(m.get(PROVIDER, &cookie).await.0, 503);
+    let delete = async |uri: &str| {
+        let (status, _, v) = m.s.send(cooked("DELETE", uri, &cookie, json!(null))).await;
+        (status.as_u16(), v)
+    };
+    let (status, v) = delete(PROVIDER).await;
+    assert_eq!(status, 400, "{v}");
+    let says = v["error"]["message"].as_str().unwrap();
+    let etag = says.split("send the etag ").nth(1).unwrap();
+    let uri = format!("{PROVIDER}?etag={}", etag.replace('"', "%22"));
+    assert_eq!(delete(&uri).await, (200, json!({})));
+    assert!(m.s.e.store.get(&at(IDP_KEY)).await.unwrap().is_none());
+    assert_eq!(m.get(WHOAMI, &cookie).await.0, 200);
+    m.s.end().await;
+}
+
+/// A role with a permission that is not known here is given by nobody of an organization, its emergency
+/// account neither, which can take that permission out and give it then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_emergency_account_repairs_a_role_before_it_gives_it() {
+    let m = Emergency::new().await;
+    let with_more = [READS, &["network.networks.dance"]].concat();
+    m.s.e.role("ops", 1, &with_more).await;
+    let cookie = m.cookie().await;
+    let send = async |method: &str, uri: &str, body: Value| {
+        let (status, _, v) = m.s.send(cooked(method, uri, &cookie, body)).await;
+        (status.as_u16(), v)
+    };
+    let give = || send("POST", ACME, give_own("ops", "ann"));
+    let (status, v) = give().await;
+    assert_eq!(status, 400, "{v}");
+    assert!(
+        enrolment::why(&v).contains("once that permission is taken out of it"),
+        "{v}"
+    );
+    let without = json!({"permissions": READS});
+    let (status, v) = send("PATCH", "/v1/orgs/acme/roles/ops", without).await;
+    assert_eq!(status, 200, "{v}");
+    let (status, v) = give().await;
+    assert_eq!(status, 200, "{v}");
     m.s.end().await;
 }
 

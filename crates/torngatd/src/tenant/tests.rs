@@ -456,7 +456,6 @@ fn the_web_interface_has_two_origins_or_none() {
     let dir = tempfile::tempdir().unwrap();
     let args = Args {
         data: dir.path().join("data"),
-        api: ([127, 0, 0, 1], 0).into(),
         api_tls: ([127, 0, 0, 1], 0).into(),
         api_browsers: ([127, 0, 0, 1], 0).into(),
         sites: dir.path().to_owned(),

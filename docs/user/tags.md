@@ -5,7 +5,7 @@ has, as `env` and `prod`. The [condition](access.md#conditions-when-a-role-or-a-
 say, a role that counts only in the projects with `env=dev`. **So who changes a tag can change who may do what.**
 
 What this page says of roles is about people who [signed in](sign-in.md) and service accounts: see
-[who may do what](access.md). Your operator's administrator key can do everything.
+[who may do what](access.md). The administrator's key of those who run the platform opens nothing here.
 
 A tag is not a label. Whoever can change an object can change its labels; tags are only for an `admin` of the
 organization. Every predefined role on the organization can read its keys and tags, and every predefined role on a project
@@ -51,9 +51,8 @@ torngat tag detach env --project acme/web
 - When `list` shows a long identifier in place of a key, the key is gone or cannot be read. Take the tag off with
   `torngat tag detach --key-uid IDENTIFIER`.
 
-If the tags of a place cannot be read, requests there are refused with `503`. Ask those who run the platform: with an
-administrator's key they can take all of them off, and you attach them again. Your organization's
-[emergency account](access.md#the-emergency-account) is not refused and may take them off too.
+If the tags of a place cannot be read, requests there are refused with `503`, but those of your organization's
+[emergency account](access.md#the-emergency-account): it takes all of them off (`torngat tag detach --all`), and you attach them again.
 
 ## The API
 

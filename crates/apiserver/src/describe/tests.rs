@@ -144,9 +144,9 @@ fn the_description_names_the_api_version_not_the_release() {
     }
 }
 
-/// What both sides serve.
+/// What both sides serve: what is in an organization.
 fn on_both(call: &str) -> bool {
-    !call.contains(" /v1/platform/")
+    call.contains(" /v1/orgs/")
 }
 
 /// E19, E28: every call of the table, and no other, in the file of the side that serves it; what
@@ -213,8 +213,9 @@ fn the_customers_description_holds_no_operator_route_or_type() {
 /// the customer is told of it (`FreezeLevel`, `FreezeDeletes`); and the identity providers, which an
 /// organization has of its own and the platform has too, shown alike (`IdentityProviderView` and
 /// what is in it); and an operation, of which a tenant reads all that is recorded (`Operation`). Whether
-/// an emergency account opens (`EmergencyState`) both are told.
-const SHARED_TYPES: [&str; 36] = [
+/// an emergency account opens (`EmergencyState`) both are told. The roles that every platform has are the
+/// operators' to read, and an organization's list of its own has them too (`IamRole` and what is in it).
+const SHARED_TYPES: [&str; 41] = [
     "Burst",
     "Checksum",
     "Cidr",
@@ -225,6 +226,9 @@ const SHARED_TYPES: [&str; 36] = [
     "Etag",
     "FreezeDeletes",
     "FreezeLevel",
+    "GrantNodeKind",
+    "IamRole",
+    "IamRoleList",
     "IdentityProviderSpec",
     "IdentityProviderStatusView",
     "IdentityProviderView",
@@ -241,6 +245,8 @@ const SHARED_TYPES: [&str; 36] = [
     "OperationVerb",
     "OrganizationSpec",
     "PoolScope",
+    "RoleName",
+    "RoleOwner",
     "Scope",
     "SubjectClaim",
     "TenancyPhase",
@@ -702,7 +708,6 @@ fn an_operation_says_what_it_is_called_with() {
     let key = json!({"adminKey": []});
     let session = json!({"session": []});
     for (call, want) in [
-        ("GET /v1/version", json!([key])),
         ("GET /v1/orgs/{org}/whoami", json!([key, session])),
         (
             "GET /v1/orgs/{org}/projects/{project}/volumes",
@@ -732,7 +737,7 @@ fn an_operation_says_what_it_is_called_with() {
         assert_eq!(told(call), want, "{call}");
     }
     for (call, o) in operations(&of(Side::Platform)) {
-        if call.contains(" /v1/platform/") {
+        if !call.contains(" /v1/orgs/") {
             assert_eq!(o["security"], json!([key]), "{call}");
         }
     }

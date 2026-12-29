@@ -223,7 +223,7 @@ impl Program {
 }
 
 /// The two listeners of a side of the API, each with the name its certificate has.
-type Listeners<'a> = [(&'a String, &'static str); 2];
+type Listeners<'a> = Vec<(&'a String, &'static str)>;
 
 /// What starts a program that has a side of the API, with that side's listeners.
 type OfSide<'a> = (fn(&Node) -> Running, Listeners<'a>);
@@ -242,7 +242,6 @@ struct Node {
     a: PathBuf,
     control: String,
     api: common::Apis,
-    api_tls: String,
     browsers: String,
     platform_api_tls: String,
     join: String,
@@ -257,7 +256,6 @@ impl Node {
             a,
             control: free(),
             api: common::Apis::free(),
-            api_tls: free(),
             browsers: free(),
             platform_api_tls: free(),
             join: free(),
@@ -375,8 +373,7 @@ impl Node {
     fn customers_with(&self, extra: &[&str]) -> Running {
         Running::new(
             Command::new(env!("CARGO_BIN_EXE_torngatd"))
-                .args(["tenant", "--api", &self.api.customers])
-                .args(["--api-tls", &self.api_tls])
+                .args(["tenant", "--api-tls", &self.api.customers])
                 .args(["--api-browsers", &self.browsers, "--sites"])
                 .arg(self.sites())
                 .arg("--seam-dir")
@@ -437,14 +434,16 @@ impl Node {
         accept(&self.operators_apis())
     }
 
-    /// The customers' program's two listeners, each with the name its certificate has.
+    /// The customers' program's listener for programs, with the name its certificate has.
     fn customers_apis(&self) -> Listeners<'_> {
-        [&self.api.customers, &self.api_tls].map(|a| (a, torngat_pki::API_NAME))
+        vec![(&self.api.customers, torngat_pki::API_NAME)]
     }
 
     /// The operators' two, the serving program's.
     fn operators_apis(&self) -> Listeners<'_> {
-        [&self.api.operators, &self.platform_api_tls].map(|a| (a, torngat_pki::PLATFORM_NAME))
+        [&self.api.operators, &self.platform_api_tls]
+            .map(|a| (a, torngat_pki::PLATFORM_NAME))
+            .to_vec()
     }
 
     fn sides(&self) -> [OfSide<'_>; 2] {
@@ -454,7 +453,7 @@ impl Node {
         ]
     }
 
-    /// Whether one of the two programs' six listeners accepts.
+    /// Whether one of the two programs' five listeners accepts.
     fn serves(&self) -> bool {
         let apis = [self.customers_apis(), self.operators_apis()].concat();
         apis.iter()
@@ -475,7 +474,7 @@ impl Node {
         let head = String::from_utf8_lossy(&request[..request.len().min(80)]);
         match self.customer.get() {
             Some(key) if head.contains(" /v1/orgs/acme") => {
-                common::exchange(&self.api_tls, &ca, Some(key), request)
+                common::exchange(&self.api.customers, &ca, Some(key), request)
             }
             _ => self.api.exchange(&ca, Some(&KEY.0), request),
         }
@@ -747,7 +746,7 @@ fn private_keys(top: &Path, dir: &Path) -> Vec<String> {
     keys
 }
 
-/// #571: the customers' program answers on both of the customers' listeners, under `api.torngat`,
+/// #571: the customers' program answers on the customers' listener, under `api.torngat`,
 /// with a key and a certificate that it asked for itself; so it does without the serving program.
 /// It has that key alone, and neither of the two programs beside it has it.
 #[test]
@@ -768,7 +767,7 @@ fn the_customers_program_serves_the_customers_listeners() {
             let ask = b"GET /v1/version HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
             let got = common::over(tcp, name, &ca, Some(&KEY.0), ask).unwrap();
             let got = String::from_utf8_lossy(&got).into_owned();
-            assert!(got.starts_with("HTTP/1.1 200 OK"), "{api}: {got}");
+            assert!(got.starts_with(of_a_key(name)), "{api}: {got}");
         }
     };
     answers();
@@ -814,7 +813,7 @@ fn answer(got: &[u8]) -> (u16, serde_json::Value) {
 
 /// N1, with the real programs: on the customers' network listener a person exchanges their provider's
 /// token for a session and has what is granted to them, and a service account's key opens what the
-/// account may do; on loopback, and on the operators' listeners, neither is a credential. The program
+/// account may do; on the operators' listeners neither is a credential. The program
 /// fetches the provider's keys itself, from the test's own provider: the one thing that is not as on a
 /// node is where names lead (`--providers-at`), an argument that no release build has.
 #[cfg(feature = "test-util")]
@@ -836,7 +835,7 @@ fn a_person_and_a_service_account_are_served_by_the_customers_program() {
     let mut tenant = n.customers_with(&["--providers-at", at.as_str()]);
     n.wait_up(&mut tenant, &n.customers_apis());
     let browsers = (&n.browsers, BROWSERS_NAME);
-    n.wait_up(&mut tenant, &[browsers; 2]);
+    n.wait_up(&mut tenant, &vec![browsers]);
 
     let done = |uri: &str, body: serde_json::Value| {
         let (status, v) = n.call("POST", uri, Some(body));
@@ -868,8 +867,10 @@ fn a_person_and_a_service_account_are_served_by_the_customers_program() {
     let idp_s = "/v1/orgs/acme/identityProviders?identity_provider_id=idp";
     let provider = json!({"spec": {"issuer": torngat_oidc::testing::ISSUER,
         "audiences": ["torngat"], "web_client_id": "torngat", "ca": idp.ca()}});
+    // Not by the operator, whose key does nothing there (Q839).
     let (status, v) = n.call("POST", idp_s, Some(provider.clone()));
-    assert_eq!(status, 400, "before its emergency account: {v}");
+    assert_eq!(status, 403, "{v}");
+    assert_eq!(v["error"]["details"][0]["reason"], "ADMIN_KEY_REFUSED");
     let emergency = n.gets_a_customer(&of_browsers);
     done(idp_s, provider);
     done(
@@ -904,7 +905,7 @@ fn a_person_and_a_service_account_are_served_by_the_customers_program() {
         let tcp = TcpStream::connect(addr).unwrap();
         answer(&common::over(tcp, name, &ca, key, request.as_bytes()).unwrap())
     };
-    let network = n.customers_apis()[1];
+    let network = n.customers_apis()[0];
     const SESSIONS: &str = "/v1/orgs/acme/sessions";
     const CURRENT: &str = "/v1/orgs/acme/sessions/current";
     const NETWORKS: &str = "/v1/orgs/acme/projects/web/networks";
@@ -948,8 +949,7 @@ fn a_person_and_a_service_account_are_served_by_the_customers_program() {
         let (status, _) = ask(network, who, ("DELETE", &format!("{NETWORKS}/n1")));
         assert_eq!(status, 403);
         // Nowhere but on that listener.
-        let elsewhere = [&n.customers_apis()[..1], &n.operators_apis()].concat();
-        for listener in elsewhere {
+        for listener in n.operators_apis() {
             let (status, v) = ask(listener, who, ("GET", NETWORKS));
             assert_eq!(status, 401, "{listener:?}: {v}");
         }
@@ -993,8 +993,9 @@ fn a_person_and_a_service_account_are_served_by_the_customers_program() {
     assert!(told.starts_with("HTTP/1.1 204 "), "{told}");
     // No certificate is asked for there: a client's key is not even shown, and opens nothing.
     let whoami = "/v1/orgs/acme/whoami";
-    for key in [Some(KEY.0.as_str()), app.0] {
-        assert_eq!(ask(network, (key, ""), ("GET", whoami)).0, 200);
+    // On the network listener an administrator's key is known, and does nothing (Q839).
+    for (key, there) in [(Some(KEY.0.as_str()), 403), (app.0, 200)] {
+        assert_eq!(ask(network, (key, ""), ("GET", whoami)).0, there);
         let request = format!("GET {whoami} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
         let tcp = TcpStream::connect(browsers.0).unwrap();
         let told = common::over(tcp, browsers.1, &of_browsers, key, request.as_bytes());
@@ -1135,6 +1136,16 @@ fn the_serving_program_answers_the_requests_under_way_before_it_ends() {
     }
 }
 
+/// How the answer to `GET /v1/version` with [`KEY`] begins on the side whose certificate has `name`: it is
+/// known on the customers' too, and does nothing there (Q839).
+fn of_a_key(name: &str) -> &'static str {
+    if name == torngat_pki::API_NAME {
+        "HTTP/1.1 403 Forbidden"
+    } else {
+        "HTTP/1.1 200 OK"
+    }
+}
+
 /// `program`, which has the listeners `apis`, told to stop.
 fn answers_the_requests_under_way(n: &Node, mut program: Running, apis: Listeners<'_>) {
     let ca = std::fs::read(n.a.join("identity/ca.pem")).unwrap();
@@ -1146,8 +1157,8 @@ fn answers_the_requests_under_way(n: &Node, mut program: Running, apis: Listener
             .unwrap();
         tls
     };
-    let mut requests = apis.map(begun);
-    let _never_ends = begun(apis[1]);
+    let mut requests: Vec<_> = apis.iter().map(|&api| (api.1, begun(api))).collect();
+    let _never_ends = begun(*apis.last().unwrap());
     // Read by the server.
     std::thread::sleep(Duration::from_millis(500));
     let stopped = Instant::now();
@@ -1158,12 +1169,12 @@ fn answers_the_requests_under_way(n: &Node, mut program: Running, apis: Listener
         std::thread::sleep(Duration::from_millis(5));
     }
     std::thread::sleep(Duration::from_millis(300));
-    for tls in &mut requests {
+    for (name, tls) in &mut requests {
         tls.write_all(b"\r\n").unwrap();
         let mut got = Vec::new();
         let _ = tls.read_to_end(&mut got);
         let got = String::from_utf8_lossy(&got).into_owned();
-        assert!(got.starts_with("HTTP/1.1 200 OK"), "{got:?}");
+        assert!(got.starts_with(of_a_key(name)), "{got:?}");
     }
     let status = program.exit_within(Duration::from_secs(10));
     assert!(status.success(), "{}", program.stderr());
@@ -1321,34 +1332,36 @@ fn the_serving_program_serves_a_handshake_under_way_at_its_stop() {
     n.wait_socket(&mut agent);
     let _controller = n.controller();
     let ca = std::fs::read(n.a.join("identity/ca.pem")).unwrap();
-    let answered = |(start, apis): OfSide<'_>| {
+    let answered = |(start, apis): &OfSide<'_>| {
         let mut program = start(&n);
-        n.wait_up(&mut program, &apis);
-        let mut begun = apis.map(|(api, name)| {
+        n.wait_up(&mut program, apis);
+        let begun = apis.iter().map(|&(api, name)| {
             let tcp = TcpStream::connect(api).unwrap();
             tcp.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
             let mut tls = common::tls_over(tcp, name, &ca, Some(&KEY.0));
             common::all_but_the_last_flight(&mut tls);
-            tls
+            (name, tls)
         });
+        let mut begun: Vec<_> = begun.collect();
         program.term();
         // Told. (A probe of the port could wait a second for the kernel's retry.)
         std::thread::sleep(Duration::from_millis(50));
-        for tls in &mut begun {
+        for (_, tls) in &mut begun {
             let _ = tls.write_all(b"GET /v1/version HTTP/1.1\r\nHost: x\r\n\r\n");
         }
-        let got = begun.map(|mut tls| {
+        let got = begun.into_iter().map(|(name, mut tls)| {
             let mut got = Vec::new();
             let _ = tls.read_to_end(&mut got);
-            String::from_utf8_lossy(&got).into_owned()
+            got.starts_with(of_a_key(name).as_bytes())
         });
+        let mut got = got.collect::<Vec<_>>().into_iter();
         let status = program.exit_within(Duration::from_secs(10));
         assert!(status.success(), "{}", program.stderr());
-        got.iter().all(|got| got.starts_with("HTTP/1.1 200 OK"))
+        got.all(|answered| answered)
     };
     for side in n.sides() {
         let name = side.1[0].1;
-        assert!((0..5).any(|_| answered(side)), "{name}: dropped each time");
+        assert!((0..5).any(|_| answered(&side)), "{name}: dropped each time");
     }
 }
 
@@ -1363,16 +1376,18 @@ fn a_silent_client_and_an_unfinished_request_hold_the_stop_for_one_grace() {
     n.wait_socket(&mut agent);
     let _controller = n.controller();
     let ca = std::fs::read(n.a.join("identity/ca.pem")).unwrap();
-    let took = |(start, apis): OfSide<'_>| {
+    let took = |(start, apis): &OfSide<'_>| {
         let mut program = start(&n);
-        n.wait_up(&mut program, &apis);
-        let _silent = apis.map(|(a, _)| TcpStream::connect(a).unwrap());
-        let _unfinished = apis.map(|(a, name)| {
+        n.wait_up(&mut program, apis);
+        let silent = apis.iter().map(|(a, _)| TcpStream::connect(a).unwrap());
+        let _silent: Vec<_> = silent.collect();
+        let unfinished = apis.iter().map(|&(a, name)| {
             let mut tls = common::tls_over(TcpStream::connect(a).unwrap(), name, &ca, Some(&KEY.0));
             tls.write_all(b"GET /v1/version HTTP/1.1\r\nHost: x\r\n")
                 .unwrap();
             tls
         });
+        let _unfinished: Vec<_> = unfinished.collect();
         // Read by the server.
         std::thread::sleep(Duration::from_millis(300));
         let told = Instant::now();
@@ -1383,7 +1398,7 @@ fn a_silent_client_and_an_unfinished_request_hold_the_stop_for_one_grace() {
     };
     let one_after_the_other = torngat_controller::STOP_HANDSHAKES + torngat_controller::STOP_GRACE;
     for side in n.sides() {
-        let in_time = (0..5).any(|_| took(side) < one_after_the_other);
+        let in_time = (0..5).any(|_| took(&side) < one_after_the_other);
         assert!(in_time, "{}: held for both", side.1[0].1);
     }
 }
@@ -2301,12 +2316,15 @@ fn the_customers_program_waits_for_its_controller_program_and_opens_nothing() {
     assert!(!n.serves(), "a listener left");
 
     let controller = n.controller();
-    let _taken = std::net::TcpListener::bind(&n.api_tls).unwrap();
+    let _taken = std::net::TcpListener::bind(&n.api.customers).unwrap();
     let mut tenant = n.customers();
     let status = tenant.exit_within(Duration::from_secs(60));
     assert!(!status.success(), "a clean exit is not started again");
     let said = plain(&tenant.stderr());
-    assert!(said.contains(&format!("API on {}", n.api_tls)), "{said}");
+    assert!(
+        said.contains(&format!("API on {}", n.api.customers)),
+        "{said}"
+    );
     controller.kill();
 
     let mut tenant = n.customers();
@@ -2606,7 +2624,7 @@ struct Console {
 impl Console {
     /// The session, or why there is none: the answer, or how the connection ended.
     fn open(n: &Node, ca: &[u8], mode: &str) -> Result<Self, String> {
-        let tcp = TcpStream::connect(&n.api_tls).map_err(|e| e.to_string())?;
+        let tcp = TcpStream::connect(&n.api.customers).map_err(|e| e.to_string())?;
         tcp.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
         let mut ws = common::tls_over(
             tcp,

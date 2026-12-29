@@ -6,8 +6,8 @@
 # 1. First boot: the root is encrypted with a key on the boot partition. A node can only be set up with
 #    that accepted, and it shows.
 # 2. It boots again by itself. It cannot be sealed, also with Secure Boot on.
-#    Its API answers with TLS, the customers' side on loopback (8080) and on the network (8443), the
-#    operators' on 8081 and 8444, each under its own name; none in plain HTTP.
+#    Its API answers with TLS, the customers' side on the network (8443), the operators' on
+#    loopback (8081) and on the network (8444), each under its own name; none in plain HTTP.
 # 3. Without the key file the root stays locked, and the image does not make another one.
 # 4. A TPM added later changes nothing to an existing root: it does not use the key file.
 # 5. Enrollment makes the root anew. Two attached copies of the image are refused.
@@ -69,8 +69,8 @@ addr=$(guest "ip -4 -o addr show scope global | awk '{ split(\$4, a, \"/\"); pri
 [ -n "$addr" ] || fail "the guest has no address but loopback"
 [ "$addr" = "$peer_address" ] || fail "the guest's address is $addr, not the peer address"
 # -brief keeps the session's secrets out of the output; only the verification lines are kept.
-# On both listeners of each side: loopback, and the guest's own address.
-for side in 127.0.0.1:8080=api.torngat 127.0.0.1:8081=platform.torngat "$addr:8443=api.torngat" "$addr:8444=platform.torngat"; do
+# On every listener: the loopback one, and those on the guest's own address.
+for side in 127.0.0.1:8081=platform.torngat "$addr:8443=api.torngat" "$addr:8444=platform.torngat"; do
   at=${side%=*} name=${side#*=}
   guest "openssl s_client -brief -connect $at $(tls_as "$name") </dev/null 2>&1 |
     grep -E '^(Verification|Verified peername|verify error)'" >"$work/handshake" || true
@@ -90,7 +90,7 @@ rc=$?
 [ "$rc" = 0 ] || [ "$rc" = 124 ] || exit 5
 EOF
 }
-for target in 127.0.0.1:8080 127.0.0.1:8081 "$addr:8443" "$addr:8444"; do
+for target in 127.0.0.1:8081 "$addr:8443" "$addr:8444"; do
   rc=0
   plain_probe "${target%:*}" "${target#*:}" >"$work/plain" 2>"$work/plain.err" || rc=$?
   [ "$(head -n 1 "$work/plain")" = connected ] || { cat "$work/plain.err" >&2; fail "$target: no connection for a plain request"; }
@@ -98,7 +98,7 @@ for target in 127.0.0.1:8080 127.0.0.1:8081 "$addr:8443" "$addr:8444"; do
   # Not a pipeline: under pipefail, tail killed by grep's early exit would read as "no HTTP".
   if grep -aq 'HTTP/' <(tail -n +2 "$work/plain"); then fail "$target answered plain HTTP"; fi
 done
-echo "ok: plain HTTP gets no response on 127.0.0.1:8080 and 8081, nor on 8443 and 8444"
+echo "ok: plain HTTP gets no response on 127.0.0.1:8081, nor on 8443 and 8444"
 # s_client may close on the end of its input before the response comes: a few tries, same assertions.
 for _ in $(seq 5); do
   nodes_over "$addr:8444" >"$work/nodes" 2>/dev/null || true

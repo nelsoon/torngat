@@ -30,8 +30,8 @@ Each organization and each project has three things that say which one it is:
 
 There is also a description, at most 256 bytes, which can change, and labels (`metadata.labels`), which a program can set.
 
-**The customer can read and change the description and labels of its organization and its projects**, once there are
-accounts for customers, as it can the display names.
+**The customer reads and changes the description and labels of its organization and its projects**, as it does the
+display names.
 
 - Write nothing there that the customer should not see: keep contract numbers, prices and notes about it in your own
   system.
@@ -43,8 +43,13 @@ accounts for customers, as it can the display names.
 torngat org create acme --display-name "Acme Inc."
 torngat org list
 torngat org show acme
-torngat org update acme --display-name "Acme Group" --description "web shop and its tests"
+```
 
+What is in it is the customer's to make, and so are its texts from then on. An `admin` of the organization, or its
+[emergency account](#its-emergency-account), does this:
+
+```sh
+torngat org update acme --display-name "Acme Group" --description "web shop and its tests"
 torngat project create acme/web --display-name "Website"
 torngat project list --org acme
 torngat project show acme/web
@@ -53,6 +58,23 @@ torngat project update acme/web --description "public site"
 
 `status.phase` is `active`, or `deleting` while the object is being deleted.
 
+## What you cannot do in a customer's organization
+
+An administrator's key does nothing on the customers' API: each request there is refused with `403` and the reason
+`ADMIN_KEY_REFUSED`. You keep what is the platform's: make and delete organizations, their recovery, freezes, on which node an
+instance runs, the nodes' logs, and [your own organization](#your-own-workloads).
+
+| You can no longer | Who does it now |
+|---|---|
+| See what is in the organization: its projects' settings, why an instance or an operation failed, a console | its people. Ask them for the text of the error, or the operation's name. Of instances, volumes and images you still see names, projects, phases and places, with [`torngat placement`](cli.md#where-instances-volumes-and-images-are) |
+| Take one stolen passkey away from its emergency account | an `admin` of it, or the account itself. Yours is the [recovery](#when-every-passkey-is-lost), which ends all of them |
+| Repair its limits, custom limits, roles, deny rules, tags or an identity provider's record | its emergency account, which no deny rule and none of these holds back |
+| Prepare a project, a first service account or a limit; change its display name or how long a session lasts | its emergency account, which is there first |
+| Delete what is in the organization of a customer who left, to delete it or to free a node, a pool or a volume type | you, [with a recovery](#a-customer-who-left) |
+
+**There is no other way in for you than a recovery of the emergency account.** It ends every passkey that the customer has, and it is
+logged. Access for support, which the customer gives, is not there yet.
+
 ## Its first administrator
 
 A new organization has nobody in it, and its **emergency account comes first**: no identity provider is recorded in an
@@ -60,8 +82,8 @@ organization until that account opens, so there is always a way in that needs no
 
 1. [The emergency account](#its-emergency-account): you make a code, and the customer makes a passkey with it. That is done on the
    pages of the web interface and nowhere else, so [write its names](install.md#browsers) before your first customer.
-2. The identity provider of its people, which the customer records with that account, or you do with an administrator's key.
-3. The first person with `admin`, from the same account or from you.
+2. The identity provider of its people, which the customer records with that account.
+3. The first person with `admin`, from the same account.
 
 The steps are under [a new customer](#a-new-customer). Then that person does the rest. Tell them to give the role `admin` to a second
 person too.
@@ -70,11 +92,8 @@ person too.
 
 The only administrator left, or the provider was shut down. The customer puts it right with the organization's
 [emergency account](#its-emergency-account), which is administrator there whatever is in the organization. While it opens
-(`torngat org emergency-status acme` says `open`), they need nothing of you. Else recover it: that is
-how you let somebody in.
-
-In this version an administrator's key can also still give a role itself, on the customers' API (`torngat access grant`). The next change
-takes that away, so do not build on it.
+(`torngat org emergency-status acme` says `open`), they need nothing of you. Else recover it: **that is your only way to let
+somebody in.**
 
 1. **Be sure who asks you for it**: the platform cannot tell whether that person speaks for the customer, and whoever has the code can
    do everything there. Then make the code with an **administrator's key**. From this command on none of the account's passkeys
@@ -106,7 +125,7 @@ takes that away, so do not build on it.
 Two things that this costs:
 
 - **It needs the sign-in's page and a passkey.** While [the pages](install.md#browsers) do not work, or the name in `SIGN_IN` is not
-  right, nobody uses the code: repair the pages first.
+  right, nobody uses the code, and you have no other way to let somebody in: repair the pages first.
 - **While the organization is frozen nobody is made `admin`.** The account signs in, reads, and disables providers and service
   accounts. Everything else waits until you lift the freeze.
 
@@ -131,7 +150,8 @@ If somebody hostile is in the organization, keep them out before you let anybody
    A freeze lets everybody disable, whoever is hostile too, and one who does it again and again can hold you back: the command of step 2
    says "changed: read it again", or the use of the code is answered `503`. Repeat it until it holds: the same code can be used again. No
    number of tries is sure. **What stops it for good is to disable the provider or the service account that they come with, or to
-   delete the agreement**: the account does that as soon as it is in. In this version an administrator's key can do it before that.
+   delete the agreement**: the account does that as soon as it is in. Until then nothing of the platform stops it: your key
+   cannot. If it cannot wait for the customer, use the code yourself, and recover once more for the customer afterwards.
 4. Lift the freeze. Then the account removes the rest: the roles that they do not know (`torngat --session acme-emergency access list --org acme`), those on
    projects too, the service accounts and the providers; and it gives `admin` to who shall have it.
 
@@ -192,7 +212,7 @@ torngat org emergency-status acme
 - Both take the role `platform.admin` or an administrator's key. The role `platform.viewer` does not see the status: it says which
   organizations have no way in of their own, and when a code is about.
 - What the passkeys are called, when they were used and how often is the organization's own: an `admin` and an `auditor` of it read that
-  with `torngat org emergency acme`, or at `/v1/orgs/acme/emergency`. Ask them when you need it.
+  with `torngat org emergency acme`, or at `/v1/orgs/acme/emergency`. You cannot: ask them when you need it.
 
 ### A new customer
 
@@ -222,27 +242,27 @@ They do the rest without you, from the code to the first `admin`:
 
 1. You make the organization and the code (above). They make their passkey, sign in with it once, and add a second one that they keep
    elsewhere. `torngat org emergency-status acme` then says `open`, with a `passkey_count` of 2. Do this first.
-2. Until people can have accounts of the platform's own, what works in that organization is a program, or a person with a program's key. With your
-   administrator's key you make a project and a [service account](../user/service-accounts.md), give it a role **on that project**,
-   and record the fingerprint of a key that they made on their machine. **Take the fingerprint over a way that you both trust**, such
-   as a call to a number that you know: whoever puts their own in its place gets the access.
+2. Until people can have accounts of the platform's own, what works in that organization day by day is a program, or a person with
+   a program's key. With the emergency account ([`torngat login --emergency`](../user/sign-in.md#the-emergency-account)) they make a project
+   and a [service account](../user/service-accounts.md), give it a role **on that project**, and record the fingerprint of a key that they
+   made on their own machine:
 
    ```sh
-   torngat project create acme/web
-   torngat service-account create acme/first
-   torngat service-account key create acme/first laptop --fingerprint torngatk1-sha256:...
-   torngat access grant editor orgs/acme/serviceAccounts/first --project acme/web
+   torngat --session acme-emergency project create acme/web
+   torngat --session acme-emergency service-account create acme/first
+   torngat --session acme-emergency service-account key create acme/first laptop --fingerprint torngatk1-sha256:...
+   torngat --session acme-emergency access grant editor orgs/acme/serviceAccounts/first --project acme/web
    ```
 
-   Do not give it `admin` on the organization: whoever gets the key would then have everything.
-3. What needs `admin`, more projects, roles, more service accounts, they do with the emergency account, or you do. When they get an identity
+   Advise them not to give it `admin` on the organization: whoever gets the key would then have everything.
+3. What needs `admin`, more projects, roles, more service accounts, they do with the emergency account. When they get an identity
    provider, they go on as a new customer does (above).
 
 ### More passkeys
 
 It can have up to four. Whoever has one of them adds another on the sign-in's page, where they use the one they have first; it
-needs nothing of you, and is refused while the organization is frozen. An `admin` of the organization takes one away, or you do,
-in a frozen organization too:
+needs nothing of you, and is refused while the organization is frozen. An `admin` of the organization, or the account itself, takes one
+away, in a frozen organization too. You cannot:
 
 ```sh
 torngat org remove-emergency-passkey acme "safe, head office"
@@ -280,8 +300,8 @@ answer to the last step of the code's use, they should try to sign in first: the
 
 ## How long a session lasts
 
-A person who signs in to the web interface stays signed in for 1 hour, and with `torngat login` for 8 hours. An organization can
-have other times, from 15 minutes to 24 hours, in seconds:
+A person who signs in to the web interface stays signed in for 1 hour, and with `torngat login` for 8 hours. An `admin` of the
+organization can set other times, from 15 minutes to 24 hours, in seconds:
 
 ```sh
 torngat org update acme --web-session 28800     # in a browser: 8 hours
@@ -304,18 +324,17 @@ account](#its-emergency-account)'s session is always 1 hour.
 ## Limits
 
 An organization can have [limits](../user/projects.md#limits-of-the-organization) on what is made in it. They are the
-customer's: an `admin` of the organization sets them, and so can you, with the administrator's key.
+customer's: an `admin` of the organization sets them. You cannot, with an administrator's key.
 
-- **They hold for the administrator's key too.** To make something larger for a customer, change the limit first.
 - They are no quota: each is about one instance, volume, image or network, and none counts what there is in all.
 - What the platform makes by itself is not held back: a boot disk of an instance that was accepted, the volumes of an image.
 - `503` "the limits of orgs/ORG cannot be read" for the creates in one organization: the stored limits are damaged, and it stays
-  so until they are set again. `torngat org constraints show ORG` says `"unreadable": true`. Ask the
-  customer which limits it had, and set them with `torngat org constraints set ORG ... --replace`.
-- An `admin` can add [limits with a formula](../user/projects.md#limits-with-a-formula); so can you, with
+  so until they are set again. `torngat org constraints show ORG` says `"unreadable": true`. The customer
+  sets them again, with the emergency account if need be: `torngat org constraints set ORG ... --replace`.
+- An `admin` can add [limits with a formula](../user/projects.md#limits-with-a-formula), with
   `torngat custom-limit`. `503` "the custom limits of orgs/ORG cannot be read" is about those. If the platform was just updated
   or put back, the other version may read them: decide that first. Else
-  `torngat custom-limit delete-all ORG` deletes them all, and the customer makes them again.
+  `torngat custom-limit delete-all ORG` deletes them all, by an `admin` or the emergency account, who then makes them again.
 
 ## Your own workloads
 
@@ -330,8 +349,8 @@ torngat project create system/tools
 - It works as any other organization does: projects, instances, volumes, images, networks, a display name.
 - **It is on the operators' API only** (port 8444, or 8081 on the controller itself; `https://platform.torngat`). `torngat`
   sends what is for `system` there by itself; a program of yours, such as a script or Terraform, must use that address
-  for it. On the customers' API it is answered as an organization that does not exist; only an administrator's key is told
-  where it is. The web interface, which uses the customers' API, does not show it.
+  for it. On the customers' API it is answered as an organization that does not exist, and an administrator's key is refused there
+  as everywhere on that side. The web interface, which uses the customers' API, does not show it.
 - **It cannot be deleted**, and **no identity provider can be recorded in it**: the people in it are the platform's own.
   Today that is an administrator's key, the only way in: `torngat login` refuses `system`, before it contacts anything.
 - `torngat org list` shows it, and `GET /v1/platform/organizations` too: leave it out of what you bill.
@@ -354,8 +373,8 @@ when it starts.
 ## Delete
 
 ```sh
-torngat project delete acme/web
-torngat org delete acme
+torngat project delete acme/web     # the customer
+torngat org delete acme             # you
 ```
 
 - **Only what is empty is deleted.** The delete of a project in which there is an instance, a volume, an image or a
@@ -395,6 +414,51 @@ delete again, with `--uid UID`. In a script, give the `uid` yourself: by then, a
 An answer with a `cleanup` text means that the object is deleted, but that not all that was kept of it is removed yet: send
 the same delete again (a project's with `--uid`), until it answers `404`. A `403` after a project's delete can mean that it
 succeeded and that the caller's role went with the project: an `admin` of the organization can send it again to finish.
+
+### A customer who left
+
+They should delete what is in their organization themselves. If nobody of theirs does it, you do, **with the organization's
+emergency account**, and only with the right to it: read the contract first, since what is on the disks is gone for good.
+
+1. Take the way in. **From this command on, no passkey that the customer has signs in any more**, and it cannot be undone:
+
+   ```sh
+   torngat org emergency-code acme --recover --out acme-code
+   ```
+
+2. Use the code yourself, on the page in [`SIGN_IN`](install.md#browsers) (`https://signin.example.com/#acme`), with a passkey of
+   your own, and sign in: `torngat login --emergency --organization acme --sign-in https://signin.example.com`.
+3. With that session, which is named `acme-emergency`, delete from the inside out. It lasts an hour: sign in again to go on.
+
+   ```sh
+   torngat --session acme-emergency project list --org acme
+   # in each project, for each of its instances, volumes, images and networks:
+   torngat --session acme-emergency --project acme/web instance list
+   torngat --session acme-emergency --project acme/web instance delete vm1
+   # a volume with delete_protection, before its delete:
+   echo '{"spec": {"delete_protection": false}}' | torngat --session acme-emergency \
+     api PATCH /v1/orgs/acme/projects/web/volumes/data --data -
+   torngat --session acme-emergency --project acme/web volume delete data
+   torngat --session acme-emergency project delete acme/web
+   ```
+
+4. End that session, then delete the organization with your administrator's key:
+
+   ```sh
+   torngat --session acme-emergency logout
+   torngat --key-file ~/.config/torngat/admin.pem org delete acme
+   ```
+
+   The emergency account goes with the organization, and its name is never given again.
+
+**If the organization is frozen**, steps 1 and 2 work as they are. For step 3, allow deletes and leave the freeze:
+`torngat freeze change acme --deletes allowed --reason "the customer left"`. Projects with a freeze of their own need the same. A
+volume with `delete_protection` waits for the lift: nothing is changed under a freeze. Before step 4, lift the freeze (`torngat freeze lift acme --reason "the customer left"`): a frozen organization is not deleted. With no
+project left, the lift starts nothing.
+
+What stays in the logs of the controllers: a warning with `event=operator_recovery` for step 1, the use of the code and each sign-in
+of the emergency account, `project key destroyed` for each project, and the freeze's changes. Save them if you must show later who
+deleted what.
 
 ## Freeze a customer
 
@@ -454,7 +518,7 @@ torngat freeze lift acme/web --reason "paid"
   is deleted: they go with it, and so do your notes. A later version has an activity log that keeps this history.
 
 **What a freeze refuses.** Every create, change and delete in what is frozen, with `403 PERMISSION_DENIED` and your reason.
-That holds for everyone, also for you with an administrator key on the customer's own routes. No role is
+That holds for everyone, and for your key in `system`. No role is
 given or taken away there either, and the
 limits of a frozen organization are not changed. **Someone who must lose access at once** is stopped by disabling the
 identity provider they signed in with: that signs out everybody of it, and it cannot be enabled again before the lift.
@@ -485,7 +549,7 @@ allowed` when you freeze, the freeze stays as it is and these can be deleted: in
 an organization is frozen, its projects. Everything else stays refused.
 
 - **A delete erases disks for good, and the evidence on them goes with it: that is why deletes are refused unless you
-  allow them.** The customer's people can delete too, not only you. Copy off what you must keep first.
+  allow them.** It is the customer's people who can delete, and [you with a recovery](#a-customer-who-left). Copy off what you must keep first.
 - The organization or project that is frozen is never deleted itself: lift its freeze first. A project deleted under its
   organization's freeze is gone; none of its name can be made before the lift.
 - Where an organization and its project are both frozen, both freezes must allow deletes.
@@ -493,8 +557,8 @@ an organization is frozen, its projects. Everything else stays refused.
   lift, or until you allow deletes again; what was removed is gone. The delete of a disk, an image or a project
   that had begun goes on, also when you refuse deletes by the freeze of the project's organization.
 - **A deleted instance gives its addresses back, and another customer can get them.** Note them first if the case needs them.
-- A freeze does not keep old operations: each is removed 30 days after it ended, at the earliest, as anywhere else. If you need
-  them as evidence, save them first: `torngat operation list --project ORG/PROJECT -o json`.
+- A freeze does not keep old operations: each is removed 30 days after it ended, at the earliest, as anywhere else. If they
+  are needed as evidence, somebody of the organization saves them first: `torngat operation list --project ORG/PROJECT -o json`.
 - A freeze keeps its changes, with who, when and why, in `changes` (`torngat freeze show`). The customer reads whether
   deletes are allowed and the level, not the reason of the change. A freeze takes 16 changes, fewer with long reasons. After
   that you can still make it stricter (refuse deletes, or set `stopped`), but not loosen it, also not in one thing while the
@@ -612,12 +676,15 @@ For the create:
 | Operation | Request |
 |---|---|
 | Create, list | `POST /v1/platform/organizations?organization_id={name}`, `GET /v1/platform/organizations` |
-| Read | `GET /v1/platform/organizations/{name}`, or `GET /v1/orgs/{name}` (what the customer reads: without `metadata.cell`) |
+| Read | `GET /v1/platform/organizations/{name}`. The customer reads `GET /v1/orgs/{name}`, without `metadata.cell` |
 | Change | `PATCH /v1/orgs/{name}` |
 | Create, list projects | `POST /v1/orgs/{org}/projects?project_id={name}`, `GET /v1/orgs/{org}/projects` |
 | Read, change a project | `GET`, `PATCH /v1/orgs/{org}/projects/{name}` |
 | Delete a project | `DELETE /v1/orgs/{org}/projects/{name}?uid={uid}`, and `&etag={etag}` to delete it only as you read it |
 | Delete an organization | `DELETE /v1/platform/organizations/{name}`, with `uid` and `etag` if you want |
+
+What is under `/v1/orgs/` is the customer's: a program with an administrator's key is refused there. A program of
+yours that must work in a customer's organization needs a [service account](../user/service-accounts.md) that the customer makes.
 
 A `PATCH` holds only what changes: a text you leave out stays, and `""` empties one.
 

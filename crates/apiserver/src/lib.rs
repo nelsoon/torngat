@@ -20,8 +20,8 @@
 //! - all user input is validated at this boundary (names in paths, specs, labels, sizes).
 //!
 //! The API is served over TLS only ([`serve_tls`]), with the API's certificate from the cluster
-//! CA, each side ([`routes::Side`]) on two listeners of its own ([`Listener`]): one on the network,
-//! one on a loopback address (the controller's own machine). There is no plain HTTP. Both bound
+//! CA, each side ([`routes::Side`]) on listeners of its own ([`Listener`]): one on the network, and the
+//! operators' one on a loopback address too (the controller's own machine). There is no plain HTTP. Both bound
 //! what a caller can make the server hold before it is authenticated: open connections, the size of
 //! a request's head and the time to send it, each listener on its own. The network listener also
 //! limits refused requests per address ([`auth`]); the loopback one does not, so that it stays the

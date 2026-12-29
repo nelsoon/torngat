@@ -794,8 +794,8 @@ impl Members {
 
 /// What a listener of the API serves, and whom it lets in.
 pub(crate) enum Serves {
-    /// This side, to the holders of administrators' keys.
-    AdministratorKeys(Side, Listener),
+    /// The operators' side, the only one that takes administrators' keys (Q839).
+    Operators(Listener),
     /// The customers' side on the network, to people and service accounts of organizations too.
     Customers(CustomersApi),
     /// The same to browsers, which are asked for no certificate. Its connections end with it.
@@ -814,7 +814,7 @@ pub(crate) fn api_listener(
     let (l, clients) = match serves {
         Serves::Browsers(_) => (tls::listen_for_browsers(addr), Clients::Browsers),
         // Not small: an image is uploaded there.
-        Serves::Customers(_) | Serves::AdministratorKeys(..) => {
+        Serves::Customers(_) | Serves::Operators(_) => {
             (tls::listen(addr, tls::API_BACKLOG), Clients::Programs)
         }
     };
@@ -824,8 +824,8 @@ pub(crate) fn api_listener(
         let over = stop.clone().handshakes_over();
         let served = async {
             match serves {
-                Serves::AdministratorKeys(side, which) => {
-                    serve_tls_until(conns, side, state, which, over, STOP_GRACE).await
+                Serves::Operators(which) => {
+                    serve_tls_until(conns, Side::Platform, state, which, over, STOP_GRACE).await
                 }
                 Serves::Customers(api) => {
                     let which = Listener::Network;

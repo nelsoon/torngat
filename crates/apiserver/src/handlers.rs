@@ -898,10 +898,6 @@ pub(crate) async fn node_uid(st: &AppState, n: &Name) -> Result<Option<Uuid>, Ap
         .map(|node| node.metadata.uid))
 }
 
-pub async fn get_version() -> Json<torngat_api::version::VersionInfo> {
-    Json(torngat_api::version::VersionInfo::current())
-}
-
 #[cfg(all(test, feature = "test-util"))]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]

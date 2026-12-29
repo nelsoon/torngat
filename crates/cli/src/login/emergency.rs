@@ -63,7 +63,8 @@ pub(super) async fn login(
     print(&format!(
         "signed in to {organization} as its emergency account, session {name}, until {until}\n"
     ));
-    note_a_key_file(cli, name)
+    note_a_key_file(cli, name);
+    Ok(())
 }
 
 /// The origin of the sign-in page `text`, an `https` one with nothing after it.

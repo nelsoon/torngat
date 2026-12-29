@@ -146,17 +146,16 @@ impl Side {
     }
 }
 
-/// The sides that have the route on `path` (axum's form): both for the version, the roles, and
-/// what is in an organization, of which each serves its own ([`Side::of_organization`]). The one
+/// The sides that have the route on `path` (axum's form): both for what is in an organization, of which
+/// each serves its own ([`Side::of_organization`]); the version and the platform's roles are the
+/// operators', as nobody but an administrator may ask them. The one
 /// place that says it. A path it does not know is on none, and no side's router serves it.
 pub fn sides_of(path: &str) -> &'static [Side] {
     let one_or_below = |of: &str| {
         path.strip_prefix(of)
             .is_some_and(|below| below.is_empty() || below.starts_with('/'))
     };
-    if path == "/v1/version" || one_or_below("/v1/roles") {
-        &[Side::Tenant, Side::Platform]
-    } else if path.starts_with("/v1/platform/") {
+    if path == "/v1/version" || one_or_below("/v1/roles") || path.starts_with("/v1/platform/") {
         &[Side::Platform]
     } else if one_or_below("/v1/orgs/{org}") {
         &[Side::Tenant, Side::Platform]
@@ -884,7 +883,7 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
         self, admin_keys, backup, emergency_codes, emergency_status, freezes as platform_freezes,
         host_networks, identity_providers as operators, join_tokens, members, nodes, operations,
         organizations, placement, pools, provider_networks, registrations, removals,
-        renewal_tokens, settings, volume_types,
+        renewal_tokens, roles, settings, version::get_version, volume_types,
     };
     use crate::{
         allowed,
@@ -892,8 +891,7 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
         auth::emergency::{enrolment, program, providers},
         catalog, console, constraints, custom_limits, custom_roles, deny_rules, eligibilities,
         emergency_account, freezes, identity_providers, images, networks, outside, power,
-        role_bindings, roles, service_accounts, storage, tag_bindings, tags, tenancy, tokens,
-        trusts,
+        role_bindings, service_accounts, storage, tag_bindings, tags, tenancy, tokens, trusts,
     };
     use Group::*;
     use Verb::*;
@@ -2897,8 +2895,9 @@ mod tests {
     }
 
     /// #571: a route is on the side of what it asks: the operators' alone is asked on the platform,
-    /// with a permission of the platform; on both sides are the version and what is asked on an
-    /// organization or on what is in it (#553), with no permission of the platform. None is the
+    /// with a permission of the platform, as are the version and the roles that every platform has; on
+    /// both sides is what is asked on an organization or on what is in it (#553), with no permission of
+    /// the platform. None is the
     /// customers' alone.
     #[test]
     fn every_route_is_on_the_side_of_what_it_asks() {
@@ -2913,11 +2912,10 @@ mod tests {
         for r in table().routes() {
             let want: &[Side] = match r.access {
                 Access::AnyCaller => {
-                    assert_eq!(r.path, "/v1/version", "both sides serve {r:?}");
-                    &[Side::Tenant, Side::Platform]
+                    assert_eq!(r.path, "/v1/version", "{r:?}");
+                    &[Side::Platform]
                 }
-                // What every platform has: operators ask it too.
-                Access::SignedIn { scope: None } => &[Side::Tenant, Side::Platform],
+                Access::SignedIn { scope: None } => &[Side::Platform],
                 Access::SignedIn { scope: Some(scope) } => side(scope),
                 Access::Exchange | Access::Session | Access::Stranger => {
                     side(ScopeFrom::Organization)
@@ -3060,9 +3058,6 @@ mod tests {
 /v1/orgs/{org}/serviceAccounts/{account}/trusts/{other}/{trusted}
 /v1/orgs/{org}/outsideOrganizations
 /v1/orgs/{org}/outsideOrganizations/{other}
-/v1/roles
-/v1/roles/{role}
-/v1/version
 ";
         const PLATFORM: &str = "\
 /v1/version

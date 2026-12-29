@@ -1247,7 +1247,7 @@
       },
       "CreateRoleBindingRequest": {
         "additionalProperties": false,
-        "description": "The body that makes a role binding. The caller must have every permission of the role there; a role that has none yet is given by an administrator's key alone.",
+        "description": "The body that makes a role binding. The caller must have every permission of the role there. A role that has none is not given, but in `system` by an administrator's key.",
         "properties": {
           "spec": {
             "$ref": "#/components/schemas/NewRoleBindingSpec"
@@ -7026,22 +7026,6 @@
         ],
         "type": "object"
       },
-      "VersionInfo": {
-        "description": "Body of `GET /v1/version`.",
-        "properties": {
-          "name": {
-            "type": "string"
-          },
-          "version": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "version",
-          "name"
-        ],
-        "type": "object"
-      },
       "ViewMeta": {
         "description": "An object's metadata. The server sets all of it but the labels.",
         "properties": {
@@ -7528,7 +7512,7 @@
     },
     "securitySchemes": {
       "adminKey": {
-        "description": "The key of an administrator, or, at the customers' API and for the calls of its organization, that of a service account: proved by the client's certificate in the TLS handshake.",
+        "description": "The key of a service account, for the calls of its organization. Proved by the client's certificate in the TLS handshake.",
         "type": "mutualTLS"
       },
       "providerToken": {
@@ -9689,7 +9673,7 @@
     },
     "/v1/orgs/{org}/eligibilities": {
       "get": {
-        "description": "For people who are signed in to this organization, whatever their roles, and for an administrator's key. Without the permission `iam.eligibilities.list`, or `iam.eligibilities.get` for one, it answers only those that name the caller, as who may ask or as an approver, and `403` for any other, whether it is there or not. Somebody of another organization needs the permission.",
+        "description": "For people who are signed in to this organization, whatever their roles, and in `system` for an administrator's key. Without the permission `iam.eligibilities.list`, or `iam.eligibilities.get` for one, it answers only those that name the caller, as who may ask or as an approver, and `403` for any other, whether it is there or not. Somebody of another organization needs the permission.",
         "operationId": "iam.eligibilities.list",
         "parameters": [
           {
@@ -9966,7 +9950,7 @@
         "x-torngat-scope": "organization"
       },
       "get": {
-        "description": "For people who are signed in to this organization, whatever their roles, and for an administrator's key. Without the permission `iam.eligibilities.list`, or `iam.eligibilities.get` for one, it answers only those that name the caller, as who may ask or as an approver, and `403` for any other, whether it is there or not. Somebody of another organization needs the permission.",
+        "description": "For people who are signed in to this organization, whatever their roles, and in `system` for an administrator's key. Without the permission `iam.eligibilities.list`, or `iam.eligibilities.get` for one, it answers only those that name the caller, as who may ask or as an approver, and `403` for any other, whether it is there or not. Somebody of another organization needs the permission.",
         "operationId": "iam.eligibilities.get",
         "parameters": [
           {
@@ -16232,7 +16216,7 @@
             }
           },
           {
-            "description": "`true`: all the tags are taken off, also those that cannot be read. In place of `key_uid`, and only for the organization's emergency account and an administrator's key.",
+            "description": "`true`: all the tags are taken off, also those that cannot be read. In place of `key_uid`, and only for the organization's emergency account, or in `system` an administrator's key.",
             "in": "query",
             "name": "all",
             "required": false,
@@ -17608,7 +17592,7 @@
     },
     "/v1/orgs/{org}/roles": {
       "get": {
-        "description": "Asks no permission: for people who are signed in to this organization, whatever their roles, and for an administrator's key.",
+        "description": "Asks no permission: for people who are signed in to this organization, whatever their roles, and in `system` for an administrator's key.",
         "operationId": "iam.roles.list",
         "parameters": [
           {
@@ -17912,7 +17896,7 @@
         "x-torngat-scope": "organization"
       },
       "get": {
-        "description": "Asks no permission: for people who are signed in to this organization, whatever their roles, and for an administrator's key.",
+        "description": "Asks no permission: for people who are signed in to this organization, whatever their roles, and in `system` for an administrator's key.",
         "operationId": "iam.roles.get",
         "parameters": [
           {
@@ -20219,7 +20203,7 @@
             }
           },
           {
-            "description": "`true`: all the tags are taken off, also those that cannot be read. In place of `key_uid`, and only for the organization's emergency account and an administrator's key.",
+            "description": "`true`: all the tags are taken off, also those that cannot be read. In place of `key_uid`, and only for the organization's emergency account, or in `system` an administrator's key.",
             "in": "query",
             "name": "all",
             "required": false,
@@ -21241,7 +21225,7 @@
     },
     "/v1/orgs/{org}/whoami": {
       "get": {
-        "description": "Asks no permission: for people who are signed in to this organization, whatever their roles, and for an administrator's key.",
+        "description": "Asks no permission: for people who are signed in to this organization, whatever their roles, and in `system` for an administrator's key.",
         "operationId": "iam.whoami.get",
         "parameters": [
           {
@@ -21330,275 +21314,6 @@
         ],
         "x-torngat-access": "signed-in",
         "x-torngat-scope": "organization"
-      }
-    },
-    "/v1/roles": {
-      "get": {
-        "description": "Asks no permission: for every caller who is known.",
-        "operationId": "iam.predefinedRoles.list",
-        "parameters": [
-          {
-            "description": "Most objects in a page: 100 if absent, never more than 1000. A page has fewer when more would be over 4 MiB: only a page without `next_page_token` is the last.",
-            "in": "query",
-            "name": "page_size",
-            "required": false,
-            "schema": {
-              "format": "uint",
-              "minimum": 0,
-              "type": "integer"
-            }
-          },
-          {
-            "description": "The `next_page_token` of the page before; absent for the first page.",
-            "in": "query",
-            "name": "page_token",
-            "required": false,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "description": "`leader`: a read is answered from the newest state, never from a copy that may be some seconds old.",
-            "in": "query",
-            "name": "consistency",
-            "required": false,
-            "schema": {
-              "$ref": "#/components/schemas/Consistency"
-            }
-          },
-          {
-            "description": "A state at least as new as this one is read: an etag that the server gave, without its quotes.",
-            "in": "query",
-            "name": "min_revision",
-            "required": false,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/IamRoleList"
-                }
-              }
-            },
-            "description": "The answer."
-          },
-          "307": {
-            "$ref": "#/components/responses/Error307"
-          },
-          "400": {
-            "$ref": "#/components/responses/Error400"
-          },
-          "401": {
-            "$ref": "#/components/responses/Error401"
-          },
-          "403": {
-            "$ref": "#/components/responses/Error403"
-          },
-          "404": {
-            "$ref": "#/components/responses/Error404"
-          },
-          "405": {
-            "$ref": "#/components/responses/Error405"
-          },
-          "408": {
-            "$ref": "#/components/responses/Error408"
-          },
-          "409": {
-            "$ref": "#/components/responses/Error409"
-          },
-          "429": {
-            "$ref": "#/components/responses/Error429"
-          },
-          "431": {
-            "$ref": "#/components/responses/Error431"
-          },
-          "500": {
-            "$ref": "#/components/responses/Error500"
-          },
-          "503": {
-            "$ref": "#/components/responses/Error503"
-          }
-        },
-        "security": [
-          {
-            "adminKey": []
-          }
-        ],
-        "x-torngat-access": "signed-in",
-        "x-torngat-paged": true
-      }
-    },
-    "/v1/roles/{role}": {
-      "get": {
-        "description": "Asks no permission: for every caller who is known.",
-        "operationId": "iam.predefinedRoles.get",
-        "parameters": [
-          {
-            "description": "The role's name. For a list of role bindings: only those that give this role are listed.",
-            "in": "path",
-            "name": "role",
-            "required": true,
-            "schema": {
-              "$ref": "#/components/schemas/RoleName"
-            }
-          },
-          {
-            "description": "`leader`: a read is answered from the newest state, never from a copy that may be some seconds old.",
-            "in": "query",
-            "name": "consistency",
-            "required": false,
-            "schema": {
-              "$ref": "#/components/schemas/Consistency"
-            }
-          },
-          {
-            "description": "A state at least as new as this one is read: an etag that the server gave, without its quotes.",
-            "in": "query",
-            "name": "min_revision",
-            "required": false,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/IamRole"
-                }
-              }
-            },
-            "description": "The answer."
-          },
-          "307": {
-            "$ref": "#/components/responses/Error307"
-          },
-          "400": {
-            "$ref": "#/components/responses/Error400"
-          },
-          "401": {
-            "$ref": "#/components/responses/Error401"
-          },
-          "403": {
-            "$ref": "#/components/responses/Error403"
-          },
-          "404": {
-            "$ref": "#/components/responses/Error404"
-          },
-          "405": {
-            "$ref": "#/components/responses/Error405"
-          },
-          "408": {
-            "$ref": "#/components/responses/Error408"
-          },
-          "409": {
-            "$ref": "#/components/responses/Error409"
-          },
-          "429": {
-            "$ref": "#/components/responses/Error429"
-          },
-          "431": {
-            "$ref": "#/components/responses/Error431"
-          },
-          "500": {
-            "$ref": "#/components/responses/Error500"
-          },
-          "503": {
-            "$ref": "#/components/responses/Error503"
-          }
-        },
-        "security": [
-          {
-            "adminKey": []
-          }
-        ],
-        "x-torngat-access": "signed-in"
-      }
-    },
-    "/v1/version": {
-      "get": {
-        "operationId": "version.get",
-        "parameters": [
-          {
-            "description": "`leader`: a read is answered from the newest state, never from a copy that may be some seconds old.",
-            "in": "query",
-            "name": "consistency",
-            "required": false,
-            "schema": {
-              "$ref": "#/components/schemas/Consistency"
-            }
-          },
-          {
-            "description": "A state at least as new as this one is read: an etag that the server gave, without its quotes.",
-            "in": "query",
-            "name": "min_revision",
-            "required": false,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/VersionInfo"
-                }
-              }
-            },
-            "description": "The answer."
-          },
-          "307": {
-            "$ref": "#/components/responses/Error307"
-          },
-          "400": {
-            "$ref": "#/components/responses/Error400"
-          },
-          "401": {
-            "$ref": "#/components/responses/Error401"
-          },
-          "403": {
-            "$ref": "#/components/responses/Error403"
-          },
-          "404": {
-            "$ref": "#/components/responses/Error404"
-          },
-          "405": {
-            "$ref": "#/components/responses/Error405"
-          },
-          "408": {
-            "$ref": "#/components/responses/Error408"
-          },
-          "409": {
-            "$ref": "#/components/responses/Error409"
-          },
-          "429": {
-            "$ref": "#/components/responses/Error429"
-          },
-          "431": {
-            "$ref": "#/components/responses/Error431"
-          },
-          "500": {
-            "$ref": "#/components/responses/Error500"
-          },
-          "503": {
-            "$ref": "#/components/responses/Error503"
-          }
-        },
-        "security": [
-          {
-            "adminKey": []
-          }
-        ],
-        "x-torngat-access": "any-caller"
       }
     }
   }

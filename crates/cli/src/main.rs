@@ -75,7 +75,7 @@ use outside::OutsideCmd;
 use placement::PlacementCmd;
 use provider::ProviderCmd;
 use service_account::ServiceAccountCmd;
-use session::VisitArgs;
+use session::{Chosen, Place, VisitArgs};
 use settings::{
     BOOT_SETTING, BootCmd, LevelCmd, NewNodesCmd, NodeWritesCmd, StreamsCmd, cert_sha256,
     change_boot, change_signer, level, new_nodes, node_writes, print_boot, signer_sha256, streams,
@@ -97,15 +97,14 @@ struct Cli {
     /// or answers 503 with Retry-After (no leader now), 429 (this address held back, or too many
     /// requests at once, of this key or in all) or 503 to a read (a controller that does not lead
     /// sends the request to the one that leads). A 503 to a change, or a change not answered, is the answer: it may have been made.
-    /// The default is, with a session, the addresses it was made with; else the controller's
-    /// loopback listener, on the controller itself (on a controller that does not lead, the client
-    /// follows it to the leader's port 8443).
+    /// The default is, with a session, the addresses it was made with; else the controller that this
+    /// runs on
     #[arg(
         long,
         global = true,
         env = "TORNGAT_API",
         value_delimiter = ',',
-        default_value = "https://127.0.0.1:8080"
+        default_value = "https://127.0.0.1:8443"
     )]
     api: Vec<String>,
     /// The operators' API (nodes, pools, organizations, settings and all else of the platform; port
@@ -127,13 +126,14 @@ struct Cli {
     ca_file: Option<PathBuf>,
     /// The key file (certificate and private key, PEM) of an administrator, made with `torngat
     /// admin-key new`, or of a service account (`torngat service-account key create`): the client
-    /// proves this key to the API. Default: ~/.config/torngat/admin.pem
+    /// proves this key to the API. An administrator's does nothing in a customer's organization.
+    /// Default: ~/.config/torngat/admin.pem, for the operators' API alone
     #[arg(long, global = true, env = "TORNGAT_KEY_FILE", value_parser = path_arg())]
     key_file: Option<PathBuf>,
     /// The session to act with, by its name: a person's sign-in, or a visit that a service account
     /// made with its key (`torngat visit`), in place of a key file. An option goes before a variable,
-    /// of --key-file and this; both as options, or both as variables, are refused. Default: the key
-    /// file if there is one, else the one session there is
+    /// of --key-file and this; both as options, or both as variables, are refused. Default: the one
+    /// session there is; not for the operators' API if there is a key file
     #[arg(long, global = true, env = "TORNGAT_SESSION", value_parser = common::parse_name)]
     session: Option<torngat_api::Name>,
     /// Whether --key-file and --session were given as options, not by their variables.
@@ -327,7 +327,7 @@ async fn version(cli: &Cli) {
     use torngat_api::version::{NAME, VERSION, VersionInfo};
     let server = async {
         let c = client(cli)?;
-        let body = c.version().await?;
+        let body = c.request("GET", "/v1/version", None).await?;
         serde_json::from_slice::<VersionInfo>(&body).map_err(|e| e.to_string())
     }
     .await
@@ -384,21 +384,31 @@ fn parse_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<Cli, cla
     Ok(cli)
 }
 
-/// The API's client: with the session chosen, else with the administrator's key.
+/// The API's client: with the session chosen, else with the key file. With an administrator's key of the
+/// default place the customers' API is asked with the one session there is.
 fn client(cli: &Cli) -> Result<Client, String> {
+    let with_key = || Client::new(cli.apis(), &key_file(cli)?, &ca_file(cli));
     match session::chosen(cli)? {
-        Some(session) => {
-            let (mut apis, mut ca, key) = session.api()?;
-            session.say_if_emergency()?;
-            if cli.api_given {
-                apis.clone_from(&cli.api);
-            }
-            if cli.ca_file.is_some() {
-                ca = ClusterCa::read(&ca_file(cli))?;
-            }
-            Client::signed_in((&apis, &cli.platform_api), session, key, ca)
+        Chosen::Session(session) => with_session(cli)(*session),
+        Chosen::KeyFile => with_key(),
+        Chosen::AdministratorKey => {
+            let with_session = with_session(cli);
+            let find = || with_session(session::the_only()?);
+            Ok(with_key()?.or_session(find))
         }
-        None => Client::new(cli.apis(), &key_file(cli)?, &ca_file(cli)),
+    }
+}
+
+/// What makes the client of a session, with what `cli` gives.
+fn with_session(cli: &Cli) -> impl FnOnce(Place) -> Result<Client, String> + Send + use<> {
+    let given = cli.api_given.then(|| cli.api.clone());
+    let platform_api = cli.platform_api.clone();
+    let ca_file = cli.ca_file.is_some().then(|| ca_file(cli));
+    move |session| {
+        let (apis, ca, key) = session.api()?;
+        session.say_if_emergency()?;
+        let ca = ca_file.map_or(Ok(ca), |file| ClusterCa::read(&file))?;
+        Client::signed_in((&given.unwrap_or(apis), &platform_api), session, key, ca)
     }
 }
 

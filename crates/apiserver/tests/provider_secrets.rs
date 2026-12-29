@@ -12,11 +12,12 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use torngat_api::Name;
 use torngat_apiserver::routes::Side;
-use torngat_apiserver::testing;
+use torngat_apiserver::{ClientKey, Listener, testing};
 use torngat_controller::Controller;
 use torngat_keys::PlatformKey;
 use torngat_oidc::ProviderKeys;
 use torngat_oidc::testing::{Answer, DISCOVERY, Double, ISSUER, KEYS};
+use torngat_pki::admin::AdminFingerprint;
 use torngat_seam::{OpError, Proof, ProviderAt, Seam};
 use torngat_store::{Condition, Key, Precondition, Prefix, Store};
 use tower::ServiceExt;
@@ -26,8 +27,14 @@ const CORP: &str = "/v1/orgs/acme/identityProviders/corp";
 const RECORD: &str = "orgs/acme/providers/corp";
 const SECRET: &str = "Zq7~pX2.wL9_vT4-kJ8+mR3/bN6=";
 
+/// The key of the service account of `acme` that has the role `admin` there, whose requests these are.
+const APP: AdminFingerprint = AdminFingerprint([1; 32]);
+
 struct Env {
     customers: axum::Router,
+    /// The customers' routes for the administrator's key, asked where `by_key`: a test's alone.
+    keyed: axum::Router,
+    by_key: bool,
     operators: axum::Router,
     /// The customers' program's handle.
     seam: Seam,
@@ -68,6 +75,52 @@ fn controller_s(store: &Store) -> Seam {
     Controller::new(store.clone(), key).seam.clone()
 }
 
+async fn send(
+    app: &axum::Router,
+    key: ClientKey,
+    method: &str,
+    uri: &str,
+    body: Value,
+) -> (u16, String) {
+    let body = match body {
+        Value::Null => Body::empty(),
+        body => Body::from(body.to_string()),
+    };
+    let req = Request::builder()
+        .method(method)
+        .uri(uri)
+        .extension(key)
+        .extension(Listener::Network)
+        .header("content-type", "application/json")
+        .body(body)
+        .unwrap();
+    let answer = app.clone().oneshot(req).await.unwrap();
+    let status = answer.status().as_u16();
+    let body = to_bytes(answer.into_body(), usize::MAX).await.unwrap();
+    (status, String::from_utf8(body.to_vec()).unwrap())
+}
+
+/// Makes the account of [`APP`] in `acme` with the administrator's key, which `app` takes, a test's.
+async fn has_an_admin(app: &axum::Router) {
+    let owner = json!({"kind": "organization", "org": "acme"});
+    let principal = json!({"kind": "service_account", "owner": owner, "account": "app"});
+    for (uri, body) in [
+        ("serviceAccounts?service_account_id=app", json!({})),
+        (
+            "serviceAccounts/app/keys",
+            json!({"name": "ci", "fingerprint": APP.to_string()}),
+        ),
+        (
+            "roleBindings",
+            json!({"spec": {"role": "admin", "principal": principal}}),
+        ),
+    ] {
+        let uri = format!("/v1/orgs/acme/{uri}");
+        let (status, text) = send(app, testing::admin(), "POST", &uri, body).await;
+        assert_eq!(status, 200, "{uri}: {text}");
+    }
+}
+
 impl Env {
     /// With the provider `corp` of `acme`, which takes a client's secret in the form of a request.
     async fn new() -> Self {
@@ -87,9 +140,13 @@ impl Env {
         let operators = testing::router_of(Side::Platform, state.clone());
         state.seam = state.seam.for_customers();
         let seam = state.seam.clone();
+        let keyed = testing::router_of(Side::Tenant, state.clone());
+        has_an_admin(&keyed).await;
         let keys = ProviderKeys::for_tests(idp.names());
         let e = Self {
             customers: torngat_apiserver::customers_router(state, keys),
+            keyed,
+            by_key: false,
             operators,
             seam,
             store,
@@ -106,26 +163,14 @@ impl Env {
 
     async fn call(&self, method: &str, uri: &str, body: Value) -> (u16, String) {
         let operators_s = uri.starts_with("/v1/platform");
-        let app = if operators_s {
-            &self.operators
+        let (app, key) = if operators_s {
+            (&self.operators, testing::admin())
+        } else if self.by_key {
+            (&self.keyed, testing::admin())
         } else {
-            &self.customers
+            (&self.customers, testing::proved(Some(APP)))
         };
-        let body = match body {
-            Value::Null => Body::empty(),
-            body => Body::from(body.to_string()),
-        };
-        let req = Request::builder()
-            .method(method)
-            .uri(uri)
-            .extension(testing::admin())
-            .header("content-type", "application/json")
-            .body(body)
-            .unwrap();
-        let answer = app.clone().oneshot(req).await.unwrap();
-        let status = answer.status().as_u16();
-        let body = to_bytes(answer.into_body(), usize::MAX).await.unwrap();
-        (status, String::from_utf8(body.to_vec()).unwrap())
+        send(app, key, method, uri, body).await
     }
 
     async fn ok(&self, method: &str, uri: &str, body: Value) -> Value {
@@ -503,7 +548,7 @@ async fn a_disabled_provider_opens_no_secret() {
 #[tokio::test]
 async fn deleting_a_provider_deletes_its_secret() {
     for damaged in [false, true] {
-        let e = Env::new().await;
+        let mut e = Env::new().await;
         e.give(SECRET).await;
         e.ok("POST", &format!("{CORP}:disable"), json!({})).await;
         e.a_minute_later().await;
@@ -511,6 +556,11 @@ async fn deleting_a_provider_deletes_its_secret() {
         let mut uri = format!("{CORP}?etag={}", etag.as_str().unwrap().replace('"', "%22"));
         if damaged {
             e.forge("/spec/issuer", json!("not an address")).await;
+            // Nobody of the organization passes meanwhile but its emergency account, which no
+            // provider holds back; here a test's router, which takes the administrator's key.
+            let shut = e.refused("DELETE", CORP, Value::Null, 503).await;
+            assert!(shut.contains("cannot be checked now"), "{shut}");
+            e.by_key = true;
             let text = e.refused("DELETE", CORP, Value::Null, 400).await;
             let etag = text.split("send the etag \\\"").nth(1);
             let etag = etag.and_then(|t| t.split('\\').next());

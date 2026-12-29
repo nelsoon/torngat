@@ -50,7 +50,7 @@ use crate::Cli;
 use crate::common::{
     config_file, key_file, make_folder_of, parse, print, print_json, write_new_private,
 };
-use crate::http::{ApiError, Client, ClusterCa, KeyFile, TIMEOUT, local, settled};
+use crate::http::{ApiError, Client, ClusterCa, KeyFile, TIMEOUT, customer_in, local, settled};
 use crate::issuer::{self, NotRenewed, Renewed};
 use crate::login_file::LoginFile;
 use crate::output::{self, FileArg};
@@ -988,9 +988,15 @@ impl Place {
             ));
         }
         if !is_below(&s.organization, path) {
+            let what_does = match customer_in(path) {
+                Some(_) => {
+                    "for another organization, sign in there with `torngat login`, or make a session \
+                     there from this one with `torngat visit`, and give its name with --session"
+                }
+                None => "this needs an administrator's key (--key-file, without --session)",
+            };
             return Err(format!(
-                "the session {} is of the organization {} and reaches nothing else: this needs \
-                 the administrator's key (--key-file, without --session)",
+                "the session {} is of the organization {} and reaches nothing else: {what_does}",
                 self.name, s.organization
             ));
         }
@@ -1613,9 +1619,18 @@ pub(crate) fn of_the_emergency_account(cli: &Cli, organization: &Name) -> Result
     Ok(Place::new(config_file("sessions")?, name))
 }
 
-/// The session to act with: the one named, else none if there is a key file, else the only one. Of
-/// a session and a key file both given, the option goes before the variable.
-pub(crate) fn chosen(cli: &Cli) -> Result<Option<Place>, String> {
+/// Who acts.
+pub(crate) enum Chosen {
+    Session(Box<Place>),
+    /// Whose key is in the file given, or in the one of the default place, which is not there.
+    KeyFile,
+    /// The one of the default place: for the operators' API.
+    AdministratorKey,
+}
+
+/// Who acts: the session or the key file given, of both the one of the option before the one of the
+/// variable; else the administrator's key of the default place, else the only session.
+pub(crate) fn chosen(cli: &Cli) -> Result<Chosen, String> {
     let key = match (&cli.session, &cli.key_file) {
         (Some(_), Some(_)) => match (cli.session_option, cli.key_option) {
             (true, true) => return Err("give --session or --key-file, not both".into()),
@@ -1628,9 +1643,24 @@ pub(crate) fn chosen(cli: &Cli) -> Result<Option<Place>, String> {
         },
         (Some(_), None) => false,
         (None, Some(_)) => true,
-        (None, None) => config_file("admin.pem")?.exists(),
+        (None, None) if config_file("admin.pem")?.exists() => return Ok(Chosen::AdministratorKey),
+        (None, None) => false,
     };
-    if key { Ok(None) } else { named_or_only(cli) }
+    if key {
+        return Ok(Chosen::KeyFile);
+    }
+    let session = named_or_only(cli)?;
+    Ok(session.map_or(Chosen::KeyFile, |s| Chosen::Session(Box::new(s))))
+}
+
+/// The session that asks the customers' API beside an administrator's key.
+pub(crate) fn the_only() -> Result<Place, String> {
+    only(config_file("sessions")?)?.ok_or_else(|| {
+        "an administrator's key does nothing in a customer's organization, and there is no session: \
+         sign in with `torngat login`, or give a service account's key with --key-file. Nothing was \
+         sent"
+            .into()
+    })
 }
 
 fn named_or_only(cli: &Cli) -> Result<Option<Place>, String> {
@@ -1679,6 +1709,7 @@ pub(crate) async fn visit(c: &Client, cli: &Cli, a: &VisitArgs) -> Result<(), St
                                   account (--key-file), not for a session";
     const BY_WHAT: &str = "this needs your session (--session), or with the key of a service \
                            account --from, --account and --reference";
+    let c = c.customer()?;
     let to = &a.organization;
     let name = a.name.as_ref().unwrap_or(to).clone();
     let place = Place::new(config_file("sessions")?, name);
@@ -1715,6 +1746,9 @@ pub(crate) async fn visit(c: &Client, cli: &Cli, a: &VisitArgs) -> Result<(), St
 }
 
 pub(crate) async fn whoami(c: &Client, organization: Option<&Name>) -> Result<(), String> {
+    let is_operators =
+        organization.is_some_and(|o| torngat_api::tenancy::is_on_operators_side(o.as_str()));
+    let c = if is_operators { c } else { c.customer()? };
     let path = match (organization, c.session()) {
         (Some(organization), _) => whoami_path(organization),
         (None, Some(session)) => whoami_path(&session.read()?.organization),

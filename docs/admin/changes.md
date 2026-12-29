@@ -30,6 +30,37 @@ it again, under a new name. On a controller, [restore](backup.md) a backup.
 Keep the signing keys safe and backed up. Who has them can make an image that unlocks every
 node; without them no update can be made.
 
+## An administrator's key does nothing in a customer's organization (breaking)
+
+**Before you update, look that every organization has a way in of its own:**
+
+```sh
+torngat org list
+torngat org emergency-status acme      # each of them, but `system`
+```
+
+- Where it does not say `open`, [make a code](organizations.md#its-emergency-account) and have it used (`--recover` for an organization
+  in use). That needs the [names of the web interface](install.md#browsers): **a cluster without them has no customer's organization
+  that anybody can use after this update.**
+- `open` says only that a passkey worked when it was made. **Ask each organization to sign in with its emergency account once.**
+
+What changes, for all organizations at once:
+
+- The customers' API (port 8443) refuses every request with an administrator's key: `403`, the reason `ADMIN_KEY_REFUSED`. [What you can
+  no longer do there, and who does it now](organizations.md#what-you-cannot-do-in-a-customers-organization). Your own organization
+  `system` and all that is under `/v1/platform/` work as before, on port 8444 or 8081.
+- **There is no way for you into a customer's organization but a recovery of its emergency account**, which ends the customer's passkeys and
+  is logged. Access for support, which a customer gives, is not there yet.
+- **`127.0.0.1:8080` is gone**, and with it the option `--api` of `torngatd tenant`. Take it out of a drop-in of
+  `torngat-controller-tenant.service` before the update: the program does not start with it. A tunnel needs port 8081 alone.
+- `GET /v1/version` and `GET /v1/roles` are on the operators' API alone. Only an administrator's key could ask them before. A `torngat` from
+  before this update that is given `--api https://<controller>:8443` cannot show the server's version any more: update it too.
+- `torngat` uses `~/.config/torngat/admin.pem` for the operators' API alone. For what is in a customer's organization it takes your
+  session there (`torngat login`), or the key file that you name with `--key-file`. The default of `--api` is `https://127.0.0.1:8443`.
+- **A script or a program that works in a customer's organization with an administrator's key stops working.** It needs a
+  [service account](../user/service-accounts.md) that the customer makes. To [find such programs](troubleshooting.md), read the log of
+  `torngat-controller-tenant`: it counts the refused requests once a minute, with the name of the key.
+
 ## An operation is read under its project (breaking)
 
 - `GET /v1/operations/{id}` is gone. An operation is read at its own name, which it has always said since it is kept
@@ -268,7 +299,7 @@ What else changes:
 
 - **`torngat org recover` and `POST /v1/platform/organizations/{org}:recover` are gone** (breaking), with the permission
   `platform.organizations.recover`. To let somebody in, recover the emergency account, `torngat org emergency-code ORG --recover`: the customer uses the code and names the `admin`.
-  An administrator's key can still give a role on the customers' API, until the next change takes that away. See
+  An administrator's key gives nobody a role in a customer's organization any more. See
   [when nobody administers it](organizations.md#when-nobody-administers-it-any-more).
 - **That needs the [web interface's sign-in page](install.md#browsers) and a passkey**, and under a freeze no `admin` is named before
   the lift. Change a runbook that has the old command.

@@ -312,7 +312,10 @@ pub fn document(table: &Table, side: Side) -> Result<Value, String> {
         "components": {
             "responses": refusals?,
             "securitySchemes": {
-                "adminKey": {"type": "mutualTLS", "description": texts::ADMIN_KEY},
+                "adminKey": {"type": "mutualTLS", "description": match side {
+                    Side::Tenant => texts::ACCOUNT_KEY,
+                    Side::Platform => texts::ADMIN_KEY,
+                }},
                 "providerToken": {
                     "type": "http",
                     "scheme": "bearer",

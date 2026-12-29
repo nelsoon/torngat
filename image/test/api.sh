@@ -9,9 +9,9 @@
 #
 # The administrator's key is made on this machine (admin_key, console.sh), in the work directory;
 # the guest gets its fingerprint only. The API is TLS only, in two sides (#571): curl checks the
-# operators' (/v1/platform/... and /v1/orgs/system/...) as platform.torngat and the customers' as api.torngat (which
+# operators' as platform.torngat and the customers' (/v1/orgs/... but system) as api.torngat (which
 # --resolve sends to the forwards) against the cluster's CA, copied from the guest, and presents the
-# key's certificate.
+# key's certificate, which opens nothing at the customers'.
 ssh_port=${SSH_PORT:-2222}
 api_port=${API_PORT:-18080} platform_port=${PLATFORM_API_PORT:-18081}
 here=$(cd "$(dirname "$0")" && pwd)
@@ -42,8 +42,8 @@ trap cleanup EXIT
 if (exec 3<>"/dev/tcp/127.0.0.1/$ssh_port") 2>/dev/null; then fail "port $ssh_port is in use"; fi
 
 api() { # METHOD PATH [JSON]; prints the body, then the status code on its own line
-  local m=$1 p=$2 url=$api_url
-  case $p in /v1/platform/* | /v1/orgs/system/*) url=$platform_url ;; esac
+  local m=$1 p=$2 url=$platform_url
+  case $p in /v1/orgs/system/*) ;; /v1/orgs/*) url=$api_url ;; esac
   shift 2
   curl -s -m 10 -X "$m" -w '\n%{http_code}' \
     "${api_tls[@]}" ${1:+-H 'Content-Type: application/json' --data "$1"} "$url$p"
@@ -90,7 +90,7 @@ open_forward() {
     kill "$fwd_pid" 2>/dev/null || true
     wait "$fwd_pid" 2>/dev/null || true
   fi
-  ssh "${ssh_opts[@]}" -N -L "127.0.0.1:$api_port:127.0.0.1:8080" \
+  ssh "${ssh_opts[@]}" -N -L "127.0.0.1:$api_port:127.0.0.1:8443" \
     -L "127.0.0.1:$platform_port:127.0.0.1:8081" -o ExitOnForwardFailure=yes root@127.0.0.1 \
     2>>"$work/forward.log" &
   fwd_pid=$!
@@ -130,9 +130,8 @@ make_pool() { # DRIVER
   pool_ready() { [ "$(call GET /v1/platform/storagePools/n1-data | jq -r .status.ready)" = true ]; }
   until_true "pool ready" 60 pool_ready
 }
+# The customers' side answers too: that an administrator's key does nothing there.
 api_up() {
-  local path
-  for path in /v1/version /v1/platform/nodes/n1; do
-    [ "$(code "$(api GET "$path" 2>/dev/null)")" = 200 ] || return 1
-  done
+  [ "$(code "$(api GET /v1/platform/nodes/n1 2>/dev/null)")" = 200 ] &&
+    [ "$(code "$(api GET /v1/orgs/acme/projects 2>/dev/null)")" = 403 ]
 }

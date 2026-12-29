@@ -231,24 +231,14 @@ fn a_second_join_on_one_state_directory_is_refused_and_the_first_completes() {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    let (api, control, join_at, api_tls) = (
-        common::Apis::free(),
-        common::free(),
-        common::free(),
-        common::free(),
-    );
+    let (api, control, join_at) = (common::Apis::free(), common::free(), common::free());
     let _controller = Running(
         Command::new(env!("CARGO_BIN_EXE_torngatd"))
             .args(["run", "--controller-child", "--data"])
             .arg(&a)
-            .args(["--api", &api.customers, "--platform-api", &api.operators])
+            .args(["--platform-api", &api.operators])
             .args(["--control", &control.to_string()])
-            .args([
-                "--join",
-                &join_at.to_string(),
-                "--api-tls",
-                &api_tls.to_string(),
-            ])
+            .args(["--join", &join_at.to_string(), "--api-tls", &api.customers])
             .stderr(Stdio::null())
             .spawn()
             .unwrap(),

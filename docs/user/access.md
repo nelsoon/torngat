@@ -2,8 +2,24 @@
 
 In your organization, a person can do what the **roles** given to them allow, and nothing else.
 
-A person comes with their [sign-in](sign-in.md), a program with the key of a service account. Your operator's
-administrator key can do everything, whatever the roles.
+A person comes with their [sign-in](sign-in.md), a program with the key of a service account. The key of those who
+run the platform opens nothing in your organization. [What they can do to it](#what-the-operator-can-do).
+
+## What the operator can do
+
+Those who run the platform cannot read or change what is in your organization with their administrator's key: its projects' settings,
+people, roles, limits, consoles. They can:
+
+- see which instances, volumes and images there are, to run the machines: the name, the project, the state, the size and the machine of each.
+  Not what you wrote in them, such as labels, descriptions, user data or SSH keys. The platform's backups hold them too, encrypted; whoever
+  has a backup and its recovery code can read them;
+- [freeze](projects.md) it, which stops its instances or refuses changes, with a reason that you read; and delete it, once no project is
+  in it;
+- recover its [emergency account](#the-emergency-account): every passkey that you have for it stops, and whoever gets the new code
+  is administrator. That is how a lost account comes back, and it is **the one way in they have**. You see it: your passkeys no longer
+  sign in, `torngat org emergency ORG` shows another list, and the platform's log keeps who did it.
+
+They run the machines that your instances and disks are on: this is about the platform's interface, not about its hardware.
 
 ## The roles
 
@@ -117,7 +133,7 @@ them all that it gives your own.
 - **This does not protect the grants of a disabled identity provider**: they count for nothing, and the last `admin` among
   them goes without a refusal. Before you take them back, give `admin` to somebody of another provider.
 - **A role with `metadata.origin` `recovery` is of an earlier version**, in which the platform's operator had a command to name an
-  `admin`: you can take it back as any other. With an administrator's key they can still give a role in this version, as you can.
+  `admin`: you can take it back as any other. They give nobody a role in your organization any more.
 - The same role given twice to the same user or group in one place, under the same formula or both without one (`ALREADY_EXISTS`, with the ID of the first).
 
 ## Deny rules: what nobody may do, whatever their roles
@@ -153,8 +169,8 @@ torngat deny-rule delete acme/no-prod-deletes
   comes from one, and `user:ORG:PROVIDER/ID` or `group:ORG:PROVIDER/ID` one of them. A rule can name them once both organizations have
   agreed. An exception lets them through only when it names them or their organization: `--except users` is your own people alone.
 - **What**: `--permission`, up to 16 by name, or `--changes`: everything that is more than reading, consoles too.
-- **An administrator's key passes every rule**: `all` is everybody of your organization, people and service accounts, not the platform's
-  operator. Do not try a rule with such a key: the disk is deleted.
+- **Your [emergency account](#the-emergency-account) passes every rule**: `all` is everybody else of your organization, people and service
+  accounts. Do not try a rule with it: the disk is deleted.
 - A rule counts from the next request on. An organization can have 32, those of deleted projects (`node_gone`) included.
 - **To replace a rule, make the new one under another name first, then delete the old one**: a rule is never changed. When
   that cannot be done, as the old one keeps you from making rules or there are 32 already, delete first and make the new one at once:
@@ -176,15 +192,15 @@ torngat deny-rule delete acme/no-prod-deletes
   `{"kind": "service_account", "owner": {"kind": "organization", "org": "acme"}, "account": "app"}`.
 - An exception for somebody of an identity provider that was deleted since lets nobody through. The rule still says `active`.
 - **A rule can hold back the emergency stop of an identity provider**, when it denies you every change or `iam.identityProviders.update`.
-  Delete the rule first, or ask the platform's operator, whose key no rule holds back.
+  Delete the rule first, or use the [emergency account](#the-emergency-account), which no rule holds back.
 - **Who disables the identity provider that they signed in with locks themselves out**, and everybody else of it. So you
   are refused that (`409 WOULD_LOCK_OUT`, the provider is NOT stopped) until you say that you know it:
   `torngat provider disable acme/corp --acknowledge-lock-out`. When the provider's signing key is stolen, do say it. An `admin` of
-  another provider, or the platform's operator with their key, enables it again.
-- **When everything you ask answers `503`**, what is stored of one of your identity providers can be damaged: the platform's operator
-  repairs that. If you are an `admin` signed in with another one, you can still disable a provider meanwhile, by its name:
+  another provider, or the emergency account, enables it again.
+- **When everything you ask answers `503`**, what is stored of one of your identity providers can be damaged: your organization's
+  [emergency account](#the-emergency-account) deletes that provider, and it is recorded again. If you are an `admin` signed in with another one, you can still disable a provider meanwhile, by its name:
   `torngat provider disable acme/corp`. So can a service account that is `admin`. Nobody can sign in with a provider until it is
-  repaired; your organization's [emergency account](#the-emergency-account) is not held back by it.
+  repaired; the emergency account is not held back by it.
 
 `torngat deny-rule list` is for an `admin` and an `auditor` of the organization. **STATE** (`status.state` in the API) says what each does:
 

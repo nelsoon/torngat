@@ -110,8 +110,8 @@ always sign in**. Go there, sign in, and you come back signed in.
 | Choose a session, when you have several | `--session NAME`, or `TORNGAT_SESSION=NAME` |
 | Sign out: end the session and remove it from this machine | `torngat logout` |
 
-- Without `--session`, the client uses a key file if there is one (`--key-file`, or `~/.config/torngat/admin.pem`), else
-  the one session there is. If you give both a session and a key file, an option goes before a variable; two options, or
+- Without `--session`, the client uses the key file that you name (`--key-file`), else the one session there is. The administrator's key
+  of who runs the platform, in `~/.config/torngat/admin.pem`, is not used in an organization. If you give both a session and a key file, an option goes before a variable; two options, or
   two variables, are refused.
 - A session is of one cluster, whose CA certificate it holds. If the server at its address is not of that cluster, or you give
   another cluster's certificate (`--ca-file`, `TORNGAT_CA_FILE`), the client stops and sends nothing. For a new CA

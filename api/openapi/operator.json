@@ -1874,7 +1874,7 @@
       },
       "CreateRoleBindingRequest": {
         "additionalProperties": false,
-        "description": "The body that makes a role binding. The caller must have every permission of the role there; a role that has none yet is given by an administrator's key alone.",
+        "description": "The body that makes a role binding. The caller must have every permission of the role there. A role that has none is not given, but in `system` by an administrator's key.",
         "properties": {
           "spec": {
             "$ref": "#/components/schemas/NewRoleBindingSpec"
@@ -13024,7 +13024,7 @@
     },
     "securitySchemes": {
       "adminKey": {
-        "description": "The key of an administrator, or, at the customers' API and for the calls of its organization, that of a service account: proved by the client's certificate in the TLS handshake.",
+        "description": "The key of an administrator of the platform. Proved by the client's certificate in the TLS handshake.",
         "type": "mutualTLS"
       },
       "providerToken": {
@@ -15185,7 +15185,7 @@
     },
     "/v1/orgs/{org}/eligibilities": {
       "get": {
-        "description": "For people who are signed in to this organization, whatever their roles, and for an administrator's key. Without the permission `iam.eligibilities.list`, or `iam.eligibilities.get` for one, it answers only those that name the caller, as who may ask or as an approver, and `403` for any other, whether it is there or not. Somebody of another organization needs the permission.",
+        "description": "For people who are signed in to this organization, whatever their roles, and in `system` for an administrator's key. Without the permission `iam.eligibilities.list`, or `iam.eligibilities.get` for one, it answers only those that name the caller, as who may ask or as an approver, and `403` for any other, whether it is there or not. Somebody of another organization needs the permission.",
         "operationId": "iam.eligibilities.list",
         "parameters": [
           {
@@ -15462,7 +15462,7 @@
         "x-torngat-scope": "organization"
       },
       "get": {
-        "description": "For people who are signed in to this organization, whatever their roles, and for an administrator's key. Without the permission `iam.eligibilities.list`, or `iam.eligibilities.get` for one, it answers only those that name the caller, as who may ask or as an approver, and `403` for any other, whether it is there or not. Somebody of another organization needs the permission.",
+        "description": "For people who are signed in to this organization, whatever their roles, and in `system` for an administrator's key. Without the permission `iam.eligibilities.list`, or `iam.eligibilities.get` for one, it answers only those that name the caller, as who may ask or as an approver, and `403` for any other, whether it is there or not. Somebody of another organization needs the permission.",
         "operationId": "iam.eligibilities.get",
         "parameters": [
           {
@@ -21728,7 +21728,7 @@
             }
           },
           {
-            "description": "`true`: all the tags are taken off, also those that cannot be read. In place of `key_uid`, and only for the organization's emergency account and an administrator's key.",
+            "description": "`true`: all the tags are taken off, also those that cannot be read. In place of `key_uid`, and only for the organization's emergency account, or in `system` an administrator's key.",
             "in": "query",
             "name": "all",
             "required": false,
@@ -23104,7 +23104,7 @@
     },
     "/v1/orgs/{org}/roles": {
       "get": {
-        "description": "Asks no permission: for people who are signed in to this organization, whatever their roles, and for an administrator's key.",
+        "description": "Asks no permission: for people who are signed in to this organization, whatever their roles, and in `system` for an administrator's key.",
         "operationId": "iam.roles.list",
         "parameters": [
           {
@@ -23408,7 +23408,7 @@
         "x-torngat-scope": "organization"
       },
       "get": {
-        "description": "Asks no permission: for people who are signed in to this organization, whatever their roles, and for an administrator's key.",
+        "description": "Asks no permission: for people who are signed in to this organization, whatever their roles, and in `system` for an administrator's key.",
         "operationId": "iam.roles.get",
         "parameters": [
           {
@@ -25715,7 +25715,7 @@
             }
           },
           {
-            "description": "`true`: all the tags are taken off, also those that cannot be read. In place of `key_uid`, and only for the organization's emergency account and an administrator's key.",
+            "description": "`true`: all the tags are taken off, also those that cannot be read. In place of `key_uid`, and only for the organization's emergency account, or in `system` an administrator's key.",
             "in": "query",
             "name": "all",
             "required": false,
@@ -26737,7 +26737,7 @@
     },
     "/v1/orgs/{org}/whoami": {
       "get": {
-        "description": "Asks no permission: for people who are signed in to this organization, whatever their roles, and for an administrator's key.",
+        "description": "Asks no permission: for people who are signed in to this organization, whatever their roles, and in `system` for an administrator's key.",
         "operationId": "iam.whoami.get",
         "parameters": [
           {

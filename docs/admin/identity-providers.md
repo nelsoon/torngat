@@ -5,8 +5,7 @@ Entra ID, Google, Okta, Zitadel, Kanidm. An organization can record its own (Ope
 to Torngat with that account.
 
 Once one is recorded and a person has a [role](cli.md#roles-and-access), they sign in with
-[`torngat login`](../user/sign-in.md). Sign-ins are taken on the customers' address for the network (port 8443), not on the
-controller's own `127.0.0.1:8080`, which stays for administrators' keys.
+[`torngat login`](../user/sign-in.md). Sign-ins are taken on the customers' API (port 8443).
 
 **Somebody whom you remove at the provider keeps the session they have for a while.** With `torngat login` that is until their last
 token of the provider ends, at most 1 hour after it was issued unless you chose another `--max-token-age` (24 hours at most). In a browser it lasts [as long as the organization
@@ -239,13 +238,14 @@ torngat provider disable --platform ops
 
 **The provider's signing key is stolen.** Whoever holds it can sign in as anybody of that provider:
 
-1. **Disable the provider in every organization that uses it**: `torngat provider disable acme/corp`. Each organization
-   has its own record, and `disable` stops that one only. Look for the same issuer with `torngat provider list --org`
-   for each organization. **An `admin` who signed in with that same provider adds `--acknowledge-lock-out`**: without it they are
-   refused, and the provider is NOT stopped. An administrator's key does not need it. No deny rule holds an administrator's
-   key back. An `admin` of the organization can be refused by a
-   [deny rule](../user/access.md#deny-rules-what-nobody-may-do-whatever-their-roles): they delete the rule first, or ask you.
-   If the platform uses it too (`torngat provider list --platform`), disable it there:
+1. **Disable the provider in every organization that uses it**: `torngat provider disable acme/corp`, by an `admin` of the organization or its
+   [emergency account](organizations.md#its-emergency-account). An administrator's key cannot. Each organization has its own record, and
+   `disable` stops that one only. **An `admin` who signed in with that same provider adds `--acknowledge-lock-out`**: without it they are
+   refused, and the provider is NOT stopped. The emergency account does not need it, and no deny rule holds it back. An `admin` can be
+   refused by a [deny rule](../user/access.md#deny-rules-what-nobody-may-do-whatever-their-roles): they delete the rule first, or use
+   that account. When nobody of the organization can do it now, you can [freeze it](organizations.md#freeze-a-customer) and
+   [recover its emergency account](organizations.md#when-every-passkey-is-lost).
+   If the platform uses the provider too (`torngat provider list --platform`), disable it there, with your administrator's key:
    `torngat provider disable --platform ops`.
 2. **Replace the key at the provider**, and see that the stolen one is gone from its key set (the address in `jwks_uri` of
    `ISSUER/.well-known/openid-configuration`). While it is listed there, it is accepted again as soon as you enable.
@@ -271,7 +271,7 @@ fetched again as long as the provider lists it.
   controller's clock is behind. In an emergency, disable the provider first: no clock holds that back. `date -d` is that of Linux (GNU): elsewhere, write the time yourself, in UTC, as
   `2026-12-22T10:01:00Z`. A time earlier than the one there takes that sign-out back: the command does it, and says so.
 - Disabling never has to wait. A deny rule of the organization that denies all changes, or `iam.identityProviders.update`, does refuse it to
-  the organization's own `admin` (`403`, with the rule's name), and a damaged rule does too (`503`). An administrator's key is held
+  the organization's own `admin` (`403`, with the rule's name), and a damaged rule does too (`503`). The emergency account is held
   back by no rule. What makes the keys be fetched again (`enable`, `--new-keys`, another `--provider-ca`,
   `--no-provider-ca`) can be done once a minute for each provider, and an organization can record or delete one provider
   a minute. Too soon, the answer is `RESOURCE_EXHAUSTED` with the seconds to wait.
@@ -289,18 +289,16 @@ fetched again as long as the provider lists it.
   **Before you enable a provider again, check its record** as in step 3 above.
 - When another administrator changes the provider at the same moment, or disables it once more, `enable` does not try
   again: look at the provider first, as it can have been changed for a reason.
-- **An `admin` who disables the provider that they signed in with locks themselves out**, and everybody else of it, until an
-  administrator's key, or an `admin` of another provider, enables it again. So they are refused it (`409 WOULD_LOCK_OUT`, the provider
+- **An `admin` who disables the provider that they signed in with locks themselves out**, and everybody else of it, until the
+  [emergency account](organizations.md#its-emergency-account), or an `admin` of another provider, enables it again. So they are refused it (`409 WOULD_LOCK_OUT`, the provider
   is NOT stopped) until they say that they know it: `disable --acknowledge-lock-out`. **When the provider's signing key is stolen, do say
-  it.** An administrator's key, an `admin` of another provider and a service account are not asked. Nothing asks about another
-  change that signs them out for good, such as other client ids. The
-  [emergency account](organizations.md#its-emergency-account) of an organization is not asked either, and can enable the provider
-  again once the web interface has that action.
+  it.** The emergency account, an `admin` of another provider and a service account are not asked. Nothing asks about another
+  change that signs them out for good, such as other client ids.
 - **A damaged record.** While a provider's record cannot be read, the organization's people and service accounts are answered
   `UNAVAILABLE`, and nobody signs in with a provider. One thing still works: an `admin` who signed in before, with another provider,
   or a service account that is `admin`, can stop a provider that is not damaged: `torngat provider disable` with its name, as `list`
-  does not answer. The [emergency account](organizations.md#its-emergency-account) is not held back at all, once the
-  web interface has these actions. The repair needs it or an administrator's key, and even for them reading the record and listing the
+  does not answer. The [emergency account](organizations.md#its-emergency-account) is not held back at all.
+  The repair needs it, and even for it reading the record and listing the
   organization's providers answer `UNAVAILABLE`, and recording another one is refused with a message that names it. `torngat provider
   delete acme/corp` then refuses too, and gives an etag: give it back with `--etag` to delete the record all the same. The name
   stays taken: record the provider again under another one. While a deny rule is about a user or a group of it, the delete is

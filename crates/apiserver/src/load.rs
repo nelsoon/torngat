@@ -437,7 +437,7 @@ impl Loads {
             let rules = unusable_rules(facts);
             tracing::error!(%of, ?rules, error = %why,
                 "the deny rules of an organization cannot be used: everybody there is refused, but \
-                 for the administrator's key");
+                 its emergency account");
         }
     }
 

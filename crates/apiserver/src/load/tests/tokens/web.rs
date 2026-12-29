@@ -847,12 +847,13 @@ async fn each_credential_has_one_door() {
         req.extensions_mut().insert(key);
         req
     };
-    for (credential, req) in [
-        ("a session", &bearer as &dyn Fn() -> Request<Body>),
-        ("a service account's key", &account),
-        ("an administrator's key", &administrator),
+    // An administrator's key has none here: it is known on the network listener, and refused.
+    for (credential, req, there) in [
+        ("a session", &bearer as &dyn Fn() -> Request<Body>, 200),
+        ("a service account's key", &account, 200),
+        ("an administrator's key", &administrator, 403),
     ] {
-        assert_eq!(s.send(req()).await.0, 200, "{credential}");
+        assert_eq!(s.send(req()).await.0, there, "{credential}");
         for req in [at_browsers(req()), from(Some(APP), req())] {
             let (status, _, v) = s.send(req).await;
             assert_eq!((status.as_u16(), &v), (401, &nobody), "{credential}");

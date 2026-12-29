@@ -700,6 +700,63 @@ async fn a_deleted_organization_leaves_no_code() {
     m.s.end().await;
 }
 
+/// Q839: how the operator deletes the organization of a customer who left (docs/admin/organizations.md), with
+/// the key on the operators' API alone and the account's session on the customers': a recovery, whose code
+/// the operator uses, ends the customer's passkeys; the session deletes what is in the organization; and
+/// then the key deletes it. Under a freeze, which holds neither the recovery nor the code's use, the
+/// deletes are refused until the freeze allows them, and the organization's own until it is lifted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_operator_deletes_the_organization_of_a_customer_who_left() {
+    const PROJECT: &str = "/v1/orgs/acme/projects/web";
+    const ACME_S: &str = "/v1/platform/organizations/acme";
+    for freeze in [None, Some("changes"), Some("stopped")] {
+        let m = Emergency::new().await;
+        m.s.e.done("POST", NEW_NETWORK, network()).await;
+        let of = uid(&m.s.e.store, &web()).await;
+        let project = format!("{PROJECT}?uid={of}");
+        let freeze = match freeze {
+            Some(level) => Some(m.s.e.freeze_to(&org(), level).await),
+            None => None,
+        };
+        // The key empties nothing itself, and an organization with a project in it stays.
+        let by_key = m.s.send_by_key(request("DELETE", PROJECT, "", json!(null)));
+        let (status, _, v) = by_key.await;
+        let refused = json!("ADMIN_KEY_REFUSED");
+        assert_eq!((status.as_u16(), reason(&v)), (403, &refused));
+        assert_ne!(m.operator("DELETE", ACME_S, json!({})).await.0, 200);
+
+        let code = m.code("acme", RECOVERY).await;
+        let mut mine = Device::es256();
+        mine.id = vec![9; 32];
+        let (status, v) = m.enrol("acme", &code, &mut mine).await;
+        assert_eq!(status, 200, "{v}");
+        assert_eq!(m.signs_in("acme", &m.device).await.0, 401, "the customer's");
+        let cookie = cookie_of(&m.signs_in("acme", &mine).await);
+        let delete = async |uri: &str| {
+            let (status, _, v) = m.s.send(cooked("DELETE", uri, &cookie, json!(null))).await;
+            (status.as_u16(), v)
+        };
+        if let Some(freeze) = &freeze {
+            let (status, v) = delete(NETWORK).await;
+            assert_eq!((status, reason(&v)), (403, &json!("FROZEN")));
+            m.s.e.say(freeze, "allowed").await;
+        }
+        for uri in [NETWORK, &project] {
+            let (status, v) = delete(uri).await;
+            assert_eq!(status, 200, "{uri}: {v}");
+        }
+        if let Some(freeze) = &freeze {
+            assert_ne!(m.operator("DELETE", ACME_S, json!({})).await.0, 200);
+            m.s.e.lift(freeze).await;
+        }
+        let (status, v) = m.operator("DELETE", ACME_S, json!({})).await;
+        assert_eq!(status, 200, "{v}");
+        assert_eq!(m.get(WHOAMI, &cookie).await.0, 401);
+        assert_eq!(m.operator("GET", ACME_S, json!({})).await.0, 404);
+        m.s.end().await;
+    }
+}
+
 /// The log says that a code was made, by whom, and that it was used: not the code. A recovery is a
 /// warning, with the word for an alert.
 #[tokio::test]

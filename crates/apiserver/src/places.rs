@@ -13,8 +13,9 @@
 //! after its client left keeps the place until that task ends ([`carry`]).
 //!
 //! The places are in three parts: [`LOOPBACK_RESERVE`] only the loopback listener can take, the
-//! operator's way in; [`PLATFORM_RESERVE`] only callers that run the platform can take (today
-//! every caller is one, an administrator key); the rest, shared. A principal has at most
+//! operator's way in; [`PLATFORM_RESERVE`] only callers that run the platform can take; the rest,
+//! shared. The customers' side has neither such a listener nor such a caller (Q839), so its callers
+//! have what is shared. A principal has at most
 //! [`MAX_PER_PRINCIPAL`] from the network; on the loopback listener it has no bound of its own.
 //!
 //! Of the creates that have a place, at most [`UID_SHARE`] of one principal ask for a uid at once

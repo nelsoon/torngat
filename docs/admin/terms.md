@@ -196,7 +196,8 @@ through the API. See [Add a node](nodes.md#add-a-node).
 **Renewal token**: lets a node whose certificate expired get a new one. It is not a join token. See [A node whose
 certificate has expired](nodes.md#a-node-whose-certificate-has-expired).
 
-**Administrator's key** (also: admin key, `--admin-key`): the key that makes an administrator, who can do everything.
+**Administrator's key** (also: admin key, `--admin-key`): the key that makes an administrator, who can do everything on the platform and nothing inside a customer's
+organization ([more](organizations.md#what-you-cannot-do-in-a-customers-organization)).
 The cluster keeps only its fingerprint; the key stays in a file on your own machine. It replaced the *admin token*, an
 older name for what is now this key. See [Administrator keys](cli.md#administrator-keys).
 

@@ -226,8 +226,14 @@ impl Served {
         };
         let from = an_address();
         let mut at = Vec::new();
-        for key in [testing::proved(None), testing::admin()] {
-            at.push(serve(s.app.clone().layer(axum::Extension(key)), &from).await);
+        // The key's console is of the platform's own instances, on the operators' side, which has no
+        // sign-in: here the same routes without it.
+        let of_keys = crate::router(s.e.st.clone());
+        for (app, key) in [
+            (s.app.clone(), testing::proved(None)),
+            (of_keys, testing::admin()),
+        ] {
+            at.push(serve(app.layer(axum::Extension(key)), &from).await);
         }
         Self {
             s,
@@ -332,7 +338,8 @@ impl Open {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_console_that_never_began_is_told_as_ended() {
     let s = Served::new(LONG, LONG).await;
-    let conns = crate::Connections::new(s.s.app.clone(), 1, Listener::Network);
+    let app = crate::router(s.s.e.st.clone());
+    let conns = crate::Connections::new(app, 1, Listener::Network);
     // Too small for the answer.
     let (mut client, served) = tokio::io::duplex(64);
     conns.serve(served, ([192, 0, 2, 1], 1).into(), testing::admin());

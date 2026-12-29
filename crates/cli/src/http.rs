@@ -3,11 +3,12 @@
 //! certificate in the handshake), or sends the token of a session ([`crate::session`]) and no
 //! certificate, or both for a session made with a service account's key. The API has no plain HTTP.
 //!
-//! The API has two sides, each with addresses and a name of its own (#571, [`Side`]): a request for
-//! `/v1/platform/...`, or for the platform's own organization (`/v1/orgs/system`, #553), goes to the
-//! operators' (`platform.torngat`), any other to the customers' (`api.torngat`); the version is
-//! asked of the operators' after the customers' ([`Client::version`]). Neither name is taken
-//! on the other side's address, so that whoever holds one side's key cannot answer for the other.
+//! The API has two sides, each with addresses and a name of its own (#571, [`Side`]): a request for a
+//! customer's organization (`/v1/orgs/...`) goes to the customers' (`api.torngat`), any other to the
+//! operators' (`platform.torngat`), the platform's own organization with them (`/v1/orgs/system`, #553).
+//! Neither name is taken on the other side's address, so that whoever holds one side's key cannot answer
+//! for the other. An administrator's key does nothing at the customers' (Q839): with the one of the default
+//! place, a request for a customer's organization is made with the session there is ([`Client::or_session`]).
 //!
 //! It takes the API addresses of several controllers and tries them in order: the next one only
 //! when nothing was done at one: nothing could be sent (no connection, no verified handshake, also
@@ -28,7 +29,7 @@
 //! controller that does not lead refuses a token without reading the request.
 
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use http::header::{AUTHORIZATION, CONTENT_TYPE, HOST, LOCATION, RETRY_AFTER};
@@ -84,24 +85,6 @@ impl ApiError {
     }
 }
 
-/// The failure of a read that both sides failed, the customers' first: both are told, one that is the
-/// same once. The status is the customers', also when the operators' did not answer or does not have it:
-/// a `404` from the operators' alone does not say that a customer has no such thing.
-fn neither(first: ApiError, second: ApiError) -> ApiError {
-    ApiError {
-        status: match second.status {
-            0 | 404 => first.status,
-            other => other,
-        },
-        text: if first.text == second.text {
-            first.text
-        } else {
-            format!("{first}; {second}")
-        },
-        settled: false,
-    }
-}
-
 impl std::fmt::Display for ApiError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.text)
@@ -137,21 +120,19 @@ enum Side {
     Operators,
 }
 
+/// The customer's organization that `path` is of, with or without a query; `None`: it is the
+/// operators' to answer.
+pub(crate) fn customer_in(path: &str) -> Option<&str> {
+    let below = path.split('?').next()?.strip_prefix("/v1/orgs/")?;
+    // Without the suffix of a custom method.
+    let org = below.split(['/', ':']).next()?;
+    (!torngat_api::tenancy::is_on_operators_side(org)).then_some(org)
+}
+
 impl Side {
-    /// The side that has `path`, with or without a query.
+    /// The side that has `path`.
     fn of(path: &str) -> Self {
-        let path = path.split('?').next().unwrap_or_default();
-        // Without the suffix of a custom method.
-        let org = path.strip_prefix("/v1/orgs/").unwrap_or_default();
-        let org = org.split(['/', ':']).next().unwrap_or_default();
-        if path == "/v1/platform"
-            || path.starts_with("/v1/platform/")
-            || torngat_api::tenancy::is_on_operators_side(org)
-        {
-            Self::Operators
-        } else {
-            Self::Customers
-        }
+        customer_in(path).map_or(Self::Operators, |_| Self::Customers)
     }
 
     /// The name its servers prove.
@@ -224,7 +205,12 @@ pub struct Client {
     key: Option<String>,
     /// The session whose token is sent.
     session: Option<Place>,
+    /// Who asks the customers' API instead, or why nobody does: found when it is asked first.
+    customer: Option<Customer>,
 }
+
+type Customer = LazyLock<Result<Box<Client>, String>, FindCustomer>;
+type FindCustomer = Box<dyn FnOnce() -> Result<Box<Client>, String> + Send>;
 
 /// `url`, an address of the customers' API, in the one way that it is kept in a file: with its port.
 pub fn address(url: &str) -> Result<String, String> {
@@ -475,7 +461,7 @@ impl std::fmt::Debug for KeyFile {
 impl KeyFile {
     pub fn read(file: &FileArg) -> Result<Self, String> {
         let advice = "make one with `torngat admin-key new`; give it with --key-file or \
-                      TORNGAT_KEY_FILE";
+                      TORNGAT_KEY_FILE; people sign in with `torngat login`";
         Self::read_or(file, advice)
     }
 
@@ -665,7 +651,25 @@ impl Client {
             ca,
             key: proved.map(|key| key.to_string()),
             session,
+            customer: None,
         })
+    }
+
+    /// The same, but whoever `find` gives asks the customers' API, on which its own key does nothing.
+    pub fn or_session(self, find: impl FnOnce() -> Result<Self, String> + Send + 'static) -> Self {
+        let find: FindCustomer = Box::new(|| find().map(Box::new));
+        Self {
+            customer: Some(LazyLock::new(find)),
+            ..self
+        }
+    }
+
+    /// Who asks the customers' API: this client, or the one of [`Client::or_session`].
+    pub fn customer(&self) -> Result<&Self, String> {
+        match &self.customer {
+            None => Ok(self),
+            Some(customer) => customer.as_deref().map_err(Clone::clone),
+        }
     }
 
     /// Sends a request ([`Client::fetch`]) and reads the answer's body, all within [`TIMEOUT`].
@@ -679,29 +683,25 @@ impl Client {
         Ok(answer.bytes().await?.to_vec())
     }
 
-    /// The version of the server, which both sides answer: the customers' API's, or the operators'
-    /// when no answer came from there (a standby controller has no customers' API). A session is
-    /// refused it as any path that is not of its organization, before anything is sent.
-    pub async fn version(&self) -> Result<Vec<u8>, ApiError> {
-        let path = "/v1/version";
-        if self.session.is_some() {
-            return self.request("GET", path, None).await;
-        }
-        let ask = |apis| self.rounds_at(apis, &Method::GET, path, None, TIMEOUT, None);
-        let answer = match ask(&self.customers).await {
-            Err(first) if matches!(first.status, 0 | 404) => {
-                let second = ask(&self.operators).await;
-                second.map_err(|e| neither(first, e))
-            }
-            answered => answered,
-        }?;
-        Ok(answer.bytes().await?.to_vec())
-    }
-
     /// Sends a request to the side that has its path ([`Client::rounds`]). With a session, its token
     /// goes with it: renewed first when it is about to end, and when the API refuses it, as a `401`
     /// means that nothing was done (one such renewal in a command).
     pub async fn fetch(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<Vec<u8>>,
+        within: Duration,
+    ) -> Result<Answer, ApiError> {
+        if Side::of(path) == Side::Customers {
+            let customer = self.customer().map_err(settled)?;
+            return customer.as_itself(method, path, body, within).await;
+        }
+        self.as_itself(method, path, body, within).await
+    }
+
+    /// [`Client::fetch`] as this client, whoever it is.
+    async fn as_itself(
         &self,
         method: &str,
         path: &str,
@@ -1585,19 +1585,21 @@ mod tests {
             "/v1/orgs/system/projects/tools/instances/vm:stop",
             "/v1/orgs/system/projects/tools/operations/0197",
             "/v1/platform/operations/0197",
+            // Asked by an administrator alone, or nobody's.
+            "/v1/version",
+            "/v1/roles/viewer",
+            "/v1/orgs",
+            "/v1/platformx",
+            "/",
         ] {
             assert_eq!(Side::of(path), Side::Operators, "{path}");
         }
         for path in [
-            "/v1/version",
             "/v1/orgs/acme/projects/web/operations/0197",
             "/v1/orgs/acme/projects",
             "/v1/orgs/acme/projects/system",
             "/v1/orgs/system2/projects",
-            "/v1/orgs",
-            "/v1/platformx",
             "/v1/orgs/a/projects?x=/v1/platform/nodes",
-            "/",
         ] {
             assert_eq!(Side::of(path), Side::Customers, "{path}");
         }
@@ -1647,29 +1649,6 @@ mod tests {
             let to = from.redirect("https://192.0.2.2:8444/p", "/p").unwrap();
             assert_eq!((to.side, to.derived), (side, false));
         }
-    }
-
-    /// #553: what is asked of both sides fails with the customers' status, unless the operators'
-    /// refused it.
-    #[test]
-    fn a_read_that_both_sides_fail_keeps_the_customers_status() {
-        let failed = |status, text: &str| ApiError {
-            status,
-            text: text.into(),
-            settled: false,
-        };
-        for (first, second, status) in [
-            (404, 0, 404),
-            (404, 404, 404),
-            (0, 0, 0),
-            (0, 404, 0),
-            (404, 401, 401),
-            (0, 503, 503),
-        ] {
-            let both = neither(failed(first, "a"), failed(second, "b"));
-            assert_eq!((both.status, both.text.as_str()), (status, "a; b"));
-        }
-        assert_eq!(neither(failed(404, "a"), failed(404, "a")).text, "a");
     }
 
     #[test]

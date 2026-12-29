@@ -3,6 +3,11 @@
 A backup has the cluster's CA, its platform key and its store: nodes, organizations, projects, instances, volumes, wrapped volume keys.
 It does **not** have the data on volumes, nor any administrator's key: only their fingerprints, which are not secrets.
 
+**It has what your customers wrote, and what opens their disks.** The file is encrypted, and the [recovery code](#recovery-code) opens it.
+Whoever has both reads the identifiers of the customers' people, who may do what, and the instances' user data. The keys that open the
+disks are in it too: whoever also gets a disk, or a copy of one, can read it. An administrator's key is enough to make a backup, and
+does not open one.
+
 ## Recovery code
 
 `torngatd init` shows it once. It opens the backups, and only it does: the cluster cannot read the backups it made.
