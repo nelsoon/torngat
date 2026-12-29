@@ -179,40 +179,6 @@ async fn a_move_of_a_folder_is_asked_on_all_three_places() {
     e.store.shutdown().await.unwrap();
 }
 
-/// Decides as `who`, and makes `change` once `left` decisions were made before this one.
-#[derive(Debug)]
-struct ChangesAfter {
-    who: As,
-    left: AtomicUsize,
-    store: Store,
-    change: Vec<Operation>,
-}
-
-impl Evaluator for ChangesAfter {
-    fn who(&self, principal: &Principal) -> Who {
-        self.who.who(principal)
-    }
-
-    fn decide(
-        &self,
-        facts: &Facts,
-        who: &Who,
-        permission: Permission,
-        scope: torngat_iam::Scope<'_>,
-    ) -> Result<Outcome, Undecided> {
-        let decided = self.who.decide(facts, who, permission, scope);
-        // Past nothing it goes around, and is at nothing once.
-        if self.left.fetch_sub(1, Ordering::SeqCst) == 0 {
-            let change = Transaction::new(Vec::new(), self.change.clone());
-            tokio::task::block_in_place(|| {
-                let written = self.store.transact(change);
-                tokio::runtime::Handle::current().block_on(written).unwrap();
-            });
-        }
-        decided
-    }
-}
-
 /// Who may not read a project is not told in a refusal which folder it is in.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_refusal_names_no_folder_that_the_caller_may_not_see() {

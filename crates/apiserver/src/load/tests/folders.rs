@@ -135,6 +135,40 @@ impl Env {
     }
 }
 
+/// Decides as `who`, and makes `change` once `left` decisions were made before this one.
+#[derive(Debug)]
+struct ChangesAfter {
+    who: As,
+    left: AtomicUsize,
+    store: Store,
+    change: Vec<Operation>,
+}
+
+impl Evaluator for ChangesAfter {
+    fn who(&self, principal: &Principal) -> Who {
+        self.who.who(principal)
+    }
+
+    fn decide(
+        &self,
+        facts: &Facts,
+        who: &Who,
+        permission: Permission,
+        scope: torngat_iam::Scope<'_>,
+    ) -> Result<Outcome, Undecided> {
+        let decided = self.who.decide(facts, who, permission, scope);
+        // Past nothing it goes around, and is at nothing once.
+        if self.left.fetch_sub(1, Ordering::SeqCst) == 0 {
+            let change = Transaction::new(Vec::new(), self.change.clone());
+            tokio::task::block_in_place(|| {
+                let written = self.store.transact(change);
+                tokio::runtime::Handle::current().block_on(written).unwrap();
+            });
+        }
+        decided
+    }
+}
+
 /// Every read of a project answers as it does without a folder above it, to who has the role on a folder
 /// and to the administrator's key.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
