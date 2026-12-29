@@ -545,6 +545,13 @@ impl Held {
     }
 }
 
+impl Ledger {
+    /// What `of` holds, of its quota.
+    async fn used(&self, store: &Store, of: Of, how: QuotaAsk) -> Result<QuotaUse, StoreError> {
+        self.quota(store, of, how).await.map(|quota| quota.used)
+    }
+}
+
 /// `ledger` asked about `of` by a task of its own.
 fn asking(
     ledger: &Arc<Ledger>,
@@ -748,6 +755,42 @@ async fn who_asks_second_waits_for_the_same_build() {
     store.shutdown().await.unwrap();
 }
 
+/// The customers' questions wait for no count, and one more than their number at once is refused at once.
+/// That keeps no write from its place, and no operator from an answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_customers_questions_are_few_and_wait_for_no_count() {
+    let dir = TempDir::new().unwrap();
+    let store = open(dir.path()).await;
+    let held = Held::new("acme");
+    let ledger = held.ledger(Limits::default());
+    for _ in 0..2 * CUSTOMERS {
+        let now = ledger.customers_quota(&store, org("acme")).await;
+        assert!(matches!(now, Err(StoreError::Unavailable)), "{now:?}");
+    }
+    held.reached().await;
+    let other = async || loop {
+        if let Ok(quota) = ledger.customers_quota(&store, org("other")).await {
+            return quota.used;
+        }
+    };
+    assert_eq!(other().await, QuotaUse::default());
+
+    let many = u32::try_from(CUSTOMERS).unwrap();
+    let all = ledger.customers.try_acquire_many(many).unwrap();
+    let more = ledger.customers_quota(&store, org("other")).await;
+    assert!(matches!(more, Err(StoreError::Unavailable)), "{more:?}");
+    let used = ledger.used(&store, org("other"), Wait).await;
+    assert_eq!(used.unwrap(), QuotaUse::default());
+    let at = key("network/orgs/other/projects/web/networks/a");
+    let adds = Adds::of([(&at, network().as_slice(), None)]);
+    let place = ledger.admit(&store, adds.unwrap().unwrap()).await;
+    assert!(place.is_ok(), "{place:?}");
+    drop(all);
+    assert_eq!(other().await, QuotaUse::default());
+    held.go();
+    store.shutdown().await.unwrap();
+}
+
 /// While an organization is counted again, others who ask are answered from what was counted, with what
 /// changes meanwhile; who asked for the recount waits for it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -799,7 +842,7 @@ fn a_task(store: &Store) -> (Task, watch::Receiver<Goes>) {
 
 fn networks(task: &mut Task, of: &str) -> u64 {
     match task.found(org(of), false) {
-        Found::Use(used) => used.networks,
+        Found::Quota(quota) => quota.used.networks,
         Found::Building(_) => panic!("{of} is not counted"),
     }
 }
@@ -907,7 +950,7 @@ async fn a_watch_that_was_cut_drops_everything() {
     assert!(matches!(found, Found::Building(_)));
     task.built(n("other"), 2, Ok(Organization::default()));
     let found = task.found(org("other"), false);
-    assert!(matches!(found, Found::Use(_)));
+    assert!(matches!(found, Found::Quota(_)));
     assert!(task.changed(Err(StoreError::Closed)).is_break());
     store.shutdown().await.unwrap();
 }
@@ -1156,12 +1199,13 @@ fn only_the_watch_and_a_build_change_an_entry() {
         [
             "mod ledger;",
             "use crate::ledger::Adds;",
-            "pub use ledger::{QuotaAsk, QuotaUse};",
+            "pub use ledger::{Quota, QuotaAsk, QuotaUse};",
             "ledger: Arc<ledger::Ledger>,",
             "ledger: Arc::default(),",
             "Scope::Organization { org } => ledger::Of { org, project: None },",
             "Scope::Project { org, project } => ledger::Of {",
-            "Ok(h.ledger.used(&h.store, of, ask).await?)",
+            "h.ledger.customers_quota(&h.store, of).await?",
+            "_ => h.ledger.quota(&h.store, of, ask).await?,",
             "let refused = match h.ledger.admit(&h.store, adds).await {",
         ]
     );

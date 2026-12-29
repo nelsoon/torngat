@@ -8,14 +8,17 @@
 //! message erases; a volume's key likewise into a `torngat_keys::Secret`, and a provider's client
 //! secret into a `torngat_keys::Text`.
 
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
 use time::OffsetDateTime;
 use torngat_api::node::SchedulerStatus;
+use torngat_api::quota::{QuotaLimit, QuotaLimits, QuotaName};
 use torngat_api::{Name, Scope};
 use torngat_keys::Text;
 use torngat_pki::{RenewalTokenRecord, ServerRole};
+use torngat_proto::seam::v1::quota_limit::Limit;
 use torngat_proto::seam::{MAX_BACKUP_CHUNK, v1};
 use torngat_store::Condition;
 use uuid::Uuid;
@@ -24,7 +27,7 @@ use zeroize::{Zeroize, Zeroizing};
 use super::{Wire, WireError, refused, required, unknown};
 use crate::{
     BootQuote, Certificate, Challenge, FileKeyJoin, FirstCertificates, OpError, Proof, ProviderAt,
-    QuotaAsk, QuotaUse, SealedBackup, Secret, TpmAnswer, TpmJoin, VolumeKeyAnswer,
+    Quota, QuotaAsk, QuotaUse, SealedBackup, Secret, TpmAnswer, TpmJoin, VolumeKeyAnswer,
 };
 
 impl Wire for Name {
@@ -496,7 +499,7 @@ answer!(Certificate => CertificateAnswer, certificate_answer, Certificate);
 answer!(FirstCertificates => FirstCertificatesAnswer, first_certificates_answer, Certificates);
 answer!(Challenge => ChallengeAnswer, challenge_answer, Challenge);
 answer!(Option<SchedulerStatus> => SchedulerStateAnswer, scheduler_state_answer, State);
-answer!(QuotaUse => QuotaUseAnswer, quota_use_answer, Use);
+answer!(Quota => QuotaUseAnswer, quota_use_answer, Use);
 
 /// Whose use is asked, and how.
 impl Wire for (Scope, QuotaAsk) {
@@ -512,7 +515,7 @@ impl Wire for (Scope, QuotaAsk) {
     }
 }
 
-impl Wire for QuotaUse {
+impl Wire for Quota {
     type Message = v1::QuotaUse;
     fn to_wire(self) -> v1::QuotaUse {
         let QuotaUse {
@@ -525,7 +528,7 @@ impl Wire for QuotaUse {
             networks,
             projects,
             unreadable,
-        } = self;
+        } = self.used;
         v1::QuotaUse {
             instances,
             vcpus,
@@ -536,10 +539,12 @@ impl Wire for QuotaUse {
             networks,
             projects,
             unreadable,
+            limits: self.limits.to_wire(),
+            in_force: self.in_force.to_wire(),
         }
     }
     fn from_wire(m: v1::QuotaUse) -> Result<Self, WireError> {
-        Ok(QuotaUse {
+        let used = QuotaUse {
             instances: m.instances,
             vcpus: m.vcpus,
             memory_mib: m.memory_mib,
@@ -549,7 +554,46 @@ impl Wire for QuotaUse {
             networks: m.networks,
             projects: m.projects,
             unreadable: m.unreadable,
+        };
+        Ok(Quota {
+            used,
+            limits: Wire::from_wire(m.limits)?,
+            in_force: Wire::from_wire(m.in_force)?,
         })
+    }
+}
+
+/// Those that there are, each once.
+impl Wire for QuotaLimits {
+    type Message = Vec<v1::QuotaLimit>;
+    fn to_wire(self) -> Vec<v1::QuotaLimit> {
+        let one = |name: QuotaName| {
+            let limit = match self.get(name)? {
+                QuotaLimit::At(most) => Limit::At(most),
+                QuotaLimit::Unlimited(_) => Limit::Unlimited(v1::Unit {}),
+            };
+            Some(v1::QuotaLimit {
+                name: name.as_str().into(),
+                limit: Some(limit),
+            })
+        };
+        QuotaName::ALL.into_iter().filter_map(one).collect()
+    }
+    fn from_wire(m: Vec<v1::QuotaLimit>) -> Result<Self, WireError> {
+        let mut limits = BTreeMap::new();
+        for v1::QuotaLimit { name, limit } in m {
+            let name = QuotaName::ALL.into_iter().find(|n| n.as_str() == name);
+            let name = name.ok_or_else(|| refused("a limit of a name that is none"))?;
+            let limit = match limit {
+                Some(Limit::At(most)) => QuotaLimit::At(most),
+                Some(Limit::Unlimited(_)) => QuotaLimit::UNLIMITED,
+                None => return Err(refused("a limit that says nothing")),
+            };
+            if limits.insert(name, limit).is_some() {
+                return Err(refused("two limits of one name"));
+            }
+        }
+        Ok(QuotaLimits::new(|name| limits.get(&name).copied()))
     }
 }
 

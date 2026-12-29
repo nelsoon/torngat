@@ -225,6 +225,71 @@ async fn the_operator_sets_limits_and_defaults() {
     store.shutdown().await.unwrap();
 }
 
+/// The organization's own people read its limits, which are its own and what it holds; those of a project
+/// what the project holds, and the limits as the organization's: nothing of what the other projects hold.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_customer_reads_its_quota_and_a_project_only_what_it_holds() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, app) = acme(dir.path()).await;
+    testing::write_project(&store, "acme", "shop").await;
+    let made = network(&app, "one").await;
+    assert!(made.0 < 300, "{made:?}");
+    const QUOTA: &str = "/v1/orgs/acme/quota";
+    let held = |networks: u64| {
+        json!({"instances": 0, "vcpus": 0, "memory_mib": 0, "volumes": 0, "storage_gib": 0,
+            "images": 0, "networks": networks, "unreadable": 0})
+    };
+    let mut usage = held(1);
+    usage["projects"] = json!(2);
+    let mut quota =
+        json!({"organization": "acme", "limits": {}, "in_force": shipped(), "usage": usage});
+    assert_eq!(get(&app, QUOTA).await, (200, quota.clone()));
+    let of_project = |project: &str, networks: u64, limits: &Value| {
+        json!({"organization": "acme", "project": project, "usage": held(networks),
+            "organization_limits": limits})
+    };
+    let both = async |limits: &Value| {
+        for (project, networks) in [("web", 1), ("shop", 0)] {
+            let uri = format!("/v1/orgs/acme/projects/{project}/quota");
+            let want = of_project(project, networks, limits);
+            assert_eq!(get(&app, &uri).await, (200, want));
+        }
+    };
+    both(&shipped()).await;
+
+    let own = json!({"networks": 0, "vcpus": "unlimited"});
+    assert_eq!(set(&app, ACME, own.clone()).await.0, 200);
+    quota["limits"] = own.clone();
+    for name in ["networks", "vcpus"] {
+        quota["in_force"][name] = own[name].clone();
+    }
+    quota["over"] = json!(["networks"]);
+    assert_eq!(get(&app, QUOTA).await, (200, quota.clone()));
+    both(&quota["in_force"]).await;
+
+    // Limits that cannot be read are left out, not taken for none.
+    let key = Key::new("quotas", ["orgs", "acme"]).unwrap();
+    let damage = store.put(key, b"{".to_vec(), Precondition::None);
+    damage.await.unwrap();
+    let (status, unknown) = get(&app, QUOTA).await;
+    assert_eq!(
+        (status, &unknown["in_force"]),
+        (200, &json!({})),
+        "{unknown}"
+    );
+    both(&json!({})).await;
+
+    for (uri, want) in [
+        ("/v1/orgs/nobody/quota", 404),
+        ("/v1/orgs/acme/projects/nothing/quota", 404),
+        ("/v1/orgs/No/quota", 400),
+    ] {
+        let (status, said) = get(&app, uri).await;
+        assert_eq!(status, want, "{uri}: {said}");
+    }
+    store.shutdown().await.unwrap();
+}
+
 /// The platform's own organization has no limit, and is given none.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_platform_s_organization_has_no_limits() {

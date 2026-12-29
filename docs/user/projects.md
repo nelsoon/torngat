@@ -211,6 +211,24 @@ And saving a limit with:
 An organization can have only so many instances, vCPUs, memory, volumes, storage, images, networks and projects, in all its
 projects together. The platform's operator sets how many.
 
+```sh
+torngat org quota acme
+torngat project quota acme/web
+```
+
+- The first shows the limits (`in_force`), what the organization holds (`usage`) and what it holds more of than it may (`over`). The
+  limits that the operator set for your organization alone are in `limits`; the others are the platform's defaults.
+- The second shows what one project holds, and the same limits as `organization_limits`: **all projects of the organization share
+  them**, so what is left for this one can be less than the difference.
+- In the API: `GET /v1/orgs/acme/quota` and `GET /v1/orgs/acme/projects/web/quota`. The roles `viewer`, `editor`, `admin` and
+  `auditor` on the organization may read both, and on a project the second. A custom role needs `tenancy.organizations.getQuota`
+  or `tenancy.projects.getQuota`.
+- A limit that is not there cannot be read now, and nothing more of it can be made: tell the operator. `unreadable` in `usage`
+  counts the things that the platform cannot read, whose size is not in the sums.
+- `503`: the platform still counts, or cannot answer now. Ask again.
+
+What happens at a limit:
+
 - A request that would pass a limit answers `403 RESOURCE_EXHAUSTED`, and nothing is made or changed. `error.details` has one entry
   for each limit, with the reason `QUOTA_EXCEEDED` and in `metadata` its name (`quota`), the `limit` and what was `asked` for.
 - Delete something, or ask the operator for more. A deleted thing counts until it is gone for good.

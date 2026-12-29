@@ -5819,6 +5819,40 @@
         "description": "What an operation does to its target. Known values: `create`, `delete`, `start`, `stop`. A later release may add others.",
         "type": "string"
       },
+      "OrganizationQuotaView": {
+        "description": "What an organization's own people see of its quota.",
+        "properties": {
+          "in_force": {
+            "$ref": "#/components/schemas/QuotaLimits",
+            "description": "The limit of each now, its own or the default. One that is left out cannot be read: nothing more of it can be made until the operator sets it again."
+          },
+          "limits": {
+            "$ref": "#/components/schemas/QuotaLimits",
+            "description": "The limits that the platform's operator set for this organization. What is left out follows the platform's defaults."
+          },
+          "organization": {
+            "$ref": "#/components/schemas/Name"
+          },
+          "over": {
+            "description": "What it holds more of than it may, as after a limit was lowered. Nothing of it is deleted or stopped, and nothing more of it can be made.",
+            "items": {
+              "$ref": "#/components/schemas/QuotaName"
+            },
+            "type": "array"
+          },
+          "usage": {
+            "$ref": "#/components/schemas/QuotaUsage",
+            "description": "Of all its projects together."
+          }
+        },
+        "required": [
+          "organization",
+          "limits",
+          "in_force",
+          "usage"
+        ],
+        "type": "object"
+      },
       "OrganizationSpec": {
         "properties": {
           "cli_session_seconds": {
@@ -6367,6 +6401,100 @@
           }
         ]
       },
+      "ProjectQuotaUsage": {
+        "description": "What a project holds, by the names and the rules of `QuotaUsage`.",
+        "properties": {
+          "images": {
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "instances": {
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "memory_mib": {
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "networks": {
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "storage_gib": {
+            "description": "Of every volume: boot disks and the volumes of images are in it.",
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "unreadable": {
+            "description": "How many of all these the server cannot read. Each counts as one above, and its size is in no sum.",
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "vcpus": {
+            "description": "As `memory_mib`: not of a stopped instance that has given its node's memory back or is on no node, unless its start is asked.",
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "volumes": {
+            "description": "The volumes that a customer made, and the boot disks with `keep`.",
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "instances",
+          "vcpus",
+          "memory_mib",
+          "volumes",
+          "storage_gib",
+          "images",
+          "networks",
+          "unreadable"
+        ],
+        "type": "object"
+      },
+      "ProjectQuotaView": {
+        "description": "What the people of a project see of the quota.",
+        "properties": {
+          "organization": {
+            "$ref": "#/components/schemas/Name"
+          },
+          "organization_limits": {
+            "$ref": "#/components/schemas/QuotaLimits",
+            "description": "The limits of the whole organization, which all its projects share. This is not room that the project has: the other projects may hold a part of it, which is not said here. One that is left out cannot be read."
+          },
+          "project": {
+            "$ref": "#/components/schemas/Name"
+          },
+          "usage": {
+            "$ref": "#/components/schemas/ProjectQuotaUsage",
+            "description": "Of this project alone."
+          }
+        },
+        "required": [
+          "organization",
+          "project",
+          "usage",
+          "organization_limits"
+        ],
+        "type": "object"
+      },
       "ProjectSpec": {
         "properties": {
           "description": {
@@ -6506,6 +6634,185 @@
         },
         "required": [
           "items"
+        ],
+        "type": "object"
+      },
+      "QuotaLimit": {
+        "anyOf": [
+          {
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          },
+          {
+            "$ref": "#/components/schemas/Unlimited"
+          }
+        ],
+        "description": "The most there may be: a number, or the word `unlimited`."
+      },
+      "QuotaLimits": {
+        "description": "A limit for each name; one that is left out follows the default.",
+        "properties": {
+          "images": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/QuotaLimit"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "instances": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/QuotaLimit"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "memory_mib": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/QuotaLimit"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "networks": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/QuotaLimit"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "projects": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/QuotaLimit"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "storage_gib": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/QuotaLimit"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "vcpus": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/QuotaLimit"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "volumes": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/QuotaLimit"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "QuotaName": {
+        "description": "What a quota limits, by the names of `QuotaLimits` and `QuotaUsage`. Known values: `instances`, `vcpus`, `memory_mib`, `volumes`, `storage_gib`, `images`, `networks`, `projects`. A later release may add others.",
+        "type": "string"
+      },
+      "QuotaUsage": {
+        "description": "Counted from the records, by those that are there: what is being created or deleted counts too.",
+        "properties": {
+          "images": {
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "instances": {
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "memory_mib": {
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "networks": {
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "projects": {
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "storage_gib": {
+            "description": "Of every volume: boot disks, also those that are not made yet, and the volumes of images are in it.",
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "unreadable": {
+            "description": "How many of all these the server cannot read. Each counts as one above, but what it holds is not known and is in no sum: `vcpus`, `memory_mib` and `storage_gib` may be more than they say.",
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "vcpus": {
+            "description": "As `memory_mib`: not of a stopped instance that has given its node's memory back or is on no node, unless its start is asked.",
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "volumes": {
+            "description": "The volumes that a customer made, and the boot disks with `keep`, from the moment that the instance has it. Another boot disk and the volumes of an image are not among them: their size is in `storage_gib` alone.",
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "instances",
+          "vcpus",
+          "memory_mib",
+          "volumes",
+          "storage_gib",
+          "images",
+          "networks",
+          "projects",
+          "unreadable"
         ],
         "type": "object"
       },
@@ -7544,6 +7851,10 @@
           "reference"
         ],
         "type": "object"
+      },
+      "Unlimited": {
+        "description": "The word. Known values: `unlimited`. A later release may add others.",
+        "type": "string"
       },
       "Upload": {
         "description": "What has arrived of an image that is uploaded.",
@@ -18213,6 +18524,107 @@
         "x-torngat-scope": "project"
       }
     },
+    "/v1/orgs/{org}/projects/{project}/quota": {
+      "get": {
+        "operationId": "tenancy.projects.getQuota",
+        "parameters": [
+          {
+            "description": "The organization's name.",
+            "in": "path",
+            "name": "org",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Name"
+            }
+          },
+          {
+            "description": "The project's name.",
+            "in": "path",
+            "name": "project",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Name"
+            }
+          },
+          {
+            "description": "`leader`: a read is answered from the newest state, never from a copy that may be some seconds old.",
+            "in": "query",
+            "name": "consistency",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/Consistency"
+            }
+          },
+          {
+            "description": "A state at least as new as this one is read: an etag that the server gave, without its quotes.",
+            "in": "query",
+            "name": "min_revision",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectQuotaView"
+                }
+              }
+            },
+            "description": "The answer."
+          },
+          "307": {
+            "$ref": "#/components/responses/Error307"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "405": {
+            "$ref": "#/components/responses/Error405"
+          },
+          "408": {
+            "$ref": "#/components/responses/Error408"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "431": {
+            "$ref": "#/components/responses/Error431"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        },
+        "security": [
+          {
+            "adminKey": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "x-torngat-permission": "tenancy.projects.getQuota",
+        "x-torngat-scope": "project"
+      }
+    },
     "/v1/orgs/{org}/projects/{project}/roleBindings": {
       "get": {
         "operationId": "iam.projectRoleBindings.list",
@@ -19646,9 +20058,9 @@
         "x-torngat-scope": "project"
       }
     },
-    "/v1/orgs/{org}/projects/{project}:move": {
-      "post": {
-        "operationId": "tenancy.projects.move",
+    "/v1/orgs/{org}/quota": {
+      "get": {
+        "operationId": "tenancy.organizations.getQuota",
         "parameters": [
           {
             "description": "The organization's name.",
@@ -19660,31 +20072,30 @@
             }
           },
           {
-            "description": "The project's name.",
-            "in": "path",
-            "name": "project",
-            "required": true,
+            "description": "`leader`: a read is answered from the newest state, never from a copy that may be some seconds old.",
+            "in": "query",
+            "name": "consistency",
+            "required": false,
             "schema": {
-              "$ref": "#/components/schemas/Name"
+              "$ref": "#/components/schemas/Consistency"
+            }
+          },
+          {
+            "description": "A state at least as new as this one is read: an etag that the server gave, without its quotes.",
+            "in": "query",
+            "name": "min_revision",
+            "required": false,
+            "schema": {
+              "type": "string"
             }
           }
         ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/MoveRequest"
-              }
-            }
-          },
-          "required": true
-        },
         "responses": {
           "200": {
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ProjectView"
+                  "$ref": "#/components/schemas/OrganizationQuotaView"
                 }
               }
             },
@@ -19735,8 +20146,8 @@
             "session": []
           }
         ],
-        "x-torngat-permission": "tenancy.projects.move",
-        "x-torngat-scope": "project"
+        "x-torngat-permission": "tenancy.organizations.getQuota",
+        "x-torngat-scope": "organization"
       }
     },
     "/v1/orgs/{org}/roleBindings": {

@@ -23,3 +23,4 @@
 19 3016d48aaed9bd242b2003cc5c6cfc43f38ae829d1136c43db983fb6f7ed932c number raised: Provider.SealSecret and Provider.OpenSecret, the client secret of an organization's identity provider, sealed by the controller program and given for one request (#558)
 20 4a84bfb1f831d04281a7c640e7b102bc4246bcb58d01f201e4ee9e7bb82c4c71 number raised: Quota.Use, what an organization or a project holds, as a quota counts it (#145)
 21 7f45382b3b6d379889b497ddbe59f847728ed681455232a3741038049ca53f23 number raised: the answers of the quota's check to a write of the customers' API (#145)
+22 96919b3a11a2de7eb4362cae400a6bccb1debde8698792086ad1baa38badf2ea number raised: the limits in the answer of Quota.Use, which the customers' API asks too (#145)

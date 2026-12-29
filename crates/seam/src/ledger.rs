@@ -1,5 +1,5 @@
 //! The ledger of the quotas (#145): what each organization and each project holds, summed in the
-//! controller program's memory from the stored records. It counts; nothing is refused by it yet.
+//! controller program's memory from the stored records.
 //!
 //! **An entry changes by the watch alone**, in one task ([`Task`]), which reads all the time what this
 //! replica applies, whoever leads. So an organization that was built stays right across a change of
@@ -35,6 +35,7 @@ use std::time::Duration;
 use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use tokio::time::Instant;
 use torngat_api::Name;
+use torngat_api::quota::QuotaLimits;
 use torngat_store::{Event, Key, LeadToken, Prefix, Store, StoreError, Watch};
 
 pub use count::QuotaUse;
@@ -60,6 +61,9 @@ const BUILD_WITHIN: Duration = Duration::from_secs(120);
 /// How long one question waits, less than its call's time ([`crate::bounds::CALL_WITHIN`]). A build goes
 /// on without it.
 const ANSWER_WITHIN: Duration = Duration::from_secs(15);
+
+/// The most questions of the customers' API at once.
+const CUSTOMERS: usize = 8;
 
 /// The questions queued for the task.
 const ASKED: usize = 256;
@@ -114,6 +118,8 @@ impl Default for Limits {
 /// The ledger of one store, shared by the handles on it. It begins to watch when it is first asked.
 pub(crate) struct Ledger {
     task: Mutex<Option<mpsc::Sender<Ask>>>,
+    /// Held by each question of the customers' API.
+    customers: Semaphore,
     limits: Limits,
 }
 
@@ -128,6 +134,16 @@ impl Default for Ledger {
 pub(crate) struct Of {
     pub(crate) org: Name,
     pub(crate) project: Option<Name>,
+}
+
+/// What an organization or a project holds, and the limits of the organization, all as of one moment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Quota {
+    pub used: QuotaUse,
+    /// Those of its own. Empty when they cannot be read.
+    pub limits: QuotaLimits,
+    /// What each is held to; one that is left out cannot be read.
+    pub in_force: QuotaLimits,
 }
 
 /// How [`crate::Seam::quota_use`] asks.
@@ -170,7 +186,7 @@ enum Ask {
 }
 
 enum Found {
-    Use(QuotaUse),
+    Quota(Box<Quota>),
     /// Closed while it is [`Goes::On`]: the build was given up. Ask again.
     Building(watch::Receiver<Goes>),
 }
@@ -187,24 +203,33 @@ impl Ledger {
     fn with(limits: Limits) -> Self {
         Self {
             task: Mutex::default(),
+            customers: Semaphore::new(CUSTOMERS),
             limits,
         }
     }
 
-    /// What `of` holds, as of now or later.
-    pub(crate) async fn used(
+    /// The quota of `of`, as of now or later.
+    pub(crate) async fn quota(
         &self,
         store: &Store,
         of: Of,
         how: QuotaAsk,
-    ) -> Result<QuotaUse, StoreError> {
+    ) -> Result<Quota, StoreError> {
         let answer = self.ask(store, of, how);
         tokio::time::timeout(self.limits.answer_within, answer)
             .await
             .unwrap_or(Err(StoreError::Unavailable))
     }
 
-    async fn ask(&self, store: &Store, of: Of, how: QuotaAsk) -> Result<QuotaUse, StoreError> {
+    /// The same for the customers' API, which waits for no count and has [`CUSTOMERS`] questions at once:
+    /// a program taken over keeps no write waiting behind its questions.
+    pub(crate) async fn customers_quota(&self, store: &Store, of: Of) -> Result<Quota, StoreError> {
+        let one = self.customers.try_acquire();
+        let _one = one.map_err(|_| StoreError::Unavailable)?;
+        self.quota(store, of, QuotaAsk::AtOnce).await
+    }
+
+    async fn ask(&self, store: &Store, of: Of, how: QuotaAsk) -> Result<Quota, StoreError> {
         let mut recount = how == QuotaAsk::Recount;
         loop {
             store.confirm_leader().await?;
@@ -217,7 +242,7 @@ impl Ledger {
             let sent = self.task(store)?.send(ask).await;
             sent.map_err(|_| StoreError::Unavailable)?;
             let mut build = match answered.await.map_err(|_| StoreError::Unavailable)? {
-                Found::Use(used) => return Ok(used),
+                Found::Quota(quota) => return Ok(*quota),
                 Found::Building(_) if how == QuotaAsk::AtOnce => {
                     return Err(StoreError::Unavailable);
                 }
@@ -313,6 +338,16 @@ impl Organization {
             self.projects.remove(&project);
         }
         Some(())
+    }
+
+    /// The quota of `of`, whose organization this is.
+    fn quota(&self, of: &Of) -> Quota {
+        let own = self.limits_at(quotas::org_key(&of.org)).flatten();
+        Quota {
+            used: self.used(of.project.as_ref()),
+            limits: own.copied().unwrap_or_default(),
+            in_force: QuotaLimits::new(|name| self.limit(&of.org, name)),
+        }
     }
 
     fn used(&self, project: Option<&Name>) -> QuotaUse {
@@ -505,7 +540,7 @@ impl Task {
     fn found(&mut self, of: Of, recount: bool) -> Found {
         let known = self.organizations.get(&of.org);
         match known.and_then(|k| k.built.as_ref()) {
-            Some(built) if !recount => return Found::Use(built.used(of.project.as_ref())),
+            Some(built) if !recount => return Found::Quota(Box::new(built.quota(&of))),
             _ => {}
         }
         Found::Building(self.build_for(&of.org))

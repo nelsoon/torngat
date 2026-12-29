@@ -3,13 +3,15 @@
 
 use serde_json::json;
 use tempfile::TempDir;
+use torngat_api::Scope;
+use torngat_api::quota::{QuotaLimit, QuotaLimits, QuotaName};
 use torngat_store::{Condition, Operation, Precondition, StoreError, Transaction};
 use uuid::Uuid;
 
 use super::api_callers::forms;
 use super::customers_write::{Kind, issued, kinds};
 use super::{code_of, key, n, open};
-use crate::{Caller, QuotaAsk, Seam};
+use crate::{Caller, OpError, QuotaAsk, Seam};
 
 /// The limits of `acme`.
 fn at_most(networks: u64) -> Vec<u8> {
@@ -113,12 +115,77 @@ async fn a_customer_s_create_is_checked_and_the_platform_s_is_not() {
         let used = |of: &Seam| {
             let of = of.clone();
             let acme = torngat_api::Scope::Organization { org: n("acme") };
-            async move { of.quota_use(&acme, QuotaAsk::Wait).await.unwrap().networks }
+            async move {
+                let quota = of.quota_use(&acme, QuotaAsk::Wait).await.unwrap();
+                quota.used.networks
+            }
         };
         assert_eq!(used(&operators).await, held);
         let name = format!("d-{form}");
         let more = network.make(seam, &name, issued(seam).await).await;
         assert!(is_over(&more), "{form}");
+    }
+    drop(over);
+    store.shutdown().await.unwrap();
+}
+
+/// The customers' caller reads the quota of an organization and of a project of it, with the limits of the
+/// organization as they are enforced, in both forms; it may not wait for a count, nor ask a new one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_customers_caller_reads_the_quota_and_waits_for_nothing() {
+    let dir = TempDir::new().unwrap();
+    let store = open(dir.path()).await;
+    let (here, over) = forms(&store, Caller::Tenant, &Default::default()).await;
+    let acme = Scope::Organization { org: n("acme") };
+    let web = Scope::Project {
+        org: n("acme"),
+        project: n("web"),
+    };
+    let [_, _, _, network]: [Kind; 4] = kinds();
+    let made = network.make(&here, "a", issued(&here).await).await;
+    made.unwrap();
+    let shipped = |name| Some(crate::quotas::shipped(name));
+    let own = key("quotas/orgs/acme");
+    let set = |value| store.put(own.clone(), value, Precondition::None);
+    for seam in [&here, &over.seam] {
+        for ask in [QuotaAsk::Wait, QuotaAsk::Recount] {
+            let refused = seam.quota_use(&acme, ask).await;
+            let is_refused = matches!(&refused, Err(OpError::Store(StoreError::Refused(why)))
+                if why.contains(" may not "));
+            assert!(is_refused, "{refused:?}");
+        }
+        let quota = async |of: &Scope| loop {
+            match seam.quota_use(of, QuotaAsk::AtOnce).await {
+                Ok(quota) => return quota,
+                Err(OpError::Store(StoreError::Unavailable)) => tokio::task::yield_now().await,
+                Err(e) => panic!("{e:?}"),
+            }
+        };
+        store.delete(own.clone(), Precondition::None).await.unwrap();
+        let none = quota(&acme).await;
+        assert_eq!(none.used.networks, 1);
+        assert_eq!(none.limits, QuotaLimits::default());
+        assert_eq!(none.in_force, QuotaLimits::new(shipped));
+
+        set(at_most(7)).await.unwrap();
+        let networks = |name| (name == QuotaName::Networks).then_some(QuotaLimit::At(7));
+        let limited = quota(&acme).await;
+        assert_eq!(limited.limits, QuotaLimits::new(networks));
+        let both = QuotaLimits::new(|name| networks(name).or_else(|| shipped(name)));
+        assert_eq!(limited.in_force, both);
+        let of_project = quota(&web).await;
+        assert_eq!(of_project.used.networks, 1);
+        assert_eq!(of_project.used.projects, 0);
+        assert_eq!(of_project.in_force, both);
+
+        // Not told as "no limit".
+        set(b"damaged".to_vec()).await.unwrap();
+        let unknown = quota(&acme).await;
+        assert_eq!(unknown.limits, QuotaLimits::default());
+        assert_eq!(unknown.in_force, QuotaLimits::default());
+        let system = Scope::Organization { org: n("system") };
+        let unlimited = QuotaLimits::new(|_| Some(QuotaLimit::UNLIMITED));
+        assert_eq!(quota(&system).await.in_force, unlimited);
     }
     drop(over);
     store.shutdown().await.unwrap();
