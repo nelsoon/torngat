@@ -2694,6 +2694,14 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
         folder(TenancyFoldersDelete),
         tenancy::folders::delete_folder,
     )
+    .add_methods(
+        Post,
+        FOLDER,
+        Writes,
+        folder(TenancyFoldersMove).with_methods(&[(tenancy::moves::MOVE, TenancyFoldersMove)]),
+        custom(tenancy::moves::MOVE, tenancy::moves::move_folder),
+        vec![],
+    )
     .add(
         Get,
         PROJECTS,
@@ -2728,6 +2736,14 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
         Writes,
         project(TenancyProjectsDelete),
         tenancy::delete::delete_project,
+    )
+    .add_methods(
+        Post,
+        PROJECT,
+        Writes,
+        project(TenancyProjectsMove).with_methods(&[(tenancy::moves::MOVE, TenancyProjectsMove)]),
+        custom(tenancy::moves::MOVE, tenancy::moves::move_project),
+        vec![],
     )
     .add(
         Get,
@@ -3822,6 +3838,8 @@ mod tests {
                 "NewReferenceRequest",
                 "AllowedOutside",
             ),
+            (":move", "move_folder", "MoveRequest", "FolderStatusView>"),
+            (":move", "move_project", "MoveRequest", "ProjectStatusView>"),
         ];
         assert_eq!(found, want);
     }
@@ -4322,11 +4340,15 @@ POST /v1/orgs/{org}/folders tenancy.folders.create
 GET /v1/orgs/{org}/folders/{folder} tenancy.folders.get
 PATCH /v1/orgs/{org}/folders/{folder} tenancy.folders.update
 DELETE /v1/orgs/{org}/folders/{folder} tenancy.folders.delete
+POST /v1/orgs/{org}/folders/{folder} tenancy.folders.move
+POST /v1/orgs/{org}/folders/{folder}:move tenancy.folders.move
 GET /v1/orgs/{org}/projects tenancy.projects.list
 POST /v1/orgs/{org}/projects tenancy.projects.create
 GET /v1/orgs/{org}/projects/{project} tenancy.projects.get
 PATCH /v1/orgs/{org}/projects/{project} tenancy.projects.update
 DELETE /v1/orgs/{org}/projects/{project} tenancy.projects.delete
+POST /v1/orgs/{org}/projects/{project} tenancy.projects.move
+POST /v1/orgs/{org}/projects/{project}:move tenancy.projects.move
 GET /v1/version any-caller
 GET /v1/orgs/{org}/whoami signed-in
 POST /v1/orgs/{org}/sessions exchange
@@ -4694,11 +4716,15 @@ POST /v1/orgs/{org}/folders: editor, admin
 GET /v1/orgs/{org}/folders/{folder}: viewer, editor, admin, auditor
 PATCH /v1/orgs/{org}/folders/{folder}: editor, admin
 DELETE /v1/orgs/{org}/folders/{folder}: admin
+POST /v1/orgs/{org}/folders/{folder}: admin
+POST /v1/orgs/{org}/folders/{folder}:move: admin
 GET /v1/orgs/{org}/projects: viewer, editor, admin, auditor
 POST /v1/orgs/{org}/projects: editor, admin
 GET /v1/orgs/{org}/projects/{project}: viewer, editor, admin, auditor
 PATCH /v1/orgs/{org}/projects/{project}: admin
 DELETE /v1/orgs/{org}/projects/{project}: admin
+POST /v1/orgs/{org}/projects/{project}: admin
+POST /v1/orgs/{org}/projects/{project}:move: admin
 GET /v1/orgs/{org}/projects/{project}/instances: viewer, editor, admin
 POST /v1/orgs/{org}/projects/{project}/instances: editor, admin
 GET /v1/orgs/{org}/projects/{project}/instances/{instance}: viewer, editor, admin

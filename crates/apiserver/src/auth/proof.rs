@@ -615,6 +615,8 @@ impl Authorized {
                 proof.retain(|p| own.iter().all(|o| o.key() != p.key()));
                 let mut with = txn.clone();
                 with.conditions.extend(proof);
+                let (rests_on, writes) = (with.conditions.len(), with.operations.len());
+                tracing::trace!(rests_on, writes, "a write on its decision");
                 match self.gate.state.seam.transact(with).await {
                     Err(StoreError::ConditionFailed { failed })
                         if (failed.iter()).any(|f| *shared.get(f.position).unwrap_or(&true)) => {}

@@ -240,6 +240,7 @@ MemberList
 MemberState
 MemberStatus
 MembershipReport
+MoveRequest
 Name
 NetworkConstraints
 NetworkConstraintsInput

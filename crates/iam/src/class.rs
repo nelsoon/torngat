@@ -18,6 +18,8 @@ pub enum Class {
     /// Who removes a passkey of the emergency account can leave it only one that is lost.
     /// Who allows a service account into another organization lets it out, as an agreement lets people,
     /// and who has an account trust one of another organization lets that one be it.
+    /// Who moves a project or a folder into another one lets in everybody who has a role there, with more than
+    /// they may hold themselves.
     /// Who defines, attaches or removes a tag can lift a rule that reads it. That
     /// nobody gives more than they hold does not catch any of these.
     /// Who sets the quotas of organizations is not among them: that lets nobody in and gives them nothing.
@@ -39,6 +41,8 @@ impl Permission {
             | Self::PlatformBackupDownload
             | Self::PlatformNodesMakeController => Class::KeyOnly,
             Self::TenancyConstraintsUpdate
+            | Self::TenancyFoldersMove
+            | Self::TenancyProjectsMove
             | Self::IamIdentityProvidersCreate
             | Self::IamIdentityProvidersUpdate
             | Self::IamIdentityProvidersDelete
@@ -251,11 +255,13 @@ tenancy.folders.create: Open
 tenancy.folders.get: Open
 tenancy.folders.update: Open
 tenancy.folders.delete: Open
+tenancy.folders.move: PredefinedOnly
 tenancy.projects.list: Open
 tenancy.projects.create: Open
 tenancy.projects.get: Open
 tenancy.projects.update: Open
 tenancy.projects.delete: Open
+tenancy.projects.move: PredefinedOnly
 tenancy.constraints.get: Open
 tenancy.constraints.update: PredefinedOnly
 tenancy.freezes.list: Open

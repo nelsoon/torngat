@@ -5342,6 +5342,31 @@
           }
         ]
       },
+      "MoveRequest": {
+        "additionalProperties": false,
+        "description": "Body of `:move` on a folder and on a project: where it goes. It changes who may do what in it: the roles of the folders that it was in end, those of the folders that it comes into begin.",
+        "properties": {
+          "etag": {
+            "$ref": "#/components/schemas/Etag",
+            "description": "Its `metadata.etag` as it was read: the move is refused if it changed since."
+          },
+          "parent": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Name"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The folder that it goes into; `null`: directly under the organization. It is never left out."
+          }
+        },
+        "required": [
+          "parent"
+        ],
+        "type": "object"
+      },
       "Name": {
         "description": "Lowercase letters, digits and `-`: the first a letter, the last not `-`.",
         "pattern": "^[a-z]([a-z0-9-]{0,61}[a-z0-9])?$",
@@ -13095,6 +13120,99 @@
         "x-torngat-scope": "folder"
       }
     },
+    "/v1/orgs/{org}/folders/{folder}:move": {
+      "post": {
+        "operationId": "tenancy.folders.move",
+        "parameters": [
+          {
+            "description": "The organization's name.",
+            "in": "path",
+            "name": "org",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Name"
+            }
+          },
+          {
+            "description": "The folder's name.",
+            "in": "path",
+            "name": "folder",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Name"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MoveRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FolderView"
+                }
+              }
+            },
+            "description": "The answer."
+          },
+          "307": {
+            "$ref": "#/components/responses/Error307"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "405": {
+            "$ref": "#/components/responses/Error405"
+          },
+          "408": {
+            "$ref": "#/components/responses/Error408"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "431": {
+            "$ref": "#/components/responses/Error431"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        },
+        "security": [
+          {
+            "adminKey": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "x-torngat-permission": "tenancy.folders.move",
+        "x-torngat-scope": "folder"
+      }
+    },
     "/v1/orgs/{org}/freezes": {
       "get": {
         "operationId": "tenancy.freezes.list",
@@ -19525,6 +19643,99 @@
           }
         ],
         "x-torngat-permission": "storage.volumes.update",
+        "x-torngat-scope": "project"
+      }
+    },
+    "/v1/orgs/{org}/projects/{project}:move": {
+      "post": {
+        "operationId": "tenancy.projects.move",
+        "parameters": [
+          {
+            "description": "The organization's name.",
+            "in": "path",
+            "name": "org",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Name"
+            }
+          },
+          {
+            "description": "The project's name.",
+            "in": "path",
+            "name": "project",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Name"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MoveRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectView"
+                }
+              }
+            },
+            "description": "The answer."
+          },
+          "307": {
+            "$ref": "#/components/responses/Error307"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "405": {
+            "$ref": "#/components/responses/Error405"
+          },
+          "408": {
+            "$ref": "#/components/responses/Error408"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "431": {
+            "$ref": "#/components/responses/Error431"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        },
+        "security": [
+          {
+            "adminKey": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "x-torngat-permission": "tenancy.projects.move",
         "x-torngat-scope": "project"
       }
     },

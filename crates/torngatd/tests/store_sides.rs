@@ -830,6 +830,11 @@ const KEYLESS: &[(&str, &str, &str)] = &[
         "the entries of a folder's list, as `list` read them, and the records and state keys of their projects (`record_key`, `state_key`)",
     ),
     (
+        "crates/apiserver/src/tenancy/moves.rs",
+        "read",
+        "the record's key of the folder or project that is moved (`record_key`)",
+    ),
+    (
         "crates/controller/src/node_index.rs",
         "run",
         "the prefixes of the index's `Layout`, named in `Layout::new`",

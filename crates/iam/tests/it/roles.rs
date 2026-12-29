@@ -66,11 +66,13 @@ tenancy.folders.create: editor, admin
 tenancy.folders.get: viewer, editor, admin, auditor
 tenancy.folders.update: editor, admin
 tenancy.folders.delete: admin
+tenancy.folders.move: admin
 tenancy.projects.list: viewer, editor, admin, auditor
 tenancy.projects.create: editor, admin
 tenancy.projects.get: viewer, editor, admin, auditor
 tenancy.projects.update: admin
 tenancy.projects.delete: admin
+tenancy.projects.move: admin
 tenancy.constraints.get: viewer, editor, admin, auditor
 tenancy.constraints.update: admin
 tenancy.freezes.list: viewer, editor, admin, auditor

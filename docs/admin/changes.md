@@ -33,16 +33,18 @@ node; without them no update can be made.
 ## Folders
 
 - An organization can have folders, one in another, up to 256 and four deep: `torngat folder create`, `list`, `show`,
-  `update` and `delete`, and `/v1/orgs/{org}/folders` in the API ([how](../user/folders.md)). A folder cannot
-  be moved yet.
+  `update` and `delete`, and `/v1/orgs/{org}/folders` in the API ([how](../user/folders.md)).
+- A folder and a project can be moved within the organization, with `:move` in the API
+  ([what it changes](../user/folders.md#move-a-folder-or-a-project)). Who had a role only on a folder that it leaves loses the access
+  at once. `torngat` has no command for it yet.
 - A role can be given on a folder, and counts in all below it: `torngat access grant`, `list` and `revoke` with
   `--folder ORG/FOLDER`, and `roleBindings` and `policy` under `/v1/orgs/{org}/folders/{folder}` in the API. Nobody has one until
   it is given. An identity provider, a role of an organization's own or a tag that one names is not deleted.
 - A project can be created in a folder: `torngat project create --parent`, `?parent=` in the API. `torngat project list` has a new
-  column, PARENT, the second: change scripts that read its text by position. A project stays where it was created.
+  column, PARENT, the second: change scripts that read its text by position.
 - The permissions are new: `tenancy.folders.list` and `.get` in `viewer`, `editor`, `admin` and `auditor`, `.create` and
   `.update` in `editor` and `admin`, `.delete` in `admin`. A role of an organization's own has them only when somebody
-  adds them.
+  adds them. `tenancy.folders.move` and `tenancy.projects.move` are in `admin` too, and no role of an organization's own can have them.
 - An organization with a folder is not empty: it is not deleted, nor gets a first code of its emergency account, until its folders
   are deleted.
 

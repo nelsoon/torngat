@@ -6,8 +6,8 @@ one, up to four deep, and an organization has at most 256.
 ## What does not work yet
 
 - A role on a folder is all that can be put on one: no deny rule, no tag, no limit.
-- A folder cannot be moved: delete it while it is empty, and create it where it should be. Nor can a project be moved into a
-  folder or out of one: it stays where it was created.
+- The command-line client has no command yet to [move](#move-a-folder-or-a-project) a folder or a project, and nothing shows you
+  before a move who gains and who loses access by it.
 
 ## Use folders
 
@@ -17,6 +17,7 @@ one, up to four deep, and an organization has at most 256.
 | List | `GET /v1/orgs/{org}/folders` for all, `?parent={folder}` for those directly in one |
 | Read | `GET /v1/orgs/{org}/folders/{name}` |
 | Change | `PATCH /v1/orgs/{org}/folders/{name}` with what changes |
+| Move | `POST /v1/orgs/{org}/folders/{name}:move` with `{"parent": "{folder}"}` |
 | Delete | `DELETE /v1/orgs/{org}/folders/{name}?uid={uid}` |
 
 With the command-line client:
@@ -43,15 +44,15 @@ torngat project list --org acme --parent team
   address decides; if `spec.parent` is in the body too, it must be the same.
 - `status.ancestors`, in the answer when you read one folder, lists the folders above it, the nearest first. If it is
   missing, the platform could not read where the folders are: read the folder again, and tell the operator if it stays so.
-- `409 ABORTED` with "the folders of orgs/... kept changing" means that others made or deleted folders at the same moment: send
+- `409 ABORTED` with "the folders of orgs/... kept changing" means that others created, moved or deleted folders at the same moment: send
   it again.
 - `400 FAILED_PRECONDITION` with "4 folders deep" means that the folder you named as `parent` can have none in it: create the new
-  one higher up.
+  one higher up. In a move it says "with the folders in it, would be more than 4 folders deep there": move it higher up.
 
 ## Who may
 
 A role can be given on the organization, or on one folder. There it counts in that folder, in the folders below it and in
-all projects in them, those created later too: see [who may do what](access.md#give-list-and-take-back-a-role).
+all projects in them, those created or [moved](#move-a-folder-or-a-project) there later too: see [who may do what](access.md#give-list-and-take-back-a-role).
 
 ```sh
 torngat access grant editor group:corp/3f0c9a4e-6d1b-4c55-9f1e-2f6a1b7c8d90 --folder acme/team
@@ -62,16 +63,60 @@ torngat access list --folder acme/team --inherited
 |---|---|
 | `viewer`, `auditor` | list and read folders |
 | `editor` | also create and change them |
-| `admin` | also delete them |
+| `admin` | also move and delete them |
 
 A [role of your own](access.md) has what you add to it: `tenancy.folders.list`, `tenancy.folders.get`,
-`tenancy.folders.create`, `tenancy.folders.update`, `tenancy.folders.delete`.
+`tenancy.folders.create`, `tenancy.folders.update`, `tenancy.folders.delete`. A move is for `admin` only: the permissions
+`tenancy.folders.move` and `tenancy.projects.move` cannot be in a role of your own.
 
 - What is created directly under the organization needs a role on the organization. So does the list of all folders or projects:
   with a role on a folder alone, list what is in it, with `--parent`.
 - An `admin` of a folder gives and takes back roles on it and on all below it, not above it or beside it. That includes the roles that
   an administrator of the organization gave there. A role that nobody in the folder is to take back is given on the organization.
 - A role on a folder goes with the folder: one created later under the same name has none of its roles.
+
+## Move a folder or a project
+
+```
+POST /v1/orgs/acme/projects/web:move
+{"parent": "ops"}
+```
+
+`parent` is the folder that it goes into, or `null` to have it directly under the organization; it must be in the request. The same
+request on `/v1/orgs/acme/folders/team:move` moves a folder with all that is in it. The answer is the project or the folder where it
+is now.
+
+**A move changes who has access.** At once:
+
+- the roles on the folders it was in, and on those above them, no longer count in it. Who had access only by one of those has none, and
+  an open console of theirs closes after about a minute;
+- the roles on the folders it comes into, and on those above them, count in it.
+
+All else stays: roles on the project or the folder itself and on what is in it, deny rules, tags, limits, service accounts and their
+keys, and every name and address. Running instances are not touched.
+
+Before you move, compare who has access in both places:
+
+```sh
+torngat access list --project acme/web --inherited
+torngat access list --folder acme/ops --inherited
+```
+
+For a move to directly under the organization the second is `torngat access list --org acme`. The roles on the project itself stay.
+
+You need `admin` in three places: on what you move, on where it is and on where it goes. Where that is no folder, it is the
+organization. A `403` says which of them you lack it on.
+
+- If it is there already, nothing is changed, and the answer is as after a move.
+- `409 ABORTED` means that somebody changed or moved it at the same moment: read it, and send the move again if it is still what you want. To
+  move it only as you read it, send its `etag` too: `{"parent": "ops", "etag": "..."}`.
+- `400 FAILED_PRECONDITION` says that the folder would be in itself, that folders would be more than four deep, or that one of them is being
+  deleted.
+- A deny rule on what is moved, or on the organization, can stop a move: with the permissions `tenancy.projects.move` and
+  `tenancy.folders.move`. A move of a folder asks nothing of the projects in it, so a rule on one of them, or one with a condition on a
+  tag of theirs, does not stop it; the rule holds in the project after it as before.
+- A project that is [frozen](projects.md#when-the-operator-froze-it) is not moved, and nothing is while the organization is frozen. A folder with a
+  frozen project in it can be moved; the project stays frozen.
 
 ## Delete a folder
 

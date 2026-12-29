@@ -4,9 +4,8 @@ Your **organization** is yours on the platform; the operator makes it. A **proje
 volumes, images and networks are always in one project. Use projects to keep things apart, such as a website and its
 tests.
 
-## What does not work yet
-
-- **A project cannot be moved.** It stays in the [folder](folders.md) it was created in, or directly under the organization.
+A project is in a [folder](folders.md), or directly under the organization, and can be
+[moved](folders.md#move-a-folder-or-a-project). The name does not change by it, but who has access can.
 
 ## Name, display name, uid
 

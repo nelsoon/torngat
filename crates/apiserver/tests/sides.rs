@@ -14,6 +14,16 @@ use tower::ServiceExt;
 
 /// The answer to a request with an empty `spec`, by the administrator or by a caller without a key.
 async fn call(app: &Router, method: &Method, uri: &str, key: bool) -> (StatusCode, Bytes) {
+    send(app, method, uri, key, r#"{"spec": {}}"#.into()).await
+}
+
+async fn send(
+    app: &Router,
+    method: &Method,
+    uri: &str,
+    key: bool,
+    body: String,
+) -> (StatusCode, Bytes) {
     let caller = if key {
         testing::admin()
     } else {
@@ -24,7 +34,7 @@ async fn call(app: &Router, method: &Method, uri: &str, key: bool) -> (StatusCod
         .uri(uri)
         .extension(caller)
         .header("content-type", "application/json")
-        .body(Body::from(r#"{"spec": {}}"#))
+        .body(Body::from(body))
         .unwrap();
     let resp = app.clone().oneshot(req).await.unwrap();
     let status = resp.status();
@@ -119,8 +129,8 @@ async fn the_operators_side_serves_the_platform_organization_and_no_other() {
     store.shutdown().await.unwrap();
 }
 
-/// #559: the operators' side makes folders in the platform's own organization, one in another, and
-/// deletes them, within the lists of what its program may write.
+/// #559: the operators' side makes folders in the platform's own organization, one in another, moves one
+/// and a project, and deletes them, within the lists of what its program may write.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_operators_side_makes_and_deletes_folders_of_the_platform_organization() {
     let dir = TempDir::new().unwrap();
@@ -140,6 +150,21 @@ async fn the_operators_side_makes_and_deletes_folders_of_the_platform_organizati
         let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
         let uid = v["metadata"]["uid"].as_str().unwrap().to_owned();
         made.push(format!("{folders}/{folder}?uid={uid}"));
+    }
+    let project = "/v1/orgs/system/projects?project_id=web&parent=ci";
+    let (status, body) = call(&app, &Method::POST, project, true).await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    for (of, parent) in [
+        ("folders/ci", None),
+        ("projects/web", Some("tools")),
+        ("projects/web", None),
+    ] {
+        let uri = format!("/v1/orgs/system/{of}:move");
+        let to = serde_json::json!({ "parent": parent });
+        let (status, body) = send(&app, &Method::POST, &uri, true, to.to_string()).await;
+        assert_eq!(status, StatusCode::OK, "{uri}: {body:?}");
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["spec"]["parent"], to["parent"], "{uri}");
     }
     for uri in made.iter().rev() {
         let (status, body) = call(&app, &Method::DELETE, uri, true).await;

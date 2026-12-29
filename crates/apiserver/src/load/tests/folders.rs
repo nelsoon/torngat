@@ -1,7 +1,7 @@
 //! Projects in a stored tree of folders (#559): what is decided there and answered, and the two reads
-//! that it is decided from. No route moves a folder or a project yet: that is written into the store by
-//! hand, and here the folders, the place of a project and the roles on folders too. [`objects`] has the
-//! routes of folders, [`projects`] those that make a project in one, [`given`] those of role bindings.
+//! that it is decided from. The folders, the place of a project, the roles on folders and the moves are
+//! written into the store by hand here. [`objects`] has the routes of folders, [`projects`] those that make
+//! a project in one, [`given`] those of role bindings, [`moves`] those that move.
 
 use std::collections::VecDeque;
 
@@ -19,6 +19,7 @@ use crate::load::visitor::AtHome;
 use crate::routes::Verb;
 
 mod given;
+mod moves;
 mod objects;
 mod projects;
 mod writers;
@@ -79,7 +80,7 @@ impl Env {
         self.writes(vec![tree, state]).await;
     }
 
-    /// What moves the folder `of` into `parent`, as the route is to write it.
+    /// What moves the folder `of` into `parent`, as the route writes it, but for its record.
     async fn move_of_folder(&self, of: &str, parent: Option<&str>) -> Vec<Operation> {
         let mut tree = self.tree().await;
         tree.move_to(&name(of), parent.map(name)).unwrap();
@@ -131,6 +132,40 @@ impl Env {
     async fn reads_networks(&self, id: &str) -> u16 {
         let status = self.status(self.user(id), "GET", NETWORKS).await;
         status.as_u16()
+    }
+}
+
+/// Decides as `who`, and makes `change` once `left` decisions were made before this one.
+#[derive(Debug)]
+struct ChangesAfter {
+    who: As,
+    left: AtomicUsize,
+    store: Store,
+    change: Vec<Operation>,
+}
+
+impl Evaluator for ChangesAfter {
+    fn who(&self, principal: &Principal) -> Who {
+        self.who.who(principal)
+    }
+
+    fn decide(
+        &self,
+        facts: &Facts,
+        who: &Who,
+        permission: Permission,
+        scope: torngat_iam::Scope<'_>,
+    ) -> Result<Outcome, Undecided> {
+        let decided = self.who.decide(facts, who, permission, scope);
+        // Past nothing it goes around, and is at nothing once.
+        if self.left.fetch_sub(1, Ordering::SeqCst) == 0 {
+            let change = Transaction::new(Vec::new(), self.change.clone());
+            tokio::task::block_in_place(|| {
+                let written = self.store.transact(change);
+                tokio::runtime::Handle::current().block_on(written).unwrap();
+            });
+        }
+        decided
     }
 }
 

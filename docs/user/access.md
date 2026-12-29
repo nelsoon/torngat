@@ -44,7 +44,7 @@ organization can read them. Your organization can also [make roles of its own](#
 A role is given in one of three places:
 
 - **on a project**: it counts in that project;
-- **on a [folder](folders.md)**: it counts in that folder, and in every folder and project below it, those created later too;
+- **on a [folder](folders.md)**: it counts in that folder, and in every folder and project below it, those created or [moved](folders.md#move-a-folder-or-a-project) there later too;
 - **on the organization**: it counts in the organization and in all of its projects, those made later too.
 
 Roles only add up: a role given on a project takes nothing away of what the person has on a folder above it or on the

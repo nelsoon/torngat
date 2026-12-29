@@ -258,8 +258,10 @@ fn predefined_roles() -> [Role; 7] {
     let admin_adds = [
         P::TenancyOrganizationsUpdate,
         P::TenancyFoldersDelete,
+        P::TenancyFoldersMove,
         P::TenancyProjectsUpdate,
         P::TenancyProjectsDelete,
+        P::TenancyProjectsMove,
         P::TenancyConstraintsUpdate,
         P::IamIdentityProvidersCreate,
         P::IamIdentityProvidersUpdate,

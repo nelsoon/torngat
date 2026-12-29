@@ -8,6 +8,7 @@ use torngat_iam::FolderTree;
 use super::super::super::folders::{Between, state_of};
 use super::services::{ALLOWED, CI, beside};
 use super::*;
+use crate::places::tests::logged_from;
 
 const WEB: &str = "tenancy/orgs/partner/projects/web";
 const FOLDER_STATE: &str = "tenancy/state/orgs/partner/folders/eng";
@@ -93,6 +94,47 @@ async fn a_guest_gives_a_role_on_the_lowest_folder() {
         let ask = request("POST", &on(folder), &visit, json!({"spec": ops}));
         let (status, _, v) = s.send(ask).await;
         assert_eq!(status, want, "{folder}: {v}");
+    }
+    s.end().await;
+}
+
+/// The largest moves are taken, each at the count of its conditions that the store's bound of 16 leaves room
+/// for: a guest moves a project from the fourth folder down to the fourth of another chain, and a folder from
+/// the third to the third. Each folder on both ways has a state key of its own among them.
+#[tokio::test]
+async fn a_guest_makes_the_largest_moves() {
+    let s = SignedIn::agreed().await;
+    let (_guard, lines) = logged_from(tracing::Level::TRACE, "a write on its decision");
+    for chain in ["a", "b"] {
+        let mut above = String::new();
+        for depth in 1..=4 {
+            let name = format!("{chain}{depth}");
+            let new = format!("/v1/orgs/partner/folders?folder_id={name}{above}");
+            s.e.done("POST", &new, json!({"spec": {}})).await;
+            above = format!("&parent={name}");
+        }
+    }
+    let new = "/v1/orgs/partner/folders?folder_id=team&parent=a3";
+    s.e.done("POST", new, json!({"spec": {}})).await;
+    let web = "/v1/orgs/partner/projects/web:move";
+    s.e.done("POST", web, json!({"parent": "a4"})).await;
+    s.grant_guest(&site(), "admin", "ann").await;
+    let of_acme = json!({"kind": "user", "organization": "acme", "provider": "idp", "id": "ann"});
+    let admin = json!({"spec": {"role": "admin", "principal": of_acme}});
+    for folder in ["a1", "b1"] {
+        let on = format!("/v1/orgs/partner/folders/{folder}/roleBindings");
+        s.e.done("POST", &on, admin.clone()).await;
+    }
+    let visit = s.visits(&s.signed("ann").await).await;
+    let team = "/v1/orgs/partner/folders/team:move";
+    for (uri, to, want) in [(web, "b4", (14, 4)), (team, "b3", (13, 3))] {
+        let ask = request("POST", uri, &visit, json!({ "parent": to }));
+        let (status, _, v) = s.send(ask).await;
+        assert_eq!(status, 200, "{uri}: {v}");
+        assert_eq!(v["spec"]["parent"], to);
+        let made = format!("rests_on={} writes={}", want.0, want.1);
+        let last = lines().pop().unwrap();
+        assert!(last.contains(&made), "{uri}: {last}");
     }
     s.end().await;
 }

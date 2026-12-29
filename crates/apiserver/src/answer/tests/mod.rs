@@ -1427,6 +1427,19 @@ fn row(route: &Route) -> Option<Row> {
                 new,
             )?
         }
+        (Verb::Post, FOLDER | PROJECT) => {
+            let shown = match route.path {
+                FOLDER => samples::FOLDER_SHOWN,
+                _ => samples::PROJECT_SHOWN,
+            };
+            let to = json!({"parent": null});
+            let old = crate::revision::etag(testing::cluster(), 1).0;
+            let changed = json!({"parent": null, "etag": old});
+            Row::new(&[samples::META_SHOWN, shown], ask(live(), "", to))
+                .refuses(400, ask(live(), "", json!({})))
+                .refuses(404, ask(live(), "", json!({"parent": "none"})))
+                .refuses(409, ask(live(), "", changed))
+        }
         (Verb::Delete, FOLDER) => {
             let empty = || with(|s| s.project.spec.parent = None);
             let uid = format!("uid={}", whole.folder.metadata.uid);
@@ -1732,6 +1745,7 @@ async fn no_tenant_route_shows_an_operator_field() {
             (Verb::Post, PROVIDER) => ":disable",
             (Verb::Post, ALLOWED_ORGANIZATION) => ":newReference",
             (Verb::Post, crate::routes::ACCESS_REQUEST) => ":cancel",
+            (Verb::Post, FOLDER | PROJECT) => ":move",
             _ => "",
         };
         let at = uri(route.path, &names) + method;

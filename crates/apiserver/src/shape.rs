@@ -370,6 +370,7 @@ wire!(
     tag::CreateTagBindingRequest,
     tag::CreateTagKeyRequest,
     tag::NewTagValue,
+    tenancy::MoveRequest,
     tenancy::OrganizationSpec,
     tenancy::FolderSpec,
     tenancy::ProjectSpec,
