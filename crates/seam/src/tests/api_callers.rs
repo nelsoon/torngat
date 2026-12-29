@@ -120,8 +120,8 @@ fn the_customers_caller_writes_nothing_in_the_platform_organization() {
     }
     assert_eq!(left_out, tenant.writes().but.iter().collect());
     // Of any other organization the operators' caller writes these alone, wherever the customers' does
-    // and in its freezes (#552), and deletes only what a deleted one left. In `iam/orgs` it writes what
-    // `the_operators_caller_writes_an_administrator_of_an_organization_alone` says.
+    // and in its freezes (#552), and deletes only what a deleted one left. In `iam/orgs` it writes nothing
+    // (`the_operators_caller_names_nobody_in_an_organization`).
     let places = || std::iter::once(&"holds/orgs").chain(tenant.writes().allowed);
     let of_acme = |list: &List| -> Vec<_> {
         let keys = places().flat_map(|place| of(place, "acme"));
@@ -157,21 +157,16 @@ fn the_customers_caller_writes_nothing_in_the_platform_organization() {
     );
 }
 
-/// Of who may do what in an organization, the operators' caller writes its identity providers and the
-/// role bindings on the organization itself (`:recover`, #556), and the code of its emergency
-/// account (#557), and nothing beside them.
+/// Of who may do what in an organization, the operators' caller writes the code of its emergency
+/// account (#557), and nothing beside it: no administrator, and no provider that one signs in with.
 #[test]
-fn the_operators_caller_writes_an_administrator_of_an_organization_alone() {
+fn the_operators_caller_names_nobody_in_an_organization() {
     let writes = Caller::Platform.writes();
+    assert!(writes.holds_key("iam/emergency/orgs/acme"));
     for k in [
-        "iam/emergency/orgs/acme",
         "iam/orgs/acme/bindings/b1",
         "iam/orgs/acme/providerchange",
         "iam/orgs/acme/providers/corp",
-    ] {
-        assert!(writes.holds_key(k), "{k}");
-    }
-    for k in [
         "iam/orgs",
         "iam/orgs/acme",
         "iam/orgs/acme/accounts/ci",
@@ -189,11 +184,7 @@ fn the_operators_caller_writes_an_administrator_of_an_organization_alone() {
     ] {
         assert!(!writes.holds_key(k), "{k}");
     }
-    // The customers' caller has no such rule: each of its places is an organization's whole.
-    let tenant = Caller::Tenant;
-    for list in [tenant.reads(), tenant.writes(), tenant.deletes_only()] {
-        assert!(list.allowed.iter().all(|a| !a.contains('*')), "{list:?}");
-    }
+    // A segment is a name as it is: none stands for any other.
     for caller in [
         Caller::Serving,
         Caller::Scheduling,
@@ -201,7 +192,8 @@ fn the_operators_caller_writes_an_administrator_of_an_organization_alone() {
         Caller::Platform,
     ] {
         for list in [caller.reads(), caller.writes(), caller.deletes_only()] {
-            assert!(list.but.iter().all(|b| !b.contains('*')), "{list:?}");
+            let mut all = list.allowed.iter().chain(list.but);
+            assert!(all.all(|p| !p.contains('*')), "{list:?}");
         }
     }
 }

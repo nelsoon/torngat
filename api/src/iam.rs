@@ -624,7 +624,8 @@ pub enum Origin {
     Direct,
     /// To who set the organization up with the one-time code its operator gave them.
     SetupCode,
-    /// By the platform's operator, for an organization that had lost its administrators.
+    /// By the platform's operator, for an organization that had lost its administrators, in an earlier
+    /// version. None is made so any more.
     Recovery,
     /// By the approval of a request for access for a time, which `request` names: it ends by itself.
     Approval,

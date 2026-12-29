@@ -264,11 +264,15 @@ What else changes:
   in or hold back is answered `503`. All others go on.
 - The operators' API takes no condition: `400`.
 
-## An organization that nobody administers gets an administrator
+## An organization that nobody administers
 
-- `torngat org recover` (`POST /v1/platform/organizations/{org}:recover`) makes one person `admin` of an organization that nobody
-  administers any more: see [when nobody administers it](organizations.md#when-nobody-administers-it-any-more). It takes an
-  administrator's key and writes a warning with `event=operator_recovery` in the log: a good line to be alerted on.
+- **`torngat org recover` and `POST /v1/platform/organizations/{org}:recover` are gone** (breaking), with the permission
+  `platform.organizations.recover`. To let somebody in, recover the emergency account, `torngat org emergency-code ORG --recover`: the customer uses the code and names the `admin`.
+  An administrator's key can still give a role on the customers' API, until the next change takes that away. See
+  [when nobody administers it](organizations.md#when-nobody-administers-it-any-more).
+- **That needs the [web interface's sign-in page](install.md#browsers) and a passkey**, and under a freeze no `admin` is named before
+  the lift. Change a runbook that has the old command.
+- A role that was given by it stays, with `metadata.origin` `recovery`.
 - `torngat provider disable` warns when the organization has no administrator left, or one.
 
 ## Two organizations can agree on their people
@@ -324,8 +328,8 @@ What else changes:
 
 ## An organization begins with its emergency account
 
-- **No identity provider is recorded in an organization before its emergency account opens**: `torngat provider create` and
-  `torngat org recover --issuer` are refused (`400`) until then, and say what to do. A program that makes organizations and their
+- **No identity provider is recorded in an organization before its emergency account opens**: `torngat provider create`
+  is refused (`400`) until then, and says what to do. A program that makes organizations and their
   providers makes the code first, and waits until the customer used it: see [its first administrator](organizations.md#its-first-administrator).
 - **Write the names of the web interface before your first customer** ([Browsers](install.md#browsers)): the passkey of the
   account is made on its pages and nowhere else, so without them no organization can record an identity provider.

@@ -238,19 +238,17 @@ pub enum Mode {
 }
 
 /// A list of key prefixes, by whole segments (`platform/nodes` holds `platform/nodes/n1`, not
-/// `platform/nodesx`): a key is on it when it lies under one of `allowed` and under none of `but`. In
-/// a prefix of `allowed`, `*` is any one segment (`iam/orgs/*/bindings`); none of `but` has one.
+/// `platform/nodesx`): a key is on it when it lies under one of `allowed` and under none of `but`.
 #[derive(Debug)]
 pub struct List {
     pub allowed: &'static [&'static str],
     pub but: &'static [&'static str],
 }
 
-/// Whether `path` is `rule` or lies under it, by whole segments; `*` in `rule` is any one segment.
+/// Whether `path` is `rule` or lies under it, by whole segments.
 fn under(path: &str, rule: &str) -> bool {
     let mut path = path.split('/');
-    rule.split('/')
-        .all(|r| path.next().is_some_and(|p| r == "*" || r == p))
+    rule.split('/').all(|r| path.next() == Some(r))
 }
 
 /// The call of [`Seam::renew_certificate`].
@@ -525,9 +523,8 @@ pub const PLATFORM_READS: List = List {
 /// bindings, as [`SERVING_WRITES`] says), its images with their operations, organizations' own records, states and
 /// creates' request ids, and the freezes with their notes (#552). No customer's resource, and of a
 /// project its state key alone, for a freeze: the rest it reads only. Of who may do what in an
-/// organization, its identity providers and the role bindings on the organization itself, to name an
-/// administrator (`:recover`, #556), and the codes of the emergency accounts (#557), not the
-/// accounts: no other role binding, no deny rule.
+/// organization, the codes of the emergency accounts alone (#557), not the accounts: no identity
+/// provider, no role binding, no deny rule.
 /// All of the platform's own organization (#553), which it alone serves.
 pub const PLATFORM_WRITES: List = List {
     allowed: &[
@@ -536,9 +533,6 @@ pub const PLATFORM_WRITES: List = List {
         "holds/orgs",
         "iam/emergency/orgs",
         "iam/gone/platform",
-        "iam/orgs/*/bindings",
-        "iam/orgs/*/providerchange",
-        "iam/orgs/*/providers",
         "iam/orgs/system",
         "iam/platform/providerchange",
         "iam/platform/providers",

@@ -881,10 +881,10 @@ pub(crate) const SESSIONS: &str = "/v1/orgs/{org}/sessions";
 pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
     use crate::handlers::*;
     use crate::platform::{
-        self, admin_keys, administrators, backup, emergency_codes, emergency_status,
-        freezes as platform_freezes, host_networks, identity_providers as operators, join_tokens,
-        members, nodes, operations, organizations, placement, pools, provider_networks,
-        registrations, removals, renewal_tokens, settings, volume_types,
+        self, admin_keys, backup, emergency_codes, emergency_status, freezes as platform_freezes,
+        host_networks, identity_providers as operators, join_tokens, members, nodes, operations,
+        organizations, placement, pools, provider_networks, registrations, removals,
+        renewal_tokens, settings, volume_types,
     };
     use crate::{
         allowed,
@@ -1678,24 +1678,17 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
         PLATFORM_ORGANIZATION,
         Security,
         platform(PlatformOrganizationsNewSetupCode).with_methods(&[
-            (administrators::RECOVER, PlatformOrganizationsRecover),
             (emergency_codes::FIRST, PlatformOrganizationsNewSetupCode),
             (
                 emergency_codes::RECOVERY,
                 PlatformOrganizationsRecoverEmergencyAccount,
             ),
         ]),
-        custom(
-            administrators::RECOVER,
-            administrators::recover_organization,
-        ),
-        vec![
-            custom(emergency_codes::FIRST, emergency_codes::new_setup_code),
-            custom(
-                emergency_codes::RECOVERY,
-                emergency_codes::recover_emergency_account,
-            ),
-        ],
+        custom(emergency_codes::FIRST, emergency_codes::new_setup_code),
+        vec![custom(
+            emergency_codes::RECOVERY,
+            emergency_codes::recover_emergency_account,
+        )],
     )
     .add(
         Get,
@@ -3415,12 +3408,6 @@ mod tests {
             (":renew", "renew", "-", "MemberStatus"),
             (":forget", "forget", "ForgetMember", "RoleRemoval"),
             (
-                ":recover",
-                "recover_organization",
-                "RecoverOrganization",
-                "OrganizationAdministrator",
-            ),
-            (
                 ":newSetupCode",
                 "new_setup_code",
                 "NewEmergencyCode",
@@ -3854,7 +3841,6 @@ POST /v1/platform/organizations platform.organizations.create
 GET /v1/platform/organizations/{org} platform.organizations.get
 DELETE /v1/platform/organizations/{org} platform.organizations.delete
 POST /v1/platform/organizations/{org} platform.organizations.newSetupCode
-POST /v1/platform/organizations/{org}:recover platform.organizations.recover
 POST /v1/platform/organizations/{org}:newSetupCode platform.organizations.newSetupCode
 POST /v1/platform/organizations/{org}:recoverEmergencyAccount platform.organizations.recoverEmergencyAccount
 GET /v1/platform/organizations/{org}/emergency platform.organizations.getEmergencyAccount
@@ -4191,7 +4177,6 @@ POST /v1/platform/organizations: platform.admin
 GET /v1/platform/organizations/{org}: platform.viewer, platform.admin
 DELETE /v1/platform/organizations/{org}: platform.admin
 POST /v1/platform/organizations/{org}: platform.admin
-POST /v1/platform/organizations/{org}:recover: the administrator's key only
 POST /v1/platform/organizations/{org}:newSetupCode: platform.admin
 POST /v1/platform/organizations/{org}:recoverEmergencyAccount: the administrator's key only
 GET /v1/platform/organizations/{org}/emergency: platform.admin

@@ -4979,39 +4979,6 @@
         ],
         "type": "object"
       },
-      "Identity": {
-        "additionalProperties": false,
-        "description": "A user or a group of an identity provider.",
-        "properties": {
-          "id": {
-            "description": "The user's or the group's identifier, exactly as the provider gives it: compared byte for byte. Never an e-mail address or a display name for a user.",
-            "type": "string"
-          },
-          "organization": {
-            "$ref": "#/components/schemas/Name",
-            "description": "The organization they belong to, whose provider it is, when that is another than the one of the role or the rule. Left out: its own. In a request, both must have agreed that its people may come (`outsideOrganizations`)."
-          },
-          "organization_uid": {
-            "description": "Set by the server, and refused in a request: that organization's uid. There exactly when `organization` is.",
-            "format": "uuid",
-            "type": "string"
-          },
-          "provider": {
-            "$ref": "#/components/schemas/Name",
-            "description": "The provider's name when the role was granted. Shown, and never used to decide."
-          },
-          "provider_uid": {
-            "description": "Set by the server, and refused in a request: the provider's uid. A provider deleted and made again under its name is another one, and gets none of the first one's roles.",
-            "format": "uuid",
-            "type": "string"
-          }
-        },
-        "required": [
-          "provider",
-          "id"
-        ],
-        "type": "object"
-      },
       "IdentityProviderSpec": {
         "description": "It holds no secret. One that Torngat has at a provider is that of the client `web_client_id`, given by `:setWebClientSecret` and shown by no answer.",
         "properties": {
@@ -8522,22 +8489,6 @@
         ],
         "type": "object"
       },
-      "OrganizationAdministrator": {
-        "description": "The answer: the provider and the role binding as they are now.",
-        "properties": {
-          "identity_provider": {
-            "$ref": "#/components/schemas/IdentityProviderView"
-          },
-          "role_binding": {
-            "$ref": "#/components/schemas/RoleBinding"
-          }
-        },
-        "required": [
-          "identity_provider",
-          "role_binding"
-        ],
-        "type": "object"
-      },
       "OrganizationList": {
         "description": "One page of a list. It can have fewer items than asked for, or none, and not be the last.",
         "properties": {
@@ -10260,28 +10211,6 @@
       "ReachabilityState": {
         "description": "Whether the controllers hear a node. Known values: `online`, `offline`. A later release may add others.",
         "type": "string"
-      },
-      "RecoverOrganization": {
-        "additionalProperties": false,
-        "description": "Body of `POST /v1/platform/organizations/{org}:recover`: the user gets the role `admin`, whatever the organization has. Sent again, it changes nothing more.",
-        "properties": {
-          "identity_provider": {
-            "$ref": "#/components/schemas/IdentityProviderSpecInput",
-            "description": "The provider to make, when the organization has none of that name: only once its emergency account opens. One that it has must be as this says, but for `disabled`."
-          },
-          "identity_provider_etag": {
-            "$ref": "#/components/schemas/Etag",
-            "description": "Of a provider that is disabled, its `metadata.etag` as it was read: it is enabled. Without it a disabled one refuses the request, as whoever stopped it may have had a reason."
-          },
-          "user": {
-            "$ref": "#/components/schemas/Identity",
-            "description": "Who gets the role `admin` on the organization. `provider` names one that it has, or the one that this makes."
-          }
-        },
-        "required": [
-          "user"
-        ],
-        "type": "object"
       },
       "RedeemEmergencyProgramCode": {
         "additionalProperties": false,
@@ -31894,89 +31823,6 @@
           }
         ],
         "x-torngat-permission": "platform.organizations.newSetupCode",
-        "x-torngat-scope": "platform"
-      }
-    },
-    "/v1/platform/organizations/{org}:recover": {
-      "post": {
-        "description": "Only an administrator's key can make this call: anyone else is refused, whatever their roles.",
-        "operationId": "platform.organizations.recover",
-        "parameters": [
-          {
-            "description": "The organization's name.",
-            "in": "path",
-            "name": "org",
-            "required": true,
-            "schema": {
-              "$ref": "#/components/schemas/Name"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/RecoverOrganization"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/OrganizationAdministrator"
-                }
-              }
-            },
-            "description": "The answer."
-          },
-          "307": {
-            "$ref": "#/components/responses/Error307"
-          },
-          "400": {
-            "$ref": "#/components/responses/Error400"
-          },
-          "401": {
-            "$ref": "#/components/responses/Error401"
-          },
-          "403": {
-            "$ref": "#/components/responses/Error403"
-          },
-          "404": {
-            "$ref": "#/components/responses/Error404"
-          },
-          "405": {
-            "$ref": "#/components/responses/Error405"
-          },
-          "408": {
-            "$ref": "#/components/responses/Error408"
-          },
-          "409": {
-            "$ref": "#/components/responses/Error409"
-          },
-          "429": {
-            "$ref": "#/components/responses/Error429"
-          },
-          "431": {
-            "$ref": "#/components/responses/Error431"
-          },
-          "500": {
-            "$ref": "#/components/responses/Error500"
-          },
-          "503": {
-            "$ref": "#/components/responses/Error503"
-          }
-        },
-        "security": [
-          {
-            "adminKey": []
-          }
-        ],
-        "x-torngat-access": "admin-key",
-        "x-torngat-permission": "platform.organizations.recover",
         "x-torngat-scope": "platform"
       }
     },

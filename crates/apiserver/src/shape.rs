@@ -44,9 +44,8 @@ use axum::extract::{Extension, Path, Query, State};
 use serde::de::DeserializeOwned;
 use torngat_api::view::{Deleted, Empty, List, Upload, UploadPart};
 use torngat_api::{
-    access, admin, administrator, compute, constraints, custom_limit, deny, freeze, iam, identity,
-    image, join, network, node, placement, registration, session, settings, storage, tag, tenancy,
-    version,
+    access, admin, compute, constraints, custom_limit, deny, freeze, iam, identity, image, join,
+    network, node, placement, registration, session, settings, storage, tag, tenancy, version,
 };
 
 use crate::answer::{Answer, Answered};
@@ -307,7 +306,6 @@ wire!(
 // The bodies, some of them answers too.
 wire!(
     admin::AdminKeyEntry,
-    administrator::RecoverOrganization,
     compute::InstanceSpec,
     constraints::PutConstraintsRequest,
     custom_limit::CreateCustomLimitRequest,
@@ -373,7 +371,6 @@ wire!(
 // The answers. A tenant's is `Show`, whose types `torngat_api` names (`Shown`).
 wire!(
     admin::AdminKeyList,
-    administrator::OrganizationAdministrator,
     torngat_api::emergency::EmergencyAccountStatus,
     torngat_api::emergency::EmergencyCode,
     Deleted,

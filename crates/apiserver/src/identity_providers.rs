@@ -27,7 +27,6 @@ use torngat_api::identity::{
     IdentityProviderSpec, IdentityProviderStatus, MAX_PROVIDERS_PER_ORGANIZATION,
     SetWebClientSecret, WebClientSecret,
 };
-use torngat_api::tenancy::State as Life;
 use torngat_api::view::{Empty, IdentityProviderView};
 use torngat_api::{Etag, Name, Scope};
 use torngat_iam::{EMERGENCY_PROVIDER, Principal};
@@ -55,9 +54,8 @@ use crate::platform::state;
 use crate::revision::{check_etag, etag};
 use crate::role_bindings::none_names;
 use crate::routes::Target;
-use crate::tenancy::delete::state_as;
 use crate::tenancy::{
-    Body, Resolved, log_change, refuse_for_the_platform_s, transact_within, unreadable, write_at,
+    Body, Resolved, log_change, refuse_for_the_platform_s, transact_within, unreadable,
 };
 use crate::tokens::SignIn;
 use crate::tokens::code::awaited;
@@ -159,14 +157,6 @@ pub(crate) enum Within {
         by: Authorized,
         stops: bool,
     },
-    /// An organization that the operator's request names, as it was read with this state key: active,
-    /// at this revision.
-    Named {
-        by: Authorized,
-        of: Scope,
-        uid: Uuid,
-        at: u64,
-    },
 }
 
 impl Within {
@@ -178,24 +168,20 @@ impl Within {
     fn by(&self) -> &Authorized {
         match self {
             Self::Organization(within) => &within.by,
-            Self::Platform { by, .. } | Self::Named { by, .. } => by,
+            Self::Platform { by, .. } => by,
         }
     }
 }
 
 /// Writes `operations` on `conditions`, in what `within` says ([`transact_within`]).
-pub(crate) async fn write_in(
+async fn write_in(
     within: &Within,
     conditions: Vec<Condition>,
-    mut operations: Vec<Operation>,
+    operations: Vec<Operation>,
 ) -> Result<Result<u64, StoreError>, ApiError> {
     match within {
         Within::Organization(within) => transact_within(within, conditions, operations).await,
         Within::Platform { by, stops } => state::write(by, *stops, conditions, operations).await,
-        Within::Named { by, of, uid, at } => {
-            operations.push(state_as(of, *uid, Life::Active)?);
-            write_at(by, of, Some(*at), conditions, operations).await
-        }
     }
 }
 
@@ -357,7 +343,7 @@ const NOT_BEFORE_AHEAD: Duration = Duration::seconds(2 * torngat_oidc::LEEWAY.wh
 
 /// Refuses to set `tokens_not_before` to a time so far ahead of `now` that nobody could sign in
 /// until then. Not in `validate()`, which a stored record must pass too ([`record`]).
-pub(crate) fn not_ahead(
+fn not_ahead(
     tokens_not_before: Option<OffsetDateTime>,
     now: OffsetDateTime,
 ) -> Result<(), ApiError> {
@@ -432,7 +418,7 @@ fn at_key(owner: &Owner, key: &Key) -> Result<ProviderName, ApiError> {
 }
 
 /// A spec that a provider can be given: `validate()`, and a `ca` that is a certificate.
-pub(crate) fn usable(spec: &IdentityProviderSpec) -> Result<(), ApiError> {
+fn usable(spec: &IdentityProviderSpec) -> Result<(), ApiError> {
     spec.validate()?;
     let certificate = |pem: &str| {
         let certs = torngat_pki::pem_certs(pem.as_bytes()).ok()?;
@@ -525,10 +511,7 @@ async fn say_secret(st: &AppState, view: &mut IdentityProviderView) -> Result<()
 
 /// `provider` as the answer to a change of it, which is made by now: without what there is of its
 /// client's secret when that cannot be read, as an error would say that nothing was done.
-pub(crate) async fn shown_changed(
-    st: &AppState,
-    provider: IdentityProvider,
-) -> IdentityProviderView {
+async fn shown_changed(st: &AppState, provider: IdentityProvider) -> IdentityProviderView {
     match shown(st, provider.clone()).await {
         Ok(view) => view,
         Err(error) => {
@@ -592,36 +575,13 @@ pub(crate) fn to_create(
     Ok(input)
 }
 
-/// What a write does to a provider: its record then, on what, and by what. Written as it is, or with
-/// more in the same transaction ([`write_in`]).
-#[derive(Debug)]
-pub(crate) struct Planned {
-    pub(crate) record: IdentityProvider,
-    pub(crate) conditions: Vec<Condition>,
-    /// None when the record stays as it is.
-    pub(crate) operations: Vec<Operation>,
-    /// For the log.
-    change: &'static str,
-}
-
-impl Planned {
-    /// Logs that it was made, or may have been.
-    pub(crate) fn log(&self, by: &Principal, done: &Result<u64, StoreError>) {
-        if !self.operations.is_empty() {
-            let m = &self.record.metadata;
-            let what = resource_path(&m.scope, "identityProviders", &m.name);
-            log_change(by, KIND, &what, m.uid, self.change, done);
-        }
-    }
-}
-
-/// The record of the new provider `p`.
+/// The new provider `p`: its record, on what it is written, and by what.
 async fn new_provider(
     st: &AppState,
     within: &Within,
     p: &ProviderName,
     input: Input<IdentityProviderSpec>,
-) -> Result<Planned, ApiError> {
+) -> Result<(IdentityProvider, Vec<Condition>, Vec<Operation>), ApiError> {
     if let Scope::Organization { org } = &p.owner.scope {
         refuse_for_the_platform_s(
             org,
@@ -656,12 +616,7 @@ async fn new_provider(
     conditions.extend(way_in);
     let value = serde_json::to_vec(&record)?;
     let operations = vec![Operation::Put { key, value }, take_turn];
-    Ok(Planned {
-        record,
-        conditions,
-        operations,
-        change: "created",
-    })
+    Ok((record, conditions, operations))
 }
 
 /// Refuses a new provider of an organization whose emergency account does not open. The condition that no
@@ -692,10 +647,9 @@ pub(crate) async fn create_in(
     p: ProviderName,
     input: Input<IdentityProviderSpec>,
 ) -> Result<Show<IdentityProviderView>, ApiError> {
-    let new = new_provider(st, &within, &p, input).await?;
-    let done = write_in(&within, new.conditions.clone(), new.operations.clone()).await?;
-    new.log(by, &done);
-    let mut obj = new.record;
+    let (mut obj, conditions, operations) = new_provider(st, &within, &p, input).await?;
+    let done = write_in(&within, conditions, operations).await?;
+    log_change(by, KIND, &p.path(), obj.metadata.uid, "created", &done);
     match done {
         Ok(revision) => {
             obj.metadata.etag = Some(etag(st.cluster, revision));
@@ -712,8 +666,6 @@ pub(crate) async fn create_in(
 
 /// What the log calls a provider.
 const KIND: &str = "identity provider";
-/// And what it says of one that is enabled.
-const ENABLED: &str = "changed, enabled";
 
 fn changed_meanwhile(owner: &Owner) -> ApiError {
     ApiError::Aborted(format!(
@@ -922,7 +874,7 @@ pub(crate) async fn set_disabled(
     let (disabled, acknowledged, etag_sent, change) = match &set {
         Set::Disabled { acknowledged } => (true, *acknowledged, None, "changed, disabled"),
         // It locks nobody out.
-        Set::Enabled(etag) => (false, true, Some(etag), ENABLED),
+        Set::Enabled(etag) => (false, true, Some(etag), "changed, enabled"),
     };
     for failed in 0..CAS_RETRIES {
         if failed > 0 {
@@ -1111,63 +1063,6 @@ pub(crate) async fn remove_web_client_secret(
         Ok(Show(shown_changed(&st, found).await))
     })
     .await
-}
-
-/// The provider `name` of `org` as the operator's request wants it, so that a user of it can sign in:
-/// the one there is, enabled if `sent` names it as it is, or, when there is none, a new one of `spec`
-/// ([`crate::platform::administrators`]). The rules are those of the organization's own requests.
-///
-/// Refused while the record of any of its providers cannot be read: that keeps every user out.
-pub(crate) async fn to_sign_in(
-    st: &AppState,
-    within: &Within,
-    (org, name): (&Name, &Name),
-    spec: Option<&IdentityProviderSpec>,
-    sent: Option<&Etag>,
-) -> Result<Planned, ApiError> {
-    let p = organization(org, keys(org)?).provider(name.as_str())?;
-    let what = p.path();
-    let mut found = None;
-    for (key, v) in st.seam.list(&p.owner.providers, None, LISTED).await? {
-        let other = at_key(&p.owner, &key)?;
-        let record = readable(st, &other, v.clone())?;
-        if other.name == p.name {
-            found = Some((key, v, record));
-        }
-    }
-    let Some((key, cur, mut record)) = found else {
-        let spec = spec.ok_or_else(|| no_such_provider(name))?.clone();
-        return new_provider(st, within, &p, Input::of(spec)).await;
-    };
-    let disabled = record.spec.disabled;
-    let differs = |asked: &IdentityProviderSpec| {
-        let asked = asked.clone();
-        IdentityProviderSpec { disabled, ..asked } != record.spec
-    };
-    if spec.is_some_and(differs) {
-        return Err(ApiError::NameTaken(format!(
-            "{what} is there and is not as identity_provider says: leave identity_provider out to \
-             use the one there is"
-        )));
-    }
-    let mut operations = Vec::new();
-    if disabled {
-        if sent.is_none() {
-            return Err(ApiError::FailedPrecondition(format!(
-                "{what} is disabled: to enable it, send its metadata.etag as identity_provider_etag"
-            )));
-        }
-        check_etag(st.cluster, sent, &cur)?;
-        set_to(&what, &mut record, false)?;
-        let (key, value) = (key.clone(), serde_json::to_vec(&record)?);
-        operations.push(Operation::Put { key, value });
-    }
-    Ok(Planned {
-        record,
-        conditions: vec![as_read(key, cur.revision)],
-        operations,
-        change: ENABLED,
-    })
 }
 
 /// Whether `by` is a person of the provider `p`: by its uid, as another can have its name.

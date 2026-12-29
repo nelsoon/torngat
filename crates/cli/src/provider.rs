@@ -249,33 +249,6 @@ impl NewProvider {
     }
 }
 
-/// A provider to record if it is not there.
-#[derive(Args, Debug)]
-pub(crate) struct MayBeNew {
-    /// To record the provider: its address, as for `torngat provider create`
-    #[arg(long)]
-    issuer: Option<String>,
-    /// The claim that names a person: oid for Microsoft Entra ID, else sub, as when none is given
-    #[arg(long, value_parser = ["sub", "oid"], requires = "issuer")]
-    subject_claim: Option<String>,
-    #[command(flatten)]
-    settings: Settings,
-}
-
-impl MayBeNew {
-    pub(crate) fn spec(&self) -> Result<Option<Value>, String> {
-        if let Some(issuer) = &self.issuer {
-            let claim = self.subject_claim.as_deref();
-            return self.settings.of_new(issuer, claim).map(Some);
-        }
-        if self.settings.fields()?.is_empty() {
-            Ok(None)
-        } else {
-            Err("what a new provider is like was given without its --issuer".into())
-        }
-    }
-}
-
 /// The certificate in `file`, given to `option`. One with a private key is not sent, and not shown.
 pub(crate) fn read_ca(file: &Path, option: &str) -> Result<String, String> {
     let text = std::fs::read(file)

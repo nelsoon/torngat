@@ -22,7 +22,6 @@ use torngat_api::{Name, Scope};
 use torngat_iam::{emergency_account_path, emergency_code_path};
 use torngat_store::{Operation, StoreError};
 
-use super::administrators::EVENT;
 use crate::answer::Once;
 use crate::auth::Authorized;
 use crate::auth::emergency::session_key;
@@ -49,6 +48,9 @@ impl From<EmergencyError> for ApiError {
 pub(crate) const FIRST: &str = ":newSetupCode";
 /// The custom method that makes a recovery's.
 pub(crate) const RECOVERY: &str = ":recoverEmergencyAccount";
+
+/// The field `event` of the line in the log of a recovery, for an alert on it.
+const EVENT: &str = "operator_recovery";
 
 /// `POST /v1/platform/organizations/{org}:newSetupCode`.
 pub(crate) async fn new_setup_code(

@@ -508,7 +508,6 @@ torngat org create acme --display-name "Acme Inc." [--description TEXT] [--reque
 torngat org list
 torngat org show acme
 torngat org update acme --display-name "Acme Group" [--description TEXT] [--web-session SECONDS|unset] [--cli-session SECONDS|unset]
-torngat org recover acme --admin user:corp/00u1ab2cd [--issuer URL --client-id ID] [--confirm corp]
 torngat org emergency-status acme
 torngat org emergency acme
 torngat org emergency-code acme --out FILE [--ttl-seconds N] [--recover [--confirm acme]]
@@ -534,14 +533,11 @@ torngat project delete acme/web [--uid UID]
   name now; give it in a script that may send the delete again.
 - `org delete` asks you to type the organization's name before it sends anything, because that name can never be used
   again. `--confirm <name>` gives the same name; without a terminal it is needed. With another name nothing is sent.
-- `org recover` makes one person administrator of an organization
-  [that nobody administers any more](organizations.md#when-nobody-administers-it-any-more), with an administrator's key only. With
-  `--issuer` it records a new provider too, which takes the options of `provider create` and is refused until the
-  organization's emergency account opens. For a provider that is disabled it asks for the provider's name, or takes it from `--confirm`, and enables it.
 - `org emergency-code` writes a code for the [emergency account](organizations.md#its-emergency-account) of an organization to a new
   file, with mode `0600`, and never to the terminal. This comes first in a new organization. With `--recover` it works in one that
   is in use too, and every passkey the account has stops at once: it asks for the organization's name, or takes it from `--confirm`,
-  and needs an administrator's key. `org emergency-status` says whether the account opens, by how many passkeys, and whether a code
+  and needs an administrator's key. That is the way in to an organization
+  [that nobody administers any more](organizations.md#when-nobody-administers-it-any-more). `org emergency-status` says whether the account opens, by how many passkeys, and whether a code
   waits; it is for the platform's operators. `org emergency` shows the account to the organization's own `admin` and `auditor`, with
   the passkeys' names, and `org remove-emergency-passkey` takes one of them away, by name, but not the last.
 - `--request-id` takes a UUID that you make: the same command sent again with it makes nothing twice, and prints the

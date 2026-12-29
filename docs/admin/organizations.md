@@ -68,52 +68,87 @@ person too.
 
 ## When nobody administers it any more
 
-The only administrator left, or the provider was shut down. If the organization's [emergency account](#its-emergency-account) still
-opens, the customer puts it right with that, without you. Else, with an **administrator's key**, you make somebody
-administrator, whatever is in the organization:
+The only administrator left, or the provider was shut down. The customer puts it right with the organization's
+[emergency account](#its-emergency-account), which is administrator there whatever is in the organization. While it opens
+(`torngat org emergency-status acme` says `open`), they need nothing of you. Else recover it: that is
+how you let somebody in.
 
-```sh
-torngat org recover acme --admin user:corp/00u9xy8zw
-torngat org recover acme --admin user:next/00u9xy8zw --issuer https://login.example.net --client-id torngat-acme
-```
+In this version an administrator's key can also still give a role itself, on the customers' API (`torngat access grant`). The next change
+takes that away, so do not build on it.
 
-The first is for a provider that the organization has. The second records a new one too, and is refused until the
-[emergency account](#its-emergency-account) opens: `torngat org emergency-status acme` says `open`. If it does not, make a code with
-`torngat org emergency-code acme --recover --out acme-code` and have it used first. **Be sure who asks you for it**: the
-platform cannot tell whether that person speaks for the customer, and whoever you name can do everything there. Each one writes
-a warning with `event=operator_recovery` in the log of the controller that leads.
+1. **Be sure who asks you for it**: the platform cannot tell whether that person speaks for the customer, and whoever has the code can
+   do everything there. Then make the code with an **administrator's key**. From this command on none of the account's passkeys
+   signs in any more:
+
+   ```sh
+   torngat org emergency-code acme --recover --out acme-code
+   ```
+
+2. The customer [uses the code](../user/sign-in.md#the-emergency-account), which makes them a new passkey, and signs in:
+
+   ```sh
+   torngat login --emergency --organization acme --sign-in https://signin.example.com
+   ```
+
+3. With that session, which is named `acme-emergency`, they disable what they do not trust, and give one of their people `admin`. **Every
+   command of the account has `--session acme-emergency`**: without it `torngat` takes a key file or another session that is on that
+   machine, and `logout` ends that one:
+
+   ```sh
+   torngat --session acme-emergency provider disable acme/old
+   torngat --session acme-emergency service-account disable acme/deploy
+   torngat --session acme-emergency access grant admin user:corp/00u9xy8zw --org acme
+   torngat --session acme-emergency logout
+   ```
+
+   If no provider is left that works, they [record one](identity-providers.md#record-it) before that.
+
+Two things that this costs:
+
+- **It needs the sign-in's page and a passkey.** While [the pages](install.md#browsers) do not work, or the name in `SIGN_IN` is not
+  right, nobody uses the code: repair the pages first.
+- **While the organization is frozen nobody is made `admin`.** The account signs in, reads, and disables providers and service
+  accounts. Everything else waits until you lift the freeze.
 
 If somebody hostile is in the organization, keep them out before you let anybody in:
 
-1. [Freeze the organization](#freeze-a-customer). From then on nobody there makes or gives anything. **A freeze does not stop
-   everything**: whoever may do it can still disable a provider or a service account, which can hold your recovery back.
-2. With the administrator's key, disable every provider that you do not trust (`torngat provider disable acme/corp`) and every
-   service account that you do not know (`torngat service-account disable acme/deploy`). Neither stops the organization's
-   [emergency account](#its-emergency-account), if it has one (`torngat org emergency-status acme`): stop it with
-   `torngat org emergency-code acme --recover --out acme-code`. Its passkeys and its session are over from then on, until the
-   code is used. Now nobody hostile can sign in.
-3. Recover, with a provider that you trust. If a new one is needed, first hand the code of the emergency account to somebody whom
-   you are sure of, and wait until they used it: a freeze does not stop that. A provider can be recorded a minute after the last was
-   recorded or deleted.
-4. Lift the freeze. Then the new administrator removes the rest: the roles that they do not know (`torngat access list --org acme`),
-   those on projects too, the service accounts and the providers. Hand the code of the emergency account over now, if you made one and it was not used.
+1. [Freeze the organization](#freeze-a-customer). From then on nobody there makes or gives anything. Whoever is hostile can still
+   read, and open consoles, until step 3.
+2. Recover the emergency account, as in step 1 above, and hand the code to somebody of the customer whom you are sure of. A freeze
+   stops neither the recovery nor the use of the code.
+3. With that account they stop every way in that they do not trust, which a freeze allows. People and service accounts of other
+   organizations can be `admin` here too, so they look at the agreements as well:
 
-| It says | Do |
+   ```sh
+   torngat --session acme-emergency provider list --org acme
+   torngat --session acme-emergency provider disable acme/corp
+   torngat --session acme-emergency service-account list --org acme
+   torngat --session acme-emergency service-account disable acme/deploy
+   torngat --session acme-emergency outside list --org acme
+   torngat --session acme-emergency outside delete acme/partner
+   ```
+
+   A freeze lets everybody disable, whoever is hostile too, and one who does it again and again can hold you back: the command of step 2
+   says "changed: read it again", or the use of the code is answered `503`. Repeat it until it holds: the same code can be used again. No
+   number of tries is sure. **What stops it for good is to disable the provider or the service account that they come with, or to
+   delete the agreement**: the account does that as soon as it is in. In this version an administrator's key can do it before that.
+4. Lift the freeze. Then the account removes the rest: the roles that they do not know (`torngat --session acme-emergency access list --org acme`), those on
+   projects too, the service accounts and the providers; and it gives `admin` to who shall have it.
+
+| The account is told | It does |
 |---|---|
-| "no emergency account yet", or "an emergency account that does not open" | a new provider is recorded only once it opens: `torngat org emergency-code acme --recover --out acme-code`, and have the code used. Or name a person of a provider that is there |
-| "is disabled" | somebody stopped this provider, maybe as its keys were stolen. If it is safe to use, `torngat org recover` enables it once you confirm; every role that its people have counts again. A program sends its `metadata.etag` as `identity_provider_etag` |
-| "is there and is not as identity_provider says" | leave out `--issuer` and what goes with it, to use the provider that is there, or give another name |
-| "has 4 identity providers" | use one of them, or disable one, take back its roles and delete it |
-| "the record of ... cannot be read: delete it first" | a damaged provider keeps every person out but the emergency account; all that an `admin` can still do is stop another provider. `torngat provider delete acme/corp` says how; its name cannot be used again |
+| "no emergency account yet", or "an emergency account that does not open" | you made a newer code since: a new provider is recorded only once that code is used |
+| "has at most 4 identity providers" | use one of them, or disable one, take back its roles and delete it |
+| "the record of ... cannot be read: delete it first" | a damaged provider keeps every person out but the emergency account. `torngat provider delete acme/corp` says how; its name cannot be used again |
 | "has 256 role bindings" | `torngat access revoke` one that is not needed |
-| "retry in 60 s" | a provider is recorded a minute after the last was recorded or deleted, and enabled a minute after its keys were last thrown away, as a stop does. If somebody hostile causes it again and again, do steps 1 and 2 first |
-| "changed: read it again" | something in the organization changes all the time. Do steps 1 and 2 first |
-| "has this issuer already" | another provider of the organization has the same issuer: name the person by that one, or delete it first |
+| "retry in 60 s" | a provider is recorded a minute after the last was recorded or deleted, and enabled a minute after its keys were last thrown away, as a stop does |
+| "has this issuer already" | another provider of the organization has the same issuer: give `admin` to the person by that one, or delete it first |
 
-**This does not help the emergency account**, nor stop it: that has [its own recovery](#its-emergency-account).
+If a provider is disabled, somebody stopped it, maybe as its keys were stolen. If it is safe to use, `torngat provider enable` starts it
+again, and every role that its people have counts again.
 
-**A deny rule holds the new administrator too.** One about everybody can leave them only the list and the delete of the deny
-rules, with which they begin: `torngat deny-rule list --org acme`.
+**A deny rule holds the new administrator, and not the emergency account.** One about everybody can leave the administrator only the list
+and the delete of the deny rules: `torngat deny-rule list --org acme`.
 
 ## Its emergency account
 
@@ -171,12 +206,13 @@ They do the rest without you, from the code to the first `admin`:
    torngat login --emergency --organization acme --sign-in https://signin.example.com
    ```
 
-3. They record their [identity provider](identity-providers.md#record-it) and give one of their people `admin`:
+3. They record their [identity provider](identity-providers.md#record-it) and give one of their people `admin`, each command with the
+   session of the account:
 
    ```sh
-   torngat provider create acme/corp --issuer https://login.example.com/realms/acme --client-id torngat-acme
-   torngat access grant admin user:corp/00u1ab2cd --org acme
-   torngat logout
+   torngat --session acme-emergency provider create acme/corp --issuer https://login.example.com/realms/acme --client-id torngat-acme
+   torngat --session acme-emergency access grant admin user:corp/00u1ab2cd --org acme
+   torngat --session acme-emergency logout
    ```
 
    `00u1ab2cd` stands for the person's id at the provider ([where it is](../user/access.md#give-list-and-take-back-a-role)).
@@ -223,11 +259,9 @@ Or somebody hostile has one, or an organization in use never had the account: ma
 torngat org emergency-code acme --recover --out acme-code
 ```
 
-1. If somebody hostile is in the organization, first do steps 1 and 2 of
-   [the recovery of its administrator](#when-nobody-administers-it-any-more): freeze it, and disable the providers and the service
-   accounts that you do not trust. A recovery goes through a freeze, and so does the use of its code. Do the same when the command
-   says "changed: read it again", or the code's use is answered `503`: something in the organization changes all the time. Then
-   send it again.
+1. If somebody hostile is in the organization, first [freeze it](#freeze-a-customer), and go on as [there](#when-nobody-administers-it-any-more).
+   A recovery goes through a freeze, and so does the use of its code. Freeze it also when the command says "changed: read it
+   again", or the code's use is answered `503`: something in the organization changes all the time. Then send it again.
 2. **Be sure who asks you for it**: the platform cannot tell whether that person speaks for the customer.
 3. From the moment the command answers, no passkey of the account signs in and its session is over. It stays so until the code
    is used; if it is not, make another. Until then no new identity provider can be recorded there; those that are there go on

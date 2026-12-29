@@ -3,10 +3,8 @@ use std::fmt::Write as _;
 use clap::{Args, Subcommand};
 use serde_json::{Value, json};
 use torngat_api::Name;
-use torngat_api::iam::{Identity, Principal};
 
 use crate::Cli;
-use crate::access::{parse_principal, warn_of_few};
 use crate::common::{
     NameArg, answer, org_and_project, parse, parse_name, patch_spec, print_json, show_list,
 };
@@ -15,7 +13,6 @@ use crate::input::path_arg;
 use crate::members::confirm;
 use crate::nodes::made_secret;
 use crate::output;
-use crate::provider::{MayBeNew, collection};
 
 const ORGS_PATH: &str = "/v1/platform/organizations";
 
@@ -220,20 +217,6 @@ pub(crate) enum OrgCmd {
         #[arg(long, value_name = "SECONDS", value_parser = parse_session_length)]
         cli_session: Option<Value>,
     },
-    /// Make one person administrator of an organization that nobody administers any more, whatever is
-    /// in it: with an administrator's key only. Be sure who asks you for it. A new provider is recorded
-    /// only once the emergency account opens
-    Recover {
-        #[arg(value_parser = parse_name)]
-        name: Name,
-        #[command(flatten)]
-        admin: Administrator,
-        #[command(flatten)]
-        new: Box<MayBeNew>,
-        /// Enable the provider if it is disabled, without a terminal: the provider's name again
-        #[arg(long, value_parser = parse_name)]
-        confirm: Option<Name>,
-    },
     /// Whether the emergency account of an organization opens, how many passkeys do it, and whether a code
     /// waits to be used: for the platform's operators
     EmergencyStatus {
@@ -287,66 +270,6 @@ pub(crate) enum OrgCmd {
         #[arg(long, value_parser = parse_name)]
         confirm: Option<Name>,
     },
-}
-
-/// Who administers an organization, and with which of its providers they sign in.
-#[derive(Args, Debug)]
-pub(crate) struct Administrator {
-    /// The person: `user:PROVIDER/ID`, with the name of the organization's identity provider and the
-    /// identifier that its tokens name them by: the value of `sub`, or of `oid` for Microsoft Entra
-    /// ID. Not an e-mail address, and not a group
-    #[arg(long = "admin", value_name = "WHO", value_parser = parse_user)]
-    user: Identity,
-}
-
-fn parse_user(s: &str) -> Result<Identity, &'static str> {
-    match parse_principal(s) {
-        Ok(Principal::User(who)) if who.organization.is_none() => Ok(who),
-        _ => Err("user:PROVIDER/ID: the administrator is a person of the organization itself"),
-    }
-}
-
-impl Administrator {
-    fn body(&self) -> Value {
-        json!({"user": self.user})
-    }
-}
-
-/// `:recover` with `body`. A provider that is disabled is enabled as it was read, once that is
-/// confirmed: whoever stopped it may have had a reason.
-async fn recover(
-    c: &Client,
-    name: &Name,
-    provider: &Name,
-    mut body: Value,
-    confirmed: Option<&Name>,
-) -> Result<(), String> {
-    let one = format!("{}/{provider}", collection(name));
-    match c.request("GET", &one, None).await {
-        Ok(read) => {
-            let read = parse(&read)?;
-            if read["spec"]["disabled"] == true {
-                eprintln!(
-                    "The provider {provider} is disabled: it is enabled, and everybody who has a \
-                     role by it can sign in again."
-                );
-                confirm(("provider", provider), confirmed)?;
-                body["identity_provider_etag"] = read["metadata"]["etag"].clone();
-            }
-        }
-        // Nobody answered: nor will they below.
-        Err(e) if e.status == 0 => return Err(e.into()),
-        // Not there, or its record cannot be read (`503`): the API says below what to do, and enables
-        // nothing without the etag.
-        Err(_) => {}
-    }
-    let path = format!("{ORGS_PATH}/{name}:recover");
-    answer(
-        &c.request("POST", &path, Some(body.to_string().into()))
-            .await?,
-    );
-    warn_of_few(c, name).await;
-    Ok(())
 }
 
 /// `ORG/PROJECT`.
@@ -450,18 +373,6 @@ pub(crate) async fn org(c: &Client, cli: &Cli, cmd: &OrgCmd) -> Result<(), Strin
                 }
             }
             patch_spec(c, &path, spec).await.map(drop)
-        }
-        OrgCmd::Recover {
-            name,
-            admin,
-            new,
-            confirm: confirmed,
-        } => {
-            let mut body = admin.body();
-            if let Some(new) = new.spec()? {
-                body["identity_provider"] = new;
-            }
-            recover(c, name, &admin.user.provider, body, confirmed.as_ref()).await
         }
         OrgCmd::EmergencyStatus { name } => show(c, &format!("{ORGS_PATH}/{name}/emergency")).await,
         OrgCmd::Emergency { name } => show(c, &format!("/v1/orgs/{name}/emergency")).await,
@@ -602,21 +513,5 @@ mod tests {
             "later": {"x": true},
         });
         assert_eq!(spec, want);
-    }
-
-    /// Somebody of another organization is refused before anything is asked or sent, as a group is.
-    #[test]
-    fn the_first_administrator_is_a_person_of_the_organization_itself() {
-        let who = parse_user("user:corp/ann").unwrap();
-        assert_eq!((who.organization, who.id.as_str()), (None, "ann"));
-        for bad in [
-            "user:partner:corp/ann",
-            "group:corp/dev",
-            "group:partner:corp/dev",
-            "orgs/acme/serviceAccounts/app",
-        ] {
-            let said = parse_user(bad).unwrap_err();
-            assert!(said.contains("of the organization itself"), "{bad}: {said}");
-        }
     }
 }

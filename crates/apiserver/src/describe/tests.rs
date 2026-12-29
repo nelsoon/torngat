@@ -212,18 +212,12 @@ fn the_customers_description_holds_no_operator_route_or_type() {
 /// a tenant's own object of the kind shows too (`ImageSpec`, `VolumePhase`, ...); of a freeze, what
 /// the customer is told of it (`FreezeLevel`, `FreezeDeletes`); and the identity providers, which an
 /// organization has of its own and the platform has too, shown alike (`IdentityProviderView` and
-/// what is in it); an operation, of which a tenant reads all that is recorded (`Operation`); and the role
-/// binding of an organization's administrator, which the operator names
-/// (`RoleBinding` and what is in it): the customer lists it too. Whether an emergency account opens
-/// (`EmergencyState`) both are told.
-const SHARED_TYPES: [&str; 50] = [
-    "AccountOwner",
+/// what is in it); and an operation, of which a tenant reads all that is recorded (`Operation`). Whether
+/// an emergency account opens (`EmergencyState`) both are told.
+const SHARED_TYPES: [&str; 36] = [
     "Burst",
     "Checksum",
     "Cidr",
-    "Condition",
-    "ConditionTag",
-    "ConditionTagValue",
     "Deleted",
     "DiskLimits",
     "EmergencyState",
@@ -231,7 +225,6 @@ const SHARED_TYPES: [&str; 50] = [
     "Etag",
     "FreezeDeletes",
     "FreezeLevel",
-    "GrantNode",
     "IdentityProviderSpec",
     "IdentityProviderStatusView",
     "IdentityProviderView",
@@ -243,20 +236,11 @@ const SHARED_TYPES: [&str; 50] = [
     "InstancePhase",
     "Limit",
     "Name",
-    "NotApplied",
     "Operation",
     "OperationError",
     "OperationVerb",
     "OrganizationSpec",
-    "Origin",
     "PoolScope",
-    "Principal",
-    "RoleBinding",
-    "RoleBindingMeta",
-    "RoleBindingSpec",
-    "RoleBindingStatus",
-    "RoleName",
-    "RoleOwner",
     "Scope",
     "SubjectClaim",
     "TenancyPhase",
@@ -1237,7 +1221,6 @@ fn a_call_that_no_role_can_hold_is_told_as_the_keys_alone() {
         [
             "GET /v1/platform/backup",
             "GET /v1/platform/adminKeys",
-            "POST /v1/platform/organizations/{org}:recover",
             "POST /v1/platform/organizations/{org}:recoverEmergencyAccount",
         ]
     );
