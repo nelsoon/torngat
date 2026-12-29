@@ -1328,7 +1328,8 @@ Only the API writes a type's record; the controller's passes read it, whether it
   folder is asked about: then a **second** `Store.ReadSet` has the states and the role bindings of the folders above,
   and again the state keys, the tree and the caller's records of the first. Both are one view when each of these is at
   the revision it had in the first, since every writer of what a decision reads puts a state key again
-  (`every_writer_of_what_a_decision_reads_moves_a_state_key`). Else both are made again, three times within the 3 s,
+  (`every_writer_of_what_a_decision_reads_moves_a_state_key`), but for a stop of a provider sent again, which changes
+  nothing that is read. Else both are made again, three times within the 3 s,
   then `503`. A tree that cannot be read, or that does not have the folder, and a folder whose state is not the tree's
   refuse with `503` too. The folders go into the chain between the organization and the project, so their state keys
   are conditions of the request's write; the tree is none, as a move puts the state key of what it moves again. The

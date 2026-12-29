@@ -884,8 +884,9 @@ pub(crate) async fn set_disabled(
     set: Set,
 ) -> Result<Show<IdentityProviderView>, ApiError> {
     let at = p.at()?;
-    // Each change of a provider moves its owner's state key too: a try that meets one is decided
-    // again by the write itself, and only its own record is read again here.
+    // A change of a provider moves its owner's state key too: a try that meets one is decided again by
+    // the write itself, and only its own record is read again here. A stop sent again moves that record
+    // alone: a try that meets one is made again on it, by the same decision.
     let (disabled, acknowledged, etag_sent, change) = match &set {
         Set::Disabled { acknowledged } => (true, *acknowledged, None, "changed, disabled"),
         // It locks nobody out.

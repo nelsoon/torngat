@@ -151,9 +151,10 @@ If somebody hostile is in the organization, keep them out before you let anybody
 
    A freeze lets everybody disable, and delete keys and agreements, whoever is hostile too. Each of these can refuse the command of step 2
    ("changed: read it again") or the use of the code (`503`) that comes at the same moment: send it again, the same code can be used
-   again. A few tries are enough, as each thing can be disabled or deleted only once while the organization is frozen. A `503` can also
-   mean that the pages serve as many requests as they can at the moment: try again a little later. If it cannot wait for the customer,
-   use the code yourself, and recover once more for the customer afterwards.
+   again. That ends by itself: while the organization is frozen, each thing that is there can be disabled or deleted only once. It
+   stops at once when the account disables the provider or the service account that they sign in with, or deletes the agreement that
+   lets them in. A `503` can also mean that the pages serve as many requests as they can at the moment: try again a little later.
+   If it cannot wait for the customer, use the code yourself, and recover once more for the customer afterwards.
 4. Lift the freeze. Then the account removes the rest: the roles that they do not know (`torngat --session acme-emergency access list --org acme`), those on
    projects too, the service accounts and the providers; and it gives `admin` to who shall have it.
 

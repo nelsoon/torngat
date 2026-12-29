@@ -491,6 +491,24 @@ async fn every_write_of_an_account_moves_the_organization_s_state_key() {
     e.store.shutdown().await.unwrap();
 }
 
+/// #556: an account that is disabled already and is disabled again is not written, nor the organization's
+/// state key, so under a freeze, which lets it through, nothing is held back by it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_account_disabled_again_leaves_the_state_key() {
+    let e = Env::new().await;
+    e.done("POST", &format!("{ALL}?service_account_id=app"), json!({}))
+        .await;
+    e.freeze_to(&org(), "stopped").await;
+    let account = format!("{ALL}/app");
+    let first = e.done("PATCH", &account, is_disabled(true)).await;
+    let last = e.moved().await;
+    for _ in 0..3 {
+        assert_eq!(e.done("PATCH", &account, is_disabled(true)).await, first);
+        assert_eq!(e.moved().await, last);
+    }
+    e.store.shutdown().await.unwrap();
+}
+
 /// An administrator of the organization does all of it, an auditor reads, and nobody else does
 /// either, an administrator of one of its projects among them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
