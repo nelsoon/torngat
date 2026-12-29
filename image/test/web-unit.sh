@@ -3,14 +3,26 @@
 # kernel holds it to: that it can take port 443 and no other (SocketBindAllow=, SocketBindDeny=, which
 # systemd leaves out without a word but in its log where the kernel cannot hold them), that a connection
 # outward ends it, that it reaches no local socket, no key but its own and writes nowhere.
-#   web-unit.sh UNIT PROGRAM          as root, on systemd, port 443 free: the whole check, with the user of
-#                                     sysusers.d; PROGRAM not in /home, /root or /tmp, which the unit hides
+#   web-unit.sh UNIT PROGRAM          as root, on systemd: the whole check, with the user of sysusers.d;
+#                                     PROGRAM not in /home, /root or /tmp, which the unit hides
 #   web-unit.sh --user UNIT PROGRAM   without root: a part, and it says what is left out
-# It runs a copy under another name, with files of its own. It fails for what it cannot look at. Needs
-# python3 and openssl, and nsenter as root.
+# It runs a copy under another name, with files of its own, and as root in a network of its own, so that port
+# 443 is free there. It fails for what it cannot look at. Needs python3 and openssl, and as root ip, unshare
+# and nsenter.
 set -euo pipefail
 user=()
 if [ "${1:-}" = --user ]; then user=(--user); shift; fi
+# The network of this process alone, which the unit is put into: what else runs on the machine may have port
+# 443 (on GitHub's runners their proxy has it at times, on 127.0.0.2, and then no program gets it on all
+# addresses). It has the machine's settings, as a new one starts with the kernel's.
+if [ ${#user[@]} = 0 ] && [ "$(id -u)" = 0 ]; then
+  if [ "${1:-}" != --in-own-network ]; then exec unshare --net -- "$BASH" "$0" --in-own-network "$@"; fi
+  shift
+  ip link set lo up mtu "$(nsenter -t 1 -n ip -o link show lo | sed 's/.* mtu \([0-9]*\) .*/\1/')"
+  for k in core/somaxconn ipv4/ip_local_port_range ipv4/ip_unprivileged_port_start ipv4/tcp_fastopen; do
+    nsenter -t 1 -n cat "/proc/sys/net/$k" >"/proc/sys/net/$k"
+  done
+fi
 unit=$(realpath "${1:?UNIT}") program=$(realpath "${2:?PROGRAM}")
 real=torngat-web name=torngat-web-check port=443
 tmp=$(mktemp -d)
@@ -59,13 +71,15 @@ chmod -R a+rX "$own"
 chmod 0640 "$own/etc/tls/pages/key.pem"
 [ ${#user[@]} != 0 ] || chgrp "$real" "$own/etc/tls/pages/key.pem"
 
-# The unit as it is but for the paths; without root, also without what only root can set up (systemd would
-# go on without some of it), and on another port.
+# The unit as it is but for the paths and the network; without root, also without what only root can set up
+# (systemd would go on without some of it), and on another port, in the machine's network.
 sed -e "s|/etc/torngat|$own/etc|g" -e "s|/usr/share/torngat/web|$own/pages|g" \
   -e "s|^ExecStart=/usr/bin/torngatd web\$|ExecStart=$program web --sites $own/etc --pages $own/pages|" "$unit" >"$tmp/unit"
 if [ ${#user[@]} != 0 ]; then
   sed -i -E -e '/^(User|Group|PartOf|After|OOMScoreAdjust|CapabilityBoundingSet|AmbientCapabilities|SocketBind[A-Za-z]+|Private[A-Za-z]+|Protect[A-Za-z]+|ProcSubset|ReadOnlyPaths|InaccessiblePaths)=/d' \
     -e "s|^ExecStart=.*|& --listen 127.0.0.1:$port|" "$tmp/unit"
+else
+  sed -i "s|^\[Service\]\$|&\nNetworkNamespacePath=/proc/$$/ns/net|" "$tmp/unit"
 fi
 grep -q "^ExecStart=$program web --sites $own/etc --pages $own/pages" "$tmp/unit" || fail "the unit does not start the program"
 install -m 0644 "$tmp/unit" "$dir/$name.service"
