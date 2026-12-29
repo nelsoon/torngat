@@ -2078,12 +2078,23 @@ impl Hold {
     }
 
     /// Holds back what follows after the failure `e`: for the wait that a refusal for the write budget
-    /// asks ([`budget`]), else for the next of the waits between connections, so that a store that does
-    /// not answer is not asked by every node at once.
-    fn failed(&mut self, e: &tonic::Status) {
+    /// asks ([`budget`]), else, where the failure passes by itself, for the next of the waits between
+    /// connections, so that a store that does not answer is not asked by every node at once. Whether it
+    /// does: any other failure would come again as soon, and what it refuses waits for the next look.
+    fn failed(&mut self, e: &tonic::Status) -> bool {
+        use tonic::Code::{Aborted, Cancelled, DeadlineExceeded, Internal, Unavailable};
         let seed = backoff::spread_seed();
         let refused = budget::wait_after(e, seed);
-        let wait = refused.unwrap_or_else(|| self.waits.next(None, seed));
+        let wait = match (refused, e.code()) {
+            (Some(wait), _) => wait,
+            (None, Aborted | Cancelled | DeadlineExceeded | Internal | Unavailable) => {
+                self.waits.next(None, seed)
+            }
+            (None, _) => {
+                tracing::warn!(error = %e, "cannot send the inventory");
+                return false;
+            }
+        };
         let wait_ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX);
         if refused.is_some() {
             tracing::info!(
@@ -2094,6 +2105,7 @@ impl Hold {
             tracing::warn!(error = %e, wait_ms, "cannot send the inventory: sent again after the wait");
         }
         self.until = Some(tokio::time::Instant::now() + wait);
+        true
     }
 }
 
@@ -2124,10 +2136,7 @@ async fn report(
                     kept.reported(&now);
                     *last = now;
                 }
-                Err(e) => {
-                    held.failed(&e);
-                    return true;
-                }
+                Err(e) => return held.failed(&e),
             }
         }
     }
@@ -2169,7 +2178,7 @@ async fn register_at_start(
 /// (`last`): the host status at once and every [`HOST_EVERY`], and as soon as the membership, the
 /// member fault or the compute report changes; the inventory at once (the session registers
 /// without asking the disks, which can take a while), then every [`INVENTORY_EVERY`]. Only a
-/// status that changed is sent; where that fails, again after a wait ([`Hold`]).
+/// status that changed is sent; where that fails and may pass, again after a wait ([`Hold`]).
 async fn refresh_inventory(
     mut client: ControlClient<Channel>,
     mut last: torngat_api::node::NodeStatus,
@@ -4541,6 +4550,27 @@ mod tests {
         let before = tokio::time::Instant::now();
         sweep_ends(&kept).await;
         assert_eq!(before.elapsed(), sweep::SWEEP_RETRY);
+    }
+
+    /// A failure that passes holds the next `Register` back, for longer each time; one that is taken makes
+    /// the waits begin again. A failure that would come again holds nothing back.
+    #[tokio::test(start_paused = true)]
+    async fn the_waits_of_a_failed_register_begin_again_once_one_is_taken() {
+        let policy = backoff::Policy::AGENT;
+        let mut held = Hold::new(policy);
+        let passes = tonic::Status::unavailable("store unavailable, retry");
+        for _ in 0..8 {
+            assert!(held.failed(&passes));
+        }
+        assert_eq!(held.waits.drawn_under(), policy.max);
+        held.taken();
+        assert!(held.failed(&passes));
+        assert_eq!(held.waits.drawn_under(), policy.first);
+        assert!(held.until.unwrap() <= tokio::time::Instant::now() + policy.first);
+
+        let mut held = Hold::new(policy);
+        assert!(!held.failed(&tonic::Status::invalid_argument("malformed")));
+        assert!(held.until.is_none());
     }
 
     /// RR-5 (#240, round 2): roles taken again unchanged (as each message of the controller

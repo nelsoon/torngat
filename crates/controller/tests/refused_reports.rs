@@ -967,6 +967,71 @@ async fn a_failed_register_in_the_status_loop_is_sent_again_soon() {
     s.abort();
     e.store.shutdown().await.unwrap();
 }
+
+/// A `Register` refused for what it says would be refused again: it is not sent again before the next
+/// change or the next look, so no disk is asked again and again for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_register_refused_for_good_waits_for_the_next_look() {
+    let _alone = MEMBER_FAULT.lock().await;
+    let disks = one_disk();
+    let e = env_with(Vec::new(), false, false).await;
+    let (fake, cfg) = refusing(&e).await;
+    // The session's own `Register` is taken; the full look's, with the disk, and all after it are
+    // refused.
+    let bad = tonic::Status::invalid_argument("malformed node status");
+    fake.refuse_registers_after(1, usize::MAX, bad);
+    let s = session_kept(
+        cfg,
+        &FakeRuntime::default(),
+        torngat_agent::storage::NoDriver,
+        FakeCrypt::default(),
+        torngat_agent::Kept::with_disk_root(disks.path().to_path_buf()),
+    );
+    let looks = || {
+        let all = fake.registers();
+        all.iter().filter(|r| r.1 && r.3 == Some(1)).count()
+    };
+    until("the full look refused", Duration::from_secs(20), || async {
+        looks() > 0
+    })
+    .await;
+    // The waits of a failure that passes would send it again three times or more by then.
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    assert_eq!(looks(), 1, "sent again");
+    assert!(!s.is_finished());
+    s.abort();
+    e.store.shutdown().await.unwrap();
+}
+
+/// A full look whose `Register` failed for a store that did not answer is made again after the wait,
+/// not a period (up to 30 min) later: its disks reach the store.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_full_look_is_made_again_soon() {
+    let _alone = MEMBER_FAULT.lock().await;
+    let disks = one_disk();
+    let e = env_with(Vec::new(), false, false).await;
+    let (fake, cfg) = refusing(&e).await;
+    // The session's own `Register` is taken; the next, the full look's, fails.
+    fake.refuse_registers_after(1, 1, tonic::Status::unavailable("store unavailable, retry"));
+    let s = session_kept(
+        cfg,
+        &FakeRuntime::default(),
+        torngat_agent::storage::NoDriver,
+        FakeCrypt::default(),
+        torngat_agent::Kept::with_disk_root(disks.path().to_path_buf()),
+    );
+    until("the disks stored", Duration::from_secs(20), || async {
+        let node = read::<Value>(&e, torngat_controller::keys::node(&n("n1")).unwrap()).await;
+        let devices = node.unwrap()["status"]["inventory"]["devices"].clone();
+        devices.as_array().is_some_and(|d| d.len() == 1)
+    })
+    .await;
+    let failed = fake.registers().into_iter().find(|r| r.1).unwrap();
+    assert_eq!(failed.3, Some(1), "the one that failed is the full look's");
+    assert!(!s.is_finished());
+    s.abort();
+    e.store.shutdown().await.unwrap();
+}
 const GIB: u64 = 1 << 30;
 
 fn project() -> torngat_api::Scope {

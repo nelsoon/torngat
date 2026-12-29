@@ -33,9 +33,10 @@
 //!   the full inventory included when the refused `Register` was a full look's (it is looked at
 //!   again once the wait is over, not a period later). That wait also delays a `Register` the
 //!   controller would take as exempt, such as the one that ends the wait of a removal of the
-//!   node's controller role, by up to the hint. After any
-//!   other failure it is sent again too, after the waits between connections ([`crate::backoff`]:
-//!   at random under 1 s, then 2 s, up to 20 s), not at the next look.
+//!   node's controller role, by up to the hint. After a failure that passes by
+//!   itself (a store that does not answer, a conflict) it is sent again too, after the waits between
+//!   connections ([`crate::backoff`]: at random under 1 s, then 2 s, up to 20 s). After any other
+//!   failure, only at the next change or the next look.
 
 use std::time::Duration;
 
