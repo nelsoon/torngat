@@ -7,6 +7,7 @@ use torngat_store::Operation;
 
 mod account;
 mod addresses;
+mod bound;
 mod bounds;
 mod code;
 mod console;

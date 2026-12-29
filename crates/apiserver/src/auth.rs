@@ -59,6 +59,7 @@ use crate::{ApiError, AppState, Gate, Listener, body_time, places, query};
 
 pub(crate) mod account;
 pub(crate) mod bounds;
+pub(crate) mod browser;
 pub(crate) mod emergency;
 pub mod exchange;
 pub(crate) mod proof;
@@ -734,7 +735,7 @@ fn credential(gate: &Gate, admitted: &Admitted<'_>, req: &mut Request) -> Creden
                 return Credential::Token(by.presented(token, org));
             }
             (None, Some(token)) if network && here => {
-                let sent = session::Sent::new(token.session(), false, signs_out, org, by);
+                let sent = session::Sent::new(token.session(), None, signs_out, org, by);
                 return Credential::Session(sent);
             }
             (None, None)
@@ -750,7 +751,9 @@ fn credential(gate: &Gate, admitted: &Admitted<'_>, req: &mut Request) -> Creden
                         false => Credential::OtherOrigin,
                         true if !here => Credential::NotHere,
                         true => {
-                            let sent = session::Sent::new(session, true, signs_out, org, by);
+                            let beside = browser::Beside::new(&cookies, req.headers(), &org);
+                            let sent =
+                                session::Sent::new(session, Some(beside), signs_out, org, by);
                             Credential::Session(sent)
                         }
                     };

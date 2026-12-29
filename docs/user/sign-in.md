@@ -92,6 +92,11 @@ always sign in**. Go there, sign in, and you come back signed in.
   ([For the web interface](../admin/identity-providers.md#for-the-web-interface)): use `torngat login`.
 - You have at most eight sessions. One more in a browser ends your oldest one in a browser; with eight of the command line, end one with
   `torngat logout`.
+- **With Chrome on Windows, and recent Chrome on macOS**, your session is tied to that browser on that computer, according to Chrome.
+  Nothing has to be set up. Whoever copies the session's cookie out of your browser cannot use it elsewhere; who copies all of the
+  session's cookies can for about ten minutes. We have not verified this on Windows or macOS ourselves yet. In any other browser a copied
+  cookie works until the session ends: sign out when you are done.
+- It does not protect you from a program that runs on your own computer and uses your browser.
 - What you can do there today is to see who you are signed in as, and to sign out. For the rest, use the `torngat` client.
 
 ## Use a session

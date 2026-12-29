@@ -26,6 +26,7 @@ use torngat_pki::{SessionId, SessionToken, VisitToken};
 use torngat_store::{Key, ReadSet, Versioned};
 
 use super::bounds::{Kept, ReadPlace, UnknownKey};
+use super::browser::Beside;
 use super::exchange::{At, Stored, TRIES, organization, session_info};
 use super::*;
 use crate::answer::{Answer, Answered, Show};
@@ -36,7 +37,7 @@ use crate::load::{LOAD_WITHIN, Loaded};
 use crate::shape::Form;
 use crate::tenancy::{read_state, state_key};
 use crate::tokens::{SignIn, SignedInBy};
-use crate::web::no_cookie;
+use crate::web::no_cookies;
 use zeroize::Zeroizing;
 
 /// Reads of sessions at once in one program: past them, `503` to come again. Chosen, not measured.
@@ -79,12 +80,13 @@ impl SentToken {
 pub(super) struct Sent {
     /// `None`: it is no session, so nobody's.
     token: Option<Arc<SentToken>>,
-    /// Whether it came in a cookie.
-    cookie: bool,
+    /// What came beside it, in a cookie.
+    cookie: Option<Beside>,
     /// The key that the connection proved, beside a visit alone.
     key: Option<Proved>,
-    /// Whether it is sent to be ended ([`end_current`]), and for nothing else.
-    signs_out: bool,
+    /// Whether its secret is enough: it is sent to be ended ([`end_current`]), or by the browser that binds
+    /// it ([`super::browser`]), and for nothing else.
+    alone: bool,
     org: Name,
     by: SignIn,
 }
@@ -166,8 +168,8 @@ pub(super) async fn read(
 impl Sent {
     pub(super) fn new(
         token: Option<SentToken>,
-        cookie: bool,
-        signs_out: bool,
+        cookie: Option<Beside>,
+        alone: bool,
         org: Name,
         by: SignIn,
     ) -> Self {
@@ -176,7 +178,7 @@ impl Sent {
             token,
             cookie,
             key: None,
-            signs_out,
+            alone,
             org,
             by,
         }
@@ -186,10 +188,18 @@ impl Sent {
     pub(super) fn by_key(token: SentToken, key: Proved, org: Name, by: SignIn) -> Self {
         let key = Some(key);
         // One of a service is not renewed: ended, it is over.
-        let signs_out = false;
+        let alone = false;
         Self {
             key,
-            ..Self::new(Some(token), false, signs_out, org, by)
+            ..Self::new(Some(token), None, alone, org, by)
+        }
+    }
+
+    /// The same once its request was let in ([`Beside::let_in`]).
+    pub(super) fn let_in(self) -> Self {
+        Self {
+            cookie: self.cookie.map(Beside::let_in),
+            ..self
         }
     }
 
@@ -201,7 +211,7 @@ impl Sent {
     /// Of a cookie, or of a session beside a key, it, as it is remembered when there is no such session.
     /// Any other bearer is a guess each time.
     pub(super) fn unknown(&self) -> Option<UnknownKey> {
-        let is_kept = self.cookie || self.key.is_some();
+        let is_kept = self.cookie.is_some() || self.key.is_some();
         let token = self.token.as_ref().filter(|_| is_kept)?;
         Some(UnknownKey {
             key: Kept::Session(Sha256::digest(token.encode().as_bytes()).into()),
@@ -213,8 +223,19 @@ impl Sent {
     /// `503` while that cannot be told. A session of the web interface is one in its cookie alone, and
     /// only such a one is: a text copied out of a browser is no bearer. A service account's is one beside
     /// its own key alone, and a person's beside none: to any other key nothing more is told of it. One that
-    /// lets nobody in until it is renewed can still be ended.
+    /// its browser binds needs a pass beside its cookie. One that lets nobody in until it is renewed can
+    /// still be ended.
     pub(super) async fn check(&self, state: &AppState) -> Result<Caller, NotIn> {
+        for _ in 0..TRIES {
+            if let Some(caller) = self.look(state).await? {
+                return Ok(caller);
+            }
+        }
+        Err(ApiError::SignInUnchecked.into())
+    }
+
+    /// One try of [`Self::check`]. `None`: the session changed since it was read.
+    async fn look(&self, state: &AppState) -> Result<Option<Caller>, NotIn> {
         let sent = self.token.as_deref().ok_or(ApiError::Unauthenticated)?;
         let token = sent.session();
         let of_emergency =
@@ -261,7 +282,7 @@ impl Sent {
         let proved = token.proves(stored.as_ref().map(StoredSession::secret_sha256));
         let stored = stored.filter(|s| {
             let bound_to = s.service().map(|visit| visit.key);
-            proved && is_web(s) == self.cookie && bound_to.as_ref() == self.key()
+            proved && is_web(s) == self.cookie.is_some() && bound_to.as_ref() == self.key()
         });
         let Some(stored) = stored else {
             return Err(match is_gone {
@@ -271,13 +292,24 @@ impl Sent {
         };
         // One made in the future was not made here: with a time of its own it would last as long as it says.
         let at = now();
-        let ended = match self.signs_out {
+        let ended = match self.alone {
             true => stored.is_over(at),
             false => stored.ended(at),
         };
         if ended || stored.create_time() > at.saturating_add(torngat_oidc::LEEWAY) {
             return Err(ApiError::SessionEnded.into());
         }
+        let (stored, revision) = match self.cookie.as_ref().filter(|_| !self.alone) {
+            Some(beside) => {
+                let at = (&self.org, &key, token.id());
+                let admits = beside.admits(state, at, stored, revision).await?;
+                let Some(admitted) = admits else {
+                    return Ok(None);
+                };
+                admitted
+            }
+            None => (stored, revision),
+        };
         let is_visit = matches!(sent, SentToken::Visit(_));
         let (principal, vouched) = match stored.service() {
             Some(visit) => (acting(visit), None),
@@ -286,7 +318,7 @@ impl Sent {
                 let vouched = Vouched {
                     issued: stored.token_iat(),
                     generation: stored.provider_generation(),
-                    by: SignedInBy::asked(self.cookie),
+                    by: SignedInBy::asked(self.cookie.is_some()),
                     of_secret: None,
                 };
                 (Principal::User(person), Some(vouched))
@@ -297,7 +329,7 @@ impl Sent {
         if visitor.is_none() && is_visit {
             return Err(ApiError::Unauthenticated.into());
         }
-        Ok(Caller {
+        Ok(Some(Caller {
             principal,
             checked: Some(Stamp { key, revision }),
             vouched,
@@ -307,7 +339,7 @@ impl Sent {
                 visitor: visitor.map(Arc::new),
             })),
             key_ends: None,
-        })
+        }))
     }
 
     /// Of the visit `stored`, whose record has the `revision`, by `principal` at the organization with the
@@ -437,8 +469,8 @@ impl Current {
 
     /// Removes it, with the organization's count, also when it was renewed since it was checked. One that is
     /// gone already is ended too, and so is each one of an organization that is: what is left of those
-    /// goes with it, and no count is written.
-    async fn end(&self) -> Result<(), ApiError> {
+    /// goes with it, and no count is written. The log says that it was ended `by`.
+    pub(super) async fn end(&self, by: &str) -> Result<(), ApiError> {
         if self.open.stored.answered_code().is_some() {
             return emergency::end(&self.state, &self.record).await;
         }
@@ -467,7 +499,7 @@ impl Current {
                     let gone = vec![self.record.key.clone()];
                     if stored.commit(&found, left, None, gone).await? {
                         let (session, org) = (self.open.id.id(), &self.org);
-                        tracing::info!(session, %org, "a session was ended by its holder");
+                        tracing::info!(session, %org, "a session was ended by {by}");
                         return Ok(());
                     }
                 }
@@ -484,26 +516,26 @@ pub(crate) async fn get_current(Extension(current): Extension<Current>) -> Show<
 }
 
 /// `DELETE /v1/orgs/{org}/sessions/current`: ends it. No request is let in with it from the commit
-/// on, and what was let in before writes nothing more. A browser is told to forget its cookie, here
+/// on, and what was let in before writes nothing more. A browser is told to forget its cookies, here
 /// alone: anywhere else, a late answer could take away the cookie of a newer sign-in.
 pub(crate) async fn end_current(
     Extension(current): Extension<Current>,
 ) -> Result<SignedOut, ApiError> {
     let web = is_web(&current.open.stored);
-    let forget = web.then(|| no_cookie(&current.org)).transpose()?;
-    current.end().await.map(|()| SignedOut(forget))
+    let forget = web.then(|| no_cookies(&current.org)).transpose()?;
+    current.end("its holder").await.map(|()| SignedOut(forget))
 }
 
-/// Nothing, and what takes a browser's cookie away.
+/// Nothing, and what takes a browser's cookies away.
 #[derive(Debug)]
-pub(crate) struct SignedOut(Option<HeaderValue>);
+pub(crate) struct SignedOut(Option<[HeaderValue; 2]>);
 
 impl IntoResponse for SignedOut {
     fn into_response(self) -> Response {
         let mut answer = Show(Empty {}).into_response();
-        answer
-            .headers_mut()
-            .extend(self.0.map(|cookie| (SET_COOKIE, cookie)));
+        for cookie in self.0.into_iter().flatten() {
+            answer.headers_mut().append(SET_COOKIE, cookie);
+        }
         answer
     }
 }

@@ -158,11 +158,13 @@ const KNOWN: &[&str] = &[
     "auth/proof.rs known_leader: to known_leader",
     "auth/proof.rs transact: transact",
     // Reads by a function of its own: the caller's key, the state for a decision, the list of keys,
-    // the level, the members, whether something is on a node, where an organization's people sign in.
+    // the level, the members, whether something is on a node, where an organization's people sign in, and
+    // whether a provider still vouches for a browser that asks for its next pass.
     "auth.rs administrator: to ",
     "auth.rs belongs: to read",
     "auth.rs decide: to read",
     "auth.rs signed_in: to check",
+    "auth/browser.rs let_in: to read",
     "auth/emergency/providers.rs list: to providers_of",
     "auth/exchange.rs has_a_role: to read",
     // Of a sign-in with a provider's code: the providers, and the controller program's opening of the
@@ -184,6 +186,10 @@ const KNOWN: &[&str] = &[
     // The same session once its provider vouched again, by whoever has its secret: on those conditions
     // and its own record's (`what_ends_a_session_during_its_renewal_wins`).
     "auth/exchange.rs replace: transact",
+    // The same session once its browser answered with a key, and once it showed its first pass, by whoever has
+    // its secret: on its own record as it was read, which only the binding of it changes
+    // (`passes_that_come_together_bind_once`, `a_session_that_goes_is_not_written_back`).
+    "auth/browser.rs replace: transact",
     // The session of an organization's emergency account, by whoever holds its passkey or has that session,
     // with what is recorded of the passkey: on the records that the passkey was checked against, or on the
     // session's (`a_sign_in_is_written_only_over_the_records_it_was_checked_against`).
@@ -384,7 +390,7 @@ fn every_create_and_resize_is_checked() {
         "platform/nodes.rs update_node: update_object",
         "tenancy.rs update: update_object",
     ];
-    const DIRECT: [&str; 77] = [
+    const DIRECT: [&str; 78] = [
         // What the ways above write with.
         "auth/proof.rs transact: .transact",
         "auth/proof.rs write_one: .transact",
@@ -445,6 +451,7 @@ fn every_create_and_resize_is_checked() {
         // A person's session, what it takes the place of, and how many there are: no limit is on them.
         "auth/exchange.rs commit: .transact",
         "auth/exchange.rs replace: .transact",
+        "auth/browser.rs replace: .transact",
         // The emergency account's one session, which is no resource either, and its own record.
         "auth/emergency.rs commit: .transact",
         // It takes a passkey away from that account.
@@ -481,7 +488,7 @@ fn every_create_and_resize_is_checked() {
         "platform/settings.rs put_tpm: .put",
         "platform/state.rs write: .transact",
     ];
-    const OTHER: [&str; 7] = [
+    const OTHER: [&str; 8] = [
         // A volume type's delete: its mark, and that taken back.
         "platform/volume_types.rs delete_type_then: .put",
         // A `make` of its own, which makes a backup.
@@ -492,6 +499,8 @@ fn every_create_and_resize_is_checked() {
         "auth/exchange.rs create_session: make",
         "auth/exchange.rs once: make",
         "auth/exchange/code.rs made: make",
+        // Of its own too, an offer to a browser: it is in that session.
+        "auth/browser.rs offered: make",
         // A session too, at another organization (#559), by the same `commit`.
         "auth/visit.rs create_visit: make",
     ];

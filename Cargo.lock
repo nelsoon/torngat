@@ -4290,6 +4290,7 @@ dependencies = [
  "torngat-api",
  "torngat-pki",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]

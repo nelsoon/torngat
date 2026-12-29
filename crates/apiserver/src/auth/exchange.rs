@@ -44,6 +44,7 @@ use axum::http::header::{CACHE_CONTROL, SET_COOKIE};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use time::OffsetDateTime;
+use torngat_accounts::browser::Offer;
 use torngat_api::Name;
 use torngat_api::session::{CreateSessionRequest, CreateSessionResponse, SessionInfo, WEB_CLIENT};
 use torngat_api::tenancy::{Organization, StateKey, Unreadable};
@@ -58,6 +59,7 @@ use torngat_store::{
 };
 use zeroize::{Zeroize, Zeroizing};
 
+use super::browser::REGISTRATION;
 use super::emergency::Stranger;
 use super::proof::Again;
 use super::session::is_web;
@@ -789,8 +791,8 @@ impl Exchange {
             }
             match &wanted {
                 Wanted::New(client) => {
-                    if let Some((token, session)) = self.once(&mut caller, client).await? {
-                        return self.answer(caller.principal, token, &session);
+                    if let Some((token, session, offer)) = self.once(&mut caller, client).await? {
+                        return self.answer(caller.principal, token, &session, offer);
                     }
                 }
                 Wanted::Renewal(token) => {
@@ -857,7 +859,7 @@ impl Exchange {
         &self,
         caller: &mut Caller,
         client: &Name,
-    ) -> Result<Option<(SessionToken, StoredSession)>, ApiError> {
+    ) -> Result<Option<(SessionToken, StoredSession, Option<Offer>)>, ApiError> {
         let by = SignedInNow::of(caller)?;
         let holder = Holder::person(by.person.provider_uid, by.person.subject.as_str());
         let at = At {
@@ -912,6 +914,13 @@ impl Exchange {
             NewSessionError::Ended => ApiError::TokenRefused(Refusal::TokenExpired),
             e => ApiError::Internal(e.to_string()),
         })?;
+        let (session, offer) = match web {
+            true => {
+                let (session, offer) = browser::offered(&session, token.id())?;
+                (session, Some(offer))
+            }
+            false => (session, None),
+        };
         let new = (&token, &session);
         let room = stored.room(&found, count, own, new, now).await?;
         let Some(room) = room else { return Ok(None) };
@@ -922,7 +931,7 @@ impl Exchange {
                     None => return Ok(None),
                 };
         let made = stored.add(&found, room, full, new, now).await?;
-        Ok(made.then_some((token, session)))
+        Ok(made.then_some((token, session, offer)))
     }
 
     /// Whether the person has a role on the organization itself, a custom one too: one that reads it,
@@ -981,12 +990,16 @@ impl Exchange {
         by: Principal,
         token: SessionToken,
         session: &StoredSession,
+        offer: Option<Offer>,
     ) -> Result<NewSession, ApiError> {
         let (id, client) = (token.id().id(), session.client());
         let (person, source) = (by.name(), self.source);
         tracing::info!(%person, session = id, %client, ?source, "signed in: a session was made");
         let org = SignedInNow::of(&self.caller)?.org;
-        told_once(by, org, (id, token.encode()), session)
+        let mut told = told_once(by, org, (id, token.encode()), session)?;
+        let offer = offer.map(|offer| browser::registration(org, &offer));
+        told.offer = offer.transpose()?;
+        Ok(told)
     }
 
     /// The answer to a renewal, whose caller has the session's text.
@@ -1000,7 +1013,11 @@ impl Exchange {
         let (person, source) = (by.name(), self.source);
         tracing::info!(%person, session = id, ?source, "a session was renewed");
         let told = told(by, SignedInNow::of(&self.caller)?.org, id, session);
-        Ok(NewSession { told, cookie: None })
+        Ok(NewSession {
+            told,
+            cookie: None,
+            offer: None,
+        })
     }
 }
 
@@ -1030,7 +1047,7 @@ fn is_written<T>(done: Result<T, StoreError>) -> Result<bool, ApiError> {
 }
 
 /// What is stored of `session`.
-fn encoded(session: &StoredSession) -> Result<Vec<u8>, ApiError> {
+pub(super) fn encoded(session: &StoredSession) -> Result<Vec<u8>, ApiError> {
     let value = session.encode()?;
     value.ok_or_else(|| ApiError::Internal("a session is too long".into()))
 }
@@ -1047,7 +1064,11 @@ pub(super) fn told_once(
         .then(|| session_cookie(org, &text, told.session.expires_in))
         .transpose()?;
     told.token = cookie.is_none().then(|| std::mem::take(&mut *text));
-    Ok(NewSession { told, cookie })
+    Ok(NewSession {
+        told,
+        cookie,
+        offer: None,
+    })
 }
 
 /// What `by` is told of their session `id` at `org`, without its text.
@@ -1075,6 +1096,8 @@ pub(super) fn session_info(id: &str, session: &StoredSession) -> SessionInfo {
         renewable_until,
         renewable_for: renewable_until.map(left),
         client: session.client().clone(),
+        browser_bound: is_web(session)
+            .then(|| session.browser().is_some_and(|b| b.bound_time().is_some())),
     }
 }
 
@@ -1106,6 +1129,8 @@ fn unread(org: &Name, why: impl std::fmt::Display) -> ApiError {
 pub(crate) struct NewSession {
     told: CreateSessionResponse,
     cookie: Option<HeaderValue>,
+    /// To a browser, to bind the session ([`browser`]).
+    offer: Option<HeaderValue>,
 }
 
 impl Drop for NewSession {
@@ -1120,6 +1145,8 @@ impl IntoResponse for NewSession {
         let mut answer = (StatusCode::CREATED, [(CACHE_CONTROL, "no-store")], told).into_response();
         let cookie = self.cookie.clone().map(|cookie| (SET_COOKIE, cookie));
         answer.headers_mut().extend(cookie);
+        let offer = self.offer.clone().map(|offer| (REGISTRATION, offer));
+        answer.headers_mut().extend(offer);
         answer
     }
 }

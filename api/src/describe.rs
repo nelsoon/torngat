@@ -35,6 +35,10 @@ pub const VISIT: &str = "Asks no permission: for a person of this organization, 
 /// Of a call that nobody has to be known for.
 pub const STRANGER: &str = "Asks for no credential, and looks at none: for the sign-in \
     pages of the web interface, which alone may ask it.";
+/// Of the two that a browser asks by itself.
+pub const BROWSER: &str = "Asked by a browser alone, never by a client: one that binds the session to a \
+    key of its own (Device Bound Session Credentials) sends it by itself, with the session's cookie. A `403` \
+    has a challenge for the browser to sign, in the header `Secure-Session-Challenge`, and no body.";
 /// Of the one that a program asks.
 pub const REDEEM: &str = "Asks for no credential, and looks at none: for a program, with the code that \
     the sign-in's page handed to it. Not answered on the address for browsers.";

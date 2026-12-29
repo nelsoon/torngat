@@ -1,5 +1,5 @@
 //! A passkey in software and the browser in front of it. Every part of an answer can be changed
-//! before it is signed.
+//! before it is signed. And a browser that binds its session to a key ([`crate::browser`]).
 
 use aws_lc_rs::digest::{SHA256, digest};
 use aws_lc_rs::rand::SystemRandom;
@@ -239,6 +239,50 @@ pub fn answered(
 }
 
 pub fn as_sent(_: &mut SignInAnswer) {}
+
+/// A browser with the key that it binds a session to.
+pub struct Browser(sig::EcdsaKeyPair);
+
+impl Browser {
+    #[allow(clippy::new_without_default)]
+    pub fn new() -> Self {
+        let with = &sig::ECDSA_P256_SHA256_FIXED_SIGNING;
+        Self(sig::EcdsaKeyPair::generate(with).unwrap())
+    }
+
+    /// Its public key: the two coordinates.
+    pub fn key(&self) -> [u8; 64] {
+        self.0.public_key().as_ref()[1..].try_into().unwrap()
+    }
+
+    fn header(&self, with_key: bool) -> Value {
+        let mut header = serde_json::json!({"alg": "ES256", "typ": "dbsc+jwt"});
+        if with_key {
+            let [x, y] = [&self.key()[..32], &self.key()[32..]].map(base64url::encode);
+            header["jwk"] = serde_json::json!({"kty": "EC", "crv": "P-256", "x": x, "y": y});
+        }
+        header
+    }
+
+    /// A token of `header` and `claims`, signed.
+    pub fn signs(&self, header: &Value, claims: &Value) -> String {
+        let [header, claims] = [header, claims].map(|part| base64url::encode(part.to_string()));
+        let signed = format!("{header}.{claims}");
+        let signature = self.0.sign(&SystemRandom::new(), signed.as_bytes());
+        format!("{signed}.{}", base64url::encode(signature.unwrap()))
+    }
+
+    /// Its answer to an offer.
+    pub fn registers(&self, challenge: &str, offer: &str) -> String {
+        let claims = serde_json::json!({"jti": challenge, "authorization": offer});
+        self.signs(&self.header(true), &claims)
+    }
+
+    /// Its answer to a challenge.
+    pub fn answers(&self, challenge: &str) -> String {
+        self.signs(&self.header(false), &serde_json::json!({"jti": challenge}))
+    }
+}
 
 /// The bytes of the member `name` of `v`, which is base64url.
 pub fn bytes(v: &Value, name: &str) -> Vec<u8> {

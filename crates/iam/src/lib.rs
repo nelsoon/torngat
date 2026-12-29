@@ -13,6 +13,7 @@ mod access;
 mod account;
 mod agreement;
 mod allowed;
+mod bound;
 mod class;
 mod condition;
 mod custom;
@@ -46,6 +47,7 @@ pub use account::{
 };
 pub use agreement::{AgreementDamage, MAX_AGREEMENT_RECORD_LEN, StoredAgreement};
 pub use allowed::{MAX_ALLOWED_RECORD_LEN, StoredAllowed};
+pub use bound::BoundBrowser;
 pub use class::Class;
 pub use condition::{
     Answer, Condition, ConditionBound, Formula, FormulaEnv, FormulaOf,

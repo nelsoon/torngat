@@ -101,7 +101,7 @@ fn one(dir: &std::path::Path, state: AppState, current: Current) -> (Browsers, S
     let certificate = Certificate::of_the_api(dir, &names);
     let keys = SignIns {
         keys: ProviderKeys::new(),
-        web: Some(WebInterface::new(names.application, names.sign_in).unwrap()),
+        web: Some(WebInterface::new(names.application, names.sign_in, names.api).unwrap()),
     };
     let browsers = Browsers {
         at,
@@ -141,7 +141,7 @@ async fn the_listener_for_browsers_follows_the_lead() {
     for (id, at) in (1..).zip(at) {
         let names = Names::read(dir.path()).unwrap().unwrap();
         let certificate = Certificate::of_the_api(dir.path(), &names);
-        let pages = WebInterface::new(names.application, names.sign_in).unwrap();
+        let pages = WebInterface::new(names.application, names.sign_in, names.api).unwrap();
         let keys = SignIns {
             keys: ProviderKeys::new(),
             web: Some(pages),

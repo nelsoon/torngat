@@ -16,6 +16,7 @@ torngat-api = { path = "../../api" }
 torngat-pki = { path = "../pki" }
 time.workspace = true
 uuid.workspace = true
+zeroize = "1.9"
 
 [lints]
 workspace = true

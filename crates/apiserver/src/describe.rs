@@ -27,6 +27,7 @@ use torngat_iam::{Class, Permission};
 
 use self::ids::SHARED;
 use crate::ApiError;
+use crate::auth::browser::{REFRESH, REGISTER};
 use crate::auth::emergency::program::REDEEM;
 use crate::merge::{Flat, Input, Only, Tagged, Update};
 use crate::routes::{Access, Call, Credential, ScopeFrom, Side, Table, Verb};
@@ -601,6 +602,7 @@ fn operation(table: &Table, call: &Call, writer: &mut Writer) -> Result<Value, S
             let (access, text) = match call.access {
                 Access::Exchange => ("provider-token", texts::EXCHANGE),
                 Access::Stranger if call.path == REDEEM => ("nobody-known", texts::REDEEM),
+                Access::Stranger if is_a_browser_s(call) => ("own-session", texts::BROWSER),
                 Access::Stranger => ("nobody-known", texts::STRANGER),
                 _ if call.verb == Verb::Post => ("own-session", texts::VISIT),
                 _ => ("own-session", texts::OWN_SESSION),
@@ -628,6 +630,11 @@ fn operation(table: &Table, call: &Call, writer: &mut Writer) -> Result<Value, S
     Ok(operation)
 }
 
+/// Whether a browser asks it by itself, for a session that it binds.
+fn is_a_browser_s(call: &Call) -> bool {
+    [REGISTER, REFRESH].contains(&call.path)
+}
+
 /// What a caller proves who they are with: one of these.
 fn security(call: &Call) -> Value {
     match (call.access, call.access.credential()) {
@@ -638,6 +645,7 @@ fn security(call: &Call) -> Value {
             json!([{"adminKey": []}, {"session": []}])
         }
         (Access::Session, _) => json!([{"session": []}]),
+        (Access::Stranger, _) if is_a_browser_s(call) => json!([{"session": []}]),
         (Access::Stranger, _) => json!([]),
         (_, Credential::TenantOrAdministrator) => json!([{"adminKey": []}, {"session": []}]),
         (_, Credential::Administrator) => json!([{"adminKey": []}]),

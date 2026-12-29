@@ -45,7 +45,7 @@ impl SignedIn {
         self.send(renewal(token, session)).await
     }
 
-    async fn stored(&self, session: &str) -> Vec<u8> {
+    pub(super) async fn stored(&self, session: &str) -> Vec<u8> {
         self.e.raw(&key_of(session)).await.value
     }
 

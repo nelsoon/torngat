@@ -734,6 +734,14 @@ fn an_operation_says_what_it_is_called_with() {
         ),
         ("DELETE /v1/orgs/{org}/sessions/current", json!([session])),
         ("POST /v1/orgs/{org}/visits", json!([key, session])),
+        (
+            "POST /v1/orgs/{org}/sessions/current:register",
+            json!([session]),
+        ),
+        (
+            "POST /v1/orgs/{org}/sessions/current:refresh",
+            json!([session]),
+        ),
         ("POST /v1/orgs/{org}/emergency:signIn", json!([])),
         ("POST /v1/orgs/{org}/emergency:redeem", json!([])),
     ] {
@@ -934,6 +942,8 @@ POST /v1/orgs/{org}/projects/{project}/tagBindings iam.projectTagBindings.create
 POST /v1/orgs/{org}/roleBindings iam.organizationRoleBindings.create
 POST /v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations/{other}:newReference iam.serviceAccounts.newOutsideReference
 POST /v1/orgs/{org}/sessions iam.sessions.create
+POST /v1/orgs/{org}/sessions/current:refresh iam.sessions.refreshCurrent
+POST /v1/orgs/{org}/sessions/current:register iam.sessions.registerCurrent
 POST /v1/orgs/{org}/tagBindings iam.organizationTagBindings.create
 POST /v1/orgs/{org}/tagKeys/{key}/values iam.tagValues.create
 POST /v1/orgs/{org}/visits iam.visits.create
@@ -1151,10 +1161,12 @@ fn an_operation_says_how_it_is_called() {
                 (Some("signed-in"), None) => Some(texts::SIGNED_IN),
                 (Some("signed-in"), Some("organization")) => Some(texts::BELONGS),
                 (Some("provider-token"), Some("organization")) => Some(texts::EXCHANGE),
-                (Some("own-session"), Some("organization")) => {
-                    let visit = call == "POST /v1/orgs/{org}/visits";
-                    Some([texts::OWN_SESSION, texts::VISIT][usize::from(visit)])
-                }
+                (Some("own-session"), Some("organization")) => Some(match &*call {
+                    "POST /v1/orgs/{org}/visits" => texts::VISIT,
+                    "POST /v1/orgs/{org}/sessions/current:register"
+                    | "POST /v1/orgs/{org}/sessions/current:refresh" => texts::BROWSER,
+                    _ => texts::OWN_SESSION,
+                }),
                 (Some("nobody-known"), Some("organization")) if call.ends_with(":redeem") => {
                     Some(texts::REDEEM)
                 }

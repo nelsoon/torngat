@@ -10,6 +10,11 @@ AllowedOutsideList
 BeginEmergencyEnrolment
 BootDisk
 BootDiskInput
+BrowserCredential
+BrowserInstructions
+BrowserScope
+BrowserScopeRule
+BrowserSession
 Burst
 Capability
 CapabilityInput

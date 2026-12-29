@@ -216,7 +216,8 @@ pub enum Access {
     Session,
     /// Nobody known: the sign-in of an organization's emergency account, in a browser and of a program,
     /// and which providers its people sign in with ([`crate::auth::emergency`]). It looks at no credential. No other route takes a caller that is
-    /// not authenticated but the exchange, of a code.
+    /// not authenticated but the exchange, of a code. And what a browser asks by itself for a session that
+    /// it binds, which has a way of its own to say who asks ([`crate::auth::browser`]).
     Stranger,
     /// A permission, on the scope the path names.
     Needs(Needs),
@@ -884,6 +885,7 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
     };
     use crate::{
         allowed,
+        auth::browser,
         auth::emergency::{enrolment, program, providers},
         catalog, console, constraints, custom_limits, custom_roles, deny_rules, emergency_account,
         freezes, identity_providers, images, networks, outside, power, role_bindings, roles,
@@ -1837,6 +1839,20 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
         Writes,
         Access::Session,
         crate::auth::session::end_current,
+    )
+    .add(
+        Post,
+        browser::REGISTER,
+        Writes,
+        Access::Stranger,
+        browser::register,
+    )
+    .add(
+        Post,
+        browser::REFRESH,
+        Writes,
+        Access::Stranger,
+        browser::refresh,
     )
     .add(
         Get,
@@ -2818,6 +2834,9 @@ mod tests {
         assert_eq!(session, [(Verb::Get, own), (Verb::Delete, own), visits]);
         // The whole of what is asked by nobody known.
         let of_nobody_known = [
+            // By a browser itself, for a session whose cookie it sends (`crate::auth::browser`).
+            (Verb::Post, "/v1/orgs/{org}/sessions/current:register"),
+            (Verb::Post, "/v1/orgs/{org}/sessions/current:refresh"),
             // Where a page can send somebody to sign in.
             (Verb::Get, "/v1/orgs/{org}/signIn"),
             (Verb::Post, "/v1/orgs/{org}/emergency:challenge"),
@@ -2968,6 +2987,8 @@ mod tests {
 /v1/orgs/{org}/projects/{project}/volumes/{volume}
 /v1/orgs/{org}/sessions
 /v1/orgs/{org}/sessions/current
+/v1/orgs/{org}/sessions/current:register
+/v1/orgs/{org}/sessions/current:refresh
 /v1/orgs/{org}/visits
 /v1/orgs/{org}/whoami
 /v1/orgs/{org}/policy
@@ -3108,7 +3129,7 @@ mod tests {
         // passes. A change that comes here is decided as one of `KNOWN`: those that are here make a
         // session, as a frozen customer's people still sign in and read, its emergency account too, also
         // at another organization that agreed, where they change nothing either, and end one's own.
-        const NO_PERMISSION: [&str; 18] = [
+        const NO_PERMISSION: [&str; 20] = [
             "GET /v1/version",
             "GET /v1/roles",
             "GET /v1/roles/{role}",
@@ -3116,6 +3137,9 @@ mod tests {
             "POST /v1/orgs/{org}/sessions",
             "GET /v1/orgs/{org}/sessions/current",
             "DELETE /v1/orgs/{org}/sessions/current",
+            // What a browser asks by itself for the session that it binds.
+            "POST /v1/orgs/{org}/sessions/current:register",
+            "POST /v1/orgs/{org}/sessions/current:refresh",
             "GET /v1/orgs/{org}/signIn",
             "POST /v1/orgs/{org}/visits",
             "POST /v1/orgs/{org}/emergency:challenge",
@@ -3296,6 +3320,8 @@ mod tests {
                  POST /v1/orgs/{org}/projects/{project}/images/{image}/upload:finish\n\
                  POST /v1/orgs/{org}/projects/{project}/instances/{instance}:start\n\
                  POST /v1/orgs/{org}/projects/{project}/instances/{instance}:stop\n\
+                 POST /v1/orgs/{org}/sessions/current:refresh\n\
+                 POST /v1/orgs/{org}/sessions/current:register\n\
                  POST /v1/platform/images/{image}/upload:finish\n\
                  POST /v1/platform/members/{node}:renew"
             )
@@ -3886,6 +3912,8 @@ GET /v1/orgs/{org}/whoami signed-in
 POST /v1/orgs/{org}/sessions exchange
 GET /v1/orgs/{org}/sessions/current own-session
 DELETE /v1/orgs/{org}/sessions/current own-session
+POST /v1/orgs/{org}/sessions/current:register nobody-known
+POST /v1/orgs/{org}/sessions/current:refresh nobody-known
 GET /v1/orgs/{org}/signIn nobody-known
 POST /v1/orgs/{org}/visits own-session
 POST /v1/orgs/{org}/emergency:challenge nobody-known
@@ -4247,6 +4275,8 @@ GET /v1/orgs/{org}/whoami: who belongs
 POST /v1/orgs/{org}/sessions: a provider's token
 GET /v1/orgs/{org}/sessions/current: whose session it is
 DELETE /v1/orgs/{org}/sessions/current: whose session it is
+POST /v1/orgs/{org}/sessions/current:register: nobody known
+POST /v1/orgs/{org}/sessions/current:refresh: nobody known
 GET /v1/orgs/{org}/signIn: nobody known
 POST /v1/orgs/{org}/visits: whose session it is
 POST /v1/orgs/{org}/emergency:challenge: nobody known

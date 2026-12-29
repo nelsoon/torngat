@@ -10,6 +10,7 @@ use torngat_store::Prefix;
 
 use super::super::conditions::{Says, cond};
 use super::super::tags::{env_key, named::naming};
+use super::bound::REGISTRATION;
 use super::exchange::endless;
 use super::judged::passes;
 use super::session::key_of;
@@ -922,6 +923,7 @@ async fn a_visit_in_a_browser_is_a_cookie_of_the_other_organization() {
     assert_eq!(v.get("token"), None);
     let lasts = v["session"]["expires_in"].as_u64().unwrap();
     assert!((800..=900).contains(&lasts), "{lasts}");
+    assert!(!headers.contains_key(REGISTRATION), "it is not bound yet");
     let set = headers[header::SET_COOKIE].to_str().unwrap();
     assert!(set.starts_with("__Host-torngat-session-partner=torngatv1.acme."));
     let visit = set.split(';').next().unwrap();

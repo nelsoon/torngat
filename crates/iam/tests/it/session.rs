@@ -944,3 +944,143 @@ fn a_damaged_session_count_is_not_read() {
         assert_eq!(read, Err(SessionDamage::Unreadable), "{value}");
     }
 }
+
+/// What an answered sign-in of a browser stores of its binding, in its three steps. A format of its own
+/// version in the record: what it has here never changes.
+const OFFERED: &str = concat!(
+    r#"{"v":1,"kind":"browser","#,
+    r#""offer_sha256":"dc4bf80c77473d130fa0de86ba4018fe98bb214005e6a5891d12ba91446f9e81","#,
+    r#""offer_until":"2026-12-23T10:01:05Z"}"#
+);
+const REGISTERED: &str = concat!(
+    r#"{"v":1,"kind":"browser","#,
+    r#""offer_sha256":"dc4bf80c77473d130fa0de86ba4018fe98bb214005e6a5891d12ba91446f9e81","#,
+    r#""offer_until":"2026-12-23T10:01:05Z","#,
+    r#""key":"0707070707070707070707070707070707070707070707070707070707070707"#,
+    r#"0707070707070707070707070707070707070707070707070707070707070707","#,
+    r#""pass_secret":"0909090909090909090909090909090909090909090909090909090909090909"}"#
+);
+const BOUND: &str = concat!(
+    r#"{"v":1,"kind":"browser","#,
+    r#""offer_sha256":"dc4bf80c77473d130fa0de86ba4018fe98bb214005e6a5891d12ba91446f9e81","#,
+    r#""offer_until":"2026-12-23T10:01:05Z","#,
+    r#""key":"0707070707070707070707070707070707070707070707070707070707070707"#,
+    r#"0707070707070707070707070707070707070707070707070707070707070707","#,
+    r#""pass_secret":"0909090909090909090909090909090909090909090909090909090909090909","#,
+    r#""bound_time":"2026-12-23T10:00:07Z"}"#
+);
+
+const OFFER_SHA256: &str = "dc4bf80c77473d130fa0de86ba4018fe98bb214005e6a5891d12ba91446f9e81";
+
+/// [`STORED`], of the web interface, bound to `browser`.
+fn web(browser: &str) -> String {
+    let bound = with(r#""bound_key":null"#, &format!(r#""bound_key":{browser}"#));
+    bound.replace(r#""client":"cli""#, r#""client":"web""#)
+}
+
+/// At-rest formats: vectors are only ever added.
+#[test]
+fn the_bound_session_known_answer() {
+    for browser in [OFFERED, REGISTERED, BOUND] {
+        let session = decode(&web(browser)).unwrap();
+        let written = session.encode().unwrap().unwrap();
+        assert_eq!(String::from_utf8(written).unwrap(), web(browser));
+    }
+}
+
+#[test]
+fn a_session_passes_through_its_three_states_and_never_back() {
+    let (key, secret) = ([7; 64], [9; 32]);
+    let text = |s: &StoredSession| String::from_utf8(s.encode().unwrap().unwrap()).unwrap();
+    let plain = decode(&web("null")).unwrap();
+    assert!(plain.browser().is_none());
+    assert!(plain.registered(&id(), &key, &secret).is_none());
+    assert!(plain.bound(&id(), at(7)).is_none());
+
+    let offered = plain.offered(&id(), OFFER_SHA256, at(65)).unwrap();
+    assert_eq!(text(&offered), web(OFFERED));
+    assert!(offered.bound(&id(), at(7)).is_none(), "it has no key");
+
+    let registered = offered.registered(&id(), &key, &secret).unwrap();
+    assert_eq!(text(&registered), web(REGISTERED));
+    let browser = registered.browser().unwrap();
+    assert_eq!(browser.key(), Some(key));
+    assert_eq!(browser.pass_secret().as_deref(), Some(&secret));
+    assert_eq!(browser.bound_time(), None);
+    assert!(registered.registered(&id(), &[8; 64], &secret).is_none());
+
+    let bound = registered.bound(&id(), at(7)).unwrap();
+    assert_eq!(text(&bound), web(BOUND));
+    assert_eq!(bound.browser().unwrap().bound_time(), Some(at(7)));
+    assert!(bound.registered(&id(), &[8; 64], &secret).is_none());
+    assert!(bound.bound(&id(), at(8)).is_none());
+}
+
+/// Nothing else is taken for a binding, so that a session is never let in as one that is not bound.
+#[test]
+fn a_binding_that_is_not_whole_is_refused() {
+    let key = r#""key":"#;
+    let bad = |from: &str, to: &str| {
+        assert!(BOUND.contains(from), "{from}");
+        BOUND.replace(from, to)
+    };
+    let array = format!(r#"[1,"browser","{OFFER_SHA256}","2026-12-23T10:01:05Z"]"#);
+    for browser in [
+        bad(r#""v":1"#, r#""v":2"#),
+        bad(r#""v":1,"#, ""),
+        bad("browser", "device"),
+        bad(OFFER_SHA256, "ab"),
+        bad(&OFFER_SHA256[..8], "DC4BF80C"),
+        bad(key, r#""another":1,"key":"#),
+        bad(&"07".repeat(64), &"07".repeat(63)),
+        bad(&"09".repeat(32), "09"),
+        bad(&format!(r#"{key}"{}","#, "07".repeat(64)), ""),
+        bad(&format!(r#""pass_secret":"{}","#, "09".repeat(32)), ""),
+        bad(&format!(r#""{}""#, "09".repeat(32)), "null"),
+        bad(r#""2026-12-23T10:00:07Z""#, "null"),
+        OFFERED.replace('}', r#","bound_time":"2026-12-23T10:00:07Z"}"#),
+        array,
+    ] {
+        let refused = decode(&web(&browser));
+        let why = SessionDamage::NotEnforced("bound_key");
+        assert_eq!(refused.err(), Some(why), "{browser}");
+    }
+}
+
+/// Of a person in the web interface at their own organization alone.
+#[test]
+fn no_other_session_is_bound_to_a_browser() {
+    let why = Some(SessionDamage::NotEnforced("bound_key"));
+    let bind = |text: &str| {
+        assert!(text.contains(r#""bound_key":null"#));
+        text.replace(r#""bound_key":null"#, &format!(r#""bound_key":{BOUND}"#))
+    };
+    assert!(decode(&bind(&web("null"))).is_ok());
+    assert_eq!(decode(&bind(STORED)).err(), why, "of the command line");
+    let web = |text: &str| text.replace(r#""client":"cli""#, r#""client":"web""#);
+    let operator = decode_at(Owner::Platform, &bind(&web(&operator())));
+    assert_eq!(operator.err(), why);
+    assert_eq!(visit_at(2, "acme", &bind(&web(VISIT))).err(), why);
+    // Its id's holder is not the emergency account's, which is checked after this.
+    assert_eq!(decode(&bind(EMERGENCY)).err(), why);
+}
+
+/// The one at home is asked for its pass, and the visit is its cookie alone.
+#[test]
+fn a_visit_is_not_bound_as_the_session_at_home_is() {
+    let home = decode(&web(BOUND)).unwrap();
+    let visit = home.visit(&id(), Uuid::from_u128(2), None, at(10));
+    let (_, visit) = visit.unwrap();
+    assert!(visit.browser().is_none());
+    let written = String::from_utf8(visit.encode().unwrap().unwrap()).unwrap();
+    assert!(written.contains(r#""bound_key":null"#), "{written}");
+}
+
+#[test]
+fn a_bound_session_shows_nothing_of_its_binding() {
+    let session = decode(&web(BOUND)).unwrap();
+    let shown = format!("{session:?} {:?}", session.browser());
+    for part in ["0909", "0707", &OFFER_SHA256[..8]] {
+        assert!(!shown.contains(part), "{shown}");
+    }
+}

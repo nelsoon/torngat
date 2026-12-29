@@ -24,6 +24,7 @@ use torngat_pki::admin::AdminFingerprint;
 use torngat_pki::{Holder, PkiError, SessionId, SessionToken};
 use uuid::Uuid;
 
+use crate::bound::{BoundBrowser, BoundKey};
 use crate::{Account, ActingFor, EMERGENCY_PROVIDER, Format, Owner, Person, PersonOwner, Subject};
 
 /// Longest session as the server stores it, in bytes: its groups are those of a token, which has at
@@ -110,8 +111,9 @@ struct Record {
     expire_time: OffsetDateTime,
     client: Name,
     // The three that narrow a session or say for whom it acts. A service's visit has the first and the
-    // last ([`Record::service`]). Else nothing enforces one yet: only `null`, `"none"` and `null` pass.
-    bound_key: Value,
+    // last ([`Record::service`]), and a browser's session at home the first ([`BoundBrowser`]). Else nothing
+    // enforces one yet: only `null`, `"none"` and `null` pass.
+    bound_key: BoundKey,
     ceiling: Value,
     acting_for: Value,
     /// Of a session that is renewed alone, and always there: the end of the provider's last token, never
@@ -134,7 +136,7 @@ struct Record {
 }
 
 /// What a field that is there has: `null` is not the same as left out.
-fn present<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
+pub(crate) fn present<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
 where
     D: Deserializer<'de>,
     T: Deserialize<'de>,
@@ -143,7 +145,9 @@ where
 }
 
 /// [`present`], of a time.
-fn present_time<'de, D: Deserializer<'de>>(d: D) -> Result<Option<OffsetDateTime>, D::Error> {
+pub(crate) fn present_time<'de, D: Deserializer<'de>>(
+    d: D,
+) -> Result<Option<OffsetDateTime>, D::Error> {
     time::serde::rfc3339::deserialize(d).map(Some)
 }
 
@@ -404,6 +408,51 @@ impl StoredSession {
         Ok(Self::checked(record, owner, id)?)
     }
 
+    /// This new session of a browser, whose id is `id`, with an offer to bind it: `sha256` is the offer's
+    /// hash, in hex. Whoever answers it before `until` binds it ([`Self::registered`]).
+    pub fn offered(
+        &self,
+        id: &SessionId,
+        sha256: &str,
+        until: OffsetDateTime,
+    ) -> Result<Self, SessionDamage> {
+        self.bound_to(id, BoundBrowser::offered(sha256, until))
+    }
+
+    /// This session once its browser answered the offer with `key`. `pass_secret` is a new random one.
+    /// `None`: it has a key, or no offer.
+    pub fn registered(
+        &self,
+        id: &SessionId,
+        key: &[u8; 64],
+        pass_secret: &[u8; 32],
+    ) -> Option<Self> {
+        let browser = self.browser()?.registered(key, pass_secret)?;
+        self.bound_to(id, browser).ok()
+    }
+
+    /// This session once a pass was shown with it: from `now` on its cookie needs one. `None`: no key is
+    /// registered, or it is bound already.
+    pub fn bound(&self, id: &SessionId, now: OffsetDateTime) -> Option<Self> {
+        let browser = self.browser()?.bound(now)?;
+        self.bound_to(id, browser).ok()
+    }
+
+    fn bound_to(&self, id: &SessionId, browser: BoundBrowser) -> Result<Self, SessionDamage> {
+        let mut record = self.0.clone();
+        record.bound_key = BoundKey::Browser(Box::new(browser));
+        let owner = record.owner();
+        Self::checked(record, owner, id)
+    }
+
+    /// The browser that it was offered to be bound to, or is.
+    pub fn browser(&self) -> Option<&BoundBrowser> {
+        match &self.0.bound_key {
+            BoundKey::Browser(browser) => Some(browser),
+            BoundKey::Nothing | BoundKey::Other(_) => None,
+        }
+    }
+
     /// A new session of the emergency account `account` of the organization `org`, whose uid is `uid`,
     /// and its token. `code` is the id of the code that the account has answered.
     pub fn make_emergency(
@@ -456,6 +505,8 @@ impl StoredSession {
             owner_uid: Some(at),
             create_time: now,
             expire_time: end,
+            // The one at home is bound to its browser: this one is its cookie alone.
+            bound_key: BoundKey::Nothing,
             vouched_until: None,
             home_session: Some(id.id().to_owned()),
             ..home.clone()
@@ -504,7 +555,7 @@ impl StoredSession {
             create_time: now,
             expire_time: now.saturating_add(SERVICE_SESSION_LIFE).min(key_ends),
             client,
-            bound_key: of.key.to_string().into(),
+            bound_key: BoundKey::Other(of.key.to_string().into()),
             ceiling: "none".into(),
             acting_for: serde_json::to_value(acting_for).map_err(|_| SessionDamage::BadService)?,
             vouched_until: None,
@@ -536,7 +587,7 @@ impl StoredSession {
             create_time,
             expire_time,
             client,
-            bound_key: Value::Null,
+            bound_key: BoundKey::Nothing,
             ceiling: "none".into(),
             acting_for: Value::Null,
             vouched_until,
@@ -590,7 +641,7 @@ impl StoredSession {
     fn checked(record: Record, owner: Owner, id: &SessionId) -> Result<Self, SessionDamage> {
         let is_service = record.is_service();
         for (field, unused) in [
-            ("bound_key", is_service || record.bound_key.is_null()),
+            ("bound_key", is_service || record.is_bound_as_it_may()),
             ("ceiling", record.ceiling == "none"),
             ("acting_for", is_service || record.acting_for.is_null()),
         ] {
@@ -815,6 +866,20 @@ impl Record {
         matches!(self.principal, SessionPrincipal::ServiceAccount(_))
     }
 
+    /// Not of a service: a browser's session of a person at their own organization may be bound to it, any
+    /// other to nothing.
+    fn is_bound_as_it_may(&self) -> bool {
+        let may_be = matches!(self.principal, SessionPrincipal::User(_))
+            && self.owner_uid.is_some()
+            && self.home_session.is_none()
+            && self.vouched_until.is_none()
+            && self.client.as_str() == WEB_CLIENT;
+        match &self.bound_key {
+            BoundKey::Nothing => true,
+            key => may_be && key.is_a_browser_s(),
+        }
+    }
+
     /// Of a service, all that it says of who acts as which account and by which key. `None`: it is not a
     /// service's, or does not say that whole, or the two are of one organization, or it is a browser's: a
     /// cookie carries no service.
@@ -850,7 +915,7 @@ impl Record {
                 }),
             },
             reference: by.reference,
-            key: AdminFingerprint::parse(self.bound_key.as_str()?).ok()?,
+            key: AdminFingerprint::parse(self.bound_key.text()?).ok()?,
             key_name: by.key,
         })
     }

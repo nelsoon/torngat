@@ -175,6 +175,75 @@ pub struct SessionInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub renewable_for: Option<u64>,
     pub client: Name,
+    /// Of a session of the web interface: whether its browser binds it, so that a copy of its cookie is
+    /// refused elsewhere. Some browsers do so by themselves, seconds after the sign-in; nothing has to be
+    /// set. Left out for any other session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser_bound: Option<bool>,
+}
+
+/// What a browser is told that binds its session ("Device Bound Session Credentials"): the answer to its own
+/// two requests, `POST /v1/orgs/{org}/sessions/current:register` and `:refresh`. No other client asks them.
+/// The names are those of that draft.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(untagged)]
+pub enum BrowserSession {
+    /// It goes on.
+    Instructions(BrowserInstructions),
+    /// It is over for the browser, which asks no more.
+    Over {
+        session_identifier: Name,
+        /// `false`.
+        #[serde(rename = "continue")]
+        goes_on: bool,
+    },
+}
+
+/// How the browser goes on with a session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct BrowserInstructions {
+    /// The name of the organization.
+    pub session_identifier: Name,
+    /// Where it asks for the next pass.
+    pub refresh_url: String,
+    pub scope: BrowserScope,
+    /// The cookie that is good for some minutes, for which it asks again.
+    pub credentials: Vec<BrowserCredential>,
+    /// The names of the hosts whose pages wait for a new pass.
+    pub allowed_refresh_initiators: Vec<String>,
+}
+
+/// Which requests need the pass: those of this organization.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct BrowserScope {
+    pub origin: String,
+    pub include_site: bool,
+    pub scope_specification: Vec<BrowserScopeRule>,
+}
+
+/// One rule of the scope: a later one goes before an earlier one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct BrowserScopeRule {
+    /// `include` or `exclude`.
+    #[serde(rename = "type")]
+    pub rule: String,
+    pub domain: String,
+    pub path: String,
+}
+
+/// The cookie of the pass.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct BrowserCredential {
+    /// `cookie`.
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub name: String,
+    pub attributes: String,
 }
 
 /// The answer to `POST /v1/orgs/{org}/sessions`, and to `POST /v1/orgs/{org}/visits`. Only the token's
@@ -351,6 +420,7 @@ mod tests {
                 renewable_until: None,
                 renewable_for: None,
                 client: name("cli"),
+                browser_bound: None,
             },
             who: WhoAmI::AdminKey {
                 name: name("laptop"),
@@ -391,5 +461,57 @@ mod tests {
         assert_eq!(serde_json::to_string(&renewed).unwrap(), known);
         let read: CreateSessionResponse = serde_json::from_str(&known).unwrap();
         assert_eq!(read, renewed);
+        // Of the web interface's, whether its browser binds it.
+        renewed.session.browser_bound = Some(true);
+        let known = known.replacen(
+            r#""client":"cli""#,
+            r#""client":"cli","browser_bound":true"#,
+            1,
+        );
+        assert_eq!(serde_json::to_string(&renewed).unwrap(), known);
+        let read: CreateSessionResponse = serde_json::from_str(&known).unwrap();
+        assert_eq!(read, renewed);
+    }
+
+    /// The names are the draft's: a browser that reads another one ends the session, and says nothing.
+    #[test]
+    fn what_a_browser_is_told_known_answer() {
+        let acme = || Name::new("acme").unwrap();
+        let goes_on = BrowserSession::Instructions(BrowserInstructions {
+            session_identifier: acme(),
+            refresh_url: "/refresh".into(),
+            scope: BrowserScope {
+                origin: "https://api.example".into(),
+                include_site: false,
+                scope_specification: vec![BrowserScopeRule {
+                    rule: "exclude".into(),
+                    domain: "api.example".into(),
+                    path: "/".into(),
+                }],
+            },
+            credentials: vec![BrowserCredential {
+                kind: "cookie".into(),
+                name: "pass".into(),
+                attributes: "Path=/".into(),
+            }],
+            allowed_refresh_initiators: vec!["console.example".into()],
+        });
+        let over = BrowserSession::Over {
+            session_identifier: acme(),
+            goes_on: false,
+        };
+        let known = concat!(
+            r#"{"session_identifier":"acme","refresh_url":"/refresh","#,
+            r#""scope":{"origin":"https://api.example","include_site":false,"#,
+            r#""scope_specification":[{"type":"exclude","domain":"api.example","path":"/"}]},"#,
+            r#""credentials":[{"type":"cookie","name":"pass","attributes":"Path=/"}],"#,
+            r#""allowed_refresh_initiators":["console.example"]}"#
+        );
+        let ends = r#"{"session_identifier":"acme","continue":false}"#;
+        for (told, known) in [(goes_on, known), (over, ends)] {
+            assert_eq!(serde_json::to_string(&told).unwrap(), known);
+            let read: BrowserSession = serde_json::from_str(known).unwrap();
+            assert_eq!(read, told);
+        }
     }
 }

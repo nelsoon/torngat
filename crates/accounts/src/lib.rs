@@ -8,6 +8,7 @@
 //! - [`Passkeys`]: the challenges and the checks of a sign-in and of the two steps of an enrolment.
 //! - [`Passkey`]: what is stored of a passkey, in a form of our own.
 //! - [`EnrolmentCode`]: the one-time code that lets somebody enrol.
+//! - [`browser`]: how a session of a browser is bound to a key that the browser keeps.
 //! - [`Account`] and [`CodeRecord`]: what is stored of an account by whoever serves the sign-ins, and by
 //!   whoever may let somebody enrol; [`Use`]: what was done with it.
 //!
@@ -29,6 +30,7 @@ macro_rules! shows_nothing {
 
 mod account;
 mod answer;
+pub mod browser;
 mod ceremony;
 mod code;
 mod passkey;
