@@ -94,6 +94,7 @@ CreateTagValueRequest
 CreateVisitRequest
 CustomLimitView
 CustomLimitViewList
+DefaultQuota
 Deleted
 DenyPrincipal
 DenyPrincipalInput
@@ -328,6 +329,12 @@ ProviderNetworkList
 ProviderNetworkSpec
 ProviderNetworkSpecInput
 ProviderNetworkSpecPatch
+PutQuotaRequest
+QuotaLimit
+QuotaLimitInput
+QuotaLimits
+QuotaLimitsInput
+QuotaName
 QuotaUsage
 RaftRole
 Reachability
@@ -403,6 +410,8 @@ TpmSettingsInput
 TrafficRole
 TrafficRoleInput
 TrustAccountRequest
+Unlimited
+UnlimitedInput
 Upload
 UploadPart
 UsableFrom

@@ -43,8 +43,8 @@ async fn set(app: &Router, uri: &str, limits: Value) -> (u16, Value) {
 }
 
 /// Makes the network `name` in `acme`'s project `web`, as the customer does.
-async fn network(app: &Router, name: &str, more: &str) -> (u16, Value) {
-    let uri = format!("{WEB}/networks?network_id={name}{more}");
+async fn network(app: &Router, name: &str) -> (u16, Value) {
+    let uri = format!("{WEB}/networks?network_id={name}");
     let body = json!({"spec": {"private": {"cidr": "10.0.0.0/24"}}});
     call(app, "POST", &uri, Some(body)).await
 }
@@ -236,7 +236,7 @@ async fn the_platform_s_organization_has_no_limits() {
     let uri = format!("{QUOTAS}/system");
     assert_eq!(set(&app, DEFAULTS, json!({"projects": 0})).await.0, 200);
     let project = "/v1/orgs/system/projects?project_id=tools";
-    let (status, said) = call(&app, "POST", project, Some(json!({}))).await;
+    let (status, said) = call(&app, "POST", project, Some(json!({"spec": {}}))).await;
     assert!(status < 300, "{said}");
     let before = get(&app, &uri).await;
     assert_eq!(before.1["usage"]["projects"], 1, "{before:?}");
@@ -255,18 +255,17 @@ async fn the_platform_s_organization_has_no_limits() {
     store.shutdown().await.unwrap();
 }
 
-/// A customer is refused what would pass a limit, and told which; not what it asked before, whose answer it
-/// asks for again; and with a limit below what it holds nothing goes, but nothing more is made.
+/// A customer is refused what would pass a limit, and told which; and with a limit below what it holds
+/// nothing goes, but nothing more is made.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_customer_is_refused_what_passes_a_limit() {
     let dir = tempfile::tempdir().unwrap();
     let (store, app) = acme(dir.path()).await;
     assert_eq!(set(&app, ACME, json!({"networks": 1})).await.0, 200);
-    let id = format!("&request_id={}", Uuid::now_v7());
-    let made = network(&app, "one", &id).await;
+    let made = network(&app, "one").await;
     assert!(made.0 < 300, "{made:?}");
 
-    let (status, said) = network(&app, "two", "").await;
+    let (status, said) = network(&app, "two").await;
     assert_eq!(status, 403, "{said}");
     let error = &said["error"];
     assert_eq!(error["status"], "RESOURCE_EXHAUSTED");
@@ -281,18 +280,44 @@ async fn a_customer_is_refused_what_passes_a_limit() {
     assert_eq!(details[0]["metadata"], metadata);
     assert_eq!(get(&app, &format!("{WEB}/networks/two")).await.0, 404);
 
-    let again = network(&app, "one", &id).await;
-    assert_eq!(again.0, made.0, "{again:?}");
-    assert_eq!(again.1["metadata"]["uid"], made.1["metadata"]["uid"]);
-
     let (status, lowered) = set(&app, ACME, json!({"networks": 0})).await;
     assert_eq!(status, 200, "{lowered}");
     assert_eq!(lowered["over"], json!(["networks"]));
     assert_eq!(get(&app, &format!("{WEB}/networks/one")).await.0, 200);
-    assert_eq!(network(&app, "two", "").await.0, 403);
+    assert_eq!(network(&app, "two").await.0, 403);
     assert_eq!(set(&app, ACME, json!({})).await.0, 200);
-    let made = network(&app, "two", "").await;
+    let made = network(&app, "two").await;
     assert!(made.0 < 300, "{made:?}");
+    store.shutdown().await.unwrap();
+}
+
+/// A create sent again with its request id has its first answer, also when there is no room any more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_create_sent_again_is_not_checked_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, app) = acme(dir.path()).await;
+    let fast = json!({
+        "metadata": {"name": "fast", "scope": {"kind": "platform"}, "uid": Uuid::now_v7()},
+        "spec": {"pools": []},
+    });
+    let key = Key::new("platform", ["volumetypes", "fast"]).unwrap();
+    let put = store.put(key, fast.to_string().into_bytes(), Precondition::None);
+    put.await.unwrap();
+    assert_eq!(set(&app, ACME, json!({"volumes": 1})).await.0, 200);
+    let volume = async |name: &str, id: Uuid| {
+        let uri = format!("{WEB}/volumes?volume_id={name}&request_id={id}");
+        let body = json!({"spec": {"volume_type": "fast", "size_gib": 1}});
+        call(&app, "POST", &uri, Some(body)).await
+    };
+    let id = Uuid::now_v7();
+    let made = volume("one", id).await;
+    assert!(made.0 < 300, "{made:?}");
+    assert!(made.1["metadata"]["uid"].is_string(), "{made:?}");
+    let (status, said) = volume("two", Uuid::now_v7()).await;
+    assert_eq!(status, 403, "{said}");
+    let again = volume("one", id).await;
+    assert_eq!(again.0, made.0, "{again:?}");
+    assert_eq!(again.1["metadata"]["uid"], made.1["metadata"]["uid"]);
     store.shutdown().await.unwrap();
 }
 
@@ -309,7 +334,7 @@ async fn limits_that_cannot_be_read_are_shown_and_repaired() {
     let own = Key::new("quotas", ["orgs", "acme"]).unwrap();
     let defaults = Key::new("platform", ["settings", "quotas"]).unwrap();
     let refused = async || {
-        let (status, said) = network(&app, "one", "").await;
+        let (status, said) = network(&app, "one").await;
         assert_eq!(status, 503, "{said}");
         let reason = &said["error"]["details"][0]["reason"];
         assert_eq!(reason, "QUOTA_UNREADABLE", "{said}");
@@ -346,7 +371,7 @@ async fn limits_that_cannot_be_read_are_shown_and_repaired() {
     let acme = get(&app, ACME).await.1;
     assert_eq!(acme["in_force"], json!({"networks": 1}));
     assert!(acme.get("unreadable").is_none(), "{acme}");
-    let made = network(&app, "one", "").await;
+    let made = network(&app, "one").await;
     assert!(made.0 < 300, "{made:?}");
     let (status, said) = set(&app, DEFAULTS, json!({})).await;
     assert_eq!((status, &said["in_force"]), (200, &shipped()), "{said}");

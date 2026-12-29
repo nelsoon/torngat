@@ -2597,6 +2597,44 @@
         ],
         "type": "object"
       },
+      "DefaultQuota": {
+        "description": "The limits of an organization that has none of its own (`/v1/platform/settings/quotas`).",
+        "properties": {
+          "etag": {
+            "$ref": "#/components/schemas/Etag",
+            "description": "To send back with a change."
+          },
+          "in_force": {
+            "$ref": "#/components/schemas/QuotaLimits",
+            "description": "The default of each now. Empty when what is set cannot be read."
+          },
+          "limits": {
+            "$ref": "#/components/schemas/QuotaLimits",
+            "description": "What the operator set. What is left out is as the platform comes."
+          },
+          "unreadable": {
+            "description": "They cannot be read: until they are set again, no organization can make more of what it has no limit of its own for.",
+            "type": "boolean"
+          },
+          "update_time": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "When they were set; left out when they never were."
+          }
+        },
+        "required": [
+          "limits",
+          "in_force",
+          "etag"
+        ],
+        "type": "object"
+      },
       "Deleted": {
         "description": "The answer of a delete that also removes what the object leaves behind: `{}` once nothing is left of it.",
         "properties": {
@@ -9081,10 +9119,44 @@
         "type": "object"
       },
       "OrganizationQuota": {
-        "description": "What the platform's operator sees of an organization's quota: what it holds now. No limit is set or kept yet.",
+        "description": "What the platform's operator sees of an organization's quota.",
         "properties": {
+          "etag": {
+            "$ref": "#/components/schemas/Etag",
+            "description": "To send back with a change."
+          },
+          "in_force": {
+            "$ref": "#/components/schemas/QuotaLimits",
+            "description": "The limit of each now, its own or the default. One that is left out cannot be read: nothing more of it can be made until it is set again."
+          },
+          "limits": {
+            "$ref": "#/components/schemas/QuotaLimits",
+            "description": "The limits of its own. What is left out follows the defaults."
+          },
           "organization": {
             "$ref": "#/components/schemas/Name"
+          },
+          "over": {
+            "description": "What it holds more of than it may, as after a limit was lowered. Nothing of it is deleted or stopped, and nothing more of it can be made.",
+            "items": {
+              "$ref": "#/components/schemas/QuotaName"
+            },
+            "type": "array"
+          },
+          "unreadable": {
+            "description": "Its own limits cannot be read: set them again, or delete them.",
+            "type": "boolean"
+          },
+          "update_time": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "When its own limits were set; left out when it has none."
           },
           "usage": {
             "anyOf": [
@@ -9099,7 +9171,10 @@
           }
         },
         "required": [
-          "organization"
+          "organization",
+          "limits",
+          "in_force",
+          "etag"
         ],
         "type": "object"
       },
@@ -10789,6 +10864,228 @@
           }
         },
         "type": "object"
+      },
+      "PutQuotaRequest": {
+        "additionalProperties": false,
+        "description": "Body of the `PUT` of an organization's limits, and of the defaults: it replaces all of them. The etag is the one of the last read, so that a change made since is not lost.",
+        "properties": {
+          "etag": {
+            "$ref": "#/components/schemas/Etag"
+          },
+          "limits": {
+            "$ref": "#/components/schemas/QuotaLimitsInput"
+          }
+        },
+        "required": [
+          "limits",
+          "etag"
+        ],
+        "type": "object"
+      },
+      "QuotaLimit": {
+        "anyOf": [
+          {
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          },
+          {
+            "$ref": "#/components/schemas/Unlimited"
+          }
+        ],
+        "description": "The most there may be: a number, or the word `unlimited`."
+      },
+      "QuotaLimitInput": {
+        "anyOf": [
+          {
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          },
+          {
+            "$ref": "#/components/schemas/UnlimitedInput"
+          }
+        ],
+        "description": "The most there may be: a number, or the word `unlimited`."
+      },
+      "QuotaLimits": {
+        "description": "A limit for each name; one that is left out follows the default.",
+        "properties": {
+          "images": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/QuotaLimit"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "instances": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/QuotaLimit"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "memory_mib": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/QuotaLimit"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "networks": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/QuotaLimit"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "projects": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/QuotaLimit"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "storage_gib": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/QuotaLimit"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "vcpus": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/QuotaLimit"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "volumes": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/QuotaLimit"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "QuotaLimitsInput": {
+        "additionalProperties": false,
+        "description": "A limit for each name; one that is left out follows the default.",
+        "properties": {
+          "images": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/QuotaLimitInput"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "instances": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/QuotaLimitInput"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "memory_mib": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/QuotaLimitInput"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "networks": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/QuotaLimitInput"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "projects": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/QuotaLimitInput"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "storage_gib": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/QuotaLimitInput"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "vcpus": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/QuotaLimitInput"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "volumes": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/QuotaLimitInput"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "QuotaName": {
+        "description": "What a quota limits, by the names of `QuotaLimits` and `QuotaUsage`. Known values: `instances`, `vcpus`, `memory_mib`, `volumes`, `storage_gib`, `images`, `networks`, `projects`. A later release may add others.",
+        "type": "string"
       },
       "QuotaUsage": {
         "description": "Counted from the records, by those that are there: what is being created or deleted counts too.",
@@ -12680,6 +12977,17 @@
           "reference"
         ],
         "type": "object"
+      },
+      "Unlimited": {
+        "description": "The word. Known values: `unlimited`. A later release may add others.",
+        "type": "string"
+      },
+      "UnlimitedInput": {
+        "description": "The word.",
+        "enum": [
+          "unlimited"
+        ],
+        "type": "string"
       },
       "Upload": {
         "description": "What has arrived of an image that is uploaded.",
@@ -34881,6 +35189,75 @@
       }
     },
     "/v1/platform/quotas/{org}": {
+      "delete": {
+        "operationId": "platform.quotas.delete",
+        "parameters": [
+          {
+            "description": "The organization's name.",
+            "in": "path",
+            "name": "org",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Name"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OrganizationQuota"
+                }
+              }
+            },
+            "description": "The answer."
+          },
+          "307": {
+            "$ref": "#/components/responses/Error307"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "405": {
+            "$ref": "#/components/responses/Error405"
+          },
+          "408": {
+            "$ref": "#/components/responses/Error408"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "431": {
+            "$ref": "#/components/responses/Error431"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        },
+        "security": [
+          {
+            "adminKey": []
+          }
+        ],
+        "x-torngat-permission": "platform.quotas.update",
+        "x-torngat-scope": "platform"
+      },
       "get": {
         "operationId": "platform.quotas.get",
         "parameters": [
@@ -34975,6 +35352,85 @@
           }
         ],
         "x-torngat-permission": "platform.quotas.get",
+        "x-torngat-scope": "platform"
+      },
+      "put": {
+        "operationId": "platform.quotas.update",
+        "parameters": [
+          {
+            "description": "The organization's name.",
+            "in": "path",
+            "name": "org",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Name"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PutQuotaRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OrganizationQuota"
+                }
+              }
+            },
+            "description": "The answer."
+          },
+          "307": {
+            "$ref": "#/components/responses/Error307"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "405": {
+            "$ref": "#/components/responses/Error405"
+          },
+          "408": {
+            "$ref": "#/components/responses/Error408"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "431": {
+            "$ref": "#/components/responses/Error431"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        },
+        "security": [
+          {
+            "adminKey": []
+          }
+        ],
+        "x-torngat-permission": "platform.quotas.update",
         "x-torngat-scope": "platform"
       }
     },
@@ -35958,6 +36414,155 @@
           }
         ],
         "x-torngat-permission": "platform.nodeWritesSettings.update",
+        "x-torngat-scope": "platform"
+      }
+    },
+    "/v1/platform/settings/quotas": {
+      "get": {
+        "operationId": "platform.quotaSettings.get",
+        "parameters": [
+          {
+            "description": "`leader`: a read is answered from the newest state, never from a copy that may be some seconds old.",
+            "in": "query",
+            "name": "consistency",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/Consistency"
+            }
+          },
+          {
+            "description": "A state at least as new as this one is read: an etag that the server gave, without its quotes.",
+            "in": "query",
+            "name": "min_revision",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DefaultQuota"
+                }
+              }
+            },
+            "description": "The answer."
+          },
+          "307": {
+            "$ref": "#/components/responses/Error307"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "405": {
+            "$ref": "#/components/responses/Error405"
+          },
+          "408": {
+            "$ref": "#/components/responses/Error408"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "431": {
+            "$ref": "#/components/responses/Error431"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        },
+        "security": [
+          {
+            "adminKey": []
+          }
+        ],
+        "x-torngat-permission": "platform.quotaSettings.get",
+        "x-torngat-scope": "platform"
+      },
+      "put": {
+        "operationId": "platform.quotaSettings.update",
+        "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PutQuotaRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DefaultQuota"
+                }
+              }
+            },
+            "description": "The answer."
+          },
+          "307": {
+            "$ref": "#/components/responses/Error307"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "405": {
+            "$ref": "#/components/responses/Error405"
+          },
+          "408": {
+            "$ref": "#/components/responses/Error408"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "431": {
+            "$ref": "#/components/responses/Error431"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        },
+        "security": [
+          {
+            "adminKey": []
+          }
+        ],
+        "x-torngat-permission": "platform.quotaSettings.update",
         "x-torngat-scope": "platform"
       }
     },
