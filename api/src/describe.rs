@@ -191,12 +191,12 @@ pub const PARAMETERS: &[(&str, &str)] = &[
         "What the answer to the challenge is for: `sign_in`, also if absent; `enrolment`, to begin the \
          enrolment of another passkey; `program`, to sign a program in.",
     ),
-    ("request", "The access request's id: its `uid`."),
     (
         "recount",
         "`true`: the organization's records are read and counted again, not only what changed since they \
          were.",
     ),
+    ("request", "The access request's id: its `uid`."),
     (
         "request_id",
         "A UUID of the client's own for this create: sent again with the same one, the create is \
