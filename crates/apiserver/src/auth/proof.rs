@@ -307,8 +307,12 @@ impl Authorized {
     /// request needs it. Decided from the store as it is now, and only together with the decision
     /// that the request rests on: when a node both read, or what the caller was checked against, has
     /// changed in between, `503` to try again. It is then part of the proof.
-    pub(crate) async fn also(&self, permission: Permission, on: &Scope) -> Result<(), ApiError> {
-        let asked = Also::new(permission, On::Node(on.clone()));
+    pub(crate) async fn also(
+        &self,
+        permission: Permission,
+        on: impl Into<Node>,
+    ) -> Result<(), ApiError> {
+        let asked = Also::new(permission, On::Node(on.into()));
         let asked = self.also_as_decided(asked).await;
         asked.map_err(|e| self.as_answer(e))
     }
@@ -333,7 +337,7 @@ impl Authorized {
             Needs::NoProof => self.needing(Needs::Nothing),
             _ => self.clone(),
         };
-        let asked = Also::new(permission, On::Node(on.clone()));
+        let asked = Also::new(permission, On::Node(on.into()));
         by.proof.now().ask(asked);
         by.decide_again().await?;
         Ok(by)
@@ -378,7 +382,7 @@ impl Authorized {
         permission: Permission,
         on: impl Into<Node>,
     ) -> Result<(), ApiError> {
-        let asked = Also::new(permission, On::Node(on.clone()));
+        let asked = Also::new(permission, On::Node(on.into()));
         self.asked_now(asked).await
     }
 
@@ -399,9 +403,9 @@ impl Authorized {
     pub(crate) async fn lacks(
         &self,
         permission: Permission,
-        on: &Scope,
+        on: impl Into<Node>,
     ) -> Result<Option<ApiError>, ApiError> {
-        let mut asked = Also::new(permission, On::Node(on.clone()));
+        let mut asked = Also::new(permission, On::Node(on.into()));
         asked.narrows = true;
         match self.asked_now(asked).await {
             Ok(()) => Ok(None),
@@ -435,10 +439,10 @@ impl Authorized {
     pub(crate) async fn giving_in(
         &self,
         permission: Permission,
-        on: &Scope,
+        on: impl Into<Node>,
         gives: Gives,
     ) -> Result<(), ApiError> {
-        let mut asked = Also::new(permission, On::Node(on.clone()));
+        let mut asked = Also::new(permission, On::Node(on.into()));
         asked.gives = Some(gives);
         self.proof.now().ask(asked);
         self.decide_again().await

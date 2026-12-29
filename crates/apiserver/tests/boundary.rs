@@ -13,7 +13,7 @@ use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use torngat_api::access::CreateEligibilityRequest;
-use torngat_api::administrator::{RecoverOrganization, SetUpOrganization};
+use torngat_api::administrator::RecoverOrganization;
 use torngat_api::constraints::PutConstraintsRequest;
 use torngat_api::custom_limit::{
     CreateCustomLimitRequest, TestCustomLimitRequest, UpdateCustomLimitRequest,
@@ -1186,7 +1186,7 @@ async fn every_validate_runs_on_the_other_requests() {
         let asked: PutConstraintsRequest = serde_json::from_value(body.clone()).unwrap();
         asked.spec.validate().err().map(|e| e.to_string())
     };
-    let cases: [(Method, &str, Value, Refusal); 24] = [
+    let cases: [(Method, &str, Value, Refusal); 23] = [
         (
             Method::POST,
             "/v1/orgs/acme/constraints/custom?custom_limit_id=size",

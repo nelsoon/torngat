@@ -16,7 +16,7 @@ use torngat_api::access::{
     AccessError, CreateEligibilityRequest, Eligibility, EligibilityMeta, EligibilityStatus,
     MAX_ELIGIBILITIES_PER_ORGANIZATION, Member,
 };
-use torngat_api::iam::{NotApplied, Origin, RoleBindingStatus};
+use torngat_api::iam::{Node, NotApplied, Origin, RoleBindingStatus};
 use torngat_api::tenancy::StateKey;
 use torngat_api::view::Empty;
 use torngat_api::{Name, Scope};
@@ -325,9 +325,8 @@ async fn create_in(
     }
     // It lets others give the role there, so whoever may give none there, by a deny rule for one, makes
     // none of these either.
-    let place = project.as_ref().unwrap_or(&on.of);
     let give = Permission::IamRoleBindingsCreate;
-    authorized.also_now(give, place).await?;
+    authorized.also_now(give, &asked.node).await?;
     let uid = Uuid::now_v7();
     let id = uid.to_string();
     let (key, what) = (eligibility_key(org, &id)?, eligibility_path(org, &id));
@@ -402,7 +401,7 @@ async fn create_in(
 /// The refusal of one that says the same as `same`, whose id is told to who may list them.
 async fn twice(
     authorized: &Authorized,
-    on: &Scope,
+    on: &Node,
     same: &EligibilityRecord,
 ) -> Result<ApiError, ApiError> {
     let which = match authorized.lacks(Permission::IamEligibilitiesList, on).await {

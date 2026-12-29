@@ -318,7 +318,7 @@ What else changes:
 - The answers about role bindings have a new field, `metadata.request`, and `metadata.origin` a new word, `approval`: for those that an
   approval will make. There are none yet.
 
-## An organization can have an emergency account
+## An organization begins with its emergency account
 
 - **No identity provider is recorded in an organization before its emergency account opens**: `torngat provider create` and
   `torngat org recover --issuer` are refused (`400`) until then, and say what to do. A program that makes organizations and their

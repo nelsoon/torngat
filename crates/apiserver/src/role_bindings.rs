@@ -105,7 +105,7 @@ type Accounts = BTreeMap<Name, AccountRead>;
 
 /// The role bindings on a node, and what else a change of them is decided from.
 pub(crate) struct Given {
-    of: Scope,
+    of: Node,
     pub(crate) state: StateKey,
     /// The revision of its state key.
     at: u64,

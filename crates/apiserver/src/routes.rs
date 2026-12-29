@@ -891,8 +891,9 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
         auth::browser,
         auth::emergency::{enrolment, program, providers},
         catalog, console, constraints, custom_limits, custom_roles, deny_rules, eligibilities,
-        emergency_account, freezes, identity_providers, images, networks, outside, role_bindings,
-        roles, service_accounts, storage, tag_bindings, tags, tenancy, tokens, trusts,
+        emergency_account, freezes, identity_providers, images, networks, outside, power,
+        role_bindings, roles, service_accounts, storage, tag_bindings, tags, tenancy, tokens,
+        trusts,
     };
     use Group::*;
     use Verb::*;
@@ -3171,7 +3172,7 @@ mod tests {
         // passes. A change that comes here is decided as one of `KNOWN`: those that are here make a
         // session, as a frozen customer's people still sign in and read, its emergency account too, also
         // at another organization that agreed, where they change nothing either, and end one's own.
-        const NO_PERMISSION: [&str; 20] = [
+        const NO_PERMISSION: [&str; 22] = [
             "GET /v1/version",
             "GET /v1/roles",
             "GET /v1/roles/{role}",

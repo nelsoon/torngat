@@ -390,7 +390,7 @@ fn every_create_and_resize_is_checked() {
         "platform/nodes.rs update_node: update_object",
         "tenancy.rs update: update_object",
     ];
-    const DIRECT: [&str; 77] = [
+    const DIRECT: [&str; 79] = [
         // What the ways above write with.
         "auth/proof.rs transact: .transact",
         "auth/proof.rs write_one: .transact",
@@ -663,6 +663,32 @@ mod stored {
             assert_eq!(*gave, gives);
             let stamp = |nodes: &[NodeRead]| nodes.last().unwrap().stamp.revision;
             assert!(stamp(&now) > stamp(was));
+        }
+        store.shutdown().await.unwrap();
+    }
+
+    /// The same for a write that asks one more permission: what is given there stays asked, and the
+    /// permission alone is asked once, however often.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn asking_for_a_permission_leaves_what_is_given_there_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::testing::open_store(dir.path()).await;
+        crate::testing::write_project(&store, "acme", "web").await;
+        let st = crate::testing::state(&store, dir.path());
+        let org = torngat_api::Name::new("acme").unwrap();
+        let project = torngat_api::Name::new("web").unwrap();
+        let acme = Scope::Organization { org: org.clone() };
+        let web = Scope::Project { org, project };
+        let by = let_in(&st, &acme).await.unwrap();
+        let give = Permission::IamRoleBindingsCreate;
+        let gives = || Gives::Role(torngat_api::iam::RoleName::new("editor").unwrap(), None);
+        by.giving_in(give, &web, gives()).await.unwrap();
+        for _ in 0..2 {
+            let asking = by.asking(give, &web).await.unwrap();
+            let now = asking.proof.now();
+            assert!(now.also.iter().all(|a| a.decided.is_some()));
+            let what: Vec<_> = now.also.iter().map(|a| a.gives.clone()).collect();
+            assert_eq!(what, [Some(gives()), None]);
         }
         store.shutdown().await.unwrap();
     }
