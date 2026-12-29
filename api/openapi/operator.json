@@ -3322,7 +3322,7 @@
       },
       "DisableUserRequest": {
         "additionalProperties": false,
-        "description": "The body of `POST .../users/{user}:disable`; none is `{}`. The user signs in no more, and all their sessions are over. A user who is disabled already stays as they are. It names no version, so that no other change holds it back.",
+        "description": "The body of `POST .../users/{user}:disable`; none is `{}`. The user signs in no more, all their sessions are over, and a code that was not used is gone. A user who is disabled already stays as they are. It names no version, so that no other change holds it back.",
         "properties": {
           "acknowledge_lock_out": {
             "description": "The caller knows that this is themself, or the only user left who administers the organization. Without it either is refused, with `WOULD_LOCK_OUT`.",
@@ -4030,7 +4030,7 @@
       },
       "EnableUserRequest": {
         "additionalProperties": false,
-        "description": "The body of `POST .../users/{user}:enable`: the user can sign in again. No session comes back.",
+        "description": "The body of `POST .../users/{user}:enable`: the user can sign in again, with the passkeys that they had. No session comes back, and no code.",
         "properties": {
           "etag": {
             "anyOf": [
