@@ -241,15 +241,15 @@ impl Ledger {
     pub(crate) async fn customers_quota(&self, store: &Store, of: Of) -> Result<Quota, StoreError> {
         let one = self.customers.try_acquire();
         let _one = one.map_err(|_| StoreError::Unavailable)?;
-        let own = Key::new("tenancy", ["organizations", of.org.as_str()]);
-        let own = own.map_err(|e| StoreError::Refused(e.to_string()))?;
+        // One key.
+        let own = prefix("tenancy", &["organizations", of.org.as_str()])?;
         let read = tokio::task::spawn_blocking({
             let store = store.clone();
-            move || store.local_get(&own)
+            move || store.local_list(&own, None, 1)
         });
         // An error of the join: it panicked, or the program stops.
         let read = read.await.unwrap_or(Err(StoreError::Unavailable))?;
-        if read.into_stale_value().is_none() {
+        if read.into_stale_rows().is_empty() {
             // Of the leader alone: another replica says that it does not lead.
             store.confirm_leader().await?;
             return Err(StoreError::Unavailable);
