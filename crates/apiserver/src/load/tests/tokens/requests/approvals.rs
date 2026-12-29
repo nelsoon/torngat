@@ -826,6 +826,60 @@ async fn a_temporary_admin_removes_the_last_admin() {
     t.s.end().await;
 }
 
+/// Q852: a deny rule of the organization's own keeps keys and trusts of service accounts from whoever has
+/// `admin` for a time, aimed at everybody but named people, at a person or at a group. It stops a mistake
+/// only: they are `admin`, and delete the rule.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deny_rule_keeps_keys_from_a_temporary_admin_until_they_delete_it() {
+    let t = Timed::new().await;
+    let s = &t.s;
+    s.e.new_account("app").await;
+    s.e.grant(&org(), "admin", "ada").await;
+    s.admin_for_an_hour().await;
+    let ann = s.signed("ann").await;
+    // Everybody else here is in `dev`, a group that one of the rules is about.
+    let mut claims = SignedIn::claims("ada");
+    claims["groups"] = json!(["leads"]);
+    let ada = s.exchanged(&s.idp.token(&claims)).await;
+    let keys = "/v1/orgs/acme/serviceAccounts/app/keys";
+    let trust = "/v1/orgs/acme/serviceAccounts/app/trusts/partner/prog";
+    let rules = "/v1/orgs/acme/denyRules";
+    let outlast = ["iam.serviceAccountKeys.create", "iam.serviceAccounts.trust"];
+    let (me, dev) = (named("user", "ann"), named("group", "dev"));
+    let all = json!({"kind": "all"});
+    for (n, about, except) in [
+        (1, all, json!([named("user", "ada")])),
+        (2, me, json!([])),
+        (3, dev, json!([])),
+    ] {
+        let spec = json!({"principals": [about], "except": except, "permissions": outlast});
+        let rule = json!({"node": node(&org()), "spec": spec});
+        let make = format!("{rules}?deny_rule_id=lasting");
+        s.has(&ada, ("POST", &make), rule, 200).await;
+        let made = key(&format!("k{n}"), n);
+        let reference = json!({"reference": "0".repeat(32)});
+        for (method, uri, body) in [("POST", keys, made.clone()), ("PUT", trust, reference)] {
+            let v = s.has(&ann, (method, uri), body, 403).await;
+            let by = &v["error"]["details"][0]["decided_by"];
+            assert_eq!(by, &json!(["orgs/acme/denyRules/lasting"]), "{v}");
+        }
+        // Nor do they give a role that has these permissions, to an account or to anybody.
+        let theirs = to("admin", named("user", "zoe"));
+        s.has(&ann, ("POST", ON_ORG), theirs, 403).await;
+        let hers = key("of-ada", 9);
+        s.has(&ada, ("POST", keys), hers, 200).await;
+        let one = format!("{keys}/of-ada");
+        s.has(&ada, ("DELETE", &one), json!(null), 200).await;
+
+        let rule = format!("{rules}/lasting");
+        s.has(&ann, ("DELETE", &rule), json!(null), 200).await;
+        s.has(&ann, ("POST", keys), made, 200).await;
+        let one = format!("{keys}/k{n}");
+        s.has(&ada, ("DELETE", &one), json!(null), 200).await;
+    }
+    t.s.end().await;
+}
+
 /// Of a session that does not state its groups, any group of its provider may be theirs: they name users, or
 /// sign in again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

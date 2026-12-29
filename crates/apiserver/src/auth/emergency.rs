@@ -265,6 +265,12 @@ impl Found {
         self.owner() == before.owner() && self.stamps[1..] == before.stamps[1..]
     }
 
+    /// The condition that its newest code is the one that was read.
+    pub(crate) fn code_as_read(&self) -> Condition {
+        let [_, _, code] = &self.stamps;
+        as_it_was(code.key.clone(), code.revision)
+    }
+
     /// The conditions of a write that the account and its code are as they were read. Its organization's
     /// state is not among them.
     pub(crate) fn as_read(&self) -> Vec<torngat_store::Condition> {

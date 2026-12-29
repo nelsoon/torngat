@@ -22,6 +22,7 @@ use crate::http::Client;
 use crate::members::confirm;
 use crate::output;
 use crate::session::whoami_path;
+use crate::tenancy::{FolderName, parse_folder};
 
 /// Where a role counts. For a project, `--project` (or `TORNGAT_PROJECT`).
 #[derive(Args, Debug)]
@@ -327,7 +328,7 @@ pub(crate) enum AccessCmd {
         #[arg(value_parser = clap::builder::NonEmptyStringValueParser::new())]
         id: String,
         #[command(flatten)]
-        on: On,
+        on: Where,
         /// Confirm without a terminal, for the last `admin` of the organization when it is yours: the
         /// organization's name again
         #[arg(long, value_parser = parse_name)]
@@ -486,7 +487,10 @@ pub(crate) async fn warn_of_few(c: &Client, org: &Name) {
     };
     let (has, can) = match administrators(&bindings) {
         Some(0) => ("no administrator for good:", "give the role back"),
-        Some(1) => (ONE, RESTORE),
+        Some(1) => (
+            "one administrator; if that sign-in is lost,",
+            "restore access",
+        ),
         _ => return,
     };
     let path = format!("/v1/orgs/{org}/emergency");
@@ -494,26 +498,9 @@ pub(crate) async fn warn_of_few(c: &Client, org: &Name) {
     let account = account.ok().and_then(|a| parse(&a).ok());
     let by = match account.as_ref().and_then(|a| a["state"].as_str()) {
         Some("open") => "its emergency account",
-        Some(_) => OPERATOR,
+        Some(_) => "only the platform's operator",
         None => "its emergency account, if it opens, or the platform's operator",
     };
-    warn(has, by, can);
-}
-
-/// [`warn_of_few`] after a setup, which can be one sent again: its user is the only administrator then,
-/// unless more are seen. An operator may not list them.
-pub(crate) async fn warn_after_setup(c: &Client, org: &Name) {
-    match list_all(c, &format!("/v1/orgs/{org}/roleBindings")).await {
-        Ok(bindings) if administrators(&bindings) != Some(1) => {}
-        _ => warn(ONE, OPERATOR, RESTORE),
-    }
-}
-
-const ONE: &str = "one administrator; if that sign-in is lost,";
-const OPERATOR: &str = "only the platform's operator";
-const RESTORE: &str = "restore access";
-
-fn warn(has: &str, by: &str, can: &str) {
     eprintln!("warning: this organization has {has} {by} can {can}");
 }
 
@@ -654,7 +641,7 @@ pub(crate) async fn access(c: &Client, cli: &Cli, cmd: &AccessCmd) -> Result<(),
             if on.of_variable(cli) {
                 say_of_variable("deleting", &path);
             }
-            if let Some(org) = &on.org {
+            if let Some(org) = &on.on.org {
                 ask_of_own_last(c, org, &path, confirm.as_ref()).await?;
             }
             answer(&c.request("DELETE", &path, None).await?);

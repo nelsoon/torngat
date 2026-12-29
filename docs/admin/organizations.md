@@ -290,7 +290,8 @@ torngat org emergency-code acme --recover --out acme-code
    again", or the code's use is answered `503`: something in the organization changes all the time. Then send it again.
 2. **Be sure who asks you for it**: the platform cannot tell whether that person speaks for the customer.
 3. From the moment the command answers, no passkey of the account signs in and its session is over. It stays so until the code
-   is used; if it is not, make another. Until then the last `admin` of the organization cannot be taken away.
+   is used; if it is not, make another. Until then no new identity provider can be recorded there; those that are there go on
+   working. The last `admin` of the organization cannot be taken away until then either.
 4. What the account did before stays: look for roles, service accounts and identity providers that nobody knows, then lift the
    freeze.
 
