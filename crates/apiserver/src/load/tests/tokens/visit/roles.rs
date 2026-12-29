@@ -568,6 +568,38 @@ async fn a_guest_administrator_revokes_a_role_for_a_time() {
     s.end().await;
 }
 
+/// An administrator who comes from another organization answers no request of the platform's support, and is
+/// told what anybody else is; what somebody of this one approved they end, as an administrator (#552).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_guest_administrator_does_not_answer_support() {
+    let s = SignedIn::agreed().await;
+    s.provider_at("partner").await;
+    s.e.done("POST", ON_ORG, role("admin", ann())).await;
+    let otto = json!({"kind": "user", "provider": "idp", "id": "otto"});
+    s.e.done("POST", ON_ORG, role("admin", otto)).await;
+    let asks = "/v1/platform/organizations/partner/accessRequests";
+    let asked = s.e.done("POST", asks, json!({"reason": "full"})).await;
+    let answers = async |by: &str, (id, how): (&str, &str), status: u16| {
+        let uri = format!("/v1/orgs/partner/accessRequests/{id}:{how}");
+        let (got, _, v) = s.send(request("POST", &uri, by, json!({}))).await;
+        assert_eq!(got, status, "{uri}: {v}");
+        v
+    };
+    let id = asked["uid"].as_str().unwrap();
+    let visit = s.visits(&s.signed("ann").await).await;
+    for how in ["approve", "deny"] {
+        let refused = answers(&visit, ("none", how), 403).await;
+        assert_eq!(answers(&visit, (id, how), 403).await, refused, "{how}");
+    }
+    let (status, _, v) = s.signs_in_at("partner", "otto").await;
+    assert_eq!(status, 201, "{v}");
+    let otto = v["token"].as_str().unwrap();
+    answers(otto, (id, "approve"), 200).await;
+    let ended = answers(&visit, (id, "revoke"), 200).await;
+    assert_eq!(ended["ended"]["who"]["organization"], "acme");
+    s.end().await;
+}
+
 /// A rule by request about everybody who comes from another organization, or one person of it, holds
 /// them and nobody else, and lets through whom it excepts. It stays when the agreement ends, and holds
 /// again whoever comes by a new one.
