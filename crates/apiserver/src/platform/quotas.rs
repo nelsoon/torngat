@@ -393,7 +393,12 @@ mod tests {
     /// A count that is not there now leaves the use out; any other failure is an answer of its own.
     #[test]
     fn only_a_count_that_is_not_there_leaves_the_use_out() {
-        let used = known(Ok(QuotaUse::default())).unwrap();
+        let quota = Quota {
+            used: Default::default(),
+            limits: Default::default(),
+            in_force: Default::default(),
+        };
+        let used = known(Ok(quota)).unwrap();
         assert_eq!(used, Some(QuotaUsage::default()));
         let gone = OpError::Store(StoreError::Unavailable);
         assert_eq!(known(Err(gone)).unwrap(), None);

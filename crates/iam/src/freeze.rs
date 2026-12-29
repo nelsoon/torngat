@@ -36,13 +36,13 @@ impl Permission {
             | Self::OpsOperationsList
             | Self::OpsOperationsGet
             | Self::TenancyOrganizationsGet
-            | Self::TenancyOrganizationsGetQuota
+            | Self::TenancyOrganizationQuotasGet
             | Self::TenancyConstraintsGet
             | Self::TenancyFoldersList
             | Self::TenancyFoldersGet
             | Self::TenancyProjectsList
             | Self::TenancyProjectsGet
-            | Self::TenancyProjectsGetQuota
+            | Self::TenancyProjectQuotasGet
             | Self::TenancyFreezesList
             | Self::IamIdentityProvidersList
             | Self::IamIdentityProvidersGet
@@ -242,13 +242,13 @@ ops.operations.list: Stays
 ops.operations.get: Stays
 tenancy.organizations.get: Stays
 tenancy.organizations.update: Refused
-tenancy.organizations.getQuota: Stays
+tenancy.organizationQuotas.get: Stays
 tenancy.projects.list: Stays
 tenancy.projects.create: Refused
 tenancy.projects.get: Stays
 tenancy.projects.update: Refused
 tenancy.projects.delete: RefusedUnlessDeletes
-tenancy.projects.getQuota: Stays
+tenancy.projectQuotas.get: Stays
 tenancy.constraints.get: Stays
 tenancy.constraints.update: Refused
 tenancy.freezes.list: Stays

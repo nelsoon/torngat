@@ -1272,7 +1272,7 @@ fn row(route: &Route) -> Option<Row> {
         let mut row = Row::new(&[shown, &none], ask(live(), "", ""));
         let all = shown
             .iter()
-            .filter(|f| !f.starts_with("limits.") && **f != "over");
+            .filter(|f| !f.starts_with("limits.") && **f != "over[]");
         let none = none.iter().filter(|_| !of_project);
         row.all = Some(set(&all.chain(none).copied().collect::<Vec<_>>()));
         return (route.verb == Verb::Get).then_some(row);

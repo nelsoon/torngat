@@ -1943,7 +1943,7 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
         Get,
         "/v1/orgs/{org}/quota",
         Reads,
-        organization(TenancyOrganizationsGetQuota),
+        organization(TenancyOrganizationQuotasGet),
         customers_quotas::get_organization_quota,
     )
     .add(
@@ -2735,7 +2735,7 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
         Get,
         "/v1/orgs/{org}/projects/{project}/quota",
         Reads,
-        project(TenancyProjectsGetQuota),
+        project(TenancyProjectQuotasGet),
         customers_quotas::get_project_quota,
     )
     .add(
@@ -4257,7 +4257,7 @@ POST /v1/platform/identityProviders/{provider}:disable platform.identityProvider
 POST /v1/platform/identityProviders/{provider}:enable platform.identityProviders.update
 DELETE /v1/platform/identityProviders/{provider} platform.identityProviders.delete
 GET /v1/orgs/{org} tenancy.organizations.get
-GET /v1/orgs/{org}/quota tenancy.organizations.getQuota
+GET /v1/orgs/{org}/quota tenancy.organizationQuotas.get
 PATCH /v1/orgs/{org} tenancy.organizations.update
 GET /v1/platform/freezes platform.freezes.list
 POST /v1/platform/freezes platform.freezes.create
@@ -4364,7 +4364,7 @@ POST /v1/orgs/{org}/folders/{folder}:move tenancy.folders.move
 GET /v1/orgs/{org}/projects tenancy.projects.list
 POST /v1/orgs/{org}/projects tenancy.projects.create
 GET /v1/orgs/{org}/projects/{project} tenancy.projects.get
-GET /v1/orgs/{org}/projects/{project}/quota tenancy.projects.getQuota
+GET /v1/orgs/{org}/projects/{project}/quota tenancy.projectQuotas.get
 PATCH /v1/orgs/{org}/projects/{project} tenancy.projects.update
 DELETE /v1/orgs/{org}/projects/{project} tenancy.projects.delete
 POST /v1/orgs/{org}/projects/{project} tenancy.projects.move

@@ -61,13 +61,13 @@ ops.operations.list: viewer, editor, admin
 ops.operations.get: viewer, editor, admin
 tenancy.organizations.get: viewer, editor, admin, auditor
 tenancy.organizations.update: admin
-tenancy.organizations.getQuota: viewer, editor, admin, auditor
+tenancy.organizationQuotas.get: viewer, editor, admin, auditor
 tenancy.projects.list: viewer, editor, admin, auditor
 tenancy.projects.create: editor, admin
 tenancy.projects.get: viewer, editor, admin, auditor
 tenancy.projects.update: admin
 tenancy.projects.delete: admin
-tenancy.projects.getQuota: viewer, editor, admin, auditor
+tenancy.projectQuotas.get: viewer, editor, admin, auditor
 tenancy.constraints.get: viewer, editor, admin, auditor
 tenancy.constraints.update: admin
 tenancy.freezes.list: viewer, editor, admin, auditor

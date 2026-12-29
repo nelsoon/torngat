@@ -54,11 +54,11 @@ pub struct OrganizationQuota {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct OrganizationQuotaView {
     pub organization: Name,
-    /// The limits that the platform's operator set for this organization. What is left out follows the
-    /// platform's defaults.
+    /// The limits that the provider set for this organization. What is left out follows the platform's
+    /// defaults.
     pub limits: QuotaLimits,
     /// The limit of each now, its own or the default. One that is left out cannot be read: nothing more of
-    /// it can be made until the operator sets it again.
+    /// it can be made until it is set again.
     pub in_force: QuotaLimits,
     /// Of all its projects together.
     pub usage: QuotaUsage,
@@ -87,8 +87,8 @@ pub struct ProjectQuotaView {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ProjectQuotaUsage {
     pub instances: u64,
-    /// As `memory_mib`: not of a stopped instance that has given its node's memory back or is on no node,
-    /// unless its start is asked.
+    /// As `memory_mib`: not of a stopped instance that has given its memory back, unless its start is
+    /// asked.
     pub vcpus: u64,
     pub memory_mib: u64,
     /// The volumes that a customer made, and the boot disks with `keep`.
@@ -262,8 +262,8 @@ impl QuotaLimits {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct QuotaUsage {
     pub instances: u64,
-    /// As `memory_mib`: not of a stopped instance that has given its node's memory back or is on no node,
-    /// unless its start is asked.
+    /// As `memory_mib`: not of a stopped instance that has given its memory back, unless its start is
+    /// asked.
     pub vcpus: u64,
     pub memory_mib: u64,
     /// The volumes that a customer made, and the boot disks with `keep`, from the moment that the instance

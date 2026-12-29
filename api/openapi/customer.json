@@ -5824,11 +5824,11 @@
         "properties": {
           "in_force": {
             "$ref": "#/components/schemas/QuotaLimits",
-            "description": "The limit of each now, its own or the default. One that is left out cannot be read: nothing more of it can be made until the operator sets it again."
+            "description": "The limit of each now, its own or the default. One that is left out cannot be read: nothing more of it can be made until it is set again."
           },
           "limits": {
             "$ref": "#/components/schemas/QuotaLimits",
-            "description": "The limits that the platform's operator set for this organization. What is left out follows the platform's defaults."
+            "description": "The limits that the provider set for this organization. What is left out follows the platform's defaults."
           },
           "organization": {
             "$ref": "#/components/schemas/Name"
@@ -6443,7 +6443,7 @@
             "type": "integer"
           },
           "vcpus": {
-            "description": "As `memory_mib`: not of a stopped instance that has given its node's memory back or is on no node, unless its start is asked.",
+            "description": "As `memory_mib`: not of a stopped instance that has given its memory back, unless its start is asked.",
             "format": "uint64",
             "maximum": 18446744073709551615,
             "minimum": 0,
@@ -6789,7 +6789,7 @@
             "type": "integer"
           },
           "vcpus": {
-            "description": "As `memory_mib`: not of a stopped instance that has given its node's memory back or is on no node, unless its start is asked.",
+            "description": "As `memory_mib`: not of a stopped instance that has given its memory back, unless its start is asked.",
             "format": "uint64",
             "maximum": 18446744073709551615,
             "minimum": 0,
@@ -18526,7 +18526,7 @@
     },
     "/v1/orgs/{org}/projects/{project}/quota": {
       "get": {
-        "operationId": "tenancy.projects.getQuota",
+        "operationId": "tenancy.projectQuotas.get",
         "parameters": [
           {
             "description": "The organization's name.",
@@ -18621,7 +18621,7 @@
             "session": []
           }
         ],
-        "x-torngat-permission": "tenancy.projects.getQuota",
+        "x-torngat-permission": "tenancy.projectQuotas.get",
         "x-torngat-scope": "project"
       }
     },
@@ -20060,7 +20060,7 @@
     },
     "/v1/orgs/{org}/quota": {
       "get": {
-        "operationId": "tenancy.organizations.getQuota",
+        "operationId": "tenancy.organizationQuotas.get",
         "parameters": [
           {
             "description": "The organization's name.",
@@ -20146,7 +20146,7 @@
             "session": []
           }
         ],
-        "x-torngat-permission": "tenancy.organizations.getQuota",
+        "x-torngat-permission": "tenancy.organizationQuotas.get",
         "x-torngat-scope": "organization"
       }
     },

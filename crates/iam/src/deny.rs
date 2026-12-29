@@ -147,8 +147,7 @@ impl Permission {
 
     /// Whether `set` has it. A set has only what a rule can deny.
     fn is_in(self, set: PermissionSet) -> bool {
-        let verb = self.name().rsplit('.').next().unwrap_or_default();
-        let reads = verb.starts_with("get") || verb == "list";
+        let reads = [".get", ".list"].iter().any(|v| self.name().ends_with(v));
         match set {
             PermissionSet::Changes => self.deniable() && !reads,
         }
@@ -329,13 +328,13 @@ ops.operations.list: deniable
 ops.operations.get: deniable
 tenancy.organizations.get: deniable
 tenancy.organizations.update: changes
-tenancy.organizations.getQuota: deniable
+tenancy.organizationQuotas.get: deniable
 tenancy.projects.list: deniable
 tenancy.projects.create: changes
 tenancy.projects.get: deniable
 tenancy.projects.update: changes
 tenancy.projects.delete: changes
-tenancy.projects.getQuota: deniable
+tenancy.projectQuotas.get: deniable
 tenancy.constraints.get: deniable
 tenancy.constraints.update: changes
 tenancy.freezes.list: never denied

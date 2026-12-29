@@ -221,8 +221,8 @@ torngat project quota acme/web
 - The second shows what one project holds, and the same limits as `organization_limits`: **all projects of the organization share
   them**, so what is left for this one can be less than the difference.
 - In the API: `GET /v1/orgs/acme/quota` and `GET /v1/orgs/acme/projects/web/quota`. The roles `viewer`, `editor`, `admin` and
-  `auditor` on the organization may read both, and on a project the second. A custom role needs `tenancy.organizations.getQuota`
-  or `tenancy.projects.getQuota`.
+  `auditor` on the organization may read both, and on a project the second. A custom role needs `tenancy.organizationQuotas.get`
+  or `tenancy.projectQuotas.get`.
 - A limit that is not there cannot be read now, and nothing more of it can be made: tell the operator. `unreadable` in `usage`
   counts the things that the platform cannot read, whose size is not in the sums.
 - `503`: the platform still counts, or cannot answer now. Ask again.

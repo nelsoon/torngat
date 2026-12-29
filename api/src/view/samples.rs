@@ -501,7 +501,7 @@ pub const ORGANIZATION_QUOTA_SHOWN: &[&str] = &[
     "limits.vcpus",
     "limits.volumes",
     "organization",
-    "over",
+    "over[]",
     "usage.images",
     "usage.instances",
     "usage.memory_mib",
@@ -520,8 +520,15 @@ pub fn organization_quota() -> crate::quota::OrganizationQuotaView {
         limits,
         in_force: limits,
         usage: crate::quota::QuotaUsage {
-            vcpus: 1,
-            ..Default::default()
+            instances: 1,
+            vcpus: 2,
+            memory_mib: 3,
+            volumes: 4,
+            storage_gib: 5,
+            images: 6,
+            networks: 7,
+            projects: 8,
+            unreadable: 9,
         },
         over: vec![crate::quota::QuotaName::Vcpus],
     }
@@ -554,7 +561,16 @@ pub fn project_quota() -> crate::quota::ProjectQuotaView {
     crate::quota::ProjectQuotaView {
         organization: name("acme"),
         project: name("web"),
-        usage: crate::quota::ProjectQuotaUsage::default(),
+        usage: crate::quota::ProjectQuotaUsage {
+            instances: 1,
+            vcpus: 2,
+            memory_mib: 3,
+            volumes: 4,
+            storage_gib: 5,
+            images: 6,
+            networks: 7,
+            unreadable: 8,
+        },
         organization_limits: organization_quota().limits,
     }
 }
