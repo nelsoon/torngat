@@ -23,7 +23,7 @@ use torngat_store::{Condition, Key, LeadToken, Operation, StoreError, Transactio
 use uuid::Uuid;
 
 use super::view::Why;
-use super::{Outcome, ScheduleError, node_memory_mib, outcome};
+use super::{Outcome, ScheduleError, WINDOW, node_memory_mib, outcome};
 use crate::Sched;
 use crate::node_refs::{self, Placed};
 use crate::ops::{self, Of, complete_of};
@@ -65,7 +65,6 @@ impl No {
                 "the machine that holds this instance cannot start it now: start it again later",
             ),
             No::Full => (
-                "UNAVAILABLE",
                 "NO_CAPACITY",
                 "there is no capacity now for this instance on the machine that holds it: \
                  start it again later",
@@ -100,7 +99,7 @@ impl Start {
             return Err(No::Frozen);
         }
         match &self.node {
-            Some((node, _)) if takes(node) && live(node) => {
+            Some((node, _)) if runs(node) && live(node) => {
                 let used = used.get(&node.metadata.uid).copied().unwrap_or(0);
                 let fits = used + self.gets_back() <= node_memory_mib(node);
                 fits.then_some(()).ok_or(No::Full)
@@ -120,8 +119,10 @@ impl Start {
         }
     }
 
-    /// Writes the answer, in the lead `lead` and behind `fence`. Whether it was written: not where the
-    /// instance or its node changed, which the next pass sees.
+    /// Writes the answer. Whether it was written: not where the instance or its node changed, which the
+    /// next pass sees. A grant lands in the lead `lead` and behind `fence`, or never. A refusal is only
+    /// on the condition that the instance and the operation are as read, as a completion is: it starts
+    /// nothing, and the start can be asked again.
     async fn answer(
         self,
         s: Sched,
@@ -170,12 +171,26 @@ impl Start {
     }
 }
 
+/// The lead of a pass.
+#[derive(Clone, Copy)]
+pub(super) struct Lead {
+    pub(super) token: LeadToken,
+    /// The start of its hold, if there is one: as in [`super::place`], once the liveness source opened
+    /// later, or cannot tell, nothing more is decided.
+    pub(super) from: Option<Instant>,
+    /// Whether it is younger than the hold's limit: a node not heard in it yet may only be late.
+    pub(super) young: bool,
+}
+
 /// The answers of a pass in flight. Those of a pass dropped are left to end, as placements are
 /// ([`super::Burst`]): a grant takes room that the view does not know of yet.
 struct Answers<'a> {
     s: &'a Sched,
     number: u64,
     writes: JoinSet<Result<bool, ScheduleError>>,
+    answered: usize,
+    /// The first error: nothing more is decided.
+    failed: Option<ScheduleError>,
 }
 
 impl Drop for Answers<'_> {
@@ -187,10 +202,34 @@ impl Drop for Answers<'_> {
     }
 }
 
-/// Answers the starts that the view `number` of `lead` holds, at most `cap`. `from` is the start of the
-/// hold, as in [`super::place`]: once the liveness source opened later, or cannot tell, nothing more is
-/// decided. How many were answered. The memory that the grants take on each node is put in `granted`,
-/// whatever became of them: the pass's placements leave it alone.
+impl Answers<'_> {
+    /// Takes the next one.
+    async fn settle(&mut self) {
+        let Some(joined) = self.writes.join_next().await else {
+            return;
+        };
+        match joined.unwrap_or_else(|e| Err(e.into())) {
+            Ok(written) => self.answered += usize::from(written),
+            // Of its operation's record: it fails this one alone, at every pass.
+            Err(ScheduleError::Json(e)) => {
+                tracing::warn!(error = %e, "a start is not answered: its operation cannot be read");
+            }
+            Err(e) => {
+                if outcome(&e) == Outcome::Unknown {
+                    self.s.views.unsettle(self.number, Why::Unknown);
+                } else if matches!(e, ScheduleError::Store(StoreError::Refused(_))) {
+                    self.s.views.unsettle(self.number, Why::Refused);
+                }
+                self.failed.get_or_insert(e);
+            }
+        }
+    }
+}
+
+/// Answers the starts that the view `number` of `lead` holds, at most `cap`: how many. After an error
+/// nothing more is sent, so a store that answers nothing takes one timeout and not one per wave. The
+/// memory that the grants take on each node is put in `granted`, whatever became of them: the pass's
+/// placements leave it alone.
 pub(super) async fn answer(
     s: &Sched,
     lead: Lead,
@@ -206,13 +245,28 @@ pub(super) async fn answer(
         s,
         number,
         writes: JoinSet::new(),
+        answered: 0,
+        failed: None,
     };
-    let Starts { asked, mut used } = s.views.starts(number, &lead, cap).unwrap_or_default();
+    let Starts { asked, mut used } = s.views.starts(number, &lead.token, cap).unwrap_or_default();
     for start in asked {
+        while answers.writes.len() >= WINDOW {
+            answers.settle().await;
+        }
+        if answers.failed.is_some() {
+            break;
+        }
         let decided = start.decide(|n| s.live.is_live(n.metadata.uid), &used);
         // After liveness was asked, so that no answer of a table opened since is used.
         if (lead.from).is_some_and(|f| s.live.since().is_none_or(|opened| opened > f)) {
             break;
+        }
+        // The hold waits only for the nodes that take new instances.
+        let late = |(node, _): &(Node, u64)| {
+            lead.young && s.live.last_heard(node.metadata.uid) < lead.from
+        };
+        if decided == Err(No::NodeUnavailable) && start.node.as_ref().is_some_and(late) {
+            continue;
         }
         if let Some((node, _)) = &start.node {
             let (uid, mem) = (node.metadata.uid, start.gets_back());
@@ -233,18 +287,11 @@ pub(super) async fn answer(
             start.answer(s, (lead.token, fence), decided).await
         });
     }
-    let (mut answered, mut failed) = (0, None);
-    while let Some(joined) = answers.writes.join_next().await {
-        match joined.unwrap_or_else(|e| Err(e.into())) {
-            Ok(written) => answered += usize::from(written),
-            Err(e) => {
-                if outcome(&e) == Outcome::Unknown {
-                    s.views.unsettle(number, Why::Unknown);
-                } else if matches!(e, ScheduleError::Store(StoreError::Refused(_))) {
-                    s.views.unsettle(number, Why::Refused);
-                }
-                failed.get_or_insert(e);
-            }
-        }
+    while !answers.writes.is_empty() {
+        answers.settle().await;
+    }
+    match answers.failed.take() {
+        Some(e) => Err(e),
+        None => Ok(answers.answered),
     }
 }

@@ -88,6 +88,10 @@ node; without them no update can be made.
   `NODE_UNAVAILABLE` (the instance's node is down, or its `compute` is not ready) or `FROZEN`, and the instance stays stopped. Before, it
   waited for its node.
 - `torngat instance start` and `instance stop` print the operation, not the instance, and take `--wait`.
+- **A stopped instance gives its node's memory back** once the node says that it is stopped, and the scheduler places
+  others there. A start takes it again, or fails with the reason `NO_CAPACITY`: tell your customers. Until now a stopped
+  instance kept its memory. It still counts as one of the instances of its node, and its disks stay there.
+  `torngat placement instances -o json` shows it as `parked`.
 - An instance has one operation at a time: `409` names the one to wait for. A stop takes the place of a start.
 - Update the controllers and the client together: a client of the version before starts and stops nothing. If a controller of
   the version before leads while a start is asked, it ends that start as done, without an error, though nothing was started: the

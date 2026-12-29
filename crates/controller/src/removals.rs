@@ -886,6 +886,25 @@ mod tests {
         s.shutdown().await.unwrap();
     }
 
+    /// #145: an instance taken off its node is no longer parked there, so that nothing says of the next
+    /// node that it holds no memory.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_instance_taken_off_its_node_is_not_parked() {
+        let (_dir, s) = store().await;
+        node(&s, "n1", &[], report("held", Some(1), None)).await;
+        write(&s, "n1", Removal::open(1, at(0))).await;
+        instance(&s, "off", Some("n1"), "stopped", "stopped", 2, json!({})).await;
+        let mut off = get_instance(&s, "off").await;
+        off.status.parked = true;
+        let key = crate::keys::instance(&off.metadata.scope, &off.metadata.name).unwrap();
+        let value = serde_json::to_vec(&off).unwrap();
+        s.put(key, value, Precondition::None).await.unwrap();
+        assert_eq!(taken(&compute_once(&s, at(1)).await.unwrap()), 1);
+        let off = get_instance(&s, "off").await;
+        assert_eq!((off.status.node, off.status.parked), (None, false));
+        s.shutdown().await.unwrap();
+    }
+
     /// `failed` is a display: a removal past its 60 minutes still ends `done` once no instance is
     /// on the node and the node reports that removal with nothing kept; not before.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

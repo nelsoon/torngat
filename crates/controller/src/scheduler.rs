@@ -418,10 +418,20 @@ async fn pass_counted(
         None => {
             s.views.set_state(SchedulerState::Placing, clock());
             let from = hold_from(s, &memory);
+            let young = |(since, limit)| clock().saturating_duration_since(since) < limit;
+            let of = starts::Lead {
+                token: lead,
+                from,
+                young: from.zip(s.placement_hold).is_some_and(young),
+            };
             let mut granted = HashMap::new();
-            started = starts::answer(s, lead, number, from, COMPLETE_CAP, &mut granted).await;
+            started = starts::answer(s, of, number, COMPLETE_CAP, &mut granted).await;
             let input = (nodes, granted, lane);
-            place(s, lead, number, input, max_per_node, &mut memory).await
+            // A store that did not answer them would not answer the placements either.
+            match &started {
+                Ok(_) => place(s, lead, number, input, max_per_node, &mut memory).await,
+                Err(_) => Ok(0),
+            }
         }
     };
     let (completed, failed) = completing.end().await;

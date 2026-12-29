@@ -895,7 +895,8 @@ storage pool. `placement` shows it, for every project and the platform, or for t
   is not on this one: it is in the list without `--node` only. If the node is removed while the list is being read, the
   list ends early.
 - `-o json` prints for each object its `kind`, `organization`, `project`, `name`, `uid`, `generation`, `cell` and
-  `phase`; for an instance or an image `node` and `node_uid`; for an instance `runtime`; for a volume `pool`,
+  `phase`; for an instance or an image `node` and `node_uid`; for an instance `runtime` and
+  `parked` (stopped, and holding none of its node's memory); for a volume `pool`,
   `granted_bytes`, `formatted`, `open` (its node has it open) and `attached_to`; for a volume or an image `size_bytes`.
   What a customer wrote is not there but for the names: no user data, SSH keys, labels, descriptions or image URLs.
 - Only the platform's administrator reads it (`platform.admin`), not its viewer.

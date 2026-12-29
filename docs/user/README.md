@@ -239,7 +239,7 @@ To create one:
   process ended, until it has run for a while. One that ends again and again is started at most once every 10
   seconds, less often while it keeps ending (up to 5 minutes apart), and is `starting` for as long: after a restart,
   the guest already runs while it shows `starting`. To keep it off, [stop it](#starting-and-stopping-an-instance). To start it
-  at once, stop it, wait until that operation is done, then start it.
+  at once, stop it, wait until that operation is done, then start it: another instance can take its place in between.
   If the platform's software on the node restarts between the end and the new start (an update, for example), the
   instance is started again without `status.message` saying so, and the time between two starts begins again at 10
   seconds.
@@ -266,6 +266,8 @@ torngat instance start vm-1 --project acme/web --wait
 
 - `POST .../instances/{name}:stop` and `:start` answer an operation, with the `verb` `stop` or `start`. A stop is done once the
   instance is stopped: its guest is asked to shut down, and turned off if it does not. A start is done once it runs.
+- **A stopped instance gives its place up.** It keeps its disks, its addresses, its console log and its UEFI variables, and the
+  machine that holds it can give its memory to others meanwhile. So a start can find no room.
 - `spec.power_state` is what the instance is to be, `running` or `stopped`. You choose it when you create the instance, and
   only these two change it afterwards: a `PATCH` that changes it is refused with `400`.
 - **A start can be refused**, by its operation: the request is answered with `200`, and the operation then ends with an
@@ -274,6 +276,7 @@ torngat instance start vm-1 --project acme/web --wait
 
   | `code` | `reason` | What to do |
   |---|---|---|
+  | `UNAVAILABLE` | `NO_CAPACITY` | the machine that holds your instance and its disks has not the memory free now. Start it again later, or [change it](#changing-an-object) to less memory first; if it lasts, ask your operator |
   | `UNAVAILABLE` | `NODE_UNAVAILABLE` | the machine that holds your instance cannot start it now: it is down, or its software is not ready. Start it again later; if it lasts, ask your operator |
   | `FAILED_PRECONDITION` | `FROZEN` | the operator [froze](projects.md#when-the-operator-froze-it) your project or organization just then. Start it after the lift |
 

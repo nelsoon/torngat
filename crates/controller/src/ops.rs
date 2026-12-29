@@ -280,7 +280,8 @@ async fn complete(
     cleared.status.parked |= to_park(&cleared);
     let value = serde_json::to_vec(&cleared)?;
     if let Some(id) = op {
-        return complete_of(kv, (key, rev, value), Of::instance(inst), id, failure(inst)).await;
+        let done = (key, rev, value);
+        return complete_of(kv, done, Of::instance(inst), id, |op| failure(inst, op)).await;
     }
     match kv.put(key, value, Precondition::Revision(rev)).await {
         Ok(_) => Ok(true),
