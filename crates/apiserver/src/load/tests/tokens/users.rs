@@ -665,36 +665,22 @@ async fn a_user_is_deleted_once_disabled_and_not_named() {
         refused(&id).await;
         s.e.done("DELETE", &format!("{uri}/{id}"), json!({})).await;
     }
-    let everyone = json!({"kind": "all"});
-    for (name, about, except) in [("r", who(), None), ("open", everyone, Some(who()))] {
-        let uri = format!("{RULES}?deny_rule_id={name}");
-        let except: Vec<_> = except.into_iter().collect();
-        s.e.done("POST", &uri, rule("acme", &[about], &except))
-            .await;
-        if name == "r" {
-            refused("orgs/acme/denyRules/r").await;
-            s.e.done("DELETE", &format!("{RULES}/r"), json!({})).await;
-        }
-    }
-    // An exception for her holds nothing back: it then lets nobody through.
-    s.e.done("DELETE", &format!("{RULES}/open"), json!({}))
+    let new = |name: &str| format!("{RULES}?deny_rule_id={name}");
+    s.e.done("POST", &new("r"), rule("acme", &[who()], &[]))
         .await;
-    let stale = format!(
-        "{ANN}?etag={}",
-        made["user"]["metadata"]["etag"]
-            .as_str()
-            .unwrap()
-            .replace('"', "%22")
-    );
+    refused("orgs/acme/denyRules/r").await;
+    s.e.done("DELETE", &format!("{RULES}/r"), json!({})).await;
+    // An exception for her holds nothing back: it then lets nobody through.
+    let caller = json!({"kind": "user", "provider": "idp", "id": "ada"});
+    let open = rule("acme", &[json!({"kind": "all"})], &[who(), caller]);
+    s.e.done("POST", &new("open"), open).await;
+    let with_etag = |user: &Value| {
+        let etag = user["metadata"]["etag"].as_str().unwrap();
+        format!("{ANN}?etag={}", etag.replace('"', "%22"))
+    };
+    let stale = with_etag(&made["user"]);
     assert_eq!(s.by(&ada, "DELETE", &stale, json!(null)).await.0, 409);
-    let read = format!(
-        "{ANN}?etag={}",
-        off["metadata"]["etag"]
-            .as_str()
-            .unwrap()
-            .replace('"', "%22")
-    );
-    s.does(&ada, "DELETE", &read, json!(null)).await;
+    s.does(&ada, "DELETE", &with_etag(&off), json!(null)).await;
     let below = Prefix::new("iam", ["orgs", "acme", "local"]).unwrap();
     assert!(s.e.store.list(&below, None, 9).await.unwrap().is_empty());
     for (method, uri) in [("GET", ANN), ("DELETE", ANN)] {
