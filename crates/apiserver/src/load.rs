@@ -91,6 +91,8 @@ const OF_A_ROLE: &str = "role ";
 const OF_RULES: &str = "rules ";
 /// The same of a role binding or a deny rule whose condition has no answer.
 const OF_A_CONDITION: &str = "condition ";
+/// The same of the index of a folder's projects, where it does not agree with their records.
+const OF_AN_ENTRY: &str = "entry ";
 
 /// The bound on the reads for decisions, shared by its clones.
 #[derive(Debug, Clone)]
@@ -471,15 +473,26 @@ impl Loads {
         }
     }
 
-    /// Whether this is to be logged now. Role bindings, roles, deny rules and conditions are counted
-    /// apart: none hides another. The tags of an earlier object, and a provider that a stop passes
-    /// over, share the places of the role bindings.
+    /// Logs `what` is wrong with the entry at `key` of the index of a folder's projects, as
+    /// [`Loads::log_damaged`] does.
+    pub(crate) fn log_entry(&self, key: &Key, what: &str) {
+        let entry = key.as_str();
+        if self.first_seen(format!("{OF_AN_ENTRY}{entry} {what}")) {
+            tracing::error!(entry, "{what}");
+        }
+    }
+
+    /// Whether this is to be logged now. Role bindings, roles, deny rules, conditions and entries of
+    /// folders are counted apart: none hides another. The tags of an earlier object, and a provider that
+    /// a stop passes over, share the places of the role bindings.
     fn first_seen(&self, what: String) -> bool {
         let mut logged = self.damaged.lock().unwrap_or_else(PoisonError::into_inner);
         if logged.0.elapsed() >= DAMAGED_EVERY {
             *logged = (Instant::now(), BTreeSet::new());
         }
-        let kind = |l: &str| [OF_A_ROLE, OF_RULES, OF_A_CONDITION].map(|of| l.starts_with(of));
+        let kind = |l: &str| {
+            [OF_A_ROLE, OF_RULES, OF_A_CONDITION, OF_AN_ENTRY].map(|of| l.starts_with(of))
+        };
         let same = logged.1.iter().filter(|l| kind(l) == kind(&what));
         same.count() < DAMAGED_LOGGED && logged.1.insert(what)
     }

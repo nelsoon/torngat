@@ -740,12 +740,38 @@ async fn a_project_that_cannot_be_read_keeps_every_folder() {
         // Marked and put back: only the revision of its state is another.
         assert_eq!(e.value(state("eng")).await, was);
         let of_eng = state("eng");
-        let others = |mut all: Vec<(String, u64)>| {
-            all.retain(|(key, _)| key != of_eng.as_str());
-            all
+        let apart = |all: Vec<(String, u64)>| -> (Vec<_>, Vec<_>) {
+            all.into_iter().partition(|(key, _)| key == of_eng.as_str())
         };
-        assert_eq!(others(e.stored().await), others(before));
+        let ((now, others), (then, as_before)) = (apart(e.stored().await), apart(before));
+        assert_eq!(others, as_before);
+        assert!(now.len() == 1 && now[0].1 > then[0].1, "{then:?} {now:?}");
     }
+    e.store.shutdown().await.unwrap();
+}
+
+/// A project made in the folder between the first look of its delete, which finds none, and the mark: the
+/// delete is refused, and the folder is as it was, with the project in it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_project_made_before_the_mark_keeps_its_folder() {
+    let e = Env::new().await;
+    e.make("eng", None).await;
+    let of_eng = e.delete_of("eng").await;
+    let entries = Prefix::new("tenancy", ["orgs", "acme", "infolder", "eng"]).unwrap();
+    let (looked, go) = e.store.pause_after_next_list(entries);
+    let create = async {
+        looked.await.unwrap();
+        let new = format!("{PROJECTS}?project_id=api&parent=eng");
+        e.ok("POST", &new, Some(json!({"spec": {}}))).await;
+        go.send(()).unwrap();
+    };
+    let ((s, why), ()) = tokio::join!(e.refused("DELETE", &of_eng, None), create);
+    let left = "orgs/acme/folders/eng is not empty, delete what is in it first: projects";
+    assert_eq!((s, why.as_str()), (400, left));
+    let eng = e.get(&format!("{FOLDERS}/eng")).await;
+    assert_eq!(eng["status"]["phase"], "active");
+    let of_it = e.get(&format!("{PROJECTS}?parent=eng")).await;
+    assert_eq!(of_it["items"][0]["metadata"]["name"], "api");
     e.store.shutdown().await.unwrap();
 }
 
@@ -768,7 +794,7 @@ async fn a_project_is_made_in_a_folder() {
             new("team"),
             Some(json!({"spec": {"parent": "eng"}})),
             400,
-            "is made in is named in the query, with ?parent=",
+            "is created in is named in the query, with ?parent=",
         ),
     ] {
         let (s, why) = e.refused("POST", &uri, body).await;

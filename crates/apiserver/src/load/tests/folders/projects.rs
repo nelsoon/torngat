@@ -98,6 +98,27 @@ async fn a_role_on_a_folder_holds_for_the_projects_made_in_it() {
     e.store.shutdown().await.unwrap();
 }
 
+/// A deny rule of the organization holds for what is made in its folders, by a role on the folder too: no
+/// project is made there while the rule is, and the folder's list is read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deny_rule_of_the_organization_refuses_a_project_in_a_folder() {
+    let e = Env::new().await;
+    e.make_folders(&[("eng", None)]).await;
+    e.grant_in("eng", "admin", "ada", None).await;
+    e.rule(&org(), "no-changes").await;
+    let new = new_in("api", Some("eng"));
+    let (status, v) = (e.asked(e.user("ada"), "POST", &new, json!({"spec": {}}))).await;
+    assert_eq!(status, 403, "{v}");
+    assert!(v.to_string().contains("denyRules/no-changes"), "{v}");
+    let under = format!("{PROJECTS}?parent=eng");
+    let (status, v) = e.asked(e.user("ada"), "GET", &under, json!({})).await;
+    assert_eq!((status.as_u16(), &v["items"]), (200, &json!([])), "{v}");
+    e.no_rule("no-changes").await;
+    let (status, v) = (e.asked(e.user("ada"), "POST", &new, json!({"spec": {}}))).await;
+    assert_eq!(status, 200, "{v}");
+    e.store.shutdown().await.unwrap();
+}
+
 /// A project whose entry is lost, or is of another project of the name, is not in the list of its folder,
 /// which the log says when somebody reads the project. Who may do what in it does not change, and its
 /// folder is not deleted: in the next one of the name it would be again.
@@ -192,6 +213,9 @@ async fn an_entry_that_no_project_agrees_with_is_left_out_and_cleared() {
     for (line, project) in said.iter().zip(["api", "gone", "odd", "web"]) {
         assert!(line.contains(&entry_at("eng", project)), "{line}");
     }
+    // Each once in a while, however often the list is asked for.
+    e.listed_in("eng").await;
+    assert_eq!(lines(), said);
     assert_eq!(e.end_of("eng").await.0, 200);
     let left = Prefix::new("tenancy", ["orgs", "acme", "infolder", "eng"]).unwrap();
     assert_eq!(e.store.list(&left, None, 10).await.unwrap(), []);

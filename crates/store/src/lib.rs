@@ -590,7 +590,8 @@ impl Store {
         Pause::arm(&self.put_pause, key)
     }
 
-    /// As [`Store::pause_after_next_get`], for the next [`Store::list`] of `prefix`.
+    /// As [`Store::pause_after_next_get`], for the next [`Store::list`] or [`Store::list_within`] of
+    /// `prefix`.
     #[cfg(feature = "test-util")]
     pub fn pause_after_next_list(
         &self,
@@ -1315,7 +1316,10 @@ impl Store {
         max_bytes: usize,
     ) -> Result<Listed, StoreError> {
         let read = self.linearize().await?;
-        read.list_within(prefix, start_after, limit, max_bytes)
+        let rows = read.list_within(prefix, start_after, limit, max_bytes);
+        #[cfg(feature = "test-util")]
+        Pause::hold(&self.list_pause, prefix).await;
+        rows
     }
 
     /// Every key, as of one moment.

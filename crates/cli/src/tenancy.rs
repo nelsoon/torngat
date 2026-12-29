@@ -305,7 +305,7 @@ pub(crate) enum ProjectCmd {
         /// ORG/PROJECT
         #[arg(value_parser = parse_project)]
         name: ProjectName,
-        /// The folder to make it in, instead of directly under the organization
+        /// The folder to create it in, instead of directly under the organization
         #[arg(long, value_name = "FOLDER", value_parser = parse_name)]
         parent: Option<Name>,
         #[command(flatten)]

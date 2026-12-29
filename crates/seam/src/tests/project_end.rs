@@ -433,6 +433,20 @@ async fn the_end_takes_a_project_out_of_its_folder() {
     w.end_while(uid, marked, between).await.unwrap();
     assert!(!is_there(&of_web[2]).await);
     assert!(is_there(&of_web[1]).await);
+
+    // More of them than one write has room for: the project ends all the same, and the others stay.
+    let (uid, marked) = w.marked("web").await;
+    w.put(at, b"[".to_vec()).await;
+    let many: Vec<_> = (10..25)
+        .map(|i| entry("acme", &format!("d{i}"), "web"))
+        .collect();
+    for entry in many.iter().chain(&of_web) {
+        w.put(entry, "{}").await;
+    }
+    w.end("web", uid, marked).await;
+    for (i, entry) in many.iter().enumerate() {
+        assert_eq!(is_there(entry).await, i >= 13, "{entry}");
+    }
     w.close().await;
 }
 

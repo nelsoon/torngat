@@ -233,6 +233,11 @@ async fn entries_of(
         found.extend(rows.iter().map(|(key, _)| key).filter(of_it).cloned());
         after = rows.last().map(|(key, _)| key.clone());
         if rows.len() < MAX_LIST {
+            if found.len() > MOST_ENTRIES {
+                let left = found.len() - MOST_ENTRIES;
+                tracing::warn!(%org, %project, left,
+                    "a project ends, and entries of its name stay in lists of folders");
+            }
             found.truncate(MOST_ENTRIES);
             return Ok(found);
         }

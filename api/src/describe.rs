@@ -184,7 +184,7 @@ pub const PARAMETERS: &[(&str, &str)] = &[
     ),
     (
         "parent",
-        "The folder that the new object is made in, or whose own objects are listed: only what is \
+        "The folder that the new object is created in, or whose own objects are listed: only what is \
          directly in it. The permission is asked on that folder. If absent, a new object is directly \
          under the organization, and a list has all of the organization's.",
     ),

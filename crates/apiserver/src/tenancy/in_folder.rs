@@ -109,10 +109,8 @@ async fn found(
         // Unless the project ended, or was put elsewhere, since the entry was read.
         let now = st.seam.get(key).await?;
         if now.is_some_and(|now| now.revision == entry.revision) {
-            tracing::error!(
-                entry = key.as_str(),
-                "an entry of a folder's projects is of none that is in it: left out"
-            );
+            let what = "an entry of a folder's projects is of none that is in it: left out";
+            st.loads.log_entry(key, what);
         }
     }
     Ok(all)
@@ -133,10 +131,8 @@ pub(super) async fn look_for_its_entry(st: &AppState, project: &Project) -> Resu
     };
     let now: Project = decode_record(st, &of, record)?;
     if now.metadata.uid == entry.uid && now.spec.parent == project.spec.parent {
-        tracing::error!(
-            entry = key.as_str(),
-            "a project in a folder has no entry there: the folder's list does not show it"
-        );
+        let what = "a project in a folder has no entry there: the folder's list does not show it";
+        st.loads.log_entry(&key, what);
     }
     Ok(())
 }
