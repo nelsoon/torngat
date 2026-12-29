@@ -50,6 +50,9 @@ pub struct Placed<P> {
     /// Of an instance.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime: Option<Runtime>,
+    /// Of an instance. It is stopped and holds none of its node's memory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parked: Option<bool>,
     /// Of a volume. The storage pool that it is in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pool: Option<PoolRef>,
@@ -93,6 +96,7 @@ impl<P> Placed<P> {
             node: None,
             node_uid: None,
             runtime: None,
+            parked: None,
             pool: None,
             size_bytes: None,
             granted_bytes: None,
@@ -109,6 +113,7 @@ impl From<Instance> for PlacedInstance {
             node: i.status.node,
             node_uid: i.status.node_uid,
             runtime: i.status.runtime,
+            parked: Some(i.status.parked),
             ..Self::new(PlacedKind::Instance, i.metadata, i.status.phase)
         }
     }
@@ -181,7 +186,8 @@ mod tests {
         i.spec.user_data = Some(CUSTOMER.to_owned());
         i.spec.ssh_keys = vec![CUSTOMER.to_owned()];
         let want = json!({"kind": "instance", "name": "vm", "uid": uid(1), "phase": "running",
-            "node": "marker-node", "node_uid": marker, "runtime": "cloud_hypervisor"});
+            "node": "marker-node", "node_uid": marker, "runtime": "cloud_hypervisor",
+            "parked": true});
         check(PlacedInstance::from(i), want);
 
         let mut v = samples::volume();

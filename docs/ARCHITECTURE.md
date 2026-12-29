@@ -1431,6 +1431,18 @@ instance on no node is wanted running from then on and placed as any other. The 
 `start_asked`: it goes by the wish. A `:stop` writes the wish itself. Both operations end as a create's does
 (below), but only on what the node reports of the generation that the stop or the grant made.
 
+A stopped instance gives its node's memory back (`status.parked`, `ops::to_park`): the completion of its stop
+marks it, or a write of its own where it stopped without an operation, on the proof that a delete uses, the node's
+report `stopped` at the present generation. It stays on its node, with its disks and what the node keeps of it, as
+one of the node's instances with no memory. A start of a parked instance is granted only if its node has the memory free
+in the pass's view, less what the pass granted already; else it ends `NO_CAPACITY`. The same write takes the mark away,
+so the memory is counted again before the agent may start the machine. The grants come before the placements of their
+pass, which leave their room alone (it is counted beside the view), and an answer that is unknown, or a pass dropped with
+a grant in flight, unsettles the view as a placement does. A start that found its room taken by another of the same
+pass waits for the next: the other may not have landed. One that was asked before the instance was parked kept its memory
+all along and is granted without asking. Only a start that a person asks can fail so: an instance that is wanted
+running holds its memory, whatever its guest, its node or a freeze does.
+
 After a new lead (a restart, a change of leader) its liveness table is empty: placing at once
 would put everything on the first nodes back. So the loop places nothing until every `active`
 node that takes instances (`Node::takes_instances`) was heard since its first confirmation of

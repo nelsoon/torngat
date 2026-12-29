@@ -41,7 +41,7 @@ use torngat_seam::{Fence, Watch};
 use torngat_store::{Event, Key, LeadToken, Prefix, StoreError};
 use uuid::Uuid;
 
-use super::starts::Start;
+use super::starts::{Start, Starts};
 use super::{ScheduleError, Tally, node_of, tally_slots};
 use crate::disks::World;
 use crate::{Sched, keys};
@@ -75,7 +75,12 @@ impl Slot {
             return Some(Slot::On {
                 node: n.clone(),
                 uid: i.status.node_uid,
-                mem: i.spec.memory_mib,
+                // Parked: it holds a place there and no memory, until a start gives that back (#145).
+                mem: if i.status.parked && i.spec.power_state == PowerState::Stopped {
+                    0
+                } else {
+                    i.spec.memory_mib
+                },
             });
         }
         (i.spec.power_state == PowerState::Running && i.metadata.delete_time.is_none())
@@ -83,19 +88,20 @@ impl Slot {
     }
 }
 
-/// An instance with a pending operation ([`crate::ops::is_pending`]), at its revision, kept whole
-/// for its completion's write.
+/// An instance with a pending operation ([`crate::ops::is_pending`]) or to park
+/// ([`crate::ops::to_park`]), at its revision, kept whole for its completion's write.
 type Op = (u64, Arc<Instance>);
 
 /// What the view keeps of the instance record `value` under `key`, written at `revision`, from one decode:
-/// what the scheduler counts or places, and its pending operation. An instance can be both.
+/// what the scheduler counts or places, and what it has to complete. An instance can be both.
 /// Nothing for a record that does not decode.
 fn read_instance(key: &Key, revision: u64, value: &[u8]) -> (Option<Slot>, Option<Op>) {
     let Ok(i) = Instance::decode(key, value) else {
         return (None, None);
     };
     let i = Arc::new(i);
-    let op = crate::ops::is_pending(&i).then(|| (revision, i.clone()));
+    let to_write = crate::ops::is_pending(&i) || crate::ops::to_park(&i);
+    let op = to_write.then(|| (revision, i.clone()));
     (Slot::of_instance(revision, i), op)
 }
 
@@ -143,6 +149,12 @@ impl Why {
     }
 }
 
+fn uids<'a>(nodes: impl Iterator<Item = &'a Node>) -> HashMap<Name, Uuid> {
+    nodes
+        .map(|n| (n.metadata.name.clone(), n.metadata.uid))
+        .collect()
+}
+
 /// The view itself, behind [`Shared::view`].
 struct View {
     /// Its number: a feed changes only the view it was started for.
@@ -155,8 +167,8 @@ struct View {
     /// Every node record that decodes, by key, with its revision.
     nodes: BTreeMap<Key, (Node, u64)>,
     instances: BTreeMap<Key, Slot>,
-    /// The instances with a pending operation, each gone at its completion's change. Whether one is
-    /// due is asked when a pass takes them ([`Views::due`]): it depends on the freezes.
+    /// The instances to complete ([`Op`]), each gone at its completion's change. Whether one is due is
+    /// asked when a pass takes them ([`Views::due`]): it depends on the freezes.
     ops: BTreeMap<Key, Op>,
     /// The organizations and projects frozen (#552), by their records' keys.
     frozen: Frozen,
@@ -169,6 +181,11 @@ struct View {
 }
 
 impl View {
+    /// The id of each node, by its name.
+    fn uids(&self) -> HashMap<Name, Uuid> {
+        uids(self.nodes.values().map(|(n, _)| n))
+    }
+
     /// Applies one group of changes (one log entry), unless the view has it already.
     fn apply(&mut self, group: &[Event]) {
         let Some(revision) = group.first().map(|e| e.revision) else {
@@ -703,14 +720,9 @@ impl Views {
         let v = guard
             .as_ref()
             .filter(|v| v.number == number && v.unsettled.is_none())?;
-        let uids = |nodes: &mut dyn Iterator<Item = &Node>| -> HashMap<Name, Uuid> {
-            nodes
-                .map(|n| (n.metadata.name.clone(), n.metadata.uid))
-                .collect()
-        };
-        let (uids, given) = match given {
-            Some(g) => (uids(&mut g.iter().map(|(n, _)| n)), Some(g)),
-            None => (uids(&mut v.nodes.values().map(|(n, _)| n)), None),
+        let uids = match &given {
+            Some(g) => uids(g.iter().map(|(n, _)| n)),
+            None => v.uids(),
         };
         let tally = tally_slots(&uids, v.instances.iter(), &v.frozen);
         let nodes = match given {
@@ -721,8 +733,9 @@ impl Views {
         Some((nodes, tally))
     }
 
-    /// The instances whose operation is due, at most `cap`, in key order, as one copy from the
-    /// view `number` if it is of `lead` and settled; none otherwise (spec #157 B, section 10).
+    /// The instances whose operation is due or that are to be parked, at most `cap`, in key order, as
+    /// one copy from the view `number` if it is of `lead` and settled; none otherwise (spec #157 B,
+    /// section 10).
     pub(super) fn due(
         &self,
         number: u64,
@@ -736,7 +749,7 @@ impl Views {
         Some(
             v.ops
                 .iter()
-                .filter(|(k, (_, inst))| crate::ops::is_due(inst, v.frozen.covers(k)))
+                .filter(|(k, (_, inst))| crate::ops::is_to_write(inst, v.frozen.covers(k)))
                 .take(cap)
                 .map(|(k, (rev, inst))| (k.clone(), *rev, inst.clone()))
                 .collect(),
@@ -745,7 +758,7 @@ impl Views {
 
     /// The starts that are asked, at most `cap`, in key order, with what they are answered from: one
     /// copy from the view `number` if it is of `lead` and settled; none otherwise.
-    pub(super) fn starts(&self, number: u64, lead: &LeadToken, cap: usize) -> Option<Vec<Start>> {
+    pub(super) fn starts(&self, number: u64, lead: &LeadToken, cap: usize) -> Option<Starts> {
         let guard = lock(&self.0.view);
         let v = guard
             .as_ref()
@@ -755,20 +768,24 @@ impl Views {
             let node = v.nodes.get(&key)?;
             (Some(node.0.metadata.uid) == inst.status.node_uid).then(|| node.clone())
         };
-        Some(
-            v.ops
-                .iter()
-                .filter(|(_, (_, inst))| inst.status.start_asked)
-                .take(cap)
-                .map(|(key, (revision, inst))| Start {
-                    key: key.clone(),
-                    revision: *revision,
-                    inst: inst.clone(),
-                    frozen: v.frozen.covers(key),
-                    node: node_of(inst),
-                })
-                .collect(),
-        )
+        let asked: Vec<_> = v
+            .ops
+            .iter()
+            .filter(|(_, (_, inst))| inst.status.start_asked)
+            .take(cap)
+            .map(|(key, (revision, inst))| Start {
+                key: key.clone(),
+                revision: *revision,
+                inst: inst.clone(),
+                frozen: v.frozen.covers(key),
+                node: node_of(inst),
+            })
+            .collect();
+        if asked.is_empty() {
+            return None;
+        }
+        let used = tally_slots(&v.uids(), v.instances.iter(), &v.frozen).used;
+        Some(Starts { asked, used })
     }
 
     /// The ids of the view `number`'s nodes that are in service and take instances, by their

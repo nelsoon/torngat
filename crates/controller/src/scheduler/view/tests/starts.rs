@@ -10,7 +10,7 @@ use crate::scheduler::WINDOW;
 
 /// The instance `name`, stopped on `node` at its second generation, whose start is asked, and the record
 /// of its operation `op`.
-async fn asked(ctl: &Controller, name: &str, node: Option<&str>, op: Uuid) -> Instance {
+pub(super) async fn asked(ctl: &Controller, name: &str, node: Option<&str>, op: Uuid) -> Instance {
     let mut v: Value = serde_json::from_slice(&instance(name, node, &[])).unwrap();
     v["metadata"]["generation"] = json!(2);
     v["spec"]["power_state"] = json!("stopped");
@@ -19,6 +19,15 @@ async fn asked(ctl: &Controller, name: &str, node: Option<&str>, op: Uuid) -> In
     v["status"]["observed_generation"] = json!(2);
     v["status"]["start_asked"] = json!(true);
     v["status"]["pending_operation"] = json!(op);
+    recorded(ctl, name, op).await;
+    let v = v.to_string().into_bytes();
+    let read = serde_json::from_slice(&v).unwrap();
+    put_instance(ctl, name, v).await;
+    read
+}
+
+/// Writes the record of `op`, a start of the instance `name`.
+pub(super) async fn recorded(ctl: &Controller, name: &str, op: Uuid) {
     let target = format!("orgs/o/projects/p/instances/{name}");
     let at = time::OffsetDateTime::UNIX_EPOCH;
     let verb = OperationVerb::Start;
@@ -26,14 +35,10 @@ async fn asked(ctl: &Controller, name: &str, node: Option<&str>, op: Uuid) -> In
     let record = serde_json::to_vec(&record).unwrap();
     let put = plain(ctl).put(okey(op), record, Precondition::None).await;
     put.unwrap();
-    let v = v.to_string().into_bytes();
-    let read = serde_json::from_slice(&v).unwrap();
-    put_instance(ctl, name, v).await;
-    read
 }
 
 /// What the operation `op` ended with: its error's code and reason; none while it is open.
-async fn ended(ctl: &Controller, op: Uuid) -> Option<Option<(String, String)>> {
+pub(super) async fn ended(ctl: &Controller, op: Uuid) -> Option<Option<(String, String)>> {
     let v = plain(ctl).get(&okey(op)).await.unwrap().unwrap();
     let op: Record = serde_json::from_slice(&v.value).unwrap();
     assert_eq!(op.verb, Some(OperationVerb::Start));
@@ -257,14 +262,7 @@ async fn a_store_that_answers_no_grant_is_sent_one_wave() {
         asked(&ctl, &format!("a{i}"), Some("n1"), Uuid::now_v7()).await;
     }
     put_instance(&ctl, "z", instance("z", None, &[])).await;
-    let short = {
-        let store =
-            (ctl.store.clone()).with_timeouts(Duration::from_secs(60), Duration::from_millis(300));
-        Sched {
-            seam: torngat_seam::Seam::scheduling(store),
-            ..ctl.sched.clone()
-        }
-    };
+    let short = hurried(&ctl);
     ctl.live.touch(&caller("n1"));
     let writes = ctl.store.op_counts().1;
     let held = tokio::time::Instant::now() + Duration::from_secs(4);

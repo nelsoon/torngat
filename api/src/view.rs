@@ -442,6 +442,7 @@ impl From<InstanceStatus> for InstanceStatusView {
             interfaces,
             pending_operation,
             start_asked: _,
+            parked: _,
         } = s;
         Self {
             phase,

@@ -618,6 +618,11 @@ async fn a_start_is_asked_and_never_granted() {
         json!({"start_asked": true, "pending_operation": id}),
         json!({"pending_operation": id}),
     );
+    let (parked, asks_parked, ends_parked) = (
+        json!({"parked": true}),
+        json!({"parked": true, "start_asked": true, "pending_operation": id}),
+        json!({"parked": true, "pending_operation": id}),
+    );
     let (on, off) = ("running", "stopped");
     // What is stored, what is written, what is recorded with it, and whether it passes.
     for (was, now, recorded, passes) in [
@@ -660,6 +665,13 @@ async fn a_start_is_asked_and_never_granted() {
         ((off, &asked), (off, &free), None, false),
         ((off, &asked), (off, &open), None, false),
         ((off, &asked), (off, &asked), None, true),
+        // Whether it is parked is the platform's to say, beside a start or a stop too.
+        ((off, &free), (off, &parked), None, false),
+        ((off, &parked), (off, &free), None, false),
+        ((off, &parked), (off, &asks), Some(start()), false),
+        ((off, &parked), (off, &asks_parked), Some(start()), true),
+        ((off, &free), (off, &asks_parked), Some(start()), false),
+        ((on, &free), (off, &ends_parked), Some(stop()), false),
     ] {
         let record = |uid, (power, status): (&str, &Value), metadata: &Value| {
             let record = kind.with_status(uid, metadata, status);

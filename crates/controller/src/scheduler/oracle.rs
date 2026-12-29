@@ -68,7 +68,9 @@ fn oracle_refusing(
         match &i.status.node {
             Some(n) => {
                 if let Some(u) = i.status.node_uid.filter(|u| uids.get(n) == Some(u)) {
-                    *used.entry(u).or_default() += i.spec.memory_mib;
+                    // A parked one has its place on the node, and none of its memory (#145).
+                    let parked = i.status.parked && i.spec.power_state == PowerState::Stopped;
+                    *used.entry(u).or_default() += if parked { 0 } else { i.spec.memory_mib };
                     *count.entry(u).or_default() += 1;
                 }
             }
@@ -215,6 +217,7 @@ enum InstM {
         node: Option<(String, Uuid)>,
         deleting: bool,
         stopped: bool,
+        parked: bool,
     },
 }
 
@@ -347,12 +350,16 @@ impl Model {
                         node,
                         deleting,
                         stopped,
+                        parked,
                     } => {
                         let mut v: Value =
                             serde_json::from_slice(&instance(name, None, &[])).unwrap();
                         v["spec"]["memory_mib"] = json!(mem_mib);
                         if *stopped {
                             v["spec"]["power_state"] = json!("stopped");
+                        }
+                        if *parked {
+                            v["status"]["parked"] = json!(true);
                         }
                         if *deleting {
                             v["metadata"]["delete_time"] = json!("2026-12-04T00:00:00Z");
@@ -387,11 +394,16 @@ impl Model {
         let name = format!("i{:04}", self.next_instance);
         self.next_instance += 1;
         let mem_mib = INSTANCE_MEM[rng.below(INSTANCE_MEM.len())];
+        // By its number, so that a seed's history has the draws it had: one in four on a node is parked,
+        // and one in eight says so and is wanted running, which counts as any other.
+        let parked = node.is_some() && self.next_instance.is_multiple_of(4);
+        let off = parked && !self.next_instance.is_multiple_of(8);
         self.instances.insert(
             name,
             InstM::Good {
                 mem_mib,
-                stopped: node.is_none() && rng.chance(5),
+                stopped: off || (node.is_none() && rng.chance(5)),
+                parked,
                 node,
                 deleting: false,
             },
@@ -646,6 +658,7 @@ fn equal_nodes_are_filled_in_the_old_order() {
                 node: None,
                 deleting: false,
                 stopped: false,
+                parked: false,
             },
         );
     }

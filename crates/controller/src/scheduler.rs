@@ -424,10 +424,12 @@ async fn pass_counted(
                 from,
                 young: from.zip(s.placement_hold).is_some_and(young),
             };
-            started = starts::answer(s, of, number, COMPLETE_CAP).await;
+            let mut granted = HashMap::new();
+            started = starts::answer(s, of, number, COMPLETE_CAP, &mut granted).await;
+            let input = (nodes, granted, lane);
             // A store that did not answer them would not answer the placements either.
             match &started {
-                Ok(_) => place(s, lead, number, nodes, lane, max_per_node, &mut memory).await,
+                Ok(_) => place(s, lead, number, input, max_per_node, &mut memory).await,
                 Err(_) => Ok(0),
             }
         }
@@ -520,16 +522,21 @@ fn held(
     holds.then_some(hold.since)
 }
 
+/// What [`place`] decides from beside the view: the nodes, if they are given, the memory that the pass's
+/// starts took on each node ([`starts::answer`]), and the instances with disks.
+type Input<'a> = (Option<Vec<(Node, u64)>>, HashMap<Uuid, u64>, Lane<'a>);
+
 /// The placements of a pass (spec #157 B, 4.3 from step 4), from the view `number` of `lead`. With
 /// a hold set, it ends once the liveness source opened after the hold's start, or cannot tell
 /// (#144 S2-8c): the nodes not heard again yet would only look dead, and all that is left would go
-/// to the few that were. The next pass holds for them ([`held`]).
+/// to the few that were. The next pass holds for them ([`held`]). `granted` is the memory, by node, that
+/// the pass's starts took: counted beside what the view says, which may hold some of them by now (then
+/// twice, for this pass alone).
 async fn place(
     s: &Sched,
     lead: LeadToken,
     number: u64,
-    nodes: Option<Vec<(Node, u64)>>,
-    lane: Lane<'_>,
+    (nodes, granted, lane): Input<'_>,
     max_per_node: usize,
     memory: &mut Memory,
 ) -> Result<usize, ScheduleError> {
@@ -548,7 +555,7 @@ async fn place(
     let Some((
         nodes,
         Tally {
-            used,
+            mut used,
             count,
             pending,
         },
@@ -556,6 +563,9 @@ async fn place(
     else {
         return Ok(0);
     };
+    for (node, mem) in granted {
+        *used.entry(node).or_default() += mem;
+    }
     counts.copy += copying.elapsed();
     counts.max_pending = counts.max_pending.max(pending.len() as u64);
     if pending.is_empty() {
@@ -626,6 +636,7 @@ async fn place(
         let mut inst = Instance::clone(&inst);
         inst.status.node = Some(name.clone());
         inst.status.node_uid = Some(uid);
+        inst.status.parked = false;
         inst.status.phase = InstancePhase::Scheduled;
         inst.metadata.etag = None;
         let value = serde_json::to_vec(&inst)?;

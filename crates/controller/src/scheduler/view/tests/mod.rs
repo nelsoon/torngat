@@ -25,6 +25,8 @@ use crate::node_index::tests::{caller, ikey, instance, logged, n, node_uid, okey
 use crate::{Controller, keys};
 
 mod freeze;
+mod history;
+mod parked;
 mod starts;
 
 /// `ctl`'s store with the store's own bounds, for the test's own writes and reads: a test gives
@@ -119,6 +121,17 @@ async fn loop_pass_on(s: &Sched, now: Instant) -> Result<usize, ScheduleError> {
 fn unhurried(ctl: &Controller) -> Sched {
     Sched {
         seam: torngat_seam::Seam::scheduling(plain(ctl)),
+        ..ctl.sched.clone()
+    }
+}
+
+/// `ctl`'s scheduler, as [`unhurried`], whose writes are waited for 300 ms: for a pass that the store is
+/// to leave without an answer.
+fn hurried(ctl: &Controller) -> Sched {
+    let store =
+        (ctl.store.clone()).with_timeouts(Duration::from_secs(60), Duration::from_millis(300));
+    Sched {
+        seam: torngat_seam::Seam::scheduling(store),
         ..ctl.sched.clone()
     }
 }
@@ -662,6 +675,12 @@ fn any_instance(r: &mut torngat_store::testnet::SplitMix64, name: &str, m: &Mode
             v["status"]["node_uid"] = json!(uid.unwrap_or_else(|| Uuid::from_u128(0xdead)));
             if hash & 2 == 0 {
                 v["status"]["phase"] = json!("running");
+            } else if hash & 4 == 0 {
+                // #145: stopped there, parked or yet to be, chosen the same way.
+                v["spec"]["power_state"] = json!("stopped");
+                v["status"]["phase"] = json!("stopped");
+                v["status"]["observed_generation"] = json!(9);
+                v["status"]["parked"] = json!(hash & 8 == 0);
             }
         }
         3 => v["spec"]["power_state"] = json!("stopped"),

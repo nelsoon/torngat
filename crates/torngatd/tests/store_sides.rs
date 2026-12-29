@@ -805,6 +805,11 @@ const KEYLESS: &[(&str, &str, &str)] = &[
     ),
     (
         "crates/controller/src/ops.rs",
+        "complete",
+        "an instance's key, held from the pass's view: that it is parked",
+    ),
+    (
+        "crates/controller/src/ops.rs",
         "remove",
         "an operation's key, held from the pass's listing, and its request record's (`keys::request_of`)",
     ),

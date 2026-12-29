@@ -8438,6 +8438,13 @@
             ],
             "description": "Absent, as `project` is, when the object belongs to the platform."
           },
+          "parked": {
+            "description": "Of an instance. It is stopped and holds none of its node's memory.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "phase": {
             "$ref": "#/components/schemas/ImagePhase"
           },
@@ -8606,6 +8613,13 @@
               }
             ],
             "description": "Absent, as `project` is, when the object belongs to the platform."
+          },
+          "parked": {
+            "description": "Of an instance. It is stopped and holds none of its node's memory.",
+            "type": [
+              "boolean",
+              "null"
+            ]
           },
           "phase": {
             "$ref": "#/components/schemas/InstancePhase"
@@ -8779,6 +8793,13 @@
               }
             ],
             "description": "Absent, as `project` is, when the object belongs to the platform."
+          },
+          "parked": {
+            "description": "Of an instance. It is stopped and holds none of its node's memory.",
+            "type": [
+              "boolean",
+              "null"
+            ]
           },
           "phase": {
             "$ref": "#/components/schemas/VolumePhase"
