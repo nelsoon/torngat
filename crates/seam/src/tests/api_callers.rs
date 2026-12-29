@@ -171,11 +171,14 @@ fn the_customers_caller_writes_nothing_in_the_platform_organization() {
 }
 
 /// Of who may do what in an organization, the operators' caller writes the code of its emergency
-/// account (#557), and nothing beside it: no administrator, and no provider that one signs in with.
+/// account (#557) and what support asks it for (#552), which gives nothing, and nothing beside them: no
+/// administrator, no request of a member, and no provider that one signs in with.
 #[test]
 fn the_operators_caller_names_nobody_in_an_organization() {
     let writes = Caller::Platform.writes();
     assert!(writes.holds_key("iam/emergency/orgs/acme"));
+    assert!(writes.holds_key("iam/orgs/acme/supportrequests/r1"));
+    assert!(!writes.holds_key("iam/orgs/acme/supportrequestsx/r1"));
     for k in [
         "iam/orgs/acme/bindings/b1",
         "iam/orgs/acme/providerchange",
@@ -217,6 +220,7 @@ fn the_operators_caller_names_nobody_in_an_organization() {
     assert_eq!(
         with_star,
         [
+            (Caller::Platform, "iam/orgs/*/supportrequests"),
             (Caller::Platform, "tenancy/state/orgs/*/projects"),
             (Caller::Platform, "tenancy/orgs/*/infolder"),
         ]

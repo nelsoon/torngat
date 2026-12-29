@@ -318,6 +318,7 @@ wire!(
     access::ApproveAccessRequest,
     access::CreateAccessRequest,
     access::CreateEligibilityRequest,
+    access::CreateSupportRequest,
     deny::CreateDenyRuleRequest,
     freeze::ChangeFreeze,
     freeze::LiftFreeze,
@@ -384,6 +385,7 @@ wire!(
 
 // The answers. A tenant's is `Show`, whose types `torngat_api` names (`Shown`).
 wire!(
+    access::SupportRequest,
     admin::AdminKeyList,
     torngat_api::emergency::EmergencyAccountStatus,
     torngat_api::quota::OrganizationQuota,

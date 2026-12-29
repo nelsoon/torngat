@@ -1276,6 +1276,9 @@ fn a_call_that_no_role_can_hold_is_told_as_the_keys_alone() {
             "GET /v1/platform/backup",
             "GET /v1/platform/adminKeys",
             "POST /v1/platform/organizations/{org}:recoverEmergencyAccount",
+            "POST /v1/platform/organizations/{org}/accessRequests",
+            "POST /v1/platform/organizations/{org}/accessRequests/{request}:cancel",
+            "POST /v1/platform/organizations/{org}/accessRequests/{request}:revoke",
         ]
     );
     let all = operations(&operator);

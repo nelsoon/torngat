@@ -25,6 +25,11 @@ pub const MAX_ELIGIBILITIES_PER_ORGANIZATION: usize = 256;
 pub const MAX_OPEN_ACCESS_REQUESTS: usize = 64;
 /// Most of these that one person asked for.
 pub const MAX_OPEN_ACCESS_REQUESTS_OF_ONE: usize = 4;
+/// Most requests of the platform's support for one organization that wait for an answer or whose time
+/// runs, beside those.
+pub const MAX_OPEN_SUPPORT_REQUESTS: usize = 8;
+/// For how long support asks when it does not say: an hour.
+pub const DEFAULT_SUPPORT_SECONDS: u32 = 3600;
 
 // These bound what is stored too: a record beyond one is not read, and a role binding that lasts longer
 // gives nothing. To allow less, give the check of a request a limit of its own and leave these.
@@ -534,6 +539,208 @@ impl CreateAccessRequest {
     }
 }
 
+/// The role that the platform's support asks for. No other is given to it, and neither gives roles.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum SupportRole {
+    #[default]
+    Viewer,
+    Editor,
+}
+
+impl SupportRole {
+    /// The predefined role of this name.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Viewer => "viewer",
+            Self::Editor => "editor",
+        }
+    }
+}
+
+/// Body of `POST /v1/platform/organizations/{org}/accessRequests`: the platform's support asks an
+/// organization for access. The organization decides.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct CreateSupportRequest {
+    /// `viewer` if left out.
+    #[serde(default)]
+    pub role: SupportRole,
+    /// A project of the organization; left out: the organization, with all of its projects.
+    #[cfg_attr(feature = "schema", schemars(with = "Node"))]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub node: Option<Node>,
+    /// For how long, from the approval on: 300 to 86,400 seconds; an hour if left out.
+    #[cfg_attr(feature = "schema", schemars(with = "u32"))]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub seconds: Option<u32>,
+    /// Why, for who approves in the organization: 1 to 500 bytes.
+    pub reason: String,
+    /// A ticket's number for example: at most 64 bytes.
+    #[cfg_attr(feature = "schema", schemars(with = "String"))]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub reference: Option<String>,
+}
+
+impl CreateSupportRequest {
+    pub fn validate(&self) -> Result<(), AccessError> {
+        check_words(&self.reason, self.reference.as_deref())?;
+        check_part(self.node.as_ref(), self.seconds)
+    }
+}
+
+/// An administrator's key, as the operators read it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct AdminKeyRef {
+    /// The key's name when it was used.
+    pub name: Name,
+    pub fingerprint: String,
+}
+
+impl AdminKeyRef {
+    /// Of nobody of the organization: the operators read of them only that the organization did it.
+    fn of(who: Actor) -> Option<Self> {
+        match who {
+            Actor::AdminKey { label, fingerprint } => Some(Self {
+                name: label,
+                fingerprint,
+            }),
+            Actor::User(_) | Actor::EmergencyAccount {} | Actor::ServiceAccount(_) => None,
+        }
+    }
+}
+
+/// What an organization approved for the platform's support: as asked or less.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ApprovedSupport {
+    #[cfg_attr(feature = "schema", schemars(with = "crate::schema::Time"))]
+    #[serde(with = "time::serde::rfc3339")]
+    pub time: OffsetDateTime,
+    pub role: RoleName,
+    pub node: Node,
+    pub node_uid: Uuid,
+    pub seconds: u32,
+    /// When the access ends.
+    #[cfg_attr(feature = "schema", schemars(with = "crate::schema::Time"))]
+    #[serde(with = "time::serde::rfc3339")]
+    pub until: OffsetDateTime,
+}
+
+/// How a request of the platform's support ended.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct EndedSupport {
+    pub cause: EndCause,
+    /// The administrator's key that did it; absent when the organization did, or it came with the time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<AdminKeyRef>,
+    #[cfg_attr(feature = "schema", schemars(with = "crate::schema::Time"))]
+    #[serde(with = "time::serde::rfc3339")]
+    pub time: OffsetDateTime,
+}
+
+/// A request of the platform's support for access to an organization, with what became of it.
+///
+/// As the operators read it: nobody of the organization is named. Of one that cannot be read, only its id
+/// and its state are there.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct SupportRequest {
+    /// The request's id, in paths too. Never used again.
+    pub uid: String,
+    pub etag: Etag,
+    /// Computed when it is read, never stored.
+    pub state: AccessRequestState,
+    /// The administrator's key that asked. What is approved is for each of them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<AdminKeyRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asked: Option<AskedAccess>,
+    #[cfg_attr(feature = "schema", schemars(with = "Option<crate::schema::Time>"))]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "time::serde::rfc3339::option"
+    )]
+    pub request_time: Option<OffsetDateTime>,
+    /// Without an answer by then, it is over.
+    #[cfg_attr(feature = "schema", schemars(with = "Option<crate::schema::Time>"))]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "time::serde::rfc3339::option"
+    )]
+    pub answer_by: Option<OffsetDateTime>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved: Option<ApprovedSupport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended: Option<EndedSupport>,
+}
+
+impl From<AccessRequest> for SupportRequest {
+    fn from(r: AccessRequest) -> Self {
+        let AccessRequest {
+            uid,
+            etag,
+            state,
+            kind: _,
+            asker,
+            eligibility: _,
+            reason,
+            reference,
+            asked,
+            request_time,
+            answer_by,
+            approved,
+            ended,
+        } = r;
+        Self {
+            uid,
+            etag,
+            state,
+            key: asker.and_then(AdminKeyRef::of),
+            reason,
+            reference,
+            asked,
+            request_time,
+            answer_by,
+            approved: approved.map(|a| ApprovedSupport {
+                time: a.time,
+                role: a.role,
+                node: a.node,
+                node_uid: a.node_uid,
+                seconds: a.seconds,
+                until: a.until,
+            }),
+            ended: ended.map(|e| EndedSupport {
+                cause: e.cause,
+                key: e.who.and_then(AdminKeyRef::of),
+                time: e.time,
+            }),
+        }
+    }
+}
+
 /// Body of `POST /v1/orgs/{org}/accessRequests/{id}:approve`: `{}` approves what was asked, and each
 /// field less of it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -556,6 +763,15 @@ pub struct ApproveAccessRequest {
         deserialize_with = "present"
     )]
     pub seconds: Option<u32>,
+    /// `viewer` where the platform's support asked for `editor`. No other request is approved with
+    /// another role.
+    #[cfg_attr(feature = "schema", schemars(with = "SupportRole"))]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub role: Option<SupportRole>,
 }
 
 impl ApproveAccessRequest {

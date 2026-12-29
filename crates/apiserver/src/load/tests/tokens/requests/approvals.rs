@@ -9,7 +9,7 @@ use super::super::super::accounts::key;
 use super::*;
 use crate::testing::FormulaProgram;
 
-const ON_ORG: &str = "/v1/orgs/acme/roleBindings";
+pub(super) const ON_ORG: &str = "/v1/orgs/acme/roleBindings";
 pub(super) const ON_WEB: &str = "/v1/orgs/acme/projects/web/roleBindings";
 const MOVE_WEB: &str = "/v1/orgs/acme/projects/web:move";
 const MOVE_A: &str = "/v1/orgs/acme/folders/a:move";
@@ -58,7 +58,13 @@ impl Timed {
 
 impl SignedIn {
     /// The answer of `who`, newly signed in, to the request `id`.
-    async fn says(&self, who: &str, (id, how): (&str, &str), body: Value, status: u16) -> Value {
+    pub(super) async fn says(
+        &self,
+        who: &str,
+        (id, how): (&str, &str),
+        body: Value,
+        status: u16,
+    ) -> Value {
         let uri = format!("{ALL}/{id}:{how}");
         let by = self.signed(who).await;
         self.has(&by, ("POST", &uri), body, status).await
@@ -75,7 +81,7 @@ impl SignedIn {
     }
 
     /// The role bindings at `uri` that approvals made.
-    async fn approved_at(&self, uri: &str) -> Vec<Value> {
+    pub(super) async fn approved_at(&self, uri: &str) -> Vec<Value> {
         let all = self.e.done("GET", uri, json!(null)).await;
         let all = all["items"].as_array().unwrap().iter();
         let of_one = |b: &&Value| b["metadata"]["origin"] == "approval";

@@ -757,6 +757,28 @@ async fn the_emergency_account_asks_for_no_role_and_cancels() {
     m.s.end().await;
 }
 
+/// The emergency account answers the platform's support, as when nobody else can sign in: it denies one
+/// request and approves another.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_emergency_account_answers_support() {
+    const ASKS: &str = "/v1/platform/organizations/acme/accessRequests";
+    let m = Emergency::new().await;
+    let cookie = m.cookie().await;
+    for (how, says) in [("deny", "/ended/who"), ("approve", "/approved/who")] {
+        let body = json!({"role": "editor", "reason": "nobody can sign in"});
+        let made = m.s.e.done("POST", ASKS, body).await;
+        let uri = format!(
+            "/v1/orgs/acme/accessRequests/{}:{how}",
+            made["uid"].as_str().unwrap()
+        );
+        let (status, _, v) = m.s.send(cooked("POST", &uri, &cookie, json!({}))).await;
+        assert_eq!(status, 200, "{how}: {v}");
+        let who = v.pointer(says).unwrap();
+        assert_eq!(*who, json!({"kind": "emergency_account"}), "{how}");
+    }
+    m.s.end().await;
+}
+
 /// The emergency account ends a role that an approval gave, as an administrator does.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_emergency_account_revokes_a_role_for_a_time() {

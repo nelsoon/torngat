@@ -9,8 +9,9 @@ use crate::custom::{Custom, DamagedRole, IMPLIES, Implies, StoredRoles, imply};
 use crate::{Class, Permission, Scope};
 
 /// The permissions the administrator's key alone has: no catalogue takes a role that holds one.
-/// Each is worth the whole platform.
-pub const KEY_ONLY: [Permission; 7] = [
+/// Each is worth the whole platform, but for the three of support's requests: they are the key's as
+/// support is (#552), whom an organization lets in by what the key asked for.
+pub const KEY_ONLY: [Permission; 10] = [
     Permission::PlatformAdminKeysList,
     Permission::PlatformAdminKeysCreate,
     Permission::PlatformAdminKeysDelete,
@@ -18,6 +19,9 @@ pub const KEY_ONLY: [Permission; 7] = [
     Permission::PlatformMembersForget,
     Permission::PlatformNodesMakeController,
     Permission::PlatformOrganizationsRecoverEmergencyAccount,
+    Permission::PlatformAccessRequestsCreate,
+    Permission::PlatformAccessRequestsCancel,
+    Permission::PlatformAccessRequestsRevoke,
 ];
 
 /// A role.
@@ -300,6 +304,7 @@ fn predefined_roles() -> [Role; 7] {
         P::IamEligibilitiesDelete,
         P::IamAccessRequestsCancel,
         P::IamAccessRequestsRevoke,
+        P::IamAccessRequestsApproveSupport,
     ];
     // These four and no other (owner's decision Q733 b): an account's keys are read with it. Not to
     // change an account, which says where its keys work.
@@ -312,6 +317,8 @@ fn predefined_roles() -> [Role; 7] {
     let platform_viewer = [
         P::PlatformOrganizationsList,
         P::PlatformOrganizationsGet,
+        P::PlatformAccessRequestsList,
+        P::PlatformAccessRequestsGet,
         // Who can sign in as an operator: as an auditor reads an organization's.
         P::PlatformIdentityProvidersList,
         P::PlatformIdentityProvidersGet,

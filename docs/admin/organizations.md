@@ -73,8 +73,41 @@ instance runs, the nodes' logs, and [your own organization](#your-own-workloads)
 | Prepare a project, a first service account or a limit; change its display name or how long a session lasts | its emergency account, which is there first |
 | Delete what is in the organization of a customer who left, to delete it or to free a node, a pool or a volume type | you, [with a recovery](#a-customer-who-left) |
 
-**There is no other way in for you than a recovery of the emergency account.** It ends every passkey that the customer has, and it is
-logged. Access for support, which the customer gives, is not there yet.
+To help a customer in their organization, [ask them for access](#access-for-support). **Without them there is no other way in for you than a
+recovery of the emergency account.** It ends every passkey that the customer has, and it is logged.
+
+## Access for support
+
+```sh
+torngat support request acme/web --reason "ticket 1234: web does not start" --reference 1234
+torngat support request acme/web --role editor --for 2h --reason "ticket 1234: replace the boot disk"
+torngat support list acme
+torngat support show acme 0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b
+torngat support cancel acme 0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b
+torngat support revoke acme 0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b
+```
+
+1. **Ask.** You need the name of the organization, and of the project: you cannot look them up in it. Ask for the least that does:
+   one project, `viewer`, a short time. `viewer` reads. `editor` also changes and deletes, and opens consoles. You cannot ask for
+   `admin`.
+2. **Tell the customer.** Nothing tells them. An `admin` of the organization, or its emergency account, approves it
+   ([their guide](../user/access.md#let-the-platforms-support-in)) and can give less than you asked for. They read the reason and
+   the reference.
+3. **Look with `list`** until it says `active`, for whom ON says and until UNTIL. Then work on the customers' API with your administrator's key:
+
+   ```sh
+   torngat --key-file ~/.config/torngat/admin.pem --project acme/web instance list
+   ```
+
+4. **End it with `revoke`** when you are done. It also ends by itself.
+
+- **Any administrator's key has the access while it runs**, not only the one that asked. Each change is in the log with the name of the key.
+- A request is over after 4 days without an answer. An hour is asked for when you give no `--for`; 24 hours is the most.
+- An organization can have 8 that are pending or active. 512 that are over are kept.
+- You see that the customer approved, denied or ended it, not who did.
+- What you were not given is refused with `403` and `ADMIN_KEY_REFUSED`, as without an access. You cannot give anybody a role.
+- A frozen organization or project is not asked for: lift the freeze first, or change nothing. An access that runs while you freeze it goes on
+  reading, and changes nothing.
 
 ## Its first administrator
 

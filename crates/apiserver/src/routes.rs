@@ -955,10 +955,11 @@ pub(crate) const SESSIONS: &str = "/v1/orgs/{org}/sessions";
 pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
     use crate::handlers::*;
     use crate::platform::{
-        self, admin_keys, backup, emergency_codes, emergency_status, freezes as platform_freezes,
-        host_networks, identity_providers as operators, join_tokens, members, nodes, operations,
-        organizations, placement, pools, provider_networks, quotas, registrations, removals,
-        renewal_tokens, roles, settings, version::get_version, volume_types,
+        self, access_requests as support, admin_keys, backup, emergency_codes, emergency_status,
+        freezes as platform_freezes, host_networks, identity_providers as operators, join_tokens,
+        members, nodes, operations, organizations, placement, pools, provider_networks, quotas,
+        registrations, removals, renewal_tokens, roles, settings, version::get_version,
+        volume_types,
     };
     use crate::{
         access_requests, allowed,
@@ -1026,6 +1027,8 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
     const EMERGENCY_SIGN_IN: &str = "/v1/orgs/{org}/emergency:signIn";
     const EMERGENCY_ACCOUNT: &str = "/v1/orgs/{org}/emergency";
     const EMERGENCY_STATUS: &str = "/v1/platform/organizations/{org}/emergency";
+    const SUPPORT_REQUESTS: &str = "/v1/platform/organizations/{org}/accessRequests";
+    const SUPPORT_REQUEST: &str = "/v1/platform/organizations/{org}/accessRequests/{request}";
     const IDENTITY_PROVIDERS: &str = "/v1/orgs/{org}/identityProviders";
     const IDENTITY_PROVIDER: &str = "/v1/orgs/{org}/identityProviders/{provider}";
     const FREEZES: &str = "/v1/platform/freezes";
@@ -1802,6 +1805,45 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
         Reads,
         platform(PlatformOrganizationsGetEmergencyAccount),
         emergency_status::get_emergency_account_status,
+    )
+    // What support asks an organization for: it is approved on the customers' side.
+    .add(
+        Get,
+        SUPPORT_REQUESTS,
+        Reads,
+        platform(PlatformAccessRequestsList),
+        support::list_support_requests,
+    )
+    .add(
+        Post,
+        SUPPORT_REQUESTS,
+        Writes,
+        platform(PlatformAccessRequestsCreate),
+        support::create_support_request,
+    )
+    .add(
+        Get,
+        SUPPORT_REQUEST,
+        Reads,
+        platform(PlatformAccessRequestsGet),
+        support::get_support_request,
+    )
+    .add_methods(
+        Post,
+        SUPPORT_REQUEST,
+        Writes,
+        platform(PlatformAccessRequestsCancel).with_methods(&[
+            (crate::access_requests::CANCEL, PlatformAccessRequestsCancel),
+            (crate::access_requests::REVOKE, PlatformAccessRequestsRevoke),
+        ]),
+        custom(
+            crate::access_requests::CANCEL,
+            support::cancel_support_request,
+        ),
+        vec![custom(
+            crate::access_requests::REVOKE,
+            support::revoke_support_request,
+        )],
     )
     .add(
         Get,
@@ -3271,6 +3313,8 @@ mod tests {
             Permission::IamAccessRequestsCancel,
             // `a_binding_removed_marks_its_request`
             Permission::IamAccessRequestsRevoke,
+            // Of a request of the platform's support, which its record says (`who_answers_support`).
+            Permission::IamAccessRequestsApproveSupport,
         ];
         for p in after_the_body {
             assert!(used.insert(p), "{p}: a route names it");
@@ -3486,6 +3530,8 @@ mod tests {
 /v1/platform/operations/{operation}
 /v1/platform/organizations
 /v1/platform/organizations/{org}
+/v1/platform/organizations/{org}/accessRequests
+/v1/platform/organizations/{org}/accessRequests/{request}
 /v1/platform/organizations/{org}/emergency
 /v1/platform/placement/images
 /v1/platform/placement/instances
@@ -3807,7 +3853,9 @@ mod tests {
                  POST /v1/orgs/{org}/sessions/current:refresh\n\
                  POST /v1/orgs/{org}/sessions/current:register\n\
                  POST /v1/platform/images/{image}/upload:finish\n\
-                 POST /v1/platform/members/{node}:renew"
+                 POST /v1/platform/members/{node}:renew\n\
+                 POST /v1/platform/organizations/{org}/accessRequests/{request}:cancel\n\
+                 POST /v1/platform/organizations/{org}/accessRequests/{request}:revoke"
             )
         );
     }
@@ -3865,6 +3913,8 @@ mod tests {
                 "NewEmergencyCode",
                 "EmergencyCode",
             ),
+            (":cancel", "cancel_support_request", "-", "SupportRequest"),
+            (":revoke", "revoke_support_request", "-", "SupportRequest"),
             (
                 ":disable",
                 "disable_platform_identity_provider",
@@ -4313,6 +4363,12 @@ POST /v1/platform/organizations/{org} platform.organizations.newSetupCode
 POST /v1/platform/organizations/{org}:newSetupCode platform.organizations.newSetupCode
 POST /v1/platform/organizations/{org}:recoverEmergencyAccount platform.organizations.recoverEmergencyAccount
 GET /v1/platform/organizations/{org}/emergency platform.organizations.getEmergencyAccount
+GET /v1/platform/organizations/{org}/accessRequests platform.accessRequests.list
+POST /v1/platform/organizations/{org}/accessRequests platform.accessRequests.create
+GET /v1/platform/organizations/{org}/accessRequests/{request} platform.accessRequests.get
+POST /v1/platform/organizations/{org}/accessRequests/{request} platform.accessRequests.cancel
+POST /v1/platform/organizations/{org}/accessRequests/{request}:cancel platform.accessRequests.cancel
+POST /v1/platform/organizations/{org}/accessRequests/{request}:revoke platform.accessRequests.revoke
 GET /v1/platform/quotas platform.quotas.list
 GET /v1/platform/quotas/{org} platform.quotas.get
 PUT /v1/platform/quotas/{org} platform.quotas.update
@@ -4698,6 +4754,12 @@ POST /v1/platform/organizations/{org}: platform.admin
 POST /v1/platform/organizations/{org}:newSetupCode: platform.admin
 POST /v1/platform/organizations/{org}:recoverEmergencyAccount: the administrator's key only
 GET /v1/platform/organizations/{org}/emergency: platform.admin
+GET /v1/platform/organizations/{org}/accessRequests: platform.viewer, platform.admin
+POST /v1/platform/organizations/{org}/accessRequests: the administrator's key only
+GET /v1/platform/organizations/{org}/accessRequests/{request}: platform.viewer, platform.admin
+POST /v1/platform/organizations/{org}/accessRequests/{request}: the administrator's key only
+POST /v1/platform/organizations/{org}/accessRequests/{request}:cancel: the administrator's key only
+POST /v1/platform/organizations/{org}/accessRequests/{request}:revoke: the administrator's key only
 GET /v1/platform/quotas: platform.viewer, platform.admin
 GET /v1/platform/quotas/{org}: platform.viewer, platform.admin
 PUT /v1/platform/quotas/{org}: platform.admin

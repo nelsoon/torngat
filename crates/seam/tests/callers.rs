@@ -78,6 +78,7 @@ fn the_callers_lists_known_answer() {
         "holds/orgs",
         "iam/emergency/orgs",
         "iam/gone/platform",
+        "iam/orgs/*/supportrequests",
         "iam/orgs/system",
         "iam/platform/providerchange",
         "iam/platform/providers",

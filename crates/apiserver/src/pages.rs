@@ -79,6 +79,22 @@ pub(crate) async fn picked<T>(
     Ok((found, next))
 }
 
+/// What two lists have together, each read with [`picked`] after one token and for one page: in the order
+/// of their ids, and no more than both were read for.
+pub(crate) fn merged<T>(
+    (mut items, one): (Vec<(String, T)>, Option<String>),
+    (more, other): (Vec<(String, T)>, Option<String>),
+) -> (Vec<(String, T)>, Option<String>) {
+    items.extend(more);
+    items.sort_by(|(a, _), (b, _)| a.cmp(b));
+    // The list that was read less far may have others after that.
+    let next = [one, other].into_iter().flatten().min();
+    if let Some(next) = &next {
+        items.retain(|(id, _)| id <= next);
+    }
+    (items, next)
+}
+
 /// A page as it is filled.
 pub(crate) struct Page<T> {
     size: usize,

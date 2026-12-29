@@ -344,7 +344,7 @@ impl AccessRequestRecord {
 
     /// Whether `who` can answer the request: a person of the organization, and support's its emergency
     /// account too, which repairs and hands out no role to a member.
-    fn can_answer(&self, who: &Actor) -> bool {
+    pub fn can_answer(&self, who: &Actor) -> bool {
         match who {
             Actor::User(person) => person.organization.is_none() && self.is_somebody(who),
             Actor::EmergencyAccount {} => self.kind == AccessRequestKind::Support,

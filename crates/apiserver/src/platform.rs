@@ -2,6 +2,7 @@
 //! roles that every platform has, a file for each kind of object. What both sides use is in the
 //! customers' files and the crate's others.
 
+pub(crate) mod access_requests;
 pub(crate) mod admin_keys;
 pub(crate) mod backup;
 pub(crate) mod emergency_codes;

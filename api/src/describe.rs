@@ -57,7 +57,8 @@ pub const ACCESS_REQUESTS: &str = "For people who are signed in to this organiza
     their roles, and for an administrator's key. Without the permission `iam.accessRequests.list`, or \
     `iam.accessRequests.get` for one, it answers only those that concern the caller: what they asked for \
     or answered, and what was asked by an eligibility that names them as an approver. For any other it is \
-    `403`, whether it is there or not. Somebody of another organization needs the permission.";
+    `403`, whether it is there or not. Somebody of another organization needs the permission. What the \
+    platform's support asks for is among them, of the kind `support`.";
 /// Of the request for a role for a time.
 pub const ASK_FOR_ACCESS: &str = "For the people whom the eligibility names as who may ask, whatever \
     their roles: no permission lets anyone else ask, and an administrator's key cannot. It gives nothing \
@@ -66,10 +67,14 @@ pub const ASK_FOR_ACCESS: &str = "For the people whom the eligibility names as w
 pub const APPROVE_ACCESS_REQUEST: &str = "For the approvers whom the eligibility names, whatever their \
     roles, and never for the person who asked: no permission lets anyone else approve, and an \
     administrator's key cannot. It gives what was asked, or the less that the body says, as a role binding \
-    that ends at its time. Refused while the organization, or the project, is frozen.";
+    that ends at its time. A request of the platform's support is approved with the permission \
+    `iam.accessRequests.approveSupport` on the organization, by one of its people or its emergency account, \
+    who hold all of what they approve. Refused while the organization, or the project, is frozen.";
 /// Of the denial.
 pub const DENY_ACCESS_REQUEST: &str = "For the approvers whom the eligibility names, and never for the \
-    person who asked. It gives nothing, so it is answered while the organization is frozen too.";
+    person who asked; of a request of the platform's support, for one of the organization's people or its \
+    emergency account with the permission `iam.accessRequests.approveSupport`. It gives nothing, so it is \
+    answered while the organization is frozen too.";
 /// Of the end of what was approved.
 pub const REVOKE_ACCESS_REQUEST: &str = "For whoever asked, for the approvers whom the eligibility names \
     and for whoever has the permission `iam.accessRequests.revoke`. It removes the role binding of an \

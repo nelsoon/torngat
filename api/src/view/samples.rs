@@ -384,6 +384,37 @@ pub const ACCESS_REQUEST_SHOWN: &[&str] = &[
     "uid",
 ];
 
+/// The fields of a request of the platform's support ([`support_request`]) as the operators read it.
+pub const SUPPORT_REQUEST_SHOWN: &[&str] = &[
+    "answer_by",
+    "approved.node.kind",
+    "approved.node.org",
+    "approved.node.project",
+    "approved.node_uid",
+    "approved.role",
+    "approved.seconds",
+    "approved.time",
+    "approved.until",
+    "asked.node.kind",
+    "asked.node.org",
+    "asked.node.project",
+    "asked.node_uid",
+    "asked.role",
+    "asked.seconds",
+    "ended.cause",
+    "ended.key.fingerprint",
+    "ended.key.name",
+    "ended.time",
+    "etag",
+    "key.fingerprint",
+    "key.name",
+    "reason",
+    "reference",
+    "request_time",
+    "state",
+    "uid",
+];
+
 /// The administrator's key that ended it.
 pub const ACCESS_REQUEST_HIDDEN: &[&str] = &["ended.who.fingerprint", "ended.who.label"];
 
@@ -1483,6 +1514,18 @@ pub fn access_request() -> AccessRequest {
             time: time(4),
         }),
     }
+}
+
+/// A request of the platform's support, approved by somebody of the organization and ended by the operator.
+pub fn support_request() -> AccessRequest {
+    let mut one = access_request();
+    one.kind = Some(AccessRequestKind::Support);
+    one.asker = one.ended.as_ref().and_then(|e| e.who.clone());
+    one.eligibility = None;
+    if let Some(asked) = &mut one.asked {
+        (asked.role_owner, asked.role_uid) = (None, None);
+    }
+    one
 }
 
 /// A deny rule on a project, about a group and an account that it also lets through.

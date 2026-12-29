@@ -603,6 +603,23 @@ torngat freeze lift ID|ORG|ORG/PROJECT --reason TEXT
 
 See [Freeze a customer](organizations.md#freeze-a-customer).
 
+## Access for support
+
+```sh
+torngat support request ORG|ORG/PROJECT --reason TEXT [--role viewer|editor] [--for 2h] [--reference TEXT]
+torngat support list ORG
+torngat support show ORG ID
+torngat support cancel ORG ID
+torngat support revoke ORG ID
+```
+
+- `request` gives nothing until the organization approves. The customer reads the `--reason` and the `--reference`.
+- `list` shows what was asked for, and once it is approved what was given, which can be less.
+- `cancel` is for a request that is pending or `unreadable`, `revoke` for an access that is active.
+- With the access, work on the customers' API with `--key-file ~/.config/torngat/admin.pem`.
+
+See [access for support](organizations.md#access-for-support).
+
 ## Quotas
 
 ```sh

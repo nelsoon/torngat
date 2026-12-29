@@ -112,7 +112,8 @@ impl Permission {
             | Self::IamEligibilitiesCreate
             | Self::IamEligibilitiesDelete
             | Self::IamAccessRequestsCancel
-            | Self::IamAccessRequestsRevoke => UnderFreeze::Refused,
+            | Self::IamAccessRequestsRevoke
+            | Self::IamAccessRequestsApproveSupport => UnderFreeze::Refused,
             Self::ComputeInstancesDelete
             | Self::ComputeImagesDelete
             | Self::StorageVolumesDelete
@@ -126,6 +127,11 @@ impl Permission {
             | Self::PlatformOrganizationsNewSetupCode
             | Self::PlatformOrganizationsRecoverEmergencyAccount
             | Self::PlatformOrganizationsGetEmergencyAccount
+            | Self::PlatformAccessRequestsList
+            | Self::PlatformAccessRequestsGet
+            | Self::PlatformAccessRequestsCreate
+            | Self::PlatformAccessRequestsCancel
+            | Self::PlatformAccessRequestsRevoke
             | Self::PlatformIdentityProvidersList
             | Self::PlatformIdentityProvidersCreate
             | Self::PlatformIdentityProvidersGet
@@ -317,6 +323,7 @@ iam.accessRequests.list: Stays
 iam.accessRequests.get: Stays
 iam.accessRequests.cancel: Refused
 iam.accessRequests.revoke: Refused
+iam.accessRequests.approveSupport: Refused
 ";
         let (mut found, mut platform) = (Vec::new(), 0);
         for p in Permission::ALL {

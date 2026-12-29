@@ -130,6 +130,7 @@ iam.accessRequests.list: admin, auditor
 iam.accessRequests.get: admin, auditor
 iam.accessRequests.cancel: admin
 iam.accessRequests.revoke: admin
+iam.accessRequests.approveSupport: admin
 platform.organizations.list: platform.viewer, platform.admin
 platform.organizations.create: platform.admin
 platform.organizations.get: platform.viewer, platform.admin
@@ -137,6 +138,11 @@ platform.organizations.delete: platform.admin
 platform.organizations.newSetupCode: platform.admin
 platform.organizations.recoverEmergencyAccount: the administrator's key only
 platform.organizations.getEmergencyAccount: platform.admin
+platform.accessRequests.list: platform.viewer, platform.admin
+platform.accessRequests.get: platform.viewer, platform.admin
+platform.accessRequests.create: the administrator's key only
+platform.accessRequests.cancel: the administrator's key only
+platform.accessRequests.revoke: the administrator's key only
 platform.identityProviders.list: platform.viewer, platform.admin
 platform.identityProviders.create: platform.admin
 platform.identityProviders.get: platform.viewer, platform.admin

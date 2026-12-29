@@ -449,38 +449,37 @@ torngat access request revoke 0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b --org acme
   runs, the role gives nothing, and its request is shown as `active` until its time is over.
 - While the operator has frozen the organization nothing is approved. `deny`, `cancel` and `revoke` work.
 
-### Keys and trusts stay after the hour
+## Let the platform's support in
 
-**A key of a service account, and a trust, that somebody made with `admin` for an hour do not end with the hour.** A key works until its own end, 366 days
-at most, and a trust until somebody deletes it. Nothing stops this, and nothing tells you of it. So look afterwards:
-
-```sh
-torngat service-account list --org acme                             # an account that nobody knows?
-torngat service-account get acme/deploy                             # of each: its keys, and its trusts
-torngat service-account disable acme/deploy                         # stops every key and every trust of it at once
-torngat service-account key delete acme/deploy ci                   # a key that nobody needs
-torngat service-account trust delete acme/deploy vendor/agent       # a trust that nobody needs
-torngat access list --org acme                                      # the roles of these accounts; with -o json, who gave each
-torngat access revoke 0f8c2f0e-6c1d-4a55-8a53-0d8f0c7f9b11 --org acme
-```
-
-`created_by` says who made a key or a trust, and `create_time` when. Do the same after somebody whom you no longer trust had `admin` for good.
-
-**A [deny rule](#deny-rules-what-nobody-may-do-whatever-their-roles) keeps it from happening by mistake, not from somebody who wants to.** This one lets only one
-group make keys and trusts:
+The platform's operator sees nothing of what is in your organization, and can change nothing there. When you want their help, they
+ask for access, and you decide:
 
 ```sh
-torngat deny-rule create acme/no-lasting-access --whole-org --for all \
-  --except group:corp/3f0c9a4e-6d1b-4c55-9f1e-2f6a1b7c8d90 \
-  --permission iam.serviceAccountKeys.create --permission iam.serviceAccounts.trust
+torngat access request list --org acme
+torngat access request approve 0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b --org acme
+torngat access request approve 0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b --project acme/web --role viewer --for 30m
+torngat access request deny 0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b --org acme
+torngat access request revoke 0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b --org acme
 ```
 
-- **An `admin` for an hour can delete the rule**, as any `admin` can: no rule keeps that from them. So look at `torngat deny-rule list --org acme` too: is it still
-  there, and made when you made it?
-- A rule cannot be about "whoever has `admin` for a time". It is about everybody but those whom you name, as above, or about people or a group that you name:
-  `--for group:...` for the group that may ask for `admin`. Such a group is then held all the time.
-- Whom the rule holds cannot give `admin` to anybody either, as `admin` has these two permissions. In the exception, name somebody who has `admin` for good.
-- It does not stop keys and trusts that are there already.
+- Their request is in the list with the others, and WHO says `the platform`. Nothing tells you when one comes: agree with support, by phone
+  or by ticket, before you look. **Deny one that you do not expect.**
+- **It gives nothing until you approve it**, and it is over after 4 days without an answer. An approval ends by itself, after 24 hours at
+  most.
+- Support asks for `viewer` or `editor`, never for `admin`. `viewer` reads what is in the place. **`editor` also changes and
+  deletes there, disks and what they hold included, and opens the consoles of instances**, where it sees what is on the screen; the
+  list says so again. When reading is enough, approve with `--role viewer`.
+- Give less with `--project` for one project, `--for` for a shorter time, and `--role viewer`. Never more than was asked.
+- **An `admin` of the organization answers, or its [emergency account](#the-emergency-account)**: so support can be let in also when nobody can
+  sign in. In a role of your own the permission is `iam.accessRequests.approveSupport`, with `iam.accessRequests.list` to see
+  the requests, and you can only approve what you hold yourself. Someone of another organization and a service account cannot answer.
+- While it runs, all administrators of the platform have the access. You read that it was the platform; which of them asked is in the
+  operator's records, so ask them.
+- An approval makes a role binding for the platform's support, which `torngat access list` shows with the others. Support can give nobody a role.
+- `revoke` ends it at once. An `admin` can, who approved it, and support itself. What support changed stays.
+- A deny rule does not hold support, and one on `iam.roleBindings.create` does not keep anybody from letting it in. To keep people
+  from it, deny `iam.accessRequests.approveSupport`.
+- While the operator has frozen the organization you cannot let support in. You can deny and end it.
 
 ## The emergency account
 
@@ -598,7 +597,7 @@ POST /v1/orgs/acme/users?user_id=marie
 | Read, remove one | `GET`, `DELETE /v1/orgs/{org}/eligibilities/{id}` |
 | Ask for a role for a time; list the requests | `POST /v1/orgs/{org}/accessRequests`, `GET` on the same |
 | Read one; take it back | `GET /v1/orgs/{org}/accessRequests/{id}`, `POST /v1/orgs/{org}/accessRequests/{id}:cancel` |
-| Approve a request; deny it; end the role | `POST /v1/orgs/{org}/accessRequests/{id}:approve`, `:deny`, `:revoke` |
+| Approve a request, of the platform's support too; deny it; end the role | `POST /v1/orgs/{org}/accessRequests/{id}:approve`, `:deny`, `:revoke` |
 | Give a role | `POST /v1/orgs/{org}/roleBindings`, `POST /v1/orgs/{org}/projects/{project}/roleBindings` |
 | List | `GET` on the same |
 | Read, take back | `GET`, `DELETE .../roleBindings/{id}` |

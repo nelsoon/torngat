@@ -1,23 +1,28 @@
 //! The answer yes to a request for a role: the one write that makes a role binding without a permission. It is
 //! by an approver whom the eligibility names, who needs no role; never by who asked; of what was asked or less;
 //! and the role binding ends at its time, as its own condition says ([`Formula::until`]).
+//!
+//! Of a request of the platform's support (#552) it is by who may approve those, and holds what it gives, as
+//! whoever gives a role does. Its role binding is for the platform's support, whichever key asked.
 
 use axum::extract::{Extension, Path, State};
 use time::{Duration, OffsetDateTime};
-use torngat_api::access::{Actor, ApproveAccessRequest, ApprovedAccess};
-use torngat_api::iam::{Node, Origin, Principal as Grantee};
+use torngat_api::access::{
+    AccessRequest, AccessRequestKind, Actor, ApproveAccessRequest, ApprovedAccess, SupportRole,
+};
+use torngat_api::iam::{Node, Origin, Principal as Grantee, RoleName};
 use torngat_api::view::AccessRequestView;
 use torngat_api::{Name, Scope};
 use torngat_iam::{
-    AccessRequestRecord, BindingRecord, Condition as Bound, Format, Formula, Principal,
-    StoredBinding, actor,
+    AccessRequestRecord, BindingRecord, Condition as Bound, Format, Formula, Gives, Permission,
+    Principal, StoredBinding, actor,
 };
 use torngat_store::{Condition, Operation};
 use uuid::Uuid;
 
 use super::{
-    KIND, counts, decoded, is_open, is_to_answer, place, put, request_key, request_path, shown,
-    stays, still_counts,
+    Found, KIND, counts, found, is_open, is_to_answer, place, put, request_path, shown, stays,
+    still_counts,
 };
 use crate::answer::Show;
 use crate::auth::Authorized;
@@ -27,7 +32,7 @@ use crate::handlers::{body, in_own_task, name, now};
 use crate::load::NodeRead;
 use crate::merge::Tagged;
 use crate::role_bindings::{self, Given, role_as, shown_as, still_there, too_long, write_on};
-use crate::routes::Target;
+use crate::routes::{Side, Target};
 use crate::tenancy::delete::state_as;
 use crate::tenancy::empty::refuse_frozen;
 use crate::tenancy::{Body, changed, log_change, resolved};
@@ -53,7 +58,8 @@ pub(crate) async fn approve_access_request(
     let within = authorized.within()?;
     in_own_task(async move {
         // Boxed: the compiler refuses a future as deep as this one is within the route's.
-        Box::pin(approve_in(&st, &by, &within.by, &on, (&org, &id), less)).await
+        let one = Box::pin(approve_in(&st, &by, &within.by, &on, (&org, &id), less));
+        Ok(Show(one.await?.into()))
     })
     .await
 }
@@ -63,7 +69,8 @@ pub(crate) async fn approve_access_request(
 ///
 /// Of the 16 conditions that a write can have, this one has 7 at most: the state keys of the organization and
 /// the project, the record of the caller, the request, the provider, a role of the organization's own, and
-/// that the role binding is not there. An approver is never a guest.
+/// that the role binding is not there. An approver is never a guest. One of support has no provider and no
+/// role of the organization's own, and up to two for the caller's folders and their deny rules.
 async fn approve_in(
     st: &AppState,
     by: &Principal,
@@ -71,8 +78,8 @@ async fn approve_in(
     on: &NodeRead,
     (org, id): (&Name, &str),
     less: ApproveAccessRequest,
-) -> Result<Show<AccessRequestView>, ApiError> {
-    let (key, what) = (request_key(org, id)?, request_path(org, id));
+) -> Result<AccessRequest, ApiError> {
+    let what = request_path(org, id);
     let binding = Uuid::now_v7();
     for failed in 0..CAS_RETRIES {
         if failed > 0 {
@@ -82,28 +89,44 @@ async fn approve_in(
         let org_uid = resolved(&on.of, Some(at.0))?;
         // The gate refused one that it saw. One made since moves the state key that the write is on.
         refuse_frozen(st, &Scope::Organization { org: org.clone() }).await?;
-        let old = st.seam.get(&key).await?;
-        let record = old.as_ref().and_then(|v| decoded(org, id, &v.value));
-        let eligibility = is_to_answer(st, authorized, org, record.as_ref()).await?;
+        let Found {
+            key,
+            stored,
+            record,
+            ..
+        } = found(st, org, id, Side::Tenant).await?;
+        let eligibility = is_to_answer(st, by, authorized, org, record.as_ref(), false).await?;
         // Whoever approves it found it, and it could be read.
-        let (Some(old), Some(mut record)) = (old, record) else {
+        let (Some(old), Some(mut record)) = (stored, record) else {
             return Err(ApiError::NotFound(what));
         };
-        // The person who asked, also when a group of theirs let them: the others of it get nothing.
-        let Actor::User(who) = &record.asker else {
-            return Err(ApiError::Internal("a member's request of no person".into()));
+        let principal = match (&eligibility, &record.asker) {
+            (None, _) => Grantee::PlatformSupport {},
+            // The person who asked, also when a group of theirs let them: the others of it get nothing.
+            (Some(_), Actor::User(who)) => Grantee::User(who.clone()),
+            (Some(_), _) => {
+                return Err(ApiError::Internal("a member's request of no person".into()));
+            }
         };
         // One reading of the clock for all that is said of its times.
         let now = now();
         is_open(&what, &record, now, true)?;
         // As when it was asked for: it is this eligibility that gives, and not what the request says of it.
-        if !eligibility.lets(&record) {
+        if eligibility.as_ref().is_some_and(|e| !e.lets(&record)) {
             return Err(ApiError::FailedPrecondition(format!(
                 "{what} is not what its eligibility allows: deny it"
             )));
         }
         let (node, node_uid, project) = approved_place(st, &what, org_uid, &record, &less).await?;
-        still_counts(st, on, &eligibility).await?;
+        let role = role_of(&record, less.role)?;
+        match &eligibility {
+            Some(eligibility) => still_counts(st, on, eligibility).await?,
+            None => {
+                let give = Permission::IamAccessRequestsApproveSupport;
+                let gives = Gives::Role(role.clone(), None);
+                authorized.giving_in(give, &on.of, gives).await?;
+            }
+        }
         let asked = &record.asked;
         let seconds = less.seconds.unwrap_or(asked.seconds);
         if seconds > asked.seconds {
@@ -116,10 +139,10 @@ async fn approve_in(
             uid: binding,
             node: node.clone(),
             node_uid: Some(node_uid),
-            role: asked.role.clone(),
+            role,
             role_owner: asked.role_owner,
             role_uid: asked.role_uid,
-            principal: Grantee::User(who.clone()),
+            principal,
             create_time: now,
             created_by: by.author(),
             origin: Origin::Approval,
@@ -142,13 +165,15 @@ async fn approve_in(
             e => e,
         })?;
         // It counts, so the role and the provider are those that were asked for.
-        let (_, role) = given.role(&asked.role, asked.role_owner)?;
-        let (_, provider) = given.provider(&who.provider)?;
+        let (_, role) = given.role(&made.role, asked.role_owner)?;
         let made_at = given.key_of(&stored.id)?;
         let absent = Condition::Absent {
             key: made_at.clone(),
         };
-        let mut was = vec![as_read(key.clone(), old.revision), absent, provider];
+        let mut was = vec![as_read(key.clone(), old.revision), absent];
+        if let Grantee::User(who) = &made.principal {
+            was.push(given.provider(&who.provider)?.1);
+        }
         was.extend(role);
         if let Some(project) = &project {
             was.extend(stays(project));
@@ -164,7 +189,7 @@ async fn approve_in(
         let approved = ApprovedAccess {
             by: by.author(),
             who: actor(by, org_uid).ok_or_else(|| {
-                ApiError::Internal("an eligibility names somebody who is no person".into())
+                ApiError::Internal("somebody whom no record names approves".into())
             })?,
             time: now,
             role: made.role,
@@ -189,10 +214,24 @@ async fn approve_in(
             }
         };
         if let Some(revision) = write_on(authorized, &on.of, at, was, changes, log).await? {
-            return Ok(Show(shown(st, (id, revision), Some(record), now)));
+            return Ok(shown(st, (id, revision), Some(record), now));
         }
     }
     Err(changed(&on.of))
+}
+
+/// The role that is approved: what was asked for, or of the platform's support `viewer` too, which is less.
+fn role_of(record: &AccessRequestRecord, less: Option<SupportRole>) -> Result<RoleName, ApiError> {
+    let asked = &record.asked.role;
+    let Some(less) = less.filter(|r| r.as_str() != asked.as_str()) else {
+        return Ok(asked.clone());
+    };
+    if record.kind != AccessRequestKind::Support || less != SupportRole::Viewer {
+        return Err(invalid(format!(
+            "role: {asked} was asked for, and nothing else can be approved, but viewer for the platform's support"
+        )));
+    }
+    RoleName::new(less.as_str()).map_err(|e| ApiError::Internal(e.to_string()))
 }
 
 /// Where the role is given: the place that was asked for, which must be the object that was there then, or a

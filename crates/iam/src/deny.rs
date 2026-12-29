@@ -398,6 +398,7 @@ iam.accessRequests.list: deniable
 iam.accessRequests.get: deniable
 iam.accessRequests.cancel: changes
 iam.accessRequests.revoke: changes
+iam.accessRequests.approveSupport: changes
 ";
         let mut found = String::new();
         for p in Permission::ALL {

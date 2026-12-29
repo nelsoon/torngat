@@ -8,6 +8,7 @@ use super::*;
 
 mod approvals;
 mod support;
+mod support_asks;
 
 const ELIGIBLE: &str = "/v1/orgs/acme/eligibilities";
 const ALL: &str = "/v1/orgs/acme/accessRequests";

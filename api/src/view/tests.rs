@@ -1,5 +1,6 @@
 #![allow(clippy::unwrap_used)]
 
+use crate::access::SupportRequest;
 use std::collections::BTreeSet;
 use std::fmt::Debug;
 use std::path::{Path, PathBuf};
@@ -346,6 +347,53 @@ fn access_request_view_shown_fields() {
     assert_eq!(shown["ended"]["by"], "platform");
     for marker in MARKERS {
         assert!(!shown.to_string().contains(marker), "{marker}: {shown}");
+    }
+}
+
+/// #552: of a request of the platform's support the customer reads that the platform asked, and the
+/// operators which key did, and of the organization's people nothing.
+#[test]
+fn a_request_of_support_shown_on_each_side() {
+    let whole = samples::support_request();
+    let seen = paths(&to_json(&SupportRequest::from(whole.clone())));
+    assert!(seen.iter().eq(samples::SUPPORT_REQUEST_SHOWN), "{seen:?}");
+    let operators = to_json(&SupportRequest::from(whole.clone())).to_string();
+    for of_theirs in ["bob", "corp"] {
+        assert!(!operators.contains(of_theirs), "{operators}");
+    }
+    let customer = to_json(&AccessRequestView::from(whole.clone()));
+    assert_eq!(customer["asker"], json!({"kind": "platform"}));
+    assert_eq!(customer["approved"]["who"]["id"], "bob");
+    for marker in MARKERS {
+        assert!(!customer.to_string().contains(marker), "{customer}");
+    }
+    // Ended by somebody of the organization: the operators read no key, and no name.
+    let mut by_them = whole;
+    by_them.ended.as_mut().unwrap().who = Some(Actor::EmergencyAccount {});
+    let ended = to_json(&SupportRequest::from(by_them).ended);
+    assert!(ended.get("key").is_none(), "{ended}");
+}
+
+/// Whoever approves is told what `editor` lets support do, while they can still approve less.
+#[test]
+fn the_notice_is_of_a_pending_request_of_support_for_editor() {
+    let notice = |state, kind, role: &str| {
+        let mut one = samples::support_request();
+        (one.state, one.kind) = (state, Some(kind));
+        one.asked.as_mut().unwrap().role = RoleName::new(role).unwrap();
+        AccessRequestView::from(one).notice
+    };
+    use AccessRequestKind::{Member, Support};
+    use AccessRequestState::{Active, Ended, Pending};
+    let told = Some(SUPPORT_EDITOR_NOTICE.to_owned());
+    assert_eq!(notice(Pending, Support, "editor"), told);
+    for (state, kind, role) in [
+        (Pending, Support, "viewer"),
+        (Pending, Member, "editor"),
+        (Active, Support, "editor"),
+        (Ended, Support, "editor"),
+    ] {
+        assert_eq!(notice(state, kind, role), None, "{state:?} {kind:?} {role}");
     }
 }
 

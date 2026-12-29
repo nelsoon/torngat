@@ -1,0 +1,503 @@
+//! The platform's support asks an organization for access, and the organization answers (#552).
+
+use torngat_api::access::MAX_OPEN_SUPPORT_REQUESTS;
+use torngat_api::view::SUPPORT_EDITOR_NOTICE;
+use torngat_api::view::samples::SUPPORT_REQUEST_SHOWN;
+
+use super::approvals::{ON_ORG, ON_WEB, Timed};
+use super::support::{assert_refused, by_key, labels, reads};
+use super::*;
+
+/// Where the operators ask `acme`.
+const ASKS: &str = "/v1/platform/organizations/acme/accessRequests";
+
+fn asks_at(id: &str) -> String {
+    format!("iam/orgs/acme/supportrequests/{id}")
+}
+
+/// A request for `role` on the project `web`.
+fn on_web(role: &str) -> Value {
+    json!({"role": role, "node": node(&web()), "reason": "the disk of web is full"})
+}
+
+fn id_of(v: &Value) -> &str {
+    text(v, "/uid")
+}
+
+impl SignedIn {
+    /// The operators' answer to `method uri body` of the administrator's key, which has this status.
+    async fn operators(&self, (method, uri): (&str, &str), body: Value, status: u16) -> Value {
+        let (got, _, v) = self.e.call(Roles::default(), method, uri, body).await;
+        assert_eq!(got, status, "{method} {uri}: {v}");
+        serde_json::from_str(&v).unwrap()
+    }
+
+    /// The id of a new request of support.
+    async fn supports(&self, body: Value) -> String {
+        id_of(&self.operators(("POST", ASKS), body, 200).await).to_owned()
+    }
+
+    async fn stored_support(&self, id: &str) -> Value {
+        serde_json::from_slice(&self.e.raw(&asks_at(id)).await.value).unwrap()
+    }
+
+    /// How many requests of support are stored.
+    async fn all_of_support(&self) -> usize {
+        let prefix = given_on(&org(), "supportrequests").unwrap();
+        let rows = self.e.store.list(&prefix, None, 1000).await.unwrap();
+        rows.len()
+    }
+}
+
+/// An administrator's key asks, and has nothing until an administrator of the organization approves; then
+/// what was approved, for its time, and nothing once either side ends it. The customer reads that the
+/// platform asked and what `editor` can do; the operators, which key asked and that it was approved, not by
+/// whom.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_organization_lets_support_in() {
+    let t = Timed::new().await;
+    let s = &t.s;
+    s.e.done("POST", NEW_NETWORK, network()).await;
+    s.e.grant(&org(), "admin", "ada").await;
+    let mut body = on_web("editor");
+    body["reference"] = json!("ticket 1");
+    body["seconds"] = json!(1800);
+    let before = s.e.state(&org()).await;
+    let made = s.operators(("POST", ASKS), body, 200).await;
+    let after = s.e.state(&org()).await;
+    assert_eq!(after.value, before.value);
+    assert!(after.revision > before.revision);
+    assert_eq!(made["state"], "pending");
+    assert_eq!(made["reason"], "the disk of web is full");
+    assert_eq!(made["reference"], "ticket 1");
+    let want = json!({
+        "role": "editor", "node": node(&web()), "node_uid": uid(&s.e.store, &web()).await,
+        "seconds": 1800,
+    });
+    assert_eq!(made["asked"], want);
+    let at = |field: &str| {
+        let form = &time::format_description::well_known::Rfc3339;
+        time::OffsetDateTime::parse(text(&made, field), form).unwrap()
+    };
+    let waits = at("/answer_by") - at("/request_time");
+    assert_eq!(waits, time::Duration::days(4));
+    let known: BTreeSet<_> = SUPPORT_REQUEST_SHOWN.iter().map(|p| (*p).into()).collect();
+    assert!(paths(&made).is_subset(&known), "{made}");
+    let id = id_of(&made).to_owned();
+    let theirs = format!("{ASKS}/{id}");
+    let read = s.operators(("GET", &theirs), json!(null), 200).await;
+    assert_eq!(read, made);
+    assert_refused(s, ("GET", NETWORKS), json!(null)).await;
+
+    let ada = s.signed("ada").await;
+    let seen = s.looks(&ada, &of(&id), 200).await;
+    assert_eq!(seen["kind"], "support");
+    assert_eq!(seen["asker"], json!({"kind": "platform"}));
+    assert_eq!(seen["notice"], SUPPORT_EDITOR_NOTICE);
+    assert!(seen.get("eligibility").is_none(), "{seen}");
+    assert_eq!(
+        s.looks(&ada, ALL, 200).await,
+        json!({"items": [seen.clone()]})
+    );
+
+    let given = s.says("ada", (&id, "approve"), json!({}), 200).await;
+    assert_eq!(given["state"], "active");
+    assert_eq!(given["approved"]["who"], person("ada"));
+    assert!(given.get("notice").is_none(), "{given}");
+    assert_eq!(by_key(s, ("PATCH", NETWORK), labels()).await.0, 200);
+    assert_refused(s, ("GET", "/v1/orgs/acme/projects"), json!(null)).await;
+    let binding = &s.approved_at(ON_WEB).await[0];
+    assert_eq!(
+        binding["spec"]["principal"],
+        json!({"kind": "platform_support"})
+    );
+    assert_eq!(binding["metadata"]["request"], json!(id));
+    let read = s.operators(("GET", &theirs), json!(null), 200).await;
+    assert_eq!(read["approved"]["role"], "editor");
+    assert_eq!(read["approved"]["until"], given["approved"]["until"]);
+    assert!(!read.to_string().contains("ada"), "{read}");
+
+    // Either side ends it: support itself first.
+    let end = format!("{theirs}:revoke");
+    let over = s.operators(("POST", &end), json!({}), 200).await;
+    assert_eq!(over["ended"]["cause"], "ended");
+    assert!(over["ended"]["key"]["fingerprint"].is_string(), "{over}");
+    assert_refused(s, ("GET", NETWORKS), json!(null)).await;
+    assert_eq!(s.approved_at(ON_WEB).await.len(), 0);
+    let seen = s.looks(&ada, &of(&id), 200).await;
+    assert_eq!(seen["ended"]["who"], json!({"kind": "platform"}));
+
+    let id = s.supports(on_web("viewer")).await;
+    let seen = s.looks(&ada, &of(&id), 200).await;
+    assert!(seen.get("notice").is_none(), "{seen}");
+    s.says("ada", (&id, "approve"), json!({}), 200).await;
+    assert_eq!(reads(s, NETWORKS).await.0, 200);
+    assert_refused(s, ("PATCH", NETWORK), labels()).await;
+    s.says("ada", (&id, "revoke"), json!({}), 200).await;
+    assert_refused(s, ("GET", NETWORKS), json!(null)).await;
+    let one = format!("{ASKS}/{id}");
+    let read = s.operators(("GET", &one), json!(null), 200).await;
+    assert_eq!(read["ended"]["cause"], "ended");
+    assert!(read["ended"].get("key").is_none(), "{read}");
+    assert!(!read.to_string().contains("ada"), "{read}");
+
+    // Its role binding is removed as any other, which its request says.
+    let id = s.supports(on_web("viewer")).await;
+    let given = s.says("ada", (&id, "approve"), json!({}), 200).await;
+    let binding = format!("{ON_WEB}/{}", text(&given, "/approved/binding"));
+    s.has(&ada, ("DELETE", &binding), json!({}), 200).await;
+    assert_refused(s, ("GET", NETWORKS), json!(null)).await;
+    let seen = s.looks(&ada, &of(&id), 200).await;
+    assert_eq!(seen["ended"]["cause"], "binding_removed");
+    t.s.end().await;
+}
+
+/// Who answers has the permission on the organization, is a person of it, and to approve holds what is
+/// given. Anyone else is told what they are told of a request that is not there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn who_answers_support() {
+    let s = SignedIn::with_app().await;
+    s.e.grant(&org(), "editor", "eve").await;
+    s.e.grant(&web(), "admin", "walt").await;
+    s.e.role("answers", 43, &["iam.accessRequests.approveSupport"])
+        .await;
+    s.e.give_own(ON_ORG, "answers", "cid").await;
+    let admin = super::super::super::accounts::acme_s("admin", "app");
+    s.e.done("POST", ON_ORG, admin).await;
+    let id = s.supports(on_web("viewer")).await;
+    let refused = s.says("x", ("none", "approve"), json!({}), 403).await;
+    for who in ["x", "eve", "walt"] {
+        for how in ["approve", "deny"] {
+            let v = s.says(who, (&id, how), json!({}), 403).await;
+            assert_eq!(v, refused, "{who} {how}");
+        }
+        s.looks(&s.signed(who).await, &of(&id), 403).await;
+    }
+    for how in ["approve", "deny"] {
+        let uri = format!("{ALL}/{id}:{how}");
+        let by = super::super::account::by(1, "POST", &uri, json!({}));
+        let (status, _, v) = s.send(by).await;
+        assert_eq!((status.as_u16(), &v), (403, &refused), "{how}");
+        s.operators(("POST", &uri), json!({}), 403).await;
+    }
+    // Who holds less than the role gives none of it, and can deny.
+    let v = s.says("cid", (&id, "approve"), json!({}), 403).await;
+    assert_ne!(v, refused);
+    assert_eq!(s.stored_support(&id).await["approved"], json!(null));
+    let v = s.says("cid", (&id, "deny"), json!({}), 200).await;
+    assert_eq!(v["ended"]["cause"], "denied");
+    let one = format!("{ASKS}/{id}");
+    let read = s.operators(("GET", &one), json!(null), 200).await;
+    assert_eq!(read["ended"]["cause"], "denied");
+    assert!(!read.to_string().contains("cid"), "{read}");
+    s.end().await;
+}
+
+/// What is approved is what was asked or less: `viewer` for `editor`, a shorter time, a project of the
+/// organization.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_approval_never_gives_support_more() {
+    let t = Timed::new().await;
+    let s = &t.s;
+    s.e.done("POST", NEW_NETWORK, network()).await;
+    s.e.grant(&org(), "admin", "ada").await;
+    let id = s.supports(json!({"reason": "a look around"})).await;
+    for (body, status) in [
+        (json!({"role": "editor"}), 400),
+        (json!({"role": "admin"}), 400),
+        (json!({"seconds": 3601}), 400),
+        (
+            json!({"node": {"kind": "project", "org": "beta", "project": "web"}}),
+            400,
+        ),
+    ] {
+        s.says("ada", (&id, "approve"), body, status).await;
+    }
+    assert_eq!(s.stored_support(&id).await["approved"], json!(null));
+    let less = json!({"node": node(&web()), "seconds": 300, "role": "viewer"});
+    let given = s.says("ada", (&id, "approve"), less, 200).await;
+    assert_eq!(given["approved"]["seconds"], 300);
+    assert_eq!(s.approved_at(ON_ORG).await.len(), 0);
+    assert_eq!(reads(s, NETWORKS).await.0, 200);
+    assert_refused(s, ("GET", "/v1/orgs/acme/projects"), json!(null)).await;
+    s.says("ada", (&id, "revoke"), json!({}), 200).await;
+
+    let id = s.supports(on_web("editor")).await;
+    let viewer = json!({"role": "viewer"});
+    let given = s.says("ada", (&id, "approve"), viewer, 200).await;
+    assert_eq!(given["asked"]["role"], "editor");
+    assert_eq!(given["approved"]["role"], "viewer");
+    assert_refused(s, ("PATCH", NETWORK), labels()).await;
+    t.s.end().await;
+}
+
+/// What an organization is asked for: its own places, one of the two roles, and only one that could approve.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_support_asks_for() {
+    let s = SignedIn::new().await;
+    testing::write_project(&s.e.store, "beta", "web").await;
+    let with = |field: &str, to: Value| {
+        let mut body = on_web("viewer");
+        body[field] = to;
+        body
+    };
+    let at = |kind: &str, org: &str, name: &str| json!({"kind": kind, "org": org, kind: name});
+    for (body, status) in [
+        (with("role", json!("admin")), 400),
+        (with("role", json!("auditor")), 400),
+        (with("reason", json!("")), 400),
+        (with("seconds", json!(86_401)), 400),
+        (with("node", at("project", "beta", "web")), 400),
+        (with("node", at("project", "acme", "none")), 404),
+        (with("node", at("folder", "acme", "eng")), 400),
+        (with("node", json!({"kind": "platform"})), 400),
+    ] {
+        s.operators(("POST", ASKS), body, status).await;
+    }
+    let body = on_web("viewer");
+    for (org, status) in [("system", 400), ("none", 404)] {
+        let uri = format!("/v1/platform/organizations/{org}/accessRequests");
+        s.operators(("POST", &uri), body.clone(), status).await;
+    }
+    for (of, asks) in [
+        (org(), json!({"reason": "a look"})),
+        (web(), on_web("viewer")),
+    ] {
+        let freeze = s.e.freeze_to(&of, "changes").await;
+        let v = s.operators(("POST", ASKS), asks.clone(), 403).await;
+        assert_eq!(*reason(&v), "FROZEN");
+        s.e.lift(&freeze).await;
+        s.operators(("POST", ASKS), asks, 200).await;
+    }
+    assert_eq!(s.all_of_support().await, 2);
+    s.end().await;
+}
+
+/// While the organization is frozen nothing is approved, and a request is denied and an access ended by its
+/// people as by the operators.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_frozen_organization_ends_the_access_of_support_and_approves_none() {
+    let t = Timed::new().await;
+    let s = &t.s;
+    s.e.grant(&org(), "admin", "ada").await;
+    let mut ids = Vec::new();
+    for _ in 0..5 {
+        ids.push(s.supports(on_web("viewer")).await);
+    }
+    for id in &ids[..2] {
+        s.says("ada", (id, "approve"), json!({}), 200).await;
+    }
+    s.e.freeze_to(&org(), "changes").await;
+    let v = s.says("ada", (&ids[2], "approve"), json!({}), 403).await;
+    assert_eq!(*reason(&v), "FROZEN");
+    s.says("ada", (&ids[2], "deny"), json!({}), 200).await;
+    s.says("ada", (&ids[3], "cancel"), json!({}), 200).await;
+    s.says("ada", (&ids[0], "revoke"), json!({}), 200).await;
+    let end = |id: &str, how: &str| format!("{ASKS}/{id}:{how}");
+    s.operators(("POST", &end(&ids[1], "revoke")), json!({}), 200)
+        .await;
+    s.operators(("POST", &end(&ids[4], "cancel")), json!({}), 200)
+        .await;
+    assert_eq!(s.approved_at(ON_WEB).await.len(), 0);
+    assert_refused(s, ("GET", NETWORKS), json!(null)).await;
+    t.s.end().await;
+}
+
+/// The operators reach what support asked for and nothing that a member did, by its id neither; the
+/// customer's list has both, page by page in the order in which they were asked for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn each_side_lists_its_requests() {
+    let s = SignedIn::new().await;
+    s.e.grant(&org(), "auditor", "aud").await;
+    let by = s.eligible(&org(), "viewer", named("user", "ann")).await;
+    let ann = s.signed("ann").await;
+    let (mut all, mut of_support) = (Vec::new(), Vec::new());
+    for is_member in [true, false, false, true, true, false] {
+        if is_member {
+            let made = s.wants(&ann, asked(&by), 200).await;
+            all.push(id_of(&made).to_owned());
+        } else {
+            of_support.push(s.supports(on_web("viewer")).await);
+            all.push(of_support.last().unwrap().clone());
+        }
+    }
+    let listed = |v: &Value| -> Vec<String> {
+        let items = v["items"].as_array().unwrap().iter();
+        items.map(|one| id_of(one).to_owned()).collect()
+    };
+    let aud = s.signed("aud").await;
+    assert_eq!(listed(&s.looks(&aud, ALL, 200).await), all);
+    for size in 1..=7 {
+        let (mut found, mut after) = (Vec::new(), String::new());
+        for _ in 0..all.len() + 1 {
+            let page = s
+                .looks(&aud, &format!("{ALL}?page_size={size}{after}"), 200)
+                .await;
+            let items = listed(&page);
+            assert!(items.len() <= size, "{page}");
+            found.extend(items);
+            match page["next_page_token"].as_str() {
+                Some(token) => after = format!("&page_token={token}"),
+                None => break,
+            }
+        }
+        assert_eq!(found, all, "{size}");
+    }
+    // Support's concern nobody who may not list them.
+    let hers = [&all[0], &all[3], &all[4]].map(String::clone);
+    assert_eq!(listed(&s.looks(&ann, ALL, 200).await), hers);
+
+    let theirs = s.operators(("GET", ASKS), json!(null), 200).await;
+    assert_eq!(listed(&theirs), of_support);
+    for (method, how) in [("GET", ""), ("POST", ":cancel"), ("POST", ":revoke")] {
+        let uri = format!("{ASKS}/{}{how}", all[0]);
+        s.operators((method, &uri), json!({}), 404).await;
+    }
+    let none = "/v1/platform/organizations/none/accessRequests";
+    s.operators(("GET", none), json!(null), 404).await;
+    s.end().await;
+}
+
+/// No more than eight wait or run at once, one that cannot be read counted, whoever has the key. Members'
+/// are not among them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_number_of_open_requests_of_support_is_exact() {
+    let s = SignedIn::new().await;
+    let by = s.eligible(&org(), "viewer", named("user", "ann")).await;
+    s.wants(&s.signed("ann").await, asked(&by), 200).await;
+    s.e.put(&asks_at("damaged"), json!({"v": 7})).await;
+    let mut last = String::new();
+    for _ in 2..MAX_OPEN_SUPPORT_REQUESTS {
+        last = s.supports(on_web("viewer")).await;
+    }
+    let one = || s.e.call(Roles::default(), "POST", ASKS, on_web("viewer"));
+    let (first, second) = tokio::join!(one(), one());
+    let mut told = [first.0.as_u16(), second.0.as_u16()];
+    told.sort_unstable();
+    assert_eq!(told, [200, 400], "{} {}", first.2, second.2);
+    let full = s.operators(("POST", ASKS), on_web("viewer"), 400).await;
+    assert!(text(&full, "/error/message").contains("orgs/acme has 8"));
+    for id in ["damaged", &last] {
+        let end = format!("{ASKS}/{id}:cancel");
+        s.operators(("POST", &end), json!({}), 200).await;
+        s.operators(("POST", ASKS), on_web("viewer"), 200).await;
+    }
+    s.end().await;
+}
+
+/// A request that was approved and cannot be read leaves no access behind: the cancel of either side that
+/// removes it takes its role binding away too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_of_support_that_cannot_be_read_leaves_no_access() {
+    let t = Timed::new().await;
+    let s = &t.s;
+    s.e.grant(&org(), "admin", "ada").await;
+    for by_operators in [true, false] {
+        let id = s.supports(on_web("viewer")).await;
+        s.says("ada", (&id, "approve"), json!({}), 200).await;
+        s.e.put(&asks_at(&id), json!({"v": 7})).await;
+        assert_eq!(reads(s, NETWORKS).await.0, 200);
+        s.says("ada", (&id, "approve"), json!({}), 403).await;
+        let end = format!("{ASKS}/{id}:cancel");
+        let gone = if by_operators {
+            s.operators(("POST", &end), json!({}), 200).await
+        } else {
+            s.says("ada", (&id, "cancel"), json!({}), 200).await
+        };
+        assert_eq!(gone["state"], "unreadable");
+        assert_refused(s, ("GET", NETWORKS), json!(null)).await;
+        assert_eq!(s.approved_at(ON_WEB).await.len(), 0);
+        assert_eq!(s.all_of_support().await, 0);
+    }
+    t.s.end().await;
+}
+
+/// An approval and the operators' cancel at once: one of them counts. There is an access exactly when it was
+/// approved.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_approval_of_support_and_a_cancel_at_once_make_one() {
+    let t = Timed::new().await;
+    let s = &t.s;
+    s.e.grant(&org(), "admin", "ada").await;
+    let ada = s.signed("ada").await;
+    for _ in 0..4 {
+        let id = s.supports(on_web("viewer")).await;
+        let approve = format!("{ALL}/{id}:approve");
+        let end = format!("{ASKS}/{id}:cancel");
+        let (approved, cancelled) = tokio::join!(
+            s.send(request("POST", &approve, &ada, json!({}))),
+            s.e.call(Roles::default(), "POST", &end, json!({})),
+        );
+        let told = (approved.0.as_u16(), cancelled.0.as_u16());
+        let is_approved = told == (200, 400);
+        assert!(
+            is_approved || told == (400, 200),
+            "{approved:?} {cancelled:?}"
+        );
+        assert_eq!(s.approved_at(ON_WEB).await.len(), usize::from(is_approved));
+        if is_approved {
+            s.says("ada", (&id, "revoke"), json!({}), 200).await;
+        }
+    }
+    t.s.end().await;
+}
+
+/// A freeze made after the gate let the approval in refuses it all the same: nothing is given.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_approval_of_support_racing_a_freeze_gives_nothing() {
+    for frozen in [org(), web()] {
+        let t = Timed::new().await;
+        let s = &t.s;
+        s.e.grant(&org(), "admin", "ada").await;
+        let id = s.supports(on_web("viewer")).await;
+        let ada = s.signed("ada").await;
+        let (reached, go) = s.e.store.pause_after_next_get(at(&asks_at(&id)));
+        let overtaken = async {
+            reached.await.unwrap();
+            s.e.freeze_to(&frozen, "changes").await;
+            drop(go);
+        };
+        let req = request("POST", &format!("{ALL}/{id}:approve"), &ada, json!({}));
+        let ((status, _, v), ()) = tokio::join!(s.send(req), overtaken);
+        assert_eq!(status, 403, "{frozen:?}: {v}");
+        assert_eq!(*reason(&v), "FROZEN", "{v}");
+        assert_eq!(s.approved_at(ON_WEB).await.len(), 0);
+        assert_eq!(s.stored_support(&id).await["approved"], json!(null));
+        t.s.end().await;
+    }
+}
+
+/// What the notice says of `editor` is what the role has that `viewer` has not: each kind of thing that it
+/// deletes, the console and the uploads.
+#[test]
+fn the_editor_s_words_name_deletes() {
+    let catalogue = torngat_iam::Catalogue::predefined();
+    let of = |name: &str| {
+        let mut roles = catalogue.roles().iter();
+        let role = roles.find(|r| r.name.as_str() == name).unwrap();
+        role.permissions.clone()
+    };
+    let more: Vec<_> = of("editor").difference(&of("viewer")).copied().collect();
+    let mut deletes = 0;
+    for name in more.iter().map(|p| p.name()) {
+        let mut parts = name.rsplit('.');
+        let (verb, what) = (parts.next().unwrap(), parts.next().unwrap());
+        if verb == "delete" {
+            deletes += 1;
+            assert!(SUPPORT_EDITOR_NOTICE.contains(what), "{name}");
+        }
+    }
+    assert!(deletes >= 4);
+    let names: Vec<_> = more.iter().map(|p| p.name()).collect();
+    for (permission, words) in [
+        ("compute.instances.openConsole", "open the consoles"),
+        (
+            "compute.instances.readConsoleOutput",
+            "read what they print",
+        ),
+        ("compute.images.create", "upload images"),
+    ] {
+        assert!(names.contains(&permission), "{permission}");
+        assert!(SUPPORT_EDITOR_NOTICE.contains(words), "{words}");
+    }
+}

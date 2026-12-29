@@ -75,8 +75,8 @@ What changes, for all organizations at once:
 - The customers' API (port 8443) refuses every request with an administrator's key: `403`, the reason `ADMIN_KEY_REFUSED`. [What you can
   no longer do there, and who does it now](organizations.md#what-you-cannot-do-in-a-customers-organization). Your own organization
   `system` and all that is under `/v1/platform/` work as before, on port 8444 or 8081.
-- **There is no way for you into a customer's organization but a recovery of its emergency account**, which ends the customer's passkeys and
-  is logged. Access for support, which a customer gives, is not there yet.
+- **Without the customer there is no way for you into their organization but a recovery of its emergency account**, which ends the customer's
+  passkeys and is logged. For support, [ask the customer for access](organizations.md#access-for-support).
 - **`127.0.0.1:8080` is gone**, and with it the option `--api` of `torngatd tenant`. Take it out of a drop-in of
   `torngat-controller-tenant.service` before the update: the program does not start with it. A tunnel needs port 8081 alone.
 - `GET /v1/version` and `GET /v1/roles` are on the operators' API alone. Only an administrator's key could ask them before. A `torngat` from
@@ -379,8 +379,12 @@ What else changes:
   `torngat access request create` (`/v1/orgs/{org}/accessRequests`), see the requests with `torngat access request list` and take one back with
   `torngat access request cancel`. The approvers answer with
   `torngat access request approve` or `deny`: the person then has the role until its time is over, or until `torngat access request revoke`.
-  An approver needs no role, and the operator's key does not approve. Who has a role for a time can give it to others, who keep it, and not to
-  themself. See the [guide](../user/access.md#say-who-may-get-a-role-for-a-time).
+  An approver needs no role, and the operator's key does not approve. See the [guide](../user/access.md#say-who-may-get-a-role-for-a-time).
+- **You can ask an organization for access, for support**: `torngat support request`, `list`, `show`, `cancel` and `revoke`,
+  `/v1/platform/organizations/{org}/accessRequests`. An `admin` there, or the emergency account, approves it with
+  `torngat access request approve`; then an administrator's key has `viewer` or `editor` on the customers' API, for a time.
+  See [access for support](organizations.md#access-for-support). `admin` has the new permission
+  `iam.accessRequests.approveSupport`.
 - Who may give no roles somewhere, by a deny rule about `iam.roleBindings.create`, makes none there either.
 - `admin` has the permissions `iam.eligibilities.list`, `.get`, `.create` and `.delete`, and `auditor` the first two;
   the same for `iam.accessRequests.list`, `.get`, `.cancel` and `.revoke`. Nobody needs a permission to ask, or to see and end what they asked for. A role of an
