@@ -205,7 +205,7 @@ impl Given {
                 bindings,
                 // Not read here: only the formula of a condition reads one, and none is asked for what
                 // is done with this. `standing` does not judge a condition, and one that is there never
-                // counts for the last administrator, nor for who may give a role.
+                // counts for the last administrator. Who may give a role is decided by the gate.
                 tags: None,
             },
             providers: rows.into_iter().map(provider).collect(),

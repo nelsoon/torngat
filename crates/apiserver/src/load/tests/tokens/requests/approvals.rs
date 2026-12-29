@@ -773,6 +773,26 @@ async fn the_right_to_give_counts_for_an_eligibility() {
     t.s.end().await;
 }
 
+/// Who may give roles for good gives what an approval gave them until its end: the end is asked for what is
+/// given too, not only for the permission by which they give.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_an_approval_gave_is_given_until_its_end() {
+    let t = Timed::new().await;
+    let s = &t.s;
+    s.e.role("gives", 43, &["iam.roleBindings.create"]).await;
+    s.e.give_own(ON_ORG, "gives", "ann").await;
+    let by = s.eligible(&org(), "viewer", named("user", "ann")).await;
+    let id = s.requested("ann", &by).await;
+    s.approves("bob", &id, 200).await;
+    let ann = s.signed("ann").await;
+    let theirs = |who| to("viewer", named("user", who));
+    s.has(&ann, ("POST", ON_ORG), theirs("zoe"), 200).await;
+    t.later.store(3600, Ordering::SeqCst);
+    s.has(&ann, ("POST", ON_ORG), theirs("cid"), 403).await;
+    assert_eq!(s.networks("zoe").await, 200);
+    t.s.end().await;
+}
+
 /// Of a session that does not state its groups, any group of its provider may be theirs: they name users, or
 /// sign in again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
