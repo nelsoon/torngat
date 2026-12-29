@@ -22,12 +22,13 @@ const NOT_BY_STATE: [&str; 3] = ["sessions", "sessioncount", "visits"];
 /// The calls that write nothing which a decision on a project of theirs rests on: the resources in a
 /// project, limits, sessions, the emergency account, whose own record no role binding has, and the secret
 /// of a provider's client, which has a key of its own.
-const OF_NOTHING_READ: [&str; 10] = [
+const OF_NOTHING_READ: [&str; 11] = [
     "/instances",
     "/volumes",
     "/images",
     "/networks",
     "/constraints",
+    "/quota",
     "/sessions",
     "/visits",
     "mergency",

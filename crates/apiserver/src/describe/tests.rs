@@ -875,6 +875,7 @@ fn the_operation_ids_known_answer() {
     let known = "\
 DELETE /v1/orgs/{org}/constraints/custom tenancy.customLimits.deleteUnreadable
 DELETE /v1/orgs/{org}/constraints/custom/{limit} tenancy.customLimits.delete
+DELETE /v1/orgs/{org}/folders/{folder}/roleBindings/{binding} iam.folderRoleBindings.delete
 DELETE /v1/orgs/{org}/projects/{project}/quota tenancy.projectQuotas.delete
 DELETE /v1/orgs/{org}/projects/{project}/roleBindings/{binding} iam.projectRoleBindings.delete
 DELETE /v1/orgs/{org}/projects/{project}/tagBindings iam.projectTagBindings.deleteMany

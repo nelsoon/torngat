@@ -83,22 +83,33 @@ const LEFT: [(&str, &str); 4] = [
 const OPERATIONS: &str = "operations";
 const LIFTED: &str = "ended";
 
-/// What `iam` holds of `of`, each with what is there before the object's path. Of a project the
-/// role bindings on it and its tags; of an organization everything: its identity providers, the role
-/// bindings on it and in it, the names of its deleted providers, and its emergency account with the
-/// code. And of both, of a keyspace of their own, the limits of the quota. It keeps no object from
-/// being deleted, and goes after it, before the rows of [`LEFT`]. Written out for the scan of what the
-/// serving program touches (`crates/torngatd/tests/store_sides.rs`).
+/// What `iam` holds of `of`, and the entries of folders' lists that are of no project any more
+/// ([`in_folder`]), each with what is there before the object's path. Of a project the role bindings on it
+/// and its tags; of a folder the role bindings on it; of an organization everything: its identity
+/// providers, the role bindings on it and in it, the names of its deleted providers, and its emergency
+/// account with the code. And of a project and an organization, of a keyspace of their own, the limits of
+/// the quota. It keeps no object from being deleted, and goes after it, before the rows of [`LEFT`].
+/// Written out for the scan of what the serving program touches (`crates/torngatd/tests/store_sides.rs`).
 fn access_of(of: &Node) -> Result<Vec<(Prefix, &'static str)>, ApiError> {
-    let Node::Organization { org } = of else {
-        // The tags are one record, whose key is the prefix itself; so are the limits.
-        let mut own = vec![(given_on(of, "bindings")?, ""), (given_on(of, "tags")?, "")];
-        if let Node::Project { org, project } = of {
+    let org = match of {
+        Node::Organization { org } => org,
+        Node::Folder { org, folder } => {
+            let entries = in_folder::entries(org, Some(folder))?;
+            return Ok(vec![(given_on(of, "bindings")?, ""), (entries, "")]);
+        }
+        Node::Project { org, project } => {
             let limits = Prefix::new("quotas", ["projects", org.as_str(), project.as_str()]);
             let limits = limits.map_err(|e| ApiError::Internal(e.to_string()))?;
-            own.push((limits, "quota"));
+            // The tags are one record, whose key is the prefix itself; so are the limits.
+            let (roles, tags) = (given_on(of, "bindings")?, given_on(of, "tags")?);
+            return Ok(vec![(roles, ""), (tags, ""), (limits, "quota")]);
         }
-        return Ok(own);
+        Node::Platform {} => {
+            return Ok(vec![
+                (given_on(of, "bindings")?, ""),
+                (given_on(of, "tags")?, ""),
+            ]);
+        }
     };
     let entries = (in_folder::entries(org, None)?, "");
     let org = org.as_str();

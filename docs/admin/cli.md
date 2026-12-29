@@ -539,7 +539,11 @@ torngat project move acme/web --parent ops|--no-parent [--confirm web]
 torngat project delete acme/web [--uid UID]
 ```
 
-- A project is written `ORG/PROJECT`. These commands do not use `--project`.
+- A project is written `ORG/PROJECT`, a folder `ORG/FOLDER`. These commands do not use `--project`.
+- `--parent` is the name of a folder of the same organization. `folder list` and `project list` without it show
+  every folder and project with the folder it is in: see [folders](../user/folders.md).
+- `folder move` and `project move` print on standard error which roles end and which begin to count in what is moved. Without a
+  terminal they need `--confirm` with its name.
 - `torngat project quota set` limits one project within what its organization may have: `N` is a number, or `none`. See
   [limits of one project](../user/projects.md#quota-of-a-project).
 - `torngat service-account` works on the service accounts of an organization and their keys: see

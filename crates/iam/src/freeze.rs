@@ -72,6 +72,9 @@ impl Permission {
             | Self::NetworkNetworksUpdate
             | Self::TenancyOrganizationsUpdate
             | Self::TenancyConstraintsUpdate
+            | Self::TenancyFoldersCreate
+            | Self::TenancyFoldersUpdate
+            | Self::TenancyFoldersMove
             | Self::TenancyProjectQuotasUpdate
             | Self::TenancyProjectsCreate
             | Self::TenancyProjectsUpdate

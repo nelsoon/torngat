@@ -14,7 +14,6 @@ use crate::members::confirm;
 use crate::moves::{self, To};
 use crate::nodes::made_secret;
 use crate::output;
-use crate::provider::{MayBeNew, collection};
 use crate::quota::ProjectLimits;
 
 const ORGS_PATH: &str = "/v1/platform/organizations";
