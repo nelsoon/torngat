@@ -9,6 +9,7 @@ use futures_util::future::try_join_all;
 use serde::Deserialize;
 use tokio::sync::Semaphore;
 use tokio::time::{Instant, sleep, timeout_at};
+use torngat_api::iam::Node;
 use torngat_api::quota::{OrganizationQuota, QuotaUsage};
 use torngat_api::tenancy::Organization;
 use torngat_api::{Name, Scope};
@@ -55,14 +56,11 @@ fn shown(used: QuotaUse) -> QuotaUsage {
     }
 }
 
-fn of(org: &Name) -> Scope {
-    Scope::Organization { org: org.clone() }
-}
-
 /// What `org` holds, if it is counted; else its count is begun.
 async fn counted(st: &AppState, org: &Name) -> Result<Option<QuotaUsage>, ApiError> {
+    let of = Scope::Organization { org: org.clone() };
     let _one = ASKED.acquire().await;
-    match st.seam.quota_use(&of(org), QuotaAsk::AtOnce).await {
+    match st.seam.quota_use(&of, QuotaAsk::AtOnce).await {
         Ok(used) => Ok(Some(shown(used))),
         Err(e) => match e.into() {
             ApiError::Unavailable => Ok(None),
@@ -109,6 +107,7 @@ pub async fn list_quotas(
     State(st): State<AppState>,
     q: Params<ListQuery>,
 ) -> Result<Json<ListResponse<OrganizationQuota>>, ApiError> {
+    let of = |org: &Name| Node::Organization { org: org.clone() };
     let found = list_shown(&st, &ORGANIZATIONS, &Scope::Platform, query(q)?, of).await?;
     let Json(page): Json<ListResponse<Organization>> = found;
     let organizations = page.items.into_iter().map(|o| o.metadata.name);
