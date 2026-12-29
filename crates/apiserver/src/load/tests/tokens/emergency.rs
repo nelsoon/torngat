@@ -1,6 +1,7 @@
 //! The sign-in of the emergency account (`crate::auth::emergency`) and its session.
 
 mod enrolment;
+mod last_admin;
 mod passkeys;
 mod program;
 mod way_in;
@@ -70,6 +71,21 @@ fn handed(sealed: &str, answer: &SignInAnswer) -> Value {
 fn cookie_of(told: &Answered) -> String {
     let set = told.1[header::SET_COOKIE].to_str().unwrap();
     set.split(';').next().unwrap().to_owned()
+}
+
+impl SignedIn {
+    /// Gives the organization `name` an emergency account, which opens.
+    pub(super) async fn an_emergency_account(&self, name: &str) {
+        let org = Name::new(name).unwrap();
+        let of = uid(&self.e.store, &Scope::Organization { org }).await;
+        let (code, account) = opened(&site(), &mut Device::es256(), of, now());
+        for (key, value) in [
+            (CODE_KEY, code.encode().unwrap()),
+            (ACCOUNT_KEY, account.encode().unwrap()),
+        ] {
+            self.e.put_raw(&key.replace("acme", name), value).await;
+        }
+    }
 }
 
 impl Emergency {

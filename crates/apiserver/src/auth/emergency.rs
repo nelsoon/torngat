@@ -271,6 +271,12 @@ impl Found {
         as_it_was(code.key.clone(), code.revision)
     }
 
+    /// The conditions of a write that the account and its code are as they were read. Its organization's
+    /// state is not among them.
+    pub(crate) fn as_read(&self) -> Vec<torngat_store::Condition> {
+        unchanged(&self.stamps[1..])
+    }
+
     /// The uid of the organization.
     pub(crate) fn owner(&self) -> Option<Uuid> {
         self.state.map(|s| s.uid)
@@ -282,6 +288,11 @@ impl Found {
             _ => None,
         }
     }
+}
+
+fn unchanged(stamps: &[Stamp]) -> Vec<torngat_store::Condition> {
+    let each = stamps.iter();
+    each.map(|s| as_it_was(s.key.clone(), s.revision)).collect()
 }
 
 /// Reads it for `org`.
@@ -545,9 +556,8 @@ pub(crate) fn removal(
     writes.push(Operation::Delete {
         key: session_key(org)?,
     });
-    let read = found.stamps.iter();
-    let as_read = read.map(|s| as_it_was(s.key.clone(), s.revision));
-    Ok((as_read.collect(), writes, after.labels().count()))
+    let left = after.labels().count();
+    Ok((unchanged(&found.stamps), writes, left))
 }
 
 /// The writes of the account as it is `after` it was `used`.

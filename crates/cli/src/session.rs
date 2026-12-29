@@ -690,7 +690,7 @@ fn is_for_later(e: &ApiError) -> bool {
 const MOST_LOST: u32 = 3;
 const LATE: &str = "the API did not answer in time";
 
-fn whoami_path(organization: &Name) -> String {
+pub(crate) fn whoami_path(organization: &Name) -> String {
     format!("/v1/orgs/{organization}/whoami")
 }
 

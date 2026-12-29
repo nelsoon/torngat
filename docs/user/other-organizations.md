@@ -51,11 +51,12 @@ torngat access revoke 5b1d7c34-2f0a-4c0e-9c59-7a4a0b8d2e61 --project acme/web
 - `FAILED_PRECONDITION`, `have not both agreed`, is one answer for every reason, as `waiting` is.
 - **Give a role on one project, not on the organization, and `editor` or less.** A role gives a person of another
   organization all that it gives your own. An `admin` of your organization can let in others, change your identity providers and take
-  away the roles of your people, all but the last `admin`. Give it only to who is meant to run your organization.
+  away the roles of your people, the last `admin` too while your [emergency account](access.md#the-emergency-account) opens. Give it
+  only to who is meant to run your organization.
 - **What they made stays when they go**: service accounts and their keys, roles they gave, identity providers, deny rules. After you end
   an agreement with an organization whose people had `admin`, look through these.
 - **A role for a group is for whoever the other organization puts in it.** Who runs its identity provider can put anyone there.
-- They never count as your last `admin`: you always need one of your own.
+- They never count as your last `admin`: you need one of your own, or an emergency account that opens.
 - COUNTS in `access list` says `no` once their people may not come any more (`outside_not_allowed`), or the provider there is disabled
   or gone. The role stays, and counts again when they may come again or the provider is enabled: take it back if you do not want that.
   A provider that is gone does not come back, also when one is made again under its name: give the role again.

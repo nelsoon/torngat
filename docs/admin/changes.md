@@ -401,6 +401,9 @@ What else changes:
 - `torngat login --emergency --organization ORG --sign-in URL` signs the command-line client in with a passkey of the account, for an hour, with
   everything that `admin` can do ([how](../user/sign-in.md#the-emergency-account)). It needs the web interface, and a controller and pages of
   this version. The session's file is beside the person's own. Without `--session`, commands use the person's.
+- While the account opens, the last `admin` of the organization can be taken away, and everybody have the role only for a time
+  ([how](../user/access.md#without-an-admin-for-good)). Without an account that opens it is refused as before.
+  `torngat access revoke` of your own last `admin` asks for the organization's name: give `--confirm` in a script.
 - The account can have up to four passkeys. It adds one itself on those pages; `torngat org remove-emergency-passkey` takes one away.
 - **Before the first code, be sure of the name in `SIGN_IN`** ([Browsers](install.md#browsers)): the passkeys are bound to it for ever.
 
@@ -962,7 +965,8 @@ of its reads, lists, creates and changes:
   and `DELETE` on `/v1/orgs/{org}/denyRules/{name}` read and delete one; or `torngat deny-rule`. A rule keeps permissions from people whatever their
   roles give ([the user guide](../user/access.md#deny-rules-what-nobody-may-do-whatever-their-roles)). It never
   stops an administrator's key. An identity provider cannot be deleted while a rule is about one of its users or groups.
-- The last `admin` of an organization cannot be taken away (`409 WOULD_LOCK_OUT`): give `admin` to someone else first.
+- The last `admin` of an organization cannot be taken away (`409 WOULD_LOCK_OUT`) while its emergency account does not open: give
+  `admin` to someone else first.
   Those of a disabled or deleted provider do not count, and are taken away without a refusal.
 - An organization, a folder or a project can have 256 of them. Give roles to groups when there are many users.
 - An identity provider cannot be deleted while a role is given to one of its users or groups. The answer names the first

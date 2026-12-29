@@ -8,6 +8,8 @@ use torngat_api::condition::NewCondition;
 use torngat_api::iam::{
     AccountOwner, AccountRef, Identity, Node, Principal, RoleBindingError, RoleName,
 };
+use torngat_api::identity::Groups;
+use torngat_api::whoami::WhoAmI;
 
 use crate::Cli;
 use crate::access_request::{self, RequestCmd};
@@ -19,6 +21,7 @@ use crate::eligible::{self, EligibleCmd};
 use crate::http::Client;
 use crate::members::confirm;
 use crate::output;
+use crate::session::whoami_path;
 use crate::tenancy::{FolderName, parse_folder};
 
 /// Where a role counts. For a project, `--project` (or `TORNGAT_PROJECT`).
@@ -326,6 +329,10 @@ pub(crate) enum AccessCmd {
         id: String,
         #[command(flatten)]
         on: Where,
+        /// Confirm without a terminal, for the last `admin` of the organization when it is yours: the
+        /// organization's name again
+        #[arg(long, value_parser = parse_name)]
+        confirm: Option<Name>,
     },
 }
 
@@ -394,38 +401,107 @@ pub(crate) enum RoleCmd {
 /// its role with nobody left to change it. Nor does one for people of another organization: they
 /// come only while that one lets them.
 fn administrators(bindings: &[Value]) -> Option<usize> {
-    let is_one = |b: &&Value| {
-        b["spec"]["role"] == "admin"
-            && b["spec"]["role_owner"].is_null()
-            && b["spec"]["condition"].is_null()
-            && b["spec"]["principal"]["organization"].is_null()
-            && matches!(
-                b["spec"]["principal"]["kind"].as_str(),
-                Some("user" | "group")
-            )
-    };
-    let applies = |b: &Value| b["status"]["applies"].as_bool();
-    let counts: Option<Vec<_>> = bindings.iter().filter(is_one).map(applies).collect();
+    let ones = bindings.iter().filter(|b| is_administrator(b));
+    let counts: Option<Vec<_>> = ones.map(applies).collect();
     Some(counts?.into_iter().filter(|counts| *counts).count())
 }
 
-/// Says when an organization can lose its last administrator with one sign-in. Never a refusal, and
-/// nothing is said to who may not list its roles.
+/// Whether the role binding `b` on an organization makes one, if it counts.
+fn is_administrator(b: &Value) -> bool {
+    let principal = &b["spec"]["principal"];
+    b["spec"]["role"] == "admin"
+        && b["spec"]["role_owner"].is_null()
+        && b["spec"]["condition"].is_null()
+        && principal["organization"].is_null()
+        && matches!(principal["kind"].as_str(), Some("user" | "group"))
+}
+
+/// Whether it counts, if that is known.
+fn applies(b: &Value) -> Option<bool> {
+    b["status"]["applies"].as_bool()
+}
+
+/// Whether `principal`, of `org`, is `who`, or a group that they are in or may be in.
+fn is_theirs(principal: &Value, org: &Name, who: &WhoAmI) -> bool {
+    let WhoAmI::User {
+        organization,
+        provider,
+        subject,
+        groups,
+        ..
+    } = who
+    else {
+        return false;
+    };
+    let id = principal["id"].as_str().unwrap_or_default();
+    let named = match (principal["kind"].as_str(), groups) {
+        (Some("group"), Groups::Stated(groups)) => groups.iter().any(|g| g == id),
+        (Some("group"), Groups::NotStated) => true,
+        _ => id == subject,
+    };
+    organization.as_ref() == Some(org) && principal["provider"] == provider.as_str() && named
+}
+
+/// Asks before somebody takes their own role away when no other role binding makes an administrator of
+/// `org`: they could not undo it. `path` is the role binding's. Nothing is asked of who may not see it.
+async fn ask_of_own_last(
+    c: &Client,
+    org: &Name,
+    path: &str,
+    confirmed: Option<&Name>,
+) -> Result<(), String> {
+    let one = match c.request("GET", path, None).await {
+        Ok(found) => parse(&found)?,
+        // The removal says so itself.
+        Err(e) if matches!(e.status, 403 | 404) => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    if !is_administrator(&one) || applies(&one) == Some(false) {
+        return Ok(());
+    }
+    let who = c.request("GET", &whoami_path(org), None).await?;
+    let who = serde_json::from_slice(&who).map_err(|e| format!("whoami: {e}"))?;
+    if !is_theirs(&one["spec"]["principal"], org, &who) {
+        return Ok(());
+    }
+    let all = list_all(c, &format!("/v1/orgs/{org}/roleBindings")).await?;
+    let mut others = all
+        .iter()
+        .filter(|b| b["metadata"]["uid"] != one["metadata"]["uid"]);
+    if others.any(|b| is_administrator(b) && applies(b) == Some(true)) {
+        return Ok(());
+    }
+    eprintln!(
+        "This role is yours, and no other makes anybody admin of {org} for good: you may not be able to \
+         give it back to yourself. The organization's emergency account can, if somebody has a passkey \
+         of it."
+    );
+    confirm(("organization", org), confirmed)
+}
+
+/// Says when an organization can lose its last administrator with one sign-in, or has none, and who can help
+/// then. Never a refusal, and nothing is said to who may not list its roles.
 pub(crate) async fn warn_of_few(c: &Client, org: &Name) {
     let Ok(bindings) = list_all(c, &format!("/v1/orgs/{org}/roleBindings")).await else {
         return;
     };
-    match administrators(&bindings) {
-        Some(0) => warn("no administrator who signs in: only"),
-        Some(1) => warn("one administrator; if that sign-in is lost, only"),
-        _ => {}
-    }
-}
-
-fn warn(has: &str) {
-    eprintln!(
-        "warning: this organization has {has} its emergency account, or else the platform's operator, can restore access"
-    );
+    let (has, can) = match administrators(&bindings) {
+        Some(0) => ("no administrator for good:", "give the role back"),
+        Some(1) => (
+            "one administrator; if that sign-in is lost,",
+            "restore access",
+        ),
+        _ => return,
+    };
+    let path = format!("/v1/orgs/{org}/emergency");
+    let account = c.request("GET", &path, None).await;
+    let account = account.ok().and_then(|a| parse(&a).ok());
+    let by = match account.as_ref().and_then(|a| a["state"].as_str()) {
+        Some("open") => "its emergency account",
+        Some(_) => "only the platform's operator",
+        None => "its emergency account, if it opens, or the platform's operator",
+    };
+    eprintln!("warning: this organization has {has} {by} can {can}");
 }
 
 /// Says why nobody was found, when the role asked for can be one of the organization's own.
@@ -559,11 +635,14 @@ pub(crate) async fn access(c: &Client, cli: &Cli, cmd: &AccessCmd) -> Result<(),
         }
         AccessCmd::Eligible(cmd) => eligible::run(c, cli, cmd).await,
         AccessCmd::Request(cmd) => access_request::run(c, cli, cmd).await,
-        AccessCmd::Revoke { id, on } => {
+        AccessCmd::Revoke { id, on, confirm } => {
             let roles = format!("{}/roleBindings", on.path(cli)?);
             let path = format!("{roles}/{}", encode(id));
             if on.of_variable(cli) {
                 say_of_variable("deleting", &path);
+            }
+            if let Some(org) = &on.on.org {
+                ask_of_own_last(c, org, &path, confirm.as_ref()).await?;
             }
             answer(&c.request("DELETE", &path, None).await?);
             if let Some(org) = &on.on.org {

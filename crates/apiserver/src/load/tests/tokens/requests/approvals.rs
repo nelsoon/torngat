@@ -805,6 +805,27 @@ async fn what_an_approval_gave_is_given_until_its_end() {
     t.s.end().await;
 }
 
+/// Q837, Q851: whoever is `admin` for a time takes away every other `admin`, the last too once the
+/// organization's emergency account opens. When their time is over, that account alone is left.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_temporary_admin_removes_the_last_admin() {
+    let t = Timed::new().await;
+    let s = &t.s;
+    let key = s.e.grant(&org(), "admin", "ada").await;
+    let ada = format!("{ON_ORG}/{}", key.rsplit('/').next().unwrap());
+    s.admin_for_an_hour().await;
+    let ann = s.signed("ann").await;
+    // The one that an approval gave does not count as another.
+    let v = s.has(&ann, ("DELETE", &ada), json!(null), 409).await;
+    assert_eq!(text(&v, "/error/status"), "WOULD_LOCK_OUT");
+    s.an_emergency_account("acme").await;
+    s.has(&ann, ("DELETE", &ada), json!(null), 200).await;
+    s.has(&ann, ("GET", ON_ORG), json!(null), 200).await;
+    t.later.store(3600, Ordering::SeqCst);
+    s.has(&ann, ("GET", ON_ORG), json!(null), 403).await;
+    t.s.end().await;
+}
+
 /// Q852: a deny rule of the organization's own keeps keys and trusts of service accounts from whoever has
 /// `admin` for a time, aimed at everybody but named people, at a person or at a group. It stops a mistake
 /// only: they are `admin`, and delete the rule.

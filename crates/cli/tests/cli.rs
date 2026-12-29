@@ -3132,6 +3132,130 @@ async fn changing_provider(
     (serve_app(app, Listener::Loopback, chain, key).await, sent)
 }
 
+/// Who can help when the last administrator cannot sign in, or there is none for good: the emergency account
+/// while it opens, else the platform's operator alone. Who may not read of the account is told of both.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_warning_of_few_administrators_says_who_can_help() {
+    use axum::http::StatusCode;
+    let e = Env::new().await;
+    let none = "warning: this organization has no administrator for good: ";
+    let one = "warning: this organization has one administrator; if that sign-in is lost, ";
+    let account = "its emergency account can ";
+    let operator = "only the platform's operator can ";
+    let either = "its emergency account, if it opens, or the platform's operator can ";
+    let admin = json!({"spec": {"role": "admin", "principal": {"kind": "user"}},
+                       "status": {"applies": true}});
+    for (admins, state, said) in [
+        (
+            0,
+            Some("open"),
+            format!("{none}{account}give the role back\n"),
+        ),
+        (1, Some("open"), format!("{one}{account}restore access\n")),
+        (
+            0,
+            Some("blocked"),
+            format!("{none}{operator}give the role back\n"),
+        ),
+        (1, Some("none"), format!("{one}{operator}restore access\n")),
+        (0, None, format!("{none}{either}give the role back\n")),
+        (1, None, format!("{one}{either}restore access\n")),
+        (2, Some("open"), String::new()),
+    ] {
+        let items = vec![admin.clone(); admins];
+        let app = axum::Router::new().fallback(move |req: axum::extract::Request| {
+            let (status, told) = match (req.method().as_str(), req.uri().path(), state) {
+                ("GET", "/v1/orgs/acme/emergency", None) => (StatusCode::FORBIDDEN, json!({})),
+                ("GET", "/v1/orgs/acme/emergency", _) => (StatusCode::OK, json!({"state": state})),
+                ("GET", "/v1/orgs/acme/roleBindings", _) => {
+                    (StatusCode::OK, json!({"items": items}))
+                }
+                _ => (StatusCode::OK, json!({})),
+            };
+            async move { (status, axum::Json(told)) }
+        });
+        let (chain, key) = (e.api_tls.0.as_bytes(), e.api_tls.1.as_bytes());
+        let api = serve_app(app, Listener::Loopback, chain, key).await;
+        let revoke = ["access", "revoke", "x", "--org=acme"];
+        let o = e.exec(&revoke, "key", &api).await;
+        assert_eq!(o.code, 0, "{}", o.stderr);
+        assert_eq!(o.stderr, said, "{admins} {state:?}");
+    }
+    e.store.shutdown().await.unwrap();
+}
+
+/// Whoever takes their own role away, or their group's, when it is the last `admin` for good, confirms it by
+/// the organization's name. Nobody else is asked, nor for another role.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_s_own_last_admin_role_is_confirmed() {
+    let e = Env::new().await;
+    let admin = |uid: &str, kind: &str, id: &str, applies: bool| {
+        json!({"metadata": {"uid": uid},
+               "spec": {"role": "admin", "principal": {"kind": kind, "provider": "corp", "id": id}},
+               "status": {"applies": applies}})
+    };
+    let ann = |org: &str, groups: Value| {
+        json!({"kind": "user", "organization": org, "provider": "corp",
+               "provider_uid": uuid::Uuid::from_u128(1), "subject": "ann", "groups": groups,
+               "groups_are_names": false, "until": "2027-01-01T00:00:00Z"})
+    };
+    let me = ann("acme", json!(["dev"]));
+    let (silent, guest) = (ann("acme", json!(null)), ann("partner", json!(["dev"])));
+    let key = json!({"kind": "admin_key", "name": "ops"});
+    let mine = admin("x", "user", "ann", true);
+    let ops = admin("x", "group", "ops", true);
+    let mut viewer = mine.clone();
+    viewer["spec"]["role"] = json!("viewer");
+    let bea = |applies| Some(admin("y", "user", "bea", applies));
+    for (who, one, other, asks) in [
+        (&me, &mine, None, true),
+        (&me, &admin("x", "group", "dev", true), None, true),
+        (&silent, &ops, None, true),
+        (&me, &mine, bea(false), true),
+        (&me, &mine, bea(true), false),
+        (&me, &ops, None, false),
+        (&me, &admin("x", "user", "bea", true), None, false),
+        (&me, &admin("x", "user", "ann", false), None, false),
+        (&me, &viewer, None, false),
+        (&guest, &mine, None, false),
+        (&key, &mine, None, false),
+    ] {
+        let gone = counter();
+        let (who, one, seen) = (who.clone(), one.clone(), gone.clone());
+        let items: Vec<_> = [Some(one.clone()), other].into_iter().flatten().collect();
+        let said = format!("{who} {items:?}");
+        let app = axum::Router::new().fallback(move |req: axum::extract::Request| {
+            let told = match (req.method().as_str(), req.uri().path()) {
+                ("GET", "/v1/orgs/acme/whoami") => who.clone(),
+                ("GET", "/v1/orgs/acme/roleBindings/x") => one.clone(),
+                ("GET", _) => json!({"items": items}),
+                _ => {
+                    seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    json!({})
+                }
+            };
+            async move { axum::Json(told) }
+        });
+        let (chain, tls_key) = (e.api_tls.0.as_bytes(), e.api_tls.1.as_bytes());
+        let api = serve_app(app, Listener::Loopback, chain, tls_key).await;
+        let revoke = async |more: &[&str]| {
+            let args = [&["access", "revoke", "x", "--org=acme"], more].concat();
+            e.exec(&args, "key", &api).await
+        };
+        let o = revoke(&[]).await;
+        assert_eq!(o.code, i32::from(asks), "{said}: {}", o.stderr);
+        assert_eq!(count(&gone), usize::from(!asks), "{said}");
+        if asks {
+            assert!(o.stderr.contains("--confirm acme"), "{}", o.stderr);
+            assert_eq!(revoke(&["--confirm=other"]).await.code, 1, "{said}");
+            assert_eq!(count(&gone), 0, "{said}");
+            assert_eq!(revoke(&["--confirm=acme"]).await.code, 0, "{said}");
+            assert_eq!(count(&gone), 1, "{said}");
+        }
+    }
+    e.store.shutdown().await.unwrap();
+}
+
 /// The condition is sent as it was typed: without it the role would count always, and the answer
 /// would look like a success.
 #[tokio::test(flavor = "multi_thread")]

@@ -610,6 +610,30 @@ async fn a_rule_is_made_about_people_of_another_organization() {
     s.end().await;
 }
 
+/// The removal of the last `admin` rests on the emergency account too, and is taken with the most conditions
+/// that let a request write: those of a guest.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_guest_removes_the_last_admin() {
+    let s = SignedIn::agreed().await;
+    s.provider_at("partner").await;
+    s.keys.settled().await;
+    s.grant_guest(&partner(), "admin", "ann").await;
+    let olga = json!({"kind": "user", "provider": "idp", "id": "olga"});
+    let made = s.e.done("POST", ON_ORG, role("admin", olga)).await;
+    let last = format!("{ON_ORG}/{}", made["metadata"]["uid"].as_str().unwrap());
+    let visit = s.visits(&s.signed("ann").await).await;
+    let removes = async |status: u16| {
+        let asked = request("DELETE", &last, &visit, json!(null));
+        let (got, _, v) = s.send(asked).await;
+        assert_eq!(got, status, "{v}");
+    };
+    removes(409).await;
+    s.an_emergency_account("partner").await;
+    removes(200).await;
+    removes(404).await;
+    s.end().await;
+}
+
 /// The writes with the most conditions that name people of others are taken from a guest, whose request
 /// has two more: a rule on a project about people of eight organizations, and a role binding there of a
 /// custom role, both under a condition.

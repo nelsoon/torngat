@@ -684,7 +684,11 @@ torngat access revoke 0f8c2f0e-6c1d-4a55-8a53-0d8f0c7f9b11 --org acme
 - `grant` to a group of a provider marked with `--groups-are-names true` asks for the provider's name; `--confirm` gives it
   without a terminal.
 - After a `grant` or a `revoke` with `--org`, a warning says when fewer than two users or groups have `admin` there. A group
-  counts as one, also when nobody is in it. Nothing is said when it is not known which count.
+  counts as one, also when nobody is in it. Nothing is said when it is not known which count. The warning says who can help:
+  the organization's [emergency account](organizations.md#its-emergency-account) while it opens, or else the platform's operator alone. It names
+  both when you may not see the account.
+- `revoke` of the last `admin` of an organization asks for the organization's name when the role is your own, or of a group that you
+  are or may be in; `--confirm` gives it without a terminal.
 - `role create`, `update` and `delete` are for the roles that an organization makes for itself, written `ORG/ROLE`.
   `--permission` can be repeated, or take several with commas. In an `update` it is the whole list; `--add` and `--remove`
   change the one there is, and read it again if somebody else changed it meanwhile.

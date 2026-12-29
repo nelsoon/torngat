@@ -1069,7 +1069,9 @@ Only the API writes a type's record; the controller's passes read it, whether it
   read, by key, as all that there can be would not fit in one read; for an answer's `status`, a policy's too, after the
   role bindings. An account is the organization's own (a project's cannot be recorded yet), and can be disabled; the role binding of one that was deleted stays, with the reason
   `account_gone`, until it is removed. So the bound of 256, the refusal of a second one that gives the
-  same, and that of removing the last `admin` of an organization hold when requests come at once. One is removed while its project is `deleting`
+  same, and that of removing the last `admin` of an organization hold when requests come at once. The last `admin` goes only while
+  the organization's emergency account opens (`emergency_account::opens`): the account and its code, as read, are then among the
+  conditions of the write. One is removed while its project is `deleting`
   too, and the delete goes on after it.
 
   **Access for a time** (#557; `api/src/access.rs`, `crates/iam/src/access.rs`) has the routes of its eligibilities
