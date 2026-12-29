@@ -14,6 +14,7 @@ use tokio::net::UnixListener;
 use tokio::time::Instant;
 use torngat_api::Name;
 use torngat_api::custom_limit::{LimitedKind, MAX_EXPRESSION_LEN};
+use torngat_api::deny::MAX_DENY_RULES_PER_ORGANIZATION;
 use torngat_formula_client::frame::{MAX_FRAME, read_frame, write_frame};
 use torngat_formula_client::message::{Failed, Truth};
 use torngat_formula_client::{
@@ -344,7 +345,9 @@ async fn limits_and_conditions_are_asked_of_their_own_program() {
 /// What `crates/iam` stores and asks is what is sent here.
 #[test]
 fn the_bounds_and_the_view_of_conditions_are_those_of_what_is_stored() {
-    assert_eq!(MAX_CONDITIONS, MAX_FORMULAS_ASKED);
+    // What one node has, and the deny rules, are each in one request. All of a decision can be more.
+    let together = MAX_CONDITIONS_PER_NODE.max(MAX_DENY_RULES_PER_ORGANIZATION);
+    assert!(together <= MAX_CONDITIONS && MAX_CONDITIONS < MAX_FORMULAS_ASKED);
     assert_eq!(MAX_CONDITIONS_CHECKED, MAX_CONDITIONS_PER_NODE);
     assert_eq!(MAX_EXPRESSION_LEN, MAX_FORMULA_LEN);
     let env = serde_json::to_value(FormulaEnv::Condition1).unwrap();

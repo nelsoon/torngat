@@ -14,6 +14,7 @@ use torngat_api::condition::{self, ConditionTag, ConditionTagValue};
 use torngat_api::deny::MAX_DENY_RULES_PER_ORGANIZATION;
 use torngat_api::iam::validate_role_texts;
 use torngat_api::tag::{MAX_TAG_KEYS_PER_ORGANIZATION, MAX_TAG_VALUES_PER_KEY};
+use torngat_api::tenancy::MAX_FOLDER_DEPTH;
 use uuid::Uuid;
 
 use crate::StoredBinding;
@@ -28,8 +29,10 @@ pub const MAX_CONDITION_BYTES_PER_NODE: usize = 16 * 1024;
 /// escaped, and its title so, leave 5 KiB for the tags that it names. One with more is not stored.
 pub const MAX_CONDITION_LEN: usize = 8 * 1024;
 /// Most formulas that one decision asks: every one that can be stored on an organization, on a
-/// project of it and in the organization's deny rules, so that no request has more than are asked.
-pub const MAX_FORMULAS_ASKED: usize = 2 * MAX_CONDITIONS_PER_NODE + MAX_DENY_RULES_PER_ORGANIZATION;
+/// project of it, on the folders between them and in the organization's deny rules, so that no request
+/// has more than are asked.
+pub const MAX_FORMULAS_ASKED: usize =
+    (2 + MAX_FOLDER_DEPTH) * MAX_CONDITIONS_PER_NODE + MAX_DENY_RULES_PER_ORGANIZATION;
 
 /// What a formula may read and which part of the language it may use. Another meaning for a formula
 /// that is stored is another word.
@@ -98,7 +101,10 @@ pub enum FormulaOf {
     Root,
     /// In one of the organization's deny rules, on whichever node.
     Rules,
-    /// In a role binding below the organization, which whoever administers a project can make.
+    /// In a role binding on a folder: before those of the project, so that who administers that alone
+    /// has no say in whether these are answered.
+    Folders,
+    /// In a role binding on the project, which whoever administers it can make.
     Below,
 }
 

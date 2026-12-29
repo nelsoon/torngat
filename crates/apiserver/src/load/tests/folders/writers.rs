@@ -1,0 +1,350 @@
+//! Who writes what a decision about a user reads: the two reads of a chain are one view only as each of
+//! these writes puts a state key again.
+
+use torngat_store::Watch;
+
+use super::super::accounts::{is_disabled, key};
+use super::super::grants::give;
+use super::super::proof::labels;
+use super::super::tags::env_key;
+use super::*;
+
+const ACME: &str = "/v1/orgs/acme";
+const PARTNER: &str = "/v1/orgs/partner";
+const PLATFORM: &str = "/v1/platform";
+
+/// Of what is stored of an organization in `iam`, what is read again itself, as the caller's record, or
+/// not read for a decision.
+const NOT_BY_STATE: [&str; 3] = ["sessions", "sessioncount", "visits"];
+
+/// The calls that write nothing which a decision on a project of theirs rests on: the resources in a
+/// project, limits, sessions, the emergency account, whose own record no role binding has, and the secret
+/// of a provider's client, which has a key of its own.
+const OF_NOTHING_READ: [&str; 10] = [
+    "/instances",
+    "/volumes",
+    "/images",
+    "/networks",
+    "/constraints",
+    "/sessions",
+    "/visits",
+    "mergency",
+    ":newSetupCode",
+    "WebClientSecret",
+];
+
+/// The state keys of which a write of `key` is to put one again, that of its own node first, if a decision
+/// about a user can rest on what is there. A key that is not known here is taken for one of these.
+fn moves_with(key: &str) -> Vec<Key> {
+    let parts: Vec<_> = key.split('/').collect();
+    let (org, of_project) = match parts[..] {
+        ["iam", "orgs", _, family, ..] if NOT_BY_STATE.contains(&family) => return Vec::new(),
+        ["iam" | "holds" | "tenancy", "orgs", org, "projects", of, ..] => (name(org), Some(of)),
+        ["iam" | "holds" | "tenancy", "orgs", org, ..] => (name(org), None),
+        _ => return Vec::new(),
+    };
+    let project = of_project.map(|project| Scope::Project {
+        org: org.clone(),
+        project: name(project),
+    });
+    let on = project.into_iter().chain([Scope::Organization { org }]);
+    on.map(|on| state_key(&on).unwrap()).collect()
+}
+
+struct Writers {
+    e: Env,
+    changes: Watch,
+    /// The state keys of the organizations and projects that are gone.
+    gone: BTreeSet<Key>,
+    /// Each method and path that was called.
+    called: Vec<(String, String)>,
+    /// Each key that a decision reads and one of the calls wrote.
+    written: BTreeSet<String>,
+}
+
+impl Writers {
+    async fn new() -> Self {
+        let e = Env::new().await;
+        testing::write_project(&e.store, "partner", "site").await;
+        // No identity provider is recorded before it opens.
+        testing::open_emergency_account(&e.store, "acme").await;
+        let kept = ["iam", "tenancy", "holds"].map(|k| Prefix::new(k, [""; 0]).unwrap());
+        Self {
+            changes: e.store.watch_any(kept.to_vec()),
+            gone: BTreeSet::new(),
+            called: Vec::new(),
+            written: BTreeSet::new(),
+            e,
+        }
+    }
+
+    /// Sends it as the administrator, and looks at each transaction that it made.
+    async fn done(&mut self, method: &str, uri: &str, body: Value) -> Value {
+        let v = self.e.done(method, uri, body).await;
+        let path = uri.split('?').next().unwrap().to_owned();
+        self.called.push((method.to_owned(), path));
+        let mut groups = 0;
+        while let Some(group) = self.changes.try_next_group() {
+            groups += 1;
+            let group = group.unwrap();
+            for of in &group {
+                let states = moves_with(of.key.as_str());
+                let Some(own) = states.first() else {
+                    continue;
+                };
+                self.written.insert(of.key.as_str().to_owned());
+                // A freeze only refuses: whoever read one that is lifted now is refused by it.
+                let is_lift = of.value.is_none() && of.key.as_str().starts_with("holds/");
+                let moves = group.iter().any(|with| states.contains(&with.key));
+                assert!(
+                    moves || is_lift || self.gone.contains(own),
+                    "{method} {uri}: {:?} alone",
+                    of.key
+                );
+            }
+            let states = group.iter();
+            for state in states.filter(|e| e.key.as_str().starts_with("tenancy/state/")) {
+                // An organization's stays, and says so.
+                let is_there = state.value.as_ref().is_some_and(|v| {
+                    let read = StateKey::decode(TenancyKind::Organization, v).unwrap();
+                    !matches!(read.state, Life::Gone(_))
+                });
+                match is_there {
+                    true => self.gone.remove(&state.key),
+                    false => self.gone.insert(state.key.clone()),
+                };
+            }
+        }
+        assert!(groups > 0, "{method} {uri} wrote nothing");
+        v
+    }
+
+    async fn post(&mut self, uri: &str, body: Value) -> Value {
+        self.done("POST", uri, body).await
+    }
+
+    async fn delete(&mut self, uri: &str) {
+        self.done("DELETE", uri, json!({})).await;
+    }
+
+    /// The organization, a project, a provider, a role, a rule and tags.
+    async fn of_an_organization(&mut self) {
+        self.done("PATCH", ACME, labels()).await;
+        let new = format!("{ACME}/projects?project_id=new");
+        self.post(&new, json!({"spec": {}})).await;
+        self.done("PATCH", &format!("{ACME}/projects/new"), labels())
+            .await;
+
+        let corp = &format!("{PROVIDERS}/corp");
+        let spec = json!({"spec": {"issuer": "https://corp.example", "audiences": ["torngat"]}});
+        let new = format!("{PROVIDERS}?identity_provider_id=corp");
+        self.post(&new, spec).await;
+        self.done("PATCH", corp, labels()).await;
+        // One that was disabled long ago, in an organization that changed none this minute.
+        let partner = Scope::Organization {
+            org: name("partner"),
+        };
+        let mut off = provider(&partner, Uuid::from_u128(9));
+        off["spec"]["disabled"] = json!(true);
+        let off = put(
+            "iam/orgs/partner/providers/idp",
+            off.to_string().into_bytes(),
+        );
+        let written = vec![self.e.state_again(&partner).await, off];
+        self.e.writes(written).await;
+        let theirs = &format!("{PARTNER}/identityProviders/idp");
+        let off = self.e.done("GET", theirs, json!({})).await;
+        let read = json!({"etag": off["metadata"]["etag"]});
+        self.post(&format!("{theirs}:enable"), read).await;
+        self.post(&format!("{theirs}:disable"), json!({})).await;
+        self.delete(theirs).await;
+
+        let ops = &format!("{ACME}/roles/ops");
+        let reads = json!({"permissions": ["network.networks.list"]});
+        self.post(&format!("{ACME}/roles?role_id=ops"), reads).await;
+        self.done("PATCH", ops, json!({"title": "x"})).await;
+        self.delete(ops).await;
+        let spec = json!({"principals": [{"kind": "all"}], "sets": ["changes"]});
+        let rule = json!({"node": node(&web()), "spec": spec});
+        let rules = format!("{ACME}/denyRules");
+        self.post(&format!("{rules}?deny_rule_id=r"), rule).await;
+        self.delete(&format!("{rules}/r")).await;
+        let eligible = format!("{ACME}/eligibilities");
+        for on in [org(), web()] {
+            let person = |id: &str| json!({"kind": "user", "provider": "idp", "id": id});
+            let spec = json!({"role": "viewer", "principal": person("ann"), "max_seconds": 300,
+                "approvers": [person("bob")]});
+            let asked = json!({"node": node(&on), "spec": spec});
+            let made = self.post(&eligible, asked).await;
+            let made = made["metadata"]["uid"].as_str().unwrap();
+            self.delete(&format!("{eligible}/{made}")).await;
+        }
+
+        let keys = &format!("{ACME}/tagKeys");
+        self.post(keys, env_key()).await;
+        let values = &format!("{keys}/env/values");
+        self.post(values, json!({"name": "test"})).await;
+        for on in [ACME, &format!("{ACME}/projects/web")] {
+            let tags = &format!("{on}/tagBindings");
+            let tag = json!({"key": "env", "value": "prod"});
+            self.post(tags, tag.clone()).await;
+            self.delete(&format!("{tags}/env")).await;
+            self.post(tags, tag).await;
+            self.delete(&format!("{tags}?all=true")).await;
+            let all = &format!("{on}/roleBindings");
+            let given = self.post(all, give("viewer", "user", "vera")).await;
+            let given = given["metadata"]["uid"].as_str().unwrap();
+            self.delete(&format!("{all}/{given}")).await;
+        }
+        self.delete(&format!("{values}/test")).await;
+        self.delete(&format!("{keys}/env")).await;
+    }
+
+    /// The service accounts, and what two organizations say of each other's.
+    async fn of_service_accounts(&mut self) {
+        let accounts = format!("{ACME}/serviceAccounts");
+        let app = &format!("{accounts}/app");
+        let new = format!("{accounts}?service_account_id=app");
+        self.post(&new, json!({})).await;
+        self.post(&format!("{app}/keys"), key("ci", 1)).await;
+        self.delete(&format!("{app}/keys/ci")).await;
+
+        let both = json!({"lets_in": true, "lets_out": true});
+        let ours = &format!("{ACME}/outsideOrganizations/partner");
+        self.done("PUT", ours, both.clone()).await;
+        let theirs = format!("{PARTNER}/outsideOrganizations/acme");
+        self.done("PUT", &theirs, both).await;
+        let there = &format!("{app}/outsideOrganizations/partner");
+        self.done("PUT", there, json!({})).await;
+        self.post(&format!("{there}:newReference"), json!({})).await;
+        self.delete(there).await;
+        let new = format!("{PARTNER}/serviceAccounts?service_account_id=prog");
+        self.post(&new, json!({})).await;
+        let here = format!("{PARTNER}/serviceAccounts/prog/outsideOrganizations/acme");
+        let allowed = self.done("PUT", &here, json!({})).await;
+        let trust = &format!("{app}/trusts/partner/prog");
+        let with = json!({"reference": allowed["reference"]});
+        self.done("PUT", trust, with).await;
+        self.delete(trust).await;
+        self.delete(ours).await;
+        self.done("PATCH", app, is_disabled(true)).await;
+        self.delete(app).await;
+    }
+
+    /// What the operator does to an organization, up to its end.
+    async fn of_the_operator(&mut self) {
+        let freezes = &format!("{PLATFORM}/freezes");
+        let of_acme = json!({"organization": "acme", "level": "changes", "reason": "unpaid"});
+        let mut of_web = of_acme.clone();
+        of_web["project"] = json!("web");
+        for freeze in [of_acme, of_web] {
+            let made = self.post(freezes, freeze).await;
+            let one = &format!("{freezes}/{}", made["uid"].as_str().unwrap());
+            let to = json!({"deletes": "allowed", "reason": "cleaning up"});
+            self.done("PATCH", one, to).await;
+            let paid = json!({"reason": "paid"});
+            self.post(&format!("{one}:lift"), paid).await;
+        }
+        // One that cannot be read is lifted by its names.
+        let damaged = put("holds/orgs/acme", br#"{"v":2}"#.to_vec());
+        let written = vec![self.e.state_again(&org()).await, damaged];
+        self.e.writes(written).await;
+        let of = json!({"organization": "acme", "reason": "damaged"});
+        self.post(&format!("{freezes}:lift"), of).await;
+
+        let all = &format!("{PLATFORM}/organizations");
+        let new = format!("{all}?organization_id=fresh");
+        self.post(&new, json!({"spec": {}})).await;
+        // Written by hand, so no call's.
+        testing::open_emergency_account(&self.e.store, "fresh").await;
+        while self.changes.try_next_group().is_some() {}
+        let names = json!({
+            "user": {"provider": "corp", "id": "ann"},
+            "identity_provider": {"issuer": "https://corp.example", "audiences": ["torngat"]},
+        });
+        self.post(&format!("{all}/fresh:recover"), names).await;
+        let names = json!({"user": {"provider": "corp", "id": "bob"}});
+        self.post(&format!("{all}/fresh:recover"), names).await;
+
+        // With something in each for its delete to clear.
+        let vera = give("viewer", "user", "vera");
+        for on in [ACME, &format!("{ACME}/projects/web")] {
+            self.post(&format!("{on}/roleBindings"), vera.clone()).await;
+        }
+        for project in ["web", "new"] {
+            let of = Scope::Project {
+                org: name("acme"),
+                project: name(project),
+            };
+            let uid = uid(&self.e.store, &of).await;
+            self.delete(&format!("{ACME}/projects/{project}?uid={uid}"))
+                .await;
+        }
+        self.delete(&format!("{all}/acme")).await;
+    }
+
+    /// Whether the call of `method` at `path`, as the table writes it, was made.
+    fn has_called(&self, method: &str, path: &str) -> bool {
+        let is_of = |(got, want): (&str, &str)| match want.split_once('}') {
+            // What comes after the name is a custom method.
+            Some((_, method)) => {
+                got.split_once(':').map_or("", |(_, m)| m) == method.trim_start_matches(':')
+            }
+            None => got == want,
+        };
+        self.called.iter().any(|(m, uri)| {
+            let (uri, path) = (uri.split('/'), path.split('/'));
+            m.eq_ignore_ascii_case(method)
+                && uri.clone().count() == path.clone().count()
+                && uri.zip(path).all(is_of)
+        })
+    }
+}
+
+/// Whatever a decision about a user rests on, below the organization or on it, is written together with the
+/// state key of its node or organization, by every route: each is called here, or named as one that writes
+/// nothing of the kind. A freeze that is lifted needs none, as it only refuses. On an organization or a
+/// project that is gone nothing gives anything any more, and what is left is cleared without one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_writer_of_what_a_decision_reads_moves_a_state_key() {
+    let mut w = Writers::new().await;
+    w.of_an_organization().await;
+    w.of_service_accounts().await;
+    w.of_the_operator().await;
+
+    // So that this does not pass for want of a name.
+    for family in [
+        "iam/orgs/acme/bindings/",
+        "iam/orgs/acme/projects/web/bindings/",
+        "iam/orgs/acme/projects/web/tags",
+        "iam/orgs/acme/providers/",
+        "iam/orgs/acme/roles/",
+        "iam/orgs/acme/denyrules/",
+        "iam/orgs/acme/tags",
+        "iam/orgs/acme/tag-keys/",
+        "iam/orgs/acme/serviceaccounts/",
+        "iam/orgs/acme/outside/",
+        "iam/orgs/partner/outsideaccounts/",
+        "holds/orgs/acme",
+        "holds/orgs/acme/projects/web",
+        "tenancy/orgs/acme/projects/web",
+    ] {
+        let found = w.written.iter().any(|key| key.starts_with(family));
+        assert!(found, "{family}: {:?}", w.written);
+    }
+    let (_, table) = routes::all(None);
+    let of_one = [
+        "/v1/orgs/",
+        "/v1/platform/freezes",
+        "/v1/platform/organizations",
+    ];
+    let calls = table.calls().iter().filter(|c| c.verb != Verb::Get);
+    let calls = calls.map(|c| (format!("{:?}", c.verb), format!("{}{}", c.path, c.suffix)));
+    let missing: Vec<_> = calls
+        .filter(|(_, path)| of_one.iter().any(|of| path.starts_with(of)))
+        .filter(|(_, path)| !OF_NOTHING_READ.iter().any(|of| path.contains(of)))
+        .filter(|(method, path)| !w.has_called(method, path))
+        .collect();
+    assert_eq!(missing, [], "each is to be called here too");
+    w.e.store.shutdown().await.unwrap();
+}

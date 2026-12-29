@@ -206,7 +206,9 @@ fn what_is_read_with_no_bound_of_bytes_is_no_page() {
         "auth/emergency.rs read: read_set",
         "auth/exchange.rs read: read_set",
         "auth/session.rs read: read_set",
-        "load.rs read: read_set",
+        "load.rs read_in: read_set",
+        // The states of the folders above a project, four at most.
+        "load/folders.rs above: read_set",
         "outside.rs agreed_with: read_set",
         "role_bindings.rs read_set: read_set",
         "role_bindings.rs read_with: read_prefixes",

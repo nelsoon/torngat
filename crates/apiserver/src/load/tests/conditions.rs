@@ -47,7 +47,7 @@ fn said(text: &str) -> Option<Value> {
 }
 
 /// The formulas of a request.
-fn texts(request: &Value) -> Vec<&str> {
+pub(super) fn texts(request: &Value) -> Vec<&str> {
     let formulas = request["formulas"].as_array().unwrap();
     formulas.iter().map(|f| f.as_str().unwrap()).collect()
 }

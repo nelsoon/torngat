@@ -893,8 +893,8 @@ Only the API writes a type's record; the controller's passes read it, whether it
   A decision about a guest reads six keys more, in the same view (`load/visitor.rs`): their organization's state and freeze,
   the session at home, their provider, and what each organization says of the other. Any of them that is not as it was ends the
   visit. The first two of a write's conditions for it are the state and the session at home, as whoever changes the others
-  puts the state again. It is 14 of the 16 keys that one read can have, and with two for quotas the largest create has 16 of
-  16 conditions. When what one says of the other changes, the visits from before go (`visit::clear`, after the write).
+  puts the state again. With the tree of the folders it is 15 of the 16 keys that one read can have, and with two
+  for quotas the largest create has 16 of 16 conditions. When what one says of the other changes, the visits from before go (`visit::clear`, after the write).
 
   A **service** of another organization comes as a service account of this one: `Account::acting_for` says which service acts as
   it. Its roles are the account's; it is somebody only while the other organization is in `Facts::outside`, whose freeze holds
@@ -904,8 +904,10 @@ Only the API writes a type's record; the controller's passes read it, whether it
   is on a connection with that key and has the session as its bearer. `credential` in `auth.rs` takes the two together only for a
   bearer with a visit's form; an administrator's key is still judged first and alone. A decision about it reads seven keys more:
   its organization's state and freeze, what each organization says of the other, the record of its key, what its own organization
-  says of it there (`outsideaccounts`), and the account there, whose `trusts` must have it (`says_so` in `trusts.rs`). That is 15 of the 16 keys; a write has one condition more than one of the organization's own, the state of the
-  service's organization, which every change of the key, the account and what is allowed puts again. It has 32 sessions as one
+  says of it there (`outsideaccounts`), and the account there, whose `trusts` must have it (`says_so` in `trusts.rs`). With the tree of
+  the folders that is all of the 16 keys that one read can have: one more needs a larger bound in the store, or a read of its
+  own in one view with the first, as for the folders above. A write has one condition more than one of the organization's own,
+  the state of the service's organization, which every change of the key, the account and what is allowed puts again. It has 32 sessions as one
   account at most, in the places of its organization's visits, and one more ends none.
 
   What each organization says of others (`crates/apiserver/src/outside.rs`, `/v1/orgs/{org}/outsideOrganizations`) is one record
@@ -1046,7 +1048,7 @@ Only the API writes a type's record; the controller's passes read it, whether it
 
   The same program judges the **conditions** of role bindings and deny rules (below) when it is started with the word
   `conditions`: it then serves one view, `condition/1` (`formulas/conditions/views/`, made from
-  `crates/formula-client/src/condition.rs`), takes 96 formulas in a request instead of 8, and answers no limit. The view
+  `crates/formula-client/src/condition.rs`), takes 96 formulas in a request instead of 8 (a decision that needs more asks again), and answers no limit. The view
   has `resource.tags` and `request.time`. `resource` is the organization or the project that is asked about, and its tags
   are its own and those that it inherits; another meaning of either is another view. Its part of the language is a list of its own
   (`ofConditions`), shorter than that of the limits: no arithmetic, no function on texts or lists, no loop. A tag is asked for by its exact key and compared with exact values only
@@ -1063,13 +1065,15 @@ Only the API writes a type's record; the controller's passes read it, whether it
      decision takes a place to wait in and gives back the one that it read in; with none free nothing is asked.
   3. The tags of the node are put under the names that these formulas have for them, found by the uids in their records.
   4. Those of the organization's role bindings and those of its deny rules are asked at the same time, in a request
-     each. Then the evaluator is asked again; only while it is still open are those of the project's role bindings asked.
+     each. Then the evaluator is asked again; only while it is still open are those of the role bindings on the
+     folders above the project asked, and then those on the project, 96 in a request, one request after the
+     other.
   5. What the program says goes into `Facts::answers`, and the evaluator decides with it. A formula without an answer
      is not there.
 
   All of it has 500 ms (`DECIDED_WITHIN` in `formulas.rs`), with one time of day. `formulas.rs` also has the bounds, each
   with its number, in the order that a decision passes them: 64 decisions wait at once, 16 of one organization, and two requests of
-  one organization are with the program, one of them for its projects. An answer is true, false, or that the formula needs a tag
+  one organization are with the program, one of them for its projects and folders. An answer is true, false, or that the formula needs a tag
   that the node does not have, which gives nothing and does refuse. Without one the request is answered `503`, reason
   `CONDITION_UNANSWERED`. A write does not rest on such a decision for more than 5 s: `Authorized` makes it again before
   the commit (`ANSWERS_HOLD` in `auth/proof.rs`).
@@ -1200,22 +1204,36 @@ Only the API writes a type's record; the controller's passes read it, whether it
   **What is asked on** (`On` in `crates/apiserver/src/auth.rs`), and each node of the path that a decision reads, is a
   `Node`: the platform, an organization, a folder or a project. A resource is in a `Scope`, which a folder is not: what
   serves a resource takes its scope from the node (`Resolved::scope`, `Authorized::scope_there`), and so do what
-  reads a freeze and the delete of an organization or a project. No route is on a folder yet, and the reads for a
-  decision and the delete refuse one.
+  reads a freeze and the delete of an organization or a project. No route is on a folder yet, and the delete
+  refuses one.
 
   **What a decision reads** (`crates/apiserver/src/load.rs`) is one `Store.ReadSet` for the request,
   and nothing of it is kept for another: for the administrator's key the state keys of the
   organization and the project in the path; for a user also the role
   bindings on each and its tags, the organization's identity providers, custom roles and deny rules and the project's record, or the
   platform's state key, bindings, providers and custom roles. A state, record, provider or record of tags that cannot be read
-  refuses (`503`), and so do more than 64 custom roles or 32 deny rules, and a project in a folder, whose bindings
-  nothing reads yet. The stop of an identity provider (`:disable`) alone passes over the damaged record of another provider than
+  refuses (`503`), and so do more than 64 custom roles or 32 deny rules. The stop of an identity provider (`:disable`) alone passes over the damaged record of another provider than
   the caller's own (`On::Stop`, `Plan::stops_a_provider`). Below the root,
   that is so only for a user who belongs to it: anyone else is refused `403` whatever is there. At
   most 32 run at once in one program for users and 32 for the administrator's keys, each with 3 s
   from the wait for its turn on. The set has in it the key that the caller's check rested on (for an
   administrator's key, the list of them; a person's provider is among those of the organization, and is read once); when that is at another revision, the caller is checked
   again first. For the administrator's key on the platform the gate reads nothing.
+
+  **The folders above** (`crates/apiserver/src/load/folders.rs`, #559) are in one record for each organization that
+  has any, its tree (`tenancy/orgs/<org>/tree`; `FolderTree` in `crates/iam/src/tree.rs`, format version 1): each
+  folder's parent and uid, at most 256 folders, four deep. No route makes a folder yet. The set of a user who asks
+  about a project or a folder has the tree in it. It is looked at only when the project's record names a folder, or a
+  folder is asked about: then a **second** `Store.ReadSet` has the states and the role bindings of the folders above,
+  and again the state keys, the tree and the caller's records of the first. Both are one view when each of these is at
+  the revision it had in the first, since every writer of what a decision reads puts a state key again
+  (`every_writer_of_what_a_decision_reads_moves_a_state_key`). Else both are made again, three times within the 3 s,
+  then `503`. A tree that cannot be read, or that does not have the folder, and a folder whose state is not the tree's
+  refuse with `503` too. The folders go into the chain between the organization and the project, so their state keys
+  are conditions of the request's write; the tree is none, as a move puts the state key of what it moves again. The
+  second read has places of its own, 16 in one program, asked for while the first's is held. The administrator's key
+  and the emergency account need no role binding: one read, without the tree. The policy of a project reads the
+  folders for them, and is refused with `503` where it cannot.
   The handler gets an `Authorized`: the caller, and the nodes of the path with their state and the
   revision (or absence) of each state key. A create takes the project it writes in from there
   (`within`) and so reads it once, a list its scope (`there`: `404` when the project is not there),

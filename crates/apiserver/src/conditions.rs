@@ -23,7 +23,7 @@ use tokio::time::{Instant, sleep_until, timeout_at};
 use torngat_api::Name;
 use torngat_api::iam::{Node, RoleName, RoleOwner};
 use torngat_formula_client::message::{Failed, Truth};
-use torngat_formula_client::{CallError, Evaluated, Reason};
+use torngat_formula_client::{CallError, Evaluated, MAX_CONDITIONS, Reason};
 use torngat_iam::{
     Answer, Evaluator, Facts, Formula, FormulaOf, Give, Gives, Outcome, Permission, Scope, Tags,
     Undecided, Who,
@@ -198,10 +198,10 @@ async fn answer(
         return Ok(());
     };
     let org = org.clone();
-    // Those of the organization first: of two that contradict each other, the first one counts.
+    // In their order ([`FormulaOf`]): of two that contradict each other, the first one counts.
     let mut asked: Vec<_> = asked.into_iter().map(|(f, of)| (of, f.clone())).collect();
     asked.sort();
-    let on_project = asked.iter().any(|(of, _)| *of == FormulaOf::Below);
+    let on_project = asked.iter().any(|(of, _)| *of >= FormulaOf::Folders);
     match state.formulas.waits(&org, on_project) {
         // The place among the reads is given back here.
         Ok(to_wait) => *places = to_wait,
@@ -226,14 +226,14 @@ async fn answer(
     });
 
     // Each text once, in the first place that has it.
-    let mut texts: [Vec<String>; 3] = Default::default();
+    let mut texts: [Vec<String>; 4] = Default::default();
     let mut seen = BTreeSet::new();
     for (of, formula) in &asked {
         if seen.insert(&formula.text) {
             texts[*of as usize].push(formula.text.clone());
         }
     }
-    let [root, rules, below] = texts;
+    let [root, rules, folders, project] = texts;
     let ask = |on_project, texts| results(&state.formulas, &org, on_project, texts, &of, by);
     let (mut said, of_rules) = tokio::join!(ask(false, root), ask(false, rules));
     said.extend(of_rules);
@@ -251,8 +251,12 @@ async fn answer(
         }
     };
     put(&said, facts);
-    if !below.is_empty() && Decision::of(evaluator, facts, question).is_open() {
-        put(&ask(true, below).await, facts);
+    let folders = folders.chunks(MAX_CONDITIONS);
+    for some in folders.chain(project.chunks(MAX_CONDITIONS)) {
+        if !Decision::of(evaluator, facts, question).is_open() {
+            break;
+        }
+        put(&ask(true, some.to_vec()).await, facts);
     }
     for (formula, why) in none {
         state.loads.log_unanswered(facts, &formula, &why);

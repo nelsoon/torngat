@@ -2442,7 +2442,7 @@ fn wait_applied_is_called_only_where_allowed() {
 /// A change that adds a caller adds its file here by name.
 #[test]
 fn transact_is_called_only_where_allowed() {
-    const ALLOWED: [&str; 48] = [
+    const ALLOWED: [&str; 49] = [
         "crates/store/src/lib.rs",
         // A session that its browser binds to a key (#558), on the condition that it is as read.
         "crates/apiserver/src/auth/browser.rs",
@@ -2460,6 +2460,8 @@ fn transact_is_called_only_where_allowed() {
         "crates/apiserver/src/auth/proof.rs",
         "crates/apiserver/src/auth/proof/tests.rs",
         "crates/apiserver/src/load/tests/proof.rs",
+        // It writes folders by hand, as no route makes one yet (#559).
+        "crates/apiserver/src/load/tests/folders.rs",
         "crates/apiserver/src/auth/exchange.rs",
         "crates/apiserver/src/load/tests/tokens/exchange.rs",
         "crates/apiserver/src/auth/emergency.rs",
@@ -2602,6 +2604,7 @@ fn a_transaction_entry_is_made_only_where_allowed() {
             || f == "crates/controller/src/volume_keys.rs"
             || f == "crates/apiserver/src/auth/proof.rs"
             || f == "crates/apiserver/src/load/tests/proof.rs"
+            || f == "crates/apiserver/src/load/tests/folders.rs"
             || f == "crates/apiserver/src/auth/exchange.rs"
             || f == "crates/apiserver/src/auth/browser.rs"
             || f == "crates/apiserver/src/load/tests/tokens/exchange.rs"

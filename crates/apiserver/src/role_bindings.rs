@@ -42,7 +42,7 @@ use crate::conditions::save::Checked;
 use crate::crud::{CAS_RETRIES, Params, invalid, retry_wait};
 use crate::handlers::{ListResponse, body, in_own_task, last_segment, now, query, store_key};
 use crate::identity_providers::{no_such_provider, uid_to_name, whole_record};
-use crate::load::{NodeRead, SearchTurn, custom_roles, decoded, given_on};
+use crate::load::{NodeRead, SearchTurn, custom_roles, decoded, folders, given_on};
 use crate::merge::Tagged;
 use crate::outside::{Agreed, Others, agreed_with, not_agreed};
 use crate::pages;
@@ -1114,7 +1114,13 @@ pub async fn get_policy(
     State(st): State<AppState>,
     Extension(authorized): Extension<Authorized>,
 ) -> Result<Show<Policy>, ApiError> {
-    let mut own = Given::read(&st, authorized.node()?, false).await?;
+    let on = authorized.node()?;
+    let mut above = authorized.above().to_vec();
+    // Those of a user are there with the decision.
+    if above.len() == 1 {
+        above.extend(folders::above(&st.loads, &st.seam, on).await?);
+    }
+    let mut own = Given::read(&st, on, false).await?;
     let mut policy = Policy {
         node: own.on.node.clone(),
         etag: etag(st.cluster, own.at),
@@ -1123,7 +1129,7 @@ pub async fn get_policy(
     };
     // Gives back its turn: no request waits for one while it has another.
     drop(own);
-    for above in authorized.above() {
+    for above in &above {
         let list = Permission::IamRoleBindingsList;
         match authorized.also(list, &above.of).await {
             Ok(()) => {
@@ -1340,7 +1346,7 @@ mod tests {
         assert_eq!(path(&eng), "orgs/acme/folders/eng");
         assert!(crate::tenancy::scope_of(&eng).is_err());
         assert!(crate::tags::tags_at(&eng).is_err());
-        // Its state is read as a folder's, which is never `gone`. No decision reads one yet.
+        // Its state is read as a folder's, which is never `gone`.
         let read = |state| {
             let value = StateKey {
                 uid: Uuid::now_v7(),
@@ -1353,8 +1359,11 @@ mod tests {
         assert_eq!(read(Life::Active).unwrap().state, Life::Active);
         assert!(read(Life::Gone(now())).is_err());
         let asked = Permission::TenancyProjectsGet;
-        let refused = crate::load::Loads::absent(&torngat_iam::Who::Key, &eng, asked);
-        assert!(matches!(refused, Err(ApiError::Internal(_))));
+        // Where nothing is stored of one, nothing is found of it or above it.
+        let read = crate::load::Loads::absent(&torngat_iam::Who::Key, &eng, asked);
+        let nodes = read.unwrap().nodes;
+        assert!(nodes.len() == 2 && nodes[1].of == eng);
+        assert!(nodes.iter().all(|n| n.state.is_none()));
     }
 
     fn idp() -> Key {
