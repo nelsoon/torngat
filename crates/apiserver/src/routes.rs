@@ -1380,6 +1380,20 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
     )
     .add(
         Get,
+        "/v1/platform/settings/quotas",
+        Security,
+        platform(PlatformQuotaSettingsGet),
+        quotas::get_settings,
+    )
+    .add(
+        Put,
+        "/v1/platform/settings/quotas",
+        Security,
+        platform(PlatformQuotaSettingsUpdate),
+        quotas::put_settings,
+    )
+    .add(
+        Get,
         "/v1/platform/backup",
         Backup,
         platform(PlatformBackupDownload),
@@ -1795,6 +1809,20 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
         Reads,
         platform(PlatformQuotasGet),
         quotas::get_quota,
+    )
+    .add(
+        Put,
+        QUOTA,
+        Writes,
+        platform(PlatformQuotasUpdate),
+        quotas::put_quota,
+    )
+    .add(
+        Delete,
+        QUOTA,
+        Writes,
+        platform(PlatformQuotasUpdate),
+        quotas::delete_quota,
     )
     .add(
         Get,
@@ -3341,6 +3369,7 @@ mod tests {
 /v1/platform/settings/newnodes
 /v1/platform/settings/nodestreams
 /v1/platform/settings/nodewrites
+/v1/platform/settings/quotas
 /v1/platform/settings/tpm
 /v1/platform/storagePools
 /v1/platform/storagePools/{pool}
@@ -4140,6 +4169,8 @@ POST /v1/platform/organizations/{org}:recoverEmergencyAccount platform.organizat
 GET /v1/platform/organizations/{org}/emergency platform.organizations.getEmergencyAccount
 GET /v1/platform/quotas platform.quotas.list
 GET /v1/platform/quotas/{org} platform.quotas.get
+PUT /v1/platform/quotas/{org} platform.quotas.update
+DELETE /v1/platform/quotas/{org} platform.quotas.update
 GET /v1/platform/identityProviders platform.identityProviders.list
 POST /v1/platform/identityProviders platform.identityProviders.create
 GET /v1/platform/identityProviders/{provider} platform.identityProviders.get
@@ -4306,6 +4337,8 @@ GET /v1/platform/settings/nodewrites platform.nodeWritesSettings.get
 PUT /v1/platform/settings/nodewrites platform.nodeWritesSettings.update
 GET /v1/platform/settings/images platform.imageSettings.get
 PUT /v1/platform/settings/images platform.imageSettings.update
+GET /v1/platform/settings/quotas platform.quotaSettings.get
+PUT /v1/platform/settings/quotas platform.quotaSettings.update
 GET /v1/platform/backup platform.backup.download
 GET /v1/platform/adminKeys platform.adminKeys.list
 POST /v1/platform/adminKeys platform.adminKeys.create
@@ -4501,6 +4534,8 @@ POST /v1/platform/organizations/{org}:recoverEmergencyAccount: the administrator
 GET /v1/platform/organizations/{org}/emergency: platform.admin
 GET /v1/platform/quotas: platform.viewer, platform.admin
 GET /v1/platform/quotas/{org}: platform.viewer, platform.admin
+PUT /v1/platform/quotas/{org}: platform.admin
+DELETE /v1/platform/quotas/{org}: platform.admin
 GET /v1/platform/identityProviders: platform.viewer, platform.admin
 POST /v1/platform/identityProviders: platform.admin
 GET /v1/platform/identityProviders/{provider}: platform.viewer, platform.admin
@@ -4695,6 +4730,8 @@ GET /v1/platform/settings/nodewrites: platform.admin
 PUT /v1/platform/settings/nodewrites: platform.admin
 GET /v1/platform/settings/images: platform.admin
 PUT /v1/platform/settings/images: platform.admin
+GET /v1/platform/settings/quotas: platform.admin
+PUT /v1/platform/settings/quotas: platform.admin
 GET /v1/platform/backup: the administrator's key only
 GET /v1/platform/adminKeys: the administrator's key only
 POST /v1/platform/adminKeys: the administrator's key only

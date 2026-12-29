@@ -20,6 +20,7 @@ pub enum Class {
     /// and who has an account trust one of another organization lets that one be it.
     /// Who defines, attaches or removes a tag can lift a rule that reads it. That
     /// nobody gives more than they hold does not catch any of these.
+    /// Who sets the quotas of organizations is not among them: that lets nobody in and gives them nothing.
     PredefinedOnly,
     /// In any role.
     Open,
@@ -149,6 +150,7 @@ impl Permission {
             | Self::PlatformFreezesLift
             | Self::PlatformQuotasList
             | Self::PlatformQuotasGet
+            | Self::PlatformQuotasUpdate
             | Self::PlatformOperationsGet
             | Self::PlatformNodesList
             | Self::PlatformNodesGet
@@ -176,6 +178,8 @@ impl Permission {
             | Self::PlatformNodeWritesSettingsGet
             | Self::PlatformNodeWritesSettingsUpdate
             | Self::PlatformImageSettingsGet
+            | Self::PlatformQuotaSettingsGet
+            | Self::PlatformQuotaSettingsUpdate
             | Self::PlatformStoragePoolsList
             | Self::PlatformStoragePoolsCreate
             | Self::PlatformStoragePoolsGet
@@ -320,6 +324,7 @@ platform.freezes.update: Open
 platform.freezes.lift: Open
 platform.quotas.list: Open
 platform.quotas.get: Open
+platform.quotas.update: Open
 platform.operations.get: Open
 platform.nodes.list: Open
 platform.nodes.get: Open
@@ -359,6 +364,8 @@ platform.nodeWritesSettings.get: Open
 platform.nodeWritesSettings.update: Open
 platform.imageSettings.get: Open
 platform.imageSettings.update: PredefinedOnly
+platform.quotaSettings.get: Open
+platform.quotaSettings.update: Open
 platform.storagePools.list: Open
 platform.storagePools.create: Open
 platform.storagePools.get: Open

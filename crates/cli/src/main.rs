@@ -198,8 +198,8 @@ enum Command {
     /// unless the freeze lets them run
     #[command(subcommand)]
     Freeze(FreezeCmd),
-    /// What organizations hold: instances, vCPUs, memory, volumes, storage, images, networks and
-    /// projects. For the operator
+    /// How much organizations may have, and what they hold: instances, vCPUs, memory, volumes, storage,
+    /// images, networks and projects. For the operator
     #[command(subcommand)]
     Quota(QuotaCmd),
     /// Identity providers of an organization, or of the platform (--platform), for signing in

@@ -165,11 +165,20 @@ impl Issued {
         locked(&self.set).spend(store.lead_token()?, Instant::now(), uids)
     }
 
-    /// Gives back what a write used, by its answer: only when the store says that a condition failed,
-    /// so that nothing was written.
+    /// Gives back what a write used, by its answer: only when the store says that a condition failed, or
+    /// the quota's check refused it, so that nothing was written.
     pub(crate) fn settle(&self, spent: Spent, answer: &Result<u64, StoreError>) {
-        use StoreError::{ConditionFailed, PreconditionFailed};
-        if let Err(ConditionFailed { .. } | PreconditionFailed { .. }) = answer {
+        use StoreError::{
+            ConditionFailed, PreconditionFailed, QuotaBusy, QuotaExceeded, QuotaUnreadable,
+        };
+        if let Err(
+            ConditionFailed { .. }
+            | PreconditionFailed { .. }
+            | QuotaExceeded(_)
+            | QuotaUnreadable
+            | QuotaBusy,
+        ) = answer
+        {
             locked(&self.set).give_back(spent);
         }
     }

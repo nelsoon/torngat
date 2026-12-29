@@ -877,6 +877,7 @@ DELETE /v1/orgs/{org}/sessions/current iam.sessions.deleteCurrent
 DELETE /v1/orgs/{org}/tagBindings iam.organizationTagBindings.deleteMany
 DELETE /v1/orgs/{org}/tagBindings/{key} iam.organizationTagBindings.delete
 DELETE /v1/orgs/{org}/tagKeys/{key}/values/{value} iam.tagValues.delete
+DELETE /v1/platform/quotas/{org} platform.quotas.delete
 GET /v1/orgs/{org}/accessRequests iam.accessRequests.list
 GET /v1/orgs/{org}/accessRequests/{request} iam.accessRequests.get
 GET /v1/orgs/{org}/catalog/images catalog.images.list

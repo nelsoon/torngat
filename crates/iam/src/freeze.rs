@@ -128,6 +128,7 @@ impl Permission {
             | Self::PlatformFreezesLift
             | Self::PlatformQuotasList
             | Self::PlatformQuotasGet
+            | Self::PlatformQuotasUpdate
             | Self::PlatformOperationsGet
             | Self::PlatformNodesList
             | Self::PlatformNodesGet
@@ -167,6 +168,8 @@ impl Permission {
             | Self::PlatformNodeWritesSettingsUpdate
             | Self::PlatformImageSettingsGet
             | Self::PlatformImageSettingsUpdate
+            | Self::PlatformQuotaSettingsGet
+            | Self::PlatformQuotaSettingsUpdate
             | Self::PlatformStoragePoolsList
             | Self::PlatformStoragePoolsCreate
             | Self::PlatformStoragePoolsGet

@@ -615,6 +615,29 @@ fn seam_quota_use_encodes_as_known_answers() {
     assert_eq!(answer.encode_to_vec(), want);
 }
 
+/// Protocol 21 (#145): the encoding of the three answers of a quota's check to a write. Added beside the
+/// vectors above, which are never edited.
+#[test]
+fn seam_quota_answers_encode_as_known_answers() {
+    use v1::store_failure::Kind;
+    let over = v1::QuotaOver {
+        name: "n".into(),
+        layer: "l".into(),
+        limit: 300,
+        asked: 2,
+        of: "o".into(),
+    };
+    let bytes = |kind| v1::StoreFailure { kind: Some(kind) }.encode_to_vec();
+    let mut want = vec![0x7a, 16, 0x0a, 14]; // quota_exceeded { over { name, layer, limit, asked, of } }
+    want.extend([0x0a, 1, b'n', 0x12, 1, b'l', 0x18, 0xac, 0x02, 0x20, 2]);
+    want.extend([0x2a, 1, b'o']);
+    let exceeded = v1::QuotaExceeded { over: vec![over] };
+    assert_eq!(bytes(Kind::QuotaExceeded(exceeded)), want);
+    let (unreadable, busy) = (v1::Unit {}, v1::Unit {});
+    assert_eq!(bytes(Kind::QuotaUnreadable(unreadable)), [0x82, 1, 0]);
+    assert_eq!(bytes(Kind::QuotaBusy(busy)), [0x8a, 1, 0]);
+}
+
 /// Protocol 19 (#558): the encoding of the two operations on the client secret of an organization's
 /// identity provider. Added beside the vectors above, which are never edited.
 #[test]

@@ -32,6 +32,7 @@ use torngat_store::{
 use uuid::Uuid;
 
 use crate::issued::Spent;
+use crate::ledger::Adds;
 use crate::record::{self, Scoped};
 use crate::{Caller, Here, List, Seam};
 
@@ -273,6 +274,28 @@ impl Status for NetworkStatus {
     }
 
     fn take(&mut self, _: &Self, _: (&NetworkSpec, &NetworkSpec), _: &With<'_>) {}
+}
+
+/// What `writes` add to what their organization holds, for its quota. Each names the exact state of its
+/// key, or is taken to add all that it puts.
+pub(crate) async fn adds(
+    store: &Store,
+    writes: &[Written<'_>],
+) -> Result<Option<Adds>, StoreError> {
+    let mut puts = Vec::new();
+    for w in writes {
+        let Some(value) = w.value.filter(|_| Adds::may_come_of(w.key)) else {
+            continue;
+        };
+        let stored = match w.on {
+            Some(On::Revision(revision, position)) => {
+                Some(held(store, w.key, revision, position).await?.value)
+            }
+            Some(On::Absent) | None => None,
+        };
+        puts.push((w.key, value, stored));
+    }
+    Adds::of(puts)
 }
 
 /// Whether `new` keeps what the customers' API may not change of the metadata of `old`, its uid and the

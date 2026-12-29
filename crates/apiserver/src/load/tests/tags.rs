@@ -403,6 +403,7 @@ async fn a_key_or_value_that_a_node_has_is_not_deleted() {
     e.delete(&tags_of(&org())).await;
     e.does("DELETE", PROD, json!({})).await;
 
+    testing::lift_quotas(&e.store).await;
     for i in 0..11 {
         testing::write_project(&e.store, "acme", &format!("p{i}")).await;
         let project = Name::new(format!("p{i}")).unwrap();

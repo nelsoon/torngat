@@ -127,6 +127,31 @@ pub enum StoreError {
     /// nothing was done: with another uid the create may be tried again.
     #[error("the object's uid was not issued, or was used")]
     UidNotIssued,
+    /// The seam's too, to a write of the customers' API that would pass a limit of a quota: each limit
+    /// that it would pass. Definite, nothing was done.
+    #[error("over a quota: {0:?}")]
+    QuotaExceeded(Vec<QuotaOver>),
+    /// The seam's: the record of a limit that the write must keep cannot be read. Definite.
+    #[error("the limits of a quota cannot be read")]
+    QuotaUnreadable,
+    /// The seam's: other writes on their way may take what is left of a quota. Definite, nothing was done:
+    /// try again.
+    #[error("other writes on their way may take what is left of a quota")]
+    QuotaBusy,
+}
+
+/// A limit that a write would pass ([`StoreError::QuotaExceeded`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuotaOver {
+    /// Of what: `vcpus`, as the API names it.
+    pub name: String,
+    /// Whose limit it is: `organization`.
+    pub layer: String,
+    /// Which one: `orgs/acme`.
+    pub of: String,
+    pub limit: u64,
+    /// What the write adds.
+    pub asked: u64,
 }
 
 impl From<TransactionError> for StoreError {
@@ -575,7 +600,7 @@ impl Store {
         Pause::arm(&self.got_pause, key)
     }
 
-    /// Makes the next [`Store::put`] of `key`, or [`Store::transact`] that puts or deletes it, on
+    /// Makes the next [`Store::put`] of `key`, or transaction that puts or deletes it, on
     /// this store or its clones wait once it has written, before it answers: the channels are those
     /// of [`Store::pause_next_get`]. Dropping the write's future meanwhile leaves the write made and its answer lost: for tests of a
     /// caller that goes away while its write waits for its answer.
@@ -994,8 +1019,7 @@ impl Store {
     ///
     /// A test pins the files that call it, as [`Store::transact`]'s.
     pub async fn transact_in(&self, lead: &LeadToken, txn: Transaction) -> Result<u64, StoreError> {
-        txn.check()?;
-        self.write_in(Some(lead), Command::Transaction(txn)).await
+        self.transaction(Some(lead), txn).await
     }
 
     /// Writes a blank entry (openraft's `write_blank`) and waits until it is applied, within
@@ -1101,10 +1125,18 @@ impl Store {
     /// a release that reads the entry (alpha: all are updated together). A test pins the files
     /// that call it.
     pub async fn transact(&self, txn: Transaction) -> Result<u64, StoreError> {
+        self.transaction(None, txn).await
+    }
+
+    async fn transaction(
+        &self,
+        lead: Option<&LeadToken>,
+        txn: Transaction,
+    ) -> Result<u64, StoreError> {
         txn.check()?;
         #[cfg(feature = "test-util")]
         let held: Vec<Key> = txn.operations.iter().map(|o| o.key().clone()).collect();
-        let written = self.write(Command::Transaction(txn)).await;
+        let written = self.write_in(lead, Command::Transaction(txn)).await;
         #[cfg(feature = "test-util")]
         if written.is_ok() {
             for key in &held {

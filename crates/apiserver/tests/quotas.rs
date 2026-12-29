@@ -14,13 +14,53 @@ use uuid::Uuid;
 
 const QUOTAS: &str = "/v1/platform/quotas";
 
-async fn get(app: &Router, uri: &str) -> (u16, Value) {
-    let r = Request::builder().uri(uri).extension(testing::admin());
-    let r = r.body(Body::empty()).unwrap();
-    let r = app.clone().oneshot(r).await.unwrap();
+const DEFAULTS: &str = "/v1/platform/settings/quotas";
+const ACME: &str = "/v1/platform/quotas/acme";
+const WEB: &str = "/v1/orgs/acme/projects/web";
+
+async fn call(app: &Router, method: &str, uri: &str, body: Option<Value>) -> (u16, Value) {
+    let r = Request::builder().method(method).uri(uri);
+    let r = r.extension(testing::admin());
+    let r = match body {
+        Some(body) => (r.header("content-type", "application/json")).body(body.to_string().into()),
+        None => r.body(Body::empty()),
+    };
+    let r = app.clone().oneshot(r.unwrap()).await.unwrap();
     let status = r.status().as_u16();
     let body = r.into_body().collect().await.unwrap().to_bytes();
     (status, serde_json::from_slice(&body).unwrap())
+}
+
+async fn get(app: &Router, uri: &str) -> (u16, Value) {
+    call(app, "GET", uri, None).await
+}
+
+/// Sets `limits` at `uri` with the etag that is there now, and what is answered.
+async fn set(app: &Router, uri: &str, limits: Value) -> (u16, Value) {
+    let etag = get(app, uri).await.1["etag"].clone();
+    let body = json!({"limits": limits, "etag": etag});
+    call(app, "PUT", uri, Some(body)).await
+}
+
+/// Makes the network `name` in `acme`'s project `web`, as the customer does.
+async fn network(app: &Router, name: &str) -> (u16, Value) {
+    let uri = format!("{WEB}/networks?network_id={name}");
+    let body = json!({"spec": {"private": {"cidr": "10.0.0.0/24"}}});
+    call(app, "POST", &uri, Some(body)).await
+}
+
+/// `acme` and its project `web`, the store that they are in, and the API.
+async fn acme(dir: &std::path::Path) -> (Store, Router) {
+    let store = testing::open_store(dir).await;
+    testing::write_project(&store, "acme", "web").await;
+    let app = testing::both_sides(testing::state(&store, dir));
+    (store, app)
+}
+
+/// The limits that every organization begins with.
+fn shipped() -> Value {
+    json!({"instances": 20, "vcpus": 40, "memory_mib": 102_400, "volumes": 40, "storage_gib": 2048,
+        "images": 20, "networks": 20, "projects": 10})
 }
 
 /// Stores `value` in `acme`'s project `web`.
@@ -70,7 +110,12 @@ async fn the_operator_reads_what_each_organization_holds() {
             "storage_gib": storage_gib, "images": images, "networks": networks, "projects": projects,
             "unreadable": unreadable})
     };
-    let quota = |org: &str, of| json!({"organization": org, "usage": usage(of)});
+    // The etag of no record: what an organization without limits of its own is set with.
+    let none = get(&app, DEFAULTS).await.1["etag"].clone();
+    let quota = |org: &str, of| {
+        json!({"organization": org, "limits": {}, "in_force": shipped(), "usage": usage(of),
+            "etag": none})
+    };
     let acme = quota("acme", [1, 2, 512, 1, 25, 0, 0, 1, 0]);
     let one = format!("{QUOTAS}/acme");
     assert_eq!(get(&app, &one).await, (200, acme.clone()));
@@ -100,5 +145,425 @@ async fn the_operator_reads_what_each_organization_holds() {
         let (status, said) = get(&app, &uri).await;
         assert_eq!(status, want, "{uri}: {said}");
     }
+    store.shutdown().await.unwrap();
+}
+
+/// The limits of an organization and the defaults: replaced whole, on the condition of the etag; what is
+/// left out follows the next; and what the platform's organization, an unknown one or a bad body is told.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_operator_sets_limits_and_defaults() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, app) = acme(dir.path()).await;
+    let with = |more: Value| {
+        let mut all = shipped();
+        for (name, limit) in more.as_object().unwrap() {
+            all[name] = limit.clone();
+        }
+        all
+    };
+
+    let none = get(&app, ACME).await.1["etag"].clone();
+    let own = json!({"vcpus": 4, "networks": "unlimited"});
+    let (status, set_one) = set(&app, ACME, own.clone()).await;
+    assert_eq!(status, 200, "{set_one}");
+    assert_eq!(set_one["limits"], own);
+    assert_eq!(set_one["in_force"], with(own.clone()));
+    assert!(set_one["update_time"].is_string(), "{set_one}");
+    assert_eq!(get(&app, ACME).await, (200, set_one.clone()));
+    assert_eq!(get(&app, QUOTAS).await.1["items"], json!([set_one]));
+
+    let defaults = json!({"vcpus": 9, "images": 3});
+    let (status, said) = set(&app, DEFAULTS, defaults.clone()).await;
+    assert_eq!(status, 200, "{said}");
+    assert_eq!(said["limits"], defaults);
+    assert_eq!(said["in_force"], with(defaults.clone()));
+    assert_eq!(get(&app, DEFAULTS).await, (200, said.clone()));
+    let both = with(json!({"vcpus": 4, "networks": "unlimited", "images": 3}));
+    assert_eq!(get(&app, ACME).await.1["in_force"], both);
+
+    // An etag of before the change, and the one of none: refused, and nothing changed.
+    assert_eq!(set(&app, ACME, json!({"vcpus": 5})).await.0, 200);
+    let after = get(&app, ACME).await;
+    assert_eq!(after.1["limits"], json!({"vcpus": 5}));
+    for etag in [set_one["etag"].clone(), none] {
+        let body = json!({"limits": {"vcpus": 6}, "etag": etag});
+        let (status, said) = call(&app, "PUT", ACME, Some(body)).await;
+        assert_eq!(status, 409, "{said}");
+    }
+    assert_eq!(get(&app, ACME).await, after);
+
+    let (status, reset) = call(&app, "DELETE", ACME, None).await;
+    assert_eq!((status, &reset["limits"]), (200, &json!({})), "{reset}");
+    assert_eq!(reset["in_force"], with(defaults));
+    assert_eq!(get(&app, ACME).await, (200, reset.clone()));
+    // Again: there is nothing to take off.
+    assert_eq!(call(&app, "DELETE", ACME, None).await, (200, reset));
+
+    let etag = get(&app, ACME).await.1["etag"].clone();
+    for (uri, body, want) in [
+        (ACME, json!({"limits": {}}), 400),
+        (ACME, json!({"limits": {"cpus": 1}, "etag": etag}), 400),
+        (ACME, json!({"limits": {"vcpus": -1}, "etag": etag}), 400),
+        (ACME, json!({"limits": {}, "etag": etag, "usage": {}}), 400),
+        (ACME, json!({"limits": {}, "etag": "mine"}), 400),
+        (
+            DEFAULTS,
+            json!({"limits": {"vcpus": "many"}, "etag": etag}),
+            400,
+        ),
+        (
+            "/v1/platform/quotas/nobody",
+            json!({"limits": {}, "etag": etag}),
+            404,
+        ),
+    ] {
+        let (status, said) = call(&app, "PUT", uri, Some(body.clone())).await;
+        assert_eq!(status, want, "{uri} {body}: {said}");
+    }
+    let nobody = call(&app, "DELETE", "/v1/platform/quotas/nobody", None).await;
+    assert_eq!(nobody.0, 404, "{nobody:?}");
+    store.shutdown().await.unwrap();
+}
+
+/// The platform's own organization has no limit, and is given none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_platform_s_organization_has_no_limits() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = testing::open_store(dir.path()).await;
+    let made = torngat_apiserver::ensure_platform_organization(&store);
+    made.await.unwrap();
+    let app = testing::both_sides(testing::state(&store, dir.path()));
+    let uri = format!("{QUOTAS}/system");
+    assert_eq!(set(&app, DEFAULTS, json!({"projects": 0})).await.0, 200);
+    let project = "/v1/orgs/system/projects?project_id=tools";
+    let (status, said) = call(&app, "POST", project, Some(json!({"spec": {}}))).await;
+    assert!(status < 300, "{said}");
+    let before = get(&app, &uri).await;
+    assert_eq!(before.1["usage"]["projects"], 1, "{before:?}");
+    let unlimited = |v: &Value| v.as_object().unwrap().values().all(|l| l == "unlimited");
+    assert!(unlimited(&before.1["in_force"]), "{before:?}");
+    assert!(before.1.get("over").is_none(), "{before:?}");
+    let refused = [
+        set(&app, &uri, json!({"projects": 1})).await,
+        call(&app, "DELETE", &uri, None).await,
+    ];
+    for (status, said) in refused {
+        assert_eq!(status, 400, "{said}");
+        assert_eq!(said["error"]["status"], "FAILED_PRECONDITION", "{said}");
+    }
+    assert_eq!(get(&app, &uri).await, before);
+    store.shutdown().await.unwrap();
+}
+
+/// A customer is refused what would pass a limit, and told which; and with a limit below what it holds
+/// nothing goes, but nothing more is made.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_customer_is_refused_what_passes_a_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, app) = acme(dir.path()).await;
+    assert_eq!(set(&app, ACME, json!({"networks": 1})).await.0, 200);
+    let made = network(&app, "one").await;
+    assert!(made.0 < 300, "{made:?}");
+
+    let (status, said) = network(&app, "two").await;
+    assert_eq!(status, 403, "{said}");
+    let error = &said["error"];
+    assert_eq!(error["status"], "RESOURCE_EXHAUSTED");
+    let message = error["message"].as_str().unwrap();
+    let begins = "orgs/acme would pass its limit of 1 networks (1 asked): nothing was made";
+    assert!(message.starts_with(begins), "{message}");
+    let details = error["details"].as_array().unwrap();
+    assert_eq!(details.len(), 1, "{details:?}");
+    assert_eq!(details[0]["reason"], "QUOTA_EXCEEDED");
+    let metadata = json!({"asked": "1", "layer": "organization", "limit": "1", "quota": "networks",
+        "resource": "orgs/acme"});
+    assert_eq!(details[0]["metadata"], metadata);
+    assert_eq!(get(&app, &format!("{WEB}/networks/two")).await.0, 404);
+
+    let (status, lowered) = set(&app, ACME, json!({"networks": 0})).await;
+    assert_eq!(status, 200, "{lowered}");
+    assert_eq!(lowered["over"], json!(["networks"]));
+    assert_eq!(get(&app, &format!("{WEB}/networks/one")).await.0, 200);
+    assert_eq!(network(&app, "two").await.0, 403);
+    assert_eq!(set(&app, ACME, json!({})).await.0, 200);
+    let made = network(&app, "two").await;
+    assert!(made.0 < 300, "{made:?}");
+    store.shutdown().await.unwrap();
+}
+
+/// The volume type `fast`.
+async fn fast(store: &Store) {
+    let fast = json!({
+        "metadata": {"name": "fast", "scope": {"kind": "platform"}, "uid": Uuid::now_v7()},
+        "spec": {"pools": []},
+    });
+    let key = Key::new("platform", ["volumetypes", "fast"]).unwrap();
+    let put = store.put(key, fast.to_string().into_bytes(), Precondition::None);
+    put.await.unwrap();
+}
+
+/// With as many volumes as it may have, a customer makes no instance whose boot disk is to be kept, and
+/// has none of an instance kept that was not to be; one that is not kept is let in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_boot_disk_to_be_kept_is_held_to_the_limit_of_volumes() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, app) = acme(dir.path()).await;
+    fast(&store).await;
+    assert_eq!(set(&app, ACME, json!({"volumes": 1})).await.0, 200);
+    let instance = async |name: &str, keep: bool| {
+        let uri = format!("{WEB}/instances?instance_id={name}");
+        let disk = json!({"volume_type": "fast", "size_gib": 1, "keep": keep});
+        let body = json!({"spec": {"vcpus": 1, "memory_mib": 512, "boot_disk": disk}});
+        call(&app, "POST", &uri, Some(body)).await
+    };
+    for (name, keep) in [("kept", true), ("plain", false)] {
+        let made = instance(name, keep).await;
+        assert!(made.0 < 300, "{made:?}");
+    }
+    let is_refused = |(status, said): (u16, Value)| {
+        assert_eq!(status, 403, "{said}");
+        let quota = &said["error"]["details"][0]["metadata"]["quota"];
+        assert_eq!(quota, "volumes", "{said}");
+    };
+    is_refused(instance("more", true).await);
+    assert_eq!(get(&app, &format!("{WEB}/instances/more")).await.0, 404);
+    let keep = async |name: &str, keep: bool| {
+        let uri = format!("{WEB}/instances/{name}");
+        let now = get(&app, &uri).await.1;
+        let mut spec = now["spec"].clone();
+        spec["boot_disk"]["keep"] = json!(keep);
+        let body = json!({"etag": now["metadata"]["etag"], "spec": spec});
+        call(&app, "PATCH", &uri, Some(body)).await
+    };
+    is_refused(keep("plain", true).await);
+    assert_eq!(get(&app, ACME).await.1["usage"]["volumes"], 1);
+    let given_up = keep("kept", false).await;
+    assert_eq!(given_up.0, 200, "{given_up:?}");
+    let now = keep("plain", true).await;
+    assert_eq!(now.0, 200, "{now:?}");
+    store.shutdown().await.unwrap();
+}
+
+/// A create sent again with its request id has its first answer, also when there is no room any more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_create_sent_again_is_not_checked_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, app) = acme(dir.path()).await;
+    fast(&store).await;
+    assert_eq!(set(&app, ACME, json!({"volumes": 1})).await.0, 200);
+    let volume = async |name: &str, id: Uuid| {
+        let uri = format!("{WEB}/volumes?volume_id={name}&request_id={id}");
+        let body = json!({"spec": {"volume_type": "fast", "size_gib": 1}});
+        call(&app, "POST", &uri, Some(body)).await
+    };
+    let id = Uuid::now_v7();
+    let made = volume("one", id).await;
+    assert!(made.0 < 300, "{made:?}");
+    assert!(made.1["metadata"]["uid"].is_string(), "{made:?}");
+    let (status, said) = volume("two", Uuid::now_v7()).await;
+    assert_eq!(status, 403, "{said}");
+    let again = volume("one", id).await;
+    assert_eq!(again.0, made.0, "{again:?}");
+    assert_eq!(again.1["metadata"]["uid"], made.1["metadata"]["uid"]);
+    store.shutdown().await.unwrap();
+}
+
+/// The same of an instance, whose repeat has another uid and so counts beside the first: at the limit of
+/// each number that it holds, with limits that cannot be read, and with both sent at the same time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_instance_sent_again_has_its_first_answer_at_every_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, app) = acme(dir.path()).await;
+    fast(&store).await;
+    let instance = async |name: &str, id: Uuid| {
+        let uri = format!("{WEB}/instances?instance_id={name}&request_id={id}");
+        let disk = json!({"volume_type": "fast", "size_gib": 1});
+        let body = json!({"spec": {"vcpus": 1, "memory_mib": 512, "boot_disk": disk}});
+        call(&app, "POST", &uri, Some(body)).await
+    };
+    let own = Key::new("quotas", ["orgs", "acme"]).unwrap();
+    for (n, (quota, each)) in (1..).zip([
+        ("instances", 1),
+        ("vcpus", 1),
+        ("memory_mib", 512),
+        ("storage_gib", 1),
+    ]) {
+        assert_eq!(set(&app, ACME, json!({quota: n * each})).await.0, 200);
+        let (name, id) = (format!("i{n}"), Uuid::now_v7());
+        let (one, two) = tokio::join!(instance(&name, id), instance(&name, id));
+        let more = instance("more", Uuid::now_v7()).await;
+        assert_eq!(more.0, 403, "{quota}: {more:?}");
+        let again = instance(&name, id).await;
+        let damage = store.put(own.clone(), b"{".to_vec(), Precondition::None);
+        damage.await.unwrap();
+        let unreadable = instance(&name, id).await;
+        assert_eq!(set(&app, ACME, json!({})).await.0, 200);
+        for answer in [&two, &again, &unreadable] {
+            assert!(answer.0 < 300, "{quota}: {answer:?}");
+            assert_eq!(answer.1["id"], one.1["id"], "{quota}: {answer:?}");
+        }
+        assert!(one.1["id"].is_string(), "{one:?}");
+    }
+    store.shutdown().await.unwrap();
+}
+
+/// A create of a name that is taken says so, also at the limit; a project's too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_name_that_is_taken_is_said_before_the_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, app) = acme(dir.path()).await;
+    fast(&store).await;
+    let source = json!({"checksum": {"sha256": "ab".repeat(32)}});
+    let vm = json!({"vcpus": 1, "memory_mib": 512});
+    let kinds = [
+        ("instances", "instance_id", vm),
+        (
+            "volumes",
+            "volume_id",
+            json!({"volume_type": "fast", "size_gib": 1}),
+        ),
+        (
+            "images",
+            "image_id",
+            json!({"source": source, "volume_type": "fast"}),
+        ),
+        (
+            "networks",
+            "network_id",
+            json!({"private": {"cidr": "10.0.0.0/24"}}),
+        ),
+    ];
+    let make = async |kind: &str, id: &str, spec: &Value, name: &str| {
+        let uri = format!("{WEB}/{kind}?{id}={name}");
+        let (status, said) = call(&app, "POST", &uri, Some(json!({"spec": spec}))).await;
+        (status, said["error"]["status"].clone())
+    };
+    for (kind, id, spec) in &kinds {
+        let made = make(kind, id, spec, "one").await;
+        assert!(made.0 < 300, "{kind}: {made:?}");
+    }
+    let full = json!({"instances": 1, "volumes": 1, "images": 1, "networks": 1, "projects": 1});
+    assert_eq!(set(&app, ACME, full).await.0, 200);
+    let taken = (409, json!("ALREADY_EXISTS"));
+    let refused = (403, json!("RESOURCE_EXHAUSTED"));
+    for (kind, id, spec) in &kinds {
+        assert_eq!(make(kind, id, spec, "one").await, taken, "{kind}");
+        assert_eq!(make(kind, id, spec, "two").await, refused, "{kind}");
+    }
+    for (name, want) in [("web", taken), ("shop", refused)] {
+        let uri = format!("/v1/orgs/acme/projects?project_id={name}");
+        let (status, said) = call(&app, "POST", &uri, Some(json!({"spec": {}}))).await;
+        let answer = (status, said["error"]["status"].clone());
+        assert_eq!(answer, want, "{said}");
+    }
+    store.shutdown().await.unwrap();
+}
+
+/// A project in a folder counts as any other, and a folder does not: the limit of projects refuses one more
+/// in a folder too, until one of them is gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_project_in_a_folder_counts_in_the_quota() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, app) = acme(dir.path()).await;
+    let make = async |uri: &str| call(&app, "POST", uri, Some(json!({"spec": {}}))).await;
+    let folder = make("/v1/orgs/acme/folders?folder_id=eng").await;
+    assert_eq!(folder.0, 200, "{folder:?}");
+    assert_eq!(set(&app, ACME, json!({"projects": 2})).await.0, 200);
+    let held = async || get(&app, ACME).await.1["usage"]["projects"].clone();
+    assert_eq!(held().await, 1);
+
+    let new = |name: &str| format!("/v1/orgs/acme/projects?project_id={name}&parent=eng");
+    let (status, made) = make(&new("api")).await;
+    assert_eq!(status, 200, "{made}");
+    assert_eq!(made["spec"]["parent"], "eng");
+    assert_eq!(held().await, 2);
+    let (status, said) = make(&new("shop")).await;
+    assert_eq!(status, 403, "{said}");
+    assert_eq!(said["error"]["details"][0]["reason"], "QUOTA_EXCEEDED");
+    assert_eq!(get(&app, "/v1/orgs/acme/projects/shop").await.0, 404);
+
+    let uid = made["metadata"]["uid"].as_str().unwrap();
+    let one = format!("/v1/orgs/acme/projects/api?uid={uid}");
+    let gone = call(&app, "DELETE", &one, None).await;
+    assert_eq!(gone.0, 200, "{gone:?}");
+    assert_eq!(held().await, 1);
+    let (status, made) = make(&new("shop")).await;
+    assert_eq!(status, 200, "{made}");
+    store.shutdown().await.unwrap();
+}
+
+/// Limits that cannot be read are shown as that, refuse what is checked against them, and are repaired by
+/// being set, or by the defaults.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn limits_that_cannot_be_read_are_shown_and_repaired() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, app) = acme(dir.path()).await;
+    let damage = async |key: &Key| {
+        let put = store.put(key.clone(), b"{".to_vec(), Precondition::None);
+        put.await.unwrap();
+    };
+    let own = Key::new("quotas", ["orgs", "acme"]).unwrap();
+    let defaults = Key::new("platform", ["settings", "quotas"]).unwrap();
+    let refused = async || {
+        let (status, said) = network(&app, "one").await;
+        assert_eq!(status, 503, "{said}");
+        let reason = &said["error"]["details"][0]["reason"];
+        assert_eq!(reason, "QUOTA_UNREADABLE", "{said}");
+    };
+
+    damage(&own).await;
+    let (status, shown) = get(&app, ACME).await;
+    assert_eq!(status, 200, "{shown}");
+    assert_eq!(shown["unreadable"], true);
+    assert_eq!(
+        (&shown["limits"], &shown["in_force"]),
+        (&json!({}), &json!({}))
+    );
+    assert_eq!(get(&app, QUOTAS).await.1["items"], json!([shown]));
+    refused().await;
+    let (status, set_again) = set(&app, ACME, json!({"vcpus": 1})).await;
+    assert_eq!(status, 200, "{set_again}");
+    assert!(set_again.get("unreadable").is_none(), "{set_again}");
+    damage(&own).await;
+    let (status, reset) = call(&app, "DELETE", ACME, None).await;
+    assert_eq!((status, &reset["in_force"]), (200, &shipped()), "{reset}");
+
+    // The defaults, for all that has no limit of its own.
+    damage(&defaults).await;
+    let (status, shown) = get(&app, DEFAULTS).await;
+    assert_eq!(
+        (status, &shown["unreadable"]),
+        (200, &json!(true)),
+        "{shown}"
+    );
+    assert_eq!(shown["in_force"], json!({}));
+    refused().await;
+    assert_eq!(set(&app, ACME, json!({"networks": 1})).await.0, 200);
+    let acme = get(&app, ACME).await.1;
+    assert_eq!(acme["in_force"], json!({"networks": 1}));
+    assert!(acme.get("unreadable").is_none(), "{acme}");
+    let made = network(&app, "one").await;
+    assert!(made.0 < 300, "{made:?}");
+    let (status, said) = set(&app, DEFAULTS, json!({})).await;
+    assert_eq!((status, &said["in_force"]), (200, &shipped()), "{said}");
+    store.shutdown().await.unwrap();
+}
+
+/// With a deleted organization go its limits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deleted_organization_leaves_no_limits() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, app) = acme(dir.path()).await;
+    assert_eq!(set(&app, ACME, json!({"networks": 1})).await.0, 200);
+    let own = Key::new("quotas", ["orgs", "acme"]).unwrap();
+    assert!(store.get(&own).await.unwrap().is_some());
+    let web = get(&app, WEB).await.1["metadata"]["uid"].clone();
+    let web = format!("{WEB}?uid={}", web.as_str().unwrap());
+    for uri in [web.as_str(), "/v1/platform/organizations/acme"] {
+        let (status, said) = call(&app, "DELETE", uri, None).await;
+        assert!(status < 300, "{uri}: {said}");
+    }
+    assert_eq!(store.get(&own).await.unwrap(), None);
+    assert_eq!(get(&app, ACME).await.0, 404);
     store.shutdown().await.unwrap();
 }

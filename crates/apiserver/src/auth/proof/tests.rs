@@ -215,6 +215,7 @@ const KNOWN: &[&str] = &[
     // Writes nothing: what an organization holds, summed in the controller program's memory.
     "platform/quotas.rs counted: quota_use",
     "platform/quotas.rs get_quota: quota_use",
+    "platform/quotas.rs change: quota_use",
     // Named operations of the controller program that write only while the proof they are given
     // holds (`Authorized::operate`; the proof is made nowhere else, below).
     "platform/renewal_tokens.rs create_renewal_token: renewal_token",
@@ -396,7 +397,7 @@ fn every_create_and_resize_is_checked() {
         "platform/nodes.rs update_node: update_object",
         "tenancy.rs update: update_object",
     ];
-    const DIRECT: [&str; 82] = [
+    const DIRECT: [&str; 83] = [
         // What the ways above write with.
         "auth/proof.rs transact: .transact",
         "auth/proof.rs write_one: .transact",
@@ -479,6 +480,8 @@ fn every_create_and_resize_is_checked() {
         "platform/freezes.rs change: write_at",
         "platform/freezes.rs create: write_at",
         "platform/freezes.rs lift: write_at",
+        // The limits of the quotas, which the operator sets: records of their own, as the freezes.
+        "platform/quotas.rs made: .transact",
         // The platform's own.
         "crud.rs create_on_node_from: .transact",
         "platform/join_tokens.rs create_bound: .transact",

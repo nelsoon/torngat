@@ -87,7 +87,8 @@ const LIFTED: &str = "ended";
 /// ([`in_folder`]), each with what is there before the object's path. Of a project the role bindings on it
 /// and its tags; of a folder the role bindings on it; of an organization
 /// everything: its identity providers, the role bindings on it and in it, the names of its deleted
-/// providers, and its emergency account with the code. It keeps no object from being deleted, and goes
+/// providers, and its emergency account with the code; and, of a keyspace of their own, the limits of its
+/// quota. It keeps no object from being deleted, and goes
 /// after it, before the rows of [`LEFT`]. Written out for the scan of what the serving program touches
 /// (`crates/torngatd/tests/store_sides.rs`).
 fn access_of(of: &Node) -> Result<Vec<(Prefix, &'static str)>, ApiError> {
@@ -108,7 +109,10 @@ fn access_of(of: &Node) -> Result<Vec<(Prefix, &'static str)>, ApiError> {
     let kept = Prefix::new("iam", ["orgs", org]).map(|p| (p, ""));
     let gone = Prefix::new("iam", ["gone", "orgs", org]).map(|p| (p, "gone"));
     let code = Prefix::new("iam", ["emergency", "orgs", org]).map(|p| (p, "emergency"));
-    let all = [kept, gone, code].into_iter().collect::<Result<_, _>>();
+    let limits = Prefix::new("quotas", ["orgs", org]).map(|p| (p, "quota"));
+    let all = [kept, gone, code, limits]
+        .into_iter()
+        .collect::<Result<_, _>>();
     let mut all: Vec<_> = all.map_err(|e| ApiError::Internal(e.to_string()))?;
     all.push(entries);
     Ok(all)
@@ -664,7 +668,7 @@ fn owner_of(key: &Key, family: &str) -> Result<Node, ApiError> {
         ["orgs", org, "projects", project, _, ..] => project_scope(org, project),
         ["orgs", org, _, ..] => organization(org),
         // One record for each, at the organization's own path.
-        ["orgs", org] if family == "emergency" => organization(org),
+        ["orgs", org] if ["emergency", "quota"].contains(&family) => organization(org),
         _ => Err(ApiError::Internal(
             "a key of no organization in a deleted object's rows".into(),
         )),
@@ -718,7 +722,7 @@ mod tests {
     /// Every keyspace that the serving program writes, but the platform's, says what a project's
     /// delete does with it: what is there keeps the project from being deleted, or goes with it
     /// (`ops`: [`LEFT`], and the role bindings in `iam/orgs`: [`access_of`]), or is the project
-    /// itself (`tenancy`), or is of organizations alone (`iam/gone/orgs`). In `holds`, a freeze keeps
+    /// itself (`tenancy`), or is of organizations alone (`iam/gone/orgs`, `quotas/orgs`). In `holds`, a freeze keeps
     /// a project from being deleted, and those lifted go with the organization ([`lifted_of`]). A
     /// new one fails here.
     #[test]
@@ -739,6 +743,7 @@ mod tests {
             "iam/gone/orgs",
             "iam/orgs",
             "ops",
+            "quotas/orgs",
             "tenancy",
         ];
         let known = PROJECT_KEYSPACES.into_iter().chain(others).chain(platform);

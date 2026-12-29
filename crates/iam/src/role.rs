@@ -339,6 +339,7 @@ fn predefined_roles() -> [Role; 7] {
         P::PlatformFreezesCreate,
         P::PlatformFreezesUpdate,
         P::PlatformFreezesLift,
+        P::PlatformQuotasUpdate,
         // Not the viewer's (owner's decision Q652 a): it names every project's objects.
         P::PlatformPlacementList,
         P::PlatformNodesUpdate,
@@ -369,6 +370,8 @@ fn predefined_roles() -> [Role; 7] {
         P::PlatformNodeWritesSettingsUpdate,
         P::PlatformImageSettingsGet,
         P::PlatformImageSettingsUpdate,
+        P::PlatformQuotaSettingsGet,
+        P::PlatformQuotaSettingsUpdate,
         P::PlatformStoragePoolsCreate,
         P::PlatformStoragePoolsUpdate,
         P::PlatformStoragePoolsDelete,

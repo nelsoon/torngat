@@ -139,6 +139,7 @@ platform.freezes.update: platform.admin
 platform.freezes.lift: platform.admin
 platform.quotas.list: platform.viewer, platform.admin
 platform.quotas.get: platform.viewer, platform.admin
+platform.quotas.update: platform.admin
 platform.operations.get: platform.viewer, platform.admin
 platform.nodes.list: platform.viewer, platform.admin
 platform.nodes.get: platform.viewer, platform.admin
@@ -178,6 +179,8 @@ platform.nodeWritesSettings.get: platform.admin
 platform.nodeWritesSettings.update: platform.admin
 platform.imageSettings.get: platform.admin
 platform.imageSettings.update: platform.admin
+platform.quotaSettings.get: platform.admin
+platform.quotaSettings.update: platform.admin
 platform.storagePools.list: platform.viewer, platform.admin
 platform.storagePools.create: platform.admin
 platform.storagePools.get: platform.viewer, platform.admin

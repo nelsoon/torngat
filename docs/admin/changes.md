@@ -398,12 +398,16 @@ What else changes:
 - The account can have up to four passkeys. It adds one itself on those pages; `torngat org remove-emergency-passkey` takes one away.
 - **Before the first code, be sure of the name in `SIGN_IN`** ([Browsers](install.md#browsers)): the passkeys are bound to it for ever.
 
-## You can see what each organization holds
+## Each organization has a quota
 
-- `torngat quota list` and `torngat quota usage ORG`, `GET /v1/platform/quotas` and `/v1/platform/quotas/{org}`: instances, vCPUs,
-  memory, volumes, storage, images, networks and projects. See
-  [what an organization holds](organizations.md#what-an-organization-holds). No limit can be set yet.
-- Two new permissions, `platform.quotas.list` and `platform.quotas.get`, which `platform.viewer` and `platform.admin` have.
+- **From this version, an organization can only have so much**: 20 instances, 40 vCPUs, 100 GiB of memory, 40 volumes, 2 TiB of
+  storage, 20 images, 20 networks and 10 projects, until you say otherwise. An organization that has more already
+  keeps it, but makes nothing more of it.
+- `torngat quota list` shows what each one holds and may, `torngat quota set ORG` changes its limits, and `torngat quota defaults set`
+  those of all that have none of their own. See [quotas](organizations.md#quotas).
+- What passes a limit is refused with `403`, reason `QUOTA_EXCEEDED`.
+- New permissions: `platform.quotas.list` and `platform.quotas.get`, which `platform.viewer` and `platform.admin` have, and
+  `platform.quotas.update`, `platform.quotaSettings.get` and `platform.quotaSettings.update`, which `platform.admin` has.
 
 ## The web interface has its first pages
 

@@ -32,14 +32,18 @@ first wait for its turn, up to 6 seconds, in rare cases twice: try again a littl
 change or delete answered `503` without it (or not answered at all) may still have been made: read the object first,
 then repeat only what is missing (a create repeated after it was made answers `409 ALREADY_EXISTS`, a delete `404
 NOT_FOUND`; a change sent with the old `etag` is refused if the first one was made). So a `409` or `404` right after
-you sent a create or delete again may mean that the first one was done. One `503` without the header is an exception: with
+you sent a create or delete again may mean that the first one was done. A `503` without the header can be an exception: with
 the reason `LIMITS_UNREADABLE` in `error.details` nothing was made or changed, and sending it again does not help. An `admin` of
-the organization [sets its limits again](projects.md#limits-of-the-organization).
+the organization [sets its limits again](projects.md#limits-of-the-organization). So it is with `QUOTA_UNREADABLE`, but
+the platform's operator sets those.
 
 `400 CONSTRAINT_VIOLATED` means that the request goes over a [limit of the
 organization](projects.md#limits-of-the-organization). Nothing was done: ask for less, or ask an `admin` of the organization
 to change the limit. `400 CONSTRAINT_FAILED` means that a [limit with a formula](projects.md#limits-with-a-formula) could not be
 checked for this request. Nothing was done, and sending it again does not help: an `admin` of the organization corrects that limit.
+
+`403 RESOURCE_EXHAUSTED` means that the request goes over the [quota of the organization](projects.md#quota). Nothing was done:
+delete something, or ask the platform's operator for more.
 
 `429 RESOURCE_EXHAUSTED` with a `Retry-After` header means that too many requests are being served at once, yours or
 everyone's. Nothing was done: send the same request again after that many seconds, and fewer at a time if it comes back.

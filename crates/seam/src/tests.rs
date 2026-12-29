@@ -24,6 +24,7 @@ mod customers_write;
 pub(crate) mod members;
 mod organization_state;
 pub(crate) mod project_end;
+mod quotas;
 mod scheduler_state;
 mod scheduling;
 

@@ -7,8 +7,8 @@ use torngat_proto::seam::{self, v1};
 use torngat_store::key::MAX_KEY_LEN;
 use torngat_store::{
     Condition, Event, FailedCondition, Key, MAX_CONDITIONS, MAX_OPERATIONS, MAX_TRANSACTION_BYTES,
-    MAX_VALUE_LEN, Operation, Precondition, Prefix, ReadSet, SetBound, SetRead, StoreError,
-    TRANSACTION_VERSION, Transaction, Unconfirmed, Versioned,
+    MAX_VALUE_LEN, Operation, Precondition, Prefix, QuotaOver, ReadSet, SetBound, SetRead,
+    StoreError, TRANSACTION_VERSION, Transaction, Unconfirmed, Versioned,
 };
 
 use super::{Wire, WireError, prefixes};
@@ -60,6 +60,15 @@ fn store_errors() -> Vec<StoreError> {
         StoreError::SetTooLarge(SetBound::Rows),
         StoreError::SetTooLarge(SetBound::Bytes),
         StoreError::UidNotIssued,
+        StoreError::QuotaExceeded(vec![QuotaOver {
+            name: "vcpus".into(),
+            layer: "organization".into(),
+            of: "orgs/acme".into(),
+            limit: 40,
+            asked: 8,
+        }]),
+        StoreError::QuotaUnreadable,
+        StoreError::QuotaBusy,
     ];
     for e in &all {
         match e {
@@ -76,7 +85,10 @@ fn store_errors() -> Vec<StoreError> {
             | StoreError::Io(_)
             | StoreError::Refused(_)
             | StoreError::SetTooLarge(_)
-            | StoreError::UidNotIssued => {}
+            | StoreError::UidNotIssued
+            | StoreError::QuotaExceeded(_)
+            | StoreError::QuotaUnreadable
+            | StoreError::QuotaBusy => {}
         }
     }
     all

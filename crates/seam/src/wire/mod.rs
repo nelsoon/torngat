@@ -27,7 +27,7 @@ use torngat_members::{Form, MemberError, cleared::How, removal::NotAStep};
 use torngat_proto::seam::{MAX_PREFIXES, v1};
 use torngat_store::{
     Condition, Event, FailedCondition, Key, KeyError, LeadToken, Operation, Precondition, Prefix,
-    ReadSet, SetBound, SetRead, StoreError, Transaction, Unconfirmed, Versioned,
+    QuotaOver, ReadSet, SetBound, SetRead, StoreError, Transaction, Unconfirmed, Versioned,
 };
 
 use crate::{Fence, OpError, Run};
@@ -322,6 +322,28 @@ impl Wire for FailedCondition {
     }
 }
 
+impl Wire for QuotaOver {
+    type Message = v1::QuotaOver;
+    fn to_wire(self) -> v1::QuotaOver {
+        v1::QuotaOver {
+            name: self.name,
+            layer: self.layer,
+            of: self.of,
+            limit: self.limit,
+            asked: self.asked,
+        }
+    }
+    fn from_wire(m: v1::QuotaOver) -> Result<Self, WireError> {
+        Ok(QuotaOver {
+            name: m.name,
+            layer: m.layer,
+            of: m.of,
+            limit: m.limit,
+            asked: m.asked,
+        })
+    }
+}
+
 impl Wire for StoreError {
     type Message = v1::StoreFailure;
     fn to_wire(self) -> v1::StoreFailure {
@@ -346,6 +368,11 @@ impl Wire for StoreError {
             StoreError::Refused(m) => Kind::Refused(m),
             StoreError::SetTooLarge(b) => Kind::SetTooLarge(b.to_wire()),
             StoreError::UidNotIssued => Kind::UidNotIssued(unit),
+            StoreError::QuotaExceeded(over) => Kind::QuotaExceeded(v1::QuotaExceeded {
+                over: over.into_iter().map(Wire::to_wire).collect(),
+            }),
+            StoreError::QuotaUnreadable => Kind::QuotaUnreadable(unit),
+            StoreError::QuotaBusy => Kind::QuotaBusy(unit),
         };
         v1::StoreFailure { kind: Some(kind) }
     }
@@ -373,6 +400,12 @@ impl Wire for StoreError {
             Kind::Refused(m) => StoreError::Refused(m),
             Kind::SetTooLarge(b) => StoreError::SetTooLarge(SetBound::from_wire(b)?),
             Kind::UidNotIssued(_) => StoreError::UidNotIssued,
+            Kind::QuotaExceeded(q) => {
+                let over = q.over.into_iter().map(Wire::from_wire);
+                StoreError::QuotaExceeded(over.collect::<Result<_, _>>()?)
+            }
+            Kind::QuotaUnreadable(_) => StoreError::QuotaUnreadable,
+            Kind::QuotaBusy(_) => StoreError::QuotaBusy,
         })
     }
 }

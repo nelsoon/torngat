@@ -134,6 +134,27 @@ pub async fn write_admin_key(store: &Store) {
     .await;
 }
 
+/// Lifts every limit of the quotas, for a test that makes more than an organization may from the start.
+pub async fn lift_quotas(store: &Store) {
+    use torngat_api::quota::{QuotaLimit, QuotaLimits};
+    use torngat_seam::quotas::{Limits, VERSION, defaults_key};
+
+    let limits = Limits {
+        v: VERSION,
+        of: None,
+        limits: QuotaLimits::new(|_| Some(QuotaLimit::UNLIMITED)),
+        by: "test".into(),
+        time: time::OffsetDateTime::now_utc(),
+    };
+    let value = serde_json::to_vec(&limits).unwrap();
+    let put = store.put(
+        defaults_key().unwrap(),
+        value,
+        torngat_store::Precondition::None,
+    );
+    put.await.unwrap();
+}
+
 /// Makes the project `project` in the organization `org`, and `org` too where there is none, by the
 /// API's own creates: nothing is made in a project that does not exist. One that is there stays as
 /// it is; any other refusal fails the test.

@@ -68,6 +68,7 @@ mod organization_state;
 mod platform_images;
 pub mod project_key;
 pub mod provider_secret;
+pub mod quotas;
 pub mod record;
 pub mod relay;
 mod remove_instance;
@@ -95,13 +96,14 @@ use torngat_members::leader::{Read, ReadIndexError, ReadIndexed};
 use torngat_members::level::Stored as LevelStored;
 use torngat_pki::ServerRole;
 use torngat_store::{
-    Condition, GroupView, Key, KeyError, Kv, LeadToken, Leadership, Listed, NodeId, Operation,
-    Precondition, Prefix, ReadSet, Rows, SetRead, Store, StoreError, Transaction, TypeConfig,
-    Unconfirmed, Versioned,
+    Condition, FailedCondition, GroupView, Key, KeyError, Kv, LeadToken, Leadership, Listed,
+    NodeId, Operation, Precondition, Prefix, ReadSet, Rows, SetRead, Store, StoreError,
+    Transaction, TypeConfig, Unconfirmed, Versioned,
 };
 use uuid::Uuid;
 
 use crate::customers_write::Written;
+use crate::ledger::Adds;
 
 pub use fence::{Fence, REMEMBERED_RUNS, Run};
 pub use issued::NewUid;
@@ -201,6 +203,20 @@ impl Caller {
         match self {
             Caller::Serving | Caller::Scheduling | Caller::Tenant => &NOTHING,
             Caller::Platform => &PLATFORM_DELETES_ONLY,
+        }
+    }
+
+    /// Whether what it writes is what customers ask, so that it is checked against their quotas. What the
+    /// platform does by itself is not: it must go on over a limit too.
+    pub(crate) fn writes_for_customers(self) -> bool {
+        match self {
+            Caller::Tenant => true,
+            // Volumes of instances and images that were let in, and what becomes of them.
+            Caller::Scheduling => false,
+            // The nodes' reports, and the operators' API until it has a program.
+            Caller::Serving => false,
+            // Of the organizations it writes in the platform's own alone, which has no limit.
+            Caller::Platform => false,
         }
     }
 
@@ -326,6 +342,7 @@ pub const SERVING_READS: List = List {
         "platform/storagepools",
         "platform/synchistory",
         "platform/volumetypes",
+        "quotas/orgs",
         "tenancy",
     ],
     but: &["platform/settings/admintoken", "platform/settings/tpmroots"],
@@ -363,6 +380,7 @@ pub const SERVING_WRITES: List = List {
         "platform/storagepools",
         "platform/synchistory",
         "platform/volumetypes",
+        "quotas/orgs",
         "tenancy",
     ],
     but: &[
@@ -517,6 +535,7 @@ pub const PLATFORM_READS: List = List {
         "platform/settings",
         "platform/storagepools",
         "platform/volumetypes",
+        "quotas/orgs",
         "storage",
         "tenancy",
     ],
@@ -560,6 +579,7 @@ pub const PLATFORM_WRITES: List = List {
         "platform/settings",
         "platform/storagepools",
         "platform/volumetypes",
+        "quotas/orgs",
         "storage/orgs/system",
         "tenancy/organizations",
         "tenancy/orgs/system",
@@ -1382,8 +1402,12 @@ impl Seam {
             Form::Here(h) => {
                 self.may_write(&key)?;
                 let written = Written::alone(&key, Some(&value), &precondition);
+                let adds = self.adds(h, &written).await?;
                 let spent = self.may_write_records(h, written).await?;
-                let answer = h.store.put(key, value, precondition).await;
+                let answer = match adds {
+                    None => h.store.put(key, value, precondition).await,
+                    Some(adds) => put_in_a_place(h, adds, key, value, precondition).await,
+                };
                 h.issued.settle(spent, &answer);
                 answer
             }
@@ -1416,13 +1440,26 @@ impl Seam {
             Form::Here(h) => {
                 self.may_transact(&txn)?;
                 self.may_put_again(&h.store, &txn).await?;
-                let spent = self.may_write_records(h, Written::all_of(&txn)).await?;
-                let answer = h.store.transact(txn).await;
+                let written = Written::all_of(&txn);
+                let adds = self.adds(h, &written).await?;
+                let spent = self.may_write_records(h, written).await?;
+                let answer = match adds {
+                    None => h.store.transact(txn).await,
+                    Some(adds) => send_in_a_place(h, adds, txn).await,
+                };
                 h.issued.settle(spent, &answer);
                 answer
             }
             Form::There(c) => c.transact(txn).await,
         }
+    }
+
+    /// What `writes` add to what a customer holds, if this caller's writes are checked against quotas.
+    async fn adds(&self, h: &Here, writes: &[Written<'_>]) -> Result<Option<Adds>, StoreError> {
+        if !self.caller.writes_for_customers() {
+            return Ok(None);
+        }
+        customers_write::adds(&h.store, writes).await
     }
 
     /// The fence of a handle of the first form: its scheduling handle's ([`Seam::scheduling`]), or
@@ -1964,6 +2001,61 @@ impl Seam {
         };
         certificates.server_certificate(role, csr_der).await
     }
+}
+
+/// Sends `txn`, which adds `adds` to what a customer holds, once the quota lets it. One that the quota
+/// refuses is answered as the store would when a condition of it does not hold: a create sent again is
+/// told that it was made, and one of a name that is taken that it is.
+async fn send_in_a_place(h: &Here, adds: Adds, txn: Transaction) -> Result<u64, StoreError> {
+    let refused = match h.ledger.admit(&h.store, adds).await {
+        Ok(place) => return place.send(&h.store, txn).await,
+        Err(e) => e,
+    };
+    if let StoreError::QuotaExceeded(_) | StoreError::QuotaUnreadable | StoreError::QuotaBusy =
+        refused
+    {
+        // After it this replica's copy holds all that landed before.
+        h.store.confirm_leader().await?;
+        let mut failed = Vec::new();
+        for (position, condition) in txn.conditions.iter().enumerate() {
+            let now = from_its_copy(&h.store, condition.key()).await?;
+            let current = now.into_stale_value().map(|v| v.revision);
+            if !condition.holds(current) {
+                failed.push(FailedCondition { position, current });
+            }
+        }
+        if !failed.is_empty() {
+            return Err(StoreError::ConditionFailed { failed });
+        }
+    }
+    Err(refused)
+}
+
+/// [`send_in_a_place`] of one put, answered as [`Store::put`] does.
+async fn put_in_a_place(
+    h: &Here,
+    adds: Adds,
+    key: Key,
+    value: Vec<u8>,
+    precondition: Precondition,
+) -> Result<u64, StoreError> {
+    let condition = match precondition {
+        Precondition::None => None,
+        Precondition::Absent => Some(Condition::Absent { key: key.clone() }),
+        Precondition::Revision(revision) => Some(Condition::Revision {
+            key: key.clone(),
+            revision,
+        }),
+    };
+    let conditions = condition.into_iter().collect();
+    let txn = Transaction::new(conditions, vec![Operation::Put { key, value }]);
+    let answer = send_in_a_place(h, adds, txn).await;
+    answer.map_err(|e| match e {
+        StoreError::ConditionFailed { failed } => StoreError::PreconditionFailed {
+            current: failed.first().and_then(|f| f.current),
+        },
+        e => e,
+    })
 }
 
 /// [`Store::local_get`] off the async threads: a blocking point read of this replica's database.

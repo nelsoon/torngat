@@ -328,7 +328,8 @@ account](#its-emergency-account)'s session is always 1 hour.
 An organization can have [limits](../user/projects.md#limits-of-the-organization) on what is made in it. They are the
 customer's: an `admin` of the organization sets them. You cannot, with an administrator's key.
 
-- They are no quota: each is about one instance, volume, image or network, and none counts what there is in all.
+- They are no quota: each is about one instance, volume, image or network, and none counts what there is in all: that is a
+  [quota](#quotas).
 - What the platform makes by itself is not held back: a boot disk of an instance that was accepted, the volumes of an image.
 - `503` "the limits of orgs/ORG cannot be read" for the creates in one organization: the stored limits are damaged, and it stays
   so until they are set again. `torngat org constraints show ORG` says `"unreadable": true`. The customer
@@ -338,25 +339,61 @@ customer's: an `admin` of the organization sets them. You cannot, with an admini
   or put back, the other version may read them: decide that first. Else
   `torngat custom-limit delete-all ORG` deletes them all, by an `admin` or the emergency account, who then makes them again.
 
-## What an organization holds
+<a id="what-an-organization-holds"></a>
+
+## Quotas
+
+A quota is the most that an organization may have in all its projects together. Every organization has one from the start:
+
+| Limit | At first | What counts |
+|---|---|---|
+| `instances` | 20 | every instance, running or not |
+| `vcpus` | 40 | of the instances that run or are to run |
+| `memory_mib` | 102400 | memory of the same instances |
+| `volumes` | 40 | volumes, and boot disks that are kept when their instance is deleted (`keep`) |
+| `storage_gib` | 2048 | every volume and boot disk, and the volumes of images |
+| `images` | 20 | |
+| `networks` | 20 | |
+| `projects` | 10 | |
 
 ```sh
 torngat quota list
-torngat quota usage acme [--recount]
+torngat quota get acme [--recount]
+torngat quota set acme --vcpus 200 --memory-mib 409600
+torngat quota set acme --storage-gib unlimited --images default
+torngat quota reset acme
+torngat quota defaults get
+torngat quota defaults set --instances 50
 ```
 
-- The first shows every organization, `system` too, and the second one: how many instances, volumes, images, networks and
-  projects it has, and the vCPUs, the memory and the storage that these take. In the API: `GET /v1/platform/quotas` and
-  `GET /v1/platform/quotas/acme`. `platform.viewer` and `platform.admin` may read it.
-- **It only counts.** You cannot set a limit on it yet, and nothing is refused.
+- `list` shows every organization, each number as `used/limit`, and `get` one. `set` changes the limits that you name and keeps
+  the others: a number, `unlimited`, or `default`. `reset` gives the organization the defaults for all of them.
+- `defaults set` changes them for every organization that has no limit of its own for that number, at once, also those that
+  are there already.
+- `platform.viewer` and `platform.admin` may read quotas; only `platform.admin` may set them, and read the defaults by
+  themselves. In the API: `GET`, `PUT` and `DELETE /v1/platform/quotas/acme`, `GET` and `PUT /v1/platform/settings/quotas`. A `PUT`
+  replaces all the limits; send the `etag` that you read. `409` means that they changed since.
+- **A limit below what is there deletes and stops nothing.** Nothing more of it can be made, and a stopped instance may not
+  start again. `torngat quota list` says how many organizations hold more than they may, and `over` in the API which numbers.
+- What passes a limit is refused with `403`, reason `QUOTA_EXCEEDED`. The answer names each limit, so the customer can tell you
+  which one to raise.
+- The organization `system` has no limit, and what the platform makes by itself is never refused: an instance that moves or
+  restarts, the volumes of an image. So an image can take the storage over its limit.
+- `503`, reason `QUOTA_UNREADABLE`: limits that are stored cannot be read, and nothing that adds is made until you set them
+  again. `torngat quota list` begins with a warning that says which: those of an organization (`torngat quota set` or
+  `reset`), or the defaults (`torngat quota defaults set`), which every organization that follows them waits for.
+
+How it counts:
+
 - Everything counts from when it is accepted until it is deleted for good.
 - A stopped instance takes no vCPU and no memory once its node has the memory back, or when it is on no node. Its disks still take
   their storage. A start takes them again from when it is asked; if it fails, they are free again.
-- A boot disk is in the storage, not among the volumes, unless it was kept after its instance. The volumes of an image are in the
-  storage too.
+- A boot disk is in the storage. One with `keep` is also among the volumes, already while its instance is there, so that deleting
+  the instance adds nothing. The volumes of an image are in the storage alone.
 - `unreadable` is how many records the server cannot read. Each counts as one, but its size is not known, so the organization may
-  hold more than is shown. The controller's log has a line for each, "a record cannot be read", with its key.
-- `-` in the list, or no `usage` in the API, means that the number is not known now; `torngat quota usage` can answer `503` then.
+  hold more than is shown, and more than its limit. The controller's log has a line for each, "a record cannot be read", with
+  its key.
+- `-` in the list, or no `usage` in the API, means that the number is not known now. With `--recount`, `torngat quota get` answers `503` then.
   A large organization takes a moment the first time after a controller started: ask again. If it stays, look in the
   controller's log for "could not be read for its quota".
 - `--recount` reads all of the organization's records again; the others who ask are answered meanwhile. You should never need it:
