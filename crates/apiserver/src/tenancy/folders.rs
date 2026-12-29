@@ -2,7 +2,8 @@
 //!
 //! Where a folder is, is in the organization's tree ([`FolderTree`]), which decides; the `parent` in the
 //! folder's own record is for people. A create and a delete write both, with the folder's state key, in
-//! one transaction on the tree as it was read. A change of a folder's texts writes its record alone.
+//! one transaction on the tree as it was read, as does a move ([`super::moves`]). A change of a folder's
+//! texts writes its record alone.
 //!
 //! A folder is made in the one that the query names (`?parent=`), on which the gate asked the permission
 //! ([`crate::routes::Route::takes_a_parent`]): the write rests on that folder's state, so nothing is made
@@ -41,7 +42,7 @@ use crate::tag_bindings::as_read;
 use crate::{ApiError, AppState};
 
 /// The tree of an organization as it was read.
-struct Tree {
+pub(super) struct Tree {
     folders: FolderTree,
     key: Key,
     /// Of its record; `None`: there is none.
@@ -90,6 +91,58 @@ impl Tree {
             Some(value) => Operation::Put { key, value },
             None => Operation::Delete { key },
         })
+    }
+
+    /// The folder that `within` is in; `None`: the organization.
+    pub(super) async fn parent_of(
+        st: &AppState,
+        org: &Name,
+        within: &Resolved,
+    ) -> Result<Option<Name>, ApiError> {
+        let tree = Self::read(st, org).await?;
+        tree.has(st, within).await?;
+        let Node::Folder { folder, .. } = &within.of else {
+            return Ok(None);
+        };
+        let chain = tree.folders.down_to(folder).unwrap_or_default();
+        Ok(chain.iter().rev().nth(1).map(|(above, _)| (*above).clone()))
+    }
+
+    /// The write that puts the folder `within` in `to`, and the condition that the tree is as it was read
+    /// for that.
+    pub(super) async fn moved(
+        st: &AppState,
+        org: &Name,
+        within: &Resolved,
+        to: &Resolved,
+    ) -> Result<(Condition, Operation), ApiError> {
+        let mut tree = Self::read(st, org).await?;
+        tree.has(st, within).await?;
+        tree.has(st, to).await?;
+        let Node::Folder { folder, .. } = &within.of else {
+            return Err(ApiError::Internal(format!(
+                "{}: it is no folder",
+                within.of
+            )));
+        };
+        let parent = match &to.of {
+            Node::Folder { folder, .. } => Some(folder.clone()),
+            _ => None,
+        };
+        let refused = |why: String| Err(ApiError::FailedPrecondition(why));
+        match tree.folders.move_to(folder, parent) {
+            Ok(()) => Ok((tree.is_as_read(), tree.write()?)),
+            Err(BadTree::Loop) => refused(format!(
+                "{} cannot be moved into itself or into a folder that is in it",
+                path(&within.of)
+            )),
+            Err(BadTree::TooDeep) => refused(format!(
+                "{} has folders in it that would be more than {MAX_FOLDER_DEPTH} deep there, the most \
+                 there can be: move it higher up",
+                path(&within.of)
+            )),
+            Err(e) => Err(ApiError::Internal(e.to_string())),
+        }
     }
 
     /// That `within`, if it is a folder, is in it.
@@ -305,7 +358,7 @@ async fn create_folder_in(
     Err(keeps_changing(&org))
 }
 
-fn keeps_changing(org: &Name) -> ApiError {
+pub(super) fn keeps_changing(org: &Name) -> ApiError {
     ApiError::Aborted(format!(
         "the folders of orgs/{org} kept changing: send it again"
     ))
@@ -321,7 +374,7 @@ pub async fn get_folder(
 }
 
 /// A folder as a `GET` answers it, with the folders above it ([`above`]).
-async fn as_read_alone(st: &AppState, mut f: Folder) -> Result<FolderView, ApiError> {
+pub(super) async fn as_read_alone(st: &AppState, mut f: Folder) -> Result<FolderView, ApiError> {
     let (meta, parent) = (&f.metadata, f.spec.parent.as_ref());
     f.status.ancestors = above(st, &meta.scope, parent, Some((&meta.name, meta.uid))).await?;
     Ok(f.into())
@@ -387,7 +440,7 @@ pub async fn update_folder(
     in_own_task(async move {
         let within = authorized.within()?;
         let view = async |f: Folder| as_read_alone(&st, f).await;
-        update(&st, &by, within, upd, view, check).await
+        update(&st, &by, within, upd, view, check, |_| Ok(None)).await
     })
     .await
     .map(Into::into)

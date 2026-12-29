@@ -18,7 +18,7 @@ use torngat_store::{Leadership, NodeId, Unconfirmed};
 
 use super::super::accounts::{ALL, acme_s, is_disabled};
 use super::super::conditions::{Says, cond};
-use super::super::grants::WEB;
+use super::super::grants::{WEB, give};
 use super::session::key_of;
 use super::*;
 use crate::console::{
@@ -808,6 +808,39 @@ async fn an_open_console_ends_with_its_key() {
     a.key_replaced().await;
     assert_eq!(open.end().await, (1008, SIGNED_OUT.to_owned()));
     a.s.end().await;
+}
+
+/// So does the console of who had the project from a role on its folder, when the project is moved out of it,
+/// or a folder that it is in is. One that the role still reaches after the move goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_open_console_ends_as_its_project_is_moved_away() {
+    for (moved, to, ends) in [
+        ("projects/web", json!(null), true),
+        ("folders/team", json!(null), true),
+        ("projects/web", json!("eng"), false),
+    ] {
+        let a = Served::new(SOON, LONG).await;
+        let e = &a.s.e;
+        for new in ["eng", "team&parent=eng"] {
+            let new = format!("/v1/orgs/acme/folders?folder_id={new}");
+            e.done("POST", &new, json!({"spec": {}})).await;
+        }
+        let web = "/v1/orgs/acme/projects/web:move";
+        e.done("POST", web, json!({"parent": "team"})).await;
+        let given = give("editor", "user", "ann");
+        e.done("POST", "/v1/orgs/acme/folders/eng/roleBindings", given)
+            .await;
+        let ann = a.s.signed("ann").await;
+        let mut open = a.console(Some(&ann)).await;
+        open.stays_open(SOON * 4).await;
+        let uri = format!("/v1/orgs/acme/{moved}:move");
+        e.done("POST", &uri, json!({ "parent": to })).await;
+        match ends {
+            true => assert_eq!(open.end().await, (1008, NOT_ALLOWED.to_owned()), "{moved}"),
+            false => open.stays_open(SOON * 4).await,
+        }
+        a.s.end().await;
+    }
 }
 
 /// Makes the service account `app` with the key number 1 and the role `editor` on the project. The path

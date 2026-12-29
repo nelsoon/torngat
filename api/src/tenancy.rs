@@ -13,7 +13,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use crate::{Name, Object};
+use crate::{Etag, Name, Object};
 
 /// Longest display name, in bytes.
 pub const MAX_DISPLAY_NAME_LEN: usize = 128;
@@ -175,6 +175,26 @@ impl ProjectSpec {
     pub fn validate(&self) -> Result<(), TenancyError> {
         validate_texts(&self.display_name, &self.description)
     }
+}
+
+/// Body of `:move` on a folder and on a project: where it goes. It changes who may do what in it: the
+/// roles of the folders that it was in end, those of the folders that it comes into begin.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct MoveRequest {
+    /// The folder that it goes into; `null`: directly under the organization. It is never left out.
+    #[cfg_attr(feature = "schema", schemars(with = "crate::schema::OrNull<Name>"))]
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub parent: Option<Name>,
+    /// Its `metadata.etag` as it was read: the move is refused if it changed since.
+    #[cfg_attr(feature = "schema", schemars(with = "Etag"))]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::iam::present"
+    )]
+    pub etag: Option<Etag>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -521,6 +541,35 @@ mod tests {
             );
             let read = StateKey::decode(TenancyKind::Organization, bytes.as_bytes());
             assert_eq!(read, Ok(key), "{state:?}");
+        }
+    }
+
+    /// A move says where to: `null` is directly under the organization, and leaving it out is no request, so
+    /// that a misspelt body moves nothing out of its folder.
+    #[test]
+    fn a_move_says_where_to() {
+        let read = |body: serde_json::Value| serde_json::from_value::<MoveRequest>(body);
+        let to = |parent: Option<&str>, etag: Option<&str>| MoveRequest {
+            parent: parent.map(|p| Name::new(p).unwrap()),
+            etag: etag.map(|e| Etag(e.into())),
+        };
+        for (body, want) in [
+            (json!({"parent": "eng"}), to(Some("eng"), None)),
+            (json!({"parent": null}), to(None, None)),
+            (json!({"parent": null, "etag": "1"}), to(None, Some("1"))),
+        ] {
+            assert_eq!(read(body.clone()).unwrap(), want);
+            assert_eq!(serde_json::to_value(want).unwrap(), body);
+        }
+        for body in [
+            json!({}),
+            json!({"etag": "1"}),
+            json!({"folder": "eng"}),
+            json!({"parent": ""}),
+            json!({"parent": "eng", "etag": null}),
+            json!({"parent": "eng", "more": 1}),
+        ] {
+            assert!(read(body.clone()).is_err(), "{body}");
         }
     }
 

@@ -1,7 +1,7 @@
 //! Projects in a stored tree of folders (#559): what is decided there and answered, and the two reads
-//! that it is decided from. No route moves a folder or a project yet: that is written into the store by
-//! hand, and here the folders, the place of a project and the roles on folders too. [`objects`] has the
-//! routes of folders, [`projects`] those that make a project in one, [`given`] those of role bindings.
+//! that it is decided from. The folders, the place of a project, the roles on folders and the moves are
+//! written into the store by hand here. [`objects`] has the routes of folders, [`projects`] those that make
+//! a project in one, [`given`] those of role bindings, [`moves`] those that move.
 
 use std::collections::VecDeque;
 
@@ -19,6 +19,7 @@ use crate::load::visitor::AtHome;
 use crate::routes::Verb;
 
 mod given;
+mod moves;
 mod objects;
 mod projects;
 mod writers;
@@ -79,7 +80,7 @@ impl Env {
         self.writes(vec![tree, state]).await;
     }
 
-    /// What moves the folder `of` into `parent`, as the route is to write it.
+    /// What moves the folder `of` into `parent`, as the route writes it, but for its record.
     async fn move_of_folder(&self, of: &str, parent: Option<&str>) -> Vec<Operation> {
         let mut tree = self.tree().await;
         tree.move_to(&name(of), parent.map(name)).unwrap();

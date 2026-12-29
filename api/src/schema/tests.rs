@@ -130,7 +130,7 @@ described! {
     crate::tag: NewTagValue, CreateTagKeyRequest, CreateTagBindingRequest, TagKey, TagValue,
         TagBinding;
     crate::tenancy: OrganizationSpec, FolderSpec, ProjectSpec, TenancyPhase, OrganizationStatus,
-        FolderStatus, ProjectStatus, Organization, Folder, Project;
+        FolderStatus, ProjectStatus, Organization, Folder, Project, MoveRequest;
     crate::version: VersionInfo;
     crate::view: List<InstanceView>, Upload, UploadPart, Deleted, Empty, ViewMeta,
         InstanceStatusView, InterfaceStatusView, VolumeStatusView, VolumeOwnerView, FillView,

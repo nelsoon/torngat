@@ -38,14 +38,19 @@ fn entry_of(project: &Project) -> Result<Option<(Node, Key, InFolder)>, ApiError
     Ok(Some((of, key, InFolder { uid: meta.uid })))
 }
 
-/// The write of the entry of the new `project`, if it is in a folder, for the transaction that writes its
-/// record.
+/// The write of the entry of `project`, if it is in a folder, for the transaction that writes its record.
 pub(super) fn write_of(project: &Project) -> Result<Option<Operation>, ApiError> {
     let Some((_, key, entry)) = entry_of(project)? else {
         return Ok(None);
     };
     let value = entry.encode()?;
     Ok(Some(Operation::Put { key, value }))
+}
+
+/// What takes the entry of `project` away, if it is in a folder, for the transaction that moves it.
+pub(super) fn end_of(project: &Project) -> Result<Option<Operation>, ApiError> {
+    let entry = entry_of(project)?;
+    Ok(entry.map(|(_, key, _)| Operation::Delete { key }))
 }
 
 /// A page of the projects directly in `folder`. It has all it was asked for while there are more, and its

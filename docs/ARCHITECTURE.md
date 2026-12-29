@@ -159,8 +159,8 @@ key of a volume of the project is not destroyed, the API puts the project back t
 When its answer is lost, the project may be gone, so nothing is put back: the delete sent again finds out. A project made
 again under the name has another uid, so another key.
 
-**Folders** (`crates/apiserver/src/tenancy/folders.rs`, #559) are made, read, listed, changed and deleted; none is moved
-yet. Where a folder is, the tree says; the `parent` in
+**Folders** (`crates/apiserver/src/tenancy/folders.rs`, #559) are made, read, listed, changed, moved and
+deleted. Where a folder is, the tree says; the `parent` in
 its own record is for people, and who writes one writes the other. A create writes the record, the state key and the
 tree in one transaction, on the state of the folder it is made in and on the tree as it was read, so that of two at once
 the second reads the tree again, ten times at most, then answers `409`. The tree refuses more than 256 folders and a
@@ -175,12 +175,20 @@ is the name of a folder that the page shows.
 **A project in a folder** (`crates/apiserver/src/tenancy/in_folder.rs`, #559) is made on the state of that folder, which the
 tree must have, and its record names the folder. Every decision goes by the record. So that the list of a folder reads its
 own projects only, an entry for each is in the index `infolder`, written and removed in the record's own transaction: by
-the create, and by `Project.End`, which reads the folder from the record. Whoever adds another writer of a project's
+the create, by each change and move, and by `Project.End`, which reads the folder from the record. Whoever adds another writer of a project's
 `parent` writes the entry too (`every_writer_of_what_a_decision_reads_moves_a_state_key` compares the two after each
 write). A list reads the entries, then the records and states of eight at a time, and shows those that agree. A delete of
 a folder looks at the index before its mark, to refuse at once, and under the mark at the records of all the
 organization's projects, as an entry can be lost and a new folder of the name would then have the project. An entry that
 no project agrees with is logged, in no list, and removed after the end of its folder or its organization.
+
+**A move** (`:move`, `crates/apiserver/src/tenancy/moves.rs`, #559) puts a folder or a project into another folder of its
+organization, or directly under it (`"parent": null`). The permission is asked on the thing, on its present place and on
+the new one, and the write rests on all three, on the record as it was read (else `409`, with no other try) and on the
+state of the new place. A project's move writes its record and state key, and takes its entry from one folder's list to the
+other's; a folder's writes its record, its state key and the tree, tried again when another change of the tree came first.
+Nothing below is written: a decision about a project reads the tree, so it finds the new chain. The largest move, a
+guest's from the fourth folder down to the fourth of another chain, has 14 of the store's 16 conditions.
 
 **A record is what its key says** (`crates/seam/src/record.rs`; #571). The keys of instances, volumes, images and
 networks are built, and read back, in one place, and the controller and the seam's operations decode such a record only

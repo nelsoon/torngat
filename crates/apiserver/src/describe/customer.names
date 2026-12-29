@@ -164,8 +164,7 @@ LimitedMethod
 LimitedMethodInput
 MaxInstance
 MaxInstanceInput
-Member
-MemberInput
+MoveRequest
 Name
 NetworkConstraints
 NetworkConstraintsInput

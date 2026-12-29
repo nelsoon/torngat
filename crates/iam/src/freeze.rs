@@ -72,8 +72,10 @@ impl Permission {
             | Self::TenancyConstraintsUpdate
             | Self::TenancyFoldersCreate
             | Self::TenancyFoldersUpdate
+            | Self::TenancyFoldersMove
             | Self::TenancyProjectsCreate
             | Self::TenancyProjectsUpdate
+            | Self::TenancyProjectsMove
             | Self::IamIdentityProvidersCreate
             | Self::IamIdentityProvidersUpdate
             | Self::IamIdentityProvidersDelete
@@ -243,11 +245,13 @@ tenancy.folders.create: Refused
 tenancy.folders.get: Stays
 tenancy.folders.update: Refused
 tenancy.folders.delete: RefusedUnlessDeletes
+tenancy.folders.move: Refused
 tenancy.projects.list: Stays
 tenancy.projects.create: Refused
 tenancy.projects.get: Stays
 tenancy.projects.update: Refused
 tenancy.projects.delete: RefusedUnlessDeletes
+tenancy.projects.move: Refused
 tenancy.constraints.get: Stays
 tenancy.constraints.update: Refused
 tenancy.freezes.list: Stays

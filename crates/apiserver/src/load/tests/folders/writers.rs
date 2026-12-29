@@ -347,8 +347,18 @@ impl Writers {
             let (status, _) = self.e.by_key("POST", eng, json!({"spec": {}})).await;
             assert_eq!(status, StatusCode::CONFLICT);
             assert_eq!(self.entries.len(), usize::from(parent == "team"));
+            // To another folder, out of all, and back.
+            for to in [json!("eng"), json!(null), json!("team"), json!("eng")] {
+                self.post(&format!("{api}:move"), json!({ "parent": to }))
+                    .await;
+                assert_eq!(self.entries.len(), usize::from(to != json!(null)));
+            }
             let of = made["metadata"]["uid"].as_str().unwrap();
             self.delete(&format!("{api}?uid={of}")).await;
+        }
+        for to in [json!(null), json!("eng")] {
+            let team = &format!("{folders}/team:move");
+            self.post(team, json!({ "parent": to })).await;
         }
         let all = &format!("{folders}/team/roleBindings");
         let given = self.post(all, give("viewer", "user", "vic")).await;

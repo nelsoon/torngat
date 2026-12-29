@@ -12,7 +12,8 @@
 //! again after a restore.
 //!
 //! The deletes are in [`delete`], the folders in [`folders`], the platform's own organization in
-//! [`platform`]. A project is made in the folder that the query names, and stays there.
+//! [`platform`]. A project is made in the folder that the query names, and
+//! [`moves`] puts it into another.
 
 use std::collections::HashMap;
 
@@ -49,6 +50,7 @@ pub(crate) mod delete;
 pub(crate) mod empty;
 pub(crate) mod folders;
 mod in_folder;
+pub(crate) mod moves;
 mod platform;
 
 pub(crate) use platform::refuse_for_the_platform_s;
@@ -284,20 +286,22 @@ pub(crate) async fn write_at(
     answered(kv.transact(txn).await)
 }
 
-/// Writes `value` over what `key` held at `revision`, as [`transact_within`] does; the answer is a
-/// plain compare-and-swap's, `PreconditionFailed` when the key changed.
+/// Writes `value` over what `key` held at `revision`, and `more` with it, as [`transact_within`] does;
+/// the answer is a plain compare-and-swap's, `PreconditionFailed` when the key changed.
 pub(crate) async fn put_within(
     within: &Resolved,
     key: Key,
     value: Vec<u8>,
     revision: u64,
+    more: Option<Operation>,
 ) -> Result<Result<u64, StoreError>, ApiError> {
     let read = Condition::Revision {
         key: key.clone(),
         revision,
     };
     let put = Operation::Put { key, value };
-    let done = transact_within(within, vec![read], vec![put]).await?;
+    let writes = [put].into_iter().chain(more).collect();
+    let done = transact_within(within, vec![read], writes).await?;
     Ok(done.map_err(one_failed))
 }
 
@@ -564,7 +568,7 @@ where
 }
 
 /// Changes the record of the object `within` was resolved as, while it is not being deleted. `view`
-/// makes of the object, its phase set, what a `GET` answers.
+/// makes of the object, its phase set, what a `GET` answers; `beside`, what is written with it.
 async fn update<V, R, S, So, F>(
     st: &AppState,
     by: &Principal,
@@ -572,6 +576,7 @@ async fn update<V, R, S, So, F>(
     upd: Update<S>,
     view: impl Fn(Object<S, So>) -> R,
     check: impl Fn(Object<S, So>, S) -> F,
+    beside: impl Fn(&Object<S, So>) -> Result<Option<Operation>, ApiError>,
 ) -> Result<Json<Object<S, So>>, ApiError>
 where
     V: Serialize,
@@ -589,7 +594,8 @@ where
     let of = &within.of;
     let (kind, scope, n) = record_of(of)?;
     let write = async |c: Change<Object<S, So>>| {
-        let done = put_within(&within, c.key, c.value, c.revision).await?;
+        let more = beside(&c.new)?;
+        let done = put_within(&within, c.key, c.value, c.revision, more).await?;
         log_write(by, of, within.uid, "changed", &done);
         Ok(done)
     };
@@ -629,8 +635,7 @@ fn stays_in(kind: &str, old: &Option<Name>, new: &Option<Name>) -> Result<(), Ap
         return Ok(());
     }
     Err(invalid(format!(
-        "parent is not changed by an update: a {kind} is moved with :move, which this version \
-         does not have yet"
+        "parent is not changed by an update: a {kind} is moved with :move"
     )))
 }
 
@@ -661,7 +666,7 @@ pub async fn update_organization(
     in_own_task(async move {
         let within = authorized.within()?;
         let view = async |o: Organization| Ok(OrganizationView::from(o));
-        update(&st, &by, within, upd, view, check).await
+        update(&st, &by, within, upd, view, check, |_| Ok(None)).await
     })
     .await
     .map(Into::into)
@@ -801,7 +806,8 @@ pub async fn update_project(
     in_own_task(async move {
         let within = authorized.within()?;
         let view = async |p: Project| project_view(&st, p).await;
-        update(&st, &by, within, upd, view, check).await
+        // Its entry in the folder's list again: one that was lost is there from then on.
+        update(&st, &by, within, upd, view, check, in_folder::write_of).await
     })
     .await
     .map(Into::into)
@@ -972,7 +978,7 @@ pub(crate) mod race_tests {
             let upd = serde_json::from_value(json!({"spec": {"display_name": "two"}})).unwrap();
             let check = async |_: Project, _: ProjectSpec| Ok(());
             let view = async |p: Project| project_view(&st, p).await;
-            let changed = update(&st, &by, within, upd, view, check).await;
+            let changed = update(&st, &by, within, upd, view, check, |_| Ok(None)).await;
             let what = format!("orgs/{org}/projects/web");
             assert_eq!(answer(changed), want(&what, "two"));
             let v = st.seam.get(&record_key(&web).unwrap()).await.unwrap();

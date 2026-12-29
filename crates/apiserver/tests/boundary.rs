@@ -1384,6 +1384,9 @@ fn the_kinds_checked_are_every_kind_a_client_writes() {
             path,
             "/v1/orgs/{org}/roleBindings"
                 | "/v1/orgs/{org}/folders/{folder}/roleBindings"
+                // `:move`, a folder's name or `null`: `a_move_to_the_same_parent_writes_nothing`.
+                | "/v1/orgs/{org}/folders/{folder}"
+                | "/v1/orgs/{org}/projects/{project}"
                 | "/v1/orgs/{org}/projects/{project}/roleBindings"
                 | "/v1/orgs/{org}/roles"
                 | "/v1/orgs/{org}/roles/{role}"
