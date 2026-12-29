@@ -578,7 +578,11 @@ pub(crate) async fn project(c: &Client, cli: &Cli, cmd: &ProjectCmd) -> Result<(
         ProjectCmd::Quota(ProjectQuotaCmd::Get { name }) => {
             show(c, &format!("{}/quota", path(name))).await
         }
-        ProjectCmd::Create { name, texts } => {
+        ProjectCmd::Create {
+            name,
+            parent,
+            texts,
+        } => {
             let ProjectName { org, project } = name;
             let path = format!("/v1/orgs/{org}/projects?project_id={project}");
             let path = in_parent(path, '&', parent);

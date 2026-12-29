@@ -511,7 +511,6 @@ torngat org create acme --display-name "Acme Inc." [--description TEXT] [--reque
 torngat org list
 torngat org show acme
 torngat org update acme --display-name "Acme Group" [--description TEXT] [--web-session SECONDS|unset] [--cli-session SECONDS|unset]
-torngat org recover acme --admin user:corp/00u1ab2cd [--issuer URL --client-id ID] [--confirm corp]
 torngat org quota get acme
 torngat org emergency-status acme
 torngat org emergency acme

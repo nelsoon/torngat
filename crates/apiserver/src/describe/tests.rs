@@ -212,13 +212,12 @@ fn the_customers_description_holds_no_operator_route_or_type() {
 /// a tenant's own object of the kind shows too (`ImageSpec`, `VolumePhase`, ...); of a freeze, what
 /// the customer is told of it (`FreezeLevel`, `FreezeDeletes`); and the identity providers, which an
 /// organization has of its own and the platform has too, shown alike (`IdentityProviderView` and
-/// what is in it); an operation, of which a tenant reads all that is recorded (`Operation`); and the role
-/// binding of an organization's administrator, which the operator names
-/// (`RoleBinding` and what is in it): the customer lists it too. Whether an emergency account opens
-/// (`EmergencyState`) both are told; and so are they the limits of an organization's quota and what it
-/// holds (`QuotaLimits`, `QuotaUsage` and what is in them).
-const SHARED_TYPES: [&str; 55] = [
-    "AccountOwner",
+/// what is in it); and an operation, of which a tenant reads all that is recorded (`Operation`). Whether
+/// an emergency account opens (`EmergencyState`) both are told; and so are they the limits of an
+/// organization's quota and what it holds (`QuotaLimits`, `QuotaUsage` and what is in them). The roles that
+/// every platform has are the operators' to read, and an organization's list of its own has them too
+/// (`IamRole` and what is in it).
+const SHARED_TYPES: [&str; 46] = [
     "Burst",
     "Checksum",
     "Cidr",
@@ -248,15 +247,10 @@ const SHARED_TYPES: [&str; 55] = [
     "OperationVerb",
     "OrganizationSpec",
     "PoolScope",
-    "Principal",
     "QuotaLimit",
     "QuotaLimits",
     "QuotaName",
     "QuotaUsage",
-    "RoleBinding",
-    "RoleBindingMeta",
-    "RoleBindingSpec",
-    "RoleBindingStatus",
     "RoleName",
     "RoleOwner",
     "Scope",

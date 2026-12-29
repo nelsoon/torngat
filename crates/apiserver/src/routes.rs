@@ -964,10 +964,10 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
         access_requests, allowed,
         auth::browser,
         auth::emergency::{enrolment, program, providers},
-        catalog, console, constraints, custom_limits, custom_roles, deny_rules, emergency_account,
-        freezes, identity_providers, images, networks, outside, power, quotas as customers_quotas,
-        role_bindings, roles, service_accounts, storage, tag_bindings, tags, tenancy, tokens,
-        trusts,
+        catalog, console, constraints, custom_limits, custom_roles, deny_rules, eligibilities,
+        emergency_account, freezes, identity_providers, images, networks, outside, power,
+        quotas as customers_quotas, role_bindings, service_accounts, storage, tag_bindings, tags,
+        tenancy, tokens, trusts,
     };
     use Group::*;
     use Verb::*;
