@@ -139,11 +139,11 @@ pub enum What {
 shows_nothing!(CodeRecord, Account, Found, Use);
 
 /// What is stored for `record`.
-fn encode(record: &impl Serialize) -> Result<Vec<u8>, Refused> {
+pub(crate) fn encode(record: &impl Serialize) -> Result<Vec<u8>, Refused> {
     serde_json::to_vec(record).map_err(|_| Refused::Unusable)
 }
 
-fn decode<T: DeserializeOwned>(value: &[u8]) -> Option<T> {
+pub(crate) fn decode<T: DeserializeOwned>(value: &[u8]) -> Option<T> {
     if value.len() > MAX_RECORD_LEN {
         return None;
     }
@@ -159,7 +159,8 @@ impl CodeRecord {
         lasts: Duration,
         now: OffsetDateTime,
     ) -> Result<(EnrolmentCode, Self), Refused> {
-        Self::make(organization, Uuid::new_v4(), CodeKind::First, lasts, now)
+        let account = Uuid::new_v4();
+        Self::for_account(organization, account, CodeKind::First, lasts, now)
     }
 
     /// A code to recover the account of `organization`. From when what is stored of it is written, over
@@ -180,10 +181,13 @@ impl CodeRecord {
             (None, Found::Account(account)) => account.uid,
             (None, Found::Unreadable | Found::Nothing) => Uuid::new_v4(),
         };
-        Self::make(organization, uid, CodeKind::Recovery, lasts, now)
+        Self::for_account(organization, uid, CodeKind::Recovery, lasts, now)
     }
 
-    fn make(
+    /// A code for the account `account`, whose uid the caller knows whatever is stored of it, as that of a
+    /// [`crate::User`]. What [`CodeRecord::first`] and [`CodeRecord::recovery`] say of when to store it holds
+    /// here too, by `kind`.
+    pub fn for_account(
         organization: Uuid,
         account: Uuid,
         kind: CodeKind,

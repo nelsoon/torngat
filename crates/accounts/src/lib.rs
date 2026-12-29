@@ -11,6 +11,7 @@
 //! - [`browser`]: how a session of a browser is bound to a key that the browser keeps.
 //! - [`Account`] and [`CodeRecord`]: what is stored of an account by whoever serves the sign-ins, and by
 //!   whoever may let somebody enrol; [`Use`]: what was done with it.
+//! - [`User`]: who a local user is, whose [`Account`] has the same uid.
 //!
 //! A stranger's bytes reach this code first. Every input is bounded before it is read, a refusal is
 //! one of a closed list with no field ([`Refused`]), and no `Debug` shows what somebody sent.
@@ -42,6 +43,7 @@ mod stored;
 pub mod testing;
 #[cfg(test)]
 mod tests;
+mod user;
 
 pub use account::{
     Account, CHANGES_KEPT, CodeKind, CodeRecord, Found, MAX_LABEL, MAX_PASSKEYS, MAX_RECORD_LEN,
@@ -52,6 +54,7 @@ pub use ceremony::{Asked, Enrolling, ForProgram, Passkeys};
 pub use code::EnrolmentCode;
 pub use seal::LIFETIME;
 pub use stored::Passkey;
+pub use user::{MAX_DISPLAY_NAME, MAX_GROUPS, User};
 
 /// Why something is refused: for the caller's log and records. A stranger is told one text for all
 /// of them, except [`Refused::AskAgain`].

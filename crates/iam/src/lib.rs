@@ -22,6 +22,7 @@ mod deny;
 mod emergency;
 mod freeze;
 mod grant;
+mod local;
 mod permission;
 mod person;
 mod reach;
@@ -74,6 +75,9 @@ pub use emergency::{
 };
 pub use freeze::UnderFreeze;
 pub use grant::{BindingRecord, StoredBinding};
+pub use local::{
+    LOCAL_PROVIDER, local_account_path, local_code_path, local_user_name_path, local_user_path,
+};
 pub use permission::Permission;
 pub use person::{BadSubject, Person, PersonOwner, Subject};
 pub use reach::Reach;

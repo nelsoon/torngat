@@ -48,6 +48,12 @@ pub struct ForProgram {
 }
 
 impl ForProgram {
+    /// The account whose passkey was shown, for the caller to read it by. That it is still as it was then is
+    /// for [`Account::redeemed`] to say.
+    pub fn account(&self) -> Uuid {
+        self.account
+    }
+
     /// By the passkey `credential_id` of `account`, if that is open.
     pub(crate) fn of(
         account: &Account,
@@ -130,12 +136,13 @@ impl Passkeys {
         Ok(Asked { options, sealed })
     }
 
-    /// Whether `sealed` is of an enrolment, here and not over, that some account does by itself, which only
-    /// who showed a passkey of that account got: what can be said before anything is read for it.
-    pub fn is_by_itself(&self, sealed: &str, now: OffsetDateTime) -> Result<(), Refused> {
+    /// The account that does the enrolment `sealed` by itself, if it is one, here and not over: only who
+    /// showed a passkey of that account got it. It is what can be said before anything is read, and says
+    /// where to read; [`Passkeys::enrol`] and [`Passkeys::confirm`] hold the rest against what is there.
+    pub fn enrols_by_itself(&self, sealed: &str, now: OffsetDateTime) -> Result<Uuid, Refused> {
         let bound = self.seal.bound(sealed, now)?;
-        let own = bound.changes.is_some();
-        own.then_some(()).ok_or(Refused::Challenge)
+        let own = bound.changes.and(bound.account);
+        own.ok_or(Refused::Challenge)
     }
 
     /// The first step's check. Nothing is to be written: the new passkey is inside the challenge that

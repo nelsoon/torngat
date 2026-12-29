@@ -370,6 +370,7 @@ fn a_program_s_code_holds_with_its_secret_alone() {
 fn a_program_s_code_does_once_and_not_after_a_change() {
     let (s, record, account, code) = shown_for("ours");
     let its = || s.redeemed(ORG, &code, "ours", now()).unwrap();
+    assert_eq!(its().account(), account.uid(), "whose it is, to be read by");
     let code = Some(&record);
     let (once, used) = account.redeemed(&its(), code, after(1)).unwrap();
     assert_eq!((used.what(), used.number()), (What::SignIn, 1));

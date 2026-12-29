@@ -141,7 +141,7 @@ impl Stranger {
         if let Some(code) = code {
             return self.by_code(org, code).await;
         }
-        let given = self.passkeys()?.is_by_itself(sealed, now());
+        let given = self.passkeys()?.enrols_by_itself(sealed, now());
         given.map_err(|why| self.refused(org, why))?;
         let found = read(&self.gate.state, org).await?;
         let who = found.account();
