@@ -25,8 +25,7 @@ pub struct OrganizationQuota {
     /// The limit of each now, its own or the default. One that is left out cannot be read: nothing more of
     /// it can be made until it is set again.
     pub in_force: QuotaLimits,
-    /// Left out in a list when it is not known now, as while the organization's records are being read:
-    /// ask again.
+    /// Left out when it is not known now, as while the organization's records are being read: ask again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<QuotaUsage>,
     /// What it holds more of than it may, as after a limit was lowered. Nothing of it is deleted or
@@ -213,8 +212,9 @@ pub struct QuotaUsage {
     /// unless its start is asked.
     pub vcpus: u64,
     pub memory_mib: u64,
-    /// The volumes that a customer made, and boot disks kept after their instance. The boot disk of an
-    /// instance and the volumes of an image are not among them: their size is in `storage_gib` alone.
+    /// The volumes that a customer made, and the boot disks with `keep`, from the moment that the instance
+    /// has it. Another boot disk and the volumes of an image are not among them: their size is in
+    /// `storage_gib` alone.
     pub volumes: u64,
     /// Of every volume: boot disks, also those that are not made yet, and the volumes of images are in it.
     pub storage_gib: u64,

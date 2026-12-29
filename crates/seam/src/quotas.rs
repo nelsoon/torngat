@@ -19,7 +19,8 @@ use torngat_api::quota::{QuotaLimit, QuotaLimits, QuotaName};
 use torngat_store::{Key, KeyError};
 use uuid::Uuid;
 
-/// The format's version.
+/// The format's version. A new [`QuotaName`] needs a new one: a program of before refuses a name that it
+/// does not know, so it would read the record as damaged.
 pub const VERSION: u32 = 1;
 
 /// Longest name of who set it, in bytes.
@@ -59,7 +60,8 @@ pub fn limit<'a>(
 pub struct Limits {
     /// [`VERSION`].
     pub v: u32,
-    /// The id of the organization; none in the defaults.
+    /// The id of the organization; none in the defaults. Not compared when it is read: the delete of an
+    /// organization takes its record along, and a name is not given again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub of: Option<Uuid>,
     pub limits: QuotaLimits,

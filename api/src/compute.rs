@@ -46,7 +46,8 @@ pub const MAX_DISKS: usize = 16;
 pub struct BootDisk {
     pub volume_type: crate::Name,
     pub size_gib: u64,
-    /// The volume stays when the instance is deleted.
+    /// The volume stays when the instance is deleted. For the quota of the organization it is one of its
+    /// volumes from the moment that this is set.
     #[serde(default)]
     pub keep: bool,
     /// What it holds at first: the disk of a ready image, copied once. Without one it is blank.

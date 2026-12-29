@@ -1012,6 +1012,9 @@ async fn the_operator_sets_the_limits_of_organizations() {
             let o = e.ok(&["quota", "defaults", "set", "--vcpus", "9"]).await;
             let said = "The limits that were set cannot be read";
             assert!(o.stderr.starts_with(said), "{}", o.stderr);
+            // The defaults have no others to follow.
+            let shipped = "those not given now are the ones that the platform comes with";
+            assert!(o.stderr.contains(shipped), "{}", o.stderr);
         }
         assert_eq!(e.ok(&["quota", "list"]).await.stderr, "");
     }

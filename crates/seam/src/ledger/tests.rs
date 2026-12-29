@@ -55,12 +55,15 @@ fn instance(uid: Uuid, boot: u64, power: &str, node: Option<&str>) -> Vec<u8> {
     record(uid, spec, status)
 }
 
-/// `instance` with these of the marks `parked`, `start_asked` and `delete_time`.
+/// `instance` with these of the marks `parked`, `start_asked` and `delete_time`, and `keep` of its boot
+/// disk, if it has one.
 fn marked(instance: &[u8], marks: &[&str]) -> Vec<u8> {
     let mut v: Value = serde_json::from_slice(instance).unwrap();
     for mark in marks {
         match *mark {
             "delete_time" => v["metadata"][mark] = json!("2026-01-02T00:00:00Z"),
+            "keep" if v["spec"]["boot_disk"].is_null() => {}
+            "keep" => v["spec"]["boot_disk"][mark] = json!(true),
             mark => v["status"][mark] = json!(true),
         }
     }
@@ -124,6 +127,8 @@ fn full_count(rows: &BTreeMap<Key, (u64, Vec<u8>)>, of: &Of) -> QuotaUse {
                     used.vcpus += v["spec"]["vcpus"].as_u64().unwrap_or(0);
                     used.memory_mib += v["spec"]["memory_mib"].as_u64().unwrap_or(0);
                 }
+                // A boot disk to be kept is a volume by what its instance says, never by its own record.
+                used.volumes += u64::from(spec["boot_disk"]["keep"] == true);
                 boot(&v["metadata"]["uid"], 0, size(&v["spec"]["boot_disk"]));
             }
             "volumes" => match &v["status"]["owner"] {
@@ -357,6 +362,36 @@ fn a_boot_disk_counts_once_at_the_larger_size() {
     assert_eq!(organization, Organization::default(), "nothing is left");
 }
 
+/// A boot disk to be kept is one of the volumes from its instance's record on, once, also with its own
+/// record there; so the delete that leaves it to the customer changes nothing of that.
+#[test]
+fn a_boot_disk_to_be_kept_is_a_volume_from_its_instance_on() {
+    let uid = Uuid::now_v7();
+    let (i, v) = (
+        key(&format!("compute/{WEB}/instances/a")),
+        key(&format!("storage/{WEB}/volumes/a-boot")),
+    );
+    let plain = instance(uid, 10, "running", Some("n1"));
+    let keeps = marked(&plain, &["keep"]);
+    let mut organization = Organization::default();
+    for (at, (key, value, holds, what)) in (1..).zip([
+        (&i, Some(plain.clone()), (10, 0), "not to be kept"),
+        (&i, Some(keeps.clone()), (10, 1), "to be kept"),
+        (&v, Some(volume(10, boot_of(uid))), (10, 1), "it is made"),
+        (&i, Some(plain), (10, 0), "not to be kept any more"),
+        (&i, Some(keeps), (10, 1), "to be kept again"),
+        // The one write that ends the instance: first the one, then the other.
+        (&i, None, (10, 0), "the instance is gone"),
+        (&v, Some(volume(10, Value::Null)), (10, 1), "it is left"),
+        (&v, None, (0, 0), "it is deleted"),
+    ]) {
+        take(&mut organization, key, at, value.as_deref());
+        let used = organization.used(None);
+        assert_eq!((used.storage_gib, used.volumes), holds, "{what}");
+    }
+    assert_eq!(organization, Organization::default());
+}
+
 /// One random change of a record: what it is now, or `None` for a delete.
 fn random(rng: &mut SplitMix64, rows: &BTreeMap<Key, (u64, Vec<u8>)>) -> (Key, Option<Vec<u8>>) {
     let at = if rng.below(2) == 0 { "web" } else { "shop" };
@@ -370,7 +405,7 @@ fn random(rng: &mut SplitMix64, rows: &BTreeMap<Key, (u64, Vec<u8>)>) -> (Key, O
             let power = ["running", "stopped"][rng.below(2) as usize];
             let node = [None, Some("n1")][rng.below(2) as usize];
             let boot = gib * rng.below(2);
-            let mut marks = vec!["parked", "start_asked", "delete_time"];
+            let mut marks = vec!["parked", "start_asked", "delete_time", "keep"];
             marks.retain(|_| rng.below(2) == 0);
             let value = marked(&instance(uid(name), boot, power, node), &marks);
             (key(&format!("compute/{path}/instances/i{name}")), value)
@@ -1127,7 +1162,7 @@ fn only_the_watch_and_a_build_change_an_entry() {
             "Scope::Organization { org } => ledger::Of { org, project: None },",
             "Scope::Project { org, project } => ledger::Of {",
             "Ok(h.ledger.used(&h.store, of, ask).await?)",
-            "let place = h.ledger.admit(&h.store, adds).await?;",
+            "let refused = match h.ledger.admit(&h.store, adds).await {",
         ]
     );
     let words = ["organization.take", "built.take", "entries"];

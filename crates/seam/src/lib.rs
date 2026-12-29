@@ -96,9 +96,9 @@ use torngat_members::leader::{Read, ReadIndexError, ReadIndexed};
 use torngat_members::level::Stored as LevelStored;
 use torngat_pki::ServerRole;
 use torngat_store::{
-    Condition, GroupView, Key, KeyError, Kv, LeadToken, Leadership, Listed, NodeId, Operation,
-    Precondition, Prefix, ReadSet, Rows, SetRead, Store, StoreError, Transaction, TypeConfig,
-    Unconfirmed, Versioned,
+    Condition, FailedCondition, GroupView, Key, KeyError, Kv, LeadToken, Leadership, Listed,
+    NodeId, Operation, Precondition, Prefix, ReadSet, Rows, SetRead, Store, StoreError,
+    Transaction, TypeConfig, Unconfirmed, Versioned,
 };
 use uuid::Uuid;
 
@@ -2003,10 +2003,32 @@ impl Seam {
     }
 }
 
-/// Sends `txn`, which adds `adds` to what a customer holds, once the quota lets it.
+/// Sends `txn`, which adds `adds` to what a customer holds, once the quota lets it. One that the quota
+/// refuses is answered as the store would when a condition of it does not hold: a create sent again is
+/// told that it was made, and one of a name that is taken that it is.
 async fn send_in_a_place(h: &Here, adds: Adds, txn: Transaction) -> Result<u64, StoreError> {
-    let place = h.ledger.admit(&h.store, adds).await?;
-    place.send(&h.store, txn).await
+    let refused = match h.ledger.admit(&h.store, adds).await {
+        Ok(place) => return place.send(&h.store, txn).await,
+        Err(e) => e,
+    };
+    if let StoreError::QuotaExceeded(_) | StoreError::QuotaUnreadable | StoreError::QuotaBusy =
+        refused
+    {
+        // After it this replica's copy holds all that landed before.
+        h.store.confirm_leader().await?;
+        let mut failed = Vec::new();
+        for (position, condition) in txn.conditions.iter().enumerate() {
+            let now = from_its_copy(&h.store, condition.key()).await?;
+            let current = now.into_stale_value().map(|v| v.revision);
+            if !condition.holds(current) {
+                failed.push(FailedCondition { position, current });
+            }
+        }
+        if !failed.is_empty() {
+            return Err(StoreError::ConditionFailed { failed });
+        }
+    }
+    Err(refused)
 }
 
 /// [`send_in_a_place`] of one put, answered as [`Store::put`] does.

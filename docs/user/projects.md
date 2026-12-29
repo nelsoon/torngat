@@ -217,9 +217,11 @@ projects together. The platform's operator sets how many.
 - Delete something, or ask the operator for more. A deleted thing counts until it is gone for good.
 - A stopped instance takes no vCPU and no memory once its node has the memory back, so stopping one makes room for another. It
   takes them again when it is started, and a start can be refused for it. Its disks count all the time.
+- `volumes` counts the volumes that you make, and the boot disks with `keep`, from the moment that the instance has it. A boot
+  disk without `keep` and the volumes of an image count for `storage_gib` alone.
 - When a limit is lowered, what you have stays and runs on. You can change and delete it, but make nothing more of it.
 - `503` with the reason `QUOTA_UNREADABLE`: the limits cannot be read. Tell the operator; sending the request again does
-  not help. Any other `503` has `Retry-After`: send it again.
+  not help.
 
 ## When the operator froze it
 

@@ -117,9 +117,11 @@ impl Limits {
     async fn set(&self, c: &Client, path: &str) -> Result<Value, String> {
         change_setting(c, path, |now| {
             if now["unreadable"] == true {
-                eprintln!(
-                    "The limits that were set cannot be read: those not given now follow the defaults."
-                );
+                let others = match path {
+                    DEFAULTS => "are the ones that the platform comes with",
+                    _ => "follow the defaults",
+                };
+                eprintln!("The limits that were set cannot be read: those not given now {others}.");
             }
             *now = json!({"limits": self.over(now["limits"].take()), "etag": now["etag"]});
             Ok(())

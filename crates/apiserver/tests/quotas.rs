@@ -291,11 +291,8 @@ async fn a_customer_is_refused_what_passes_a_limit() {
     store.shutdown().await.unwrap();
 }
 
-/// A create sent again with its request id has its first answer, also when there is no room any more.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_create_sent_again_is_not_checked_again() {
-    let dir = tempfile::tempdir().unwrap();
-    let (store, app) = acme(dir.path()).await;
+/// The volume type `fast`.
+async fn fast(store: &Store) {
     let fast = json!({
         "metadata": {"name": "fast", "scope": {"kind": "platform"}, "uid": Uuid::now_v7()},
         "spec": {"pools": []},
@@ -303,6 +300,56 @@ async fn a_create_sent_again_is_not_checked_again() {
     let key = Key::new("platform", ["volumetypes", "fast"]).unwrap();
     let put = store.put(key, fast.to_string().into_bytes(), Precondition::None);
     put.await.unwrap();
+}
+
+/// With as many volumes as it may have, a customer makes no instance whose boot disk is to be kept, and
+/// has none of an instance kept that was not to be; one that is not kept is let in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_boot_disk_to_be_kept_is_held_to_the_limit_of_volumes() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, app) = acme(dir.path()).await;
+    fast(&store).await;
+    assert_eq!(set(&app, ACME, json!({"volumes": 1})).await.0, 200);
+    let instance = async |name: &str, keep: bool| {
+        let uri = format!("{WEB}/instances?instance_id={name}");
+        let disk = json!({"volume_type": "fast", "size_gib": 1, "keep": keep});
+        let body = json!({"spec": {"vcpus": 1, "memory_mib": 512, "boot_disk": disk}});
+        call(&app, "POST", &uri, Some(body)).await
+    };
+    for (name, keep) in [("kept", true), ("plain", false)] {
+        let made = instance(name, keep).await;
+        assert!(made.0 < 300, "{made:?}");
+    }
+    let is_refused = |(status, said): (u16, Value)| {
+        assert_eq!(status, 403, "{said}");
+        let quota = &said["error"]["details"][0]["metadata"]["quota"];
+        assert_eq!(quota, "volumes", "{said}");
+    };
+    is_refused(instance("more", true).await);
+    assert_eq!(get(&app, &format!("{WEB}/instances/more")).await.0, 404);
+    let keep = async |name: &str, keep: bool| {
+        let uri = format!("{WEB}/instances/{name}");
+        let now = get(&app, &uri).await.1;
+        let mut spec = now["spec"].clone();
+        spec["boot_disk"]["keep"] = json!(keep);
+        let body = json!({"etag": now["metadata"]["etag"], "spec": spec});
+        call(&app, "PATCH", &uri, Some(body)).await
+    };
+    is_refused(keep("plain", true).await);
+    assert_eq!(get(&app, ACME).await.1["usage"]["volumes"], 1);
+    let given_up = keep("kept", false).await;
+    assert_eq!(given_up.0, 200, "{given_up:?}");
+    let now = keep("plain", true).await;
+    assert_eq!(now.0, 200, "{now:?}");
+    store.shutdown().await.unwrap();
+}
+
+/// A create sent again with its request id has its first answer, also when there is no room any more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_create_sent_again_is_not_checked_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, app) = acme(dir.path()).await;
+    fast(&store).await;
     assert_eq!(set(&app, ACME, json!({"volumes": 1})).await.0, 200);
     let volume = async |name: &str, id: Uuid| {
         let uri = format!("{WEB}/volumes?volume_id={name}&request_id={id}");
@@ -318,6 +365,97 @@ async fn a_create_sent_again_is_not_checked_again() {
     let again = volume("one", id).await;
     assert_eq!(again.0, made.0, "{again:?}");
     assert_eq!(again.1["metadata"]["uid"], made.1["metadata"]["uid"]);
+    store.shutdown().await.unwrap();
+}
+
+/// The same of an instance, whose repeat has another uid and so counts beside the first: at the limit of
+/// each number that it holds, with limits that cannot be read, and with both sent at the same time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_instance_sent_again_has_its_first_answer_at_every_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, app) = acme(dir.path()).await;
+    fast(&store).await;
+    let instance = async |name: &str, id: Uuid| {
+        let uri = format!("{WEB}/instances?instance_id={name}&request_id={id}");
+        let disk = json!({"volume_type": "fast", "size_gib": 1});
+        let body = json!({"spec": {"vcpus": 1, "memory_mib": 512, "boot_disk": disk}});
+        call(&app, "POST", &uri, Some(body)).await
+    };
+    let own = Key::new("quotas", ["orgs", "acme"]).unwrap();
+    for (n, (quota, each)) in (1..).zip([
+        ("instances", 1),
+        ("vcpus", 1),
+        ("memory_mib", 512),
+        ("storage_gib", 1),
+    ]) {
+        assert_eq!(set(&app, ACME, json!({quota: n * each})).await.0, 200);
+        let (name, id) = (format!("i{n}"), Uuid::now_v7());
+        let (one, two) = tokio::join!(instance(&name, id), instance(&name, id));
+        let more = instance("more", Uuid::now_v7()).await;
+        assert_eq!(more.0, 403, "{quota}: {more:?}");
+        let again = instance(&name, id).await;
+        let damage = store.put(own.clone(), b"{".to_vec(), Precondition::None);
+        damage.await.unwrap();
+        let unreadable = instance(&name, id).await;
+        assert_eq!(set(&app, ACME, json!({})).await.0, 200);
+        for answer in [&two, &again, &unreadable] {
+            assert!(answer.0 < 300, "{quota}: {answer:?}");
+            assert_eq!(answer.1["id"], one.1["id"], "{quota}: {answer:?}");
+        }
+        assert!(one.1["id"].is_string(), "{one:?}");
+    }
+    store.shutdown().await.unwrap();
+}
+
+/// A create of a name that is taken says so, also at the limit; a project's too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_name_that_is_taken_is_said_before_the_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, app) = acme(dir.path()).await;
+    fast(&store).await;
+    let source = json!({"checksum": {"sha256": "ab".repeat(32)}});
+    let vm = json!({"vcpus": 1, "memory_mib": 512});
+    let kinds = [
+        ("instances", "instance_id", vm),
+        (
+            "volumes",
+            "volume_id",
+            json!({"volume_type": "fast", "size_gib": 1}),
+        ),
+        (
+            "images",
+            "image_id",
+            json!({"source": source, "volume_type": "fast"}),
+        ),
+        (
+            "networks",
+            "network_id",
+            json!({"private": {"cidr": "10.0.0.0/24"}}),
+        ),
+    ];
+    let make = async |kind: &str, id: &str, spec: &Value, name: &str| {
+        let uri = format!("{WEB}/{kind}?{id}={name}");
+        let (status, said) = call(&app, "POST", &uri, Some(json!({"spec": spec}))).await;
+        (status, said["error"]["status"].clone())
+    };
+    for (kind, id, spec) in &kinds {
+        let made = make(kind, id, spec, "one").await;
+        assert!(made.0 < 300, "{kind}: {made:?}");
+    }
+    let full = json!({"instances": 1, "volumes": 1, "images": 1, "networks": 1, "projects": 1});
+    assert_eq!(set(&app, ACME, full).await.0, 200);
+    let taken = (409, json!("ALREADY_EXISTS"));
+    let refused = (403, json!("RESOURCE_EXHAUSTED"));
+    for (kind, id, spec) in &kinds {
+        assert_eq!(make(kind, id, spec, "one").await, taken, "{kind}");
+        assert_eq!(make(kind, id, spec, "two").await, refused, "{kind}");
+    }
+    for (name, want) in [("web", taken), ("shop", refused)] {
+        let uri = format!("/v1/orgs/acme/projects?project_id={name}");
+        let (status, said) = call(&app, "POST", &uri, Some(json!({"spec": {}}))).await;
+        let answer = (status, said["error"]["status"].clone());
+        assert_eq!(answer, want, "{said}");
+    }
     store.shutdown().await.unwrap();
 }
 

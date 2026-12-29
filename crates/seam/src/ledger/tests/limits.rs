@@ -78,6 +78,7 @@ fn what_a_write_adds() {
     let at = |power, marks| marked(&instance(uid, 9, power, Some("n1")), marks);
     let (on, parked) = (at("running", &[][..]), at("stopped", &["parked"]));
     let starts = at("stopped", &["parked", "start_asked"]);
+    let keeps = at("running", &["keep"]);
     let bigger = instance(uid, 10, "running", Some("n1"));
     let (own, kept) = (volume(9, boot_of(uid)), volume(9, Value::Null));
     for (what, k, value, stored, want) in [
@@ -87,6 +88,9 @@ fn what_a_write_adds() {
         ("no change", &i, &on, Some(&on), false),
         ("a stop", &i, &parked, Some(&on), false),
         ("a boot disk that is kept", &v, &kept, Some(&own), false),
+        ("one asked to be kept", &i, &keeps, Some(&on), true),
+        ("one to be kept as before", &i, &keeps, Some(&keeps), false),
+        ("one not to be kept now", &i, &on, Some(&keeps), false),
         ("a grow", &v, &volume(10, Value::Null), Some(&kept), true),
         (
             "one taken back",
@@ -258,6 +262,88 @@ async fn creates_at_once_never_pass_a_limit() {
     gone.await.unwrap();
     make(&ledger, &store, "more").await.unwrap();
     store.shutdown().await.unwrap();
+}
+
+/// Instances made with a boot disk to be kept, and deleted, leave no more volumes than the limit: the
+/// create is what is refused, and what the delete leaves was counted before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn kept_boot_disks_never_pass_the_limit_of_volumes() {
+    let dir = TempDir::new().unwrap();
+    let store = open(dir.path()).await;
+    put(&store, OWN, limits(OWN, json!({"volumes": 2}))).await;
+    let ledger = Ledger::default();
+    for (round, want) in [(0_u64, true), (1, true), (2, false), (3, false)] {
+        let uid = Uuid::now_v7();
+        let i = format!("compute/{WEB}/instances/i{round}");
+        let v = format!("storage/{WEB}/volumes/i{round}-boot");
+        let vm = marked(&instance(uid, 1, "running", None), &["keep"]);
+        let made = match place(&ledger, &store, &i, &vm).await {
+            Ok(place) => place.send(&store, create(&i, &vm)).await,
+            Err(e) => Err(e),
+        };
+        assert!(made.is_ok() == want && (want || is_over(&made)), "{made:?}");
+        if want {
+            // What the scheduler and the instance's end write: neither is checked.
+            put(&store, &v, volume(1, boot_of(uid))).await;
+            let (key, value) = (key(&v), volume(1, Value::Null));
+            let gone = Operation::Delete {
+                key: super::key(&i),
+            };
+            let left = Operation::Put { key, value };
+            let end = Transaction::new(vec![], vec![gone, left]);
+            store.transact(end).await.unwrap();
+        }
+        let used = ledger.used(&store, org("acme"), Wait).await.unwrap();
+        assert_eq!((used.instances, used.volumes), (0, (round + 1).min(2)));
+    }
+    store.shutdown().await.unwrap();
+}
+
+/// Creates at once while the lead goes back and forth never pass the limit, in what is stored, and
+/// both replicas count what is stored. A create may be told to come again, as often as it likes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn creates_at_once_never_pass_a_limit_while_the_lead_changes() {
+    const LIMIT: u64 = 10;
+    let net_of = TestNet::default();
+    let dirs = [TempDir::new().unwrap(), TempDir::new().unwrap()];
+    let stores = Arc::new(replicas(&net_of, &dirs).await);
+    put(&stores[0], OWN, limits(OWN, json!({"networks": LIMIT}))).await;
+    let ledgers = Arc::new([Ledger::default(), Ledger::default()]);
+    let creates: Vec<_> = (0..64)
+        .map(|i| {
+            let (ledgers, stores) = (ledgers.clone(), stores.clone());
+            tokio::spawn(async move {
+                for at in 0..40 {
+                    let (ledger, store) = (&ledgers[at % 2], &stores[at % 2]);
+                    match make(ledger, store, &format!("n{i}")).await {
+                        // It landed now, or before with its answer lost.
+                        Ok(_) | Err(StoreError::ConditionFailed { .. }) => return,
+                        Err(StoreError::QuotaExceeded(_)) => return,
+                        Err(_) => tokio::time::sleep(Duration::from_millis(i % 7 + 1)).await,
+                    }
+                }
+            })
+        })
+        .collect();
+    for turn in 0..4 {
+        hand_over(&stores[turn % 2], &stores[(turn + 1) % 2]).await;
+    }
+    for create in creates {
+        create.await.unwrap();
+    }
+    let networks = prefix("network", &["orgs", "acme"]).unwrap();
+    let stored = stores[0].list(&networks, None, 100).await.unwrap().len() as u64;
+    assert!((1..=LIMIT).contains(&stored), "{stored}");
+    for how in [Wait, Recount] {
+        let used = ledgers[0].used(&stores[0], org("acme"), how).await.unwrap();
+        assert_eq!(used.networks, stored, "{how:?}");
+    }
+    hand_over(&stores[0], &stores[1]).await;
+    let used = ledgers[1].used(&stores[1], org("acme"), Wait).await;
+    assert_eq!(used.unwrap().networks, stored);
+    for store in stores.iter() {
+        store.shutdown().await.unwrap();
+    }
 }
 
 /// A place that is given back unused, and one whose write a condition refused, are free at once; while

@@ -922,7 +922,7 @@
             "description": "What it holds at first: the disk of a ready image, copied once. Without one it is blank."
           },
           "keep": {
-            "description": "The volume stays when the instance is deleted.",
+            "description": "The volume stays when the instance is deleted. For the quota of the organization it is one of its volumes from the moment that this is set.",
             "type": "boolean"
           },
           "size_gib": {
@@ -958,7 +958,7 @@
             "description": "What it holds at first: the disk of a ready image, copied once. Without one it is blank."
           },
           "keep": {
-            "description": "The volume stays when the instance is deleted.",
+            "description": "The volume stays when the instance is deleted. For the quota of the organization it is one of its volumes from the moment that this is set.",
             "type": "boolean"
           },
           "size_gib": {
@@ -6617,7 +6617,7 @@
                     "description": "What it holds at first: the disk of a ready image, copied once. Without one it is blank."
                   },
                   "keep": {
-                    "description": "The volume stays when the instance is deleted.",
+                    "description": "The volume stays when the instance is deleted. For the quota of the organization it is one of its volumes from the moment that this is set.",
                     "type": "boolean"
                   },
                   "size_gib": {
@@ -9167,7 +9167,7 @@
                 "type": "null"
               }
             ],
-            "description": "Left out in a list when it is not known now, as while the organization's records are being read: ask again."
+            "description": "Left out when it is not known now, as while the organization's records are being read: ask again."
           }
         },
         "required": [
@@ -11142,7 +11142,7 @@
             "type": "integer"
           },
           "volumes": {
-            "description": "The volumes that a customer made, and boot disks kept after their instance. The boot disk of an instance and the volumes of an image are not among them: their size is in `storage_gib` alone.",
+            "description": "The volumes that a customer made, and the boot disks with `keep`, from the moment that the instance has it. Another boot disk and the volumes of an image are not among them: their size is in `storage_gib` alone.",
             "format": "uint64",
             "maximum": 18446744073709551615,
             "minimum": 0,

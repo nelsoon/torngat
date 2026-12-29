@@ -24,7 +24,7 @@ use torngat_api::quota::{
 use torngat_api::tenancy::{Organization, SYSTEM_ORGANIZATION};
 use torngat_api::{Etag, Name, Scope};
 use torngat_seam::quotas::{self as stored, Limits};
-use torngat_seam::{QuotaAsk, QuotaUse};
+use torngat_seam::{OpError, QuotaAsk, QuotaUse};
 use torngat_store::{
     Condition, Key, KeyError, Operation, Prefix, StoreError, Transaction, Versioned,
 };
@@ -80,12 +80,15 @@ fn shown(used: QuotaUse) -> QuotaUsage {
 async fn counted(st: &AppState, org: &Name) -> Result<Option<QuotaUsage>, ApiError> {
     let of = Scope::Organization { org: org.clone() };
     let _one = ASKED.acquire().await;
-    match st.seam.quota_use(&of, QuotaAsk::AtOnce).await {
-        Ok(used) => Ok(Some(shown(used))),
-        Err(e) => match e.into() {
-            ApiError::Unavailable => Ok(None),
-            e => Err(e),
-        },
+    known(st.seam.quota_use(&of, QuotaAsk::AtOnce).await)
+}
+
+/// The use that was `answered`; none when it is not known now.
+fn known(answered: Result<QuotaUse, OpError>) -> Result<Option<QuotaUsage>, ApiError> {
+    match answered.map(shown).map_err(ApiError::from) {
+        Ok(used) => Ok(Some(used)),
+        Err(ApiError::Unavailable) => Ok(None),
+        Err(e) => Err(e),
     }
 }
 
@@ -225,24 +228,26 @@ pub struct QuotaQuery {
     recount: bool,
 }
 
-/// The limits of one organization and what it holds.
+/// The limits of one organization and what it holds. The limits are answered, and so can be changed, also
+/// while what it holds is not known; not so to who asks for a new count.
 pub async fn get_quota(
     State(st): State<AppState>,
     Path(org): Path<String>,
     q: Params<QuotaQuery>,
 ) -> Result<Json<OrganizationQuota>, ApiError> {
-    let ask = match query(q)? {
-        QuotaQuery { recount: true } => QuotaAsk::Recount,
-        QuotaQuery { recount: false } => QuotaAsk::Wait,
-    };
+    let QuotaQuery { recount } = query(q)?;
     let scope = organization(&org)?;
     let found: Organization = find(&st, &scope).await?;
-    let used = shown(st.seam.quota_use(&scope, ask).await?);
+    let used = if recount {
+        Some(shown(st.seam.quota_use(&scope, QuotaAsk::Recount).await?))
+    } else {
+        known(st.seam.quota_use(&scope, QuotaAsk::Wait).await)?
+    };
     let org = found.metadata.name;
     let key = stored::org_key(&org).map_err(internal)?;
     let own = st.seam.get(&key).await?;
     let own = record(&st, &key, own.as_ref());
-    Ok(Json(quota(org, own, &defaults(&st).await?, Some(used))))
+    Ok(Json(quota(org, own, &defaults(&st).await?, used)))
 }
 
 /// Replaces the limits of one organization, on the condition that they are those the etag is of: the one
@@ -416,6 +421,16 @@ mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
     use crate::testing;
+
+    /// A count that is not there now leaves the use out; any other failure is an answer of its own.
+    #[test]
+    fn only_a_count_that_is_not_there_leaves_the_use_out() {
+        let used = known(Ok(QuotaUse::default())).unwrap();
+        assert_eq!(used, Some(QuotaUsage::default()));
+        let gone = OpError::Store(StoreError::Unavailable);
+        assert_eq!(known(Err(gone)).unwrap(), None);
+        assert!(known(Err(OpError::Invalid("x".into()))).is_err());
+    }
 
     /// Organizations that are not counted in the page's time are in the page, without their use; once
     /// they are counted they have it, in the page's order.

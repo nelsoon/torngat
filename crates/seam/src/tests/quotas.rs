@@ -124,6 +124,58 @@ async fn a_customer_s_create_is_checked_and_the_platform_s_is_not() {
     store.shutdown().await.unwrap();
 }
 
+/// A write that its conditions refuse is answered as that, by position, also when the quota refuses it: at
+/// the limit, and with limits that cannot be read; in both forms. The quota's answer is for one whose
+/// conditions hold.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_condition_that_fails_is_said_before_the_quota() {
+    let dir = TempDir::new().unwrap();
+    let store = open(dir.path()).await;
+    let (here, over) = forms(&store, Caller::Tenant, &Default::default()).await;
+    let [_, _, _, network]: [Kind; 4] = kinds();
+    let made = network.make(&here, "a", issued(&here).await).await.unwrap();
+    let other = network.make(&here, "other", issued(&here).await).await;
+    other.unwrap();
+    let own = key("quotas/orgs/acme");
+    for limits in [at_most(2), b"damaged".to_vec()] {
+        let put = store.put(own.clone(), limits, Precondition::None);
+        put.await.unwrap();
+        for seam in [&here, &over.seam] {
+            let create = async |name: &str, first: Condition| {
+                let uid = issued(seam).await;
+                let (at, value) = (network.key(name), network.new_record(name, uid));
+                let absent = Condition::Absent { key: at.clone() };
+                let put = Operation::Put { key: at, value };
+                let txn = Transaction::new(vec![first, absent], vec![put]);
+                seam.transact(txn).await
+            };
+            let there = || Condition::Exists {
+                key: network.key("other"),
+            };
+            let failed = match create("a", there()).await {
+                Err(StoreError::ConditionFailed { failed }) => failed,
+                other => panic!("{other:?}"),
+            };
+            let failed: Vec<_> = failed.iter().map(|f| (f.position, f.current)).collect();
+            assert_eq!(failed, [(1, Some(made))]);
+            let alone = network.make(seam, "a", issued(seam).await).await;
+            let current = match alone {
+                Err(StoreError::PreconditionFailed { current }) => current,
+                other => panic!("{other:?}"),
+            };
+            assert_eq!(current, Some(made));
+            let refused = create("b", there()).await;
+            let by_quota = matches!(
+                refused,
+                Err(StoreError::QuotaExceeded(_) | StoreError::QuotaUnreadable)
+            );
+            assert!(by_quota, "{refused:?}");
+        }
+    }
+    drop(over);
+    store.shutdown().await.unwrap();
+}
+
 /// A caller whose writes are checked reaches the store by no write that skips the check: the handle writes
 /// at these places alone, and each that a customer's put can come to first asks what it adds.
 #[test]

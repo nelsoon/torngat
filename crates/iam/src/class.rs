@@ -20,6 +20,7 @@ pub enum Class {
     /// and who has an account trust one of another organization lets that one be it.
     /// Who defines, attaches or removes a tag can lift a rule that reads it. That
     /// nobody gives more than they hold does not catch any of these.
+    /// Who sets the quotas of organizations is not among them: that lets nobody in and gives them nothing.
     PredefinedOnly,
     /// In any role.
     Open,

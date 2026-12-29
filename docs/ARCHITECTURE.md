@@ -195,8 +195,9 @@ projects. It is the count that [quotas](#quotas) are checked against.
 - What one record counts is said in one place (`ledger/count.rs`). Whatever is listed counts, also while it is made or
   deleted. An instance that is wanted stopped and is parked or on no node counts no vCPU and no memory, unless its start is
   asked: that counts from the asking, and not once the instance is being deleted. A boot disk counts once in the storage, at
-  the larger of what its instance asks and what its volume has, and is no volume of its own while its instance is there; the
-  volumes of an image count in the storage alone. A record that does not decode counts as one of its kind, its
+  the larger of what its instance asks and what its volume has. It is one of the volumes only if it is to be kept
+  (`boot_disk.keep`), and then from its instance's record on: so the write that asks for it is checked, and the delete that
+  leaves it to the customer adds nothing. The volumes of an image count in the storage alone. A record that does not decode counts as one of its kind, its
   size not known: the answer says how many there are and the log names their keys.
 - The sums are in memory, in no record. An organization is read when it is first asked for, from this replica's own copy
   and after a confirmation of the lead, up to four at once; from then on it follows the store's watch, which carries what
@@ -230,7 +231,8 @@ asks for before it writes it.
 - **The answers.** Over the limit by what is stored alone: `403 RESOURCE_EXHAUSTED`, with `QUOTA_EXCEEDED` in `error.details`
   for each limit. Over it only with the places of others: the write waits up to a second for them, then `503` with
   `Retry-After`. A record of limits that cannot be read, where it decides: `503 QUOTA_UNREADABLE` until the operator sets it
-  again. A request whose id was used before gets its first answer, and is not checked again.
+  again. Before one of these is answered the write's own conditions are read: if one fails, the answer is that, as without a quota. So a
+  request whose id was used before gets its first answer, and a name that is taken is said to be.
 - What is held of records that cannot be read is not known, so the check goes by what is known, and the operator sees how many
   there are.
 - The two API programs ask the one ledger of the controller program that leads. A write that adds costs one more confirmation of

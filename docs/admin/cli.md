@@ -605,7 +605,7 @@ torngat quota defaults set [the same options]
 ```
 
 - What each organization holds and the most that it may, as `used/limit`. For the operator: reading takes `platform.viewer`,
-  `platform.admin` or an administrator's key; the others take `platform.admin` or that key.
+  `platform.admin` or an administrator's key; `defaults get` and whatever changes something take `platform.admin` or that key.
 - `N` is a number, `unlimited`, or `default` for no limit of its own. `set` keeps the limits that you do not name.
 - A limit below what is held deletes and stops nothing.
 - `?` in the list: that limit cannot be read, and nothing more of it can be made. A warning before the table says whose it is.

@@ -351,7 +351,7 @@ A quota is the most that an organization may have in all its projects together. 
 | `instances` | 20 | every instance, running or not |
 | `vcpus` | 40 | of the instances that run or are to run |
 | `memory_mib` | 102400 | memory of the same instances |
-| `volumes` | 40 | volumes, and boot disks kept after their instance |
+| `volumes` | 40 | volumes, and boot disks that are kept when their instance is deleted (`keep`) |
 | `storage_gib` | 2048 | every volume and boot disk, and the volumes of images |
 | `images` | 20 | |
 | `networks` | 20 | |
@@ -390,12 +390,12 @@ How it counts:
 - Everything counts from when it is accepted until it is deleted for good.
 - A stopped instance takes no vCPU and no memory once its node has the memory back, or when it is on no node. Its disks still take
   their storage. A start takes them again from when it is asked; if it fails, they are free again.
-- A boot disk is in the storage, not among the volumes, unless it was kept after its instance. The volumes of an image are in the
-  storage too.
+- A boot disk is in the storage. One with `keep` is also among the volumes, already while its instance is there, so that deleting
+  the instance adds nothing. The volumes of an image are in the storage alone.
 - `unreadable` is how many records the server cannot read. Each counts as one, but its size is not known, so the organization may
   hold more than is shown, and more than its limit. The controller's log has a line for each, "a record cannot be read", with
   its key.
-- `-` in the list, or no `usage` in the API, means that the number is not known now; `torngat quota get` can answer `503` then.
+- `-` in the list, or no `usage` in the API, means that the number is not known now. With `--recount`, `torngat quota get` answers `503` then.
   A large organization takes a moment the first time after a controller started: ask again. If it stays, look in the
   controller's log for "could not be read for its quota".
 - `--recount` reads all of the organization's records again; the others who ask are answered meanwhile. You should never need it:
