@@ -24,7 +24,7 @@ use crate::body_time::{BODY_TIME, SIGN_IN_BODY_TIME};
 pub(super) const VISITS: &str = "/v1/orgs/acme/visits";
 /// Whose person somebody is there, and their session there.
 pub(super) const WHO: &str = "/v1/orgs/partner/whoami";
-const HERE: &str = "/v1/orgs/partner/sessions/current";
+pub(super) const HERE: &str = "/v1/orgs/partner/sessions/current";
 const SITES: &str = "/v1/orgs/partner/projects/web/networks";
 const SITE: &str = "/v1/orgs/partner/projects/web/networks/n1";
 const SITE_KEY: &str = "network/orgs/partner/projects/web/networks/n1";

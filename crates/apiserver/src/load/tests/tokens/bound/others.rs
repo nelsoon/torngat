@@ -2,7 +2,7 @@
 //! account's.
 
 use super::super::emergency::{Emergency, SESSION_KEY};
-use super::super::visit::{LETS_IN_KEY, LETS_OUT_KEY, VISITS, WHO};
+use super::super::visit::{HERE, LETS_IN_KEY, LETS_OUT_KEY, VISITS, WHO};
 use super::*;
 
 const REFRESH_THERE: &str = "/v1/orgs/partner/sessions/current:refresh";
@@ -230,4 +230,146 @@ async fn the_emergency_account_s_session_is_bound_too() {
     ended(&s.send(get(WHOAMI, &second_both)).await);
     over(&s.send(asks(REFRESH, &second.cookie, None)).await);
     m.s.end().await;
+}
+
+/// The binding writes the record of the emergency account's session too, so what ends that session looks
+/// again when it changed: none is left that a sign-out, or a second key, was told of as ended. A sign-in that
+/// takes its place meanwhile is another, and stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_end_of_the_emergency_account_s_session_wins_over_its_binding() {
+    let mut m = Emergency::new().await;
+    // The last read of the gate, which looks twice before a sign-out, and the first of the end.
+    for (by_two_keys, read) in [(false, 2), (false, 3), (true, 1), (true, 2)] {
+        let made = made_at("acme", &m.sign_in().await);
+        let pass = pass_of(&m.s.registers(&made, &Browser::new()).await);
+        let with_a_pass = both(&made, &pass);
+        let req = match by_two_keys {
+            true => {
+                let shown = Browser::new().registers(&made.challenge, &made.offer);
+                asks(&made.register, &made.cookie, Some(&shown))
+            }
+            false => cooked("DELETE", CURRENT, &made.cookie, json!({})),
+        };
+        let app = m.s.held_app(SESSION_KEY);
+        let binds = async {
+            assert_eq!(m.s.who(&with_a_pass).await, 200);
+            bound_before(&m.s.e.raw(SESSION_KEY).await.value);
+        };
+        let (told, ()) = held_at(app, req, read, binds).await;
+        match by_two_keys {
+            true => over(&told),
+            false => assert_eq!(told.0, 200, "{}", told.2),
+        }
+        let left = m.s.e.store.get(&at(SESSION_KEY)).await.unwrap();
+        assert!(left.is_none(), "{by_two_keys} {read}: it is there");
+        assert_eq!(m.s.who(&with_a_pass).await, 401);
+    }
+    for read in [2, 3] {
+        let first = made_at("acme", &m.sign_in().await);
+        let out = cooked("DELETE", CURRENT, &first.cookie, json!({}));
+        let app = m.s.held_app(SESSION_KEY);
+        let signs_in = async { made_at("acme", &m.sign_in().await).cookie };
+        let (told, second) = held_at(app, out, read, signs_in).await;
+        assert_eq!(told.0, 200, "{}", told.2);
+        assert_eq!(m.s.who(&second).await, 200, "the end was not its");
+    }
+    m.s.end().await;
+}
+
+/// A session that is written again at each look is not said to be ended.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_end_of_the_emergency_account_s_session_that_is_not_made_says_so() {
+    let mut m = Emergency::new().await;
+    let made = made_at("acme", &m.sign_in().await);
+    let out = cooked("DELETE", CURRENT, &made.cookie, json!({}));
+    let (held, app) = m.s.held_app(SESSION_KEY);
+    // Each try of the end reads it once, after the gate's two reads, which are left alone.
+    let all = 2 + 5;
+    let writes = async {
+        for n in 1..=all {
+            held.until_entered(n).await;
+            if n > 2 {
+                let record = m.s.e.raw(SESSION_KEY).await.value;
+                m.s.e.put_raw(SESSION_KEY, record).await;
+            }
+            held.go.add_permits(1);
+        }
+    };
+    let (told, ()) = tokio::join!(answer_of(app, out), writes);
+    assert_eq!(told.0, 503, "{}", told.2);
+    assert_eq!(held.entered.load(Ordering::SeqCst), all);
+    assert_eq!(m.s.who(&made.cookie).await, 200);
+    m.s.end().await;
+}
+
+/// A visit that its holder or a second key ends while a write of its binding is under way is not written
+/// back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_visit_that_ends_while_it_is_bound_is_not_written_back() {
+    let mut s = SignedIn::agreed_with_web().await;
+    let home = s.cookie("ann").await;
+    // A registration by one key ends nothing of another's before it is written.
+    for (is_registered, by_two_keys) in [(false, false), (true, false), (true, true)] {
+        let made = s.visit_offered(&home).await;
+        let browser = Browser::new();
+        // The read before a write, as in the test above.
+        let (req, read) = match is_registered {
+            true => {
+                let pass = pass_at("partner", &s.registers(&made, &browser).await);
+                (get(WHO, &both(&made, &pass)), 1)
+            }
+            false => {
+                let shown = browser.registers(&made.challenge, &made.offer);
+                (asks(&made.register, &made.cookie, Some(&shown)), 2)
+            }
+        };
+        let (key, _) = s.visit_record(&made).await;
+        let app = s.held_app(LETS_IN_KEY);
+        let ends = async {
+            if by_two_keys {
+                over_at("partner", &s.registers(&made, &Browser::new()).await);
+            } else {
+                let out = cooked("DELETE", HERE, &made.cookie, json!({}));
+                assert_eq!(s.send(out).await.0, 200);
+            }
+        };
+        let (told, ()) = held_at(app, req, read, ends).await;
+        match is_registered {
+            true => assert_eq!(told.0, 401, "{}", told.2),
+            false => over_at("partner", &told),
+        }
+        let left = s.e.store.get(&at(&key)).await.unwrap();
+        assert!(left.is_none(), "{is_registered} {by_two_keys}: it is back");
+        assert_eq!(s.there(&made.cookie).await.0, 401);
+    }
+    s.end().await;
+}
+
+impl SignedIn {
+    /// Another program of the API, whose requests wait once they have read `key`. This one's do not.
+    fn held_app(&mut self, key: &'static str) -> (Arc<Held>, axum::Router) {
+        let free = self.e.st.seam.clone();
+        let held = self.held_after_reading_of(key);
+        let app = web_app(&self.e.st, &self.keys);
+        self.e.st.seam = free;
+        (held, app)
+    }
+}
+
+/// The answer of the held program to `req`, with what is done `meanwhile`: once its read number `read` was
+/// made, and before it is told of it.
+async fn held_at<T>(
+    (held, app): (Arc<Held>, axum::Router),
+    req: Request<Body>,
+    read: usize,
+    meanwhile: impl Future<Output = T>,
+) -> (Answered, T) {
+    held.go.add_permits(read - 1);
+    let meanwhile = async {
+        held.until_entered(read).await;
+        let made = meanwhile.await;
+        held.go.add_permits(50);
+        made
+    };
+    tokio::join!(answer_of(app, req), meanwhile)
 }

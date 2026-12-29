@@ -593,13 +593,14 @@ pub(super) fn is_its(id: &torngat_pki::SessionId, org: &Name) -> bool {
     *id.holder() == Holder::emergency(org)
 }
 
-/// Removes the session that is as in `record`. One that another took the place of, or that is gone, is
-/// ended already.
-pub(super) async fn end(state: &AppState, record: &Stamp) -> Result<(), ApiError> {
-    let key = record.key.clone();
-    let gone = vec![Operation::Delete { key }];
-    commit(state, std::slice::from_ref(record), gone).await?;
-    Ok(())
+/// Removes the session at `key`, while it is of the `revision`. `false`: it is not, and nothing is written.
+pub(super) async fn end(state: &AppState, key: &Key, revision: u64) -> Result<bool, ApiError> {
+    let record = Stamp {
+        key: key.clone(),
+        revision: Some(revision),
+    };
+    let gone = vec![Operation::Delete { key: key.clone() }];
+    commit(state, &[record], gone).await
 }
 
 /// The one write here: `writes`, while each of `read` is as it was. `false`: one is not, and nothing is

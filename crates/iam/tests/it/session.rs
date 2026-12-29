@@ -1065,7 +1065,8 @@ fn of_a_browser(text: &str) -> String {
     text.replace(r#""client":"cli""#, r#""client":"web""#)
 }
 
-/// In the web interface a person's session at an organization is, a guest's, and the emergency account's. None of the command line is, nor an operator's or a service's.
+/// In the web interface a person's session at an organization is, a guest's, and the emergency account's.
+/// None of the command line is, nor an operator's or a service's.
 #[test]
 fn no_other_session_is_bound_to_a_browser() {
     let why = Some(SessionDamage::NotEnforced("bound_key"));
