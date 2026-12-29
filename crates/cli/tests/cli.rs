@@ -976,6 +976,43 @@ async fn a_move_is_shown_and_confirmed() {
     e.store.shutdown().await.unwrap();
 }
 
+/// A move is of what was read: its etag is sent, and one that is refused is not sent again. Where the roles
+/// may not be listed, this is said, and it can still be moved.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_move_is_of_what_was_shown() {
+    let e = Env::new().await;
+    let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = sent.clone();
+    let app = move |method: axum::http::Method, uri: axum::http::Uri, body: String| {
+        let seen = seen.clone();
+        async move {
+            if method == "POST" {
+                let body: Value = serde_json::from_str(&body).unwrap();
+                seen.lock().unwrap().push((uri.path().to_owned(), body));
+                return (axum::http::StatusCode::CONFLICT, axum::Json(json!({})));
+            }
+            if uri.path().ends_with("/policy") {
+                return (axum::http::StatusCode::FORBIDDEN, axum::Json(json!({})));
+            }
+            let read = json!({"metadata": {"etag": "\"a\""}, "spec": {"parent": "a"}});
+            (axum::http::StatusCode::OK, axum::Json(read))
+        }
+    };
+    let (chain, key) = (e.api_tls.0.as_bytes(), e.api_tls.1.as_bytes());
+    let app = axum::Router::new().fallback(app);
+    let api = serve_app(app, Listener::Loopback, chain, key).await;
+    let to = ["project", "move", "acme/web", "--no-parent"];
+    let to = [&to[..], &["--confirm", "web"]].concat();
+    let o = e.exec(&to, "key", &api).await;
+    assert_eq!((o.code, o.stdout.as_str()), (1, ""), "{}", o.stderr);
+    let note = "note: more roles can end or begin to count";
+    assert!(o.stderr.starts_with(note), "{}", o.stderr);
+    let path = "/v1/orgs/acme/projects/web:move".to_owned();
+    let body = json!({"parent": null, "etag": "\"a\""});
+    assert_eq!(*sent.lock().unwrap(), [(path, body)]);
+    e.store.shutdown().await.unwrap();
+}
+
 /// Without a terminal and without `--confirm`, or with another name in it, the delete of an
 /// organization is refused before anything is sent, also with the name on standard input; it says
 /// that the name is lost, and how to confirm.
