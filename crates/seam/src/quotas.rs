@@ -91,7 +91,7 @@ impl Limits {
         let ok = l.v == VERSION
             && (1..=MAX_BY_BYTES).contains(&l.by.len())
             && l.of.is_none() == (key.as_str() == DEFAULTS)
-            && (!key.as_str().starts_with(PROJECTS) || l.limits.of_a_project().is_some());
+            && (!key.as_str().starts_with(OF_PROJECTS) || l.limits.of_a_project().is_some());
         ok.then_some(l).ok_or(Unreadable)
     }
 }
@@ -105,7 +105,7 @@ pub fn is_the_platform_s(org: &Name) -> bool {
 pub const DEFAULTS: &str = "platform/settings/quotas";
 
 /// What the keys of the limits of projects begin with.
-const PROJECTS: &str = "quotas/projects/";
+const OF_PROJECTS: &str = "quotas/projects/";
 
 /// [`DEFAULTS`], as a key.
 pub fn defaults_key() -> Result<Key, KeyError> {
