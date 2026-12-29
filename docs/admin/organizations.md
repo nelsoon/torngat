@@ -92,11 +92,8 @@ person too.
 
 The only administrator left, or the provider was shut down. The customer puts it right with the organization's
 [emergency account](#its-emergency-account), which is administrator there whatever is in the organization. While it opens
-(`torngat org emergency-status acme` says `open`), they need nothing of you. Else recover it: that is
-how you let somebody in.
-
-In this version an administrator's key can also still give a role itself, on the customers' API (`torngat access grant`). The next change
-takes that away, so do not build on it.
+(`torngat org emergency-status acme` says `open`), they need nothing of you. Else recover it: **that is your only way to let
+somebody in.**
 
 1. **Be sure who asks you for it**: the platform cannot tell whether that person speaks for the customer, and whoever has the code can
    do everything there. Then make the code with an **administrator's key**. From this command on none of the account's passkeys
@@ -128,7 +125,7 @@ takes that away, so do not build on it.
 Two things that this costs:
 
 - **It needs the sign-in's page and a passkey.** While [the pages](install.md#browsers) do not work, or the name in `SIGN_IN` is not
-  right, nobody uses the code: repair the pages first.
+  right, nobody uses the code, and you have no other way to let somebody in: repair the pages first.
 - **While the organization is frozen nobody is made `admin`.** The account signs in, reads, and disables providers and service
   accounts. Everything else waits until you lift the freeze.
 
@@ -157,7 +154,8 @@ If somebody hostile is in the organization, keep them out before you let anybody
    A freeze lets everybody disable, whoever is hostile too, and one who does it again and again can hold you back: the command of step 2
    says "changed: read it again", or the use of the code is answered `503`. Repeat it until it holds: the same code can be used again. No
    number of tries is sure. **What stops it for good is to disable the provider or the service account that they come with, or to
-   delete the agreement**: the account does that as soon as it is in. In this version an administrator's key can do it before that.
+   delete the agreement**: the account does that as soon as it is in. Until then nothing of the platform stops it: your key
+   cannot. If it cannot wait for the customer, use the code yourself, and recover once more for the customer afterwards.
 4. Lift the freeze. Then the account removes the rest: the roles that they do not know (`torngat --session acme-emergency access list --org acme`), those on
    projects too, the service accounts and the providers; and it gives `admin` to who shall have it.
 
@@ -257,10 +255,10 @@ They do the rest without you, from the code to the first `admin`:
    made on their own machine:
 
    ```sh
-   torngat project create acme/web
-   torngat service-account create acme/first
-   torngat service-account key create acme/first laptop --fingerprint torngatk1-sha256:...
-   torngat access grant editor orgs/acme/serviceAccounts/first --project acme/web
+   torngat --session acme-emergency project create acme/web
+   torngat --session acme-emergency service-account create acme/first
+   torngat --session acme-emergency service-account key create acme/first laptop --fingerprint torngatk1-sha256:...
+   torngat --session acme-emergency access grant editor orgs/acme/serviceAccounts/first --project acme/web
    ```
 
    Advise them not to give it `admin` on the organization: whoever gets the key would then have everything.

@@ -299,7 +299,7 @@ What else changes:
 
 - **`torngat org recover` and `POST /v1/platform/organizations/{org}:recover` are gone** (breaking), with the permission
   `platform.organizations.recover`. To let somebody in, recover the emergency account, `torngat org emergency-code ORG --recover`: the customer uses the code and names the `admin`.
-  An administrator's key can still give a role on the customers' API, until the next change takes that away. See
+  An administrator's key gives nobody a role in a customer's organization any more. See
   [when nobody administers it](organizations.md#when-nobody-administers-it-any-more).
 - **That needs the [web interface's sign-in page](install.md#browsers) and a passkey**, and under a freeze no `admin` is named before
   the lift. Change a runbook that has the old command.

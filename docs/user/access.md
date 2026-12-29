@@ -11,7 +11,8 @@ Those who run the platform cannot read or change what is in your organization wi
 people, roles, limits, consoles. They can:
 
 - see which instances, volumes and images there are, to run the machines: the name, the project, the state, the size and the machine of each.
-  Not what you wrote in them, such as labels, descriptions, user data or SSH keys;
+  Not what you wrote in them, such as labels, descriptions, user data or SSH keys. The platform's backups hold them too, encrypted; whoever
+  has a backup and its recovery code can read them;
 - [freeze](projects.md) it, which stops its instances or refuses changes, with a reason that you read; and delete it, once no project is
   in it;
 - name an administrator for it, when nobody administers it any more;
@@ -133,7 +134,7 @@ them all that it gives your own.
 - **This does not protect the grants of a disabled identity provider**: they count for nothing, and the last `admin` among
   them goes without a refusal. Before you take them back, give `admin` to somebody of another provider.
 - **A role with `metadata.origin` `recovery` is of an earlier version**, in which the platform's operator had a command to name an
-  `admin`: you can take it back as any other. With an administrator's key they can still give a role in this version, as you can.
+  `admin`: you can take it back as any other. They give nobody a role in your organization any more.
 - The same role given twice to the same user or group in one place, under the same formula or both without one (`ALREADY_EXISTS`, with the ID of the first).
 
 ## Deny rules: what nobody may do, whatever their roles
