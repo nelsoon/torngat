@@ -191,7 +191,7 @@ node the corrected one. The kinds that are the platform's alone are decoded as t
 <a id="what-an-organization-holds"></a>
 **What an organization holds** (`crates/seam/src/ledger.rs`; #145). The controller program sums, from the records, what
 each organization and each of its projects holds: instances, vCPUs, memory, volumes, storage, images, networks and
-projects. It is the count that quotas will be checked against; no limit is set and nothing is refused yet.
+projects. It is the count that [quotas](#quotas) are checked against.
 - What one record counts is said in one place (`ledger/count.rs`). Whatever is listed counts, also while it is made or
   deleted. An instance that is wanted stopped and is parked or on no node counts no vCPU and no memory, unless its start is
   asked: that counts from the asking, and not once the instance is being deleted. A boot disk counts once in the storage, at
@@ -210,6 +210,34 @@ projects. It is the count that quotas will be checked against; no limit is set a
 - The operator reads it at `GET /v1/platform/quotas` and `/v1/platform/quotas/{org}` (`platform/quotas.rs`). A page asks for
   all its organizations without waiting for a count, 16 at once for all pages together, and again for those that are not
   counted, for 10 seconds in all; what is not known then is left out.
+
+<a id="quotas"></a>
+**Quotas** (`crates/seam/src/ledger/places.rs`, `crates/seam/src/quotas.rs`; #145). The operator limits each of those numbers
+for an organization, in `quotas/orgs/<org>`; what it leaves out follows the defaults (`platform/settings/quotas`), and what
+these leave out the figures that the platform comes with (`quotas::shipped`). The controller program checks what a customer
+asks for before it writes it.
+- **Who is checked.** Each caller of the controller program writes for customers or not (`Seam::writes_for_customers`): the
+  customers' API does. The scheduler, the operators' API and the platform's own work are never held back, and `system` has no
+  limit. So a boot disk of an instance that was let in, or the volumes of an image, are always made.
+- **What is checked.** Every write of that caller that makes a counted record, or makes one count for more (`Adds`): a create,
+  a larger disk, a start. For a larger one the difference counts. A write that adds nothing asks nothing, so an organization over
+  its limit can still change and delete what it has.
+- **The place.** Such a write asks the ledger's task, in one message, whether it fits and takes a place there: from then on its
+  key counts as the larger of what is stored and what the write makes, until the watch has shown what became of it. So two
+  writes at once cannot pass a limit together. The write goes to the store pinned to the lead that its place was taken in
+  (`Store::transact_in`). One without a clear answer keeps its place until a barrier has answered (`Store::barrier`): then it
+  has landed, or never will. The places are not in what a lagged watch or a recount drops.
+- **The answers.** Over the limit by what is stored alone: `403 RESOURCE_EXHAUSTED`, with `QUOTA_EXCEEDED` in `error.details`
+  for each limit. Over it only with the places of others: the write waits up to a second for them, then `503` with
+  `Retry-After`. A record of limits that cannot be read, where it decides: `503 QUOTA_UNREADABLE` until the operator sets it
+  again. A request whose id was used before gets its first answer, and is not checked again.
+- What is held of records that cannot be read is not known, so the check goes by what is known, and the operator sees how many
+  there are.
+- The two API programs ask the one ledger of the controller program that leads. A write that adds costs one more confirmation of
+  the lead.
+- `PUT` and `DELETE /v1/platform/quotas/{org}` and `PUT /v1/platform/settings/quotas` write the records, on the condition of their
+  etag. A limit below what is held is taken, and the answer says so (`over`): nothing is deleted or stopped. The delete of an
+  organization takes its record along.
 
 **One object for a uid** (`used` in `crates/seam/src/record.rs`, `crates/controller/src/one_uid.rs`; #571). Of the
 instances, the volumes or the images that say one uid, the one at a key that the customers' API cannot write is used;
@@ -232,7 +260,7 @@ for instances, `ops/volumerequests/...` for volumes, `ops/imagerequests/...` for
 something else with the id is refused. It holds the project's uid and counts for that project only: one of an earlier
 project of the name, or from before the format had a version, is replaced by the create that uses the id. An id is used
 only by a create that made something. What `creates::parts` makes stays at least two conditions and two writes under the
-store's limits, room for quotas. An operation holds its project's uid: a create's from the project it was made in; a
+store's limits. An operation holds its project's uid: a create's from the project it was made in; a
 delete's read after the instance, the volume or the image, whose revision then proves it. The scheduler makes volumes in a project on the
 condition of their owner's record, not of the project.
 
@@ -624,7 +652,7 @@ Only the API writes a type's record; the controller's passes read it, whether it
   standby's start-up check of its own numbers) may be behind by any amount; only the callers the
   design allows use it, and a test pins them by file. `Store::local_list` (one page of it) and
   `Store::wait_applied` (until a position is applied, by a deadline) are there for API reads served
-  from a member's copy, which come with R3; the ledger of the quotas reads the first there too, after a
+  from a member's copy, which come with R3; the ledger reads the first there too, to count what an organization holds, after a
   confirmation of the lead ([below](#what-an-organization-holds)); how each read is served (the leader, the copy, or the
   copy behind a read index) is `routes::read_mode`, decided by the caller, `consistency=leader`
   and the copy's follower half.
@@ -948,8 +976,8 @@ Only the API writes a type's record; the controller's passes read it, whether it
   A decision about a guest reads six keys more, in the same view (`load/visitor.rs`): their organization's state and freeze,
   the session at home, their provider, and what each organization says of the other. Any of them that is not as it was ends the
   visit. The first two of a write's conditions for it are the state and the session at home, as whoever changes the others
-  puts the state again. With the tree of the folders it is 15 of the 16 keys that one read can have, and with two
-  for quotas the largest create has 16 of 16 conditions. When what one says of the other changes, the visits from before go (`visit::clear`, after the write).
+  puts the state again. It is 14 of the 16 keys that one read can have, and with two left free the largest create has 16 of
+  16 conditions. When what one says of the other changes, the visits from before go (`visit::clear`, after the write).
 
   A **service** of another organization comes as a service account of this one: `Account::acting_for` says which service acts as
   it. Its roles are the account's; it is somebody only while the other organization is in `Facts::outside`, whose freeze holds
@@ -1097,7 +1125,7 @@ Only the API writes a type's record; the controller's passes read it, whether it
   checked again in the same request, until it is saved again.
   The write is on the condition that the record is as read, or still absent; and when a formula reads the project's
   tags, that the organization's state key is, which every write of a tag puts again. The largest create has 14 of a
-  transaction's 16 conditions with that, two of them kept for a quota.
+  transaction's 16 conditions with that, two of them left free.
   `crates/apiserver/src/formulas.rs` is what the API holds of the program: one organization has at most two requests
   with it at once. The customers' program alone can reach it, so the platform's own organization, the only one that
   the operators' side makes anything in, has no custom limits; if its record had one, what that is on would be refused.

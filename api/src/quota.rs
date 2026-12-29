@@ -1,19 +1,85 @@
-//! What an organization holds, as a quota counts it (`/v1/platform/quotas`, #145).
+//! How much an organization may have, and what it holds (`/v1/platform/quotas`, #145).
 
 use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
 
 use crate::Name;
+use crate::meta::Etag;
 
-/// What the platform's operator sees of an organization's quota: what it holds now. No limit is set or
-/// kept yet.
+/// The reason in a `403 RESOURCE_EXHAUSTED`: the request would pass a limit of a quota. The answer has one
+/// detail with it for each such limit, whose `metadata` says which (`quota`, by its name here), whose it is
+/// (`layer`, `organization` now, and `resource`, its path), the `limit` and what was `asked`.
+pub const QUOTA_EXCEEDED: &str = "QUOTA_EXCEEDED";
+
+/// The reason in a `503`: the limits that the request must be checked against cannot be read. It stays so
+/// until the platform's operator sets them again.
+pub const QUOTA_UNREADABLE: &str = "QUOTA_UNREADABLE";
+
+/// What the platform's operator sees of an organization's quota.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct OrganizationQuota {
     pub organization: Name,
+    /// The limits of its own. What is left out follows the defaults.
+    pub limits: QuotaLimits,
+    /// The limit of each now, its own or the default. One that is left out cannot be read: nothing more of
+    /// it can be made until it is set again.
+    pub in_force: QuotaLimits,
     /// Left out in a list when it is not known now, as while the organization's records are being read:
     /// ask again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<QuotaUsage>,
+    /// What it holds more of than it may, as after a limit was lowered. Nothing of it is deleted or
+    /// stopped, and nothing more of it can be made.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub over: Vec<QuotaName>,
+    /// To send back with a change.
+    pub etag: Etag,
+    /// When its own limits were set; left out when it has none.
+    #[cfg_attr(feature = "schema", schemars(with = "Option<crate::schema::Time>"))]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "time::serde::rfc3339::option"
+    )]
+    pub update_time: Option<OffsetDateTime>,
+    /// Its own limits cannot be read: set them again, or delete them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unreadable: bool,
+}
+
+/// The limits of an organization that has none of its own (`/v1/platform/settings/quotas`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct DefaultQuota {
+    /// What the operator set. What is left out is as the platform comes.
+    pub limits: QuotaLimits,
+    /// The default of each now. Empty when what is set cannot be read.
+    pub in_force: QuotaLimits,
+    /// To send back with a change.
+    pub etag: Etag,
+    /// When they were set; left out when they never were.
+    #[cfg_attr(feature = "schema", schemars(with = "Option<crate::schema::Time>"))]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "time::serde::rfc3339::option"
+    )]
+    pub update_time: Option<OffsetDateTime>,
+    /// They cannot be read: until they are set again, no organization can make more of what it has no
+    /// limit of its own for.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unreadable: bool,
+}
+
+/// Body of the `PUT` of an organization's limits, and of the defaults: it replaces all of them. The etag is
+/// the one of the last read, so that a change made since is not lost.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct PutQuotaRequest {
+    pub limits: QuotaLimits,
+    pub etag: Etag,
 }
 
 /// What a quota limits, by the names of [`QuotaLimits`] and [`QuotaUsage`].
@@ -110,6 +176,20 @@ pub struct QuotaLimits {
 }
 
 impl QuotaLimits {
+    /// The limit that `of` gives for each name.
+    pub fn new(of: impl Fn(QuotaName) -> Option<QuotaLimit>) -> Self {
+        Self {
+            instances: of(QuotaName::Instances),
+            vcpus: of(QuotaName::Vcpus),
+            memory_mib: of(QuotaName::MemoryMib),
+            volumes: of(QuotaName::Volumes),
+            storage_gib: of(QuotaName::StorageGib),
+            images: of(QuotaName::Images),
+            networks: of(QuotaName::Networks),
+            projects: of(QuotaName::Projects),
+        }
+    }
+
     pub fn get(&self, name: QuotaName) -> Option<QuotaLimit> {
         match name {
             QuotaName::Instances => self.instances,
@@ -146,6 +226,21 @@ pub struct QuotaUsage {
     pub unreadable: u64,
 }
 
+impl QuotaUsage {
+    pub fn get(&self, name: QuotaName) -> u64 {
+        match name {
+            QuotaName::Instances => self.instances,
+            QuotaName::Vcpus => self.vcpus,
+            QuotaName::MemoryMib => self.memory_mib,
+            QuotaName::Volumes => self.volumes,
+            QuotaName::StorageGib => self.storage_gib,
+            QuotaName::Images => self.images,
+            QuotaName::Networks => self.networks,
+            QuotaName::Projects => self.projects,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
@@ -176,6 +271,7 @@ mod tests {
             assert_eq!(limits.get(name), Some(QuotaLimit::At(7)), "{one}");
             let given = QuotaName::ALL.map(|n| limits.get(n).is_some());
             assert_eq!(given.iter().filter(|g| **g).count(), 1, "{one}");
+            assert_eq!(QuotaLimits::new(|n| limits.get(n)), limits, "{one}");
         }
         assert!(QuotaLimit::At(4).holds(4) && !QuotaLimit::At(4).holds(5));
         assert!(QuotaLimit::UNLIMITED.holds(u64::MAX));
@@ -194,22 +290,73 @@ mod tests {
             projects: 8,
             unreadable: 9,
         };
+        let held = QuotaName::ALL.map(|name| usage.get(name));
+        assert_eq!(held, [1, 2, 3, 4, 5, 6, 7, 8]);
+        let etag: Etag = serde_json::from_str(r#""7""#).unwrap();
+        let limits = |vcpus| QuotaLimits {
+            vcpus: Some(vcpus),
+            ..QuotaLimits::default()
+        };
         let mut quota = OrganizationQuota {
             organization: Name::new("acme").unwrap(),
+            limits: limits(QuotaLimit::At(1)),
+            in_force: limits(QuotaLimit::At(1)),
             usage: Some(usage),
+            over: vec![QuotaName::Vcpus],
+            etag: etag.clone(),
+            update_time: Some(OffsetDateTime::UNIX_EPOCH),
+            unreadable: false,
         };
-        let text = r#"{"organization":"acme","usage":{"instances":1,"vcpus":2,"memory_mib":3,"volumes":4,"storage_gib":5,"images":6,"networks":7,"projects":8,"unreadable":9}}"#;
-        assert_eq!(serde_json::to_string(&quota).unwrap(), text);
-        assert_eq!(
-            serde_json::from_str::<OrganizationQuota>(text).unwrap(),
-            quota
+        let text = concat!(
+            r#"{"organization":"acme","limits":{"vcpus":1},"in_force":{"vcpus":1},"#,
+            r#""usage":{"instances":1,"vcpus":2,"memory_mib":3,"volumes":4,"storage_gib":5,"#,
+            r#""images":6,"networks":7,"projects":8,"unreadable":9},"over":["vcpus"],"#,
+            r#""etag":"7","update_time":"1970-01-01T00:00:00Z"}"#
         );
-        quota.usage = None;
-        let text = r#"{"organization":"acme"}"#;
+        let read = |text| serde_json::from_str::<OrganizationQuota>(text).unwrap();
         assert_eq!(serde_json::to_string(&quota).unwrap(), text);
-        assert_eq!(
-            serde_json::from_str::<OrganizationQuota>(text).unwrap(),
-            quota
+        assert_eq!(read(text), quota);
+        quota = OrganizationQuota {
+            limits: QuotaLimits::default(),
+            in_force: limits(QuotaLimit::UNLIMITED),
+            usage: None,
+            over: Vec::new(),
+            update_time: None,
+            unreadable: true,
+            ..quota
+        };
+        let text = concat!(
+            r#"{"organization":"acme","limits":{},"in_force":{"vcpus":"unlimited"},"#,
+            r#""etag":"7","unreadable":true}"#
         );
+        assert_eq!(serde_json::to_string(&quota).unwrap(), text);
+        assert_eq!(read(text), quota);
+
+        let defaults = DefaultQuota {
+            limits: limits(QuotaLimit::At(0)),
+            in_force: limits(QuotaLimit::At(0)),
+            etag,
+            update_time: None,
+            unreadable: false,
+        };
+        let text = r#"{"limits":{"vcpus":0},"in_force":{"vcpus":0},"etag":"7"}"#;
+        assert_eq!(serde_json::to_string(&defaults).unwrap(), text);
+        assert_eq!(
+            serde_json::from_str::<DefaultQuota>(text).unwrap(),
+            defaults
+        );
+
+        let text = r#"{"limits":{},"etag":"7"}"#;
+        assert!(serde_json::from_str::<PutQuotaRequest>(text).is_ok());
+        for bad in [
+            r#"{"limits":{}}"#,
+            r#"{"etag":"7"}"#,
+            r#"{"limits":{},"etag":"7","v":1}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<PutQuotaRequest>(bad).is_err(),
+                "{bad}"
+            );
+        }
     }
 }

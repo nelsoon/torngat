@@ -222,6 +222,7 @@ is one, `details[0]`: it has an `@type`, and often a `reason`.
 | 400 | `CONSTRAINT_FAILED` | a [limit with a formula](projects.md#limits-with-a-formula) could not be checked | no, an admin corrects it |
 | 401 | `UNAUTHENTICATED` | no valid key or session, or no such call | after you correct it |
 | 403 | `PERMISSION_DENIED` | you may not; `details` can name what is missing | no |
+| 403 | `RESOURCE_EXHAUSTED` | over the [quota of the organization](projects.md#quota) | after you delete something, or the operator gives more |
 | 404 | `NOT_FOUND` | there is no such object | no |
 | 408 | `DEADLINE_EXCEEDED` | your body came too slowly; nothing was done | yes |
 | 409 | `ALREADY_EXISTS` | the name, or the grant, exists | no |
@@ -247,7 +248,8 @@ The reason `FROZEN` with a `403` means that the platform's operator
 - **A create with a `request_id`**: send it again with the same id, no need to read first. A `409 ALREADY_EXISTS` then
   means that another create took the name, and yours made nothing.
 - **`503` with the reason `LIMITS_UNREADABLE` or `CUSTOM_LIMITS_UNREADABLE`**: nothing was done, and sending again does
-  not help. An admin of the organization sets the limits again.
+  not help. An admin of the organization sets the limits again. The same with `QUOTA_UNREADABLE`, but the platform's operator
+  sets them.
 
 A read (`GET`) is always safe to send again.
 

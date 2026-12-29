@@ -1,7 +1,7 @@
 //! The limits of the quotas (#145), as the operator sets them: of an organization
 //! (`quotas/orgs/<org>`), and the defaults of those that have none of their own
 //! (`platform/settings/quotas`). Here, because the controller program reads them and the operators' API
-//! writes them. The controller program alone checks against them ([`crate::Seam::transact`]).
+//! writes them. The controller program alone checks against them (`crates/seam/src/ledger`).
 //!
 //! At-rest format, version 1, of both: JSON `{"v":1,"of":"<uuid>","limits":{"<name>":<number or
 //! "unlimited">,..},"by":"<1..1024 bytes>","time":"<RFC 3339>"}`, no other field. `of` is the id of the
@@ -37,6 +37,20 @@ pub fn shipped(name: QuotaName) -> QuotaLimit {
         QuotaName::Networks => 20,
         QuotaName::Projects => 10,
     })
+}
+
+/// The limit of `name` by `records`, the nearest first, each as it is stored: `None` that is not there,
+/// `Some(None)` that cannot be read. `None`: the record that decides it cannot be read.
+pub fn limit<'a>(
+    records: impl IntoIterator<Item = Option<Option<&'a QuotaLimits>>>,
+    name: QuotaName,
+) -> Option<QuotaLimit> {
+    for record in records.into_iter().flatten() {
+        if let Some(limit) = record?.get(name) {
+            return Some(limit);
+        }
+    }
+    Some(shipped(name))
 }
 
 /// One record of limits.

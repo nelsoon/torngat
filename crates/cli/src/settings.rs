@@ -177,7 +177,7 @@ pub(crate) const BOOT_SETTING: &str = "/v1/platform/settings/boot";
 /// The setting at `path`, read; `change` applied; written back whole with the etag read, so that
 /// a change made by someone else meanwhile is refused (`409`) rather than lost. The setting as
 /// stored after.
-async fn change_setting(
+pub(crate) async fn change_setting(
     c: &Client,
     path: &str,
     change: impl FnOnce(&mut Value) -> Result<(), String>,

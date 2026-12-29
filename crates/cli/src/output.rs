@@ -826,7 +826,20 @@ pub const FREEZES: Columns = Columns {
     },
 };
 
-/// What organizations hold (`torngat quota list`).
+/// What a quota limits, by the names of the API.
+pub const QUOTA_NAMES: [&str; 8] = [
+    "instances",
+    "vcpus",
+    "memory_mib",
+    "volumes",
+    "storage_gib",
+    "images",
+    "networks",
+    "projects",
+];
+
+/// What organizations hold and may (`torngat quota list`): `used/limit`, with `-` for what is not known
+/// now and `?` for a limit that cannot be read.
 pub const QUOTAS: Columns = Columns {
     headers: &[
         "ORGANIZATION",
@@ -841,23 +854,17 @@ pub const QUOTAS: Columns = Columns {
         "UNREADABLE",
     ],
     row: |v| {
-        let of = |name| field(v, &format!("/usage/{name}"));
-        let names = [
-            "instances",
-            "vcpus",
-            "memory_mib",
-            "volumes",
-            "storage_gib",
-            "images",
-            "networks",
-            "projects",
-            "unreadable",
-        ];
-        let used = names.into_iter().map(of);
-        [field(v, "/organization")]
-            .into_iter()
-            .chain(used)
-            .collect()
+        let of = |name| {
+            let limit = match field(v, &format!("/in_force/{name}")) {
+                none if none == "-" => "?".into(),
+                limit => limit,
+            };
+            format!("{}/{limit}", field(v, &format!("/usage/{name}")))
+        };
+        let mut row = vec![field(v, "/organization")];
+        row.extend(QUOTA_NAMES.map(of));
+        row.push(field(v, "/usage/unreadable"));
+        row
     },
 };
 

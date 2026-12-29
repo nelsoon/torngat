@@ -22,4 +22,4 @@
 18 97db9cad68e4712de836f439746ff2fcffd4cf71d956c8bdff2cd956185f42e7 number raised: List within a bound of bytes, whose last page says whether more follows (#555)
 19 3016d48aaed9bd242b2003cc5c6cfc43f38ae829d1136c43db983fb6f7ed932c number raised: Provider.SealSecret and Provider.OpenSecret, the client secret of an organization's identity provider, sealed by the controller program and given for one request (#558)
 20 4a84bfb1f831d04281a7c640e7b102bc4246bcb58d01f201e4ee9e7bb82c4c71 number raised: Quota.Use, what an organization or a project holds, as a quota counts it (#145)
-21 14a015a8ffc17b20590e76cd92fc9cc81cf935dfb8c8f88ec42ac70084e62fe2 number raised: the answers of the quota's check to a write of the customers' API (#145)
+21 7f45382b3b6d379889b497ddbe59f847728ed681455232a3741038049ca53f23 number raised: the answers of the quota's check to a write of the customers' API (#145)

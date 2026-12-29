@@ -1,7 +1,7 @@
 //! Errors, answered as an [`ErrorBody`] (the AIP-193 shape), with `details` where a client may want
 //! the reason apart from the text ([`ApiError::PrincipalInFlight`],
 //! [`ApiError::ApiBusy`], [`ApiError::PermissionDenied`], [`ApiError::Frozen`],
-//! [`ApiError::ConstraintViolated`], [`ApiError::LimitsUnreadable`]).
+//! [`ApiError::ConstraintViolated`], [`ApiError::LimitsUnreadable`], [`ApiError::QuotaExceeded`]).
 
 use std::collections::BTreeMap;
 
@@ -15,6 +15,7 @@ use torngat_api::iam::{
     ACCOUNT_DISABLED, DENIED_BY_RULE, KEY_EXPIRED, MAX_CUSTOM_ROLES_NAMED, MAX_DENY_RULES_NAMED,
     PermissionDenied, RoleName,
 };
+use torngat_api::quota::{QUOTA_EXCEEDED, QUOTA_UNREADABLE};
 use torngat_api::session::{
     ORGANIZATION_SESSIONS_FULL, PERSON_SESSIONS_FULL, SERVICE_SESSIONS_FULL, SESSION_ENDED,
     SIGN_IN_NOT_FINISHED,
@@ -22,7 +23,7 @@ use torngat_api::session::{
 use torngat_api::{Name, Scope};
 use torngat_seam::OpError;
 use torngat_seam::holds::Hold;
-use torngat_store::StoreError;
+use torngat_store::{QuotaOver, StoreError};
 
 use crate::shares::Place;
 
@@ -69,6 +70,25 @@ impl WouldDo {
     fn named_rules(&self) -> &[String] {
         &self.rules[..self.rules.len().min(MAX_DENY_RULES_NAMED)]
     }
+}
+
+/// What a request would pass, and what can be done.
+fn over_quotas(over: &[QuotaOver]) -> String {
+    let limits = over.iter().map(|o| {
+        let QuotaOver {
+            name,
+            of,
+            limit,
+            asked,
+            ..
+        } = o;
+        format!("{of} would pass its limit of {limit} {name} ({asked} asked)")
+    });
+    let limits: Vec<_> = limits.collect();
+    format!(
+        "{}: nothing was made or changed. Delete something, or ask the platform's operator for more",
+        limits.join("; ")
+    )
 }
 
 fn same_as(id: Option<&str>) -> String {
@@ -178,13 +198,23 @@ pub enum ApiError {
          administrator deletes them all and makes them again"
     )]
     CustomLimitsUnreadable(torngat_api::Name),
-    /// The record of this project cannot be read, so it may be in the folder that was to be deleted:
-    /// `503` without `Retry-After`, as it stays so until the record is repaired.
+    /// The request would pass limits of a quota (#145): all of them. Nothing was done, and to come again
+    /// does not help. `403`, as Google's and OpenStack's compute answer it: clients send a `429` again.
+    #[error("{}", over_quotas(.0))]
+    QuotaExceeded(Vec<QuotaOver>),
+    /// The limits that the request must be checked against cannot be read: nothing was done, and it stays
+    /// so until they are set again. `503` without `Retry-After`, as [`ApiError::LimitsUnreadable`].
     #[error(
-        "the record of {0} cannot be read, and it may be in this folder: the folder is not deleted. \
-         Tell the operator of the platform"
+        "the limits of the organization's quota cannot be read, so nothing was made or changed: the \
+         platform's operator sets them again"
     )]
-    ProjectUnreadable(String),
+    QuotaUnreadable,
+    /// What is left of a quota may go to other requests that are on their way: nothing was done, `503` with
+    /// `Retry-After`. Never said when the request would be refused without them.
+    #[error(
+        "other requests on their way may take what is left of the quota: this one did nothing, retry"
+    )]
+    QuotaBusy,
     /// The program that checks customers' formulas gave no answer: it does not run now, or was busy
     /// all along ([`crate::formulas`]). Nothing was done: `503` with `Retry-After`.
     #[error("a formula cannot be checked now, so nothing was made or changed: retry")]
@@ -508,6 +538,9 @@ kinds! {
     FailedPrecondition: BAD_REQUEST FailedPrecondition false,
     ConstraintViolated: BAD_REQUEST ConstraintViolated false,
     ConstraintFailed: BAD_REQUEST ConstraintFailed false,
+    QuotaExceeded: FORBIDDEN ResourceExhausted false,
+    QuotaUnreadable: SERVICE_UNAVAILABLE Unavailable false,
+    QuotaBusy: SERVICE_UNAVAILABLE Unavailable true,
     LimitsUnreadable: SERVICE_UNAVAILABLE Unavailable false,
     CustomLimitsUnreadable: SERVICE_UNAVAILABLE Unavailable false,
     ProjectUnreadable: SERVICE_UNAVAILABLE Unavailable false,
@@ -624,7 +657,29 @@ impl ApiError {
         self.is_unauthenticated() || self.says_come_again()
     }
 
-    /// The one entry of the AIP-193 `details`: which bound on the requests served at once
+    /// The AIP-193 `details`: one for each limit of a quota that is passed, else that of [`Self::detail`].
+    fn details(&self) -> Vec<ErrorDetail> {
+        let ApiError::QuotaExceeded(over) = self else {
+            return self.detail().into_iter().collect();
+        };
+        let passed = over.iter().map(|o| {
+            let about = [
+                ("asked", o.asked.to_string()),
+                ("layer", o.layer.clone()),
+                ("limit", o.limit.to_string()),
+                ("quota", o.name.clone()),
+                ("resource", o.of.clone()),
+            ];
+            ErrorDetail::Reason {
+                domain: torngat_pki::API_NAME.to_owned(),
+                metadata: about.map(|(k, v)| (k.to_owned(), v)).into(),
+                reason: QUOTA_EXCEEDED.to_owned(),
+            }
+        });
+        passed.collect()
+    }
+
+    /// The one entry of the AIP-193 `details` of any other error: which bound on the requests served at once
     /// ([`crate::places`]) refused the request, or why the caller's token was, as the `reason` of an
     /// `ErrorInfo`, or which role binding gives the same, which key of the account it is already,
     /// or that the limits cannot be read, that a condition has no answer, or that the key is an
@@ -660,6 +715,7 @@ impl ApiError {
             ApiError::ConditionUnanswered => ("CONDITION_UNANSWERED", none),
             ApiError::LimitsUnreadable(_) => ("LIMITS_UNREADABLE", none),
             ApiError::CustomLimitsUnreadable(_) => ("CUSTOM_LIMITS_UNREADABLE", none),
+            ApiError::QuotaUnreadable => (QUOTA_UNREADABLE, none),
             ApiError::KeyRecorded(name) => {
                 let key = BTreeMap::from([("key".to_owned(), name.to_string())]);
                 ("KEY_ALREADY_RECORDED", key)
@@ -753,6 +809,9 @@ impl From<StoreError> for ApiError {
                 ApiError::Unavailable
             }
             StoreError::UidNotIssued => ApiError::NoUid,
+            StoreError::QuotaExceeded(over) => ApiError::QuotaExceeded(over),
+            StoreError::QuotaUnreadable => ApiError::QuotaUnreadable,
+            StoreError::QuotaBusy => ApiError::QuotaBusy,
             StoreError::ValueTooLarge | StoreError::TransactionTooLarge => {
                 ApiError::InvalidArgument("object too large".into())
             }
@@ -824,7 +883,7 @@ impl IntoResponse for ApiError {
         let kind = self.kind();
         let error = ErrorInfo {
             code: kind.code.as_u16(),
-            details: self.detail().into_iter().collect(),
+            details: self.details(),
             message: self.to_string(),
             status: kind.status,
         };
@@ -887,6 +946,13 @@ mod tests {
         let roles = |predefined: &[&str], custom: usize| Box::new(roles(predefined, custom));
         let acme = torngat_api::Name::new("acme").unwrap();
         let over = Violation::new("max_disks", "spec.disks", 4, &acme);
+        let passed = |name: &str, limit, asked| QuotaOver {
+            name: name.to_owned(),
+            layer: s("organization"),
+            of: s("orgs/acme"),
+            limit,
+            asked,
+        };
         let denied = ApiError::PermissionDenied {
             permission: torngat_iam::Permission::ComputeInstancesGet,
             resource: s("orgs/acme"),
@@ -983,6 +1049,21 @@ mod tests {
             (
                 ApiError::ConstraintFailed(vec![Failure::new(&acme, &acme)]),
                 r#"{"error":{"code":400,"details":[{"@type":"api.torngat/ConstraintFailed","failures":[{"constraint":"custom/acme","set_on":"orgs/acme"}]}],"message":"custom/acme of orgs/acme could not be checked for this request, so nothing was made or changed: ask an administrator of the organization","status":"CONSTRAINT_FAILED"}}"#,
+            ),
+            (
+                ApiError::QuotaExceeded(vec![
+                    passed("vcpus", 40, 8),
+                    passed("storage_gib", 2048, 20),
+                ]),
+                r#"{"error":{"code":403,"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","domain":"api.torngat","metadata":{"asked":"8","layer":"organization","limit":"40","quota":"vcpus","resource":"orgs/acme"},"reason":"QUOTA_EXCEEDED"},{"@type":"type.googleapis.com/google.rpc.ErrorInfo","domain":"api.torngat","metadata":{"asked":"20","layer":"organization","limit":"2048","quota":"storage_gib","resource":"orgs/acme"},"reason":"QUOTA_EXCEEDED"}],"message":"orgs/acme would pass its limit of 40 vcpus (8 asked); orgs/acme would pass its limit of 2048 storage_gib (20 asked): nothing was made or changed. Delete something, or ask the platform's operator for more","status":"RESOURCE_EXHAUSTED"}}"#,
+            ),
+            (
+                ApiError::QuotaUnreadable,
+                r#"{"error":{"code":503,"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","domain":"api.torngat","metadata":{},"reason":"QUOTA_UNREADABLE"}],"message":"the limits of the organization's quota cannot be read, so nothing was made or changed: the platform's operator sets them again","status":"UNAVAILABLE"}}"#,
+            ),
+            (
+                ApiError::QuotaBusy,
+                r#"{"error":{"code":503,"message":"other requests on their way may take what is left of the quota: this one did nothing, retry","status":"UNAVAILABLE"}}"#,
             ),
             (
                 ApiError::LimitsUnreadable(acme.clone()),
@@ -1276,6 +1357,7 @@ mod tests {
                 "OrganizationInFlight",
                 "UploadsFull",
                 "OrganizationUploadsFull",
+                "QuotaBusy",
                 "FormulasUnanswered",
                 "ProviderUnread",
                 "NoUid",
@@ -1294,7 +1376,7 @@ mod tests {
                 "NotCleared",
             ]
         );
-        assert_eq!(ApiError::kinds().len(), 67);
+        assert_eq!(ApiError::kinds().len(), 66);
     }
 
     /// What an open console waits for: a store that does not answer, in each form that a check of a

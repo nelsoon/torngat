@@ -593,19 +593,26 @@ torngat freeze lift ID|ORG|ORG/PROJECT --reason TEXT
 
 See [Freeze a customer](organizations.md#freeze-a-customer).
 
-## What organizations hold
+## Quotas
 
 ```sh
 torngat quota list
-torngat quota usage ORG [--recount]
+torngat quota get ORG [--recount]
+torngat quota set ORG [--instances N] [--vcpus N] [--memory-mib N] [--volumes N] [--storage-gib N] [--images N] [--networks N] [--projects N]
+torngat quota reset ORG
+torngat quota defaults get
+torngat quota defaults set [the same options]
 ```
 
-- Counts instances, vCPUs, memory, volumes, storage, images, networks and projects, by organization. For the operator: it takes
-  `platform.viewer`, `platform.admin` or an administrator's key.
+- What each organization holds and the most that it may, as `used/limit`. For the operator: reading takes `platform.viewer`,
+  `platform.admin` or an administrator's key; the others take `platform.admin` or that key.
+- `N` is a number, `unlimited`, or `default` for no limit of its own. `set` keeps the limits that you do not name.
+- A limit below what is held deletes and stops nothing.
+- `?` in the list: that limit cannot be read, and nothing more of it can be made. A warning before the table says whose it is.
 - `-` in the list: what that organization holds is not known now. List again, and look in the controller's log if it stays.
 - `--recount` counts from all the records again.
 
-See [What an organization holds](organizations.md#what-an-organization-holds).
+See [Quotas](organizations.md#quotas).
 
 ## Identity providers
 

@@ -2447,10 +2447,10 @@ fn wait_applied_is_called_only_where_allowed() {
 /// A change that adds a caller adds its file here by name.
 #[test]
 fn transact_is_called_only_where_allowed() {
-    const ALLOWED: [&str; 49] = [
+    const ALLOWED: [&str; 48] = [
         "crates/store/src/lib.rs",
-        // A session that its browser binds to a key (#558), on the condition that it is as read.
-        "crates/apiserver/src/auth/browser.rs",
+        // Which writes are checked against a quota (#145).
+        "crates/seam/src/tests/quotas.rs",
         // A start or a stop with its operation (#145), on the condition that the instance is as read.
         "crates/apiserver/src/power.rs",
         // The removal of a deleted image, with the operation of its delete done (#555).
@@ -2594,6 +2594,8 @@ fn a_transaction_entry_is_made_only_where_allowed() {
             || f == "crates/seam/src/tests/api_callers.rs"
             || f == "crates/seam/src/tests/organization_state.rs"
             || f == "crates/seam/src/tests/customers_write.rs"
+            // A put that a quota lets in, on the condition that it had (#145).
+            || f == "crates/seam/src/lib.rs"
             || f == "crates/seam/src/tests/quotas.rs"
             || f == "crates/seam/src/ledger/tests/limits.rs"
             || f == "crates/seam/src/server/tests.rs"
@@ -2655,8 +2657,10 @@ fn a_transaction_entry_is_made_only_where_allowed() {
 /// A change that adds a caller adds its file here by name.
 #[test]
 fn transact_in_is_called_only_where_allowed() {
-    const ALLOWED: [&str; 10] = [
+    const ALLOWED: [&str; 11] = [
         "crates/store/src/lib.rs",
+        // It names the function, as a string, and calls nothing.
+        "crates/seam/src/tests/quotas.rs",
         // A customer's write that adds to what a quota counts, in the lead that let it in (#145).
         "crates/seam/src/ledger/places.rs",
         // The grant of a start whose instance has no node yet (#145).

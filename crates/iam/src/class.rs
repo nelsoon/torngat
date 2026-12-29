@@ -149,6 +149,7 @@ impl Permission {
             | Self::PlatformFreezesLift
             | Self::PlatformQuotasList
             | Self::PlatformQuotasGet
+            | Self::PlatformQuotasUpdate
             | Self::PlatformOperationsGet
             | Self::PlatformNodesList
             | Self::PlatformNodesGet
@@ -176,6 +177,8 @@ impl Permission {
             | Self::PlatformNodeWritesSettingsGet
             | Self::PlatformNodeWritesSettingsUpdate
             | Self::PlatformImageSettingsGet
+            | Self::PlatformQuotaSettingsGet
+            | Self::PlatformQuotaSettingsUpdate
             | Self::PlatformStoragePoolsList
             | Self::PlatformStoragePoolsCreate
             | Self::PlatformStoragePoolsGet
@@ -320,6 +323,7 @@ platform.freezes.update: Open
 platform.freezes.lift: Open
 platform.quotas.list: Open
 platform.quotas.get: Open
+platform.quotas.update: Open
 platform.operations.get: Open
 platform.nodes.list: Open
 platform.nodes.get: Open
@@ -359,6 +363,8 @@ platform.nodeWritesSettings.get: Open
 platform.nodeWritesSettings.update: Open
 platform.imageSettings.get: Open
 platform.imageSettings.update: PredefinedOnly
+platform.quotaSettings.get: Open
+platform.quotaSettings.update: Open
 platform.storagePools.list: Open
 platform.storagePools.create: Open
 platform.storagePools.get: Open

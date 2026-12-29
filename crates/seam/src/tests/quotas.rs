@@ -23,7 +23,7 @@ fn is_over(answer: &Result<u64, StoreError>) -> bool {
     match answer {
         Err(StoreError::QuotaExceeded(over)) => {
             let named = |o: &torngat_store::QuotaOver| {
-                (o.name.as_str(), o.layer.as_str()) == ("networks", "organization")
+                [&o.name, &o.layer, &o.of] == ["networks", "organization", "orgs/acme"]
             };
             over.len() == 1 && over.iter().all(named)
         }
@@ -106,8 +106,9 @@ async fn a_customer_s_create_is_checked_and_the_platform_s_is_not() {
         // The uid that was refused was not used.
         network.make(seam, &name, uid).await.unwrap();
         // The platform goes on.
-        let made = network.make(&operators, &format!("c-{form}"), Uuid::now_v7());
-        made.await.unwrap();
+        let name = format!("c-{form}");
+        let made = network.make(&operators, &name, Uuid::now_v7()).await;
+        made.unwrap();
         held += 3;
         let used = |of: &Seam| {
             let of = of.clone();
@@ -115,8 +116,9 @@ async fn a_customer_s_create_is_checked_and_the_platform_s_is_not() {
             async move { of.quota_use(&acme, QuotaAsk::Wait).await.unwrap().networks }
         };
         assert_eq!(used(&operators).await, held);
-        let more = network.make(seam, &format!("d-{form}"), issued(seam).await);
-        assert!(is_over(&more.await), "{form}");
+        let name = format!("d-{form}");
+        let more = network.make(seam, &name, issued(seam).await).await;
+        assert!(is_over(&more), "{form}");
     }
     drop(over);
     store.shutdown().await.unwrap();

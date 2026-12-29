@@ -933,14 +933,15 @@ async fn the_operator_reads_what_organizations_hold() {
     let rows: Vec<Vec<&str>> = (o.stdout.lines().skip(1))
         .map(|l| l.split_whitespace().collect())
         .collect();
-    let zeros = ["0"; 7];
+    let zeros = ["0/20", "0/40", "0/102400", "0/40", "0/2048", "0/20", "0/20"];
     let row = |org, projects| [&[org], &zeros[..], &[projects, "0"]].concat();
-    assert_eq!(rows, [row("acme", "1"), row("beta", "0")], "{}", o.stdout);
+    let want = [row("acme", "1/10"), row("beta", "0/10")];
+    assert_eq!(rows, want, "{}", o.stdout);
     assert_eq!(o.stderr, "");
     let listed = e.ok(&["quota", "list", "-o", "json"]).await.json();
     for args in [
-        &["quota", "usage", "acme"][..],
-        &["quota", "usage", "acme", "--recount"],
+        &["quota", "get", "acme"][..],
+        &["quota", "get", "acme", "--recount"],
     ] {
         assert_eq!(e.ok(args).await.json(), listed[0]);
     }
@@ -957,6 +958,71 @@ async fn the_operator_reads_what_organizations_hold() {
         "{}",
         o.stderr
     );
+    e.store.shutdown().await.unwrap();
+}
+
+/// The operator's limits: set one at a time, the others kept; back to the default, of one or of all; the
+/// defaults; and those that cannot be read, said before the table and repaired.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_operator_sets_the_limits_of_organizations() {
+    let e = Env::new().await;
+    e.ok(&["org", "create", "acme"]).await;
+    e.ok(&["project", "create", "acme/web"]).await;
+    let of = |o: &serde_json::Value| (o["limits"].clone(), o["in_force"]["vcpus"].clone());
+    let set = |args: &'static str| {
+        let args: Vec<_> = ["quota"].into_iter().chain(args.split(' ')).collect();
+        let e = &e;
+        async move { of(&e.ok(&args).await.json()) }
+    };
+    let got = set("set acme --vcpus 4 --projects 0").await;
+    assert_eq!(got, (json!({"vcpus": 4, "projects": 0}), json!(4)));
+    let got = set("set acme --projects default --images unlimited").await;
+    let kept = json!({"vcpus": 4, "images": "unlimited"});
+    assert_eq!(got, (kept.clone(), json!(4)));
+    let got = set("defaults set --vcpus 7").await;
+    assert_eq!(got, (json!({"vcpus": 7}), json!(7)));
+    assert_eq!(set("defaults get").await, got);
+    assert_eq!(set("get acme").await, (kept, json!(4)));
+    assert_eq!(set("reset acme").await, (json!({}), json!(7)));
+
+    // More than it may.
+    set("set acme --projects 0").await;
+    let o = e.ok(&["quota", "list"]).await;
+    let said = "1 of them hold more than they may";
+    assert!(o.stderr.starts_with(said), "{}", o.stderr);
+    assert!(o.stdout.contains(" 1/0 "), "{}", o.stdout);
+
+    for (key, whose) in [
+        (Key::new("quotas", ["orgs", "acme"]), "the limits of acme"),
+        (
+            Key::new("platform", ["settings", "quotas"]),
+            "the default limits",
+        ),
+    ] {
+        let key = key.unwrap();
+        let put = e.store.put(key, b"{".to_vec(), Precondition::None);
+        put.await.unwrap();
+        let o = e.ok(&["quota", "list"]).await;
+        let said = format!("WARNING: {whose} cannot be read");
+        assert!(o.stderr.starts_with(&said), "{}", o.stderr);
+        assert!(o.stdout.contains(" 0/? "), "{}", o.stdout);
+        if whose.ends_with("acme") {
+            e.ok(&["quota", "reset", "acme"]).await;
+        } else {
+            let o = e.ok(&["quota", "defaults", "set", "--vcpus", "9"]).await;
+            let said = "The limits that were set cannot be read";
+            assert!(o.stderr.starts_with(said), "{}", o.stderr);
+        }
+        assert_eq!(e.ok(&["quota", "list"]).await.stderr, "");
+    }
+
+    for args in [
+        &["quota", "set", "acme"][..],
+        &["quota", "set", "acme", "--vcpus", "many"],
+        &["quota", "defaults", "set"],
+    ] {
+        assert_eq!(e.run(args).await.code, 2, "{args:?}");
+    }
     e.store.shutdown().await.unwrap();
 }
 

@@ -335,19 +335,13 @@ impl Organization {
     /// What `name` of `org`, whose this is, is limited to; `None`: the record that decides it cannot be
     /// read.
     fn limit(&self, org: &Name, name: QuotaName) -> Option<QuotaLimit> {
-        // The nearest first.
-        for key in [quotas::org_key(org), quotas::defaults_key()] {
-            match self.entries.get(&key.ok()?).map(|e| &e.counts) {
-                None => {}
-                Some(Counts::Limits(Some(limits))) => {
-                    if let Some(limit) = limits.get(name) {
-                        return Some(limit);
-                    }
-                }
-                Some(_) => return None,
-            }
-        }
-        Some(quotas::shipped(name))
+        let stored = |key| match self.entries.get(&key).map(|e| &e.counts) {
+            None => None,
+            Some(Counts::Limits(limits)) => Some(limits.as_deref()),
+            Some(_) => Some(None),
+        };
+        let keys = [quotas::org_key(org).ok()?, quotas::defaults_key().ok()?];
+        quotas::limit(keys.map(stored), name)
     }
 
     /// Whether `org`, whose this is, may have `own` beside what it holds and what `others` hold for writes
@@ -373,6 +367,7 @@ impl Organization {
                 QuotaLimit::At(limit) if alone > limit && alone > stored => over.push(QuotaOver {
                     name: name.as_str().into(),
                     layer: "organization".into(),
+                    of: format!("orgs/{org}"),
                     limit,
                     asked: alone - stored,
                 }),

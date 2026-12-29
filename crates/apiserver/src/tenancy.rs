@@ -523,6 +523,9 @@ pub(crate) fn changed_nothing(e: &StoreError) -> bool {
             | StoreError::InvalidTransaction(_)
             | StoreError::TransactionTooLarge
             | StoreError::Refused(_)
+            | StoreError::QuotaExceeded(_)
+            | StoreError::QuotaUnreadable
+            | StoreError::QuotaBusy
     )
 }
 

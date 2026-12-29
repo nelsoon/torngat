@@ -753,6 +753,8 @@ message QuotaOver {
   uint64 limit = 3;
   // What the write adds.
   uint64 asked = 4;
+  // Which one: `orgs/acme`.
+  string of = 5;
 }
 
 message PreconditionFailed {

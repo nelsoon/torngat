@@ -147,6 +147,8 @@ pub struct QuotaOver {
     pub name: String,
     /// Whose limit it is: `organization`.
     pub layer: String,
+    /// Which one: `orgs/acme`.
+    pub of: String,
     pub limit: u64,
     /// What the write adds.
     pub asked: u64,

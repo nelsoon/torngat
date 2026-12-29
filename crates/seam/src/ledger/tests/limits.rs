@@ -389,6 +389,8 @@ async fn limits_that_cannot_be_read_refuse_until_they_are_written_again() {
     keep_the_log();
     let dir = TempDir::new().unwrap();
     let store = open(dir.path()).await;
+    // The store gives no lead before it has an entry.
+    put(&store, "platform/nodes/n1", b"{}".to_vec()).await;
     let ledger = Ledger::default();
     make(&ledger, &store, "a").await.unwrap();
     let unreadable = |answer: Result<u64, StoreError>, what: &str| {

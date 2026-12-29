@@ -63,6 +63,7 @@ fn store_errors() -> Vec<StoreError> {
         StoreError::QuotaExceeded(vec![QuotaOver {
             name: "vcpus".into(),
             layer: "organization".into(),
+            of: "orgs/acme".into(),
             limit: 40,
             asked: 8,
         }]),

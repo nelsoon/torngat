@@ -87,7 +87,7 @@ torngat org constraints set acme --max-vcpus none
 - **What exists stays as it is** when a limit is set: it runs on, can be changed and made smaller. Only making it larger is
   checked. A new instance can still use an external network that a project has already, and an image that was made
   before can still be uploaded.
-- They are no quota: none counts what there is in all.
+- They are no quota: none counts what there is in all. That is [below](#quota).
 - In the API: `GET` and `PUT /v1/orgs/{org}/constraints`. The `PUT` replaces all the limits, and one that you leave out is no
   limit any more: read them, change `spec`, and send `{"spec": ..., "etag": ...}` with the etag you read. What else you read may stay in,
   as it was: another `update_time` or `unreadable` is refused with `400`. `409 ABORTED`
@@ -204,6 +204,22 @@ And saving a limit with:
 | `409 ALREADY_EXISTS` | the organization has a limit of that name: change that one, or take another name |
 | `503` "a formula cannot be checked now" | nothing was stored. Send the request again. If the same formula stays without an answer while others get one, make it simpler |
 | `503` "the custom limits of orgs/acme cannot be read" (reason `CUSTOM_LIMITS_UNREADABLE`) | what is stored is damaged, or of another version. If the platform was just updated, or put back to the version before, ask its operator first: the limits may be read again later. Else an `admin` deletes all of them, with `torngat custom-limit delete-all ORG` or `DELETE /v1/orgs/{org}/constraints/custom`, and makes them again. That is refused while they can be read |
+
+<a id="quota"></a>
+
+## The quota of the organization
+
+An organization can have only so many instances, vCPUs, memory, volumes, storage, images, networks and projects, in all its
+projects together. The platform's operator sets how many.
+
+- A request that would pass a limit answers `403 RESOURCE_EXHAUSTED`, and nothing is made or changed. `error.details` has one entry
+  for each limit, with the reason `QUOTA_EXCEEDED` and in `metadata` its name (`quota`), the `limit` and what was `asked` for.
+- Delete something, or ask the operator for more. A deleted thing counts until it is gone for good.
+- A stopped instance takes no vCPU and no memory once its node has the memory back, so stopping one makes room for another. It
+  takes them again when it is started, and a start can be refused for it. Its disks count all the time.
+- When a limit is lowered, what you have stays and runs on. You can change and delete it, but make nothing more of it.
+- `503` with the reason `QUOTA_UNREADABLE`: the limits cannot be read. Tell the operator; sending the request again does
+  not help. Any other `503` has `Retry-After`: send it again.
 
 ## When the operator froze it
 

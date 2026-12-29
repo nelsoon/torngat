@@ -621,7 +621,10 @@ impl Authorized {
                     not_made @ Err(
                         StoreError::ConditionFailed { .. }
                         | StoreError::TransactionTooLarge
-                        | StoreError::UidNotIssued,
+                        | StoreError::UidNotIssued
+                        | StoreError::QuotaExceeded(_)
+                        | StoreError::QuotaUnreadable
+                        | StoreError::QuotaBusy,
                     ) => return not_made,
                     done => {
                         self.proof.now().wrote = true;

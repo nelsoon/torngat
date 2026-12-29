@@ -328,6 +328,7 @@ impl Wire for QuotaOver {
         v1::QuotaOver {
             name: self.name,
             layer: self.layer,
+            of: self.of,
             limit: self.limit,
             asked: self.asked,
         }
@@ -336,6 +337,7 @@ impl Wire for QuotaOver {
         Ok(QuotaOver {
             name: m.name,
             layer: m.layer,
+            of: m.of,
             limit: m.limit,
             asked: m.asked,
         })
