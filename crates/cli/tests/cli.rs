@@ -894,6 +894,282 @@ async fn folders_against_the_api() {
     e.store.shutdown().await.unwrap();
 }
 
+/// A project and a folder are moved once the roles that end and begin to count there were shown and the name
+/// was given; else nothing is moved. To where it is already, nothing is asked.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_move_is_shown_and_confirmed() {
+    let e = Env::new().await;
+    e.org_with_account("acme").await;
+    let corp = ["provider", "create", "acme/corp", "--issuer"];
+    let corp = [&corp[..], &["https://idp.example", "--client-id=t"]].concat();
+    e.ok(&corp).await;
+    for folder in ["acme/a", "acme/b"] {
+        e.ok(&["folder", "create", folder]).await;
+    }
+    e.ok(&["folder", "create", "acme/team", "--parent=a"]).await;
+    e.ok(&["project", "create", "acme/web", "--parent=team"])
+        .await;
+    for (who, on) in [
+        ("user:corp/olga", "--org=acme"),
+        ("user:corp/ann", "--folder=acme/a"),
+        ("user:corp/tom", "--folder=acme/team"),
+        ("user:corp/bob", "--folder=acme/b"),
+        ("user:corp/wim", "--project=acme/web"),
+    ] {
+        e.ok(&["access", "grant", "viewer", who, on]).await;
+    }
+    let ends = |of: &str| format!("These roles no longer count in acme/{of}:\n");
+    let begin = |of: &str| format!("These roles begin to count in acme/{of}:\n");
+    let named = |text: &str| {
+        let all = ["olga", "ann", "tom", "bob", "wim"];
+        all.into_iter()
+            .filter(|who| text.contains(&format!("user:corp/{who} ")))
+            .collect::<Vec<_>>()
+    };
+    let parent = async |kind: &str, name: &str| {
+        let shown = e.ok(&[kind, "show", name]).await.json();
+        shown["spec"]["parent"].clone()
+    };
+
+    let web = ["project", "move", "acme/web", "--parent=b"];
+    for confirm in [&[][..], &["--confirm=api"]] {
+        let o = e.run(&[&web[..], confirm].concat()).await;
+        assert_eq!((o.code, o.stdout.as_str()), (1, ""), "{}", o.stderr);
+        assert!(o.stderr.contains("nothing was done"), "{}", o.stderr);
+        let (end, new) = o.stderr.split_once(&begin("web")).unwrap();
+        assert!(end.starts_with(&ends("web")), "{end}");
+        assert_eq!((named(end), named(new)), (vec!["ann", "tom"], vec!["bob"]));
+    }
+    assert_eq!(parent("project", "acme/web").await, "team");
+    // Its own roles are not shown as new, also where it would come to be in itself, which is refused.
+    let below = ["folder", "move", "acme/a", "--parent=team"];
+    let o = e.run(&[&below[..], &["--confirm=a"]].concat()).await;
+    assert_eq!((o.code, named(&o.stderr)), (1, vec!["tom"]), "{}", o.stderr);
+    assert!(o.stderr.contains("into itself"), "{}", o.stderr);
+    let o = e.ok(&[&web[..], &["--confirm=web"]].concat()).await;
+    assert_eq!(o.json()["spec"]["parent"], "b");
+    // Neither shown nor asked again.
+    let o = e.ok(&web).await;
+    assert_eq!(o.json()["spec"]["parent"], "b");
+    assert_eq!(
+        o.stderr,
+        "The project acme/web is there already: nothing changes.\n"
+    );
+
+    let out = [
+        "folder",
+        "move",
+        "acme/team",
+        "--no-parent",
+        "--confirm=team",
+    ];
+    let o = e.ok(&out).await;
+    assert_eq!(o.json()["spec"]["parent"], Value::Null);
+    assert!(o.stderr.starts_with(&ends("team")), "{}", o.stderr);
+    assert_eq!(named(&o.stderr), ["ann"]);
+    assert!(!o.stderr.contains(&begin("team")), "{}", o.stderr);
+    assert_eq!(parent("folder", "acme/team").await, Value::Null);
+
+    for bad in [
+        &["project", "move", "acme/web"][..],
+        &["project", "move", "acme/web", "--parent=a", "--no-parent"],
+        &["folder", "move", "acme/team", "--parent=acme/a"],
+    ] {
+        let o = e.run(bad).await;
+        assert_eq!(o.code, 2, "{bad:?}: {}", o.stderr);
+    }
+    e.store.shutdown().await.unwrap();
+}
+
+type Sent = std::sync::Arc<std::sync::Mutex<Vec<(String, Value)>>>;
+
+/// A server that answers a `GET` of what is under `/v1/orgs/acme/` with its value in `answers`, or with 403
+/// where there is none, and refuses every other request with 409. Its URL, and what those had in them.
+async fn answers_for_a_move(e: &Env, answers: Value) -> (String, Sent) {
+    use axum::http::{Method, StatusCode, Uri};
+    let sent = Sent::default();
+    let seen = sent.clone();
+    let app = move |method: Method, uri: Uri, body: String| {
+        let of = uri.path().strip_prefix("/v1/orgs/acme/").unwrap();
+        let answer = if method == Method::GET {
+            let read = answers.get(of).cloned();
+            read.map_or((StatusCode::FORBIDDEN, json!({})), |v| (StatusCode::OK, v))
+        } else {
+            let body = serde_json::from_str(&body).unwrap();
+            seen.lock().unwrap().push((of.to_owned(), body));
+            (StatusCode::CONFLICT, json!({}))
+        };
+        async move { (answer.0, axum::Json(answer.1)) }
+    };
+    let (chain, key) = (e.api_tls.0.as_bytes(), e.api_tls.1.as_bytes());
+    let app = axum::Router::new().fallback(app);
+    let api = serve_app(app, Listener::Loopback, chain, key).await;
+    (api, sent)
+}
+
+/// What a `GET` says of something in the first of `above`, which is in the next, and so on.
+fn in_folders(above: &[&str]) -> Value {
+    json!({"metadata": {"etag": "\"a\""}, "spec": {"parent": above.first()}, "status": {"ancestors": above}})
+}
+
+/// A move is of what was read: its etag is sent, and one that is refused is not sent again. To where it is
+/// already nothing is sent.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_move_is_of_what_was_shown() {
+    let e = Env::new().await;
+    let answers = json!({"projects/web": in_folders(&["a"])});
+    let (api, sent) = answers_for_a_move(&e, answers).await;
+    let web = ["project", "move", "acme/web"];
+    let o = e
+        .exec(&[&web[..], &["--parent=a"]].concat(), "key", &api)
+        .await;
+    assert_eq!((o.code, o.json()), (0, in_folders(&["a"])), "{}", o.stderr);
+    assert_eq!(*sent.lock().unwrap(), []);
+    let to = [&web[..], &["--no-parent", "--confirm=web"]].concat();
+    let o = e.exec(&to, "key", &api).await;
+    assert_eq!((o.code, o.stdout.as_str()), (1, ""), "{}", o.stderr);
+    let body = json!({"parent": null, "etag": "\"a\""});
+    let asked = ("projects/web:move".to_owned(), body);
+    assert_eq!(*sent.lock().unwrap(), [asked]);
+    e.store.shutdown().await.unwrap();
+}
+
+/// Which roles end and which begin goes by the folders that it is in before and after: a role that one answer
+/// has and another hides does neither. What cannot be read is said, and nothing is shown for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_move_shows_no_role_that_stays() {
+    let e = Env::new().await;
+    let role = |who: &str, of: Value, applies: Value| {
+        json!({
+            "metadata": {"uid": who, "node": of},
+            "spec": {"role": "viewer",
+                "principal": {"kind": "user", "provider": "corp", "id": who}},
+            "status": {"applies": applies},
+        })
+    };
+    let folder = |of: &str| json!({"kind": "folder", "org": "acme", "folder": of});
+    let olga = role(
+        "olga",
+        json!({"kind": "organization", "org": "acme"}),
+        true.into(),
+    );
+    let web = json!({"kind": "project", "org": "acme", "project": "web"});
+    let wim = role("wim", web, true.into());
+    let ann = role("ann", folder("eng"), true.into());
+    let tom = role("tom", folder("team"), true.into());
+    let bob = role("bob", folder("ops"), true.into());
+    // One under a condition can count, one that does not apply does not.
+    let cid = role("cid", folder("ops"), Value::Null);
+    let off = role("off", folder("ops"), false.into());
+    let policy = |of: &[&Value], hidden| json!({"bindings": of, "inherited_hidden": hidden});
+    let ends = "These roles no longer count in acme/web:\n";
+    let begins = "These roles begin to count in acme/web:\n";
+    let unread = |of: &str| {
+        format!("note: more roles can end or begin to count: you may not list those on acme/{of}\n")
+    };
+    let apart = "note: the roles that end or begin to count cannot be compared: \
+                 you may not read where acme/web is, or where it goes\n";
+
+    let from_team = json!({
+        "projects/web": in_folders(&["team", "eng"]),
+        "projects/web/policy": policy(&[&wim, &tom, &ann, &olga], false),
+        "folders/team/policy": policy(&[&tom, &ann, &olga], false),
+        "folders/eng": in_folders(&[]),
+        "folders/eng/policy": policy(&[&ann, &olga], false),
+        "folders/ops": in_folders(&["eng"]),
+        "folders/ops/policy": policy(&[&bob, &cid, &off, &ann, &olga], false),
+    });
+    let but = |changes: Value| {
+        let mut all = from_team.clone();
+        for (of, answer) in changes.as_object().unwrap() {
+            all[of] = answer.clone();
+        }
+        all.as_object_mut().unwrap().retain(|_, v| !v.is_null());
+        all
+    };
+    // As an answer is where roles may be listed on the thing asked about alone.
+    let own_only = json!({
+        "projects/web/policy": policy(&[&wim], true),
+        "folders/team/policy": policy(&[&tom], true),
+        "folders/eng/policy": policy(&[&ann], true),
+    });
+    let mut wrong = Vec::new();
+    let old = json!({"status": {"ancestors": null},"spec": {"parent": "team"}, "metadata": {}});
+    for (what, answers, to, shown, texts) in [
+        (
+            "all is read",
+            from_team.clone(),
+            "ops",
+            &["tom", "bob", "cid"][..],
+            vec![ends.to_owned(), begins.to_owned()],
+        ),
+        (
+            "the policy of the project is refused",
+            but(json!({"projects/web/policy": null})),
+            "ops",
+            &["tom", "bob", "cid"],
+            vec![ends.to_owned(), begins.to_owned()],
+        ),
+        (
+            "no roles are listed above, and it goes up",
+            but(own_only),
+            "eng",
+            &["tom"],
+            vec![ends.to_owned()],
+        ),
+        (
+            "nothing of the folder that it leaves",
+            but(json!({"folders/team/policy": null, "projects/web/policy": policy(&[&wim], true)})),
+            "ops",
+            &["bob", "cid"],
+            vec![begins.to_owned(), unread("team")],
+        ),
+        (
+            "nothing of the folder that it goes to",
+            but(json!({"folders/ops": null, "folders/ops/policy": null})),
+            "ops",
+            &[],
+            vec![apart.to_owned()],
+        ),
+        (
+            "the answer does not say where it is",
+            but(json!({"projects/web": old})),
+            "ops",
+            &[],
+            vec![apart.to_owned()],
+        ),
+        (
+            "none of them counts",
+            but(json!({"folders/team/policy": policy(&[], false),
+                "folders/ops/policy": policy(&[&off, &ann], false)})),
+            "ops",
+            &[],
+            vec!["The same roles count in acme/web after the move.\n".to_owned()],
+        ),
+    ] {
+        let (api, sent) = answers_for_a_move(&e, answers).await;
+        let args = ["project", "move", "acme/web", "--parent", to];
+        let o = e.exec(&args, "key", &api).await;
+        assert_eq!(o.code, 1, "{what}: {}", o.stderr);
+        let is_right = |who: &&str| {
+            let is_shown = o.stderr.contains(&format!("user:corp/{who} "));
+            is_shown == shown.contains(who)
+        };
+        let is_said = |text: &&str| {
+            let wanted = texts.iter().any(|t| t.starts_with(text));
+            o.stderr.contains(text) == wanted
+        };
+        let who = ["olga", "wim", "ann", "tom", "bob", "cid", "off"];
+        let all = [ends, begins, apart, &unread("team"), "The same roles count"];
+        if !who.iter().all(is_right) || !all.iter().all(is_said) {
+            wrong.push(format!("{what}:\n{}", o.stderr));
+        }
+        assert_eq!(*sent.lock().unwrap(), [], "{what}");
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    e.store.shutdown().await.unwrap();
+}
+
 /// Without a terminal and without `--confirm`, or with another name in it, the delete of an
 /// organization is refused before anything is sent, also with the name on standard input; it says
 /// that the name is lost, and how to confirm.

@@ -11,6 +11,7 @@ use crate::common::{
 use crate::http::Client;
 use crate::input::path_arg;
 use crate::members::confirm;
+use crate::moves::{self, To};
 use crate::nodes::made_secret;
 use crate::output;
 
@@ -319,6 +320,15 @@ pub(crate) enum ProjectCmd {
         #[command(flatten)]
         texts: Texts,
     },
+    /// Move a project into another folder of its organization, or out of its folder. Shows which roles end and
+    /// which begin to count in it, then asks you to type the project's name
+    Move {
+        /// ORG/PROJECT
+        #[arg(value_parser = parse_project)]
+        name: ProjectName,
+        #[command(flatten)]
+        to: To,
+    },
     /// Delete a project in which there is nothing any more. Its name can be used again
     Delete {
         /// ORG/PROJECT
@@ -385,6 +395,15 @@ pub(crate) enum FolderCmd {
         name: FolderName,
         #[command(flatten)]
         texts: Texts,
+    },
+    /// Move a folder into another folder of its organization, or out of its folder. Shows which roles end and
+    /// which begin to count in it, then asks you to type the folder's name
+    Move {
+        /// ORG/FOLDER
+        #[arg(value_parser = parse_folder)]
+        name: FolderName,
+        #[command(flatten)]
+        to: To,
     },
     /// Delete a folder in which there is no folder and no project any more. Its name can be used again
     Delete {
@@ -544,6 +563,10 @@ pub(crate) async fn project(c: &Client, cli: &Cli, cmd: &ProjectCmd) -> Result<(
             Ok(())
         }
         ProjectCmd::Update { name, texts } => texts.update(c, &path(name)).await,
+        ProjectCmd::Move { name, to } => {
+            let what = ("project", &name.org, &name.project);
+            moves::go(c, what, &path(name), to).await
+        }
         ProjectCmd::Delete { name, uid } => {
             let named = format!("{}/{}", name.org, name.project);
             delete_by_uid(c, "project", &named, &path(name), uid.as_deref()).await
@@ -570,6 +593,10 @@ pub(crate) async fn folder(c: &Client, cli: &Cli, cmd: &FolderCmd) -> Result<(),
             Ok(())
         }
         FolderCmd::Update { name, texts } => texts.update(c, &name.path()).await,
+        FolderCmd::Move { name, to } => {
+            let what = ("folder", &name.org, &name.folder);
+            moves::go(c, what, &name.path(), to).await
+        }
         FolderCmd::Delete { name, uid } => {
             let named = format!("{}/{}", name.org, name.folder);
             delete_by_uid(c, "folder", &named, &name.path(), uid.as_deref()).await

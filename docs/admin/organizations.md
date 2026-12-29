@@ -6,7 +6,6 @@ from a program such as a billing system.
 
 ## What does not work yet
 
-- `torngat` has no command yet to move a project or a folder; the API does it: see [folders](../user/folders.md#move-a-folder-or-a-project).
 - **A damaged record of an organization's folders cannot be repaired by a command.** Until it is, no folder of that organization
   is made or deleted and no project is made in one, and so an organization with folders cannot be deleted either: see [Troubleshooting](troubleshooting.md).
 - **There are no accounts for tenants here**, but for one [emergency account](#its-emergency-account) for each. Their people sign in with the
