@@ -785,6 +785,17 @@ const KEYLESS: &[(&str, &str, &str)] = &[
         "a key of the `Owner` it is given, as `has_room`",
     ),
     (
+        "crates/apiserver/src/users.rs",
+        "create_in",
+        "`torngat_iam`'s paths of a local user: their name's (`name_key`), their record's and their code's, of the \
+         organization in the path, with its state",
+    ),
+    (
+        "crates/apiserver/src/users.rs",
+        "read_one",
+        "`torngat_iam`'s path of a local user's name (`name_key`), of the organization in the path",
+    ),
+    (
         "crates/apiserver/src/networks.rs",
         "exists",
         "the key of the `Kind` given, named by its caller's constant (`PROVIDER_NETWORKS`)",

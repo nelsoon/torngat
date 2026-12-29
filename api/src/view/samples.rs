@@ -1703,7 +1703,7 @@ pub fn user() -> User {
             uid: Some(Uuid::from_u128(21)),
             etag: serde_json::from_str(r#""opaque""#).unwrap_or_else(|e| unreachable!("{e}")),
             create_time: Some(time(1)),
-            created_by: Some("platform".to_owned()),
+            created_by: Some("test".to_owned()),
         },
         spec: Some(UserSpec {
             display_name: "Marie Tremblay".to_owned(),
