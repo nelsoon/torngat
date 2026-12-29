@@ -111,12 +111,13 @@ them all that it gives your own.
 - **You can only make a role of what you hold yourself on the organization**, and add to one only what you hold there. What
   you hold on a project alone does not count.
 - **The last `admin` of the organization cannot be taken away**: give `admin` to someone else first. With only one, `grant`
-  and `revoke` warn you: if that person can no longer sign in, only the platform's operator can restore access. Have two,
+  and `revoke` warn you: if that person can no longer sign in, only your organization's [emergency
+  account](#the-emergency-account), or else the platform's operator, can restore access. Have two,
   and at least one of them a person, not a group: a group that nobody is in still counts as one.
 - **This does not protect the grants of a disabled identity provider**: they count for nothing, and the last `admin` among
   them goes without a refusal. Before you take them back, give `admin` to somebody of another provider.
-- **Who gave a role is not always one of you.** The platform's operator can make somebody `admin` of your organization when nobody
-  administers it any more. Such a role has `metadata.origin` `recovery`, and you can take it back as any other.
+- **A role with `metadata.origin` `recovery` is of an earlier version**, in which the platform's operator had a command to name an
+  `admin`: you can take it back as any other. With an administrator's key they can still give a role in this version, as you can.
 - The same role given twice to the same user or group in one place, under the same formula or both without one (`ALREADY_EXISTS`, with the ID of the first).
 
 ## Deny rules: what nobody may do, whatever their roles

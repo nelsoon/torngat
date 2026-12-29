@@ -159,7 +159,6 @@ HostStatus
 HostUpdate
 IamRole
 IamRoleList
-Identity
 IdentityProviderSpec
 IdentityProviderSpecInput
 IdentityProviderSpecPatch
@@ -263,7 +262,6 @@ OperationError
 OperationList
 OperationVerb
 Organization
-OrganizationAdministrator
 OrganizationList
 OrganizationSpec
 OrganizationSpecInput
@@ -314,7 +312,6 @@ ProviderNetworkSpecPatch
 RaftRole
 Reachability
 ReachabilityState
-RecoverOrganization
 RedeemEmergencyProgramCode
 RemovalHolder
 RemovalState

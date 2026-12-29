@@ -387,7 +387,9 @@ pub(crate) async fn warn_of_few(c: &Client, org: &Name) {
 }
 
 fn warn(has: &str) {
-    eprintln!("warning: this organization has {has} the platform's operator can restore access");
+    eprintln!(
+        "warning: this organization has {has} its emergency account, or else the platform's operator, can restore access"
+    );
 }
 
 /// Says why nobody was found, when the role asked for can be one of the organization's own.

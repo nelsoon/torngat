@@ -31,7 +31,6 @@ impl Permission {
     pub const fn class(self) -> Class {
         match self {
             Self::PlatformMembersForget
-            | Self::PlatformOrganizationsRecover
             | Self::PlatformOrganizationsRecoverEmergencyAccount
             | Self::PlatformAdminKeysList
             | Self::PlatformAdminKeysCreate
@@ -287,7 +286,6 @@ platform.organizations.create: Open
 platform.organizations.get: Open
 platform.organizations.delete: Open
 platform.organizations.newSetupCode: PredefinedOnly
-platform.organizations.recover: KeyOnly
 platform.organizations.recoverEmergencyAccount: KeyOnly
 platform.organizations.getEmergencyAccount: Open
 platform.identityProviders.list: Open

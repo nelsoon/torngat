@@ -57,7 +57,6 @@ described! {
         EligibilityStatus, Eligibility, AccessRequestKind, Actor, AskedAccess, ApprovedAccess,
         EndCause, EndedAccess, AccessRequestState, AccessRequest, CreateAccessRequest,
         ApproveAccessRequest;
-    crate::administrator: RecoverOrganization, OrganizationAdministrator;
     crate::admin: AdminKeyEntry, AdminKeyList, RemoveAdminKey;
     crate::compute: Capability, PowerState, BootDisk, ImageRef, DiskRef, InstanceSpec,
         InstancePhase, Runtime, InstanceStatus, Instance;

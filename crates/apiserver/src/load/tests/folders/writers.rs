@@ -255,16 +255,6 @@ impl Writers {
         let all = &format!("{PLATFORM}/organizations");
         let new = format!("{all}?organization_id=fresh");
         self.post(&new, json!({"spec": {}})).await;
-        // Written by hand, so no call's.
-        testing::open_emergency_account(&self.e.store, "fresh").await;
-        while self.changes.try_next_group().is_some() {}
-        let names = json!({
-            "user": {"provider": "corp", "id": "ann"},
-            "identity_provider": {"issuer": "https://corp.example", "audiences": ["torngat"]},
-        });
-        self.post(&format!("{all}/fresh:recover"), names).await;
-        let names = json!({"user": {"provider": "corp", "id": "bob"}});
-        self.post(&format!("{all}/fresh:recover"), names).await;
 
         // With something in each for its delete to clear.
         let vera = give("viewer", "user", "vera");

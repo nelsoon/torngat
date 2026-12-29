@@ -7,13 +7,13 @@ use super::*;
 use crate::tenancy::race_tests::{Meanwhile, change_state};
 
 const FIRST: &str = "newSetupCode";
-const RECOVERY: &str = "recoverEmergencyAccount";
+pub(super) const RECOVERY: &str = "recoverEmergencyAccount";
 const NAME: &str = "safe, head office";
-const FRESH_ACCOUNT: &str = "iam/orgs/fresh/local/emergency/account";
-const FRESH_CODE: &str = "iam/emergency/orgs/fresh";
+pub(super) const FRESH_ACCOUNT: &str = "iam/orgs/fresh/local/emergency/account";
+pub(super) const FRESH_CODE: &str = "iam/emergency/orgs/fresh";
 const OVER: &str = "2026-01-01T00:00:00Z";
 
-fn fresh() -> Scope {
+pub(super) fn fresh() -> Scope {
     Scope::Organization {
         org: Name::new("fresh").unwrap(),
     }
@@ -57,7 +57,7 @@ fn asked(v: &Value) -> Asked {
 
 impl Emergency {
     /// The answer to a request of the administrator's key to the operators' API.
-    async fn operator(&self, method: &str, uri: &str, body: Value) -> (u16, Value) {
+    pub(super) async fn operator(&self, method: &str, uri: &str, body: Value) -> (u16, Value) {
         let told = self.s.e.call(Roles::default(), method, uri, body).await;
         (told.0.as_u16(), parsed(&told.2))
     }
@@ -105,7 +105,7 @@ impl Emergency {
         self.step(org, "confirmEnrolment", body).await
     }
 
-    async fn signs_in(&self, org: &str, device: &Device) -> Answered {
+    pub(super) async fn signs_in(&self, org: &str, device: &Device) -> Answered {
         let uri = SIGN_IN.replace("acme", org);
         let answer = self.answered_at(org, device).await;
         self.s.send(page(&uri, answer)).await
@@ -718,7 +718,16 @@ async fn a_code_is_not_in_the_log() {
     let alerts = lines.iter().filter(|l| l.contains("operator_recovery"));
     let alerts: Vec<_> = alerts.collect();
     assert_eq!(alerts.len(), 1, "{alerts:?}");
-    assert!(alerts[0].contains("orgs/acme") && alerts[0].contains("by_name=test"));
+    let uid = format!("uid={}", m.s.e.acme);
+    for said in [
+        "WARN",
+        "object=orgs/acme ",
+        &uid,
+        "by_name=test",
+        "known=true",
+    ] {
+        assert!(alerts[0].contains(said), "{said}: {}", alerts[0]);
+    }
     let enrolled = lines
         .iter()
         .filter(|l| l.contains("a passkey was enrolled"));
