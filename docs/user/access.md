@@ -135,7 +135,7 @@ them all that it gives your own.
   `admin` to someone else first. While the account opens, the last one goes too, and the account can give `admin` again
   ([before you do that](#without-an-admin-for-good)).
 - With one `admin` or none, `grant` and `revoke` warn you, and say who can help when nobody can sign in: the emergency account, or, without one
-  that opens, the platform's operator alone. Without that account have two, and at least one of them a person, not a group: a group that nobody is in
+  that opens, the platform's operator alone. The operator can always recover the account. Without it have two, and at least one of them a person, not a group: a group that nobody is in
   still counts as one.
 - **This does not protect the grants of a disabled identity provider**: they count for nothing, and the last `admin` among
   them goes without a refusal. Before you take them back, give `admin` to somebody of another provider.
@@ -512,11 +512,16 @@ the last `admin`:
 
 1. **Sign in with the account once**, and see that a second passkey is where it should be. The platform knows that a passkey was recorded, not that somebody
    still has it.
-2. Make the eligibilities for `admin`, and see that one request is approved. Who approves needs no role.
-3. Take it away. If it was your own, the command warns you of nothing more: you may not see the role bindings then.
+2. Make the eligibilities for `admin`, each with two approvers, so that one who is away stops nobody. See that one request is approved. Who
+   approves needs no role.
+3. Take it away. If it is your own, or your group's, the command says so and asks for the organization's name (`--confirm acme` in a script). It
+   warns you of nothing afterwards: you may not see the role bindings then.
 
 - **Whoever has `admin` in another way can take away every `admin` that is for good, the last too**: for a time, as a person of another organization, or as a
-  service account. So can anybody with the permission `iam.roleBindings.delete`. The emergency account can undo it.
+  service account. So can anybody with the permission `iam.roleBindings.delete`. The emergency account can undo it while somebody has a passkey of it.
+- **A hostile `admin`, also for an hour, can take that away too**: they remove the passkeys of the account but one that is lost, and then the last
+  `admin`. Then nobody in the organization gets in, and only the operator can help, by a recovery. Nobody in the organization can prevent that one. So
+  remove a passkey from the account on the day it is lost, and approve an hour of `admin` as you would give it for good.
 - A [recovery](#the-emergency-account) that the operator begins closes the account until its code is used. With no `admin` left, nobody
   administers the organization in between but who has `admin` for a time.
 - The last passkey cannot be taken away, with an `admin` or without.

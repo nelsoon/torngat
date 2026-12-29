@@ -74,12 +74,17 @@ fn cookie_of(told: &Answered) -> String {
 }
 
 impl SignedIn {
-    /// Gives `acme` an emergency account, which opens.
-    pub(super) async fn an_emergency_account(&self) {
-        let (code, account) = opened(&site(), &mut Device::es256(), self.e.acme, now());
-        self.e.put_raw(CODE_KEY, code.encode().unwrap()).await;
-        let account = account.encode().unwrap();
-        self.e.put_raw(ACCOUNT_KEY, account).await;
+    /// Gives the organization `name` an emergency account, which opens.
+    pub(super) async fn an_emergency_account(&self, name: &str) {
+        let org = Name::new(name).unwrap();
+        let of = uid(&self.e.store, &Scope::Organization { org }).await;
+        let (code, account) = opened(&site(), &mut Device::es256(), of, now());
+        for (key, value) in [
+            (CODE_KEY, code.encode().unwrap()),
+            (ACCOUNT_KEY, account.encode().unwrap()),
+        ] {
+            self.e.put_raw(&key.replace("acme", name), value).await;
+        }
     }
 }
 

@@ -403,6 +403,7 @@ What else changes:
   this version. The session's file is beside the person's own. Without `--session`, commands use the person's.
 - While the account opens, the last `admin` of the organization can be taken away, and everybody have the role only for a time
   ([how](../user/access.md#without-an-admin-for-good)). Without an account that opens it is refused as before.
+  `torngat access revoke` of your own last `admin` asks for the organization's name: give `--confirm` in a script.
 - The account can have up to four passkeys. It adds one itself on those pages; `torngat org remove-emergency-passkey` takes one away.
 - **Before the first code, be sure of the name in `SIGN_IN`** ([Browsers](install.md#browsers)): the passkeys are bound to it for ever.
 

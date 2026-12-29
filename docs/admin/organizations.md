@@ -212,7 +212,8 @@ torngat org emergency-status acme
   While an organization is frozen its account still opens, but can change nothing.
 - **While the state is `open`, the organization can take away its last `admin`**, and give the role only for a time
   ([how](../user/access.md#without-an-admin-for-good)). A recovery then leaves nobody who administers it until its code is used: have the person
-  ready who uses it.
+  ready who uses it. A hostile `admin` of it can leave an account that opens for nobody, and no `admin`: your recovery is then the only way
+  in, and nobody in the organization can prevent it.
 
 - Both take the role `platform.admin` or an administrator's key. The role `platform.viewer` does not see the status: it says which
   organizations have no way in of their own, and when a code is about.

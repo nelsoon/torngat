@@ -690,7 +690,23 @@ fn is_for_later(e: &ApiError) -> bool {
 const MOST_LOST: u32 = 3;
 const LATE: &str = "the API did not answer in time";
 
-fn whoami_path(organization: &Name) -> String {
+/// Ends the session of `token` at the API, `within` that time. One that it does not know has ended.
+async fn end(
+    c: &Client,
+    organization: &Name,
+    token: &Secret,
+    within: Duration,
+) -> Result<(), ApiError> {
+    let path = format!("/v1/orgs/{organization}/sessions/current");
+    let answer = c.rounds(&Method::DELETE, &path, None, SHORT, Some(token));
+    match tokio::time::timeout(within, answer).await {
+        Err(_) => Err(local(LATE.into())),
+        Ok(Err(e)) if e.status != 401 => Err(e),
+        Ok(_) => Ok(()),
+    }
+}
+
+pub(crate) fn whoami_path(organization: &Name) -> String {
     format!("/v1/orgs/{organization}/whoami")
 }
 

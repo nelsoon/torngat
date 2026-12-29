@@ -818,7 +818,7 @@ async fn a_temporary_admin_removes_the_last_admin() {
     // The one that an approval gave does not count as another.
     let v = s.has(&ann, ("DELETE", &ada), json!(null), 409).await;
     assert_eq!(text(&v, "/error/status"), "WOULD_LOCK_OUT");
-    s.an_emergency_account().await;
+    s.an_emergency_account("acme").await;
     s.has(&ann, ("DELETE", &ada), json!(null), 200).await;
     s.has(&ann, ("GET", ON_ORG), json!(null), 200).await;
     t.later.store(3600, Ordering::SeqCst);
