@@ -6,8 +6,6 @@ one, up to four deep, and an organization has at most 256.
 ## What does not work yet
 
 - A role on a folder is all that can be put on one: no deny rule, no tag, no limit.
-- The command-line client has no command yet to [move](#move-a-folder-or-a-project) a folder or a project, and nothing shows you
-  before a move who gains and who loses access by it.
 
 ## Use folders
 
@@ -28,6 +26,7 @@ torngat folder create acme/team --parent eng
 torngat folder list --org acme
 torngat folder show acme/team
 torngat folder update acme/team --description "the team's own"
+torngat folder move acme/team --parent ops
 torngat folder delete acme/team
 ```
 
@@ -77,6 +76,25 @@ A [role of your own](access.md) has what you add to it: `tenancy.folders.list`, 
 
 ## Move a folder or a project
 
+```sh
+torngat project move acme/web --parent ops
+torngat project move acme/web --no-parent
+torngat folder move acme/team --parent ops
+```
+
+`--no-parent` moves it out of its folder: directly under the organization. The command shows first which roles no longer count in it and
+which begin to count, then asks you to type the name; a script gives `--confirm NAME`. It moves the project or the folder only as it was
+when the command read it.
+
+Read what is shown with this in mind:
+
+- A role is shown, not whether somebody has the same access by another one. A group stands for everybody in it, and a role with a condition
+  counts only while the condition is true.
+- Roles that you may not list are not shown, and the command says so.
+- Roles can be given or taken away between what is shown and the move.
+
+In the API:
+
 ```
 POST /v1/orgs/acme/projects/web:move
 {"parent": "ops"}
@@ -94,15 +112,6 @@ is now.
 
 All else stays: roles on the project or the folder itself and on what is in it, deny rules, tags, limits, service accounts and their
 keys, and every name and address. Running instances are not touched.
-
-Before you move, compare who has access in both places:
-
-```sh
-torngat access list --project acme/web --inherited
-torngat access list --folder acme/ops --inherited
-```
-
-For a move to directly under the organization the second is `torngat access list --org acme`. The roles on the project itself stay.
 
 You need `admin` in three places: on what you move, on where it is and on where it goes. Where that is no folder, it is the
 organization. A `403` says which of them you lack it on.

@@ -524,18 +524,22 @@ torngat folder create acme/team [--parent eng] [--display-name TEXT] [--descript
 torngat folder list --org acme [--parent eng]
 torngat folder show acme/team
 torngat folder update acme/team --description "the team's own"
+torngat folder move acme/team --parent ops|--no-parent [--confirm team]
 torngat folder delete acme/team [--uid UID]
 
 torngat project create acme/web [--parent team] [--display-name TEXT] [--description TEXT]
 torngat project list --org acme [--parent team]
 torngat project show acme/web
 torngat project update acme/web --description "public site"
+torngat project move acme/web --parent ops|--no-parent [--confirm web]
 torngat project delete acme/web [--uid UID]
 ```
 
 - A project is written `ORG/PROJECT`, a folder `ORG/FOLDER`. These commands do not use `--project`.
 - `--parent` is the name of a folder of the same organization. `folder list` and `project list` without it show
   every folder and project with the folder it is in: see [folders](../user/folders.md).
+- `folder move` and `project move` print on standard error which roles end and which begin to count in what is moved. Without a
+  terminal they need `--confirm` with its name.
 - `torngat service-account` works on the service accounts of an organization and their keys: see
   [service accounts](../user/service-accounts.md).
 - `torngat outside` works on what an organization says of others: see

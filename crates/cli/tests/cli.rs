@@ -894,6 +894,88 @@ async fn folders_against_the_api() {
     e.store.shutdown().await.unwrap();
 }
 
+/// A project and a folder are moved once the roles that end and begin to count there were shown and the name
+/// was given; else nothing is moved. To where it is already, nothing is asked.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_move_is_shown_and_confirmed() {
+    let e = Env::new().await;
+    e.ok(&["org", "create", "acme"]).await;
+    let corp = ["provider", "create", "acme/corp", "--issuer"];
+    let corp = [&corp[..], &["https://idp.example", "--client-id=t"]].concat();
+    e.ok(&corp).await;
+    for folder in ["acme/a", "acme/b"] {
+        e.ok(&["folder", "create", folder]).await;
+    }
+    e.ok(&["folder", "create", "acme/team", "--parent=a"]).await;
+    e.ok(&["project", "create", "acme/web", "--parent=team"])
+        .await;
+    for (who, on) in [
+        ("user:corp/olga", "--org=acme"),
+        ("user:corp/ann", "--folder=acme/a"),
+        ("user:corp/tom", "--folder=acme/team"),
+        ("user:corp/bob", "--folder=acme/b"),
+        ("user:corp/wim", "--project=acme/web"),
+    ] {
+        e.ok(&["access", "grant", "viewer", who, on]).await;
+    }
+    let ends = |of: &str| format!("These roles no longer count in acme/{of}:\n");
+    let begin = |of: &str| format!("These roles begin to count in acme/{of}:\n");
+    let named = |text: &str| {
+        let all = ["olga", "ann", "tom", "bob", "wim"];
+        all.into_iter()
+            .filter(|who| text.contains(&format!("user:corp/{who} ")))
+            .collect::<Vec<_>>()
+    };
+    let parent = async |kind: &str, name: &str| {
+        let shown = e.ok(&[kind, "show", name]).await.json();
+        shown["spec"]["parent"].clone()
+    };
+
+    let web = ["project", "move", "acme/web", "--parent=b"];
+    for confirm in [&[][..], &["--confirm=api"]] {
+        let o = e.run(&[&web[..], confirm].concat()).await;
+        assert_eq!((o.code, o.stdout.as_str()), (1, ""), "{}", o.stderr);
+        assert!(o.stderr.contains("nothing was done"), "{}", o.stderr);
+        let (end, new) = o.stderr.split_once(&begin("web")).unwrap();
+        assert!(end.starts_with(&ends("web")), "{end}");
+        assert_eq!((named(end), named(new)), (vec!["ann", "tom"], vec!["bob"]));
+    }
+    assert_eq!(parent("project", "acme/web").await, "team");
+    let o = e.ok(&[&web[..], &["--confirm=web"]].concat()).await;
+    assert_eq!(o.json()["spec"]["parent"], "b");
+    // Neither shown nor asked again.
+    let o = e.ok(&web).await;
+    assert_eq!(o.json()["spec"]["parent"], "b");
+    assert_eq!(
+        o.stderr,
+        "The project acme/web is there already: nothing changes.\n"
+    );
+
+    let out = [
+        "folder",
+        "move",
+        "acme/team",
+        "--no-parent",
+        "--confirm=team",
+    ];
+    let o = e.ok(&out).await;
+    assert_eq!(o.json()["spec"]["parent"], Value::Null);
+    assert!(o.stderr.starts_with(&ends("team")), "{}", o.stderr);
+    assert_eq!(named(&o.stderr), ["ann"]);
+    assert!(!o.stderr.contains(&begin("team")), "{}", o.stderr);
+    assert_eq!(parent("folder", "acme/team").await, Value::Null);
+
+    for bad in [
+        &["project", "move", "acme/web"][..],
+        &["project", "move", "acme/web", "--parent=a", "--no-parent"],
+        &["folder", "move", "acme/team", "--parent=acme/a"],
+    ] {
+        let o = e.run(bad).await;
+        assert_eq!(o.code, 2, "{bad:?}: {}", o.stderr);
+    }
+    e.store.shutdown().await.unwrap();
+}
+
 /// Without a terminal and without `--confirm`, or with another name in it, the delete of an
 /// organization is refused before anything is sent, also with the name on standard input; it says
 /// that the name is lost, and how to confirm.

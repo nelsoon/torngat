@@ -17,6 +17,7 @@ mod issuer;
 mod login;
 mod login_file;
 mod members;
+mod moves;
 mod network;
 mod nodes;
 mod operation;

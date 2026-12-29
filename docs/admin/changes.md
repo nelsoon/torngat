@@ -34,9 +34,9 @@ node; without them no update can be made.
 
 - An organization can have folders, one in another, up to 256 and four deep: `torngat folder create`, `list`, `show`,
   `update` and `delete`, and `/v1/orgs/{org}/folders` in the API ([how](../user/folders.md)).
-- A folder and a project can be moved within the organization, with `:move` in the API
+- A folder and a project can be moved within the organization: `torngat folder move` and `torngat project move`, `:move` in the API
   ([what it changes](../user/folders.md#move-a-folder-or-a-project)). Who had a role only on a folder that it leaves loses the access
-  at once. `torngat` has no command for it yet.
+  at once. The commands show which roles end and begin to count in it, and ask.
 - A role can be given on a folder, and counts in all below it: `torngat access grant`, `list` and `revoke` with
   `--folder ORG/FOLDER`, and `roleBindings` and `policy` under `/v1/orgs/{org}/folders/{folder}` in the API. Nobody has one until
   it is given. An identity provider, a role of an organization's own or a tag that one names is not deleted.
