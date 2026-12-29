@@ -82,6 +82,27 @@ impl<T: Serialize> IntoResponse for Once<T> {
     }
 }
 
+/// The answer of a tenant's route that holds a secret shown this once (a code): never cached.
+#[derive(Debug)]
+pub struct ShowOnce<T: Shown>(pub T);
+
+impl<T: Shown> IntoResponse for ShowOnce<T> {
+    fn into_response(self) -> Response {
+        Once(self.0).into_response()
+    }
+}
+
+impl<T: Shown + Described> Answered for ShowOnce<T> {
+    const ANSWER: Answer = Show::<T>::ANSWER;
+    const FORM: Form = Show::<T>::FORM;
+    #[cfg(feature = "describe")]
+    const SCHEMA: Option<crate::describe::Write> = Show::<T>::SCHEMA;
+
+    fn holds() -> &'static str {
+        Show::<T>::holds()
+    }
+}
+
 /// A type that a handler answers, or the output of a handler. Not axum's `Response`, which says
 /// nothing of what it holds.
 pub trait Answered {

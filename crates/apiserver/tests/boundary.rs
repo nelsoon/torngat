@@ -22,6 +22,7 @@ use torngat_api::iam::{CreateRoleBindingRequest, CreateRoleRequest, Node, Update
 use torngat_api::join::{CreateJoinTokenRequest, CreateRenewalTokenRequest};
 use torngat_api::settings::{BootSettings, ImageSettings};
 use torngat_api::tag::{CreateTagKeyRequest, NewTagValue};
+use torngat_api::user::CreateUserRequest;
 use torngat_api::{Name, compute, freeze, identity, image, network, node, storage, tenancy};
 use torngat_apiserver::{routes, testing};
 use torngat_iam::Permission;
@@ -864,6 +865,10 @@ fn creates() -> Vec<(String, Value)> {
             "/v1/orgs/acme/serviceAccounts/bot/keys".into(),
             json!({"name": "ci", "fingerprint": account_key}),
         ),
+        (
+            "/v1/orgs/acme/users?user_id=ann".into(),
+            json!({"spec": {"display_name": "Ann"}, "code_ttl_seconds": 600}),
+        ),
         ("/v1/platform/freezes".into(), freeze),
     ];
     let without_a_spec = without_a_spec.map(|(uri, body)| (uri.to_owned(), body));
@@ -1195,7 +1200,13 @@ async fn every_validate_runs_on_the_other_requests() {
         let asked: PutConstraintsRequest = serde_json::from_value(body.clone()).unwrap();
         asked.spec.validate().err().map(|e| e.to_string())
     };
-    let cases: [(Method, &str, Value, Refusal); 22] = [
+    let cases: [(Method, &str, Value, Refusal); 23] = [
+        (
+            Method::POST,
+            "/v1/orgs/acme/users?user_id=ann",
+            json!({"spec": {"display_name": "a\nb"}}),
+            refusal!(CreateUserRequest),
+        ),
         (
             Method::POST,
             "/v1/orgs/acme/constraints/custom?custom_limit_id=size",
@@ -1398,6 +1409,9 @@ fn the_kinds_checked_are_every_kind_a_client_writes() {
                 | "/v1/orgs/{org}/tagKeys/{key}/values"
                 | "/v1/orgs/{org}/tagBindings"
                 | "/v1/orgs/{org}/projects/{project}/tagBindings"
+                // A display name, and the custom methods of a user: `load/tests/tokens/users.rs`.
+                | "/v1/orgs/{org}/users"
+                | "/v1/orgs/{org}/users/{user}"
                 | "/v1/orgs/{org}/serviceAccounts"
                 | "/v1/orgs/{org}/serviceAccounts/{account}"
                 | "/v1/orgs/{org}/serviceAccounts/{account}/keys"

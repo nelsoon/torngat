@@ -12,6 +12,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use torngat_accounts::testing as passkeys;
+use torngat_accounts::{CodeKind, CodeRecord, EnrolmentCode, Found, User as LocalUser};
 use torngat_api::compute::{Instance, PowerState};
 use torngat_api::condition::{Condition, ConditionTag, ConditionTagValue};
 use torngat_api::constraints::{Constraints, ConstraintsRecord, ConstraintsSpec};
@@ -50,6 +51,7 @@ const PROJECT: &str = "/v1/orgs/{org}/projects/{project}";
 const INSTANCE: &str = "/v1/orgs/{org}/projects/{project}/instances/{instance}";
 const PROVIDERS: &str = "/v1/orgs/{org}/identityProviders";
 const PROVIDER: &str = "/v1/orgs/{org}/identityProviders/{provider}";
+const USER: &str = "/v1/orgs/{org}/users/{user}";
 const ALLOWED_ORGANIZATION: &str =
     "/v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations/{other}";
 /// The role binding on the organization, and on the project ([`samples::role_binding`]). Beside it is
@@ -61,7 +63,8 @@ const GUEST: &[u8] = b"login: ";
 const PART: &str = "hello";
 const ACCOUNT_TRUST: &str = "/v1/orgs/{org}/serviceAccounts/{account}/trusts/{other}/{trusted}";
 /// In each parameter of a path: the names of the samples.
-const NAMES: [(&str, &str); 22] = [
+const NAMES: [(&str, &str); 23] = [
+    ("{user}", "marie"),
     ("{folder}", "sites"),
     ("{other}", "partner"),
     ("{trusted}", "prog"),
@@ -422,6 +425,31 @@ impl Stored {
             put(keyspace, &path, code.encode().unwrap());
             let (keyspace, path) = torngat_iam::emergency_account_path(&acme);
             put(keyspace, &path, account.encode().unwrap());
+        }
+        // A local user with a passkey, and a new code that they did not use.
+        let (at, of) = (crate::handlers::now(), self.organization.metadata.uid);
+        let user = LocalUser::new(of, Uuid::from_u128(21), "marie", "Marie", MARKERS[0], at);
+        let user = user.unwrap();
+        let id = user.uid().to_string();
+        let code = |kind| {
+            let lasts = EnrolmentCode::DEFAULT_TTL;
+            CodeRecord::for_account(of, user.uid(), kind, lasts, at).unwrap()
+        };
+        let (first, record) = code(CodeKind::First);
+        let key = passkeys::passkey(&passkeys::site(), &passkeys::Device::es256());
+        let opened = record.enrolled(&first, &Found::Nothing, key, "laptop", at);
+        let (_, waits) = code(CodeKind::Recovery);
+        for (kind, name, value) in [
+            ("users", &id[..], user.encode()),
+            ("usernames", user.name(), user.at_name()),
+            ("accounts", &id, opened.unwrap().0.encode()),
+            ("codes", &id, waits.encode()),
+        ] {
+            put(
+                "iam",
+                &["orgs", "acme", "local", kind, name],
+                value.unwrap(),
+            );
         }
         for (keyspace, kind, objects) in [
             ("compute", "instances", each(&self.instances)),
@@ -1389,6 +1417,34 @@ fn row(route: &Route) -> Option<Row> {
         });
     }
 
+    if route.path.starts_with("/v1/orgs/{org}/users") {
+        let row = |ok| Row::new(&[samples::USER_SHOWN], ok);
+        let (new, taken) = ("user_id=new", "user_id=marie");
+        return Some(match (route.verb, single) {
+            (Verb::Get, _) => {
+                let mut all = set(samples::USER_SHOWN);
+                // Nobody signed in with it.
+                all.remove("status.passkeys[].last_use_time");
+                Row {
+                    all: Some(all),
+                    ..row(ask(live(), "", ""))
+                }
+            }
+            (Verb::Post, false) => {
+                let of_user = samples::USER_SHOWN.iter().map(|s| format!("user.{s}"));
+                Row {
+                    shown: of_user.chain(["code".to_owned()]).collect(),
+                    ..row(ask(live(), new, "{}"))
+                }
+                .refuses(400, ask(live(), new, "{"))
+                .refuses(400, ask(live(), new, json!({"code_ttl_seconds": 1})))
+                .refuses(409, ask(live(), taken, "{}"))
+            }
+            (Verb::Post, true) => row(ask(live(), "", "{}")).refuses(400, ask(live(), "", "{")),
+            _ => return None,
+        });
+    }
+
     if route.path.contains("/serviceAccounts") {
         let row = |ok| Row::new(&[samples::SERVICE_ACCOUNT_SHOWN], ok);
         let key = |name: &str, byte: &str| {
@@ -1771,7 +1827,7 @@ async fn no_tenant_route_shows_an_operator_field() {
         // Asked with the custom method it is there for.
         let method = match (route.verb, route.path) {
             (Verb::Post, INSTANCE) => ":start",
-            (Verb::Post, PROVIDER) => ":disable",
+            (Verb::Post, PROVIDER | USER) => ":disable",
             (Verb::Post, ALLOWED_ORGANIZATION) => ":newReference",
             (Verb::Post, crate::routes::ACCESS_REQUEST) => ":cancel",
             (Verb::Post, FOLDER | PROJECT) => ":move",

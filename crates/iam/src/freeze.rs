@@ -53,6 +53,8 @@ impl Permission {
             | Self::IamTagKeysList
             | Self::IamDenyRulesList
             | Self::IamDenyRulesGet
+            | Self::IamUsersList
+            | Self::IamUsersGet
             | Self::IamServiceAccountsList
             | Self::IamServiceAccountsGet
             | Self::IamOutsideOrganizationsList
@@ -93,6 +95,9 @@ impl Permission {
             | Self::IamTagKeysDelete
             | Self::IamTagBindingsCreate
             | Self::IamTagBindingsDelete
+            | Self::IamUsersCreate
+            | Self::IamUsersUpdate
+            | Self::IamUsersDisable
             | Self::IamServiceAccountsCreate
             | Self::IamServiceAccountsUpdate
             | Self::IamServiceAccountsDelete
@@ -285,6 +290,11 @@ iam.tagKeys.create: Refused
 iam.tagKeys.delete: Refused
 iam.tagBindings.create: Refused
 iam.tagBindings.delete: Refused
+iam.users.list: Stays
+iam.users.create: Refused
+iam.users.get: Stays
+iam.users.update: Refused
+iam.users.disable: Refused
 iam.serviceAccounts.list: Stays
 iam.serviceAccounts.create: Refused
 iam.serviceAccounts.get: Stays

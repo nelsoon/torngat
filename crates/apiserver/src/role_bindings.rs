@@ -31,8 +31,8 @@ use torngat_api::view::Empty;
 use torngat_api::{Name, Scope};
 use torngat_iam::{
     AccountRecord, BindingRecord, Catalogue, ConditionBound, Format, Formula, Gives, NodeFacts,
-    Permission, Principal, Provider, Reach, StoredBinding, gives_admin, is_last_administrator,
-    room_for, standing,
+    Permission, Principal, Provider, StoredBinding, gives_admin, has_administrator,
+    is_last_administrator, room_for, standing,
 };
 use torngat_store::{
     Condition, Key, MAX_SET_KEYS, Operation, Prefix, ReadSet, Rows, StoreError, Versioned,
@@ -143,7 +143,7 @@ impl Given {
     ///
     /// `whole`: with no bound on how much there is, so that a node with more than one read takes can
     /// be repaired. The few such reads at once are shared with the controller program, so it is for
-    /// a removal alone.
+    /// what takes access away alone.
     pub(crate) async fn read(
         st: &AppState,
         decided: &NodeRead,
@@ -427,6 +427,17 @@ impl Given {
         is_last_administrator(&self.catalogue, &self.on, &providers, signs_in, &stored.id)
     }
 
+    /// Whether nobody but the local user `user` administers the organization ([`has_administrator`]).
+    /// Another whose own record cannot be read does not count.
+    fn is_only_administrator(&self, user: &str) -> bool {
+        let providers = self.providers();
+        let is_there = |id: &str| matches!(self.users.get(id), Some(Found::Active(_)));
+        let has = |signs_in: &dyn Fn(&str) -> bool| {
+            has_administrator(&self.catalogue, &self.on, &providers, signs_in)
+        };
+        has(&is_there) && !has(&|id| id != user && is_there(id))
+    }
+
     /// `stored` as it is answered. Of one that gives nothing because it cannot be read, that alone
     /// is said, also when something in it could be. Of one with a condition it is not said that it
     /// applies: that is for the condition to say, at each request.
@@ -708,6 +719,17 @@ pub(crate) async fn write_on(
         Err(StoreError::ConditionFailed { .. }) => Ok(None),
         Err(e) => Err(e.into()),
     }
+}
+
+/// Whether nobody but the local user `user` administers the organization `on` now.
+pub(crate) async fn is_only_administrator(
+    st: &AppState,
+    on: &NodeRead,
+    user: Uuid,
+) -> Result<bool, ApiError> {
+    let mut given = Given::read(st, on, true).await?;
+    given.ask_administrators(st).await?;
+    Ok(given.is_only_administrator(&user.to_string()))
 }
 
 /// The other organization that `to` is of.

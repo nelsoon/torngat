@@ -326,6 +326,17 @@ impl Writers {
         self.delete(&format!("{keys}/env")).await;
     }
 
+    /// A local user, and each act on them.
+    async fn of_local_users(&mut self) {
+        let users = format!("{ACME}/users");
+        self.post(&format!("{users}?user_id=ann"), json!({})).await;
+        let ann = &format!("{users}/ann");
+        self.post(&format!("{ann}:revokeSessions"), json!({})).await;
+        let off = self.post(&format!("{ann}:disable"), json!({})).await;
+        let read = json!({"etag": off["metadata"]["etag"]});
+        self.post(&format!("{ann}:enable"), read).await;
+    }
+
     /// Two folders, one in the other, and a role binding on that one for its delete to clear.
     async fn of_folders(&mut self) {
         let folders = &format!("{ACME}/folders");
@@ -472,6 +483,7 @@ impl Writers {
 async fn every_writer_of_what_a_decision_reads_moves_a_state_key() {
     let mut w = Writers::new().await;
     w.of_an_organization().await;
+    w.of_local_users().await;
     w.of_folders().await;
     w.of_service_accounts().await;
     w.of_the_operator().await;
@@ -490,6 +502,7 @@ async fn every_writer_of_what_a_decision_reads_moves_a_state_key() {
         "iam/orgs/acme/tags",
         "iam/orgs/acme/tag-keys/",
         "iam/orgs/acme/serviceaccounts/",
+        "iam/orgs/acme/local/users/",
         "iam/orgs/acme/outside/",
         "iam/orgs/partner/outsideaccounts/",
         "holds/orgs/acme",

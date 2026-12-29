@@ -138,6 +138,7 @@ use crate::tenancy::{
     FolderSpec, FolderStatus, OrganizationSpec, OrganizationStatus, ProjectSpec, ProjectStatus,
     TenancyPhase,
 };
+use crate::user::{CreateUserResponse, User};
 use crate::whoami::WhoAmI;
 use crate::{Etag, Name, Object, ObjectMeta, Operation, Scope};
 
@@ -191,6 +192,8 @@ shown!(
     AccountTrust,
     ServiceAccount,
     ServiceAccountKey,
+    User,
+    CreateUserResponse,
     Operation,
     WhoAmI,
     CreateSessionResponse,

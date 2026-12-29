@@ -91,6 +91,8 @@ CreateSessionResponse
 CreateTagBindingRequest
 CreateTagKeyRequest
 CreateTagValueRequest
+CreateUserRequest
+CreateUserResponse
 CreateVisitRequest
 CustomLimitView
 CustomLimitViewList
@@ -108,6 +110,7 @@ DenyRuleStatus
 Device
 DeviceKind
 DisableIdentityProvider
+DisableUserRequest
 DiskLimits
 DiskLimitsInput
 DiskRef
@@ -129,6 +132,7 @@ EmergencySignInRequest
 EmergencyState
 Empty
 EnableIdentityProvider
+EnableUserRequest
 EndCause
 EndedAccessView
 EnrolEmergencyPasskey
@@ -351,6 +355,7 @@ RemovalHolder
 RemovalState
 RemoveEmergencyPasskey
 RenewalTokenInfo
+RevokeUserSessionsRequest
 RoleBinding
 RoleBindingList
 RoleBindingMeta
@@ -423,6 +428,14 @@ Upload
 UploadPart
 UsableFrom
 UsableFromInput
+User
+UserList
+UserMeta
+UserPasskey
+UserSpec
+UserSpecInput
+UserState
+UserStatus
 VersionInfo
 ViewMeta
 Violation

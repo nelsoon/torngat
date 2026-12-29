@@ -12,7 +12,9 @@ pub enum Class {
     /// lift the limits that hold for everybody in the organization, themselves included. Who writes
     /// an identity provider signs in as any of its users, and who sets an organization up names its
     /// administrator. Who adds a key to a service account is that
-    /// account, and who changes an account makes a disabled one's keys good again. Who adds a platform image, or changes
+    /// account, and who changes an account makes a disabled one's keys good again. Who creates a local
+    /// user has the code that signs them in, who changes one lets a disabled one in again, and who
+    /// disables them can take every administrator away. Who adds a platform image, or changes
     /// where images may come from, gets into the instances that customers start from platform
     /// images. Who deletes a deny rule lifts it, and who makes one takes away what others hold.
     /// Who removes a passkey of the emergency account can leave it only one that is lost.
@@ -56,6 +58,9 @@ impl Permission {
             | Self::PlatformIdentityProvidersCreate
             | Self::PlatformIdentityProvidersUpdate
             | Self::PlatformIdentityProvidersDelete
+            | Self::IamUsersCreate
+            | Self::IamUsersUpdate
+            | Self::IamUsersDisable
             | Self::IamServiceAccountsUpdate
             | Self::IamServiceAccountKeysCreate
             | Self::IamEmergencyRemovePasskey
@@ -127,6 +132,8 @@ impl Permission {
             | Self::IamDenyRulesList
             | Self::IamDenyRulesGet
             | Self::IamTagKeysList
+            | Self::IamUsersList
+            | Self::IamUsersGet
             | Self::IamServiceAccountsList
             | Self::IamServiceAccountsCreate
             | Self::IamServiceAccountsGet
@@ -295,6 +302,11 @@ iam.tagKeys.create: PredefinedOnly
 iam.tagKeys.delete: PredefinedOnly
 iam.tagBindings.create: PredefinedOnly
 iam.tagBindings.delete: PredefinedOnly
+iam.users.list: Open
+iam.users.create: PredefinedOnly
+iam.users.get: Open
+iam.users.update: PredefinedOnly
+iam.users.disable: PredefinedOnly
 iam.serviceAccounts.list: Open
 iam.serviceAccounts.create: Open
 iam.serviceAccounts.get: Open

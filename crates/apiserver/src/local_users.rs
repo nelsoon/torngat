@@ -114,11 +114,16 @@ pub(crate) async fn find(
     Ok(found)
 }
 
+/// Refuses the platform's own organization, which has no local users.
+pub(crate) fn refuse_without(org: &Name) -> Result<(), ApiError> {
+    refuse_for_the_platform_s(org, "it has no local users")
+}
+
 /// Refuses what no request names in the local users' place, whoever is there: a group, as there is none
 /// yet (#557), anybody of the platform's own organization, and what is no user's uid. As another's, that
 /// organization is refused before, whatever the provider.
 pub(crate) fn check_named(org: &Name, who: &Identity, is_group: bool) -> Result<(), ApiError> {
-    refuse_for_the_platform_s(org, "it has no local users")?;
+    refuse_without(org)?;
     if is_group {
         return Err(invalid("local users have no groups yet"));
     }

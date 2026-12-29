@@ -67,6 +67,8 @@ CreateSessionResponse
 CreateTagBindingRequest
 CreateTagKeyRequest
 CreateTagValueRequest
+CreateUserRequest
+CreateUserResponse
 CreateVisitRequest
 CustomLimitView
 CustomLimitViewList
@@ -81,6 +83,7 @@ DenyRuleSpecInput
 DenyRuleState
 DenyRuleStatus
 DisableIdentityProvider
+DisableUserRequest
 DiskLimits
 DiskRef
 DiskRefInput
@@ -99,6 +102,7 @@ EmergencySignInRequest
 EmergencyState
 Empty
 EnableIdentityProvider
+EnableUserRequest
 EndCause
 EndedAccessView
 EnrolEmergencyPasskey
@@ -221,6 +225,7 @@ QuotaName
 QuotaUsage
 RedeemEmergencyProgramCode
 RemoveEmergencyPasskey
+RevokeUserSessionsRequest
 RoleBinding
 RoleBindingList
 RoleBindingMeta
@@ -265,6 +270,14 @@ Upload
 UploadPart
 UsableFrom
 UsableFromInput
+User
+UserList
+UserMeta
+UserPasskey
+UserSpec
+UserSpecInput
+UserState
+UserStatus
 ViewMeta
 Violation
 VolumeOwnerView

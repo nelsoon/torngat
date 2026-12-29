@@ -502,6 +502,24 @@ fn service_account_shown_fields() {
     assert!(seen.iter().eq(samples::SERVICE_ACCOUNT_SHOWN), "{seen:?}");
 }
 
+/// So is a local user: nothing of a passkey but its name and when it was used, and the code once, beside
+/// them.
+#[test]
+fn user_shown_fields() {
+    fn is_shown(_: &impl Shown) {}
+    let user = samples::user();
+    is_shown(&user);
+    let seen = paths(&to_json(&user));
+    assert!(seen.iter().eq(samples::USER_SHOWN), "{seen:?}");
+    let code = "CODE".to_owned();
+    let made = crate::user::CreateUserResponse { user, code };
+    is_shown(&made);
+    let mut fields = to_json(&made);
+    assert_eq!(fields["code"], "CODE");
+    fields.as_object_mut().unwrap().remove("code");
+    assert_eq!(fields, json!({"user": made.user}));
+}
+
 /// The answers of an upload and of a delete are made for their readers, with no stored object
 /// behind them.
 #[test]

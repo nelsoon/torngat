@@ -64,6 +64,7 @@ use crate::tenancy::{
     Folder, FolderSpec, FolderStatus, Organization, OrganizationSpec, OrganizationStatus, Project,
     ProjectSpec, ProjectStatus, TenancyPhase,
 };
+use crate::user::{User, UserMeta, UserPasskey, UserSpec, UserState, UserStatus};
 use crate::view::{Deleted, Upload, UploadPart};
 use crate::{Name, ObjectMeta, Scope};
 
@@ -680,6 +681,21 @@ pub const SERVICE_ACCOUNT_SHOWN: &[&str] = &[
     "status.trusts[].organization",
     "status.trusts[].reference",
     "status.unreadable",
+];
+
+/// The fields of a local [`User`].
+pub const USER_SHOWN: &[&str] = &[
+    "metadata.create_time",
+    "metadata.created_by",
+    "metadata.etag",
+    "metadata.name",
+    "metadata.uid",
+    "spec.display_name",
+    "status.code_expire_time",
+    "status.passkeys[].create_time",
+    "status.passkeys[].last_use_time",
+    "status.passkeys[].name",
+    "status.state",
 ];
 
 /// The fields of an operation ([`crate::Operation::sample`]), all shown: it is its own view.
@@ -1675,6 +1691,31 @@ pub fn service_account() -> ServiceAccount {
             keys: vec![key],
             trusts: vec![account_trust()],
             unreadable: true,
+        },
+    }
+}
+
+/// A local user whose passkeys wait for a new code to be used.
+pub fn user() -> User {
+    User {
+        metadata: UserMeta {
+            name: name("marie"),
+            uid: Some(Uuid::from_u128(21)),
+            etag: serde_json::from_str(r#""opaque""#).unwrap_or_else(|e| unreachable!("{e}")),
+            create_time: Some(time(1)),
+            created_by: Some("platform".to_owned()),
+        },
+        spec: Some(UserSpec {
+            display_name: "Marie Tremblay".to_owned(),
+        }),
+        status: UserStatus {
+            state: UserState::Reset,
+            code_expire_time: Some(time(2)),
+            passkeys: vec![UserPasskey {
+                name: "laptop".to_owned(),
+                create_time: time(1),
+                last_use_time: Some(time(2)),
+            }],
         },
     }
 }

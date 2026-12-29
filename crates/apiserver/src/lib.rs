@@ -84,6 +84,7 @@ mod tenancy;
 pub mod testing;
 pub mod tokens;
 mod trusts;
+mod users;
 pub mod web;
 
 use std::net::{IpAddr, SocketAddr};

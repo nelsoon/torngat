@@ -4500,8 +4500,9 @@ const READS_THE_SYSTEM_ORGANIZATION_S_NAME: &[(&str, &str)] = &[
     ("crates/apiserver/src/auth.rs", "is_a_customer_s"),
     ("crates/apiserver/src/auth/emergency.rs", "let_in"),
     ("crates/apiserver/src/identity_providers.rs", "new_provider"),
-    // It has no local users: none is named in it, and no session is one's (below, of `torngat-iam`).
-    ("crates/apiserver/src/local_users.rs", "check_named"),
+    // It has no local users: none is made or named in it, and no session is one's (below, of
+    // `torngat-iam`).
+    ("crates/apiserver/src/local_users.rs", "refuse_without"),
     ("crates/apiserver/src/platform/emergency_codes.rs", "make"),
     ("crates/apiserver/src/routes.rs", "of_organization"),
     ("crates/apiserver/src/tenancy/delete.rs", "delete"),
