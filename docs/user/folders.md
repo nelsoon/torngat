@@ -90,8 +90,12 @@ Read what is shown with this in mind:
 
 - A role is shown, not whether somebody has the same access by another one. A group stands for everybody in it, and a role with a condition
   counts only while the condition is true.
-- Roles that you may not list are not shown, and the command says so.
-- Roles can be given or taken away between what is shown and the move.
+- Roles that count in both places are not shown, nor are those that do not count now, as of a disabled provider.
+- Roles on a folder where you may not list them are not shown, and the command says which folder. If you may not read where it goes, no
+  roles are shown.
+- Between what is shown and the move, roles can be given or taken away. A folder above either place can also be moved, or the folder that
+  it goes to deleted and created again elsewhere. The command does not see that: if others change folders at the same time, look again after
+  the move, with `torngat access list --project acme/web --inherited`.
 
 In the API:
 
