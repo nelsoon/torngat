@@ -2447,12 +2447,14 @@ fn wait_applied_is_called_only_where_allowed() {
 /// A change that adds a caller adds its file here by name.
 #[test]
 fn transact_is_called_only_where_allowed() {
-    const ALLOWED: [&str; 49] = [
+    const ALLOWED: [&str; 50] = [
         "crates/store/src/lib.rs",
         // The limits of a quota (#145), on the condition that they, and the organization, are as read.
         "crates/apiserver/src/platform/quotas.rs",
         // Which writes are checked against a quota (#145).
         "crates/seam/src/tests/quotas.rs",
+        // An instance that ends as its boot disk is left, in one change as the controller makes it (#145).
+        "crates/seam/src/ledger/tests/limits.rs",
         // A start or a stop with its operation (#145), on the condition that the instance is as read.
         "crates/apiserver/src/power.rs",
         // The removal of a deleted image, with the operation of its delete done (#555).
