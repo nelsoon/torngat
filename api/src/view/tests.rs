@@ -11,6 +11,7 @@ use time::OffsetDateTime;
 use super::catalog::{CatalogImage, CatalogNetwork, CatalogVolumeType};
 use super::samples::{self, MARKERS, paths};
 use super::*;
+use crate::iam::AccountOwner;
 
 fn to_json(v: &impl Serialize) -> Value {
     serde_json::to_value(v).unwrap()
@@ -329,6 +330,70 @@ fn eligibility_shown_fields() {
     assert!(seen.iter().eq(samples::ELIGIBILITY_SHOWN), "{seen:?}");
 }
 
+/// The customer reads of an administrator's key that ended a request only that it was the platform.
+#[test]
+fn access_request_view_shown_fields() {
+    fn is_shown(_: &impl Shown) {}
+    let whole = samples::access_request();
+    let view = AccessRequestView::from(whole.clone());
+    is_shown(&view);
+    let shown = to_json(&view);
+    let seen = paths(&shown);
+    assert!(seen.iter().eq(samples::ACCESS_REQUEST_SHOWN), "{seen:?}");
+    let whole = paths(&to_json(&whole));
+    let hidden: Vec<_> = whole.difference(&seen).collect();
+    assert!(hidden.into_iter().eq(samples::ACCESS_REQUEST_HIDDEN));
+    assert_eq!(shown["ended"]["by"], "platform");
+    for marker in MARKERS {
+        assert!(!shown.to_string().contains(marker), "{marker}: {shown}");
+    }
+}
+
+/// Everybody but the operator is shown as they are recorded, whatever they did.
+#[test]
+fn who_did_something_with_a_request_is_shown() {
+    let of = |organization: Option<&str>| Identity {
+        organization: organization.map(|o| Name::new(o).unwrap()),
+        organization_uid: organization.map(|_| Uuid::from_u128(18)),
+        provider: Name::new("corp").unwrap(),
+        provider_uid: Some(Uuid::from_u128(9)),
+        id: "ann".into(),
+    };
+    let account = AccountRef {
+        owner: AccountOwner::Organization {
+            org: Name::new("acme").unwrap(),
+        },
+        account: Name::new("bot").unwrap(),
+        account_uid: Some(Uuid::from_u128(14)),
+    };
+    let key = Actor::AdminKey {
+        label: Name::new("laptop").unwrap(),
+        fingerprint: "secret-text".into(),
+    };
+    let platform = (json!({"kind": "platform"}), "platform");
+    for (who, shown) in [
+        (Actor::User(of(None)), None),
+        (Actor::User(of(Some("partner"))), None),
+        (Actor::EmergencyAccount {}, None),
+        (Actor::ServiceAccount(account), None),
+        (key, Some(platform)),
+    ] {
+        let (want, by) = shown.unwrap_or_else(|| (to_json(&who), "the text"));
+        let ended = EndedAccess {
+            cause: EndCause::Cancelled,
+            by: Some("the text".into()),
+            who: Some(who.clone()),
+            time: OffsetDateTime::UNIX_EPOCH,
+        };
+        let ended = to_json(&EndedAccessView::from(ended));
+        assert_eq!((&ended["who"], &ended["by"]), (&want, &json!(by)));
+        let mut approved = samples::access_request().approved.unwrap();
+        (approved.who, approved.by) = (who, "the text".into());
+        let approved = to_json(&ApprovedAccessView::from(approved));
+        assert_eq!((&approved["who"], &approved["by"]), (&want, &json!(by)));
+    }
+}
+
 #[test]
 fn deny_rule_shown_fields() {
     fn is_shown(_: &impl Shown) {}
@@ -461,6 +526,7 @@ fn freeze_view_shown_fields() {
 #[test]
 fn every_marker_is_in_a_stored_object() {
     let stored = [
+        to_json(&samples::access_request()),
         to_json(&samples::instance()),
         to_json(&samples::volume()),
         to_json(&samples::image()),

@@ -10,6 +10,7 @@ use serde::Serialize;
 use torngat_api::view::List;
 use torngat_store::{Key, Listed, Prefix, Versioned};
 
+use crate::handlers::last_segment;
 use crate::{ApiError, AppState};
 
 /// The items of a page, if its request does not say, and the most there are.
@@ -42,6 +43,40 @@ pub(crate) async fn rows(
     // A page with all it asked for always had a token, one that leads to an empty page too.
     read.more |= read.rows.len() == most;
     Ok(read)
+}
+
+/// Those of the rows under `prefix` after `after` that `take` makes something of, by the last segment of
+/// their keys, for [`of`] with the same page size; and where the list goes on after them.
+///
+/// `all`: `take` leaves out none. Else the list reads on until the page is full or there are no more, so
+/// that its token names an item that the caller sees, and never one left out: only for a list that is
+/// bounded as a whole. Few are looked for among many then, so as many as can be are read at once.
+pub(crate) async fn picked<T>(
+    st: &AppState,
+    prefix: &Prefix,
+    mut after: Option<Key>,
+    (page_size, all): (Option<usize>, bool),
+    mut take: impl FnMut(&str, &Versioned) -> Option<T>,
+) -> Result<(Vec<(String, T)>, Option<String>), ApiError> {
+    let size = size(page_size);
+    let at_once = if all { size } else { MAX_PAGE };
+    let mut found = Vec::new();
+    let next = loop {
+        let read = rows(st, prefix, after.as_ref(), at_once).await?;
+        for (key, v) in &read.rows {
+            let id = last_segment(key);
+            found.extend(take(id, v).map(|item| (id.to_owned(), item)));
+        }
+        let last = read.rows.into_iter().next_back().filter(|_| read.more);
+        match last {
+            Some((key, _)) if all => break Some(last_segment(&key).to_owned()),
+            // One more than fits says that there is a next page.
+            Some((key, _)) if found.len() <= size => after = Some(key),
+            _ => break None,
+        }
+    };
+    found.truncate(size + 1);
+    Ok((found, next))
 }
 
 /// A page as it is filled.

@@ -54,7 +54,9 @@ impl Permission {
             | Self::IamOutsideOrganizationsList
             | Self::IamOutsideOrganizationsGet
             | Self::IamEligibilitiesList
-            | Self::IamEligibilitiesGet => UnderFreeze::Stays,
+            | Self::IamEligibilitiesGet
+            | Self::IamAccessRequestsList
+            | Self::IamAccessRequestsGet => UnderFreeze::Stays,
             Self::ComputeInstancesCreate
             | Self::ComputeInstancesUpdate
             | Self::ComputeImagesCreate
@@ -94,7 +96,8 @@ impl Permission {
             | Self::IamOutsideOrganizationsSet
             | Self::IamOutsideOrganizationsDelete
             | Self::IamEligibilitiesCreate
-            | Self::IamEligibilitiesDelete => UnderFreeze::Refused,
+            | Self::IamEligibilitiesDelete
+            | Self::IamAccessRequestsCancel => UnderFreeze::Refused,
             Self::ComputeInstancesDelete
             | Self::ComputeImagesDelete
             | Self::StorageVolumesDelete
@@ -276,6 +279,9 @@ iam.eligibilities.list: Stays
 iam.eligibilities.get: Stays
 iam.eligibilities.create: Refused
 iam.eligibilities.delete: Refused
+iam.accessRequests.list: Stays
+iam.accessRequests.get: Stays
+iam.accessRequests.cancel: Refused
 ";
         let (mut found, mut platform) = (Vec::new(), 0);
         for p in Permission::ALL {

@@ -14,7 +14,11 @@ use serde_json::Value;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use crate::access::{Eligibility, EligibilityMeta, EligibilitySpec, EligibilityStatus, Member};
+use crate::access::{
+    AccessRequest, AccessRequestKind, AccessRequestState, Actor, ApprovedAccess, AskedAccess,
+    Eligibility, EligibilityMeta, EligibilitySpec, EligibilityStatus, EndCause, EndedAccess,
+    Member,
+};
 use crate::compute::{
     BootDisk, Capability, DiskRef, ImageRef, Instance, InstancePhase, InstanceSpec, InstanceStatus,
     PowerState, Runtime,
@@ -335,6 +339,52 @@ pub const ELIGIBILITY_SHOWN: &[&str] = &[
     "status.principal.applies",
     "status.principal.reason",
 ];
+
+/// The fields of a request for a role for a time ([`access_request`]) that its view shows.
+pub const ACCESS_REQUEST_SHOWN: &[&str] = &[
+    "answer_by",
+    "approved.binding",
+    "approved.by",
+    "approved.node.kind",
+    "approved.node.org",
+    "approved.node.project",
+    "approved.node_uid",
+    "approved.role",
+    "approved.seconds",
+    "approved.time",
+    "approved.until",
+    "approved.who.id",
+    "approved.who.kind",
+    "approved.who.provider",
+    "approved.who.provider_uid",
+    "asked.node.kind",
+    "asked.node.org",
+    "asked.node.project",
+    "asked.node_uid",
+    "asked.role",
+    "asked.role_owner",
+    "asked.role_uid",
+    "asked.seconds",
+    "asker.id",
+    "asker.kind",
+    "asker.provider",
+    "asker.provider_uid",
+    "eligibility",
+    "ended.by",
+    "ended.cause",
+    "ended.time",
+    "ended.who.kind",
+    "etag",
+    "kind",
+    "reason",
+    "reference",
+    "request_time",
+    "state",
+    "uid",
+];
+
+/// The administrator's key that ended it.
+pub const ACCESS_REQUEST_HIDDEN: &[&str] = &["ended.who.fingerprint", "ended.who.label"];
 
 /// The fields of a deny rule ([`deny_rule`]), all shown.
 pub const DENY_RULE_SHOWN: &[&str] = &[
@@ -1246,6 +1296,61 @@ pub fn eligibility() -> Eligibility {
             principal: whether,
             approvers: vec![whether],
         },
+    }
+}
+
+/// A request by an eligibility like [`eligibility`], approved by a colleague of who asked and ended by the
+/// operator.
+pub fn access_request() -> AccessRequest {
+    let of_corp = |id: &str| {
+        let provider = Uuid::from_u128(9);
+        Actor::User(Identity::at_home(name("corp"), provider, id.to_owned()))
+    };
+    let node = || Node::Project {
+        org: name("acme"),
+        project: name("web"),
+    };
+    let viewer = RoleName::new("viewer").ok();
+    let approved = time(3);
+    AccessRequest {
+        uid: Uuid::from_u128(20).to_string(),
+        etag: serde_json::from_str(r#""opaque""#).unwrap_or_else(|e| unreachable!("{e}")),
+        state: AccessRequestState::Ended,
+        kind: Some(AccessRequestKind::Member),
+        asker: Some(of_corp("ann")),
+        eligibility: Some(Uuid::from_u128(19)),
+        reason: Some("the disk of web is full".to_owned()),
+        reference: Some("ticket 1".to_owned()),
+        asked: viewer.clone().map(|role| AskedAccess {
+            role,
+            role_owner: Some(RoleOwner::Organization),
+            role_uid: Some(Uuid::from_u128(13)),
+            node: node(),
+            node_uid: Uuid::from_u128(8),
+            seconds: 3600,
+        }),
+        request_time: Some(time(2)),
+        answer_by: Some(time(2) + time::Duration::hours(24)),
+        approved: viewer.map(|role| ApprovedAccess {
+            by: "test".to_owned(),
+            who: of_corp("bob"),
+            time: approved,
+            role,
+            node: node(),
+            node_uid: Uuid::from_u128(8),
+            seconds: 1800,
+            until: approved + time::Duration::seconds(1800),
+            binding: Uuid::from_u128(21),
+        }),
+        ended: Some(EndedAccess {
+            cause: EndCause::Ended,
+            by: Some(MARKERS[0].to_owned()),
+            who: Some(Actor::AdminKey {
+                label: name(MARKERS[0]),
+                fingerprint: format!("torngatk1-sha256:{}", "0f".repeat(32)),
+            }),
+            time: time(4),
+        }),
     }
 }
 

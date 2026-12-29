@@ -27,11 +27,12 @@ use torngat_iam::{Class, Permission};
 
 use self::ids::SHARED;
 use crate::ApiError;
-use crate::auth::browser::{REFRESH, REGISTER};
+use crate::access_requests::CANCEL;
 use crate::auth::emergency::program::REDEEM;
 use crate::merge::{Flat, Input, Only, Tagged, Update};
 use crate::routes::{
-    Access, Call, Credential, ELIGIBILITIES, ELIGIBILITY, ScopeFrom, Side, Table, Verb,
+    ACCESS_REQUEST, ACCESS_REQUESTS, Access, Call, Credential, ELIGIBILITIES, ELIGIBILITY,
+    ScopeFrom, Side, Table, Verb,
 };
 use crate::shape::{BYTES, Form, MERGE_PATCH};
 
@@ -542,6 +543,7 @@ fn permission(call: &Call) -> Option<Permission> {
         Access::Needs(needs) => Some(needs.permission),
         Access::AnyCaller
         | Access::SignedIn { .. }
+        | Access::Named(_)
         | Access::Exchange
         | Access::Session
         | Access::Stranger => None,
@@ -599,10 +601,20 @@ fn operation(table: &Table, call: &Call, writer: &mut Writer) -> Result<Value, S
                     operation["x-torngat-scope"] = scope(on).into();
                     match call.path {
                         ELIGIBILITIES | ELIGIBILITY => texts::ELIGIBILITIES,
+                        ACCESS_REQUESTS | ACCESS_REQUEST => texts::ACCESS_REQUESTS,
                         _ => texts::BELONGS,
                     }
                 }
                 None => texts::SIGNED_IN,
+            }
+            .into();
+        }
+        Access::Named(by) => {
+            operation["x-torngat-access"] = "named".into();
+            operation["x-torngat-scope"] = scope(by.scope).into();
+            operation["description"] = match call.suffix {
+                CANCEL => texts::CANCEL_ACCESS_REQUEST,
+                _ => texts::ASK_FOR_ACCESS,
             }
             .into();
         }
@@ -705,7 +717,7 @@ fn path_parameters(path: &str, g: &mut SchemaGenerator) -> impl Iterator<Item = 
                 "maximum": torngat_uploads::MAX_PARTS,
             }),
             // One that cannot be read may have any id.
-            "id" | "binding" | "eligibility" => json!({"type": "string"}),
+            "id" | "binding" | "eligibility" | "request" => json!({"type": "string"}),
             "operation" => json!({"type": "string", "format": "uuid"}),
             "role" => g.subschema_for::<RoleName>().to_value(),
             _ => g.subschema_for::<Name>().to_value(),

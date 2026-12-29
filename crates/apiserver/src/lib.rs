@@ -32,6 +32,7 @@
 
 #![forbid(unsafe_code)]
 
+mod access_requests;
 pub mod admin_keys;
 mod allowed;
 mod answer;

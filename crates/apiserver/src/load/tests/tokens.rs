@@ -16,6 +16,7 @@ mod exchange;
 mod judged;
 mod providers;
 mod renewal;
+mod requests;
 mod session;
 mod visit;
 mod web;
@@ -1702,6 +1703,11 @@ async fn a_person_without_a_role_is_denied_on_every_route_of_an_organization() {
             (crate::routes::Access::SignedIn { .. }, true) => 404,
             // Whether there is one that does not name them is not said.
             _ if route.path.ends_with("/{eligibility}") => 403,
+            // It is let in, and `POST` on a request is its custom methods alone.
+            (crate::routes::Access::Named(_), _) if route.path.ends_with("/{request}") => 404,
+            // None is asked for with an empty body.
+            (crate::routes::Access::Named(_), _) => 400,
+            _ if route.path.ends_with("/{request}") => 403,
             // Let in, and told that it names no other organization.
             (crate::routes::Access::Session, _) if route.path.ends_with("/visits") => 400,
             (crate::routes::Access::SignedIn { .. } | crate::routes::Access::Session, _) => 200,

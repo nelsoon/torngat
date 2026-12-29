@@ -41,7 +41,7 @@ use uuid::Uuid;
 
 pub use access::{
     AccessDamage, AccessRequestRecord, EligibilityRecord, MAX_ACCESS_REQUEST_RECORD_LEN,
-    MAX_ELIGIBILITY_RECORD_LEN,
+    MAX_ELIGIBILITY_RECORD_LEN, actor,
 };
 pub use account::{
     AccountKey, AccountKeyCount, AccountKeyRecord, AccountRecord, KeyOwner, StoredTrust,

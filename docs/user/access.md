@@ -316,8 +316,7 @@ deleted and made again under the same name has another. They are set for you: a 
 ## Say who may get a role for a time
 
 Instead of an `admin` all the time, a person can be **eligible**: they may ask for the role when they need it, for an hour for
-example, and somebody whom you named before approves. This first part says who may ask and who approves. Asking and approving are
-not there yet: until then an eligibility gives nothing.
+example, and somebody whom you named before approves. Approving is not there yet: until then an eligibility, and a request, give nothing.
 
 ```sh
 torngat access eligible add --org acme --role admin --user corp/00u1ab2cd \
@@ -347,6 +346,28 @@ torngat access eligible remove 0f8c2f0e-6c1d-4a55-8a53-0d8f0c7f9b11 --org acme
 - An eligibility cannot be changed: remove it, and make another. A second one for the same person or group, role and place is refused.
 - An organization can have 256, those on its projects included. One whose project was deleted stays in the list, and counts, until you
   remove it.
+
+### Ask for the role
+
+```sh
+torngat access eligible list --org acme
+torngat access request create 0f8c2f0e-6c1d-4a55-8a53-0d8f0c7f9b11 --org acme --for 30m --reason "the disk of web is full" --reference T-1
+torngat access request list --org acme
+torngat access request cancel 0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b --org acme
+```
+
+- **You need no role to ask**, only an eligibility that names you or a group that your sign-in states. Give its ID: the first line lists
+  yours. Your colleagues who approve read the reason, so write what you need the role for.
+- You ask for the eligibility's role, where the eligibility is and for as long as it allows. For less, add `--for`, or
+  `--project acme/web` for that project alone when the eligibility is on the organization.
+- **A request gives you nothing until somebody approves it.** Without an answer it is over after 24 hours: ask again.
+- You see your own requests, and an approver those that they can answer. An `admin` and an `auditor` see all of them.
+- `cancel` takes a request back. The person who asked can, an approver, and an `admin`. It also works while the operator has frozen the
+  organization; asking does not.
+- You can have 4 requests that are pending or active, and an organization 64. When it is full, cancel one.
+- When the eligibility was removed, a request by it stays open, and counts among the 64, until its day is over or somebody cancels it.
+- A request that cannot be read is shown as `unreadable`, and counts as open: an `admin` removes it with `cancel`.
+- The last 512 requests that are over stay in the list. Older ones go when new ones are made.
 
 ## The emergency account
 
@@ -400,6 +421,8 @@ the passkey of a phone or a computer.
 |---|---|
 | Who may ask for a role for a time: make, list | `POST /v1/orgs/{org}/eligibilities`, `GET` on the same |
 | Read, remove one | `GET`, `DELETE /v1/orgs/{org}/eligibilities/{id}` |
+| Ask for a role for a time; list the requests | `POST /v1/orgs/{org}/accessRequests`, `GET` on the same |
+| Read one; take it back | `GET /v1/orgs/{org}/accessRequests/{id}`, `POST /v1/orgs/{org}/accessRequests/{id}:cancel` |
 | Give a role | `POST /v1/orgs/{org}/roleBindings`, `POST /v1/orgs/{org}/projects/{project}/roleBindings` |
 | List | `GET` on the same |
 | Read, take back | `GET`, `DELETE .../roleBindings/{id}` |
@@ -411,6 +434,18 @@ the passkey of a phone or a computer.
 
 ```json
 {"spec": {"role": "editor", "principal": {"kind": "user", "provider": "corp", "id": "00u1ab2cd"}}}
+```
+
+To ask for a role for a time, with the time in seconds; `node`, `seconds` and `reference` can be left out:
+
+```json
+{
+  "eligibility": "0f8c2f0e-6c1d-4a55-8a53-0d8f0c7f9b11",
+  "node": {"kind": "project", "org": "acme", "project": "web"},
+  "seconds": 1800,
+  "reason": "the disk of web is full",
+  "reference": "T-1"
+}
 ```
 
 For a role of your own, add `"role_owner": "organization"` beside `role`. To make one:

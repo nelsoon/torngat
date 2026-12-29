@@ -83,7 +83,7 @@ fn parse_group(s: &str) -> Result<Box<Member>, &'static str> {
 }
 
 /// A number of minutes or hours, `30m` or `8h`, in seconds.
-fn parse_time(s: &str) -> Result<u32, &'static str> {
+pub(crate) fn parse_time(s: &str) -> Result<u32, &'static str> {
     const FORM: &str = "a time in minutes or hours, such as 30m or 8h";
     let (number, unit) = match (s.strip_suffix('m'), s.strip_suffix('h')) {
         (Some(number), _) => (number, 60),

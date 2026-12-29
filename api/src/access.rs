@@ -21,6 +21,11 @@ use crate::{Etag, Name};
 /// Most eligibilities of an organization, those on its projects among them.
 pub const MAX_ELIGIBILITIES_PER_ORGANIZATION: usize = 256;
 
+/// Most requests of an organization's own people that wait for an answer or whose time runs.
+pub const MAX_OPEN_ACCESS_REQUESTS: usize = 64;
+/// Most of these that one person asked for.
+pub const MAX_OPEN_ACCESS_REQUESTS_OF_ONE: usize = 4;
+
 // These bound what is stored too: a record beyond one is not read, and a role binding that lasts longer
 // gives nothing. To allow less, give the check of a request a limit of its own and leave these.
 
@@ -362,9 +367,9 @@ pub struct ApprovedAccess {
 #[serde(rename_all = "snake_case")]
 pub enum EndCause {
     /// An approver said no.
-    Refused,
-    /// Who asked took it back before an answer.
-    Withdrawn,
+    Denied,
+    /// It was taken back before an answer, by who asked or by somebody else who may end it.
+    Cancelled,
     /// Nobody answered in time.
     Unanswered,
     /// The time that was approved is over.
@@ -426,7 +431,7 @@ pub struct EndedAccess {
 #[serde(rename_all = "snake_case")]
 pub enum AccessRequestState {
     /// For an answer.
-    Waiting,
+    Pending,
     /// Approved, and its time runs.
     Active,
     /// It gives nothing, or no longer; `ended` says why.
@@ -833,7 +838,7 @@ mod tests {
     fn an_answered_request_known_answer() {
         const KNOWN: [&str; 3] = [
             r#"{"uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b","etag":"5","state":"ended","kind":"member","asker":{"kind":"user","provider":"corp","provider_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6d","id":"ann"},"eligibility":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6e","reason":"the disk is full","reference":"T-12","asked":{"role":"admin","node":{"kind":"organization","org":"acme"},"node_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6c","seconds":3600},"request_time":"2026-12-28T10:00:00Z","answer_by":"2026-12-29T10:00:00Z","approved":{"by":"bob","who":{"kind":"user","provider":"corp","provider_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6d","id":"bob"},"time":"2026-12-28T10:05:00Z","role":"admin","node":{"kind":"project","org":"acme","project":"web"},"node_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6f","seconds":1800,"until":"2026-12-28T10:35:00Z","binding":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a70"},"ended":{"cause":"ended","by":"ann","who":{"kind":"user","provider":"corp","provider_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6d","id":"ann"},"time":"2026-12-28T10:20:00Z"}}"#,
-            r#"{"uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b","etag":"5","state":"waiting","kind":"support","asker":{"kind":"admin_key","label":"laptop","fingerprint":"torngatk1-sha256:0f0f"},"reason":"ticket","asked":{"role":"viewer","node":{"kind":"organization","org":"acme"},"node_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6c","seconds":3600},"request_time":"2026-12-28T10:00:00Z","answer_by":"2027-01-01T10:00:00Z"}"#,
+            r#"{"uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b","etag":"5","state":"pending","kind":"support","asker":{"kind":"admin_key","label":"laptop","fingerprint":"torngatk1-sha256:0f0f"},"reason":"ticket","asked":{"role":"viewer","node":{"kind":"organization","org":"acme"},"node_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6c","seconds":3600},"request_time":"2026-12-28T10:00:00Z","answer_by":"2027-01-01T10:00:00Z"}"#,
             r#"{"uid":"x","etag":"5","state":"unreadable"}"#,
         ];
         for known in KNOWN {

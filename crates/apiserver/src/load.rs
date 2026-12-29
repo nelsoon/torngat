@@ -204,6 +204,11 @@ impl Loaded {
         all.rev().max_by_key(strictness)
     }
 
+    /// Whether a freeze is on where it is asked or above.
+    pub(crate) fn is_frozen(&self) -> bool {
+        !self.freezes.is_empty()
+    }
+
     /// No freeze of where it is asked refuses it ([`crate::routes::Needs::past_a_freeze`]), and none is
     /// named. That of a guest's own organization still does: it holds them in all they change elsewhere.
     pub(crate) fn pass_freezes(&mut self) {

@@ -378,6 +378,9 @@ iam.eligibilities.list: deniable
 iam.eligibilities.get: deniable
 iam.eligibilities.create: changes
 iam.eligibilities.delete: changes
+iam.accessRequests.list: deniable
+iam.accessRequests.get: deniable
+iam.accessRequests.cancel: changes
 ";
         let mut found = String::new();
         for p in Permission::ALL {

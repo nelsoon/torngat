@@ -5,11 +5,12 @@ use time::OffsetDateTime;
 use torngat_api::access::{
     AccessError, AccessRequestKind, Actor, EndCause, EndedAccess, MAX_APPROVERS, Member,
 };
-use torngat_api::iam::{Identity, MAX_PRINCIPAL_ID_LEN, Node, RoleName, RoleOwner};
+use torngat_api::iam::{AccountOwner, Identity, MAX_PRINCIPAL_ID_LEN, Node, RoleName, RoleOwner};
 use torngat_api::identity::Groups;
 use torngat_iam::{
-    AccessDamage, AccessRequestRecord, EligibilityRecord, MAX_ACCESS_REQUEST_RECORD_LEN,
-    MAX_ELIGIBILITY_RECORD_LEN, Misread, Owner, User, Who,
+    AccessDamage, AccessRequestRecord, Account, EligibilityRecord, MAX_ACCESS_REQUEST_RECORD_LEN,
+    MAX_ELIGIBILITY_RECORD_LEN, Misread, Owner, Person, PersonOwner, Principal, Subject, User, Who,
+    actor,
 };
 use uuid::Uuid;
 
@@ -234,7 +235,7 @@ fn a_request_that_nobody_could_make_is_refused() {
     );
     let bot = json!({"kind": "service_account", "account": "ci", "account_uid": uid(18),
         "owner": {"kind": "organization", "org": "acme"}});
-    let refused = changed(approved, "/ended/cause", Some(json!("refused")));
+    let refused = changed(approved, "/ended/cause", Some(json!("denied")));
     let refused = changed(&refused, "/approved", None);
     assert!(request(&refused).is_ok());
     let words = |e| AccessDamage::OutOfBounds(e);
@@ -393,7 +394,7 @@ fn a_request_that_nobody_could_make_is_refused() {
         (
             approved,
             "/ended/cause",
-            Some(json!("refused")),
+            Some(json!("denied")),
             AccessDamage::Ended,
         ),
         (
@@ -436,7 +437,7 @@ fn a_request_says_who_approved_and_who_ended_it() {
             "provider": "corp", "provider_uid": uid(9), "id": "eve"})
     };
     let refused = |known: &str| {
-        let end = json!({"cause": "refused", "by": "x", "who": emergency.clone(),
+        let end = json!({"cause": "denied", "by": "x", "who": emergency.clone(),
             "time": "2026-12-28T10:20:00Z"});
         changed(&changed(known, "/approved", None), "/ended", Some(end))
     };
@@ -552,6 +553,135 @@ fn the_longest_record_of_access_fits() {
     assert_eq!(read, Ok(longest));
 }
 
+/// Who somebody is in a request's record: each kind of caller is its own kind there, and is found again by
+/// its uids. The emergency account, a person to the rest of the code, never is one; nor is a guest somebody
+/// of the organization.
+#[test]
+fn who_somebody_is_in_a_request() {
+    let here = Uuid::from_u128(1);
+    let person = |org: (&str, u128), emergency: bool| Person {
+        owner: PersonOwner::Organization {
+            name: name(org.0),
+            uid: Uuid::from_u128(org.1),
+        },
+        provider: name("corp"),
+        provider_uid: Uuid::from_u128(7),
+        subject: Subject::new("ann").unwrap(),
+        groups: Groups::NotStated,
+        groups_are_names: false,
+        until: OffsetDateTime::UNIX_EPOCH,
+        emergency,
+    };
+    let ann = json!({"kind": "user", "provider": "corp", "provider_uid": Uuid::from_u128(7), "id": "ann"});
+    let mut guest = ann.clone();
+    guest["organization"] = json!("partner");
+    guest["organization_uid"] = json!(Uuid::from_u128(2));
+    let fingerprint = torngat_pki::admin::AdminFingerprint([5; 32]);
+    let account = Account {
+        owner: AccountOwner::Organization { org: name("acme") },
+        owner_uid: Some(here),
+        name: name("bot"),
+        uid: Uuid::from_u128(9),
+        acting_for: None,
+    };
+    let bot = json!({"kind": "service_account", "account": "bot", "account_uid": Uuid::from_u128(9),
+        "owner": {"kind": "organization", "org": "acme"}});
+    let key = json!({"kind": "admin_key", "label": "ops", "fingerprint": fingerprint.to_string()});
+    let user = |by: &Principal| match by {
+        Principal::User(p) => Who::User(User {
+            owner: Owner::Organization(here),
+            provider_uid: p.provider_uid,
+            id: p.subject.as_str().into(),
+            groups: Groups::NotStated,
+            emergency: p.emergency,
+        }),
+        Principal::ServiceAccount { account, .. } => Who::Account(account.clone()),
+        Principal::AdminKey { .. } => Who::Key,
+    };
+    let known: Vec<_> = [
+        (Principal::User(person(("acme", 1), false)), ann),
+        (Principal::User(person(("partner", 2), false)), guest),
+        (
+            Principal::User(person(("acme", 1), true)),
+            json!({"kind": "emergency_account"}),
+        ),
+        (
+            Principal::ServiceAccount {
+                account,
+                key: name("ci"),
+            },
+            bot,
+        ),
+        (
+            Principal::AdminKey {
+                name: name("ops"),
+                fingerprint,
+            },
+            key,
+        ),
+    ]
+    .into_iter()
+    .map(|(by, want)| {
+        let is = actor(&by, here).unwrap();
+        assert_eq!(json!(is), want);
+        (by, is)
+    })
+    .collect();
+    let mut platform = person(("acme", 1), false);
+    platform.owner = PersonOwner::Platform;
+    assert_eq!(actor(&Principal::User(platform), here), None);
+
+    // Of what each ended, nobody else is told: a guest and a person of one provider uid cannot be.
+    let mut record = request(REQUESTS[0]).unwrap();
+    record.asker = Actor::User(Identity {
+        id: "somebody else".into(),
+        ..match &known[0].1 {
+            Actor::User(who) => who.clone(),
+            _ => unreachable!(),
+        }
+    });
+    let ended = |who: &Actor| {
+        let mut record = record.clone();
+        record.ended = Some(EndedAccess {
+            cause: EndCause::Cancelled,
+            by: Some("x".into()),
+            who: Some(who.clone()),
+            time: record.request_time,
+        });
+        record
+    };
+    for (i, (_, one)) in known.iter().enumerate() {
+        for (j, (by, _)) in known.iter().enumerate() {
+            // The key's holder reads all of them by another rule. Both persons are of one provider here.
+            let same = i == j && i != 4 || (i, j) == (0, 1) || (i, j) == (1, 0);
+            assert_eq!(ended(one).is_of(&user(by)), same, "{i} {j}");
+        }
+        assert!(!record.is_of(&user(&known[i].0)), "{i}");
+    }
+}
+
+/// A request is over once somebody ended it, or from the moment that its time is: that of the answer, or
+/// that of what was approved.
+#[test]
+fn when_a_request_is_over() {
+    let second = time::Duration::SECOND;
+    let waits = request(REQUESTS[0]).unwrap();
+    assert_eq!(waits.over(waits.answer_by - second), None);
+    let unanswered = waits.over(waits.answer_by).unwrap();
+    assert_eq!(
+        (unanswered.cause, unanswered.time, unanswered.by),
+        (EndCause::Unanswered, waits.answer_by, None)
+    );
+    let ended = request(REQUESTS[1]).unwrap();
+    assert_eq!(ended.over(ended.request_time), ended.ended);
+    let mut runs = ended;
+    runs.ended = None;
+    let until = runs.approved.as_ref().unwrap().until;
+    assert_eq!(runs.over(until - second), None);
+    let expired = runs.over(until).unwrap();
+    assert_eq!((expired.cause, expired.time), (EndCause::Expired, until));
+}
+
 /// Two say the same by whom they let ask, for which role and where, each by its uid: not by who
 /// approves, how long it is for, who made it or when.
 #[test]
@@ -608,6 +738,11 @@ fn whom_an_eligibility_names() {
             emergency: false,
         };
         assert_eq!(known.names(&Who::User(who.clone())), named, "{who:?}");
+        // The first of them alone may ask, and the others alone approve.
+        let asks = named && who.id == "ann";
+        assert_eq!(known.lets_ask(&Who::User(who.clone())), asks, "{who:?}");
+        let approves = named && !asks;
+        assert_eq!(known.lets_approve(&Who::User(who.clone())), approves);
         who.emergency = true;
         assert!(!known.names(&Who::User(who)));
     }

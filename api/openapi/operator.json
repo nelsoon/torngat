@@ -128,6 +128,151 @@
       }
     },
     "schemas": {
+      "AccessRequestKind": {
+        "description": "Whose request it is. Known values: `member`, `support`. A later release may add others.",
+        "type": "string"
+      },
+      "AccessRequestState": {
+        "description": "Where a request is. Known values: `pending`, `active`, `ended`, `unreadable`. A later release may add others.",
+        "type": "string"
+      },
+      "AccessRequestView": {
+        "description": "A request for a role for a time, with what became of it.",
+        "properties": {
+          "answer_by": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Without an answer by then, it is over."
+          },
+          "approved": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ApprovedAccessView"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "asked": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AskedAccess"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "asker": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ActorView"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "eligibility": {
+            "description": "The eligibility that a member asked by.",
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ended": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/EndedAccessView"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "etag": {
+            "$ref": "#/components/schemas/Etag"
+          },
+          "kind": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AccessRequestKind"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "reason": {
+            "description": "Why, in the words of who asked.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reference": {
+            "description": "What who asked refers to, a ticket's number for example.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "request_time": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Time"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "state": {
+            "$ref": "#/components/schemas/AccessRequestState",
+            "description": "Computed when it is read, never stored."
+          },
+          "uid": {
+            "description": "The request's id, in paths too. Never used again.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "uid",
+          "etag",
+          "state"
+        ],
+        "type": "object"
+      },
+      "AccessRequestViewList": {
+        "description": "One page of a list. It can have fewer items than asked for, or none, and not be the last.",
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/AccessRequestView"
+            },
+            "type": "array"
+          },
+          "next_page_token": {
+            "description": "Given back as `page_token`, it asks for the next page. Absent on the last one only.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
       "AccountOwner": {
         "anyOf": [
           {
@@ -294,23 +439,104 @@
         ],
         "type": "object"
       },
-      "ActingService": {
-        "description": "A service account that acts as one of another organization.",
-        "properties": {
-          "account": {
-            "$ref": "#/components/schemas/Name",
-            "description": "Its name there."
+      "ActorView": {
+        "anyOf": [
+          {
+            "description": "A person of the organization, or of another one that has a role in it.",
+            "properties": {
+              "id": {
+                "description": "The user's or the group's identifier, exactly as the provider gives it: compared byte for byte. Never an e-mail address or a display name for a user.",
+                "type": "string"
+              },
+              "kind": {
+                "const": "user",
+                "type": "string"
+              },
+              "organization": {
+                "$ref": "#/components/schemas/Name",
+                "description": "The organization they belong to, whose provider it is, when that is another than the one of the role or the rule. Left out: its own. In a request, both must have agreed that its people may come (`outsideOrganizations`)."
+              },
+              "organization_uid": {
+                "description": "Set by the server, and refused in a request: that organization's uid. There exactly when `organization` is.",
+                "format": "uuid",
+                "type": "string"
+              },
+              "provider": {
+                "$ref": "#/components/schemas/Name",
+                "description": "The provider's name when the role was granted. Shown, and never used to decide."
+              },
+              "provider_uid": {
+                "description": "Set by the server, and refused in a request: the provider's uid. A provider deleted and made again under its name is another one, and gets none of the first one's roles.",
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "provider",
+              "id"
+            ],
+            "type": "object"
           },
-          "organization": {
-            "$ref": "#/components/schemas/Name",
-            "description": "Its organization."
+          {
+            "description": "The organization's own, of which there is one.",
+            "properties": {
+              "kind": {
+                "const": "emergency_account",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A service account, as a role binding names it.",
+            "properties": {
+              "account": {
+                "$ref": "#/components/schemas/Name",
+                "description": "The account's name when the role was granted. Shown, and never used to decide."
+              },
+              "account_uid": {
+                "description": "Set by the server, and refused in a request: the account's uid. An account deleted and made again under its name is another one, and gets none of the first one's roles.",
+                "format": "uuid",
+                "type": "string"
+              },
+              "kind": {
+                "const": "service_account",
+                "type": "string"
+              },
+              "owner": {
+                "$ref": "#/components/schemas/AccountOwner",
+                "description": "Whose account it is. Never left out: a name alone could be the organization's account or a project's."
+              }
+            },
+            "required": [
+              "kind",
+              "owner",
+              "account"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The platform itself.",
+            "properties": {
+              "kind": {
+                "const": "platform",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "type": "object"
           }
-        },
-        "required": [
-          "organization",
-          "account"
         ],
-        "type": "object"
+        "description": "Who asked, approved or ended a request for access, as the customer reads it."
       },
       "AdminKeyEntry": {
         "description": "One administrator key. Body of `POST /v1/platform/adminKeys`, and an entry of `AdminKeyList`.",
@@ -433,9 +659,101 @@
         ],
         "type": "object"
       },
+      "ApprovedAccessView": {
+        "description": "What was approved of a request for access: as asked or less.",
+        "properties": {
+          "binding": {
+            "description": "The id of the role binding that the approval made.",
+            "format": "uuid",
+            "type": "string"
+          },
+          "by": {
+            "description": "Who approved it, as a role binding says who gave the role.",
+            "type": "string"
+          },
+          "node": {
+            "$ref": "#/components/schemas/GrantNode"
+          },
+          "node_uid": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "role": {
+            "$ref": "#/components/schemas/RoleName",
+            "description": "Of the owner that was asked, if any."
+          },
+          "seconds": {
+            "format": "uint32",
+            "maximum": 4294967295,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "time": {
+            "$ref": "#/components/schemas/Time"
+          },
+          "until": {
+            "$ref": "#/components/schemas/Time",
+            "description": "When the role ends."
+          },
+          "who": {
+            "$ref": "#/components/schemas/ActorView"
+          }
+        },
+        "required": [
+          "by",
+          "who",
+          "time",
+          "role",
+          "node",
+          "node_uid",
+          "seconds",
+          "until",
+          "binding"
+        ],
+        "type": "object"
+      },
       "Arch": {
         "description": "Known values: `x86_64`, `aarch64`, `riscv64`. A later release may add others.",
         "type": "string"
+      },
+      "AskedAccess": {
+        "description": "What was asked. It never changes.",
+        "properties": {
+          "node": {
+            "$ref": "#/components/schemas/GrantNode"
+          },
+          "node_uid": {
+            "description": "The uid that the organization or the project had: another one of the name is not what was asked for.",
+            "format": "uuid",
+            "type": "string"
+          },
+          "role": {
+            "$ref": "#/components/schemas/RoleName"
+          },
+          "role_owner": {
+            "$ref": "#/components/schemas/RoleOwner",
+            "description": "Whose role it is; absent for a predefined role."
+          },
+          "role_uid": {
+            "description": "The uid of a custom role; absent for a predefined one.",
+            "format": "uuid",
+            "type": "string"
+          },
+          "seconds": {
+            "description": "For how long, from the approval on.",
+            "format": "uint32",
+            "maximum": 4294967295,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "role",
+          "node",
+          "node_uid",
+          "seconds"
+        ],
+        "type": "object"
       },
       "AttrValue": {
         "anyOf": [
@@ -1665,6 +1983,41 @@
         "required": [
           "ca_sha256",
           "platform_key_id"
+        ],
+        "type": "object"
+      },
+      "CreateAccessRequest": {
+        "additionalProperties": false,
+        "description": "Body of a `POST` on an organization's `accessRequests`: somebody asks for the role of an eligibility that names them.",
+        "properties": {
+          "eligibility": {
+            "description": "Its id.",
+            "format": "uuid",
+            "type": "string"
+          },
+          "node": {
+            "$ref": "#/components/schemas/GrantNodeInput",
+            "description": "A project of the eligibility's organization; left out: where the eligibility is."
+          },
+          "reason": {
+            "description": "Why, for who approves: 1 to 500 bytes.",
+            "type": "string"
+          },
+          "reference": {
+            "description": "A ticket's number for example: at most 64 bytes.",
+            "type": "string"
+          },
+          "seconds": {
+            "description": "For how long; left out: the longest that the eligibility allows.",
+            "format": "uint32",
+            "maximum": 4294967295,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "eligibility",
+          "reason"
         ],
         "type": "object"
       },
@@ -3551,6 +3904,44 @@
             "description": "The provider's `metadata.etag` as it was read. Without it the request is refused: one that comes late must not undo a stop made since."
           }
         },
+        "type": "object"
+      },
+      "EndCause": {
+        "description": "Why a request is over. Known values: `denied`, `cancelled`, `unanswered`, `expired`, `ended`, `binding_removed`. A later release may add others.",
+        "type": "string"
+      },
+      "EndedAccessView": {
+        "description": "How a request for access ended.",
+        "properties": {
+          "by": {
+            "description": "Who did it; absent when it came with the time.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "cause": {
+            "$ref": "#/components/schemas/EndCause"
+          },
+          "time": {
+            "$ref": "#/components/schemas/Time"
+          },
+          "who": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ActorView"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The same; there when `by` is."
+          }
+        },
+        "required": [
+          "cause",
+          "time"
+        ],
         "type": "object"
       },
       "EnrolEmergencyPasskey": {
@@ -13380,6 +13771,389 @@
           }
         ],
         "x-torngat-permission": "tenancy.organizations.update",
+        "x-torngat-scope": "organization"
+      }
+    },
+    "/v1/orgs/{org}/accessRequests": {
+      "get": {
+        "description": "For people who are signed in to this organization, whatever their roles, and for an administrator's key. Without the permission `iam.accessRequests.list`, or `iam.accessRequests.get` for one, it answers only those that concern the caller: what they asked for or answered, and what was asked by an eligibility that names them as an approver. For any other it is `403`, whether it is there or not. Somebody of another organization needs the permission.",
+        "operationId": "iam.accessRequests.list",
+        "parameters": [
+          {
+            "description": "The organization's name.",
+            "in": "path",
+            "name": "org",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Name"
+            }
+          },
+          {
+            "description": "Most objects in a page: 100 if absent, never more than 1000. A page has fewer when more would be over 4 MiB: only a page without `next_page_token` is the last.",
+            "in": "query",
+            "name": "page_size",
+            "required": false,
+            "schema": {
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "The `next_page_token` of the page before; absent for the first page.",
+            "in": "query",
+            "name": "page_token",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "`leader`: a read is answered from the newest state, never from a copy that may be some seconds old.",
+            "in": "query",
+            "name": "consistency",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/Consistency"
+            }
+          },
+          {
+            "description": "A state at least as new as this one is read: an etag that the server gave, without its quotes.",
+            "in": "query",
+            "name": "min_revision",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AccessRequestViewList"
+                }
+              }
+            },
+            "description": "The answer."
+          },
+          "307": {
+            "$ref": "#/components/responses/Error307"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "405": {
+            "$ref": "#/components/responses/Error405"
+          },
+          "408": {
+            "$ref": "#/components/responses/Error408"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "431": {
+            "$ref": "#/components/responses/Error431"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        },
+        "security": [
+          {
+            "adminKey": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "x-torngat-access": "signed-in",
+        "x-torngat-paged": true,
+        "x-torngat-scope": "organization"
+      },
+      "post": {
+        "description": "For the people whom the eligibility names as who may ask, whatever their roles: no permission lets anyone else ask, and an administrator's key cannot. It gives nothing until one of the approvers says yes. Refused while the organization, or the project, is frozen.",
+        "operationId": "iam.accessRequests.create",
+        "parameters": [
+          {
+            "description": "The organization's name.",
+            "in": "path",
+            "name": "org",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Name"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateAccessRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AccessRequestView"
+                }
+              }
+            },
+            "description": "The answer."
+          },
+          "307": {
+            "$ref": "#/components/responses/Error307"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "405": {
+            "$ref": "#/components/responses/Error405"
+          },
+          "408": {
+            "$ref": "#/components/responses/Error408"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "431": {
+            "$ref": "#/components/responses/Error431"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        },
+        "security": [
+          {
+            "adminKey": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "x-torngat-access": "named",
+        "x-torngat-scope": "organization"
+      }
+    },
+    "/v1/orgs/{org}/accessRequests/{request}": {
+      "get": {
+        "description": "For people who are signed in to this organization, whatever their roles, and for an administrator's key. Without the permission `iam.accessRequests.list`, or `iam.accessRequests.get` for one, it answers only those that concern the caller: what they asked for or answered, and what was asked by an eligibility that names them as an approver. For any other it is `403`, whether it is there or not. Somebody of another organization needs the permission.",
+        "operationId": "iam.accessRequests.get",
+        "parameters": [
+          {
+            "description": "The organization's name.",
+            "in": "path",
+            "name": "org",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Name"
+            }
+          },
+          {
+            "description": "The access request's id: its `uid`.",
+            "in": "path",
+            "name": "request",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "`leader`: a read is answered from the newest state, never from a copy that may be some seconds old.",
+            "in": "query",
+            "name": "consistency",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/Consistency"
+            }
+          },
+          {
+            "description": "A state at least as new as this one is read: an etag that the server gave, without its quotes.",
+            "in": "query",
+            "name": "min_revision",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AccessRequestView"
+                }
+              }
+            },
+            "description": "The answer."
+          },
+          "307": {
+            "$ref": "#/components/responses/Error307"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "405": {
+            "$ref": "#/components/responses/Error405"
+          },
+          "408": {
+            "$ref": "#/components/responses/Error408"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "431": {
+            "$ref": "#/components/responses/Error431"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        },
+        "security": [
+          {
+            "adminKey": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "x-torngat-access": "signed-in",
+        "x-torngat-scope": "organization"
+      }
+    },
+    "/v1/orgs/{org}/accessRequests/{request}:cancel": {
+      "post": {
+        "description": "For whoever asked, for the approvers whom the eligibility names and for whoever has the permission `iam.accessRequests.cancel`, which one that cannot be read needs. It only takes away, so it is answered while the organization is frozen too.",
+        "operationId": "iam.accessRequests.cancel",
+        "parameters": [
+          {
+            "description": "The organization's name.",
+            "in": "path",
+            "name": "org",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Name"
+            }
+          },
+          {
+            "description": "The access request's id: its `uid`.",
+            "in": "path",
+            "name": "request",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AccessRequestView"
+                }
+              }
+            },
+            "description": "The answer."
+          },
+          "307": {
+            "$ref": "#/components/responses/Error307"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "405": {
+            "$ref": "#/components/responses/Error405"
+          },
+          "408": {
+            "$ref": "#/components/responses/Error408"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "431": {
+            "$ref": "#/components/responses/Error431"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        },
+        "security": [
+          {
+            "adminKey": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "x-torngat-access": "named",
         "x-torngat-scope": "organization"
       }
     },

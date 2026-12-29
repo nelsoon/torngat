@@ -672,6 +672,11 @@ const KEYLESS: &[(&str, &str, &str)] = &[
         "the prefix of its caller, as `rows`",
     ),
     (
+        "crates/apiserver/src/pages.rs",
+        "picked",
+        "the prefix of its caller, a list, as `rows`",
+    ),
+    (
         "crates/apiserver/src/handlers.rs",
         "page",
         "the prefix of its caller, as `rows` of `pages.rs`",
@@ -1953,6 +1958,7 @@ fn unbuilt_in(t: &[Tok]) -> BTreeSet<String> {
 /// [`KEYLESS`].
 const PAGE_READS: &[(&str, &str)] = &[
     ("crates/apiserver/src/pages.rs", "rows"),
+    ("crates/apiserver/src/pages.rs", "picked"),
     ("crates/apiserver/src/handlers.rs", "page"),
     ("crates/apiserver/src/handlers.rs", "list"),
     ("crates/apiserver/src/freezes.rs", "page"),
@@ -3418,7 +3424,8 @@ const SHARED: &str = "routes of the platform use it";
 const OF_SYSTEM: &str = "the routes in the platform's own organization (#553)";
 
 /// The files outside `platform/` whose functions the operators' side runs too, each with why.
-const OPERATORS_TOO: [(&str, &str); 21] = [
+const OPERATORS_TOO: [(&str, &str); 22] = [
+    ("access_requests.rs", OF_SYSTEM),
     ("admin_keys.rs", SHARED),
     ("auth.rs", SHARED),
     ("creates.rs", SHARED),
@@ -4300,6 +4307,12 @@ const RESERVED_WORDS: &[(&str, &str, usize, &str)] = &[
     ("api/src/tenancy.rs", "platform", 1, "the list itself"),
     ("api/src/tenancy.rs", "torngat", 1, "the list itself"),
     ("api/src/tenancy.rs", "default", 1, "the list itself"),
+    (
+        "api/src/view.rs",
+        "platform",
+        1,
+        "who acted with an administrator's key, in an answer",
+    ),
     (
         "api/src/view/samples.rs",
         "platform",

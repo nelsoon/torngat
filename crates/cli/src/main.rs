@@ -1,6 +1,7 @@
 //! `torngat`: a command-line client for the Torngat API.
 
 mod access;
+mod access_request;
 mod admin;
 mod backup;
 mod catalog;

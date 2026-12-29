@@ -996,8 +996,8 @@ Only the API writes a type's record; the controller's passes read it, whether it
   same, and that of removing the last `admin` of an organization hold when requests come at once. One is removed while its project is `deleting`
   too, and the delete goes on after it.
 
-  **Access for a time** (#557; `api/src/access.rs`, `crates/iam/src/access.rs`) has the routes of its eligibilities, and none
-  of its requests yet. An eligibility (`iam/orgs/<org>/eligible/<uid>`) says who may ask for which role, where and
+  **Access for a time** (#557; `api/src/access.rs`, `crates/iam/src/access.rs`) has the routes of its eligibilities
+  and of its requests, and none yet that approves. An eligibility (`iam/orgs/<org>/eligible/<uid>`) says who may ask for which role, where and
   for how long at most, and who may approve it, who needs no role for that. A request (`iam/orgs/<org>/requests/<uid>`,
   one of the platform's support `iam/orgs/<org>/supportrequests/<uid>`)
   keeps what was asked, what was approved and how it ended. Neither gives anything: an approval is to make an ordinary role
@@ -1014,11 +1014,18 @@ Only the API writes a type's record; the controller's passes read it, whether it
   full, so that its token is of one that was shown. The answer's status judges
   each of those named as a role binding's status does (`Given::status_on`).
 
-  The **first administrator of an organization** is named by its emergency account, which comes before its first identity
-  provider: a provider is recorded only while that account opens (`emergency_account::comes_first`, #557), on the condition that
-  no code was made since. **One more administrator, for an organization that lost its own**, is named by that account too, once the
-  operator recovered it (`:recoverEmergencyAccount`, `crates/apiserver/src/platform/emergency_codes.rs`): the operators' API names nobody
-  in an organization, and its caller may write no provider and no role binding there (`PLATFORM_WRITES`).
+  Requests are at `/v1/orgs/{org}/accessRequests` (`crates/apiserver/src/access_requests.rs`): asked for, listed, read, and taken back
+  with `:cancel`. The gate asks no permission for the two that write (`Access::Named`, in `routes.rs`: whom a record names), and refuses
+  the methods that their route does not list as past a freeze while the organization is frozen; the handler finds the caller in the
+  eligibility, or asks for `iam.accessRequests.cancel`. The state of a request is computed when it is read
+  (`AccessRequestRecord::over`): nothing writes that its time is over. The lists of both read on with `pages::picked`. What the
+  customer is answered is `AccessRequestView`, which leaves out which administrator's key did something.
+
+  The **first administrator of an organization**, and one more for an organization that lost its own
+  (`crates/apiserver/src/platform/administrators.rs`, #556), are named by the operators' API: `POST
+  /v1/platform/organizations/{org}:setup` for an empty organization, and `:recover`, with an administrator's key,
+  for any. Each writes an identity provider and the role binding of a user of it in one transaction, by the same
+  rules as the organization's own routes, on the revision of its state key that was read before them.
 
   `GET .../policy` answers all that counts on an organization or a project in one list: its own role bindings
   and, for who may list those of the organization, the organization's, each with the node it is on.

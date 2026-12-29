@@ -206,6 +206,10 @@ pub enum Access {
     /// authenticated at all, but a person, whose token is read only where the path names an
     /// organization. For reads alone.
     SignedIn { scope: Option<ScopeFrom> },
+    /// No permission: whoever belongs to what the path names, as [`Access::SignedIn`], and whom a record
+    /// names for it, which the handler asks. The only access without a permission for changes of what an
+    /// organization has.
+    Named(Named),
     /// No permission: a person of the organization in the path, with a token of their provider, which
     /// is exchanged for a session. An administrator's key needs none, and is told so. A page of the sign-in
     /// that has a provider's code comes without a token, and is let in as [`Access::Stranger`] is.
@@ -220,6 +224,27 @@ pub enum Access {
     Stranger,
     /// A permission, on the scope the path names.
     Needs(Needs),
+}
+
+/// What the gate asks of a route whose handler finds the caller named in a record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Named {
+    pub scope: ScopeFrom,
+    /// The custom methods that share the route, all of them, as of [`Needs::methods`].
+    pub methods: &'static [&'static str],
+    /// As [`Needs::past_a_freeze`]. The gate refuses every other while a freeze is on the scope, whatever
+    /// it changes; of what is in it, a project, the handler asks.
+    pub past_a_freeze: &'static [&'static str],
+}
+
+impl Named {
+    /// Whether a freeze does not refuse the request.
+    pub(crate) fn passes_a_freeze(&self, params: &[(String, String)]) -> bool {
+        let last = params.last().map_or("", |(_, last)| last.as_str());
+        let mut methods = self.methods.iter();
+        let suffix = methods.find(|suffix| last.ends_with(**suffix));
+        self.past_a_freeze.contains(suffix.unwrap_or(&""))
+    }
 }
 
 /// The permission a route needs, and how its scope is read from the path.
@@ -283,10 +308,16 @@ impl Access {
             | Self::SignedIn {
                 scope: Some(ScopeFrom::Organization | ScopeFrom::Project),
             }
+            | Self::Named(Named {
+                scope: ScopeFrom::Organization | ScopeFrom::Project,
+                ..
+            })
             | Self::Exchange
             | Self::Session
             | Self::Stranger => Credential::TenantOrAdministrator,
-            Self::Needs(_) | Self::SignedIn { .. } | Self::AnyCaller => Credential::Administrator,
+            Self::Needs(_) | Self::SignedIn { .. } | Self::Named(_) | Self::AnyCaller => {
+                Credential::Administrator
+            }
         }
     }
 
@@ -320,6 +351,15 @@ impl Access {
             | Self::Exchange
             | Self::Session
             | Self::Stranger => self,
+            Self::Named(named) => Self::Named(Named {
+                methods: &[],
+                past_a_freeze: if named.past_a_freeze.contains(&suffix) {
+                    &[""]
+                } else {
+                    &[]
+                },
+                ..named
+            }),
             Self::Needs(needs) => Self::Needs(Needs {
                 permission: permission.unwrap_or(needs.permission),
                 methods: &[],
@@ -338,6 +378,7 @@ impl Access {
         match self {
             Self::AnyCaller
             | Self::SignedIn { .. }
+            | Self::Named(_)
             | Self::Exchange
             | Self::Session
             | Self::Stranger => self,
@@ -351,6 +392,7 @@ impl Access {
         match self {
             Self::AnyCaller
             | Self::SignedIn { .. }
+            | Self::Named(_)
             | Self::Exchange
             | Self::Session
             | Self::Stranger => self,
@@ -795,15 +837,19 @@ impl Routes {
             handler: own.handler,
             refuses_others: own.refuses_others,
         };
-        let listed = match access {
+        // Whether the route lists it, and the permission that it lists for it.
+        let listed = |m: &Custom| match access {
             Access::AnyCaller
             | Access::SignedIn { .. }
             | Access::Exchange
             | Access::Session
-            | Access::Stranger => &[],
-            Access::Needs(needs) => needs.methods,
+            | Access::Stranger => None,
+            Access::Named(named) => named.methods.contains(&m.suffix).then_some(None),
+            Access::Needs(needs) => {
+                let mut methods = needs.methods.iter();
+                methods.find(|(s, _)| *s == m.suffix).map(|(_, p)| Some(*p))
+            }
         };
-        let listed = |m: &Custom| listed.iter().find(|(s, _)| *s == m.suffix).map(|(_, p)| *p);
         let (others, unserved): (Vec<_>, Vec<_>) =
             others.into_iter().partition(|m| listed(m).is_some());
         let others = others.into_iter().map(|m| (listed(&m), m));
@@ -814,7 +860,7 @@ impl Routes {
                     verb,
                     path,
                     suffix: m.suffix,
-                    access: access.alone(m.suffix, permission),
+                    access: access.alone(m.suffix, permission.flatten()),
                     answer: m.answer,
                     shape: m.shape,
                     key_alone: false,
@@ -872,6 +918,9 @@ pub(crate) const WHOAMI: &str = "/v1/orgs/{org}/whoami";
 /// Who may ask for a role for a time, and one of them ([`crate::eligibilities`]).
 pub(crate) const ELIGIBILITIES: &str = "/v1/orgs/{org}/eligibilities";
 pub(crate) const ELIGIBILITY: &str = "/v1/orgs/{org}/eligibilities/{eligibility}";
+/// The requests for a role for a time, and one of them ([`crate::access_requests`]).
+pub(crate) const ACCESS_REQUESTS: &str = "/v1/orgs/{org}/accessRequests";
+pub(crate) const ACCESS_REQUEST: &str = "/v1/orgs/{org}/accessRequests/{request}";
 /// The exchange ([`crate::auth::exchange`]).
 pub(crate) const SESSIONS: &str = "/v1/orgs/{org}/sessions";
 
@@ -886,8 +935,7 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
         renewal_tokens, roles, settings, version::get_version, volume_types,
     };
     use crate::{
-        allowed,
-        auth::browser,
+        access_requests, allowed,
         auth::emergency::{enrolment, program, providers},
         catalog, console, constraints, custom_limits, custom_roles, deny_rules, eligibilities,
         emergency_account, freezes, identity_providers, images, networks, outside, power,
@@ -901,6 +949,14 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
     let signed_in = Access::SignedIn { scope: None };
     let signed_in_to_it = Access::SignedIn {
         scope: Some(ScopeFrom::Organization),
+    };
+    // Whom a record of the organization names, with those of `methods` that a freeze lets through.
+    let named = |methods, past_a_freeze| {
+        Access::Named(Named {
+            scope: ScopeFrom::Organization,
+            methods,
+            past_a_freeze,
+        })
     };
     // The methods that share `POST {node}:<method>`: any other is `404`.
     let node_methods = platform(PlatformNodesCreateRenewalToken).with_methods(&[
@@ -2169,6 +2225,39 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
         organization(IamEligibilitiesDelete).with_past_a_freeze(&[""]),
         eligibilities::delete_eligibility,
     )
+    // As of the eligibilities, and an eligibility names who asks.
+    .add(
+        Get,
+        ACCESS_REQUESTS,
+        Reads,
+        signed_in_to_it,
+        access_requests::list_access_requests,
+    )
+    .add(
+        Post,
+        ACCESS_REQUESTS,
+        Writes,
+        named(&[], &[]),
+        access_requests::create_access_request,
+    )
+    .add(
+        Get,
+        ACCESS_REQUEST,
+        Reads,
+        signed_in_to_it,
+        access_requests::get_access_request,
+    )
+    .add_methods(
+        Post,
+        ACCESS_REQUEST,
+        Writes,
+        named(&[access_requests::CANCEL], &[access_requests::CANCEL]),
+        custom(
+            access_requests::CANCEL,
+            access_requests::cancel_access_request,
+        ),
+        vec![],
+    )
     .add(
         Get,
         TAG_KEYS,
@@ -2764,7 +2853,7 @@ mod tests {
         let table = table();
         let (mut any_caller, mut signed_in) = (Vec::new(), Vec::new());
         let (mut exchange, mut session) = (Vec::new(), Vec::new());
-        let mut stranger = Vec::new();
+        let (mut stranger, mut named) = (Vec::new(), Vec::new());
         let mut used = BTreeSet::new();
         for r in table.routes() {
             let needs = match r.access {
@@ -2787,6 +2876,10 @@ mod tests {
                 Access::SignedIn { scope } => {
                     assert_eq!(r.verb, Verb::Get, "{} is for reads", r.path);
                     signed_in.push((r.path, scope));
+                    continue;
+                }
+                Access::Named(by) => {
+                    named.push((r.verb, r.path, by.scope, by.methods));
                     continue;
                 }
                 Access::Needs(needs) => needs,
@@ -2869,8 +2962,25 @@ mod tests {
                 ("/v1/orgs/{org}/roles/{role}", there),
                 ("/v1/orgs/{org}/eligibilities", there),
                 ("/v1/orgs/{org}/eligibilities/{eligibility}", there),
+                ("/v1/orgs/{org}/accessRequests", there),
+                ("/v1/orgs/{org}/accessRequests/{request}", there),
             ]
         );
+        // The whole of what changes something of an organization with no permission: each is asked by whom
+        // a record names, and one added here is the owner's decision (docs/SECURITY-NOTES.md). Their
+        // handlers' tests: `only_the_eligible_ask`, `a_request_is_cancelled_by_whom_it_concerns`.
+        let on_it = ScopeFrom::Organization;
+        let cancel: &[&str] = &[":cancel"];
+        let by_a_record: [(_, _, _, &[&str]); 2] = [
+            (Verb::Post, "/v1/orgs/{org}/accessRequests", on_it, &[]),
+            (
+                Verb::Post,
+                "/v1/orgs/{org}/accessRequests/{request}",
+                on_it,
+                cancel,
+            ),
+        ];
+        assert_eq!(named, by_a_record);
         assert_eq!(exchange, [(Verb::Post, "/v1/orgs/{org}/sessions")]);
         let own = "/v1/orgs/{org}/sessions/current";
         let visits = (Verb::Post, "/v1/orgs/{org}/visits");
@@ -2902,6 +3012,10 @@ mod tests {
             // (`who_an_eligibility_names_reads_it`).
             Permission::IamEligibilitiesList,
             Permission::IamEligibilitiesGet,
+            // The same (`whom_a_request_concerns_reads_it`, `a_request_is_cancelled_by_whom_it_concerns`).
+            Permission::IamAccessRequestsList,
+            Permission::IamAccessRequestsGet,
+            Permission::IamAccessRequestsCancel,
         ];
         for p in after_the_body {
             assert!(used.insert(p), "{p}: a route names it");
@@ -2933,6 +3047,7 @@ mod tests {
                 }
                 Access::SignedIn { scope: None } => &[Side::Platform],
                 Access::SignedIn { scope: Some(scope) } => side(scope),
+                Access::Named(by) => side(by.scope),
                 Access::Exchange | Access::Session | Access::Stranger => {
                     side(ScopeFrom::Organization)
                 }
@@ -3047,6 +3162,8 @@ mod tests {
 /v1/orgs/{org}/denyRules/{rule}
 /v1/orgs/{org}/eligibilities
 /v1/orgs/{org}/eligibilities/{eligibility}
+/v1/orgs/{org}/accessRequests
+/v1/orgs/{org}/accessRequests/{request}
 /v1/orgs/{org}/signIn
 /v1/orgs/{org}/emergency:challenge
 /v1/orgs/{org}/emergency:signIn
@@ -3162,12 +3279,14 @@ mod tests {
     /// turning off (`a_frozen_customer_can_still_turn_an_account_off`).
     #[test]
     fn what_passes_a_freeze_known_answer() {
-        const KNOWN: [&str; 10] = [
+        const KNOWN: [&str; 11] = [
             "GET /v1/orgs/{org}/projects/{project}/images/{image}/upload",
             "POST /v1/orgs/{org}/emergency:removePasskey",
             "POST /v1/orgs/{org}/identityProviders/{provider}:disable",
             "POST /v1/orgs/{org}/identityProviders/{provider}:removeWebClientSecret",
             "DELETE /v1/orgs/{org}/eligibilities/{eligibility}",
+            // By whom a record names: it takes a request back.
+            "POST /v1/orgs/{org}/accessRequests/{request}:cancel",
             "PATCH /v1/orgs/{org}/serviceAccounts/{account}",
             "DELETE /v1/orgs/{org}/serviceAccounts/{account}/keys/{key}",
             "DELETE /v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations/{other}",
@@ -3206,10 +3325,32 @@ mod tests {
             "GET /v1/orgs/{org}/roles/{role}",
             "GET /v1/orgs/{org}/eligibilities",
             "GET /v1/orgs/{org}/eligibilities/{eligibility}",
+            "GET /v1/orgs/{org}/accessRequests",
+            "GET /v1/orgs/{org}/accessRequests/{request}",
         ];
+        // Asked by whom a record names, with no permission, and refused by the gate all the same.
+        const NAMED_REFUSED: [&str; 1] = ["POST /v1/orgs/{org}/accessRequests"];
         let (mut found, mut refused) = (Vec::new(), 0);
-        let mut no_permission = Vec::new();
+        let (mut no_permission, mut named_refused) = (Vec::new(), Vec::new());
         for r in table().routes() {
+            if let Access::Named(by) = r.access {
+                let own: &[&str] = if by.methods.is_empty() { &[""] } else { &[] };
+                for suffix in own.iter().chain(by.methods) {
+                    let sent = [("last".to_owned(), format!("x{suffix}"))];
+                    let call = format!("{} {}{suffix}", r.verb.method(), r.path);
+                    let passes = by.passes_a_freeze(&sent);
+                    [&mut named_refused, &mut found][usize::from(passes)].push(call);
+                }
+                let mut listed = by.past_a_freeze.iter();
+                assert!(
+                    listed.all(|s| own.contains(s) || by.methods.contains(s)),
+                    "{r:?}"
+                );
+                // A method that there is not passes none.
+                let other = [("last".to_owned(), "x:other".to_owned())];
+                assert!(!by.passes_a_freeze(&other), "{r:?}");
+                continue;
+            }
             let Access::Needs(needs) = r.access else {
                 no_permission.push(format!("{} {}", r.verb.method(), r.path));
                 continue;
@@ -3237,6 +3378,7 @@ mod tests {
         }
         assert_eq!(found, KNOWN);
         assert_eq!(no_permission, NO_PERMISSION);
+        assert_eq!(named_refused, NAMED_REFUSED);
         assert!(refused > 20, "{refused}");
     }
 
@@ -3273,12 +3415,17 @@ mod tests {
         let mut calls = table.calls().iter();
         for r in table.routes() {
             let methods = match r.access {
-                Access::Needs(needs) => needs.methods,
+                Access::Needs(needs) => needs.methods.to_vec(),
+                Access::Named(by) => {
+                    // No permission of its own.
+                    let any = Permission::IamAccessRequestsCancel;
+                    by.methods.iter().map(|suffix| (*suffix, any)).collect()
+                }
                 Access::AnyCaller
                 | Access::SignedIn { .. }
                 | Access::Exchange
                 | Access::Session
-                | Access::Stranger => &[],
+                | Access::Stranger => Vec::new(),
             };
             let own = calls.next().unwrap();
             assert_eq!((own.verb, own.path), (r.verb, r.path));
@@ -3294,6 +3441,15 @@ mod tests {
                         &[]
                     },
                     ..needs
+                }),
+                Access::Named(by) => Access::Named(Named {
+                    methods: &[],
+                    past_a_freeze: if by.past_a_freeze.contains(&suffix) {
+                        &[""]
+                    } else {
+                        &[]
+                    },
+                    ..by
                 }),
                 any => any,
             };
@@ -3313,7 +3469,7 @@ mod tests {
         assert_eq!(calls.next(), None);
         // A caller who is only signed in is said so, never as any caller.
         let signed_in = |c: &&Call| matches!(c.access, Access::SignedIn { .. });
-        assert_eq!(table.calls().iter().filter(signed_in).count(), 7);
+        assert_eq!(table.calls().iter().filter(signed_in).count(), 9);
 
         let named = |of: &dyn Fn(&&Call) -> bool| {
             let found = table.calls().iter().filter(of);
@@ -3366,7 +3522,8 @@ mod tests {
         assert_eq!(
             named(&|c| !reads(c) && c.shape.body.is_none()),
             known(
-                "POST /v1/orgs/{org}/emergency:challenge\n\
+                "POST /v1/orgs/{org}/accessRequests/{request}:cancel\n\
+                 POST /v1/orgs/{org}/emergency:challenge\n\
                  POST /v1/orgs/{org}/identityProviders/{provider}:removeWebClientSecret\n\
                  POST /v1/orgs/{org}/projects/{project}/images/{image}/upload:finish\n\
                  POST /v1/orgs/{org}/projects/{project}/instances/{instance}:start\n\
@@ -3469,6 +3626,7 @@ mod tests {
                 "-",
                 provider,
             ),
+            (":cancel", "cancel_access_request", "-", "AccessRequestView"),
             (
                 ":newReference",
                 "new_allowed_reference",
@@ -3610,8 +3768,12 @@ mod tests {
     fn asked_wrongly(table: &Table) -> Vec<(&'static str, &'static str)> {
         let wrong = |c: &&Call| {
             let of = table.find(&c.verb.method(), c.path).unwrap();
-            let (Access::Needs(needs), Access::Needs(own)) = (of.access, c.access) else {
-                return true;
+            let (needs, own) = match (of.access, c.access) {
+                (Access::Needs(needs), Access::Needs(own)) => (needs, own),
+                (Access::Named(by), Access::Named(own)) => {
+                    return by.scope != own.scope || !by.methods.contains(&c.suffix);
+                }
+                _ => return true,
             };
             let params = |suffix: &str| {
                 let names = c.path.split('/').filter_map(|s| s.strip_prefix('{'));
@@ -3911,6 +4073,10 @@ GET /v1/orgs/{org}/eligibilities signed-in
 POST /v1/orgs/{org}/eligibilities iam.eligibilities.create
 GET /v1/orgs/{org}/eligibilities/{eligibility} signed-in
 DELETE /v1/orgs/{org}/eligibilities/{eligibility} iam.eligibilities.delete
+GET /v1/orgs/{org}/accessRequests signed-in
+POST /v1/orgs/{org}/accessRequests named
+GET /v1/orgs/{org}/accessRequests/{request} signed-in
+POST /v1/orgs/{org}/accessRequests/{request}:cancel named
 GET /v1/orgs/{org}/tagKeys iam.tagKeys.list
 POST /v1/orgs/{org}/tagKeys iam.tagKeys.create
 GET /v1/orgs/{org}/tagKeys/{key} iam.tagKeys.list
@@ -4064,6 +4230,17 @@ GET /v1/orgs/{org}/catalog/networks/{network} tenancy.organizations.get
                 Access::Exchange => found.push(format!("{verb} {path} exchange")),
                 Access::Session => found.push(format!("{verb} {path} own-session")),
                 Access::Stranger => found.push(format!("{verb} {path} nobody-known")),
+                Access::Named(named) => {
+                    found.extend(
+                        named
+                            .methods
+                            .iter()
+                            .map(|m| format!("{verb} {path}{m} named")),
+                    );
+                    if named.methods.is_empty() {
+                        found.push(format!("{verb} {path} named"));
+                    }
+                }
                 Access::Needs(needs) => {
                     found.push(format!("{verb} {path} {}", needs.permission));
                     for (suffix, permission) in needs.methods {
@@ -4251,6 +4428,10 @@ GET /v1/orgs/{org}/eligibilities: who belongs
 POST /v1/orgs/{org}/eligibilities: admin
 GET /v1/orgs/{org}/eligibilities/{eligibility}: who belongs
 DELETE /v1/orgs/{org}/eligibilities/{eligibility}: admin
+GET /v1/orgs/{org}/accessRequests: who belongs
+POST /v1/orgs/{org}/accessRequests: whom a record names
+GET /v1/orgs/{org}/accessRequests/{request}: who belongs
+POST /v1/orgs/{org}/accessRequests/{request}:cancel: whom a record names
 GET /v1/orgs/{org}/tagKeys: viewer, editor, admin, auditor
 POST /v1/orgs/{org}/tagKeys: admin
 GET /v1/orgs/{org}/tagKeys/{key}: viewer, editor, admin, auditor
@@ -4435,6 +4616,15 @@ GET /v1/orgs/{org}/catalog/networks/{network}: viewer, editor, admin, auditor
                 Access::Exchange => found.push(format!("{verb} {path}: a provider's token")),
                 Access::Session => found.push(format!("{verb} {path}: whose session it is")),
                 Access::Stranger => found.push(format!("{verb} {path}: nobody known")),
+                Access::Named(named) => {
+                    let named = named.methods.iter().copied();
+                    let each = named.map(|m| format!("{verb} {path}{m}: whom a record names"));
+                    let before = found.len();
+                    found.extend(each);
+                    if found.len() == before {
+                        found.push(format!("{verb} {path}: whom a record names"));
+                    }
+                }
                 Access::Needs(needs) => {
                     let may = who_may(needs.scope, needs.permission);
                     found.push(format!("{verb} {path}: {may}"));

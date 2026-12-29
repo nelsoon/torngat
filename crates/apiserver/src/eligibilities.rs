@@ -24,7 +24,7 @@ use torngat_iam::{
     BindingRecord, EligibilityRecord, Format, Gives, NodeFacts, Permission, Principal,
     StoredBinding, Who,
 };
-use torngat_store::{Condition, Key, Operation, Prefix};
+use torngat_store::{Condition, Key, Operation, Prefix, Versioned};
 use uuid::Uuid;
 
 use crate::answer::Show;
@@ -50,12 +50,12 @@ impl From<AccessError> for ApiError {
 // (`crates/torngatd/tests/store_sides.rs`).
 
 /// `id` is any that a key can have, not a uid alone: what another program stored is deleted too.
-fn eligibility_key(org: &Name, id: &str) -> Result<Key, ApiError> {
+pub(crate) fn eligibility_key(org: &Name, id: &str) -> Result<Key, ApiError> {
     Key::new("iam", ["orgs", org.as_str(), "eligible", id])
         .map_err(|_| invalid("invalid eligibility id"))
 }
 
-fn eligibilities_of(org: &Name) -> Result<Prefix, ApiError> {
+pub(crate) fn eligibilities_of(org: &Name) -> Result<Prefix, ApiError> {
     Prefix::new("iam", ["orgs", org.as_str(), "eligible"])
         .map_err(|e| ApiError::Internal(e.to_string()))
 }
@@ -67,7 +67,7 @@ fn eligibility_path(org: &Name, id: &str) -> String {
 const KIND: &str = "eligibility";
 
 /// What says of eligibilities whether those whom they name count.
-struct Judge<'a> {
+pub(crate) struct Judge<'a> {
     st: &'a AppState,
     given: Given,
     /// The projects looked at, each once: `None`, its state cannot be read.
@@ -75,7 +75,7 @@ struct Judge<'a> {
 }
 
 impl<'a> Judge<'a> {
-    fn new(st: &'a AppState, given: Given) -> Self {
+    pub(crate) fn new(st: &'a AppState, given: Given) -> Self {
         Self {
             st,
             given,
@@ -95,7 +95,7 @@ impl<'a> Judge<'a> {
 
     /// Whether each of those that `record` names counts: who may ask, as a role binding that gives them
     /// the role would; an approver, who needs no role, while their provider does.
-    async fn status(&mut self, record: &EligibilityRecord) -> EligibilityStatus {
+    pub(crate) async fn status(&mut self, record: &EligibilityRecord) -> EligibilityStatus {
         // Never stored.
         let as_if_given = StoredBinding {
             id: record.uid.to_string(),
@@ -181,15 +181,15 @@ impl<'a> Judge<'a> {
 
 // ---------- the routes ----------
 
-/// What a caller sees of the eligibilities of the organization.
-enum Sees {
+/// What a caller sees of the eligibilities of the organization, or of the requests by them.
+pub(crate) enum Sees {
     All,
-    /// Those that name them, as who may ask or as an approver: without the permission, why not.
+    /// Those that concern them: without the permission, why not.
     Theirs(ApiError),
 }
 
 impl Sees {
-    async fn of(
+    pub(crate) async fn of(
         authorized: &Authorized,
         permission: Permission,
         org: &Name,
@@ -221,34 +221,16 @@ pub async fn list_eligibilities(
     let org = name("organization", &org)?;
     authorized.there()?;
     let after = q.page_token.map(|t| eligibility_key(&org, &t));
-    let mut after = after.transpose()?;
+    let after = after.transpose()?;
     let sees = Sees::of(&authorized, Permission::IamEligibilitiesList, &org).await?;
     let (who, all) = (authorized.who(), eligibilities_of(&org)?);
-    let size = pages::size(q.page_size);
-    // Of those of one caller few are looked for among many, so as many as can be are read at once.
-    let at_once = match &sees {
-        Sees::All => size,
-        Sees::Theirs(_) => pages::MAX_PAGE,
+    let take = |id: &str, v: &Versioned| {
+        let record = EligibilityRecord::decode(org.as_str(), id, &v.value).ok();
+        sees.includes(&who, record.as_ref()).then_some(record)
     };
-    let mut found = Vec::new();
-    let next = loop {
-        let read = pages::rows(&st, &all, after.as_ref(), at_once).await?;
-        for (key, v) in &read.rows {
-            let id = last_segment(key);
-            let record = EligibilityRecord::decode(org.as_str(), id, &v.value).ok();
-            if sees.includes(&who, record.as_ref()) {
-                found.push((id.to_owned(), record));
-            }
-        }
-        let last = read.rows.last().filter(|_| read.more);
-        match (&sees, last) {
-            (Sees::All, last) => break last.map(|(key, _)| last_segment(key).to_owned()),
-            // One more than fits says that there is a next page.
-            (Sees::Theirs(_), Some((key, _))) if found.len() <= size => after = Some(key.clone()),
-            (Sees::Theirs(_), _) => break None,
-        }
-    };
-    found.truncate(size + 1);
+    let all_of_them = matches!(sees, Sees::All);
+    let found = pages::picked(&st, &all, after, (q.page_size, all_of_them), take);
+    let (found, next) = found.await?;
     let mut items = Vec::with_capacity(found.len());
     if !found.is_empty() {
         let given = Given::read(&st, authorized.node()?, false).await?;

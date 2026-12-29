@@ -29,9 +29,9 @@ use torngat_api::tenancy::{Organization, Project, State, StateKey};
 use torngat_api::view::samples::{self, MARKERS, paths};
 use torngat_api::{Name, Object, Operation};
 use torngat_iam::{
-    AccountKeyCount, AccountRecord, BindingRecord, DenyRuleRecord, EligibilityRecord, FolderTree,
-    Format, Formula, FormulaEnv, NamedTag, NamedValue, StoredAgreement, StoredAllowed, StoredRole,
-    StoredTagKey, StoredTagValue, StoredTrust, Tags, encode_tags, folder_tree_path,
+    AccessRequestRecord, AccountKeyCount, AccountRecord, BindingRecord, DenyRuleRecord,
+    EligibilityRecord, Format, Formula, FormulaEnv, NamedTag, NamedValue, StoredAgreement,
+    StoredAllowed, StoredRole, StoredTagKey, StoredTagValue, StoredTrust, Tags, encode_tags,
 };
 use torngat_seam::holds::{self, Hold};
 use torngat_store::{Key, Precondition, Prefix, Store};
@@ -59,7 +59,7 @@ const GUEST: &[u8] = b"login: ";
 const PART: &str = "hello";
 const ACCOUNT_TRUST: &str = "/v1/orgs/{org}/serviceAccounts/{account}/trusts/{other}/{trusted}";
 /// In each parameter of a path: the names of the samples.
-const NAMES: [(&str, &str); 20] = [
+const NAMES: [(&str, &str); 21] = [
     ("{other}", "partner"),
     ("{trusted}", "prog"),
     ("{limit}", "prod-size"),
@@ -78,6 +78,8 @@ const NAMES: [(&str, &str); 20] = [
     ("{rule}", "freeze"),
     // Its uid ([`samples::eligibility`]).
     ("{eligibility}", "00000000-0000-0000-0000-000000000013"),
+    // Its uid ([`samples::access_request`]).
+    ("{request}", "00000000-0000-0000-0000-000000000014"),
     // A tag's; a service account's is [`ACCOUNT_KEY`].
     ("{key}", "env"),
     ("{value}", "prod"),
@@ -136,6 +138,8 @@ struct Stored {
     custom_limits_read: bool,
     /// Whether the organization has an emergency account, with two passkeys.
     emergency: bool,
+    /// Whether the request for a role for a time has no answer yet.
+    request_waits: bool,
 }
 
 /// The record of the trust `shown`, of an organization and an account that have uids.
@@ -246,6 +250,7 @@ impl Stored {
             limits: None,
             custom_limits_read: true,
             emergency: false,
+            request_waits: false,
         }
     }
 
@@ -493,6 +498,34 @@ impl Stored {
             created_by: MARKERS[0].to_owned(),
         };
         let at = ["orgs", "acme", "eligible", &one.metadata.uid];
+        put("iam", &at, record.encode().unwrap());
+        let one = samples::access_request();
+        let there = self.project.metadata.uid;
+        let mut record = AccessRequestRecord {
+            v: Format,
+            uid: one.uid.parse().unwrap(),
+            org_uid: self.organization.metadata.uid,
+            request_time: one.request_time.unwrap(),
+            kind: one.kind.unwrap(),
+            asker: one.asker.unwrap(),
+            eligibility: one.eligibility,
+            reason: one.reason.unwrap(),
+            reference: one.reference,
+            asked: one.asked.unwrap(),
+            answer_by: one.answer_by.unwrap(),
+            approved: one.approved,
+            ended: one.ended,
+        };
+        record.asked.node_uid = there;
+        if let Some(approved) = &mut record.approved {
+            approved.node_uid = there;
+        }
+        if self.request_waits {
+            (record.approved, record.ended) = (None, None);
+            record.request_time = time::OffsetDateTime::now_utc();
+            record.answer_by = record.request_time + time::Duration::HOUR;
+        }
+        let at = ["orgs", "acme", "requests", &one.uid];
         put("iam", &at, record.encode().unwrap());
         if let Some(limits) = self.limits.clone() {
             let Constraints {
@@ -1019,6 +1052,31 @@ fn row(route: &Route) -> Option<Row> {
                 .refuses(400, ask(live(), "", &asked))
                 .refuses(400, ask(live(), "", "{")),
             Verb::Delete => nothing(ask(live(), "", "")),
+            _ => return None,
+        });
+    }
+
+    if route.path.starts_with("/v1/orgs/{org}/accessRequests") {
+        let row = |ok| Row::new(&[samples::ACCESS_REQUEST_SHOWN], ok);
+        let by = Uuid::from_u128(19);
+        let asked = json!({"eligibility": by, "reason": "the disk is full"});
+        let one = route.path.ends_with("/{request}");
+        return Some(match (route.verb, one) {
+            (Verb::Get, _) => Row {
+                all: Some(set(samples::ACCESS_REQUEST_SHOWN)),
+                ..row(ask(live(), "", ""))
+            },
+            // An eligibility names a person, and this walk is an administrator's key: what who asks is
+            // answered is in `only_the_eligible_ask`.
+            (Verb::Post, false) => Row {
+                ok: None,
+                ..row(ask(live(), "", ""))
+                    .refuses(403, ask(live(), "", &asked))
+                    .refuses(400, ask(live(), "", "{"))
+            },
+            (Verb::Post, true) => {
+                row(ask(with(|s| s.request_waits = true), "", "")).refuses(409, ask(live(), "", ""))
+            }
             _ => return None,
         });
     }
@@ -1617,6 +1675,7 @@ async fn no_tenant_route_shows_an_operator_field() {
             (Verb::Post, INSTANCE) => ":start",
             (Verb::Post, PROVIDER) => ":disable",
             (Verb::Post, ALLOWED_ORGANIZATION) => ":newReference",
+            (Verb::Post, crate::routes::ACCESS_REQUEST) => ":cancel",
             _ => "",
         };
         let at = uri(route.path, &names) + method;
@@ -1624,7 +1683,11 @@ async fn no_tenant_route_shows_an_operator_field() {
             is_refused(&what, *status, e.send(route, &at, ask, false).await);
         }
         let Some(mut ask) = row.ok else {
-            assert!(route.path.ends_with("/console"), "{what}: never answers");
+            let named = matches!(route.access, Access::Named(_));
+            assert!(
+                named || route.path.ends_with("/console"),
+                "{what}: never answers"
+            );
             continue;
         };
 
