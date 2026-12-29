@@ -12,7 +12,7 @@
 //! again after a restore.
 //!
 //! The deletes are in [`delete`], the folders in [`folders`], the platform's own organization in
-//! [`platform`]. No project is made in a folder yet: its `parent` is refused.
+//! [`platform`]. A project is made in the folder that the query names, and stays there.
 
 use std::collections::HashMap;
 
@@ -654,26 +654,22 @@ pub async fn update_organization(
 #[cfg_attr(feature = "describe", derive(schemars::JsonSchema))]
 pub struct CreateProjectQuery {
     project_id: String,
+    parent: Option<String>,
 }
 
 pub async fn create_project(
     State(st): State<AppState>,
     Extension(by): Extension<Principal>,
     Extension(authorized): Extension<Authorized>,
-    Path(org): Path<String>,
     q: Params<CreateProjectQuery>,
     b: Body<Input<ProjectSpec>>,
 ) -> Result<Show<ProjectView>, ApiError> {
-    let org = name("organization", &org)?;
-    let n = name("project", &query(q)?.project_id)?;
-    let input = body(b)?;
+    let q = query(q)?;
+    let n = name("project", &q.project_id)?;
+    let (org, parent) = folders::place_of(&authorized, q.parent.as_deref())?;
+    let mut input = body(b)?;
     input.spec.validate()?;
-    if input.spec.parent.is_some() {
-        return Err(invalid(
-            "parent: this version makes no project in a folder yet, only directly under its \
-             organization",
-        ));
-    }
+    folders::made_in("project", &mut input.spec.parent, parent)?;
     in_own_task(async move {
         let within = authorized.within()?;
         create_project_in(&st, &by, within, (org, n), input).await
@@ -682,7 +678,7 @@ pub async fn create_project(
     .map(Into::into)
 }
 
-/// The rest of [`create_project`], in its organization as resolved.
+/// The rest of [`create_project`], in `within`, the organization or the folder that `input` names.
 pub(crate) async fn create_project_in(
     st: &AppState,
     by: &Principal,
@@ -690,7 +686,9 @@ pub(crate) async fn create_project_in(
     (org, project): (Name, Name),
     input: Input<ProjectSpec>,
 ) -> Result<Json<Project>, ApiError> {
-    let object = (within.scope()?, project.clone(), Uuid::now_v7());
+    folders::is_placed(st, &org, &within).await?;
+    let scope = Scope::Organization { org: org.clone() };
+    let object = (scope, project.clone(), Uuid::now_v7());
     let of = Node::Project { org, project };
     let obj: Project = new_object(object, input, ProjectStatus::default())?;
     delete::clear_before_create(st, &of).await?;
@@ -710,17 +708,14 @@ pub async fn get_project(
     State(st): State<AppState>,
     Path((org, p)): Path<(String, String)>,
 ) -> Result<Show<ProjectView>, ApiError> {
-    let found: Project = find(&st, &project_scope(&org, &p)?).await?;
-    Ok(Show(project_view(found)))
+    let found = find(&st, &project_scope(&org, &p)?).await?;
+    Ok(Show(project_view(&st, found).await?))
 }
 
-/// A project as a `GET` answers it.
-fn project_view(mut p: Project) -> ProjectView {
-    // Directly under the organization: no folder above it. Not said of a record that names one.
-    if p.spec.parent.is_none() {
-        p.status.ancestors = Some(Vec::new());
-    }
-    p.into()
+/// A project as a `GET` answers it, with the folders above it ([`folders::above`]).
+async fn project_view(st: &AppState, mut p: Project) -> Result<ProjectView, ApiError> {
+    p.status.ancestors = folders::above(st, &p.metadata.scope, p.spec.parent.as_ref()).await?;
+    Ok(p.into())
 }
 
 pub async fn list_projects(
@@ -754,7 +749,7 @@ pub async fn update_project(
     };
     in_own_task(async move {
         let within = authorized.within()?;
-        let view = async |p: Project| Ok(project_view(p));
+        let view = async |p: Project| project_view(&st, p).await;
         update(&st, &by, within, upd, view, check).await
     })
     .await
@@ -925,7 +920,7 @@ pub(crate) mod race_tests {
             change_state(&st, &web, uid, change).await;
             let upd = serde_json::from_value(json!({"spec": {"display_name": "two"}})).unwrap();
             let check = async |_: Project, _: ProjectSpec| Ok(());
-            let view = async |p: Project| Ok(project_view(p));
+            let view = async |p: Project| project_view(&st, p).await;
             let changed = update(&st, &by, within, upd, view, check).await;
             let what = format!("orgs/{org}/projects/web");
             assert_eq!(answer(changed), want(&what, "two"));

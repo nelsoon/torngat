@@ -302,6 +302,9 @@ pub(crate) enum ProjectCmd {
         /// ORG/PROJECT
         #[arg(value_parser = parse_project)]
         name: ProjectName,
+        /// The folder to make it in, instead of directly under the organization
+        #[arg(long, value_name = "FOLDER", value_parser = parse_name)]
+        parent: Option<Name>,
         #[command(flatten)]
         texts: Texts,
     },
@@ -512,9 +515,16 @@ pub(crate) async fn project(c: &Client, cli: &Cli, cmd: &ProjectCmd) -> Result<(
             show_list(c, cli, &path, &output::ORG_PROJECTS).await
         }
         ProjectCmd::Get { name } => show(c, &path(name)).await,
-        ProjectCmd::Create { name, texts } => {
+        ProjectCmd::Create {
+            name,
+            parent,
+            texts,
+        } => {
             let ProjectName { org, project } = name;
-            let path = format!("/v1/orgs/{org}/projects?project_id={project}");
+            let mut path = format!("/v1/orgs/{org}/projects?project_id={project}");
+            if let Some(parent) = parent {
+                let _ = write!(path, "&parent={parent}");
+            }
             answer(&c.request("POST", &path, Some(texts.create_body())).await?);
             Ok(())
         }
