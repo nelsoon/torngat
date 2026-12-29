@@ -1,6 +1,7 @@
 //! Projects in a stored tree of folders (#559): what is decided there and answered, and the two reads
-//! that it is decided from. No route puts a project in a folder, moves one or gives a role on one yet:
-//! that is written into the store by hand, and here the folders too. [`objects`] has their own routes.
+//! that it is decided from. No route moves a folder or a project or gives a role on a folder yet: that is
+//! written into the store by hand, and here the folders and the place of a project too. [`objects`] has
+//! the routes of folders, [`projects`] those that make a project in one.
 
 use std::collections::VecDeque;
 
@@ -18,6 +19,7 @@ use crate::load::visitor::AtHome;
 use crate::routes::Verb;
 
 mod objects;
+mod projects;
 mod writers;
 
 const TREE: &str = "tenancy/orgs/acme/tree";

@@ -1,6 +1,7 @@
-//! The folders of an organization as objects (#559): made in one another, read, listed, changed and
-//! deleted through the API, with the administrator's key and against a real single-node store. What a
-//! role gives on one is in `src/load/tests/folders/objects.rs`.
+//! The folders of an organization as objects (#559), and the projects made in them: made in one another,
+//! read, listed, changed and deleted through the API, with the administrator's key and against a real
+//! single-node store. What a role gives on one is in `src/load/tests/folders/objects.rs` and
+//! `projects.rs`.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -21,6 +22,7 @@ use tower::ServiceExt;
 use uuid::Uuid;
 
 const FOLDERS: &str = "/v1/orgs/acme/folders";
+const PROJECTS: &str = "/v1/orgs/acme/projects";
 const TREE: &str = "tenancy/orgs/acme/tree";
 
 fn key(key: &str) -> Key {
@@ -30,6 +32,11 @@ fn key(key: &str) -> Key {
 
 fn record(folder: &str) -> Key {
     key(&format!("tenancy/orgs/acme/folders/{folder}"))
+}
+
+/// Where the list of `folder` has `project`.
+fn entry_of(folder: &str, project: &str) -> Key {
+    key(&format!("tenancy/orgs/acme/infolder/{folder}/{project}"))
 }
 
 fn state(folder: &str) -> Key {
@@ -129,6 +136,17 @@ impl Env {
     async fn put(&self, key: Key, value: impl Into<Vec<u8>>) {
         let put = self.store.put(key, value.into(), Precondition::None);
         put.await.unwrap();
+    }
+
+    /// Marks `folder` for deletion, as its delete does.
+    async fn mark(&self, folder: &str) {
+        let v = self.value(state(folder)).await.unwrap();
+        let kind = torngat_api::tenancy::TenancyKind::Folder;
+        let marked = StateKey {
+            uid: StateKey::decode(kind, &v).unwrap().uid,
+            state: State::Deleting(time::OffsetDateTime::now_utc()),
+        };
+        self.put(state(folder), marked.encode().unwrap()).await;
     }
 
     async fn tree(&self) -> FolderTree {
@@ -531,15 +549,7 @@ async fn a_create_that_a_delete_of_its_parent_overtakes_makes_nothing() {
                 e.ok("DELETE", &uri, None).await;
             } else {
                 // Only the mark: the tree is as the create read it.
-                let v = e.value(state("eng")).await.unwrap();
-                let kind = torngat_api::tenancy::TenancyKind::Folder;
-                let uid = StateKey::decode(kind, &v).unwrap().uid;
-                let deleting = State::Deleting(time::OffsetDateTime::now_utc());
-                let marked = StateKey {
-                    uid,
-                    state: deleting,
-                };
-                e.put(state("eng"), marked.encode().unwrap()).await;
+                e.mark("eng").await;
             }
             write.send(()).unwrap();
         };
@@ -718,11 +728,232 @@ async fn a_project_that_cannot_be_read_keeps_every_folder() {
     e.make("eng", None).await;
     let of_eng = e.delete_of("eng").await;
     e.put(key("tenancy/orgs/acme/projects/web"), "[").await;
+    // Whether the folder's list has it, or not: it is looked for in every record of the organization.
+    for entry in [None, Some("{}")] {
+        if let Some(entry) = entry {
+            e.put(entry_of("eng", "web"), entry).await;
+        }
+        let (before, was) = (e.stored().await, e.value(state("eng")).await);
+        let (s, why) = e.refused("DELETE", &of_eng, None).await;
+        assert_eq!(s, 503);
+        assert!(why.contains("orgs/acme/projects/web"), "{why}");
+        // Marked and put back: only the revision of its state is another.
+        assert_eq!(e.value(state("eng")).await, was);
+        let of_eng = state("eng");
+        let others = |mut all: Vec<(String, u64)>| {
+            all.retain(|(key, _)| key != of_eng.as_str());
+            all
+        };
+        assert_eq!(others(e.stored().await), others(before));
+    }
+    e.store.shutdown().await.unwrap();
+}
+
+/// A project is made in the folder that the query names, says where it is and every folder above it, and
+/// stays there when it is changed. Deleted, it is out of the folder's list, and another can have its name
+/// elsewhere.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_project_is_made_in_a_folder() {
+    let e = Env::new().await;
+    e.make("eng", None).await;
+    e.make("team", Some("eng")).await;
+    let api = &format!("{PROJECTS}/api");
+    let new = |parent: &str| format!("{PROJECTS}?project_id=api&parent={parent}");
+    let empty = || Some(json!({"spec": {}}));
+
+    let before = e.stored().await;
+    for (uri, body, code, says) in [
+        (new("none"), empty(), 404, "orgs/acme/folders/none"),
+        (
+            new("team"),
+            Some(json!({"spec": {"parent": "eng"}})),
+            400,
+            "is made in is named in the query, with ?parent=",
+        ),
+    ] {
+        let (s, why) = e.refused("POST", &uri, body).await;
+        assert_eq!(s, code, "{uri}: {why}");
+        assert!(why.contains(says), "{uri}: {why}");
+    }
+    assert_eq!(e.stored().await, before);
+
+    // Named in both, as an answer that is sent again has it.
+    let both = Some(json!({"spec": {"parent": "team"}}));
+    let made = e.ok("POST", &new("team"), both).await;
+    assert_eq!(made["spec"]["parent"], "team");
+    assert_eq!(made["status"], json!({"phase": "active"}));
+    let uid = made["metadata"]["uid"].as_str().unwrap();
+    let entry = format!(r#"{{"v":1,"uid":"{uid}"}}"#);
+    let stored = e.value(entry_of("team", "api")).await;
+    assert_eq!(stored, Some(entry.into_bytes()));
+    let shown = e.get(api).await;
+    assert_eq!(shown["spec"]["parent"], "team");
+    assert_eq!(shown["status"]["ancestors"], json!(["team", "eng"]));
+
+    let text = json!({"spec": {"display_name": "A", "parent": "team"}});
+    let changed = e.ok("PATCH", api, Some(text)).await;
+    assert_eq!(changed["spec"]["display_name"], "A");
+    assert_eq!(changed["spec"]["parent"], "team");
+    for to in [json!("eng"), json!(null)] {
+        let moved = Some(json!({"spec": {"parent": to}}));
+        assert_eq!(e.refused("PATCH", api, moved).await.0, 400, "{to}");
+    }
+
+    let gone = format!("{api}?uid={uid}");
+    assert_eq!(e.ok("DELETE", &gone, None).await, json!({}));
+    assert_eq!(e.value(entry_of("team", "api")).await, None);
+    let again = e.ok("POST", &new("eng"), empty()).await;
+    assert_ne!(again["metadata"]["uid"], uid);
+    assert_eq!(e.get(api).await["status"]["ancestors"], json!(["eng"]));
+    e.store.shutdown().await.unwrap();
+}
+
+/// The projects of an organization, and those directly in a folder: as many in a page as were asked for
+/// while there are more, with the last one shown as the token, so it names none of another folder.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_list_of_projects_with_a_parent_has_what_is_directly_in_it() {
+    let e = Env::new().await;
+    e.make("m", None).await;
+    e.make("m2", None).await;
+    e.make("sub", Some("m")).await;
+    // More than are read at once.
+    let own: Vec<String> = (0..20).map(|i| format!("p{i:02}")).collect();
+    let new = |n: &str, parent: &str| format!("{PROJECTS}?project_id={n}&parent={parent}");
+    for n in &own {
+        e.ok("POST", &new(n, "m"), Some(json!({"spec": {}}))).await;
+    }
+    for (n, parent) in [("p05x", "m2"), ("p06x", "sub")] {
+        e.ok("POST", &new(n, parent), Some(json!({"spec": {}})))
+            .await;
+    }
+    let all = e.pages(&format!("{PROJECTS}?page_size=100")).await;
+    assert_eq!((all.len(), all[0].0.len()), (1, own.len() + 3));
+
+    let page = |names: &[String], token: Option<&str>| (names.to_vec(), token.map(str::to_owned));
+    let of_m = format!("{PROJECTS}?parent=m");
+    assert_eq!(e.pages(&of_m).await, [page(&own, None)]);
+    assert_eq!(
+        e.pages(&format!("{of_m}&page_size=9")).await,
+        [
+            page(&own[..9], Some("p08")),
+            page(&own[9..18], Some("p17")),
+            page(&own[18..], None),
+        ]
+    );
+    // Full at its end: no page follows that would have nothing.
+    assert_eq!(
+        e.pages(&format!("{of_m}&page_size=10")).await,
+        [page(&own[..10], Some("p09")), page(&own[10..], None)]
+    );
+    let of_sub = e.get(&format!("{PROJECTS}?parent=sub")).await;
+    assert_eq!(of_sub["items"][0]["metadata"]["name"], "p06x");
+    assert_eq!(of_sub["items"][0]["spec"]["parent"], "sub");
+    // What is not there has no list.
+    let none = format!("{PROJECTS}?parent=none");
+    assert_eq!(e.refused("GET", &none, None).await.0, 404);
+    e.store.shutdown().await.unwrap();
+}
+
+/// A folder with a project is not deleted, and the delete that is refused writes nothing: what is in it is
+/// known before the mark. Without the project it is deleted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_folder_with_a_project_is_not_disturbed_by_its_delete() {
+    let e = Env::new().await;
+    e.make("eng", None).await;
+    let new = format!("{PROJECTS}?project_id=api&parent=eng");
+    let made = e.ok("POST", &new, Some(json!({"spec": {}}))).await;
+    let of_eng = e.delete_of("eng").await;
     let before = e.stored().await;
     let (s, why) = e.refused("DELETE", &of_eng, None).await;
-    assert_eq!(s, 503);
-    assert!(why.contains("orgs/acme/projects/web"), "{why}");
+    let left = "orgs/acme/folders/eng is not empty, delete what is in it first: projects";
+    assert_eq!((s, why.as_str()), (400, left));
     assert_eq!(e.stored().await, before);
+    let uid = made["metadata"]["uid"].as_str().unwrap();
+    let gone = format!("{PROJECTS}/api?uid={uid}");
+    e.ok("DELETE", &gone, None).await;
+    e.delete("eng").await;
+    e.store.shutdown().await.unwrap();
+}
+
+/// A create of a project that was allowed, and whose parent is marked for deletion or gone before it is
+/// written, makes nothing: neither the project nor its entry in the folder's list.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_project_is_not_made_in_a_folder_that_a_delete_takes() {
+    let e = Env::new().await;
+    for ended in [false, true] {
+        e.make("eng", None).await;
+        let uri = e.delete_of("eng").await;
+        let new = format!("{PROJECTS}?project_id=api&parent=eng");
+        let create = e.refused("POST", &new, Some(json!({"spec": {}})));
+        let (read, write) = e.store.pause_after_next_get(key(TREE));
+        let others = async {
+            read.await.unwrap();
+            if ended {
+                e.ok("DELETE", &uri, None).await;
+            } else {
+                e.mark("eng").await;
+            }
+            write.send(()).unwrap();
+        };
+        let ((s, why), ()) = tokio::join!(create, others);
+        assert_eq!(s, if ended { 404 } else { 400 }, "{why}");
+        for at in ["projects/api", "infolder/eng/api"] {
+            assert_eq!(e.value(key(&format!("tenancy/orgs/acme/{at}"))).await, None);
+        }
+        if !ended {
+            assert_eq!(e.ok("DELETE", &uri, None).await, json!({}));
+        }
+    }
+    e.store.shutdown().await.unwrap();
+}
+
+/// With a tree that cannot be read no project is made in a folder; one that is there is read, without the
+/// folders above it, and directly under the organization projects are made as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn on_a_damaged_tree_no_project_is_made_in_a_folder() {
+    let e = Env::new().await;
+    e.make("eng", None).await;
+    let new = |n: &str| format!("{PROJECTS}?project_id={n}");
+    let empty = || Some(json!({"spec": {}}));
+    e.ok("POST", &format!("{}&parent=eng", new("api")), empty())
+        .await;
+    e.put(key(TREE), r#"{"v":2}"#).await;
+    let made = format!("{}&parent=eng", new("x"));
+    assert_eq!(e.refused("POST", &made, empty()).await.0, 503);
+    let api = e.get(&format!("{PROJECTS}/api")).await;
+    assert_eq!(api["status"], json!({"phase": "active"}));
+    e.ok("POST", &new("x"), empty()).await;
+    e.store.shutdown().await.unwrap();
+}
+
+/// An entry of a folder's list whose folder and project are gone keeps no organization from being deleted,
+/// and goes with it; an object in the organization does, behind more of them than one read has.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_entry_without_its_project_keeps_no_organization() {
+    let e = Env::new().await;
+    let new = "/v1/platform/organizations?organization_id=fresh";
+    e.ok("POST", new, Some(json!({"spec": {}}))).await;
+    let entry = |i: usize| key(&format!("tenancy/orgs/fresh/infolder/eng/p{i:03}"));
+    for i in 0..120 {
+        e.put(entry(i), "{").await;
+    }
+    let project = "/v1/orgs/fresh/projects";
+    let made = format!("{project}?project_id=web");
+    let made = e.ok("POST", &made, Some(json!({"spec": {}}))).await;
+    let fresh = "/v1/platform/organizations/fresh";
+    let (s, why) = e.refused("DELETE", fresh, None).await;
+    assert_eq!(s, 400);
+    assert!(
+        why.ends_with("delete what is in it first: projects"),
+        "{why}"
+    );
+    let uid = made["metadata"]["uid"].as_str().unwrap();
+    e.ok("DELETE", &format!("{project}/web?uid={uid}"), None)
+        .await;
+    assert_eq!(e.ok("DELETE", fresh, None).await, json!({}));
+    for i in [0, 119] {
+        assert_eq!(e.value(entry(i)).await, None);
+    }
     e.store.shutdown().await.unwrap();
 }
 

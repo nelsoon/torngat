@@ -2925,10 +2925,15 @@ mod tests {
         let table = table();
         let with = table.routes().iter().filter(|r| r.query.contains(&PARENT));
         let with: Vec<_> = with.map(|r| (r.verb, r.path, r.takes_a_parent())).collect();
-        let folders = "/v1/orgs/{org}/folders";
+        let [folders, projects] = ["/v1/orgs/{org}/folders", "/v1/orgs/{org}/projects"];
         assert_eq!(
             with,
-            [(Verb::Get, folders, true), (Verb::Post, folders, true)]
+            [
+                (Verb::Get, folders, true),
+                (Verb::Post, folders, true),
+                (Verb::Get, projects, true),
+                (Verb::Post, projects, true),
+            ]
         );
     }
 

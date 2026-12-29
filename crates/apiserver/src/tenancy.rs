@@ -48,6 +48,7 @@ use crate::{ApiError, AppState};
 pub(crate) mod delete;
 pub(crate) mod empty;
 pub(crate) mod folders;
+mod in_folder;
 mod platform;
 
 pub(crate) use platform::refuse_for_the_platform_s;
@@ -354,9 +355,24 @@ where
         if k == key {
             record = Some(v);
         } else if k == skey {
-            state = Some(decode_state(of, &v)?);
+            state = Some(v);
         }
     }
+    joined(st, of, record, state)
+}
+
+/// The object `of` of what was read of it in one view.
+fn joined<S, So>(
+    st: &AppState,
+    of: &Node,
+    record: Option<Versioned>,
+    state: Option<Versioned>,
+) -> Result<Option<Object<S, So>>, ApiError>
+where
+    S: DeserializeOwned,
+    So: DeserializeOwned + Default + Phased,
+{
+    let state = state.map(|v| decode_state(of, &v)).transpose()?;
     match (record, state) {
         (None, None) => Ok(None),
         (None, Some(s)) if matches!(s.state, Life::Gone(_)) => Ok(None),
@@ -678,6 +694,16 @@ pub async fn create_project(
     .map(Into::into)
 }
 
+/// [`write_of_new`] of the project `of`, with its entry in the list of the folder that it is in.
+pub(crate) fn writes_of_new_project(
+    of: &Node,
+    obj: &Project,
+) -> Result<(Vec<Condition>, Vec<Operation>), ApiError> {
+    let (conditions, mut writes) = write_of_new(of, obj)?;
+    writes.extend(in_folder::write_of(obj)?);
+    Ok((conditions, writes))
+}
+
 /// The rest of [`create_project`], in `within`, the organization or the folder that `input` names.
 pub(crate) async fn create_project_in(
     st: &AppState,
@@ -692,7 +718,7 @@ pub(crate) async fn create_project_in(
     let of = Node::Project { org, project };
     let obj: Project = new_object(object, input, ProjectStatus::default())?;
     delete::clear_before_create(st, &of).await?;
-    let (conditions, writes) = write_of_new(&of, &obj)?;
+    let (conditions, writes) = writes_of_new_project(&of, &obj)?;
     let done = transact_within(&within, conditions, writes).await?;
     log_write(by, &of, obj.metadata.uid, "created", &done);
     match done {
@@ -709,25 +735,47 @@ pub async fn get_project(
     Path((org, p)): Path<(String, String)>,
 ) -> Result<Show<ProjectView>, ApiError> {
     let found = find(&st, &project_scope(&org, &p)?).await?;
+    in_folder::look_for_its_entry(&st, &found).await?;
     Ok(Show(project_view(&st, found).await?))
 }
 
 /// A project as a `GET` answers it, with the folders above it ([`folders::above`]).
 async fn project_view(st: &AppState, mut p: Project) -> Result<ProjectView, ApiError> {
-    p.status.ancestors = folders::above(st, &p.metadata.scope, p.spec.parent.as_ref()).await?;
+    p.status.ancestors =
+        folders::above(st, &p.metadata.scope, p.spec.parent.as_ref(), None).await?;
     Ok(p.into())
 }
 
+/// The query of a list of what is in the organization, or directly in a folder of it.
+#[derive(Debug, Deserialize)]
+#[cfg_attr(feature = "describe", derive(schemars::JsonSchema))]
+pub struct ListInQuery {
+    page_size: Option<usize>,
+    page_token: Option<String>,
+    parent: Option<String>,
+}
+
+/// Every project of the organization, or those directly in the `parent` of the query.
 pub async fn list_projects(
     State(st): State<AppState>,
-    Path(org): Path<String>,
-    q: Params<ListQuery>,
+    Extension(authorized): Extension<Authorized>,
+    q: Params<ListInQuery>,
 ) -> Result<Show<ListResponse<ProjectView>>, ApiError> {
-    let org = name("organization", &org)?;
-    let scope = Scope::Organization { org: org.clone() };
     let q = query(q)?;
-    // An organization that is not there has no list, not an empty one.
-    find::<OrganizationSpec, OrganizationStatus>(&st, &scope).await?;
+    let (org, parent) = folders::place_of(&authorized, q.parent.as_deref())?;
+    // What is not there has no list, not an empty one.
+    authorized.there()?;
+    let (page_size, page_token) = (q.page_size, q.page_token);
+    if let Some(folder) = parent {
+        let of = (&org, &folder);
+        let page = in_folder::list(&st, of, page_size, page_token.as_deref()).await?;
+        return Ok(Json(page).into());
+    }
+    let scope = Scope::Organization { org: org.clone() };
+    let q = ListQuery {
+        page_size,
+        page_token,
+    };
     let of = |n: &Name| Node::Project {
         org: org.clone(),
         project: n.clone(),

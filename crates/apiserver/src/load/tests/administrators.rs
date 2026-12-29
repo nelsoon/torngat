@@ -125,6 +125,9 @@ async fn a_first_code_asks_for_an_empty_organization() {
     f.e.put_raw("iam/orgs/fresh2/bindings/b1", b"{".to_vec())
         .await;
     f.e.put_raw("iam/orgs/fresh/roles/ops", b"{".to_vec()).await;
+    // What a folder's list has of a project that is not there is nothing in it.
+    f.e.put_raw("tenancy/orgs/fresh/infolder/dev/web", b"{".to_vec())
+        .await;
     // A code that waits: its use asks for an empty organization again
     // (`empty_is_asked_again_when_a_first_code_is_used`).
     f.e.put_raw(CODE_KEY, b"{".to_vec()).await;

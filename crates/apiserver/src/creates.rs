@@ -379,6 +379,28 @@ pub(crate) mod tests {
         assert_eq!(writes.len() + of_the_tree, 3);
     }
 
+    /// The largest create of a project (#559), a guest's in the fourth folder of a chain: the state keys of
+    /// the organization and of the four, what the caller was checked against, a guest's two, and its own:
+    /// that no record and no state is there. Its entry in the folder's list is a write and no condition.
+    #[test]
+    fn the_largest_create_of_a_project_known_answer() {
+        use torngat_api::iam::Node;
+        use torngat_api::tenancy::MAX_FOLDER_DEPTH;
+        let project = torngat_api::view::samples::project();
+        assert!(project.spec.parent.is_some());
+        let Scope::Organization { org } = &project.metadata.scope else {
+            panic!("a project is in an organization");
+        };
+        let of = Node::Project {
+            org: org.clone(),
+            project: project.metadata.name.clone(),
+        };
+        let (own, writes) = crate::tenancy::writes_of_new_project(&of, &project).unwrap();
+        let proof = 1 + MAX_FOLDER_DEPTH + 1 + 2;
+        assert_eq!(own.len() + proof, 10);
+        assert_eq!(writes.len(), 3);
+    }
+
     /// The record `bytes`, checked to be written as it was read, byte for byte.
     fn read_and_written<T: DeserializeOwned + Serialize>(bytes: &str) -> T {
         let record = Record::<T>::decode(bytes.as_bytes()).unwrap().unwrap();

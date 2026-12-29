@@ -133,6 +133,7 @@ side the others and not this one (below, the sides). In the keyspace `tenancy`:
 | `state/organizations/<org>`, `state/orgs/<org>/projects/<project>` | its *state key*: the uid of the object that has the name, and whether it is being deleted or, an organization, gone |
 | `orgs/<org>/folders/<folder>`, `state/orgs/<org>/folders/<folder>` | the same two of a folder |
 | `orgs/<org>/tree` | the tree of the organization's folders: each one's uid and the folder it is in; no record when there is none |
+| `orgs/<org>/infolder/<folder>/<project>` | that the project, whose uid it holds, is directly in the folder: an index for the folder's list (`crates/seam/src/in_folder.rs`, version 1) |
 | `requests/organizations/<request id>` | what an organization's create with this id asked (name, spec, labels) and the uid it got; it goes with the organization |
 
 A create writes them in one transaction, on the condition that none is there; a change of an organization writes the object only, a change of a project also its state key, as it is,
@@ -158,18 +159,28 @@ key of a volume of the project is not destroyed, the API puts the project back t
 When its answer is lost, the project may be gone, so nothing is put back: the delete sent again finds out. A project made
 again under the name has another uid, so another key.
 
-**Folders** (`crates/apiserver/src/tenancy/folders.rs`, #559) are made, read, listed, changed and deleted; none is moved,
-no project is in one and no role is given on one through the API yet. Where a folder is, the tree says; the `parent` in
+**Folders** (`crates/apiserver/src/tenancy/folders.rs`, #559) are made, read, listed, changed and deleted; none is moved
+and no role is given on one through the API yet. Where a folder is, the tree says; the `parent` in
 its own record is for people, and who writes one writes the other. A create writes the record, the state key and the
 tree in one transaction, on the state of the folder it is made in and on the tree as it was read, so that of two at once
 the second reads the tree again, ten times at most, then answers `409`. The tree refuses more than 256 folders and a
 fifth one down. A change of a folder's texts writes its record alone, as no decision reads it. A delete has the steps of
-a project's: refused while a folder or a project is directly in it, then the mark, the same look again, and an *end* that
+a project's: refused while a folder or a project is directly in it, then the mark, another look, and an *end* that
 takes the record, the state key and the place in the tree in one write; it has no key and no freeze of its own. The role
 bindings on it go after the end, in pages, however many there are, and a create of the name clears first what a cut
 delete left. With a tree that cannot be read none is made or deleted (`503`); the administrator's key still reads and
 changes one, and the answer then has no `ancestors`. A list with `parent` reads on until its page is full, so its token
 is the name of a folder that the page shows.
+
+**A project in a folder** (`crates/apiserver/src/tenancy/in_folder.rs`, #559) is made on the state of that folder, which the
+tree must have, and its record names the folder. Every decision goes by the record. So that the list of a folder reads its
+own projects only, an entry for each is in the index `infolder`, written and removed in the record's own transaction: by
+the create, and by `Project.End`, which reads the folder from the record. Whoever adds another writer of a project's
+`parent` writes the entry too (`every_writer_of_what_a_decision_reads_moves_a_state_key` compares the two after each
+write). A list reads the entries, then the records and states of eight at a time, and shows those that agree. A delete of
+a folder looks at the index before its mark, to refuse at once, and under the mark at the records of all the
+organization's projects, as an entry can be lost and a new folder of the name would then have the project. An entry that
+no project agrees with is logged, in no list, and removed after the end of its folder or its organization.
 
 **A record is what its key says** (`crates/seam/src/record.rs`; #571). The keys of instances, volumes, images and
 networks are built, and read back, in one place, and the controller and the seam's operations decode such a record only
@@ -1263,7 +1274,7 @@ Only the API writes a type's record; the controller's passes read it, whether it
   `Node`: the platform, an organization, a folder or a project. A resource is in a `Scope`, which a folder is not: what
   serves a resource takes its scope from the node (`Resolved::scope`, `Authorized::scope_there`), and so do what
   reads a freeze and the delete of an organization or a project. A route is about what its path names, with one exception: where
-  its query takes a `parent` (`Route::takes_a_parent`: the create and the list of folders), the permission is asked on
+  its query takes a `parent` (`Route::takes_a_parent`: the create and the list of folders and of projects), the permission is asked on
   the folder that this names, so the gate reads that one parameter, strictly, before the decision
   (`the_routes_that_take_a_parent_known_answer`).
 

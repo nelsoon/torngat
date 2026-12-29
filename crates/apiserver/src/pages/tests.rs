@@ -235,7 +235,8 @@ fn what_is_read_with_no_bound_of_bytes_is_no_page() {
         "role_bindings.rs resting: list",
         "tags.rs attached: list",
         "tenancy/delete.rs what_is_in: list",
-        "tenancy/empty.rs refuse_in_use: list",
+        "tenancy/empty.rs an_object_of: list",
+        "tenancy/empty.rs what_is_in: list",
         "tenancy/folders.rs read: list",
         // To delete.
         "allowed.rs end_most: list",
@@ -254,6 +255,8 @@ fn what_is_read_with_no_bound_of_bytes_is_no_page() {
         "tag_bindings.rs list_tag_bindings: list",
         "tenancy.rs list_shown: list",
         "tenancy.rs load: read_prefixes",
+        // The records and the states of eight entries of a page of a folder's projects.
+        "tenancy/in_folder.rs found: read_set",
         // A page's items, all of them read for each page: the operator makes few.
         "platform/provider_networks.rs list_provider_networks: read_prefixes",
         // Answers that are no pages: the members with the nodes, the removals.

@@ -19804,6 +19804,15 @@
             }
           },
           {
+            "description": "The folder that the new object is made in, or whose own objects are listed: only what is directly in it. The permission is asked on that folder. If absent, a new object is directly under the organization, and a list has all of the organization's.",
+            "in": "query",
+            "name": "parent",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
             "description": "`leader`: a read is answered from the newest state, never from a copy that may be some seconds old.",
             "in": "query",
             "name": "consistency",
@@ -19892,6 +19901,15 @@
             "required": true,
             "schema": {
               "$ref": "#/components/schemas/Name"
+            }
+          },
+          {
+            "description": "The folder that the new object is made in, or whose own objects are listed: only what is directly in it. The permission is asked on that folder. If absent, a new object is directly under the organization, and a list has all of the organization's.",
+            "in": "query",
+            "name": "parent",
+            "required": false,
+            "schema": {
+              "type": "string"
             }
           },
           {

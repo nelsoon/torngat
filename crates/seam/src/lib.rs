@@ -58,6 +58,7 @@ mod customers_write;
 mod fence;
 pub mod heard;
 pub mod holds;
+pub mod in_folder;
 mod issued;
 mod ledger;
 mod local;
@@ -573,8 +574,8 @@ pub const PLATFORM_WRITES: List = List {
 };
 
 /// What the operators' API may delete and never put (#571): what a deleted organization left (its
-/// operations, request records, providers and grants), and the record of a deleted provider
-/// network's allocations.
+/// operations, request records, providers and grants, and entries of its folders' lists that were of no
+/// project, [`in_folder`]), and the record of a deleted provider network's allocations.
 pub const PLATFORM_DELETES_ONLY: List = List {
     allowed: &[
         "iam/gone/orgs",
@@ -584,6 +585,7 @@ pub const PLATFORM_DELETES_ONLY: List = List {
         "ops/operations/orgs",
         "ops/requests/orgs",
         "ops/volumerequests/orgs",
+        "tenancy/orgs/*/infolder",
     ],
     but: &[],
 };

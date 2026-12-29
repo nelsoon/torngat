@@ -301,8 +301,8 @@ wire!(
     crate::storage::CreateVolumeQuery,
     crate::tag_bindings::DeleteTagsQuery,
     crate::tenancy::CreateProjectQuery,
+    crate::tenancy::ListInQuery,
     crate::tenancy::folders::CreateFolderQuery,
-    crate::tenancy::folders::ListFoldersQuery,
     crate::tenancy::delete::DeleteTenancyQuery,
 );
 
