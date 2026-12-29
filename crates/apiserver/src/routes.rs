@@ -3318,6 +3318,8 @@ mod tests {
                 "POST /v1/orgs/{org}/emergency:challenge\n\
                  POST /v1/orgs/{org}/identityProviders/{provider}:removeWebClientSecret\n\
                  POST /v1/orgs/{org}/projects/{project}/images/{image}/upload:finish\n\
+                 POST /v1/orgs/{org}/projects/{project}/instances/{instance}:start\n\
+                 POST /v1/orgs/{org}/projects/{project}/instances/{instance}:stop\n\
                  POST /v1/orgs/{org}/sessions/current:refresh\n\
                  POST /v1/orgs/{org}/sessions/current:register\n\
                  POST /v1/platform/images/{image}/upload:finish\n\
