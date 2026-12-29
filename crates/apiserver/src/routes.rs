@@ -880,10 +880,10 @@ pub(crate) const SESSIONS: &str = "/v1/orgs/{org}/sessions";
 pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
     use crate::handlers::*;
     use crate::platform::{
-        self, admin_keys, administrators, backup, emergency_codes, emergency_status,
-        freezes as platform_freezes, host_networks, identity_providers as operators, join_tokens,
-        members, nodes, operations, organizations, placement, pools, provider_networks, quotas,
-        registrations, removals, renewal_tokens, settings, volume_types,
+        self, admin_keys, backup, emergency_codes, emergency_status, freezes as platform_freezes,
+        host_networks, identity_providers as operators, join_tokens, members, nodes, operations,
+        organizations, placement, pools, provider_networks, quotas, registrations, removals,
+        renewal_tokens, roles, settings, version::get_version, volume_types,
     };
     use crate::{
         allowed,
