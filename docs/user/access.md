@@ -466,9 +466,12 @@ torngat access request revoke 0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b --org acme
   or by ticket, before you look. **Deny one that you do not expect.**
 - **It gives nothing until you approve it**, and it is over after 4 days without an answer. An approval ends by itself, after 24 hours at
   most.
-- Support asks for `viewer` or `editor`, never for `admin`. `viewer` reads what is in the place. **`editor` also changes and
-  deletes there, disks and what they hold included, and opens the consoles of instances**, where it sees what is on the screen; the
-  list says so again. When reading is enough, approve with `--role viewer`.
+- Support asks for `viewer` or `editor`, never for `admin`. `viewer` reads what is in the place, **the `user_data` of instances too: a
+  password or a token in it is read with it**. **`editor` also changes and deletes there, disks and what they hold included, and opens the
+  consoles of instances**, where it sees what is on the screen; the list says so again. When reading is enough, approve with
+  `--role viewer`.
+- `approve` shows the request that it approves. When the request is changed at that moment, nothing is approved and you are told to read it
+  again. Through the API, send the `etag` that you read.
 - Give less with `--project` for one project, `--for` for a shorter time, and `--role viewer`. Never more than was asked.
 - **An `admin` of the organization answers, or its [emergency account](#the-emergency-account)**: so support can be let in also when nobody can
   sign in. In a role of your own the permission is `iam.accessRequests.approveSupport`, with `iam.accessRequests.list` to see
@@ -476,7 +479,11 @@ torngat access request revoke 0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b --org acme
 - While it runs, all administrators of the platform have the access. You read that it was the platform; which of them asked is in the
   operator's records, so ask them.
 - An approval makes a role binding for the platform's support, which `torngat access list` shows with the others. Support can give nobody a role.
-- `revoke` ends it at once. An `admin` can, who approved it, and support itself. What support changed stays.
+- `revoke` ends it at once. An `admin` can, who approved it, and support itself.
+- **What support made or changed stays after the end.** `editor` creates and changes instances, images, volumes and networks, and
+  folders and projects when the access is on the organization. Look at these afterwards, and delete what you do not know.
+- **What counts is the role binding, not what the request says.** If a request says that it is over and `torngat access list` still shows one for
+  the platform's support, revoke the request, or remove the role binding.
 - A deny rule does not hold support, and one on `iam.roleBindings.create` does not keep anybody from letting it in. To keep people
   from it, deny `iam.accessRequests.approveSupport`.
 - While the operator has frozen the organization you cannot let support in. You can deny and end it.
@@ -626,7 +633,7 @@ To ask for a role for a time, with the time in seconds; `node`, `seconds` and `r
 ```
 
 The body of `:approve` is `{}` for all that was asked, or less of it: `{"seconds": 600, "node": {"kind": "project", "org": "acme",
-"project": "web"}}`.
+"project": "web"}}`. Add the `"etag"` of the request as you read it: when it was changed since, it is not approved (`409`).
 
 For a role of your own, add `"role_owner": "organization"` beside `role`. To make one:
 

@@ -131,6 +131,8 @@ fn decoded(
 
 /// A request as it is stored.
 struct Found {
+    /// Of a request that is not there, that of support.
+    kind: AccessRequestKind,
     key: Key,
     /// `None`: there is none.
     stored: Option<Versioned>,
@@ -147,6 +149,7 @@ async fn found(st: &AppState, org: &Name, id: &str, side: Side) -> Result<Found,
         let record = stored.as_ref();
         let record = record.and_then(|v| decoded(org, kind, id, &v.value));
         Ok::<_, ApiError>(Found {
+            kind,
             key,
             stored,
             record,
@@ -719,7 +722,7 @@ impl How {
         match self {
             Self::Deny => "denied",
             Self::Cancel => "cancelled",
-            Self::Revoke => "revoked: its role binding is removed",
+            Self::Revoke => "revoked",
         }
     }
 
@@ -787,6 +790,10 @@ async fn end(
 /// The rest of [`end`], of the customers' request that was decided `on` the organization; `None`: of the
 /// operators', which reach support's requests alone, by the permission of their route. One that cannot be
 /// read is removed when it is cancelled, and the role that it gave.
+///
+/// The operators' program writes support's requests, so what one says of the role that it gave is not taken for
+/// true: that role binding is looked for, and while it gives something its `:revoke` ends it, also when the
+/// request says that it is over or waits, cannot be read, or is gone.
 pub(crate) async fn end_in(
     st: &AppState,
     by: &Principal,
@@ -814,7 +821,7 @@ pub(crate) async fn end_in(
         };
         let org_uid = resolved(&of, Some(at.0))?;
         let one = found(st, org, id, side).await?;
-        let (key, old, record) = (one.key, one.stored, one.record);
+        let (kind, key, old, record) = (one.kind, one.key, one.stored, one.record);
         match (side, how.permission(), &record) {
             (Side::Platform, ..) => {}
             (Side::Tenant, None, record) => {
@@ -832,63 +839,78 @@ pub(crate) async fn end_in(
                 }
             }
         }
-        let old = old.ok_or_else(|| ApiError::NotFound(what.clone()))?;
-        let mut was = vec![as_read(key.clone(), old.revision)];
+        let is_support = kind == AccessRequestKind::Support;
         let now = now();
-        let Some(mut record) = record else {
-            if how != How::Cancel {
+        let (gave, goes_on) = match &record {
+            Some(record) if !is_support => {
+                let approved = record.approved.as_ref();
+                let gave = approved.map(|a| (a.node.clone(), a.node_uid, a.binding));
+                (gave, false)
+            }
+            _ => {
+                let made = of_request(st, &of, id, is_support).await?;
+                let goes_on = made.as_ref().is_some_and(|b| !b.ran_out(now));
+                let gave = made.map(|b| (b.node, b.node_uid.unwrap_or_default(), b.uid));
+                (gave, goes_on)
+            }
+        };
+        let is_ending = is_support && how == How::Revoke && goes_on;
+        match (&old, &record) {
+            _ if is_ending => {}
+            (None, _) => return Err(ApiError::NotFound(what)),
+            (Some(_), None) if how == How::Cancel => {}
+            (Some(_), None) => {
                 return Err(ApiError::FailedPrecondition(format!(
                     "{what} cannot be read: cancel it, which removes it and ends the role that it gave"
                 )));
             }
-            let mut gone = vec![Operation::Delete { key: key.clone() }];
-            let mut said = "removed: it cannot be read".to_owned();
-            // It cannot say whether it was approved: the role binding does, which would go on without it.
-            let given = match id.parse() {
-                Ok(id) => of_request(st, &of, id).await?,
-                Err(_) => None,
-            };
-            if let Some((id, given)) = given.and_then(|b| Some((b.id, b.binding?))) {
-                let revoke = Permission::IamAccessRequestsRevoke;
-                // On the operators' side the key alone comes here, which may do both.
-                if side == Side::Tenant
-                    && let Some(refused) = authorized.lacks_past_a_freeze(revoke, &node).await?
-                {
-                    return Err(authorized.denied(refused));
-                }
-                let node_uid = given.node_uid.unwrap_or_default();
-                let place = (&given.node, node_uid);
-                let (on_it, changes) = without_binding(st, &node, place, &id).await?;
-                was.extend(on_it);
-                gone.extend(changes);
-                said += &format!(", with its role binding {id} on {node_uid}");
+            (Some(_), Some(record)) => is_open(&what, record, now, how != How::Revoke)?,
+        }
+        let mut was = vec![match &old {
+            Some(old) => as_read(key.clone(), old.revision),
+            None => Condition::Absent { key: key.clone() },
+        }];
+        let (mut changes, mut said) = (Vec::new(), String::new());
+        if let Some((on_node, node_uid, binding)) = gave {
+            let revoke = Permission::IamAccessRequestsRevoke;
+            // On the operators' side the key alone comes here, which may do all of it.
+            if side == Side::Tenant
+                && how != How::Revoke
+                && let Some(refused) = authorized.lacks_past_a_freeze(revoke, &node).await?
+            {
+                return Err(authorized.denied(refused));
             }
+            let id = binding.to_string();
+            let (on_it, gone) = without_binding(st, &node, (&on_node, node_uid), &id).await?;
+            was.extend(on_it);
+            changes.extend(gone);
+            said = format!(", with its role binding {id} on {node_uid}");
+        }
+        let Some(mut record) = record else {
+            changes.extend(old.is_some().then_some(Operation::Delete { key }));
+            let said = format!("removed: it cannot be read{said}");
             let log = |done: &_| log_change(by, KIND, &what, Uuid::nil(), &said, done);
-            if let Some(revision) = write_on(authorized, &node, at, was, gone, log).await? {
+            if let Some(revision) = write_on(authorized, &node, at, was, changes, log).await? {
                 return Ok(shown(st, (id, revision), None, now));
             }
             continue;
         };
-        is_open(&what, &record, now, how != How::Revoke)?;
-        let mut changes = Vec::new();
-        if let Some(approved) = &record.approved {
-            let place = (&approved.node, approved.node_uid);
-            let binding = approved.binding.to_string();
-            let (on_it, gone) = without_binding(st, &node, place, &binding).await?;
-            was.extend(on_it);
-            changes.extend(gone);
-        }
         let ended_by = actor(by, org_uid);
         let ended_by = ended_by
             .ok_or_else(|| ApiError::Internal("somebody of the platform ends a request".into()))?;
         record.ended = Some(EndedAccess {
-            cause: how.cause(),
+            // Of one that says it waits, though it gave a role.
+            cause: match (how, &record.approved) {
+                (How::Revoke, None) => EndCause::Cancelled,
+                _ => how.cause(),
+            },
             by: Some(by.author()),
             who: Some(ended_by),
             time: now,
         });
         changes.push(put(&key, &record)?);
-        let log = |done: &_| log_change(by, KIND, &what, record.uid, how.said(), done);
+        let said = format!("{}{said}", how.said());
+        let log = |done: &_| log_change(by, KIND, &what, record.uid, &said, done);
         if let Some(revision) = write_on(authorized, &node, at, was, changes, log).await? {
             return Ok(shown(st, (id, revision), Some(record), now));
         }

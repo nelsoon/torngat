@@ -385,6 +385,8 @@ What else changes:
   `torngat access request approve`; then an administrator's key has `viewer` or `editor` on the customers' API, for a time.
   See [access for support](organizations.md#access-for-support). `admin` has the new permission
   `iam.accessRequests.approveSupport`.
+- `torngat access request approve` shows the request that it approves, and approves nothing when it was changed at that moment (`409`). In the
+  API `:approve` takes the request's `etag` for that; without one it approves the request as it is.
 - Who may give no roles somewhere, by a deny rule about `iam.roleBindings.create`, makes none there either.
 - `admin` has the permissions `iam.eligibilities.list`, `.get`, `.create` and `.delete`, and `auditor` the first two;
   the same for `iam.accessRequests.list`, `.get`, `.cancel` and `.revoke`. Nobody needs a permission to ask, or to see and end what they asked for. A role of an

@@ -30,8 +30,10 @@ use crate::crud::{CAS_RETRIES, invalid, retry_wait};
 use crate::custom_roles::as_read;
 use crate::handlers::{body, in_own_task, name, now};
 use crate::load::NodeRead;
-use crate::merge::Tagged;
-use crate::role_bindings::{self, Given, role_as, shown_as, still_there, too_long, write_on};
+use crate::revision::check_etag;
+use crate::role_bindings::{
+    self, Given, of_request, role_as, shown_as, still_there, too_long, write_on,
+};
 use crate::routes::{Side, Target};
 use crate::tenancy::delete::state_as;
 use crate::tenancy::empty::refuse_frozen;
@@ -49,10 +51,10 @@ pub(crate) async fn approve_access_request(
     Extension(authorized): Extension<Authorized>,
     Path((org, _)): Path<(String, String)>,
     Extension(Target(id)): Extension<Target>,
-    b: Body<Tagged<ApproveAccessRequest>>,
+    b: Body<ApproveAccessRequest>,
 ) -> Result<Show<AccessRequestView>, ApiError> {
     let org = name("organization", &org)?;
-    let Tagged(less) = body(b)?;
+    let less = body(b)?;
     less.validate()?;
     let on = authorized.node()?.clone();
     let within = authorized.within()?;
@@ -70,7 +72,8 @@ pub(crate) async fn approve_access_request(
 /// Of the 16 conditions that a write can have, this one has 7 at most: the state keys of the organization and
 /// the project, the record of the caller, the request, the provider, a role of the organization's own, and
 /// that the role binding is not there. An approver is never a guest. One of support has no provider and no
-/// role of the organization's own, and up to two for the caller's folders and their deny rules.
+/// role of the organization's own. No folder's state key is among them: who approves was decided about on the
+/// organization, which has none above it.
 async fn approve_in(
     st: &AppState,
     by: &Principal,
@@ -81,6 +84,7 @@ async fn approve_in(
 ) -> Result<AccessRequest, ApiError> {
     let what = request_path(org, id);
     let binding = Uuid::now_v7();
+    let mut gives = None;
     for failed in 0..CAS_RETRIES {
         if failed > 0 {
             retry_wait(failed).await;
@@ -93,12 +97,14 @@ async fn approve_in(
             key,
             stored,
             record,
+            ..
         } = found(st, org, id, Side::Tenant).await?;
         let eligibility = is_to_answer(st, by, authorized, org, record.as_ref(), false).await?;
         // Whoever approves it found it, and it could be read.
         let (Some(old), Some(mut record)) = (stored, record) else {
             return Err(ApiError::NotFound(what));
         };
+        check_etag(st.cluster, less.etag.as_ref(), &old)?;
         let principal = match (&eligibility, &record.asker) {
             (None, _) => Grantee::PlatformSupport {},
             // The person who asked, also when a group of theirs let them: the others of it get nothing.
@@ -121,9 +127,21 @@ async fn approve_in(
         match &eligibility {
             Some(eligibility) => still_counts(st, on, eligibility).await?,
             None => {
-                let give = Permission::IamAccessRequestsApproveSupport;
-                let gives = Gives::Role(role.clone(), None);
-                authorized.giving_in(give, &on.of, gives).await?;
+                // What the request says of it is the operators' program's.
+                let of = Scope::Organization { org: org.clone() };
+                if of_request(st, &of, id, true).await?.is_some() {
+                    return Err(ApiError::FailedPrecondition(format!(
+                        "{what} has a role binding already, and is approved once: cancel it, which \
+                         removes both"
+                    )));
+                }
+                // Asked once: every later decision of the request asks it again.
+                if gives.as_ref() != Some(&role) {
+                    let give = Permission::IamAccessRequestsApproveSupport;
+                    let role_of_it = Gives::Role(role.clone(), None);
+                    authorized.giving_in(give, &on.of, role_of_it).await?;
+                    gives = Some(role.clone());
+                }
             }
         }
         let asked = &record.asked;

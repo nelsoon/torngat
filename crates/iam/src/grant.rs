@@ -156,6 +156,12 @@ impl BindingRecord {
         self.condition.as_ref().map(|c| &c.formula)
     }
 
+    /// Whether an approval made it and its time is over at `now`: it gives nothing any more.
+    pub fn ran_out(&self, now: OffsetDateTime) -> bool {
+        let end = self.formula().and_then(Formula::end);
+        self.origin == Origin::Approval && end.is_some_and(|end| end <= now)
+    }
+
     /// Whether both give the same: all that a request says of a binding is equal, so that a node
     /// needs only one of the two. Every field is named, for a new one to be decided here.
     pub fn gives_as(&self, other: &Self) -> bool {

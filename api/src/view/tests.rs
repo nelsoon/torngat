@@ -386,9 +386,9 @@ fn a_request_of_support_shown_on_each_side() {
     assert!(ended.get("key").is_none(), "{ended}");
 }
 
-/// Whoever approves is told what `editor` lets support do, while they can still approve less.
+/// Whoever approves is told what the role lets support do, while they can still approve less or deny it.
 #[test]
-fn the_notice_is_of_a_pending_request_of_support_for_editor() {
+fn the_notice_is_of_a_pending_request_of_support() {
     let notice = |state, kind, role: &str| {
         let mut one = support_request();
         (one.state, one.kind) = (state, Some(kind));
@@ -397,11 +397,16 @@ fn the_notice_is_of_a_pending_request_of_support_for_editor() {
     };
     use AccessRequestKind::{Member, Support};
     use AccessRequestState::{Active, Ended, Pending};
-    let told = Some(SUPPORT_EDITOR_NOTICE.to_owned());
-    assert_eq!(notice(Pending, Support, "editor"), told);
+    for (role, told) in [
+        ("editor", SUPPORT_EDITOR_NOTICE),
+        ("viewer", SUPPORT_VIEWER_NOTICE),
+    ] {
+        assert!(told.contains("user_data"), "{role}");
+        assert_eq!(notice(Pending, Support, role).as_deref(), Some(told));
+    }
     for (state, kind, role) in [
-        (Pending, Support, "viewer"),
         (Pending, Member, "editor"),
+        (Active, Support, "viewer"),
         (Active, Support, "editor"),
         (Ended, Support, "editor"),
     ] {

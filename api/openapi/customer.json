@@ -212,7 +212,7 @@
             ]
           },
           "notice": {
-            "description": "What to know before approving it, for people. Only of a request that is pending.",
+            "description": "What to know before approving it, for people. Only of a pending request of the platform's support.",
             "type": [
               "string",
               "null"
@@ -636,6 +636,10 @@
         "additionalProperties": false,
         "description": "Body of `POST /v1/orgs/{org}/accessRequests/{id}:approve`: `{}` approves what was asked, and each field less of it.",
         "properties": {
+          "etag": {
+            "$ref": "#/components/schemas/Etag",
+            "description": "If given, the request must still be as it was read with this etag, or nothing is approved."
+          },
           "node": {
             "$ref": "#/components/schemas/GrantNodeInput",
             "description": "A project in the place that was asked."

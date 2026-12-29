@@ -550,11 +550,7 @@ impl Given {
         now: OffsetDateTime,
         most: usize,
     ) -> Vec<StoredBinding> {
-        let ran_out = |b: &mut StoredBinding| {
-            let read = b.binding.as_ref().filter(|b| b.origin == Origin::Approval);
-            let end = read.and_then(|b| b.formula()?.end());
-            end.is_some_and(|end| end <= now)
-        };
+        let ran_out = |b: &mut StoredBinding| b.binding.as_ref().is_some_and(|b| b.ran_out(now));
         let gone = self.on.bindings.extract_if(.., ran_out);
         gone.take(most).collect()
     }
@@ -975,16 +971,33 @@ async fn searched(
     Ok(paths.collect())
 }
 
-/// The role binding that the approval of the request `id` made, looked for in all of `root`: for a request
-/// that cannot be read, which would say where it is. One that cannot be read itself gives nothing.
+/// The role binding that the approval of the request `id`, one of support when `is_support`, made, looked for
+/// in all of `root`: for a request that cannot be read, which would say where it is, or whose word is not
+/// taken for it. One that cannot be read itself gives nothing.
+///
+/// It waits a little for its turn, as an access that is to end must not go on for another search.
 pub(crate) async fn of_request(
     st: &AppState,
     root: &Scope,
-    id: Uuid,
-) -> Result<Option<StoredBinding>, ApiError> {
-    let _turn = turn(st, root)?;
-    let found = resting(st, root, |b| b.request == Some(id)).await?;
-    Ok(found.into_iter().next().map(|(_, binding)| binding))
+    id: &str,
+    is_support: bool,
+) -> Result<Option<BindingRecord>, ApiError> {
+    let Ok(id) = id.parse::<Uuid>() else {
+        return Ok(None);
+    };
+    let mut failed = 0;
+    let _turn = loop {
+        failed += 1;
+        match turn(st, root) {
+            Err(_) if failed < CAS_RETRIES => retry_wait(failed).await,
+            turn => break turn?,
+        }
+    };
+    let theirs = |b: &BindingRecord| {
+        b.request == Some(id) && matches!(b.principal, Grantee::PlatformSupport {}) == is_support
+    };
+    let found = resting(st, root, theirs).await?;
+    Ok(found.into_iter().find_map(|(_, stored)| stored.binding))
 }
 
 /// The turn to search `root` for what rests on what is being deleted ([`crate::load::Loads::search`]).

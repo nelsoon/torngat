@@ -772,6 +772,14 @@ pub struct ApproveAccessRequest {
         deserialize_with = "present"
     )]
     pub role: Option<SupportRole>,
+    /// If given, the request must still be as it was read with this etag, or nothing is approved.
+    #[cfg_attr(feature = "schema", schemars(with = "Etag"))]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub etag: Option<Etag>,
 }
 
 impl ApproveAccessRequest {

@@ -1115,7 +1115,9 @@ Only the API writes a type's record; the controller's passes read it, whether it
   `SupportRequest`: the key that asked, and of the organization's people only that they answered. The customers' list has both kinds, merged
   by id (`pages::merged`). `:approve` and `:deny` of one ask for `iam.accessRequests.approveSupport` in the place of an eligibility
   (`is_to_answer`), and the approver has to hold what is given, as whoever makes a role binding does. The role binding is for
-  `platform_support`, whichever key asked.
+  `platform_support`, whichever key asked. The operators' program writes these requests, so what one says it gave is not used: `end_in` and
+  the approval find its role binding by the request's id (`of_request`), and `:revoke` ends that also when the request says otherwise or is
+  gone.
 
   The **first administrator of an organization** is named by its emergency account, which comes before its first identity
   provider: a provider is recorded only while that account opens (`emergency_account::comes_first`, #557), on the condition that
