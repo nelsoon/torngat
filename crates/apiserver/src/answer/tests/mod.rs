@@ -29,9 +29,9 @@ use torngat_api::tenancy::{Organization, Project, State, StateKey};
 use torngat_api::view::samples::{self, MARKERS, paths};
 use torngat_api::{Name, Object, Operation};
 use torngat_iam::{
-    AccountKeyCount, AccountRecord, BindingRecord, DenyRuleRecord, FolderTree, Format, Formula,
-    FormulaEnv, NamedTag, NamedValue, StoredAgreement, StoredAllowed, StoredRole, StoredTagKey,
-    StoredTagValue, StoredTrust, Tags, encode_tags, folder_tree_path,
+    AccountKeyCount, AccountRecord, BindingRecord, DenyRuleRecord, EligibilityRecord, FolderTree,
+    Format, Formula, FormulaEnv, NamedTag, NamedValue, StoredAgreement, StoredAllowed, StoredRole,
+    StoredTagKey, StoredTagValue, StoredTrust, Tags, encode_tags, folder_tree_path,
 };
 use torngat_seam::holds::{self, Hold};
 use torngat_store::{Key, Precondition, Prefix, Store};

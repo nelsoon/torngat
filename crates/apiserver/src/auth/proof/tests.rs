@@ -158,8 +158,9 @@ const KNOWN: &[&str] = &[
     "auth/proof.rs known_leader: to known_leader",
     "auth/proof.rs transact: transact",
     // Reads by a function of its own: the caller's key, the state for a decision, the list of keys,
-    // the level, the members, whether something is on a node, where an organization's people sign in, the
-    // folders above a project for its policy.
+    // the level, the members, whether something is on a node, where an organization's people sign in,
+    // whether a provider still vouches for a browser that asks for its next pass, and the folders above a
+    // project for its policy.
     "role_bindings.rs get_policy: to above",
     "auth.rs administrator: to ",
     "auth.rs belongs: to read",

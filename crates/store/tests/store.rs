@@ -2442,7 +2442,7 @@ fn wait_applied_is_called_only_where_allowed() {
 /// A change that adds a caller adds its file here by name.
 #[test]
 fn transact_is_called_only_where_allowed() {
-    const ALLOWED: [&str; 47] = [
+    const ALLOWED: [&str; 49] = [
         "crates/store/src/lib.rs",
         // A session that its browser binds to a key (#558), on the condition that it is as read.
         "crates/apiserver/src/auth/browser.rs",

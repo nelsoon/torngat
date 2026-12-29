@@ -66,6 +66,8 @@ impl Writers {
     async fn new() -> Self {
         let e = Env::new().await;
         testing::write_project(&e.store, "partner", "site").await;
+        // No identity provider is recorded before it opens.
+        testing::open_emergency_account(&e.store, "acme").await;
         let kept = ["iam", "tenancy", "holds"].map(|k| Prefix::new(k, [""; 0]).unwrap());
         Self {
             changes: e.store.watch_any(kept.to_vec()),
@@ -167,6 +169,16 @@ impl Writers {
         let rules = format!("{ACME}/denyRules");
         self.post(&format!("{rules}?deny_rule_id=r"), rule).await;
         self.delete(&format!("{rules}/r")).await;
+        let eligible = format!("{ACME}/eligibilities");
+        for on in [org(), web()] {
+            let person = |id: &str| json!({"kind": "user", "provider": "idp", "id": id});
+            let spec = json!({"role": "viewer", "principal": person("ann"), "max_seconds": 300,
+                "approvers": [person("bob")]});
+            let asked = json!({"node": node(&on), "spec": spec});
+            let made = self.post(&eligible, asked).await;
+            let made = made["metadata"]["uid"].as_str().unwrap();
+            self.delete(&format!("{eligible}/{made}")).await;
+        }
 
         let keys = &format!("{ACME}/tagKeys");
         self.post(keys, env_key()).await;
@@ -243,11 +255,14 @@ impl Writers {
         let all = &format!("{PLATFORM}/organizations");
         let new = format!("{all}?organization_id=fresh");
         self.post(&new, json!({"spec": {}})).await;
+        // Written by hand, so no call's.
+        testing::open_emergency_account(&self.e.store, "fresh").await;
+        while self.changes.try_next_group().is_some() {}
         let names = json!({
             "user": {"provider": "corp", "id": "ann"},
             "identity_provider": {"issuer": "https://corp.example", "audiences": ["torngat"]},
         });
-        self.post(&format!("{all}/fresh:setup"), names).await;
+        self.post(&format!("{all}/fresh:recover"), names).await;
         let names = json!({"user": {"provider": "corp", "id": "bob"}});
         self.post(&format!("{all}/fresh:recover"), names).await;
 
