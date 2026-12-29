@@ -409,23 +409,40 @@ fn administrators(bindings: &[Value]) -> Option<usize> {
     Some(counts?.into_iter().filter(|counts| *counts).count())
 }
 
-/// Says when an organization can lose its last administrator with one sign-in. Never a refusal, and
-/// nothing is said to who may not list its roles.
+/// Says when an organization can lose its last administrator with one sign-in, or has none, and who can help
+/// then. Never a refusal, and nothing is said to who may not list its roles.
 pub(crate) async fn warn_of_few(c: &Client, org: &Name) {
     let Ok(bindings) = list_all(c, &format!("/v1/orgs/{org}/roleBindings")).await else {
         return;
     };
-    match administrators(&bindings) {
-        Some(0) => warn("no administrator who signs in: only"),
-        Some(1) => warn("one administrator; if that sign-in is lost, only"),
-        _ => {}
+    let has = match administrators(&bindings) {
+        Some(0) => "no administrator who signs in: only",
+        Some(1) => ONE,
+        _ => return,
+    };
+    let path = format!("/v1/orgs/{org}/emergency");
+    let account = c.request("GET", &path, None).await;
+    let account = account.ok().and_then(|a| parse(&a).ok());
+    match account.is_some_and(|a| a["state"] == "open") {
+        true => warn(has, "its emergency account"),
+        false => warn(has, OPERATOR),
     }
 }
 
-fn warn(has: &str) {
-    eprintln!(
-        "warning: this organization has {has} its emergency account, or else the platform's operator, can restore access"
-    );
+/// [`warn_of_few`] after a setup, which can be one sent again: its user is the only administrator then,
+/// unless more are seen. An operator may not list them.
+pub(crate) async fn warn_after_setup(c: &Client, org: &Name) {
+    match list_all(c, &format!("/v1/orgs/{org}/roleBindings")).await {
+        Ok(bindings) if administrators(&bindings) != Some(1) => {}
+        _ => warn(ONE, OPERATOR),
+    }
+}
+
+const ONE: &str = "one administrator; if that sign-in is lost, only";
+const OPERATOR: &str = "the platform's operator";
+
+fn warn(has: &str, by: &str) {
+    eprintln!("warning: this organization has {has} {by} can restore access");
 }
 
 /// Says why nobody was found, when the role asked for can be one of the organization's own.

@@ -3132,6 +3132,47 @@ async fn changing_provider(
     (serve_app(app, Listener::Loopback, chain, key).await, sent)
 }
 
+/// Who can help when the last administrator cannot sign in: the emergency account while it opens, else the
+/// platform's operator, for who may not read of the account too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_warning_of_few_administrators_says_who_can_help() {
+    use axum::http::StatusCode;
+    let e = Env::new().await;
+    let (account, operator) = ("only its emergency account", "only the platform's operator");
+    let admin = json!({"spec": {"role": "admin", "principal": {"kind": "user"}},
+                       "status": {"applies": true}});
+    for (admins, state, said) in [
+        (0, Some("open"), account),
+        (1, Some("open"), account),
+        (0, Some("blocked"), operator),
+        (1, Some("none"), operator),
+        (1, None, operator),
+        (2, Some("open"), ""),
+    ] {
+        let items = vec![admin.clone(); admins];
+        let app = axum::Router::new().fallback(move |req: axum::extract::Request| {
+            let items = items.clone();
+            async move {
+                let of_account = req.uri().path() == "/v1/orgs/acme/emergency";
+                match (req.method().as_str(), of_account, state) {
+                    ("GET", true, None) => (StatusCode::FORBIDDEN, axum::Json(json!({}))),
+                    ("GET", true, state) => (StatusCode::OK, axum::Json(json!({"state": state}))),
+                    ("GET", false, _) => (StatusCode::OK, axum::Json(json!({"items": items}))),
+                    _ => (StatusCode::OK, axum::Json(json!({}))),
+                }
+            }
+        });
+        let (chain, key) = (e.api_tls.0.as_bytes(), e.api_tls.1.as_bytes());
+        let api = serve_app(app, Listener::Loopback, chain, key).await;
+        let revoke = ["access", "revoke", "x", "--org=acme"];
+        let o = e.exec(&revoke, "key", &api).await;
+        assert_eq!(o.code, 0, "{}", o.stderr);
+        assert!(o.stderr.contains(said), "{admins} {state:?}: {}", o.stderr);
+        assert_eq!(o.stderr.is_empty(), said.is_empty(), "{}", o.stderr);
+    }
+    e.store.shutdown().await.unwrap();
+}
+
 /// The condition is sent as it was typed: without it the role would count always, and the answer
 /// would look like a success.
 #[tokio::test(flavor = "multi_thread")]

@@ -131,10 +131,12 @@ them all that it gives your own.
   a role that you have for good, when you may give roles only for a time. What you hold under a condition of another kind, you give to nobody.
 - **You can only make a role of what you hold yourself on the organization**, and add to one only what you hold there. What
   you hold on a project alone does not count.
-- **The last `admin` of the organization cannot be taken away**: give `admin` to someone else first. With only one, `grant`
-  and `revoke` warn you: if that person can no longer sign in, only your organization's [emergency
-  account](#the-emergency-account), or else the platform's operator, can restore access. Have two,
-  and at least one of them a person, not a group: a group that nobody is in still counts as one.
+- **The last `admin` of the organization cannot be taken away while its [emergency account](#the-emergency-account) does not open**: give
+  `admin` to someone else first. While the account opens, the last one goes too, and the account can give `admin` again
+  ([before you do that](#without-an-admin-for-good)).
+- With one `admin` or none, `grant` and `revoke` warn you, and say who can help when nobody can sign in: the emergency account, or, without one
+  that opens, the platform's operator alone. Without that account have two, and at least one of them a person, not a group: a group that nobody is in
+  still counts as one.
 - **This does not protect the grants of a disabled identity provider**: they count for nothing, and the last `admin` among
   them goes without a refusal. Before you take them back, give `admin` to somebody of another provider.
 - **A role with `metadata.origin` `recovery` is of an earlier version**, in which the platform's operator had a command to name an
@@ -502,6 +504,22 @@ the passkey of a phone or a computer.
 - **When you have none left, or do not know which are yours**, ask the operator for a recovery. From then on no passkey of the account signs in, and their
   new code makes one new passkey its only one. Until it is used you cannot record another identity provider; those that you have go
   on working.
+
+### Without an `admin` for good
+
+While the account opens, everybody can have `admin` only [for a time](#approve-deny-or-end-it), and nobody for good. Before you take away
+the last `admin`:
+
+1. **Sign in with the account once**, and see that a second passkey is where it should be. The platform knows that a passkey was recorded, not that somebody
+   still has it.
+2. Make the eligibilities for `admin`, and see that one request is approved. Who approves needs no role.
+3. Take it away. If it was your own, the command warns you of nothing more: you may not see the role bindings then.
+
+- **Whoever has `admin` in another way can take away every `admin` that is for good, the last too**: for a time, as a person of another organization, or as a
+  service account. So can anybody with the permission `iam.roleBindings.delete`. The emergency account can undo it.
+- A [recovery](#the-emergency-account) that the operator begins closes the account until its code is used. With no `admin` left, nobody
+  administers the organization in between but who has `admin` for a time.
+- The last passkey cannot be taken away, with an `admin` or without.
 
 ## Keep access small
 
