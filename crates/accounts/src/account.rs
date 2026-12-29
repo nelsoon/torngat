@@ -217,6 +217,12 @@ impl CodeRecord {
         decode(value).filter(|r: &Self| r.organization == organization)
     }
 
+    /// The same at a place that is for the account `account` alone, as that of a [`crate::User`]: `None` for
+    /// the code of any other too.
+    pub fn decode_of(organization: Uuid, account: Uuid, value: &[u8]) -> Option<Self> {
+        Self::decode(organization, value).filter(|r| r.account == account)
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>, Refused> {
         encode(self)
     }
@@ -331,6 +337,12 @@ impl Account {
             && !twice
             && held.iter().all(|h| is_label(&h.label));
         (whole && account.organization == organization).then_some(account)
+    }
+
+    /// The same at a place that is for the account `uid` alone, as that of a [`crate::User`]: `None` for any
+    /// other account too.
+    pub fn decode_of(organization: Uuid, uid: Uuid, value: &[u8]) -> Option<Self> {
+        Self::decode(organization, value).filter(|a| a.uid == uid)
     }
 
     pub fn encode(&self) -> Result<Vec<u8>, Refused> {

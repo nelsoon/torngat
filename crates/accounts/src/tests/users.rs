@@ -5,8 +5,8 @@ use uuid::Uuid;
 
 use crate::testing::*;
 use crate::{
-    CodeKind, CodeRecord, EnrolmentCode, Found, MAX_DISPLAY_NAME, MAX_GROUPS, MAX_RECORD_LEN,
-    Refused, User, What,
+    Account, CodeKind, CodeRecord, EnrolmentCode, Found, MAX_DISPLAY_NAME, MAX_GROUPS,
+    MAX_RECORD_LEN, Refused, User, What,
 };
 
 const UID: Uuid = Uuid::from_u128(0x0c);
@@ -113,7 +113,7 @@ fn a_user_is_created_whole_or_not() {
 }
 
 /// Every session of the user is of an earlier generation once they are disabled or signed out, and stays
-/// so: nothing gives a number back.
+/// so: nothing gives a number back but after the highest.
 #[test]
 fn a_user_s_sessions_end_with_a_new_generation() {
     let user = marie();
@@ -194,6 +194,39 @@ fn a_user_s_code_is_for_the_user_s_uid() {
     let too_long = EnrolmentCode::MAX_TTL + time::Duration::SECOND;
     let refused = CodeRecord::for_account(ORG, UID, CodeKind::First, too_long, now());
     assert_eq!(refused.err(), Some(Refused::Unusable));
+}
+
+/// At a user's place an account and a code count as that user's alone: neither another user's nor the
+/// emergency account's, all of one organization, lets anybody in there.
+#[test]
+fn an_account_and_a_code_at_a_user_s_place_are_that_user_s_or_none() {
+    let key = passkey(&site(), &Device::es256());
+    let for_user = |uid| {
+        let kind = CodeKind::First;
+        CodeRecord::for_account(ORG, uid, kind, EnrolmentCode::DEFAULT_TTL, now()).unwrap()
+    };
+    let emergency = CodeRecord::first(ORG, EnrolmentCode::DEFAULT_TTL, now()).unwrap();
+    for (whose, (code, record), is_theirs) in [
+        ("their own", for_user(UID), true),
+        ("another user's", for_user(Uuid::from_u128(9)), false),
+        ("the emergency account's", emergency, false),
+    ] {
+        let enrolled = record.enrolled(&code, &Found::Nothing, key.clone(), "blue key", now());
+        let (account, code) = (
+            enrolled.unwrap().0.encode().unwrap(),
+            record.encode().unwrap(),
+        );
+        assert!(Account::decode(ORG, &account).is_some(), "{whose}");
+        assert!(CodeRecord::decode(ORG, &code).is_some(), "{whose}");
+        let read = Account::decode_of(ORG, UID, &account);
+        assert_eq!(read.is_some(), is_theirs, "{whose}");
+        let read = CodeRecord::decode_of(ORG, UID, &code);
+        assert_eq!(read.is_some(), is_theirs, "{whose}");
+        // Nor is it one of another organization.
+        let other = Uuid::from_u128(9);
+        assert!(Account::decode_of(other, UID, &account).is_none());
+        assert!(CodeRecord::decode_of(other, UID, &code).is_none());
+    }
 }
 
 #[test]
