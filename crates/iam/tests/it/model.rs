@@ -692,7 +692,8 @@ fn a_condition_without_a_clear_answer_never_allows() {
         assert_eq!(gives(&facts), gives(&always), "{told}");
         for (on, always) in facts.chain.iter().zip(&always.chain) {
             for b in &on.bindings {
-                let last = |on| is_last_administrator(&catalogue, on, &facts.providers, &b.id);
+                let last =
+                    |on| is_last_administrator(&catalogue, on, &facts.providers, |_| false, &b.id);
                 assert_eq!(last(on), last(always), "{told}");
             }
         }
@@ -749,7 +750,8 @@ fn tags_and_the_time_change_no_decision() {
                 let each = on.bindings.iter();
                 each.map(|b| {
                     let why = standing(&catalogue, on, &facts.providers, &facts.outside, b);
-                    let last = is_last_administrator(&catalogue, on, &facts.providers, &b.id);
+                    let last =
+                        is_last_administrator(&catalogue, on, &facts.providers, |_| false, &b.id);
                     (why, last)
                 })
             });

@@ -5,11 +5,19 @@
 //! has the uid.
 
 use torngat_api::Name;
+use uuid::Uuid;
 
 /// What stands for the provider in the name of an organization's local user, who has none
 /// (`user:orgs/acme/local/"<uid>"`). No provider of an organization gets this name, so that whoever one
-/// vouches for is never taken for a local user.
+/// vouches for is never taken for a local user. The provider's uid is then the organization's own.
 pub const LOCAL_PROVIDER: &str = "local";
+
+/// The uid that `id` is, as the identifier of a local user; `None`: it is no uid, or not in the form that
+/// their records are under.
+pub fn local_uid(id: &str) -> Option<Uuid> {
+    let uid = Uuid::try_parse(id).ok()?;
+    (uid.to_string() == id).then_some(uid)
+}
 
 fn of<'a>(org: &'a Name, kind: &'a str, last: &'a str) -> (&'static str, [&'a str; 5]) {
     ("iam", ["orgs", org.as_str(), "local", kind, last])

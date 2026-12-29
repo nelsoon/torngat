@@ -209,6 +209,44 @@ async fn the_largest_create_of_an_eligibility_fits_a_transaction() {
     s.end().await;
 }
 
+/// The local users that a write names (#557) are no condition of it: a guest who is one, on a project below
+/// four folders, makes a rule about as many as one can name, and gives a role to one of the organization's
+/// own and to one of another.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_largest_writes_that_name_local_users_are_made() {
+    use super::super::local::{gives, local, named, rule};
+    use torngat_api::deny::{MAX_DENY_EXCEPTIONS, MAX_DENY_PRINCIPALS};
+    let s = SignedIn::agreed().await;
+    let org = Name::new("partner").unwrap();
+    let partner = Scope::Organization { org };
+    let (user, partner_uid) = (s.local_user("ann").await, uid(&s.e.store, &partner).await);
+    let ann = local(Some("acme"), user.uid());
+    s.gives("/v1/orgs/partner/roleBindings", "admin", ann.clone())
+        .await;
+    let mut people = Vec::new();
+    for n in 0..MAX_DENY_PRINCIPALS + MAX_DENY_EXCEPTIONS {
+        let one = named(partner_uid, Uuid::now_v7(), &format!("u{n}"));
+        let key = format!("iam/orgs/partner/local/users/{}", one.uid());
+        s.e.put_raw(&key, one.encode().unwrap()).await;
+        people.push(local(None, one.uid()));
+    }
+    s.puts_below(&["core", "team", "apps"]).await;
+    let visit = s.visits(&s.session_of(&user).await).await;
+    let makes = async |uri: &str, body: Value| {
+        let (status, _, v) = s.send(request("POST", uri, &visit, body)).await;
+        assert_eq!(status, 200, "{uri}: {v}");
+    };
+    let (about, except) = people.split_at(MAX_DENY_PRINCIPALS);
+    let mut wide = rule("partner", about, except);
+    wide["node"] = json!(node(&site()));
+    makes("/v1/orgs/partner/denyRules?deny_rule_id=wide", wide).await;
+    for who in [people[0].clone(), ann] {
+        let site = "/v1/orgs/partner/projects/web/roleBindings";
+        makes(site, gives("viewer", who)).await;
+    }
+    s.end().await;
+}
+
 /// A guest whose session at home ends between the two reads of a decision is not let in by what the first
 /// of them found.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

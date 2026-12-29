@@ -436,7 +436,7 @@ fn a_guest_is_never_the_last_administrator() {
         let id = uid(id).to_string();
         // Were their provider one of the organization's own too.
         let providers: Vec<_> = w.providers.iter().map(|p| p.1).collect();
-        is_last_administrator(&catalogue, &facts.chain[0], &providers, &id)
+        is_last_administrator(&catalogue, &facts.chain[0], &providers, |_| false, &id)
     };
     w.grant(100, &acme, "admin", outsider(PARTNER, THEIRS, "ann"));
     w.grant(101, &acme, "admin", outsider(PARTNER, THEIRS, "group:ops"));

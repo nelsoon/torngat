@@ -20,7 +20,8 @@ use torngat_api::Name;
 use torngat_api::session::{SessionInfo, WEB_CLIENT};
 use torngat_api::view::Empty;
 use torngat_iam::{
-    Owner, PersonOwner, ServiceVisit, SessionDamage, StoredSession, session_path, visit_path,
+    Owner, PersonOwner, ServiceVisit, SessionDamage, StoredSession, local_uid, session_path,
+    visit_path,
 };
 use torngat_pki::{SessionId, SessionToken, VisitToken};
 use torngat_store::{Key, ReadSet, Versioned};
@@ -364,6 +365,8 @@ impl Sent {
                     provider: person.provider.clone(),
                     provider_uid: person.provider_uid,
                     provider_generation: stored.provider_generation(),
+                    local: local_uid(person.subject.as_str())
+                        .filter(|_| person.provider_uid == *uid),
                 };
                 (name.clone(), *uid, by)
             }

@@ -390,7 +390,13 @@ fn a_service_gives_what_its_account_may_and_is_never_the_last_administrator() {
     let facts = w.facts(&acme);
     let last = |id: u128| {
         let id = uid(id).to_string();
-        is_last_administrator(&catalogue, &facts.chain[0], &facts.providers, &id)
+        is_last_administrator(
+            &catalogue,
+            &facts.chain[0],
+            &facts.providers,
+            |_| false,
+            &id,
+        )
     };
     assert!(last(102) && !last(101));
 }

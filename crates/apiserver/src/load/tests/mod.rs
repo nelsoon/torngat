@@ -1111,6 +1111,24 @@ fn the_load_s_worst_case_fits_its_bound() {
     let tree = plan.tree.as_ref().unwrap().as_str().len() + torngat_iam::MAX_FOLDER_TREE_LEN;
     let worst = worst + session + tree;
     assert!(worst <= MAX_SET_BYTES, "{worst}");
+    // A local user's own record (#557) is one key more, and fits beside all that.
+    let mut local = As::of(id, &Uuid::from_u128(5).to_string()).0;
+    local.provider_uid = id;
+    let uid = local.local_uid().unwrap();
+    let by_local = Plan::new(&Who::User(local.clone()), &on, Some(&signed_in), asked).unwrap();
+    let keys = by_local.set().unwrap().keys().to_vec();
+    let user_key = local_users::user_key(&Name::new(&long).unwrap(), uid).unwrap();
+    assert!(keys.contains(&user_key));
+    let of_anybody = by_session.set().unwrap().keys().len();
+    assert_eq!((of_anybody, keys.len()), (9, 10));
+    let of_local = user_key.as_str().len() + torngat_accounts::MAX_RECORD_LEN;
+    assert!(worst + of_local <= MAX_SET_BYTES, "{worst} and {of_local}");
+    // The emergency account reads none, whatever its identifier.
+    let mut emergency = local.clone();
+    emergency.emergency = true;
+    let by_emergency = Plan::new(&Who::User(emergency), &on, Some(&signed_in), asked).unwrap();
+    let keys = by_emergency.set().unwrap().keys().to_vec();
+    assert!(!keys.iter().any(|key| key.as_str().contains("/users/")));
     // A service account has the same read for it, with its key's record in the session's place.
     let named = || Name::new(&long).unwrap();
     let account = Who::Account(torngat_iam::Account {
@@ -1165,6 +1183,7 @@ fn the_load_s_worst_case_fits_its_bound() {
             provider: named(),
             provider_uid,
             provider_generation: 1,
+            local: None,
         },
     });
     let checked = CheckedBy {
@@ -1181,6 +1200,35 @@ fn the_load_s_worst_case_fits_its_bound() {
         of_home <= providers,
         "less than the providers not read: {of_home}"
     );
+    // One who is a local user there: their record is read in the provider's place, and is shorter.
+    let of_local = Arc::new(Visitor {
+        home: home.home.clone(),
+        home_uid: home.home_uid,
+        at: named(),
+        at_uid: id,
+        revision: 1,
+        by: By::Person {
+            session: torngat_pki::Holder::person(home.home_uid, "u")
+                .session(&half)
+                .unwrap(),
+            provider: Name::new(torngat_iam::LOCAL_PROVIDER).unwrap(),
+            provider_uid: home.home_uid,
+            provider_generation: 1,
+            local: Some(uid),
+        },
+    });
+    local.owner = Owner::Organization(home.home_uid);
+    local.provider_uid = home.home_uid;
+    let checked = CheckedBy {
+        record: Some(&signed_in),
+        visitor: Some(&of_local),
+    };
+    let by_local = Plan::new(&Who::User(local), &on, checked, asked).unwrap();
+    let its = by_local.set().unwrap();
+    let user_key = local_users::user_key(&home.home, uid).unwrap();
+    assert_eq!((its.keys().len(), set.keys().len()), (15, 15));
+    assert!(its.keys().contains(&user_key));
+    assert!(user_key.as_str().len() + torngat_accounts::MAX_RECORD_LEN <= provider);
     // A service of another organization: of its own one the state and the freeze, its key and that it may
     // act there; what the two say of each other; and the account that it acts as.
     let account = torngat_iam::Account {

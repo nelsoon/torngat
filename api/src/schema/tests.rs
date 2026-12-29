@@ -701,6 +701,8 @@ const OPEN: [(&str, &[&str]); 15] = [
             "misplaced_account",
             "account_gone",
             "provider_gone",
+            "user_gone",
+            "user_disabled",
             "outside_not_allowed",
         ],
     ),

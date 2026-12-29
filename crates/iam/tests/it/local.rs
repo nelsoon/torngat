@@ -1,0 +1,161 @@
+//! An organization's local users (#557): who is one, and what a role gives them. The provider's uid is the
+//! organization's own.
+
+use time::{Duration, OffsetDateTime};
+use torngat_api::iam::Principal as Grantee;
+use torngat_api::identity::Groups;
+use torngat_iam::{
+    Catalogue, LOCAL_PROVIDER, Owner, Permission, Person, PersonOwner, Provider, SessionDamage,
+    SignIn, StoredSession, Subject, User, Who, is_last_administrator, local_uid,
+};
+use uuid::Uuid;
+
+use crate::world::{World, active, name, of_org, org, principal, project, uid};
+
+const READ: Permission = Permission::ComputeInstancesGet;
+const ACME: u128 = 1;
+const CORP: u128 = 10;
+const ANN: u128 = 100;
+const BOB: u128 = 101;
+
+fn provider(id: u128) -> Provider {
+    Provider {
+        uid: uid(id),
+        disabled: false,
+    }
+}
+
+fn local(id: u128) -> User {
+    User {
+        owner: Owner::Organization(uid(ACME)),
+        provider_uid: uid(ACME),
+        id: uid(id).to_string(),
+        groups: Groups::Stated(Vec::new()),
+        emergency: false,
+    }
+}
+
+fn granted(id: u128) -> Grantee {
+    principal(ACME, &uid(id).to_string())
+}
+
+/// `acme` with the project `web`, a provider and what stands for the one of its local users.
+fn world() -> World {
+    let acme = org("acme");
+    World {
+        nodes: vec![
+            (acme.clone(), None, active(ACME)),
+            (project("acme", "web"), None, active(4)),
+        ],
+        providers: vec![(acme.clone(), provider(CORP)), (acme, provider(ACME))],
+        ..World::default()
+    }
+}
+
+/// A local user is whoever has the organization's uid in the provider's place and, as identifier, a uid in
+/// the form that their record is under. Nobody else is: not somebody of a provider, nobody of the
+/// platform's, and not the emergency account.
+#[test]
+fn who_is_a_local_user() {
+    assert_eq!(local(ANN).local_uid(), Some(uid(ANN)));
+    let changes: [fn(&mut User); 6] = [
+        |u| u.provider_uid = uid(CORP),
+        |u| u.owner = Owner::Organization(uid(2)),
+        |u| u.owner = Owner::Platform,
+        |u| u.emergency = true,
+        |u| u.id = "ann".into(),
+        |u| u.id = Uuid::from_u128(0xabc).to_string().to_uppercase(),
+    ];
+    for (n, change) in changes.into_iter().enumerate() {
+        let mut who = local(ANN);
+        change(&mut who);
+        assert_eq!(who.local_uid(), None, "{n}");
+    }
+    let simple = uid(1).simple().to_string();
+    for other in ["", "{00000000-0000-0000-0000-000000000001}", &simple] {
+        assert_eq!(local_uid(other), None, "{other}");
+    }
+}
+
+/// A role gives a local user what it gives anybody of the organization, and nothing to somebody of a
+/// provider with the same identifier.
+#[test]
+fn a_role_gives_a_local_user_what_it_says() {
+    let (mut w, web) = (world(), project("acme", "web"));
+    w.grant(1000, &web, "viewer", granted(ANN));
+    let allows = |who: User| w.allows(&Who::User(who), READ, &web);
+    assert!(allows(local(ANN)));
+    assert!(!allows(local(BOB)));
+    let mut of_corp = local(ANN);
+    of_corp.provider_uid = uid(CORP);
+    assert!(!allows(of_corp));
+}
+
+/// The last administrator can be a local user, who counts while they are there and not disabled. A group of
+/// local users never does.
+#[test]
+fn a_local_user_who_does_not_sign_in_is_no_administrator() {
+    let catalogue = Catalogue::predefined();
+    let (acme, ann) = (org("acme"), uid(ANN).to_string());
+    let last = |w: &World, signs_in: &[u128], id: u128| {
+        let facts = w.facts(&acme);
+        let there = |who: &str| signs_in.iter().any(|n| uid(*n).to_string() == who);
+        let id = uid(id).to_string();
+        is_last_administrator(&catalogue, &facts.chain[0], &facts.providers, there, &id)
+    };
+    let mut w = world();
+    w.grant(1000, &acme, "admin", granted(ANN));
+    w.grant(
+        1001,
+        &acme,
+        "admin",
+        principal(ACME, &format!("group:{ann}")),
+    );
+    assert!(last(&w, &[ANN], 1000));
+    assert!(!last(&w, &[ANN], 1001) && !last(&w, &[], 1000));
+    w.grant(1002, &acme, "admin", granted(BOB));
+    assert!(!last(&w, &[ANN, BOB], 1000) && !last(&w, &[ANN, BOB], 1002));
+    assert!(last(&w, &[ANN], 1000) && last(&w, &[BOB], 1002));
+    // Somebody of a provider counts whoever signs in here.
+    let mut w = world();
+    w.grant(1003, &acme, "admin", principal(CORP, &ann));
+    assert!(last(&w, &[], 1003));
+}
+
+/// A session is a local user's by all of the provider's name, its uid and their own, or by none: with a part
+/// of it, it is nobody's. The platform's own organization has no local user.
+#[test]
+fn a_session_is_wholly_a_local_user_s_or_not_at_all() {
+    let now = OffsetDateTime::UNIX_EPOCH + Duration::days(20_000);
+    let of = |owner: PersonOwner, provider: &str, provider_uid: u128, subject: &str| {
+        let person = Person {
+            owner,
+            provider: name(provider),
+            provider_uid: uid(provider_uid),
+            subject: Subject::new(subject).unwrap(),
+            groups: Groups::Stated(Vec::new()),
+            groups_are_names: false,
+            until: now + Duration::hours(1),
+            emergency: false,
+        };
+        let from = SignIn {
+            person: &person,
+            token_iat: now,
+            provider_generation: 1,
+            lasts: None,
+            renewable: false,
+        };
+        let (token, stored) = StoredSession::make(&from, name("cli"), now).unwrap();
+        let value = stored.encode().unwrap().unwrap();
+        let owner = Owner::Organization(uid(ACME));
+        StoredSession::decode(owner, token.id(), &value).map(|_| ())
+    };
+    let acme = || of_org("acme", ACME);
+    let (ann, bad) = (uid(ANN).to_string(), Err(SessionDamage::BadIdentity));
+    assert_eq!(of(acme(), LOCAL_PROVIDER, ACME, &ann), Ok(()));
+    assert_eq!(of(acme(), "corp", CORP, "ann"), Ok(()));
+    assert_eq!(of(acme(), LOCAL_PROVIDER, CORP, &ann), bad);
+    assert_eq!(of(acme(), "corp", ACME, &ann), bad);
+    assert_eq!(of(acme(), LOCAL_PROVIDER, ACME, "ann"), bad);
+    assert_eq!(of(of_org("system", ACME), LOCAL_PROVIDER, ACME, &ann), bad);
+}

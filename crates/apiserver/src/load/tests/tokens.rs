@@ -14,6 +14,7 @@ mod console;
 mod emergency;
 mod exchange;
 mod judged;
+mod local;
 mod providers;
 mod renewal;
 mod requests;

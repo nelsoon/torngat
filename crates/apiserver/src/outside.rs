@@ -41,6 +41,7 @@ use crate::handlers::{
     store_key,
 };
 use crate::identity_providers::{no_such_provider, uid_to_name, whole_record};
+use crate::local_users::{self, is_local};
 use crate::merge::Flat;
 use crate::pages::MAX_PAGE;
 use crate::revision::{check_etag, etag};
@@ -140,7 +141,11 @@ impl Agreed {
     }
 
     /// The uid of its provider `name`, for something new to name it, as of one of the organization's own.
+    /// Of one of its local users: whether they are there is not looked at ([`crate::local_users`]).
     pub(crate) fn provider(&self, name: &Name) -> Result<Uuid, ApiError> {
+        if is_local(name) {
+            return Ok(self.uid);
+        }
         let what = format!("{name} of orgs/{}", self.name);
         let found = self.providers.get(name);
         let found = found.ok_or_else(|| no_such_provider(&what))?;
@@ -158,7 +163,7 @@ impl Agreed {
         Outside {
             name: self.name.clone(),
             uid: self.uid,
-            providers: providers.collect(),
+            providers: providers.chain([local_users::provider(self.uid)]).collect(),
             frozen: Frozen::No,
         }
     }

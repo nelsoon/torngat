@@ -58,6 +58,7 @@ mod handlers;
 mod identity_providers;
 mod images;
 pub mod load;
+mod local_users;
 mod merge;
 mod networks;
 mod outside;

@@ -43,6 +43,7 @@ use torngat_api::tenancy::{MAX_FOLDER_DEPTH, SYSTEM_ORGANIZATION, State, StateKe
 use uuid::Uuid;
 
 use crate::custom::{IMPLIES, Implies, imply};
+use crate::local::local_uid;
 use crate::{
     Account, Answer, BindingRecord, Catalogue, DenyRule, Formula, FormulaOf, Gives,
     MAX_FORMULAS_ASKED, Permission, PersonOwner, Principal, Reach, Scope, StoredBinding,
@@ -74,6 +75,15 @@ pub struct User {
     /// has, by [`By::Emergency`], and no role binding, deny rule or provider makes a difference. A place
     /// that forgets to ask sees a user of a provider that is not there, who has nothing.
     pub emergency: bool,
+}
+
+impl User {
+    /// The uid of the local user that they are ([`crate::LOCAL_PROVIDER`]): what stands for their provider
+    /// has the uid of their own organization, which no provider has. `None`: a provider vouched for them.
+    pub fn local_uid(&self) -> Option<Uuid> {
+        let is_local = !self.emergency && self.owner == Owner::Organization(self.provider_uid);
+        local_uid(&self.id).filter(|_| is_local)
+    }
 }
 
 /// Who an identity provider belongs to.
@@ -682,20 +692,29 @@ pub fn damaged<'a>(
 /// predefined `admin` role on the organization `on`: without it, nobody could administer the
 /// organization. A service account never counts: its keys end on a date. Nor does one with a
 /// condition: it can stop being true, and nobody could answer it. Nor does a guest: another
-/// organization can end what lets them in.
+/// organization can end what lets them in. A local user ([`crate::LOCAL_PROVIDER`]) counts while
+/// `signs_in` says of their uid that they are there and not disabled, whether they ever enrolled or
+/// not. A group of them does not: nobody is in one yet (#557).
 pub fn is_last_administrator(
     catalogue: &Catalogue,
     on: &NodeFacts,
     providers: &[Provider],
+    signs_in: impl Fn(&str) -> bool,
     id: &str,
 ) -> bool {
+    let is_local = |who: &Identity| who.provider_uid.is_some() && who.provider_uid == on.uid();
+    let counts = |to: &Grantee| match to {
+        Grantee::User(who) => !is_local(who) || signs_in(&who.id),
+        Grantee::Group(who) => !is_local(who),
+        Grantee::ServiceAccount(_) => false,
+    };
     // With no other organization to come from, a guest's role gives nothing.
     let administers = |stored: &&StoredBinding| {
         stored.binding.as_ref().is_some_and(|b| {
             b.role.as_str() == "admin"
                 && b.role_owner.is_none()
                 && b.condition.is_none()
-                && matches!(b.principal, Grantee::User(_) | Grantee::Group(_))
+                && counts(&b.principal)
         }) && standing(catalogue, on, providers, &[], stored).is_none()
     };
     let mut administrators = on.bindings.iter().filter(administers).map(|b| &b.id);

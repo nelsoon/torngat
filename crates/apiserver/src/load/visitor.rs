@@ -8,6 +8,7 @@ use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use torngat_api::identity::IdentityProvider;
 use torngat_api::tenancy::State as Life;
 use torngat_api::{Name, Scope};
 use torngat_iam::{
@@ -25,6 +26,7 @@ use crate::auth::{due, is_from};
 use crate::freezes;
 use crate::handlers::{now, store_key};
 use crate::identity_providers::whole_record;
+use crate::local_users::{self, Found};
 use crate::outside::{agreed_since, both};
 use crate::service_accounts::fingerprint_key;
 use crate::tenancy::delete::freeze_key;
@@ -66,7 +68,10 @@ pub(crate) enum By {
         session: SessionId,
         provider: Name,
         provider_uid: Uuid,
+        /// The provider's, or the local user's.
         provider_generation: u64,
+        /// The uid of the local user of their organization that they are.
+        local: Option<Uuid>,
     },
     /// A service account, by its key.
     Service {
@@ -174,19 +179,23 @@ impl Keys {
 }
 
 impl By {
-    /// Of a person of `home` their session there and their provider's record; of a service its key's
-    /// record, what `home` says of it, and the account that it acts as.
+    /// Of a person of `home` their session there and their provider's record, or a local user's own; of
+    /// a service its key's record, what `home` says of it, and the account that it acts as.
     fn keys(&self, home: &Name) -> Result<Vec<Key>, ApiError> {
         match self {
             Self::Person {
-                session, provider, ..
+                session,
+                provider,
+                local,
+                ..
             } => {
                 let (keyspace, session) = session_path(home, session);
                 let (org, name) = (home.as_str(), provider.as_str());
-                Ok(vec![
-                    store_key(keyspace, &session)?,
-                    store_key("iam", &["orgs", org, "providers", name])?,
-                ])
+                let vouches = match local {
+                    Some(user) => local_users::user_key(home, *user)?,
+                    None => store_key("iam", &["orgs", org, "providers", name])?,
+                };
+                Ok(vec![store_key(keyspace, &session)?, vouches])
             }
             Self::Service { visit, .. } => {
                 let [allowed, account] = says_so_at(visit)?;
@@ -259,7 +268,8 @@ impl Visitor {
     }
 
     /// The provider that vouches for a person whose session at home, stored in `session`, goes on. `None`:
-    /// that is over, or the provider has other settings than the visit was made under, or is gone.
+    /// that is over, or the provider has other settings than the visit was made under, or is gone. Of a
+    /// local user `provider` is their own record, and one that cannot be read lets them in no more.
     fn provider(
         &self,
         session: Option<&Versioned>,
@@ -270,6 +280,7 @@ impl Visitor {
             provider: name,
             provider_uid,
             provider_generation,
+            local,
         } = &self.by
         else {
             return Ok(None);
@@ -277,17 +288,23 @@ impl Visitor {
         let Some(provider) = provider else {
             return Ok(None);
         };
-        let provider = whole_record(&self.scope(), name.as_str(), &provider.value);
-        let provider = provider.ok_or(Unreadable)?;
+        let (vouches, generation) = match local {
+            Some(user) => {
+                let user = Found::decode(self.home_uid, *user, Some(provider));
+                (local_users::provider(self.home_uid), user.generation())
+            }
+            None => {
+                let provider = whole_record(&self.scope(), name.as_str(), &provider.value);
+                let IdentityProvider { metadata, spec, .. } = provider.ok_or(Unreadable)?;
+                let (uid, disabled) = (metadata.uid, spec.disabled);
+                (Provider { uid, disabled }, Some(metadata.generation))
+            }
+        };
         // The key's holder is the visit's own, so it is the same person's.
         let owner = Owner::Organization(self.home_uid);
         let session = session.and_then(|v| StoredSession::decode(owner, id, &v.value).ok());
         let is_signed_in = session.is_some_and(|s| !s.ended(now()));
-        let uid = provider.metadata.uid;
-        let is_as_it_was =
-            (uid, provider.metadata.generation) == (*provider_uid, *provider_generation);
-        let disabled = provider.spec.disabled;
-        let vouches = is_signed_in && is_as_it_was;
-        Ok(vouches.then(|| vec![Provider { uid, disabled }]))
+        let is_as_it_was = (vouches.uid, generation) == (*provider_uid, Some(*provider_generation));
+        Ok((is_signed_in && is_as_it_was).then(|| vec![vouches]))
     }
 }
