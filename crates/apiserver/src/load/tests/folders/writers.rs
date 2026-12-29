@@ -54,9 +54,10 @@ fn moves_with(key: &str) -> Vec<Key> {
 
 struct Writers {
     e: Env,
-    /// The customers' API, and the session of `ann` there.
+    /// The customers' API, and the sessions of `ann` and `bob` there.
     app: axum::Router,
     ann: String,
+    bob: String,
     changes: Watch,
     /// The state keys of the organizations and projects that are gone.
     gone: BTreeSet<Key>,
@@ -68,7 +69,7 @@ struct Writers {
 
 impl Writers {
     async fn new() -> Self {
-        let (e, app, [ann]) = signed_in(["ann"]).await;
+        let (e, app, [ann, bob]) = signed_in(["ann", "bob"]).await;
         testing::write_project(&e.store, "partner", "site").await;
         // No identity provider is recorded before it opens.
         testing::open_emergency_account(&e.store, "acme").await;
@@ -80,6 +81,7 @@ impl Writers {
             written: BTreeSet::new(),
             app,
             ann,
+            bob,
             e,
         }
     }
@@ -91,9 +93,9 @@ impl Writers {
         v
     }
 
-    /// [`Writers::done`], sent by `ann`, who signed in.
-    async fn by_ann(&mut self, method: &str, uri: &str, body: Value) -> Value {
-        let v = done_by((&self.app, &self.ann), method, uri, body).await;
+    /// [`Writers::done`], sent by whom the session `who` is of.
+    async fn by(&mut self, who: &str, method: &str, uri: &str, body: Value) -> Value {
+        let v = done_by((&self.app, who), method, uri, body).await;
         self.look(method, uri);
         v
     }
@@ -195,13 +197,18 @@ impl Writers {
             let asked = json!({"node": node(&on), "spec": spec});
             let made = self.post(&eligible, asked).await;
             let made = made["metadata"]["uid"].as_str().unwrap();
-            // Only a person whom it names asks for its role.
+            // Only a person whom it names asks for its role, and approves or denies it.
             let requests = &format!("{ACME}/accessRequests");
-            let asked = json!({"eligibility": made, "reason": "the disk is full"});
-            let asked = self.by_ann("POST", requests, asked).await;
-            let asked = asked["uid"].as_str().unwrap();
-            self.post(&format!("{requests}/{asked}:cancel"), json!({}))
-                .await;
+            let (ann, bob) = (self.ann.clone(), self.bob.clone());
+            let wants = json!({"eligibility": made, "reason": "the disk is full"});
+            for ends in [&["cancel"], &["deny"], &["approve", "revoke"][..]] {
+                let asked = self.by(&ann, "POST", requests, wants.clone()).await;
+                let one = format!("{requests}/{}", asked["uid"].as_str().unwrap());
+                for how in ends {
+                    self.by(&bob, "POST", &format!("{one}:{how}"), json!({}))
+                        .await;
+                }
+            }
             self.delete(&format!("{eligible}/{made}")).await;
         }
 

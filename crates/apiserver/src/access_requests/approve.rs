@@ -4,10 +4,10 @@
 
 use axum::extract::{Extension, Path, State};
 use time::{Duration, OffsetDateTime};
-use torngat_api::Name;
 use torngat_api::access::{Actor, ApproveAccessRequest, ApprovedAccess};
 use torngat_api::iam::{Node, Origin, Principal as Grantee};
 use torngat_api::view::AccessRequestView;
+use torngat_api::{Name, Scope};
 use torngat_iam::{
     AccessRequestRecord, BindingRecord, Condition as Bound, Format, Formula, Principal,
     StoredBinding, actor,
@@ -81,7 +81,7 @@ async fn approve_in(
         let at = still_there(st, on).await?;
         let org_uid = resolved(&on.of, Some(at.0))?;
         // The gate refused one that it saw. One made since moves the state key that the write is on.
-        refuse_frozen(st, &on.of).await?;
+        refuse_frozen(st, &Scope::Organization { org: org.clone() }).await?;
         let old = st.seam.get(&key).await?;
         let record = old.as_ref().and_then(|v| decoded(org, id, &v.value));
         let eligibility = is_to_answer(st, authorized, org, record.as_ref()).await?;

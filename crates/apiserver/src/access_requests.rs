@@ -379,7 +379,7 @@ async fn place(
         revision: at,
     };
     let read = NodeRead {
-        of: project,
+        of: (&project).into(),
         stamp,
         state,
     };
@@ -632,7 +632,7 @@ async fn end_in(
             let mut said = "removed: it cannot be read".to_owned();
             // It cannot say whether it was approved: the role binding does, which would go on without it.
             let given = match id.parse() {
-                Ok(id) => of_request(st, &on.of, id).await?,
+                Ok(id) => of_request(st, &Scope::Organization { org: org.clone() }, id).await?,
                 Err(_) => None,
             };
             if let Some((id, given)) = given.and_then(|b| Some((b.id, b.binding?))) {
@@ -731,7 +731,7 @@ async fn is_to_answer(
 /// its project is, which took it with it.
 async fn without_binding(
     st: &AppState,
-    org: &Scope,
+    org: &Node,
     (node, node_uid): (&Node, Uuid),
     binding: &str,
 ) -> Result<(Vec<Condition>, Vec<Operation>), ApiError> {
@@ -746,7 +746,8 @@ async fn without_binding(
         was.push(as_read(state_key(of)?, at));
         changes.push(state_as(of, state.uid, state.state)?);
     }
-    let key = binding_key(project.as_ref().unwrap_or(org), binding)?;
+    let of = project.map_or_else(|| org.clone(), |p| Node::from(&p));
+    let key = binding_key(&of, binding)?;
     if let Some(there) = st.seam.get(&key).await? {
         was.push(as_read(key.clone(), there.revision));
         changes.push(Operation::Delete { key });

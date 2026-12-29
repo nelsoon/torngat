@@ -64,7 +64,7 @@ impl From<RoleBindingError> for ApiError {
 
 /// Written out for the scan of what the serving program touches
 /// (`crates/torngatd/tests/store_sides.rs`).
-pub(crate) fn binding_key(of: &Scope, id: &str) -> Result<Key, ApiError> {
+pub(crate) fn binding_key(of: &Node, id: &str) -> Result<Key, ApiError> {
     match of {
         Node::Platform {} => Err(ApiError::Internal("no route is for the platform's".into())),
         Node::Organization { org } => store_key("iam", &["orgs", org.as_str(), "bindings", id]),
@@ -730,7 +730,7 @@ async fn resting(
     st: &AppState,
     root: &Scope,
     rests: impl Fn(&BindingRecord) -> bool,
-) -> Result<Vec<(Scope, StoredBinding)>, ApiError> {
+) -> Result<Vec<(Node, StoredBinding)>, ApiError> {
     let mut places = vec![given_on(root, "bindings")?];
     if let Scope::Organization { org } = root {
         let below = Prefix::new("iam", ["orgs", org.as_str(), "projects"]);
