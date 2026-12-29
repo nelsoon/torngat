@@ -2143,7 +2143,7 @@ fn what_an_approval_gave_does_not_come_back() {
                     .collect();
                 case.permission = make;
                 let keeps = holds_all && case.expected();
-                let mut agrees = ask(Reach::Others) == plain && moves == Ok(lasting.clone());
+                let mut agrees = ask(Reach::Others) == plain && moves == Ok(lasting);
                 for reach in [Reach::PerhapsGiver, Reach::Giver, Reach::StoredRole] {
                     agrees &= match (&plain, ask(reach)) {
                         (Ok(Give::Yes), Ok(Give::Yes)) => keeps,
