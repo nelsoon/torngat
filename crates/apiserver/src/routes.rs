@@ -1383,14 +1383,14 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
         "/v1/platform/settings/quotas",
         Security,
         platform(PlatformQuotaSettingsGet),
-        quotas::get_defaults,
+        quotas::get_settings,
     )
     .add(
         Put,
         "/v1/platform/settings/quotas",
         Security,
         platform(PlatformQuotaSettingsUpdate),
-        quotas::put_defaults,
+        quotas::put_settings,
     )
     .add(
         Get,

@@ -800,6 +800,21 @@ const KEYLESS: &[(&str, &str, &str)] = &[
         "the request record's key, from `create_organization`",
     ),
     (
+        "crates/apiserver/src/platform/quotas.rs",
+        "defaults",
+        "`platform/settings/quotas` (`torngat_seam::quotas::defaults_key`)",
+    ),
+    (
+        "crates/apiserver/src/platform/quotas.rs",
+        "get_quota",
+        "the organization's limits, `quotas/orgs/<org>` (`torngat_seam::quotas::org_key`)",
+    ),
+    (
+        "crates/apiserver/src/platform/quotas.rs",
+        "made",
+        "one of the same two, from `change` and `put_settings`",
+    ),
+    (
         "crates/apiserver/src/tenancy/delete.rs",
         "record_at",
         "the record's key of the organization or project deleted, of its `Kind` (`record_of`)",
@@ -4372,6 +4387,12 @@ const RESERVED_WORDS: &[(&str, &str, usize, &str)] = &[
         "the option `--platform`, by its name",
     ),
     (
+        "crates/cli/src/quota.rs",
+        "default",
+        1,
+        "a limit of a quota that is the default",
+    ),
+    (
         "crates/controller/src/keys.rs",
         "platform",
         2,
@@ -4403,6 +4424,7 @@ const RESERVED_WORDS: &[(&str, &str, usize, &str)] = &[
         "the paths of the sessions of the platform's own people, and of their count",
     ),
     ("crates/pki/src/lib.rs", "platform", 3, "a keyspace"),
+    ("crates/seam/src/ledger.rs", "platform", 1, "a keyspace"),
     ("crates/seam/src/record.rs", "platform", 1, "its scope"),
     (
         "crates/pki/src/lib.rs",
@@ -4469,6 +4491,11 @@ const READS_THE_SYSTEM_ORGANIZATION_S_NAME: &[(&str, &str)] = &[
     ("crates/apiserver/src/auth/emergency.rs", "let_in"),
     ("crates/apiserver/src/identity_providers.rs", "new_provider"),
     ("crates/apiserver/src/platform/emergency_codes.rs", "make"),
+    // It has no limit, and is given none (docs/SECURITY-NOTES.md, quotas).
+    (
+        "crates/apiserver/src/platform/quotas.rs",
+        "is_the_platform_s",
+    ),
     ("crates/apiserver/src/routes.rs", "of_organization"),
     ("crates/apiserver/src/tenancy/delete.rs", "delete"),
     (
@@ -4631,6 +4658,7 @@ fn only_these_places_read_the_platform_organization_s_name() {
             ("api/src/tenancy.rs", 2),
             ("crates/apiserver/src/identity_providers.rs", 1),
             ("crates/apiserver/src/platform/emergency_codes.rs", 1),
+            ("crates/apiserver/src/platform/quotas.rs", 1),
             ("crates/apiserver/src/tenancy.rs", 1),
             ("crates/apiserver/src/tenancy/delete.rs", 1),
             ("crates/apiserver/src/tenancy/platform.rs", 1),

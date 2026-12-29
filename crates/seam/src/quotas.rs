@@ -130,16 +130,16 @@ mod tests {
         };
         let rest = concat!(
             r#""limits":{"vcpus":200,"storage_gib":"unlimited"},"#,
-            r#""by":"admin-key:ab12","time":"2026-01-01T00:00:00Z"}"#
+            r#""by":"admin-key:ab12","time":"2026-01-01T00:00:00Z""#
         );
         for (key, other, of, text) in [
             (
                 &org,
                 &defaults,
                 Some(UID.parse().unwrap()),
-                format!(r#"{{"v":1,"of":"{UID}",{rest}"#),
+                format!(r#"{{"v":1,"of":"{UID}",{rest}}}"#),
             ),
-            (&defaults, &org, None, format!(r#"{{"v":1,{rest}"#)),
+            (&defaults, &org, None, format!(r#"{{"v":1,{rest}}}"#)),
         ] {
             let record = record(of);
             assert_eq!(serde_json::to_string(&record).unwrap(), text);

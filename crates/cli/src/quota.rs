@@ -96,16 +96,16 @@ impl Limits {
     /// `limits` with the given ones in their places.
     fn over(&self, mut limits: Value) -> Value {
         let given = [
-            ("instances", &self.instances),
-            ("vcpus", &self.vcpus),
-            ("memory_mib", &self.memory_mib),
-            ("volumes", &self.volumes),
-            ("storage_gib", &self.storage_gib),
-            ("images", &self.images),
-            ("networks", &self.networks),
-            ("projects", &self.projects),
+            &self.instances,
+            &self.vcpus,
+            &self.memory_mib,
+            &self.volumes,
+            &self.storage_gib,
+            &self.images,
+            &self.networks,
+            &self.projects,
         ];
-        for (name, limit) in given {
+        for (name, limit) in output::QUOTA_NAMES.into_iter().zip(given) {
             if let Some(limit) = limit {
                 limits[name] = limit.clone();
             }

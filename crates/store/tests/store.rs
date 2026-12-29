@@ -2447,8 +2447,10 @@ fn wait_applied_is_called_only_where_allowed() {
 /// A change that adds a caller adds its file here by name.
 #[test]
 fn transact_is_called_only_where_allowed() {
-    const ALLOWED: [&str; 48] = [
+    const ALLOWED: [&str; 49] = [
         "crates/store/src/lib.rs",
+        // The limits of a quota (#145), on the condition that they, and the organization, are as read.
+        "crates/apiserver/src/platform/quotas.rs",
         // Which writes are checked against a quota (#145).
         "crates/seam/src/tests/quotas.rs",
         // A start or a stop with its operation (#145), on the condition that the instance is as read.
@@ -2598,6 +2600,8 @@ fn a_transaction_entry_is_made_only_where_allowed() {
             || f == "crates/seam/src/lib.rs"
             || f == "crates/seam/src/tests/quotas.rs"
             || f == "crates/seam/src/ledger/tests/limits.rs"
+            // The limits of a quota, as the operator sets them (#145, likewise).
+            || f == "crates/apiserver/src/platform/quotas.rs"
             || f == "crates/seam/src/server/tests.rs"
             || f == "crates/controller/src/scheduler/view/tests/mod.rs"
             || f == "crates/controller/src/interfaces.rs"

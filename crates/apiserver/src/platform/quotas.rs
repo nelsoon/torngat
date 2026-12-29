@@ -390,12 +390,12 @@ fn default_quota(defaults: Record) -> DefaultQuota {
 }
 
 /// The limits of an organization that has none of its own.
-pub async fn get_defaults(State(st): State<AppState>) -> Result<Json<DefaultQuota>, ApiError> {
+pub async fn get_settings(State(st): State<AppState>) -> Result<Json<DefaultQuota>, ApiError> {
     Ok(Json(default_quota(defaults(&st).await?)))
 }
 
 /// Replaces them, on the condition that they are those the etag is of.
-pub async fn put_defaults(
+pub async fn put_settings(
     State(st): State<AppState>,
     Extension(by): Extension<Authorized>,
     b: Body<PutQuotaRequest>,
