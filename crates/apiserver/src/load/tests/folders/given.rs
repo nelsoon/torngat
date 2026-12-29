@@ -1,8 +1,12 @@
 //! The role bindings of a folder (#559) through its routes: who gives and takes a role there, what it is
 //! good for, what its policy says, and what is not deleted while one names it.
 
+use super::super::accounts::acme_s;
+use super::super::conditions::open;
+use super::super::conditions::saved::knows_tags;
 use super::super::custom::{READS, give_own};
 use super::super::custom_routes::{NEW_OPS, OPS, refused};
+use super::super::freeze::LEVELS;
 use super::super::grants::give;
 use super::super::tags::{ENV, KEYS, PROD, env_key};
 use super::*;
@@ -346,5 +350,167 @@ async fn a_lower_folder_s_conditions_do_not_hold_up_an_upper_one_s() {
     let asked = program.asked();
     let asked: Vec<_> = asked[before..].iter().map(texts).collect();
     assert_eq!(asked, [vec!["no"], vec![&format!("yes{}", FOUR[2])[..]]]);
+    e.store.shutdown().await.unwrap();
+}
+
+/// The conditions of the folders above can take all the time of a decision. That of the project then has
+/// no answer, and lets nobody in, though it is true.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn conditions_above_that_take_all_the_time_let_nobody_in() {
+    let mut e = Env::new().await;
+    let program = e.judged_by(|r| {
+        let of = texts(r);
+        if of.iter().any(|t| t.starts_with("long")) {
+            tokio::task::block_in_place(|| std::thread::sleep(Duration::from_millis(100)));
+        }
+        Some(of.iter().map(|t| json!({"value": *t == "yes"})).collect())
+    });
+    e.in_folders(&FOUR).await;
+    for of in FOUR {
+        // Each its own text, or it would be asked once.
+        let text = cond(&format!("long {of}"));
+        e.grant_in(of, "viewer", "eve", Some(text)).await;
+    }
+    e.grant_under(&web(), "viewer", "eve", cond("yes")).await;
+    let reads = async |e: &Env| e.says(e.user("eve"), ("GET", NETWORKS, no_body())).await;
+    let asked = || {
+        let all = program.asked();
+        all.iter().any(|r| texts(r).contains(&"yes"))
+    };
+    e.st.formulas = program.formulas_within(Duration::from_millis(250));
+    let (status, v) = reads(&e).await;
+    open(&(status.as_u16(), v));
+    assert!(!asked());
+    e.st.formulas = program.formulas();
+    assert_eq!(reads(&e).await.0, 200);
+    assert!(asked());
+    e.store.shutdown().await.unwrap();
+}
+
+/// A condition on a tag that is asked for on a folder is kept with the uids of the tag, and moves the
+/// organization's state key, by which alone the delete of a tag sees what came to name it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_condition_on_a_tag_is_kept_on_a_folder() {
+    let mut e = Env::new().await;
+    let _program = e.judged_by(knows_tags);
+    let env = e.done("POST", KEYS, env_key()).await;
+    e.tagged(&org(), &env, "prod", None).await;
+    e.in_folders(&["eng", "team"]).await;
+    let of_org = state_key(&org()).unwrap();
+    let state = async || e.raw(of_org.as_str()).await;
+    let before = state().await;
+    let mut body = give("viewer", "user", "vera");
+    let formula = "resource.tags.env == 'prod'";
+    body["spec"]["condition"] = json!({ "formula": formula });
+    let one = e.given_in("team", body).await;
+    let after = state().await;
+    assert_eq!(before.value, after.value);
+    assert!(after.revision > before.revision);
+
+    let prod = json!({"name": "prod", "uid": env["values"][0]["uid"]});
+    let tags = json!([{"key": "env", "key_uid": env["uid"], "values": [prod]}]);
+    let shown = json!({"title": "", "formula": formula, "tags": tags});
+    let read = e.done("GET", &one, no_body()).await;
+    assert_eq!(read["spec"]["condition"], shown);
+    assert_eq!(e.reads_networks("vera").await, 200);
+    e.store.shutdown().await.unwrap();
+}
+
+/// A deny rule and a freeze hold who has their role on a folder as anybody else, for what is in the
+/// folder and for the roles on it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deny_rule_and_a_freeze_hold_a_role_on_a_folder() {
+    let e = Env::new().await;
+    e.in_folders(&["eng", "team"]).await;
+    let of_ada = e.given_in("eng", give("admin", "user", "ada")).await;
+    let mut n = 0;
+    // The status of a change in the project, and of one of the roles on the folder.
+    let mut changes = async || {
+        n += 1;
+        let new = format!("{NETWORKS}?network_id=n{n}");
+        let made = e.says(e.user("ada"), ("POST", &new, network())).await.0;
+        let body = give("viewer", "user", &format!("u{n}"));
+        let given = e.says(e.user("ada"), ("POST", &on("team"), body)).await.0;
+        assert_eq!(e.reads_networks("ada").await, 200);
+        (made.as_u16(), given.as_u16())
+    };
+    assert_eq!(changes().await, (200, 200));
+    // Below the folder a rule or a freeze is on the project alone: the folder's roles go on.
+    for (of, held) in [(org(), (403, 403)), (web(), (403, 200))] {
+        e.rule(&of, "r").await;
+        assert_eq!(changes().await, held, "a rule on {of:?}");
+        e.no_rule("r").await;
+        assert_eq!(changes().await, (200, 200));
+        for level in LEVELS {
+            let freeze = e.freeze_to(&of, level).await;
+            assert_eq!(changes().await, held, "{level} on {of:?}");
+            if of == org() {
+                let took = e.status(e.user("ada"), "DELETE", &of_ada).await;
+                assert_eq!(took, 403, "{level}");
+            }
+            e.lift(&freeze).await;
+            assert_eq!(changes().await, (200, 200));
+        }
+    }
+    e.store.shutdown().await.unwrap();
+}
+
+/// A service account has a role on a folder as a person has: in what is below it, until it is taken
+/// away, and for the account of that uid.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_service_account_has_a_role_on_a_folder() {
+    let e = Env::new().await;
+    e.in_folders(&["eng", "team"]).await;
+    e.new_folder("ops", None).await;
+    let account = e.new_account("app").await;
+    let uid: Uuid = account["metadata"]["uid"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let owner = AccountOwner::Organization { org: name("acme") };
+    let reads = async |uid| {
+        let who = AsAccount::of(owner.clone(), e.acme, uid);
+        e.status(who, "GET", NETWORKS).await.as_u16()
+    };
+    e.given_in("ops", acme_s("viewer", "app")).await;
+    assert_eq!(reads(uid).await, 403);
+    let one = e.given_in("eng", acme_s("viewer", "app")).await;
+    assert_eq!(reads(uid).await, 200);
+    assert_eq!(reads(Uuid::now_v7()).await, 403);
+    e.done("DELETE", &one, no_body()).await;
+    assert_eq!(reads(uid).await, 403);
+    e.store.shutdown().await.unwrap();
+}
+
+/// A role binding on a folder that cannot be read gives nothing and is in the list as such, with nothing of
+/// what it holds. It keeps no provider from being deleted, and is taken away by its id.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_damaged_role_binding_on_a_folder_gives_nothing_and_goes() {
+    let e = Env::new().await;
+    e.in_folders(&["eng", "team"]).await;
+    let damaged = e.grant_in("eng", "admin", "mallory", None).await;
+    assert_eq!(e.reads_networks("mallory").await, 200);
+    let mut record = e.json_at(&damaged).await;
+    record["v"] = json!(9);
+    let again = e.state_again(folder("eng")).await;
+    let record = put(&damaged, record.to_string().into_bytes());
+    e.writes(vec![again, record]).await;
+    assert_eq!(e.reads_networks("mallory").await, 403);
+
+    let id = damaged.rsplit('/').next().unwrap();
+    let unread = json!([{
+        "metadata": {"uid": id, "node": folder("eng")},
+        "status": {"applies": false, "reason": "unreadable"},
+    }]);
+    let all = on("eng");
+    assert_eq!(e.done("GET", &all, no_body()).await["items"], unread);
+
+    let mut idp = provider(&org(), IDP);
+    idp["spec"]["disabled"] = json!(true);
+    e.put(IDP_KEY, idp).await;
+    e.done("DELETE", PROVIDER, no_body()).await;
+    e.done("DELETE", &format!("{all}/{id}"), no_body()).await;
+    assert_eq!(e.done("GET", &all, no_body()).await["items"], json!([]));
     e.store.shutdown().await.unwrap();
 }

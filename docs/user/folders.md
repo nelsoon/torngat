@@ -58,7 +58,7 @@ torngat access grant editor group:corp/3f0c9a4e-6d1b-4c55-9f1e-2f6a1b7c8d90 --fo
 torngat access list --folder acme/team --inherited
 ```
 
-| Role on the organization or on a folder above | What it may do |
+| Role on the folder, on a folder above or on the organization | What it may do |
 |---|---|
 | `viewer`, `auditor` | list and read folders |
 | `editor` | also create and change them |
@@ -69,7 +69,8 @@ A [role of your own](access.md) has what you add to it: `tenancy.folders.list`, 
 
 - What is created directly under the organization needs a role on the organization. So does the list of all folders or projects:
   with a role on a folder alone, list what is in it, with `--parent`.
-- An `admin` of a folder gives and takes back roles on it and on all below it, not above it or beside it.
+- An `admin` of a folder gives and takes back roles on it and on all below it, not above it or beside it. That includes the roles that
+  an administrator of the organization gave there. A role that nobody in the folder is to take back is given on the organization.
 - A role on a folder goes with the folder: one created later under the same name has none of its roles.
 
 ## Delete a folder

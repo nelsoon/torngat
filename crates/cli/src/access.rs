@@ -86,6 +86,9 @@ pub(crate) struct Where {
 impl Where {
     fn path(&self, cli: &Cli) -> Result<String, String> {
         match &self.folder {
+            None if self.on.org.is_none() => {
+                (self.on.path(cli)).map_err(|e| format!("{e}, or --folder ORG/FOLDER for a folder"))
+            }
             None => self.on.path(cli),
             Some(_) if self.on.org.is_some() || cli.project_typed => {
                 Err("give one of --org, --folder and --project".into())

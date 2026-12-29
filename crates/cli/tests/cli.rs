@@ -1783,6 +1783,7 @@ async fn roles_are_given_and_taken_back() {
         .await;
     }
     refused(&["access", "list"], 1, "--org").await;
+    refused(&["access", "list"], 1, "--folder ORG/FOLDER").await;
     let both = ["access", "list", "--org", "acme", "--project", "acme/web"];
     refused(&both, 1, "not both").await;
 

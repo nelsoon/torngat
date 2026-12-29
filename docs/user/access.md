@@ -274,8 +274,10 @@ Join them with `&&` (and), `||` (or), `!` (not) and brackets. Nothing else can b
   console closes about a minute later.
 - A key or a value that a formula names must be there, and cannot be deleted while the formula names it.
 - The title is only a name, and decides nothing. Everybody who may list the roles or the rules reads it and the formula: put nothing secret there.
-- A formula has 1,024 bytes at most and is on one line. An organization or a project can have 32 grants with a condition, and 16 KiB of
-  conditions. One condition, or a deny rule with its condition, takes 8 KiB at most with the tag values that it names: about a hundred values.
+- A formula has 1,024 bytes at most and is on one line. An organization, a folder or a project can have 32 grants with a condition,
+  and 16 KiB of conditions. One condition, or a deny rule with its condition, takes 8 KiB at most with the tag values that it names: about a hundred values.
+- The conditions on the organization and those of deny rules are asked first, then those on each folder from the top one down, and those on the project last. All
+  of them share the time of one request, half a second: when those above take it all, those below have no answer.
 - `503` with the reason `CONDITION_UNANSWERED` means that a condition could not be asked now: it is not taken as true or as false. Send the
   request again. When making a condition is refused with `503`, nothing was made: send it again too.
 - **When the `503` goes on**, one of the formulas may be too slow: an `admin` deletes that grant or rule, and makes it again with a
