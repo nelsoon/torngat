@@ -30,7 +30,7 @@ pub(crate) enum QuotaCmd {
         #[arg(value_parser = parse_name)]
         org: Name,
         #[command(flatten)]
-        limits: Limits,
+        limits: Box<Limits>,
     },
     /// Give one organization the defaults again, for all its limits
     Reset {
@@ -47,7 +47,7 @@ pub(crate) enum DefaultsCmd {
     /// Show them
     Get,
     /// Set some of them; those not given stay
-    Set(Limits),
+    Set(Box<Limits>),
 }
 
 /// Each a number, "unlimited", or "default" to have no limit of its own.
