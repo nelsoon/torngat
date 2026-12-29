@@ -8,7 +8,7 @@ from a program such as a billing system.
 
 - **A project cannot be moved into a folder or out of one yet.** It stays where it was made: see [folders](../user/folders.md).
 - **A damaged record of an organization's folders cannot be repaired by a command.** Until it is, no folder of that organization
-  is made or deleted, and so an organization with folders cannot be deleted either: see [Troubleshooting](troubleshooting.md).
+  is made or deleted and no project is made in one, and so an organization with folders cannot be deleted either: see [Troubleshooting](troubleshooting.md).
 - **There are no accounts for tenants here**, but for one [emergency account](#its-emergency-account) for each. Their people sign in with the
   organization's own [identity provider](identity-providers.md) and need a [role](cli.md#roles-and-access). [How the first
   of them gets both](#its-first-administrator).
