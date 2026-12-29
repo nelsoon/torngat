@@ -12563,6 +12563,538 @@
         "x-torngat-scope": "folder"
       }
     },
+    "/v1/orgs/{org}/folders/{folder}/policy": {
+      "get": {
+        "operationId": "iam.folderPolicy.get",
+        "parameters": [
+          {
+            "description": "The organization's name.",
+            "in": "path",
+            "name": "org",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Name"
+            }
+          },
+          {
+            "description": "The folder's name.",
+            "in": "path",
+            "name": "folder",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Name"
+            }
+          },
+          {
+            "description": "`leader`: a read is answered from the newest state, never from a copy that may be some seconds old.",
+            "in": "query",
+            "name": "consistency",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/Consistency"
+            }
+          },
+          {
+            "description": "A state at least as new as this one is read: an etag that the server gave, without its quotes.",
+            "in": "query",
+            "name": "min_revision",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Policy"
+                }
+              }
+            },
+            "description": "The answer."
+          },
+          "307": {
+            "$ref": "#/components/responses/Error307"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "405": {
+            "$ref": "#/components/responses/Error405"
+          },
+          "408": {
+            "$ref": "#/components/responses/Error408"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "431": {
+            "$ref": "#/components/responses/Error431"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        },
+        "security": [
+          {
+            "adminKey": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "x-torngat-permission": "iam.policy.get",
+        "x-torngat-scope": "folder"
+      }
+    },
+    "/v1/orgs/{org}/folders/{folder}/roleBindings": {
+      "get": {
+        "operationId": "iam.folderRoleBindings.list",
+        "parameters": [
+          {
+            "description": "The organization's name.",
+            "in": "path",
+            "name": "org",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Name"
+            }
+          },
+          {
+            "description": "The folder's name.",
+            "in": "path",
+            "name": "folder",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Name"
+            }
+          },
+          {
+            "description": "Most objects in a page: 100 if absent, never more than 1000. A page has fewer when more would be over 4 MiB: only a page without `next_page_token` is the last.",
+            "in": "query",
+            "name": "page_size",
+            "required": false,
+            "schema": {
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "The `next_page_token` of the page before; absent for the first page.",
+            "in": "query",
+            "name": "page_token",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The role's name. For a list of role bindings: only those that give this role are listed.",
+            "in": "query",
+            "name": "role",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/RoleName"
+            }
+          },
+          {
+            "description": "With `role`, whose role is meant: if absent, the predefined one of that name.",
+            "in": "query",
+            "name": "role_owner",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/RoleOwner"
+            }
+          },
+          {
+            "description": "`leader`: a read is answered from the newest state, never from a copy that may be some seconds old.",
+            "in": "query",
+            "name": "consistency",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/Consistency"
+            }
+          },
+          {
+            "description": "A state at least as new as this one is read: an etag that the server gave, without its quotes.",
+            "in": "query",
+            "name": "min_revision",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RoleBindingList"
+                }
+              }
+            },
+            "description": "The answer."
+          },
+          "307": {
+            "$ref": "#/components/responses/Error307"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "405": {
+            "$ref": "#/components/responses/Error405"
+          },
+          "408": {
+            "$ref": "#/components/responses/Error408"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "431": {
+            "$ref": "#/components/responses/Error431"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        },
+        "security": [
+          {
+            "adminKey": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "x-torngat-paged": true,
+        "x-torngat-permission": "iam.roleBindings.list",
+        "x-torngat-scope": "folder"
+      },
+      "post": {
+        "operationId": "iam.folderRoleBindings.create",
+        "parameters": [
+          {
+            "description": "The organization's name.",
+            "in": "path",
+            "name": "org",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Name"
+            }
+          },
+          {
+            "description": "The folder's name.",
+            "in": "path",
+            "name": "folder",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Name"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateRoleBindingRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RoleBinding"
+                }
+              }
+            },
+            "description": "The answer."
+          },
+          "307": {
+            "$ref": "#/components/responses/Error307"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "405": {
+            "$ref": "#/components/responses/Error405"
+          },
+          "408": {
+            "$ref": "#/components/responses/Error408"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "431": {
+            "$ref": "#/components/responses/Error431"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        },
+        "security": [
+          {
+            "adminKey": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "x-torngat-permission": "iam.roleBindings.create",
+        "x-torngat-scope": "folder"
+      }
+    },
+    "/v1/orgs/{org}/folders/{folder}/roleBindings/{binding}": {
+      "delete": {
+        "operationId": "iam.folderRoleBindings.delete",
+        "parameters": [
+          {
+            "description": "The organization's name.",
+            "in": "path",
+            "name": "org",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Name"
+            }
+          },
+          {
+            "description": "The folder's name.",
+            "in": "path",
+            "name": "folder",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Name"
+            }
+          },
+          {
+            "description": "The role binding's id: its `metadata.uid`.",
+            "in": "path",
+            "name": "binding",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Empty"
+                }
+              }
+            },
+            "description": "The answer."
+          },
+          "307": {
+            "$ref": "#/components/responses/Error307"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "405": {
+            "$ref": "#/components/responses/Error405"
+          },
+          "408": {
+            "$ref": "#/components/responses/Error408"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "431": {
+            "$ref": "#/components/responses/Error431"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        },
+        "security": [
+          {
+            "adminKey": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "x-torngat-permission": "iam.roleBindings.delete",
+        "x-torngat-scope": "folder"
+      },
+      "get": {
+        "operationId": "iam.folderRoleBindings.get",
+        "parameters": [
+          {
+            "description": "The organization's name.",
+            "in": "path",
+            "name": "org",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Name"
+            }
+          },
+          {
+            "description": "The folder's name.",
+            "in": "path",
+            "name": "folder",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Name"
+            }
+          },
+          {
+            "description": "The role binding's id: its `metadata.uid`.",
+            "in": "path",
+            "name": "binding",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "`leader`: a read is answered from the newest state, never from a copy that may be some seconds old.",
+            "in": "query",
+            "name": "consistency",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/Consistency"
+            }
+          },
+          {
+            "description": "A state at least as new as this one is read: an etag that the server gave, without its quotes.",
+            "in": "query",
+            "name": "min_revision",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RoleBinding"
+                }
+              }
+            },
+            "description": "The answer."
+          },
+          "307": {
+            "$ref": "#/components/responses/Error307"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "405": {
+            "$ref": "#/components/responses/Error405"
+          },
+          "408": {
+            "$ref": "#/components/responses/Error408"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "431": {
+            "$ref": "#/components/responses/Error431"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        },
+        "security": [
+          {
+            "adminKey": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "x-torngat-permission": "iam.roleBindings.get",
+        "x-torngat-scope": "folder"
+      }
+    },
     "/v1/orgs/{org}/freezes": {
       "get": {
         "operationId": "tenancy.freezes.list",

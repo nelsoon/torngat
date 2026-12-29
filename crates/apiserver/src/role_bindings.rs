@@ -724,8 +724,7 @@ pub(crate) const SEARCH: usize = 500;
 /// Not among them are those that cannot be read, as nobody can say what they name: how many is
 /// logged. Nor are those of an object that is gone or was made again, which give nothing.
 ///
-/// Every place that has role bindings is searched: those of folders must join it with the first
-/// route that makes one there.
+/// Every place that has role bindings is searched: the organization, its folders and its projects.
 async fn resting(
     st: &AppState,
     root: &Scope,
@@ -733,8 +732,10 @@ async fn resting(
 ) -> Result<Vec<(Node, StoredBinding)>, ApiError> {
     let mut places = vec![given_on(root, "bindings")?];
     if let Scope::Organization { org } = root {
-        let below = Prefix::new("iam", ["orgs", org.as_str(), "projects"]);
-        places.push(below.map_err(|e| ApiError::Internal(e.to_string()))?);
+        for below in ["folders", "projects"] {
+            let below = Prefix::new("iam", ["orgs", org.as_str(), below]);
+            places.push(below.map_err(|e| ApiError::Internal(e.to_string()))?);
+        }
     }
     let (mut found, mut damaged) = (Vec::new(), 0_u32);
     // The node of the last one found and, if it is there, what a role binding on it has as the
@@ -793,11 +794,13 @@ fn node_of(root: &Scope, key: &Key) -> Option<Node> {
         // Of the platform nothing but its own role bindings is listed.
         (Scope::Platform, _) => Some(root.into()),
         (_, ["iam", "orgs", _, "bindings", _]) => Some(root.into()),
-        (Scope::Organization { org }, ["iam", "orgs", _, "projects", project, "bindings", _]) => {
-            Some(Node::Project {
-                org: org.clone(),
-                project: Name::new(*project).ok()?,
-            })
+        (Scope::Organization { org }, ["iam", "orgs", _, kind, name, "bindings", _]) => {
+            let (org, name) = (org.clone(), Name::new(*name).ok()?);
+            match *kind {
+                "folders" => Some(Node::Folder { org, folder: name }),
+                "projects" => Some(Node::Project { org, project: name }),
+                _ => None,
+            }
         }
         _ => None,
     }
@@ -903,8 +906,8 @@ pub(crate) async fn none_gives(
     )))
 }
 
-/// The role bindings of `org` and its projects with a condition whose formula `reads`, for the delete
-/// of what it reads. One that cannot be read does not count, as it gives nothing.
+/// The role bindings of `org`, its folders and its projects with a condition whose formula `reads`, for
+/// the delete of what it reads. One that cannot be read does not count, as it gives nothing.
 pub(crate) async fn that_read(
     st: &AppState,
     org: &Name,
@@ -1210,8 +1213,8 @@ pub async fn delete_role_binding(
     in_own_task(async move { delete_in(&st, &by, &authorized, &id).await }).await
 }
 
-/// Removes the binding `id`, also while its project is being deleted: whoever has a role there must
-/// be able to lose it. That moves the state key, and the delete then looks again
+/// Removes the binding `id`, also while its project or folder is being deleted: whoever has a role
+/// there must be able to lose it. That moves the state key, and the delete then looks again
 /// ([`crate::tenancy::delete`]). Not while its organization is: nothing is left in one, and its role
 /// bindings go with it.
 async fn delete_in(

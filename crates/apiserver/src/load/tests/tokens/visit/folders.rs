@@ -68,6 +68,35 @@ impl SignedIn {
     }
 }
 
+/// The largest write of a role binding is taken: a guest who has `admin` on the fourth folder down gives a
+/// role that the organization made there, to somebody of their own organization. Above it they give none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_guest_gives_a_role_on_the_lowest_folder() {
+    let s = SignedIn::agreed().await;
+    let mut above = String::new();
+    for name in ["f1", "f2", "f3", "f4"] {
+        let new = format!("/v1/orgs/partner/folders?folder_id={name}{above}");
+        s.e.done("POST", &new, json!({"spec": {}})).await;
+        above = format!("&parent={name}");
+    }
+    let reads = json!({"permissions": ["network.networks.list"]});
+    let new = "/v1/orgs/partner/roles?role_id=ops";
+    s.e.done("POST", new, reads).await;
+    let of_acme =
+        |id: &str| json!({"kind": "user", "organization": "acme", "provider": "idp", "id": id});
+    let on = |folder: &str| format!("/v1/orgs/partner/folders/{folder}/roleBindings");
+    let admin = json!({"spec": {"role": "admin", "principal": of_acme("ann")}});
+    s.e.done("POST", &on("f4"), admin).await;
+    let visit = s.visits(&s.signed("ann").await).await;
+    let ops = json!({"role": "ops", "role_owner": "organization", "principal": of_acme("bob")});
+    for (folder, want) in [("f4", 200), ("f3", 403)] {
+        let ask = request("POST", &on(folder), &visit, json!({"spec": ops}));
+        let (status, _, v) = s.send(ask).await;
+        assert_eq!(status, want, "{folder}: {v}");
+    }
+    s.end().await;
+}
+
 /// A guest has the role that they were given on the folder, until it is taken away or their session at home
 /// ends, also between the decision and the write.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

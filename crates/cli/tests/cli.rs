@@ -1823,6 +1823,58 @@ async fn roles_are_given_and_taken_back() {
     e.store.shutdown().await.unwrap();
 }
 
+/// A role is given, shown and taken back on a folder with `--folder`, which is the only place that is
+/// named then; a project of the environment gives way to it.
+#[tokio::test(flavor = "multi_thread")]
+async fn roles_on_a_folder() {
+    let e = Env::new().await;
+    e.ok(&["org", "create", "acme"]).await;
+    e.ok(&["project", "create", "acme/web"]).await;
+    let idp = "https://idp.example";
+    let corp = "acme/corp";
+    e.ok(&["provider", "create", corp, "--issuer", idp, "--client-id=t"])
+        .await;
+    e.ok(&["folder", "create", "acme/eng"]).await;
+    e.ok(&["folder", "create", "acme/team", "--parent=eng"])
+        .await;
+    let in_web = async |args: &[&str]| {
+        let args: Vec<_> = args.iter().map(|a| (*a).to_owned()).collect();
+        let var = Some(("TORNGAT_PROJECT", "acme/web"));
+        let o = exec_with(&e, &e.api, &args, var, b"").await;
+        assert_eq!((o.code, o.stderr.as_str()), (0, ""), "{args:?}");
+        o
+    };
+    let grant = ["access", "grant", "viewer", "user:corp/ann"];
+    let made = in_web(&[&grant[..], &["--folder=acme/eng"]].concat()).await;
+    let made = made.json();
+    let eng = json!({"kind": "folder", "org": "acme", "folder": "eng"});
+    assert_eq!(made["metadata"]["node"], eng);
+    let id = made["metadata"]["uid"].as_str().unwrap();
+
+    let shows = async |of: &str, rest: &[&str]| {
+        let args = [&["access", "list", of], rest].concat();
+        in_web(&args).await.stdout.contains(id)
+    };
+    assert!(shows("--folder=acme/eng", &[]).await);
+    assert!(!shows("--folder=acme/team", &[]).await);
+    assert!(shows("--folder=acme/team", &["--inherited"]).await);
+    assert!(shows("--folder=acme/eng", &["--role=viewer"]).await);
+
+    for other in ["--org=acme", "--project=acme/web"] {
+        let args = [&grant[..], &["--folder=acme/team", other]].concat();
+        let o = e.run(&args).await;
+        assert_eq!(o.code, 1, "{other}: {}", o.stdout);
+        assert!(o.stderr.contains("give one of"), "{other}: {}", o.stderr);
+    }
+    assert!(!shows("--folder=acme/team", &[]).await);
+    let o = e.run(&["access", "list", "--folder=eng"]).await;
+    assert_eq!(o.code, 2, "{}", o.stderr);
+
+    in_web(&["access", "revoke", id, "--folder=acme/eng"]).await;
+    assert!(!shows("--folder=acme/eng", &[]).await);
+    e.store.shutdown().await.unwrap();
+}
+
 /// The roles that an organization makes for itself: made, listed with the predefined ones, given by
 /// their owner, changed and deleted; what is refused says what to do.
 #[tokio::test(flavor = "multi_thread")]
@@ -5707,6 +5759,7 @@ async fn key_armour_is_refused_in_every_free_text_input() {
             "--issuer=@",
         ],
         vec!["access", "list", "--org=@"],
+        vec!["access", "list", "--folder=@"],
         vec!["access", "grant", "@", "user:corp/ann", "--org=acme"],
         vec!["access", "grant", "viewer", "@", "--org=acme"],
         vec!["access", "revoke", "@", "--org=acme"],

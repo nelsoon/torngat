@@ -41,18 +41,21 @@ Each of these is a fixed list of permissions, the same in every organization. `t
 roles of your organization, and `torngat role show acme/viewer` shows every permission of one. Everyone in the
 organization can read them. Your organization can also [make roles of its own](#roles-of-your-own).
 
-A role is given in one of two places:
+A role is given in one of three places:
 
 - **on a project**: it counts in that project;
+- **on a [folder](folders.md)**: it counts in that folder, and in every folder and project below it, those created later too;
 - **on the organization**: it counts in the organization and in all of its projects, those made later too.
 
-Roles only add up: a role given on a project takes nothing away of what the person has on the organization.
+Roles only add up: a role given on a project takes nothing away of what the person has on a folder above it or on the
+organization.
 
 ## Give, list and take back a role
 
 ```sh
 torngat access grant editor user:corp/00u1ab2cd --project acme/web
 torngat access grant viewer group:corp/3f0c9a4e-6d1b-4c55-9f1e-2f6a1b7c8d90 --org acme
+torngat access grant viewer group:corp/3f0c9a4e-6d1b-4c55-9f1e-2f6a1b7c8d90 --folder acme/team
 torngat access list --project acme/web
 torngat access list --project acme/web --inherited
 torngat access revoke 0f8c2f0e-6c1d-4a55-8a53-0d8f0c7f9b11 --project acme/web
@@ -63,13 +66,13 @@ torngat access revoke 0f8c2f0e-6c1d-4a55-8a53-0d8f0c7f9b11 --project acme/web
   address or a display name. Nothing can check it: with a mistake in it, the role is given to nobody.
 - A [service account](service-accounts.md) of your organization is written with its full name:
   `torngat access grant editor orgs/acme/serviceAccounts/deploy --project acme/web`.
-- Give roles to groups when you can. An organization or a project can have 256 of these grants.
+- Give roles to groups when you can. An organization, a folder or a project can have 256 of these grants.
 - Some providers name a group by a name, not by an id. A group deleted and made again under that name then gets the
   access of the first one. When the provider is marked so, `grant` says it and asks you to type the provider's name (in a
   script: `--confirm corp`). Who may not read the organization's identity providers, as the `admin` of one project alone,
   is not asked: `grant` prints a note that it cannot tell, and gives the role. Ask an `admin` of the organization first.
-- `list` shows an ID for each: `revoke` takes it. `--inherited` adds those given on the organization, if you may list them
-  there; if not, it says that they are not shown.
+- `list` shows an ID for each: `revoke` takes it. `--inherited` adds those given on the organization and on the folders
+  above, if you may list them there; if not, it says that they are not shown.
 - **COUNTS** is `no` with a reason when a grant gives nothing: `provider_disabled` or `provider_gone` for its identity
   provider, `account_gone` for a service account that was deleted, `unreadable` when what is stored is
   damaged. Revoke a damaged one, and give the role again. `unknown` means that it cannot be told now, and `conditional`
@@ -104,8 +107,8 @@ torngat role delete acme/night-shift
 - Everyone in the organization can read a role with its title and description: put nothing secret there.
 - A role that somebody has cannot be deleted: take it back from them first. The answer names the first ten grants, if you
   may list them. `torngat access list --org acme --role night-shift --role-owner organization` lists those on the
-  organization, and with `--project acme/web` those on a project. With `--project acme/web --inherited` it lists everyone
-  who has the role in the project, also from the organization. A grant that cannot be read is only in the whole list; one
+  organization, with `--folder acme/team` those on a folder and with `--project acme/web` those on a project. With
+  `--project acme/web --inherited` it lists everyone who has the role in the project, also from a folder or the organization. A grant that cannot be read is only in the whole list; one
   that gives nothing is shown, with `no` under COUNTS.
 - `torngat role list --org acme --permission compute.instances.update` lists the roles that hold a permission.
 - **When `list` says that a role cannot be read**, it gives nothing to anyone. Take back its grants, delete it, make it again

@@ -350,7 +350,11 @@ impl Writers {
             let of = made["metadata"]["uid"].as_str().unwrap();
             self.delete(&format!("{api}?uid={of}")).await;
         }
-        self.e.grant_in("team", "viewer", "vera", None).await;
+        let all = &format!("{folders}/team/roleBindings");
+        let given = self.post(all, give("viewer", "user", "vic")).await;
+        let given = given["metadata"]["uid"].as_str().unwrap();
+        self.delete(&format!("{all}/{given}")).await;
+        self.post(all, give("viewer", "user", "vera")).await;
         for folder in ["team", "eng"] {
             let state = self.e.value(&state_at(folder)).await.unwrap();
             let uid = StateKey::decode(TenancyKind::Folder, &state).unwrap().uid;

@@ -1,5 +1,5 @@
-//! `torngat access` and `torngat role`: who has which role on an organization or a project, and
-//! what the roles hold, those that an organization makes for itself too.
+//! `torngat access` and `torngat role`: who has which role on an organization, a folder or a
+//! project, and what the roles hold, those that an organization makes for itself too.
 
 use clap::{Args, Subcommand};
 use serde_json::{Value, json};
@@ -19,6 +19,7 @@ use crate::eligible::{self, EligibleCmd};
 use crate::http::Client;
 use crate::members::confirm;
 use crate::output;
+use crate::tenancy::{FolderName, parse_folder};
 
 /// Where a role counts. For a project, `--project` (or `TORNGAT_PROJECT`).
 #[derive(Args, Debug)]
@@ -69,6 +70,33 @@ impl On {
             );
         }
         self.path(cli)
+    }
+}
+
+/// Where a role is given: [`On`], or a folder.
+#[derive(Args, Debug)]
+pub(crate) struct Where {
+    #[command(flatten)]
+    on: On,
+    /// A folder, and so every folder and project in it
+    #[arg(long, value_name = "ORG/FOLDER", value_parser = parse_folder)]
+    folder: Option<FolderName>,
+}
+
+impl Where {
+    fn path(&self, cli: &Cli) -> Result<String, String> {
+        match &self.folder {
+            None => self.on.path(cli),
+            Some(_) if self.on.org.is_some() || cli.project_typed => {
+                Err("give one of --org, --folder and --project".into())
+            }
+            Some(folder) => Ok(folder.path()),
+        }
+    }
+
+    /// [`On::of_variable`].
+    fn of_variable(&self, cli: &Cli) -> bool {
+        self.folder.is_none() && self.on.of_variable(cli)
     }
 }
 
@@ -243,12 +271,13 @@ pub(crate) enum AccessCmd {
     /// Who has which role
     List {
         #[command(flatten)]
-        on: On,
-        /// For a project: those given on its organization too, which count in it
+        on: Where,
+        /// For a project or a folder: those given on its organization and on each folder that it is in too,
+        /// which count in it
         #[arg(long)]
         inherited: bool,
         /// Only those that give this role: the predefined one of the name, without --role-owner. For
-        /// a project, those given on it alone; with --inherited, all who have the role in it
+        /// a project or a folder, those given on it alone; with --inherited, all who have the role in it
         #[arg(long, value_parser = parse_role)]
         role: Option<RoleName>,
         /// With --role, for one that the organization made itself: `organization`
@@ -273,7 +302,7 @@ pub(crate) enum AccessCmd {
         #[arg(value_parser = parse_principal)]
         principal: Principal,
         #[command(flatten)]
-        on: On,
+        on: Where,
         #[command(flatten)]
         under: Under,
         /// Confirm without a terminal, for a group of a provider that names groups by a name: the
@@ -293,7 +322,7 @@ pub(crate) enum AccessCmd {
         #[arg(value_parser = clap::builder::NonEmptyStringValueParser::new())]
         id: String,
         #[command(flatten)]
-        on: On,
+        on: Where,
     },
 }
 
@@ -491,7 +520,8 @@ pub(crate) async fn access(c: &Client, cli: &Cli, cmd: &AccessCmd) -> Result<(),
             show_items(cli, bindings, &output::ROLE_BINDINGS);
             if policy["inherited_hidden"] == true {
                 eprintln!(
-                    "note: roles given on the organization are not shown: you may not list them"
+                    "note: roles given above, on the organization or a folder, can be there and are not \
+                     shown: you may not list them"
                 );
             }
             Ok(())
@@ -519,7 +549,7 @@ pub(crate) async fn access(c: &Client, cli: &Cli, cmd: &AccessCmd) -> Result<(),
             }
             let body = body.to_string().into_bytes();
             answer(&c.request("POST", &roles, Some(body)).await?);
-            if let Some(org) = &on.org {
+            if let Some(org) = &on.on.org {
                 warn_of_few(c, org).await;
             }
             Ok(())
@@ -533,7 +563,7 @@ pub(crate) async fn access(c: &Client, cli: &Cli, cmd: &AccessCmd) -> Result<(),
                 say_of_variable("deleting", &path);
             }
             answer(&c.request("DELETE", &path, None).await?);
-            if let Some(org) = &on.org {
+            if let Some(org) = &on.on.org {
                 warn_of_few(c, org).await;
             }
             Ok(())

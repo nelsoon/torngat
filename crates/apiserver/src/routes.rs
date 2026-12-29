@@ -1067,6 +1067,9 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
     const PROJECT: &str = "/v1/orgs/{org}/projects/{project}";
     const FOLDERS: &str = "/v1/orgs/{org}/folders";
     const FOLDER: &str = "/v1/orgs/{org}/folders/{folder}";
+    const FOLDER_BINDINGS: &str = "/v1/orgs/{org}/folders/{folder}/roleBindings";
+    const FOLDER_BINDING: &str = "/v1/orgs/{org}/folders/{folder}/roleBindings/{binding}";
+    const FOLDER_POLICY: &str = "/v1/orgs/{org}/folders/{folder}/policy";
     let r = Routes {
         router: Router::new(),
         table: Table::default(),
@@ -2439,6 +2442,13 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
     )
     .add(
         Get,
+        FOLDER_POLICY,
+        Reads,
+        folder(IamPolicyGet),
+        role_bindings::get_policy,
+    )
+    .add(
+        Get,
         ORGANIZATION_BINDINGS,
         Reads,
         organization(IamRoleBindingsList),
@@ -2491,6 +2501,34 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
         PROJECT_BINDING,
         Writes,
         project(IamRoleBindingsDelete),
+        role_bindings::delete_role_binding,
+    )
+    .add(
+        Get,
+        FOLDER_BINDINGS,
+        Reads,
+        folder(IamRoleBindingsList),
+        role_bindings::list_role_bindings,
+    )
+    .add(
+        Post,
+        FOLDER_BINDINGS,
+        Writes,
+        folder(IamRoleBindingsCreate),
+        role_bindings::create_role_binding,
+    )
+    .add(
+        Get,
+        FOLDER_BINDING,
+        Reads,
+        folder(IamRoleBindingsGet),
+        role_bindings::get_role_binding,
+    )
+    .add(
+        Delete,
+        FOLDER_BINDING,
+        Writes,
+        folder(IamRoleBindingsDelete),
         role_bindings::delete_role_binding,
     )
     .add(
@@ -3048,7 +3086,7 @@ mod tests {
                 // bindings on it, its service accounts, what it says of other organizations, the catalog
                 // as it is read in it.
                 Scope::Organization { org: "a-org" }
-            } else if r.path == "/v1/orgs/{org}/folders/{folder}" {
+            } else if r.path.starts_with("/v1/orgs/{org}/folders/{folder}") {
                 Scope::Folder {
                     org: "a-org",
                     folder: "a-folder",
@@ -3259,6 +3297,9 @@ mod tests {
 /v1/orgs/{org}/identityProviders/{provider}
 /v1/orgs/{org}/folders
 /v1/orgs/{org}/folders/{folder}
+/v1/orgs/{org}/folders/{folder}/policy
+/v1/orgs/{org}/folders/{folder}/roleBindings
+/v1/orgs/{org}/folders/{folder}/roleBindings/{binding}
 /v1/orgs/{org}/projects
 /v1/orgs/{org}/projects/{project}
 /v1/orgs/{org}/projects/{project}/images
@@ -4209,6 +4250,7 @@ GET /v1/orgs/{org}/constraints/custom/{limit} tenancy.constraints.get
 PATCH /v1/orgs/{org}/constraints/custom/{limit} tenancy.constraints.update
 DELETE /v1/orgs/{org}/constraints/custom/{limit} tenancy.constraints.update
 GET /v1/orgs/{org}/policy iam.policy.get
+GET /v1/orgs/{org}/folders/{folder}/policy iam.policy.get
 GET /v1/orgs/{org}/projects/{project}/policy iam.policy.get
 GET /v1/orgs/{org}/roles signed-in
 POST /v1/orgs/{org}/roles iam.roles.create
@@ -4248,6 +4290,10 @@ GET /v1/orgs/{org}/roleBindings iam.roleBindings.list
 POST /v1/orgs/{org}/roleBindings iam.roleBindings.create
 GET /v1/orgs/{org}/roleBindings/{binding} iam.roleBindings.get
 DELETE /v1/orgs/{org}/roleBindings/{binding} iam.roleBindings.delete
+GET /v1/orgs/{org}/folders/{folder}/roleBindings iam.roleBindings.list
+POST /v1/orgs/{org}/folders/{folder}/roleBindings iam.roleBindings.create
+GET /v1/orgs/{org}/folders/{folder}/roleBindings/{binding} iam.roleBindings.get
+DELETE /v1/orgs/{org}/folders/{folder}/roleBindings/{binding} iam.roleBindings.delete
 GET /v1/orgs/{org}/projects/{project}/roleBindings iam.roleBindings.list
 POST /v1/orgs/{org}/projects/{project}/roleBindings iam.roleBindings.create
 GET /v1/orgs/{org}/projects/{project}/roleBindings/{binding} iam.roleBindings.get
@@ -4576,6 +4622,7 @@ GET /v1/orgs/{org}/constraints/custom/{limit}: viewer, editor, admin, auditor
 PATCH /v1/orgs/{org}/constraints/custom/{limit}: admin
 DELETE /v1/orgs/{org}/constraints/custom/{limit}: admin
 GET /v1/orgs/{org}/policy: admin, auditor
+GET /v1/orgs/{org}/folders/{folder}/policy: admin, auditor
 GET /v1/orgs/{org}/projects/{project}/policy: admin, auditor
 GET /v1/orgs/{org}/roles: who belongs
 POST /v1/orgs/{org}/roles: admin
@@ -4615,6 +4662,10 @@ GET /v1/orgs/{org}/roleBindings: admin, auditor
 POST /v1/orgs/{org}/roleBindings: admin
 GET /v1/orgs/{org}/roleBindings/{binding}: admin, auditor
 DELETE /v1/orgs/{org}/roleBindings/{binding}: admin
+GET /v1/orgs/{org}/folders/{folder}/roleBindings: admin, auditor
+POST /v1/orgs/{org}/folders/{folder}/roleBindings: admin
+GET /v1/orgs/{org}/folders/{folder}/roleBindings/{binding}: admin, auditor
+DELETE /v1/orgs/{org}/folders/{folder}/roleBindings/{binding}: admin
 GET /v1/orgs/{org}/projects/{project}/roleBindings: admin, auditor
 POST /v1/orgs/{org}/projects/{project}/roleBindings: admin
 GET /v1/orgs/{org}/projects/{project}/roleBindings/{binding}: admin, auditor

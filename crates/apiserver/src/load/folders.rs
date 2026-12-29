@@ -162,26 +162,35 @@ impl Above {
     }
 }
 
-/// The folders above `project`, for who is answered what is on them and whose decision reads none: the
-/// administrator's key and the emergency account. Nothing is decided on it. It is refused for what is no
-/// project: that nothing is above it is not known here.
+/// The folders above `node`, a project or a folder, for who is answered what is on them and whose decision
+/// reads none: the administrator's key and the emergency account. Nothing is decided on it. It is refused
+/// for what is neither: that nothing is above it is not known here.
 pub(crate) async fn above(
     loads: &Loads,
     seam: &Seam,
-    project: &NodeRead,
+    node: &NodeRead,
 ) -> Result<Vec<NodeRead>, ApiError> {
-    let on = &project.of;
-    let (Node::Project { org, .. }, by) = (on, loads.by()) else {
-        return Err(ApiError::Internal(format!("{on}: it is no project")));
+    let (on, by) = (&node.of, loads.by());
+    // Where a folder is, only the tree says; a project's record names its folder.
+    let (org, record) = match on {
+        Node::Folder { org, .. } => (org, None),
+        Node::Project { org, .. } => (org, Some(record_key(on)?)),
+        _ => return Err(ApiError::Internal(format!("{on}: it is in no folder"))),
     };
     let cannot = |key: Key| unreadable(on, format!("{} cannot be read", key.as_str()));
-    let (record, (keyspace, at)) = (record_key(on)?, folder_tree_path(org));
+    let (keyspace, at) = folder_tree_path(org);
     let tree = store_key(keyspace, &at)?;
-    let set = ReadSet::new(vec![record.clone(), tree.clone()], Vec::new())?;
+    let keys = [tree.clone()].into_iter().chain(record.clone()).collect();
+    let set = ReadSet::new(keys, Vec::new())?;
     let mut read = seam.read_set(set, by).await?.keys.into_iter();
-    let in_folder = folder_of(read.next().flatten(), project.state);
-    let in_folder = in_folder.ok_or_else(|| cannot(record))?;
-    let above = Above::of(project, in_folder.as_ref(), tree, read.next().flatten());
+    let value = read.next().flatten();
+    let in_folder = match record {
+        None => None,
+        Some(record) => {
+            folder_of(read.next().flatten(), node.state).ok_or_else(|| cannot(record))?
+        }
+    };
+    let above = Above::of(node, in_folder.as_ref(), tree, value);
     let Some(above) = above.map_err(cannot)? else {
         return Ok(Vec::new());
     };

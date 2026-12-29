@@ -2,19 +2,7 @@
 
 /// The ids of the calls that share a permission or need none. Every other call is named after its
 /// permission.
-pub(super) const SHARED: [(&str, &str); 99] = [
-    (
-        "PATCH /v1/orgs/{org}/projects/{project}/instances/{instance}",
-        "compute.instances.update",
-    ),
-    (
-        "POST /v1/orgs/{org}/projects/{project}/instances/{instance}:start",
-        "compute.instances.start",
-    ),
-    (
-        "POST /v1/orgs/{org}/projects/{project}/instances/{instance}:stop",
-        "compute.instances.stop",
-    ),
+pub(super) const SHARED: [(&str, &str); 90] = [
     ("GET /v1/version", "version.get"),
     ("GET /v1/roles", "iam.predefinedRoles.list"),
     ("GET /v1/roles/{role}", "iam.predefinedRoles.get"),
@@ -54,6 +42,26 @@ pub(super) const SHARED: [(&str, &str); 99] = [
         "iam.accessRequests.revoke",
     ),
     ("GET /v1/orgs/{org}/policy", "iam.organizationPolicy.get"),
+    (
+        "GET /v1/orgs/{org}/folders/{folder}/policy",
+        "iam.folderPolicy.get",
+    ),
+    (
+        "GET /v1/orgs/{org}/folders/{folder}/roleBindings",
+        "iam.folderRoleBindings.list",
+    ),
+    (
+        "POST /v1/orgs/{org}/folders/{folder}/roleBindings",
+        "iam.folderRoleBindings.create",
+    ),
+    (
+        "GET /v1/orgs/{org}/folders/{folder}/roleBindings/{binding}",
+        "iam.folderRoleBindings.get",
+    ),
+    (
+        "DELETE /v1/orgs/{org}/folders/{folder}/roleBindings/{binding}",
+        "iam.folderRoleBindings.delete",
+    ),
     (
         "GET /v1/orgs/{org}/projects/{project}/policy",
         "iam.projectPolicy.get",

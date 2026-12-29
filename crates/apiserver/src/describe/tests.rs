@@ -868,6 +868,7 @@ fn the_operation_ids_known_answer() {
     let known = "\
 DELETE /v1/orgs/{org}/constraints/custom tenancy.customLimits.deleteUnreadable
 DELETE /v1/orgs/{org}/constraints/custom/{limit} tenancy.customLimits.delete
+DELETE /v1/orgs/{org}/folders/{folder}/roleBindings/{binding} iam.folderRoleBindings.delete
 DELETE /v1/orgs/{org}/projects/{project}/roleBindings/{binding} iam.projectRoleBindings.delete
 DELETE /v1/orgs/{org}/projects/{project}/tagBindings iam.projectTagBindings.deleteMany
 DELETE /v1/orgs/{org}/projects/{project}/tagBindings/{key} iam.projectTagBindings.delete
@@ -888,8 +889,9 @@ GET /v1/orgs/{org}/catalog/volumeTypes catalog.volumeTypes.list
 GET /v1/orgs/{org}/catalog/volumeTypes/{type} catalog.volumeTypes.get
 GET /v1/orgs/{org}/constraints/custom tenancy.customLimits.list
 GET /v1/orgs/{org}/constraints/custom/{limit} tenancy.customLimits.get
-GET /v1/orgs/{org}/eligibilities iam.eligibilities.list
-GET /v1/orgs/{org}/eligibilities/{eligibility} iam.eligibilities.get
+GET /v1/orgs/{org}/folders/{folder}/policy iam.folderPolicy.get
+GET /v1/orgs/{org}/folders/{folder}/roleBindings iam.folderRoleBindings.list
+GET /v1/orgs/{org}/folders/{folder}/roleBindings/{binding} iam.folderRoleBindings.get
 GET /v1/orgs/{org}/policy iam.organizationPolicy.get
 GET /v1/orgs/{org}/projects/{project}/images/{image}/upload compute.images.getUpload
 GET /v1/orgs/{org}/projects/{project}/policy iam.projectPolicy.get
@@ -929,6 +931,7 @@ POST /v1/orgs/{org}/emergency:enrol iam.emergency.enrol
 POST /v1/orgs/{org}/emergency:redeem iam.emergency.redeem
 POST /v1/orgs/{org}/emergency:signIn iam.emergency.signIn
 POST /v1/orgs/{org}/emergency:signInProgram iam.emergency.signInProgram
+POST /v1/orgs/{org}/folders/{folder}/roleBindings iam.folderRoleBindings.create
 POST /v1/orgs/{org}/identityProviders/{provider}:disable iam.identityProviders.disable
 POST /v1/orgs/{org}/identityProviders/{provider}:enable iam.identityProviders.enable
 POST /v1/orgs/{org}/identityProviders/{provider}:removeWebClientSecret iam.identityProviders.removeWebClientSecret
@@ -1076,16 +1079,22 @@ async fn every_described_read_takes_the_parameters_of_a_read() {
         there.await.unwrap();
     }
     crate::ensure_platform_organization(&store).await.unwrap();
-    let made = Request::post("/v1/orgs/system/projects?project_id=x")
-        .extension(crate::testing::admin())
-        .extension(crate::Listener::Network)
-        .header("content-type", "application/json")
-        .body(Body::from(r#"{"spec": {}}"#))
-        .unwrap();
-    let state = crate::testing::state(&store, dir.path());
-    let operators = crate::testing::router_of(Side::Platform, state);
-    let made = operators.oneshot(made).await.unwrap();
-    assert_eq!(made.status(), StatusCode::OK);
+    for (side, new) in [
+        (Side::Platform, "/v1/orgs/system/projects?project_id=x"),
+        (Side::Platform, "/v1/orgs/system/folders?folder_id=x"),
+        (Side::Tenant, "/v1/orgs/x/folders?folder_id=x"),
+    ] {
+        let made = Request::post(new)
+            .extension(crate::testing::admin())
+            .extension(crate::Listener::Network)
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"spec": {}}"#))
+            .unwrap();
+        let state = crate::testing::state(&store, dir.path());
+        let app = crate::testing::router_of(side, state);
+        let made = app.oneshot(made).await.unwrap();
+        assert_eq!(made.status(), StatusCode::OK, "{new}");
+    }
     let cluster = crate::testing::cluster();
     let token = crate::revision::RevisionToken {
         cluster,

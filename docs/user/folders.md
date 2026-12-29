@@ -5,7 +5,7 @@ one, up to four deep, and an organization has at most 256.
 
 ## What does not work yet
 
-- No role can be given on a folder.
+- A role on a folder is all that can be put on one: no deny rule, no tag, no limit.
 - A folder cannot be moved: delete it while it is empty, and create it where it should be. Nor can a project be moved into a
   folder or out of one: it stays where it was created.
 
@@ -50,7 +50,15 @@ torngat project list --org acme --parent team
 
 ## Who may
 
-| Role on the organization | What it may do |
+A role can be given on the organization, or on one folder. There it counts in that folder, in the folders below it and in
+all projects in them, those created later too: see [who may do what](access.md#give-list-and-take-back-a-role).
+
+```sh
+torngat access grant editor group:corp/3f0c9a4e-6d1b-4c55-9f1e-2f6a1b7c8d90 --folder acme/team
+torngat access list --folder acme/team --inherited
+```
+
+| Role on the organization or on a folder above | What it may do |
 |---|---|
 | `viewer`, `auditor` | list and read folders |
 | `editor` | also create and change them |
@@ -58,6 +66,11 @@ torngat project list --org acme --parent team
 
 A [role of your own](access.md) has what you add to it: `tenancy.folders.list`, `tenancy.folders.get`,
 `tenancy.folders.create`, `tenancy.folders.update`, `tenancy.folders.delete`.
+
+- What is created directly under the organization needs a role on the organization. So does the list of all folders or projects:
+  with a role on a folder alone, list what is in it, with `--parent`.
+- An `admin` of a folder gives and takes back roles on it and on all below it, not above it or beside it.
+- A role on a folder goes with the folder: one created later under the same name has none of its roles.
 
 ## Delete a folder
 

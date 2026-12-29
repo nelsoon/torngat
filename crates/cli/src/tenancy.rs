@@ -339,7 +339,13 @@ pub(crate) struct FolderName {
     folder: Name,
 }
 
-fn parse_folder(s: &str) -> Result<FolderName, &'static str> {
+impl FolderName {
+    pub(crate) fn path(&self) -> String {
+        format!("/v1/orgs/{}/folders/{}", self.org, self.folder)
+    }
+}
+
+pub(crate) fn parse_folder(s: &str) -> Result<FolderName, &'static str> {
     let (org, folder) = org_and_project(s).ok_or("ORG/FOLDER, with valid names")?;
     Ok(FolderName { org, folder })
 }
@@ -546,13 +552,12 @@ pub(crate) async fn project(c: &Client, cli: &Cli, cmd: &ProjectCmd) -> Result<(
 }
 
 pub(crate) async fn folder(c: &Client, cli: &Cli, cmd: &FolderCmd) -> Result<(), String> {
-    let path = |n: &FolderName| format!("/v1/orgs/{}/folders/{}", n.org, n.folder);
     match cmd {
         FolderCmd::List { org, parent } => {
             let path = in_parent(format!("/v1/orgs/{org}/folders"), '?', parent);
             show_list(c, cli, &path, &output::ORG_FOLDERS).await
         }
-        FolderCmd::Get { name } => show(c, &path(name)).await,
+        FolderCmd::Get { name } => show(c, &name.path()).await,
         FolderCmd::Create {
             name,
             parent,
@@ -564,10 +569,10 @@ pub(crate) async fn folder(c: &Client, cli: &Cli, cmd: &FolderCmd) -> Result<(),
             answer(&c.request("POST", &path, Some(texts.create_body())).await?);
             Ok(())
         }
-        FolderCmd::Update { name, texts } => texts.update(c, &path(name)).await,
+        FolderCmd::Update { name, texts } => texts.update(c, &name.path()).await,
         FolderCmd::Delete { name, uid } => {
             let named = format!("{}/{}", name.org, name.folder);
-            delete_by_uid(c, "folder", &named, &path(name), uid.as_deref()).await
+            delete_by_uid(c, "folder", &named, &name.path(), uid.as_deref()).await
         }
     }
 }

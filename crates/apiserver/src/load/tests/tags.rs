@@ -15,9 +15,9 @@ use crate::tenancy::race_tests::{Meanwhile, change_state};
 pub(super) mod named;
 
 pub(super) const KEYS: &str = "/v1/orgs/acme/tagKeys";
-const ENV: &str = "/v1/orgs/acme/tagKeys/env";
+pub(super) const ENV: &str = "/v1/orgs/acme/tagKeys/env";
 const VALUES: &str = "/v1/orgs/acme/tagKeys/env/values";
-const PROD: &str = "/v1/orgs/acme/tagKeys/env/values/prod";
+pub(super) const PROD: &str = "/v1/orgs/acme/tagKeys/env/values/prod";
 const ENV_KEY: &str = "iam/orgs/acme/tag-keys/env";
 const WEB_TAGS: &str = "/v1/orgs/acme/projects/web/tagBindings";
 const ACME_TAGS: &str = "/v1/orgs/acme/tagBindings";

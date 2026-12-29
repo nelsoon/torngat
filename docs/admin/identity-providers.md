@@ -279,7 +279,7 @@ fetched again as long as the provider lists it.
   another `--max-token-age`, and undoing it signs nobody in again. They sign in again. (The
   command-line client cannot do it for them yet.)
 - A provider can only be deleted when it is disabled and no role is given to its users or groups any more. The refusal
-  names the first ten of these grants, on the organization or a project: take each back with
+  names the first ten of these grants, on the organization, a folder or a project: take each back with
   [`torngat access revoke`](cli.md#roles-and-access), and delete the provider again. **Give `admin` to somebody of
   another provider before you take these back.** The grants of a disabled provider count for nothing, so nothing refuses
   to take back the last `admin` among them, and the organization is then left without one.
