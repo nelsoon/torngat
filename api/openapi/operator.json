@@ -10524,6 +10524,19 @@
             "type": "object"
           },
           {
+            "description": "The platform's support, whoever of its administrators works for it: only by the approval of a request for access, and refused in a request for a role binding.",
+            "properties": {
+              "kind": {
+                "const": "platform_support",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
             "type": "object"
           }
         ],
@@ -10634,6 +10647,20 @@
               "kind",
               "owner",
               "account"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "The platform's support, whoever of its administrators works for it: only by the approval of a request for access, and refused in a request for a role binding.",
+            "properties": {
+              "kind": {
+                "const": "platform_support",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
             ],
             "type": "object"
           }

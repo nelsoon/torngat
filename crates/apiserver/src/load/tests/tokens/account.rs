@@ -528,15 +528,17 @@ async fn unknown_account_keys_cost_a_bounded_number_of_reads() {
         }
     }
     assert_eq!(held.entered.load(Ordering::SeqCst), account::READS);
-    // The session's own read. An administrator's key is refused without one.
+    // The session's own read. An administrator's key has none, but for what support was approved (#552).
     let person = send(request("GET", WHOAMI, &ann, json!(null)));
     held.until_entered(account::READS + 1).await;
     let mut admin = by(1, "GET", NETWORKS, json!(null));
     admin.extensions_mut().insert(testing::admin());
-    assert_eq!(send(admin).await.unwrap().unwrap().status(), 403);
+    let admin = send(admin);
+    held.until_entered(account::READS + 2).await;
     // The person's decision reads too.
-    let reads = account::READS + 2;
+    let reads = account::READS + 3;
     held.go.add_permits(reads);
+    assert_eq!(admin.await.unwrap().unwrap().status(), 403);
     assert_eq!(person.await.unwrap().unwrap().status(), 200);
     for told in guesses {
         assert_eq!(told.await.unwrap().unwrap().status(), 401);

@@ -215,7 +215,7 @@ fn no_deny_rule_is_about_support() {
     w.grant(100, &web, "editor", support());
     w.grant(101, &web, "editor", principal(CORP, "ann"));
     w.rules = vec![rule(&[DenyPrincipal::All {}], &[])];
-    assert!(w.rules[0].rule.is_some());
+    assert!(w.rules[0].rule.is_ok());
     assert!(!w.allows(&ann(), WRITE, &web));
     assert!(w.allows(&Who::Support, WRITE, &web));
     w.rules = vec![StoredDenyRule::decode("r", b"cut off")];

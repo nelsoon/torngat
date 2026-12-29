@@ -1323,7 +1323,7 @@ mod tests {
             ),
             (
                 ApiError::AdminKeyRefused,
-                r#"{"error":{"code":403,"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","domain":"api.torngat","metadata":{},"reason":"ADMIN_KEY_REFUSED"}],"message":"an administrator's key does nothing on the customers' API: what is the platform's, and the organization system, is on the operators' (port 8444). In a customer's organization, its people, its service accounts and its emergency account do what is to be done","status":"PERMISSION_DENIED"}}"#,
+                r#"{"error":{"code":403,"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","domain":"api.torngat","metadata":{},"reason":"ADMIN_KEY_REFUSED"}],"message":"an administrator's key does nothing on the customers' API but what an organization approved for the platform's support, until it ends: no such access allows this now. What is the platform's, and the organization system, is on the operators' API (port 8444). In a customer's organization, its people, its service accounts and its emergency account do what is to be done","status":"PERMISSION_DENIED"}}"#,
             ),
             (
                 ApiError::KeyOrEmergencyOnly,

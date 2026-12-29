@@ -848,7 +848,7 @@ impl Caller {
     }
 
     /// The holder of an administrator's key, as the customers' API knows them.
-    fn as_support(mut self) -> Self {
+    fn into_support(mut self) -> Self {
         if let Principal::AdminKey { name, fingerprint } = self.principal {
             self.principal = Principal::Support { name, fingerprint };
         }
@@ -1050,7 +1050,7 @@ async fn key_there(
     check: KeyCheck,
 ) -> Result<Caller, ApiError> {
     match administrator_first(state, &sent.key, check).await? {
-        Some(caller) => Ok(caller.as_support()),
+        Some(caller) => Ok(caller.into_support()),
         None => sent.check(state).await,
     }
 }

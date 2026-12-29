@@ -228,7 +228,7 @@ fn a_deny_rule_knows_a_service_by_where_it_is_from() {
     let ann = |who| match who {
         Grantee::User(who) => DenyPrincipal::User(who),
         Grantee::Group(who) => DenyPrincipal::Group(who),
-        Grantee::ServiceAccount(_) => unreachable!(),
+        Grantee::ServiceAccount(_) | Grantee::PlatformSupport {} => unreachable!(),
     };
     let rows = [
         // Who is named; is a service denied, is it let through; and the same for the account itself.

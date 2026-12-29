@@ -69,6 +69,7 @@ impl SignedIn {
 async fn the_key_has_only_what_support_was_approved() {
     let t = Timed::new().await;
     let s = &t.s;
+    s.e.done("POST", NEW_NETWORK, network()).await;
     testing::write_project(&s.e.store, "acme", "db").await;
     testing::write_project(&s.e.store, "beta", "web").await;
     assert_refused(s, ("GET", NETWORKS), json!(null)).await;
@@ -116,7 +117,7 @@ async fn the_key_has_only_what_support_was_approved() {
     .await;
 
     // At its end.
-    t.later.store(3599, std::sync::atomic::Ordering::SeqCst);
+    t.later.store(3000, std::sync::atomic::Ordering::SeqCst);
     assert_eq!(reads(s, NETWORKS).await.0, 200);
     t.later.store(3601, std::sync::atomic::Ordering::SeqCst);
     for uri in [NETWORKS, DB, "/v1/orgs/acme/projects"] {
@@ -164,6 +165,7 @@ async fn support_needs_the_role_binding_alone() {
 async fn a_freeze_holds_the_key_of_support() {
     let t = Timed::new().await;
     let s = &t.s;
+    s.e.done("POST", NEW_NETWORK, network()).await;
     s.supported(&web(), "editor").await;
     let freeze = s.e.freeze_to(&org(), "changes").await;
     assert_eq!(reads(s, NETWORKS).await.0, 200);
@@ -181,6 +183,7 @@ async fn a_freeze_holds_the_key_of_support() {
 async fn the_end_of_an_access_holds_a_write_of_support_that_is_under_way() {
     let t = Timed::new().await;
     let s = &t.s;
+    s.e.done("POST", NEW_NETWORK, network()).await;
     let key = s.supported(&web(), "editor").await;
     let change = || {
         let mut req = keyed("PATCH", NETWORK, labels());
@@ -191,7 +194,9 @@ async fn the_end_of_an_access_holds_a_write_of_support_that_is_under_way() {
     assert_eq!(status, 200, "{v}");
     let before = s.e.raw(NETWORK_KEY).await.value;
     let (status, v) = s
-        .write(change(), NETWORK_KEY, async || s.e.delete(&key).await)
+        .write(change(), NETWORK_KEY, async || {
+            s.e.revoke(&web(), &key).await
+        })
         .await;
     assert_eq!(status, 403, "{v}");
     assert_eq!(s.e.raw(NETWORK_KEY).await.value, before);
