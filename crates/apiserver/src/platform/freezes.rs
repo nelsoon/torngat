@@ -69,7 +69,9 @@ fn scope(org: Name, project: Option<Name>) -> Scope {
 fn who(by: &Principal) -> String {
     match by {
         Principal::AdminKey { name, .. } => format!("admin:{name}"),
-        Principal::ServiceAccount { .. } | Principal::User(_) => by.author(),
+        Principal::Support { .. } | Principal::ServiceAccount { .. } | Principal::User(_) => {
+            by.author()
+        }
     }
 }
 

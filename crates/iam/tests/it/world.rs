@@ -144,7 +144,7 @@ fn of(stored: &mut StoredBinding) -> &mut BindingRecord {
 fn identity(stored: &mut StoredBinding) -> &mut Identity {
     match &mut of(stored).principal {
         Principal::User(who) | Principal::Group(who) => who,
-        Principal::ServiceAccount(_) => unreachable!(),
+        Principal::ServiceAccount(_) | Principal::PlatformSupport {} => unreachable!(),
     }
 }
 

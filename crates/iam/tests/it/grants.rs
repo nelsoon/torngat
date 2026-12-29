@@ -32,6 +32,9 @@ const KNOWN_OUTSIDE: &str = r#"{"v":1,"uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6
 /// Of a role for a time, by the approval of a request. Only ever added to.
 const KNOWN_APPROVAL: &str = r#"{"v":1,"uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b","node":{"kind":"organization","org":"acme"},"node_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6c","role":"admin","principal":{"kind":"user","provider":"corp","provider_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6d","id":"ann"},"create_time":"2026-12-28T10:05:00Z","created_by":"bob","origin":"approval","request":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a72","condition":{"title":"","formula":{"env":"condition/1","text":"request.time < timestamp('2026-12-28T10:35:00Z')","tags":[]}}}"#;
 
+/// Of a role for the platform's support, by the approval of its request. Only ever added to.
+const KNOWN_SUPPORT: &str = r#"{"v":1,"uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b","node":{"kind":"project","org":"acme","project":"web"},"node_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6c","role":"viewer","principal":{"kind":"platform_support"},"create_time":"2026-12-29T10:05:00Z","created_by":"bob","origin":"approval","request":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a72","condition":{"title":"","formula":{"env":"condition/1","text":"request.time < timestamp('2026-12-29T10:35:00Z')","tags":[]}}}"#;
+
 fn read(value: &[u8]) -> Option<BindingRecord> {
     StoredBinding::decode(ID, value).binding
 }
@@ -652,6 +655,72 @@ fn an_approval_s_role_binding_always_ends() {
         "account_uid": uid(18),
     });
     refused(account);
+}
+
+/// #552: support has a role by an approval alone, with an end, in an organization, and never one that gives
+/// roles or that the organization makes. Any other record of one is neither read nor written.
+#[test]
+fn a_role_binding_for_support_is_an_approval_s_and_ends() {
+    let record = read(KNOWN_SUPPORT.as_bytes()).unwrap();
+    assert_eq!(encoded(&record).unwrap(), KNOWN_SUPPORT.as_bytes());
+    assert_eq!(record.principal, Principal::PlatformSupport {});
+    let known: Value = serde_json::from_str(KNOWN_SUPPORT).unwrap();
+    let with = |changes: &[(&str, Value)]| {
+        let mut other = known.clone();
+        for (field, value) in changes {
+            other[*field] = value.clone();
+        }
+        other
+    };
+    let without = |fields: &[&str]| {
+        let mut other = known.clone();
+        for field in fields {
+            assert!(other.as_object_mut().unwrap().remove(*field).is_some());
+        }
+        other
+    };
+    let is_read = |other: &Value| {
+        let written = serde_json::from_value::<BindingRecord>(other.clone());
+        let written = written.is_ok_and(|record| encoded(&record).is_some());
+        let is_read = read(other.to_string().as_bytes()).is_some();
+        assert_eq!(is_read, written, "{other}");
+        is_read
+    };
+    let platform = json!({"kind": "platform"});
+    let mut on_platform = with(&[("node", platform), ("role", json!("platform.viewer"))]);
+    on_platform.as_object_mut().unwrap().remove("node_uid");
+    let mut direct = without(&["request"]);
+    direct["origin"] = json!("direct");
+    let mut always = without(&["request", "condition"]);
+    always["origin"] = json!("direct");
+    for refused in [
+        with(&[("role", json!("admin"))]),
+        with(&[("role", json!("auditor"))]),
+        with(&[
+            ("role_owner", json!("organization")),
+            ("role_uid", json!(uid(9))),
+        ]),
+        with(&[(
+            "principal",
+            json!({"kind": "platform_support", "id": "alice"}),
+        )]),
+        without(&["condition"]),
+        without(&["request"]),
+        on_platform,
+        direct,
+        always,
+    ] {
+        assert!(!is_read(&refused), "{refused}");
+    }
+    let acme = json!({"kind": "organization", "org": "acme"});
+    let eng = json!({"kind": "folder", "org": "acme", "folder": "eng"});
+    for good in [
+        with(&[("role", json!("editor"))]),
+        with(&[("node", acme)]),
+        with(&[("node", eng)]),
+    ] {
+        assert!(is_read(&good), "{good}");
+    }
 }
 
 /// Two give the same when all that a request says is equal: what the server sets of them, the node

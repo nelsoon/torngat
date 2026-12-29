@@ -112,6 +112,10 @@ pub enum RoleBindingError {
     AccountKeyRolePlace,
     #[error("{ACCOUNT_KEY_ROLE} is granted to a user or a group, not to a service account")]
     AccountKeyRoleHolder,
+    #[error(
+        "the platform's support is granted no role: it asks for access, which the organization approves for a time"
+    )]
+    PlatformSupport,
     #[error(transparent)]
     Condition(#[from] ConditionError),
 }
@@ -345,6 +349,10 @@ pub enum Principal {
     /// Every user of a group.
     Group(Identity),
     ServiceAccount(AccountRef),
+    /// The platform's support, whoever of its administrators works for it: only by the approval of a
+    /// request for access, and refused in a request for a role binding.
+    // Braces, as serde lets a variant without them take any field.
+    PlatformSupport {},
 }
 
 /// A user or a group of an identity provider.
@@ -575,6 +583,7 @@ impl CreateRoleBindingRequest {
         let who = match &self.spec.principal {
             Principal::ServiceAccount(account) => return account.owner.check_on(node),
             Principal::User(who) | Principal::Group(who) => who,
+            Principal::PlatformSupport {} => return Err(RoleBindingError::PlatformSupport),
         };
         let Some(other) = &who.organization else {
             return Ok(());
@@ -603,6 +612,7 @@ impl CreateRoleBindingRequest {
                 (who.provider_uid.or(who.organization_uid), Some(who))
             }
             Principal::ServiceAccount(account) => (account.account_uid, None),
+            Principal::PlatformSupport {} => return Err(RoleBindingError::PlatformSupport),
         };
         if role_uid.is_some() || principal_uid.is_some() {
             return Err(RoleBindingError::ServerSet);
@@ -1763,6 +1773,25 @@ mod tests {
         assert!(text.ends_with("only in its own project"), "{text}");
     }
 
+    /// #552: support has a role by an approval alone, whatever the role and the node are.
+    #[test]
+    fn no_request_grants_support_a_role() {
+        for node in nodes() {
+            let role = match node.kind() {
+                NodeKind::Platform => "platform.viewer",
+                _ => "viewer",
+            };
+            let mut r = request(role, "u");
+            assert_eq!(r.validate_on(&node), Ok(()), "{node}");
+            r.spec.principal = Principal::PlatformSupport {};
+            let refused = Err(RoleBindingError::PlatformSupport);
+            assert_eq!(r.validate_on(&node), refused, "{node}");
+        }
+        // It has no field, so nothing says which administrator it would be for.
+        let named = json!({"kind": "platform_support", "id": "alice"});
+        assert!(serde_json::from_value::<Principal>(named).is_err());
+    }
+
     /// What is asked of a binding on a kind of node is asked on each node.
     #[test]
     fn a_request_is_checked_whole_on_its_node() {
@@ -1803,6 +1832,7 @@ mod tests {
                 r#"{{"kind":"service_account","owner":{owner},"account":"app","account_uid":"{UID}"}}"#
             ));
         }
+        known.push(r#"{"kind":"platform_support"}"#.to_owned());
         for known in known {
             let read: Principal = serde_json::from_str(&known).unwrap();
             assert_eq!(serde_json::to_string(&read).unwrap(), known);

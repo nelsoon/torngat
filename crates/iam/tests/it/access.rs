@@ -600,6 +600,7 @@ fn who_somebody_is_in_a_request() {
         }),
         Principal::ServiceAccount { account, .. } => Who::Account(account.clone()),
         Principal::AdminKey { .. } => Who::Key,
+        Principal::Support { .. } => Who::Support,
     };
     let known: Vec<_> = [
         (Principal::User(person(("acme", 1), false)), ann),

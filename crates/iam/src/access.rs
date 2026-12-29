@@ -28,7 +28,7 @@ pub const MAX_ELIGIBILITY_RECORD_LEN: usize = 8 * 1024;
 pub const MAX_ACCESS_REQUEST_RECORD_LEN: usize = 8 * 1024;
 
 /// The roles that support asks for, the lesser first.
-const SUPPORT_ROLES: [&str; 2] = ["viewer", "editor"];
+pub(crate) const SUPPORT_ROLES: [&str; 2] = ["viewer", "editor"];
 
 /// Why what is stored of an eligibility or a request is not read. For the log: it repeats nothing of
 /// what is stored.
@@ -383,7 +383,7 @@ impl AccessRequestRecord {
 /// Who `by` is, for a record of the organization that has the uid `org`: a person or a service account by
 /// their uids, a guest with their own organization, an administrator's key by its fingerprint. The emergency
 /// account, which is a person to the rest of the code, never as one. `None`: a person of the platform, of
-/// whom no record says anything yet.
+/// whom no record says anything yet, and support, which on the customers' API neither asks nor answers.
 pub fn actor(by: &Principal, org: Uuid) -> Option<Actor> {
     match by {
         Principal::AdminKey { name, fingerprint } => Some(Actor::AdminKey {
@@ -395,6 +395,7 @@ pub fn actor(by: &Principal, org: Uuid) -> Option<Actor> {
             account: account.name.clone(),
             account_uid: Some(account.uid),
         })),
+        Principal::Support { .. } => None,
         Principal::User(person) if person.emergency => Some(Actor::EmergencyAccount {}),
         Principal::User(person) => match &person.owner {
             PersonOwner::Platform => None,

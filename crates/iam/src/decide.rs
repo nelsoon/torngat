@@ -28,6 +28,10 @@
 //! A service account of another organization comes only as one of this one's ([`Account::acting_for`]):
 //! it has what that one has, while the two organizations agree, and no role names it. The deny rules know
 //! that it is from outside, and a freeze of its own organization holds it too.
+//!
+//! The platform's support ([`Who::Support`]) has in an organization what a role binding gives that names it,
+//! which only an approval there makes, and nothing else. The freeze holds it as everybody; the organization's
+//! deny rules are not about it.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -55,6 +59,9 @@ use crate::{
 pub enum Who {
     /// An administrator's key.
     Key,
+    /// The same on the customers' API, where the key gives nothing: the platform's support. It has what a
+    /// role binding gives that names it ([`Grantee::PlatformSupport`]), and belongs to no organization.
+    Support,
     User(User),
     Account(Account),
 }
@@ -98,6 +105,7 @@ impl From<&Principal> for Who {
     fn from(principal: &Principal) -> Self {
         match principal {
             Principal::AdminKey { .. } => Self::Key,
+            Principal::Support { .. } => Self::Support,
             Principal::ServiceAccount { account, .. } => Self::Account(account.clone()),
             Principal::User(person) => Self::User(User {
                 owner: match person.owner {
@@ -372,7 +380,8 @@ pub fn formulas_asked<'a>(
 /// organization (or the platform) that it is or is in, through a provider that is there and is not
 /// disabled, its emergency account, a service account whose owner is there, or an administrator's key.
 /// It says nothing of whether they have a role there. A guest does not belong there, nor does a service
-/// of another organization, whichever account it acts as: what it has there is that account's roles.
+/// of another organization, whichever account it acts as: what it has there is that account's roles. Nor
+/// does the platform's support, whatever the organization approved for it.
 pub fn belongs(facts: &Facts, who: &Who, scope: Scope<'_>) -> Result<bool, Undecided> {
     if *who == Who::Key {
         return Ok(true);
@@ -385,6 +394,7 @@ pub fn belongs(facts: &Facts, who: &Who, scope: Scope<'_>) -> Result<bool, Undec
         Who::User(user) => is_disabled(&facts.providers, user.provider_uid) == Some(false),
         // By its key, which the gate looked at.
         Who::Account(account) => account.acting_for.is_none(),
+        Who::Support => false,
         Who::Key => true,
     };
     Ok(vouched_for && is_somebody(who, root, facts))
@@ -397,7 +407,7 @@ pub fn is_guest(facts: &Facts, who: &Who, scope: Scope<'_>) -> Result<bool, Unde
     let root = root(facts, scope)?;
     let is_vouched_for = |o: &Outside| match who {
         Who::User(user) => is_disabled(&o.providers, user.provider_uid) == Some(false),
-        Who::Key | Who::Account(_) => true,
+        Who::Key | Who::Support | Who::Account(_) => true,
     };
     Ok(is_somebody(who, root, facts) && guest_of(who, root, facts).any(is_vouched_for))
 }
@@ -539,6 +549,10 @@ pub(crate) fn lacking_by(
     implies: Implies,
     counts: Counts,
 ) -> Result<Option<Permission>, Undecided> {
+    // What support has is for itself alone, whatever was approved.
+    if *who == Who::Support {
+        return Ok(permissions.first().copied());
+    }
     let mut permissions = permissions.clone();
     imply(&mut permissions, implies);
     // Once for all of them: a user can be in many groups.
@@ -606,6 +620,8 @@ pub fn standing(
             (who.provider_uid, is_named, who.organization_uid)
         }
         Grantee::ServiceAccount(account) => (account.account_uid, true, None),
+        // There is one, which has no uid of its own.
+        Grantee::PlatformSupport {} => (Some(binding.uid), true, None),
     };
     let principal_uid = principal_uid.unwrap_or_default();
     // Under another id than its own, it would go on giving once the id it states is revoked.
@@ -644,6 +660,10 @@ pub fn standing(
         let granted = (account.owner.check_on(&on.node))
             .and_then(|()| (binding.role).check_to(binding.role_owner, &binding.principal));
         return granted.is_err().then_some(NotApplied::MisplacedAccount);
+    }
+    // No provider vouches for it.
+    if binding.principal == (Grantee::PlatformSupport {}) {
+        return None;
     }
     let is_disabled = match from {
         None => is_disabled(providers, principal_uid),
@@ -824,7 +844,7 @@ fn from_outside(who: &Who, root: &NodeFacts) -> Option<Uuid> {
             Owner::Platform => None,
         },
         Who::Account(account) => account.acting_for.as_ref().map(|by| by.organization_uid),
-        Who::Key | Who::User(_) => None,
+        Who::Key | Who::Support | Who::User(_) => None,
     }
 }
 
@@ -859,6 +879,8 @@ fn is_somebody(who: &Who, root: &NodeFacts, facts: &Facts) -> bool {
     let is_let_in = || guest_of(who, root, facts).next().is_some();
     let has_a_place = match who {
         Who::Key => false,
+        // It comes to every organization, and has nothing there without a role binding.
+        Who::Support => root.node.kind() == NodeKind::Organization,
         Who::User(user) => is_at_home(user, root) || is_let_in(),
         Who::Account(account) => {
             account.is_at_home(&facts.chain) && (account.acting_for.is_none() || is_let_in())
@@ -872,7 +894,7 @@ fn is_somebody(who: &Who, root: &NodeFacts, facts: &Facts) -> bool {
 
 /// The deny rules that are about `who` on `scope`, whatever the permission: on a node of the chain,
 /// the very object it was made on. None for whom no rule of an organization is about: an
-/// administrator's key, the emergency account, which is there for when the rules are wrong (owner's
+/// administrator's key, support, the emergency account, which is there for when the rules are wrong (owner's
 /// decision Q748), whoever does not belong there (they have nothing, and are not told that a
 /// rule cannot be read), and on the platform.
 ///
@@ -881,7 +903,7 @@ fn is_somebody(who: &Who, root: &NodeFacts, facts: &Facts) -> bool {
 /// again, so there was no such organization. A project's name is, and a rule on the one before holds
 /// nothing.
 fn rules_about<'a>(facts: &'a Facts, who: &Who, scope: Scope<'_>) -> About<'a> {
-    let is_above = *who == Who::Key || is_emergency(who);
+    let is_above = matches!(who, Who::Key | Who::Support) || is_emergency(who);
     if is_above || scope == Scope::Platform {
         return Ok(Vec::new());
     }
@@ -1034,7 +1056,7 @@ impl Steps {
         let outcome = match q.who {
             Who::Key => Outcome::Allow { by: By::AdminKey },
             Who::User(user) if user.emergency => q.by_emergency()?,
-            Who::User(_) | Who::Account(_) => q.by_binding()?,
+            Who::User(_) | Who::Account(_) | Who::Support => q.by_binding()?,
         };
         if !matches!(outcome, Outcome::Allow { .. }) {
             return Ok(outcome);
@@ -1227,6 +1249,7 @@ fn gives<'a>(
             (Grantee::ServiceAccount(to), Who::Account(account)) => {
                 to.account_uid == Some(account.uid) && to.owner == account.owner
             }
+            (Grantee::PlatformSupport {}, Who::Support) => true,
             _ => false,
         };
     gives.then_some(b)

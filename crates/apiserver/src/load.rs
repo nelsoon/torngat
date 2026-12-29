@@ -21,6 +21,9 @@
 //! For a local user of one ([`crate::local_users`]) also their own record: it says of their session what
 //! a provider's record says of anybody else's.
 //!
+//! For the platform's support (#552), which only a role binding serves: what is read for a user, without the
+//! providers, the custom roles and the deny rules, as none of these is about it.
+//!
 //! At most [`SETS`] of these reads run at once in one program for users, [`FOLDER_SETS`] of the second
 //! ones beside them, and [`KEY_SETS`] for the administrator's keys, whose reads users therefore cannot
 //! hold up. A decision that waits for the
@@ -303,7 +306,7 @@ impl Loads {
         let by = self.by();
         let sets = match who {
             Who::Key => &self.key_sets,
-            Who::User(_) | Who::Account(_) => &self.sets,
+            Who::User(_) | Who::Account(_) | Who::Support => &self.sets,
         };
         let mut place = turn(on, sets, by).await?;
         let mut second_place = None;
@@ -585,6 +588,8 @@ struct Plan {
     prefixes: Vec<Prefix>,
     /// Whether the deny rules of the organization are read.
     rules: bool,
+    /// Whether it is for the platform's support: of the prefixes, the role bindings alone.
+    support: bool,
     /// For an organization's emergency account ([`torngat_iam::User::emergency`]), where it and its newest
     /// code are stored. Of the rest that is read for a user it needs nothing, and nothing of that can
     /// refuse it: no role binding, provider, tag or deny rule. Custom roles are read when it gives a role.
@@ -611,7 +616,7 @@ impl Plan {
         let (on, checked) = (&on.into(), checked.into());
         let at_home = checked.visitor.map(visitor::Keys::new).transpose()?;
         let user_of = match who {
-            Who::Key => None,
+            Who::Key | Who::Support => None,
             Who::User(user) => {
                 let visited = checked.visitor.map(|v| Owner::Organization(v.at_uid));
                 Some((visited.unwrap_or(user.owner), Some(user.provider_uid)))
@@ -640,6 +645,9 @@ impl Plan {
         };
         // What is read for a user, and not for the emergency account.
         let user = user_of.is_some() && emergency.is_none();
+        // Whom a role binding serves.
+        let support = *who == Who::Support;
+        let by_binding = user || support;
         let mut plan = Self {
             user_of,
             nodes: Vec::new(),
@@ -651,6 +659,7 @@ impl Plan {
             checked_is_provider: false,
             prefixes: Vec::new(),
             rules: user && on.org().is_some() && asked.is_some_and(Permission::deniable),
+            support,
             emergency,
             local,
             stops_a_provider: false,
@@ -666,7 +675,7 @@ impl Plan {
                 let root = Node::Organization { org: org.clone() };
                 let above = state_key(&root)?;
                 plan.nodes = vec![(root, above), (on.clone(), state_key(on)?)];
-                if user {
+                if by_binding {
                     let is_project = matches!(on, Node::Project { .. });
                     plan.record = is_project.then(|| record_key(on)).transpose()?;
                     let (keyspace, at) = folder_tree_path(org);
@@ -678,16 +687,17 @@ impl Plan {
         let frozen = scopes.filter(|of| *of != Scope::Platform);
         let holds = frozen.map(|of| freeze_key(&of).map(|key| (of, key)));
         plan.holds = holds.collect::<Result<_, _>>()?;
-        if user && on.org().is_some() {
+        if by_binding && on.org().is_some() {
             let with_tags = plan.nodes.iter().filter(|(of, _)| of.scope().is_some());
             let tags = with_tags.map(|(of, _)| tags_at(of));
             plan.tags = tags.collect::<Result<_, _>>()?;
         }
         let root = plan.nodes.iter().take(1);
         let of_root = root.flat_map(|(r, _)| [given_on(r, "providers"), given_on(r, "roles")]);
-        if user {
+        if by_binding {
             let bindings = plan.nodes.iter().map(|(of, _)| given_on(of, "bindings"));
-            let of_root = of_root.skip(usize::from(plan.at_home.is_some()));
+            let none_of_root = if support { 2 } else { 0 };
+            let of_root = of_root.skip(none_of_root + usize::from(plan.at_home.is_some()));
             plan.prefixes = bindings.chain(of_root).collect::<Result<_, _>>()?;
         } else if plan.emergency.is_some() && asked.is_some_and(Permission::gives_a_role) {
             plan.prefixes = of_root.skip(1).collect::<Result<_, _>>()?;
@@ -821,7 +831,8 @@ impl Plan {
                 bindings: decoded(rows.next().unwrap_or_default()),
                 // The platform has none, nor has a folder. For the administrator's key and the
                 // emergency account they are not read.
-                tags: (owner.filter(|_| !is_emergency)).map(|_| tags.next().unwrap_or_default()),
+                tags: ((owner.is_some() || self.support) && !is_emergency)
+                    .then(|| tags.next().unwrap_or_default()),
             });
         }
         let providers = (!is_guest).then(|| rows.next()).flatten();

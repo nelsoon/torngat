@@ -474,12 +474,14 @@ pub enum ApiError {
          `system`, an administrator's key can give it as it is)"
     )]
     AdminKeyOnlyEmptyRole,
-    /// The customers' API takes an administrator's key for nothing (owner's decision Q839), whatever is
-    /// asked: nothing was looked at but the key.
+    /// The customers' API takes an administrator's key for nothing (owner's decision Q839) but what an
+    /// access for support allows that the organization approved. One answer, whatever is asked, whether the
+    /// organization is there and whatever it approved.
     #[error(
-        "an administrator's key does nothing on the customers' API: what is the platform's, and the \
-         organization system, is on the operators' (port 8444). In a customer's organization, its \
-         people, its service accounts and its emergency account do what is to be done"
+        "an administrator's key does nothing on the customers' API but what an organization approved \
+         for the platform's support, until it ends: no such access allows this now. What is the \
+         platform's, and the organization system, is on the operators' API (port 8444). In a customer's \
+         organization, its people, its service accounts and its emergency account do what is to be done"
     )]
     AdminKeyRefused,
     /// As [`ApiError::AdminKeyOnly`], in an organization that can repair it itself: its emergency account may too.

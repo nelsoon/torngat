@@ -128,7 +128,9 @@ enum Caller {
 impl From<&Principal> for Caller {
     fn from(principal: &Principal) -> Self {
         match principal {
-            Principal::AdminKey { fingerprint, .. } => Self::Key(*fingerprint),
+            Principal::AdminKey { fingerprint, .. } | Principal::Support { fingerprint, .. } => {
+                Self::Key(*fingerprint)
+            }
             Principal::ServiceAccount { account, .. } => {
                 let by = account.acting_for.as_ref();
                 Self::Account(by.map_or(account.uid, |by| by.account_uid))
@@ -278,8 +280,8 @@ struct Summary {
 fn runs_the_platform(principal: &Principal) -> bool {
     match principal {
         Principal::AdminKey { .. } => true,
-        // The platform's own too, until it has any (#558).
-        Principal::ServiceAccount { .. } => false,
+        // The platform's own too, until it has any (#558). Support works in a customer's organization.
+        Principal::ServiceAccount { .. } | Principal::Support { .. } => false,
         // Whatever they are granted: that is read after the place is taken.
         Principal::User(person) => person.owner == PersonOwner::Platform,
     }
@@ -347,7 +349,9 @@ impl Places {
         }
         let kept = match principal {
             Principal::AdminKey { .. } => 0,
-            Principal::User(_) | Principal::ServiceAccount { .. } => bounds.key_reserve,
+            Principal::User(_) | Principal::ServiceAccount { .. } | Principal::Support { .. } => {
+                bounds.key_reserve
+            }
         };
         let mut parts = [
             (Part::Loopback, from == Listener::Loopback),

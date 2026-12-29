@@ -238,8 +238,9 @@ fn names(principal: &DenyPrincipal, who: &Who, from: Option<Uuid>, in_doubt: boo
         to.provider_uid == Some(user.provider_uid) && (in_doubt || to.organization_uid == from)
     };
     match (principal, who) {
-        // No rule of an organization is about the platform's own key.
-        (_, Who::Key) => false,
+        // No rule of an organization is about the platform's own key, nor about support, which has only
+        // what the organization approved.
+        (_, Who::Key | Who::Support) => false,
         (DenyPrincipal::All {}, Who::User(_) | Who::Account(_)) => true,
         (DenyPrincipal::Users {}, Who::User(_))
         | (DenyPrincipal::ServiceAccounts {}, Who::Account(_)) => in_doubt || from.is_none(),

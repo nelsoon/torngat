@@ -10,6 +10,7 @@ use torngat_api::iam::{
 };
 use uuid::Uuid;
 
+use crate::access::SUPPORT_ROLES;
 use crate::{Condition, Format, Formula, MAX_CONDITION_LEN};
 
 /// A role binding as stored, at-rest format version 1: JSON with these fields and no other. What a
@@ -98,22 +99,35 @@ impl BindingRecord {
     }
 
     /// Whether it is one that its origin makes. An approval's names its request, is for one person of the
-    /// organization itself, and ends after it was made, within the longest time that can be asked for: one
-    /// that does not would give its role for good.
+    /// organization itself or for support, and ends after it was made, within the longest time that can be
+    /// asked for: one that does not would give its role for good. Nothing else gives support a role.
     fn is_as_made(&self) -> bool {
         match (self.origin, self.request) {
             (Origin::Other, _) | (Origin::Approval, None) => false,
             (Origin::Approval, Some(request)) => {
                 !request.is_nil()
-                    && matches!(&self.principal, Principal::User(who) if who.organization.is_none())
+                    && match &self.principal {
+                        Principal::User(who) => who.organization.is_none(),
+                        Principal::PlatformSupport {} => self.is_for_support(),
+                        Principal::Group(_) | Principal::ServiceAccount(_) => false,
+                    }
                     && self.formula().and_then(Formula::end).is_some_and(|end| {
                         let lasts = end - self.create_time;
                         lasts.is_positive()
                             && lasts <= Duration::seconds(i64::from(MAX_ACCESS_SECONDS))
                     })
             }
-            (_, request) => request.is_none(),
+            (_, request) => {
+                request.is_none() && !matches!(self.principal, Principal::PlatformSupport {})
+            }
         }
+    }
+
+    /// Whether its role is one that support can have, in an organization.
+    fn is_for_support(&self) -> bool {
+        self.node.org().is_some()
+            && self.role_owner.is_none()
+            && SUPPORT_ROLES.contains(&self.role.as_str())
     }
 
     /// Whether it may be `len` bytes long: its condition has a bound of its own, and takes none of the

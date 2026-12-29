@@ -1404,8 +1404,10 @@ Only the API writes a type's record; the controller's passes read it, whether it
   `/v1/orgs/{org}` with what is below it is on both. The
   organization in a request's path says which side has it (#553; `Side::of_organization`, applied by the gate): the
   operators' the platform's own, `system`, and the customers' every other. On the customers' side `system` is a name
-  that is not there; on the operators' side any other name is an unknown path. An administrator's key is refused on the customers' side whatever
-  it asks (`403`, `ADMIN_KEY_REFUSED`; Q839), so it does nothing in a customer's organization. The handlers of the operators' routes are in `crates/apiserver/src/platform/`, a file for each kind of
+  that is not there; on the operators' side any other name is an unknown path. An administrator's key is refused on the customers' side
+  (`403`, `ADMIN_KEY_REFUSED`; Q839), so it does nothing in a customer's organization. There its holder is the platform's support
+  (`Principal::Support`; #552), who has what a role binding for `platform_support` gives; only an approval makes one, and no route
+  does yet. The handlers of the operators' routes are in `crates/apiserver/src/platform/`, a file for each kind of
   object, and no customers' route has one from there (`an_operators_handler_is_in_platform`). `routes::all` makes the
   router of both sides or of one. Each side's router is served on listeners of its own: the customers' in a program of
   its own ([below](#the-customers-program)), the operators' in the serving program until it gets one too (#571).

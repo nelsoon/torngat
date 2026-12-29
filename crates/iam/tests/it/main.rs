@@ -17,6 +17,7 @@ mod roles;
 mod services;
 mod session;
 mod small_world;
+mod support;
 mod tags;
 mod tree;
 mod world;

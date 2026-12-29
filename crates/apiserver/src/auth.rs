@@ -424,6 +424,9 @@ pub struct ClientKey(pub Option<AdminFingerprint>);
 ///    a request refused here is dropped as below. An organization of the other side (#553) is an
 ///    unknown path on the operators' side, and on the customers' one that is not there: it is
 ///    refused as such a one, on nothing read, and only an administrator's key is told where it is.
+///    An administrator's key on the customers' side is the platform's support ([`Principal::Support`]), and
+///    has what an access that the organization approved gives. Every other request with one is refused with
+///    one answer ([`ApiError::AdminKeyRefused`]).
 /// 5. Then it is served here, but for a query with a parameter that the route does not take, or one
 ///    twice, which is `400` ([`crate::query`]); or, for the administrator on a controller that does not lead, sent
 ///    `307` to the same path and query on the leader's API, before the body is read (the client
@@ -462,9 +465,17 @@ pub async fn gate(
             return Err(e);
         }
     };
-    // Before its route, and before it is sent on to the leader: there is none for it here.
+    // Before anything is read, and before it is sent on to the leader. Only what needs a permission can be
+    // support's: for all that asks who belongs there, or whom a record names, it is nobody.
     let is_customers = gate.tokens.is_some();
-    if is_customers && matches!(caller.principal, Principal::AdminKey { .. }) {
+    let is_refused = match caller.principal {
+        Principal::AdminKey { .. } => is_customers,
+        Principal::Support { .. } => {
+            !(admitted.route).is_some_and(|r| matches!(r.access, Access::Needs(_)))
+        }
+        Principal::ServiceAccount { .. } | Principal::User(_) => false,
+    };
+    if is_refused {
         // In the log's line of a minute, by the key's name: a program that still uses it is found there.
         state.places.denied(&caller.principal);
         drain(req.into_body());
@@ -826,12 +837,22 @@ impl Caller {
     fn ends(&self) -> Option<time::OffsetDateTime> {
         match &self.principal {
             Principal::User(person) => Some(person.until),
-            Principal::AdminKey { .. } | Principal::ServiceAccount { .. } => {
+            Principal::AdminKey { .. }
+            | Principal::Support { .. }
+            | Principal::ServiceAccount { .. } => {
                 let session = self.session.as_ref();
                 let session = session.map(|open| open.stored.expire_time());
                 session.or(self.key_ends)
             }
         }
+    }
+
+    /// The holder of an administrator's key, as the customers' API knows them.
+    fn as_support(mut self) -> Self {
+        if let Principal::AdminKey { name, fingerprint } = self.principal {
+            self.principal = Principal::Support { name, fingerprint };
+        }
+        self
     }
 
     /// The id of their session, for the log.
@@ -879,6 +900,14 @@ fn is_same(was: &Principal, now: &Principal) -> bool {
             Principal::AdminKey {
                 fingerprint: now, ..
             },
+        )
+        | (
+            Principal::Support {
+                fingerprint: was, ..
+            },
+            Principal::Support {
+                fingerprint: now, ..
+            },
         ) => was == now,
         (
             Principal::ServiceAccount { account: was, .. },
@@ -890,9 +919,13 @@ fn is_same(was: &Principal, now: &Principal) -> bool {
         (Principal::User(was), Principal::User(now)) => {
             (was.provider_uid, &was.subject) == (now.provider_uid, &now.subject)
         }
-        (Principal::AdminKey { .. } | Principal::ServiceAccount { .. } | Principal::User(_), _) => {
-            false
-        }
+        (
+            Principal::AdminKey { .. }
+            | Principal::Support { .. }
+            | Principal::ServiceAccount { .. }
+            | Principal::User(_),
+            _,
+        ) => false,
     }
 }
 
@@ -1008,16 +1041,16 @@ async fn identify(
     caller
 }
 
-/// Who the key `sent` is of: an administrator's before anything else, and then, only once it is
-/// known to be none of theirs, a service account's of the organization in the path. Off the leader
-/// that is not looked for: the key is neither good nor refused.
+/// Who the key `sent` is of: an administrator's before anything else, who is support here, in a customer's
+/// organization; and then, only once it is known to be none of theirs, a service account's of the
+/// organization in the path. Off the leader that is not looked for: the key is neither good nor refused.
 async fn key_there(
     state: &AppState,
     sent: &account::Sent,
     check: KeyCheck,
 ) -> Result<Caller, ApiError> {
     match administrator_first(state, &sent.key, check).await? {
-        Some(caller) => Ok(caller),
+        Some(caller) => Ok(caller.as_support()),
         None => sent.check(state).await,
     }
 }
@@ -1338,7 +1371,7 @@ async fn permit(
                 Principal::User(_) => true,
                 // It asks for a visit with its key.
                 Principal::ServiceAccount { .. } => caller.session.is_some() || is_visit,
-                Principal::AdminKey { .. } => false,
+                Principal::AdminKey { .. } | Principal::Support { .. } => false,
             };
             if !has_one {
                 return Err(ApiError::FailedPrecondition(
@@ -1508,6 +1541,10 @@ async fn decide(
     let denied = |roles| {
         if when != When::ToNarrow {
             state.places.denied(&caller.principal);
+        }
+        // What the organization approved, and what not, is in the request for it.
+        if who == Who::Support {
+            return ApiError::AdminKeyRefused;
         }
         ApiError::PermissionDenied {
             permission,
@@ -1740,7 +1777,9 @@ pub(crate) fn account_of(
             let acting = acting.map(|by| display(by.account_uid));
             (Some(display(account.uid)), acting, Some(key.as_str()))
         }
-        Principal::AdminKey { .. } | Principal::User(_) => (None, None, None),
+        Principal::AdminKey { .. } | Principal::Support { .. } | Principal::User(_) => {
+            (None, None, None)
+        }
     }
 }
 

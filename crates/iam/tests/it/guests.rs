@@ -498,7 +498,7 @@ fn who_is_a_guest() {
 }
 
 /// A rule on `acme` about `principals` but `except`, on what changes something.
-fn rule(principals: &[DenyPrincipal], except: &[DenyPrincipal]) -> StoredDenyRule {
+pub fn rule(principals: &[DenyPrincipal], except: &[DenyPrincipal]) -> StoredDenyRule {
     let record = DenyRuleRecord {
         v: Format,
         uid: uid(900),
@@ -531,6 +531,7 @@ fn denied(to: Grantee) -> DenyPrincipal {
         Grantee::User(who) => DenyPrincipal::User(who),
         Grantee::Group(who) => DenyPrincipal::Group(who),
         Grantee::ServiceAccount(account) => DenyPrincipal::ServiceAccount(account),
+        Grantee::PlatformSupport {} => unreachable!(),
     }
 }
 

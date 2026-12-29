@@ -73,9 +73,9 @@ fn asked(by: &Principal) -> Result<Asked, ApiError> {
     let author = match by {
         Principal::User(person) => Author::person(by.name().to_string(), person.provider_uid)
             .map_err(|_| ApiError::Internal("a caller that no record can name".into()))?,
-        Principal::AdminKey { .. } | Principal::ServiceAccount { .. } => {
-            admin_keys::author(by)?.1.into()
-        }
+        Principal::AdminKey { .. }
+        | Principal::Support { .. }
+        | Principal::ServiceAccount { .. } => admin_keys::author(by)?.1.into(),
     };
     Ok((by.name().to_string(), author))
 }
