@@ -167,6 +167,17 @@ impl Evaluator for ChangesAfter {
         }
         decided
     }
+
+    fn may_give(
+        &self,
+        facts: &Facts,
+        who: &Who,
+        permission: Permission,
+        gives: &torngat_iam::Gives,
+        scope: torngat_iam::Scope<'_>,
+    ) -> Result<torngat_iam::Give, Undecided> {
+        self.who.may_give(facts, who, permission, gives, scope)
+    }
 }
 
 /// Every read of a project answers as it does without a folder above it, to who has the role on a folder

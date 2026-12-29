@@ -184,7 +184,7 @@ no project agrees with is logged, in no list, and removed after the end of its f
 
 **A move** (`:move`, `crates/apiserver/src/tenancy/moves.rs`, #559) puts a folder or a project into another folder of its
 organization, or directly under it (`"parent": null`). The permission is asked on the thing, on its present place and on
-the new one, and the write rests on all three, on the record as it was read (else `409`, with no other try) and on the
+the new one, where no role of an approval or under a condition counts, and the write rests on all three, on the record as it was read (else `409`, with no other try) and on the
 state of the new place. A project's move writes its record and state key, and takes its entry from one folder's list to the
 other's; a folder's writes its record, its state key and the tree, tried again when another change of the tree came first.
 Nothing below is written: a decision about a project reads the tree, so it finds the new chain. The largest move, a
@@ -981,8 +981,8 @@ Only the API writes a type's record; the controller's passes read it, whether it
   fixed: what refuses everyone (nothing for now), the organization's deny rules, the credential's own ceiling, the
   administrator's key, grants, else refused. The ceiling has one rule: `WITHHELD_FROM_ACCOUNTS`, what no service account
   has whatever its role: `iam.serviceAccountKeys.create` and `iam.serviceAccounts.trust`. So an account that is `admin` adds
-  no key, makes no account trust another organization's, and gives `admin` to nobody, as it does not hold all of it. `may_give` says whether someone holds all of a role they want to
-  give, and `standing` why a stored grant gives nothing.
+  no key, makes no account trust another organization's, and gives `admin` to nobody, as it does not hold all of it. `may_give_role` says whether someone holds all of a role they want to
+  give, `may_give_this` also whether what they hold only for a time can come back to them, and `standing` why a stored grant gives nothing.
 
   A **guest** is a person of one organization in another that lets them in, once both organizations' administrators agree
   (#559). `decide` is given those organizations as facts (`Facts::outside`: the uid, the providers, the freeze) and takes a
@@ -1078,7 +1078,9 @@ Only the API writes a type's record; the controller's passes read it, whether it
   one of the platform's support `iam/orgs/<org>/supportrequests/<uid>`)
   keeps what was asked, what was approved and how it ended. Neither gives anything: an approval makes an ordinary role
   binding for the person, of the origin `approval`, that names the request and ends at a time by its condition
-  (`Formula::until`). `decide` treats it as any other with a condition. The format of an eligibility takes a folder, which a
+  (`Formula::until`). `decide` treats it as any other with a condition. For giving to others it counts too, which no other with a
+  condition does (`Counts`): but what is held by it alone is not given where it can come back to its holder. `Reach` says that, from who
+  asks and whom the request names, and is a part of what the request gives (`Gives`). The format of an eligibility takes a folder, which a
   request for one refuses until role bindings on folders exist.
 
   Eligibilities are made, listed, read and deleted at `/v1/orgs/{org}/eligibilities` (`crates/apiserver/src/eligibilities.rs`),

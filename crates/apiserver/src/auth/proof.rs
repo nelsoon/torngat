@@ -388,6 +388,18 @@ impl Authorized {
         self.asked_now(asked).await
     }
 
+    /// [`Authorized::also_now`] of a move, which can give its caller a role for good on what they move: what
+    /// they have only by an approval, or under another condition, does not count.
+    pub(crate) async fn moving(
+        &self,
+        permission: Permission,
+        on: impl Into<Node>,
+    ) -> Result<(), ApiError> {
+        let mut asked = Also::new(permission, On::Node(on.into()));
+        asked.gives = Some(Gives::Place);
+        self.asked_now(asked).await
+    }
+
     async fn asked_now(&self, asked: Also) -> Result<(), ApiError> {
         let done = match self.also_as_decided(asked.clone()).await {
             Err(ApiError::PermissionUnchecked | ApiError::PermissionUnread) => {

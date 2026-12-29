@@ -114,11 +114,13 @@ is now.
   an open console of theirs closes after about a minute;
 - the roles on the folders it comes into, and on those above them, count in it.
 
-All else stays: roles on the project or the folder itself and on what is in it, deny rules, tags, limits, service accounts and their
-keys, and every name and address. Running instances are not touched.
+All else stays: roles on the project or the folder itself and on what is in it (one that was approved for a time, until its end), deny
+rules, tags, limits, service accounts and their keys, and every name and address. Running instances are not touched.
 
 You need `admin` in three places: on what you move, on where it is and on where it goes. Where that is no folder, it is the
-organization. A `403` says which of them you lack it on.
+organization. A `403` says which of them you lack it on. A role that you have [for a time](access.md#approve-deny-or-end-it), or
+under a [condition](access.md#conditions-when-a-role-or-a-deny-rule-counts), does not count for a move: you need one that does not end and has no
+condition.
 
 - If it is there already, nothing is changed, and the answer is as after a move.
 - `409 ABORTED` means that somebody changed or moved it at the same moment: read it, and send the move again if it is still what you want. To

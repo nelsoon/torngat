@@ -35,7 +35,7 @@ use time::OffsetDateTime;
 use torngat_api::Name;
 use torngat_api::deny::MAX_DENY_RULES_PER_ORGANIZATION;
 use torngat_api::iam::{
-    Identity, MAX_ROLE_BINDINGS_PER_NODE, Node, NodeKind, NotApplied, Principal as Grantee,
+    Identity, MAX_ROLE_BINDINGS_PER_NODE, Node, NodeKind, NotApplied, Origin, Principal as Grantee,
     RoleName, RoleOwner,
 };
 use torngat_api::identity::Groups;
@@ -45,8 +45,8 @@ use uuid::Uuid;
 use crate::custom::{IMPLIES, Implies, imply};
 use crate::{
     Account, Answer, BindingRecord, Catalogue, DenyRule, Formula, FormulaOf, Gives,
-    MAX_FORMULAS_ASKED, Permission, PersonOwner, Principal, Scope, StoredBinding, StoredDenyRule,
-    Tags, UnderFreeze,
+    MAX_FORMULAS_ASKED, Permission, PersonOwner, Principal, Reach, Scope, StoredBinding,
+    StoredDenyRule, Tags, UnderFreeze,
 };
 
 /// Who asks, as a decision sees it.
@@ -249,11 +249,11 @@ pub fn decide(
     permission: Permission,
     scope: Scope<'_>,
 ) -> Result<Outcome, Undecided> {
-    ask(catalogue, facts, who, permission, scope, false)
+    ask(catalogue, facts, who, permission, scope, Counts::ALL)
 }
 
 /// Whether `who` has `permission` on `scope` to give it to others, as [`first_lacking`] asks it of each:
-/// what they have under a condition does not count. It tells why one is lacking.
+/// what they have under a condition does not count, but by an approval. It tells why one is lacking.
 pub fn decide_for_giving(
     catalogue: &Catalogue,
     facts: &Facts,
@@ -261,7 +261,7 @@ pub fn decide_for_giving(
     permission: Permission,
     scope: Scope<'_>,
 ) -> Result<Outcome, Undecided> {
-    ask(catalogue, facts, who, permission, scope, true)
+    ask(catalogue, facts, who, permission, scope, Counts::TO_GIVE)
 }
 
 fn ask(
@@ -270,7 +270,7 @@ fn ask(
     who: &Who,
     permission: Permission,
     scope: Scope<'_>,
-    for_giving: bool,
+    counts: Counts,
 ) -> Result<Outcome, Undecided> {
     let rules = &rules_about(facts, who, scope);
     STEPS.decide(&Question {
@@ -280,16 +280,16 @@ fn ask(
         permission,
         scope,
         rules,
-        for_giving,
+        counts,
     })
 }
 
 /// The formulas that [`decide`] needs answers to for the same question, in [`Facts::answers`]: those of
 /// the role bindings that would give the caller the permission, unless one without a condition does;
 /// and, when any would, those of the deny rules that would refuse it, unless one without does. Then
-/// also those of the rules that would refuse a permission that they give (`gives`), for
-/// [`may_give_role`] and [`first_lacking`]. Each with where it is stored; one that is stored in two
-/// places, with the first of them.
+/// also those of the approvals that would give a permission that they give (`gives`), and of the rules that
+/// would refuse it, for [`may_give_this`]. Each with where it is stored; one that is stored in two places,
+/// with the first of them.
 pub fn formulas_asked<'a>(
     catalogue: &Catalogue,
     facts: &'a Facts,
@@ -310,29 +310,41 @@ pub fn formulas_asked<'a>(
         let first = formulas.entry(formula).or_insert(of);
         *first = of.min(*first);
     };
+    let stored_on = |binding: &BindingRecord| match &binding.node {
+        Node::Platform {} | Node::Organization { .. } => FormulaOf::Root,
+        // Found on the chain, below the organization.
+        of @ Node::Folder { .. } => {
+            let level = facts.chain.iter().position(|on| on.node == *of);
+            FormulaOf::Folder(level.unwrap_or(facts.chain.len()))
+        }
+        Node::Project { .. } => FormulaOf::Below,
+    };
     for binding in giving {
-        let of = match &binding.node {
-            Node::Platform {} | Node::Organization { .. } => FormulaOf::Root,
-            // Found on the chain, below the organization.
-            of @ Node::Folder { .. } => {
-                let level = facts.chain.iter().position(|on| on.node == *of);
-                FormulaOf::Folder(level.unwrap_or(facts.chain.len()))
-            }
-            Node::Project { .. } => FormulaOf::Below,
-        };
         if let Some(formula) = binding.formula() {
-            asks(formula, of);
+            asks(formula, stored_on(binding));
         }
     }
     let mut permissions = match gives {
-        None => BTreeSet::new(),
-        Some(Gives::Permissions(given)) => given.clone(),
-        Some(Gives::Role(role, owner)) => {
+        None | Some(Gives::Place) => BTreeSet::new(),
+        Some(Gives::Permissions(given, _)) => given.clone(),
+        Some(Gives::Role(role, owner, _)) => {
             let role = catalogue.find(role, *owner);
             role.map(|r| r.permissions.clone()).unwrap_or_default()
         }
     };
     imply(&mut permissions, IMPLIES);
+    // Each is looked for in every role binding, so only where there is an approval's.
+    let mut stored = facts.chain.iter().flat_map(|on| &on.bindings);
+    if stored.any(|b| b.binding.as_ref().is_some_and(is_approval_s)) {
+        for given in &permissions {
+            let giving = self::giving(catalogue, facts, who, *given, scope)?;
+            for binding in giving.into_iter().filter(|b| is_approval_s(b)) {
+                if let Some(formula) = binding.formula() {
+                    asks(formula, stored_on(binding));
+                }
+            }
+        }
+    }
     permissions.insert(permission);
     let rules = &rules_about(facts, who, scope);
     for permission in permissions {
@@ -393,6 +405,9 @@ pub enum Give {
     /// The role holds a permission that is set aside ([`crate::Custom::inactive`]), so whether the
     /// caller holds all of it cannot be said: another controller may give that permission.
     InactivePermission,
+    /// The caller has this permission there only by an approval, so for a time (for a move, or under another
+    /// condition), and what they give can come back to them, as it says: they would keep it.
+    OnlyForATime(Permission, Reach),
 }
 
 /// Whether `who` may give `role`, which has no owner, on `scope`: see [`may_give_role`].
@@ -409,7 +424,8 @@ pub fn may_give(
 /// Whether `who` holds all of the role of this name and owner on `scope`, without which nobody
 /// gives it to anyone. Not the permission to make role bindings there, which is asked beside it.
 /// What someone holds under a condition does not count, whatever its answer: they would give it to
-/// others without that condition.
+/// others without that condition. But what an approval gave them does, until its end: whoever approved it
+/// knew that ([`may_give_this`] says to whom they give it).
 pub fn may_give_role(
     catalogue: &Catalogue,
     facts: &Facts,
@@ -434,8 +450,56 @@ pub fn may_give_role(
     Ok(lacking.map_or(Give::Yes, |p| Give::NotHeld(Some(p))))
 }
 
+/// Whether `who`, who has `permission` on `scope`, may give there what `gives` says: they hold all of it
+/// ([`may_give_role`], [`first_lacking`]), and what they give by an approval cannot come back to them. That
+/// is so when they hold a part of it, or `permission` itself, by nothing else. Of a move `permission` is all
+/// that is looked at, and no condition counts for it: not an approval's, and not the customer's either, which
+/// can end as well.
+pub fn may_give_this(
+    catalogue: &Catalogue,
+    facts: &Facts,
+    who: &Who,
+    permission: Permission,
+    gives: &Gives,
+    scope: Scope<'_>,
+) -> Result<Give, Undecided> {
+    let only_for_a_time = |counts| {
+        let kept = ask(catalogue, facts, who, permission, scope, counts)?;
+        Ok((!matches!(kept, Outcome::Allow { .. })).then_some(permission))
+    };
+    let (given, reach) = match gives {
+        Gives::Place => {
+            let only = only_for_a_time(Counts::TO_GIVE_FOR_GOOD)?;
+            return Ok(only.map_or(Give::Yes, |p| Give::OnlyForATime(p, Reach::Place)));
+        }
+        Gives::Role(role, owner, reach) => {
+            match may_give_role(catalogue, facts, who, role, *owner, scope)? {
+                Give::Yes => {}
+                refused => return Ok(refused),
+            }
+            let role = catalogue.find(role, *owner);
+            (role.map(|r| &r.permissions), *reach)
+        }
+        Gives::Permissions(given, reach) => {
+            if let Some(lacks) = first_lacking(catalogue, facts, who, given, scope)? {
+                return Ok(Give::NotHeld(Some(lacks)));
+            }
+            (Some(given), *reach)
+        }
+    };
+    let Some(given) = given.filter(|given| !given.is_empty() && reach != Reach::Others) else {
+        return Ok(Give::Yes);
+    };
+    let kept = Counts::TO_GIVE_FOR_GOOD;
+    let mut only = lacking_by(catalogue, facts, who, given, scope, IMPLIES, kept)?;
+    if only.is_none() {
+        only = only_for_a_time(Counts::FOR_GOOD)?;
+    }
+    Ok(only.map_or(Give::Yes, |p| Give::OnlyForATime(p, reach)))
+}
+
 /// The first of `permissions`, and of what they imply, that `who` does not hold on `scope`; `None`
-/// when they hold them all, none of them under a condition. Nobody makes a role of more than they
+/// when they hold them all, none of them under a condition but an approval's. Nobody makes a role of more than they
 /// hold, nor adds more to one.
 pub fn first_lacking(
     catalogue: &Catalogue,
@@ -444,16 +508,26 @@ pub fn first_lacking(
     permissions: &BTreeSet<Permission>,
     scope: Scope<'_>,
 ) -> Result<Option<Permission>, Undecided> {
-    first_lacking_implied(catalogue, facts, who, permissions, scope, IMPLIES)
+    lacking_by(
+        catalogue,
+        facts,
+        who,
+        permissions,
+        scope,
+        IMPLIES,
+        Counts::TO_GIVE,
+    )
 }
 
-pub(crate) fn first_lacking_implied(
+/// [`first_lacking`], by what `counts` of what they hold.
+pub(crate) fn lacking_by(
     catalogue: &Catalogue,
     facts: &Facts,
     who: &Who,
     permissions: &BTreeSet<Permission>,
     scope: Scope<'_>,
     implies: Implies,
+    counts: Counts,
 ) -> Result<Option<Permission>, Undecided> {
     let mut permissions = permissions.clone();
     imply(&mut permissions, implies);
@@ -468,7 +542,7 @@ pub(crate) fn first_lacking_implied(
             permission,
             scope,
             rules,
-            for_giving: true,
+            counts,
         };
         match STEPS.decide(&question) {
             Ok(Outcome::Allow { .. }) => {}
@@ -827,9 +901,50 @@ struct Question<'a> {
     permission: Permission,
     scope: Scope<'a>,
     rules: &'a About<'a>,
-    /// Whether the caller is to hold it to give it to others: what they have under a condition does
-    /// not count then.
-    for_giving: bool,
+    counts: Counts,
+}
+
+/// Which role bindings with a condition count for the caller, when it is true. One without always does.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Counts {
+    /// One that somebody gave with a condition of the customer's.
+    conditional: bool,
+    /// One that an approval made, which ends.
+    approved: bool,
+}
+
+impl Counts {
+    const ALL: Self = Self {
+        conditional: true,
+        approved: true,
+    };
+    /// What the caller is to hold to give it to others.
+    pub(crate) const TO_GIVE: Self = Self {
+        conditional: false,
+        approved: true,
+    };
+    const TO_GIVE_FOR_GOOD: Self = Self {
+        conditional: false,
+        approved: false,
+    };
+    /// What the caller may do without any approval.
+    const FOR_GOOD: Self = Self {
+        conditional: true,
+        approved: false,
+    };
+
+    fn has(self, binding: &BindingRecord) -> bool {
+        match binding.condition {
+            None => true,
+            Some(_) if is_approval_s(binding) => self.approved,
+            Some(_) => self.conditional,
+        }
+    }
+}
+
+/// Whether an approval made it: its condition is then the end alone ([`BindingRecord`]).
+fn is_approval_s(binding: &BindingRecord) -> bool {
+    binding.origin == Origin::Approval
 }
 
 /// Whether a step refuses. One that cannot say is an error, and never passed over as a role
@@ -981,9 +1096,8 @@ impl Question<'_> {
             self.scope,
         )?;
         let (mut missing, mut is_open) = (BTreeSet::new(), false);
-        for b in giving {
+        for b in giving.into_iter().filter(|b| self.counts.has(b)) {
             match b.formula().map(|f| self.facts.answers.get(f)) {
-                Some(_) if self.for_giving => {}
                 None | Some(Some(Answer::True)) => {
                     let by = By::Binding {
                         id: b.uid,
@@ -1113,7 +1227,6 @@ fn root<'a>(facts: &'a Facts, scope: Scope<'_>) -> Result<&'a NodeFacts, Undecid
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
-    use torngat_api::iam::Origin;
 
     use super::*;
 
@@ -1190,7 +1303,7 @@ mod tests {
                 permission,
                 scope: Scope::Platform,
                 rules: &Ok(Vec::new()),
-                for_giving: false,
+                counts: Counts::ALL,
             })?;
             Ok(matches!(outcome, Outcome::Allow { .. }))
         };
@@ -1326,7 +1439,7 @@ mod tests {
                 permission: CREATE,
                 scope: Scope::Organization { org: "acme" },
                 rules,
-                for_giving: false,
+                counts: Counts::ALL,
             })?;
             Ok(match outcome {
                 Outcome::Allow { .. } => None,

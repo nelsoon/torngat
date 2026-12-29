@@ -6,6 +6,10 @@
 //! what is moved again: whatever was let in below it by a role from its old place is decided again. It
 //! touches nothing in it: names, paths, role bindings, deny rules, tags and keys stay as they are.
 //!
+//! What an approval gives for a time (#557) counts for none of the three, nor does a role under a condition of
+//! the customer's: whoever had `admin` so could move something into a folder where they have a role for good, and
+//! keep access to it.
+//!
 //! When its own record changed meanwhile it is refused with `409`, and not done again here: where it was
 //! is part of what was decided. That other folders changed is no reason to refuse, and it is done again.
 
@@ -129,7 +133,8 @@ struct Move<'a> {
 }
 
 impl<'a> Move<'a> {
-    /// Asks `permission` on both places too, the folders `from` and `to`, or for `None` the organization.
+    /// Asks `permission`, without what an approval gives, on what is moved and on both places: the folders
+    /// `from` and `to`, or for `None` the organization.
     async fn asked(
         st: &'a AppState,
         by: &'a Principal,
@@ -155,9 +160,10 @@ impl<'a> Move<'a> {
             from,
             to,
         };
-        // The second can decide the first again, and refuse because of that.
-        for place in [&go.from, &go.to] {
-            let asked = go.within.by.also_now(permission, place).await;
+        // A later one can decide the first again, and refuse because of that. What is moved was asked before
+        // the handler ran, but not whether the caller has that permission for a time or under a condition only.
+        for place in [&go.within.of, &go.from, &go.to] {
+            let asked = go.within.by.moving(permission, place).await;
             go.told(asked).await?;
         }
         Ok(go)
@@ -166,7 +172,9 @@ impl<'a> Move<'a> {
     /// `done`, whose refusal names the place that it is moved from only to who may read that, also where the
     /// request names the same: that would confirm a guess.
     async fn told<T>(&self, mut done: Result<T, ApiError>) -> Result<T, ApiError> {
-        if let Err(ApiError::PermissionDenied { resource, .. }) = &mut done
+        if let Err(
+            ApiError::PermissionDenied { resource, .. } | ApiError::HeldForATime { resource, .. },
+        ) = &mut done
             && *resource == path(&self.from)
             && !matches!(self.within.by.may_read().await, Ok(true))
         {

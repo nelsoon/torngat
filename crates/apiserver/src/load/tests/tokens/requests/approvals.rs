@@ -5,13 +5,16 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use time::format_description::well_known::Rfc3339;
 use time::{Duration, OffsetDateTime};
 
+use super::super::super::accounts::key;
 use super::*;
 use crate::testing::FormulaProgram;
 
 const ON_ORG: &str = "/v1/orgs/acme/roleBindings";
 const ON_WEB: &str = "/v1/orgs/acme/projects/web/roleBindings";
+const MOVE_WEB: &str = "/v1/orgs/acme/projects/web:move";
+const MOVE_A: &str = "/v1/orgs/acme/folders/a:move";
 
-/// [`SignedIn`] with a formula program that knows the one form of an approval's condition, by the time of
+/// [`SignedIn`] with a formula program that knows `yes` and the one form of an approval's condition, by the time of
 /// the request and as much later as `later` says, in seconds.
 struct Timed {
     s: SignedIn,
@@ -34,7 +37,11 @@ impl Timed {
             let at = at + Duration::seconds(by.load(Ordering::SeqCst));
             let formulas = r["formulas"].as_array()?.iter();
             let said = formulas.map(|f| {
-                let end = f.as_str()?.strip_prefix("request.time < timestamp('")?;
+                let text = f.as_str()?;
+                if text == "yes" {
+                    return Some(json!({"value": true}));
+                }
+                let end = text.strip_prefix("request.time < timestamp('")?;
                 Some(json!({"value": at < time_of(end.strip_suffix("')")?)}))
             });
             said.collect::<Option<Vec<_>>>().map(Value::from)
@@ -643,29 +650,407 @@ async fn an_approval_and_a_cancel_at_once_make_one() {
     t.s.end().await;
 }
 
-/// Somebody who has `admin` for a time does what an administrator does, and gives no role to anybody, nor
-/// makes an eligibility: what is held under a condition is not given.
+/// A request to give `role` to `who`.
+fn to(role: &str, who: Value) -> Value {
+    json!({"spec": {"role": role, "principal": who}})
+}
+
+/// A request for an eligibility on `acme` for `role`.
+fn eligibility(role: &str, who: Value, approver: Value) -> Value {
+    json!({"node": node(&org()), "spec": {
+        "role": role, "principal": who, "max_seconds": 300, "approvers": [approver],
+    }})
+}
+
+const NEW_ROLE: &str = "/v1/orgs/acme/roles?role_id=reads";
+
+impl SignedIn {
+    /// Makes the folders `a` and `b`, with the project `web` in `a`.
+    async fn has_web_in_a(&self) {
+        for of in ["a", "b"] {
+            let new = format!("/v1/orgs/acme/folders?folder_id={of}");
+            self.e.done("POST", &new, json!({"spec": {}})).await;
+        }
+        self.e.done("POST", MOVE_WEB, json!({"parent": "a"})).await;
+    }
+
+    /// Gives `ann` the role `admin` of `acme` for an hour, by an approval.
+    async fn admin_for_an_hour(&self) {
+        let by = self.eligible(&org(), "admin", named("user", "ann")).await;
+        let id = self.requested("ann", &by).await;
+        self.approves("bob", &id, 200).await;
+    }
+}
+
+/// Q838: whoever has `admin` for a time gives roles to others as an administrator does, on the organization
+/// and in a project, by an eligibility and by a new role too. What they gave stays when their time is over;
+/// then they give nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_temporary_admin_gives_no_role() {
+async fn what_a_temporary_admin_gave_outlasts_them() {
     let t = Timed::new().await;
     let s = &t.s;
-    let by = s.eligible(&org(), "admin", named("user", "ann")).await;
+    s.admin_for_an_hour().await;
+    let ann = s.signed("ann").await;
+    let [zoe, bob] = ["zoe", "bob"].map(|id| named("user", id));
+    let group = named("group", "ops");
+    let own = json!({"permissions": super::custom::READS});
+    let mut of_own = to("reads", zoe.clone());
+    of_own["spec"]["role_owner"] = json!("organization");
+    for (uri, body) in [
+        (ON_ORG, to("viewer", zoe.clone())),
+        (ON_ORG, to("admin", group.clone())),
+        (ON_WEB, to("editor", zoe.clone())),
+        (ELIGIBLE, eligibility("admin", zoe, bob.clone())),
+        (ELIGIBLE, eligibility("viewer", group, bob)),
+        (NEW_ROLE, own),
+        (ON_ORG, of_own),
+    ] {
+        s.has(&ann, ("POST", uri), body, 200).await;
+    }
+    assert_eq!(s.networks("zoe").await, 200);
+    t.later.store(3600, Ordering::SeqCst);
+    let late = to("viewer", named("user", "bob"));
+    s.has(&ann, ("POST", ON_ORG), late, 403).await;
+    assert_eq!(s.networks("zoe").await, 200);
+    assert_eq!(s.networks("ann").await, 403);
+    t.s.end().await;
+}
+
+/// Q838: they give nothing to themself: not by their name nor by a group of theirs, not as who may ask nor as
+/// who approves, on the organization or in a project, and they widen no role that is there. Who holds the
+/// role for good too, but may give only for a time, is no better.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_temporary_holder_names_themself_nowhere() {
+    let t = Timed::new().await;
+    let s = &t.s;
+    s.e.grant(&org(), "viewer", "ann").await;
+    s.e.role("there", 43, &["network.networks.list"]).await;
+    s.admin_for_an_hour().await;
+    let ann = s.signed("ann").await;
+    let (me, mine) = (named("user", "ann"), named("group", "dev"));
+    let zoe = named("user", "zoe");
+    let before = s.e.done("GET", ON_ORG, json!(null)).await;
+    let mut asked = Vec::new();
+    for who in [me, mine] {
+        for role in ["viewer", "admin"] {
+            asked.extend([
+                (ON_ORG, to(role, who.clone())),
+                (ON_WEB, to(role, who.clone())),
+                (ELIGIBLE, eligibility(role, who.clone(), zoe.clone())),
+                (ELIGIBLE, eligibility(role, zoe.clone(), who.clone())),
+            ]);
+        }
+    }
+    for (uri, body) in asked {
+        let v = s.has(&ann, ("POST", uri), body.clone(), 403).await;
+        let said = text(&v, "/error/message");
+        assert!(said.contains("only for a time"), "{uri} {body}: {said}");
+    }
+    let there = "/v1/orgs/acme/roles/there";
+    let more = json!({"permissions": super::custom::READS});
+    let v = s.has(&ann, ("PATCH", there), more, 403).await;
+    let said = text(&v, "/error/message");
+    assert!(said.contains("Make a new role"), "{said}");
+    // What adds nothing gives nothing.
+    let title = json!({"title": "Reads", "permissions": ["network.networks.list"]});
+    s.has(&ann, ("PATCH", there), title, 200).await;
+    let after = s.e.done("GET", ON_ORG, json!(null)).await;
+    assert_eq!(after["items"], before["items"]);
+    let all = s.e.done("GET", ELIGIBLE, json!(null)).await;
+    assert_eq!(all["items"].as_array().unwrap().len(), 1);
+    t.s.end().await;
+}
+
+/// An eligibility lets others give its role, so who may give roles only for a time names themself in none,
+/// though they may make eligibilities for good.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_right_to_give_counts_for_an_eligibility() {
+    let t = Timed::new().await;
+    let s = &t.s;
+    s.e.grant(&org(), "viewer", "ann").await;
+    s.e.role("makes", 43, &["iam.eligibilities.create"]).await;
+    s.e.give_own(ON_ORG, "makes", "ann").await;
+    s.admin_for_an_hour().await;
+    let ann = s.signed("ann").await;
+    let zoe = named("user", "zoe");
+    let mine = eligibility("viewer", named("user", "ann"), zoe.clone());
+    let v = s.has(&ann, ("POST", ELIGIBLE), mine, 403).await;
+    let said = text(&v, "/error/message");
+    assert!(
+        said.contains("iam.roleBindings.create on orgs/acme only for a time"),
+        "{said}"
+    );
+    let theirs = eligibility("viewer", zoe, named("user", "bob"));
+    s.has(&ann, ("POST", ELIGIBLE), theirs, 200).await;
+    t.s.end().await;
+}
+
+/// Who may give roles for good gives what an approval gave them until its end: the end is asked for what is
+/// given too, not only for the permission by which they give.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_an_approval_gave_is_given_until_its_end() {
+    let t = Timed::new().await;
+    let s = &t.s;
+    s.e.role("gives", 43, &["iam.roleBindings.create"]).await;
+    s.e.give_own(ON_ORG, "gives", "ann").await;
+    let by = s.eligible(&org(), "viewer", named("user", "ann")).await;
     let id = s.requested("ann", &by).await;
     s.approves("bob", &id, 200).await;
     let ann = s.signed("ann").await;
+    let theirs = |who| to("viewer", named("user", who));
+    s.has(&ann, ("POST", ON_ORG), theirs("zoe"), 200).await;
+    t.later.store(3600, Ordering::SeqCst);
+    s.has(&ann, ("POST", ON_ORG), theirs("cid"), 403).await;
+    assert_eq!(s.networks("zoe").await, 200);
+    t.s.end().await;
+}
+
+/// Q852: a deny rule of the organization's own keeps keys and trusts of service accounts from whoever has
+/// `admin` for a time, aimed at everybody but named people, at a person or at a group. It stops a mistake
+/// only: they are `admin`, and delete the rule.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deny_rule_keeps_keys_from_a_temporary_admin_until_they_delete_it() {
+    let t = Timed::new().await;
+    let s = &t.s;
+    s.e.new_account("app").await;
+    s.e.grant(&org(), "admin", "ada").await;
+    s.admin_for_an_hour().await;
+    let ann = s.signed("ann").await;
+    // Everybody else here is in `dev`, a group that one of the rules is about.
+    let mut claims = SignedIn::claims("ada");
+    claims["groups"] = json!(["leads"]);
+    let ada = s.exchanged(&s.idp.token(&claims)).await;
+    let keys = "/v1/orgs/acme/serviceAccounts/app/keys";
+    let trust = "/v1/orgs/acme/serviceAccounts/app/trusts/partner/prog";
+    let rules = "/v1/orgs/acme/denyRules";
+    let outlast = ["iam.serviceAccountKeys.create", "iam.serviceAccounts.trust"];
+    let (me, dev) = (named("user", "ann"), named("group", "dev"));
+    let all = json!({"kind": "all"});
+    for (n, about, except) in [
+        (1, all, json!([named("user", "ada")])),
+        (2, me, json!([])),
+        (3, dev, json!([])),
+    ] {
+        let spec = json!({"principals": [about], "except": except, "permissions": outlast});
+        let rule = json!({"node": node(&org()), "spec": spec});
+        let make = format!("{rules}?deny_rule_id=lasting");
+        s.has(&ada, ("POST", &make), rule, 200).await;
+        let made = key(&format!("k{n}"), n);
+        let reference = json!({"reference": "0".repeat(32)});
+        for (method, uri, body) in [("POST", keys, made.clone()), ("PUT", trust, reference)] {
+            let v = s.has(&ann, (method, uri), body, 403).await;
+            let by = &v["error"]["details"][0]["decided_by"];
+            assert_eq!(by, &json!(["orgs/acme/denyRules/lasting"]), "{v}");
+        }
+        // Nor do they give a role that has these permissions, to an account or to anybody.
+        let theirs = to("admin", named("user", "zoe"));
+        s.has(&ann, ("POST", ON_ORG), theirs, 403).await;
+        let hers = key("of-ada", 9);
+        s.has(&ada, ("POST", keys), hers, 200).await;
+        let one = format!("{keys}/of-ada");
+        s.has(&ada, ("DELETE", &one), json!(null), 200).await;
+
+        let rule = format!("{rules}/lasting");
+        s.has(&ann, ("DELETE", &rule), json!(null), 200).await;
+        s.has(&ann, ("POST", keys), made, 200).await;
+        let one = format!("{keys}/k{n}");
+        s.has(&ada, ("DELETE", &one), json!(null), 200).await;
+    }
+    t.s.end().await;
+}
+
+/// Of a session that does not state its groups, any group of its provider may be theirs: they name users, or
+/// sign in again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_temporary_admin_without_stated_groups_names_no_group() {
+    let t = Timed::new().await;
+    let s = &t.s;
+    s.admin_for_an_hour().await;
+    let mut claims = SignedIn::claims("ann");
+    claims.as_object_mut().unwrap().remove("groups");
+    let silent = s.exchanged(&s.idp.token(&claims)).await;
+    let group = to("viewer", named("group", "ops"));
+    let v = s.has(&silent, ("POST", ON_ORG), group.clone(), 403).await;
+    let said = text(&v, "/error/message");
+    assert!(said.contains("Sign in again"), "{said}");
+    let zoe = to("viewer", named("user", "zoe"));
+    s.has(&silent, ("POST", ON_ORG), zoe, 200).await;
+    let ann = s.signed("ann").await;
+    s.has(&ann, ("POST", ON_ORG), group, 200).await;
+    t.s.end().await;
+}
+
+/// Who is `admin` for good loses nothing by an approval beside it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lasting_admin_with_an_approval_names_themself() {
+    let t = Timed::new().await;
+    let s = &t.s;
+    s.e.grant(&org(), "admin", "ann").await;
+    s.admin_for_an_hour().await;
+    let ann = s.signed("ann").await;
+    let mine = to("viewer", named("user", "ann"));
+    s.has(&ann, ("POST", ON_ORG), mine, 200).await;
+    t.s.end().await;
+}
+
+/// A move gives roles to whoever has one where something goes, so who has `admin` for a time moves nothing to
+/// where they have a role for good, and keeps no access by it: they need a role that does not end on each of the
+/// three places. The refusal says on which, but not where a project is that they may not read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_temporary_admin_moves_nothing() {
+    let t = Timed::new().await;
+    let s = &t.s;
+    s.has_web_in_a().await;
+    let of_web = node(&web());
+    let (web, folder_a) = (MOVE_WEB, MOVE_A);
+    let [on_a, on_b] = ["a", "b"].map(|of| format!("/v1/orgs/acme/folders/{of}/roleBindings"));
+    let lasting = async |on: &str| {
+        let me = to("admin", named("user", "ann"));
+        s.e.done("POST", on, me).await;
+    };
+    s.admin_for_an_hour().await;
+    let ann = s.signed("ann").await;
+    let refused = async |uri: &str, parent: Option<&str>, lacks: &str| {
+        let body = json!({ "parent": parent });
+        let v = s.has(&ann, ("POST", uri), body, 403).await;
+        let said = text(&v, "/error/message");
+        let want = format!("{lacks} only for a time");
+        assert!(said.contains(&want), "{uri} {parent:?}: {said}");
+        assert!(said.contains("a role that does not end"), "{said}");
+    };
+    let projects = "tenancy.projects.move on";
+    lasting(&on_b).await;
+    refused(
+        web,
+        Some("b"),
+        &format!("{projects} orgs/acme/projects/web"),
+    )
+    .await;
+    lasting(ON_WEB).await;
+    refused(web, Some("b"), &format!("{projects} orgs/acme/folders/a")).await;
+    let rule = json!({"node": of_web, "spec": {
+        "principals": [named("user", "ann")], "permissions": ["tenancy.projects.get"],
+    }});
+    let rules = "/v1/orgs/acme/denyRules";
+    s.e.done("POST", &format!("{rules}?deny_rule_id=hidden"), rule)
+        .await;
+    let hidden = format!("{projects} the place of orgs/acme/projects/web");
+    for to in [Some("b"), None] {
+        refused(web, to, &hidden).await;
+    }
+    s.e.done("DELETE", &format!("{rules}/hidden"), json!(null))
+        .await;
+    lasting(&on_a).await;
+    refused(web, None, &format!("{projects} orgs/acme")).await;
+    refused(folder_a, Some("b"), "tenancy.folders.move on orgs/acme").await;
+    // With one on all three, the approval beside them takes nothing away.
+    s.has(&ann, ("POST", web), json!({"parent": "b"}), 200)
+        .await;
+    refused(web, None, &format!("{projects} orgs/acme")).await;
+    lasting(ON_ORG).await;
+    for (uri, parent) in [(web, None), (folder_a, Some("b"))] {
+        s.has(&ann, ("POST", uri), json!({ "parent": parent }), 200)
+            .await;
+    }
+    t.s.end().await;
+}
+
+/// Nor does who has it until a time by a condition of the customer's, also with an approval beside it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_role_with_an_end_of_the_customer_s_moves_nothing() {
+    let t = Timed::new().await;
+    let s = &t.s;
+    s.has_web_in_a().await;
+    let end = super::conditions::cond("request.time < timestamp('2999-01-01T00:00:00Z')");
+    s.e.grant_under(&org(), "admin", "ann", end).await;
+    let on_b = "/v1/orgs/acme/folders/b/roleBindings";
+    s.e.done("POST", on_b, to("admin", named("user", "ann")))
+        .await;
+    let ann = s.signed("ann").await;
+    s.has(&ann, ("POST", NEW_NETWORK), network(), 200).await;
+    let refused = async || {
+        for (uri, on) in [
+            (MOVE_WEB, "tenancy.projects.move on orgs/acme/projects/web"),
+            (MOVE_A, "tenancy.folders.move on orgs/acme/folders/a"),
+        ] {
+            let v = s.has(&ann, ("POST", uri), json!({"parent": "b"}), 403);
+            let v = v.await;
+            let said = text(&v, "/error/message");
+            let want = format!("{on} only for a time or under a condition");
+            assert!(said.contains(&want), "{uri}: {said}");
+        }
+    };
+    refused().await;
+    s.admin_for_an_hour().await;
+    refused().await;
+    t.s.end().await;
+}
+
+/// It is asked again at the write: who loses the lasting role on one of the three places meanwhile moves
+/// nothing, though the approval still gives them the permission there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_move_rests_on_its_three_lasting_roles_until_its_write() {
+    let t = Timed::new().await;
+    let s = &t.s;
+    s.has_web_in_a().await;
+    s.admin_for_an_hour().await;
+    let ann = s.signed("ann").await;
+    let lasting = async |on: &str| {
+        let me = to("admin", named("user", "ann"));
+        let given = s.e.done("POST", on, me).await;
+        format!("{on}/{}", text(&given, "/metadata/uid"))
+    };
+    let place = async || {
+        let web = s.e.done("GET", "/v1/orgs/acme/projects/web", json!(null));
+        text(&web.await, "/spec/parent").to_owned()
+    };
+    let tree = "tenancy/orgs/acme/tree";
+    let asked = || request("POST", MOVE_WEB, &ann, json!({"parent": "b"}));
+    let [on_a, on_b] = ["a", "b"].map(|of| format!("/v1/orgs/acme/folders/{of}/roleBindings"));
+    let revoked = async |given: &str| drop(s.e.done("DELETE", given, json!(null)).await);
+    let loses = async |given: &str, lost: &str| {
+        let (status, v) = s.write(asked(), tree, async || revoked(given).await).await;
+        let said = text(&v, "/error/message");
+        let want = format!("tenancy.projects.move on {lost} only for a time");
+        assert!(status == 403 && said.contains(&want), "{status} {said}");
+        assert_eq!(place().await, "a");
+    };
+    let on_web = lasting(ON_WEB).await;
+    let given_a = lasting(&on_a).await;
+    loses(&lasting(&on_b).await, "orgs/acme/folders/b").await;
+    lasting(&on_b).await;
+    // Whom the write refuses is not told the name of where it is.
+    loses(&given_a, "the place of orgs/acme/projects/web").await;
+    // `web` is in `a`: without a role of its own it is lost with that one.
+    let given_a = lasting(&on_a).await;
+    revoked(&on_web).await;
+    loses(&given_a, "orgs/acme/projects/web").await;
+    lasting(&on_a).await;
+    // A role of somebody else is another matter: decided again, and moved.
+    let other = async || drop(s.e.grant(&web(), "viewer", "zoe").await);
+    let (status, v) = s.write(asked(), tree, other).await;
+    assert_eq!((status, place().await), (200, "b".to_owned()), "{v}");
+    t.s.end().await;
+}
+
+/// What somebody has under a condition of the customer's they still give to nobody: only what an approval
+/// gave is different.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_role_under_a_customer_s_condition_gives_to_nobody() {
+    let t = Timed::new().await;
+    let s = &t.s;
+    let key = s.e.grant(&org(), "admin", "ann").await;
+    let mut given: Value = serde_json::from_slice(&s.e.raw(&key).await.value).unwrap();
+    given["condition"] = super::conditions::cond("yes");
+    s.e.put(&key, given).await;
+    let ann = s.signed("ann").await;
     s.has(&ann, ("POST", NEW_NETWORK), network(), 200).await;
     for who in ["ann", "zoe"] {
-        let role = json!({"spec": {"role": "viewer", "principal": named("user", who)}});
-        let v = s.has(&ann, ("POST", ON_ORG), role, 403).await;
-        assert_eq!(v["error"]["status"], "PERMISSION_DENIED", "{v}");
-        let to = json!({"node": node(&org()), "spec": {
-            "role": "viewer", "principal": named("user", who), "max_seconds": 300,
-            "approvers": [named("user", "bob")],
-        }});
-        s.has(&ann, ("POST", ELIGIBLE), to, 403).await;
+        let v = to("viewer", named("user", who));
+        let v = s.has(&ann, ("POST", ON_ORG), v, 403).await;
+        let said = text(&v, "/error/message");
+        assert!(said.contains("given only by who holds all of it"), "{said}");
     }
-    let all = s.e.done("GET", ON_ORG, json!(null)).await;
-    assert_eq!(all["items"].as_array().unwrap().len(), 1);
     t.s.end().await;
 }
 

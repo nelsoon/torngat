@@ -109,6 +109,7 @@ fn decisions(code: &str) -> Vec<&str> {
         "decide",
         "may_give",
         "may_give_role",
+        "may_give_this",
         "first_lacking",
         "decide_for_giving",
         "formulas_asked",
@@ -724,7 +725,13 @@ mod stored {
         let web = Scope::Project { org, project };
         let by = let_in(&st, &acme).await.unwrap();
         let give = Permission::IamRoleBindingsCreate;
-        let gives = || Gives::Role(torngat_api::iam::RoleName::new("editor").unwrap(), None);
+        let gives = || {
+            Gives::Role(
+                torngat_api::iam::RoleName::new("editor").unwrap(),
+                None,
+                torngat_iam::Reach::Others,
+            )
+        };
         let asked = || {
             let now = by.proof.now();
             let also = now
@@ -772,7 +779,8 @@ mod stored {
         let web = Scope::Project { org, project };
         let by = let_in(&st, &acme).await.unwrap();
         let give = Permission::IamRoleBindingsCreate;
-        let gives = || Gives::Role(torngat_api::iam::RoleName::new("editor").unwrap(), None);
+        let editor = torngat_api::iam::RoleName::new("editor").unwrap();
+        let gives = || Gives::Role(editor.clone(), None, torngat_iam::Reach::Others);
         by.giving_in(give, &web, gives()).await.unwrap();
         for _ in 0..2 {
             let asking = by.asking(give, &web).await.unwrap();

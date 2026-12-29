@@ -24,6 +24,7 @@ mod freeze;
 mod grant;
 mod permission;
 mod person;
+mod reach;
 mod record;
 mod role;
 mod session;
@@ -62,7 +63,7 @@ pub use decide::{
     By, Facts, Frozen, Give, NodeFacts, Outcome, Outside, Owner, Provider, Undecided, User,
     WITHHELD_FROM_ACCOUNTS, Who, belongs, custom_roles_for, damaged, decide, decide_for_giving,
     first_lacking, formulas_asked, is_guest, is_last_administrator, may_give, may_give_role,
-    standing, unusable_rules,
+    may_give_this, standing, unusable_rules,
 };
 pub use deny::{
     DenyRule, DenyRuleDamage, DenyRuleRecord, MAX_DENY_RULE_RECORD_LEN, StoredDenyRule,
@@ -75,6 +76,7 @@ pub use freeze::UnderFreeze;
 pub use grant::{BindingRecord, StoredBinding};
 pub use permission::Permission;
 pub use person::{BadSubject, Person, PersonOwner, Subject};
+pub use reach::Reach;
 pub use record::Misread;
 pub use role::{Catalogue, CatalogueError, KEY_ONLY, Role};
 pub use session::{
@@ -259,9 +261,11 @@ impl fmt::Display for Scope<'_> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Gives {
     /// A role, and its owner, to someone.
-    Role(RoleName, Option<RoleOwner>),
+    Role(RoleName, Option<RoleOwner>, Reach),
     /// Permissions, to a role that is made or changed.
-    Permissions(BTreeSet<Permission>),
+    Permissions(BTreeSet<Permission>, Reach),
+    /// What is moved, to those who have a role where it goes.
+    Place,
 }
 
 /// Decides whether a caller has a permission. Only `Ok(Outcome::Allow { .. })` lets a request go on.
@@ -287,29 +291,17 @@ pub trait Evaluator: fmt::Debug + Send + Sync {
         scope: Scope<'_>,
     ) -> Result<Outcome, Undecided>;
 
-    /// Whether `who` holds all of the role of this name and owner on `scope`, without which they give
-    /// it to nobody ([`may_give_role`]). By an evaluator that does not say, nobody gives any.
+    /// Whether `who`, who has `permission` on `scope`, may give there what `gives` says
+    /// ([`may_give_this`]). By an evaluator that does not say, nobody gives anything.
     fn may_give(
         &self,
         _facts: &Facts,
         _who: &Who,
-        _role: &RoleName,
-        _owner: Option<RoleOwner>,
+        _permission: Permission,
+        _gives: &Gives,
         _scope: Scope<'_>,
     ) -> Result<Give, Undecided> {
         Ok(Give::NotHeld(None))
-    }
-
-    /// The first of `permissions` that `who` does not hold on `scope`, without which they put it in no
-    /// role ([`first_lacking`]). By an evaluator that does not say, nobody holds any.
-    fn first_lacking(
-        &self,
-        _facts: &Facts,
-        _who: &Who,
-        permissions: &BTreeSet<Permission>,
-        _scope: Scope<'_>,
-    ) -> Result<Option<Permission>, Undecided> {
-        Ok(permissions.first().copied())
     }
 
     /// Whether `who` has `permission` on `scope` to give it to others ([`decide_for_giving`]). By an
@@ -392,21 +384,11 @@ impl Evaluator for Roles {
         &self,
         facts: &Facts,
         who: &Who,
-        role: &RoleName,
-        owner: Option<RoleOwner>,
+        permission: Permission,
+        gives: &Gives,
         scope: Scope<'_>,
     ) -> Result<Give, Undecided> {
-        may_give_role(&self.0, facts, who, role, owner, scope)
-    }
-
-    fn first_lacking(
-        &self,
-        facts: &Facts,
-        who: &Who,
-        permissions: &BTreeSet<Permission>,
-        scope: Scope<'_>,
-    ) -> Result<Option<Permission>, Undecided> {
-        first_lacking(&self.0, facts, who, permissions, scope)
+        may_give_this(&self.0, facts, who, permission, gives, scope)
     }
 
     fn decide_for_giving(

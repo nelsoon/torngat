@@ -22,7 +22,8 @@ use torngat_api::iam::{
 use torngat_api::view::Empty;
 use torngat_api::{Etag, Name};
 use torngat_iam::{
-    Catalogue, Custom, CustomOwner, Format, Gives, Permission, Principal, StoredRole, decode_roles,
+    Catalogue, Custom, CustomOwner, Format, Gives, Permission, Principal, Reach, StoredRole,
+    decode_roles,
 };
 use torngat_store::{Condition, Key, Operation, Prefix, StoreError, Versioned};
 use uuid::Uuid;
@@ -320,7 +321,10 @@ pub async fn create_custom_role(
     let on = authorized.node()?.clone();
     let within = authorized.within()?;
     in_own_task(async move {
-        within.by.giving(Gives::Permissions(holds)).await?;
+        within
+            .by
+            .giving(Gives::Permissions(holds, Reach::Others))
+            .await?;
         create_in(&st, &by, &within.by, &on, &named, asked).await
     })
     .await
@@ -442,7 +446,8 @@ async fn update_in(
         let mut change = "changed".to_owned();
         if let (Some(holds), Some(names)) = (&holds, &asked.permissions) {
             let added = holds.difference(&held.permissions).copied().collect();
-            authorized.giving(Gives::Permissions(added)).await?;
+            let gives = Gives::Permissions(added, Reach::StoredRole);
+            authorized.giving(gives).await?;
             let mut names: BTreeSet<_> = names.iter().cloned().collect();
             if sent.names("inactive_permissions") {
                 let aside = held.custom.iter().flat_map(|c| &c.inactive);

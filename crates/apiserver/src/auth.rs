@@ -1564,8 +1564,8 @@ async fn decide(
     };
     let with = |stored| with_custom(state, evaluator, stored).map_err(|e| unchecked(&e));
     let given = match gives {
-        Some(Gives::Role(role, _)) => Some(role.as_str()),
-        Some(Gives::Permissions(_)) | None => None,
+        Some(Gives::Role(role, ..)) => Some(role.as_str()),
+        Some(Gives::Permissions(..) | Gives::Place) | None => None,
     };
     let stored = read.roles(|name| given == Some(name) || read.binds(name));
     let unread = stored
@@ -1645,14 +1645,14 @@ async fn decide(
             let held = held.transpose().map_err(undecided)?;
             match (gives, held) {
                 (None, _) | (_, None | Some(Give::Yes)) => {}
-                (Some(Gives::Permissions(_)), Some(Give::NotHeld(Some(lacks)))) => {
+                (Some(Gives::Permissions(..)), Some(Give::NotHeld(Some(lacks)))) => {
                     return Err(ApiError::PermissionNotHeld {
                         permission: *lacks,
                         resource: scope.to_string(),
                         roles: not_held(*lacks)?,
                     });
                 }
-                (Some(Gives::Role(role, owner)), Some(Give::NotHeld(Some(lacks)))) => {
+                (Some(Gives::Role(role, owner, _)), Some(Give::NotHeld(Some(lacks)))) => {
                     return Err(ApiError::RoleNotHeld {
                         role: role_as(role, *owner),
                         permission: *lacks,
@@ -1660,7 +1660,7 @@ async fn decide(
                         roles: not_held(*lacks)?,
                     });
                 }
-                (Some(Gives::Role(role, owner)), Some(Give::NoSuchRole)) => {
+                (Some(Gives::Role(role, owner, _)), Some(Give::NoSuchRole)) => {
                     let own = match judged.has_own_role(role) {
                         _ if unread => Own::Unreadable,
                         false => Own::None,
@@ -1668,13 +1668,21 @@ async fn decide(
                     };
                     return Err(no_such_role(role, *owner, own, scope));
                 }
-                (Some(Gives::Role(role, owner)), Some(Give::InactivePermission)) => {
+                (Some(Gives::Role(role, owner, _)), Some(Give::InactivePermission)) => {
                     return Err(crate::crud::invalid(format!(
                         "the role {} has a permission that gives nothing on this server: it can be \
                          given once that permission is taken out of it (in `system`, an \
                          administrator's key can give it as it is)",
                         role_as(role, *owner)
                     )));
+                }
+                (Some(_), Some(Give::OnlyForATime(permission, reach))) => {
+                    state.places.denied(&caller.principal);
+                    return Err(ApiError::HeldForATime {
+                        permission: *permission,
+                        resource: scope.to_string(),
+                        reach: *reach,
+                    });
                 }
                 // Nobody can show that they hold all of it.
                 (Some(_), Some(_)) => {

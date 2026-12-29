@@ -127,6 +127,8 @@ them all that it gives your own.
 
 - **You can only give a role of which you hold everything yourself, in that place.** The answer names what you lack, and the
   roles that would do.
+- **What you hold only for a time, you give to others and not to yourself**: [what that means](#approve-deny-or-end-it). This also holds for
+  a role that you have for good, when you may give roles only for a time. What you hold under a condition of another kind, you give to nobody.
 - **You can only make a role of what you hold yourself on the organization**, and add to one only what you hold there. What
   you hold on a project alone does not count.
 - **The last `admin` of the organization cannot be taken away**: give `admin` to someone else first. With only one, `grant`
@@ -269,7 +271,8 @@ Join them with `&&` (and), `||` (or), `!` (not) and brackets. Nothing else can b
 - To say what holds for projects that have no tag of their own, attach one to the organization: `torngat tag attach env=dev --org acme`.
 - **You cannot change a condition**, as nothing else of a grant or a rule: make another one, then delete the first.
 - A role that somebody has without a condition is theirs, whatever the conditions of the same role say. Revoke it first.
-- **A role with a condition never counts as the last `admin` of the organization, nor for giving a role to others.**
+- **A role with a condition never counts as the last `admin` of the organization, nor for giving a role to others, nor for
+  [moving](folders.md#move-a-folder-or-a-project) a folder or a project.** The one exception, for giving, is a role that [was approved for a time](#approve-deny-or-end-it).
 - Access that ends at a time ends from the next request on. A change that was on its way can still be made in the first seconds, and an open
   console closes about a minute later.
 - A key or a value that a formula names must be there, and cannot be deleted while the formula names it.
@@ -392,16 +395,36 @@ torngat access request revoke 0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b --org acme
   answers their own request. One approval is enough. An approver needs no role.
 - When a group may ask, look whether the person is still in it before you approve: somebody who left it after they asked can still be
   approved.
-- **An hour of `admin` is `admin`.** The person can give no role to anybody while they have theirs for a time, but some of what an `admin`
-  can do stays when the hour is over, and can let them in again:
-  - a **trust** of a service account: an account of another organization then acts as it, with no end;
-  - a **key** of a service account, for 366 days at most;
-  - an **identity provider** that they add or change: whoever controls it can later sign in as anybody of it, a permanent `admin` or an
-    approver included;
-  - a **deny rule** that they remove, which held them or somebody else.
+- **An hour of `admin` is `admin`.** Approve it as you would give `admin`, or make an eligibility for a role that can do less.
+- **Who has a role for a time can give it to others, and those keep it** when the time is over: a role, an eligibility, or a new role of your
+  own. They cannot give it to themselves. Refused is what names them or a group that they are in, also as an approver, and a permission added
+  to a role of your own that is there: they make a new role and give that to others. When their sign-in does not say which groups they are in, they
+  cannot name any group of their identity provider: they name users, or sign in again so that it says them.
+  This also holds for a role that they have for good, when they may give roles only for a time.
+- **Who has `admin` for a time moves no folder and no project.** A move changes who has access, them included, so it needs `admin` that does not
+  end [in three places](folders.md#move-a-folder-or-a-project). `admin` under a [condition](#conditions-when-a-role-or-a-deny-rule-counts) of
+  your own does not count either.
+- Some of what an `admin` does for an hour stays, and can let them in again:
+  - a **service account** that they give a role: with a **key** of it, for 366 days at most, or a **trust**, with no end, by which an account of
+    another organization acts as it. The same with a service account that has a role already. **An account with `admin` can then give them a
+    role that does not end**: see [below](#keys-and-trusts-stay-after-the-hour);
+  - an **identity provider** that they add, change or enable again: whoever controls it can later sign in as anybody of it, a permanent `admin`
+    or an approver included;
+  - a **deny rule** that they remove, which held them or somebody else;
+  - a **tag** that they change, so that a condition on a role of theirs becomes true;
+  - an agreement with **another organization**: a new one with an organization of theirs, and a role for their account there; or one that they
+    make again, so that the roles that its people had come back;
+  - a **group** that they join later, or had joined after they signed in, when they gave it a role or named it in an eligibility as who may ask
+    or who approves;
+  - a **project** or a **folder** that they create in a folder where they have a role that does not end: they have that role in it too;
+  - **somebody else** to whom they gave a role, who can give them one.
 
-  Approve it as you would give `admin`, or make an eligibility for a role that can do less. Afterwards look at the organization's role
-  bindings, eligibilities, service account keys and trusts, identity providers and deny rules.
+  What they made or changed on **resources** stays too: an instance with their SSH key or their user data keeps running. That lets them into
+  the instance, not into the API.
+
+  Afterwards look at the organization's role bindings, eligibilities, own roles, service accounts with their keys and trusts, identity
+  providers, tags, other organizations and deny rules, at who is in the groups named there, at the projects and folders created in that time in
+  a folder where they have a role that does not end, and at the instances made in that time.
 - A person with an account at two of your identity providers is two people here: nobody can tell that they approve their own request.
   Choose approvers of the provider that who asks signs in with.
 - You can give less than was asked: a shorter time with `--for`, one project of the organization with `--project`. Never more.
@@ -420,6 +443,39 @@ torngat access request revoke 0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b --org acme
 - A request for a project that was deleted, or made again, cannot be approved: deny it. When a project is deleted while a role on it
   runs, the role gives nothing, and its request is shown as `active` until its time is over.
 - While the operator has frozen the organization nothing is approved. `deny`, `cancel` and `revoke` work.
+
+### Keys and trusts stay after the hour
+
+**A key of a service account, and a trust, that somebody made with `admin` for an hour do not end with the hour.** A key works until its own end, 366 days
+at most, and a trust until somebody deletes it. Nothing stops this, and nothing tells you of it. So look afterwards:
+
+```sh
+torngat service-account list --org acme                             # an account that nobody knows?
+torngat service-account get acme/deploy                             # of each: its keys, and its trusts
+torngat service-account disable acme/deploy                         # stops every key and every trust of it at once
+torngat service-account key delete acme/deploy ci                   # a key that nobody needs
+torngat service-account trust delete acme/deploy vendor/agent       # a trust that nobody needs
+torngat access list --org acme                                      # the roles of these accounts; with -o json, who gave each
+torngat access revoke 0f8c2f0e-6c1d-4a55-8a53-0d8f0c7f9b11 --org acme
+```
+
+`created_by` says who made a key or a trust, and `create_time` when. Do the same after somebody whom you no longer trust had `admin` for good.
+
+**A [deny rule](#deny-rules-what-nobody-may-do-whatever-their-roles) keeps it from happening by mistake, not from somebody who wants to.** This one lets only one
+group make keys and trusts:
+
+```sh
+torngat deny-rule create acme/no-lasting-access --whole-org --for all \
+  --except group:corp/3f0c9a4e-6d1b-4c55-9f1e-2f6a1b7c8d90 \
+  --permission iam.serviceAccountKeys.create --permission iam.serviceAccounts.trust
+```
+
+- **An `admin` for an hour can delete the rule**, as any `admin` can: no rule keeps that from them. So look at `torngat deny-rule list --org acme` too: is it still
+  there, and made when you made it?
+- A rule cannot be about "whoever has `admin` for a time". It is about everybody but those whom you name, as above, or about people or a group that you name:
+  `--for group:...` for the group that may ask for `admin`. Such a group is then held all the time.
+- Whom the rule holds cannot give `admin` to anybody either, as `admin` has these two permissions. In the exception, name somebody who has `admin` for good.
+- It does not stop keys and trusts that are there already.
 
 ## The emergency account
 
