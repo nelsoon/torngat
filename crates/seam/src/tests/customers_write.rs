@@ -52,6 +52,10 @@ impl Kind {
         serde_json::to_vec(&json!({"metadata": metadata, "spec": self.1})).unwrap()
     }
 
+    pub(super) fn new_record(&self, name: &str, uid: Uuid) -> Vec<u8> {
+        self.record(name, uid, json!({}))
+    }
+
     /// Stores the record `name` behind the seam's back; its uid and its revision.
     async fn stored(&self, store: &Store, name: &str) -> (Uuid, u64) {
         let uid = Uuid::now_v7();

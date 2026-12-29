@@ -67,6 +67,7 @@ fn the_callers_lists_known_answer() {
         "platform/settings",
         "platform/storagepools",
         "platform/volumetypes",
+        "quotas/orgs",
         "storage",
         "tenancy",
     ];
@@ -98,6 +99,7 @@ fn the_callers_lists_known_answer() {
         "platform/settings",
         "platform/storagepools",
         "platform/volumetypes",
+        "quotas/orgs",
         "storage/orgs/system",
         "tenancy/organizations",
         "tenancy/orgs/system",

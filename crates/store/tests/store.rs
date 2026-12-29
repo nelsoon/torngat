@@ -2594,6 +2594,8 @@ fn a_transaction_entry_is_made_only_where_allowed() {
             || f == "crates/seam/src/tests/api_callers.rs"
             || f == "crates/seam/src/tests/organization_state.rs"
             || f == "crates/seam/src/tests/customers_write.rs"
+            || f == "crates/seam/src/tests/quotas.rs"
+            || f == "crates/seam/src/ledger/tests/limits.rs"
             || f == "crates/seam/src/server/tests.rs"
             || f == "crates/controller/src/scheduler/view/tests/mod.rs"
             || f == "crates/controller/src/interfaces.rs"
@@ -2653,8 +2655,10 @@ fn a_transaction_entry_is_made_only_where_allowed() {
 /// A change that adds a caller adds its file here by name.
 #[test]
 fn transact_in_is_called_only_where_allowed() {
-    const ALLOWED: [&str; 9] = [
+    const ALLOWED: [&str; 10] = [
         "crates/store/src/lib.rs",
+        // A customer's write that adds to what a quota counts, in the lead that let it in (#145).
+        "crates/seam/src/ledger/places.rs",
         // The grant of a start whose instance has no node yet (#145).
         "crates/controller/src/scheduler/starts.rs",
         "crates/controller/src/node_refs.rs",
@@ -2716,6 +2720,8 @@ fn barrier_is_called_only_where_allowed() {
             "crates/seam/src/server/mod.rs",
             "crates/seam/src/client/mod.rs",
             "crates/seam/src/server/tests.rs",
+            // What a quota holds for a customer's write whose answer was lost (#145).
+            "crates/seam/src/ledger/places.rs",
         ],
     );
     assert!(calls("s.barrier().await", "barrier"));
@@ -2745,6 +2751,9 @@ fn lead_token_is_called_only_where_allowed() {
             "crates/store/src/lib.rs",
             "crates/seam/src/lib.rs",
             "crates/seam/src/issued.rs",
+            // The lead in which a quota lets a customer's write in, and its test (#145).
+            "crates/seam/src/ledger/places.rs",
+            "crates/seam/src/ledger/tests/limits.rs",
             "crates/seam/src/tests/scheduling.rs",
             "crates/seam/src/server/mod.rs",
             "crates/seam/src/client/mod.rs",

@@ -3,6 +3,8 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+mod limits;
+
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 
 use serde_json::{Value, json};
@@ -153,7 +155,9 @@ fn of_rows(rows: &[(&str, Vec<u8>)]) -> Organization {
 }
 
 fn take(to: &mut Organization, key: &Key, revision: u64, value: Option<&[u8]>) {
-    let Some((kind, _, project)) = count::place(key) else {
+    let defaults = (key.as_str() == quotas::DEFAULTS).then_some((Kind::Limits, None));
+    let of = defaults.or_else(|| count::place(key).map(|(kind, _, project)| (kind, project)));
+    let Some((kind, project)) = of else {
         return;
     };
     let change = Change {
@@ -746,6 +750,7 @@ fn a_task(store: &Store) -> (Task, watch::Receiver<Goes>) {
         organizations: HashMap::new(),
         builds: 0,
         places: Arc::new(Semaphore::new(1)),
+        write_places: Places::new(mpsc::unbounded_channel().0),
         limits: Limits::default(),
     };
     let built = of_rows(&[(&format!("network/{WEB}/networks/a"), network())]);
@@ -1101,8 +1106,9 @@ async fn what_was_built_stays_right_across_a_change_of_lead() {
 }
 
 /// Nothing but the watch's reader and a build's reader changes an entry: outside this module the ledger is
-/// only asked, and in it a change is taken in at three places: from the watch, from what was kept of it
-/// during a build, and from the copy that a build reads.
+/// only asked, and in it a change is taken in at four places: from the watch, from what was kept of it
+/// during a build, and from the copy that a build reads, the limits' defaults and the rest. A place of a
+/// write changes none.
 #[test]
 fn only_the_watch_and_a_build_change_an_entry() {
     let (_, lib) = scan_words("src/lib.rs", &["ledger"]);
@@ -1114,15 +1120,25 @@ fn only_the_watch_and_a_build_change_an_entry() {
         asked.iter().map(|l| l.trim()).collect::<Vec<_>>(),
         [
             "mod ledger;",
+            "use crate::ledger::Adds;",
             "pub use ledger::{QuotaAsk, QuotaUse};",
             "ledger: Arc<ledger::Ledger>,",
             "ledger: Arc::default(),",
             "Scope::Organization { org } => ledger::Of { org, project: None },",
             "Scope::Project { org, project } => ledger::Of {",
             "Ok(h.ledger.used(&h.store, of, ask).await?)",
+            "let place = h.ledger.admit(&h.store, adds).await?;",
         ]
     );
     let words = ["organization.take", "built.take", "entries"];
     let (_, takes) = scan_words("src/ledger.rs", &words);
-    assert_eq!(takes.len(), 7, "{takes:#?}");
+    assert_eq!(takes.len(), 8, "{takes:#?}");
+    let words = [
+        "entries.insert",
+        "entries.remove",
+        "built.take",
+        ".entries.entry",
+    ];
+    let (_, takes) = scan_words("src/ledger/places.rs", &words);
+    assert_eq!(takes, [] as [String; 0]);
 }

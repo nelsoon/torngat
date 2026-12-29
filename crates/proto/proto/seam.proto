@@ -731,7 +731,28 @@ message StoreFailure {
     // A create of the customers' API (protocol 15): its object's uid is none that `Uid.New` gave and
     // nothing used. Definite, nothing was done: ask another and try again.
     Unit uid_not_issued = 14;
+    // Of the customers' API (protocol 21): the write would pass these limits of a quota. Definite.
+    QuotaExceeded quota_exceeded = 15;
+    // A limit that the write must keep cannot be read (protocol 21). Definite.
+    Unit quota_unreadable = 16;
+    // Other writes on their way may take what is left of a quota (protocol 21). Definite: try again.
+    Unit quota_busy = 17;
   }
+}
+
+message QuotaExceeded {
+  repeated QuotaOver over = 1;
+}
+
+// A limit that a write would pass.
+message QuotaOver {
+  // Of what: `vcpus`, as the API names it.
+  string name = 1;
+  // Whose limit it is: `organization`.
+  string layer = 2;
+  uint64 limit = 3;
+  // What the write adds.
+  uint64 asked = 4;
 }
 
 message PreconditionFailed {

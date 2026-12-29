@@ -74,6 +74,9 @@ fn again(e: &StoreError) -> StoreError {
         StoreError::Refused(m) => StoreError::Refused(m.clone()),
         StoreError::SetTooLarge(b) => StoreError::SetTooLarge(*b),
         StoreError::UidNotIssued => StoreError::UidNotIssued,
+        StoreError::QuotaExceeded(over) => StoreError::QuotaExceeded(over.clone()),
+        StoreError::QuotaUnreadable => StoreError::QuotaUnreadable,
+        StoreError::QuotaBusy => StoreError::QuotaBusy,
     }
 }
 

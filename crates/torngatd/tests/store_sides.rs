@@ -173,8 +173,10 @@ const SIDES: &[(&str, &[Side])] = &[
     // The write that removes an instance's record (#602): the API's for one on no node, the
     // delete pass's for the others.
     ("crates/seam/src/remove_instance.rs", &[Serving, Scheduling]),
-    // What an organization holds (#145): its records, read from this replica's copy, and their watch.
-    ("crates/seam/src/ledger.rs", &[Op("Quota.Use")]),
+    // What an organization holds (#145): its records, read from this replica's copy, and their watch;
+    // and the check of a customer's write against its limits, in the write's own call.
+    ("crates/seam/src/ledger.rs", &[Controller, Op("Quota.Use")]),
+    ("crates/seam/src/ledger/places.rs", &[Controller]),
     // The operations of S2-3c (#144): the administrator keys' write; the six on member records.
     // (`Level.Hold`, `crates/seam/src/operations/level.rs`, names no key and calls no store
     // method itself: `torngat_members::level::set_hold` does, so the file decides no site.)

@@ -54,7 +54,8 @@ use crate::codec::BoundedDecoder;
 /// 19: `Provider.SealSecret` and `Provider.OpenSecret`, the client secret of an organization's
 /// identity provider (#558).
 /// 20: `Quota.Use`, what an organization or a project holds, as a quota counts it (#145).
-pub const SEAM_PROTOCOL: u32 = 20;
+/// 21: the answers of the quota's check to a write of the customers' API (#145).
+pub const SEAM_PROTOCOL: u32 = 21;
 
 /// The metadata key every seam call carries [`SEAM_PROTOCOL`] in, as decimal text.
 pub const SEAM_PROTOCOL_HEADER: &str = "torngat-seam-protocol";
