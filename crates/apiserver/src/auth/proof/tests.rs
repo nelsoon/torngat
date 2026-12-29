@@ -795,6 +795,35 @@ mod stored {
         store.shutdown().await.unwrap();
     }
 
+    /// A request that asks whether its caller has more is not refused because they have not: what the
+    /// platform's support is told of that is another refusal than anybody else's.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn what_support_has_not_refuses_no_request_that_only_asks() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::testing::open_store(dir.path()).await;
+        crate::testing::write_project(&store, "acme", "web").await;
+        let st = crate::testing::state(&store, dir.path());
+        let org = torngat_api::Name::new("acme").unwrap();
+        let acme = Scope::Organization { org };
+        let by = let_in(&st, &acme).await.unwrap();
+        let get = Permission::TenancyOrganizationsGet;
+        assert!(by.may_read().await.unwrap());
+        assert!(by.lacks(get, &acme).await.unwrap().is_none());
+
+        let by = let_in(&st, &acme).await.unwrap();
+        by.proof.now().decided.caller.principal = Principal::Support {
+            name: torngat_api::Name::new("test").unwrap(),
+            fingerprint: crate::testing::admin_key().1,
+        };
+        assert!(!by.may_read().await.unwrap());
+        let lacks = by.lacks(get, &acme).await.unwrap();
+        assert!(
+            matches!(lacks, Some(ApiError::AdminKeyRefused)),
+            "{lacks:?}"
+        );
+        store.shutdown().await.unwrap();
+    }
+
     /// A condition of the handler's own on a key of the proof (a delete of a project has one on its
     /// state key) is written once. When it is older than what was decided on it fails; when it is
     /// newer the request is decided again.

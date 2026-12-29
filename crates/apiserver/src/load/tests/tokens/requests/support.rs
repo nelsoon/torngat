@@ -3,6 +3,7 @@
 
 use super::approvals::{ON_WEB, Timed};
 use super::*;
+use crate::load::tests::tokens::judged::passes;
 
 const DB: &str = "/v1/orgs/acme/projects/db/networks";
 
@@ -39,6 +40,13 @@ fn in_text(at: time::OffsetDateTime) -> String {
 
 fn labels() -> Value {
     json!({"labels": {"at": Uuid::now_v7()}})
+}
+
+/// A change of the network by the key, for [`SignedIn::send`].
+fn change() -> Request<Body> {
+    let mut req = keyed("PATCH", NETWORK, labels());
+    req.extensions_mut().insert(testing::admin());
+    req
 }
 
 impl SignedIn {
@@ -178,18 +186,14 @@ async fn a_freeze_holds_the_key_of_support() {
     t.s.end().await;
 }
 
-/// The end of the access while a request of support is under way refuses the write.
+/// The end of the access while a request of support is under way refuses the write: the role binding
+/// removed, or the key taken off the administrators' list.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_end_of_an_access_holds_a_write_of_support_that_is_under_way() {
     let t = Timed::new().await;
     let s = &t.s;
     s.e.done("POST", NEW_NETWORK, network()).await;
     let key = s.supported(&web(), "editor").await;
-    let change = || {
-        let mut req = keyed("PATCH", NETWORK, labels());
-        req.extensions_mut().insert(testing::admin());
-        req
-    };
     let (status, v) = s.write(change(), NETWORK_KEY, async || {}).await;
     assert_eq!(status, 200, "{v}");
     let before = s.e.raw(NETWORK_KEY).await.value;
@@ -200,5 +204,51 @@ async fn the_end_of_an_access_holds_a_write_of_support_that_is_under_way() {
         .await;
     assert_eq!(status, 403, "{v}");
     assert_eq!(s.e.raw(NETWORK_KEY).await.value, before);
+
+    s.supported(&web(), "editor").await;
+    let other = torngat_pki::admin::AdminFingerprint([9; 32]);
+    let other = crate::admin_keys::AdminKeys::one(Name::new("other").unwrap(), other);
+    let removed = async || testing::write_keys(&s.e.store, &other).await;
+    let (status, v) = s.write(change(), NETWORK_KEY, removed).await;
+    assert_eq!(status, 401, "{v}");
+    assert_eq!(s.e.raw(NETWORK_KEY).await.value, before);
+    t.s.end().await;
+}
+
+/// The access that ends by its time while the body of a request is on its way refuses the write, though
+/// nothing that the write is conditioned on changed.
+#[tokio::test]
+async fn an_access_that_ends_while_a_body_is_read_writes_nothing() {
+    let t = Timed::new().await;
+    let s = &t.s;
+    s.e.done("POST", NEW_NETWORK, network()).await;
+    s.supported(&web(), "editor").await;
+    for (later, want) in [(0, 200), (3601, 403)] {
+        let before = s.e.raw(NETWORK_KEY).await.value;
+        let (begun, go) = (Semaphore::new(0), Semaphore::new(0));
+        let (begun, go) = (Arc::new(begun), Arc::new(go));
+        let (begins, waits) = (begun.clone(), go.clone());
+        let req = change().map(|body| {
+            Body::from_stream(futures_util::stream::once(async move {
+                begins.add_permits(1);
+                waits.acquire().await.unwrap().forget();
+                axum::body::to_bytes(body, usize::MAX).await
+            }))
+        });
+        let mut sent = std::pin::pin!(s.send(req));
+        tokio::select! {
+            (status, _, v) = &mut sent => panic!("answered before its body: {status} {v}"),
+            begun = begun.acquire() => begun.unwrap().forget(),
+        }
+        t.later.store(later, std::sync::atomic::Ordering::SeqCst);
+        passes().await;
+        go.add_permits(1);
+        let (status, _, v) = sent.await;
+        assert_eq!(status, want, "{v}");
+        assert_eq!(s.e.raw(NETWORK_KEY).await.value != before, want == 200);
+        if want != 200 {
+            assert_eq!(reason(&v), "ADMIN_KEY_REFUSED");
+        }
+    }
     t.s.end().await;
 }

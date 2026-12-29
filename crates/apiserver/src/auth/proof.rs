@@ -362,7 +362,7 @@ impl Authorized {
         };
         match self.also_now(get, on).await {
             Ok(()) => Ok(true),
-            Err(ApiError::PermissionDenied { .. }) => Ok(false),
+            Err(e) if is_denial(&e) => Ok(false),
             Err(e) => Err(e),
         }
     }
@@ -437,7 +437,7 @@ impl Authorized {
         asked.narrows = true;
         match self.asked_now(asked).await {
             Ok(()) => Ok(None),
-            Err(e @ ApiError::PermissionDenied { .. }) => Ok(Some(e)),
+            Err(e) if is_denial(&e) => Ok(Some(e)),
             Err(e) => Err(e),
         }
     }
@@ -884,6 +884,14 @@ impl Authorized {
         };
         Self::new(test_gate(st), again, asked, decided)
     }
+}
+
+/// Whether `e` says that the caller has not a permission: to the platform's support it names none.
+fn is_denial(e: &ApiError) -> bool {
+    matches!(
+        e,
+        ApiError::PermissionDenied { .. } | ApiError::AdminKeyRefused
+    )
 }
 
 /// A request of the test's administrator key on `on`, let in now: for tests that call what is
