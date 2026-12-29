@@ -481,7 +481,8 @@ impl Case {
         let grants = grants.map(|(id, g): (u128, _)| {
             let of = match g.on {
                 Platform | Acme | Umbrella => FormulaOf::Root,
-                Eng | Web | Db => FormulaOf::Below,
+                Eng => FormulaOf::Folders,
+                Web | Db => FormulaOf::Below,
             };
             (format!("grant {id}"), of)
         });

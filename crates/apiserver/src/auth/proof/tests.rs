@@ -552,8 +552,9 @@ mod stored {
     use super::*;
 
     /// How many conditions the proof is, each key once: the organization's and the project's state
-    /// keys and what the caller was checked against. With the four folders there can be above a
-    /// project it stays at seven, which `the_largest_create_leaves_room_for_a_quota` counts with.
+    /// keys and what the caller was checked against, and for a person those of the folders above the
+    /// project. With four of them it is seven, which `the_largest_create_leaves_room_for_a_quota`
+    /// counts with, and what a guest adds beside it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_proof_takes_at_most_seven_conditions() {
         let dir = tempfile::tempdir().unwrap();
@@ -586,6 +587,53 @@ mod stored {
         assert_eq!(keys(&web).await, [state[0], state[1], list]);
         assert_eq!(keys(&acme).await, [state[0], list]);
         assert_eq!(keys(&Scope::Platform).await, [list]);
+
+        // For a person the folders above are in it too: here the most there can be.
+        use torngat_api::Name;
+        use torngat_api::tenancy::{State, StateKey};
+        let four = ["eng", "core", "team", "apps"].map(|n| Name::new(n).unwrap());
+        let put = async |key: Key, value: Vec<u8>| {
+            let put = store.put(key, value, Precondition::None);
+            put.await.unwrap()
+        };
+        let mut tree = torngat_iam::FolderTree::default();
+        let mut parent = None;
+        for (n, folder) in (1..).zip(&four) {
+            let uid = uuid::Uuid::from_u128(n);
+            tree.add(folder.clone(), uid, parent.replace(folder.clone()))
+                .unwrap();
+            let of = Node::Folder {
+                org: Name::new("acme").unwrap(),
+                folder: folder.clone(),
+            };
+            let state = State::Active;
+            let state = StateKey { uid, state }.encode().unwrap();
+            put(crate::tenancy::state_key(&of).unwrap(), state).await;
+        }
+        let at_tree = Key::new("tenancy", ["orgs", "acme", "tree"]).unwrap();
+        put(at_tree, tree.encode().unwrap().unwrap()).await;
+        let record = crate::tenancy::record_key(Node::from(&web)).unwrap();
+        let project = store.get(&record).await.unwrap().unwrap().value;
+        let mut project: serde_json::Value = serde_json::from_slice(&project).unwrap();
+        project["spec"]["parent"] = serde_json::json!("apps");
+        put(record, project.to_string().into_bytes()).await;
+
+        let by = let_in(&st, &web).await.unwrap();
+        let mut principal = crate::testing::person(1, "vera");
+        if let Principal::User(vera) = &mut principal {
+            vera.owner = torngat_iam::PersonOwner::Organization {
+                name: Name::new("acme").unwrap(),
+                uid: by.nodes[0].state.unwrap().uid,
+            };
+        }
+        let who = Who::from(&principal);
+        let read = st.loads.read(&st.seam, &who, &web, None, false, None);
+        by.proof.now().decided.nodes = read.await.unwrap().nodes;
+        let conditions = by.proof.conditions();
+        let keys: Vec<_> = conditions.iter().map(|c| c.key().to_string()).collect();
+        let folders = four.map(|n| format!("tenancy/state/orgs/acme/folders/{n}"));
+        let [eng, core, team, apps] = folders.each_ref().map(String::as_str);
+        assert_eq!(keys, [state[0], eng, core, team, apps, state[1], list]);
         store.shutdown().await.unwrap();
     }
 

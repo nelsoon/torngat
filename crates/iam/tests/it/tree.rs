@@ -4,11 +4,8 @@ use std::collections::BTreeMap;
 
 use serde_json::json;
 use torngat_api::Name;
-use torngat_api::tenancy::MAX_FOLDER_DEPTH;
-use torngat_iam::{
-    BadTree, FolderTree, MAX_FOLDER_TREE_LEN, MAX_FOLDERS_PER_ORGANIZATION, Misread,
-    folder_tree_path,
-};
+use torngat_api::tenancy::{MAX_FOLDER_DEPTH, MAX_FOLDERS_PER_ORGANIZATION};
+use torngat_iam::{BadTree, FolderTree, MAX_FOLDER_TREE_LEN, Misread, folder_tree_path};
 use uuid::Uuid;
 
 use crate::model::Rng;

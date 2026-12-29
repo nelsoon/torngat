@@ -4,13 +4,14 @@
 use std::collections::VecDeque;
 
 use torngat_api::iam::Policy;
-use torngat_api::tenancy::{State as Life, TenancyKind};
+use torngat_api::tenancy::{MAX_FOLDERS_PER_ORGANIZATION, State as Life, TenancyKind};
 use torngat_iam::{FolderTree, MAX_FOLDER_TREE_LEN, MAX_SESSION_RECORD_LEN};
 use torngat_store::{MAX_SET_KEYS, Operation, Transaction};
 
 use super::conditions::{cond, texts};
 use super::proof::{NETWORK, in_project};
 use super::rules::rule_key;
+use super::tags::named::naming;
 use super::*;
 use crate::load::visitor::AtHome;
 use crate::routes::Verb;
@@ -234,11 +235,21 @@ async fn a_policy_has_what_is_on_the_folders_above() {
     let all = [vec![olga], on_folders].concat();
     assert_eq!(policy(&e, Roles::default()).await, (all.clone(), false));
     assert_eq!(policy(&e, account()).await, (all, false));
-    // Not one that leaves out what could not be read.
-    e.put_raw(TREE, b"[]".to_vec()).await;
+    // Not one that leaves out what could not be read: the tree, or which folder the project is in.
     let uri = "/v1/orgs/acme/projects/web/policy";
-    let status = e.status(Roles::default(), "GET", uri).await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    for key in [TREE, WEB_RECORD] {
+        let was = e.value(key).await.unwrap();
+        e.put_raw(key, b"[]".to_vec()).await;
+        let by_key = e.status(Roles::default(), "GET", uri).await;
+        let by_account = e.status(account(), "GET", uri).await;
+        let refused = StatusCode::SERVICE_UNAVAILABLE;
+        assert_eq!((by_key, by_account), (refused, refused), "{key}");
+        // They are let in all the same.
+        let by_key = e.status(Roles::default(), "GET", NETWORKS).await;
+        let by_account = e.status(account(), "GET", NETWORKS).await;
+        assert_eq!((by_key, by_account), (StatusCode::OK, StatusCode::OK));
+        e.put_raw(key, was).await;
+    }
     e.store.shutdown().await.unwrap();
 }
 
@@ -387,14 +398,33 @@ async fn a_folder_is_decided_on_with_those_above_it() {
     e.delete(TREE).await;
     let refused = reads("vera", "team").await;
     assert!(matches!(refused, Err(ApiError::PermissionUnchecked)));
+    // What is above a folder is not asked of what reads it for a project's policy.
+    let nothing = Loads::absent(&Who::Key, &folder("team"), asked).unwrap();
+    let above = super::super::folders::above(&e.st.loads, &e.st.seam, &nothing.nodes[1]);
+    assert!(matches!(above.await, Err(ApiError::Internal(_))));
     e.store.shutdown().await.unwrap();
 }
 
 /// A source of reads that makes the next of these writes once it has read.
-struct Between {
+pub(super) struct Between {
     store: Store,
     reads: AtomicUsize,
     then: Mutex<VecDeque<Vec<Operation>>>,
+}
+
+impl Between {
+    pub(super) fn new(store: &Store, then: impl IntoIterator<Item = Vec<Operation>>) -> Arc<Self> {
+        Arc::new(Self {
+            store: store.clone(),
+            reads: AtomicUsize::new(0),
+            then: Mutex::new(then.into_iter().collect()),
+        })
+    }
+
+    /// How many there were.
+    pub(super) fn reads(&self) -> usize {
+        self.reads.load(Ordering::SeqCst)
+    }
 }
 
 impl ReadIndexed for Between {
@@ -425,17 +455,13 @@ impl Env {
         checked: Option<&Stamp>,
         then: impl IntoIterator<Item = Vec<Operation>>,
     ) -> (Result<Loaded, ApiError>, usize) {
-        let between = Arc::new(Between {
-            store: self.store.clone(),
-            reads: AtomicUsize::new(0),
-            then: Mutex::new(then.into_iter().collect()),
-        });
+        let between = Between::new(&self.store, then);
         let seam = self.st.seam.clone().with_read_index(between.clone());
         let asked = Some(Permission::NetworkNetworksCreate);
         let read = (self.st.loads)
             .read(&seam, who, &web(), checked, false, asked)
             .await;
-        (read, between.reads.load(Ordering::SeqCst))
+        (read, between.reads())
     }
 }
 
@@ -470,11 +496,12 @@ async fn a_second_read_is_made_only_below_a_folder() {
 }
 
 /// The two reads are one view. Between them comes something that takes access away and, only with it or
-/// after it, the grant that would let vera in: she could write at no time, and is not let in.
+/// after it, the grant that would let vera in: she could write at no time, and is not let in. Nor is she
+/// by a role on the project that is taken away between them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_chain_is_read_from_one_view() {
     let checked = "iam/orgs/acme/sessions/a";
-    for what in ["rule", "provider", "project", "folder", "caller"] {
+    for what in ["rule", "provider", "project", "folder", "caller", "role"] {
         let e = Env::new().await;
         e.in_folders(&["top", "eng"]).await;
         e.new_folder("side", None).await;
@@ -501,9 +528,15 @@ async fn a_chain_is_read_from_one_view() {
             }
             "project" => e.move_of_web(Some("side")).await,
             "folder" => e.move_of_folder("eng", Some("side")).await,
+            "role" => {
+                let key = at(&e.grant(&web(), "editor", "vera").await);
+                vec![e.state_again(&web()).await, Operation::Delete { key }]
+            }
             _ => vec![Operation::Delete { key: at(checked) }],
         };
-        writes.extend([e.state_again(folder("top")).await, grant]);
+        if what != "role" {
+            writes.extend([e.state_again(folder("top")).await, grant]);
+        }
 
         let vera = Who::User(e.user("vera").0);
         let (read, reads) = e.read_with(&vera, Some(&stamp), [writes]).await;
@@ -619,7 +652,7 @@ fn the_second_read_s_worst_case_fits_its_bound() {
         |n: usize| Uuid::from_u128(u128::MAX - n as u128),
         FolderTree::default(),
     );
-    for n in 0..torngat_iam::MAX_FOLDERS_PER_ORGANIZATION {
+    for n in 0..MAX_FOLDERS_PER_ORGANIZATION {
         let parent = (0..MAX_FOLDER_DEPTH)
             .contains(&n)
             .then(|| n.checked_sub(1).map(long));
@@ -733,8 +766,41 @@ async fn a_move_above_a_project_stops_only_who_loses_the_role() {
     e.store.shutdown().await.unwrap();
 }
 
+/// The conditions on the folders are asked before the project's, in requests of their own: whoever
+/// administers the project neither takes the time or the answers of theirs, nor has another tag meant by
+/// the names in them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_project_s_conditions_do_not_hold_up_a_folder_s() {
+    let mut e = Env::new().await;
+    // Of a request with one that takes long there is no answer in time.
+    let program = e.judged_by(|r| {
+        let of = texts(r);
+        let is_slow = of.contains(&"a slow one");
+        (!is_slow).then(|| of.iter().map(|_| json!({"value": true})).collect())
+    });
+    let env = e.does("POST", super::tags::KEYS, super::tags::env_key());
+    let env = env.await;
+    e.tagged(&org(), &env, "prod", None).await;
+    e.in_folders(&["eng", "team"]).await;
+    let mut means = naming(&env, Some("prod"));
+    means["formula"]["text"] = json!("of the folder");
+    // The same value by another name.
+    let mut another = means.clone();
+    another["formula"]["text"] = json!("another name");
+    another["formula"]["tags"][0]["values"][0]["name"] = json!("dev");
+    for (who, on_project) in [("slow", cond("a slow one")), ("tag", another)] {
+        e.grant_in("eng", "viewer", who, Some(means.clone())).await;
+        e.grant_under(&web(), "viewer", who, on_project).await;
+        let (status, v) = e.says(e.user(who), ("GET", NETWORKS, json!({}))).await;
+        assert_eq!(status, 200, "{who}: {v}");
+        // The project's are not needed then.
+        assert_eq!(texts(program.asked().last().unwrap()), ["of the folder"]);
+    }
+    e.store.shutdown().await.unwrap();
+}
+
 /// All the conditions that the chain of a project in four folders can have are asked in one decision, in
-/// requests that the program takes.
+/// requests that the program takes: the four folders' in two, and then the project's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_conditions_on_every_folder_are_asked() {
     let mut e = Env::new().await;
@@ -766,7 +832,7 @@ async fn the_conditions_on_every_folder_are_asked() {
     let asked = program.asked();
     let mut each: Vec<_> = asked.iter().map(|r| texts(r).len()).collect();
     each.sort_unstable();
-    assert_eq!(each, [32, 32, 64, 96]);
+    assert_eq!(each, [32, 32, 32, 32, 96]);
     let all: BTreeSet<_> = asked.iter().flat_map(texts).collect();
     assert_eq!(all.len(), MAX_FORMULAS_ASKED);
     e.store.shutdown().await.unwrap();

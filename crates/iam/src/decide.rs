@@ -313,7 +313,8 @@ pub fn formulas_asked<'a>(
     for binding in giving {
         let of = match &binding.node {
             Node::Platform {} | Node::Organization { .. } => FormulaOf::Root,
-            Node::Folder { .. } | Node::Project { .. } => FormulaOf::Below,
+            Node::Folder { .. } => FormulaOf::Folders,
+            Node::Project { .. } => FormulaOf::Below,
         };
         if let Some(formula) = binding.formula() {
             asks(formula, of);

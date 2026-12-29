@@ -87,9 +87,7 @@ pub use tag::{
     MAX_NODE_TAGS_RECORD_LEN, MAX_TAG_KEY_RECORD_LEN, StoredTagKey, StoredTagValue, TagDamage,
     Tags, decode_node_tags, decode_tags, encode_tags,
 };
-pub use tree::{
-    BadTree, FolderTree, MAX_FOLDER_TREE_LEN, MAX_FOLDERS_PER_ORGANIZATION, folder_tree_path,
-};
+pub use tree::{BadTree, FolderTree, MAX_FOLDER_TREE_LEN, folder_tree_path};
 
 /// Who makes a request, once authenticated. A new kind of caller is a new variant: every `match`
 /// on it then has to say what that caller may be.

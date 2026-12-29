@@ -11,8 +11,8 @@
 //!    there, so that none that waits for the program has one.
 //! 2. A place to wait ([`Formulas::waits`]): [`WAITING`] for all organizations, [`WAITING_OF_ONE`] of
 //!    them for one, and [`WAITING_OF_PROJECTS`] of those for decisions that conditions on its projects
-//!    are asked for. Nobody waits for it: with none free the program is not asked, and the condition
-//!    has no answer. It is held as long as what was read is.
+//!    and folders are asked for. Nobody waits for it: with none free the program is not asked, and the
+//!    condition has no answer. It is held as long as what was read is.
 //! 3. For each request a turn of its organization, [`PER_ORGANIZATION`] and [`OF_PROJECTS`] of them,
 //!    held until the program has answered.
 //! 4. One of the [`CONNECTIONS`].
@@ -43,8 +43,8 @@ use crate::conditions::Unanswered;
 
 /// Requests of one organization at once with the unit for limits, and with that for conditions.
 const PER_ORGANIZATION: usize = 2;
-/// Those of them for conditions on its projects, which whoever administers a project can make slow:
-/// one is left for the conditions of the organization itself.
+/// Those of them for conditions on its projects and folders, which whoever administers one can make
+/// slow: one is left for the conditions of the organization itself.
 const OF_PROJECTS: usize = 1;
 const _: () = assert!(OF_PROJECTS < PER_ORGANIZATION && PER_ORGANIZATION < CONNECTIONS);
 
@@ -54,8 +54,8 @@ const _: () = assert!(OF_PROJECTS < PER_ORGANIZATION && PER_ORGANIZATION < CONNE
 const WAITING: usize = 64;
 /// Those of them of one organization.
 pub(crate) const WAITING_OF_ONE: usize = 16;
-/// Those of one organization that ask for conditions on its projects: the rest is for those that ask
-/// for its own alone, as with [`OF_PROJECTS`].
+/// Those of one organization that ask for conditions on its projects and folders: the rest is for those
+/// that ask for its own alone, as with [`OF_PROJECTS`].
 const WAITING_OF_PROJECTS: usize = 12;
 const _: () = assert!(WAITING_OF_PROJECTS < WAITING_OF_ONE && WAITING_OF_ONE < WAITING);
 
@@ -197,8 +197,8 @@ impl Formulas {
     }
 
     /// The results of these formulas of `org`'s conditions, `on_project` when they are of role bindings
-    /// on a project. It waits for a turn as long as its caller does, and sends nothing once it is `by`.
-    /// The turn is held until the program has answered, also when nobody waits any more: the program is
+    /// on a project or a folder. It waits for a turn as long as its caller does, and sends nothing once it
+    /// is `by`. The turn is held until the program has answered, also when nobody waits any more: the program is
     /// still at work on it.
     pub(crate) async fn conditions(
         &self,

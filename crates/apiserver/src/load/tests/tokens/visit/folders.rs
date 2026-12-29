@@ -3,7 +3,7 @@
 
 use torngat_api::tenancy::State as Life;
 
-use super::super::super::folders::state_of;
+use super::super::super::folders::{Between, state_of};
 use super::services::{ALLOWED, CI, beside};
 use super::*;
 
@@ -79,6 +79,41 @@ async fn a_guest_has_a_role_on_a_folder() {
     let (status, v) = s.changes(&again, taken).await;
     assert_eq!(status, 403, "{v}");
     assert_eq!(s.e.raw(SITE_KEY).await, was);
+    s.end().await;
+}
+
+/// A guest whose session at home ends between the two reads of a decision is not let in by what the first
+/// of them found.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_guest_s_session_ends_between_the_two_reads() {
+    let mut s = SignedIn::agreed().await;
+    s.grant_guest(&site(), "editor", "ann").await;
+    s.puts_in_a_folder().await;
+    let ann = s.signed("ann").await;
+    let visit = s.visits(&ann).await;
+    let seam = s.e.st.seam.clone();
+    let mut reads = 0;
+    for ends in [false, true] {
+        // The last two reads of a request are its decision's.
+        let mut then = vec![Vec::new(); usize::saturating_sub(reads, 2)];
+        if ends {
+            let key = at(&key_of(&ann));
+            then.push(vec![Operation::Delete { key }]);
+        }
+        let between = Between::new(&s.e.store, then);
+        s.e.st.seam = seam.clone().with_read_index(between.clone());
+        s.app = customers(&s.e.st, &s.keys);
+        let (status, _, v) = s.get(SITE, &visit).await;
+        match ends {
+            false => assert_eq!(status, 200, "{v}"),
+            true => {
+                assert_eq!((status.as_u16(), reason(&v)), (401, &json!(SESSION_ENDED)));
+                // Both were made again.
+                assert!(between.reads() >= reads + 2, "{} {reads}", between.reads());
+            }
+        }
+        reads = between.reads();
+    }
     s.end().await;
 }
 

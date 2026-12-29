@@ -162,7 +162,8 @@ impl Above {
 }
 
 /// The folders above `project`, for who is answered what is on them and whose decision reads none: the
-/// administrator's key and the emergency account. Nothing is decided on it.
+/// administrator's key and the emergency account. Nothing is decided on it. It is refused for what is no
+/// project: that nothing is above it is not known here.
 pub(crate) async fn above(
     loads: &Loads,
     seam: &Seam,
@@ -170,7 +171,7 @@ pub(crate) async fn above(
 ) -> Result<Vec<NodeRead>, ApiError> {
     let on = &project.of;
     let (Node::Project { org, .. }, by) = (on, loads.by()) else {
-        return Ok(Vec::new());
+        return Err(ApiError::Internal(format!("{on}: it is no project")));
     };
     let cannot = |key: Key| unreadable(on, format!("{} cannot be read", key.as_str()));
     let (record, (keyspace, at)) = (record_key(on)?, folder_tree_path(org));

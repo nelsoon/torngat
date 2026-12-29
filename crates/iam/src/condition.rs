@@ -101,8 +101,10 @@ pub enum FormulaOf {
     Root,
     /// In one of the organization's deny rules, on whichever node.
     Rules,
-    /// In a role binding below the organization, which whoever administers a project or a folder can
-    /// make.
+    /// In a role binding on a folder: before those of the project, so that who administers that alone
+    /// has no say in whether these are answered.
+    Folders,
+    /// In a role binding on the project, which whoever administers it can make.
     Below,
 }
 

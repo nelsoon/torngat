@@ -9,15 +9,13 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use torngat_api::Name;
-use torngat_api::tenancy::MAX_FOLDER_DEPTH;
+use torngat_api::tenancy::{MAX_FOLDER_DEPTH, MAX_FOLDERS_PER_ORGANIZATION};
 use uuid::Uuid;
 
 use crate::Format;
 use crate::record::{Misread, exactly, written};
 
-/// Most folders of an organization.
-pub const MAX_FOLDERS_PER_ORGANIZATION: usize = 256;
-/// Longest tree as stored, in bytes: that many folders fit, each with the longest names.
+/// Longest tree as stored, in bytes: the most folders there can be fit, each with the longest names.
 pub const MAX_FOLDER_TREE_LEN: usize = 50 << 10;
 
 /// Where the tree of `org` is stored, from the keyspace on.
