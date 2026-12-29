@@ -61,7 +61,7 @@ const GUEST: &[u8] = b"login: ";
 const PART: &str = "hello";
 const ACCOUNT_TRUST: &str = "/v1/orgs/{org}/serviceAccounts/{account}/trusts/{other}/{trusted}";
 /// In each parameter of a path: the names of the samples.
-const NAMES: [(&str, &str); 20] = [
+const NAMES: [(&str, &str); 22] = [
     ("{folder}", "sites"),
     ("{other}", "partner"),
     ("{trusted}", "prog"),

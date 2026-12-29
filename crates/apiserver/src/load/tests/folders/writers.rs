@@ -114,6 +114,9 @@ impl Writers {
             gone: BTreeSet::new(),
             called: Vec::new(),
             written: BTreeSet::new(),
+            app,
+            ann,
+            bob,
             tree: FolderTree::default(),
             e,
         }

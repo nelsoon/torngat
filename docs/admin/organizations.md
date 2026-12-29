@@ -88,20 +88,8 @@ organization until that account opens, so there is always a way in that needs no
 2. The identity provider of its people, which the customer records with that account.
 3. The first person with `admin`, from the same account.
 
-- `--admin user:PROVIDER/ID` says who: the name that the provider gets in the organization (`corp`), and the person as its
-  tokens name them, the value of `sub`, or of `oid` with `--subject-claim oid`. That is not an e-mail address. It is a person,
-  never a group.
-- The other options are those of [`torngat provider create`](identity-providers.md#record-it), and the provider needs
-  [the same](identity-providers.md#before-you-record-one).
-- The command shows what it will record and, at a terminal, asks for the organization's name. **Read it: a wrong issuer,
-  client id or person makes an organization that nobody can sign in to.** You cannot set it up again; put it right
-  [with an administrator's key](#when-nobody-administers-it-any-more).
-- **Set it up first, then make service accounts and agreements.** Only an **empty** organization is set up: without an identity provider, a role given on it, a folder, a project, a service account, an
-  agreement with [another organization](../user/other-organizations.md) or an emergency account, damaged ones too. A [code](#its-emergency-account) that nobody used yet is nothing. The same command sent again changes nothing. It is refused while the organization is
-  [frozen](#freeze-a-customer).
-
-After that the administrator does the rest. Tell them to give the role `admin` to a second person: if the only one can no
-longer sign in, you alone can restore access.
+The steps are under [a new customer](#a-new-customer). Then that person does the rest. Tell them to give the role `admin` to a second
+person too.
 
 ## When nobody administers it any more
 
@@ -209,7 +197,7 @@ torngat org emergency-status acme
 - Tell them the address too, by another way: the one in `SIGN_IN` with the organization's name, such as `https://signin.example.com/#acme`. There
   they choose "I have a code": [what they do](../user/sign-in.md#the-emergency-account).
 - The organization must be **empty** and not frozen when the code is made and when it is used: without an identity provider, a role
-  given on it, a project, a service account, or an agreement with [another organization](../user/other-organizations.md), damaged
+  given on it, a folder, a project, a service account, or an agreement with [another organization](../user/other-organizations.md), damaged
   ones too. So have it used before you make anything else there. For an organization that is in use and has no emergency account, or
   lost it, an administrator's key makes a code with `--recover` ([below](#when-every-passkey-is-lost)).
 - The second shows whether the account opens, and nothing else of the organization:

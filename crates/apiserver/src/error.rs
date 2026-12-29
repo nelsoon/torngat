@@ -1294,7 +1294,7 @@ mod tests {
                 "NotCleared",
             ]
         );
-        assert_eq!(ApiError::kinds().len(), 64);
+        assert_eq!(ApiError::kinds().len(), 67);
     }
 
     /// What an open console waits for: a store that does not answer, in each form that a check of a
