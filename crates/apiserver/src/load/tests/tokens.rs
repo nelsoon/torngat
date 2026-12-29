@@ -186,6 +186,31 @@ impl SignedIn {
     }
 }
 
+/// For a test of what is not a sign-in: the customers' API of an [`Env`], and a session in `acme` of each of
+/// `people`.
+pub(super) async fn signed_in<const N: usize>(
+    people: [&str; N],
+) -> (Env, axum::Router, [String; N]) {
+    let s = SignedIn::new().await;
+    let mut sessions = people.map(str::to_owned);
+    for one in &mut sessions {
+        *one = s.signed(one).await;
+    }
+    (s.e, s.app, sessions)
+}
+
+/// What `app` answers to who has the session `token`, done.
+pub(super) async fn done_by(
+    (app, token): (&axum::Router, &str),
+    method: &str,
+    uri: &str,
+    body: Value,
+) -> Value {
+    let (status, _, v) = answer_of(app.clone(), request(method, uri, token, body)).await;
+    assert_eq!(status, 200, "{method} {uri}: {v}");
+    v
+}
+
 /// The customers' API of `st`, on the handle that it is to have as a program (#571): whatever it reads
 /// and writes for a person is on its own lists.
 fn customers(st: &AppState, keys: &ProviderKeys) -> axum::Router {

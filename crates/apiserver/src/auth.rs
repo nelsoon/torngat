@@ -1139,9 +1139,9 @@ enum On {
     /// that cannot be read refuse it ([`routes::Needs::stops_a_provider`]).
     Stop(Node),
     /// The same, on a route for whoever belongs there that is for guests too ([`is_for_guests`]).
-    WithGuests(Scope),
+    WithGuests(Node),
     /// The same, by a method of [`Access::Named`] that a freeze refuses.
-    UnlessFrozen(Scope),
+    UnlessFrozen(Node),
     /// A node that the operators' side serves, asked of the customers' (#553): answered as one that
     /// is not there, and nothing of it is read. An administrator's key alone is told where it is.
     Elsewhere(Node),

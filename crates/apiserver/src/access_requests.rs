@@ -13,7 +13,6 @@ use std::collections::BTreeSet;
 
 use axum::extract::{Extension, Path, State};
 use time::{Duration, OffsetDateTime};
-use torngat_api::Name;
 use torngat_api::access::{
     AccessRequest, AccessRequestKind, AccessRequestState, Actor, AskedAccess, CreateAccessRequest,
     EndCause, EndedAccess, MAX_ELIGIBILITIES_PER_ORGANIZATION, MAX_OPEN_ACCESS_REQUESTS,
@@ -21,6 +20,7 @@ use torngat_api::access::{
 };
 use torngat_api::iam::{Node, NotApplied, RoleBindingStatus};
 use torngat_api::view::AccessRequestView;
+use torngat_api::{Name, Scope};
 use torngat_iam::{
     AccessRequestRecord, EligibilityRecord, Format, Permission, Principal, Who, actor,
 };
@@ -274,7 +274,7 @@ async fn ask_in(
         let at = still_there(st, on).await?;
         let org_uid = resolved(&on.of, Some(at.0))?;
         // The gate refused one that it saw. One made since moves the state key that the write is on.
-        refuse_frozen(st, &on.of).await?;
+        refuse_frozen(st, &Scope::Organization { org: org.clone() }).await?;
         // One answer whether there is none, or it does not name them, or it cannot be read.
         let by_which = eligibility(st, org, asked.eligibility).await?;
         let Some(by_which) = by_which.filter(|e| e.lets_ask(&who)) else {

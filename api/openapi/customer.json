@@ -439,104 +439,23 @@
         ],
         "type": "object"
       },
-      "ActorView": {
-        "anyOf": [
-          {
-            "description": "A person of the organization, or of another one that has a role in it.",
-            "properties": {
-              "id": {
-                "description": "The user's or the group's identifier, exactly as the provider gives it: compared byte for byte. Never an e-mail address or a display name for a user.",
-                "type": "string"
-              },
-              "kind": {
-                "const": "user",
-                "type": "string"
-              },
-              "organization": {
-                "$ref": "#/components/schemas/Name",
-                "description": "The organization they belong to, whose provider it is, when that is another than the one of the role or the rule. Left out: its own. In a request, both must have agreed that its people may come (`outsideOrganizations`)."
-              },
-              "organization_uid": {
-                "description": "Set by the server, and refused in a request: that organization's uid. There exactly when `organization` is.",
-                "format": "uuid",
-                "type": "string"
-              },
-              "provider": {
-                "$ref": "#/components/schemas/Name",
-                "description": "The provider's name when the role was granted. Shown, and never used to decide."
-              },
-              "provider_uid": {
-                "description": "Set by the server, and refused in a request: the provider's uid. A provider deleted and made again under its name is another one, and gets none of the first one's roles.",
-                "format": "uuid",
-                "type": "string"
-              }
-            },
-            "required": [
-              "kind",
-              "provider",
-              "id"
-            ],
-            "type": "object"
+      "ActingService": {
+        "description": "A service account that acts as one of another organization.",
+        "properties": {
+          "account": {
+            "$ref": "#/components/schemas/Name",
+            "description": "Its name there."
           },
-          {
-            "description": "The organization's own, of which there is one.",
-            "properties": {
-              "kind": {
-                "const": "emergency_account",
-                "type": "string"
-              }
-            },
-            "required": [
-              "kind"
-            ],
-            "type": "object"
-          },
-          {
-            "description": "A service account, as a role binding names it.",
-            "properties": {
-              "account": {
-                "$ref": "#/components/schemas/Name",
-                "description": "The account's name when the role was granted. Shown, and never used to decide."
-              },
-              "account_uid": {
-                "description": "Set by the server, and refused in a request: the account's uid. An account deleted and made again under its name is another one, and gets none of the first one's roles.",
-                "format": "uuid",
-                "type": "string"
-              },
-              "kind": {
-                "const": "service_account",
-                "type": "string"
-              },
-              "owner": {
-                "$ref": "#/components/schemas/AccountOwner",
-                "description": "Whose account it is. Never left out: a name alone could be the organization's account or a project's."
-              }
-            },
-            "required": [
-              "kind",
-              "owner",
-              "account"
-            ],
-            "type": "object"
-          },
-          {
-            "description": "The platform itself.",
-            "properties": {
-              "kind": {
-                "const": "platform",
-                "type": "string"
-              }
-            },
-            "required": [
-              "kind"
-            ],
-            "type": "object"
-          },
-          {
-            "type": "object"
+          "organization": {
+            "$ref": "#/components/schemas/Name",
+            "description": "Its organization."
           }
+        },
+        "required": [
+          "organization",
+          "account"
         ],
-        "description": "Who asked, approved or ended a request for access, as the customer reads it."
+        "type": "object"
       },
       "ActorView": {
         "anyOf": [

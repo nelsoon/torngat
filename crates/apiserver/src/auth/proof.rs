@@ -407,16 +407,16 @@ impl Authorized {
         permission: Permission,
         on: impl Into<Node>,
     ) -> Result<Option<ApiError>, ApiError> {
-        self.lacks_as(permission, On::Node(on.clone())).await
+        self.lacks_as(permission, On::Node(on.into())).await
     }
 
     /// [`Authorized::lacks`] of what a freeze does not refuse: it only takes away.
     pub(crate) async fn lacks_past_a_freeze(
         &self,
         permission: Permission,
-        on: &Scope,
+        on: impl Into<Node>,
     ) -> Result<Option<ApiError>, ApiError> {
-        let on = On::PastAFreeze(on.clone());
+        let on = On::PastAFreeze(on.into());
         self.lacks_as(permission, on).await
     }
 

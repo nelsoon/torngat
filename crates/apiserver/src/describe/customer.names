@@ -7,6 +7,7 @@ AccountOwnerInput
 AccountReference
 AccountTrust
 ActAs
+ActingService
 ActorView
 AgreementState
 AllowedOutside

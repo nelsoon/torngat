@@ -28,6 +28,7 @@ use torngat_iam::{Class, Permission};
 use self::ids::SHARED;
 use crate::ApiError;
 use crate::access_requests::CANCEL;
+use crate::auth::browser::{REFRESH, REGISTER};
 use crate::auth::emergency::program::REDEEM;
 use crate::merge::{Flat, Input, Only, Tagged, Update};
 use crate::routes::{

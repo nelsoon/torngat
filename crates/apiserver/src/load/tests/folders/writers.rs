@@ -7,6 +7,7 @@ use super::super::accounts::{is_disabled, key};
 use super::super::grants::give;
 use super::super::proof::labels;
 use super::super::tags::env_key;
+use super::super::tokens::{done_by, signed_in};
 use super::*;
 
 const ACME: &str = "/v1/orgs/acme";
@@ -53,6 +54,9 @@ fn moves_with(key: &str) -> Vec<Key> {
 
 struct Writers {
     e: Env,
+    /// The customers' API, and the session of `ann` there.
+    app: axum::Router,
+    ann: String,
     changes: Watch,
     /// The state keys of the organizations and projects that are gone.
     gone: BTreeSet<Key>,
@@ -64,7 +68,7 @@ struct Writers {
 
 impl Writers {
     async fn new() -> Self {
-        let e = Env::new().await;
+        let (e, app, [ann]) = signed_in(["ann"]).await;
         testing::write_project(&e.store, "partner", "site").await;
         // No identity provider is recorded before it opens.
         testing::open_emergency_account(&e.store, "acme").await;
@@ -74,6 +78,8 @@ impl Writers {
             gone: BTreeSet::new(),
             called: Vec::new(),
             written: BTreeSet::new(),
+            app,
+            ann,
             e,
         }
     }
@@ -81,6 +87,19 @@ impl Writers {
     /// Sends it as the administrator, and looks at each transaction that it made.
     async fn done(&mut self, method: &str, uri: &str, body: Value) -> Value {
         let v = self.e.done(method, uri, body).await;
+        self.look(method, uri);
+        v
+    }
+
+    /// [`Writers::done`], sent by `ann`, who signed in.
+    async fn by_ann(&mut self, method: &str, uri: &str, body: Value) -> Value {
+        let v = done_by((&self.app, &self.ann), method, uri, body).await;
+        self.look(method, uri);
+        v
+    }
+
+    /// Looks at each transaction that the call made.
+    fn look(&mut self, method: &str, uri: &str) {
         let path = uri.split('?').next().unwrap().to_owned();
         self.called.push((method.to_owned(), path));
         let mut groups = 0;
@@ -116,7 +135,6 @@ impl Writers {
             }
         }
         assert!(groups > 0, "{method} {uri} wrote nothing");
-        v
     }
 
     async fn post(&mut self, uri: &str, body: Value) -> Value {
@@ -177,6 +195,13 @@ impl Writers {
             let asked = json!({"node": node(&on), "spec": spec});
             let made = self.post(&eligible, asked).await;
             let made = made["metadata"]["uid"].as_str().unwrap();
+            // Only a person whom it names asks for its role.
+            let requests = &format!("{ACME}/accessRequests");
+            let asked = json!({"eligibility": made, "reason": "the disk is full"});
+            let asked = self.by_ann("POST", requests, asked).await;
+            let asked = asked["uid"].as_str().unwrap();
+            self.post(&format!("{requests}/{asked}:cancel"), json!({}))
+                .await;
             self.delete(&format!("{eligible}/{made}")).await;
         }
 
@@ -310,6 +335,8 @@ async fn every_writer_of_what_a_decision_reads_moves_a_state_key() {
         "iam/orgs/acme/providers/",
         "iam/orgs/acme/roles/",
         "iam/orgs/acme/denyrules/",
+        "iam/orgs/acme/eligible/",
+        "iam/orgs/acme/requests/",
         "iam/orgs/acme/tags",
         "iam/orgs/acme/tag-keys/",
         "iam/orgs/acme/serviceaccounts/",

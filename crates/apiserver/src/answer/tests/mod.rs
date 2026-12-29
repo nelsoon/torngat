@@ -30,8 +30,9 @@ use torngat_api::view::samples::{self, MARKERS, paths};
 use torngat_api::{Name, Object, Operation};
 use torngat_iam::{
     AccessRequestRecord, AccountKeyCount, AccountRecord, BindingRecord, DenyRuleRecord,
-    EligibilityRecord, Format, Formula, FormulaEnv, NamedTag, NamedValue, StoredAgreement,
-    StoredAllowed, StoredRole, StoredTagKey, StoredTagValue, StoredTrust, Tags, encode_tags,
+    EligibilityRecord, FolderTree, Format, Formula, FormulaEnv, NamedTag, NamedValue,
+    StoredAgreement, StoredAllowed, StoredRole, StoredTagKey, StoredTagValue, StoredTrust, Tags,
+    encode_tags, folder_tree_path,
 };
 use torngat_seam::holds::{self, Hold};
 use torngat_store::{Key, Precondition, Prefix, Store};
