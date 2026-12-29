@@ -176,7 +176,7 @@ impl Given {
         }
         if self.org_uid.is_none() {
             let org = self.org.clone();
-            let now = state_now(st, Scope::Organization { org }).await?;
+            let now = state_now(st, Node::Organization { org }).await?;
             self.org_uid = now.map(|(state, _)| state.uid);
         }
         if let Some(uid) = self.org_uid {
@@ -259,12 +259,12 @@ impl Given {
         found.ok_or_else(|| ApiError::NotFound(binding_path(&self.of, id)))
     }
 
-    /// The local users that [`Given::is_last_administrator`] asks about.
-    async fn ask_administrators(&mut self, st: &AppState) -> Result<(), ApiError> {
+    /// The local users that [`Given::is_last_administrator`] asks about: all that a role binding names, as
+    /// which of them administer is for it to say.
+    async fn ask_all_users(&mut self, st: &AppState) -> Result<(), ApiError> {
         let stored = self.on.bindings.iter().filter_map(|b| b.binding.as_ref());
-        let admins = stored.filter(|b| b.role.as_str() == "admin" && b.role_owner.is_none());
-        let admins: Vec<_> = admins.map(|b| b.principal.clone()).collect();
-        self.ask_users(st, &admins, st.loads.by()).await
+        let named: Vec<_> = stored.map(|b| b.principal.clone()).collect();
+        self.ask_users(st, &named, st.loads.by()).await
     }
 
     /// The providers whose record can be read, and what stands for the one of the local users.
@@ -291,10 +291,10 @@ impl Given {
     }
 
     /// `these` as they are answered: the accounts, the local users and the other organizations that they
-    /// name are read first, after the role bindings and so not in one view with them. Nothing is decided on it. Those
-    /// that are too much for one read, as only records that this server did not write are, count as ones
-    /// that cannot be read: the rest of the list is still shown. The reads are made in the turn that
-    /// `self` was read in, and all of them by one time.
+    /// name are read first, after the role bindings and so not in one view with them. Nothing is decided
+    /// on it. Those that are too much for one read, as only records that this server did not write are,
+    /// count as ones that cannot be read: the rest of the list is still shown. The reads are made in the
+    /// turn that `self` was read in, and all of them by one time.
     async fn show(
         &mut self,
         st: &AppState,
@@ -420,7 +420,7 @@ impl Given {
             Some(Found::Active(_)) => true,
             Some(Found::Disabled | Found::NotThere) => false,
             None | Some(Found::Unreadable) => {
-                unread && matches!(named, Some(Grantee::User(who)) if who.id == id)
+                matches!(named, Some(Grantee::User(who)) if who.id == id)
             }
         };
         is_last_administrator(&self.catalogue, &self.on, &providers, signs_in, &stored.id)
@@ -1340,7 +1340,7 @@ async fn delete_in(
         let found = given.find(id)?.clone();
         if matches!(on.of, Node::Organization { .. }) {
             resolved(&on.of, Some(given.state))?;
-            given.ask_administrators(st).await?;
+            given.ask_all_users(st).await?;
         }
         let mut as_read = Vec::new();
         if given.is_last_administrator(&found) {

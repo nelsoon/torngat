@@ -95,7 +95,7 @@ impl SignedIn {
             },
             provider: Name::new(LOCAL_PROVIDER).unwrap(),
             provider_uid: self.e.acme,
-            subject: Subject::new(user.uid().to_string()).unwrap(),
+            subject: Subject::new(&user.uid().to_string()).unwrap(),
             groups: torngat_api::identity::Groups::Stated(Vec::new()),
             groups_are_names: false,
             until: now() + Duration::from_secs(3600),
@@ -331,20 +331,36 @@ async fn a_role_names_only_a_user_who_is_there() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn system_has_no_local_user() {
     let s = SignedIn::new().await;
-    testing::write_project(&s.e.store, "system", "web").await;
+    let made = crate::ensure_platform_organization(&s.e.store).await;
+    made.unwrap();
+    let new = "/v1/orgs/system/projects?project_id=web";
+    s.e.done("POST", new, json!({"spec": {}})).await;
     let id = Uuid::now_v7();
-    for (uri, who) in [
-        ("/v1/orgs/system/roleBindings", local(None, id)),
-        ("/v1/orgs/system/projects/web/roleBindings", local(None, id)),
-        (ACME, local(Some("system"), id)),
+    let own = "it has no local users";
+    // Refused of any provider, before this one is looked at.
+    let of_another = "neither the platform nor the platform's own organization, system, has such";
+    let system_s = || local(Some("system"), id);
+    for (uri, who, why) in [
+        ("/v1/orgs/system/roleBindings", local(None, id), own),
+        (
+            "/v1/orgs/system/projects/web/roleBindings",
+            local(None, id),
+            own,
+        ),
+        (ACME, system_s(), of_another),
+        (WEB, system_s(), of_another),
     ] {
         let said = s.refuses(uri, gives("viewer", who)).await;
-        assert!(said.contains("it has no local users"), "{uri}: {said}");
+        assert!(said.contains(why), "{uri}: {said}");
     }
-    let rules = "/v1/orgs/system/denyRules?deny_rule_id=r";
-    let about = rule("system", &[local(None, id)], &[]);
-    let said = s.refuses(rules, about).await;
-    assert!(said.contains("it has no local users"), "{said}");
+    for (org, who, why) in [
+        ("system", local(None, id), own),
+        ("acme", system_s(), of_another),
+    ] {
+        let rules = format!("/v1/orgs/{org}/denyRules?deny_rule_id=r");
+        let said = s.refuses(&rules, rule(org, &[who], &[])).await;
+        assert!(said.contains(why), "{org}: {said}");
+    }
     s.end().await;
 }
 
@@ -392,8 +408,9 @@ async fn a_guest_s_name_is_not_checked() {
         let made = s.gives(PARTNERS, "viewer", local(Some("acme"), id)).await;
         assert_eq!(made["spec"]["principal"]["provider_uid"], json!(s.e.acme));
         let uid = made["metadata"]["uid"].as_str().unwrap();
-        let read = s.e.done("GET", &format!("{PARTNERS}/{uid}"), json!(null));
-        for told in [&made, &read.await] {
+        let one = format!("{PARTNERS}/{uid}");
+        let read = s.e.done("GET", &one, json!(null)).await;
+        for told in [&made, &read] {
             assert_eq!(told["status"], json!({"applies": true}), "{told}");
         }
         let rules = format!("/v1/orgs/partner/denyRules?deny_rule_id=r{n}");

@@ -23,8 +23,7 @@ use uuid::Uuid;
 
 use crate::crud::invalid;
 use crate::handlers::store_key;
-use crate::tenancy::platform::refuse_for_the_platform_s;
-use crate::tenancy::unreadable;
+use crate::tenancy::{refuse_for_the_platform_s, unreadable};
 use crate::{ApiError, AppState};
 
 /// Whether `name`, in the place of a provider's, stands for the local users of an organization.
@@ -116,11 +115,10 @@ pub(crate) async fn find(
 }
 
 /// Refuses what no request names in the local users' place, whoever is there: a group, as there is none
-/// yet (#557), anybody of the platform's own organization, `org` or the one that `who` is of, and what is
-/// no user's uid.
+/// yet (#557), anybody of the platform's own organization, and what is no user's uid. As another's, that
+/// organization is refused before, whatever the provider.
 pub(crate) fn check_named(org: &Name, who: &Identity, is_group: bool) -> Result<(), ApiError> {
-    let of = who.organization.as_ref().unwrap_or(org);
-    refuse_for_the_platform_s(of, "it has no local users")?;
+    refuse_for_the_platform_s(org, "it has no local users")?;
     if is_group {
         return Err(invalid("local users have no groups yet"));
     }

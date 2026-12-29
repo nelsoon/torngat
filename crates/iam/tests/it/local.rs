@@ -5,8 +5,8 @@ use time::{Duration, OffsetDateTime};
 use torngat_api::iam::Principal as Grantee;
 use torngat_api::identity::Groups;
 use torngat_iam::{
-    Catalogue, LOCAL_PROVIDER, Owner, Permission, Person, PersonOwner, Provider, SessionDamage,
-    SignIn, StoredSession, Subject, User, Who, is_last_administrator, local_uid,
+    Catalogue, LOCAL_PROVIDER, NewSessionError, Owner, Permission, Person, PersonOwner, Provider,
+    SessionDamage, SignIn, StoredSession, Subject, User, Who, is_last_administrator, local_uid,
 };
 use uuid::Uuid;
 
@@ -145,17 +145,35 @@ fn a_session_is_wholly_a_local_user_s_or_not_at_all() {
             lasts: None,
             renewable: false,
         };
-        let (token, stored) = StoredSession::make(&from, name("cli"), now).unwrap();
-        let value = stored.encode().unwrap().unwrap();
-        let owner = Owner::Organization(uid(ACME));
-        StoredSession::decode(owner, token.id(), &value).map(|_| ())
+        let (token, stored) = match StoredSession::make(&from, name("cli"), now) {
+            Err(NewSessionError::Damage(why)) => return Err(why),
+            made => made.unwrap(),
+        };
+        let value = String::from_utf8(stored.encode().unwrap().unwrap()).unwrap();
+        Ok((token.id().clone(), value))
     };
     let acme = || of_org("acme", ACME);
-    let (ann, bad) = (uid(ANN).to_string(), Err(SessionDamage::BadIdentity));
-    assert_eq!(of(acme(), LOCAL_PROVIDER, ACME, &ann), Ok(()));
-    assert_eq!(of(acme(), "corp", CORP, "ann"), Ok(()));
-    assert_eq!(of(acme(), LOCAL_PROVIDER, CORP, &ann), bad);
-    assert_eq!(of(acme(), "corp", ACME, &ann), bad);
-    assert_eq!(of(acme(), LOCAL_PROVIDER, ACME, "ann"), bad);
-    assert_eq!(of(of_org("system", ACME), LOCAL_PROVIDER, ACME, &ann), bad);
+    let (ann, bad) = (uid(ANN).to_string(), SessionDamage::BadIdentity);
+    let refused = |made: Result<_, SessionDamage>| assert_eq!(made.err(), Some(bad));
+    refused(of(acme(), LOCAL_PROVIDER, CORP, &ann));
+    refused(of(acme(), "corp", ACME, &ann));
+    refused(of(acme(), LOCAL_PROVIDER, ACME, "ann"));
+    refused(of(of_org("system", ACME), LOCAL_PROVIDER, ACME, &ann));
+
+    // Nor is one read that another hand stored so.
+    let read = |id, value: &str| {
+        let owner = Owner::Organization(uid(ACME));
+        StoredSession::decode(owner, id, value.as_bytes()).err()
+    };
+    let (id, corps) = of(acme(), "corp", CORP, "ann").unwrap();
+    assert_eq!(read(&id, &corps), None);
+    let (id, local) = of(acme(), LOCAL_PROVIDER, ACME, &ann).unwrap();
+    assert_eq!(read(&id, &local), None);
+    for (from, to) in [
+        (r#""provider":"local""#, r#""provider":"corp""#),
+        (r#""org":"acme""#, r#""org":"system""#),
+    ] {
+        assert!(local.contains(from), "{from}");
+        assert_eq!(read(&id, &local.replace(from, to)), Some(bad), "{to}");
+    }
 }
