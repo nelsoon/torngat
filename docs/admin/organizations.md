@@ -149,11 +149,12 @@ If somebody hostile is in the organization, keep them out before you let anybody
    torngat --session acme-emergency outside delete acme/partner
    ```
 
-   A freeze lets everybody disable, whoever is hostile too, and one who does it again and again can hold you back: the command of step 2
-   says "changed: read it again", or the use of the code is answered `503`. Repeat it until it holds: the same code can be used again. No
-   number of tries is sure. **What stops it for good is to disable the provider or the service account that they come with, or to
-   delete the agreement**: the account does that as soon as it is in. Until then nothing of the platform stops it: your key
-   cannot. If it cannot wait for the customer, use the code yourself, and recover once more for the customer afterwards.
+   A freeze lets everybody disable, and delete keys and agreements, whoever is hostile too. Each of these can refuse the command of step 2
+   ("changed: read it again") or the use of the code (`503`) that comes at the same moment: send it again, the same code can be used
+   again. That ends by itself: while the organization is frozen, each thing that is there can be disabled or deleted only once. It
+   stops at once when the account disables the provider or the service account that they sign in with, or deletes the agreement that
+   lets them in. A `503` can also mean that the pages serve as many requests as they can at the moment: try again a little later.
+   If it cannot wait for the customer, use the code yourself, and recover once more for the customer afterwards.
 4. Lift the freeze. Then the account removes the rest: the roles that they do not know (`torngat --session acme-emergency access list --org acme`), those on
    projects too, the service accounts and the providers; and it gives `admin` to who shall have it.
 

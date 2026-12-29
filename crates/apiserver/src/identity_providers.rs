@@ -147,7 +147,8 @@ fn keys(org: &Name) -> Result<(Prefix, Prefix, Key), ApiError> {
 
 /// In what a request writes: the organization as its decision saw it, or the platform. Each write of
 /// a provider puts its owner's state key again, which moves its revision, but for a stop while the
-/// platform's state cannot be read.
+/// platform's state cannot be read, and one of an organization's provider that is disabled already
+/// ([`Within::changes_nothing_decided`]).
 #[derive(Debug, Clone)]
 pub(crate) enum Within {
     Organization(Resolved),
@@ -162,6 +163,17 @@ pub(crate) enum Within {
 impl Within {
     fn organization(authorized: &Authorized) -> Result<Self, ApiError> {
         Ok(Self::Organization(authorized.within()?.put_again()))
+    }
+
+    /// The same, for a write after which every decision is as before: it leaves the organization's state key
+    /// as it is.
+    fn changes_nothing_decided(&self) -> Self {
+        match self {
+            Self::Organization(Resolved { of, uid, by, .. }) => {
+                Self::Organization(Resolved::new(of.clone(), *uid, by.clone()))
+            }
+            Self::Platform { .. } => self.clone(),
+        }
     }
 
     /// What the request writes with.
@@ -860,7 +872,10 @@ pub(crate) fn to_enable(
 /// for a stop, beyond what makes the record readable ([`whole_record`]). The answer also says what
 /// there is of its client's secret, if that can be read ([`shown_changed`]). A stop always writes, also
 /// on a provider that is disabled already: the new version refuses an enable whose etag was read before
-/// it.
+/// it. That write leaves the organization's state key as it is, as nothing that a decision reads changes: a
+/// freeze lets a stop through, and one sent again and again would else hold back whatever is written on that
+/// key, the code of a recovery too (#556). It rests on the record as read, disabled: an enable in between
+/// has it decided again, as a stop like any other.
 pub(crate) async fn set_disabled(
     st: &AppState,
     by: &Principal,
@@ -869,8 +884,9 @@ pub(crate) async fn set_disabled(
     set: Set,
 ) -> Result<Show<IdentityProviderView>, ApiError> {
     let at = p.at()?;
-    // Each change of a provider moves its owner's state key too: a try that meets one is decided
-    // again by the write itself, and only its own record is read again here.
+    // A change of a provider moves its owner's state key too: a try that meets one is decided again by
+    // the write itself, and only its own record is read again here. A stop sent again moves that record
+    // alone: a try that meets one is made again on it, by the same decision.
     let (disabled, acknowledged, etag_sent, change) = match &set {
         Set::Disabled { acknowledged } => (true, *acknowledged, None, "changed, disabled"),
         // It locks nobody out.
@@ -894,9 +910,13 @@ pub(crate) async fn set_disabled(
         if !disabled && !new.spec.disabled {
             return shown(st, new).await.map(Show);
         }
+        let within = match disabled && new.spec.disabled {
+            true => &within.changes_nothing_decided(),
+            false => &within,
+        };
         set_to(&at.path, &mut new, disabled)?;
         let (key, value) = (at.key.clone(), serde_json::to_vec(&new)?);
-        let done = put(&within, key, value, revision).await?;
+        let done = put(within, key, value, revision).await?;
         log_change(by, KIND, &at.path, new.metadata.uid, change, &done);
         match done {
             Ok(revision) => {

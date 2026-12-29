@@ -858,6 +858,55 @@ async fn a_change_during_a_stop_does_not_refuse_it() {
     e.store.shutdown().await.unwrap();
 }
 
+/// #556: a stop of a provider that is disabled already writes that provider's record alone, so what was read
+/// of the organization is not old by it. Its etag moves all the same (`a_late_enable_does_not_undo_a_stop`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_sent_again_leaves_the_organization_s_state_key() {
+    let e = Env::with_corp().await;
+    let state = Key::new("tenancy", ["state", "organizations", "acme"]).unwrap();
+    let state = async || e.store.get(&state).await.unwrap().unwrap().revision;
+    let running = state().await;
+    let (_, _, mut last) = e.disable(CORP).await;
+    let stopped = state().await;
+    assert!(stopped > running);
+    for _ in 0..3 {
+        let (code, _, again) = e.disable(CORP).await;
+        assert_eq!((code, &again["spec"]), (200, &last["spec"]), "{again}");
+        assert_eq!(again["status"], last["status"]);
+        assert_ne!(again["metadata"]["etag"], last["metadata"]["etag"]);
+        assert_eq!(state().await, stopped);
+        last = again;
+    }
+    e.store.shutdown().await.unwrap();
+}
+
+/// #556: a provider that is enabled between the reading of such a stop and its write is stopped as any
+/// other: the stop is decided again, and moves the organization's state key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_enable_during_a_stop_sent_again_is_undone_by_it() {
+    let e = Env::with_corp().await;
+    assert_eq!(e.disable(CORP).await.0, 200);
+    e.a_minute_later().await;
+    let etag = e.ok("GET", CORP, None).await["metadata"]["etag"].take();
+    let state = Key::new("tenancy", ["state", "organizations", "acme"]).unwrap();
+    let state = async || e.store.get(&state).await.unwrap().unwrap().revision;
+    let (read, go) = e.store.pause_after_next_get(iam(RECORD));
+    let (stop, enabled) = tokio::join!(e.disable(CORP), async {
+        read.await.unwrap();
+        let (code, _, v) = e.enable(&etag).await;
+        assert_eq!((code, &v["spec"]["disabled"]), (200, &json!(false)), "{v}");
+        let enabled = state().await;
+        drop(go);
+        enabled
+    });
+    assert_eq!(stop.0, 200, "{}", stop.2);
+    let now = e.ok("GET", CORP, None).await;
+    assert_eq!(now["spec"]["disabled"], true);
+    assert_eq!(now["metadata"], stop.2["metadata"]);
+    assert!(state().await > enabled);
+    e.store.shutdown().await.unwrap();
+}
+
 /// A stop that meets another change at each of its tries is refused, and says that it can be sent
 /// again: it is never answered as made.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

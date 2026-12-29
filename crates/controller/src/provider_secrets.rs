@@ -162,8 +162,9 @@ impl ProviderSecrets {
                 tracing::info!(%org, %provider, by, "a provider's client secret was sealed");
                 Ok(())
             }
-            // Decided again, the request is told what changed: each write of a provider moves its
-            // organization's state key too.
+            // Decided again, the request is told what changed, and the next try finds the provider at the
+            // revision that it has then: each write of one moves that, also a stop sent again, which leaves
+            // the organization's state key as it is.
             Err(PutError::ProofMoved) => Err(OpError::ProofMoved),
             Err(PutError::Changed) => Err(OpError::Conflict(format!(
                 "another client secret of identity provider {} was set or removed at the same time",

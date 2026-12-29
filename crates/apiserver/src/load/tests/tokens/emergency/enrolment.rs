@@ -679,6 +679,65 @@ async fn sign_ins_do_not_keep_a_code_out() {
     m.s.end().await;
 }
 
+/// #556: under a freeze, somebody who stops a provider that is disabled already, at each try of the making
+/// of a code and of its use, holds back neither.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_sent_again_holds_back_no_code() {
+    let mut m = Emergency::new().await;
+    let mut corp = provider(&org(), Uuid::from_u128(9));
+    corp["metadata"]["name"] = json!("corp");
+    corp["spec"]["disabled"] = json!(true);
+    m.s.e.put(CORP_KEY, corp).await;
+    m.s.e.grant(&org(), "admin", "ann").await;
+    m.s.e.freeze_to(&org(), "stopped").await;
+    let ann = m.s.e.user("ann");
+    let stop = async |e: &Env| {
+        let uri = "/v1/orgs/acme/identityProviders/corp:disable";
+        let (status, _, body) = e.call(ann.clone(), "POST", uri, json!({})).await;
+        assert_eq!(status, 200, "{body}");
+    };
+
+    let store = &m.s.e.store;
+    let stops = async {
+        let (mut read, mut go) = store.pause_after_next_get(at(CODE_KEY));
+        loop {
+            read.await.unwrap();
+            stop(&m.s.e).await;
+            let next = store.pause_after_next_get(at(CODE_KEY));
+            drop(std::mem::replace(&mut go, next.1));
+            read = next.0;
+        }
+    };
+    let code = tokio::select! {
+        biased;
+        () = stops => unreachable!("they do not end"),
+        code = m.code("acme", RECOVERY) => code,
+    };
+
+    let mut device = Device::es256();
+    device.id = vec![9; 32];
+    let held = m.s.held_after_reading_of(CODE_KEY);
+    m.s.app = web_app_at(&m.s.e.st, &m.s.keys, ORIGIN);
+    let stops = async {
+        let mut n = 0;
+        loop {
+            n += 1;
+            held.until_entered(n).await;
+            stop(&m.s.e).await;
+            held.go.add_permits(1);
+        }
+    };
+    let (status, v) = tokio::select! {
+        biased;
+        () = stops => unreachable!("they do not end"),
+        used = m.enrol("acme", &code, &mut device) => used,
+    };
+    assert_eq!(status, 200, "{v}");
+    held.go.add_permits(1000);
+    assert_eq!(m.signs_in("acme", &device).await.0, 201);
+    m.s.end().await;
+}
+
 /// What a deleted organization leaves has its code too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_deleted_organization_leaves_no_code() {
