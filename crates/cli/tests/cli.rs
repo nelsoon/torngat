@@ -899,7 +899,7 @@ async fn folders_against_the_api() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_move_is_shown_and_confirmed() {
     let e = Env::new().await;
-    e.ok(&["org", "create", "acme"]).await;
+    e.org_with_account("acme").await;
     let corp = ["provider", "create", "acme/corp", "--issuer"];
     let corp = [&corp[..], &["https://idp.example", "--client-id=t"]].concat();
     e.ok(&corp).await;
