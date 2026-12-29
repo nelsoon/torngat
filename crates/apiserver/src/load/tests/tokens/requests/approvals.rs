@@ -461,6 +461,8 @@ async fn an_approver_whose_provider_is_off_does_not_count() {
     let providers = "/v1/orgs/acme/identityProviders";
     let make = json!({"spec": {"issuer": "https://corp.example", "audiences": ["torngat"]}});
     let new = format!("{providers}?identity_provider_id=corp");
+    // No identity provider is recorded before it opens.
+    testing::open_emergency_account(&s.e.store, "acme").await;
     let corp = s.e.done("POST", &new, make).await;
     let who = json!({"kind": "user", "provider": "corp", "id": "ann"});
     let by = s.eligible(&org(), "viewer", who).await;
