@@ -95,8 +95,8 @@ no option to skip the check.
   that you name is used on both, and an administrator's key is refused by the customers' API (`403`,
   [what you cannot do there](organizations.md#what-you-cannot-do-in-a-customers-organization)). The key is never taken on the command line, never printed, and never sent: the
   client proves it in the TLS handshake. See [Administrator keys](#administrator-keys).
-- `--session NAME` (`TORNGAT_SESSION`): act as the person of a [session](../user/sign-in.md), not with a
-  key file. Without it, the key file that you name is used; else, for the operators' API, the one at its default place, if it is there; else
+- `--session NAME` (`TORNGAT_SESSION`): act with a [session](../user/sign-in.md), a person's sign-in or a service account's visit to another
+  organization, not with a key file alone. Without it, the key file that you name is used; else, for the operators' API, the one at its default place, if it is there; else
   the one session there is. Of a session and a key file both given, an option goes before a variable; both as options, or both as
   variables, are refused. `torngat login` makes one, and `torngat login --emergency` one of the organization's [emergency account](../user/sign-in.md#the-emergency-account), which is used
   without `--session` only when there is no other. A session keeps the API's addresses and the CA certificate it was made with: they are used when neither

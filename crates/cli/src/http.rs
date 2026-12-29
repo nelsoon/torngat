@@ -460,12 +460,16 @@ impl std::fmt::Debug for KeyFile {
 
 impl KeyFile {
     pub fn read(file: &FileArg) -> Result<Self, String> {
-        let text = zeroize::Zeroizing::new(std::fs::read(file.path()).map_err(|e| {
-            format!(
-                "cannot read the key file ({file}): {e} (make one with `torngat admin-key new`; \
-                 give it with --key-file or TORNGAT_KEY_FILE; people sign in with `torngat login`)"
-            )
-        })?);
+        let advice = "make one with `torngat admin-key new`; give it with --key-file or \
+                      TORNGAT_KEY_FILE; people sign in with `torngat login`";
+        Self::read_or(file, advice)
+    }
+
+    /// The same, with what the person is told to do when there is no such file.
+    pub fn read_or(file: &FileArg, advice: &str) -> Result<Self, String> {
+        let text = std::fs::read(file.path());
+        let text = text.map_err(|e| format!("cannot read the key file ({file}): {e} ({advice})"));
+        let text = zeroize::Zeroizing::new(text?);
         Self::parse(&text).map_err(|e| format!("{file}: {e}"))
     }
 

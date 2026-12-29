@@ -871,7 +871,7 @@ fn a_person_and_a_service_account_are_served_by_the_customers_program() {
     let (status, v) = n.call("POST", idp_s, Some(provider.clone()));
     assert_eq!(status, 403, "{v}");
     assert_eq!(v["error"]["details"][0]["reason"], "ADMIN_KEY_REFUSED");
-    n.gets_a_customer(&of_browsers);
+    let emergency = n.gets_a_customer(&of_browsers);
     done(idp_s, provider);
     done(
         "/v1/orgs/acme/serviceAccounts?service_account_id=app",

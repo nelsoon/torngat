@@ -47,8 +47,10 @@ use torngat_api::session::{ActAs, CreateVisitRequest};
 use zeroize::Zeroizing;
 
 use crate::Cli;
-use crate::common::{config_file, make_folder_of, parse, print, print_json, write_new_private};
-use crate::http::{ApiError, Client, ClusterCa, TIMEOUT, customer_in, local, settled};
+use crate::common::{
+    config_file, key_file, make_folder_of, parse, print, print_json, write_new_private,
+};
+use crate::http::{ApiError, Client, ClusterCa, KeyFile, TIMEOUT, customer_in, local, settled};
 use crate::issuer::{self, NotRenewed, Renewed};
 use crate::login_file::LoginFile;
 use crate::output::{self, FileArg};
@@ -1700,15 +1702,41 @@ pub(crate) struct VisitArgs {
     reference: Option<AccountReference>,
 }
 
-/// `torngat visit`: a session at another organization for the one chosen, which is at the person's own.
-pub(crate) async fn visit(c: &Client, a: &VisitArgs) -> Result<(), String> {
+/// `torngat visit`: a session at another organization for the one chosen, which is at the person's own, or
+/// for the service account whose key is chosen.
+pub(crate) async fn visit(c: &Client, cli: &Cli, a: &VisitArgs) -> Result<(), String> {
+    const NOT_BY_SESSION: &str = "--from, --account and --reference are for the key of a service \
+                                  account (--key-file), not for a session";
+    const BY_WHAT: &str = "this needs your session (--session), or with the key of a service \
+                           account --from, --account and --reference";
     let c = c.customer()?;
-    let home = c
-        .session()
-        .ok_or("this needs your session (--session): a key reaches no other organization")?;
-    let (to, name) = (&a.organization, a.name.as_ref());
-    let place = Place::new(home.dir.clone(), name.unwrap_or(to).clone());
-    let Told { subject, until, .. } = place.keep_visit(c, home, to).await?;
+    let to = &a.organization;
+    let name = a.name.as_ref().unwrap_or(to).clone();
+    let place = Place::new(config_file("sessions")?, name);
+    let by = (&a.from, &a.account, &a.reference);
+    let (told, with) = match (c.session(), by) {
+        (Some(home), (None, None, None)) => {
+            let told = place.keep_visit(c, home, to).await?;
+            (told, format!("the session {}", home.name))
+        }
+        (None, (Some(from), Some(account), Some(reference))) => {
+            let file = std::path::absolute(key_file(cli)?.path());
+            let by = ByKey {
+                key_file: file.map_err(|e| format!("cannot tell where the key file is: {e}"))?,
+                key: c.key().ok_or(BY_WHAT)?.to_owned(),
+                organization: from.clone(),
+                act_as: ActAs {
+                    account: account.clone(),
+                    reference: reference.clone(),
+                },
+            };
+            let told = place.keep_visit_by_key(c, by, to).await?;
+            (told, "the key file, which stays where it is".into())
+        }
+        (Some(_), _) => return Err(NOT_BY_SESSION.into()),
+        (None, _) => return Err(BY_WHAT.into()),
+    };
+    let Told { subject, until, .. } = told;
     let text = format!(
         "at {to} as {subject}, session {}, until {until}, then renewed with {with}\n",
         place.name

@@ -15,7 +15,6 @@ people, roles, limits, consoles. They can:
   has a backup and its recovery code can read them;
 - [freeze](projects.md) it, which stops its instances or refuses changes, with a reason that you read; and delete it, once no project is
   in it;
-- name an administrator for it, when nobody administers it any more;
 - recover its [emergency account](#the-emergency-account): every passkey that you have for it stops, and whoever gets the new code
   is administrator. That is how a lost account comes back, and it is **the one way in they have**. You see it: your passkeys no longer
   sign in, `torngat org emergency ORG` shows another list, and the platform's log keeps who did it.

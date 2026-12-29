@@ -130,9 +130,10 @@ struct Cli {
     /// Default: ~/.config/torngat/admin.pem, for the operators' API alone
     #[arg(long, global = true, env = "TORNGAT_KEY_FILE", value_parser = path_arg())]
     key_file: Option<PathBuf>,
-    /// The session to act with, by its name: a person's sign-in, in place of a key file. An option
-    /// goes before a variable, of --key-file and this; both as options, or both as variables, are
-    /// refused. Default: the one session there is; not for the operators' API if there is a key file
+    /// The session to act with, by its name: a person's sign-in, or a visit that a service account
+    /// made with its key (`torngat visit`), in place of a key file. An option goes before a variable,
+    /// of --key-file and this; both as options, or both as variables, are refused. Default: the one
+    /// session there is; not for the operators' API if there is a key file
     #[arg(long, global = true, env = "TORNGAT_SESSION", value_parser = common::parse_name)]
     session: Option<torngat_api::Name>,
     /// Whether --key-file and --session were given as options, not by their variables.
@@ -404,10 +405,10 @@ fn with_session(cli: &Cli) -> impl FnOnce(Place) -> Result<Client, String> + Sen
     let platform_api = cli.platform_api.clone();
     let ca_file = cli.ca_file.is_some().then(|| ca_file(cli));
     move |session| {
-        let (apis, ca) = session.api()?;
+        let (apis, ca, key) = session.api()?;
         session.say_if_emergency()?;
         let ca = ca_file.map_or(Ok(ca), |file| ClusterCa::read(&file))?;
-        Client::signed_in((&given.unwrap_or(apis), &platform_api), session, ca)
+        Client::signed_in((&given.unwrap_or(apis), &platform_api), session, key, ca)
     }
 }
 
