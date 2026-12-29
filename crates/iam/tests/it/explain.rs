@@ -208,9 +208,11 @@ fn a_rule_that_refuses_and_was_not_needed_is_told() {
     };
     assert_eq!(by, [name("a-always")]);
     assert_eq!(told.access, Access::Denied);
+    // No role would help.
+    assert!(told.held_by.is_empty());
     let each = [
         ("a-always", Said::Always),
-        ("b-other", Said::NotAsked),
+        ("b-other", Said::NotNeeded),
         ("c-same", Said::True),
     ];
     assert_eq!(rules(&told), each);
@@ -275,6 +277,8 @@ fn a_refusal_that_the_groups_could_change_says_so() {
     let (_, told) = asked(&facts, &ann(Groups::NotStated), WRITE);
     let effects = [
         (100, BindingEffect::GroupNotStated),
+        // Of a group of the provider that there was before.
+        (102, BindingEffect::EarlierPrincipal),
         (101, BindingEffect::RoleLacksPermission),
     ];
     assert_eq!(bindings(&told), effects);
@@ -369,9 +373,9 @@ fn the_binding_that_decided_is_told_first_of_a_bounded_list() {
 }
 
 /// "No answer" is said of what was asked for this decision and got none; of what made no difference it is
-/// said that it was not asked.
+/// said that no answer was needed.
 #[test]
-fn a_condition_without_an_answer_was_asked_or_was_not() {
+fn a_condition_without_an_answer_needed_one_or_did_not() {
     let mut world = world();
     world.grant(100, &web(), "editor", to_ann());
     when(&mut world, 100, "open");
@@ -399,7 +403,7 @@ fn a_condition_without_an_answer_was_asked_or_was_not() {
     let told = told.unwrap();
     assert_eq!(
         bindings(&told),
-        [(100, BindingEffect::Gives(Said::NotAsked))]
+        [(100, BindingEffect::Gives(Said::NotNeeded))]
     );
 
     // One without a condition gives it, and only the rule's was asked.
@@ -408,7 +412,7 @@ fn a_condition_without_an_answer_was_asked_or_was_not() {
     let facts = answered(&world, &[]);
     let (got, told) = asked(&facts, &who, WRITE);
     assert_eq!(got, Err(Undecided::NoAnswer));
-    let effects = [(101, GIVES), (100, BindingEffect::Gives(Said::NotAsked))];
+    let effects = [(101, GIVES), (100, BindingEffect::Gives(Said::NotNeeded))];
     assert_eq!(bindings(&told), effects);
     assert_eq!(rules(&told), [("r", Said::NoAnswer)]);
 
@@ -538,6 +542,17 @@ fn an_outcome_that_the_list_does_not_account_for_is_an_error() {
     when(&mut has, 101, "no");
     let mut refused = has.clone();
     refused.rules = vec![rule("r", WRITE, &[denies_ann()], &[], None)];
+    // A rule that is about them, where nothing gives it; and one whose condition is false.
+    let ruled = World {
+        rules: refused.rules.clone(),
+        ..world()
+    };
+    let mut lifted = has.clone();
+    lifted.rules = vec![rule("r", WRITE, &[denies_ann()], &[], Some("no"))];
+    let frozen = |facts| Facts {
+        frozen: Frozen::Whole,
+        ..facts
+    };
     let wrong = [
         // Nothing gives it.
         (world(), allow(100)),
@@ -549,7 +564,11 @@ fn an_outcome_that_the_list_does_not_account_for_is_an_error() {
         (has.clone(), deny(&[])),
         (has.clone(), deny(&["r"])),
         (has.clone(), Outcome::Frozen),
-        (refused, deny(&["other"])),
+        (refused.clone(), deny(&["other"])),
+        (ruled, deny(&["r"])),
+        (lifted, deny(&["r"])),
+        // A rule refuses.
+        (refused.clone(), allow(100)),
         (has.clone(), Outcome::Allow { by: By::AdminKey }),
         (has, Outcome::Allow { by: By::Emergency }),
     ];
@@ -567,5 +586,28 @@ fn an_outcome_that_the_list_does_not_account_for_is_an_error() {
             &said,
         );
         assert_eq!(told, Err(Unexplained::Unaccounted), "{said:?}");
+    }
+
+    // A freeze is there, and is not what refuses; and who has no place, or may never have it, is not allowed.
+    let app = Who::Account(app());
+    let before = Who::Account(Account {
+        owner_uid: Some(uid(77)),
+        ..self::app()
+    });
+    let mut theirs = world();
+    theirs.grant(100, &org("acme"), "admin", named(&app));
+    let keys = Permission::IamServiceAccountKeysCreate;
+    for (world, who, p) in [
+        (&world(), &who, WRITE),
+        (&refused, &who, WRITE),
+        (&theirs, &before, WRITE),
+        (&theirs, &app, keys),
+    ] {
+        let facts = frozen(answered(world, &[]));
+        for outcome in [Outcome::Frozen, allow(100)] {
+            let said = Ok(outcome);
+            let told = explain(&catalogue, &facts, who, &named(who), p, scope(&web), &said);
+            assert_eq!(told, Err(Unexplained::Unaccounted), "{who:?} {said:?}");
+        }
     }
 }

@@ -24,6 +24,10 @@
 //!   one that knew a caller by the place of their provider in the list, or minded a second group, is not.
 //!   The random questions of `model.rs` have such callers.
 //!
+//! The decisions are explained too ([`assert_explained`], #560), each of them, but for those of three tests
+//! and, with a node that is not active or a provider that is not enabled, of a fourth ([`Explains`]): two
+//! nodes or two providers at a time, and one grant asked with every permission or with what is withheld.
+//!
 //! Left out as larger than this world, so not shown here:
 //! - More than two nodes that are not active, or two providers that are not enabled, at a time; two
 //!   nodes and two providers together; two grants with two nodes that are not active.
@@ -998,6 +1002,18 @@ struct Size {
     callers: &'static [Caller],
     /// What is asked in an organization, and on the platform.
     asks: [&'static [Permission]; 2],
+    /// Which of the decisions are explained too ([`assert_explained`]).
+    explains: Explains,
+}
+
+/// The explaining takes longer than all the rest: it is left out where the states of the nodes and the
+/// providers, or the permissions, make most of the questions, and other tests ask the same grants.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Explains {
+    Every,
+    /// Those where each node is active and each provider enabled.
+    WhereAllIsWell,
+    None,
 }
 
 const READ_AND_WRITE: [&[Permission]; 2] = [&[READS[0], WRITES[0]], &[READS[1], WRITES[1]]];
@@ -1057,6 +1073,7 @@ const ONE: Size = Size {
         Caller::App(Umbrella, false),
     ],
     asks: READ_AND_WRITE,
+    explains: Explains::Every,
 };
 
 /// With two grants: what can give, and each way of giving nothing that is not a matter of the node.
@@ -1077,6 +1094,7 @@ const TWO: Size = Size {
     ],
     callers: &[Caller::Ann(Acme, true), Caller::App(Acme, false)],
     asks: READ_AND_WRITE,
+    explains: Explains::Every,
 };
 
 impl Size {
@@ -1136,13 +1154,20 @@ impl Size {
             for (lives, healths) in states {
                 case.lives.clone_from(lives);
                 case.healths.clone_from(healths);
+                let explains = match self.explains {
+                    Explains::Every => true,
+                    Explains::WhereAllIsWell => lives.is_empty() && healths.is_empty(),
+                    Explains::None => false,
+                };
                 let facts = case.facts();
                 for (caller, who) in &callers {
                     case.caller = *caller;
                     for (p, held_by) in permissions.iter().zip(&known) {
                         case.permission = *p;
                         let got = decide(&catalogue, &facts, who, *p, scope(&node));
-                        assert_explained((&catalogue, &facts), who, *p, &node, &got);
+                        if explains {
+                            assert_explained((&catalogue, &facts), who, *p, &node, &got);
+                        }
                         let expected = case.expected();
                         let mut agrees = case.agrees(&got, expected, held_by);
                         let mut whens = (case.grants.iter().map(|g| g.when))
@@ -1323,6 +1348,7 @@ fn an_emergency_account_has_what_admin_has_at_home() {
         to: &[To::User(10, "ann"), To::User(EMERGENCY, "someone")],
         callers: EMERGENCIES,
         asks: [Permission::ALL; 2],
+        explains: Explains::None,
     };
     let mut compared = Compared::default();
     for asked in PLACES {
@@ -1378,6 +1404,7 @@ fn every_question_with_one_grant() {
 fn no_account_has_what_is_withheld() {
     let of = Size {
         asks: [WITHHELD, WITHHELD],
+        explains: Explains::WhereAllIsWell,
         ..ONE
     };
     let mut compared = Compared::default();
@@ -1389,20 +1416,28 @@ fn no_account_has_what_is_withheld() {
 
 #[test]
 fn every_question_with_two_nodes_that_are_not_active() {
+    let of = Size {
+        explains: Explains::None,
+        ..ONE
+    };
     let mut compared = Compared::default();
     for asked in PLACES {
         let states = [states(asked, 2, 0), states(asked, 2, 1)].concat();
-        ONE.ask_one(asked, &states, &mut compared);
+        of.ask_one(asked, &states, &mut compared);
     }
     compared.end(3_663_530, 283_358);
 }
 
 #[test]
 fn every_question_with_two_providers_that_are_not_enabled() {
+    let of = Size {
+        explains: Explains::None,
+        ..ONE
+    };
     let mut compared = Compared::default();
     for asked in PLACES {
         let states = [states(asked, 0, 2), states(asked, 1, 2)].concat();
-        ONE.ask_one(asked, &states, &mut compared);
+        of.ask_one(asked, &states, &mut compared);
     }
     compared.end(2_519_816, 194_696);
 }
@@ -1451,6 +1486,7 @@ const RULED: Size = Size {
         Caller::App(Platform, false),
     ],
     asks: READ_AND_WRITE,
+    explains: Explains::Every,
 };
 
 /// Every rule on these places, about each of `abouts` but for each of `excepts`; and one that cannot

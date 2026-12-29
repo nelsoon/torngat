@@ -57,6 +57,18 @@ impl<'a> Input<'a> {
 mod tests {
     use super::*;
 
+    /// A condition cannot read who asks. That a person is never told "denied" when some groups of theirs would
+    /// be allowed rests on it (`Access::DependsOnGroups` of `crates/iam`): whoever adds a field about the
+    /// caller here looks at that first.
+    #[test]
+    fn a_condition_reads_the_tags_and_the_time_alone() {
+        let fields = json!({
+            "resource": {"object": {"tags": "tags"}},
+            "request": {"object": {"time": "time"}},
+        });
+        assert_eq!(declaration()["fields"], fields);
+    }
+
     #[test]
     fn the_file_of_the_view_of_conditions_is_not_stale() {
         let file = include_str!("../../../formulas/conditions/views/condition-1.json");

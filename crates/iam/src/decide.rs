@@ -1099,15 +1099,6 @@ impl Question<'_> {
     }
 
     fn deny(&self) -> Outcome {
-        Outcome::Deny {
-            held_by: self.held_by(),
-            rules: Vec::new(),
-            missing_tags: BTreeSet::new(),
-        }
-    }
-
-    /// The predefined roles that would do ([`Outcome::Deny`]).
-    fn held_by(&self) -> Vec<RoleName> {
         let mut held_by = if self.is_withheld() {
             Vec::new()
         } else {
@@ -1116,7 +1107,11 @@ impl Question<'_> {
         if matches!(self.who, Who::Account(_)) {
             held_by.retain(|role| role.is_for_accounts(None));
         }
-        held_by
+        Outcome::Deny {
+            held_by,
+            rules: Vec::new(),
+            missing_tags: BTreeSet::new(),
+        }
     }
 
     /// The refusal by those of `rules`, which deny the caller the permission here, whose conditions are

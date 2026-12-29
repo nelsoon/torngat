@@ -159,6 +159,12 @@ pub fn assert_explained(
     };
     let is_broken = *got == Err(Undecided::BrokenChain);
     assert!(!is_from_outside || is_broken, "{}", told());
+    // The roles that would do are those of the refusal, and none where nothing is refused.
+    let held_by = match got {
+        Ok(Outcome::Deny { held_by, .. }) => held_by.as_slice(),
+        _ => &[],
+    };
+    assert_eq!(found.held_by, held_by, "{}", told());
     let silent = match who {
         Who::User(user) if user.groups == Groups::NotStated => Some(user),
         _ => None,

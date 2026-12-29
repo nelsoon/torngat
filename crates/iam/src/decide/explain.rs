@@ -20,7 +20,8 @@ pub struct Explained<'a> {
     pub withheld: bool,
     /// What the freezes refuse there, whether or not they refuse this.
     pub frozen: Frozen,
-    /// The predefined roles that would do, as in a refusal ([`Outcome::Deny`]).
+    /// The predefined roles that would do, as the refusal names them ([`Outcome::Deny`]): none where no role
+    /// would help, or nothing is refused.
     pub held_by: Vec<RoleName>,
     /// First the one that decided, then those that give, then those of a group that was not stated, those
     /// that give nobody anything and those whose role lacks the permission; of each, from the organization
@@ -46,6 +47,10 @@ pub enum Access {
     /// decision's. That takes a person whose groups are not stated for one who is in each group that a rule
     /// is about and in none that has a role; here it is mostly the question that left them out. It is said
     /// too when no groups would do, as when the one group that has the role is the one that a rule refuses.
+    ///
+    /// "Denied" is then never said where some groups would do. That rests on what a condition can read,
+    /// which is the node's tags and the time: one that could read who asks would have to be asked again for
+    /// other groups.
     DependsOnGroups,
 }
 
@@ -94,8 +99,8 @@ pub enum Said<'a> {
     NoTag(&'a BTreeSet<Name>),
     /// It was asked, and has no answer.
     NoAnswer,
-    /// It was not asked: it makes no difference.
-    NotAsked,
+    /// It has no answer, and none was needed: it makes no difference.
+    NotNeeded,
 }
 
 impl Said<'_> {
@@ -179,7 +184,10 @@ pub fn explain<'a>(
         belongs: belongs(facts, who, scope).unwrap_or(false),
         withheld: question.is_withheld(),
         frozen: question.frozen().unwrap_or(facts.frozen),
-        held_by: question.held_by(),
+        held_by: match outcome {
+            Ok(Outcome::Deny { held_by, .. }) => held_by.clone(),
+            _ => Vec::new(),
+        },
         role_bindings: root.map_or_else(Vec::new, |root| reasons.bindings(root)),
         truncated: false,
         deny_rules: reasons.rules(rules.as_deref().unwrap_or_default()),
@@ -220,16 +228,22 @@ impl Explained<'_> {
             return true;
         };
         let is_given = is_above || self.is_given();
+        // Nothing stands before what a role binding gives but a freeze.
+        let is_free = is_above
+            || is_somebody && !self.withheld && !self.deny_rules.iter().any(|r| r.said.refuses());
         match outcome {
             Outcome::Allow {
                 by: By::AdminKey | By::Emergency,
             } => is_above,
             Outcome::Allow {
                 by: By::Binding { id, .. },
-            } => self.role_bindings.iter().any(|b| {
-                let is_it = b.stored.binding.as_ref().is_some_and(|b| b.uid == *id);
-                is_it && matches!(b.effect, BindingEffect::Gives(said) if said.gives())
-            }),
+            } => {
+                is_free
+                    && self.role_bindings.iter().any(|b| {
+                        let is_it = b.stored.binding.as_ref().is_some_and(|b| b.uid == *id);
+                        is_it && matches!(b.effect, BindingEffect::Gives(said) if said.gives())
+                    })
+            }
             // By a rule. Others can refuse too: the answer to a formula that a role binding has as well.
             Outcome::Deny { rules, .. } if !rules.is_empty() => {
                 let refuses = |name: &Name| {
@@ -240,7 +254,7 @@ impl Explained<'_> {
             }
             // By no role binding, which one alone does not tell of who has no place there.
             Outcome::Deny { .. } => self.withheld || !is_somebody || !is_given,
-            Outcome::Frozen => is_given && self.frozen != Frozen::No,
+            Outcome::Frozen => is_free && is_given && self.frozen != Frozen::No,
         }
     }
 
@@ -300,7 +314,7 @@ impl<'a> Reasons<'_, 'a> {
             Some(Answer::False) => Said::False,
             Some(Answer::NoTag(tags)) => Said::NoTag(tags),
             None if self.unanswered.contains_key(formula) => Said::NoAnswer,
-            None => Said::NotAsked,
+            None => Said::NotNeeded,
         }
     }
 
@@ -379,8 +393,8 @@ impl<'a> Reasons<'_, 'a> {
     }
 }
 
-/// Whether `principal` has the name of `asked`, who is `who`, or of a group that they state: by uid it is
-/// another one, when it does not name them.
+/// Whether `principal` has the name of `asked`, who is `who`, or of a group that they could be in: by uid it
+/// is another one, when it does not name them.
 fn is_of_the_name(principal: &Grantee, asked: &Grantee, who: &Who) -> bool {
     let is_of = |to: &Identity, asked: &Identity| {
         to.provider == asked.provider && to.organization == asked.organization
@@ -388,8 +402,10 @@ fn is_of_the_name(principal: &Grantee, asked: &Grantee, who: &Who) -> bool {
     match (principal, asked) {
         (Grantee::User(to), Grantee::User(asked)) => is_of(to, asked) && to.id == asked.id,
         (Grantee::Group(to), Grantee::User(asked)) => {
-            let is_in =
-                |user: &User| matches!(&user.groups, Groups::Stated(g) if g.contains(&to.id));
+            let is_in = |user: &User| match &user.groups {
+                Groups::Stated(groups) => groups.contains(&to.id),
+                Groups::NotStated => true,
+            };
             is_of(to, asked) && matches!(who, Who::User(user) if is_in(user))
         }
         (Grantee::ServiceAccount(to), Grantee::ServiceAccount(asked)) => {
