@@ -105,8 +105,11 @@ async fn a_first_code_asks_for_an_empty_organization() {
         ("iam/orgs/fresh/providers/old", "an identity provider"),
         ("iam/orgs/fresh/bindings/b1", "a role binding"),
         ("tenancy/orgs/fresh/projects/web", "a project"),
-        ("tenancy/orgs/fresh/folders/dev", "a project"),
-        (ACCOUNT_KEY, "an emergency account"),
+        ("tenancy/orgs/fresh/folders/dev", "a folder"),
+        (
+            "iam/orgs/fresh/local/emergency/account",
+            "an emergency account",
+        ),
         ("iam/orgs/fresh/serviceaccounts/app", "a service account"),
         (
             "iam/orgs/fresh/outside/partner",

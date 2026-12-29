@@ -193,6 +193,8 @@ fn predefined_roles() -> [Role; 7] {
     // What there is, its settings and the tags there are, for each tenant role.
     let structure = [
         P::TenancyOrganizationsGet,
+        P::TenancyFoldersList,
+        P::TenancyFoldersGet,
         P::TenancyProjectsList,
         P::TenancyProjectsGet,
         // Who can make something reads what it may be.
@@ -230,6 +232,8 @@ fn predefined_roles() -> [Role; 7] {
         P::NetworkNetworksCreate,
         P::NetworkNetworksUpdate,
         P::NetworkNetworksDelete,
+        P::TenancyFoldersCreate,
+        P::TenancyFoldersUpdate,
         P::TenancyProjectsCreate,
     ];
     // Who can sign in, and who may do what, for an auditor too.
@@ -253,6 +257,7 @@ fn predefined_roles() -> [Role; 7] {
     ];
     let admin_adds = [
         P::TenancyOrganizationsUpdate,
+        P::TenancyFoldersDelete,
         P::TenancyProjectsUpdate,
         P::TenancyProjectsDelete,
         P::TenancyConstraintsUpdate,

@@ -138,6 +138,12 @@ Etag
 ExistingObject
 Failure
 FillView
+FolderSpec
+FolderSpecInput
+FolderSpecPatch
+FolderStatusView
+FolderView
+FolderViewList
 ForceRemoveRole
 ForgetMember
 FormulaResult

@@ -1157,9 +1157,10 @@ impl On {
                 org: name("organization", org)?,
             },
             InPath::Project { org, project } => (&project_scope(org, project)?).into(),
-            InPath::Folder { .. } => {
-                return Err(ApiError::Internal("no route is on a folder yet".into()));
-            }
+            InPath::Folder { org, folder } => Node::Folder {
+                org: name("organization", org)?,
+                folder: name("folder", folder)?,
+            },
         }))
     }
 
@@ -1222,7 +1223,7 @@ enum Asked {
     Undecoded(Response),
 }
 
-/// The permission that `route` asks for `req`, and on what ([`Access`]).
+/// The permission that `route` asks for `req`, and on what ([`Access`], [`routes::Route::takes_a_parent`]).
 async fn needs_of(route: Option<&routes::Route>, req: &mut Request) -> Result<Asked, ApiError> {
     let access = match route.map(|r| r.access) {
         None | Some(Access::AnyCaller | Access::SignedIn { scope: None }) => {
@@ -1248,6 +1249,16 @@ async fn needs_of(route: Option<&routes::Route>, req: &mut Request) -> Result<As
     };
     let (permission, scope) =
         asked.ok_or_else(|| ApiError::Internal(format!("{access:?}: no scope in its path")))?;
+    let parent = match route.filter(|r| r.takes_a_parent()) {
+        Some(_) => query::one(req.uri(), routes::PARENT)?,
+        None => None,
+    };
+    let scope = match (scope, &parent) {
+        (torngat_iam::Scope::Organization { org }, Some(folder)) => {
+            torngat_iam::Scope::Folder { org, folder }
+        }
+        (scope, _) => scope,
+    };
     let on = match (On::new(scope)?, access) {
         (On::Node(on), Access::Needs(needs)) if needs.stops_a_provider(&params) => On::Stop(on),
         (On::Node(on), Access::Needs(needs)) if needs.passes_a_freeze(&params) => {

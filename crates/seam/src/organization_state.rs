@@ -4,10 +4,10 @@
 //! That key says which organization or project has the name and whether it is active. The customers'
 //! API puts an organization's again beside a write of who may do what there, the operators' a
 //! project's beside a freeze of it (#552): its revision moves, so a write that was allowed before, or
-//! a delete's mark, is refused. Neither changes it, so the controller program takes nothing else from
-//! them: one key in a transaction, on the condition of its revision, with the bytes held at that
-//! revision, and only while they say active. A put or a delete by itself is refused where the lists
-//! are checked ([`Seam::put`]).
+//! a delete's mark, is refused. A folder's (#559) the operators' API never puts, as it freezes none.
+//! Neither changes the key, so the controller program takes nothing else from them: one key in a
+//! transaction, on the condition of its revision, with the bytes held at that revision, and only while
+//! they say active. A put or a delete by itself is refused where the lists are checked ([`Seam::put`]).
 
 use torngat_api::tenancy::{State, StateKey, TenancyKind};
 use torngat_store::{Condition, FailedCondition, Key, Operation, Store, StoreError, Transaction};
@@ -24,7 +24,7 @@ const ORGANIZATIONS: List = List {
 /// (`torngat_api::tenancy::SYSTEM_ORGANIZATION`, #553): the operators' API makes, marks and ends
 /// those.
 const PROJECTS: List = List {
-    allowed: &["tenancy/state/orgs"],
+    allowed: &["tenancy/state/orgs/*/projects"],
     but: &["tenancy/state/orgs/system"],
 };
 

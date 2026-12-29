@@ -170,6 +170,14 @@ fn kinds() -> Vec<Kind> {
             )
         },
         kind(
+            "/v1/orgs/acme/folders".into(),
+            "folder_id",
+            "eng",
+            json!({"display_name": "Engineering"}),
+            ("description", json!("a\nb")),
+            refusal!(tenancy::FolderSpec),
+        ),
+        kind(
             "/v1/orgs/acme/projects".into(),
             "project_id",
             "web",
@@ -320,7 +328,7 @@ async fn stored(e: &Env, one: &str) -> Option<Value> {
     let mut segs: Vec<_> = one.strip_prefix("/v1/orgs/")?.split('/').collect();
     let (keyspace, above) = match segs[..] {
         [_] => ("tenancy", "organizations"),
-        [_, "projects", _] => ("tenancy", "orgs"),
+        [_, "folders" | "projects", _] => ("tenancy", "orgs"),
         [_, "identityProviders", _] => {
             segs[1] = "providers";
             ("iam", "orgs")

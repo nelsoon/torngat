@@ -11,8 +11,8 @@
 //! that object, by a caller who still may, or not at all. No revision is stored: revisions start
 //! again after a restore.
 //!
-//! The deletes are in [`delete`], the platform's own organization in [`platform`]. There
-//! are no folders yet (R3-2e): a `parent` is refused.
+//! The deletes are in [`delete`], the folders in [`folders`], the platform's own organization in
+//! [`platform`]. No project is made in a folder yet: its `parent` is refused.
 
 use std::collections::HashMap;
 
@@ -23,8 +23,8 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use torngat_api::iam::Node;
 use torngat_api::tenancy::{
-    Organization, OrganizationSpec, OrganizationStatus, Project, ProjectSpec, ProjectStatus,
-    State as Life, StateKey, TenancyError, TenancyKind, TenancyPhase, Unreadable,
+    FolderStatus, Organization, OrganizationSpec, OrganizationStatus, Project, ProjectSpec,
+    ProjectStatus, State as Life, StateKey, TenancyError, TenancyKind, TenancyPhase, Unreadable,
 };
 use torngat_api::view::{OrganizationView, ProjectView};
 use torngat_api::{Name, Object, Scope};
@@ -47,6 +47,7 @@ use crate::{ApiError, AppState};
 
 pub(crate) mod delete;
 pub(crate) mod empty;
+pub(crate) mod folders;
 mod platform;
 
 pub(crate) use platform::refuse_for_the_platform_s;
@@ -301,12 +302,18 @@ pub(crate) async fn put_within(
 
 // ---------- what both kinds share ----------
 
-/// What the statuses of an organization and a project share.
+/// What the statuses of an organization, a folder and a project share.
 pub(crate) trait Phased {
     fn set_phase(&mut self, phase: TenancyPhase);
 }
 
 impl Phased for OrganizationStatus {
+    fn set_phase(&mut self, phase: TenancyPhase) {
+        self.phase = Some(phase);
+    }
+}
+
+impl Phased for FolderStatus {
     fn set_phase(&mut self, phase: TenancyPhase) {
         self.phase = Some(phase);
     }
@@ -539,24 +546,26 @@ where
 
 /// Changes the record of the object `within` was resolved as, while it is not being deleted. `view`
 /// makes of the object, its phase set, what a `GET` answers.
-async fn update<V, S, So, F>(
+async fn update<V, R, S, So, F>(
     st: &AppState,
     by: &Principal,
     within: Resolved,
     upd: Update<S>,
-    view: fn(Object<S, So>) -> V,
+    view: impl Fn(Object<S, So>) -> R,
     check: impl Fn(Object<S, So>, S) -> F,
 ) -> Result<Json<Object<S, So>>, ApiError>
 where
     V: Serialize,
+    R: Future<Output = Result<V, ApiError>>,
     S: Serialize + DeserializeOwned + PartialEq + Clone,
     So: Serialize + DeserializeOwned + Default + PartialEq + Clone + Phased,
     F: Future<Output = Result<(), ApiError>>,
 {
-    // The record of a project is read for each decision about it.
     let within = match within.of {
+        // Its record is read for each decision about it.
         Node::Project { .. } => within.put_again(),
-        _ => within,
+        // No decision reads theirs: where a folder is, the tree says, which a change leaves as it is.
+        Node::Platform {} | Node::Organization { .. } | Node::Folder { .. } => within,
     };
     let of = &within.of;
     let (kind, scope, n) = record_of(of)?;
@@ -575,7 +584,7 @@ where
     };
     let show = |mut o: Object<S, So>| {
         o.status.set_phase(TenancyPhase::Active);
-        std::future::ready(Ok(view(o)))
+        view(o)
     };
     let (at, reads) = (kind.at(&scope, n)?, (&within.by, show));
     let done = update_object(st, at, upd, reads, read, check, write).await;
@@ -593,6 +602,17 @@ where
     };
     obj.status.set_phase(TenancyPhase::Active);
     Ok(Json(obj))
+}
+
+/// Refuses an update that moves the `kind` of object from the folder `old` to `new`.
+fn stays_in(kind: &str, old: &Option<Name>, new: &Option<Name>) -> Result<(), ApiError> {
+    if old == new {
+        return Ok(());
+    }
+    Err(invalid(format!(
+        "parent is not changed by an update: a {kind} is moved with :move, which this version \
+         does not have yet"
+    )))
 }
 
 // ---------- organizations ----------
@@ -621,7 +641,8 @@ pub async fn update_organization(
     let check = async |_: Organization, new: OrganizationSpec| Ok(new.validate()?);
     in_own_task(async move {
         let within = authorized.within()?;
-        update(&st, &by, within, upd, OrganizationView::from, check).await
+        let view = async |o: Organization| Ok(OrganizationView::from(o));
+        update(&st, &by, within, upd, view, check).await
     })
     .await
     .map(Into::into)
@@ -649,7 +670,8 @@ pub async fn create_project(
     input.spec.validate()?;
     if input.spec.parent.is_some() {
         return Err(invalid(
-            "parent: there are no folders yet, a project is made directly under its organization",
+            "parent: this version makes no project in a folder yet, only directly under its \
+             organization",
         ));
     }
     in_own_task(async move {
@@ -728,17 +750,12 @@ pub async fn update_project(
     let upd = body(b)?;
     let check = async |old: Project, new: ProjectSpec| {
         new.validate()?;
-        if old.spec.parent != new.parent {
-            return Err(invalid(
-                "parent is not changed by an update: a project is moved with :move, which this \
-                 version does not have yet",
-            ));
-        }
-        Ok(())
+        stays_in("project", &old.spec.parent, &new.parent)
     };
     in_own_task(async move {
         let within = authorized.within()?;
-        update(&st, &by, within, upd, project_view, check).await
+        let view = async |p: Project| Ok(project_view(p));
+        update(&st, &by, within, upd, view, check).await
     })
     .await
     .map(Into::into)
@@ -908,7 +925,8 @@ pub(crate) mod race_tests {
             change_state(&st, &web, uid, change).await;
             let upd = serde_json::from_value(json!({"spec": {"display_name": "two"}})).unwrap();
             let check = async |_: Project, _: ProjectSpec| Ok(());
-            let changed = update(&st, &by, within, upd, project_view, check).await;
+            let view = async |p: Project| Ok(project_view(p));
+            let changed = update(&st, &by, within, upd, view, check).await;
             let what = format!("orgs/{org}/projects/web");
             assert_eq!(answer(changed), want(&what, "two"));
             let v = st.seam.get(&record_key(&web).unwrap()).await.unwrap();

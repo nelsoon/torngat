@@ -6,7 +6,8 @@ from a program such as a billing system.
 
 ## What does not work yet
 
-- **There are no folders** to group projects in. Every project is directly under its organization.
+- **No project can be put in a folder yet.** Every project is directly under its organization. Folders can be made, and one in
+  another: see [folders](../user/folders.md).
 - **There are no accounts for tenants here**, but for one [emergency account](#its-emergency-account) for each. Their people sign in with the
   organization's own [identity provider](identity-providers.md) and need a [role](cli.md#roles-and-access). [How the first
   of them gets both](#its-first-administrator).
@@ -85,8 +86,20 @@ organization until that account opens, so there is always a way in that needs no
 2. The identity provider of its people, which the customer records with that account.
 3. The first person with `admin`, from the same account.
 
-The steps are under [a new customer](#a-new-customer). Then that person does the rest. Tell them to give the role `admin` to a second
-person too.
+- `--admin user:PROVIDER/ID` says who: the name that the provider gets in the organization (`corp`), and the person as its
+  tokens name them, the value of `sub`, or of `oid` with `--subject-claim oid`. That is not an e-mail address. It is a person,
+  never a group.
+- The other options are those of [`torngat provider create`](identity-providers.md#record-it), and the provider needs
+  [the same](identity-providers.md#before-you-record-one).
+- The command shows what it will record and, at a terminal, asks for the organization's name. **Read it: a wrong issuer,
+  client id or person makes an organization that nobody can sign in to.** You cannot set it up again; put it right
+  [with an administrator's key](#when-nobody-administers-it-any-more).
+- **Set it up first, then make service accounts and agreements.** Only an **empty** organization is set up: without an identity provider, a role given on it, a folder, a project, a service account, an
+  agreement with [another organization](../user/other-organizations.md) or an emergency account, damaged ones too. A [code](#its-emergency-account) that nobody used yet is nothing. The same command sent again changes nothing. It is refused while the organization is
+  [frozen](#freeze-a-customer).
+
+After that the administrator does the rest. Tell them to give the role `admin` to a second person: if the only one can no
+longer sign in, you alone can restore access.
 
 ## When nobody administers it any more
 

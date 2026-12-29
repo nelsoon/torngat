@@ -134,10 +134,19 @@ fn the_customers_caller_writes_nothing_in_the_platform_organization() {
             "holds/orgs/acme/x/y",
             "tenancy/organizations/acme",
             "tenancy/state/organizations/acme",
-            "tenancy/state/orgs/acme",
-            "tenancy/state/orgs/acme/x/y",
         ]
     );
+    // Of the state keys in it, its projects' alone, never a folder's (#559): the operators freeze no
+    // folder.
+    for (k, held) in [
+        ("tenancy/state/orgs/acme/projects/web", true),
+        ("tenancy/state/orgs/acme/folders/eng", false),
+        ("tenancy/state/orgs/acme/projectsx/web", false),
+        ("tenancy/state/orgs/system/folders/eng", true),
+    ] {
+        assert_eq!(platform.writes().holds_key(k), held, "{k}");
+        assert!(!platform.deletes_only().holds_key(k), "{k}");
+    }
     assert_eq!(
         of_acme(platform.deletes_only()),
         [
@@ -623,9 +632,11 @@ async fn a_side_of_the_api_reads_and_writes_only_its_lists() {
         ),
         (
             Caller::Platform,
-            "tenancy/state/orgs/",
+            // Of any organization but `system`, whose own the operators' caller writes whole.
+            "tenancy/state/orgs/any/projects/",
             &["platform/raft/peerkeys/1", "platform/synchistory/n1"],
             &[
+                "tenancy/state/orgs/acme/folders/eng",
                 "compute/orgs/acme/x",
                 "storage/orgs/acme/x",
                 "iam/platform/bindings/b1",

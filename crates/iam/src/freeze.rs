@@ -37,6 +37,8 @@ impl Permission {
             | Self::OpsOperationsGet
             | Self::TenancyOrganizationsGet
             | Self::TenancyConstraintsGet
+            | Self::TenancyFoldersList
+            | Self::TenancyFoldersGet
             | Self::TenancyProjectsList
             | Self::TenancyProjectsGet
             | Self::TenancyFreezesList
@@ -68,6 +70,8 @@ impl Permission {
             | Self::NetworkNetworksUpdate
             | Self::TenancyOrganizationsUpdate
             | Self::TenancyConstraintsUpdate
+            | Self::TenancyFoldersCreate
+            | Self::TenancyFoldersUpdate
             | Self::TenancyProjectsCreate
             | Self::TenancyProjectsUpdate
             | Self::IamIdentityProvidersCreate
@@ -103,6 +107,7 @@ impl Permission {
             | Self::ComputeImagesDelete
             | Self::StorageVolumesDelete
             | Self::NetworkNetworksDelete
+            | Self::TenancyFoldersDelete
             | Self::TenancyProjectsDelete => UnderFreeze::RefusedUnlessDeletes,
             Self::PlatformOrganizationsList
             | Self::PlatformOrganizationsCreate
@@ -230,6 +235,11 @@ ops.operations.list: Stays
 ops.operations.get: Stays
 tenancy.organizations.get: Stays
 tenancy.organizations.update: Refused
+tenancy.folders.list: Stays
+tenancy.folders.create: Refused
+tenancy.folders.get: Stays
+tenancy.folders.update: Refused
+tenancy.folders.delete: RefusedUnlessDeletes
 tenancy.projects.list: Stays
 tenancy.projects.create: Refused
 tenancy.projects.get: Stays

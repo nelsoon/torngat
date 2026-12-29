@@ -328,6 +328,11 @@ ops.operations.list: deniable
 ops.operations.get: deniable
 tenancy.organizations.get: deniable
 tenancy.organizations.update: changes
+tenancy.folders.list: deniable
+tenancy.folders.create: changes
+tenancy.folders.get: deniable
+tenancy.folders.update: changes
+tenancy.folders.delete: changes
 tenancy.projects.list: deniable
 tenancy.projects.create: changes
 tenancy.projects.get: deniable

@@ -301,6 +301,8 @@ wire!(
     crate::storage::CreateVolumeQuery,
     crate::tag_bindings::DeleteTagsQuery,
     crate::tenancy::CreateProjectQuery,
+    crate::tenancy::folders::CreateFolderQuery,
+    crate::tenancy::folders::ListFoldersQuery,
     crate::tenancy::delete::DeleteTenancyQuery,
 );
 
@@ -368,6 +370,7 @@ wire!(
     tag::CreateTagKeyRequest,
     tag::NewTagValue,
     tenancy::OrganizationSpec,
+    tenancy::FolderSpec,
     tenancy::ProjectSpec,
 );
 

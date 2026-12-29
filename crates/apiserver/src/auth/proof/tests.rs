@@ -396,7 +396,7 @@ fn every_create_and_resize_is_checked() {
         "platform/nodes.rs update_node: update_object",
         "tenancy.rs update: update_object",
     ];
-    const DIRECT: [&str; 80] = [
+    const DIRECT: [&str; 78] = [
         // What the ways above write with.
         "auth/proof.rs transact: .transact",
         "auth/proof.rs write_one: .transact",
@@ -450,6 +450,9 @@ fn every_create_and_resize_is_checked() {
         "tags.rs create_in: write_on",
         "tenancy.rs create_project_in: transact_within",
         "tenancy.rs update: put_within",
+        // A folder, which is no resource: how many there are is bounded by their tree.
+        "tenancy/folders.rs create_folder_in: transact_within",
+        "tenancy/folders.rs end: write_at",
         "tenancy/delete.rs clear: write_at",
         "tenancy/delete.rs clear_request: write_at",
         "tenancy/delete.rs delete: write_at",

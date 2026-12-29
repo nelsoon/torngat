@@ -379,11 +379,12 @@ pub fn means(role: &str, permission: &str, on: NodeKind) -> bool {
     }
     match role {
         "viewer" => !platform && !access && reads,
-        // An organization or a project itself is its administrator's to change and to delete.
+        // An organization or a project itself is its administrator's to change and to delete, a folder
+        // only to delete (owner's decision Q653 a).
         "editor" => {
             let itself = [".update", ".delete"]
                 .iter()
-                .any(|v| permission.ends_with(v));
+                .any(|v| permission.ends_with(v) && permission != "tenancy.folders.update");
             !platform && !access && !(permission.starts_with("tenancy.") && itself)
         }
         "admin" => !platform,

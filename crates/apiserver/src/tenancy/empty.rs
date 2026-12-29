@@ -4,8 +4,8 @@
 //!
 //! Whoever writes on this answer does it on the revision of the organization's state key that was read
 //! before: a provider, a role binding, a service account, what the organization says of another
-//! ([`crate::outside`]), a freeze and an emergency account each move that key. A project does not; one
-//! that appears meanwhile was made with an administrator's key, as nobody has a role there.
+//! ([`crate::outside`]), a freeze and an emergency account each move that key. A project and a folder do
+//! not; one that appears meanwhile was made with an administrator's key, as nobody has a role there.
 
 use torngat_api::{Name, Scope};
 use torngat_store::{KeyError, Prefix};
@@ -23,13 +23,14 @@ use crate::{ApiError, AppState, freezes};
 pub(crate) async fn refuse_in_use(st: &AppState, org: &Name) -> Result<(), ApiError> {
     let of = Scope::Organization { org: org.clone() };
     let internal = |e: KeyError| ApiError::Internal(e.to_string());
-    // Folders too, once there are any.
-    let projects = Prefix::new("tenancy", ["orgs", org.as_str()]).map_err(internal)?;
+    let folders = Prefix::new("tenancy", ["orgs", org.as_str(), "folders"]).map_err(internal)?;
+    let any = Prefix::new("tenancy", ["orgs", org.as_str()]).map_err(internal)?;
     let local = Prefix::new("iam", ["orgs", org.as_str(), "local"]).map_err(internal)?;
     for (what, at) in [
         ("an identity provider", given_on(&of, "providers")?),
         ("a role binding", given_on(&of, "bindings")?),
-        ("a project", projects),
+        ("a folder", folders),
+        ("a project", any),
         ("a service account", given_on(&of, "serviceaccounts")?),
         (
             "an agreement with another organization",

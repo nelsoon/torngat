@@ -563,8 +563,9 @@ pub const PLATFORM_WRITES: List = List {
         "tenancy/requests",
         "tenancy/state/organizations",
         // A project's, only to put it again as it is, beside a freeze of it (#552): the list says where,
-        // [`organization_state`] that nothing else is taken.
-        "tenancy/state/orgs",
+        // [`organization_state`] that nothing else is taken. Not a folder's.
+        "tenancy/state/orgs/*/projects",
+        "tenancy/state/orgs/system",
     ],
     but: SERVING_WRITES.but,
 };

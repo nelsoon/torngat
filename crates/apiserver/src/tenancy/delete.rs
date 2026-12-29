@@ -1,4 +1,4 @@
-//! The delete of a project and of an organization (#555).
+//! The delete of a project and of an organization (#555), and of a folder (#559).
 //!
 //! What is not empty is refused before anything is written, so a refused delete does not disturb a
 //! project in use. Then it ends the object first and cleans up after, each step one write
@@ -14,7 +14,7 @@
 //!    the object is gone, and a project's name free. An organization's state key says `gone` for
 //!    ever, so its name never is. A project is ended by the controller program, with its key
 //!    ([`end`]); its refusal puts the project back too, and an answer that was lost does not: the
-//!    project may be gone;
+//!    project may be gone. A folder's end takes it out of the organization's tree too;
 //! 4. **clear**: what no longer belongs to anyone (role bindings, request records, operations, an
 //!    organization's identity providers and custom roles) is removed, in pages. Nothing is removed before the
 //!    end, so an object put back has everything it had.
@@ -31,7 +31,7 @@
 //!
 //! A delete cut between two steps is sent again: one left `deleting` goes on from step 2, or puts a
 //! project back when a deny rule reads a tag of it by then, as nothing is destroyed before the end;
-//! where the object is gone, the clear goes on. A create of a project clears first too
+//! where the object is gone, the clear goes on. A create of a project or a folder clears first too
 //! ([`clear_before_create`]). Nothing deletes in the background, and no delete removes a resource.
 
 use std::collections::BTreeSet;
@@ -51,8 +51,8 @@ use torngat_store::{Condition, Key, MAX_OPERATIONS, Operation, Prefix, StoreErro
 use uuid::Uuid;
 
 use super::{
-    changed, changed_text, log_write, organization, path, record_key, refuse_for_the_platform_s,
-    scope_of, state_key, state_now, unreadable, write_at,
+    changed, changed_text, folders, log_write, organization, path, record_key,
+    refuse_for_the_platform_s, scope_of, state_key, state_now, unreadable, write_at,
 };
 use crate::answer::Show;
 use crate::auth::Authorized;
@@ -84,18 +84,21 @@ const OPERATIONS: &str = "operations";
 const LIFTED: &str = "ended";
 
 /// What `iam` holds of `of`, each with what is there before the object's path. Of a project the
-/// role bindings on it and its tags; of an organization everything: its identity providers, the role
-/// bindings on it and in it, the names of its deleted providers, and its emergency account with the
-/// code. It keeps no object from being
-/// deleted, and goes after it, before the rows of [`LEFT`]. Written out for the scan of what the
-/// serving program touches (`crates/torngatd/tests/store_sides.rs`).
+/// role bindings on it and its tags; of a folder the role bindings on it; of an organization
+/// everything: its identity providers, the role bindings on it and in it, the names of its deleted
+/// providers, and its emergency account with the code. It keeps no object from being deleted, and goes
+/// after it, before the rows of [`LEFT`]. Written out for the scan of what the serving program touches
+/// (`crates/torngatd/tests/store_sides.rs`).
 fn access_of(of: &Node) -> Result<Vec<(Prefix, &'static str)>, ApiError> {
-    let Node::Organization { org } = of else {
-        // The tags are one record, whose key is the prefix itself.
-        let own = [given_on(of, "bindings"), given_on(of, "tags")];
-        return own.into_iter().map(|p| Ok((p?, ""))).collect();
+    let org = match of {
+        Node::Organization { org } => org.as_str(),
+        Node::Folder { .. } => return Ok(vec![(given_on(of, "bindings")?, "")]),
+        Node::Project { .. } | Node::Platform {} => {
+            // The tags are one record, whose key is the prefix itself.
+            let own = [given_on(of, "bindings"), given_on(of, "tags")];
+            return own.into_iter().map(|p| Ok((p?, ""))).collect();
+        }
     };
-    let org = org.as_str();
     let kept = Prefix::new("iam", ["orgs", org]).map(|p| (p, ""));
     let gone = Prefix::new("iam", ["gone", "orgs", org]).map(|p| (p, "gone"));
     let code = Prefix::new("iam", ["emergency", "orgs", org]).map(|p| (p, "emergency"));
@@ -134,12 +137,23 @@ pub async fn delete_project(
     q: Params<DeleteTenancyQuery>,
 ) -> Result<Show<Deleted>, ApiError> {
     let of = Node::from(&project_scope(&org, &p)?);
+    delete_named(st, by, of, "project", q).await
+}
+
+/// The delete of `of`, a `kind` of object whose name another can have later.
+pub(super) async fn delete_named(
+    st: AppState,
+    by: Authorized,
+    of: Node,
+    kind: &str,
+    q: Params<DeleteTenancyQuery>,
+) -> Result<Show<Deleted>, ApiError> {
     let q = query(q)?;
     if q.uid.is_none() {
-        return Err(invalid(
-            "uid: the delete of a project names its metadata.uid, as another project can have its \
-             name later",
-        ));
+        return Err(invalid(format!(
+            "uid: the delete of a {kind} names its metadata.uid, as another {kind} can have its \
+             name later"
+        )));
     }
     let done = in_own_task(async move { delete(&st, &by, &of, q).await }).await;
     done.map(Show)
@@ -155,7 +169,9 @@ async fn to_delete(
 ) -> Result<(StateKey, u64), ApiError> {
     let gone = match state_now(st, of).await? {
         // Resources without a project, from before projects were objects: their records are theirs.
-        None if !what_is_in(st, of).await?.is_empty() => return Err(ApiError::NotFound(path(of))),
+        None if !matches!(of, Node::Folder { .. }) && !what_is_in(st, of).await?.is_empty() => {
+            return Err(ApiError::NotFound(path(of)));
+        }
         None => None,
         Some((state, at)) => match state.state {
             Life::Gone(_) => Some((state.uid, at)),
@@ -173,16 +189,13 @@ async fn to_delete(
     })
 }
 
-/// The delete of `of`, a project or an organization, as `asked`.
+/// The delete of `of`, a project, a folder or an organization, as `asked`.
 pub(crate) async fn delete(
     st: &AppState,
     by: &Authorized,
     of: &Node,
     asked: DeleteTenancyQuery,
 ) -> Result<Deleted, ApiError> {
-    // Not of a folder: nothing here looks for what is in one, or tells its role bindings from its
-    // organization's.
-    scope_of(of)?;
     if let Node::Organization { org } = of {
         refuse_for_the_platform_s(org, "it cannot be deleted")?;
     }
@@ -439,11 +452,13 @@ async fn record_at(st: &AppState, of: &Node, sent: &Etag) -> Result<Option<Condi
 }
 
 /// The collections in `of` that are not empty, by their path in it (`volumes`). Of an organization
-/// its own; when it has none, those of projects that are only names (from before #555).
+/// its own; when it has none, those of projects that are only names (from before #555). Of a folder the
+/// folders and projects directly in it.
 async fn what_is_in(st: &AppState, of: &Node) -> Result<Vec<String>, ApiError> {
     let own: &[&str] = match of {
+        Node::Folder { org, folder } => return folders::what_is_in(st, org, folder).await,
         Node::Organization { .. } => &["tenancy"],
-        _ => &[],
+        Node::Project { .. } | Node::Platform {} => &[],
     };
     let mut left = Vec::new();
     for keyspaces in [own, &PROJECT_KEYSPACES] {
@@ -473,7 +488,8 @@ fn under(keyspace: &str, segs: Vec<&str>) -> Result<Prefix, ApiError> {
 ///
 /// A project's is the controller program's `Project.End`, which destroys the project's key in the
 /// same write, on its own checks. It is refused ([`OpError::Refused`]: nothing was written) while a
-/// disk of the project still has its key, or a freeze is on the project.
+/// disk of the project still has its key, or a freeze is on the project. A folder's is
+/// [`folders::end`]: it has no key, and no freeze is on one.
 pub(super) async fn end(
     st: &AppState,
     by: &Authorized,
@@ -481,6 +497,9 @@ pub(super) async fn end(
     uid: Uuid,
     marked: u64,
 ) -> Result<Result<Option<u64>, OpError>, ApiError> {
+    if let Node::Folder { org, folder } = of {
+        return folders::end(st, by, of, (org, folder), marked).await;
+    }
     let scope = scope_of(of)?;
     if !matches!(of, Node::Organization { .. }) {
         let ended = st.seam.end_project(&scope, uid, marked).await;
@@ -516,11 +535,9 @@ async fn clear_after_end(st: &AppState, of: &Node, gone: Option<(Uuid, u64)>) ->
     done.unwrap_or(false)
 }
 
-/// Removes what an earlier project left under the name `of`, for a create that finds the name free,
-/// so that the new one starts with nothing.
+/// Removes what an earlier project or folder left under the name `of`, for a create that finds the name
+/// free, so that the new one starts with nothing.
 pub(super) async fn clear_before_create(st: &AppState, of: &Node) -> Result<(), ApiError> {
-    // As in [`delete`].
-    scope_of(of)?;
     // A name in use is the create's own refusal.
     if state_now(st, of).await?.is_some() {
         return Ok(());
@@ -534,12 +551,12 @@ pub(super) async fn clear_before_create(st: &AppState, of: &Node) -> Result<(), 
 }
 
 /// Removes what `of` left, now that it is gone: `gone` is an organization's uid and the revision of
-/// its `gone` state key, `None` for a project. The record with an organization's texts goes first,
-/// then what `iam` holds ([`access_of`]), an organization's lifted freezes ([`lifted_of`]), then the
+/// its `gone` state key, `None` for a project or a folder. The record with an organization's texts goes
+/// first, then what `iam` holds ([`access_of`]), an organization's lifted freezes ([`lifted_of`]), then the
 /// rows of [`LEFT`]: by key, whether it decodes or not, in pages of one transaction, before each of
 /// which `more` is asked. Each page is of one object ([`owner_of`]), on the condition that it is
-/// gone: a project, that there is none of the name (once there is one, the page removes nothing), and
-/// an organization, that its state key is at `gone`'s revision. Whether nothing is left to remove.
+/// gone: a project or a folder, that there is none of the name (once there is one, the page removes
+/// nothing), and an organization, that its state key is at `gone`'s revision. Whether nothing is left to remove.
 async fn clear(
     st: &AppState,
     of: &Node,
@@ -553,8 +570,10 @@ async fn clear(
     if let Node::Organization { org } = of {
         left.push((lifted_of(org)?, LIFTED));
     }
-    for (keyspace, family) in LEFT {
-        let prefix = under(keyspace, [vec![family], of.segments()].concat())?;
+    // Nothing is made in a folder that has an operation.
+    let rows = LEFT.iter().filter(|_| !matches!(of, Node::Folder { .. }));
+    for (keyspace, family) in rows {
+        let prefix = under(keyspace, [vec![*family], of.segments()].concat())?;
         left.push((prefix, family));
     }
     for (prefix, family) in left {
@@ -603,12 +622,13 @@ async fn clear(
 }
 
 /// Whose what is stored at `key` is, a row's key: `<keyspace>/<family>/<the object's path>/...`
-/// (without the family when it is empty), with the path of a project, or of an organization for
-/// what is directly under it.
+/// (without the family when it is empty), with the path of a project or a folder, or of an organization
+/// for what is directly under it.
 fn owner_of(key: &Key, family: &str) -> Result<Node, ApiError> {
     let segs: Vec<&str> = key.as_str().split('/').skip(1).collect();
     let segs = segs.strip_prefix(&[family]).unwrap_or(&segs);
     let owner = match segs {
+        ["orgs", org, "folders", folder, _, ..] => return folders::folder_of(org, folder),
         ["orgs", org, "projects", project, _, ..] => project_scope(org, project),
         ["orgs", org, _, ..] => organization(org),
         // One record for each, at the organization's own path.
@@ -661,58 +681,7 @@ mod tests {
     #![allow(clippy::unwrap_used)]
     use std::collections::BTreeSet;
 
-    use torngat_store::Precondition;
-
     use super::*;
-
-    /// The delete, and what clears before a create, know no folder: each refuses one before it writes,
-    /// and what is stored of it and of its organization stays.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_folder_is_neither_deleted_nor_cleared() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = crate::testing::open_store(dir.path()).await;
-        crate::testing::write_project(&store, "acme", "web").await;
-        let st = crate::testing::state(&store, dir.path());
-        let [org, folder] = ["acme", "eng"].map(|n| Name::new(n).unwrap());
-        let eng = Node::Folder { org, folder };
-        let put = async |key, value| {
-            let done = store.put(key, value, Precondition::None).await;
-            done.unwrap();
-        };
-        let all = async || {
-            let mut all = Vec::new();
-            for (keyspace, segs) in [
-                ("iam", ["orgs"]),
-                ("tenancy", ["orgs"]),
-                ("tenancy", ["state"]),
-            ] {
-                let of = Prefix::new(keyspace, segs).unwrap();
-                all.extend(store.list(&of, None, usize::MAX).await.unwrap());
-            }
-            all
-        };
-        let binding = Key::new("iam", ["orgs", "acme", "folders", "eng", "bindings", "b"]);
-        put(binding.unwrap(), b"{}".to_vec()).await;
-        let before = all().await;
-        let refused = clear_before_create(&st, &eng).await;
-        assert!(matches!(refused, Err(ApiError::Internal(_))), "{refused:?}");
-        assert!(all().await == before);
-
-        let uid = Uuid::now_v7();
-        let state = Life::Active;
-        let state = StateKey { uid, state }.encode().unwrap();
-        put(state_key(&eng).unwrap(), state).await;
-        let before = all().await;
-        let by = crate::auth::proof::let_in(&st, &Scope::Platform).await;
-        let asked = DeleteTenancyQuery {
-            uid: Some(uid),
-            etag: None,
-        };
-        let refused = delete(&st, &by.unwrap(), &eng, asked).await;
-        assert!(matches!(refused, Err(ApiError::Internal(_))), "{refused:?}");
-        assert!(all().await == before);
-        store.shutdown().await.unwrap();
-    }
 
     /// Every keyspace that the serving program writes, but the platform's, says what a project's
     /// delete does with it: what is there keeps the project from being deleted, or goes with it

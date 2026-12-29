@@ -65,27 +65,48 @@ impl Takes for Body {}
 /// takes, or has one twice. The answer names it, but for a name no parameter could have, which may be
 /// a text sent by mistake; never its value.
 pub(crate) fn check(uri: &Uri, taken: &[&str]) -> Result<(), ApiError> {
-    let refused = |why| Err(ApiError::InvalidArgument(format!("invalid query: {why}")));
-    let Ok(Query(sent)) = Query::<Vec<(String, String)>>::try_from_uri(uri) else {
-        return refused("it is not one".to_owned());
-    };
+    let sent = sent(uri)?;
     let of_all = fields::<ReadParams>();
     for (i, (name, _)) in sent.iter().enumerate() {
         let name = name.as_str();
         if !taken.contains(&name) && !of_all.contains(&name) {
             let plain = |c: u8| c.is_ascii_lowercase() || c == b'_';
             let named = (1..=MAX_NAME).contains(&name.len()) && name.bytes().all(plain);
-            return refused(if named {
-                format!("this request does not take the parameter {name}")
+            return Err(if named {
+                refused(&format!("this request does not take the parameter {name}"))
             } else {
-                "this request does not take one of its parameters".to_owned()
+                refused("this request does not take one of its parameters")
             });
         }
         if sent[..i].iter().any(|(before, _)| before == name) {
-            return refused(format!("it has the parameter {name} twice"));
+            return Err(twice(name));
         }
     }
     Ok(())
+}
+
+/// The value of the parameter `name` in the query of `uri`, if it is there, for who decides on it before
+/// [`check`] has looked at the query.
+pub(crate) fn one(uri: &Uri, name: &str) -> Result<Option<String>, ApiError> {
+    let sent = sent(uri)?.into_iter();
+    let mut values = sent.filter(|(n, _)| n == name).map(|(_, v)| v);
+    match (values.next(), values.next()) {
+        (value, None) => Ok(value),
+        _ => Err(twice(name)),
+    }
+}
+
+fn sent(uri: &Uri) -> Result<Vec<(String, String)>, ApiError> {
+    let sent = Query::try_from_uri(uri).map(|Query(sent)| sent);
+    sent.map_err(|_| refused("it is not one"))
+}
+
+fn refused(why: &str) -> ApiError {
+    ApiError::InvalidArgument(format!("invalid query: {why}"))
+}
+
+fn twice(name: &str) -> ApiError {
+    refused(&format!("it has the parameter {name} twice"))
 }
 
 /// The names of the fields that `T` is read by. None for a type that is no plain structure, one with

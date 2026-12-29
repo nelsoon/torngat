@@ -93,6 +93,11 @@ impl Permission {
             | Self::OpsOperationsGet
             | Self::TenancyOrganizationsGet
             | Self::TenancyOrganizationsUpdate
+            | Self::TenancyFoldersList
+            | Self::TenancyFoldersCreate
+            | Self::TenancyFoldersGet
+            | Self::TenancyFoldersUpdate
+            | Self::TenancyFoldersDelete
             | Self::TenancyProjectsList
             | Self::TenancyProjectsCreate
             | Self::TenancyProjectsGet
@@ -237,6 +242,11 @@ ops.operations.list: Open
 ops.operations.get: Open
 tenancy.organizations.get: Open
 tenancy.organizations.update: Open
+tenancy.folders.list: Open
+tenancy.folders.create: Open
+tenancy.folders.get: Open
+tenancy.folders.update: Open
+tenancy.folders.delete: Open
 tenancy.projects.list: Open
 tenancy.projects.create: Open
 tenancy.projects.get: Open

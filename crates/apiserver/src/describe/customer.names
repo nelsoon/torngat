@@ -109,6 +109,12 @@ Etag
 ExistingObject
 Failure
 FillView
+FolderSpec
+FolderSpecInput
+FolderSpecPatch
+FolderStatusView
+FolderView
+FolderViewList
 FormulaResult
 FreezeDeletes
 FreezeLevel
