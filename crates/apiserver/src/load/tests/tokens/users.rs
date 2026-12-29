@@ -6,6 +6,7 @@ use torngat_accounts::{Account, CodeRecord, EnrolmentCode, Found, User as LocalU
 use torngat_api::session::SESSION_ENDED;
 use torngat_api::user::{MAX_USERS_PER_ORGANIZATION, UserState};
 
+use super::super::conditions::cond;
 use super::super::grants::WEB;
 use super::local::{gives, local};
 use super::*;
@@ -320,6 +321,79 @@ async fn an_act_that_changes_nothing_writes_nothing() {
     s.end().await;
 }
 
+/// A code that was not used goes with a disable, and an enable does not give it back: it could have leaked. The
+/// code that the account was opened by stays, so an enable gives back the passkeys.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_code_that_waits_goes_with_a_disable() {
+    let (s, ada) = with_ada().await;
+    let made = s.does(&ada, "POST", NEW_ANN, json!({})).await;
+    let uid = uid_of(&made["user"]);
+    let (code_at, account_at) = (key_of("codes", uid), key_of("accounts", uid));
+    let (disable, enable) = (format!("{ANN}:disable"), format!("{ANN}:enable"));
+    let off_and_on = async || {
+        let off = s.does(&ada, "POST", &disable, json!({})).await;
+        assert_eq!(off["status"].get("code_expire_time"), None, "{off}");
+        let read = s.does(&ada, "GET", ANN, json!(null)).await;
+        assert_eq!(read, off, "as it was answered");
+        let named = json!({"etag": off["metadata"]["etag"]});
+        s.does(&ada, "POST", &enable, named).await["status"].clone()
+    };
+    let is_there = async |key: &str| {
+        let found = s.e.store.get(&at(key)).await.unwrap();
+        found.is_some()
+    };
+    assert!(is_there(&code_at).await);
+    let on = off_and_on().await;
+    assert_eq!(on, json!({"state": "invited", "passkeys": []}));
+    assert!(!is_there(&code_at).await);
+
+    let (code, record) = first_code(s.e.acme, uid);
+    let key = passkey(&site(), &Device::es256());
+    let opened = record.enrolled(&code, &Found::Nothing, key, "laptop", now());
+    let account = opened.unwrap().0.encode().unwrap();
+    s.e.put_raw(&account_at, account).await;
+    s.e.put_raw(&code_at, record.encode().unwrap()).await;
+    let on = off_and_on().await;
+    assert_eq!(on["state"], "active", "{on}");
+    assert_eq!(on["passkeys"][0]["name"], "laptop");
+
+    // A newer one, which closed the account and was not used.
+    let kind = torngat_accounts::CodeKind::Recovery;
+    let ttl = EnrolmentCode::DEFAULT_TTL;
+    let (_, newer) = CodeRecord::for_account(s.e.acme, uid, kind, ttl, now()).unwrap();
+    s.e.put_raw(&code_at, newer.encode().unwrap()).await;
+    assert_eq!(off_and_on().await["state"], "reset");
+    assert!(!is_there(&code_at).await && is_there(&account_at).await);
+    s.end().await;
+}
+
+/// Somebody of another organization who is `admin` creates and disables local users here as any other `admin`
+/// does. The user is there once the two organizations no longer agree.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_guest_who_is_admin_creates_and_disables_a_user() {
+    let s = SignedIn::agreed().await;
+    let org = Name::new("partner").unwrap();
+    let guest = s.visits(&s.signed("ann").await).await;
+    let new = "/v1/orgs/partner/users?user_id=max";
+    assert_eq!(s.by(&guest, "POST", new, json!({})).await.0, 403);
+    s.grant_guest(&Scope::Organization { org }, "admin", "ann")
+        .await;
+    let made = s.does(&guest, "POST", new, json!({})).await;
+    let by = made["user"]["metadata"]["created_by"].as_str().unwrap();
+    assert!(by.contains("orgs/acme/") && by.contains("ann"), "{by}");
+    let max = "/v1/orgs/partner/users/max";
+    let off = s
+        .does(&guest, "POST", &format!("{max}:disable"), json!({}))
+        .await;
+    assert_eq!(off["status"]["state"], "disabled");
+    let lets_out = "/v1/orgs/acme/outsideOrganizations/partner";
+    s.e.done("DELETE", lets_out, json!({})).await;
+    assert_eq!(s.get(max, &guest).await.0, 401);
+    let read = s.e.done("GET", max, json!(null)).await;
+    assert_eq!(read, off);
+    s.end().await;
+}
+
 /// A write that a user was let in for is refused once an administrator disabled them or ended their sessions.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_write_decided_before_a_disable_is_refused() {
@@ -438,6 +512,7 @@ async fn a_disable_that_locks_out_is_acknowledged() {
     assert_eq!(done.0, 200, "{}", done.1);
     locks(left, "nobody else has the role admin");
     // A role with a condition, another role, and one on a project administer nothing here.
+    s.e.grant_under(&org(), "admin", "eve", cond("yes")).await;
     s.e.grant(&org(), "editor", "eve").await;
     s.e.grant(&web(), "admin", "eve").await;
     locks(

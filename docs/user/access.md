@@ -500,13 +500,17 @@ POST /v1/orgs/acme/users?user_id=marie
 - The answer has the user, with a `metadata.uid`, and a **code**, which is shown this once. With it Marie will make her first passkey. Give it to
   her in a way that nobody else can read: whoever uses it is Marie. It can be used for a day, or for `code_ttl_seconds`, a minute
   to a week.
-- **If the answer is lost, so is the code**, and the name is taken. For now, create the user under another name, and disable the first one.
+- **If the answer is lost, so is the code.** The user was created: they keep the name, and one of the 256 places. That cannot be
+  undone yet: create the user under another name, and disable the first one.
 - A new user has no role. Give one, or make a deny rule, with the provider `local` and the `uid`, not the name:
   `torngat access grant viewer user:local/0f8c2f0e-6c1d-4a55-8a53-0d8f0c7f9b11 --org acme`.
 - `POST .../users/marie:disable` keeps her out from the next request on, and ends her sessions. It works while the operator has frozen
   the organization. If it is yourself, or the only one left who is `admin` of the organization, it is refused (`WOULD_LOCK_OUT`)
   unless you send `{"acknowledge_lock_out": true}`.
-- `:enable` lets her in again. Send the `metadata.etag` that you read. No session comes back: she signs in again.
+- `:disable` also ends a code that was not used yet. A code cannot be made again for now, so only disable who has no passkey yet if they are not
+  to come back.
+- `:enable` lets her in again, **with all the passkeys that she had**, a stolen one too. Send the `metadata.etag` that you read. No session
+  comes back: she signs in again.
 - `:revokeSessions` ends her sessions and nothing else: for a lost laptop, for example. While your organization is frozen, use `:disable`.
 - `status.state` is `invited` (no passkey yet), `active`, `disabled`, `reset` (no passkey signs in until a new code is used) or `unreadable`
   (what is stored is damaged: call the operator).
@@ -541,7 +545,8 @@ POST /v1/orgs/acme/users?user_id=marie
 - **Do not give `admin` on the organization under a condition on tags.** Who has it can change the tags, and so where they are `admin`.
 - **When access ends at a date, look at the keys.** A [service account](service-accounts.md)'s key that somebody made before the date works
   after it, with the roles of the account. Delete those that are not needed. Look at the [local users](#local-users) too: one that they created is
-  still there, with a passkey that they may have made themselves. `created_by` says who created each.
+  still there, with a passkey that they may have made themselves. `created_by` says who created each. Do the same when the key of a service
+  account with `admin` was stolen: to delete the key does not undo what was done with it.
 
 ## The API
 

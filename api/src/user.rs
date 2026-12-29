@@ -97,9 +97,9 @@ impl fmt::Debug for CreateUserResponse {
     }
 }
 
-/// The body of `POST .../users/{user}:disable`; none is `{}`. The user signs in no more, and all their
-/// sessions are over. A user who is disabled already stays as they are. It names no version, so that no
-/// other change holds it back.
+/// The body of `POST .../users/{user}:disable`; none is `{}`. The user signs in no more, all their
+/// sessions are over, and a code that was not used is gone. A user who is disabled already stays as they
+/// are. It names no version, so that no other change holds it back.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
@@ -110,7 +110,8 @@ pub struct DisableUserRequest {
     pub acknowledge_lock_out: bool,
 }
 
-/// The body of `POST .../users/{user}:enable`: the user can sign in again. No session comes back.
+/// The body of `POST .../users/{user}:enable`: the user can sign in again, with the passkeys that they had. No
+/// session comes back, and no code.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]

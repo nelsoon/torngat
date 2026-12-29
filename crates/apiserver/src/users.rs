@@ -131,12 +131,17 @@ struct Read {
 }
 
 impl Read {
+    /// Whether the account's passkeys sign in, but for a disable of the user.
+    fn is_open(&self) -> bool {
+        matches!(&self.account, Found::Account(a) if a.opened_by(self.code.as_ref()).is_ok())
+    }
+
     fn state(&self) -> UserState {
         match (&self.user, &self.account) {
             (None, _) => UserState::Unreadable,
             (Some(user), _) if user.is_disabled() => UserState::Disabled,
             (_, Found::Nothing) => UserState::Invited,
-            (_, Found::Account(a)) if a.opened_by(self.code.as_ref()).is_ok() => UserState::Active,
+            _ if self.is_open() => UserState::Active,
             (_, Found::Account(_) | Found::Unreadable) => UserState::Reset,
         }
     }
@@ -181,13 +186,12 @@ fn shown_passkey(
 }
 
 /// What is stored of the users whose names, each with what is stored at it, are `named`, in the organization
-/// `org` that has the `uid`: a few in one view.
+/// `org` that has the `uid`: a few in one view, and each such read in a time of its own.
 async fn read(
     st: &AppState,
     (org, uid): (&Name, Uuid),
     named: &[(Name, Versioned)],
 ) -> Result<Vec<Read>, ApiError> {
-    let by = st.loads.by();
     let mut all = Vec::with_capacity(named.len());
     for some in named.chunks(MAX_SET_KEYS / KEYS_OF_ONE) {
         let uids = some.iter().map(|(_, at)| Stored::uid_at_name(&at.value));
@@ -201,7 +205,7 @@ async fn read(
             ]);
         }
         let set = ReadSet::new(keys, Vec::new())?;
-        let found = match st.seam.read_set(set, by).await {
+        let found = match st.seam.read_set(set, st.loads.by()).await {
             // As only records that this server did not write are: each is then one that cannot be read.
             Err(e @ StoreError::SetTooLarge(_)) => {
                 unreadable(&format!("orgs/{org}/users"), e);
@@ -368,7 +372,8 @@ async fn has_room(st: &AppState, org: &Name) -> Result<(), ApiError> {
 
 /// An act on a user who is there.
 enum Act {
-    /// `acknowledged`: also when it is the caller, or the last who administers the organization.
+    /// `acknowledged`: also when it is the caller, or the last who administers the organization. A code that
+    /// was not used goes too: it could have leaked, and is not to work again once they are enabled.
     Disable {
         acknowledged: bool,
     },
@@ -467,10 +472,16 @@ async fn act_in(
         }
         let value = after.encode();
         let value = value.map_err(|e| ApiError::Internal(format!("a user: {e:?}")))?;
-        let writes = vec![
+        let mut writes = vec![
             put(user_key(&a.org, uid)?, value),
             state_as(of, organization, state.state)?,
         ];
+        // The code that the account answered stays: it is what the account is open by.
+        if matches!(act, Act::Disable { .. }) && !read.is_open() {
+            let key = code_key(&a.org, uid)?;
+            writes.push(Operation::Delete { key });
+            read.code = None;
+        }
         let done = write_at(by, of, Some(at), [], writes).await?;
         log_change(by.principal(), KIND, &a.path(), uid, said, &done);
         match done {
