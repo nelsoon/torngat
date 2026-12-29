@@ -131,7 +131,6 @@ fn decoded(
 
 /// A request as it is stored.
 struct Found {
-    kind: AccessRequestKind,
     key: Key,
     /// `None`: there is none.
     stored: Option<Versioned>,
@@ -148,7 +147,6 @@ async fn found(st: &AppState, org: &Name, id: &str, side: Side) -> Result<Found,
         let record = stored.as_ref();
         let record = record.and_then(|v| decoded(org, kind, id, &v.value));
         Ok::<_, ApiError>(Found {
-            kind,
             key,
             stored,
             record,

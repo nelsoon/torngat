@@ -440,6 +440,27 @@ impl Writers {
         let new = format!("{all}?organization_id=fresh");
         self.post(&new, json!({"spec": {}})).await;
 
+        // What the platform's support asks for, and the answers of an administrator of the organization.
+        let support = &format!("{all}/acme/accessRequests");
+        let admin = give("admin", "user", "bob");
+        self.post(&format!("{ACME}/roleBindings"), admin).await;
+        let bob = self.bob.clone();
+        for on in [org(), web()] {
+            let wants = json!({"node": node(&on), "reason": "ticket 1"});
+            for (answer, ends) in [("", "cancel"), ("approve", "revoke"), ("deny", "")] {
+                let asked = self.post(support, wants.clone()).await;
+                let id = asked["uid"].as_str().unwrap();
+                if !answer.is_empty() {
+                    let uri = format!("{ACME}/accessRequests/{id}:{answer}");
+                    self.by(&bob, "POST", &uri, json!({})).await;
+                }
+                if !ends.is_empty() {
+                    self.post(&format!("{support}/{id}:{ends}"), json!({}))
+                        .await;
+                }
+            }
+        }
+
         // With something in each for its delete to clear.
         let vera = give("viewer", "user", "vera");
         for on in [ACME, &format!("{ACME}/projects/web")] {
@@ -499,6 +520,7 @@ async fn every_writer_of_what_a_decision_reads_moves_a_state_key() {
         "iam/orgs/acme/denyrules/",
         "iam/orgs/acme/eligible/",
         "iam/orgs/acme/requests/",
+        "iam/orgs/acme/supportrequests/",
         "iam/orgs/acme/tags",
         "iam/orgs/acme/tag-keys/",
         "iam/orgs/acme/serviceaccounts/",

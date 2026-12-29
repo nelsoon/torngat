@@ -253,6 +253,7 @@ StorageConstraints
 StorageConstraintsInput
 SubjectClaim
 SubjectClaimInput
+SupportRole
 TagBinding
 TagBindingList
 TagKey

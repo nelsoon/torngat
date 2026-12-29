@@ -413,7 +413,8 @@ async fn a_request_of_support_that_cannot_be_read_leaves_no_access() {
 }
 
 /// An approval and the operators' cancel at once: one of them counts. There is an access exactly when it was
-/// approved.
+/// approved. Whoever approves can be told to send it again, as what they hold is read again too: nothing was
+/// written then.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_approval_of_support_and_a_cancel_at_once_make_one() {
     let t = Timed::new().await;
@@ -431,7 +432,7 @@ async fn an_approval_of_support_and_a_cancel_at_once_make_one() {
         let told = (approved.0.as_u16(), cancelled.0.as_u16());
         let is_approved = told == (200, 400);
         assert!(
-            is_approved || told == (400, 200),
+            is_approved || matches!(told, (400 | 503, 200)),
             "{approved:?} {cancelled:?}"
         );
         assert_eq!(s.approved_at(ON_WEB).await.len(), usize::from(is_approved));

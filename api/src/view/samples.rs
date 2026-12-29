@@ -384,7 +384,7 @@ pub const ACCESS_REQUEST_SHOWN: &[&str] = &[
     "uid",
 ];
 
-/// The fields of a request of the platform's support ([`support_request`]) as the operators read it.
+/// The fields of a request of the platform's support as the operators read it.
 pub const SUPPORT_REQUEST_SHOWN: &[&str] = &[
     "answer_by",
     "approved.node.kind",
@@ -1514,18 +1514,6 @@ pub fn access_request() -> AccessRequest {
             time: time(4),
         }),
     }
-}
-
-/// A request of the platform's support, approved by somebody of the organization and ended by the operator.
-pub fn support_request() -> AccessRequest {
-    let mut one = access_request();
-    one.kind = Some(AccessRequestKind::Support);
-    one.asker = one.ended.as_ref().and_then(|e| e.who.clone());
-    one.eligibility = None;
-    if let Some(asked) = &mut one.asked {
-        (asked.role_owner, asked.role_uid) = (None, None);
-    }
-    one
 }
 
 /// A deny rule on a project, about a group and an account that it also lets through.

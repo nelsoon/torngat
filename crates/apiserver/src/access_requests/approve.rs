@@ -93,7 +93,6 @@ async fn approve_in(
             key,
             stored,
             record,
-            ..
         } = found(st, org, id, Side::Tenant).await?;
         let eligibility = is_to_answer(st, by, authorized, org, record.as_ref(), false).await?;
         // Whoever approves it found it, and it could be read.
@@ -228,7 +227,8 @@ fn role_of(record: &AccessRequestRecord, less: Option<SupportRole>) -> Result<Ro
     };
     if record.kind != AccessRequestKind::Support || less != SupportRole::Viewer {
         return Err(invalid(format!(
-            "role: {asked} was asked for, and nothing else can be approved, but viewer for the platform's support"
+            "role: {} was asked for, and nothing else can be approved, but viewer for the platform's support",
+            role_as(asked, record.asked.role_owner)
         )));
     }
     RoleName::new(less.as_str()).map_err(|e| ApiError::Internal(e.to_string()))

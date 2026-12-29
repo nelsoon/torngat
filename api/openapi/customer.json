@@ -211,6 +211,13 @@
               }
             ]
           },
+          "notice": {
+            "description": "What to know before approving it, for people. Only of a request that is pending.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "reason": {
             "description": "Why, in the words of who asked.",
             "type": [
@@ -632,6 +639,10 @@
           "node": {
             "$ref": "#/components/schemas/GrantNodeInput",
             "description": "A project in the place that was asked."
+          },
+          "role": {
+            "$ref": "#/components/schemas/SupportRole",
+            "description": "`viewer` where the platform's support asked for `editor`. No other request is approved with another role."
           },
           "seconds": {
             "description": "At most as long as was asked.",
@@ -7861,6 +7872,14 @@
           }
         ]
       },
+      "SupportRole": {
+        "description": "The role that the platform's support asks for. No other is given to it, and neither gives roles.",
+        "enum": [
+          "viewer",
+          "editor"
+        ],
+        "type": "string"
+      },
       "TagBinding": {
         "description": "A tag that counts on an organization or a project, as it is answered.",
         "properties": {
@@ -9119,7 +9138,7 @@
     },
     "/v1/orgs/{org}/accessRequests": {
       "get": {
-        "description": "For people who are signed in to this organization, whatever their roles, and for an administrator's key. Without the permission `iam.accessRequests.list`, or `iam.accessRequests.get` for one, it answers only those that concern the caller: what they asked for or answered, and what was asked by an eligibility that names them as an approver. For any other it is `403`, whether it is there or not. Somebody of another organization needs the permission.",
+        "description": "For people who are signed in to this organization, whatever their roles, and for an administrator's key. Without the permission `iam.accessRequests.list`, or `iam.accessRequests.get` for one, it answers only those that concern the caller: what they asked for or answered, and what was asked by an eligibility that names them as an approver. For any other it is `403`, whether it is there or not. Somebody of another organization needs the permission. What the platform's support asks for is among them, of the kind `support`.",
         "operationId": "iam.accessRequests.list",
         "parameters": [
           {
@@ -9316,7 +9335,7 @@
     },
     "/v1/orgs/{org}/accessRequests/{request}": {
       "get": {
-        "description": "For people who are signed in to this organization, whatever their roles, and for an administrator's key. Without the permission `iam.accessRequests.list`, or `iam.accessRequests.get` for one, it answers only those that concern the caller: what they asked for or answered, and what was asked by an eligibility that names them as an approver. For any other it is `403`, whether it is there or not. Somebody of another organization needs the permission.",
+        "description": "For people who are signed in to this organization, whatever their roles, and for an administrator's key. Without the permission `iam.accessRequests.list`, or `iam.accessRequests.get` for one, it answers only those that concern the caller: what they asked for or answered, and what was asked by an eligibility that names them as an approver. For any other it is `403`, whether it is there or not. Somebody of another organization needs the permission. What the platform's support asks for is among them, of the kind `support`.",
         "operationId": "iam.accessRequests.get",
         "parameters": [
           {
@@ -9418,7 +9437,7 @@
     },
     "/v1/orgs/{org}/accessRequests/{request}:approve": {
       "post": {
-        "description": "For the approvers whom the eligibility names, whatever their roles, and never for the person who asked: no permission lets anyone else approve, and an administrator's key cannot. It gives what was asked, or the less that the body says, as a role binding that ends at its time. Refused while the organization, or the project, is frozen.",
+        "description": "For the approvers whom the eligibility names, whatever their roles, and never for the person who asked: no permission lets anyone else approve, and an administrator's key cannot. It gives what was asked, or the less that the body says, as a role binding that ends at its time. A request of the platform's support is approved with the permission `iam.accessRequests.approveSupport` on the organization, by one of its people or its emergency account, who hold all of what they approve. Refused while the organization, or the project, is frozen.",
         "operationId": "iam.accessRequests.approve",
         "parameters": [
           {
@@ -9596,7 +9615,7 @@
     },
     "/v1/orgs/{org}/accessRequests/{request}:deny": {
       "post": {
-        "description": "For the approvers whom the eligibility names, and never for the person who asked. It gives nothing, so it is answered while the organization is frozen too.",
+        "description": "For the approvers whom the eligibility names, and never for the person who asked; of a request of the platform's support, for one of the organization's people or its emergency account with the permission `iam.accessRequests.approveSupport`. It gives nothing, so it is answered while the organization is frozen too.",
         "operationId": "iam.accessRequests.deny",
         "parameters": [
           {

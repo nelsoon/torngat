@@ -1,6 +1,5 @@
 #![allow(clippy::unwrap_used)]
 
-use crate::access::SupportRequest;
 use std::collections::BTreeSet;
 use std::fmt::Debug;
 use std::path::{Path, PathBuf};
@@ -12,6 +11,7 @@ use time::OffsetDateTime;
 use super::catalog::{CatalogImage, CatalogNetwork, CatalogVolumeType};
 use super::samples::{self, MARKERS, paths};
 use super::*;
+use crate::access::SupportRequest;
 use crate::iam::AccountOwner;
 
 fn to_json(v: &impl Serialize) -> Value {
@@ -350,11 +350,23 @@ fn access_request_view_shown_fields() {
     }
 }
 
+/// A request of the platform's support, approved by somebody of the organization and ended by the operator.
+fn support_request() -> AccessRequest {
+    let mut one = samples::access_request();
+    one.kind = Some(AccessRequestKind::Support);
+    one.asker = one.ended.as_ref().and_then(|e| e.who.clone());
+    one.eligibility = None;
+    if let Some(asked) = &mut one.asked {
+        (asked.role_owner, asked.role_uid) = (None, None);
+    }
+    one
+}
+
 /// #552: of a request of the platform's support the customer reads that the platform asked, and the
 /// operators which key did, and of the organization's people nothing.
 #[test]
 fn a_request_of_support_shown_on_each_side() {
-    let whole = samples::support_request();
+    let whole = support_request();
     let seen = paths(&to_json(&SupportRequest::from(whole.clone())));
     assert!(seen.iter().eq(samples::SUPPORT_REQUEST_SHOWN), "{seen:?}");
     let operators = to_json(&SupportRequest::from(whole.clone())).to_string();
@@ -378,7 +390,7 @@ fn a_request_of_support_shown_on_each_side() {
 #[test]
 fn the_notice_is_of_a_pending_request_of_support_for_editor() {
     let notice = |state, kind, role: &str| {
-        let mut one = samples::support_request();
+        let mut one = support_request();
         (one.state, one.kind) = (state, Some(kind));
         one.asked.as_mut().unwrap().role = RoleName::new(role).unwrap();
         AccessRequestView::from(one).notice

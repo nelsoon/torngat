@@ -56,7 +56,8 @@ described! {
     crate::access: Member, EligibilitySpec, CreateEligibilityRequest, EligibilityMeta,
         EligibilityStatus, Eligibility, AccessRequestKind, Actor, AskedAccess, ApprovedAccess,
         EndCause, EndedAccess, AccessRequestState, AccessRequest, CreateAccessRequest,
-        ApproveAccessRequest;
+        ApproveAccessRequest, SupportRole, CreateSupportRequest, AdminKeyRef, ApprovedSupport, EndedSupport,
+        SupportRequest;
     crate::admin: AdminKeyEntry, AdminKeyList, RemoveAdminKey;
     crate::compute: Capability, PowerState, BootDisk, ImageRef, DiskRef, InstanceSpec,
         InstancePhase, Runtime, InstanceStatus, Instance;
