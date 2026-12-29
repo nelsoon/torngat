@@ -67,7 +67,10 @@ fn store_errors() -> Vec<StoreError> {
             limit: 40,
             asked: 8,
         }]),
-        StoreError::QuotaUnreadable,
+        StoreError::QuotaUnreadable {
+            layer: "project".into(),
+            of: "orgs/acme/projects/web".into(),
+        },
         StoreError::QuotaBusy,
     ];
     for e in &all {
@@ -87,7 +90,7 @@ fn store_errors() -> Vec<StoreError> {
             | StoreError::SetTooLarge(_)
             | StoreError::UidNotIssued
             | StoreError::QuotaExceeded(_)
-            | StoreError::QuotaUnreadable
+            | StoreError::QuotaUnreadable { .. }
             | StoreError::QuotaBusy => {}
         }
     }

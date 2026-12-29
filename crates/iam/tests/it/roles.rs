@@ -75,6 +75,7 @@ tenancy.projects.update: admin
 tenancy.projects.delete: admin
 tenancy.projects.move: admin
 tenancy.projectQuotas.get: viewer, editor, admin, auditor
+tenancy.projectQuotas.update: admin
 tenancy.constraints.get: viewer, editor, admin, auditor
 tenancy.constraints.update: admin
 tenancy.freezes.list: viewer, editor, admin, auditor

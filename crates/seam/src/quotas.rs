@@ -1,16 +1,21 @@
-//! The limits of the quotas (#145), as the operator sets them: of an organization
-//! (`quotas/orgs/<org>`), and the defaults of those that have none of their own
-//! (`platform/settings/quotas`). Here, because the controller program reads them and the operators' API
-//! writes them. The controller program alone checks against them (`crates/seam/src/ledger`).
+//! The limits of the quotas (#145): of an organization (`quotas/orgs/<org>`) and the defaults of those that
+//! have none of their own (`platform/settings/quotas`), which the operator sets; and of a project
+//! (`quotas/projects/<org>/<project>`), which the organization's administrator sets. Here, because the
+//! controller program reads them and the API writes them. The controller program alone checks against them
+//! (`crates/seam/src/ledger`).
 //!
-//! At-rest format, version 1, of both: JSON `{"v":1,"of":"<uuid>","limits":{"<name>":<number or
+//! At-rest format, version 1, of all three: JSON `{"v":1,"of":"<uuid>","limits":{"<name>":<number or
 //! "unlimited">,..},"by":"<1..1024 bytes>","time":"<RFC 3339>"}`, no other field. `of` is the id of the
-//! organization, and is left out in the defaults. A name left out of an organization's record follows the
-//! defaults, and one left out of the defaults follows [`shipped`].
+//! organization or of the project, and is left out in the defaults. A name left out of an organization's
+//! record follows the defaults, and one left out of the defaults follows [`shipped`]. One left out of a
+//! project's has no limit there, so that record says neither "unlimited" nor `projects`
+//! ([`QuotaLimits::of_a_project`]).
+//!
+//! A project is held to its own limits **and** to its organization's: neither lifts the other.
 //!
 //! **A record that cannot be read limits to nothing**: whatever would add to a name that it decides is
-//! refused, with an answer of its own, until it is written again. Of the defaults' record that is every
-//! organization that follows it.
+//! refused, with an answer of its own, until it is written again. Of the defaults' record that is in every
+//! organization that follows it, and of a project's in that project.
 
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
@@ -61,8 +66,9 @@ pub fn limit<'a>(
 pub struct Limits {
     /// [`VERSION`].
     pub v: u32,
-    /// The id of the organization; none in the defaults. Not compared when it is read: the delete of an
-    /// organization takes its record along, and a name is not given again.
+    /// The id of the organization or the project; none in the defaults. An organization's is not compared
+    /// when it is read: its delete takes its record along, and a name is not given again. A project's is,
+    /// as its name can be given again: the limits of another one are none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub of: Option<Uuid>,
     pub limits: QuotaLimits,
@@ -84,7 +90,8 @@ impl Limits {
         let l: Self = serde_json::from_slice(bytes).map_err(|_| Unreadable)?;
         let ok = l.v == VERSION
             && (1..=MAX_BY_BYTES).contains(&l.by.len())
-            && l.of.is_none() == (key.as_str() == DEFAULTS);
+            && l.of.is_none() == (key.as_str() == DEFAULTS)
+            && (!key.as_str().starts_with(PROJECTS) || l.limits.of_a_project().is_some());
         ok.then_some(l).ok_or(Unreadable)
     }
 }
@@ -97,6 +104,9 @@ pub fn is_the_platform_s(org: &Name) -> bool {
 /// Where the defaults are.
 pub const DEFAULTS: &str = "platform/settings/quotas";
 
+/// What the keys of the limits of projects begin with.
+const PROJECTS: &str = "quotas/projects/";
+
 /// [`DEFAULTS`], as a key.
 pub fn defaults_key() -> Result<Key, KeyError> {
     Key::new("platform", ["settings", "quotas"])
@@ -105,6 +115,11 @@ pub fn defaults_key() -> Result<Key, KeyError> {
 /// The limits of the organization `org`.
 pub fn org_key(org: &Name) -> Result<Key, KeyError> {
     Key::new("quotas", ["orgs", org.as_str()])
+}
+
+/// The limits of the project `project` of `org`.
+pub fn project_key(org: &Name, project: &Name) -> Result<Key, KeyError> {
+    Key::new("quotas", ["projects", org.as_str(), project.as_str()])
 }
 
 #[cfg(test)]
@@ -170,6 +185,43 @@ mod tests {
                     "{bad}"
                 );
             }
+        }
+    }
+
+    /// The same of a project's record, which has numbers only and no limit on projects: with the words of an
+    /// organization's it cannot be read.
+    #[test]
+    fn a_project_s_limits_record_known_answer() {
+        let (acme, web) = (Name::new("acme").unwrap(), Name::new("web").unwrap());
+        let key = project_key(&acme, &web).unwrap();
+        assert_eq!(key.as_str(), "quotas/projects/acme/web");
+        let text = format!(
+            r#"{{"v":1,"of":"{UID}","limits":{{"instances":0,"storage_gib":200}},"by":"user:corp/ann","time":"2026-01-01T00:00:00Z"}}"#
+        );
+        let record = Limits {
+            v: 1,
+            of: Some(UID.parse().unwrap()),
+            limits: QuotaLimits {
+                instances: Some(QuotaLimit::At(0)),
+                storage_gib: Some(QuotaLimit::At(200)),
+                ..QuotaLimits::default()
+            },
+            by: "user:corp/ann".into(),
+            time: OffsetDateTime::from_unix_timestamp(1_767_225_600).unwrap(),
+        };
+        assert_eq!(serde_json::to_string(&record).unwrap(), text);
+        assert_eq!(Limits::decode(&key, text.as_bytes()), Ok(record));
+        let of = format!(r#""of":"{UID}","#);
+        for (part, bad) in [
+            (r#""v":1"#, r#""v":2"#),
+            (of.as_str(), ""),
+            ("200", r#""unlimited""#),
+            (r#""instances""#, r#""projects""#),
+        ] {
+            let bad = text.replace(part, bad);
+            assert_ne!(bad, text, "{part}");
+            let read = Limits::decode(&key, bad.as_bytes());
+            assert_eq!(read, Err(Unreadable), "{bad}");
         }
     }
 }

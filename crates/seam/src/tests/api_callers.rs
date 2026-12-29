@@ -50,7 +50,10 @@ fn the_tenant_lists_hold_no_platform_write() {
     for w in writes.allowed {
         assert!(!w.starts_with("platform") && !w.starts_with("keys"), "{w}");
         let tenancy = ["tenancy/organizations", "tenancy/state/organizations"].contains(w);
-        assert!(tenancy || w.ends_with("/orgs"), "{w}");
+        // The limits that an organization sets its projects are by organization too, beside the
+        // `quotas/orgs` that the operator sets (#145).
+        let of_projects = *w == "quotas/projects";
+        assert!(tenancy || of_projects || w.ends_with("/orgs"), "{w}");
     }
     for k in [
         "images/images/debian",
@@ -58,6 +61,7 @@ fn the_tenant_lists_hold_no_platform_write() {
         "platform/providernetworks/p1",
         "platform/settings/images",
         "platform/volumetypes/fast",
+        "quotas/orgs/acme",
         "iam/platform/state",
         "iam/platform/bindings/b1",
         "ops/operations/platform/o1",

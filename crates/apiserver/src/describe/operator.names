@@ -320,6 +320,8 @@ Principal
 PrincipalInput
 ProjectImages
 ProjectImagesInput
+ProjectQuotaLimits
+ProjectQuotaLimitsInput
 ProjectQuotaUsage
 ProjectQuotaView
 ProjectSpec
@@ -333,6 +335,7 @@ ProviderNetworkList
 ProviderNetworkSpec
 ProviderNetworkSpecInput
 ProviderNetworkSpecPatch
+PutProjectQuotaRequest
 PutQuotaRequest
 QuotaLimit
 QuotaLimitInput

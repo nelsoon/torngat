@@ -12,16 +12,16 @@
 //! **A place whose write had no definite answer** stays until a barrier ([`Store::barrier`]) has answered:
 //! by then the write was applied here, or never will be.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::Duration;
 
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{Instant, sleep};
 use torngat_api::Name;
-use torngat_api::quota::{QuotaLimit, QuotaLimits, QuotaName};
+use torngat_api::quota::{QuotaLimit, QuotaName};
 use torngat_store::{Key, KeyError, LeadToken, QuotaOver, Store, StoreError, Transaction};
 
-use super::count::{self, Counts, Held, QuotaUse};
+use super::count::{self, Counts, Held, Kind, QuotaUse, Set};
 use super::{Ask, Goes, Ledger, Organization, Task};
 use crate::quotas;
 
@@ -45,6 +45,11 @@ pub(crate) struct Put {
     pub(super) counts: Counts,
 }
 
+/// [`count::place`] of a record that a write can add with: limits count nothing.
+fn counted(key: &Key) -> Option<(Kind, Name, Option<Name>)> {
+    count::place(key).filter(|(kind, ..)| *kind != Kind::Limits)
+}
+
 /// What a write adds to: the records of one organization that it makes, or makes larger.
 #[derive(Debug, Clone)]
 pub(crate) struct Adds {
@@ -55,7 +60,7 @@ pub(crate) struct Adds {
 impl Adds {
     /// Whether a record at `key` is one that a quota counts.
     pub(crate) fn may_come_of(key: &Key) -> bool {
-        count::place(key).is_some()
+        counted(key).is_some()
     }
 
     /// Of the writes `puts`, each with what is stored at its key now, if anything. `None` when nothing
@@ -65,7 +70,7 @@ impl Adds {
     ) -> Result<Option<Self>, StoreError> {
         let mut adds: Option<Self> = None;
         for (key, value, stored) in puts {
-            let Some((kind, org, project)) = count::place(key) else {
+            let Some((kind, org, project)) = counted(key) else {
                 continue;
             };
             let counts = count::counts(kind, key, value);
@@ -140,7 +145,7 @@ fn is_unknown(e: &StoreError) -> bool {
         | StoreError::SetTooLarge(_)
         | StoreError::UidNotIssued
         | StoreError::QuotaExceeded(_)
-        | StoreError::QuotaUnreadable
+        | StoreError::QuotaUnreadable { .. }
         | StoreError::QuotaBusy => false,
     }
 }
@@ -275,13 +280,22 @@ impl Places {
         });
     }
 
-    /// Says in the log, not more than once in a while, that `org` is refused what it asks.
-    fn say_unreadable(&mut self, org: &Name) {
+    /// Says in the log, not more than once in a while, that what is asked in `of` is refused.
+    fn say_unreadable(&mut self, of: &str) {
         let now = Instant::now();
         if self.said.is_none_or(|at| now >= at + SAID_AGAIN) {
             self.said = Some(now);
-            tracing::error!(%org, "the limits of a quota, or their defaults, cannot be read: what adds to it is refused");
+            tracing::error!(%of, "the limits of a quota, or their defaults, cannot be read: what adds to it is refused");
         }
+    }
+}
+
+/// Whose the limits of `project` are, or without one those of `org`, as [`QuotaOver`] says it: the layer,
+/// and which one.
+fn whose(org: &Name, project: Option<&Name>) -> (String, String) {
+    match project {
+        Some(project) => ("project".into(), format!("orgs/{org}/projects/{project}")),
+        None => ("organization".into(), format!("orgs/{org}")),
     }
 }
 
@@ -290,17 +304,27 @@ impl Places {
 pub(super) enum Verdict {
     Fits,
     Others,
+    /// All that it would pass, the project's first.
     Over(Vec<QuotaOver>),
-    Unreadable,
+    /// Whose limits cannot be read ([`whose`]).
+    Unreadable {
+        layer: String,
+        of: String,
+    },
 }
 
 impl Organization {
-    /// What it holds with each of `puts` stored too, a key at the larger of what is stored and what is
-    /// put. `None`: the sums are wrong.
-    fn with<'a>(&self, puts: impl IntoIterator<Item = &'a Put>) -> Option<QuotaUse> {
+    /// What `project` holds, or without one all of it, with each of `puts` stored too, a key at the larger
+    /// of what is stored and what is put. `None`: the sums are wrong.
+    fn with<'a>(
+        &self,
+        project: Option<&Name>,
+        puts: impl IntoIterator<Item = &'a Put>,
+    ) -> Option<QuotaUse> {
+        let is_in = |of: &Option<Name>| project.is_none() || of.as_ref() == project;
         type OfKeys<'a> = BTreeMap<&'a Key, Vec<Counts>>;
         let mut projects: BTreeMap<&Option<Name>, OfKeys<'a>> = BTreeMap::new();
-        for put in puts {
+        for put in puts.into_iter().filter(|put| is_in(&put.project)) {
             let keys = projects.entry(&put.project).or_default();
             let counts = keys.entry(&put.key).or_insert_with(|| {
                 let stored = self.entries.get(&put.key);
@@ -327,58 +351,88 @@ impl Organization {
             }
             changed.insert(*project, held);
         }
-        let others = self.projects.iter();
+        let others = self.projects.iter().filter(|(p, _)| is_in(p));
         let others = others.filter_map(|(p, held)| (!changed.contains_key(p)).then_some(held));
         Some(count::sum(others.chain(changed.values())))
     }
 
     /// The limits at `key`: `None` that are not there, `Some(None)` that cannot be read.
-    pub(super) fn limits_at(&self, key: Result<Key, KeyError>) -> Option<Option<&QuotaLimits>> {
+    pub(super) fn set_at(&self, key: Result<Key, KeyError>) -> Option<Option<&Set>> {
         let Ok(key) = key else { return Some(None) };
         Some(match &self.entries.get(&key)?.counts {
-            Counts::Limits(limits) => limits.as_deref(),
+            Counts::Limits(set) => set.as_deref(),
             _ => None,
         })
     }
 
     /// What `name` of `org`, whose this is, is limited to; `None`: the record that decides it cannot be
     /// read.
-    pub(super) fn limit(&self, org: &Name, name: QuotaName) -> Option<QuotaLimit> {
+    pub(super) fn organization_limit(&self, org: &Name, name: QuotaName) -> Option<QuotaLimit> {
         if quotas::is_the_platform_s(org) {
             return Some(QuotaLimit::UNLIMITED);
         }
         let keys = [quotas::org_key(org), quotas::defaults_key()];
-        quotas::limit(keys.map(|key| self.limits_at(key)), name)
+        let limits = |key| self.set_at(key).map(|set| set.map(|s| &s.limits));
+        quotas::limit(keys.map(limits), name)
+    }
+
+    /// The same of `project` alone: unlimited where nobody set any. Limits that name another uid are of a
+    /// project that had the name before, and are none; while the project's own cannot be read, they hold.
+    fn project_limit(&self, org: &Name, project: &Name, name: QuotaName) -> Option<QuotaLimit> {
+        let Some(set) = self.set_at(quotas::project_key(org, project)) else {
+            return Some(QuotaLimit::UNLIMITED);
+        };
+        let set = set?;
+        let segments = ["orgs", org.as_str(), "projects", project.as_str()];
+        let record = self.entries.get(&Key::new("tenancy", segments).ok()?);
+        match record.map(|e| &e.counts) {
+            Some(Counts::Project(uid @ Some(_))) if *uid != set.of => Some(QuotaLimit::UNLIMITED),
+            _ => Some(set.limits.get(name).unwrap_or(QuotaLimit::UNLIMITED)),
+        }
     }
 
     /// Whether `org`, whose this is, may have `own` beside what it holds and what `others` hold for writes
-    /// on their way. `None`: the sums are wrong.
+    /// on their way: by the limits of the project that it is in, and then by the organization's. `None`: the
+    /// sums are wrong.
     pub(super) fn verdict<'a>(
         &self,
         org: &Name,
         own: &'a [Put],
         others: impl Iterator<Item = &'a Put> + Clone,
     ) -> Option<Verdict> {
-        let (stored, alone) = (self.with([])?, self.with(own)?);
-        let (before, all) = (self.with(others.clone())?, self.with(others.chain(own))?);
+        let projects: BTreeSet<&Name> = own.iter().filter_map(|p| p.project.as_ref()).collect();
         let (mut over, mut waits) = (Vec::new(), false);
-        for name in QuotaName::ALL {
-            let [stored, alone, before, all] = [stored, alone, before, all].map(|u| u.get(name));
-            if alone <= stored && all <= before {
-                continue;
-            }
-            let Some(limit) = self.limit(org, name) else {
-                return Some(Verdict::Unreadable);
-            };
-            match limit {
-                QuotaLimit::At(limit) if alone > limit && alone > stored => over.push(QuotaOver {
-                    name: name.as_str().into(),
-                    layer: "organization".into(),
-                    of: format!("orgs/{org}"),
-                    limit,
-                    asked: alone - stored,
-                }),
-                limit => waits |= !limit.holds(all),
+        for project in projects.into_iter().map(Some).chain([None]) {
+            let (stored, alone) = (self.with(project, [])?, self.with(project, own)?);
+            let before = self.with(project, others.clone())?;
+            let all = self.with(project, others.clone().chain(own))?;
+            for name in QuotaName::ALL {
+                let [stored, alone, before, all] =
+                    [stored, alone, before, all].map(|u| u.get(name));
+                if alone <= stored && all <= before {
+                    continue;
+                }
+                let limit = match project {
+                    Some(project) => self.project_limit(org, project, name),
+                    None => self.organization_limit(org, name),
+                };
+                match limit {
+                    None => {
+                        let (layer, of) = whose(org, project);
+                        return Some(Verdict::Unreadable { layer, of });
+                    }
+                    Some(QuotaLimit::At(limit)) if alone > limit && alone > stored => {
+                        let (layer, of) = whose(org, project);
+                        over.push(QuotaOver {
+                            name: name.as_str().into(),
+                            layer,
+                            of,
+                            limit,
+                            asked: alone - stored,
+                        });
+                    }
+                    Some(limit) => waits |= !limit.holds(all),
+                }
             }
         }
         Some(match (over.is_empty(), waits) {
@@ -405,9 +459,9 @@ impl Task {
             Some(Verdict::Fits) => Admitted::Place(self.write_places.take(lead, adds)),
             Some(Verdict::Others) => Admitted::Others,
             Some(Verdict::Over(over)) => Admitted::Refused(StoreError::QuotaExceeded(over)),
-            Some(Verdict::Unreadable) => {
-                self.write_places.say_unreadable(&adds.org);
-                Admitted::Refused(StoreError::QuotaUnreadable)
+            Some(Verdict::Unreadable { layer, of }) => {
+                self.write_places.say_unreadable(&of);
+                Admitted::Refused(StoreError::QuotaUnreadable { layer, of })
             }
             None => {
                 self.does_not_fit(&adds.org);

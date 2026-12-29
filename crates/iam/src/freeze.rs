@@ -72,9 +72,7 @@ impl Permission {
             | Self::NetworkNetworksUpdate
             | Self::TenancyOrganizationsUpdate
             | Self::TenancyConstraintsUpdate
-            | Self::TenancyFoldersCreate
-            | Self::TenancyFoldersUpdate
-            | Self::TenancyFoldersMove
+            | Self::TenancyProjectQuotasUpdate
             | Self::TenancyProjectsCreate
             | Self::TenancyProjectsUpdate
             | Self::TenancyProjectsMove
@@ -256,6 +254,7 @@ tenancy.projects.update: Refused
 tenancy.projects.delete: RefusedUnlessDeletes
 tenancy.projects.move: Refused
 tenancy.projectQuotas.get: Stays
+tenancy.projectQuotas.update: Refused
 tenancy.constraints.get: Stays
 tenancy.constraints.update: Refused
 tenancy.freezes.list: Stays

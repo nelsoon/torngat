@@ -265,6 +265,7 @@ fn predefined_roles() -> [Role; 7] {
         P::TenancyProjectsDelete,
         P::TenancyProjectsMove,
         P::TenancyConstraintsUpdate,
+        P::TenancyProjectQuotasUpdate,
         P::IamIdentityProvidersCreate,
         P::IamIdentityProvidersUpdate,
         P::IamIdentityProvidersDelete,

@@ -449,12 +449,13 @@ fn an_organization_equals_a_full_count_after_every_step() {
         let mut organization = Organization::default();
         let mut kept = Vec::new();
         for step in 0..before + during + 40 {
-            for (space, _) in KEYSPACES
+            for ((space, first), _) in KEYSPACES
                 .iter()
                 .zip(&read_at)
                 .filter(|(_, at)| **at == step)
             {
-                let mine = rows.iter().filter(|(k, _)| k.as_str().starts_with(space));
+                let under = format!("{space}/{first}/");
+                let mine = (rows.iter()).filter(|(k, _)| k.as_str().starts_with(&under));
                 for (key, (revision, value)) in mine {
                     take(&mut organization, key, *revision, Some(value));
                 }

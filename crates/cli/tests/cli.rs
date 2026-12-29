@@ -1313,6 +1313,54 @@ async fn the_operator_sets_the_limits_of_organizations() {
     e.store.shutdown().await.unwrap();
 }
 
+/// The limits of a project: set one at a time, the others kept; one or all taken off; and those that
+/// cannot be read, said and repaired.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_organization_sets_the_limits_of_a_project() {
+    let e = Env::new().await;
+    e.ok(&["org", "create", "acme"]).await;
+    e.ok(&["project", "create", "acme/web"]).await;
+    let limits = async |args: &str| {
+        let args: Vec<_> = ["project", "quota"]
+            .into_iter()
+            .chain(args.split(' '))
+            .collect();
+        e.ok(&args).await.json()["limits"].clone()
+    };
+    let got = limits("set acme/web --vcpus 4 --networks 0").await;
+    assert_eq!(got, json!({"vcpus": 4, "networks": 0}));
+    let got = limits("set acme/web --networks none --images 3").await;
+    assert_eq!(got, json!({"vcpus": 4, "images": 3}));
+    assert_eq!(limits("get acme/web").await, got);
+    assert_eq!(limits("reset acme/web").await, json!({}));
+
+    let key = Key::new("quotas", ["projects", "acme", "web"]).unwrap();
+    let put = e.store.put(key, b"{".to_vec(), Precondition::None);
+    put.await.unwrap();
+    let set = ["project", "quota", "set", "acme/web", "--vcpus", "9"];
+    let o = e.ok(&set).await;
+    let said = "The limits that were set cannot be read: those not given now are none.";
+    assert_eq!(o.stderr.trim_end(), said);
+    assert_eq!(limits("get acme/web").await, json!({"vcpus": 9}));
+
+    for args in [
+        &["project", "quota", "set", "acme/web"][..],
+        &[
+            "project",
+            "quota",
+            "set",
+            "acme/web",
+            "--vcpus",
+            "unlimited",
+        ],
+        &["project", "quota", "set", "acme/web", "--projects", "1"],
+        &["project", "quota", "set", "acme", "--vcpus", "1"],
+    ] {
+        assert_eq!(e.run(args).await.code, 2, "{args:?}");
+    }
+    e.store.shutdown().await.unwrap();
+}
+
 /// The freezes of the operator: made only once the name is typed, shown and lifted by the id or by
 /// what they are on. What is printed says that the customer reads the reason, what it can still do,
 /// and what the nodes reported.

@@ -108,6 +108,7 @@ impl Permission {
             | Self::TenancyProjectsCreate
             | Self::TenancyProjectsGet
             | Self::TenancyProjectQuotasGet
+            | Self::TenancyProjectQuotasUpdate
             | Self::TenancyProjectsUpdate
             | Self::TenancyProjectsDelete
             | Self::TenancyConstraintsGet
@@ -266,6 +267,7 @@ tenancy.projects.update: Open
 tenancy.projects.delete: Open
 tenancy.projects.move: PredefinedOnly
 tenancy.projectQuotas.get: Open
+tenancy.projectQuotas.update: Open
 tenancy.constraints.get: Open
 tenancy.constraints.update: PredefinedOnly
 tenancy.freezes.list: Open

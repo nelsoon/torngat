@@ -378,6 +378,9 @@ torngat quota defaults set --instances 50
   start again. `torngat quota list` says how many organizations hold more than they may, and `over` in the API which numbers.
 - What passes a limit is refused with `403`, reason `QUOTA_EXCEEDED`. The answer names each limit, so the customer can tell you
   which one to raise.
+- What is asked with the administrator's key in a customer's project is held to its quota too.
+- An organization can [limit its own projects](../user/projects.md#quota-of-a-project) within its quota. Such a limit never gives more
+  than you do; a refusal by one says `project`, and is for the organization's own administrator.
 - The organization `system` has no limit, and what the platform makes by itself is never refused: an instance that moves or
   restarts, the volumes of an image. So an image can take the storage over its limit.
 - `503`, reason `QUOTA_UNREADABLE`: limits that are stored cannot be read, and nothing that adds is made until you set them

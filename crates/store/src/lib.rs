@@ -131,9 +131,10 @@ pub enum StoreError {
     /// that it would pass. Definite, nothing was done.
     #[error("over a quota: {0:?}")]
     QuotaExceeded(Vec<QuotaOver>),
-    /// The seam's: the record of a limit that the write must keep cannot be read. Definite.
-    #[error("the limits of a quota cannot be read")]
-    QuotaUnreadable,
+    /// The seam's: the record of a limit that the write must keep cannot be read; whose, as in
+    /// [`QuotaOver`]. Definite.
+    #[error("the limits of the quota of {of} cannot be read")]
+    QuotaUnreadable { layer: String, of: String },
     /// The seam's: other writes on their way may take what is left of a quota. Definite, nothing was done:
     /// try again.
     #[error("other writes on their way may take what is left of a quota")]
@@ -145,9 +146,9 @@ pub enum StoreError {
 pub struct QuotaOver {
     /// Of what: `vcpus`, as the API names it.
     pub name: String,
-    /// Whose limit it is: `organization`.
+    /// Whose limit it is: `project` or `organization`.
     pub layer: String,
-    /// Which one: `orgs/acme`.
+    /// Which one: `orgs/acme/projects/web`.
     pub of: String,
     pub limit: u64,
     /// What the write adds.

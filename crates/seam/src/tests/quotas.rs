@@ -239,7 +239,7 @@ async fn a_condition_that_fails_is_said_before_the_quota() {
             let refused = create("b", there()).await;
             let by_quota = matches!(
                 refused,
-                Err(StoreError::QuotaExceeded(_) | StoreError::QuotaUnreadable)
+                Err(StoreError::QuotaExceeded(_) | StoreError::QuotaUnreadable { .. })
             );
             assert!(by_quota, "{refused:?}");
         }

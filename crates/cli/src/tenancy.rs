@@ -14,6 +14,8 @@ use crate::members::confirm;
 use crate::moves::{self, To};
 use crate::nodes::made_secret;
 use crate::output;
+use crate::provider::{MayBeNew, collection};
+use crate::quota::ProjectLimits;
 
 const ORGS_PATH: &str = "/v1/platform/organizations";
 
@@ -194,8 +196,24 @@ pub(crate) enum OrgQuotaCmd {
 
 #[derive(Subcommand, Debug)]
 pub(crate) enum ProjectQuotaCmd {
-    /// Show what the project holds, and the limits of its organization
+    /// Show the project's own limits, what it holds, and the limits of its organization
     Get {
+        /// ORG/PROJECT
+        #[arg(value_parser = parse_project)]
+        name: ProjectName,
+    },
+    /// Set limits of one project; those not given stay. They hold beside the organization's and never lift
+    /// them. A limit below what the project holds deletes and stops nothing: nothing more of it can be made.
+    /// For who has `tenancy.projectQuotas.update` on the organization, as its `admin` has
+    Set {
+        /// ORG/PROJECT
+        #[arg(value_parser = parse_project)]
+        name: ProjectName,
+        #[command(flatten)]
+        limits: Box<ProjectLimits>,
+    },
+    /// Take all the project's own limits off: the organization's alone hold it then
+    Reset {
         /// ORG/PROJECT
         #[arg(value_parser = parse_project)]
         name: ProjectName,
@@ -321,7 +339,7 @@ pub(crate) enum ProjectCmd {
         #[arg(value_parser = parse_project)]
         name: ProjectName,
     },
-    /// What a project holds, and the limits of its organization, which all its projects share
+    /// What a project holds, its own limits, and those of its organization, which all its projects share
     #[command(subcommand)]
     Quota(ProjectQuotaCmd),
     /// Create a project in an organization
@@ -575,8 +593,17 @@ pub(crate) async fn project(c: &Client, cli: &Cli, cmd: &ProjectCmd) -> Result<(
             show_list(c, cli, &path, &output::ORG_PROJECTS).await
         }
         ProjectCmd::Get { name } => show(c, &path(name)).await,
-        ProjectCmd::Quota(ProjectQuotaCmd::Get { name }) => {
-            show(c, &format!("{}/quota", path(name))).await
+        ProjectCmd::Quota(cmd) => {
+            let quota = |name| format!("{}/quota", path(name));
+            let shown = match cmd {
+                ProjectQuotaCmd::Get { name } => return show(c, &quota(name)).await,
+                ProjectQuotaCmd::Set { name, limits } => limits.set(c, &quota(name)).await?,
+                ProjectQuotaCmd::Reset { name } => {
+                    parse(&c.request("DELETE", &quota(name), None).await?)?
+                }
+            };
+            print_json(&shown);
+            Ok(())
         }
         ProjectCmd::Create {
             name,

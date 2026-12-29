@@ -59,8 +59,16 @@ pub(super) enum Kind {
     Image,
     Network,
     Project,
-    /// The operator's limits: they count nothing.
+    /// Limits: they count nothing.
     Limits,
+}
+
+/// The limits that one record sets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Set {
+    /// Of which organization or project ([`Limits::of`]).
+    pub(super) of: Option<Uuid>,
+    pub(super) limits: QuotaLimits,
 }
 
 /// What one record counts.
@@ -81,9 +89,10 @@ pub(super) enum Counts {
     },
     Image,
     Network,
-    Project,
+    /// Its uid; `None`: it cannot be read.
+    Project(Option<Uuid>),
     /// `None`: they cannot be read. In a box: they are far larger than what the others count.
-    Limits(Option<Box<QuotaLimits>>),
+    Limits(Option<Box<Set>>),
     Unreadable(Kind),
 }
 
@@ -200,6 +209,10 @@ pub(super) fn place(key: &Key) -> Option<(Kind, Name, Option<Name>)> {
             let org = Name::new(*org).ok()?;
             Some((Kind::Limits, Scope::Organization { org }))
         }
+        ["quotas", "projects", org, project] => {
+            let (org, project) = (Name::new(*org).ok()?, Name::new(*project).ok()?);
+            Some((Kind::Limits, Scope::Project { org, project }))
+        }
         _ => None,
     }?;
     match scope {
@@ -242,10 +255,11 @@ pub(super) fn counts(kind: Kind, key: &Key, value: &[u8]) -> Counts {
         Kind::Image => read::<Image>(key, value).map(|_| Counts::Image),
         Kind::Network => read::<Network>(key, value).map(|_| Counts::Network),
         // That it is there is all that counts.
-        Kind::Project => Some(Counts::Project),
+        Kind::Project => Some(Counts::Project(record::uid(value))),
         Kind::Limits => {
-            let limits = Limits::decode(key, value).ok();
-            Some(Counts::Limits(limits.map(|l| Box::new(l.limits))))
+            let read = Limits::decode(key, value).ok();
+            let set = read.map(|Limits { of, limits, .. }| Box::new(Set { of, limits }));
+            Some(Counts::Limits(set))
         }
     };
     known.unwrap_or(Counts::Unreadable(kind))
@@ -349,7 +363,7 @@ impl Held {
             },
             Counts::Image => to(&mut sums.images, 1),
             Counts::Network => to(&mut sums.networks, 1),
-            Counts::Project => to(&mut sums.projects, 1),
+            Counts::Project(_) => to(&mut sums.projects, 1),
             Counts::Limits(_) => Some(()),
             Counts::Unreadable(kind) => {
                 to(sums.of(kind), 1)?;

@@ -35,15 +35,15 @@ NOT_FOUND`; a change sent with the old `etag` is refused if the first one was ma
 you sent a create or delete again may mean that the first one was done. A `503` without the header can be an exception: with
 the reason `LIMITS_UNREADABLE` in `error.details` nothing was made or changed, and sending it again does not help. An `admin` of
 the organization [sets its limits again](projects.md#limits-of-the-organization). So it is with `QUOTA_UNREADABLE`, but
-the platform's operator sets those.
+the platform's operator sets those, unless the message says that they are the project's.
 
 `400 CONSTRAINT_VIOLATED` means that the request goes over a [limit of the
 organization](projects.md#limits-of-the-organization). Nothing was done: ask for less, or ask an `admin` of the organization
 to change the limit. `400 CONSTRAINT_FAILED` means that a [limit with a formula](projects.md#limits-with-a-formula) could not be
 checked for this request. Nothing was done, and sending it again does not help: an `admin` of the organization corrects that limit.
 
-`403 RESOURCE_EXHAUSTED` means that the request goes over the [quota of the organization](projects.md#quota). Nothing was done:
-delete something, or ask the platform's operator for more.
+`403 RESOURCE_EXHAUSTED` means that the request goes over the [quota](projects.md#quota) of the organization or of the
+project. Nothing was done: delete something, or ask for more. The message says whom.
 
 `429 RESOURCE_EXHAUSTED` with a `Retry-After` header means that too many requests are being served at once, yours or
 everyone's. Nothing was done: send the same request again after that many seconds, and fewer at a time if it comes back.

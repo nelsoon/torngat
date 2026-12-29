@@ -204,6 +204,8 @@ Principal
 PrincipalInput
 ProjectImages
 ProjectImagesInput
+ProjectQuotaLimits
+ProjectQuotaLimitsInput
 ProjectQuotaUsage
 ProjectQuotaView
 ProjectSpec
@@ -212,6 +214,7 @@ ProjectSpecPatch
 ProjectStatusView
 ProjectView
 ProjectViewList
+PutProjectQuotaRequest
 QuotaLimit
 QuotaLimits
 QuotaName

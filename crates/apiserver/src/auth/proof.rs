@@ -625,7 +625,7 @@ impl Authorized {
                         | StoreError::TransactionTooLarge
                         | StoreError::UidNotIssued
                         | StoreError::QuotaExceeded(_)
-                        | StoreError::QuotaUnreadable
+                        | StoreError::QuotaUnreadable { .. }
                         | StoreError::QuotaBusy,
                     ) => return not_made,
                     done => {

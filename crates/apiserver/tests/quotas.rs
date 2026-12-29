@@ -248,9 +248,11 @@ async fn a_customer_reads_its_quota_and_a_project_only_what_it_holds() {
     let mut quota =
         json!({"organization": "acme", "limits": {}, "in_force": shipped(), "usage": usage});
     assert_eq!(get(&app, QUOTA).await, (200, quota.clone()));
+    // Neither project has limits of its own: the etag is the one of none.
+    let none = get(&app, DEFAULTS).await.1["etag"].clone();
     let of_project = |project: &str, networks: u64, limits: &Value| {
-        json!({"organization": "acme", "project": project, "usage": held(networks),
-            "organization_limits": limits})
+        json!({"organization": "acme", "project": project, "limits": {}, "usage": held(networks),
+            "organization_limits": limits, "etag": none})
     };
     let both = async |limits: &Value| {
         for (project, networks) in [("web", 1), ("shop", 0)] {
@@ -291,6 +293,190 @@ async fn a_customer_reads_its_quota_and_a_project_only_what_it_holds() {
         let (status, said) = get(&app, uri).await;
         assert_eq!(status, want, "{uri}: {said}");
     }
+    store.shutdown().await.unwrap();
+}
+
+const WEB_QUOTA: &str = "/v1/orgs/acme/projects/web/quota";
+
+fn web_limits() -> Key {
+    Key::new("quotas", ["projects", "acme", "web"]).unwrap()
+}
+
+/// The entries of a refusal, each as whose limit it is, its name and the limit.
+fn over(said: &Value) -> Vec<String> {
+    let details = said["error"]["details"].as_array().unwrap();
+    let text = |d: &Value, name: &str| d["metadata"][name].as_str().unwrap().to_owned();
+    (details.iter())
+        .map(|d| ["layer", "quota", "limit"].map(|name| text(d, name)))
+        .map(|one| one.join(" "))
+        .collect()
+}
+
+/// The limits of a project: replaced whole on the condition of the etag, taken also below what it holds
+/// and above its organization's, and taken off. Of two limits the lower one decides, and one refusal names
+/// both. The other project is held to its organization's alone, and what a project may not be given is
+/// refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_organization_sets_the_limits_of_its_projects() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, app) = acme(dir.path()).await;
+    testing::write_project(&store, "acme", "shop").await;
+    assert_eq!(set(&app, ACME, json!({"networks": 4})).await.0, 200);
+    for name in ["one", "two"] {
+        let made = network(&app, name).await;
+        assert!(made.0 < 300, "{made:?}");
+    }
+    let none = get(&app, WEB_QUOTA).await.1;
+    assert_eq!(none["limits"], json!({}));
+
+    // Below what it holds: taken, and said.
+    let (status, low) = set(&app, WEB_QUOTA, json!({"networks": 1, "vcpus": 8})).await;
+    assert_eq!(status, 200, "{low}");
+    assert_eq!(low["limits"], json!({"networks": 1, "vcpus": 8}));
+    assert_eq!(low["over"], json!(["networks"]));
+    assert_eq!(low["usage"]["networks"], 2);
+    assert_eq!(get(&app, WEB_QUOTA).await, (200, low.clone()));
+    let (status, said) = network(&app, "three").await;
+    assert_eq!(
+        (status, over(&said)),
+        (403, vec!["project networks 1".into()])
+    );
+    // The other project's answer says nothing of it, and it is not held by it.
+    let shop = "/v1/orgs/acme/projects/shop";
+    let other = get(&app, &format!("{shop}/quota")).await.1;
+    assert_eq!(
+        (&other["limits"], other.get("over")),
+        (&json!({}), None),
+        "{other}"
+    );
+    let private = json!({"spec": {"private": {"cidr": "10.0.0.0/24"}}});
+    let in_shop = format!("{shop}/networks?network_id=n");
+    let made = call(&app, "POST", &in_shop, Some(private)).await;
+    assert!(made.0 < 300, "{made:?}");
+
+    // Above its organization's: taken, and lifts nothing. With both full, both are named.
+    assert_eq!(set(&app, WEB_QUOTA, json!({"networks": 9})).await.0, 200);
+    let made = network(&app, "three").await;
+    assert!(made.0 < 300, "{made:?}");
+    let (status, said) = network(&app, "four").await;
+    let of_org = "organization networks 4".to_owned();
+    assert_eq!((status, over(&said)), (403, vec![of_org.clone()]));
+    assert_eq!(set(&app, WEB_QUOTA, json!({"networks": 3})).await.0, 200);
+    let (status, said) = network(&app, "four").await;
+    let both = vec!["project networks 3".to_owned(), of_org];
+    assert_eq!((status, over(&said)), (403, both), "{said}");
+
+    // An etag of before the change, and the one of none.
+    let now = get(&app, WEB_QUOTA).await;
+    for etag in [&low["etag"], &none["etag"]] {
+        let body = json!({"limits": {}, "etag": etag});
+        let (status, said) = call(&app, "PUT", WEB_QUOTA, Some(body)).await;
+        assert_eq!(status, 409, "{said}");
+    }
+    let etag = &now.1["etag"];
+    for (uri, body, want) in [
+        (WEB_QUOTA, json!({"limits": {}}), 400),
+        (
+            WEB_QUOTA,
+            json!({"limits": {"projects": 1}, "etag": etag}),
+            400,
+        ),
+        (
+            WEB_QUOTA,
+            json!({"limits": {"vcpus": "unlimited"}, "etag": etag}),
+            400,
+        ),
+        (WEB_QUOTA, json!({"limits": {}, "etag": "mine"}), 400),
+        (
+            "/v1/orgs/acme/projects/nothing/quota",
+            json!({"limits": {}, "etag": etag}),
+            404,
+        ),
+    ] {
+        let (status, said) = call(&app, "PUT", uri, Some(body.clone())).await;
+        assert_eq!(status, want, "{uri} {body}: {said}");
+    }
+    assert_eq!(get(&app, WEB_QUOTA).await, now);
+
+    let (status, reset) = call(&app, "DELETE", WEB_QUOTA, None).await;
+    assert_eq!((status, &reset["limits"]), (200, &json!({})), "{reset}");
+    assert_eq!(reset["etag"], none["etag"]);
+    assert_eq!(get(&app, WEB_QUOTA).await, (200, reset.clone()));
+    assert_eq!(store.get(&web_limits()).await.unwrap(), None);
+    assert_eq!(call(&app, "DELETE", WEB_QUOTA, None).await, (200, reset));
+    store.shutdown().await.unwrap();
+}
+
+/// Limits of a project that cannot be read are shown as that and refuse in that project alone. Whoever may
+/// set them repairs them, by setting them or by taking them off.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn limits_of_a_project_that_cannot_be_read_hold_only_that_project() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, app) = acme(dir.path()).await;
+    testing::write_project(&store, "acme", "shop").await;
+    for (i, repair) in ["PUT", "DELETE"].into_iter().enumerate() {
+        let damage = store.put(web_limits(), b"{".to_vec(), Precondition::None);
+        damage.await.unwrap();
+        let (status, shown) = get(&app, WEB_QUOTA).await;
+        assert_eq!(
+            (status, &shown["unreadable"], &shown["limits"]),
+            (200, &json!(true), &json!({})),
+            "{shown}"
+        );
+        assert_eq!(shown["organization_limits"], shipped());
+        let (status, said) = network(&app, "one").await;
+        let error = &said["error"];
+        assert_eq!(status, 503, "{said}");
+        assert_eq!(error["details"][0]["reason"], "QUOTA_UNREADABLE", "{said}");
+        let text = error["message"].as_str().unwrap();
+        assert!(
+            text.contains("an administrator of the organization"),
+            "{text}"
+        );
+        let shop = format!("/v1/orgs/acme/projects/shop/networks?network_id=n{i}");
+        let body = json!({"spec": {"private": {"cidr": "10.0.0.0/24"}}});
+        let beside = call(&app, "POST", &shop, Some(body)).await;
+        assert!(beside.0 < 300, "{beside:?}");
+        let repaired = match repair {
+            "PUT" => set(&app, WEB_QUOTA, json!({"networks": 5})).await,
+            _ => call(&app, "DELETE", WEB_QUOTA, None).await,
+        };
+        assert_eq!(repaired.0, 200, "{repaired:?}");
+        assert!(repaired.1.get("unreadable").is_none(), "{repaired:?}");
+        let made = network(&app, &format!("n{i}")).await;
+        assert!(made.0 < 300, "{made:?}");
+    }
+    store.shutdown().await.unwrap();
+}
+
+/// With a deleted project go its limits. Those that were left all the same hold no project that has the
+/// name later, and are not shown as its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deleted_project_leaves_no_limits() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, app) = acme(dir.path()).await;
+    assert_eq!(set(&app, WEB_QUOTA, json!({"networks": 0})).await.0, 200);
+    let left = store.get(&web_limits()).await.unwrap().unwrap().value;
+    let web = get(&app, WEB).await.1["metadata"]["uid"].clone();
+    let web = format!("{WEB}?uid={}", web.as_str().unwrap());
+    let (status, said) = call(&app, "DELETE", &web, None).await;
+    assert!(status < 300, "{said}");
+    assert_eq!(store.get(&web_limits()).await.unwrap(), None);
+    assert_eq!(get(&app, WEB_QUOTA).await.0, 404);
+
+    let put = store.put(web_limits(), left, Precondition::Absent);
+    put.await.unwrap();
+    let again = "/v1/orgs/acme/projects?project_id=web";
+    let made = call(&app, "POST", again, Some(json!({"spec": {}}))).await;
+    assert!(made.0 < 300, "{made:?}");
+    let quota = get(&app, WEB_QUOTA).await.1;
+    assert_eq!(quota["limits"], json!({}), "{quota}");
+    let made = network(&app, "one").await;
+    assert!(made.0 < 300, "{made:?}");
+    // They are replaced like any others.
+    let (status, own) = set(&app, WEB_QUOTA, json!({"networks": 1})).await;
+    assert_eq!(status, 200, "{own}");
+    assert_eq!(network(&app, "two").await.0, 403);
     store.shutdown().await.unwrap();
 }
 
@@ -349,9 +535,12 @@ async fn the_platform_s_organization_has_no_limits() {
     let unlimited = |v: &Value| v.as_object().unwrap().values().all(|l| l == "unlimited");
     assert!(unlimited(&before.1["in_force"]), "{before:?}");
     assert!(before.1.get("over").is_none(), "{before:?}");
+    let tools = "/v1/orgs/system/projects/tools/quota";
     let refused = [
         set(&app, &uri, json!({"projects": 1})).await,
         call(&app, "DELETE", &uri, None).await,
+        set(&app, tools, json!({"networks": 1})).await,
+        call(&app, "DELETE", tools, None).await,
     ];
     for (status, said) in refused {
         assert_eq!(status, 400, "{said}");

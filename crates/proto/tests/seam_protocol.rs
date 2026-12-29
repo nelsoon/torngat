@@ -659,9 +659,22 @@ fn seam_quota_answers_encode_as_known_answers() {
     want.extend([0x2a, 1, b'o']);
     let exceeded = v1::QuotaExceeded { over: vec![over] };
     assert_eq!(bytes(Kind::QuotaExceeded(exceeded)), want);
-    let (unreadable, busy) = (v1::Unit {}, v1::Unit {});
+    let (unreadable, busy) = (v1::QuotaUnreadable::default(), v1::Unit {});
     assert_eq!(bytes(Kind::QuotaUnreadable(unreadable)), [0x82, 1, 0]);
     assert_eq!(bytes(Kind::QuotaBusy(busy)), [0x8a, 1, 0]);
+}
+
+/// Protocol 23 (#145): whose limits cannot be read. Added beside the vectors above, which are never edited.
+#[test]
+fn seam_unreadable_quota_encodes_as_a_known_answer() {
+    use v1::store_failure::Kind;
+    let kind = Kind::QuotaUnreadable(v1::QuotaUnreadable {
+        layer: "l".into(),
+        of: "o".into(),
+    });
+    let want = [0x82, 1, 6, 0x0a, 1, b'l', 0x12, 1, b'o']; // quota_unreadable { layer, of }
+    let bytes = v1::StoreFailure { kind: Some(kind) }.encode_to_vec();
+    assert_eq!(bytes, want);
 }
 
 /// Protocol 19 (#558): the encoding of the two operations on the client secret of an organization's
