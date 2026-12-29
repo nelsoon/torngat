@@ -459,6 +459,39 @@ async fn a_name_that_is_taken_is_said_before_the_limit() {
     store.shutdown().await.unwrap();
 }
 
+/// A project in a folder counts as any other, and a folder does not: the limit of projects refuses one more
+/// in a folder too, until one of them is gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_project_in_a_folder_counts_in_the_quota() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, app) = acme(dir.path()).await;
+    let make = async |uri: &str| call(&app, "POST", uri, Some(json!({"spec": {}}))).await;
+    let folder = make("/v1/orgs/acme/folders?folder_id=eng").await;
+    assert_eq!(folder.0, 200, "{folder:?}");
+    assert_eq!(set(&app, ACME, json!({"projects": 2})).await.0, 200);
+    let held = async || get(&app, ACME).await.1["usage"]["projects"].clone();
+    assert_eq!(held().await, 1);
+
+    let new = |name: &str| format!("/v1/orgs/acme/projects?project_id={name}&parent=eng");
+    let (status, made) = make(&new("api")).await;
+    assert_eq!(status, 200, "{made}");
+    assert_eq!(made["spec"]["parent"], "eng");
+    assert_eq!(held().await, 2);
+    let (status, said) = make(&new("shop")).await;
+    assert_eq!(status, 403, "{said}");
+    assert_eq!(said["error"]["details"][0]["reason"], "QUOTA_EXCEEDED");
+    assert_eq!(get(&app, "/v1/orgs/acme/projects/shop").await.0, 404);
+
+    let uid = made["metadata"]["uid"].as_str().unwrap();
+    let one = format!("/v1/orgs/acme/projects/api?uid={uid}");
+    let gone = call(&app, "DELETE", &one, None).await;
+    assert_eq!(gone.0, 200, "{gone:?}");
+    assert_eq!(held().await, 1);
+    let (status, made) = make(&new("shop")).await;
+    assert_eq!(status, 200, "{made}");
+    store.shutdown().await.unwrap();
+}
+
 /// Limits that cannot be read are shown as that, refuse what is checked against them, and are repaired by
 /// being set, or by the defaults.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

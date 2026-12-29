@@ -978,8 +978,8 @@ Only the API writes a type's record; the controller's passes read it, whether it
   A decision about a guest reads six keys more, in the same view (`load/visitor.rs`): their organization's state and freeze,
   the session at home, their provider, and what each organization says of the other. Any of them that is not as it was ends the
   visit. The first two of a write's conditions for it are the state and the session at home, as whoever changes the others
-  puts the state again. It is 14 of the 16 keys that one read can have, and with two left free the largest create has 16 of
-  16 conditions. When what one says of the other changes, the visits from before go (`visit::clear`, after the write).
+  puts the state again. With the tree of the folders it is 15 of the 16 keys that one read can have, and with two
+  left free the largest create has 16 of 16 conditions. When what one says of the other changes, the visits from before go (`visit::clear`, after the write).
 
   A **service** of another organization comes as a service account of this one: `Account::acting_for` says which service acts as
   it. Its roles are the account's; it is somebody only while the other organization is in `Facts::outside`, whose freeze holds

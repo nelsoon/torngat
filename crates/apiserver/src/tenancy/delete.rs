@@ -83,12 +83,14 @@ const LEFT: [(&str, &str); 4] = [
 const OPERATIONS: &str = "operations";
 const LIFTED: &str = "ended";
 
-/// What `iam` holds of `of`, each with what is there before the object's path. Of a project the
-/// role bindings on it and its tags; of an organization everything: its identity providers, the role
-/// bindings on it and in it, the names of its deleted providers, and its emergency account with the
-/// code; and, of a keyspace of their own, the limits of its quota. It keeps no object from being
-/// deleted, and goes after it, before the rows of [`LEFT`]. Written out for the scan of what the
-/// serving program touches (`crates/torngatd/tests/store_sides.rs`).
+/// What `iam` holds of `of`, and the entries of folders' lists that are of no project any more
+/// ([`in_folder`]), each with what is there before the object's path. Of a project the role bindings on it
+/// and its tags; of a folder the role bindings on it; of an organization
+/// everything: its identity providers, the role bindings on it and in it, the names of its deleted
+/// providers, and its emergency account with the code; and, of a keyspace of their own, the limits of its
+/// quota. It keeps no object from being deleted, and goes
+/// after it, before the rows of [`LEFT`]. Written out for the scan of what the serving program touches
+/// (`crates/torngatd/tests/store_sides.rs`).
 fn access_of(of: &Node) -> Result<Vec<(Prefix, &'static str)>, ApiError> {
     let org = match of {
         Node::Organization { org } => org,
@@ -111,7 +113,9 @@ fn access_of(of: &Node) -> Result<Vec<(Prefix, &'static str)>, ApiError> {
     let all = [kept, gone, code, limits]
         .into_iter()
         .collect::<Result<_, _>>();
-    all.map_err(|e| ApiError::Internal(e.to_string()))
+    let mut all: Vec<_> = all.map_err(|e| ApiError::Internal(e.to_string()))?;
+    all.push(entries);
+    Ok(all)
 }
 
 /// The freezes on `org` and on its projects that were lifted. They go with the organization, as the

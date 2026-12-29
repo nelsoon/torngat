@@ -1305,7 +1305,7 @@ fn an_emergency_account_has_what_admin_has_at_home() {
     for asked in PLACES {
         of.ask_one(asked, &near(asked), &mut compared);
     }
-    compared.end(2_491_560, 150_015);
+    compared.end(2_676_120, 176_730);
 }
 
 /// Q748: with every one of these rules, also one that cannot be read, which refuses everybody else.

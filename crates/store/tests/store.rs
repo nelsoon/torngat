@@ -2447,8 +2447,10 @@ fn wait_applied_is_called_only_where_allowed() {
 /// A change that adds a caller adds its file here by name.
 #[test]
 fn transact_is_called_only_where_allowed() {
-    const ALLOWED: [&str; 50] = [
+    const ALLOWED: [&str; 52] = [
         "crates/store/src/lib.rs",
+        // A session that its browser binds to a key (#558), on the condition that it is as read.
+        "crates/apiserver/src/auth/browser.rs",
         // The limits of a quota (#145), on the condition that they, and the organization, are as read.
         "crates/apiserver/src/platform/quotas.rs",
         // Which writes are checked against a quota (#145).

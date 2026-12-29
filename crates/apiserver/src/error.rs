@@ -198,6 +198,13 @@ pub enum ApiError {
          administrator deletes them all and makes them again"
     )]
     CustomLimitsUnreadable(torngat_api::Name),
+    /// The record of this project cannot be read, so it may be in the folder that was to be deleted:
+    /// `503` without `Retry-After`, as it stays so until the record is repaired.
+    #[error(
+        "the record of {0} cannot be read, and it may be in this folder: the folder is not deleted. \
+         Tell the operator of the platform"
+    )]
+    ProjectUnreadable(String),
     /// The request would pass limits of a quota (#145): all of them. Nothing was done, and to come again
     /// does not help. `403`, as Google's and OpenStack's compute answer it: clients send a `429` again.
     #[error("{}", over_quotas(.0))]
@@ -1376,7 +1383,7 @@ mod tests {
                 "NotCleared",
             ]
         );
-        assert_eq!(ApiError::kinds().len(), 66);
+        assert_eq!(ApiError::kinds().len(), 70);
     }
 
     /// What an open console waits for: a store that does not answer, in each form that a check of a

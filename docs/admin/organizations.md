@@ -328,7 +328,6 @@ account](#its-emergency-account)'s session is always 1 hour.
 An organization can have [limits](../user/projects.md#limits-of-the-organization) on what is made in it. They are the
 customer's: an `admin` of the organization sets them. You cannot, with an administrator's key.
 
-- **They hold for the administrator's key too.** To make something larger for a customer, change the limit first.
 - They are no quota: each is about one instance, volume, image or network, and none counts what there is in all: that is a
   [quota](#quotas).
 - What the platform makes by itself is not held back: a boot disk of an instance that was accepted, the volumes of an image.
@@ -378,7 +377,6 @@ torngat quota defaults set --instances 50
   start again. `torngat quota list` says how many organizations hold more than they may, and `over` in the API which numbers.
 - What passes a limit is refused with `403`, reason `QUOTA_EXCEEDED`. The answer names each limit, so the customer can tell you
   which one to raise.
-- What is asked with the administrator's key in a customer's project is held to its quota too.
 - The organization `system` has no limit, and what the platform makes by itself is never refused: an instance that moves or
   restarts, the volumes of an image. So an image can take the storage over its limit.
 - `503`, reason `QUOTA_UNREADABLE`: limits that are stored cannot be read, and nothing that adds is made until you set them
