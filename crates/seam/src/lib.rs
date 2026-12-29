@@ -83,6 +83,7 @@ use std::time::Duration;
 use openraft::async_runtime::WatchReceiver as _;
 use time::OffsetDateTime;
 use torngat_api::compute::{Instance, InstancePhase};
+use torngat_api::iam::Node;
 use torngat_api::node::MemberKind;
 use torngat_api::operation::OperationError;
 use torngat_api::{Name, Scope};
@@ -144,10 +145,11 @@ pub fn failure(i: &Instance) -> Option<OperationError> {
     })
 }
 
-/// Where the state key ([`torngat_api::tenancy::StateKey`]) of the organization or project `of` is
-/// stored: which object has the name now. The API writes it; the API and the controller both take
-/// the key from here. The platform has none: nothing is at the key this gives for it.
-pub fn tenancy_state_key(of: &Scope) -> Result<Key, KeyError> {
+/// Where the state key ([`torngat_api::tenancy::StateKey`]) of the organization, folder or project
+/// `of` is stored: which object has the name now. The API writes it; the API and the controller both
+/// take the key from here. The platform has none: nothing is at the key this gives for it.
+pub fn tenancy_state_key(of: impl Into<Node>) -> Result<Key, KeyError> {
+    let of = &of.into();
     let segs = match of {
         Node::Organization { org } => vec!["organizations", org.as_str()],
         of => of.segments(),

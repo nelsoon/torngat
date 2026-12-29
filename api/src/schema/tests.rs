@@ -701,7 +701,7 @@ const OPEN: [(&str, &[&str]); 15] = [
         ],
     ),
     ("OperationVerb", &["create", "delete", "start", "stop"]),
-    ("Origin", &["direct", "setup", "setup_code", "recovery"]),
+    ("Origin", &["direct", "setup_code", "recovery", "approval"]),
     ("PlacementFrom", &["node", "role", "health"]),
     ("ReachabilityState", &["online", "offline"]),
     ("SchedulerRunState", &["placing", "paused"]),
