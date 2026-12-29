@@ -2585,7 +2585,7 @@
         "description": "Computed when a rule is read, never stored.",
         "properties": {
           "local_users": {
-            "description": "The organization's own local users among the rule's principals and exceptions who are disabled or gone. One of another organization is never said to be either.",
+            "description": "The organization's own local users among the rule's principals and exceptions who are disabled or gone. One of another organization is never said to be either. Absent: there is none, or it could not be told.",
             "items": {
               "$ref": "#/components/schemas/NamedUser"
             },

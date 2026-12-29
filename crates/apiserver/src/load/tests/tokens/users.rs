@@ -411,6 +411,19 @@ async fn a_code_that_waits_goes_with_a_disable() {
     s.e.put_raw(&code_at, newer.encode().unwrap()).await;
     assert_eq!(off_and_on().await["state"], "reset");
     assert!(!is_there(&code_at).await && is_there(&account_at).await);
+
+    // One that a reset made while the user was disabled goes when they are disabled again.
+    s.does(&ada, "POST", &disable, json!({})).await;
+    let reset = format!("{ANN}:resetPasskeys");
+    s.does(&ada, "POST", &reset, json!({})).await;
+    assert!(is_there(&code_at).await);
+    assert_eq!(off_and_on().await["state"], "reset");
+    assert!(!is_there(&code_at).await);
+    // Then there is nothing to change.
+    s.does(&ada, "POST", &disable, json!({})).await;
+    let was = s.everything().await;
+    s.does(&ada, "POST", &disable, json!({})).await;
+    assert_eq!(s.everything().await, was);
     s.end().await;
 }
 
@@ -577,16 +590,18 @@ async fn a_renamed_user_is_the_same_one() {
     let rename = format!("{ANN}:rename");
     let was = s.everything().await;
     let stale = json!({"name": "eve", "etag": s.does(&ada, "GET", "/v1/orgs/acme/users/bob", json!(null)).await["metadata"]["etag"]});
-    for (body, status) in [
-        (json!({"name": "bob"}), 409),
-        (json!({"name": "Eve"}), 400),
-        (json!({}), 400),
-        (stale, 409),
+    for (body, status, word) in [
+        (json!({"name": "bob"}), 409, "ALREADY_EXISTS"),
+        (json!({"name": "Eve"}), 400, "INVALID_ARGUMENT"),
+        (json!({}), 400, "INVALID_ARGUMENT"),
+        (stale, 409, "ABORTED"),
         // It is hers already.
-        (json!({"name": "ann"}), 200),
+        (json!({"name": "ann"}), 200, ""),
     ] {
         let (found, v) = s.by(&ada, "POST", &rename, body.clone()).await;
         assert_eq!(found, status, "{body}: {v}");
+        let says = v["error"]["status"].as_str().unwrap_or_default();
+        assert_eq!(says, word, "{body}");
         assert_eq!(s.everything().await, was, "{body}");
     }
     let mut to = named_as(user);
@@ -862,6 +877,76 @@ async fn a_deny_rule_says_who_is_gone_or_disabled() {
     s.end().await;
 }
 
+/// Reads as the store does, but for local users' records alone, which it reads so many times and no more.
+struct UsersUnread(Store, AtomicUsize);
+
+impl ReadIndexed for UsersUnread {
+    fn apply_read_index(&self, _: Instant) -> Answer<'_, u64> {
+        Box::pin(async { Err("not asked here".into()) })
+    }
+
+    fn read_set(&self, set: ReadSet, _: Instant) -> Answer<'_, SetRead> {
+        Box::pin(async move {
+            let of_user = |k: &Key| k.as_str().contains("/local/users/");
+            let is_it = !set.keys().is_empty() && set.keys().iter().all(of_user);
+            let left = |n: usize| n.checked_sub(1);
+            if is_it
+                && (self
+                    .1
+                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, left))
+                .is_err()
+            {
+                return Err("no answer".into());
+            }
+            Ok(self.0.read_set(&set).await?)
+        })
+    }
+}
+
+/// When the users that a deny rule names cannot be read, who made the rule is told that it is there, and the
+/// rules are listed: what is not known of the users is left out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deny_rule_is_shown_when_its_users_are_not_read() {
+    let mut s = SignedIn::new().await;
+    let off = s.local_user("off").await;
+    let disabled = off.disabled().unwrap().encode().unwrap();
+    s.e.put_raw(&key_of("users", off.uid()), disabled).await;
+    // Once for the check of who is named, and not for the answer.
+    let source = Arc::new(UsersUnread(s.e.store.clone(), AtomicUsize::new(1)));
+    s.e.st.seam = s.e.st.seam.clone().with_read_index(source);
+    let about = rule("acme", &[local(None, off.uid())], &[]);
+    let new = format!("{RULES}?deny_rule_id=r");
+    let made = s.e.done("POST", &new, about).await;
+    assert_eq!(made["status"], json!({"state": "active"}));
+    let one = s.e.done("GET", &format!("{RULES}/r"), json!(null)).await;
+    assert_eq!(one, made);
+    let list = s.e.done("GET", RULES, json!(null)).await;
+    assert_eq!(list["items"], json!([made]));
+    s.end().await;
+}
+
+/// Who may delete a user and not list the deny rules is told that one names the user, and not which.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_delete_names_a_deny_rule_to_who_may_list_them() {
+    let (s, ada) = with_ada().await;
+    let made = s.does(&ada, "POST", NEW_ANN, json!({})).await;
+    s.does(&ada, "POST", &format!("{ANN}:disable"), json!({}))
+        .await;
+    let about = rule("acme", &[local(None, uid_of(&made["user"]))], &[]);
+    let new = format!("{RULES}?deny_rule_id=secret-name");
+    s.e.done("POST", &new, about).await;
+    s.e.role("remover", 1, &["iam.users.delete"]).await;
+    s.e.give_own(ACME, "remover", "eve").await;
+    let eve = s.signed("eve").await;
+    for (who, is_told) in [(&ada, true), (&eve, false)] {
+        let (status, v) = s.by(who, "DELETE", ANN, json!(null)).await;
+        let says = message(&v);
+        assert!(status == 400 && says.contains("deny rules name"), "{v}");
+        assert_eq!(says.contains("secret-name"), is_told, "{v}");
+    }
+    s.end().await;
+}
+
 /// A write that a user was let in for is refused once an administrator disabled them or ended their sessions.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_write_decided_before_a_disable_is_refused() {
@@ -1035,15 +1120,16 @@ async fn a_disable_that_locks_out_is_acknowledged() {
     s.end().await;
 }
 
-/// An organization that wants no local users has a deny rule on `iam.users.create` and `iam.users.update`: then
-/// nobody makes one or lets one in again, its administrators neither, who can still disable one. It holds
-/// while the rule is there.
+/// An organization that wants no local users has a deny rule on `iam.users.create`, `iam.users.update` and
+/// `iam.users.resetPasskeys`: then nobody makes one or lets one in again, its administrators neither,
+/// who can still disable one. It holds while the rule is there.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_deny_rule_turns_local_users_off() {
     let (s, ada) = with_ada().await;
     s.does(&ada, "POST", NEW_ANN, json!({})).await;
     let rule = json!({"node": node(&org()), "spec": {
-        "principals": [{"kind": "all"}], "permissions": ["iam.users.create", "iam.users.update"],
+        "principals": [{"kind": "all"}],
+        "permissions": ["iam.users.create", "iam.users.update", "iam.users.resetPasskeys"],
     }});
     let new = format!("{RULES}?deny_rule_id=no-users");
     s.does(&ada, "POST", &new, rule).await;
@@ -1054,6 +1140,11 @@ async fn a_deny_rule_turns_local_users_off() {
     for (uri, body, permission) in [
         (&new, json!({}), "iam.users.create"),
         (&enable, named.clone(), "iam.users.update"),
+        (
+            &format!("{ANN}:resetPasskeys"),
+            json!({}),
+            "iam.users.resetPasskeys",
+        ),
     ] {
         let (status, v) = s.by(&ada, "POST", uri, body).await;
         assert_eq!(status, 403, "{v}");

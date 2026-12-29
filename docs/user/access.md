@@ -575,6 +575,7 @@ POST /v1/orgs/acme/users?user_id=marie
   the organization. If it is yourself, or the only one left who is `admin` of the organization, it is refused (`WOULD_LOCK_OUT`)
   unless you send `{"acknowledge_lock_out": true}`.
 - `:disable` also ends a code that was not used yet. After `:enable` such a user needs a new one.
+  Sent again for a user who is disabled already, it ends a code that a reset made since then.
 - `:enable` lets her in again, **with all the passkeys that she had**, a stolen one too: remove that
   one, or reset, before you enable. Send the `metadata.etag` that you read. No session
   comes back: she signs in again.
@@ -582,6 +583,9 @@ POST /v1/orgs/acme/users?user_id=marie
 - `POST .../users/marie:resetPasskeys` is for who lost every passkey. The answer has a new code, once, as when she was created, and
   `code_ttl_seconds` is the same. **None of her passkeys signs in from then on**, also if the code is never used, and her sessions end. The passkey
   that she makes with it replaces them all. For yourself, or the last `admin`, it asks for `acknowledge_lock_out` as `:disable` does.
+- **Whoever has the code is Marie**, with all her roles, and every `admin` can make one for every other user, an `admin` too. Nobody in your
+  organization is told: until the code is used she shows as `reset`, and afterwards only the `create_time` of her passkey says that it is
+  new. She finds that her own passkey no longer works.
 - `:removePasskey` with `{"name": "phone"}` takes one passkey away, for a phone that was stolen, and ends her sessions. It works while your
   organization is frozen. The last one is never taken away: use `:resetPasskeys` or `:disable`.
 - `PATCH .../users/marie` changes the display name. `:rename` with `{"name": "marie-t"}` gives her another name to sign in with. She is the same
@@ -594,10 +598,11 @@ POST /v1/orgs/acme/users?user_id=marie
   (what is stored is damaged: she cannot sign in, and all that can be done is to delete her and create her again).
 - An `admin` and an `auditor` see them all. An organization can have 256, disabled ones included. Service
   accounts are not among them.
-- **To have no local users**, make a deny rule for everyone on the two permissions that create one and let one in again:
+- **To have no local users**, make a deny rule for everyone on the three permissions that create one, let one in again and make a new code:
 
   ```sh
-  torngat deny-rule create acme/no-local-users --whole-org --for all --permission iam.users.create --permission iam.users.update
+  torngat deny-rule create acme/no-local-users --whole-org --for all --permission iam.users.create --permission iam.users.update \
+    --permission iam.users.resetPasskeys
   ```
 
   Those who are there stay until you disable them. Any `admin` can delete the rule, and the emergency account passes it.

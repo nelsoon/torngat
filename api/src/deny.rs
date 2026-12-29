@@ -319,7 +319,8 @@ pub struct DenyRuleStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state: Option<DenyRuleState>,
     /// The organization's own local users among the rule's principals and exceptions who are disabled or
-    /// gone. One of another organization is never said to be either.
+    /// gone. One of another organization is never said to be either. Absent: there is none, or it could not
+    /// be told.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub local_users: Vec<NamedUser>,
 }

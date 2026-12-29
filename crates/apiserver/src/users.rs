@@ -613,6 +613,14 @@ async fn act_in(
         let (state, at) = still_there(st, by.node()?).await?;
         let organization = resolved(of, Some(state))?;
         let mut read = read_one(st, &a, organization).await?;
+        if let Act::Rename(RenameUserRequest { name, .. }) = act {
+            let is_taken =
+                *name != a.name && st.seam.get(&name_key(&a.org, name)?).await?.is_some();
+            if is_taken {
+                let (org, name) = (a.org.clone(), name.clone());
+                return Err(ApiError::AlreadyExists(UserName { org, name }.path()));
+            }
+        }
         let user = read
             .user
             .clone()
@@ -673,9 +681,11 @@ fn decide(
     let (mut conditions, mut writes, mut code) = (Vec::new(), Vec::new(), None);
     let (after, said) = match act {
         Act::Disable { .. } => {
-            let after = user.disabled();
-            // The code that the account answered stays: it is what the account is open by.
-            if after.is_some() && !read.is_open() {
+            let mut after = user.disabled();
+            // The code that the account answered stays: it is what the account is open by. Another goes, also
+            // one that a reset made since they were disabled.
+            if read.code.is_some() && !read.is_open() {
+                after = after.or_else(|| Some(user.clone()));
                 let key = code_key(&a.org, uid)?;
                 writes.push(Operation::Delete { key });
                 read.code = None;
@@ -812,7 +822,7 @@ async fn delete_in(
         };
         let (what, home) = (a.path(), (&a.org, organization));
         role_bindings::none_names_user(st, by, home, &gone, &what).await?;
-        deny_rules::none_names_user(st, home, &gone, &what).await?;
+        deny_rules::none_names_user(st, by, home, &gone, &what).await?;
         let mut keys = vec![name_key(&a.org, &a.name)?];
         for uid in &gone {
             keys.extend([
