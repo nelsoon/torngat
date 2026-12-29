@@ -298,6 +298,9 @@ fn predefined_roles() -> [Role; 7] {
         P::PlatformIdentityProvidersGet,
         P::PlatformFreezesList,
         P::PlatformFreezesGet,
+        // Sums, by organization: no project and no object is named.
+        P::PlatformQuotasList,
+        P::PlatformQuotasGet,
         P::PlatformOperationsGet,
         P::PlatformNodesList,
         P::PlatformNodesGet,

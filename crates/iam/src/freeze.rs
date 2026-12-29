@@ -117,6 +117,8 @@ impl Permission {
             | Self::PlatformFreezesGet
             | Self::PlatformFreezesUpdate
             | Self::PlatformFreezesLift
+            | Self::PlatformQuotasList
+            | Self::PlatformQuotasGet
             | Self::PlatformOperationsGet
             | Self::PlatformNodesList
             | Self::PlatformNodesGet

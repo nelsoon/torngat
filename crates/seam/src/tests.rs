@@ -23,7 +23,7 @@ mod api_callers;
 mod customers_write;
 pub(crate) mod members;
 mod organization_state;
-mod project_end;
+pub(crate) mod project_end;
 mod scheduler_state;
 mod scheduling;
 

@@ -59,6 +59,7 @@ mod fence;
 pub mod heard;
 pub mod holds;
 mod issued;
+mod ledger;
 mod local;
 mod on_node;
 pub mod operations;
@@ -103,6 +104,7 @@ use crate::customers_write::Written;
 
 pub use fence::{Fence, REMEMBERED_RUNS, Run};
 pub use issued::NewUid;
+pub use ledger::{QuotaAsk, QuotaUse};
 pub use on_node::{compute_removal, on_node};
 pub use operations::{
     AdminKey, AdminKeys, AskLeader, BACKUP_BUSY, BackupFuture, BackupOperations, BootQuote,
@@ -693,6 +695,8 @@ struct Here {
     questions: Option<Arc<dyn SchedulingQuestions>>,
     /// The uids given to the customers' caller, shared by this handle's clones.
     issued: Arc<issued::Issued>,
+    /// What the quotas count, shared likewise.
+    ledger: Arc<ledger::Ledger>,
     /// What the scheduling program says of its scheduler ([`SchedulerSays`]).
     scheduler: Option<SchedulerSays>,
     /// Tests: the next `Members.MakeController` held ([`Seam::with_held_make_controller`]).
@@ -792,6 +796,7 @@ impl Seam {
                 source: None,
                 questions: None,
                 issued: Arc::default(),
+                ledger: Arc::default(),
                 scheduler: None,
                 #[cfg(feature = "test-util")]
                 held: Arc::default(),
@@ -1651,6 +1656,29 @@ impl Seam {
                 Ok(says.shown().filter(|_| h.store.believes_leader()))
             }
             Form::There(c) => c.scheduler_state().await,
+        }
+    }
+
+    /// `Quota.Use` (#145): what `scope`, an organization or a project, holds, as a quota counts it, as of
+    /// now, on the leader alone. [`StoreError::Unavailable`] while the organization's records are being
+    /// read and that takes longer than `ask` waits; asked again, it is answered once they were.
+    pub async fn quota_use(&self, scope: &Scope, ask: QuotaAsk) -> Result<QuotaUse, OpError> {
+        self.may_operate("QuotaUse")?;
+        match &self.form {
+            Form::Here(h) => {
+                let of = match scope.clone() {
+                    Scope::Platform => {
+                        return Err(OpError::Invalid("the platform has no quota".into()));
+                    }
+                    Scope::Organization { org } => ledger::Of { org, project: None },
+                    Scope::Project { org, project } => ledger::Of {
+                        org,
+                        project: Some(project),
+                    },
+                };
+                Ok(h.ledger.used(&h.store, of, ask).await?)
+            }
+            Form::There(c) => c.quota_use(scope, ask).await,
         }
     }
 

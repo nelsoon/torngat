@@ -320,6 +320,13 @@ It finds tests by reading the sources line by line (rustfmt layout), not by comp
 `scripts/test-notes-map-test.sh` tests the script. The labels of the release workflow entry are
 checked by `scripts/test-release-workflow.sh`.
 
+## How long a large organization takes to count
+
+`crates/seam/examples/quota_build.rs` writes an organization of 100,000 objects into a store of one replica and times its
+first count for the quotas, the questions after it and a count made again. It needs a release build, about 1 GB free in
+`TMPDIR`, on a disk, and some minutes, so CI builds it and does not run it:
+`TMPDIR=/var/tmp cargo run --release -p torngat-seam --features test-util --example quota_build -- 100000`.
+
 ## Load tool (fake nodes)
 
 `crates/loadtest` (`torngat-loadtest`, test tooling: in no image and no release) plays many nodes

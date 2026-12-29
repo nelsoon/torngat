@@ -241,6 +241,12 @@ service Operations {
   // at the revision named. `failed { refused }` for one that is disabled, or whose `ca` or
   // `web_client_id` is not what the secret was set for.
   rpc ProviderOpenSecret(ProviderOpenSecretRequest) returns (ProviderOpenSecretAnswer);
+  // `Quota.Use` (protocol 20, #145): what an organization or a project holds, as a quota counts it,
+  // summed in the controller program's memory from the stored records, as of a confirmation of the
+  // lead made for the call. `failed { not_leader }` on a replica that does not lead;
+  // `failed { unavailable }` when the records take longer to read than the call waits, by its `ask`:
+  // that goes on for the next call. Reads only, and writes no record.
+  rpc QuotaUse(QuotaUseRequest) returns (QuotaUseAnswer);
 }
 
 // `Node.ProveBoot` (protocol 6, #144 S2-6b), the boot proof's relay: the serving caller only, a
@@ -1257,6 +1263,42 @@ message SchedulerStateRequest {}
 message SchedulerStateAnswer {
   oneof answer {
     SchedulerState state = 1;
+    OpFailure failed = 2;
+  }
+}
+
+enum QuotaAsk {
+  QUOTA_ASK_UNSTATED = 0;
+  // Waits for the records to be read, if they were not.
+  QUOTA_ASK_WAIT = 1;
+  // Does not: they begin to be read.
+  QUOTA_ASK_AT_ONCE = 2;
+  // Reads them again, whatever was counted before, and waits.
+  QUOTA_ASK_RECOUNT = 3;
+}
+
+message QuotaUseRequest {
+  // An organization or a project; the platform is refused.
+  Scope scope = 1;
+  QuotaAsk ask = 2;
+}
+
+message QuotaUse {
+  uint64 instances = 1;
+  uint64 vcpus = 2;
+  uint64 memory_mib = 3;
+  uint64 volumes = 4;
+  uint64 storage_gib = 5;
+  uint64 images = 6;
+  uint64 networks = 7;
+  uint64 projects = 8;
+  // Among all these, the records that cannot be read: one each, their sizes in no sum.
+  uint64 unreadable = 9;
+}
+
+message QuotaUseAnswer {
+  oneof answer {
+    QuotaUse use = 1;
     OpFailure failed = 2;
   }
 }

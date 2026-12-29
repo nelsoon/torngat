@@ -381,6 +381,13 @@ What else changes:
 - The account can have up to four passkeys. It adds one itself on those pages; `torngat org remove-emergency-passkey` takes one away.
 - **Before the first code, be sure of the name in `SIGN_IN`** ([Browsers](install.md#browsers)): the passkeys are bound to it for ever.
 
+## You can see what each organization holds
+
+- `torngat quota list` and `torngat quota usage ORG`, `GET /v1/platform/quotas` and `/v1/platform/quotas/{org}`: instances, vCPUs,
+  memory, volumes, storage, images, networks and projects. See
+  [what an organization holds](organizations.md#what-an-organization-holds). No limit can be set yet.
+- Two new permissions, `platform.quotas.list` and `platform.quotas.get`, which `platform.viewer` and `platform.admin` have.
+
 ## The web interface has its first pages
 
 - The platform extension has the pages of the sign-in and of the application, which `torngat-web.service` gives browsers on port 443. **Nothing

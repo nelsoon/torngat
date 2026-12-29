@@ -53,7 +53,8 @@ use crate::codec::BoundedDecoder;
 /// 18: a listing within a bound of bytes, whose answer says whether more follows (#555).
 /// 19: `Provider.SealSecret` and `Provider.OpenSecret`, the client secret of an organization's
 /// identity provider (#558).
-pub const SEAM_PROTOCOL: u32 = 19;
+/// 20: `Quota.Use`, what an organization or a project holds, as a quota counts it (#145).
+pub const SEAM_PROTOCOL: u32 = 20;
 
 /// The metadata key every seam call carries [`SEAM_PROTOCOL`] in, as decimal text.
 pub const SEAM_PROTOCOL_HEADER: &str = "torngat-seam-protocol";
@@ -220,6 +221,7 @@ bounds! {
     ServingState => FRAME,
     SchedulerState => FRAME,
     SchedulerStateRequest => FRAME,
+    QuotaUseRequest => FRAME,
     // Answers.
     Description => FRAME,
     GetAnswer => MAX_STORED_BYTES + FRAME,
@@ -252,6 +254,7 @@ bounds! {
     RelayRequest => FRAME,
     StateAnswer => FRAME,
     SchedulerStateAnswer => FRAME,
+    QuotaUseAnswer => FRAME,
 }
 
 /// prost's codec, with [`max_bytes`] checked before decoding: the codec of the seam's services.

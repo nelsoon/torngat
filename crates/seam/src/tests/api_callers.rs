@@ -251,6 +251,7 @@ fn the_node_facing_caller_holds_no_administrator_operation() {
             "NodeRemove",
             "NodeRenewalToken",
             "ProjectEnd",
+            "QuotaUse",
             "SchedulerState",
         ])
     );
@@ -317,6 +318,7 @@ async fn the_platform_caller_cannot_ask_a_volume_key() {
         "member_mark_removing",
         "member_renew",
         "member_set_address",
+        "quota_use",
         "remove_node",
         "renewal_token",
         "replace_admin_keys",

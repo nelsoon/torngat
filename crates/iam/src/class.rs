@@ -138,6 +138,8 @@ impl Permission {
             | Self::PlatformFreezesGet
             | Self::PlatformFreezesUpdate
             | Self::PlatformFreezesLift
+            | Self::PlatformQuotasList
+            | Self::PlatformQuotasGet
             | Self::PlatformOperationsGet
             | Self::PlatformNodesList
             | Self::PlatformNodesGet
@@ -298,6 +300,8 @@ platform.freezes.create: Open
 platform.freezes.get: Open
 platform.freezes.update: Open
 platform.freezes.lift: Open
+platform.quotas.list: Open
+platform.quotas.get: Open
 platform.operations.get: Open
 platform.nodes.list: Open
 platform.nodes.get: Open

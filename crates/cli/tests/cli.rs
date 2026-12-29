@@ -833,6 +833,44 @@ async fn an_organization_is_not_deleted_unasked() {
     e.store.shutdown().await.unwrap();
 }
 
+/// What organizations hold, in a table and one at a time.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_operator_reads_what_organizations_hold() {
+    let e = Env::new().await;
+    e.ok(&["org", "create", "acme"]).await;
+    e.ok(&["project", "create", "acme/web"]).await;
+    e.ok(&["org", "create", "beta"]).await;
+    let o = e.ok(&["quota", "list"]).await;
+    let rows: Vec<Vec<&str>> = (o.stdout.lines().skip(1))
+        .map(|l| l.split_whitespace().collect())
+        .collect();
+    let zeros = ["0"; 7];
+    let row = |org, projects| [&[org], &zeros[..], &[projects, "0"]].concat();
+    assert_eq!(rows, [row("acme", "1"), row("beta", "0")], "{}", o.stdout);
+    assert_eq!(o.stderr, "");
+    let listed = e.ok(&["quota", "list", "-o", "json"]).await.json();
+    for args in [
+        &["quota", "usage", "acme"][..],
+        &["quota", "usage", "acme", "--recount"],
+    ] {
+        assert_eq!(e.ok(args).await.json(), listed[0]);
+    }
+    assert_eq!(listed[0]["usage"]["projects"], 1);
+    let damaged = Key::new(
+        "network",
+        ["orgs", "acme", "projects", "web", "networks", "a"],
+    );
+    let put = (e.store).put(damaged.unwrap(), b"{".to_vec(), Precondition::Absent);
+    put.await.unwrap();
+    let o = e.ok(&["quota", "list"]).await;
+    assert!(
+        (o.stderr).starts_with("1 of them have records that the server cannot read"),
+        "{}",
+        o.stderr
+    );
+    e.store.shutdown().await.unwrap();
+}
+
 /// The freezes of the operator: made only once the name is typed, shown and lifted by the id or by
 /// what they are on. What is printed says that the customer reads the reason, what it can still do,
 /// and what the nodes reported.

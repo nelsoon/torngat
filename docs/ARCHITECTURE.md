@@ -162,6 +162,29 @@ with its key, whose scope and name replace those in the record. The lists of who
 makes them hold for what is done with a record too. The node index logs a record that said otherwise and sends its
 node the corrected one. The kinds that are the platform's alone are decoded as they are stored.
 
+<a id="what-an-organization-holds"></a>
+**What an organization holds** (`crates/seam/src/ledger.rs`; #145). The controller program sums, from the records, what
+each organization and each of its projects holds: instances, vCPUs, memory, volumes, storage, images, networks and
+projects. It is the count that quotas will be checked against; no limit is set and nothing is refused yet.
+- What one record counts is said in one place (`ledger/count.rs`). Whatever is listed counts, also while it is made or
+  deleted. An instance that is wanted stopped and is parked or on no node counts no vCPU and no memory, unless its start is
+  asked: that counts from the asking, and not once the instance is being deleted. A boot disk counts once in the storage, at
+  the larger of what its instance asks and what its volume has, and is no volume of its own while its instance is there; the
+  volumes of an image count in the storage alone. A record that does not decode counts as one of its kind, its
+  size not known: the answer says how many there are and the log names their keys.
+- The sums are in memory, in no record. An organization is read when it is first asked for, from this replica's own copy
+  and after a confirmation of the lead, up to four at once; from then on it follows the store's watch, which carries what
+  this replica applies whoever leads, so a change of lead reads nothing again. A watch that lagged drops all of it, and a
+  change that does not fit the sums drops those of its organization. While an organization is read, up to 32,768 changes of
+  it are kept; with more it is read again. An organization that is deleted leaves the memory.
+- A recount reads all of an organization's records beside what is summed, which goes on answering until the new sums take its
+  place. If the two differ, the log names the organization.
+- Only the leader answers (`Seam::quota_use`, the call `Quota.Use`): it confirms its lead, takes in what the watch has
+  queued and sums. A question waits 15 seconds; the reading goes on without it.
+- The operator reads it at `GET /v1/platform/quotas` and `/v1/platform/quotas/{org}` (`platform/quotas.rs`). A page asks for
+  all its organizations without waiting for a count, 16 at once for all pages together, and again for those that are not
+  counted, for 10 seconds in all; what is not known then is left out.
+
 **One object for a uid** (`used` in `crates/seam/src/record.rs`, `crates/controller/src/one_uid.rs`; #571). Of the
 instances, the volumes or the images that say one uid, the one at a key that the customers' API cannot write is used;
 without exactly one such, none is. The node index keeps the others out of every node's set (two customers' instances
@@ -575,7 +598,8 @@ Only the API writes a type's record; the controller's passes read it, whether it
   standby's start-up check of its own numbers) may be behind by any amount; only the callers the
   design allows use it, and a test pins them by file. `Store::local_list` (one page of it) and
   `Store::wait_applied` (until a position is applied, by a deadline) are there for API reads served
-  from a member's copy, which come with R3; how each read is served (the leader, the copy, or the
+  from a member's copy, which come with R3; the ledger of the quotas reads the first there too, after a
+  confirmation of the lead ([below](#what-an-organization-holds)); how each read is served (the leader, the copy, or the
   copy behind a read index) is `routes::read_mode`, decided by the caller, `consistency=leader`
   and the copy's follower half.
 - A stopped store can be read and forced offline, with no Raft core (`crates/store/src/recover.rs`),

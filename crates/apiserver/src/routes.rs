@@ -882,7 +882,7 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
     use crate::platform::{
         self, admin_keys, backup, emergency_codes, emergency_status, freezes as platform_freezes,
         host_networks, identity_providers as operators, join_tokens, members, nodes, operations,
-        organizations, placement, pools, provider_networks, registrations, removals,
+        organizations, placement, pools, provider_networks, quotas, registrations, removals,
         renewal_tokens, roles, settings, version::get_version, volume_types,
     };
     use crate::{
@@ -946,6 +946,8 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
     const IDENTITY_PROVIDER: &str = "/v1/orgs/{org}/identityProviders/{provider}";
     const FREEZES: &str = "/v1/platform/freezes";
     const FREEZE: &str = "/v1/platform/freezes/{id}";
+    const QUOTAS: &str = "/v1/platform/quotas";
+    const QUOTA: &str = "/v1/platform/quotas/{org}";
     const ORGANIZATION_BINDINGS: &str = "/v1/orgs/{org}/roleBindings";
     const ORGANIZATION_BINDING: &str = "/v1/orgs/{org}/roleBindings/{binding}";
     const PROJECT_BINDINGS: &str = "/v1/orgs/{org}/projects/{project}/roleBindings";
@@ -1694,6 +1696,20 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
         Reads,
         platform(PlatformOrganizationsGetEmergencyAccount),
         emergency_status::get_emergency_account_status,
+    )
+    .add(
+        Get,
+        QUOTAS,
+        Reads,
+        platform(PlatformQuotasList),
+        quotas::list_quotas,
+    )
+    .add(
+        Get,
+        QUOTA,
+        Reads,
+        platform(PlatformQuotasGet),
+        quotas::get_quota,
     )
     .add(
         Get,
@@ -3095,6 +3111,8 @@ mod tests {
 /v1/platform/placement/volumes
 /v1/platform/providerNetworks
 /v1/platform/providerNetworks/{network}
+/v1/platform/quotas
+/v1/platform/quotas/{org}
 /v1/platform/roleRemovals
 /v1/platform/settings/boot
 /v1/platform/settings/images
@@ -3839,6 +3857,8 @@ POST /v1/platform/organizations/{org} platform.organizations.newSetupCode
 POST /v1/platform/organizations/{org}:newSetupCode platform.organizations.newSetupCode
 POST /v1/platform/organizations/{org}:recoverEmergencyAccount platform.organizations.recoverEmergencyAccount
 GET /v1/platform/organizations/{org}/emergency platform.organizations.getEmergencyAccount
+GET /v1/platform/quotas platform.quotas.list
+GET /v1/platform/quotas/{org} platform.quotas.get
 GET /v1/platform/identityProviders platform.identityProviders.list
 POST /v1/platform/identityProviders platform.identityProviders.create
 GET /v1/platform/identityProviders/{provider} platform.identityProviders.get
@@ -4175,6 +4195,8 @@ POST /v1/platform/organizations/{org}: platform.admin
 POST /v1/platform/organizations/{org}:newSetupCode: platform.admin
 POST /v1/platform/organizations/{org}:recoverEmergencyAccount: the administrator's key only
 GET /v1/platform/organizations/{org}/emergency: platform.admin
+GET /v1/platform/quotas: platform.viewer, platform.admin
+GET /v1/platform/quotas/{org}: platform.viewer, platform.admin
 GET /v1/platform/identityProviders: platform.viewer, platform.admin
 POST /v1/platform/identityProviders: platform.admin
 GET /v1/platform/identityProviders/{provider}: platform.viewer, platform.admin

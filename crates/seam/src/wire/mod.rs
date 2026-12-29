@@ -562,6 +562,14 @@ wire_enum!(
     Bytes
 );
 wire_enum!(
+    crate::QuotaAsk,
+    QuotaAsk,
+    "how a quota's use is asked",
+    Wait,
+    AtOnce,
+    Recount
+);
+wire_enum!(
     How,
     EndedHow,
     "how a wait ended",

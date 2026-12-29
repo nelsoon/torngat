@@ -154,6 +154,7 @@ fn the_seam_s_calls_are_the_pinned_list() {
         "Scheduler.State",
         "Provider.SealSecret",
         "Provider.OpenSecret",
+        "Quota.Use",
     ];
     /// The calls let through the word `member`, by name: none changes Raft's voters.
     const MEMBER_RECORDS: &[&str] = &[
@@ -577,6 +578,41 @@ fn seam_uids_encode_as_known_answers() {
         answer: Some(Answer::Failed(not_issued)),
     };
     assert_eq!(failed.encode_to_vec(), [0x12, 2, 0x72, 0]); // failed { uid_not_issued }
+}
+
+/// Protocol 20 (#145): the encoding of what an organization or a project holds. Added beside the
+/// vectors above, which are never edited.
+#[test]
+fn seam_quota_use_encodes_as_known_answers() {
+    use v1::quota_use_answer::Answer;
+    let asked = v1::QuotaUseRequest {
+        scope: Some(v1::Scope {
+            kind: Some(v1::scope::Kind::Organization("o".into())),
+        }),
+        ask: v1::QuotaAsk::Recount.into(),
+    };
+    // scope { organization: "o" }, ask
+    assert_eq!(asked.encode_to_vec(), [0x0a, 3, 0x12, 1, b'o', 0x10, 3]);
+    let asks = [v1::QuotaAsk::Wait, v1::QuotaAsk::AtOnce];
+    assert_eq!(asks.map(i32::from), [1, 2]);
+    let used = v1::QuotaUse {
+        instances: 1,
+        vcpus: 2,
+        memory_mib: 300,
+        volumes: 4,
+        storage_gib: 5,
+        images: 6,
+        networks: 7,
+        projects: 8,
+        unreadable: 9,
+    };
+    let mut want = vec![0x0a, 19]; // use
+    want.extend([8, 1, 0x10, 2, 0x18, 0xac, 0x02, 0x20, 4, 0x28, 5]);
+    want.extend([0x30, 6, 0x38, 7, 0x40, 8, 0x48, 9]);
+    let answer = v1::QuotaUseAnswer {
+        answer: Some(Answer::Use(used)),
+    };
+    assert_eq!(answer.encode_to_vec(), want);
 }
 
 /// Protocol 19 (#558): the encoding of the two operations on the client secret of an organization's

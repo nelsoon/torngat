@@ -24,7 +24,7 @@ use zeroize::{Zeroize, Zeroizing};
 use super::{Wire, WireError, refused, required, unknown};
 use crate::{
     BootQuote, Certificate, Challenge, FileKeyJoin, FirstCertificates, OpError, Proof, ProviderAt,
-    SealedBackup, Secret, TpmAnswer, TpmJoin, VolumeKeyAnswer,
+    QuotaAsk, QuotaUse, SealedBackup, Secret, TpmAnswer, TpmJoin, VolumeKeyAnswer,
 };
 
 impl Wire for Name {
@@ -496,6 +496,62 @@ answer!(Certificate => CertificateAnswer, certificate_answer, Certificate);
 answer!(FirstCertificates => FirstCertificatesAnswer, first_certificates_answer, Certificates);
 answer!(Challenge => ChallengeAnswer, challenge_answer, Challenge);
 answer!(Option<SchedulerStatus> => SchedulerStateAnswer, scheduler_state_answer, State);
+answer!(QuotaUse => QuotaUseAnswer, quota_use_answer, Use);
+
+/// Whose use is asked, and how.
+impl Wire for (Scope, QuotaAsk) {
+    type Message = v1::QuotaUseRequest;
+    fn to_wire(self) -> v1::QuotaUseRequest {
+        v1::QuotaUseRequest {
+            scope: Some(self.0.to_wire()),
+            ask: self.1.to_wire(),
+        }
+    }
+    fn from_wire(m: v1::QuotaUseRequest) -> Result<Self, WireError> {
+        Ok((required(m.scope, "a scope")?, Wire::from_wire(m.ask)?))
+    }
+}
+
+impl Wire for QuotaUse {
+    type Message = v1::QuotaUse;
+    fn to_wire(self) -> v1::QuotaUse {
+        let QuotaUse {
+            instances,
+            vcpus,
+            memory_mib,
+            volumes,
+            storage_gib,
+            images,
+            networks,
+            projects,
+            unreadable,
+        } = self;
+        v1::QuotaUse {
+            instances,
+            vcpus,
+            memory_mib,
+            volumes,
+            storage_gib,
+            images,
+            networks,
+            projects,
+            unreadable,
+        }
+    }
+    fn from_wire(m: v1::QuotaUse) -> Result<Self, WireError> {
+        Ok(QuotaUse {
+            instances: m.instances,
+            vcpus: m.vcpus,
+            memory_mib: m.memory_mib,
+            volumes: m.volumes,
+            storage_gib: m.storage_gib,
+            images: m.images,
+            networks: m.networks,
+            projects: m.projects,
+            unreadable: m.unreadable,
+        })
+    }
+}
 
 impl Wire for ProviderAt {
     type Message = v1::ProviderAt;

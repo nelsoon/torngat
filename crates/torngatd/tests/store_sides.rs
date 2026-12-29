@@ -129,6 +129,7 @@ const OPERATIONS: &[&str] = &[
     "Project.End",
     "Provider.OpenSecret",
     "Provider.SealSecret",
+    "Quota.Use",
     "Scheduler.State",
     "Server.Certificate",
     "Uid.New",
@@ -172,6 +173,8 @@ const SIDES: &[(&str, &[Side])] = &[
     // The write that removes an instance's record (#602): the API's for one on no node, the
     // delete pass's for the others.
     ("crates/seam/src/remove_instance.rs", &[Serving, Scheduling]),
+    // What an organization holds (#145): its records, read from this replica's copy, and their watch.
+    ("crates/seam/src/ledger.rs", &[Op("Quota.Use")]),
     // The operations of S2-3c (#144): the administrator keys' write; the six on member records.
     // (`Level.Hold`, `crates/seam/src/operations/level.rs`, names no key and calls no store
     // method itself: `torngat_members::level::set_hold` does, so the file decides no site.)
@@ -4229,6 +4232,7 @@ fn the_list_of_operations_is_pinned() {
         "Scheduler.State",
         "Provider.SealSecret",
         "Provider.OpenSecret",
+        "Quota.Use",
     ];
     /// On the wire in a service of its own, asked the other way (the controller program asks, the
     /// serving program answers), and that service's call (#144 S2-6b).
