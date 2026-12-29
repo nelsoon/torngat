@@ -22,8 +22,11 @@ fn net(name: &str) -> String {
     format!("network/{WEB}/networks/{name}")
 }
 
-/// What the writes of `rows` add: each a key, what it puts and what is stored there.
-fn adds(rows: &[(&str, &[u8], Option<&[u8]>)]) -> Option<Adds> {
+/// A write: its key, what it puts and what is stored there.
+type Row<'a> = (&'a str, &'a [u8], Option<&'a [u8]>);
+
+/// What the writes of `rows` add.
+fn adds(rows: &[Row<'_>]) -> Option<Adds> {
     let keys: Vec<Key> = rows.iter().map(|(k, ..)| key(k)).collect();
     let rows = keys.iter().zip(rows);
     let puts = rows.map(|(k, (_, value, stored))| (k, *value, stored.map(<[u8]>::to_vec)));
