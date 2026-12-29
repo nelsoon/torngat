@@ -193,7 +193,8 @@ fn the_operators_caller_names_nobody_in_an_organization() {
     ] {
         assert!(!writes.holds_key(k), "{k}");
     }
-    // A segment is a name as it is: none stands for any other.
+    // A segment is a name as it is, and none stands for any other, but for the organization of these.
+    let mut with_star = Vec::new();
     for caller in [
         Caller::Serving,
         Caller::Scheduling,
@@ -201,9 +202,23 @@ fn the_operators_caller_names_nobody_in_an_organization() {
         Caller::Platform,
     ] {
         for list in [caller.reads(), caller.writes(), caller.deletes_only()] {
-            let mut all = list.allowed.iter().chain(list.but);
-            assert!(all.all(|p| !p.contains('*')), "{list:?}");
+            let all = list.allowed.iter().chain(list.but);
+            with_star.extend(all.filter(|p| p.contains('*')).map(|p| (caller, *p)));
         }
+    }
+    assert_eq!(
+        with_star,
+        [(Caller::Platform, "tenancy/state/orgs/*/projects")]
+    );
+    // One segment, neither none nor two.
+    for (k, held) in [
+        ("tenancy/state/orgs/acme/projects/web", true),
+        ("tenancy/state/orgs/acme/folders/eng", false),
+        ("tenancy/state/orgs/acme/projectsx/web", false),
+        ("tenancy/state/orgs/projects/web", false),
+        ("tenancy/state/orgs/acme/x/projects/web", false),
+    ] {
+        assert_eq!(writes.holds_key(k), held, "{k}");
     }
 }
 
