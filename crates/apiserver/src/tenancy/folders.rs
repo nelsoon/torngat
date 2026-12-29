@@ -137,8 +137,8 @@ impl Tree {
                 path(&within.of)
             )),
             Err(BadTree::TooDeep) => refused(format!(
-                "{} has folders in it that would be more than {MAX_FOLDER_DEPTH} deep there, the most \
-                 there can be: move it higher up",
+                "{}, with the folders in it, would be more than {MAX_FOLDER_DEPTH} folders deep there, \
+                 the most there can be: move it higher up",
                 path(&within.of)
             )),
             Err(e) => Err(ApiError::Internal(e.to_string())),

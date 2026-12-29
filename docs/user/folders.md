@@ -47,12 +47,12 @@ torngat project list --org acme --parent team
 - `409 ABORTED` with "the folders of orgs/... kept changing" means that others created, moved or deleted folders at the same moment: send
   it again.
 - `400 FAILED_PRECONDITION` with "4 folders deep" means that the folder you named as `parent` can have none in it: create the new
-  one higher up. In a move the folders in the one you move count too.
+  one higher up. In a move it says "with the folders in it, would be more than 4 folders deep there": move it higher up.
 
 ## Who may
 
 A role can be given on the organization, or on one folder. There it counts in that folder, in the folders below it and in
-all projects in them, those created later too: see [who may do what](access.md#give-list-and-take-back-a-role).
+all projects in them, those created or [moved](#move-a-folder-or-a-project) there later too: see [who may do what](access.md#give-list-and-take-back-a-role).
 
 ```sh
 torngat access grant editor group:corp/3f0c9a4e-6d1b-4c55-9f1e-2f6a1b7c8d90 --folder acme/team
@@ -98,9 +98,11 @@ keys, and every name and address. Running instances are not touched.
 Before you move, compare who has access in both places:
 
 ```sh
-torngat access list --folder acme/team --inherited
+torngat access list --project acme/web --inherited
 torngat access list --folder acme/ops --inherited
 ```
+
+For a move to directly under the organization the second is `torngat access list --org acme`. The roles on the project itself stay.
 
 You need `admin` in three places: on what you move, on where it is and on where it goes. Where that is no folder, it is the
 organization. A `403` says which of them you lack it on.
@@ -110,6 +112,9 @@ organization. A `403` says which of them you lack it on.
   move it only as you read it, send its `etag` too: `{"parent": "ops", "etag": "..."}`.
 - `400 FAILED_PRECONDITION` says that the folder would be in itself, that folders would be more than four deep, or that one of them is being
   deleted.
+- A deny rule on what is moved, or on the organization, can stop a move: with the permissions `tenancy.projects.move` and
+  `tenancy.folders.move`. A move of a folder asks nothing of the projects in it, so a rule on one of them, or one with a condition on a
+  tag of theirs, does not stop it; the rule holds in the project after it as before.
 - A project that is [frozen](projects.md#when-the-operator-froze-it) is not moved, and nothing is while the organization is frozen. A folder with a
   frozen project in it can be moved; the project stays frozen.
 

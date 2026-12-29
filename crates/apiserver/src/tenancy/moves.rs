@@ -155,18 +155,19 @@ impl<'a> Move<'a> {
             from,
             to,
         };
-        let asked = go.within.by.also_now(permission, &go.from).await;
-        go.told(asked).await?;
-        go.within.by.also_now(permission, &go.to).await?;
+        // The second can decide the first again, and refuse because of that.
+        for place in [&go.from, &go.to] {
+            let asked = go.within.by.also_now(permission, place).await;
+            go.told(asked).await?;
+        }
         Ok(go)
     }
 
-    /// `done`, whose refusal names the place that it is moved from only to who may read that: the request
-    /// did not name it.
+    /// `done`, whose refusal names the place that it is moved from only to who may read that, also where the
+    /// request names the same: that would confirm a guess.
     async fn told<T>(&self, mut done: Result<T, ApiError>) -> Result<T, ApiError> {
         if let Err(ApiError::PermissionDenied { resource, .. }) = &mut done
             && *resource == path(&self.from)
-            && self.from != self.to
             && !matches!(self.within.by.may_read().await, Ok(true))
         {
             *resource = format!("the place of {}", path(&self.within.of));
@@ -201,14 +202,16 @@ impl<'a> Move<'a> {
             }
             // Its own condition, though the decision has one on the same key: that one is of any state,
             // and nothing is moved into what is being deleted.
-            let state = state_now(st, to).await?;
-            let uid = resolved(to, state.map(|(state, _)| state))?;
+            let Some((state, revision)) = state_now(st, to).await? else {
+                return Err(ApiError::NotFound(path(to)));
+            };
+            let uid = resolved(to, Some(state))?;
             let place = Resolved::new(to.clone(), uid, within.by.clone());
             let is_as_read = |key, revision| Condition::Revision { key, revision };
-            let mut conditions = vec![is_as_read(record_key(&within.of)?, at)];
-            if let Some((_, revision)) = state {
-                conditions.push(is_as_read(state_key(to)?, revision));
-            }
+            let mut conditions = vec![
+                is_as_read(record_key(&within.of)?, at),
+                is_as_read(state_key(to)?, revision),
+            ];
             let mut writes = writes.clone();
             if let Node::Folder { .. } = within.of {
                 let (is_as_read, tree) = Tree::moved(st, &self.org, within, &place).await?;

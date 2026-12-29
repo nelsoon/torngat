@@ -1,8 +1,10 @@
 //! `:move` of a folder and of a project (#559): on what it is decided, what it changes and what it leaves
 //! as it is, what is refused, and what comes between its decision and its write.
 
+use super::super::conditions::saved::knows_tags;
 use super::super::freeze::LEVELS;
 use super::super::grants::{WEB, give};
+use super::super::tags::{KEYS, env_key};
 use super::*;
 use crate::places::tests::logged_from;
 
@@ -177,6 +179,40 @@ async fn a_move_of_a_folder_is_asked_on_all_three_places() {
     e.store.shutdown().await.unwrap();
 }
 
+/// Decides as `who`, and makes `change` once `left` decisions were made before this one.
+#[derive(Debug)]
+struct ChangesAfter {
+    who: As,
+    left: AtomicUsize,
+    store: Store,
+    change: Vec<Operation>,
+}
+
+impl Evaluator for ChangesAfter {
+    fn who(&self, principal: &Principal) -> Who {
+        self.who.who(principal)
+    }
+
+    fn decide(
+        &self,
+        facts: &Facts,
+        who: &Who,
+        permission: Permission,
+        scope: torngat_iam::Scope<'_>,
+    ) -> Result<Outcome, Undecided> {
+        let decided = self.who.decide(facts, who, permission, scope);
+        // Past nothing it goes around, and is at nothing once.
+        if self.left.fetch_sub(1, Ordering::SeqCst) == 0 {
+            let change = Transaction::new(Vec::new(), self.change.clone());
+            tokio::task::block_in_place(|| {
+                let written = self.store.transact(change);
+                tokio::runtime::Handle::current().block_on(written).unwrap();
+            });
+        }
+        decided
+    }
+}
+
 /// Who may not read a project is not told in a refusal which folder it is in.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_refusal_names_no_folder_that_the_caller_may_not_see() {
@@ -192,15 +228,77 @@ async fn a_refusal_names_no_folder_that_the_caller_may_not_see() {
     rule["spec"]["sets"] = json!([]);
     rule["spec"]["permissions"] = json!(["tenancy.projects.get"]);
     e.put_rule("hidden", rule.to_string().into_bytes()).await;
-    let asked = ("POST", MOVE_WEB, into(Some("b")));
-    let (status, v) = e.says(e.user("pat"), asked).await;
-    assert_eq!(status, DENIED);
-    let why = message(&v);
-    assert!(
-        why.ends_with("on the place of orgs/acme/projects/web"),
-        "{why}"
-    );
-    assert!(!v.to_string().contains("secret"), "{v}");
+    let ends = "on the place of orgs/acme/projects/web";
+    // Nor is a guess confirmed: one that is right is answered as one that is not.
+    for to in ["b", "secret", "none"] {
+        let asked = ("POST", MOVE_WEB, into(Some(to)));
+        let (status, v) = e.says(e.user("pat"), asked).await;
+        assert_eq!(status, DENIED);
+        assert!(message(&v).ends_with(ends), "{to}: {v}");
+        assert!(!v.to_string().contains("folders/"), "{to}: {v}");
+    }
+    // Nor when the role there is taken away after any of the questions, so also after the one on that place
+    // and before the one on where it goes. The organization changes with it, or nothing is decided again.
+    let mut refused = 0;
+    loop {
+        let on_secret = e.grant_in("secret", "admin", "pat", None).await;
+        let mut change = e.revoke_in("secret", &on_secret).await;
+        change.push(e.state_again(node(&org())).await);
+        let who = ChangesAfter {
+            who: e.user("pat"),
+            left: AtomicUsize::new(refused),
+            store: e.store.clone(),
+            change,
+        };
+        let asked = ("POST", MOVE_WEB, into(Some("b")));
+        let (status, v) = e.says(who, asked).await;
+        let why = message(&v);
+        if status == 200 {
+            break;
+        }
+        assert_eq!(status, DENIED, "{refused}: {why}");
+        assert!(why.ends_with(ends), "{refused}: {why}");
+        refused += 1;
+    }
+    assert!(refused > 2, "{refused}");
+    e.store.shutdown().await.unwrap();
+}
+
+/// A deny rule of the organization on what has a tag holds a project that has it, and not the folder around
+/// it: a folder is judged by the organization's tags, and what is in it is not asked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rule_by_a_project_s_tag_does_not_hold_the_folder_around_it() {
+    let mut e = Env::new().await;
+    let _program = e.judged_by(knows_tags);
+    e.done("POST", KEYS, env_key()).await;
+    e.has_web_in(&["eng"]).await;
+    e.has_folders(&[("ops", None)]).await;
+    e.grant(&org(), "admin", "root").await;
+    let tag = |value: &str| json!({"key": "env", "value": value});
+    e.done("POST", &format!("{WEB_PLACE}/tagBindings"), tag("prod"))
+        .await;
+    let eng = &move_of("eng");
+    let rule = async |name: &str, permissions: Value| {
+        let spec = json!({
+            "principals": [{"kind": "all"}], "permissions": permissions,
+            "condition": {"formula": "resource.tags.env == 'prod'"},
+        });
+        let uri = format!("/v1/orgs/acme/denyRules?deny_rule_id={name}");
+        let body = json!({"node": node(&org()), "spec": spec});
+        e.done("POST", &uri, body).await;
+    };
+    let moves = async |uri: &str, to| e.tries_to_move("root", uri, to).await.0;
+    rule("projects", json!(["tenancy.projects.move"])).await;
+    assert_eq!(moves(MOVE_WEB, Some("ops")).await, DENIED);
+    assert_eq!(moves(eng, Some("ops")).await, 200);
+    // One on both: a folder without the tag is on the safe side, and one with another value is moved.
+    let both = json!(["tenancy.projects.move", "tenancy.folders.move"]);
+    rule("both", both).await;
+    assert_eq!(moves(eng, None).await, DENIED);
+    e.done("POST", "/v1/orgs/acme/tagBindings", tag("dev"))
+        .await;
+    assert_eq!(moves(eng, None).await, 200);
+    assert_eq!(moves(MOVE_WEB, None).await, DENIED);
     e.store.shutdown().await.unwrap();
 }
 
@@ -358,10 +456,10 @@ async fn a_folder_is_not_moved_under_itself() {
         ("eng", "eng", "into itself"),
         ("eng", "core", "into itself"),
         ("eng", "apps", "into itself"),
-        ("x", "team", "4 deep"),
-        ("x", "apps", "4 deep"),
-        ("y", "apps", "4 deep"),
-        ("core", "y", "4 deep"),
+        ("x", "team", "4 folders deep there"),
+        ("x", "apps", "4 folders deep there"),
+        ("y", "apps", "4 folders deep there"),
+        ("core", "y", "4 folders deep there"),
     ] {
         let (status, v) = e.by_key("POST", &move_of(folder), into(Some(to))).await;
         assert_eq!(status, UNFIT, "{folder} into {to}: {v}");
@@ -507,7 +605,7 @@ async fn two_moves_that_would_make_a_cycle_end_in_one() {
     let child = async || e.has_folders(&[("c", Some("b"))]).await;
     let (status, body) = e.call_then(Roles::default(), asked("y"), child).await;
     assert_eq!(status, UNFIT, "{body}");
-    assert!(body.contains("4 deep"), "{body}");
+    assert!(body.contains("4 folders deep there"), "{body}");
     e.store.shutdown().await.unwrap();
 }
 
