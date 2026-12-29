@@ -1061,7 +1061,7 @@ async fn a_move_rests_on_its_three_lasting_roles_until_its_write() {
 }
 
 /// What somebody has under a condition of the customer's they still give to nobody: only what an approval
-/// gave is different.
+/// gave is different. That is so of a role binding and of an eligibility, and nothing is written.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_role_under_a_customer_s_condition_gives_to_nobody() {
     let t = Timed::new().await;
@@ -1072,12 +1072,23 @@ async fn a_role_under_a_customer_s_condition_gives_to_nobody() {
     s.e.put(&key, given).await;
     let ann = s.signed("ann").await;
     s.has(&ann, ("POST", NEW_NETWORK), network(), 200).await;
+    s.eligible(&org(), "viewer", named("user", "eve")).await;
+    let all = async |uri: &str| s.e.done("GET", uri, json!(null)).await["items"].clone();
+    let stored = async || [all(ON_ORG).await, all(ELIGIBLE).await];
+    let before = stored().await;
+    assert_eq!(before[0].as_array().unwrap().len(), 1);
+    assert_eq!(before[1].as_array().unwrap().len(), 1);
     for who in ["ann", "zoe"] {
         let v = to("viewer", named("user", who));
         let v = s.has(&ann, ("POST", ON_ORG), v, 403).await;
         let said = text(&v, "/error/message");
         assert!(said.contains("given only by who holds all of it"), "{said}");
+        let v = eligibility("viewer", named("user", who), named("user", "bob"));
+        let v = s.has(&ann, ("POST", ELIGIBLE), v, 403).await;
+        let said = text(&v, "/error/message");
+        assert!(said.contains("given only by who holds all of it"), "{said}");
     }
+    assert_eq!(stored().await, before);
     t.s.end().await;
 }
 
