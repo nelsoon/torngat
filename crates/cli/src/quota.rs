@@ -65,6 +65,7 @@ fn warnings(quotas: &[Value]) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::panic)]
     use serde_json::json;
 
     use super::*;
