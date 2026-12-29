@@ -1302,6 +1302,8 @@ fn row(route: &Route) -> Option<Row> {
         return Some(match route.verb {
             Verb::Get => {
                 let mut all = set(&shown.concat());
+                // `an_approval_s_role_binding_names_its_request`.
+                all.remove("metadata.request");
                 if !route.path.starts_with(PROJECT) {
                     all.remove("metadata.node.project");
                 }

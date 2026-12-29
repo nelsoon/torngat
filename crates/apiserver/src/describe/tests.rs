@@ -889,6 +889,8 @@ GET /v1/orgs/{org}/catalog/volumeTypes catalog.volumeTypes.list
 GET /v1/orgs/{org}/catalog/volumeTypes/{type} catalog.volumeTypes.get
 GET /v1/orgs/{org}/constraints/custom tenancy.customLimits.list
 GET /v1/orgs/{org}/constraints/custom/{limit} tenancy.customLimits.get
+GET /v1/orgs/{org}/eligibilities iam.eligibilities.list
+GET /v1/orgs/{org}/eligibilities/{eligibility} iam.eligibilities.get
 GET /v1/orgs/{org}/folders/{folder}/policy iam.folderPolicy.get
 GET /v1/orgs/{org}/folders/{folder}/roleBindings iam.folderRoleBindings.list
 GET /v1/orgs/{org}/folders/{folder}/roleBindings/{binding} iam.folderRoleBindings.get

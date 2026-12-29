@@ -1829,7 +1829,7 @@ async fn roles_are_given_and_taken_back() {
 #[tokio::test(flavor = "multi_thread")]
 async fn roles_on_a_folder() {
     let e = Env::new().await;
-    e.ok(&["org", "create", "acme"]).await;
+    e.org_with_account("acme").await;
     e.ok(&["project", "create", "acme/web"]).await;
     let idp = "https://idp.example";
     let corp = "acme/corp";
