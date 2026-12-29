@@ -240,6 +240,15 @@ impl OverSocket {
         }
     }
 
+    /// Starts the server again on the same socket as one of the store `cluster`, the same run of its
+    /// controller program: the client's next call meets a fault (`Fault::OtherStore`).
+    pub fn start_another_store(&mut self, cluster: ClusterUid) {
+        if self.server.is_none() {
+            self.serves.cluster = cluster;
+            self.started();
+        }
+    }
+
     fn started(&mut self) {
         self.server = Some(self.serves.start());
         self.serves.lead_to(&self.serves.dir);
