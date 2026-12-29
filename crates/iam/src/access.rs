@@ -103,6 +103,30 @@ impl EligibilityRecord {
         self.spec.approvers.iter().any(|m| is_member(m, who))
     }
 
+    /// Whether `request` is one that this lets who asked it ask: its role, its place or one in it, its time.
+    /// Of a group it is only the provider that is compared: who is in it now a record does not say.
+    pub fn lets(&self, request: &AccessRequestRecord) -> bool {
+        let (spec, asked) = (&self.spec, &request.asked);
+        let named = spec.principal.identity();
+        let Actor::User(who) = &request.asker else {
+            return false;
+        };
+        let is_theirs = matches!(spec.principal, Member::Group(_)) || named.id == who.id;
+        let role = (&spec.role, spec.role_owner, spec.role_uid);
+        let is_there = match asked.node == self.node {
+            true => asked.node_uid == self.node_uid,
+            false => {
+                matches!(self.node, Node::Organization { .. })
+                    && asked.node.org() == self.node.org()
+            }
+        };
+        is_theirs
+            && named.provider_uid == who.provider_uid
+            && role == (&asked.role, asked.role_owner, asked.role_uid)
+            && is_there
+            && asked.seconds <= spec.max_seconds
+    }
+
     /// Whether both let the same ask for the same role in the same place, for however long and whoever
     /// approves.
     pub fn lets_as(&self, other: &Self) -> bool {

@@ -3,7 +3,7 @@
 use clap::{Args, Subcommand};
 use serde_json::json;
 use torngat_api::Name;
-use torngat_api::access::CreateAccessRequest;
+use torngat_api::access::{ApproveAccessRequest, CreateAccessRequest};
 use torngat_api::iam::Node;
 use uuid::Uuid;
 
@@ -22,6 +22,35 @@ pub(crate) enum RequestCmd {
     /// The requests of the organization; without the permission for all, those that you asked for or
     /// approve
     List {
+        #[command(flatten)]
+        on: On,
+    },
+    /// Give the role that was asked for, until its time is over: for the approvers that the eligibility
+    /// names, and never for who asked. `--for` and `--project` give less
+    Approve {
+        /// The ID that `torngat access request list` shows
+        #[arg(value_parser = clap::builder::NonEmptyStringValueParser::new())]
+        id: String,
+        /// How long the role is given, 5m to 24h; as long as was asked if left out
+        #[arg(long = "for", value_name = "TIME", value_parser = parse_time)]
+        seconds: Option<u32>,
+        /// `--org` for all that was asked for; `--project` for that project alone
+        #[command(flatten)]
+        on: On,
+    },
+    /// Deny a request that is pending: for the approvers that the eligibility names
+    Deny {
+        /// The ID that `torngat access request list` shows
+        #[arg(value_parser = clap::builder::NonEmptyStringValueParser::new())]
+        id: String,
+        #[command(flatten)]
+        on: On,
+    },
+    /// End a role before its time: your own, one that you may approve, or as an `admin` any
+    Revoke {
+        /// The ID that `torngat access request list` shows
+        #[arg(value_parser = clap::builder::NonEmptyStringValueParser::new())]
+        id: String,
         #[command(flatten)]
         on: On,
     },
@@ -77,6 +106,22 @@ impl Ask {
     }
 }
 
+/// The path of what is done, `how`, to the request `id`.
+fn one(on: &On, cli: &Cli, id: &str, how: &str) -> Result<String, String> {
+    Ok(format!("{}/{}:{how}", collection(on, cli)?, encode(id)))
+}
+
+fn less(seconds: Option<u32>, on: &On, cli: &Cli) -> Result<ApproveAccessRequest, String> {
+    let on = on.node(cli)?;
+    let less = ApproveAccessRequest {
+        // Of what was asked for on a project, `--org` says only where it is recorded.
+        node: matches!(on, Node::Project { .. }).then_some(on),
+        seconds,
+    };
+    less.validate().map_err(|e| e.to_string())?;
+    Ok(less)
+}
+
 pub(crate) async fn run(c: &Client, cli: &Cli, cmd: &RequestCmd) -> Result<(), String> {
     match cmd {
         RequestCmd::Create(ask) => {
@@ -88,9 +133,25 @@ pub(crate) async fn run(c: &Client, cli: &Cli, cmd: &RequestCmd) -> Result<(), S
             let all = list_all(c, &collection(on, cli)?).await?;
             show_items(cli, all, &output::ACCESS_REQUESTS);
         }
+        RequestCmd::Approve { id, seconds, on } => {
+            let less = json!(less(*seconds, on, cli)?).to_string().into_bytes();
+            let path = one(on, cli, id, "approve")?;
+            answer(&c.request("POST", &path, Some(less)).await?);
+        }
+        RequestCmd::Deny { id, on } => {
+            answer(&c.request("POST", &one(on, cli, id, "deny")?, None).await?);
+        }
+        RequestCmd::Revoke { id, on } => {
+            answer(
+                &c.request("POST", &one(on, cli, id, "revoke")?, None)
+                    .await?,
+            );
+        }
         RequestCmd::Cancel { id, on } => {
-            let path = format!("{}/{}:cancel", collection(on, cli)?, encode(id));
-            answer(&c.request("POST", &path, None).await?);
+            answer(
+                &c.request("POST", &one(on, cli, id, "cancel")?, None)
+                    .await?,
+            );
         }
     }
     Ok(())
@@ -136,5 +197,32 @@ mod tests {
         ] {
             assert!(body(&bad).is_err(), "{bad}");
         }
+    }
+
+    /// Whoever approves gives all that was asked, or a shorter time or one project of it.
+    #[test]
+    fn what_is_approved_is_typed() {
+        let body = |args: &str| {
+            let words = format!("torngat access request approve r1 {args}");
+            let typed = <Cli as clap::Parser>::try_parse_from(words.split(' '));
+            let cli = typed.map_err(|e| e.to_string())?;
+            use crate::access::AccessCmd;
+            let crate::Command::Access(AccessCmd::Request(cmd)) = &cli.command else {
+                panic!("{:?}", cli.command);
+            };
+            let RequestCmd::Approve { id, seconds, on } = cmd else {
+                panic!("{cmd:?}");
+            };
+            let path = one(on, &cli, id, "approve").unwrap();
+            assert_eq!(path, "/v1/orgs/acme/accessRequests/r1:approve");
+            less(*seconds, on, &cli).map(|b| json!(b))
+        };
+        assert_eq!(body("--org acme").unwrap(), json!({}));
+        let node = json!({"kind": "project", "org": "acme", "project": "web"});
+        assert_eq!(
+            body("--project acme/web --for 5m").unwrap(),
+            json!({"seconds": 300, "node": node})
+        );
+        assert!(body("--org acme --for 1m").is_err());
     }
 }

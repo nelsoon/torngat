@@ -677,6 +677,24 @@
         ],
         "type": "object"
       },
+      "ApproveAccessRequest": {
+        "additionalProperties": false,
+        "description": "Body of `POST /v1/orgs/{org}/accessRequests/{id}:approve`: `{}` approves what was asked, and each field less of it.",
+        "properties": {
+          "node": {
+            "$ref": "#/components/schemas/GrantNodeInput",
+            "description": "A project in the place that was asked."
+          },
+          "seconds": {
+            "description": "At most as long as was asked.",
+            "format": "uint32",
+            "maximum": 4294967295,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
       "ApprovedAccessView": {
         "description": "What was approved of a request for access: as asked or less.",
         "properties": {
@@ -14091,10 +14109,272 @@
         "x-torngat-scope": "organization"
       }
     },
+    "/v1/orgs/{org}/accessRequests/{request}:approve": {
+      "post": {
+        "description": "For the approvers whom the eligibility names, whatever their roles, and never for the person who asked: no permission lets anyone else approve, and an administrator's key cannot. It gives what was asked, or the less that the body says, as a role binding that ends at its time. Refused while the organization, or the project, is frozen.",
+        "operationId": "iam.accessRequests.approve",
+        "parameters": [
+          {
+            "description": "The organization's name.",
+            "in": "path",
+            "name": "org",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Name"
+            }
+          },
+          {
+            "description": "The access request's id: its `uid`.",
+            "in": "path",
+            "name": "request",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ApproveAccessRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AccessRequestView"
+                }
+              }
+            },
+            "description": "The answer."
+          },
+          "307": {
+            "$ref": "#/components/responses/Error307"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "405": {
+            "$ref": "#/components/responses/Error405"
+          },
+          "408": {
+            "$ref": "#/components/responses/Error408"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "431": {
+            "$ref": "#/components/responses/Error431"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        },
+        "security": [
+          {
+            "adminKey": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "x-torngat-access": "named",
+        "x-torngat-scope": "organization"
+      }
+    },
     "/v1/orgs/{org}/accessRequests/{request}:cancel": {
       "post": {
         "description": "For whoever asked, for the approvers whom the eligibility names and for whoever has the permission `iam.accessRequests.cancel`, which one that cannot be read needs. It only takes away, so it is answered while the organization is frozen too.",
         "operationId": "iam.accessRequests.cancel",
+        "parameters": [
+          {
+            "description": "The organization's name.",
+            "in": "path",
+            "name": "org",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Name"
+            }
+          },
+          {
+            "description": "The access request's id: its `uid`.",
+            "in": "path",
+            "name": "request",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AccessRequestView"
+                }
+              }
+            },
+            "description": "The answer."
+          },
+          "307": {
+            "$ref": "#/components/responses/Error307"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "405": {
+            "$ref": "#/components/responses/Error405"
+          },
+          "408": {
+            "$ref": "#/components/responses/Error408"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "431": {
+            "$ref": "#/components/responses/Error431"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        },
+        "security": [
+          {
+            "adminKey": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "x-torngat-access": "named",
+        "x-torngat-scope": "organization"
+      }
+    },
+    "/v1/orgs/{org}/accessRequests/{request}:deny": {
+      "post": {
+        "description": "For the approvers whom the eligibility names, and never for the person who asked. It gives nothing, so it is answered while the organization is frozen too.",
+        "operationId": "iam.accessRequests.deny",
+        "parameters": [
+          {
+            "description": "The organization's name.",
+            "in": "path",
+            "name": "org",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Name"
+            }
+          },
+          {
+            "description": "The access request's id: its `uid`.",
+            "in": "path",
+            "name": "request",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AccessRequestView"
+                }
+              }
+            },
+            "description": "The answer."
+          },
+          "307": {
+            "$ref": "#/components/responses/Error307"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "405": {
+            "$ref": "#/components/responses/Error405"
+          },
+          "408": {
+            "$ref": "#/components/responses/Error408"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "431": {
+            "$ref": "#/components/responses/Error431"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        },
+        "security": [
+          {
+            "adminKey": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "x-torngat-access": "named",
+        "x-torngat-scope": "organization"
+      }
+    },
+    "/v1/orgs/{org}/accessRequests/{request}:revoke": {
+      "post": {
+        "description": "For whoever asked, for the approvers whom the eligibility names and for whoever has the permission `iam.accessRequests.revoke`. It removes the role binding of an active request. It only takes away, so it is answered while the organization is frozen too.",
+        "operationId": "iam.accessRequests.revoke",
         "parameters": [
           {
             "description": "The organization's name.",

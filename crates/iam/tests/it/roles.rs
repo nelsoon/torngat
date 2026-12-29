@@ -114,6 +114,7 @@ iam.eligibilities.delete: admin
 iam.accessRequests.list: admin, auditor
 iam.accessRequests.get: admin, auditor
 iam.accessRequests.cancel: admin
+iam.accessRequests.revoke: admin
 platform.organizations.list: platform.viewer, platform.admin
 platform.organizations.create: platform.admin
 platform.organizations.get: platform.viewer, platform.admin

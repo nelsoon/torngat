@@ -15,6 +15,7 @@ AdminKeyList
 AgreementState
 AllowedOutside
 AllowedOutsideList
+ApproveAccessRequest
 ApprovedAccessView
 Arch
 AskedAccess

@@ -921,6 +921,14 @@ pub(crate) const ELIGIBILITY: &str = "/v1/orgs/{org}/eligibilities/{eligibility}
 /// The requests for a role for a time, and one of them ([`crate::access_requests`]).
 pub(crate) const ACCESS_REQUESTS: &str = "/v1/orgs/{org}/accessRequests";
 pub(crate) const ACCESS_REQUEST: &str = "/v1/orgs/{org}/accessRequests/{request}";
+/// What is done to a request. The first gives something; the others only take away, so they go through a
+/// freeze.
+const ON_A_REQUEST: &[&str] = &[
+    crate::access_requests::APPROVE,
+    crate::access_requests::DENY,
+    crate::access_requests::CANCEL,
+    crate::access_requests::REVOKE,
+];
 /// The exchange ([`crate::auth::exchange`]).
 pub(crate) const SESSIONS: &str = "/v1/orgs/{org}/sessions";
 
@@ -2252,12 +2260,22 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
         Post,
         ACCESS_REQUEST,
         Writes,
-        named(&[access_requests::CANCEL], &[access_requests::CANCEL]),
+        named(ON_A_REQUEST, &ON_A_REQUEST[1..]),
         custom(
-            access_requests::CANCEL,
-            access_requests::cancel_access_request,
+            access_requests::APPROVE,
+            access_requests::approve_access_request,
         ),
-        vec![],
+        vec![
+            custom(access_requests::DENY, access_requests::deny_access_request),
+            custom(
+                access_requests::CANCEL,
+                access_requests::cancel_access_request,
+            ),
+            custom(
+                access_requests::REVOKE,
+                access_requests::revoke_access_request,
+            ),
+        ],
     )
     .add(
         Get,
@@ -2969,16 +2987,17 @@ mod tests {
         );
         // The whole of what changes something of an organization with no permission: each is asked by whom
         // a record names, and one added here is the owner's decision (docs/SECURITY-NOTES.md). Their
-        // handlers' tests: `only_the_eligible_ask`, `a_request_is_cancelled_by_whom_it_concerns`.
+        // handlers' tests: `only_the_eligible_ask`, `only_a_named_approver_approves`,
+        // `a_request_is_cancelled_by_whom_it_concerns`, `a_binding_removed_marks_its_request`.
         let on_it = ScopeFrom::Organization;
-        let cancel: &[&str] = &[":cancel"];
+        let methods: &[&str] = &[":approve", ":deny", ":cancel", ":revoke"];
         let by_a_record: [(_, _, _, &[&str]); 2] = [
             (Verb::Post, "/v1/orgs/{org}/accessRequests", on_it, &[]),
             (
                 Verb::Post,
                 "/v1/orgs/{org}/accessRequests/{request}",
                 on_it,
-                cancel,
+                methods,
             ),
         ];
         assert_eq!(named, by_a_record);
@@ -3017,6 +3036,8 @@ mod tests {
             Permission::IamAccessRequestsList,
             Permission::IamAccessRequestsGet,
             Permission::IamAccessRequestsCancel,
+            // `a_binding_removed_marks_its_request`
+            Permission::IamAccessRequestsRevoke,
         ];
         for p in after_the_body {
             assert!(used.insert(p), "{p}: a route names it");
@@ -3280,14 +3301,16 @@ mod tests {
     /// turning off (`a_frozen_customer_can_still_turn_an_account_off`).
     #[test]
     fn what_passes_a_freeze_known_answer() {
-        const KNOWN: [&str; 11] = [
+        const KNOWN: [&str; 13] = [
             "GET /v1/orgs/{org}/projects/{project}/images/{image}/upload",
             "POST /v1/orgs/{org}/emergency:removePasskey",
             "POST /v1/orgs/{org}/identityProviders/{provider}:disable",
             "POST /v1/orgs/{org}/identityProviders/{provider}:removeWebClientSecret",
             "DELETE /v1/orgs/{org}/eligibilities/{eligibility}",
-            // By whom a record names: it takes a request back.
+            // By whom a record names: the end of a request, or of what it gave.
+            "POST /v1/orgs/{org}/accessRequests/{request}:deny",
             "POST /v1/orgs/{org}/accessRequests/{request}:cancel",
+            "POST /v1/orgs/{org}/accessRequests/{request}:revoke",
             "PATCH /v1/orgs/{org}/serviceAccounts/{account}",
             "DELETE /v1/orgs/{org}/serviceAccounts/{account}/keys/{key}",
             "DELETE /v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations/{other}",
@@ -3330,7 +3353,10 @@ mod tests {
             "GET /v1/orgs/{org}/accessRequests/{request}",
         ];
         // Asked by whom a record names, with no permission, and refused by the gate all the same.
-        const NAMED_REFUSED: [&str; 1] = ["POST /v1/orgs/{org}/accessRequests"];
+        const NAMED_REFUSED: [&str; 2] = [
+            "POST /v1/orgs/{org}/accessRequests",
+            "POST /v1/orgs/{org}/accessRequests/{request}:approve",
+        ];
         let (mut found, mut refused) = (Vec::new(), 0);
         let (mut no_permission, mut named_refused) = (Vec::new(), Vec::new());
         for r in table().routes() {
@@ -3524,6 +3550,8 @@ mod tests {
             named(&|c| !reads(c) && c.shape.body.is_none()),
             known(
                 "POST /v1/orgs/{org}/accessRequests/{request}:cancel\n\
+                 POST /v1/orgs/{org}/accessRequests/{request}:deny\n\
+                 POST /v1/orgs/{org}/accessRequests/{request}:revoke\n\
                  POST /v1/orgs/{org}/emergency:challenge\n\
                  POST /v1/orgs/{org}/identityProviders/{provider}:removeWebClientSecret\n\
                  POST /v1/orgs/{org}/projects/{project}/images/{image}/upload:finish\n\
@@ -3627,7 +3655,15 @@ mod tests {
                 "-",
                 provider,
             ),
+            (
+                ":approve",
+                "approve_access_request",
+                "ApproveAccessRequest",
+                "AccessRequestView",
+            ),
+            (":deny", "deny_access_request", "-", "AccessRequestView"),
             (":cancel", "cancel_access_request", "-", "AccessRequestView"),
+            (":revoke", "revoke_access_request", "-", "AccessRequestView"),
             (
                 ":newReference",
                 "new_allowed_reference",
@@ -4077,7 +4113,10 @@ DELETE /v1/orgs/{org}/eligibilities/{eligibility} iam.eligibilities.delete
 GET /v1/orgs/{org}/accessRequests signed-in
 POST /v1/orgs/{org}/accessRequests named
 GET /v1/orgs/{org}/accessRequests/{request} signed-in
+POST /v1/orgs/{org}/accessRequests/{request}:approve named
+POST /v1/orgs/{org}/accessRequests/{request}:deny named
 POST /v1/orgs/{org}/accessRequests/{request}:cancel named
+POST /v1/orgs/{org}/accessRequests/{request}:revoke named
 GET /v1/orgs/{org}/tagKeys iam.tagKeys.list
 POST /v1/orgs/{org}/tagKeys iam.tagKeys.create
 GET /v1/orgs/{org}/tagKeys/{key} iam.tagKeys.list
@@ -4432,7 +4471,10 @@ DELETE /v1/orgs/{org}/eligibilities/{eligibility}: admin
 GET /v1/orgs/{org}/accessRequests: who belongs
 POST /v1/orgs/{org}/accessRequests: whom a record names
 GET /v1/orgs/{org}/accessRequests/{request}: who belongs
+POST /v1/orgs/{org}/accessRequests/{request}:approve: whom a record names
+POST /v1/orgs/{org}/accessRequests/{request}:deny: whom a record names
 POST /v1/orgs/{org}/accessRequests/{request}:cancel: whom a record names
+POST /v1/orgs/{org}/accessRequests/{request}:revoke: whom a record names
 GET /v1/orgs/{org}/tagKeys: viewer, editor, admin, auditor
 POST /v1/orgs/{org}/tagKeys: admin
 GET /v1/orgs/{org}/tagKeys/{key}: viewer, editor, admin, auditor

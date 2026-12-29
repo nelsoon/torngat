@@ -396,7 +396,7 @@ fn every_create_and_resize_is_checked() {
         "platform/nodes.rs update_node: update_object",
         "tenancy.rs update: update_object",
     ];
-    const DIRECT: [&str; 79] = [
+    const DIRECT: [&str; 80] = [
         // What the ways above write with.
         "auth/proof.rs transact: .transact",
         "auth/proof.rs write_one: .transact",
@@ -424,7 +424,8 @@ fn every_create_and_resize_is_checked() {
         "deny_rules.rs create_in: write_on",
         "deny_rules.rs delete_in: write_on",
         "access_requests.rs ask_in: write_on",
-        "access_requests.rs cancel_in: write_on",
+        "access_requests.rs end_in: write_on",
+        "access_requests/approve.rs approve_in: write_on",
         "eligibilities.rs delete_in: write_on",
         "identity_providers.rs create_in: write_in",
         "identity_providers.rs delete_in: write_in",

@@ -15,6 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use axum::extract::{Extension, Path, State};
 use serde::Deserialize;
+use time::OffsetDateTime;
 use tokio::sync::OwnedSemaphorePermit;
 use tokio::time::Instant;
 use torngat_api::iam::{
@@ -36,6 +37,7 @@ use torngat_store::{
 };
 use uuid::Uuid;
 
+use crate::access_requests::without_its_binding;
 use crate::answer::Show;
 use crate::auth::{Authorized, Own, no_such_role};
 use crate::conditions::save::Checked;
@@ -62,7 +64,7 @@ impl From<RoleBindingError> for ApiError {
 
 /// Written out for the scan of what the serving program touches
 /// (`crates/torngatd/tests/store_sides.rs`).
-fn binding_key(of: &Node, id: &str) -> Result<Key, ApiError> {
+pub(crate) fn binding_key(of: &Scope, id: &str) -> Result<Key, ApiError> {
     match of {
         Node::Platform {} => Err(ApiError::Internal("no route is for the platform's".into())),
         Node::Organization { org } => store_key("iam", &["orgs", org.as_str(), "bindings", id]),
@@ -434,10 +436,34 @@ impl Given {
         Ok((grantee(who), at))
     }
 
+    /// The removal of those that approvals made and whose time is over at `now`, `most` of them, which are
+    /// not among these any more.
+    pub(crate) fn without_run_out(
+        &mut self,
+        now: OffsetDateTime,
+        most: usize,
+    ) -> Result<Vec<Operation>, ApiError> {
+        let ran_out = |b: &mut StoredBinding| {
+            let read = b.binding.as_ref().filter(|b| b.origin == Origin::Approval);
+            let end = read.and_then(|b| b.formula()?.end());
+            end.is_some_and(|end| end <= now)
+        };
+        let gone = self.on.bindings.extract_if(.., ran_out).take(most);
+        let gone: Vec<_> = gone.map(|b| b.id).collect();
+        let keys = gone.iter().map(|id| self.key_of(id));
+        keys.map(|key| Ok(Operation::Delete { key: key? }))
+            .collect()
+    }
+
+    /// The key of the role binding `id` here.
+    pub(crate) fn key_of(&self, id: &str) -> Result<Key, ApiError> {
+        binding_key(&self.of, id)
+    }
+
     /// Refuses `new` where one that gives its role gives the same, and where there are as many as
     /// a node can have. Every one that is stored counts, whatever it gives, as each is read for
     /// every decision about a user.
-    fn takes(&self, new: &BindingRecord) -> Result<(), ApiError> {
+    pub(crate) fn takes(&self, new: &BindingRecord) -> Result<(), ApiError> {
         let providers = self.providers();
         let same = self.on.bindings.iter().find(|b| {
             b.binding.as_ref().is_some_and(|b| b.gives_as(new))
@@ -552,7 +578,7 @@ fn full(of: &Node) -> ApiError {
     ))
 }
 
-fn too_long() -> ApiError {
+pub(crate) fn too_long() -> ApiError {
     invalid(format!(
         "the role binding is longer than {MAX_ROLE_BINDING_RECORD_LEN} bytes as stored"
     ))
@@ -1203,8 +1229,16 @@ async fn delete_in(
         }
         let key = binding_key(&on.of, id)?;
         let logged = |done: &_| log(by, &on.of, &found, "removed", done);
-        let gone = Operation::Delete { key };
-        let done = given.write(authorized, Vec::new(), vec![gone], logged);
+        // What an approval gave is over, and its request says so.
+        let request = without_its_binding(st, by, &given.org, &found).await?;
+        let (was, marked) = request.unzip();
+        let gone = [Operation::Delete { key }].into_iter().chain(marked);
+        let done = given.write(
+            authorized,
+            was.into_iter().collect(),
+            gone.collect(),
+            logged,
+        );
         if done.await? {
             return Ok(Show(Empty {}));
         }

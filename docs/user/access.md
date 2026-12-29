@@ -316,7 +316,7 @@ deleted and made again under the same name has another. They are set for you: a 
 ## Say who may get a role for a time
 
 Instead of an `admin` all the time, a person can be **eligible**: they may ask for the role when they need it, for an hour for
-example, and somebody whom you named before approves. Approving is not there yet: until then an eligibility, and a request, give nothing.
+example, and somebody whom you named before approves. The role then ends by itself.
 
 ```sh
 torngat access eligible add --org acme --role admin --user corp/00u1ab2cd \
@@ -361,6 +361,9 @@ torngat access request cancel 0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b --org acme
 - You ask for the eligibility's role, where the eligibility is and for as long as it allows. For less, add `--for`, or
   `--project acme/web` for that project alone when the eligibility is on the organization.
 - **A request gives you nothing until somebody approves it.** Without an answer it is over after 24 hours: ask again.
+- When it is approved you have the role at once, without a new sign-in, until the time that the list shows. It then ends by itself. To
+  go on, ask again.
+- You are the only one who has it, also when a group of yours let you ask.
 - You see your own requests, and an approver those that they can answer. An `admin` and an `auditor` see all of them.
 - `cancel` takes a request back. The person who asked can, an approver, and an `admin`. It also works while the operator has frozen the
   organization; asking does not.
@@ -369,6 +372,31 @@ torngat access request cancel 0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b --org acme
 - A request that cannot be read is shown as `unreadable`, and counts as open: an `admin` removes it with `cancel`.
 - 512 requests that are over stay in the list. When new ones are made, the oldest that nobody approved go first, and one that was
   approved only when no other is left.
+
+### Approve, deny, or end it
+
+```sh
+torngat access request approve 0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b --org acme
+torngat access request approve 0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b --project acme/web --for 10m
+torngat access request deny 0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b --org acme
+torngat access request revoke 0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b --org acme
+```
+
+- **Only an approver whom the eligibility names can approve or deny**, themself or by a group. An `admin` who is not named cannot, and nobody
+  answers their own request. One approval is enough. An approver needs no role.
+- When a group may ask, look whether the person is still in it before you approve: somebody who left it after they asked can still be
+  approved.
+- **An hour of `admin` is `admin`.** In that time the person can give roles to others and make keys for service accounts, and those
+  stay when the hour is over. Approve it as you would give `admin`, or make an eligibility for a role that can do less.
+- You can give less than was asked: a shorter time with `--for`, one project of the organization with `--project`. Never more.
+- An approval makes a role binding for that person, which `torngat access list` shows with the others. Its condition is the time when it
+  ends. It counts among those that a place can have, and goes some time after it ended, when another request there is approved.
+- `revoke` ends the role before its time. The person who has it can, an approver, and an `admin`. Removing the role binding with
+  `torngat access revoke` does the same.
+- Removing the eligibility ends no role that was approved: revoke that too.
+- A request for a project that was deleted, or made again, cannot be approved: deny it. When a project is deleted while a role on it
+  runs, the role gives nothing, and its request is shown as `active` until its time is over.
+- While the operator has frozen the organization nothing is approved. `deny` and `revoke` work.
 
 ## The emergency account
 
@@ -424,6 +452,7 @@ the passkey of a phone or a computer.
 | Read, remove one | `GET`, `DELETE /v1/orgs/{org}/eligibilities/{id}` |
 | Ask for a role for a time; list the requests | `POST /v1/orgs/{org}/accessRequests`, `GET` on the same |
 | Read one; take it back | `GET /v1/orgs/{org}/accessRequests/{id}`, `POST /v1/orgs/{org}/accessRequests/{id}:cancel` |
+| Approve a request; deny it; end the role | `POST /v1/orgs/{org}/accessRequests/{id}:approve`, `:deny`, `:revoke` |
 | Give a role | `POST /v1/orgs/{org}/roleBindings`, `POST /v1/orgs/{org}/projects/{project}/roleBindings` |
 | List | `GET` on the same |
 | Read, take back | `GET`, `DELETE .../roleBindings/{id}` |
@@ -448,6 +477,9 @@ To ask for a role for a time, with the time in seconds; `node`, `seconds` and `r
   "reference": "T-1"
 }
 ```
+
+The body of `:approve` is `{}` for all that was asked, or less of it: `{"seconds": 600, "node": {"kind": "project", "org": "acme",
+"project": "web"}}`.
 
 For a role of your own, add `"role_owner": "organization"` beside `role`. To make one:
 
