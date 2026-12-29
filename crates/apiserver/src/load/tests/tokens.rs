@@ -771,6 +771,7 @@ async fn an_administrator_s_key_does_nothing_on_the_customers_api() {
     let all = torngat_store::Prefix::new("iam", ["orgs"]).unwrap();
     let stored = async || s.e.store.list(&all, None, 1000).await.unwrap();
     let before = stored().await;
+    let times = asked.len() as u64;
     for (method, path) in asked {
         let mut req = request(method.as_str(), &path, "", json!({}));
         req.headers_mut().remove(header::AUTHORIZATION);
@@ -779,6 +780,8 @@ async fn an_administrator_s_key_does_nothing_on_the_customers_api() {
         assert_eq!(reason(&v), "ADMIN_KEY_REFUSED", "{method} {path}");
     }
     assert_eq!(stored().await, before);
+    // Each is in the log's line of a minute, where an operator finds who still uses the key.
+    assert_eq!(s.e.st.places.denied_so_far(), times);
     s.end().await;
 }
 

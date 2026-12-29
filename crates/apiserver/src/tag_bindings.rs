@@ -372,8 +372,8 @@ async fn edited(
 
 fn unreadable_tags(of: &Node) -> ApiError {
     ApiError::FailedPrecondition(format!(
-        "{0} has tags that cannot be read: the organization's emergency account or an \
-         administrator's key can take all of them off, with DELETE {0}/tagBindings?all=true",
+        "{0} has tags that cannot be read: the organization's emergency account (in \
+         `system`, an administrator's key) can take all of them off, with DELETE {0}/tagBindings?all=true",
         path(of)
     ))
 }

@@ -1874,7 +1874,7 @@
       },
       "CreateRoleBindingRequest": {
         "additionalProperties": false,
-        "description": "The body that makes a role binding. The caller must have every permission of the role there; a role that has none yet is given by an administrator's key alone.",
+        "description": "The body that makes a role binding. The caller must have every permission of the role there. A role that has none is not given, but in `system` by an administrator's key.",
         "properties": {
           "spec": {
             "$ref": "#/components/schemas/NewRoleBindingSpec"

@@ -465,6 +465,8 @@ pub async fn gate(
     // Before its route, and before it is sent on to the leader: there is none for it here.
     let is_customers = gate.tokens.is_some();
     if is_customers && matches!(caller.principal, Principal::AdminKey { .. }) {
+        // In the log's line of a minute, by the key's name: a program that still uses it is found there.
+        state.places.denied(&caller.principal);
         drain(req.into_body());
         return Err(ApiError::AdminKeyRefused);
     }
@@ -1629,15 +1631,16 @@ async fn decide(
                 }
                 (Some(Gives::Role(role, owner)), Some(Give::InactivePermission)) => {
                     return Err(crate::crud::invalid(format!(
-                        "the role {} has a permission that gives nothing on this server: only an \
-                         administrator key can give it",
+                        "the role {} has a permission that gives nothing on this server: it can be \
+                         given once that permission is taken out of it (in `system`, an \
+                         administrator's key can give it as it is)",
                         role_as(role, *owner)
                     )));
                 }
                 // Nobody can show that they hold all of it.
                 (Some(_), Some(_)) => {
                     state.places.denied(&caller.principal);
-                    return Err(ApiError::AdminKeyOnly);
+                    return Err(ApiError::AdminKeyOnlyEmptyRole);
                 }
             }
             let session = caller.session_id();

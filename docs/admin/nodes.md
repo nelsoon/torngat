@@ -488,11 +488,11 @@ goes), in the same write as the roles: it has a number (1, then
 one more for each removal of that node), and `torngat node get` and `torngat node removals` show it with the instances
 that still hold the node (`org/project/name`, and whether each has a disk on the node).
 
-- **Nothing is stopped by the removal itself.** Running instances keep running on the node. An instance you stop
-  (`torngat instance stop`) is taken off the node once the node reports it stopped; one without disks on the node
+- **Nothing is stopped by the removal itself.** Running instances keep running on the node. An instance that its
+  customer stops (`torngat instance stop`; for one of `system`, you) is taken off the node once the node reports it stopped; one without disks on the node
   can then be started elsewhere, and one with a volume on the node stays `stopped` with the message `its disks are
   kept; it starts again when the node is back`. The node starts no instance while `compute` is away (see below).
-- **An instance you delete** that the node never started (placed there while `compute` was away, or one that
+- **An instance that is deleted** and that the node never started (placed there while `compute` was away, or one that
   failed to start) is taken off the node once the node reports it keeps no instance, so its delete finishes. No
   other instance is released that way.
 - **After 60 minutes** a removal with instances left shows `failed`. That is a display: nothing happens because of
@@ -512,7 +512,7 @@ that still hold the node (`org/project/name`, and whether each has a disk on the
   service`; one with a volume on the node stays `pending`, with `... its disks are kept; it starts again when the
   node is back`, and starts there again once you give the node `compute`. The removal then ends `forced`. No disk,
   volume, pool or key is deleted or changed; disks on the node stay there, and keep the node's storage busy, until
-  you delete the instance or its volumes.
+  the customer deletes the instance or its volumes (those of `system`, you).
 - **A node that does not report** (off, unreachable) keeps its instances: nothing is taken off a node that has not
   said it stopped them. Bring it back, or [remove the node](#remove-a-node) once it is gone for good.
 - **Giving `compute` back** cancels a removal that has no force, in the same write. It is refused while a force
@@ -1233,9 +1233,10 @@ The `controller` address of a node's `node.json` may be a DNS name (`ctl.example
 its list, and a name you point at the controllers that remain, or at a restored one, keeps reaching the cluster
 whatever happens to their addresses.
 
-The API answers on every controller. One that does not lead checks your key, then sends the client to the controller
-that leads, at its peer address, port 8443 for the customers' API and 8444 for the operators', which does the work with an administrator's key (the client
-follows, see [the command-line client](cli.md#connect)). So keep each controller's network API listeners there, or on every
+The API answers on every controller. One that does not lead checks who asks, then sends the client to the controller
+that leads, at its peer address (the client follows, see [the command-line client](cli.md#connect)). Port 8444, the operators' API, does
+the work of an administrator's key. Port 8443, the customers' API, does that of their people and service accounts, and refuses
+an administrator's key on every controller. So keep each controller's network API listeners there, or on every
 address: the customers' program warns at start when `--api-tls` does not take it, the serving program when `--platform-api-tls` does not. Give
 the client the address of every controller, and let the machine you administer from reach ports 8443 and 8444 of each. A
 controller that is being made a voter (`learner` in `torngat member list`) answers the API too, as one that does not

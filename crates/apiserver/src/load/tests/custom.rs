@@ -512,7 +512,10 @@ async fn a_stored_role_with_an_unknown_permission_is_the_key_s_to_give() {
     assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
     let said = v.to_string();
     assert!(said.contains("the role ops of the organization"), "{v}");
-    assert!(said.contains("only an administrator key"), "{v}");
+    assert!(
+        said.contains("once that permission is taken out of it"),
+        "{v}"
+    );
     e.give_own(WEB, "ops", "x").await;
     e.store.shutdown().await.unwrap();
 }

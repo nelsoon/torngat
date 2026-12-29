@@ -53,11 +53,13 @@ What changes, for all organizations at once:
   is logged. Access for support, which a customer gives, is not there yet.
 - **`127.0.0.1:8080` is gone**, and with it the option `--api` of `torngatd tenant`. Take it out of a drop-in of
   `torngat-controller-tenant.service` before the update: the program does not start with it. A tunnel needs port 8081 alone.
-- `GET /v1/version` and `GET /v1/roles` are on the operators' API alone. Only an administrator's key could ask them before.
+- `GET /v1/version` and `GET /v1/roles` are on the operators' API alone. Only an administrator's key could ask them before. A `torngat` from
+  before this update that is given `--api https://<controller>:8443` cannot show the server's version any more: update it too.
 - `torngat` uses `~/.config/torngat/admin.pem` for the operators' API alone. For what is in a customer's organization it takes your
   session there (`torngat login`), or the key file that you name with `--key-file`. The default of `--api` is `https://127.0.0.1:8443`.
 - **A script or a program that works in a customer's organization with an administrator's key stops working.** It needs a
-  [service account](../user/service-accounts.md) that the customer makes.
+  [service account](../user/service-accounts.md) that the customer makes. To [find such programs](troubleshooting.md), read the log of
+  `torngat-controller-tenant`: it counts the refused requests once a minute, with the name of the key.
 
 ## An operation is read under its project (breaking)
 

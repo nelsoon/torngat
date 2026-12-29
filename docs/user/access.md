@@ -7,9 +7,11 @@ run the platform opens nothing in your organization. [What they can do to it](#w
 
 ## What the operator can do
 
-Those who run the platform cannot read or change what is in your organization with their administrator's key: its projects, people,
-roles, limits, consoles. They can:
+Those who run the platform cannot read or change what is in your organization with their administrator's key: its projects' settings,
+people, roles, limits, consoles. They can:
 
+- see which instances, volumes and images there are, to run the machines: the name, the project, the state, the size and the machine of each.
+  Not what you wrote in them, such as labels, descriptions, user data or SSH keys;
 - [freeze](projects.md) it, which stops its instances or refuses changes, with a reason that you read; and delete it, once no project is
   in it;
 - name an administrator for it, when nobody administers it any more;

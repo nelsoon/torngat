@@ -47,10 +47,8 @@ use torngat_api::session::{ActAs, CreateVisitRequest};
 use zeroize::Zeroizing;
 
 use crate::Cli;
-use crate::common::{
-    config_file, key_file, make_folder_of, parse, print, print_json, write_new_private,
-};
-use crate::http::{ApiError, Client, ClusterCa, KeyFile, TIMEOUT, local, settled};
+use crate::common::{config_file, make_folder_of, parse, print, print_json, write_new_private};
+use crate::http::{ApiError, Client, ClusterCa, TIMEOUT, customer_in, local, settled};
 use crate::issuer::{self, NotRenewed, Renewed};
 use crate::login_file::LoginFile;
 use crate::output::{self, FileArg};
@@ -988,9 +986,15 @@ impl Place {
             ));
         }
         if !is_below(&s.organization, path) {
+            let what_does = match customer_in(path) {
+                Some(_) => {
+                    "for another organization, sign in there with `torngat login`, or make a session \
+                     there from this one with `torngat visit`, and give its name with --session"
+                }
+                None => "this needs an administrator's key (--key-file, without --session)",
+            };
             return Err(format!(
-                "the session {} is of the organization {} and reaches nothing else: this needs \
-                 the administrator's key (--key-file, without --session)",
+                "the session {} is of the organization {} and reaches nothing else: {what_does}",
                 self.name, s.organization
             ));
         }

@@ -1516,6 +1516,13 @@ async fn a_person_goes_to_another_organization() {
         .run(&["--session", "partner", "api", "GET", PROJECTS])
         .await;
     assert_eq!(o.code, 1, "it reaches nothing at home");
+    let says = |o: &Out, what: &str| assert!(o.stderr.contains(what), "{what}: {}", o.stderr);
+    for what in ["torngat login", "torngat visit", "--session"] {
+        says(&o, what);
+    }
+    assert!(!o.stderr.contains("key"), "{}", o.stderr);
+    let nodes = ["--session", "partner", "api", "GET", "/v1/platform/nodes"];
+    says(&s.run(&nodes).await, "an administrator's key");
     assert_eq!(s.sent(), []);
 
     // Again, in its place: the one before is ended.

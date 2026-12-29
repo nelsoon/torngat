@@ -15,7 +15,7 @@ use torngat_iam::EMERGENCY_SESSION_LIFE;
 use torngat_pki::SessionToken;
 use torngat_store::Transaction;
 
-use super::super::freeze::LEVELS;
+use super::super::custom::{READS, give_own};
 use super::super::grants::parsed;
 use super::bound::REGISTRATION;
 use super::exchange::{COUNT_KEY, endless};
@@ -226,7 +226,8 @@ async fn the_emergency_account_takes_off_tags_that_cannot_be_read() {
         assert!([403, 503].contains(&status.as_u16()), "{status}: {v}");
         let (status, v) = take_off(&format!("{tags}/env")).await;
         let says = v["error"]["message"].as_str().unwrap();
-        assert!(status == 400 && says.contains("emergency account"), "{v}");
+        let who = "emergency account (in `system`, an administrator's key)";
+        assert!(status == 400 && says.contains(who), "{v}");
 
         let freeze = e.freeze_to(&org(), "changes").await;
         assert_eq!(take_off(&all).await.0, 403);
@@ -605,6 +606,33 @@ async fn the_emergency_account_deletes_a_provider_that_cannot_be_read() {
     assert_eq!(delete(&uri).await, (200, json!({})));
     assert!(m.s.e.store.get(&at(IDP_KEY)).await.unwrap().is_none());
     assert_eq!(m.get(WHOAMI, &cookie).await.0, 200);
+    m.s.end().await;
+}
+
+/// A role with a permission that is not known here is given by nobody of an organization, its emergency
+/// account neither, which can take that permission out and give it then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_emergency_account_repairs_a_role_before_it_gives_it() {
+    let m = Emergency::new().await;
+    let with_more = [READS, &["network.networks.dance"]].concat();
+    m.s.e.role("ops", 1, &with_more).await;
+    let cookie = m.cookie().await;
+    let send = async |method: &str, uri: &str, body: Value| {
+        let (status, _, v) = m.s.send(cooked(method, uri, &cookie, body)).await;
+        (status.as_u16(), v)
+    };
+    let give = || send("POST", ACME, give_own("ops", "ann"));
+    let (status, v) = give().await;
+    assert_eq!(status, 400, "{v}");
+    assert!(
+        enrolment::why(&v).contains("once that permission is taken out of it"),
+        "{v}"
+    );
+    let without = json!({"permissions": READS});
+    let (status, v) = send("PATCH", "/v1/orgs/acme/roles/ops", without).await;
+    assert_eq!(status, 200, "{v}");
+    let (status, v) = give().await;
+    assert_eq!(status, 200, "{v}");
     m.s.end().await;
 }
 

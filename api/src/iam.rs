@@ -558,8 +558,8 @@ pub fn valid_principal_id(id: &str) -> bool {
     (1..=MAX_PRINCIPAL_ID_LEN).contains(&id.len()) && !id.contains(crate::is_hidden)
 }
 
-/// The body that makes a role binding. The caller must have every permission of the role there; a
-/// role that has none yet is given by an administrator's key alone.
+/// The body that makes a role binding. The caller must have every permission of the role there. A
+/// role that has none is not given, but in `system` by an administrator's key.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]

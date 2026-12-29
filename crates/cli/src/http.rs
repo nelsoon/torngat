@@ -120,17 +120,19 @@ enum Side {
     Operators,
 }
 
+/// The customer's organization that `path` is of, with or without a query; `None`: it is the
+/// operators' to answer.
+pub(crate) fn customer_in(path: &str) -> Option<&str> {
+    let below = path.split('?').next()?.strip_prefix("/v1/orgs/")?;
+    // Without the suffix of a custom method.
+    let org = below.split(['/', ':']).next()?;
+    (!torngat_api::tenancy::is_on_operators_side(org)).then_some(org)
+}
+
 impl Side {
-    /// The side that has `path`, with or without a query.
+    /// The side that has `path`.
     fn of(path: &str) -> Self {
-        let path = path.split('?').next().unwrap_or_default();
-        // Without the suffix of a custom method.
-        let org = path.strip_prefix("/v1/orgs/");
-        let org = org.and_then(|below| below.split(['/', ':']).next());
-        match org {
-            Some(org) if !torngat_api::tenancy::is_on_operators_side(org) => Self::Customers,
-            _ => Self::Operators,
-        }
+        customer_in(path).map_or(Self::Operators, |_| Self::Customers)
     }
 
     /// The name its servers prove.

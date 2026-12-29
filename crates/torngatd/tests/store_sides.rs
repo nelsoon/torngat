@@ -4460,7 +4460,7 @@ const READS_THE_SYSTEM_ORGANIZATION_S_NAME: &[(&str, &str)] = &[
         "crates/apiserver/src/tenancy/platform.rs",
         "refuse_for_the_platform_s",
     ),
-    ("crates/cli/src/http.rs", "of"),
+    ("crates/cli/src/http.rs", "customer_in"),
     ("crates/cli/src/login.rs", "refuse_the_platform_s"),
     // Whose API is asked who the caller is.
     ("crates/cli/src/session.rs", "whoami"),

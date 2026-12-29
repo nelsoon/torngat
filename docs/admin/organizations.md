@@ -66,7 +66,7 @@ instance runs, the nodes' logs, and [your own organization](#your-own-workloads)
 
 | You can no longer | Who does it now |
 |---|---|
-| See what is in the organization: its projects, why an instance or an operation failed, a console | its people. Ask them for the text of the error, or the operation's name |
+| See what is in the organization: its projects' settings, why an instance or an operation failed, a console | its people. Ask them for the text of the error, or the operation's name. Of instances, volumes and images you still see names, projects, phases and places, with [`torngat placement`](cli.md#where-instances-volumes-and-images-are) |
 | Take one stolen passkey away from its emergency account | an `admin` of it, or the account itself. Yours is the [recovery](#when-every-passkey-is-lost), which ends all of them |
 | Repair its limits, custom limits, roles, deny rules, tags or an identity provider's record | its emergency account, which no deny rule and none of these holds back |
 | Prepare a project, a first service account or a limit; change its display name or how long a session lasts | its emergency account, which is there first |
@@ -438,11 +438,28 @@ emergency account**, and only with the right to it: read the contract first, sin
 
 2. Use the code yourself, on the page in [`SIGN_IN`](install.md#browsers) (`https://signin.example.com/#acme`), with a passkey of
    your own, and sign in: `torngat login --emergency --organization acme --sign-in https://signin.example.com`.
-3. With that session, delete from the inside out: in each project of `torngat project list --org acme` the instances, the volumes,
-   the images and the networks, then the project (`torngat project delete acme/web`). Turn a volume's `delete_protection`
-   off first. The session lasts an hour: sign in again to go on.
-4. `torngat logout`, then `torngat org delete acme`, with your administrator's key. The emergency account goes with the
-   organization, and its name is never given again.
+3. With that session, which is named `acme-emergency`, delete from the inside out. It lasts an hour: sign in again to go on.
+
+   ```sh
+   torngat --session acme-emergency project list --org acme
+   # in each project, for each of its instances, volumes, images and networks:
+   torngat --session acme-emergency --project acme/web instance list
+   torngat --session acme-emergency --project acme/web instance delete vm1
+   # a volume with delete_protection, before its delete:
+   echo '{"spec": {"delete_protection": false}}' | torngat --session acme-emergency \
+     api PATCH /v1/orgs/acme/projects/web/volumes/data --data -
+   torngat --session acme-emergency --project acme/web volume delete data
+   torngat --session acme-emergency project delete acme/web
+   ```
+
+4. End that session, then delete the organization with your administrator's key:
+
+   ```sh
+   torngat --session acme-emergency logout
+   torngat --key-file ~/.config/torngat/admin.pem org delete acme
+   ```
+
+   The emergency account goes with the organization, and its name is never given again.
 
 **If the organization is frozen**, steps 1 and 2 work as they are. For step 3, allow deletes and leave the freeze:
 `torngat freeze change acme --deletes allowed --reason "the customer left"`. Projects with a freeze of their own need the same. A
