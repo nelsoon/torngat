@@ -310,6 +310,10 @@ torngat instance start vm-1 --project acme/web --wait
 - For a few seconds after any other change of a stopped instance's `spec`, the machine that holds it has not yet said that it is
   still stopped, and a new size is refused the same way. Put both changes in one `PATCH`, or send the stop again: its
   operation is done once the size can change.
+- If the stop fails or does not end (its machine is down, or `status.phase` is `failed`), the size cannot change, and
+  stopping it again may not help: ask the operator.
+- If the machine is lost just after a size change, a second change is refused until the machine is back or the instance is no
+  longer on it.
 - An instance that is on no machine yet can change its size at any time, unless its start is asked.
 - More memory is asked for at the start, which can find [no room](#starting-and-stopping-an-instance) (`NO_CAPACITY`): the
   instance then stays stopped at its new size. Change it back, or to less, and start it again.
