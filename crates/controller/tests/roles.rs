@@ -62,9 +62,7 @@ async fn join_and_run(e: &Env, name: &str, runtime: FakeRuntime) -> AgentConfig 
     let dir = kept.follow.as_ref().unwrap().dir.clone();
     tokio::spawn(async move {
         for _ in 0..8 {
-            let roles = torngat_agent::roles::read(&dir);
-            let guests = torngat_agent::roles::guests(roles.as_ref(), &runtime.instances_kept());
-            let runtime = guests.run().then(|| runtime.clone());
+            let runtime = guests(&dir, &runtime).then(|| runtime.clone());
             if start(&kept, runtime).await.ok() != Some(Stopped::Roles) {
                 return;
             }
