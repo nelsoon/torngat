@@ -68,9 +68,16 @@ const CUSTOMERS: usize = 8;
 /// The questions queued for the task.
 const ASKED: usize = 256;
 
-/// Where the records that count are, and the limits, each under `orgs/<org>`.
-const KEYSPACES: [&str; 6] = [
-    "compute", "storage", "images", "network", "tenancy", "quotas",
+/// Where the records that count are, and the limits: each keyspace, and what comes before the
+/// organization's name.
+const KEYSPACES: [(&str, &str); 7] = [
+    ("compute", "orgs"),
+    ("storage", "orgs"),
+    ("images", "orgs"),
+    ("network", "orgs"),
+    ("tenancy", "orgs"),
+    ("quotas", "orgs"),
+    ("quotas", "projects"),
 ];
 
 fn prefix(keyspace: &str, segments: &[&str]) -> Result<Prefix, StoreError> {
@@ -80,7 +87,7 @@ fn prefix(keyspace: &str, segments: &[&str]) -> Result<Prefix, StoreError> {
 
 /// What the task watches: the records that count, the limits, and the organizations' own.
 fn watched() -> Result<Vec<Prefix>, StoreError> {
-    let count = KEYSPACES.into_iter().map(|k| prefix(k, &["orgs"]));
+    let count = KEYSPACES.into_iter().map(|(k, first)| prefix(k, &[first]));
     let own = prefix("tenancy", &["organizations"]);
     count.chain([own, defaults()]).collect()
 }
@@ -370,11 +377,11 @@ impl Organization {
 
     /// The quota of `of`, whose organization this is.
     fn quota(&self, of: &Of) -> Quota {
-        let own = self.limits_at(quotas::org_key(&of.org)).flatten();
+        let own = self.set_at(quotas::org_key(&of.org)).flatten();
         Quota {
             used: self.used(of.project.as_ref()),
-            limits: own.copied().unwrap_or_default(),
-            in_force: QuotaLimits::new(|name| self.limit(&of.org, name)),
+            limits: own.map(|set| set.limits).unwrap_or_default(),
+            in_force: QuotaLimits::new(|name| self.organization_limit(&of.org, name)),
         }
     }
 
@@ -700,8 +707,8 @@ fn read_copy(
         };
         organization.take(change).ok_or_else(does_not_fit)?;
     }
-    for keyspace in KEYSPACES {
-        let prefix = prefix(keyspace, &["orgs", org.as_str()])?;
+    for (keyspace, first) in KEYSPACES {
+        let prefix = prefix(keyspace, &[first, org.as_str()])?;
         let mut after: Option<Key> = None;
         loop {
             #[cfg(any(test, feature = "test-util"))]

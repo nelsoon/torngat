@@ -532,6 +532,8 @@ torngat project create acme/web [--parent team] [--display-name TEXT] [--descrip
 torngat project list --org acme [--parent team]
 torngat project show acme/web
 torngat project quota get acme/web
+torngat project quota set acme/web [--instances N] [--vcpus N] [--memory-mib N] [--volumes N] [--storage-gib N] [--images N] [--networks N]
+torngat project quota reset acme/web
 torngat project update acme/web --description "public site"
 torngat project move acme/web --parent ops|--no-parent [--confirm web]
 torngat project delete acme/web [--uid UID]
@@ -542,6 +544,8 @@ torngat project delete acme/web [--uid UID]
   every folder and project with the folder it is in: see [folders](../user/folders.md).
 - `folder move` and `project move` print on standard error which roles end and which begin to count in what is moved. Without a
   terminal they need `--confirm` with its name.
+- `torngat project quota set` limits one project within what its organization may have: `N` is a number, or `none`. See
+  [limits of one project](../user/projects.md#quota-of-a-project).
 - `torngat service-account` works on the service accounts of an organization and their keys: see
   [service accounts](../user/service-accounts.md).
 - `torngat outside` works on what an organization says of others: see

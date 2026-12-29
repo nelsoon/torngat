@@ -175,7 +175,7 @@ impl Issued {
             ConditionFailed { .. }
             | PreconditionFailed { .. }
             | QuotaExceeded(_)
-            | QuotaUnreadable
+            | QuotaUnreadable { .. }
             | QuotaBusy,
         ) = answer
         {

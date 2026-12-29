@@ -56,7 +56,8 @@ use crate::codec::BoundedDecoder;
 /// 20: `Quota.Use`, what an organization or a project holds, as a quota counts it (#145).
 /// 21: the answers of the quota's check to a write of the customers' API (#145).
 /// 22: the limits in the answer of `Quota.Use`, which the customers' API asks too (#145).
-pub const SEAM_PROTOCOL: u32 = 22;
+/// 23: whose limits cannot be read, in the answer to a write (#145).
+pub const SEAM_PROTOCOL: u32 = 23;
 
 /// The metadata key every seam call carries [`SEAM_PROTOCOL`] in, as decimal text.
 pub const SEAM_PROTOCOL_HEADER: &str = "torngat-seam-protocol";

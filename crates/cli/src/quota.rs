@@ -1,4 +1,5 @@
-//! `torngat quota`: how much organizations may have, and what they hold. For the operator.
+//! `torngat quota`: how much organizations may have, and what they hold. For the operator. And the limits
+//! that an organization sets its own projects ([`ProjectLimits`]).
 
 use clap::{Args, Subcommand};
 use serde_json::{Value, json};
@@ -92,9 +93,87 @@ fn limit(said: &str) -> Result<Value, String> {
     }
 }
 
+/// Each a number, or "none".
+#[derive(Args, Debug)]
+#[group(required = true, multiple = true)]
+pub(crate) struct ProjectLimits {
+    /// Instances, running or not: a number, or "none", as each limit
+    #[arg(long, value_name = "LIMIT", value_parser = project_limit)]
+    instances: Option<Value>,
+    /// vCPUs of the instances that run or are to run
+    #[arg(long, value_name = "LIMIT", value_parser = project_limit)]
+    vcpus: Option<Value>,
+    /// Memory of the same instances, in MiB
+    #[arg(long, value_name = "LIMIT", value_parser = project_limit)]
+    memory_mib: Option<Value>,
+    /// Volumes, but not the boot disk of an instance
+    #[arg(long, value_name = "LIMIT", value_parser = project_limit)]
+    volumes: Option<Value>,
+    /// Size of all volumes and boot disks, in GiB
+    #[arg(long, value_name = "LIMIT", value_parser = project_limit)]
+    storage_gib: Option<Value>,
+    /// Images
+    #[arg(long, value_name = "LIMIT", value_parser = project_limit)]
+    images: Option<Value>,
+    /// Networks
+    #[arg(long, value_name = "LIMIT", value_parser = project_limit)]
+    networks: Option<Value>,
+}
+
+/// The limit that `said` is, as the API has it; null for "none".
+fn project_limit(said: &str) -> Result<Value, String> {
+    match said {
+        "none" => Ok(Value::Null),
+        number => match number.parse::<u64>() {
+            Ok(most) => Ok(most.into()),
+            Err(_) => Err("not a number, nor \"none\"".into()),
+        },
+    }
+}
+
+impl ProjectLimits {
+    /// Sets them at `path`, the quota of one project.
+    pub(crate) async fn set(&self, c: &Client, path: &str) -> Result<Value, String> {
+        let given = [
+            &self.instances,
+            &self.vcpus,
+            &self.memory_mib,
+            &self.volumes,
+            &self.storage_gib,
+            &self.images,
+            &self.networks,
+        ];
+        set(c, path, &given, "are none").await
+    }
+}
+
+/// Sets the limits `given`, in the order of [`output::QUOTA_NAMES`], at `path`, on the condition that what
+/// is there is still what is read here. `others`: what those not given are when what is there cannot be read.
+async fn set(
+    c: &Client,
+    path: &str,
+    given: &[&Option<Value>],
+    others: &str,
+) -> Result<Value, String> {
+    change_setting(c, path, |now| {
+        if now["unreadable"] == true {
+            eprintln!("The limits that were set cannot be read: those not given now {others}.");
+        }
+        let mut limits = now["limits"].take();
+        for (name, limit) in output::QUOTA_NAMES.into_iter().zip(given) {
+            if let Some(limit) = limit {
+                limits[name] = limit.clone();
+            }
+        }
+        *now = json!({"limits": limits, "etag": now["etag"]});
+        Ok(())
+    })
+    .await
+}
+
 impl Limits {
-    /// `limits` with the given ones in their places.
-    fn over(&self, mut limits: Value) -> Value {
+    /// Sets them at `path`: an organization's, or the defaults.
+    async fn set(&self, c: &Client, path: &str) -> Result<Value, String> {
         let given = [
             &self.instances,
             &self.vcpus,
@@ -105,28 +184,11 @@ impl Limits {
             &self.networks,
             &self.projects,
         ];
-        for (name, limit) in output::QUOTA_NAMES.into_iter().zip(given) {
-            if let Some(limit) = limit {
-                limits[name] = limit.clone();
-            }
-        }
-        limits
-    }
-
-    /// Sets them at `path`, on the condition that what is there is still what is read here.
-    async fn set(&self, c: &Client, path: &str) -> Result<Value, String> {
-        change_setting(c, path, |now| {
-            if now["unreadable"] == true {
-                let others = match path {
-                    DEFAULTS => "are the ones that the platform comes with",
-                    _ => "follow the defaults",
-                };
-                eprintln!("The limits that were set cannot be read: those not given now {others}.");
-            }
-            *now = json!({"limits": self.over(now["limits"].take()), "etag": now["etag"]});
-            Ok(())
-        })
-        .await
+        let others = match path {
+            DEFAULTS => "are the ones that the platform comes with",
+            _ => "follow the defaults",
+        };
+        set(c, path, &given, others).await
     }
 }
 

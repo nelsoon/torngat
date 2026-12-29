@@ -241,10 +241,14 @@ asks for before it writes it.
   writes at once cannot pass a limit together. The write goes to the store pinned to the lead that its place was taken in
   (`Store::transact_in`). One without a clear answer keeps its place until a barrier has answered (`Store::barrier`): then it
   has landed, or never will. The places are not in what a lagged watch or a recount drops.
+- **The limits of a project.** An organization limits its own projects, in `quotas/projects/<org>/<project>`: of the same
+  numbers but `projects`, and without defaults. The ledger holds them with the counts, of the build and of the watch, and a write is
+  held to those of the project first and then to those of the organization. They are of the project's id, so those of a project that
+  had the name before hold nobody.
 - **The answers.** Over the limit by what is stored alone: `403 RESOURCE_EXHAUSTED`, with `QUOTA_EXCEEDED` in `error.details`
-  for each limit. Over it only with the places of others: the write waits up to a second for them, then `503` with
-  `Retry-After`. A record of limits that cannot be read, where it decides: `503 QUOTA_UNREADABLE` until the operator sets it
-  again. Before one of these is answered the write's own conditions are read: if one fails, the answer is that, as without a quota. So a
+  for each limit, the project's before the organization's. Over it only with the places of others: the write waits up to a second for them, then `503` with
+  `Retry-After`. A record of limits that cannot be read, where it decides: `503 QUOTA_UNREADABLE` until it is set
+  again, by the operator or, that of a project, by the organization. Before one of these is answered the write's own conditions are read: if one fails, the answer is that, as without a quota. So a
   request whose id was used before gets its first answer, and a name that is taken is said to be.
 - What is held of records that cannot be read is not known, so the check goes by what is known, and the operator sees how many
   there are.
@@ -253,6 +257,9 @@ asks for before it writes it.
 - `PUT` and `DELETE /v1/platform/quotas/{org}` and `PUT /v1/platform/settings/quotas` write the records, on the condition of their
   etag. A limit below what is held is taken, and the answer says so (`over`): nothing is deleted or stopped. The delete of an
   organization takes its record along.
+- `PUT` and `DELETE /v1/orgs/{org}/projects/{project}/quota` (`quotas.rs`) do the same for a project. The permission is asked on the
+  organization by the route and on the project by the handler, whose freeze and deny rules so hold too. The write is also on the
+  condition of the project's record: one that is deleted meanwhile is left no limits.
 
 **One object for a uid** (`used` in `crates/seam/src/record.rs`, `crates/controller/src/one_uid.rs`; #571). Of the
 instances, the volumes or the images that say one uid, the one at a key that the customers' API cannot write is used;

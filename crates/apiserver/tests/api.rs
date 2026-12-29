@@ -8937,6 +8937,21 @@ async fn a_tenancy_write_of_unknown_outcome_is_logged() {
         want.push(format!(
             "tenancy object not known to be {line}uid={uid} by_name=test"
         ));
+        // A write that adds to a quota and had no answer is followed by barriers, until one is
+        // answered: the first within the stall, the next a second after it gave up. One that takes
+        // the next stall lets the next write through once it is over. So the next stall waits until
+        // none was asked for longer than the two are apart, by this task's own steps.
+        let (mut asked, mut quiet) = (store.op_counts().1, 0);
+        while quiet < 125 {
+            assert!(
+                tokio::time::Instant::now() < until,
+                "{method} {uri}: still asked"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let now = store.op_counts().1;
+            quiet = if now == asked { quiet + 1 } else { 0 };
+            asked = now;
+        }
     }
     assert_eq!(tenancy_lines(&logs), want);
     assert!(!logs.text().contains("Secret"), "{}", logs.text());

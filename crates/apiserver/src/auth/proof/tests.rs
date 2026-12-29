@@ -483,7 +483,8 @@ fn every_create_and_resize_is_checked() {
         "platform/freezes.rs change: write_at",
         "platform/freezes.rs create: write_at",
         "platform/freezes.rs lift: write_at",
-        // The limits of the quotas, which the operator sets: records of their own, as the freezes.
+        // The limits of the quotas, which the operator sets, and those of a project, which its
+        // organization does: records of their own, as the freezes.
         "platform/quotas.rs made: .transact",
         // The platform's own.
         "crud.rs create_on_node_from: .transact",
@@ -601,6 +602,16 @@ mod stored {
         assert_eq!(keys(&web).await, [state[0], state[1], list]);
         assert_eq!(keys(&acme).await, [state[0], list]);
         assert_eq!(keys(&Scope::Platform).await, [list]);
+        // Let in on the organization and then asked on the project (`crate::quotas`): no more than what
+        // was let in on the project.
+        let by = let_in(&st, &acme).await.unwrap();
+        by.also(Permission::TenancyProjectQuotasUpdate, &web)
+            .await
+            .unwrap();
+        let conditions = by.proof.conditions();
+        let mut both: Vec<_> = conditions.iter().map(|c| c.key().as_str()).collect();
+        both.sort_unstable();
+        assert_eq!(both, [list, state[0], state[1]]);
 
         // For a person the folders above are in it too: here the most there can be.
         use torngat_api::Name;
@@ -648,6 +659,23 @@ mod stored {
         let folders = four.map(|n| format!("tenancy/state/orgs/acme/folders/{n}"));
         let [eng, core, team, apps] = folders.each_ref().map(String::as_str);
         assert_eq!(keys, [state[0], eng, core, team, apps, state[1], list]);
+
+        // The same person, let in on the organization and then asked on the project: the same seven.
+        let by = let_in(&st, &acme).await.unwrap();
+        by.also(Permission::TenancyProjectQuotasUpdate, &web)
+            .await
+            .unwrap();
+        let on_the_organization = st.loads.read(&st.seam, &who, &acme, None, false, None);
+        let on_the_project = st.loads.read(&st.seam, &who, &web, None, false, None);
+        let on_the_project = on_the_project.await.unwrap().nodes;
+        by.proof.now().decided.nodes = on_the_organization.await.unwrap().nodes;
+        by.proof.now().also[0].decided.as_mut().unwrap().nodes = on_the_project;
+        let conditions = by.proof.conditions();
+        let mut both: Vec<_> = conditions.iter().map(|c| c.key().as_str()).collect();
+        both.sort_unstable();
+        let mut seven = [state[0], eng, core, team, apps, state[1], list];
+        seven.sort_unstable();
+        assert_eq!(both, seven);
         store.shutdown().await.unwrap();
     }
 

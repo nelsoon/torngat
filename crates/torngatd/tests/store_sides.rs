@@ -812,7 +812,12 @@ const KEYLESS: &[(&str, &str, &str)] = &[
     (
         "crates/apiserver/src/platform/quotas.rs",
         "made",
-        "one of the same two, from `change` and `put_settings`",
+        "one of the same two, from `change` and `put_settings`, or a project's, from `quotas.rs`",
+    ),
+    (
+        "crates/apiserver/src/quotas.rs",
+        "get_project_quota",
+        "the project's limits, `quotas/projects/<org>/<project>` (`torngat_seam::quotas::project_key`)",
     ),
     (
         "crates/apiserver/src/tenancy/delete.rs",

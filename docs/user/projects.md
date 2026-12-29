@@ -219,8 +219,9 @@ torngat project quota get acme/web
 - The first shows the limits (`in_force`), what the organization holds (`usage`) and what it holds more of than it may (`over`). The
   limits that the operator set for your organization alone are in `limits`. One that is not there is the platform's default, or
   cannot be read, when `in_force` does not have it either.
-- The second shows what one project holds, and the same limits as `organization_limits`: **all projects of the organization share
-  them**, so what is left for this one can be less than the difference.
+- The second shows what one project holds, its own limits (`limits`), if your organization [set some](#quota-of-a-project), and those
+  of the organization as `organization_limits`: **all projects of the organization share them**, so what is left for this one can be
+  less than the difference.
 - In the API: `GET /v1/orgs/acme/quota` and `GET /v1/orgs/acme/projects/web/quota`. The roles `viewer`, `editor`, `admin` and
   `auditor` on the organization may read both, and on a project the second. A custom role needs `tenancy.organizationQuotas.get`
   or `tenancy.projectQuotas.get`.
@@ -231,15 +232,44 @@ torngat project quota get acme/web
 What happens at a limit:
 
 - A request that would pass a limit answers `403 RESOURCE_EXHAUSTED`, and nothing is made or changed. `error.details` has one entry
-  for each limit, with the reason `QUOTA_EXCEEDED` and in `metadata` its name (`quota`), the `limit` and what was `asked` for.
-- Delete something, or ask the operator for more. A deleted thing counts until it is gone for good.
+  for each limit, with the reason `QUOTA_EXCEEDED` and in `metadata` its name (`quota`), the `limit`, what was `asked` for and whose
+  limit it is (`layer`: `project` or `organization`).
+- Delete something, or ask for more: the operator for the organization, an `admin` of the organization for the project. A deleted thing counts until it is gone for good.
 - A stopped instance takes no vCPU and no memory once its node has the memory back, so stopping one makes room for another. It
   takes them again when it is started, and a start can be refused for it. Its disks count all the time.
 - `volumes` counts the volumes that you make, and the boot disks with `keep`, from the moment that the instance has it. A boot
   disk without `keep` and the volumes of an image count for `storage_gib` alone.
 - When a limit is lowered, what you have stays and runs on. You can change and delete it, but make nothing more of it.
-- `503` with the reason `QUOTA_UNREADABLE`: the limits cannot be read. Tell the operator; sending the request again does
-  not help.
+- `503` with the reason `QUOTA_UNREADABLE`: the limits cannot be read, and sending the request again does not help. The message says
+  whose they are. Tell the operator, or, if they are the project's, ask an `admin` of the organization to set them again.
+
+<a id="quota-of-a-project"></a>
+
+### Limits of one project
+
+An `admin` of the organization can keep one project from taking all that the organization may have:
+
+```sh
+torngat project quota set acme/web --instances 5 --storage-gib 200
+torngat project quota set acme/web --storage-gib none
+torngat project quota reset acme/web
+```
+
+- `set` changes the limits that you name and keeps the others. `none` takes one off, `reset` all of them. There is no limit on
+  projects here, as a project has none in it.
+- They hold beside those of the organization: of two limits the lower one decides. A limit above the organization's is taken, and
+  gives the project nothing more.
+- A limit below what the project holds is taken too. What it has stays and runs on, `over` says of what it holds too much, and
+  nothing more of it can be made.
+- They keep no room free: the other projects can still use up what the organization may have.
+- In the API: `PUT` and `DELETE /v1/orgs/acme/projects/web/quota`. A `PUT` replaces all limits, with the `etag` of the answer that you
+  read before. They need `tenancy.projectQuotas.update` **on the organization**, which its `admin` has and a custom role can have. An
+  `admin` of the project alone can read the limits and not change them.
+- `torngat project quota set` reads the limits first, so it needs `tenancy.projectQuotas.get` too. Give both in a custom role. Without
+  `get`, the answer to a change has the limits alone, and not `usage`, `over` or `organization_limits`.
+- They limit a project, not a person. Who may create projects can make another one, which has no limits of its own until you set
+  some, and use what the organization may have. So can an `admin` of the project who may create projects: they delete it and make it again.
+- While the project or the organization is frozen, they cannot be changed. They go with the project when it is deleted.
 
 ## When the operator froze it
 

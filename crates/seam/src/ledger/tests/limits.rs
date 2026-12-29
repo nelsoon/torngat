@@ -195,6 +195,238 @@ fn each_name_is_held_to_the_nearest_limit() {
     }
 }
 
+const WEB_S: &str = "quotas/projects/acme/web";
+const WEB_RECORD: &str = "tenancy/orgs/acme/projects/web";
+
+/// The record of the project of the uid `uid`, as far as a quota reads it.
+fn project_record(uid: Uuid) -> Vec<u8> {
+    serde_json::to_vec(&json!({"metadata": {"uid": uid}})).unwrap()
+}
+
+/// The record of the limits `set` of the project of the uid `uid`.
+fn limits_of(uid: Uuid, set: Value) -> Vec<u8> {
+    let mut record: Value = serde_json::from_slice(&limits(WEB_S, set)).unwrap();
+    record["of"] = json!(uid);
+    serde_json::to_vec(&record).unwrap()
+}
+
+/// A network of the other project.
+fn shop_net(name: &str) -> String {
+    net(name).replace("projects/web", "projects/shop")
+}
+
+/// What `verdict` refuses, each as `layer name limit asked`.
+fn refusals(verdict: Option<Verdict>) -> Vec<String> {
+    match verdict.unwrap() {
+        Verdict::Fits => vec![],
+        Verdict::Over(over) => (over.iter())
+            .map(|o| {
+                let at = match o.layer.as_str() {
+                    "project" => "orgs/acme/projects/web",
+                    _ => "orgs/acme",
+                };
+                assert_eq!(o.of, at);
+                format!("{} {} {} {}", o.layer, o.name, o.limit, o.asked)
+            })
+            .collect(),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A project is held to its own limits and to its organization's, whichever is lower, and one refusal
+/// names both, the project's first. Another project is not held by them, one of a name that they leave
+/// out neither, and those of a project that had the name before hold nobody.
+#[test]
+fn a_project_is_held_to_its_own_limits_and_to_its_organization_s() {
+    let uid = Uuid::now_v7();
+    let networks = |n: u64| json!({"networks": n});
+    let record = |of, set| (WEB_S, limits_of(of, set));
+    let own = |set| (OWN, limits(OWN, set));
+    let (a, shop_s) = (net("a"), shop_net("a"));
+    for (what, limits, at, want) in [
+        (
+            "within both",
+            vec![record(uid, networks(2)), own(networks(3))],
+            net("n"),
+            vec![],
+        ),
+        (
+            "the project's is lower",
+            vec![record(uid, networks(1)), own(networks(3))],
+            net("n"),
+            vec!["project networks 1 1"],
+        ),
+        (
+            "the organization's is lower, and the project's does not lift it",
+            vec![record(uid, networks(9)), own(networks(2))],
+            net("n"),
+            vec!["organization networks 2 1"],
+        ),
+        (
+            "both",
+            vec![record(uid, networks(0)), own(networks(1))],
+            net("n"),
+            vec!["project networks 0 1", "organization networks 1 1"],
+        ),
+        (
+            "another project",
+            vec![record(uid, networks(0)), own(networks(3))],
+            shop_net("n"),
+            vec![],
+        ),
+        (
+            "another name",
+            vec![record(uid, json!({"vcpus": 0}))],
+            net("n"),
+            vec![],
+        ),
+        (
+            "of the project before",
+            vec![record(Uuid::now_v7(), networks(0))],
+            net("n"),
+            vec![],
+        ),
+    ] {
+        let mut rows = vec![
+            (WEB_RECORD, project_record(uid)),
+            (a.as_str(), network()),
+            (shop_s.as_str(), network()),
+        ];
+        rows.extend(limits);
+        let organization = of_rows(&rows);
+        let used = organization.used(None);
+        assert_eq!(
+            (used.networks, used.projects, used.unreadable),
+            (2, 1, 0),
+            "{what}"
+        );
+        let put = puts(&[(&at, &network())]);
+        let verdict = organization.verdict(&n("acme"), &put, [].into_iter());
+        assert_eq!(refusals(verdict), want, "{what}");
+    }
+
+    // While the project's record cannot be read, its limits hold.
+    let unread = [(WEB_RECORD, b"not read".to_vec()), record(uid, networks(0))];
+    let put = puts(&[(&net("n"), &network())]);
+    let verdict = of_rows(&unread).verdict(&n("acme"), &put, [].into_iter());
+    assert_eq!(refusals(verdict), ["project networks 0 1"]);
+
+    // Of another project what is on its way is no matter for this one's limits; of its own it is.
+    let rows = [(WEB_RECORD, project_record(uid)), record(uid, networks(1))];
+    let organization = of_rows(&rows);
+    for (others, want) in [(shop_net("b"), Verdict::Fits), (net("b"), Verdict::Others)] {
+        let others = puts(&[(&others, &network())]);
+        let verdict = organization.verdict(&n("acme"), &put, others.iter());
+        assert_eq!(verdict, Some(want));
+    }
+}
+
+/// Setting limits adds nothing, so it is asked no place: also where they are lower than what is held.
+#[test]
+fn limits_are_no_use() {
+    for k in [OWN, WEB_S] {
+        assert!(!Adds::may_come_of(&key(k)), "{k}");
+        assert!(adds(&[(k, &limits(k, json!({"networks": 1})), None)]).is_none());
+    }
+}
+
+/// Creates at once in two projects pass neither the limit of the one that has one nor the organization's;
+/// a limit that is set, changed and removed holds from then on, without a count; and one that cannot be
+/// read refuses in that project alone, says whose it is, and is repaired by being written or removed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_project_s_limits_hold_as_they_are_stored() {
+    let dir = TempDir::new().unwrap();
+    let store = open(dir.path()).await;
+    let uid = Uuid::now_v7();
+    put(&store, WEB_RECORD, project_record(uid)).await;
+    put(&store, OWN, limits(OWN, json!({"networks": 20}))).await;
+    let set = async |n: u64| put(&store, WEB_S, limits_of(uid, json!({"networks": n}))).await;
+    set(4).await;
+    let ledger = Arc::new(Ledger::default());
+    let make = |k: String| {
+        let (ledger, store) = (ledger.clone(), store.clone());
+        tokio::spawn(async move {
+            let place = place(&ledger, &store, &k, &network()).await?;
+            place.send(&store, create(&k, &network())).await
+        })
+    };
+    let creates = (0..48).map(|i| match i % 2 {
+        0 => make(net(&format!("n{i}"))),
+        _ => make(shop_net(&format!("n{i}"))),
+    });
+    let mut made = 0;
+    for create in creates.collect::<Vec<_>>() {
+        match create.await.unwrap() {
+            Ok(_) => made += 1,
+            answer => assert!(is_over(&answer) || is_busy(&answer), "{answer:?}"),
+        }
+    }
+    let used = async |of: Of| ledger.used(&store, of, Wait).await.unwrap().networks;
+    assert_eq!((made, used(org("acme")).await), (20, 20));
+    assert!(used(project("web")).await <= 4);
+
+    put(&store, OWN, limits(OWN, json!({"networks": 90}))).await;
+    for i in used(project("web")).await..4 {
+        make(net(&format!("full{i}"))).await.unwrap().unwrap();
+    }
+    let over = make(net("more")).await.unwrap();
+    let Err(StoreError::QuotaExceeded(over)) = over else {
+        panic!("{over:?}");
+    };
+    assert_eq!(over.len(), 1, "{over:?}");
+    assert_eq!((over[0].layer.as_str(), over[0].limit), ("project", 4));
+    set(5).await;
+    make(net("more")).await.unwrap().unwrap();
+    set(1).await;
+    assert!(is_over(&make(net("lowered")).await.unwrap()));
+
+    for (i, repair) in [Some(90), None].into_iter().enumerate() {
+        put(&store, WEB_S, b"{".to_vec()).await;
+        let refused = make(net("unread")).await.unwrap();
+        let is = matches!(&refused, Err(StoreError::QuotaUnreadable { layer, of })
+            if layer == "project" && of == "orgs/acme/projects/web");
+        assert!(is, "{refused:?}");
+        let beside = make(shop_net(&format!("beside{i}"))).await.unwrap();
+        beside.unwrap();
+        match repair {
+            Some(n) => set(n).await,
+            None => {
+                let gone = store.delete(key(WEB_S), Precondition::None);
+                gone.await.unwrap()
+            }
+        };
+        let repaired = make(net(&format!("repaired{i}"))).await.unwrap();
+        repaired.unwrap();
+    }
+    store.shutdown().await.unwrap();
+}
+
+/// A project that is being deleted counts, and what it holds, until its record is gone: until then a new
+/// one has no place.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_project_that_is_being_deleted_counts_until_its_end() {
+    let dir = TempDir::new().unwrap();
+    let store = open(dir.path()).await;
+    put(&store, OWN, limits(OWN, json!({"projects": 1}))).await;
+    put(&store, WEB_RECORD, project_record(Uuid::now_v7())).await;
+    let ledger = Ledger::default();
+    let shop = WEB_RECORD.replace("web", "shop");
+    let make = async || {
+        let value = project_record(Uuid::now_v7());
+        let place = place(&ledger, &store, &shop, &value).await?;
+        place.send(&store, create(&shop, &value)).await
+    };
+    assert!(is_over(&make().await));
+    // The mark is in the state key; the record stays as it is.
+    let mark = "tenancy/state/orgs/acme/projects/web";
+    put(&store, mark, br#"{"state":"deleting"}"#.to_vec()).await;
+    assert!(is_over(&make().await), "it is still there");
+    let end = store.delete(key(WEB_RECORD), Precondition::None);
+    end.await.unwrap();
+    make().await.unwrap();
+    store.shutdown().await.unwrap();
+}
+
 /// A key on its way counts as the larger of what is stored and what is held, not as both; and a refusal
 /// never rests on the places of others: with them alone in the way, the write is told to come again.
 #[test]
@@ -483,7 +715,9 @@ async fn limits_that_cannot_be_read_refuse_until_they_are_written_again() {
     let ledger = Ledger::default();
     make(&ledger, &store, "a").await.unwrap();
     let unreadable = |answer: Result<u64, StoreError>, what: &str| {
-        let is = matches!(answer, Err(StoreError::QuotaUnreadable));
+        // The defaults are said as the organization's too: the operator sets both.
+        let is = matches!(&answer, Err(StoreError::QuotaUnreadable { layer, of })
+            if layer == "organization" && of == "orgs/acme");
         assert!(is, "{what}: {answer:?}");
     };
     let good = limits(OWN, json!({"networks": 9}));

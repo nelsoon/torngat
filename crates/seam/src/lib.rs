@@ -343,6 +343,7 @@ pub const SERVING_READS: List = List {
         "platform/synchistory",
         "platform/volumetypes",
         "quotas/orgs",
+        "quotas/projects",
         "tenancy",
     ],
     but: &["platform/settings/admintoken", "platform/settings/tpmroots"],
@@ -381,6 +382,7 @@ pub const SERVING_WRITES: List = List {
         "platform/synchistory",
         "platform/volumetypes",
         "quotas/orgs",
+        "quotas/projects",
         "tenancy",
     ],
     but: &[
@@ -431,8 +433,9 @@ pub const SCHEDULING_WRITES: List = List {
 
 /// What the customers' API may read (#571): what is under an organization, and of the platform the
 /// volume types and provider networks customers use, the limits of an image, and the administrator
-/// keys while its listener takes one. No node, no pool, no member, no join token, no other setting,
-/// and not what the creates of organizations asked (`tenancy/requests`). A platform image it reads cut
+/// keys while its listener takes one. Of the quotas the limits of projects (`quotas/projects`, #145),
+/// which an organization sets itself, and not its own. No node, no pool, no member, no join token, no
+/// other setting, and not what the creates of organizations asked (`tenancy/requests`). A platform image it reads cut
 /// to what the catalog shows, by a get and a list alone ([`platform_images`]). The operator's freezes
 /// (`holds/orgs`, #552) too: the gate decides with them, and no project is deleted while one is on it.
 /// A read off it is refused, so a customers' route that needs more is seen in its test, and the list
@@ -454,6 +457,7 @@ pub const TENANT_READS: List = List {
         "platform/settings/adminkeys",
         "platform/settings/images",
         "platform/volumetypes",
+        "quotas/projects",
         "storage/orgs",
         "tenancy/organizations",
         "tenancy/orgs",
@@ -479,6 +483,7 @@ pub const TENANT_WRITES: List = List {
         "ops/operations/orgs",
         "ops/requests/orgs",
         "ops/volumerequests/orgs",
+        "quotas/projects",
         "storage/orgs",
         "tenancy/organizations",
         "tenancy/orgs",
@@ -495,6 +500,7 @@ pub const TENANT_WRITES: List = List {
         "ops/operations/orgs/system",
         "ops/requests/orgs/system",
         "ops/volumerequests/orgs/system",
+        "quotas/projects/system",
         "storage/orgs/system",
         "tenancy/organizations/system",
         "tenancy/orgs/system",
@@ -536,6 +542,7 @@ pub const PLATFORM_READS: List = List {
         "platform/storagepools",
         "platform/volumetypes",
         "quotas/orgs",
+        "quotas/projects/system",
         "storage",
         "tenancy",
     ],
@@ -580,6 +587,7 @@ pub const PLATFORM_WRITES: List = List {
         "platform/storagepools",
         "platform/volumetypes",
         "quotas/orgs",
+        "quotas/projects/system",
         "storage/orgs/system",
         "tenancy/organizations",
         "tenancy/orgs/system",
@@ -2030,8 +2038,9 @@ async fn send_in_a_place(h: &Here, adds: Adds, txn: Transaction) -> Result<u64, 
         Ok(place) => return place.send(&h.store, txn).await,
         Err(e) => e,
     };
-    if let StoreError::QuotaExceeded(_) | StoreError::QuotaUnreadable | StoreError::QuotaBusy =
-        refused
+    if let StoreError::QuotaExceeded(_)
+    | StoreError::QuotaUnreadable { .. }
+    | StoreError::QuotaBusy = refused
     {
         // After it this replica's copy holds all that landed before.
         h.store.confirm_leader().await?;

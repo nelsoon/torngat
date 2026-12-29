@@ -52,7 +52,14 @@ impl WouldDo {
     /// That `permission` was refused on `resource`, and by which rules, if by any.
     fn says(&self, permission: torngat_iam::Permission, resource: &str) -> String {
         let mut says = if self.rules.is_empty() {
-            format!("{permission} is not granted on {resource}")
+            let who = match permission {
+                // Who runs a project may ask for this, and have every role on it.
+                torngat_iam::Permission::TenancyProjectQuotasUpdate => {
+                    ": an administrator of the organization sets the limits of its projects"
+                }
+                _ => "",
+            };
+            format!("{permission} is not granted on {resource}{who}")
         } else {
             let by = self.named_rules().join(", ");
             format!("{permission} is denied on {resource} by {by}")
@@ -85,10 +92,22 @@ fn over_quotas(over: &[QuotaOver]) -> String {
         format!("{of} would pass its limit of {limit} {name} ({asked} asked)")
     });
     let limits: Vec<_> = limits.collect();
+    // The project's come first.
+    let mut ask: Vec<_> = over.iter().map(|o| who_sets(&o.layer)).collect();
+    ask.dedup();
     format!(
-        "{}: nothing was made or changed. Delete something, or ask the platform's operator for more",
-        limits.join("; ")
+        "{}: nothing was made or changed. Delete something, or ask {} for more",
+        limits.join("; "),
+        ask.join(" and ")
     )
+}
+
+/// Who sets the limits of a layer ([`QuotaOver::layer`]).
+fn who_sets(layer: &str) -> &'static str {
+    match layer {
+        "project" => "an administrator of the organization",
+        _ => "the platform's operator",
+    }
 }
 
 fn same_as(id: Option<&str>) -> String {
@@ -210,12 +229,14 @@ pub enum ApiError {
     #[error("{}", over_quotas(.0))]
     QuotaExceeded(Vec<QuotaOver>),
     /// The limits that the request must be checked against cannot be read: nothing was done, and it stays
-    /// so until they are set again. `503` without `Retry-After`, as [`ApiError::LimitsUnreadable`].
+    /// so until they are set again, by whom depends on the layer. `503` without `Retry-After`, as
+    /// [`ApiError::LimitsUnreadable`].
     #[error(
-        "the limits of the organization's quota cannot be read, so nothing was made or changed: the \
-         platform's operator sets them again"
+        "the limits of the {layer}'s quota cannot be read, so nothing was made or changed: {} sets \
+         them again",
+        who_sets(layer)
     )]
-    QuotaUnreadable,
+    QuotaUnreadable { layer: String },
     /// What is left of a quota may go to other requests that are on their way: nothing was done, `503` with
     /// `Retry-After`. Never said when the request would be refused without them.
     #[error(
@@ -722,7 +743,7 @@ impl ApiError {
             ApiError::ConditionUnanswered => ("CONDITION_UNANSWERED", none),
             ApiError::LimitsUnreadable(_) => ("LIMITS_UNREADABLE", none),
             ApiError::CustomLimitsUnreadable(_) => ("CUSTOM_LIMITS_UNREADABLE", none),
-            ApiError::QuotaUnreadable => (QUOTA_UNREADABLE, none),
+            ApiError::QuotaUnreadable { .. } => (QUOTA_UNREADABLE, none),
             ApiError::KeyRecorded(name) => {
                 let key = BTreeMap::from([("key".to_owned(), name.to_string())]);
                 ("KEY_ALREADY_RECORDED", key)
@@ -817,7 +838,7 @@ impl From<StoreError> for ApiError {
             }
             StoreError::UidNotIssued => ApiError::NoUid,
             StoreError::QuotaExceeded(over) => ApiError::QuotaExceeded(over),
-            StoreError::QuotaUnreadable => ApiError::QuotaUnreadable,
+            StoreError::QuotaUnreadable { layer, .. } => ApiError::QuotaUnreadable { layer },
             StoreError::QuotaBusy => ApiError::QuotaBusy,
             StoreError::ValueTooLarge | StoreError::TransactionTooLarge => {
                 ApiError::InvalidArgument("object too large".into())
@@ -960,6 +981,11 @@ mod tests {
             limit,
             asked,
         };
+        let of_web = |over| QuotaOver {
+            layer: s("project"),
+            of: s("orgs/acme/projects/web"),
+            ..over
+        };
         let denied = ApiError::PermissionDenied {
             permission: torngat_iam::Permission::ComputeInstancesGet,
             resource: s("orgs/acme"),
@@ -1065,7 +1091,9 @@ mod tests {
                 r#"{"error":{"code":403,"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","domain":"api.torngat","metadata":{"asked":"8","layer":"organization","limit":"40","quota":"vcpus","resource":"orgs/acme"},"reason":"QUOTA_EXCEEDED"},{"@type":"type.googleapis.com/google.rpc.ErrorInfo","domain":"api.torngat","metadata":{"asked":"20","layer":"organization","limit":"2048","quota":"storage_gib","resource":"orgs/acme"},"reason":"QUOTA_EXCEEDED"}],"message":"orgs/acme would pass its limit of 40 vcpus (8 asked); orgs/acme would pass its limit of 2048 storage_gib (20 asked): nothing was made or changed. Delete something, or ask the platform's operator for more","status":"RESOURCE_EXHAUSTED"}}"#,
             ),
             (
-                ApiError::QuotaUnreadable,
+                ApiError::QuotaUnreadable {
+                    layer: s("organization"),
+                },
                 r#"{"error":{"code":503,"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","domain":"api.torngat","metadata":{},"reason":"QUOTA_UNREADABLE"}],"message":"the limits of the organization's quota cannot be read, so nothing was made or changed: the platform's operator sets them again","status":"UNAVAILABLE"}}"#,
             ),
             (
@@ -1310,6 +1338,24 @@ mod tests {
                     .into(),
                 },
                 r#"{"error":{"code":403,"details":[{"@type":"api.torngat/PermissionDenied","decided_by":["orgs/acme/denyRules/r1"],"permission":"compute.instances.get","reason":"DENIED_BY_RULE","resource":"orgs/acme","roles":[]}],"message":"compute.instances.get is denied on orgs/acme by orgs/acme/denyRules/r1: a condition needs the tag env or team, which it does not have","status":"PERMISSION_DENIED"}}"#,
+            ),
+            // A project's own limit beside its organization's: who sets each is said.
+            (
+                ApiError::QuotaExceeded(vec![
+                    of_web(passed("vcpus", 8, 9)),
+                    passed("vcpus", 40, 9),
+                ]),
+                r#"{"error":{"code":403,"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","domain":"api.torngat","metadata":{"asked":"9","layer":"project","limit":"8","quota":"vcpus","resource":"orgs/acme/projects/web"},"reason":"QUOTA_EXCEEDED"},{"@type":"type.googleapis.com/google.rpc.ErrorInfo","domain":"api.torngat","metadata":{"asked":"9","layer":"organization","limit":"40","quota":"vcpus","resource":"orgs/acme"},"reason":"QUOTA_EXCEEDED"}],"message":"orgs/acme/projects/web would pass its limit of 8 vcpus (9 asked); orgs/acme would pass its limit of 40 vcpus (9 asked): nothing was made or changed. Delete something, or ask an administrator of the organization and the platform's operator for more","status":"RESOURCE_EXHAUSTED"}}"#,
+            ),
+            (
+                ApiError::QuotaExceeded(vec![of_web(passed("images", 1, 1))]),
+                r#"{"error":{"code":403,"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","domain":"api.torngat","metadata":{"asked":"1","layer":"project","limit":"1","quota":"images","resource":"orgs/acme/projects/web"},"reason":"QUOTA_EXCEEDED"}],"message":"orgs/acme/projects/web would pass its limit of 1 images (1 asked): nothing was made or changed. Delete something, or ask an administrator of the organization for more","status":"RESOURCE_EXHAUSTED"}}"#,
+            ),
+            (
+                ApiError::QuotaUnreadable {
+                    layer: s("project"),
+                },
+                r#"{"error":{"code":503,"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","domain":"api.torngat","metadata":{},"reason":"QUOTA_UNREADABLE"}],"message":"the limits of the project's quota cannot be read, so nothing was made or changed: an administrator of the organization sets them again","status":"UNAVAILABLE"}}"#,
             ),
             // A freeze whose record cannot be read.
             (

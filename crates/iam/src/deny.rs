@@ -342,6 +342,7 @@ tenancy.projects.update: changes
 tenancy.projects.delete: changes
 tenancy.projects.move: changes
 tenancy.projectQuotas.get: deniable
+tenancy.projectQuotas.update: changes
 tenancy.constraints.get: deniable
 tenancy.constraints.update: changes
 tenancy.freezes.list: never denied

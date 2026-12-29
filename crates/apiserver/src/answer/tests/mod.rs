@@ -1272,10 +1272,22 @@ fn row(route: &Route) -> Option<Row> {
         let mut row = Row::new(&[shown, &none], ask(live(), "", ""));
         let all = shown
             .iter()
-            .filter(|f| !f.starts_with("limits.") && **f != "over[]");
-        let none = none.iter().filter(|_| !of_project);
-        row.all = Some(set(&all.chain(none).copied().collect::<Vec<_>>()));
-        return (route.verb == Verb::Get).then_some(row);
+            .filter(|f| !f.starts_with("limits.") && !["over[]", "unreadable"].contains(f));
+        row.all = Some(set(&all.chain(&none).copied().collect::<Vec<_>>()));
+        // A project's are set too, and taken off: the answer is what a read of it says then.
+        let etag = |revision| crate::revision::etag(testing::cluster(), revision);
+        let put = |revision| json!({"limits": {}, "etag": etag(revision)});
+        return match (route.verb, of_project) {
+            (Verb::Get, _) => Some(row),
+            (Verb::Put, true) => {
+                row.ok = Some(ask(live(), "", put(0)));
+                let none = json!({"limits": {"projects": 1}, "etag": etag(0)});
+                let row = row.refuses(400, ask(live(), "", none));
+                Some(row.refuses(409, ask(live(), "", put(1))))
+            }
+            (Verb::Delete, true) => Some(row),
+            _ => None,
+        };
     }
 
     if route.path == crate::emergency_account::REMOVE {

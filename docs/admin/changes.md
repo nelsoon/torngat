@@ -416,6 +416,8 @@ What else changes:
 - An organization's own people read its quota with `torngat org quota get ORG`, and what a project holds with `torngat project quota get ORG/PROJECT`.
   The roles `viewer`, `editor`, `admin` and `auditor` have the new permissions for it, `tenancy.organizationQuotas.get` and
   `tenancy.projectQuotas.get`. Custom roles do not, until an administrator of the organization adds them.
+- An organization limits its own projects with `torngat project quota set ORG/PROJECT`. The role `admin` on the organization has the
+  new permission for it, `tenancy.projectQuotas.update`. No project has such a limit until one is set.
 
 ## The web interface has its first pages
 

@@ -1032,6 +1032,7 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
     const FREEZE: &str = "/v1/platform/freezes/{id}";
     const QUOTAS: &str = "/v1/platform/quotas";
     const QUOTA: &str = "/v1/platform/quotas/{org}";
+    const PROJECT_QUOTA: &str = "/v1/orgs/{org}/projects/{project}/quota";
     const ORGANIZATION_BINDINGS: &str = "/v1/orgs/{org}/roleBindings";
     const ORGANIZATION_BINDING: &str = "/v1/orgs/{org}/roleBindings/{binding}";
     const PROJECT_BINDINGS: &str = "/v1/orgs/{org}/projects/{project}/roleBindings";
@@ -2733,10 +2734,25 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
     )
     .add(
         Get,
-        "/v1/orgs/{org}/projects/{project}/quota",
+        PROJECT_QUOTA,
         Reads,
         project(TenancyProjectQuotasGet),
         customers_quotas::get_project_quota,
+    )
+    // Asked on the organization, and by the handler on the project too.
+    .add(
+        Put,
+        PROJECT_QUOTA,
+        Writes,
+        organization(TenancyProjectQuotasUpdate),
+        customers_quotas::put_project_quota,
+    )
+    .add(
+        Delete,
+        PROJECT_QUOTA,
+        Writes,
+        organization(TenancyProjectQuotasUpdate),
+        customers_quotas::delete_project_quota,
     )
     .add(
         Patch,
@@ -3112,6 +3128,8 @@ mod tests {
                 // Who attaches a tag to a project, or takes one off, is asked on the organization:
                 // a rule on the project could otherwise be lifted by its own administrator.
                 || r.path.contains("/tagBindings") && r.verb != Verb::Get
+                // So is who limits a project (#145).
+                || r.path == "/v1/orgs/{org}/projects/{project}/quota" && r.verb != Verb::Get
             {
                 // The organization itself, the collections of its folders and its projects, the freezes in it, its
                 // identity providers, its limits, its emergency account, its own roles, its deny rules and tag keys, the role
@@ -4365,6 +4383,8 @@ GET /v1/orgs/{org}/projects tenancy.projects.list
 POST /v1/orgs/{org}/projects tenancy.projects.create
 GET /v1/orgs/{org}/projects/{project} tenancy.projects.get
 GET /v1/orgs/{org}/projects/{project}/quota tenancy.projectQuotas.get
+PUT /v1/orgs/{org}/projects/{project}/quota tenancy.projectQuotas.update
+DELETE /v1/orgs/{org}/projects/{project}/quota tenancy.projectQuotas.update
 PATCH /v1/orgs/{org}/projects/{project} tenancy.projects.update
 DELETE /v1/orgs/{org}/projects/{project} tenancy.projects.delete
 POST /v1/orgs/{org}/projects/{project} tenancy.projects.move
@@ -4743,6 +4763,8 @@ GET /v1/orgs/{org}/projects: viewer, editor, admin, auditor
 POST /v1/orgs/{org}/projects: editor, admin
 GET /v1/orgs/{org}/projects/{project}: viewer, editor, admin, auditor
 GET /v1/orgs/{org}/projects/{project}/quota: viewer, editor, admin, auditor
+PUT /v1/orgs/{org}/projects/{project}/quota: admin
+DELETE /v1/orgs/{org}/projects/{project}/quota: admin
 PATCH /v1/orgs/{org}/projects/{project}: admin
 DELETE /v1/orgs/{org}/projects/{project}: admin
 POST /v1/orgs/{org}/projects/{project}: admin

@@ -6401,6 +6401,145 @@
           }
         ]
       },
+      "ProjectQuotaLimits": {
+        "description": "The limits of one project, each a number. One that is left out is none: the project is then held to the organization's alone.",
+        "properties": {
+          "images": {
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "instances": {
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "memory_mib": {
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "networks": {
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "storage_gib": {
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "vcpus": {
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "volumes": {
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "ProjectQuotaLimitsInput": {
+        "additionalProperties": false,
+        "description": "The limits of one project, each a number. One that is left out is none: the project is then held to the organization's alone.",
+        "properties": {
+          "images": {
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "instances": {
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "memory_mib": {
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "networks": {
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "storage_gib": {
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "vcpus": {
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "volumes": {
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
       "ProjectQuotaUsage": {
         "description": "What a project holds, by the names and the rules of `QuotaUsage`.",
         "properties": {
@@ -6472,26 +6611,59 @@
       "ProjectQuotaView": {
         "description": "What the people of a project see of the quota.",
         "properties": {
+          "etag": {
+            "$ref": "#/components/schemas/Etag",
+            "description": "To send back with a change of `limits`."
+          },
+          "limits": {
+            "$ref": "#/components/schemas/ProjectQuotaLimits",
+            "description": "The limits of this project alone, which an administrator of the organization sets. What is left out has none here. They hold beside those of the organization and never lift them: of two limits the lower one decides."
+          },
           "organization": {
             "$ref": "#/components/schemas/Name"
           },
           "organization_limits": {
-            "$ref": "#/components/schemas/QuotaLimits",
-            "description": "The limits of the whole organization, which all its projects share. This is not room that the project has: the other projects may hold a part of it, which is not said here. One that is left out cannot be read."
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/QuotaLimits"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The limits of the whole organization, which all its projects share. This is not room that the project has: the other projects may hold a part of it, which is not said here. One that is left out of them cannot be read. All of them are left out when `usage` is, for the same reason."
+          },
+          "over": {
+            "description": "What the project holds more of than its own limits allow, as after one was lowered. Nothing of it is deleted or stopped, and nothing more of it can be made. Left out when there is nothing, and when `usage` is: only with `usage` does that mean that the project is within its limits.",
+            "items": {
+              "$ref": "#/components/schemas/QuotaName"
+            },
+            "type": "array"
           },
           "project": {
             "$ref": "#/components/schemas/Name"
           },
+          "unreadable": {
+            "description": "The limits of this project cannot be read: nothing that adds to what it holds can be made until an administrator of the organization sets them again, or deletes them.",
+            "type": "boolean"
+          },
           "usage": {
-            "$ref": "#/components/schemas/ProjectQuotaUsage",
-            "description": "Of this project alone."
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ProjectQuotaUsage"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Of this project alone. Left out only in the answer to a change: the change is made, but who made it has no `tenancy.projectQuotas.get` on the project, or what is held is not known at that moment."
           }
         },
         "required": [
           "organization",
           "project",
-          "usage",
-          "organization_limits"
+          "limits",
+          "etag"
         ],
         "type": "object"
       },
@@ -6634,6 +6806,23 @@
         },
         "required": [
           "items"
+        ],
+        "type": "object"
+      },
+      "PutProjectQuotaRequest": {
+        "additionalProperties": false,
+        "description": "Body of the `PUT` of a project's limits: it replaces all of them. The etag is the one of the last read, so that a change made since is not lost.",
+        "properties": {
+          "etag": {
+            "$ref": "#/components/schemas/Etag"
+          },
+          "limits": {
+            "$ref": "#/components/schemas/ProjectQuotaLimitsInput"
+          }
+        },
+        "required": [
+          "limits",
+          "etag"
         ],
         "type": "object"
       },
@@ -18525,6 +18714,87 @@
       }
     },
     "/v1/orgs/{org}/projects/{project}/quota": {
+      "delete": {
+        "operationId": "tenancy.projectQuotas.delete",
+        "parameters": [
+          {
+            "description": "The organization's name.",
+            "in": "path",
+            "name": "org",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Name"
+            }
+          },
+          {
+            "description": "The project's name.",
+            "in": "path",
+            "name": "project",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Name"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectQuotaView"
+                }
+              }
+            },
+            "description": "The answer."
+          },
+          "307": {
+            "$ref": "#/components/responses/Error307"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "405": {
+            "$ref": "#/components/responses/Error405"
+          },
+          "408": {
+            "$ref": "#/components/responses/Error408"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "431": {
+            "$ref": "#/components/responses/Error431"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        },
+        "security": [
+          {
+            "adminKey": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "x-torngat-permission": "tenancy.projectQuotas.update",
+        "x-torngat-scope": "organization"
+      },
       "get": {
         "operationId": "tenancy.projectQuotas.get",
         "parameters": [
@@ -18623,6 +18893,97 @@
         ],
         "x-torngat-permission": "tenancy.projectQuotas.get",
         "x-torngat-scope": "project"
+      },
+      "put": {
+        "operationId": "tenancy.projectQuotas.update",
+        "parameters": [
+          {
+            "description": "The organization's name.",
+            "in": "path",
+            "name": "org",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Name"
+            }
+          },
+          {
+            "description": "The project's name.",
+            "in": "path",
+            "name": "project",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Name"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PutProjectQuotaRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectQuotaView"
+                }
+              }
+            },
+            "description": "The answer."
+          },
+          "307": {
+            "$ref": "#/components/responses/Error307"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "405": {
+            "$ref": "#/components/responses/Error405"
+          },
+          "408": {
+            "$ref": "#/components/responses/Error408"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "431": {
+            "$ref": "#/components/responses/Error431"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        },
+        "security": [
+          {
+            "adminKey": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "x-torngat-permission": "tenancy.projectQuotas.update",
+        "x-torngat-scope": "organization"
       }
     },
     "/v1/orgs/{org}/projects/{project}/roleBindings": {

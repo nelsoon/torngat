@@ -735,8 +735,8 @@ message StoreFailure {
     Unit uid_not_issued = 14;
     // Of the customers' API (protocol 21): the write would pass these limits of a quota. Definite.
     QuotaExceeded quota_exceeded = 15;
-    // A limit that the write must keep cannot be read (protocol 21). Definite.
-    Unit quota_unreadable = 16;
+    // A limit that the write must keep cannot be read (protocol 21), and whose (protocol 23). Definite.
+    QuotaUnreadable quota_unreadable = 16;
     // Other writes on their way may take what is left of a quota (protocol 21). Definite: try again.
     Unit quota_busy = 17;
   }
@@ -750,13 +750,19 @@ message QuotaExceeded {
 message QuotaOver {
   // Of what: `vcpus`, as the API names it.
   string name = 1;
-  // Whose limit it is: `organization`.
+  // Whose limit it is: `project` or `organization`.
   string layer = 2;
   uint64 limit = 3;
   // What the write adds.
   uint64 asked = 4;
-  // Which one: `orgs/acme`.
+  // Which one: `orgs/acme/projects/web`.
   string of = 5;
+}
+
+// Whose limits cannot be read, as in `QuotaOver`.
+message QuotaUnreadable {
+  string layer = 1;
+  string of = 2;
 }
 
 message PreconditionFailed {

@@ -364,6 +364,7 @@ wire!(
     settings::NodeWritesChange,
     settings::TpmSettings,
     torngat_api::quota::PutQuotaRequest,
+    torngat_api::quota::PutProjectQuotaRequest,
     storage::StoragePoolSpec,
     storage::VolumeSpec,
     storage::VolumeTypeSpec,

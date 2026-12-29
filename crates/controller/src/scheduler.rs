@@ -281,7 +281,7 @@ pub(crate) fn store_outcome(e: &StoreError) -> Outcome {
         | StoreError::SetTooLarge(_)
         | StoreError::UidNotIssued
         | StoreError::QuotaExceeded(_)
-        | StoreError::QuotaUnreadable
+        | StoreError::QuotaUnreadable { .. }
         | StoreError::QuotaBusy => Outcome::Refused,
         StoreError::WatchLagged
         | StoreError::Closed

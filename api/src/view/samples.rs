@@ -537,6 +537,14 @@ pub fn organization_quota() -> crate::quota::OrganizationQuotaView {
 /// The fields of what a project is shown of the quota ([`project_quota`]): nothing of what the
 /// organization holds.
 pub const PROJECT_QUOTA_SHOWN: &[&str] = &[
+    "etag",
+    "limits.images",
+    "limits.instances",
+    "limits.memory_mib",
+    "limits.networks",
+    "limits.storage_gib",
+    "limits.vcpus",
+    "limits.volumes",
     "organization",
     "organization_limits.images",
     "organization_limits.instances",
@@ -546,7 +554,9 @@ pub const PROJECT_QUOTA_SHOWN: &[&str] = &[
     "organization_limits.storage_gib",
     "organization_limits.vcpus",
     "organization_limits.volumes",
+    "over[]",
     "project",
+    "unreadable",
     "usage.images",
     "usage.instances",
     "usage.memory_mib",
@@ -561,7 +571,17 @@ pub fn project_quota() -> crate::quota::ProjectQuotaView {
     crate::quota::ProjectQuotaView {
         organization: name("acme"),
         project: name("web"),
-        usage: crate::quota::ProjectQuotaUsage {
+        limits: crate::quota::ProjectQuotaLimits {
+            instances: Some(0),
+            vcpus: Some(0),
+            memory_mib: Some(0),
+            volumes: Some(0),
+            storage_gib: Some(0),
+            images: Some(0),
+            networks: Some(0),
+        },
+        over: vec![crate::quota::QuotaName::Vcpus],
+        usage: Some(crate::quota::ProjectQuotaUsage {
             instances: 1,
             vcpus: 2,
             memory_mib: 3,
@@ -570,8 +590,10 @@ pub fn project_quota() -> crate::quota::ProjectQuotaView {
             images: 6,
             networks: 7,
             unreadable: 8,
-        },
-        organization_limits: organization_quota().limits,
+        }),
+        organization_limits: Some(organization_quota().limits),
+        etag: serde_json::from_str(r#""opaque""#).unwrap_or_else(|e| unreachable!("{e}")),
+        unreadable: true,
     }
 }
 

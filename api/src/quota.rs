@@ -10,11 +10,13 @@ use crate::meta::Etag;
 
 /// The reason in a `403 RESOURCE_EXHAUSTED`: the request would pass a limit of a quota. The answer has one
 /// detail with it for each such limit, whose `metadata` says which (`quota`, by its name here), whose it is
-/// (`layer`, `organization` now, and `resource`, its path), the `limit` and what was `asked`.
+/// (`layer`, `project` or `organization`, and `resource`, its path), the `limit` and what was `asked`. The
+/// project's come first.
 pub const QUOTA_EXCEEDED: &str = "QUOTA_EXCEEDED";
 
 /// The reason in a `503`: the limits that the request must be checked against cannot be read. It stays so
-/// until the platform's operator sets them again.
+/// until they are set again: a project's by an administrator of its organization, the others by the
+/// platform's operator. The message says which.
 pub const QUOTA_UNREADABLE: &str = "QUOTA_UNREADABLE";
 
 /// What the platform's operator sees of an organization's quota.
@@ -74,12 +76,86 @@ pub struct OrganizationQuotaView {
 pub struct ProjectQuotaView {
     pub organization: Name,
     pub project: Name,
-    /// Of this project alone.
-    pub usage: ProjectQuotaUsage,
+    /// The limits of this project alone, which an administrator of the organization sets. What is left out
+    /// has none here. They hold beside those of the organization and never lift them: of two limits the
+    /// lower one decides.
+    pub limits: ProjectQuotaLimits,
+    /// What the project holds more of than its own limits allow, as after one was lowered. Nothing of it is
+    /// deleted or stopped, and nothing more of it can be made. Left out when there is nothing, and when
+    /// `usage` is: only with `usage` does that mean that the project is within its limits.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub over: Vec<QuotaName>,
+    /// Of this project alone. Left out only in the answer to a change: the change is made, but who made it
+    /// has no `tenancy.projectQuotas.get` on the project, or what is held is not known at that moment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<ProjectQuotaUsage>,
     /// The limits of the whole organization, which all its projects share. This is not room that the
     /// project has: the other projects may hold a part of it, which is not said here. One that is left out
-    /// cannot be read.
-    pub organization_limits: QuotaLimits,
+    /// of them cannot be read. All of them are left out when `usage` is, for the same reason.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub organization_limits: Option<QuotaLimits>,
+    /// To send back with a change of `limits`.
+    pub etag: Etag,
+    /// The limits of this project cannot be read: nothing that adds to what it holds can be made until an
+    /// administrator of the organization sets them again, or deletes them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unreadable: bool,
+}
+
+/// The limits of one project, each a number. One that is left out is none: the project is then held to the
+/// organization's alone.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct ProjectQuotaLimits {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instances: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vcpus: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_mib: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volumes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_gib: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub images: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub networks: Option<u64>,
+}
+
+impl From<ProjectQuotaLimits> for QuotaLimits {
+    fn from(limits: ProjectQuotaLimits) -> Self {
+        let ProjectQuotaLimits {
+            instances,
+            vcpus,
+            memory_mib,
+            volumes,
+            storage_gib,
+            images,
+            networks,
+        } = limits;
+        Self {
+            instances: instances.map(QuotaLimit::At),
+            vcpus: vcpus.map(QuotaLimit::At),
+            memory_mib: memory_mib.map(QuotaLimit::At),
+            volumes: volumes.map(QuotaLimit::At),
+            storage_gib: storage_gib.map(QuotaLimit::At),
+            images: images.map(QuotaLimit::At),
+            networks: networks.map(QuotaLimit::At),
+            projects: None,
+        }
+    }
+}
+
+/// Body of the `PUT` of a project's limits: it replaces all of them. The etag is the one of the last read,
+/// so that a change made since is not lost.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct PutProjectQuotaRequest {
+    pub limits: ProjectQuotaLimits,
+    pub etag: Etag,
 }
 
 /// What a project holds, by the names and the rules of [`QuotaUsage`].
@@ -255,6 +331,26 @@ impl QuotaLimits {
             QuotaName::Projects => self.projects,
         }
     }
+
+    /// The same as the limits of one project; `None` when they say what no project's can: a limit on
+    /// projects, or that there is none.
+    pub fn of_a_project(&self) -> Option<ProjectQuotaLimits> {
+        let most = |limit| match limit {
+            None => Some(None),
+            Some(QuotaLimit::At(most)) => Some(Some(most)),
+            Some(QuotaLimit::Unlimited(_)) => None,
+        };
+        let limits = ProjectQuotaLimits {
+            instances: most(self.instances)?,
+            vcpus: most(self.vcpus)?,
+            memory_mib: most(self.memory_mib)?,
+            volumes: most(self.volumes)?,
+            storage_gib: most(self.storage_gib)?,
+            images: most(self.images)?,
+            networks: most(self.networks)?,
+        };
+        self.projects.is_none().then_some(limits)
+    }
 }
 
 /// Counted from the records, by those that are there: what is being created or deleted counts too.
@@ -338,6 +434,36 @@ mod tests {
         }
         assert!(QuotaLimit::At(4).holds(4) && !QuotaLimit::At(4).holds(5));
         assert!(QuotaLimit::UNLIMITED.holds(u64::MAX));
+    }
+
+    /// A project's limits are numbers only, and there is none on projects: what an organization may have
+    /// beside them is no limit of a project.
+    #[test]
+    fn the_limits_of_a_project_on_the_wire() {
+        let text = r#"{"limits":{"instances":0,"networks":3},"etag":"7"}"#;
+        let asked: PutProjectQuotaRequest = serde_json::from_str(text).unwrap();
+        assert_eq!(serde_json::to_string(&asked).unwrap(), text);
+        for bad in [
+            r#"{"limits":{"vcpus":"unlimited"},"etag":"7"}"#,
+            r#"{"limits":{"vcpus":-1},"etag":"7"}"#,
+            r#"{"limits":{"projects":1},"etag":"7"}"#,
+            r#"{"limits":{}}"#,
+            r#"{"limits":{},"etag":"7","over":[]}"#,
+        ] {
+            let read = serde_json::from_str::<PutProjectQuotaRequest>(bad);
+            assert!(read.is_err(), "{bad}");
+        }
+        let one = |of, limit| QuotaLimits::new(|n| (n == of).then_some(limit));
+        for name in QuotaName::ALL {
+            let limits = one(name, QuotaLimit::At(7));
+            let of_a_project = limits.of_a_project();
+            assert_eq!(of_a_project.is_some(), name != QuotaName::Projects);
+            if let Some(own) = of_a_project {
+                assert_eq!(QuotaLimits::from(own), limits, "{name:?}");
+            }
+            let unlimited = one(name, QuotaLimit::UNLIMITED);
+            assert_eq!(unlimited.of_a_project(), None, "{name:?}");
+        }
     }
 
     #[test]

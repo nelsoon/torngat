@@ -625,7 +625,7 @@ impl Authorized {
                         | StoreError::TransactionTooLarge
                         | StoreError::UidNotIssued
                         | StoreError::QuotaExceeded(_)
-                        | StoreError::QuotaUnreadable
+                        | StoreError::QuotaUnreadable { .. }
                         | StoreError::QuotaBusy,
                     ) => return not_made,
                     done => {
@@ -879,12 +879,28 @@ impl Authorized {
 #[cfg(feature = "test-util")]
 pub(crate) async fn let_in(st: &AppState, on: impl Into<Node>) -> Result<Authorized, ApiError> {
     let gate = test_gate(st);
+    let_in_by(gate, Permission::TenancyOrganizationsGet, on.into()).await
+}
+
+/// The same for `permission`, decided by `evaluator`, which may take the key for a user.
+#[cfg(test)]
+pub(crate) async fn let_in_as(
+    st: &AppState,
+    evaluator: impl torngat_iam::Evaluator + 'static,
+    permission: Permission,
+    on: impl Into<Node>,
+) -> Result<Authorized, ApiError> {
+    let mut gate = test_gate(st);
+    gate.evaluator = Arc::new(evaluator);
+    let_in_by(gate, permission, on.into()).await
+}
+
+#[cfg(feature = "test-util")]
+async fn let_in_by(gate: Gate, permission: Permission, on: Node) -> Result<Authorized, ApiError> {
+    let st = &gate.state;
     let key = Some(crate::testing::admin_key().1);
     let again = Again::by(st.clone(), key, KeyCheck::Current);
-    let asked = (
-        Some(Permission::TenancyOrganizationsGet),
-        On::Node(on.into()),
-    );
+    let asked = (Some(permission), On::Node(on));
     // The stores of some tests of other crates hold no administrator key.
     let keys = crate::admin_keys::admin_keys_key();
     let keys = keys.map_err(|e| ApiError::Internal(e.to_string()))?;

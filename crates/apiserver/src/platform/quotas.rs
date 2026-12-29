@@ -25,7 +25,7 @@ use torngat_api::{Etag, Name, Scope};
 use torngat_seam::quotas::{self as stored, Limits};
 use torngat_seam::{OpError, Quota, QuotaAsk};
 use torngat_store::{
-    Condition, Key, KeyError, Operation, Prefix, StoreError, Transaction, Versioned,
+    ClusterUid, Condition, Key, KeyError, Operation, Prefix, StoreError, Transaction, Versioned,
 };
 use uuid::Uuid;
 
@@ -72,15 +72,17 @@ fn internal(e: KeyError) -> ApiError {
 }
 
 /// A record of limits as it is stored.
-struct Record {
+pub(crate) struct Record {
     /// `None`: it cannot be read.
-    limits: Option<QuotaLimits>,
-    etag: Etag,
+    pub(crate) limits: Option<QuotaLimits>,
+    /// Of which organization or project; `None` too when there is no record, or it cannot be read.
+    pub(crate) of: Option<Uuid>,
+    pub(crate) etag: Etag,
     time: Option<OffsetDateTime>,
 }
 
 /// What `found` at `key` says. One that cannot be read is said to be so, to be set again.
-fn record(st: &AppState, key: &Key, found: Option<&Versioned>) -> Record {
+pub(crate) fn record(st: &AppState, key: &Key, found: Option<&Versioned>) -> Record {
     let read = found.map(|v| Limits::decode(key, &v.value));
     if let Some(Err(e)) = &read {
         tracing::error!(key = key.as_str(), error = %e, "the limits of a quota cannot be read");
@@ -91,6 +93,7 @@ fn record(st: &AppState, key: &Key, found: Option<&Versioned>) -> Record {
             None => Some(QuotaLimits::default()),
             Some(read) => read.as_ref().map(|r| r.limits),
         },
+        of: read.as_ref().and_then(|r| r.as_ref()?.of),
         etag: etag(st.cluster, found.map_or(0, |v| v.revision)),
         time: read.flatten().map(|r| r.time),
     }
@@ -279,37 +282,39 @@ async fn change(
     )))
 }
 
-/// A change of a record of limits.
-struct Write {
-    key: Key,
-    /// The id of the organization; none for the defaults.
-    of: Option<Uuid>,
+/// A change of a record of limits, an organization's, a project's ([`crate::quotas`]) or the defaults.
+pub(crate) struct Write {
+    pub(crate) key: Key,
+    /// The id of the organization or the project; none for the defaults.
+    pub(crate) of: Option<Uuid>,
     /// What else it is on.
-    more: Vec<Condition>,
+    pub(crate) more: Vec<Condition>,
     /// `None`: the record goes.
-    asked: Option<PutQuotaRequest>,
+    pub(crate) asked: Option<PutQuotaRequest>,
 }
 
 impl Write {
-    /// Makes it, on the condition that the record is the one that the etag is of. The record as it is then.
-    async fn made(self, st: &AppState, by: &Authorized) -> Result<Record, ApiError> {
-        let Self {
-            key,
-            of,
-            more: mut conditions,
-            asked,
-        } = self;
+    /// What it is on: also that the record is the one that the etag is of.
+    pub(crate) fn conditions(&self, cluster: ClusterUid) -> Result<Vec<Condition>, ApiError> {
+        let mut on = self.more.clone();
+        if let Some(asked) = &self.asked {
+            let key = self.key.clone();
+            on.push(match etag_position(cluster, &asked.etag)? {
+                0 => Condition::Absent { key },
+                revision => Condition::Revision { key, revision },
+            });
+        }
+        Ok(on)
+    }
+
+    /// Makes it. The record as it is then.
+    pub(crate) async fn made(self, st: &AppState, by: &Authorized) -> Result<Record, ApiError> {
+        let conditions = self.conditions(st.cluster)?;
+        let Self { key, of, asked, .. } = self;
         let (set, write) = match asked {
             None => (None, Operation::Delete { key: key.clone() }),
-            Some(PutQuotaRequest { limits, etag }) => {
+            Some(PutQuotaRequest { limits, .. }) => {
                 let key = key.clone();
-                conditions.push(match etag_position(st.cluster, &etag)? {
-                    0 => Condition::Absent { key: key.clone() },
-                    revision => Condition::Revision {
-                        key: key.clone(),
-                        revision,
-                    },
-                });
                 let (v, by, time) = (stored::VERSION, by.principal().author(), now());
                 let value = serde_json::to_vec(&Limits {
                     v,
@@ -326,12 +331,13 @@ impl Write {
         log(by, &key, limits, &done);
         let at = done.map_err(|e| match e {
             StoreError::ConditionFailed { .. } => ApiError::Aborted(
-                "the limits or the organization changed: read them again and retry".into(),
+                "the limits changed, or what they are of: read them again and retry".into(),
             ),
             e => e.into(),
         })?;
         Ok(Record {
             limits: Some(limits.unwrap_or_default()),
+            of,
             etag: etag(st.cluster, if limits.is_some() { at } else { 0 }),
             time,
         })

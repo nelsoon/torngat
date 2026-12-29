@@ -109,7 +109,8 @@ described! {
     crate::placement: PlacedKind, Placed<compute::InstancePhase>, Placed<storage::VolumePhase>,
         Placed<image::ImagePhase>;
     crate::quota: OrganizationQuota, DefaultQuota, PutQuotaRequest, QuotaName, QuotaLimit, Unlimited,
-        QuotaLimits, QuotaUsage, OrganizationQuotaView, ProjectQuotaView, ProjectQuotaUsage;
+        QuotaLimits, QuotaUsage, OrganizationQuotaView, ProjectQuotaView, ProjectQuotaUsage,
+        ProjectQuotaLimits, PutProjectQuotaRequest;
     crate::read: Consistency, ReadParams;
     crate::registration: CreateNodeRegistrationRequest, NodeRegistrationInfo;
     crate::scheduling: ResourceClaimSpec, DeviceRequest, Constraint, ResourceClaimStatus,

@@ -75,7 +75,10 @@ fn again(e: &StoreError) -> StoreError {
         StoreError::SetTooLarge(b) => StoreError::SetTooLarge(*b),
         StoreError::UidNotIssued => StoreError::UidNotIssued,
         StoreError::QuotaExceeded(over) => StoreError::QuotaExceeded(over.clone()),
-        StoreError::QuotaUnreadable => StoreError::QuotaUnreadable,
+        StoreError::QuotaUnreadable { layer, of } => StoreError::QuotaUnreadable {
+            layer: layer.clone(),
+            of: of.clone(),
+        },
         StoreError::QuotaBusy => StoreError::QuotaBusy,
     }
 }

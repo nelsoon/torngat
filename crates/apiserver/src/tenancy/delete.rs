@@ -85,12 +85,11 @@ const LIFTED: &str = "ended";
 
 /// What `iam` holds of `of`, and the entries of folders' lists that are of no project any more
 /// ([`in_folder`]), each with what is there before the object's path. Of a project the role bindings on it
-/// and its tags; of a folder the role bindings on it; of an organization
-/// everything: its identity providers, the role bindings on it and in it, the names of its deleted
-/// providers, and its emergency account with the code; and, of a keyspace of their own, the limits of its
-/// quota. It keeps no object from being deleted, and goes
-/// after it, before the rows of [`LEFT`]. Written out for the scan of what the serving program touches
-/// (`crates/torngatd/tests/store_sides.rs`).
+/// and its tags; of a folder the role bindings on it; of an organization everything: its identity
+/// providers, the role bindings on it and in it, the names of its deleted providers, and its emergency
+/// account with the code. And of a project and an organization, of a keyspace of their own, the limits of
+/// the quota. It keeps no object from being deleted, and goes after it, before the rows of [`LEFT`].
+/// Written out for the scan of what the serving program touches (`crates/torngatd/tests/store_sides.rs`).
 fn access_of(of: &Node) -> Result<Vec<(Prefix, &'static str)>, ApiError> {
     let org = match of {
         Node::Organization { org } => org,
@@ -98,10 +97,18 @@ fn access_of(of: &Node) -> Result<Vec<(Prefix, &'static str)>, ApiError> {
             let entries = in_folder::entries(org, Some(folder))?;
             return Ok(vec![(given_on(of, "bindings")?, ""), (entries, "")]);
         }
-        Node::Project { .. } | Node::Platform {} => {
-            // The tags are one record, whose key is the prefix itself.
-            let own = [given_on(of, "bindings"), given_on(of, "tags")];
-            return own.into_iter().map(|p| Ok((p?, ""))).collect();
+        Node::Project { org, project } => {
+            let limits = Prefix::new("quotas", ["projects", org.as_str(), project.as_str()]);
+            let limits = limits.map_err(|e| ApiError::Internal(e.to_string()))?;
+            // The tags are one record, whose key is the prefix itself; so are the limits.
+            let (roles, tags) = (given_on(of, "bindings")?, given_on(of, "tags")?);
+            return Ok(vec![(roles, ""), (tags, ""), (limits, "quota")]);
+        }
+        Node::Platform {} => {
+            return Ok(vec![
+                (given_on(of, "bindings")?, ""),
+                (given_on(of, "tags")?, ""),
+            ]);
         }
     };
     let entries = (in_folder::entries(org, None)?, "");
@@ -669,6 +676,7 @@ fn owner_of(key: &Key, family: &str) -> Result<Node, ApiError> {
         ["orgs", org, _, ..] => organization(org),
         // One record for each, at the organization's own path.
         ["orgs", org] if ["emergency", "quota"].contains(&family) => organization(org),
+        ["projects", org, project] if family == "quota" => project_scope(org, project),
         _ => Err(ApiError::Internal(
             "a key of no organization in a deleted object's rows".into(),
         )),
@@ -721,10 +729,10 @@ mod tests {
 
     /// Every keyspace that the serving program writes, but the platform's, says what a project's
     /// delete does with it: what is there keeps the project from being deleted, or goes with it
-    /// (`ops`: [`LEFT`], and the role bindings in `iam/orgs`: [`access_of`]), or is the project
-    /// itself (`tenancy`), or is of organizations alone (`iam/gone/orgs`, `quotas/orgs`). In `holds`, a freeze keeps
-    /// a project from being deleted, and those lifted go with the organization ([`lifted_of`]). A
-    /// new one fails here.
+    /// (`ops`: [`LEFT`], and the role bindings in `iam/orgs` and the limits in `quotas/projects`:
+    /// [`access_of`]), or is the project itself (`tenancy`), or is of organizations alone
+    /// (`iam/gone/orgs`, `quotas/orgs`). In `holds`, a freeze keeps a project from being deleted, and
+    /// those lifted go with the organization ([`lifted_of`]). A new one fails here.
     #[test]
     fn every_serving_keyspace_says_whether_it_holds_project_content() {
         let written = torngat_seam::SERVING_WRITES.allowed.iter().copied();
@@ -744,6 +752,7 @@ mod tests {
             "iam/orgs",
             "ops",
             "quotas/orgs",
+            "quotas/projects",
             "tenancy",
         ];
         let known = PROJECT_KEYSPACES.into_iter().chain(others).chain(platform);

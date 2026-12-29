@@ -371,7 +371,9 @@ impl Wire for StoreError {
             StoreError::QuotaExceeded(over) => Kind::QuotaExceeded(v1::QuotaExceeded {
                 over: over.into_iter().map(Wire::to_wire).collect(),
             }),
-            StoreError::QuotaUnreadable => Kind::QuotaUnreadable(unit),
+            StoreError::QuotaUnreadable { layer, of } => {
+                Kind::QuotaUnreadable(v1::QuotaUnreadable { layer, of })
+            }
             StoreError::QuotaBusy => Kind::QuotaBusy(unit),
         };
         v1::StoreFailure { kind: Some(kind) }
@@ -404,7 +406,9 @@ impl Wire for StoreError {
                 let over = q.over.into_iter().map(Wire::from_wire);
                 StoreError::QuotaExceeded(over.collect::<Result<_, _>>()?)
             }
-            Kind::QuotaUnreadable(_) => StoreError::QuotaUnreadable,
+            Kind::QuotaUnreadable(v1::QuotaUnreadable { layer, of }) => {
+                StoreError::QuotaUnreadable { layer, of }
+            }
             Kind::QuotaBusy(_) => StoreError::QuotaBusy,
         })
     }
