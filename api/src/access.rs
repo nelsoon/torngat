@@ -1,8 +1,8 @@
 //! Access for a time: who may ask for a role, who approves it, and each request for one.
 //!
-//! An [`Eligibility`] says who may ask, for which role, where, for how long at most, and who may say
-//! yes. It gives nothing by itself. Somebody it names asks ([`AccessRequest`]), one of its approvers
-//! says yes, and that makes an ordinary role binding that ends at a time
+//! An [`Eligibility`] says who may ask, for which role, where, for how long at most, and who may
+//! approve it. It gives nothing by itself. Somebody it names asks ([`AccessRequest`]), one of its approvers
+//! approves, and that makes an ordinary role binding that ends at a time
 //! ([`crate::iam::Origin::Approval`]). An approver needs no role: to be named is enough.
 //!
 //! This module has the types of the requests and answers; whether somebody counts, only the server
@@ -243,7 +243,7 @@ pub struct EligibilityStatus {
     pub approvers: Vec<RoleBindingStatus>,
 }
 
-/// Who may ask for a role for a time, and who may say yes. By itself it gives nothing.
+/// Who may ask for a role for a time, and who may approve it. By itself it gives nothing.
 ///
 /// It is never changed: it is removed, and another is made. What was approved by it stays to its end.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

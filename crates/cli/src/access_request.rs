@@ -25,7 +25,7 @@ pub(crate) enum RequestCmd {
         #[command(flatten)]
         on: On,
     },
-    /// Cancel a request that is pending: your own, or one that you may approve
+    /// Cancel a request that is pending: your own, one that you may approve, or as an `admin` any
     Cancel {
         /// The ID that `torngat access request list` shows
         #[arg(value_parser = clap::builder::NonEmptyStringValueParser::new())]

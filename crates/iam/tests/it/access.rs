@@ -28,12 +28,15 @@ const ELIGIBLE: [&str; 3] = [
 ];
 
 /// Requests as stored, version 1: a member's that waits; the same, approved for less and ended by
-/// somebody; one that nobody answered; and one of support, given less. Only ever added to.
-const REQUESTS: [&str; 4] = [
+/// somebody; one that nobody answered; one of support, given less; one that who asked cancelled, and one that
+/// was denied. Only ever added to.
+const REQUESTS: [&str; 6] = [
     r#"{"v":1,"uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b","org_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6c","request_time":"2026-12-28T10:00:00Z","kind":"member","asker":{"kind":"user","provider":"corp","provider_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6d","id":"ann"},"eligibility":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6e","reason":"the disk is full","reference":"T-12","asked":{"role":"admin","node":{"kind":"organization","org":"acme"},"node_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6c","seconds":3600},"answer_by":"2026-12-29T10:00:00Z"}"#,
     r#"{"v":1,"uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b","org_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6c","request_time":"2026-12-28T10:00:00Z","kind":"member","asker":{"kind":"user","provider":"corp","provider_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6d","id":"ann"},"eligibility":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6e","reason":"the disk is full","asked":{"role":"billing","role_owner":"organization","role_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a71","node":{"kind":"organization","org":"acme"},"node_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6c","seconds":3600},"answer_by":"2026-12-29T10:00:00Z","approved":{"by":"bob","who":{"kind":"user","provider":"corp","provider_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6d","id":"bob"},"time":"2026-12-28T10:05:00Z","role":"billing","node":{"kind":"project","org":"acme","project":"web"},"node_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6f","seconds":1800,"until":"2026-12-28T10:35:00Z","binding":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a70"},"ended":{"cause":"ended","by":"ann","who":{"kind":"user","provider":"corp","provider_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6d","id":"ann"},"time":"2026-12-28T10:20:00Z"}}"#,
     r#"{"v":1,"uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b","org_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6c","request_time":"2026-12-28T10:00:00Z","kind":"member","asker":{"kind":"user","provider":"corp","provider_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6d","id":"ann"},"eligibility":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6e","reason":"the disk is full","asked":{"role":"editor","node":{"kind":"folder","org":"acme","folder":"eng"},"node_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a70","seconds":3600},"answer_by":"2026-12-29T10:00:00Z","ended":{"cause":"unanswered","time":"2026-12-29T10:00:00Z"}}"#,
     r#"{"v":1,"uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b","org_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6c","request_time":"2026-12-28T10:00:00Z","kind":"support","asker":{"kind":"admin_key","label":"laptop","fingerprint":"torngatk1-sha256:0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f"},"reason":"your ticket","asked":{"role":"editor","node":{"kind":"project","org":"acme","project":"web"},"node_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6f","seconds":3600},"answer_by":"2027-01-01T10:00:00Z","approved":{"by":"bob","who":{"kind":"user","provider":"corp","provider_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6d","id":"bob"},"time":"2026-12-28T10:05:00Z","role":"viewer","node":{"kind":"project","org":"acme","project":"web"},"node_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6f","seconds":3600,"until":"2026-12-28T11:05:00Z","binding":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a70"}}"#,
+    r#"{"v":1,"uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b","org_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6c","request_time":"2026-12-28T10:00:00Z","kind":"member","asker":{"kind":"user","provider":"corp","provider_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6d","id":"ann"},"eligibility":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6e","reason":"the disk is full","reference":"T-12","asked":{"role":"admin","node":{"kind":"organization","org":"acme"},"node_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6c","seconds":3600},"answer_by":"2026-12-29T10:00:00Z","ended":{"cause":"cancelled","by":"ann","who":{"kind":"user","provider":"corp","provider_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6d","id":"ann"},"time":"2026-12-28T10:20:00Z"}}"#,
+    r#"{"v":1,"uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b","org_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6c","request_time":"2026-12-28T10:00:00Z","kind":"member","asker":{"kind":"user","provider":"corp","provider_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6d","id":"ann"},"eligibility":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6e","reason":"the disk is full","reference":"T-12","asked":{"role":"admin","node":{"kind":"organization","org":"acme"},"node_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6c","seconds":3600},"answer_by":"2026-12-29T10:00:00Z","ended":{"cause":"denied","by":"bob","who":{"kind":"user","provider":"corp","provider_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6d","id":"bob"},"time":"2026-12-28T10:20:00Z"}}"#,
 ];
 
 fn eligibility(value: &str) -> Result<EligibilityRecord, AccessDamage> {
@@ -220,7 +223,7 @@ fn an_eligibility_that_nobody_could_make_is_refused() {
 /// eligibility, support by none.
 #[test]
 fn a_request_that_nobody_could_make_is_refused() {
-    let [waits, approved, _, support] = REQUESTS;
+    let [waits, approved, _, support, ..] = REQUESTS;
     let project = |org: &str| json!({"kind": "project", "org": org, "project": "web"});
     let db = json!({"kind": "project", "org": "acme", "project": "db"});
     let key = json!({"kind": "admin_key", "label": "laptop",
@@ -422,7 +425,7 @@ fn a_request_that_nobody_could_make_is_refused() {
 /// organization, a guest and an administrator's key end. Each by what tells it from any other.
 #[test]
 fn a_request_says_who_approved_and_who_ended_it() {
-    let [_, approved, _, support] = REQUESTS;
+    let [_, approved, _, support, ..] = REQUESTS;
     let emergency = json!({"kind": "emergency_account"});
     let key = |digits: usize| {
         json!({"kind": "admin_key", "label": "laptop",

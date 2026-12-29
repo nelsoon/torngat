@@ -1075,7 +1075,7 @@ fn row(route: &Route) -> Option<Row> {
                     .refuses(400, ask(live(), "", "{"))
             },
             (Verb::Post, true) => {
-                row(ask(with(|s| s.request_waits = true), "", "")).refuses(409, ask(live(), "", ""))
+                row(ask(with(|s| s.request_waits = true), "", "")).refuses(400, ask(live(), "", ""))
             }
             _ => return None,
         });
@@ -1683,9 +1683,10 @@ async fn no_tenant_route_shows_an_operator_field() {
             is_refused(&what, *status, e.send(route, &at, ask, false).await);
         }
         let Some(mut ask) = row.ok else {
-            let named = matches!(route.access, Access::Named(_));
+            // What a person asks for is answered in `only_the_eligible_ask`.
+            let asks = route.path == crate::routes::ACCESS_REQUESTS;
             assert!(
-                named || route.path.ends_with("/console"),
+                asks || route.path.ends_with("/console"),
                 "{what}: never answers"
             );
             continue;

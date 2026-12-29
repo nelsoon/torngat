@@ -49,7 +49,8 @@ pub(crate) const CANCEL: &str = ":cancel";
 
 /// How long a request waits for an answer.
 const WAITS: Duration = Duration::hours(24);
-/// How many requests that are over an organization keeps, the last ones that were made.
+/// How many requests that are over an organization keeps: those that were approved before others, and of each
+/// the last ones that were made.
 const KEPT: usize = 512;
 /// Most of the older ones that one new request removes: a write has room for no more. As each request adds
 /// one, that is enough for them to go.
@@ -237,7 +238,7 @@ pub(crate) async fn get_access_request(
 }
 
 /// Asks for the role of an eligibility that names the caller, in its place or in a project of it. It gives
-/// nothing until one of the approvers says yes.
+/// nothing until one of the approvers approves it.
 pub(crate) async fn create_access_request(
     State(st): State<AppState>,
     Extension(by): Extension<Principal>,
@@ -389,7 +390,7 @@ fn word_of(reason: NotApplied) -> String {
 }
 
 /// Refuses one more request of `who` when the organization, or they, have as many open as there can be. The
-/// keys of the oldest that are over and are not kept any more.
+/// keys of those that are over and are not kept any more.
 ///
 /// Read after the state key that the write is on, so that all of its pages are of one moment.
 async fn room_for_one(
@@ -405,7 +406,7 @@ async fn room_for_one(
         let read = pages::rows(st, &all, after.as_ref(), pages::MAX_PAGE).await?;
         for (key, v) in &read.rows {
             match decoded(org, last_segment(key), &v.value) {
-                Some(r) if r.over(now).is_some() => over.push(key.clone()),
+                Some(r) if r.over(now).is_some() => over.push((r.approved.is_some(), key.clone())),
                 // One that cannot be read may be open.
                 None => open += 1,
                 Some(r) => {
@@ -419,21 +420,27 @@ async fn room_for_one(
             _ => break,
         }
     }
-    let full = |of: &str, most: usize| {
+    let full = |of: &str, most: usize, end: &str| {
         Err(ApiError::FailedPrecondition(format!(
-            "{of} {most} access requests that wait or run, the most there can be: cancel one"
+            "{of} {most} access requests that are pending or active, the most there can be: {end}"
         )))
     };
     if theirs >= MAX_OPEN_ACCESS_REQUESTS_OF_ONE {
-        return full("you have", MAX_OPEN_ACCESS_REQUESTS_OF_ONE);
+        return full("you have", MAX_OPEN_ACCESS_REQUESTS_OF_ONE, "cancel one");
     }
     if open >= MAX_OPEN_ACCESS_REQUESTS {
-        return full(&format!("orgs/{org} has"), MAX_OPEN_ACCESS_REQUESTS);
+        let end = "cancel one, or ask who administers the organization";
+        return full(&format!("orgs/{org} has"), MAX_OPEN_ACCESS_REQUESTS, end);
     }
-    // In the order in which they were made.
+    // Those that gave nothing go first, so nobody drives what somebody had out of the list by asking and
+    // cancelling. Of each kind in the order in which they were made.
     let too_many = over.len().saturating_sub(KEPT).min(REMOVED_AT_ONCE);
-    over.truncate(too_many);
-    Ok(over)
+    over.sort_by_key(|(was_approved, _)| *was_approved);
+    Ok(over
+        .into_iter()
+        .take(too_many)
+        .map(|(_, key)| key)
+        .collect())
 }
 
 /// What the log says of a new one; its reason is for who approves.
@@ -500,8 +507,8 @@ async fn cancel_in(
             }
             Some(mut record) => {
                 if record.over(now).is_some() {
-                    return Err(ApiError::Aborted(format!(
-                        "{what} is over already: read it again"
+                    return Err(ApiError::FailedPrecondition(format!(
+                        "{what} is over already"
                     )));
                 }
                 if record.approved.is_some() {

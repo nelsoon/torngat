@@ -2623,7 +2623,7 @@
         "type": "object"
       },
       "Eligibility": {
-        "description": "Who may ask for a role for a time, and who may say yes. By itself it gives nothing.",
+        "description": "Who may ask for a role for a time, and who may approve it. By itself it gives nothing.",
         "properties": {
           "metadata": {
             "$ref": "#/components/schemas/EligibilityMeta"
@@ -8256,7 +8256,7 @@
         "x-torngat-scope": "organization"
       },
       "post": {
-        "description": "For the people whom the eligibility names as who may ask, whatever their roles: no permission lets anyone else ask, and an administrator's key cannot. It gives nothing until one of the approvers says yes. Refused while the organization, or the project, is frozen.",
+        "description": "For the people whom the eligibility names as who may ask, whatever their roles: no permission lets anyone else ask, and an administrator's key cannot. It gives nothing until one of the approvers approves it. Refused while the organization, or the project, is frozen.",
         "operationId": "iam.accessRequests.create",
         "parameters": [
           {

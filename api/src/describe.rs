@@ -61,7 +61,7 @@ pub const ACCESS_REQUESTS: &str = "For people who are signed in to this organiza
 /// Of the request for a role for a time.
 pub const ASK_FOR_ACCESS: &str = "For the people whom the eligibility names as who may ask, whatever \
     their roles: no permission lets anyone else ask, and an administrator's key cannot. It gives nothing \
-    until one of the approvers says yes. Refused while the organization, or the project, is frozen.";
+    until one of the approvers approves it. Refused while the organization, or the project, is frozen.";
 /// Of the cancelling of one.
 pub const CANCEL_ACCESS_REQUEST: &str = "For whoever asked, for the approvers whom the eligibility names \
     and for whoever has the permission `iam.accessRequests.cancel`, which one that cannot be read needs. It \

@@ -350,8 +350,8 @@ async fn a_request_is_cancelled_by_whom_it_concerns() {
         assert_eq!(ended["asked"], made["asked"]);
         assert_ne!(ended["etag"], made["etag"]);
         assert_eq!(s.looks(&ann, &of(id), 200).await, ended);
-        let again = s.cancels(&session, id, 409).await;
-        assert_eq!(again["error"]["status"], "ABORTED");
+        let again = s.cancels(&session, id, 400).await;
+        assert_eq!(again["error"]["status"], "FAILED_PRECONDITION");
         assert_eq!(s.looks(&ann, &of(id), 200).await, ended);
     }
     // By the operator: that is all that the customer is told, and the record says which key.
@@ -474,7 +474,7 @@ async fn the_number_of_open_requests_is_exact() {
     assert_eq!(over["state"], "ended");
     let ended = json!({"cause": "unanswered", "time": "2026-01-02T00:00:00Z"});
     assert_eq!(over["ended"], ended);
-    s.cancels(&ann, &id, 409).await;
+    s.cancels(&ann, &id, 400).await;
     s.wants(&ann, asked(&by), 200).await;
     s.wants(&ann, asked(&by), 400).await;
 
@@ -525,5 +525,62 @@ async fn the_oldest_requests_that_are_over_go() {
         kept.push(text(&made, "/uid").to_owned());
         assert_eq!(s.stored_requests().await, kept, "{goes}");
     }
+    s.end().await;
+}
+
+/// One that was approved goes only when no other is left: nobody drives what they had out of the list by
+/// asking and cancelling.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_that_was_approved_is_kept_longest() {
+    let s = SignedIn::new().await;
+    let by = s.eligible(&org(), "viewer", named("user", "ann")).await;
+    let ann = s.signed("ann").await;
+    let made = s.wants(&ann, asked(&by), 200).await;
+    let mut late = s.stored_request(text(&made, "/uid")).await;
+    late["request_time"] = json!("2026-01-01T00:00:00Z");
+    late["answer_by"] = json!("2026-01-02T00:00:00Z");
+    let mut given = late.clone();
+    given["approved"] = json!({
+        "by": "bob", "who": person("bob"), "time": "2026-01-01T01:00:00Z",
+        "role": given["asked"]["role"], "node": given["asked"]["node"],
+        "node_uid": given["asked"]["node_uid"], "seconds": 3600,
+        "until": "2026-01-01T02:00:00Z", "binding": Uuid::from_u128(9),
+    });
+    // The third and the fourth were not approved.
+    for n in 1..=514 {
+        let one = if [3, 4].contains(&n) { &late } else { &given };
+        s.put_request(one, n, "zoe").await;
+    }
+    let mut kept = s.stored_requests().await;
+    assert_eq!(kept.len(), 515);
+    for (more, goes) in [([].as_slice(), 2..4), (&[515, 516], 0..2)] {
+        for n in more {
+            s.put_request(&given, *n, "zoe").await;
+        }
+        let made = s.wants(&ann, asked(&by), 200).await;
+        kept.drain(goes);
+        // Those that are open have the newest ids.
+        let open = kept.partition_point(|id| id.starts_with("00000000-"));
+        let more = more.iter().map(|n| Uuid::from_u128(*n).to_string());
+        kept.splice(open..open, more);
+        kept.push(text(&made, "/uid").to_owned());
+        assert_eq!(s.stored_requests().await, kept);
+    }
+    s.end().await;
+}
+
+/// No eligibility names a service account, so it asks for nothing, also with the role `admin`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_service_account_asks_for_no_role() {
+    let s = SignedIn::with_app().await;
+    let by = s.eligible(&org(), "viewer", named("user", "ann")).await;
+    let admin = super::super::accounts::acme_s("admin", "app");
+    s.e.done("POST", "/v1/orgs/acme/roleBindings", admin).await;
+    let (status, _, v) = s.send(super::account::by(1, "POST", ALL, asked(&by))).await;
+    assert_eq!(
+        (status, &v["error"]["status"]),
+        (StatusCode::FORBIDDEN, &json!("PERMISSION_DENIED"))
+    );
+    assert_eq!(s.stored_requests().await.len(), 0);
     s.end().await;
 }

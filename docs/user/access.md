@@ -367,7 +367,8 @@ torngat access request cancel 0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b --org acme
 - You can have 4 requests that are pending or active, and an organization 64. When it is full, cancel one.
 - When the eligibility was removed, a request by it stays open, and counts among the 64, until its day is over or somebody cancels it.
 - A request that cannot be read is shown as `unreadable`, and counts as open: an `admin` removes it with `cancel`.
-- The last 512 requests that are over stay in the list. Older ones go when new ones are made.
+- 512 requests that are over stay in the list. When new ones are made, the oldest that nobody approved go first, and one that was
+  approved only when no other is left.
 
 ## The emergency account
 
