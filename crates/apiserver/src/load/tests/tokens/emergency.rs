@@ -29,12 +29,12 @@ const CHALLENGE: &str = "/v1/orgs/acme/emergency:challenge";
 const SIGN_IN: &str = "/v1/orgs/acme/emergency:signIn";
 const ACCOUNT_KEY: &str = "iam/orgs/acme/local/emergency/account";
 const CODE_KEY: &str = "iam/emergency/orgs/acme";
-const SESSION_KEY: &str = "iam/orgs/acme/local/emergency/session";
+pub(super) const SESSION_KEY: &str = "iam/orgs/acme/local/emergency/session";
 const USES: &str = "iam/orgs/acme/local/emergency/signins";
 
 /// `acme` with an emergency account that `device` opened.
-struct Emergency {
-    s: SignedIn,
+pub(super) struct Emergency {
+    pub(super) s: SignedIn,
     device: Device,
     code: CodeRecord,
     account: Account,
@@ -70,7 +70,7 @@ fn cookie_of(told: &Answered) -> String {
 }
 
 impl Emergency {
-    async fn new() -> Self {
+    pub(super) async fn new() -> Self {
         let mut s = SignedIn::new().await;
         s.app = web_app_at(&s.e.st, &s.keys, ORIGIN);
         let mut device = Device::es256();
@@ -93,7 +93,7 @@ impl Emergency {
     }
 
     /// Makes the operators' code of a recovery the newest, `and` more in the same write.
-    async fn recover(&self, and: Vec<Operation>) {
+    pub(super) async fn recover(&self, and: Vec<Operation>) {
         let there = Found::Account(self.stored().await);
         let lasts = EnrolmentCode::DEFAULT_TTL;
         let made = CodeRecord::recovery(self.s.e.acme, Some(&self.code), &there, lasts, now());
@@ -130,15 +130,15 @@ impl Emergency {
         page(SIGN_IN, self.answered_at("acme", &self.device).await)
     }
 
-    async fn sign_in(&self) -> Answered {
+    pub(super) async fn sign_in(&self) -> Answered {
         self.s.send(self.request().await).await
     }
 
-    /// The cookie of a new session, which no browser is asked to bind.
+    /// The cookie of a new session, which its browser may bind.
     async fn cookie(&self) -> String {
         let told = self.sign_in().await;
         assert_eq!(told.0, 201, "{}", told.2);
-        assert!(!told.1.contains_key(REGISTRATION));
+        assert!(told.1.contains_key(REGISTRATION));
         cookie_of(&told)
     }
 

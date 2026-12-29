@@ -96,6 +96,9 @@ always sign in**. Go there, sign in, and you come back signed in.
   Nothing has to be set up. Whoever copies the session's cookie out of your browser cannot use it elsewhere; who copies all of the
   session's cookies can for about ten minutes. We have not verified this on Windows or macOS ourselves yet. In any other browser a copied
   cookie works until the session ends: sign out when you are done.
+- The same goes for a session at another organization, and for the emergency account's.
+- If you work in several organizations at once, Chrome can make you wait some minutes: it renews the tie of each about every ten minutes,
+  and only six in about nine minutes.
 - It does not protect you from a program that runs on your own computer and uses your browser.
 - What you can do there today is to see who you are signed in as, and to sign out. For the rest, use the `torngat` client.
 
@@ -169,7 +172,8 @@ security key **with a PIN**, or the passkey of a phone or a computer; and Chrome
    one that you have, then make the new one.
 
 **Later**: "Use the emergency account", then "Sign in with the passkey". The session lasts an hour; the page
-says when it ends. "Sign out" ends it at once, and so does another sign-in of the account.
+says when it ends. "Sign out" ends it at once, and so does another sign-in of the account. It is tied to your browser where
+[any session](#sign-in-in-a-browser) is.
 
 These pages change nothing yet: for that, use the command-line client.
 

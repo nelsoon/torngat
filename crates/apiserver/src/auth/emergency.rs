@@ -37,7 +37,7 @@ use torngat_store::{Condition, Key, Operation, ReadSet, StoreError, Transaction}
 use uuid::Uuid;
 
 use super::bounds::ReadPlace;
-use super::exchange::{self, NewSession, TRIES, as_it_was, organization, told_once};
+use super::exchange::{self, NewSession, TRIES, as_it_was, encoded, organization, told_once};
 use super::*;
 use crate::answer::Show;
 use crate::crud::{Params, invalid, retry_wait};
@@ -438,8 +438,8 @@ impl Stranger {
         let named = Name::new(client).map_err(|e| ApiError::Internal(e.to_string()))?;
         let made = StoredSession::make_emergency(org, owner, after.uid(), code, named, at);
         let (token, session) = made.map_err(|e| ApiError::Internal(e.to_string()))?;
-        let value = session.encode()?;
-        let value = value.ok_or_else(|| ApiError::Internal("a session is too long".into()))?;
+        let (session, offer) = browser::offered(session, token.id())?;
+        let value = encoded(&session)?;
         let mut writes = recording(org, &after, &used)?;
         let key = session_key(org)?;
         writes.push(Operation::Put { key, value });
@@ -449,7 +449,7 @@ impl Stranger {
             "the emergency account of an organization signed in");
         let person = session.person().ok_or(ApiError::Unauthenticated)?;
         let told = (token.id().id(), token.encode());
-        told_once(Principal::User(person), org, told, &session)
+        told_once(Principal::User(person), org, told, &session, offer)
     }
 
     /// Writes `writes` over what was `found`, in an organization that is as `needs` says, if at all. The
@@ -593,13 +593,14 @@ pub(super) fn is_its(id: &torngat_pki::SessionId, org: &Name) -> bool {
     *id.holder() == Holder::emergency(org)
 }
 
-/// Removes the session that is as in `record`. One that another took the place of, or that is gone, is
-/// ended already.
-pub(super) async fn end(state: &AppState, record: &Stamp) -> Result<(), ApiError> {
-    let key = record.key.clone();
-    let gone = vec![Operation::Delete { key }];
-    commit(state, std::slice::from_ref(record), gone).await?;
-    Ok(())
+/// Removes the session at `key`, while it is of the `revision`. `false`: it is not, and nothing is written.
+pub(super) async fn end(state: &AppState, key: &Key, revision: u64) -> Result<bool, ApiError> {
+    let record = Stamp {
+        key: key.clone(),
+        revision: Some(revision),
+    };
+    let gone = vec![Operation::Delete { key: key.clone() }];
+    commit(state, &[record], gone).await
 }
 
 /// The one write here: `writes`, while each of `read` is as it was. `false`: one is not, and nothing is

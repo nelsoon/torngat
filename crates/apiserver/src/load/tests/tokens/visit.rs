@@ -24,15 +24,15 @@ use crate::body_time::{BODY_TIME, SIGN_IN_BODY_TIME};
 pub(super) const VISITS: &str = "/v1/orgs/acme/visits";
 /// Whose person somebody is there, and their session there.
 pub(super) const WHO: &str = "/v1/orgs/partner/whoami";
-const HERE: &str = "/v1/orgs/partner/sessions/current";
+pub(super) const HERE: &str = "/v1/orgs/partner/sessions/current";
 const SITES: &str = "/v1/orgs/partner/projects/web/networks";
 const SITE: &str = "/v1/orgs/partner/projects/web/networks/n1";
 const SITE_KEY: &str = "network/orgs/partner/projects/web/networks/n1";
 /// What each says of the other: `acme` lets its people go, `partner` lets them in.
 const LETS_OUT: &str = "/v1/orgs/acme/outsideOrganizations/partner";
 const LETS_IN: &str = "/v1/orgs/partner/outsideOrganizations/acme";
-const LETS_OUT_KEY: &str = "iam/orgs/acme/outside/partner";
-const LETS_IN_KEY: &str = "iam/orgs/partner/outside/acme";
+pub(super) const LETS_OUT_KEY: &str = "iam/orgs/acme/outside/partner";
+pub(super) const LETS_IN_KEY: &str = "iam/orgs/partner/outside/acme";
 const COUNT: &str = "iam/orgs/partner/visits/acme/count";
 const ACME_STATE: &str = "tenancy/state/organizations/acme";
 
@@ -924,7 +924,10 @@ async fn a_visit_in_a_browser_is_a_cookie_of_the_other_organization() {
     assert_eq!(v.get("token"), None);
     let lasts = v["session"]["expires_in"].as_u64().unwrap();
     assert!((800..=900).contains(&lasts), "{lasts}");
-    assert!(!headers.contains_key(REGISTRATION), "it is not bound yet");
+    assert!(
+        headers.contains_key(REGISTRATION),
+        "its browser may bind it"
+    );
     let set = headers[header::SET_COOKIE].to_str().unwrap();
     assert!(set.starts_with("__Host-torngat-session-partner=torngatv1.acme."));
     let visit = set.split(';').next().unwrap();

@@ -302,7 +302,11 @@ impl Sent {
         let (stored, revision) = match self.cookie.as_ref().filter(|_| !self.alone) {
             Some(beside) => {
                 let at = (&self.org, &key, token.id());
-                let admits = beside.admits(state, at, stored, revision).await?;
+                let home = match sent {
+                    SentToken::Own(_) => None,
+                    SentToken::Visit(visit) => Some(&visit.home),
+                };
+                let admits = beside.admits(state, at, home, stored, revision).await?;
                 let Some(admitted) = admits else {
                     return Ok(None);
                 };
@@ -469,11 +473,10 @@ impl Current {
 
     /// Removes it, with the organization's count, also when it was renewed since it was checked. One that is
     /// gone already is ended too, and so is each one of an organization that is: what is left of those
-    /// goes with it, and no count is written. The log says that it was ended `by`.
+    /// goes with it, and no count is written. The emergency account's is in no count, and a newer sign-in's
+    /// has its key: that one stays. The log says that it was ended `by`.
     pub(super) async fn end(&self, by: &str) -> Result<(), ApiError> {
-        if self.open.stored.answered_code().is_some() {
-            return emergency::end(&self.state, &self.record).await;
-        }
+        let of_emergency = self.open.stored.answered_code().is_some();
         let visitor = self.open.visitor.as_deref();
         let at = At {
             org: &self.org,
@@ -489,21 +492,38 @@ impl Current {
             let (found, _) = stored
                 .read(vec![self.record.key.clone()], Vec::new())
                 .await?;
-            // Its key has its id, so what is there is it.
-            let is_there = found.at(&self.record.key).is_some();
-            if !is_there || !found.is_of(&self.org, self.org_uid) {
+            let there = found.at(&self.record.key);
+            let there = there.filter(|_| found.is_of(&self.org, self.org_uid));
+            let Some(there) = there else {
                 return Ok(());
-            }
-            match found.sessions().and_then(|n| n.checked_sub(1)) {
-                Some(left) => {
-                    let gone = vec![self.record.key.clone()];
-                    if stored.commit(&found, left, None, gone).await? {
-                        let (session, org) = (self.open.id.id(), &self.org);
-                        tracing::info!(session, %org, "a session was ended by {by}");
-                        return Ok(());
+            };
+            let is_ended = if of_emergency {
+                let owner = Owner::Organization(self.org_uid);
+                match StoredSession::decode(owner, &self.open.id, &there.value) {
+                    Ok(_) => emergency::end(&self.state, &self.record.key, there.revision).await?,
+                    Err(SessionDamage::AnotherHolder) => return Ok(()),
+                    Err(e) => {
+                        tracing::error!(org = %self.org, error = %e, "a session was not ended");
+                        return Err(ApiError::SessionNotEnded);
                     }
                 }
-                None => stored.count_again(&found).await?,
+            } else {
+                // Its key has its id, so what is there is it.
+                match found.sessions().and_then(|n| n.checked_sub(1)) {
+                    Some(left) => {
+                        let gone = vec![self.record.key.clone()];
+                        stored.commit(&found, left, None, gone).await?
+                    }
+                    None => {
+                        stored.count_again(&found).await?;
+                        false
+                    }
+                }
+            };
+            if is_ended {
+                let (session, org) = (self.open.id.id(), &self.org);
+                tracing::info!(session, %org, "a session was ended by {by}");
+                return Ok(());
             }
         }
         Err(ApiError::SessionNotEnded)

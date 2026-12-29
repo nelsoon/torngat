@@ -612,7 +612,8 @@ const KEYLESS: &[(&str, &str, &str)] = &[
     (
         "crates/apiserver/src/auth/browser.rs",
         "replace",
-        "its callers': the session that a browser binds (`torngat_iam`'s path of its id), on itself as it was read",
+        "its callers': the session that a browser binds (`torngat_iam`'s path of its id), on itself as it was \
+         read, and for a visit on what its two organizations say of each other (`outside::both`)",
     ),
     (
         "crates/apiserver/src/auth/emergency.rs",

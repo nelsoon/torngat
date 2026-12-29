@@ -2927,7 +2927,8 @@ no socket to another program, no call outward, nothing of a person. A browser ta
 - *Application* (`src/application/`): `/orgs/<org>`, who is signed in and until when, by `whoami` and `sessions/current`. The end is
   counted from the seconds that were left, not from the computer's clock.
 - *A session tied to its browser* ("Device Bound Session Credentials", a W3C draft that Chrome has): the pages do nothing for
-  it. The answer to a person's sign-in at their own organization has an offer (`Secure-Session-Registration`). A browser that
+  it. The answer that has a session's cookie has an offer (`Secure-Session-Registration`): of a person's sign-in, of a visit, and of
+  the emergency account's passkey (`browser::offered`, for each). A browser that
   knows it makes a key and asks `POST …/sessions/current:register` by itself, of the API's own origin; the answer
   (`BrowserSession` in `api/src/session.rs`) names the second cookie that it is to have, the *pass*, good for ten minutes, and which
   requests need it. Before one of those goes out without a pass that is good, the browser signs a challenge at
@@ -2938,6 +2939,8 @@ no socket to another program, no call outward, nothing of a person. A browser ta
   - *Two steps to the bind*: the answer to a registration can be lost, so the cookie does alone until the first request that shows a pass,
     which writes the last step. The page's requests that were overtaken get `503` with `Retry-After` for a minute, and `request.ts`
     sends them again.
+  - *A visit's two writes* (`browser::replace`) read what the two organizations say of each other, and are on the condition of both
+    records: the revision of a visit's record says that it was made after they agreed, and a write gives it a newer one.
   - *Refusals*: a browser ends its session at a `4xx`, so those two routes answer `403` with a challenge, `503`, or `200` with
     `"continue": false` for a session that is over.
 - *Failures* (`src/shared/request.ts`, `problem.ts`, `src/strings.ts`): each by the answer's status and reason, with a sentence of the

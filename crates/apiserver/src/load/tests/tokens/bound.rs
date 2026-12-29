@@ -1,5 +1,7 @@
 //! A session of the web interface that its browser binds to its own key (`crate::auth::browser`).
 
+mod others;
+
 use std::collections::BTreeSet;
 
 use time::Duration as Span;
@@ -26,9 +28,11 @@ pub(super) const REGISTRATION: &str = "secure-session-registration";
 const CHALLENGE: &str = "secure-session-challenge";
 const MINUTE: i64 = 60;
 
-/// A new session of `ann`, and what its answer offered.
+/// A new session, and what its answer offered.
 struct Made {
     cookie: String,
+    /// Where its browser registers.
+    register: String,
     challenge: String,
     offer: String,
 }
@@ -52,26 +56,60 @@ fn quoted<'a>(text: &'a str, name: &str) -> &'a str {
     rest.split('"').next().unwrap()
 }
 
+/// The session at `org` that an answer gave its browser, with an offer.
+fn made_at(org: &str, told: &Answered) -> Made {
+    let offered = &told.1[REGISTRATION];
+    assert!(offered.is_sensitive());
+    let offered = offered.to_str().unwrap();
+    let register = REGISTER.replace("acme", org);
+    assert!(offered.starts_with(&format!("(ES256);path=\"{register}\";")));
+    let of = |name| quoted(offered, name).to_owned();
+    let set = told.1[header::SET_COOKIE].to_str().unwrap();
+    assert!(set.starts_with(&format!("{}=", NAME.replace("acme", org))));
+    Made {
+        cookie: set.split(';').next().unwrap().to_owned(),
+        register,
+        challenge: of("challenge"),
+        offer: of("authorization"),
+    }
+}
+
 /// The pass that an answer gave, as a request brings it.
 fn pass_of(told: &Answered) -> String {
+    pass_at("acme", told)
+}
+
+/// The same at `org`.
+fn pass_at(org: &str, told: &Answered) -> String {
     assert_eq!(told.0, 200, "{}", told.2);
     let set = told.1[header::SET_COOKIE].to_str().unwrap();
-    assert!(set.starts_with(&format!("{PASS}=")), "{set}");
+    assert!(
+        set.starts_with(&format!("{}=", PASS.replace("acme", org))),
+        "{set}"
+    );
     set.split(';').next().unwrap().to_owned()
 }
 
 /// The challenge that an answer has for the browser.
 fn challenge_of(told: &Answered) -> String {
+    challenge_at("acme", told)
+}
+
+fn challenge_at(org: &str, told: &Answered) -> String {
     let told = told.1[CHALLENGE].to_str().unwrap();
-    let (challenge, org) = told.split_once(';').unwrap();
-    assert_eq!(org, "id=\"acme\"");
+    let (challenge, of) = told.split_once(';').unwrap();
+    assert_eq!(of, format!("id=\"{org}\""));
     challenge.trim_matches('"').to_owned()
 }
 
 /// Asserts that a browser is told that its session is over, and to forget no cookie.
 fn over(told: &Answered) {
+    over_at("acme", told);
+}
+
+fn over_at(org: &str, told: &Answered) {
     let (status, head, v) = told;
-    let ends = json!({"session_identifier": "acme", "continue": false});
+    let ends = json!({"session_identifier": org, "continue": false});
     assert_eq!((status.as_u16(), v), (200, &ends));
     assert!(!head.contains_key(header::SET_COOKIE) && !head.contains_key(CHALLENGE));
     assert_eq!(head[header::CACHE_CONTROL], "no-store");
@@ -83,22 +121,13 @@ fn text_of(cookie: &str) -> &str {
 
 impl SignedIn {
     async fn offers(&self) -> Made {
-        let ((_, head, _), cookie) = self.web_made("ann").await;
-        let offered = &head[REGISTRATION];
-        assert!(offered.is_sensitive());
-        let offered = offered.to_str().unwrap();
-        assert!(offered.starts_with(&format!("(ES256);path=\"{REGISTER}\";")));
-        let of = |name| quoted(offered, name).to_owned();
-        Made {
-            challenge: of("challenge"),
-            offer: of("authorization"),
-            cookie,
-        }
+        made_at("acme", &self.web_made("ann").await.0)
     }
 
     async fn registers(&self, made: &Made, browser: &Browser) -> Answered {
         let shown = browser.registers(&made.challenge, &made.offer);
-        self.send(asks(REGISTER, &made.cookie, Some(&shown))).await
+        self.send(asks(&made.register, &made.cookie, Some(&shown)))
+            .await
     }
 
     /// A new session that `browser` answered the offer of, and its first pass.
@@ -327,7 +356,8 @@ async fn a_session_that_goes_is_not_written_back() {
     let session = StoredSession::decode(owner, token.id(), &was.value).unwrap();
     let out = cooked("DELETE", CURRENT, &made.cookie, json!({}));
     assert_eq!(s.send(out).await.0, 200);
-    let written = crate::auth::browser::replace(&s.e.st, &key, was.revision, &session);
+    let as_read = (&key, was.revision);
+    let written = crate::auth::browser::replace(&s.e.st, as_read, &session, None);
     assert!(matches!(written.await, Ok(None)));
     assert!(s.e.store.get(&key).await.unwrap().is_none());
     assert_eq!(s.who(&format!("{}; {pass}", made.cookie)).await, 401);

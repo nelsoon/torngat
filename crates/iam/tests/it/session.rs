@@ -849,6 +849,13 @@ const EMERGENCY: &str = concat!(
     r#""client":"web","bound_key":null,"ceiling":"none","acting_for":null}"#
 );
 
+/// What `value` is under its key.
+fn emergency_at(value: &str) -> Result<StoredSession, SessionDamage> {
+    let holder = Holder::emergency(&Name::new("acme").unwrap());
+    let id = holder.session(&"05".repeat(16)).unwrap();
+    StoredSession::decode(HOME, &id, value.as_bytes())
+}
+
 /// It is the organization's own by the holder in its key, lasts an hour, and gives a person with the
 /// mark, whom no provider vouches for.
 #[test]
@@ -1047,25 +1054,62 @@ fn a_binding_that_is_not_whole_is_refused() {
     }
 }
 
-/// Of a person in the web interface at their own organization alone.
+/// The record `text`, bound to a browser.
+fn bind(text: &str) -> String {
+    assert!(text.contains(r#""bound_key":null"#));
+    text.replace(r#""bound_key":null"#, &format!(r#""bound_key":{BOUND}"#))
+}
+
+/// The record `text` as of the web interface.
+fn of_a_browser(text: &str) -> String {
+    text.replace(r#""client":"cli""#, r#""client":"web""#)
+}
+
+/// In the web interface a person's session at an organization is, a guest's, and the emergency account's.
+/// None of the command line is, nor an operator's or a service's.
 #[test]
 fn no_other_session_is_bound_to_a_browser() {
     let why = Some(SessionDamage::NotEnforced("bound_key"));
-    let bind = |text: &str| {
-        assert!(text.contains(r#""bound_key":null"#));
-        text.replace(r#""bound_key":null"#, &format!(r#""bound_key":{BOUND}"#))
-    };
     assert!(decode(&bind(&web("null"))).is_ok());
     assert_eq!(decode(&bind(STORED)).err(), why, "of the command line");
-    let web = |text: &str| text.replace(r#""client":"cli""#, r#""client":"web""#);
-    let operator = decode_at(Owner::Platform, &bind(&web(&operator())));
+    let program = EMERGENCY.replace(r#""client":"web""#, r#""client":"cli""#);
+    for (what, there) in [
+        (
+            "a visit of the command line",
+            visit_at(2, "acme", &bind(VISIT)),
+        ),
+        (
+            "the account's of the command line",
+            emergency_at(&bind(&program)),
+        ),
+    ] {
+        assert_eq!(there.err(), why, "{what}");
+    }
+    let operator = decode_at(Owner::Platform, &bind(&of_a_browser(&operator())));
     assert_eq!(operator.err(), why);
-    assert_eq!(visit_at(2, "acme", &bind(&web(VISIT))).err(), why);
-    // Its id's holder is not the emergency account's, which is checked after this.
-    assert_eq!(decode(&bind(EMERGENCY)).err(), why);
+    let key =
+        r#""torngatk1-sha256:0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f""#;
+    assert!(SERVICE.contains(key));
+    let service = SERVICE.replace(key, BOUND);
+    for service in [of_a_browser(&service), service] {
+        let refused = service_at(1, "partner", &service).err();
+        assert_eq!(refused, Some(SessionDamage::BadService));
+    }
 }
 
-/// The one at home is asked for its pass, and the visit is its cookie alone.
+/// The binding of a guest's session and of the emergency account's, as a person's at home.
+#[test]
+fn a_visit_and_the_emergency_session_are_bound_as_any() {
+    let visit = visit_at(2, "acme", &bind(&of_a_browser(VISIT))).unwrap();
+    let account = emergency_at(&bind(EMERGENCY)).unwrap();
+    for bound in [visit, account] {
+        let browser = bound.browser().unwrap();
+        assert_eq!(browser.key(), Some([7; 64]));
+        assert_eq!(browser.bound_time(), Some(at(7)));
+    }
+}
+
+/// A visit has a key of its own: nothing of the session at home's is in it, and it begins as any.
 #[test]
 fn a_visit_is_not_bound_as_the_session_at_home_is() {
     let home = decode(&web(BOUND)).unwrap();

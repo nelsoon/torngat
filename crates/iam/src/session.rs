@@ -866,12 +866,10 @@ impl Record {
         matches!(self.principal, SessionPrincipal::ServiceAccount(_))
     }
 
-    /// Not of a service: a browser's session of a person at their own organization may be bound to it, any
-    /// other to nothing.
+    /// Not of a service: a browser's session at an organization may be bound to it, a person's, a guest's or
+    /// the emergency account's, any other to nothing.
     fn is_bound_as_it_may(&self) -> bool {
-        let may_be = matches!(self.principal, SessionPrincipal::User(_))
-            && self.owner_uid.is_some()
-            && self.home_session.is_none()
+        let may_be = self.owner_uid.is_some()
             && self.vouched_until.is_none()
             && self.client.as_str() == WEB_CLIENT;
         match &self.bound_key {

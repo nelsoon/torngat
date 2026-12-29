@@ -51,6 +51,14 @@ struct SignedIn {
 
 type Answered = (StatusCode, HeaderMap, Value);
 
+/// What `app` answers.
+async fn answer_of(app: axum::Router, req: Request<Body>) -> Answered {
+    let (head, body) = app.oneshot(req).await.unwrap().into_parts();
+    let body = to_bytes(body, usize::MAX).await.unwrap();
+    let body = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    (head.status, head.headers, body)
+}
+
 impl SignedIn {
     async fn new() -> Self {
         let s = Self::without_keys().await;
@@ -116,10 +124,7 @@ impl SignedIn {
     }
 
     async fn send(&self, req: Request<Body>) -> Answered {
-        let (head, body) = self.app.clone().oneshot(req).await.unwrap().into_parts();
-        let body = to_bytes(body, usize::MAX).await.unwrap();
-        let body = serde_json::from_slice(&body).unwrap_or(Value::Null);
-        (head.status, head.headers, body)
+        answer_of(self.app.clone(), req).await
     }
 
     async fn exchange(&self, token: &str) -> Answered {

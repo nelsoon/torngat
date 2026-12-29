@@ -29,6 +29,7 @@
 //! is called.
 
 use axum::extract::Extension;
+use torngat_accounts::browser::Offer;
 use torngat_api::session::{ActAs, CreateVisitRequest};
 use torngat_api::tenancy::State as Life;
 use torngat_iam::{
@@ -188,7 +189,7 @@ impl Visit {
             if tried > 0 {
                 retry_wait(tried).await;
             }
-            if let Some((token, visit)) = self.once(asked).await? {
+            if let Some((token, visit, offer)) = self.once(asked).await? {
                 let to = &asked.organization;
                 let id = token.session.id().id();
                 // Who they are there: a service account is another one.
@@ -198,7 +199,7 @@ impl Visit {
                 tracing::info!(by = %there.name(), account_uid, acting_uid, key, home = %token.home,
                     org = %to, session = id, client = %visit.client(), source = ?self.source,
                     "a session at another organization was made");
-                return told_once(there, to, (id, token.encode()), &visit);
+                return told_once(there, to, (id, token.encode()), &visit, offer);
             }
         }
         Err(ApiError::SignInBusy)
@@ -277,7 +278,7 @@ impl Visit {
     async fn once(
         &mut self,
         asked: &CreateVisitRequest,
-    ) -> Result<Option<(VisitToken, StoredSession)>, ApiError> {
+    ) -> Result<Option<(VisitToken, StoredSession, Option<Offer>)>, ApiError> {
         let to = &asked.organization;
         let (making, holder) = self.making(asked).await?;
         let record = self.at_home.record();
@@ -363,21 +364,15 @@ impl Visit {
             NewSessionError::NoVisitor => self.refused(to),
             e => ApiError::Internal(e.to_string()),
         })?;
+        let (visit, offer) = browser::offered(visit, token.id())?;
         let new = (&token, &visit);
         let room = stored.room(&found, count, own, new, now).await?;
         let Some(room) = room else { return Ok(None) };
         let full = room.is_past(MAX_VISITS);
         let made = stored.add(&found, room, full, new, now).await?;
         let home = self.org.clone();
-        Ok(made.then(|| {
-            (
-                VisitToken {
-                    home,
-                    session: token,
-                },
-                visit,
-            )
-        }))
+        let session = token;
+        Ok(made.then(|| (VisitToken { home, session }, visit, offer)))
     }
 
     /// Who the caller is now, and their organization: refused when they are nobody there any more.
