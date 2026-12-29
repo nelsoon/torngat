@@ -107,7 +107,10 @@ iam.users.list: admin, auditor
 iam.users.create: admin
 iam.users.get: admin, auditor
 iam.users.update: admin
+iam.users.delete: admin
 iam.users.disable: admin
+iam.users.resetPasskeys: admin
+iam.users.removePasskey: admin
 iam.serviceAccounts.list: admin, auditor, service-account-key-admin
 iam.serviceAccounts.create: admin
 iam.serviceAccounts.get: admin, auditor, service-account-key-admin

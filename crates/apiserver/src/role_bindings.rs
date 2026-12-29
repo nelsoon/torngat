@@ -615,8 +615,8 @@ impl Given {
 
 /// The state key of the organization that the folder or project `of` is in, for a condition on it: the
 /// condition that it is as read here, before the tags and what the organization agreed with others are,
-/// and the write that puts it again as it is. Who deletes a tag looks for what names it by that key
-/// alone, and a role binding on a folder or a project does not move it.
+/// and the write that puts it again as it is. Who deletes a tag or a local user looks for what names it by
+/// that key alone, and a role binding on a folder or a project does not move it.
 /// `None`: `of` is the organization, whose own state key does both.
 async fn root_again(st: &AppState, of: &Node) -> Result<Option<(Condition, Operation)>, ApiError> {
     let (Node::Folder { org, .. } | Node::Project { org, .. }) = of else {
@@ -976,13 +976,36 @@ async fn searched(
     Ok(paths.collect())
 }
 
-/// The role binding that the approval of the request `id`, one of support when `is_support`, made: for a
-/// request that cannot be read, which would say where it is, or whose word is not taken for it. One that cannot
-/// be read itself gives nothing.
+/// Refuses the delete of the local users `users`, `what`, of the organization `org` with the `uid`, while a
+/// role binding on it or in it names one: it would give nothing, and nobody could tell whose it was.
 ///
-/// The one that the request says it is, `named` on its node, is looked at first, and taken only if it says the
-/// same; else all of `root` is searched. That waits a little for its turn, as an access that is to end must not
-/// go on for another search.
+/// The delete and what names a user are both made on the organization's state key as it was read before, and
+/// put it again: whichever comes second is decided again.
+pub(crate) async fn none_names_user(
+    st: &AppState,
+    by: &Authorized,
+    (org, uid): (&Name, Uuid),
+    users: &[Uuid],
+    what: &str,
+) -> Result<(), ApiError> {
+    let ids: Vec<String> = users.iter().map(Uuid::to_string).collect();
+    let root = Scope::Organization { org: org.clone() };
+    let found = searched(st, &root, |b| {
+        own_local(&b.principal)
+            .is_some_and(|who| who.provider_uid == Some(uid) && ids.contains(&who.id))
+    });
+    let found = found.await?;
+    if found.is_empty() {
+        return Ok(());
+    }
+    let these = named_to(by, Permission::IamRoleBindingsList, org, found).await?;
+    Err(ApiError::FailedPrecondition(format!(
+        "{what} has a role, remove these role bindings first{these}"
+    )))
+}
+
+/// The role binding that the approval of the request `id` made, looked for in all of `root`: for a request
+/// that cannot be read, which would say where it is. One that cannot be read itself gives nothing.
 pub(crate) async fn of_request(
     st: &AppState,
     root: &Scope,
@@ -1301,8 +1324,8 @@ async fn create_in(
             None => None,
             Some(asked) => Some(asked.with_uids(st, org).await?),
         };
-        // Only a tag is looked for by it.
-        let again = again.filter(|_| condition.is_some());
+        // Who deletes a tag or a local user looks for what names it by that key alone.
+        let again = again.filter(|_| condition.is_some() || own_local(to).is_some());
         let record = BindingRecord {
             v: Format,
             uid,

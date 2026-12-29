@@ -30,8 +30,8 @@ use crate::constraints::{
 };
 use crate::custom_limit::{CustomLimitView, LimitedKind, LimitedMethod};
 use crate::deny::{
-    DenyPrincipal, DenyRule, DenyRuleMeta, DenyRuleSpec, DenyRuleState, DenyRuleStatus,
-    PermissionSet,
+    DenyPrincipal, DenyRule, DenyRuleMeta, DenyRuleSpec, DenyRuleState, DenyRuleStatus, NamedUser,
+    NamedUserState, PermissionSet,
 };
 use crate::freeze::{
     ENFORCED, Freeze, FreezeChange, FreezeDeletes, FreezeLevel, FreezeTerms, FrozenInstances,
@@ -459,6 +459,8 @@ pub const DENY_RULE_SHOWN: &[&str] = &[
     "spec.principals[].provider",
     "spec.principals[].provider_uid",
     "spec.sets[]",
+    "status.local_users[].id",
+    "status.local_users[].state",
     "status.state",
 ];
 
@@ -1553,6 +1555,10 @@ pub fn deny_rule() -> DenyRule {
         }),
         status: DenyRuleStatus {
             state: Some(DenyRuleState::Active),
+            local_users: vec![NamedUser {
+                id: Uuid::from_u128(21).to_string(),
+                state: NamedUserState::Gone,
+            }],
         },
     }
 }

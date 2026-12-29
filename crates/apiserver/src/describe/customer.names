@@ -172,6 +172,8 @@ Member
 MemberInput
 MoveRequest
 Name
+NamedUser
+NamedUserState
 NetworkConstraints
 NetworkConstraintsInput
 NetworkSpec
@@ -225,6 +227,10 @@ QuotaName
 QuotaUsage
 RedeemEmergencyProgramCode
 RemoveEmergencyPasskey
+RemoveUserPasskeyRequest
+RenameUserRequest
+ResetUserPasskeysRequest
+ResetUserPasskeysResponse
 RevokeUserSessionsRequest
 RoleBinding
 RoleBindingList
@@ -277,6 +283,7 @@ UserMeta
 UserPasskey
 UserSpec
 UserSpecInput
+UserSpecPatch
 UserState
 UserStatus
 ViewMeta

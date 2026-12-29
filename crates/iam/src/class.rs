@@ -64,6 +64,8 @@ impl Permission {
             | Self::IamUsersCreate
             | Self::IamUsersUpdate
             | Self::IamUsersDisable
+            | Self::IamUsersResetPasskeys
+            | Self::IamUsersRemovePasskey
             | Self::IamServiceAccountsUpdate
             | Self::IamServiceAccountKeysCreate
             | Self::IamEmergencyRemovePasskey
@@ -137,6 +139,7 @@ impl Permission {
             | Self::IamTagKeysList
             | Self::IamUsersList
             | Self::IamUsersGet
+            | Self::IamUsersDelete
             | Self::IamServiceAccountsList
             | Self::IamServiceAccountsCreate
             | Self::IamServiceAccountsGet
@@ -312,7 +315,10 @@ iam.users.list: Open
 iam.users.create: PredefinedOnly
 iam.users.get: Open
 iam.users.update: PredefinedOnly
+iam.users.delete: Open
 iam.users.disable: PredefinedOnly
+iam.users.resetPasskeys: PredefinedOnly
+iam.users.removePasskey: PredefinedOnly
 iam.serviceAccounts.list: Open
 iam.serviceAccounts.create: Open
 iam.serviceAccounts.get: Open

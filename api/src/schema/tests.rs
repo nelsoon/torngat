@@ -70,7 +70,8 @@ described! {
         TestCustomLimitRequest, SampleObject, Sample<S>, SampleProject, ExistingObject,
         TestCustomLimitResult, FormulaResult;
     crate::deny: DenyPrincipal, PermissionSet, NewDenyRuleSpec, CreateDenyRuleRequest,
-        DenyRuleMeta, DenyRuleSpec, DenyRuleState, DenyRuleStatus, DenyRule, OutsideOrganization;
+        DenyRuleMeta, DenyRuleSpec, DenyRuleState, DenyRuleStatus, DenyRule, OutsideOrganization,
+        NamedUserState, NamedUser;
     crate::error: ErrorBody, ErrorInfo, Status, ErrorDetail;
     crate::freeze: FreezeLevel, FreezeDeletes, NewFreeze, ChangeFreeze, LiftFreeze, LiftFreezeOf,
         Freeze, FreezeChange, FreezeTerms, Lifted, FrozenInstances;
@@ -134,7 +135,8 @@ described! {
     crate::tenancy: OrganizationSpec, FolderSpec, ProjectSpec, TenancyPhase, OrganizationStatus,
         FolderStatus, ProjectStatus, Organization, Folder, Project, MoveRequest;
     crate::user: UserSpec, CreateUserRequest, CreateUserResponse, DisableUserRequest, EnableUserRequest,
-        RevokeUserSessionsRequest, UserMeta, UserState, UserPasskey, UserStatus, User;
+        RevokeUserSessionsRequest, RenameUserRequest, ResetUserPasskeysRequest,
+        ResetUserPasskeysResponse, RemoveUserPasskeyRequest, UserMeta, UserState, UserPasskey, UserStatus, User;
     crate::version: VersionInfo;
     crate::view: List<InstanceView>, Upload, UploadPart, Deleted, Empty, ViewMeta,
         InstanceStatusView, InterfaceStatusView, VolumeStatusView, VolumeOwnerView, FillView,
@@ -665,7 +667,7 @@ impl<'de> Deserialize<'de> for Own {";
 /// The enums that read a value they do not know, and the values of today. One added to an enum is
 /// added here: the description has it. `unknown`, which stands for such a value,
 /// is not one to expect.
-const OPEN: [(&str, &[&str]); 15] = [
+const OPEN: [(&str, &[&str]); 16] = [
     ("AccessRequestKind", &["member", "support"]),
     (
         "AccessRequestState",
@@ -691,6 +693,7 @@ const OPEN: [(&str, &[&str]); 15] = [
     ),
     ("HoldLevel", &["stopped"]),
     ("ListedKind", &["controller"]),
+    ("NamedUserState", &["disabled", "gone"]),
     (
         "NotApplied",
         &[

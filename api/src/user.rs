@@ -63,19 +63,21 @@ pub struct CreateUserRequest {
 impl CreateUserRequest {
     pub fn validate(&self) -> Result<(), UserError> {
         self.spec.validate()?;
-        self.code().validate().map_err(|_| UserError::CodeTtl)
+        check_ttl(self.code_ttl_seconds)
     }
 
     pub fn code_ttl(&self) -> time::Duration {
-        self.code().ttl()
+        code(self.code_ttl_seconds).ttl()
     }
+}
 
-    /// The bounds of a code are the same for every account.
-    fn code(&self) -> NewEmergencyCode {
-        NewEmergencyCode {
-            ttl_seconds: self.code_ttl_seconds,
-        }
-    }
+/// The bounds of a code are the same for every account.
+fn code(ttl_seconds: Option<u64>) -> NewEmergencyCode {
+    NewEmergencyCode { ttl_seconds }
+}
+
+fn check_ttl(seconds: Option<u64>) -> Result<(), UserError> {
+    code(seconds).validate().map_err(|_| UserError::CodeTtl)
 }
 
 /// The answer to `POST /v1/orgs/{org}/users`.
@@ -128,6 +130,75 @@ pub struct EnableUserRequest {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct RevokeUserSessionsRequest {}
+
+/// The body of `POST .../users/{user}:rename`. The user keeps their uid, and with it their passkeys, their
+/// sessions and what role bindings and deny rules say of them. From then on they sign in with the new name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct RenameUserRequest {
+    /// The new name, which no other local user of the organization has.
+    pub name: Name,
+    /// The user's `metadata.etag` as it was read: the user is then renamed only if they did not change since.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub etag: Option<Etag>,
+}
+
+/// The body of `POST .../users/{user}:resetPasskeys`; none is `{}`. The answer has a new code. The passkeys
+/// that the user has do not sign in from then on, also if the code is never used; with it the user enrols a
+/// new one, which replaces them all. A code that was made before is good for nothing. All sessions of the user are
+/// over. A user who is disabled stays so.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct ResetUserPasskeysRequest {
+    /// How long the code can be used, in seconds: 60 to 604800, 86400 if absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code_ttl_seconds: Option<u64>,
+    /// The caller knows that this is themself, or the only user left who administers the organization.
+    /// Without it either is refused, with `WOULD_LOCK_OUT`.
+    #[serde(default)]
+    pub acknowledge_lock_out: bool,
+}
+
+impl ResetUserPasskeysRequest {
+    pub fn validate(&self) -> Result<(), UserError> {
+        check_ttl(self.code_ttl_seconds)
+    }
+
+    pub fn code_ttl(&self) -> time::Duration {
+        code(self.code_ttl_seconds).ttl()
+    }
+}
+
+/// The answer to `POST .../users/{user}:resetPasskeys`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ResetUserPasskeysResponse {
+    pub user: User,
+    /// The code with which the user enrols a passkey, once, until `user.status.code_expire_time`. Only its
+    /// hash is stored: it is shown this once. Whoever has it can sign in as the user.
+    pub code: String,
+}
+
+/// Nothing of the code.
+impl fmt::Debug for ResetUserPasskeysResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ResetUserPasskeysResponse")
+            .field("user", &self.user)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The body of `POST .../users/{user}:removePasskey`. The last one is not removed. All sessions of the user
+/// are over: one could be of that passkey.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct RemoveUserPasskeyRequest {
+    /// The passkey's, as `status.passkeys` has it.
+    pub name: String,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]

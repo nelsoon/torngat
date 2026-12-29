@@ -98,6 +98,9 @@ impl Permission {
             | Self::IamUsersCreate
             | Self::IamUsersUpdate
             | Self::IamUsersDisable
+            | Self::IamUsersResetPasskeys
+            | Self::IamUsersRemovePasskey
+            | Self::IamUsersDelete
             | Self::IamServiceAccountsCreate
             | Self::IamServiceAccountsUpdate
             | Self::IamServiceAccountsDelete
@@ -300,7 +303,10 @@ iam.users.list: Stays
 iam.users.create: Refused
 iam.users.get: Stays
 iam.users.update: Refused
+iam.users.delete: Refused
 iam.users.disable: Refused
+iam.users.resetPasskeys: Refused
+iam.users.removePasskey: Refused
 iam.serviceAccounts.list: Stays
 iam.serviceAccounts.create: Refused
 iam.serviceAccounts.get: Stays

@@ -148,6 +148,8 @@ struct Stored {
     emergency: bool,
     /// Whether the request for a role for a time has no answer yet.
     request_waits: bool,
+    /// Whether the local user is disabled.
+    user_disabled: bool,
 }
 
 /// The record of the trust `shown`, of an organization and an account that have uids.
@@ -260,6 +262,7 @@ impl Stored {
             custom_limits_read: true,
             emergency: false,
             request_waits: false,
+            user_disabled: false,
         }
     }
 
@@ -429,7 +432,10 @@ impl Stored {
         // A local user with a passkey, and a new code that they did not use.
         let (at, of) = (crate::handlers::now(), self.organization.metadata.uid);
         let user = LocalUser::new(of, Uuid::from_u128(21), "marie", "Marie", MARKERS[0], at);
-        let user = user.unwrap();
+        let mut user = user.unwrap();
+        if self.user_disabled {
+            user = user.disabled().unwrap();
+        }
         let id = user.uid().to_string();
         let code = |kind| {
             let lasts = EnrolmentCode::DEFAULT_TTL;
@@ -1070,6 +1076,8 @@ fn row(route: &Route) -> Option<Row> {
                 let mut all = set(samples::DENY_RULE_SHOWN);
                 let about = |p: &String| p.starts_with("spec.principals[].");
                 all.retain(|p| !about(p) || p.ends_with("[].kind"));
+                // It names nobody: `a_deny_rule_says_who_is_gone_or_disabled`.
+                all.retain(|p| !p.starts_with("status.local_users[]."));
                 Row {
                     all: Some(all),
                     ..row(ask(live(), "", ""))
@@ -1441,6 +1449,15 @@ fn row(route: &Route) -> Option<Row> {
                 .refuses(409, ask(live(), taken, "{}"))
             }
             (Verb::Post, true) => row(ask(live(), "", "{}")).refuses(400, ask(live(), "", "{")),
+            (Verb::Patch, _) => {
+                let named = |name: &str| json!({"spec": {"display_name": name}});
+                row(ask(live(), "", named("Marie T.")))
+                    .refuses(400, ask(live(), "", "{"))
+                    .refuses(400, ask(live(), "", named("a\nb")))
+            }
+            (Verb::Delete, _) => nothing(ask(with(|s| s.user_disabled = true), "", ""))
+                .refuses(400, ask(live(), "", ""))
+                .refuses(409, ask(live(), &stale, "")),
             _ => return None,
         });
     }

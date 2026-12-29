@@ -335,6 +335,17 @@ impl Writers {
         let off = self.post(&format!("{ann}:disable"), json!({})).await;
         let read = json!({"etag": off["metadata"]["etag"]});
         self.post(&format!("{ann}:enable"), read).await;
+        let named = json!({"spec": {"display_name": "Ann"}});
+        self.done("PATCH", ann, named).await;
+        self.post(&format!("{ann}:rename"), json!({"name": "anna"}))
+            .await;
+        let anna = &format!("{users}/anna");
+        let reset = self.post(&format!("{anna}:resetPasskeys"), json!({})).await;
+        self.e.enrols(&reset, &["key", "phone"]).await;
+        let one = json!({"name": "key"});
+        self.post(&format!("{anna}:removePasskey"), one).await;
+        self.post(&format!("{anna}:disable"), json!({})).await;
+        self.delete(anna).await;
     }
 
     /// Two folders, one in the other, and a role binding on that one for its delete to clear.

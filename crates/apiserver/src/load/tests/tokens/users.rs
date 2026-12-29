@@ -8,7 +8,7 @@ use torngat_api::user::{MAX_USERS_PER_ORGANIZATION, UserState};
 
 use super::super::conditions::cond;
 use super::super::grants::WEB;
-use super::local::{gives, local};
+use super::local::{gives, local, rule};
 use super::*;
 
 const USERS: &str = "/v1/orgs/acme/users";
@@ -63,6 +63,53 @@ impl SignedIn {
     pub(super) async fn everything(&self) -> Vec<(Key, torngat_store::Versioned)> {
         self.e.store.export().await.unwrap()
     }
+}
+
+impl Env {
+    /// What is stored at `key`.
+    async fn found(&self, key: &str) -> Option<Vec<u8>> {
+        let found = self.store.get(&at(key)).await.unwrap();
+        found.map(|v| v.value)
+    }
+
+    /// Stores the account of the user in `made`, an answer with a code, once passkeys of these names are
+    /// enrolled, the first with the code, as another hand does it: no route does yet.
+    pub(in crate::load::tests) async fn enrols(&self, made: &Value, names: &[&str]) {
+        let uid = uid_of(&made["user"]);
+        let code = EnrolmentCode::parse(made["code"].as_str().unwrap()).unwrap();
+        let record = self.raw(&key_of("codes", uid)).await.value;
+        let record = CodeRecord::decode_of(self.acme, uid, &record).unwrap();
+        let was = self.found(&key_of("accounts", uid)).await;
+        let was = Found::decode_of(self.acme, uid, was.as_deref());
+        // Each of a device of its own, as an account has no passkey twice.
+        let new = |name: &str| {
+            let device = Device {
+                id: name.into(),
+                ..Device::es256()
+            };
+            passkey(&site(), &device)
+        };
+        let opened = record.enrolled(&code, &was, new(names[0]), names[0], now());
+        let mut account = opened.unwrap().0;
+        for name in &names[1..] {
+            account = account.added(new(name), name, now()).unwrap().0;
+        }
+        let put = Operation::Put {
+            key: at(&key_of("accounts", uid)),
+            value: account.encode().unwrap(),
+        };
+        self.moves(&org(), vec![put]).await;
+    }
+}
+
+/// The names of the passkeys of `user`.
+fn passkeys_of(user: &Value) -> Vec<&str> {
+    let all = user["status"]["passkeys"].as_array().unwrap();
+    all.iter().map(|p| p["name"].as_str().unwrap()).collect()
+}
+
+fn named_as(user: &Value) -> Value {
+    json!({"etag": user["metadata"]["etag"]})
 }
 
 /// A user is created by an administrator, with a code that is shown in that answer and nowhere else, and that
@@ -394,6 +441,441 @@ async fn a_guest_who_is_admin_creates_and_disables_a_user() {
     s.end().await;
 }
 
+/// After a reset no passkey of the user signs in and no session of theirs lets anybody in, until the new code,
+/// which that answer alone shows, is used: also if it never is. A code before it is good for nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reset_closes_the_account_until_its_code_is_used() {
+    let (s, ada) = with_ada().await;
+    let reset = format!("{ANN}:resetPasskeys");
+    let made = s.does(&ada, "POST", NEW_ANN, json!({})).await;
+    let uid = uid_of(&made["user"]);
+    let record_of = async || {
+        let value = s.e.raw(&key_of("codes", uid)).await.value;
+        CodeRecord::decode_of(s.e.acme, uid, &value).unwrap()
+    };
+    let takes = async |answer: &Value| {
+        let code = EnrolmentCode::parse(answer["code"].as_str().unwrap()).unwrap();
+        let account = s.e.found(&key_of("accounts", uid)).await;
+        let account = Found::decode_of(s.e.acme, uid, account.as_deref());
+        record_of().await.takes(&code, &account, now()).is_ok()
+    };
+    assert!(takes(&made).await);
+
+    // Of a user who lost their first code: they stay invited.
+    let ttl = json!({"code_ttl_seconds": 600});
+    let (status, head, first) = s.send(request("POST", &reset, &ada, ttl)).await;
+    assert_eq!(
+        (status.as_u16(), &head["cache-control"]),
+        (200, &"no-store".parse().unwrap())
+    );
+    assert_eq!(first["user"]["status"]["state"], "invited");
+    assert_eq!(record_of().await.kind(), torngat_accounts::CodeKind::First);
+    assert!(takes(&first).await && !takes(&made).await);
+
+    s.e.enrols(&first, &["laptop", "phone"]).await;
+    let read = s.does(&ada, "GET", ANN, json!(null)).await;
+    assert_eq!(read["status"]["state"], "active");
+    let session = s.session_of(&s.user_at(uid).await).await;
+    assert_eq!(s.get(WHOAMI, &session).await.0, 200);
+    let again = s.does(&ada, "POST", &reset, json!({})).await;
+    assert_eq!(s.get(WHOAMI, &session).await.0, 401);
+    let user = &again["user"];
+    assert_eq!(user["status"]["state"], "reset");
+    assert!(user["status"]["code_expire_time"].is_string(), "{user}");
+    assert_eq!(s.does(&ada, "GET", ANN, json!(null)).await, *user);
+    for (key, value) in s.everything().await {
+        let value = String::from_utf8_lossy(&value.value).into_owned();
+        assert!(!value.contains(again["code"].as_str().unwrap()), "{key:?}");
+    }
+    s.e.enrols(&again, &["new"]).await;
+    let read = s.does(&ada, "GET", ANN, json!(null)).await;
+    assert_eq!(read["status"]["state"], "active");
+    assert_eq!(passkeys_of(&read), ["new"], "it replaced them all");
+
+    // Of one who is disabled, before they are enabled: a passkey that was stolen does not sign in between.
+    let disable = format!("{ANN}:disable");
+    s.does(&ada, "POST", &disable, json!({})).await;
+    let off = s.does(&ada, "POST", &reset, json!({})).await;
+    assert_eq!(off["user"]["status"]["state"], "disabled");
+    let enable = format!("{ANN}:enable");
+    let on = s.does(&ada, "POST", &enable, named_as(&off["user"])).await;
+    assert_eq!(on["status"]["state"], "reset");
+    assert!(takes(&off).await);
+
+    // Of an account that nobody can read.
+    s.e.put_raw(&key_of("accounts", uid), b"x".to_vec()).await;
+    let last = s.does(&ada, "POST", &reset, json!({})).await;
+    s.e.enrols(&last, &["key"]).await;
+    let read = s.does(&ada, "GET", ANN, json!(null)).await;
+    assert_eq!(read["status"]["state"], "active");
+
+    let was = s.everything().await;
+    let short = json!({"code_ttl_seconds": 59});
+    assert_eq!(s.by(&ada, "POST", &reset, short).await.0, 400);
+    let bob = reset.replace("/ann:", "/bob:");
+    assert_eq!(s.by(&ada, "POST", &bob, json!({})).await.0, 404);
+    assert_eq!(s.everything().await, was);
+    s.end().await;
+}
+
+/// One passkey of a user is taken away, and every session of theirs ends. The last one stays, and what was
+/// written to the account meanwhile stays too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_passkey_is_taken_away_but_never_the_last() {
+    let (mut s, ada) = with_ada().await;
+    let made = s.does(&ada, "POST", NEW_ANN, json!({})).await;
+    let uid = uid_of(&made["user"]);
+    let remove = format!("{ANN}:removePasskey");
+    let named = |name: &str| json!({"name": name});
+    assert_eq!(s.by(&ada, "POST", &remove, named("a")).await.0, 404);
+    s.e.enrols(&made, &["a", "b"]).await;
+    let session = s.session_of(&s.user_at(uid).await).await;
+
+    let at_account = key_of("accounts", uid);
+    let held = s.held_after_reading_of(at_account.clone().leak());
+    s.app = customers(&s.e.st, &s.keys);
+    let another = async {
+        held.until_entered(1).await;
+        let value = s.e.raw(&at_account).await.value;
+        let account = Account::decode_of(s.e.acme, uid, &value).unwrap();
+        let new = passkey(&site(), &Device::es256());
+        let (account, _) = account.added(new, "c", now()).unwrap();
+        s.e.put_raw(&at_account, account.encode().unwrap()).await;
+        // This read, and those that come after it.
+        held.go.add_permits(100);
+    };
+    let removed = s.does(&ada, "POST", &remove, named("a"));
+    let (user, ()) = tokio::join!(removed, another);
+    assert_eq!(passkeys_of(&user), ["b", "c"]);
+    assert_eq!(user["status"]["state"], "active");
+    assert_eq!(s.does(&ada, "GET", ANN, json!(null)).await, user);
+    assert_eq!(s.get(WHOAMI, &session).await.0, 401);
+
+    assert_eq!(s.by(&ada, "POST", &remove, named("a")).await.0, 404);
+    let user = s.does(&ada, "POST", &remove, named("b")).await;
+    assert_eq!(passkeys_of(&user), ["c"]);
+    let was = s.everything().await;
+    let (status, v) = s.by(&ada, "POST", &remove, named("c")).await;
+    assert_eq!(status, 409, "{v}");
+    assert_eq!(v["error"]["status"], "WOULD_LOCK_OUT");
+    assert!(message(&v).contains("the last passkey"), "{v}");
+    assert_eq!(s.everything().await, was);
+    s.end().await;
+}
+
+/// A user who is renamed is the same one: their roles and their sessions stay, and the earlier name is free.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_renamed_user_is_the_same_one() {
+    let (s, ada) = with_ada().await;
+    let made = s.does(&ada, "POST", NEW_ANN, json!({})).await;
+    let user = &made["user"];
+    let uid = uid_of(user);
+    s.gives(ACME, "viewer", local(None, uid)).await;
+    let session = s.session_of(&s.user_at(uid).await).await;
+    s.does(&ada, "POST", &format!("{USERS}?user_id=bob"), json!({}))
+        .await;
+    let rename = format!("{ANN}:rename");
+    let was = s.everything().await;
+    let stale = json!({"name": "eve", "etag": s.does(&ada, "GET", "/v1/orgs/acme/users/bob", json!(null)).await["metadata"]["etag"]});
+    for (body, status) in [
+        (json!({"name": "bob"}), 409),
+        (json!({"name": "Eve"}), 400),
+        (json!({}), 400),
+        (stale, 409),
+        // It is hers already.
+        (json!({"name": "ann"}), 200),
+    ] {
+        let (found, v) = s.by(&ada, "POST", &rename, body.clone()).await;
+        assert_eq!(found, status, "{body}: {v}");
+        assert_eq!(s.everything().await, was, "{body}");
+    }
+    let mut to = named_as(user);
+    to["name"] = json!("anna");
+    let renamed = s.does(&ada, "POST", &rename, to).await;
+    assert_eq!(renamed["metadata"]["name"], "anna");
+    assert_eq!(uid_of(&renamed), uid);
+    assert_eq!(s.by(&ada, "GET", ANN, json!(null)).await.0, 404);
+    let anna = "/v1/orgs/acme/users/anna";
+    assert_eq!(s.does(&ada, "GET", anna, json!(null)).await, renamed);
+    assert_eq!(s.get("/v1/orgs/acme", &session).await.0, 200);
+    let another = s.does(&ada, "POST", NEW_ANN, json!({})).await;
+    assert_ne!(uid_of(&another["user"]), uid);
+    s.end().await;
+}
+
+/// A change of a user takes the user as they were read, and changes the display name alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_user_sent_back_as_read_is_taken_and_no_other() {
+    let (s, ada) = with_ada().await;
+    let made = s.does(&ada, "POST", NEW_ANN, json!({})).await;
+    let user = made["user"].clone();
+    let was = s.everything().await;
+    let with = |part: &str, field: &str, value: Value| {
+        let mut sent = user.clone();
+        sent[part][field] = value;
+        sent
+    };
+    for (body, status) in [
+        (user.clone(), 200),
+        (json!({"spec": {"display_name": ""}}), 200),
+        (with("metadata", "name", json!("anna")), 400),
+        (with("metadata", "uid", json!(Uuid::now_v7())), 400),
+        (with("status", "state", json!("active")), 400),
+        (with("spec", "display_name", json!("a\u{202E}b")), 400),
+        (with("spec", "disabled", json!(true)), 400),
+        (json!({"labels": {"a": "b"}}), 400),
+    ] {
+        let (found, v) = s.by(&ada, "PATCH", ANN, body.clone()).await;
+        assert_eq!(found, status, "{body}: {v}");
+        assert_eq!(s.everything().await, was, "{body}");
+    }
+    let mut asked = named_as(&user);
+    asked["spec"] = json!({"display_name": "Ann B."});
+    let changed = s.does(&ada, "PATCH", ANN, asked.clone()).await;
+    assert_eq!(changed["spec"], asked["spec"]);
+    assert_eq!(s.does(&ada, "GET", ANN, json!(null)).await, changed);
+    asked["spec"] = json!({"display_name": "Eve"});
+    assert_eq!(s.by(&ada, "PATCH", ANN, asked).await.0, 409, "it changed");
+    s.end().await;
+}
+
+/// A user is deleted once they are disabled and nothing names them, with all that is stored of them. One who
+/// is created under the name is another.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_user_is_deleted_once_disabled_and_not_named() {
+    let (s, ada) = with_ada().await;
+    let made = s.does(&ada, "POST", NEW_ANN, json!({})).await;
+    let uid = uid_of(&made["user"]);
+    s.e.enrols(&made, &["laptop"]).await;
+    let refused = async |why: &str| {
+        let was = s.everything().await;
+        let (status, v) = s.by(&ada, "DELETE", ANN, json!(null)).await;
+        assert_eq!(status, 400, "{v}");
+        assert!(message(&v).contains(why), "{why}: {v}");
+        assert_eq!(s.everything().await, was);
+    };
+    refused("is not disabled").await;
+    let off = s
+        .does(&ada, "POST", &format!("{ANN}:disable"), json!({}))
+        .await;
+    let who = || local(None, uid);
+    for uri in [ACME, WEB] {
+        let given = s.gives(uri, "viewer", who()).await;
+        let id = given["metadata"]["uid"].as_str().unwrap().to_owned();
+        refused(&id).await;
+        s.e.done("DELETE", &format!("{uri}/{id}"), json!({})).await;
+    }
+    let everyone = json!({"kind": "all"});
+    for (name, about, except) in [("r", who(), None), ("open", everyone, Some(who()))] {
+        let uri = format!("{RULES}?deny_rule_id={name}");
+        let except: Vec<_> = except.into_iter().collect();
+        s.e.done("POST", &uri, rule("acme", &[about], &except))
+            .await;
+        if name == "r" {
+            refused("orgs/acme/denyRules/r").await;
+            s.e.done("DELETE", &format!("{RULES}/r"), json!({})).await;
+        }
+    }
+    // An exception for her holds nothing back: it then lets nobody through.
+    s.e.done("DELETE", &format!("{RULES}/open"), json!({}))
+        .await;
+    let stale = format!(
+        "{ANN}?etag={}",
+        made["user"]["metadata"]["etag"]
+            .as_str()
+            .unwrap()
+            .replace('"', "%22")
+    );
+    assert_eq!(s.by(&ada, "DELETE", &stale, json!(null)).await.0, 409);
+    let read = format!(
+        "{ANN}?etag={}",
+        off["metadata"]["etag"]
+            .as_str()
+            .unwrap()
+            .replace('"', "%22")
+    );
+    s.does(&ada, "DELETE", &read, json!(null)).await;
+    let below = Prefix::new("iam", ["orgs", "acme", "local"]).unwrap();
+    assert!(s.e.store.list(&below, None, 9).await.unwrap().is_empty());
+    for (method, uri) in [("GET", ANN), ("DELETE", ANN)] {
+        assert_eq!(s.by(&ada, method, uri, json!(null)).await.0, 404);
+    }
+    let another = s.does(&ada, "POST", NEW_ANN, json!({})).await;
+    assert_ne!(uid_of(&another["user"]), uid);
+    s.end().await;
+}
+
+/// A user of whom something cannot be read is deleted all the same, with what is stored of them and nothing
+/// of anybody else, and not while something names them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_user_who_cannot_be_read_is_deleted() {
+    let (s, ada) = with_ada().await;
+    let bob = s
+        .does(&ada, "POST", &format!("{USERS}?user_id=bob"), json!({}))
+        .await;
+    let bob = uid_of(&bob["user"]);
+    let below = Prefix::new("iam", ["orgs", "acme", "local"]).unwrap();
+    let left = s.e.store.list(&below, None, 99).await.unwrap();
+    let at_name_of = |uid: Uuid| super::local::named(s.e.acme, uid, "x").at_name().unwrap();
+    for (what, at_name, record) in [
+        ("the name", Some(b"x".to_vec()), None),
+        ("the name, which is bob's uid", Some(at_name_of(bob)), None),
+        ("the record", None, Some(Some(b"x".to_vec()))),
+        ("the record, which is gone", None, Some(None)),
+    ] {
+        let made = s.does(&ada, "POST", NEW_ANN, json!({})).await;
+        let uid = uid_of(&made["user"]);
+        let given = s.gives(WEB, "viewer", local(None, uid)).await;
+        if let Some(value) = at_name {
+            s.e.put_raw(NAME_KEY, value).await;
+        }
+        match record {
+            Some(Some(value)) => s.e.put_raw(&key_of("users", uid), value).await,
+            Some(None) => s.e.delete(&key_of("users", uid)).await,
+            None => {}
+        }
+        let read = s.does(&ada, "GET", ANN, json!(null)).await;
+        assert_eq!(read["status"]["state"], "unreadable", "{what}");
+        let id = given["metadata"]["uid"].as_str().unwrap();
+        let (status, v) = s.by(&ada, "DELETE", ANN, json!(null)).await;
+        assert!(status == 400 && message(&v).contains(id), "{what}: {v}");
+        s.e.done("DELETE", &format!("{WEB}/{id}"), json!({})).await;
+        s.does(&ada, "DELETE", ANN, json!(null)).await;
+        let now = s.e.store.list(&below, None, 99).await.unwrap();
+        assert_eq!(now, left, "{what}");
+    }
+    s.end().await;
+}
+
+/// Of a delete and a write that names the user, made once the delete has looked for one, the delete is decided
+/// again and refused: on a project too, whose own state key the delete does not read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_user_named_beside_their_delete_stays() {
+    let (s, ada) = with_ada().await;
+    let made = s.does(&ada, "POST", NEW_ANN, json!({})).await;
+    let uid = uid_of(&made["user"]);
+    s.does(&ada, "POST", &format!("{ANN}:disable"), json!({}))
+        .await;
+    let new_rule = format!("{RULES}?deny_rule_id=r");
+    for uri in [ACME, WEB, &new_rule] {
+        let who = local(None, uid);
+        let body = match uri == new_rule {
+            true => rule("acme", &[who], &[]),
+            false => gives("viewer", who),
+        };
+        // What the delete reads last.
+        let rules = Prefix::new("iam", ["orgs", "acme", "denyrules"]).unwrap();
+        let (read, go) = s.e.store.pause_after_next_list(rules);
+        let naming = async {
+            read.await.unwrap();
+            let named = s.e.done("POST", uri, body).await;
+            drop(go);
+            named
+        };
+        let delete = s.by(&ada, "DELETE", ANN, json!(null));
+        let ((status, v), named) = tokio::join!(delete, naming);
+        assert_eq!(status, 400, "{uri}: {v}");
+        assert!(message(&v).contains("first"), "{uri}: {v}");
+        let one = match uri == new_rule {
+            true => format!("{RULES}/r"),
+            false => format!("{uri}/{}", named["metadata"]["uid"].as_str().unwrap()),
+        };
+        s.e.done("DELETE", &one, json!({})).await;
+    }
+    s.end().await;
+}
+
+/// Between the read of a name and that of who has it, a user can be renamed or deleted: then nobody has the
+/// name, and nothing is damaged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_user_who_went_between_two_reads_is_not_unreadable() {
+    let (s, ada) = with_ada().await;
+    for (n, how) in ["rename", "delete"].into_iter().enumerate() {
+        s.does(&ada, "POST", NEW_ANN, json!({})).await;
+        let goes = async || {
+            if how == "delete" {
+                s.e.done("POST", &format!("{ANN}:disable"), json!({})).await;
+                s.e.done("DELETE", ANN, json!({})).await;
+            } else {
+                let to = json!({"name": format!("anna{n}")});
+                s.e.done("POST", &format!("{ANN}:rename"), to).await;
+            }
+        };
+        let (read, go) = s.e.store.pause_after_next_get(at(NAME_KEY));
+        let meanwhile = async {
+            read.await.unwrap();
+            goes().await;
+            drop(go);
+        };
+        let ((status, v), ()) = tokio::join!(s.by(&ada, "GET", ANN, json!(null)), meanwhile);
+        assert_eq!(status, 404, "{how}: {v}");
+
+        s.does(&ada, "POST", NEW_ANN, json!({})).await;
+        let names = Prefix::new("iam", ["orgs", "acme", "local", "usernames"]).unwrap();
+        let (read, go) = s.e.store.pause_after_next_list(names);
+        let meanwhile = async {
+            read.await.unwrap();
+            if how == "delete" {
+                goes().await;
+            } else {
+                let to = json!({"name": "eve"});
+                s.e.done("POST", &format!("{ANN}:rename"), to).await;
+            }
+            drop(go);
+        };
+        let (list, ()) = tokio::join!(s.does(&ada, "GET", USERS, json!(null)), meanwhile);
+        let states = list["items"].as_array().unwrap().iter();
+        let states: Vec<_> = states
+            .map(|u| (&u["metadata"]["name"], &u["status"]["state"]))
+            .collect();
+        assert!(
+            states
+                .iter()
+                .all(|(name, state)| *name != "ann" && *state == "invited"),
+            "{states:?}"
+        );
+    }
+    s.end().await;
+}
+
+/// A deny rule says which of the organization's own local users that it names are disabled or gone, among its
+/// exceptions too, and says nothing of another organization's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deny_rule_says_who_is_gone_or_disabled() {
+    let s = SignedIn::agreed().await;
+    s.agree_both_ways().await;
+    let mut all = Vec::new();
+    for name in ["on", "off", "gone", "damaged"] {
+        all.push(s.local_user(name).await);
+    }
+    let of = |n: usize| local(None, all[n].uid());
+    let foreign = local(Some("partner"), Uuid::now_v7());
+    let about = [of(0), of(1), foreign];
+    let new = format!("{RULES}?deny_rule_id=r");
+    let made =
+        s.e.done("POST", &new, rule("acme", &about, &[of(2), of(3)]))
+            .await;
+    assert_eq!(made["status"], json!({"state": "active"}));
+    let off = all[1].disabled().unwrap().encode().unwrap();
+    s.e.put_raw(&key_of("users", all[1].uid()), off).await;
+    s.e.delete(&key_of("users", all[2].uid())).await;
+    s.e.put_raw(&key_of("users", all[3].uid()), b"x".to_vec())
+        .await;
+    let read = s.e.done("GET", &format!("{RULES}/r"), json!(null)).await;
+    let list = s.e.done("GET", RULES, json!(null)).await;
+    assert_eq!(list["items"], json!([read]));
+    let mut said = vec![
+        json!({"id": all[1].uid(), "state": "disabled"}),
+        json!({"id": all[2].uid(), "state": "gone"}),
+    ];
+    said.sort_by_key(|one| one["id"].as_str().map(str::to_owned));
+    assert_eq!(
+        read["status"],
+        json!({"state": "active", "local_users": said})
+    );
+    s.end().await;
+}
+
 /// A write that a user was let in for is refused once an administrator disabled them or ended their sessions.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_write_decided_before_a_disable_is_refused() {
@@ -446,25 +928,37 @@ async fn another_user_of_the_name_is_not_meant() {
 }
 
 /// While the organization is frozen a user can still be disabled, and read. They cannot be created or let in
-/// again, and their sessions are not ended by themselves: that writes each time it is asked for.
+/// again, and their sessions are not ended by themselves: that writes each time it is asked for. So does a
+/// reset; a passkey that was stolen is taken away.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sessions_are_not_revoked_under_a_freeze() {
     for level in LEVELS {
         let (s, ada) = with_ada().await;
         let made = s.does(&ada, "POST", NEW_ANN, json!({})).await;
-        let session = s.session_of(&s.user_at(uid_of(&made["user"])).await).await;
+        s.e.enrols(&made, &["laptop", "stolen"]).await;
+        let uid = uid_of(&made["user"]);
+        let session = s.session_of(&s.user_at(uid).await).await;
         s.e.freeze_to(&org(), level).await;
         let named = json!({"etag": made["user"]["metadata"]["etag"]});
-        for (uri, body) in [
-            (format!("{USERS}?user_id=bob"), json!({})),
-            (format!("{ANN}:enable"), named),
-            (format!("{ANN}:revokeSessions"), json!({})),
+        for (method, uri, body) in [
+            ("POST", format!("{USERS}?user_id=bob"), json!({})),
+            ("POST", format!("{ANN}:enable"), named),
+            ("POST", format!("{ANN}:revokeSessions"), json!({})),
+            ("POST", format!("{ANN}:resetPasskeys"), json!({})),
+            ("POST", format!("{ANN}:rename"), json!({"name": "eve"})),
+            ("PATCH", ANN.to_owned(), json!({"spec": {}})),
+            ("DELETE", ANN.to_owned(), json!({})),
         ] {
-            let (status, v) = s.by(&ada, "POST", &uri, body).await;
-            assert_eq!(status, 403, "{level}, {uri}: {v}");
-            assert_eq!(reason(&v), "FROZEN", "{level}, {uri}: {v}");
+            let (status, v) = s.by(&ada, method, &uri, body).await;
+            assert_eq!(status, 403, "{level}, {method} {uri}: {v}");
+            assert_eq!(reason(&v), "FROZEN", "{level}, {method} {uri}: {v}");
         }
         assert_eq!(s.get(WHOAMI, &session).await.0, 200, "{level}");
+        let remove = format!("{ANN}:removePasskey");
+        let user = s.does(&ada, "POST", &remove, json!({"name": "stolen"}));
+        assert_eq!(passkeys_of(&user.await), ["laptop"], "{level}");
+        assert_eq!(s.get(WHOAMI, &session).await.0, 401, "{level}");
+        let session = s.session_of(&s.user_at(uid).await).await;
         let disable = format!("{ANN}:disable");
         s.does(&ada, "POST", &disable, json!({})).await;
         assert_eq!(s.get(WHOAMI, &session).await.0, 401, "{level}");
@@ -500,7 +994,10 @@ async fn a_disable_that_locks_out_is_acknowledged() {
         (status.as_u16(), v)
     };
     let session = s.session_of(&s.user_at(both[0]).await).await;
-    locks(s.by(&session, "POST", &ann, json!({})).await, "this is you");
+    let reset = |uri: &str| uri.replace(":disable", ":resetPasskeys");
+    for uri in [&ann, &reset(&ann)] {
+        locks(s.by(&session, "POST", uri, json!({})).await, "this is you");
+    }
 
     // Of the last two, both at once: one is left.
     let (a, b) = tokio::join!(by_key(&ann, json!({})), by_key(&bob, json!({})));
@@ -531,6 +1028,13 @@ async fn a_disable_that_locks_out_is_acknowledged() {
         by_key(uri, json!({})).await,
         "nobody else has the role admin",
     );
+
+    // A reset of the last one shuts everybody out until the code is used, and is asked for in the same way.
+    locks(
+        by_key(&reset(uri), json!({})).await,
+        "nobody else has the role admin",
+    );
+    assert_eq!(by_key(&reset(uri), acknowledged()).await.0, 200);
 
     // By themself, who is the last one too.
     let (n, name) = if *uri == ann { (0, "ann") } else { (1, "bob") };

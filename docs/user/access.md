@@ -398,32 +398,16 @@ torngat access request revoke 0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b --org acme
   answers their own request. One approval is enough. An approver needs no role.
 - When a group may ask, look whether the person is still in it before you approve: somebody who left it after they asked can still be
   approved.
-- **An hour of `admin` is `admin`.** Approve it as you would give `admin`, or make an eligibility for a role that can do less.
-- **Who has a role for a time can give it to others, and those keep it** when the time is over: a role, an eligibility, or a new role of your
-  own. They cannot give it to themselves. Refused is what names them or a group that they are in, also as an approver, and a permission added
-  to a role of your own that is there: they make a new role and give that to others. When their sign-in does not say which groups they are in, they
-  cannot name any group of their identity provider: they name users, or sign in again so that it says them.
-  This also holds for a role that they have for good, when they may give roles only for a time.
-- **Who has `admin` for a time moves no folder and no project.** A move changes who has access, them included, so it needs `admin` that does not
-  end [in three places](folders.md#move-a-folder-or-a-project). `admin` under a [condition](#conditions-when-a-role-or-a-deny-rule-counts) of
-  your own does not count either.
-- Some of what an `admin` does for an hour stays, and can let them in again:
-  - a **service account** that they give a role: with a **key** of it, for 366 days at most, or a **trust**, with no end, by which an account of
-    another organization acts as it. The same with a service account that has a role already. **An account with `admin` can then give them a
-    role that does not end**: see [below](#keys-and-trusts-stay-after-the-hour);
-  - an **identity provider** that they add, change or enable again: whoever controls it can later sign in as anybody of it, a permanent `admin`
-    or an approver included;
-  - a **[local user](#local-users)** that they create, with whatever role they give them, or a disabled one that they let in again: they hold the
-    code, and can be that user later;
-  - a **deny rule** that they remove, which held them or somebody else;
-  - a **tag** that they change, so that a condition on a role of theirs becomes true;
-  - an agreement with **another organization**: a new one with an organization of theirs, and a role for their account there; or one that they
-    make again, so that the roles that its people had come back;
-  - a **group** that they join later, or had joined after they signed in, when they gave it a role or named it in an eligibility as who may ask
-    or who approves;
-  - a **project** or a **folder** that they create in a folder where they have a role that does not end: they have that role in it too;
-  - an access of the [platform's support](#let-the-platforms-support-in) that they approved, for 24 hours at most;
-  - **somebody else** to whom they gave a role, who can give them one.
+- **An hour of `admin` is `admin`.** The person can give no role to anybody while they have theirs for a time, but some of what an `admin`
+  can do stays when the hour is over, and can let them in again:
+  - a **trust** of a service account: an account of another organization then acts as it, with no end;
+  - a **key** of a service account, for 366 days at most;
+  - an **identity provider** that they add or change: whoever controls it can later sign in as anybody of it, a permanent `admin` or an
+    approver included;
+  - a **[local user](#local-users)** that they create, with whatever role they give them, or a disabled one that they let in again. With a
+    reset they get a code with which they can sign in as a user who is there, a permanent `admin` too, who then notices that their own passkey
+    does not work;
+  - a **deny rule** that they remove, which held them or somebody else.
 
   What they made or changed on **resources** stays too: an instance with their SSH key or their user data keeps running. That lets them into
   the instance, not into the API.
@@ -583,22 +567,33 @@ POST /v1/orgs/acme/users?user_id=marie
 - The answer has the user, with a `metadata.uid`, and a **code**, which is shown this once. With it Marie will make her first passkey. Give it to
   her in a way that nobody else can read: whoever uses it is Marie. It can be used for a day, or for `code_ttl_seconds`, a minute
   to a week.
-- **If the answer is lost, so is the code.** The user was created: they keep the name, and one of the 256 places. That cannot be
-  undone yet: create the user under another name, and disable the first one.
+- **If the answer is lost, so is the code.** The user was created: they keep the name, and one of the 256 places. Make a new code with
+  `:resetPasskeys`, or delete the user.
 - A new user has no role. Give one, or make a deny rule, with the provider `local` and the `uid`, not the name:
   `torngat access grant viewer user:local/0f8c2f0e-6c1d-4a55-8a53-0d8f0c7f9b11 --org acme`.
 - `POST .../users/marie:disable` keeps her out from the next request on, and ends her sessions. It works while the operator has frozen
   the organization. If it is yourself, or the only one left who is `admin` of the organization, it is refused (`WOULD_LOCK_OUT`)
   unless you send `{"acknowledge_lock_out": true}`.
-- `:disable` also ends a code that was not used yet. A code cannot be made again for now, so only disable who has no passkey yet if they are not
-  to come back.
-- `:enable` lets her in again, **with all the passkeys that she had**, a stolen one too. Send the `metadata.etag` that you read. No session
+- `:disable` also ends a code that was not used yet. After `:enable` such a user needs a new one.
+- `:enable` lets her in again, **with all the passkeys that she had**, a stolen one too: remove that
+  one, or reset, before you enable. Send the `metadata.etag` that you read. No session
   comes back: she signs in again.
 - `:revokeSessions` ends her sessions and nothing else: for a lost laptop, for example. While your organization is frozen, use `:disable`.
+- `POST .../users/marie:resetPasskeys` is for who lost every passkey. The answer has a new code, once, as when she was created, and
+  `code_ttl_seconds` is the same. **None of her passkeys signs in from then on**, also if the code is never used, and her sessions end. The passkey
+  that she makes with it replaces them all. For yourself, or the last `admin`, it asks for `acknowledge_lock_out` as `:disable` does.
+- `:removePasskey` with `{"name": "phone"}` takes one passkey away, for a phone that was stolen, and ends her sessions. It works while your
+  organization is frozen. The last one is never taken away: use `:resetPasskeys` or `:disable`.
+- `PATCH .../users/marie` changes the display name. `:rename` with `{"name": "marie-t"}` gives her another name to sign in with. She is the same
+  user: her roles, passkeys and sessions stay. The earlier name is free, and somebody else can get it.
+- `DELETE .../users/marie` deletes her, for good: disable her first, and remove the role bindings and the deny rules that name her. The refusal
+  says which they are. An exception of a deny rule does not count: a deleted user is let through no more. Somebody created later under the
+  name is another person, with none of her roles.
+- A deny rule says in `status.local_users` which of your local users that it names are `disabled` or `gone`.
 - `status.state` is `invited` (no passkey yet), `active`, `disabled`, `reset` (no passkey signs in until a new code is used) or `unreadable`
-  (what is stored is damaged: call the operator).
-- An `admin` and an `auditor` see them all. An organization can have 256, disabled ones included. A user cannot be deleted or renamed
-  yet. Service accounts are not among them.
+  (what is stored is damaged: she cannot sign in, and all that can be done is to delete her and create her again).
+- An `admin` and an `auditor` see them all. An organization can have 256, disabled ones included. Service
+  accounts are not among them.
 - **To have no local users**, make a deny rule for everyone on the two permissions that create one and let one in again:
 
   ```sh
@@ -646,6 +641,8 @@ POST /v1/orgs/acme/users?user_id=marie
 | What was given there and above it, with whether it counts | `GET /v1/orgs/{org}/policy`, `GET /v1/orgs/{org}/projects/{project}/policy` |
 | Local users: create, list, read | `POST /v1/orgs/{org}/users?user_id=NAME`, `GET` on the same, `GET /v1/orgs/{org}/users/{user}` |
 | Keep one out; let them in again; end their sessions | `POST /v1/orgs/{org}/users/{user}:disable`, `:enable`, `:revokeSessions` |
+| Make a new code for one; take a passkey away; rename | `POST /v1/orgs/{org}/users/{user}:resetPasskeys`, `:removePasskey`, `:rename` |
+| Change a display name; delete one | `PATCH`, `DELETE /v1/orgs/{org}/users/{user}` |
 | The roles of the organization | `GET /v1/orgs/{org}/roles`, `GET /v1/orgs/{org}/roles/{role}` |
 | Make, change, delete one of its own | `POST /v1/orgs/{org}/roles?role_id=NAME`, `PATCH`, `DELETE /v1/orgs/{org}/roles/{role}` |
 | Deny rules: make, list | `POST /v1/orgs/{org}/denyRules?deny_rule_id=<name>`, `GET` on the same |

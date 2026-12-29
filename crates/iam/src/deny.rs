@@ -375,7 +375,10 @@ iam.users.list: deniable
 iam.users.create: changes
 iam.users.get: deniable
 iam.users.update: changes
+iam.users.delete: changes
 iam.users.disable: changes
+iam.users.resetPasskeys: changes
+iam.users.removePasskey: changes
 iam.serviceAccounts.list: deniable
 iam.serviceAccounts.create: changes
 iam.serviceAccounts.get: deniable

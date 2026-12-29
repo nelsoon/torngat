@@ -377,6 +377,11 @@ async fn system_has_no_local_user() {
         ("POST", users("/ann:disable"), json!({})),
         ("POST", users("/ann:enable"), etag),
         ("POST", users("/ann:revokeSessions"), json!({})),
+        ("POST", users("/ann:rename"), json!({"name": "anna"})),
+        ("POST", users("/ann:resetPasskeys"), json!({})),
+        ("POST", users("/ann:removePasskey"), json!({"name": "a"})),
+        ("PATCH", users("/ann"), json!({})),
+        ("DELETE", users("/ann"), json!({})),
     ] {
         let (status, v) = s.e.by_key(method, &uri, body).await;
         assert_eq!(status, 404, "{method} {uri}: {v}");

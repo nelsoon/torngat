@@ -3336,6 +3336,13 @@
       "DenyRuleStatus": {
         "description": "Computed when a rule is read, never stored.",
         "properties": {
+          "local_users": {
+            "description": "The organization's own local users among the rule's principals and exceptions who are disabled or gone. One of another organization is never said to be either.",
+            "items": {
+              "$ref": "#/components/schemas/NamedUser"
+            },
+            "type": "array"
+          },
           "state": {
             "anyOf": [
               {
@@ -7979,6 +7986,27 @@
         "pattern": "^[a-z]([a-z0-9-]{0,61}[a-z0-9])?$",
         "type": "string"
       },
+      "NamedUser": {
+        "description": "A local user that a deny rule names and who cannot call now.",
+        "properties": {
+          "id": {
+            "description": "The user's uid, as the rule has it.",
+            "type": "string"
+          },
+          "state": {
+            "$ref": "#/components/schemas/NamedUserState"
+          }
+        },
+        "required": [
+          "id",
+          "state"
+        ],
+        "type": "object"
+      },
+      "NamedUserState": {
+        "description": "What became of a local user that a deny rule names. Known values: `disabled`, `gone`. A later release may add others.",
+        "type": "string"
+      },
       "NetworkConstraints": {
         "properties": {
           "external_networks": {
@@ -11815,6 +11843,45 @@
         ],
         "type": "object"
       },
+      "RemoveUserPasskeyRequest": {
+        "additionalProperties": false,
+        "description": "The body of `POST .../users/{user}:removePasskey`. The last one is not removed. All sessions of the user are over: one could be of that passkey.",
+        "properties": {
+          "name": {
+            "description": "The passkey's, as `status.passkeys` has it.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "type": "object"
+      },
+      "RenameUserRequest": {
+        "additionalProperties": false,
+        "description": "The body of `POST .../users/{user}:rename`. The user keeps their uid, and with it their passkeys, their sessions and what role bindings and deny rules say of them. From then on they sign in with the new name.",
+        "properties": {
+          "etag": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Etag"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The user's `metadata.etag` as it was read: the user is then renamed only if they did not change since."
+          },
+          "name": {
+            "$ref": "#/components/schemas/Name",
+            "description": "The new name, which no other local user of the organization has."
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "type": "object"
+      },
       "RenewalTokenInfo": {
         "description": "The answer to `POST /v1/platform/nodes/{node}:renewalToken`. Only the token's hash is stored: it is shown this once. A node has at most one: making another replaces it.",
         "properties": {
@@ -11837,6 +11904,44 @@
           "create_time",
           "expire_time",
           "token"
+        ],
+        "type": "object"
+      },
+      "ResetUserPasskeysRequest": {
+        "additionalProperties": false,
+        "description": "The body of `POST .../users/{user}:resetPasskeys`; none is `{}`. The answer has a new code. The passkeys that the user has do not sign in from then on, also if the code is never used; with it the user enrols a new one, which replaces them all. A code that was made before is good for nothing. All sessions of the user are over. A user who is disabled stays so.",
+        "properties": {
+          "acknowledge_lock_out": {
+            "description": "The caller knows that this is themself, or the only user left who administers the organization. Without it either is refused, with `WOULD_LOCK_OUT`.",
+            "type": "boolean"
+          },
+          "code_ttl_seconds": {
+            "description": "How long the code can be used, in seconds: 60 to 604800, 86400 if absent.",
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "ResetUserPasskeysResponse": {
+        "description": "The answer to `POST .../users/{user}:resetPasskeys`.",
+        "properties": {
+          "code": {
+            "description": "The code with which the user enrols a passkey, once, until `user.status.code_expire_time`. Only its hash is stored: it is shown this once. Whoever has it can sign in as the user.",
+            "type": "string"
+          },
+          "user": {
+            "$ref": "#/components/schemas/User"
+          }
+        },
+        "required": [
+          "user",
+          "code"
         ],
         "type": "object"
       },
@@ -13889,6 +13994,17 @@
         "type": "object"
       },
       "UserSpecInput": {
+        "additionalProperties": false,
+        "description": "What a client says of a user.",
+        "properties": {
+          "display_name": {
+            "description": "A name for people to read, at most 64 bytes.",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "UserSpecPatch": {
         "additionalProperties": false,
         "description": "What a client says of a user.",
         "properties": {
@@ -31036,6 +31152,96 @@
       }
     },
     "/v1/orgs/{org}/users/{user}": {
+      "delete": {
+        "operationId": "iam.users.delete",
+        "parameters": [
+          {
+            "description": "The organization's name.",
+            "in": "path",
+            "name": "org",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Name"
+            }
+          },
+          {
+            "description": "The local user's name.",
+            "in": "path",
+            "name": "user",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Name"
+            }
+          },
+          {
+            "description": "The object's `metadata.etag` as it was read: refused if the object has changed since.",
+            "in": "query",
+            "name": "etag",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Empty"
+                }
+              }
+            },
+            "description": "The answer."
+          },
+          "307": {
+            "$ref": "#/components/responses/Error307"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "405": {
+            "$ref": "#/components/responses/Error405"
+          },
+          "408": {
+            "$ref": "#/components/responses/Error408"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "431": {
+            "$ref": "#/components/responses/Error431"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        },
+        "security": [
+          {
+            "adminKey": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "x-torngat-permission": "iam.users.delete",
+        "x-torngat-scope": "organization"
+      },
       "get": {
         "operationId": "iam.users.get",
         "parameters": [
@@ -31134,6 +31340,137 @@
         ],
         "x-torngat-permission": "iam.users.get",
         "x-torngat-scope": "organization"
+      },
+      "patch": {
+        "operationId": "iam.users.update",
+        "parameters": [
+          {
+            "description": "The organization's name.",
+            "in": "path",
+            "name": "org",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Name"
+            }
+          },
+          {
+            "description": "The local user's name.",
+            "in": "path",
+            "name": "user",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Name"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/merge-patch+json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "etag": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/components/schemas/Etag"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "labels": {
+                    "additionalProperties": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "description": "Merged by key: `null` takes that label away. `null` in place of them all takes every label away.",
+                    "type": [
+                      "object",
+                      "null"
+                    ]
+                  },
+                  "metadata": {
+                    "description": "Set by the platform. May be sent as it was read: it changes nothing, and the change is refused if the object has another value now.",
+                    "readOnly": true,
+                    "type": "object"
+                  },
+                  "spec": {
+                    "$ref": "#/components/schemas/UserSpecPatch"
+                  },
+                  "status": {
+                    "description": "Set by the platform. May be sent as it was read: it changes nothing, and the change is refused if the object has another value now.",
+                    "readOnly": true,
+                    "type": "object"
+                  }
+                },
+                "type": "object"
+              }
+            }
+          },
+          "description": "A JSON merge patch (RFC 7396): what is sent changes, the rest stays. An object is merged field by field, a list is replaced whole. `null` clears a field that can be without a value, and is refused for any other. A field that is not known is refused. What only the platform sets may be sent as it was read. The same body is taken as `application/json` too.",
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/User"
+                }
+              }
+            },
+            "description": "The answer."
+          },
+          "307": {
+            "$ref": "#/components/responses/Error307"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "405": {
+            "$ref": "#/components/responses/Error405"
+          },
+          "408": {
+            "$ref": "#/components/responses/Error408"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "431": {
+            "$ref": "#/components/responses/Error431"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        },
+        "security": [
+          {
+            "adminKey": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "x-torngat-permission": "iam.users.update",
+        "x-torngat-scope": "organization"
       }
     },
     "/v1/orgs/{org}/users/{user}:disable": {
@@ -31231,7 +31568,7 @@
     },
     "/v1/orgs/{org}/users/{user}:enable": {
       "post": {
-        "operationId": "iam.users.update",
+        "operationId": "iam.users.enable",
         "parameters": [
           {
             "description": "The organization's name.",
@@ -31319,6 +31656,285 @@
           }
         ],
         "x-torngat-permission": "iam.users.update",
+        "x-torngat-scope": "organization"
+      }
+    },
+    "/v1/orgs/{org}/users/{user}:removePasskey": {
+      "post": {
+        "operationId": "iam.users.removePasskey",
+        "parameters": [
+          {
+            "description": "The organization's name.",
+            "in": "path",
+            "name": "org",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Name"
+            }
+          },
+          {
+            "description": "The local user's name.",
+            "in": "path",
+            "name": "user",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Name"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RemoveUserPasskeyRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/User"
+                }
+              }
+            },
+            "description": "The answer."
+          },
+          "307": {
+            "$ref": "#/components/responses/Error307"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "405": {
+            "$ref": "#/components/responses/Error405"
+          },
+          "408": {
+            "$ref": "#/components/responses/Error408"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "431": {
+            "$ref": "#/components/responses/Error431"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        },
+        "security": [
+          {
+            "adminKey": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "x-torngat-permission": "iam.users.removePasskey",
+        "x-torngat-scope": "organization"
+      }
+    },
+    "/v1/orgs/{org}/users/{user}:rename": {
+      "post": {
+        "operationId": "iam.users.rename",
+        "parameters": [
+          {
+            "description": "The organization's name.",
+            "in": "path",
+            "name": "org",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Name"
+            }
+          },
+          {
+            "description": "The local user's name.",
+            "in": "path",
+            "name": "user",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Name"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RenameUserRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/User"
+                }
+              }
+            },
+            "description": "The answer."
+          },
+          "307": {
+            "$ref": "#/components/responses/Error307"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "405": {
+            "$ref": "#/components/responses/Error405"
+          },
+          "408": {
+            "$ref": "#/components/responses/Error408"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "431": {
+            "$ref": "#/components/responses/Error431"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        },
+        "security": [
+          {
+            "adminKey": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "x-torngat-permission": "iam.users.update",
+        "x-torngat-scope": "organization"
+      }
+    },
+    "/v1/orgs/{org}/users/{user}:resetPasskeys": {
+      "post": {
+        "operationId": "iam.users.resetPasskeys",
+        "parameters": [
+          {
+            "description": "The organization's name.",
+            "in": "path",
+            "name": "org",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Name"
+            }
+          },
+          {
+            "description": "The local user's name.",
+            "in": "path",
+            "name": "user",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Name"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ResetUserPasskeysRequest"
+              }
+            }
+          },
+          "required": false
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResetUserPasskeysResponse"
+                }
+              }
+            },
+            "description": "The answer."
+          },
+          "307": {
+            "$ref": "#/components/responses/Error307"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "405": {
+            "$ref": "#/components/responses/Error405"
+          },
+          "408": {
+            "$ref": "#/components/responses/Error408"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "431": {
+            "$ref": "#/components/responses/Error431"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        },
+        "security": [
+          {
+            "adminKey": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "x-torngat-permission": "iam.users.resetPasskeys",
         "x-torngat-scope": "organization"
       }
     },

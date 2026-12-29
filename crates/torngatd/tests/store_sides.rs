@@ -796,6 +796,11 @@ const KEYLESS: &[(&str, &str, &str)] = &[
         "`torngat_iam`'s path of a local user's name (`name_key`), of the organization in the path",
     ),
     (
+        "crates/apiserver/src/users.rs",
+        "delete_in",
+        "`torngat_iam`'s paths of a local user, as `create_in`, and their account's, with the organization's state",
+    ),
+    (
         "crates/apiserver/src/networks.rs",
         "exists",
         "the key of the `Kind` given, named by its caller's constant (`PROVIDER_NETWORKS`)",
