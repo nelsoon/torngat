@@ -688,6 +688,15 @@ pub fn damaged<'a>(
     })
 }
 
+/// Whether `b` gives a person, or a group of them, the predefined `admin` role with no condition: on an
+/// organization, whoever counts of these administers it ([`is_last_administrator`]).
+pub fn gives_admin(b: &BindingRecord) -> bool {
+    b.role.as_str() == "admin"
+        && b.role_owner.is_none()
+        && b.condition.is_none()
+        && !matches!(b.principal, Grantee::ServiceAccount(_))
+}
+
 /// Whether the role binding `id` is the last that gives a person, or a group of them, the
 /// predefined `admin` role on the organization `on`: without it, nobody could administer the
 /// organization. A service account never counts: its keys end on a date. Nor does one with a
@@ -710,12 +719,9 @@ pub fn is_last_administrator(
     };
     // With no other organization to come from, a guest's role gives nothing.
     let administers = |stored: &&StoredBinding| {
-        stored.binding.as_ref().is_some_and(|b| {
-            b.role.as_str() == "admin"
-                && b.role_owner.is_none()
-                && b.condition.is_none()
-                && counts(&b.principal)
-        }) && standing(catalogue, on, providers, &[], stored).is_none()
+        let binding = stored.binding.as_ref().filter(|b| gives_admin(b));
+        binding.is_some_and(|b| counts(&b.principal))
+            && standing(catalogue, on, providers, &[], stored).is_none()
     };
     let mut administrators = on.bindings.iter().filter(administers).map(|b| &b.id);
     on.node.kind() == NodeKind::Organization
