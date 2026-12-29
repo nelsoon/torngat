@@ -761,7 +761,12 @@ Only the API writes a type's record; the controller's passes read it, whether it
   message too large) and ends the session as before. A `Register` refused for the budget waits
   the same time (`budget::wait_after`): at a session's start it is sent again on the same
   connection, at most three times (`budget::REGISTER_RESENDS`), then the session ends as before;
-  in the status loop nothing is sent before the wait is over, then the latest status is.
+  in the status loop nothing is sent before the wait is over, then the latest status is. One of
+  the status loop that fails otherwise in a session that goes on is sent again after the waits
+  between connections (at random under 1 s, then 2 s, up to 20 s) where the failure passes by
+  itself (`UNAVAILABLE`, `ABORTED`, `CANCELLED`, `DEADLINE_EXCEEDED`, `INTERNAL`, and `UNKNOWN`,
+  which tonic gives for a call cut short on a connection that lives on); any other, such as
+  `INVALID_ARGUMENT`, waits for the next look (60 s; the full inventory's, up to 30 min).
 - One wait that does follow from a held report: a volume's first format starts only once the
   controller stored `format_started` (see the volume rules), and that report costs a write. Held
   back, it delays the format, and so the start of an instance that waits for that new disk, by up
