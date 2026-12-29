@@ -743,7 +743,7 @@ async fn an_administrator_s_key_does_nothing_on_the_customers_api() {
         if !sides_of(route.path).contains(&Side::Tenant) {
             continue;
         }
-        // Nobody signs in for these: no key is looked at.
+        // The gate takes the key away for these: nobody is known, or a browser's session is by its cookie.
         if route.access == Access::Stranger {
             strangers.push(route.path);
             continue;
@@ -764,6 +764,8 @@ async fn an_administrator_s_key_does_nothing_on_the_customers_api() {
         "/v1/orgs/{org}/emergency:redeem",
         "/v1/orgs/{org}/emergency:signIn",
         "/v1/orgs/{org}/emergency:signInProgram",
+        "/v1/orgs/{org}/sessions/current:refresh",
+        "/v1/orgs/{org}/sessions/current:register",
         "/v1/orgs/{org}/signIn",
     ];
     strangers.sort_unstable();

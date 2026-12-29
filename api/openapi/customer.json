@@ -9673,7 +9673,7 @@
     },
     "/v1/orgs/{org}/eligibilities": {
       "get": {
-        "description": "For people who are signed in to this organization, whatever their roles, and for an administrator's key. Without the permission `iam.eligibilities.list`, or `iam.eligibilities.get` for one, it answers only those that name the caller, as who may ask or as an approver, and `403` for any other, whether it is there or not. Somebody of another organization needs the permission.",
+        "description": "For people who are signed in to this organization, whatever their roles, and in `system` for an administrator's key. Without the permission `iam.eligibilities.list`, or `iam.eligibilities.get` for one, it answers only those that name the caller, as who may ask or as an approver, and `403` for any other, whether it is there or not. Somebody of another organization needs the permission.",
         "operationId": "iam.eligibilities.list",
         "parameters": [
           {
@@ -9950,7 +9950,7 @@
         "x-torngat-scope": "organization"
       },
       "get": {
-        "description": "For people who are signed in to this organization, whatever their roles, and for an administrator's key. Without the permission `iam.eligibilities.list`, or `iam.eligibilities.get` for one, it answers only those that name the caller, as who may ask or as an approver, and `403` for any other, whether it is there or not. Somebody of another organization needs the permission.",
+        "description": "For people who are signed in to this organization, whatever their roles, and in `system` for an administrator's key. Without the permission `iam.eligibilities.list`, or `iam.eligibilities.get` for one, it answers only those that name the caller, as who may ask or as an approver, and `403` for any other, whether it is there or not. Somebody of another organization needs the permission.",
         "operationId": "iam.eligibilities.get",
         "parameters": [
           {
