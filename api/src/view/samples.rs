@@ -482,6 +482,99 @@ pub fn emergency_account() -> crate::emergency::EmergencyAccount {
     }
 }
 
+/// The fields of what an organization is shown of its quota ([`organization_quota`]).
+pub const ORGANIZATION_QUOTA_SHOWN: &[&str] = &[
+    "in_force.images",
+    "in_force.instances",
+    "in_force.memory_mib",
+    "in_force.networks",
+    "in_force.projects",
+    "in_force.storage_gib",
+    "in_force.vcpus",
+    "in_force.volumes",
+    "limits.images",
+    "limits.instances",
+    "limits.memory_mib",
+    "limits.networks",
+    "limits.projects",
+    "limits.storage_gib",
+    "limits.vcpus",
+    "limits.volumes",
+    "organization",
+    "over[]",
+    "usage.images",
+    "usage.instances",
+    "usage.memory_mib",
+    "usage.networks",
+    "usage.projects",
+    "usage.storage_gib",
+    "usage.unreadable",
+    "usage.vcpus",
+    "usage.volumes",
+];
+
+pub fn organization_quota() -> crate::quota::OrganizationQuotaView {
+    let limits = crate::quota::QuotaLimits::new(|_| Some(crate::quota::QuotaLimit::At(0)));
+    crate::quota::OrganizationQuotaView {
+        organization: name("acme"),
+        limits,
+        in_force: limits,
+        usage: crate::quota::QuotaUsage {
+            instances: 1,
+            vcpus: 2,
+            memory_mib: 3,
+            volumes: 4,
+            storage_gib: 5,
+            images: 6,
+            networks: 7,
+            projects: 8,
+            unreadable: 9,
+        },
+        over: vec![crate::quota::QuotaName::Vcpus],
+    }
+}
+
+/// The fields of what a project is shown of the quota ([`project_quota`]): nothing of what the
+/// organization holds.
+pub const PROJECT_QUOTA_SHOWN: &[&str] = &[
+    "organization",
+    "organization_limits.images",
+    "organization_limits.instances",
+    "organization_limits.memory_mib",
+    "organization_limits.networks",
+    "organization_limits.projects",
+    "organization_limits.storage_gib",
+    "organization_limits.vcpus",
+    "organization_limits.volumes",
+    "project",
+    "usage.images",
+    "usage.instances",
+    "usage.memory_mib",
+    "usage.networks",
+    "usage.storage_gib",
+    "usage.unreadable",
+    "usage.vcpus",
+    "usage.volumes",
+];
+
+pub fn project_quota() -> crate::quota::ProjectQuotaView {
+    crate::quota::ProjectQuotaView {
+        organization: name("acme"),
+        project: name("web"),
+        usage: crate::quota::ProjectQuotaUsage {
+            instances: 1,
+            vcpus: 2,
+            memory_mib: 3,
+            volumes: 4,
+            storage_gib: 5,
+            images: 6,
+            networks: 7,
+            unreadable: 8,
+        },
+        organization_limits: organization_quota().limits,
+    }
+}
+
 /// The fields of a tag key ([`tag_key`]), all shown.
 pub const TAG_KEY_SHOWN: &[&str] = &[
     "create_time",

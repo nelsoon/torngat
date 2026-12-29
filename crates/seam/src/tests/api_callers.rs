@@ -236,7 +236,8 @@ fn the_operators_caller_names_nobody_in_an_organization() {
 }
 
 /// The customers' caller asks one operation that changes something, beside its own server certificate
-/// and the uids of what it makes (`Uid.New`, whose place it is alone). An operation is
+/// and the uids of what it makes (`Uid.New`, whose place it is alone); and one that reads what a quota
+/// counts, sums of what it may read (`Quota.Use`, #145). An operation is
 /// added here only if it takes no evidence that the controller program does not read again itself,
 /// uses no key, signs nothing and answers no secret. The two on the client secret of an organization's
 /// identity provider are here against that rule, by the owner's decision (Q829 a, #558).
@@ -249,6 +250,7 @@ fn the_tenant_caller_s_operations_are_a_pinned_list_of_one() {
             "ProjectEnd",
             "ProviderOpenSecret",
             "ProviderSealSecret",
+            "QuotaUse",
             "ServerCertificate",
             "UidNew"
         ])
@@ -259,7 +261,8 @@ fn the_tenant_caller_s_operations_are_a_pinned_list_of_one() {
 }
 
 /// What a node's request asks and what an administrator's does are two lists, with the server
-/// certificate alone in both; each side of the API has the end of its own projects (#553). The
+/// certificate alone in both; each side of the API has the end of its own projects (#553), and reads
+/// what a quota counts (#145). The
 /// three sides' together are the serving program's, so an
 /// operation added there is given a side here. The serving program itself holds them all until each
 /// side of the API is a program of its own (#571).
@@ -270,7 +273,7 @@ fn the_node_facing_caller_holds_no_administrator_operation() {
     let own = BTreeSet::from(["ServerCertificate"]);
     assert_eq!(&node & &platform, own);
     assert_eq!(&node & &tenant, own);
-    let both = BTreeSet::from(["ProjectEnd", "ServerCertificate"]);
+    let both = BTreeSet::from(["ProjectEnd", "QuotaUse", "ServerCertificate"]);
     assert_eq!(&tenant & &platform, both);
     assert_eq!(&(&node | &platform) | &tenant, operations(SERVING_CALLS));
     assert_eq!(
@@ -355,6 +358,8 @@ async fn the_platform_caller_cannot_ask_a_volume_key() {
         "member_mark_removing",
         "member_renew",
         "member_set_address",
+        // Asked to wait, which the customers' caller may not. What it may:
+        // `the_customers_caller_reads_the_quota_and_waits_for_nothing`.
         "quota_use",
         "remove_node",
         "renewal_token",

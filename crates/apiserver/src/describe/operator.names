@@ -284,6 +284,7 @@ Organization
 OrganizationList
 OrganizationQuota
 OrganizationQuotaList
+OrganizationQuotaView
 OrganizationSpec
 OrganizationSpecInput
 OrganizationSpecPatch
@@ -319,6 +320,8 @@ Principal
 PrincipalInput
 ProjectImages
 ProjectImagesInput
+ProjectQuotaUsage
+ProjectQuotaView
 ProjectSpec
 ProjectSpecInput
 ProjectSpecPatch

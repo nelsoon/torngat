@@ -97,6 +97,7 @@ impl Permission {
             | Self::OpsOperationsList
             | Self::OpsOperationsGet
             | Self::TenancyOrganizationsGet
+            | Self::TenancyOrganizationQuotasGet
             | Self::TenancyOrganizationsUpdate
             | Self::TenancyFoldersList
             | Self::TenancyFoldersCreate
@@ -106,6 +107,7 @@ impl Permission {
             | Self::TenancyProjectsList
             | Self::TenancyProjectsCreate
             | Self::TenancyProjectsGet
+            | Self::TenancyProjectQuotasGet
             | Self::TenancyProjectsUpdate
             | Self::TenancyProjectsDelete
             | Self::TenancyConstraintsGet
@@ -256,12 +258,14 @@ tenancy.folders.get: Open
 tenancy.folders.update: Open
 tenancy.folders.delete: Open
 tenancy.folders.move: PredefinedOnly
+tenancy.organizationQuotas.get: Open
 tenancy.projects.list: Open
 tenancy.projects.create: Open
 tenancy.projects.get: Open
 tenancy.projects.update: Open
 tenancy.projects.delete: Open
 tenancy.projects.move: PredefinedOnly
+tenancy.projectQuotas.get: Open
 tenancy.constraints.get: Open
 tenancy.constraints.update: PredefinedOnly
 tenancy.freezes.list: Open

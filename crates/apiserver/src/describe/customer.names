@@ -185,6 +185,7 @@ Operation
 OperationError
 OperationList
 OperationVerb
+OrganizationQuotaView
 OrganizationSpec
 OrganizationSpecPatch
 OrganizationStatusView
@@ -203,12 +204,18 @@ Principal
 PrincipalInput
 ProjectImages
 ProjectImagesInput
+ProjectQuotaUsage
+ProjectQuotaView
 ProjectSpec
 ProjectSpecInput
 ProjectSpecPatch
 ProjectStatusView
 ProjectView
 ProjectViewList
+QuotaLimit
+QuotaLimits
+QuotaName
+QuotaUsage
 RedeemEmergencyProgramCode
 RemoveEmergencyPasskey
 RoleBinding
@@ -250,6 +257,7 @@ Time
 TokenAlgorithm
 TokenAlgorithmInput
 TrustAccountRequest
+Unlimited
 Upload
 UploadPart
 UsableFrom

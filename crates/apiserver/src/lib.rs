@@ -66,6 +66,7 @@ pub mod places;
 mod platform;
 mod power;
 mod query;
+mod quotas;
 pub mod revision;
 mod role_bindings;
 mod roles;

@@ -634,6 +634,41 @@ fn more_than_the_most_prefixes_are_refused() {
     assert!(prefixes(over).is_err());
 }
 
+/// Limits cross as themselves, one that is left out too; a name that is none, one named twice and one
+/// without its limit are refused.
+#[test]
+fn limits_cross_as_themselves_or_are_refused() {
+    use torngat_api::quota::{QuotaLimit, QuotaLimits, QuotaName};
+    let limits = QuotaLimits {
+        instances: Some(QuotaLimit::At(0)),
+        projects: Some(QuotaLimit::UNLIMITED),
+        ..Default::default()
+    };
+    let used = crate::QuotaUse {
+        unreadable: 3,
+        ..Default::default()
+    };
+    let quota = crate::Quota {
+        used,
+        limits,
+        in_force: QuotaLimits::new(|name| Some(QuotaLimit::At(name.as_str().len() as u64))),
+    };
+    assert_eq!(round(quota.clone()), quota);
+    let one = limits.to_wire().remove(0);
+    let nameless = v1::QuotaLimit {
+        name: "cpus".into(),
+        ..one.clone()
+    };
+    let empty = v1::QuotaLimit {
+        limit: None,
+        ..one.clone()
+    };
+    for bad in [vec![nameless], vec![one.clone(), one], vec![empty]] {
+        assert!(QuotaLimits::from_wire(bad.clone()).is_err(), "{bad:?}");
+    }
+    assert_eq!(limits.get(QuotaName::Vcpus), None);
+}
+
 /// What is not a key, a prefix, an id or a group is refused, never cut down or defaulted.
 #[test]
 fn what_is_not_one_is_refused() {

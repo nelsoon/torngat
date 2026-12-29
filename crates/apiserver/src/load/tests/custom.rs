@@ -138,6 +138,38 @@ async fn one_role_is_granted_where_it_is_needed() {
     e.store.shutdown().await.unwrap();
 }
 
+/// Who reads a quota: a role on the organization both, one on a project that project's alone, and a custom
+/// role only once it has the permission. Who has none is refused before anything is counted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_quota_is_read_by_who_may_and_a_project_s_people_read_theirs_alone() {
+    const ORG: &str = "/v1/orgs/acme/quota";
+    const WEB_S: &str = "/v1/orgs/acme/projects/web/quota";
+    const DEV_S: &str = "/v1/orgs/acme/projects/dev/quota";
+    let e = Env::new().await;
+    let new = "/v1/orgs/acme/projects?project_id=dev";
+    let made = e.asks(Roles::default(), new, json!({"spec": {}})).await;
+    assert_eq!(made.0, StatusCode::OK, "{}", made.1);
+    e.given(&org(), "auditor", "ann").await;
+    e.given(&web(), "admin", "bob").await;
+    e.role("reads", 1, READS).await;
+    e.give_own(WEB, "reads", "cat").await;
+    e.role("quota", 2, &["tenancy.projectQuotas.get"]).await;
+    e.give_own(WEB, "quota", "dan").await;
+    for (who, organization, web, dev) in [
+        ("ann", 200, 200, 200),
+        ("bob", 403, 200, 403),
+        ("cat", 403, 403, 403),
+        ("dan", 403, 200, 403),
+        ("eve", 403, 403, 403),
+    ] {
+        for (uri, want) in [(ORG, organization), (WEB_S, web), (DEV_S, dev)] {
+            let (status, _, said) = e.call(e.user(who), "GET", uri, json!({})).await;
+            assert_eq!(status, want, "{who} {uri}: {said}");
+        }
+    }
+    e.store.shutdown().await.unwrap();
+}
+
 /// Who may change an object and not read it learns nothing of it by sending what they guess: right
 /// or not, what only the platform sets is refused alike. For who may read it, it is compared.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

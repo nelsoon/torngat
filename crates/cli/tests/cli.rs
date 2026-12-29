@@ -1222,6 +1222,14 @@ async fn the_operator_reads_what_organizations_hold() {
         assert_eq!(e.ok(args).await.json(), listed[0]);
     }
     assert_eq!(listed[0]["usage"]["projects"], 1);
+    // The same figures for the organization's own people, and of one project.
+    let own = e.ok(&["org", "quota", "get", "acme"]).await.json();
+    for of in ["in_force", "usage"] {
+        assert_eq!(own[of], listed[0][of], "{of}");
+    }
+    let of_project = e.ok(&["project", "quota", "get", "acme/web"]).await.json();
+    assert_eq!(of_project["project"], "web");
+    assert_eq!(of_project["organization_limits"], own["in_force"]);
     let damaged = Key::new(
         "network",
         ["orgs", "acme", "projects", "web", "networks", "a"],

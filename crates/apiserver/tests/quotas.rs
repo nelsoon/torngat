@@ -2,6 +2,10 @@
 //! records, also those that cannot be read.
 #![allow(clippy::unwrap_used)]
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::time::{Duration, Instant};
+
 use axum::Router;
 use axum::body::Body;
 use axum::http::Request;
@@ -222,6 +226,108 @@ async fn the_operator_sets_limits_and_defaults() {
     }
     let nobody = call(&app, "DELETE", "/v1/platform/quotas/nobody", None).await;
     assert_eq!(nobody.0, 404, "{nobody:?}");
+    store.shutdown().await.unwrap();
+}
+
+/// The organization's own people read its limits, which are its own and what it holds; those of a project
+/// what the project holds, and the limits as the organization's: nothing of what the other projects hold.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_customer_reads_its_quota_and_a_project_only_what_it_holds() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, app) = acme(dir.path()).await;
+    testing::write_project(&store, "acme", "shop").await;
+    let made = network(&app, "one").await;
+    assert!(made.0 < 300, "{made:?}");
+    const QUOTA: &str = "/v1/orgs/acme/quota";
+    let held = |networks: u64| {
+        json!({"instances": 0, "vcpus": 0, "memory_mib": 0, "volumes": 0, "storage_gib": 0,
+            "images": 0, "networks": networks, "unreadable": 0})
+    };
+    let mut usage = held(1);
+    usage["projects"] = json!(2);
+    let mut quota =
+        json!({"organization": "acme", "limits": {}, "in_force": shipped(), "usage": usage});
+    assert_eq!(get(&app, QUOTA).await, (200, quota.clone()));
+    let of_project = |project: &str, networks: u64, limits: &Value| {
+        json!({"organization": "acme", "project": project, "usage": held(networks),
+            "organization_limits": limits})
+    };
+    let both = async |limits: &Value| {
+        for (project, networks) in [("web", 1), ("shop", 0)] {
+            let uri = format!("/v1/orgs/acme/projects/{project}/quota");
+            let want = of_project(project, networks, limits);
+            assert_eq!(get(&app, &uri).await, (200, want));
+        }
+    };
+    both(&shipped()).await;
+
+    let own = json!({"networks": 0, "vcpus": "unlimited"});
+    assert_eq!(set(&app, ACME, own.clone()).await.0, 200);
+    quota["limits"] = own.clone();
+    for name in ["networks", "vcpus"] {
+        quota["in_force"][name] = own[name].clone();
+    }
+    quota["over"] = json!(["networks"]);
+    assert_eq!(get(&app, QUOTA).await, (200, quota.clone()));
+    both(&quota["in_force"]).await;
+
+    // Limits that cannot be read are left out, not taken for none.
+    let key = Key::new("quotas", ["orgs", "acme"]).unwrap();
+    let damage = store.put(key, b"{".to_vec(), Precondition::None);
+    damage.await.unwrap();
+    let (status, unknown) = get(&app, QUOTA).await;
+    assert_eq!(
+        (status, &unknown["in_force"]),
+        (200, &json!({})),
+        "{unknown}"
+    );
+    both(&json!({})).await;
+
+    for (uri, want) in [
+        ("/v1/orgs/nobody/quota", 404),
+        ("/v1/orgs/acme/projects/nothing/quota", 404),
+        ("/v1/orgs/No/quota", 400),
+    ] {
+        let (status, said) = get(&app, uri).await;
+        assert_eq!(status, want, "{uri}: {said}");
+    }
+    store.shutdown().await.unwrap();
+}
+
+/// A customer whose organization takes long to count is told to ask again after the wait, and the others
+/// are answered meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_quota_that_is_not_counted_in_time_is_a_503_and_keeps_no_other_waiting() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, _) = acme(dir.path()).await;
+    testing::write_project(&store, "beta", "web").await;
+    let goes = Arc::new(AtomicBool::new(false));
+    let held = goes.clone();
+    let mut state = testing::state(&store, dir.path());
+    state.seam = state.seam.with_held_counts(Arc::new(move |org| {
+        let until = Instant::now() + Duration::from_secs(60);
+        while org.as_str() == "beta" && !held.load(SeqCst) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }));
+    let app = testing::both_sides(state);
+    let begun = Instant::now();
+    let (slow, other) = tokio::join!(get(&app, "/v1/orgs/beta/quota"), async {
+        let other = get(&app, "/v1/orgs/acme/quota").await;
+        (other, begun.elapsed())
+    });
+    assert_eq!(slow.0, 503, "{slow:?}");
+    assert!(begun.elapsed() >= Duration::from_secs(10));
+    let ((status, said), took) = other;
+    assert_eq!(status, 200, "{said}");
+    assert!(took < Duration::from_secs(8), "{took:?}");
+    goes.store(true, SeqCst);
+    let (status, counted) = get(&app, "/v1/orgs/beta/quota").await;
+    assert_eq!(
+        (status, &counted["usage"]["projects"]),
+        (200, &json!(1)),
+        "{counted}"
+    );
     store.shutdown().await.unwrap();
 }
 

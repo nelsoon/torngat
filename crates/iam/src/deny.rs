@@ -334,12 +334,14 @@ tenancy.folders.get: deniable
 tenancy.folders.update: changes
 tenancy.folders.delete: changes
 tenancy.folders.move: changes
+tenancy.organizationQuotas.get: deniable
 tenancy.projects.list: deniable
 tenancy.projects.create: changes
 tenancy.projects.get: deniable
 tenancy.projects.update: changes
 tenancy.projects.delete: changes
 tenancy.projects.move: changes
+tenancy.projectQuotas.get: deniable
 tenancy.constraints.get: deniable
 tenancy.constraints.update: changes
 tenancy.freezes.list: never denied

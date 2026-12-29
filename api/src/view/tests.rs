@@ -430,6 +430,22 @@ fn emergency_account_shown_fields() {
     assert!(seen.iter().eq(samples::EMERGENCY_ACCOUNT_SHOWN), "{seen:?}");
 }
 
+/// A project's says nothing of what its organization holds.
+#[test]
+fn quota_shown_fields() {
+    fn is_shown(_: &impl Shown) {}
+    let (organization, project) = (samples::organization_quota(), samples::project_quota());
+    is_shown(&organization);
+    is_shown(&project);
+    let seen = paths(&to_json(&organization));
+    assert!(
+        seen.iter().eq(samples::ORGANIZATION_QUOTA_SHOWN),
+        "{seen:?}"
+    );
+    let seen = paths(&to_json(&project));
+    assert!(seen.iter().eq(samples::PROJECT_QUOTA_SHOWN), "{seen:?}");
+}
+
 #[test]
 fn role_shown_fields() {
     fn is_shown(_: &impl Shown) {}

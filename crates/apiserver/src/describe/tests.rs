@@ -213,9 +213,11 @@ fn the_customers_description_holds_no_operator_route_or_type() {
 /// the customer is told of it (`FreezeLevel`, `FreezeDeletes`); and the identity providers, which an
 /// organization has of its own and the platform has too, shown alike (`IdentityProviderView` and
 /// what is in it); and an operation, of which a tenant reads all that is recorded (`Operation`). Whether
-/// an emergency account opens (`EmergencyState`) both are told. The roles that every platform has are the
-/// operators' to read, and an organization's list of its own has them too (`IamRole` and what is in it).
-const SHARED_TYPES: [&str; 41] = [
+/// an emergency account opens (`EmergencyState`) both are told; and so are they the limits of an
+/// organization's quota and what it holds (`QuotaLimits`, `QuotaUsage` and what is in them). The roles that
+/// every platform has are the operators' to read, and an organization's list of its own has them too
+/// (`IamRole` and what is in it).
+const SHARED_TYPES: [&str; 46] = [
     "Burst",
     "Checksum",
     "Cidr",
@@ -245,6 +247,10 @@ const SHARED_TYPES: [&str; 41] = [
     "OperationVerb",
     "OrganizationSpec",
     "PoolScope",
+    "QuotaLimit",
+    "QuotaLimits",
+    "QuotaName",
+    "QuotaUsage",
     "RoleName",
     "RoleOwner",
     "Scope",
@@ -252,6 +258,7 @@ const SHARED_TYPES: [&str; 41] = [
     "TenancyPhase",
     "Time",
     "TokenAlgorithm",
+    "Unlimited",
     "Upload",
     "UploadPart",
     "ViewMeta",

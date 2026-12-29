@@ -1261,6 +1261,23 @@ fn row(route: &Route) -> Option<Row> {
         return (route.verb == Verb::Get).then_some(row);
     }
 
+    if route.path.ends_with("/quota") {
+        let of_project = route.path.contains("{project}");
+        let shown = match of_project {
+            true => samples::PROJECT_QUOTA_SHOWN,
+            false => samples::ORGANIZATION_QUOTA_SHOWN,
+        };
+        // It has no limits of its own, and is over none.
+        let none = ["limits"];
+        let mut row = Row::new(&[shown, &none], ask(live(), "", ""));
+        let all = shown
+            .iter()
+            .filter(|f| !f.starts_with("limits.") && **f != "over[]");
+        let none = none.iter().filter(|_| !of_project);
+        row.all = Some(set(&all.chain(none).copied().collect::<Vec<_>>()));
+        return (route.verb == Verb::Get).then_some(row);
+    }
+
     if route.path == crate::emergency_account::REMOVE {
         let of = |name: &str| ask(live(), "", json!({"name": name}));
         let row = nothing(of("safe")).refuses(404, of("cellar"));

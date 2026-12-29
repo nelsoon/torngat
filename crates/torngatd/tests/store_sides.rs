@@ -4496,11 +4496,6 @@ const READS_THE_SYSTEM_ORGANIZATION_S_NAME: &[(&str, &str)] = &[
     ("crates/apiserver/src/auth/emergency.rs", "let_in"),
     ("crates/apiserver/src/identity_providers.rs", "new_provider"),
     ("crates/apiserver/src/platform/emergency_codes.rs", "make"),
-    // It has no limit, and is given none (docs/SECURITY-NOTES.md, quotas).
-    (
-        "crates/apiserver/src/platform/quotas.rs",
-        "is_the_platform_s",
-    ),
     ("crates/apiserver/src/routes.rs", "of_organization"),
     ("crates/apiserver/src/tenancy/delete.rs", "delete"),
     (
@@ -4525,6 +4520,8 @@ const READS_THE_SYSTEM_ORGANIZATION_S_NAME: &[(&str, &str)] = &[
         "is_a_platform_volume_s",
     ),
     ("crates/seam/src/project_key.rs", "is_a_system_project_s"),
+    // It has no limit, and is given none (docs/SECURITY-NOTES.md, quotas).
+    ("crates/seam/src/quotas.rs", "is_the_platform_s"),
 ];
 
 /// No organization has a right of its own, nor is one treated by its name (#553): the reserved
@@ -4663,7 +4660,6 @@ fn only_these_places_read_the_platform_organization_s_name() {
             ("api/src/tenancy.rs", 2),
             ("crates/apiserver/src/identity_providers.rs", 1),
             ("crates/apiserver/src/platform/emergency_codes.rs", 1),
-            ("crates/apiserver/src/platform/quotas.rs", 1),
             ("crates/apiserver/src/tenancy.rs", 1),
             ("crates/apiserver/src/tenancy/delete.rs", 1),
             ("crates/apiserver/src/tenancy/platform.rs", 1),
@@ -4671,6 +4667,7 @@ fn only_these_places_read_the_platform_organization_s_name() {
             ("crates/loadtest/src/api.rs", 1),
             ("crates/seam/src/operations/volume.rs", 1),
             ("crates/seam/src/project_key.rs", 2),
+            ("crates/seam/src/quotas.rs", 1),
         ]
     );
 }

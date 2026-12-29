@@ -18,13 +18,12 @@ use tokio::sync::Semaphore;
 use tokio::time::{Instant, sleep, timeout_at};
 use torngat_api::iam::Node;
 use torngat_api::quota::{
-    DefaultQuota, OrganizationQuota, PutQuotaRequest, QuotaLimit, QuotaLimits, QuotaName,
-    QuotaUsage,
+    DefaultQuota, OrganizationQuota, PutQuotaRequest, QuotaLimit, QuotaLimits, QuotaUsage,
 };
-use torngat_api::tenancy::{Organization, SYSTEM_ORGANIZATION};
+use torngat_api::tenancy::Organization;
 use torngat_api::{Etag, Name, Scope};
 use torngat_seam::quotas::{self as stored, Limits};
-use torngat_seam::{OpError, QuotaAsk, QuotaUse};
+use torngat_seam::{OpError, Quota, QuotaAsk};
 use torngat_store::{
     Condition, Key, KeyError, Operation, Prefix, StoreError, Transaction, Versioned,
 };
@@ -35,6 +34,7 @@ use crate::crud::Params;
 use crate::handlers::{ListQuery, ListResponse, body, in_own_task, now, query};
 use crate::pages::{self, MAX_PAGE};
 use crate::platform::node_records::read_together;
+use crate::quotas::usage;
 use crate::revision::{etag, etag_position};
 use crate::tenancy::{
     Body, ORGANIZATIONS, changed_nothing, find, list_shown, organization, record_key,
@@ -51,31 +51,6 @@ const ASK_AGAIN: Duration = Duration::from_secs(1);
 /// count, so each call is a short one, and most of the operators' calls stay free for others.
 static ASKED: Semaphore = Semaphore::const_new(16);
 
-fn shown(used: QuotaUse) -> QuotaUsage {
-    let QuotaUse {
-        instances,
-        vcpus,
-        memory_mib,
-        volumes,
-        storage_gib,
-        images,
-        networks,
-        projects,
-        unreadable,
-    } = used;
-    QuotaUsage {
-        instances,
-        vcpus,
-        memory_mib,
-        volumes,
-        storage_gib,
-        images,
-        networks,
-        projects,
-        unreadable,
-    }
-}
-
 /// What `org` holds, if it is counted; else its count is begun.
 async fn counted(st: &AppState, org: &Name) -> Result<Option<QuotaUsage>, ApiError> {
     let of = Scope::Organization { org: org.clone() };
@@ -84,8 +59,8 @@ async fn counted(st: &AppState, org: &Name) -> Result<Option<QuotaUsage>, ApiErr
 }
 
 /// The use that was `answered`; none when it is not known now.
-fn known(answered: Result<QuotaUse, OpError>) -> Result<Option<QuotaUsage>, ApiError> {
-    match answered.map(shown).map_err(ApiError::from) {
+fn known(answered: Result<Quota, OpError>) -> Result<Option<QuotaUsage>, ApiError> {
+    match answered.map(|q| usage(q.used)).map_err(ApiError::from) {
         Ok(used) => Ok(Some(used)),
         Err(ApiError::Unavailable) => Ok(None),
         Err(e) => Err(e),
@@ -139,30 +114,21 @@ fn quota(
     defaults: &Record,
     usage: Option<QuotaUsage>,
 ) -> OrganizationQuota {
-    let in_force = if is_the_platform_s(&organization) {
+    let in_force = if stored::is_the_platform_s(&organization) {
         QuotaLimits::new(|_| Some(QuotaLimit::UNLIMITED))
     } else {
         in_force([&own, defaults])
-    };
-    let is_over = |name: &QuotaName| {
-        let limit = in_force.get(*name);
-        limit.is_some_and(|limit| usage.is_some_and(|used| !limit.holds(used.get(*name))))
     };
     OrganizationQuota {
         organization,
         limits: own.limits.unwrap_or_default(),
         in_force,
         usage,
-        over: QuotaName::ALL.into_iter().filter(is_over).collect(),
+        over: usage.map_or_else(Vec::new, |used| used.over(&in_force)),
         etag: own.etag,
         update_time: own.time,
         unreadable: own.limits.is_none(),
     }
-}
-
-/// Whether `org` is the platform's own organization, which has no limit.
-fn is_the_platform_s(org: &Name) -> bool {
-    org.as_str() == SYSTEM_ORGANIZATION
 }
 
 /// Each of `organizations` with what it holds. All are asked for, and then again those that are not
@@ -239,7 +205,9 @@ pub async fn get_quota(
     let scope = organization(&org)?;
     let found: Organization = find(&st, &scope).await?;
     let used = if recount {
-        Some(shown(st.seam.quota_use(&scope, QuotaAsk::Recount).await?))
+        Some(usage(
+            st.seam.quota_use(&scope, QuotaAsk::Recount).await?.used,
+        ))
     } else {
         known(st.seam.quota_use(&scope, QuotaAsk::Wait).await)?
     };
@@ -282,7 +250,7 @@ async fn change(
     let scope = organization(&org)?;
     let found: Organization = find(&st, &scope).await?;
     let of = found.metadata;
-    if is_the_platform_s(&of.name) {
+    if stored::is_the_platform_s(&of.name) {
         return Err(ApiError::FailedPrecondition(
             "the platform's own organization has no limits".into(),
         ));
@@ -307,7 +275,7 @@ async fn change(
         of.name,
         own,
         &defaults(&st).await?,
-        used.ok().map(shown),
+        used.ok().map(|q| usage(q.used)),
     )))
 }
 
@@ -425,7 +393,12 @@ mod tests {
     /// A count that is not there now leaves the use out; any other failure is an answer of its own.
     #[test]
     fn only_a_count_that_is_not_there_leaves_the_use_out() {
-        let used = known(Ok(QuotaUse::default())).unwrap();
+        let quota = Quota {
+            used: Default::default(),
+            limits: Default::default(),
+            in_force: Default::default(),
+        };
+        let used = known(Ok(quota)).unwrap();
         assert_eq!(used, Some(QuotaUsage::default()));
         let gone = OpError::Store(StoreError::Unavailable);
         assert_eq!(known(Err(gone)).unwrap(), None);

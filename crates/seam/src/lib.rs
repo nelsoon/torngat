@@ -107,7 +107,7 @@ use crate::ledger::Adds;
 
 pub use fence::{Fence, REMEMBERED_RUNS, Run};
 pub use issued::NewUid;
-pub use ledger::{QuotaAsk, QuotaUse};
+pub use ledger::{Quota, QuotaAsk, QuotaUse};
 pub use on_node::{compute_removal, on_node};
 pub use operations::{
     AdminKey, AdminKeys, AskLeader, BACKUP_BUSY, BackupFuture, BackupOperations, BootQuote,
@@ -1001,6 +1001,16 @@ impl Seam {
         self
     }
 
+    /// Tests: each count of the quotas calls `before_page` with the organization's name before each page
+    /// that it reads, on the thread that reads; in the second form unchanged.
+    #[cfg(feature = "test-util")]
+    pub fn with_held_counts(mut self, before_page: Arc<dyn Fn(&Name) + Send + Sync>) -> Self {
+        if let Some(h) = self.here_mut() {
+            h.ledger = Arc::new(ledger::Ledger::held(before_page));
+        }
+        self
+    }
+
     /// Tests: this handle as `caller`'s, with what it was given; in the second form unchanged.
     #[cfg(feature = "test-util")]
     pub fn of_caller(mut self, caller: Caller) -> Self {
@@ -1701,10 +1711,11 @@ impl Seam {
         }
     }
 
-    /// `Quota.Use` (#145): what `scope`, an organization or a project, holds, as a quota counts it, as of
-    /// now, on the leader alone. [`StoreError::Unavailable`] while the organization's records are being
-    /// read and that takes longer than `ask` waits; asked again, it is answered once they were.
-    pub async fn quota_use(&self, scope: &Scope, ask: QuotaAsk) -> Result<QuotaUse, OpError> {
+    /// `Quota.Use` (#145): what `scope`, an organization or a project, holds, as a quota counts it, and the
+    /// limits of the organization, as of now, on the leader alone. [`StoreError::Unavailable`] while the
+    /// organization's records are being read and that takes longer than `ask` waits; asked again, it is
+    /// answered once they were. The customers' caller asks [`QuotaAsk::AtOnce`] alone, a few at a time.
+    pub async fn quota_use(&self, scope: &Scope, ask: QuotaAsk) -> Result<Quota, OpError> {
         self.may_operate("QuotaUse")?;
         match &self.form {
             Form::Here(h) => {
@@ -1718,7 +1729,15 @@ impl Seam {
                         project: Some(project),
                     },
                 };
-                Ok(h.ledger.used(&h.store, of, ask).await?)
+                Ok(match (self.caller, ask) {
+                    (Caller::Tenant, QuotaAsk::AtOnce) => {
+                        h.ledger.customers_quota(&h.store, of).await?
+                    }
+                    (Caller::Tenant, _) => {
+                        return Err(self.refusal("wait for", "the count of a quota").into());
+                    }
+                    _ => h.ledger.quota(&h.store, of, ask).await?,
+                })
             }
             Form::There(c) => c.quota_use(scope, ask).await,
         }

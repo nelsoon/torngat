@@ -605,6 +605,9 @@ fn seam_quota_use_encodes_as_known_answers() {
         networks: 7,
         projects: 8,
         unreadable: 9,
+        // Since protocol 22: `seam_quota_limits_encode_as_known_answers`.
+        limits: Vec::new(),
+        in_force: Vec::new(),
     };
     let mut want = vec![0x0a, 19]; // use
     want.extend([8, 1, 0x10, 2, 0x18, 0xac, 0x02, 0x20, 4, 0x28, 5]);
@@ -613,6 +616,29 @@ fn seam_quota_use_encodes_as_known_answers() {
         answer: Some(Answer::Use(used)),
     };
     assert_eq!(answer.encode_to_vec(), want);
+}
+
+/// Protocol 22 (#145): the encoding of the limits in the answer of `Quota.Use`. Added beside the vectors
+/// above, which are never edited.
+#[test]
+fn seam_quota_limits_encode_as_known_answers() {
+    use v1::quota_limit::Limit;
+    let limit = |name: &str, limit| v1::QuotaLimit {
+        name: name.into(),
+        limit: Some(limit),
+    };
+    let quota = v1::QuotaUse {
+        limits: vec![limit("a", Limit::At(300))],
+        in_force: vec![limit("b", Limit::Unlimited(v1::Unit {}))],
+        ..Default::default()
+    };
+    // limits { name, at }, in_force { name, unlimited }
+    let mut want = vec![0x52, 6, 0x0a, 1, b'a', 0x10, 0xac, 0x02];
+    want.extend([0x5a, 5, 0x0a, 1, b'b', 0x1a, 0]);
+    assert_eq!(quota.encode_to_vec(), want);
+    // A limit of nothing is said, and is not one that is left out.
+    let none = limit("a", Limit::At(0)).encode_to_vec();
+    assert_eq!(none, [0x0a, 1, b'a', 0x10, 0]);
 }
 
 /// Protocol 21 (#145): the encoding of the three answers of a quota's check to a write. Added beside the

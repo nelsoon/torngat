@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use torngat_api::Name;
 use torngat_api::quota::{QuotaLimit, QuotaLimits, QuotaName};
+use torngat_api::tenancy::SYSTEM_ORGANIZATION;
 use torngat_store::{Key, KeyError};
 use uuid::Uuid;
 
@@ -86,6 +87,11 @@ impl Limits {
             && l.of.is_none() == (key.as_str() == DEFAULTS);
         ok.then_some(l).ok_or(Unreadable)
     }
+}
+
+/// Whether `org` is the platform's own organization, which has no limit.
+pub fn is_the_platform_s(org: &Name) -> bool {
+    org.as_str() == SYSTEM_ORGANIZATION
 }
 
 /// Where the defaults are.

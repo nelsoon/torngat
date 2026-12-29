@@ -197,8 +197,10 @@ fn predefined_roles() -> [Role; 7] {
         P::TenancyFoldersGet,
         P::TenancyProjectsList,
         P::TenancyProjectsGet,
-        // Who can make something reads what it may be.
+        // Who can make something reads what it may be, and how much there may be.
         P::TenancyConstraintsGet,
+        P::TenancyOrganizationQuotasGet,
+        P::TenancyProjectQuotasGet,
         // That it is frozen, and why.
         P::TenancyFreezesList,
         P::IamTagKeysList,

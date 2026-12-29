@@ -134,7 +134,8 @@ const API_CALLS: &[&str] =
 /// The calls the customers' API may make (#571): of the operations its own server certificate, the
 /// end of a project and the uids of what it makes; and, since protocol 17, that it serves. An
 /// operation may be here only if it takes no evidence that the controller program does not read
-/// again itself, uses no key, signs nothing and answers no secret. Two are here against that rule,
+/// again itself, uses no key, signs nothing and answers no secret. `QuotaUse` (#145) answers sums of
+/// records that this caller may read, and the limits. Two are here against that rule,
 /// by the owner's decision (Q829 a, #558): what seals the client secret of an organization's
 /// identity provider, and what gives it back for one request to that provider.
 pub const TENANT_CALLS: &[&[&str]] = &[
@@ -144,6 +145,7 @@ pub const TENANT_CALLS: &[&[&str]] = &[
         "ServerCertificate",
         "ProjectEnd",
         "UidNew",
+        "QuotaUse",
         "ProviderSealSecret",
         "ProviderOpenSecret",
     ],

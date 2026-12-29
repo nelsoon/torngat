@@ -511,6 +511,7 @@ torngat org create acme --display-name "Acme Inc." [--description TEXT] [--reque
 torngat org list
 torngat org show acme
 torngat org update acme --display-name "Acme Group" [--description TEXT] [--web-session SECONDS|unset] [--cli-session SECONDS|unset]
+torngat org quota get acme
 torngat org emergency-status acme
 torngat org emergency acme
 torngat org emergency-code acme --out FILE [--ttl-seconds N] [--recover [--confirm acme]]
@@ -530,6 +531,7 @@ torngat folder delete acme/team [--uid UID]
 torngat project create acme/web [--parent team] [--display-name TEXT] [--description TEXT]
 torngat project list --org acme [--parent team]
 torngat project show acme/web
+torngat project quota get acme/web
 torngat project update acme/web --description "public site"
 torngat project move acme/web --parent ops|--no-parent [--confirm web]
 torngat project delete acme/web [--uid UID]

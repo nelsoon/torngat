@@ -18,8 +18,8 @@ use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{Instant, sleep};
 use torngat_api::Name;
-use torngat_api::quota::{QuotaLimit, QuotaName};
-use torngat_store::{Key, LeadToken, QuotaOver, Store, StoreError, Transaction};
+use torngat_api::quota::{QuotaLimit, QuotaLimits, QuotaName};
+use torngat_store::{Key, KeyError, LeadToken, QuotaOver, Store, StoreError, Transaction};
 
 use super::count::{self, Counts, Held, QuotaUse};
 use super::{Ask, Goes, Ledger, Organization, Task};
@@ -332,16 +332,23 @@ impl Organization {
         Some(count::sum(others.chain(changed.values())))
     }
 
+    /// The limits at `key`: `None` that are not there, `Some(None)` that cannot be read.
+    pub(super) fn limits_at(&self, key: Result<Key, KeyError>) -> Option<Option<&QuotaLimits>> {
+        let Ok(key) = key else { return Some(None) };
+        Some(match &self.entries.get(&key)?.counts {
+            Counts::Limits(limits) => limits.as_deref(),
+            _ => None,
+        })
+    }
+
     /// What `name` of `org`, whose this is, is limited to; `None`: the record that decides it cannot be
     /// read.
-    fn limit(&self, org: &Name, name: QuotaName) -> Option<QuotaLimit> {
-        let stored = |key| match self.entries.get(&key).map(|e| &e.counts) {
-            None => None,
-            Some(Counts::Limits(limits)) => Some(limits.as_deref()),
-            Some(_) => Some(None),
-        };
-        let keys = [quotas::org_key(org).ok()?, quotas::defaults_key().ok()?];
-        quotas::limit(keys.map(stored), name)
+    pub(super) fn limit(&self, org: &Name, name: QuotaName) -> Option<QuotaLimit> {
+        if quotas::is_the_platform_s(org) {
+            return Some(QuotaLimit::UNLIMITED);
+        }
+        let keys = [quotas::org_key(org), quotas::defaults_key()];
+        quotas::limit(keys.map(|key| self.limits_at(key)), name)
     }
 
     /// Whether `org`, whose this is, may have `own` beside what it holds and what `others` hold for writes

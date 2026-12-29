@@ -966,7 +966,8 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
         auth::emergency::{enrolment, program, providers},
         catalog, console, constraints, custom_limits, custom_roles, deny_rules, eligibilities,
         emergency_account, freezes, identity_providers, images, networks, outside, power,
-        role_bindings, service_accounts, storage, tag_bindings, tags, tenancy, tokens, trusts,
+        quotas as customers_quotas, role_bindings, service_accounts, storage, tag_bindings, tags,
+        tenancy, tokens, trusts,
     };
     use Group::*;
     use Verb::*;
@@ -1939,6 +1940,13 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
         tenancy::get_organization,
     )
     .add(
+        Get,
+        "/v1/orgs/{org}/quota",
+        Reads,
+        organization(TenancyOrganizationQuotasGet),
+        customers_quotas::get_organization_quota,
+    )
+    .add(
         Patch,
         ORGANIZATION,
         Writes,
@@ -2724,6 +2732,13 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
         tenancy::get_project,
     )
     .add(
+        Get,
+        "/v1/orgs/{org}/projects/{project}/quota",
+        Reads,
+        project(TenancyProjectQuotasGet),
+        customers_quotas::get_project_quota,
+    )
+    .add(
         Patch,
         PROJECT,
         Writes,
@@ -3080,6 +3095,7 @@ mod tests {
                 || r.path == "/v1/orgs/{org}/emergency"
                 || r.path == "/v1/orgs/{org}/emergency:removePasskey"
                 || r.path == "/v1/orgs/{org}/policy"
+                || r.path == "/v1/orgs/{org}/quota"
                 || r.path == "/v1/orgs/{org}/roleBindings"
                 || r.path == "/v1/orgs/{org}/roleBindings/{binding}"
                 || r.path == "/v1/orgs/{org}/roles"
@@ -3332,6 +3348,7 @@ mod tests {
 /v1/orgs/{org}/projects/{project}/operations
 /v1/orgs/{org}/projects/{project}/operations/{operation}
 /v1/orgs/{org}/projects/{project}/policy
+/v1/orgs/{org}/projects/{project}/quota
 /v1/orgs/{org}/projects/{project}/roleBindings
 /v1/orgs/{org}/projects/{project}/roleBindings/{binding}
 /v1/orgs/{org}/projects/{project}/volumes
@@ -3343,6 +3360,7 @@ mod tests {
 /v1/orgs/{org}/visits
 /v1/orgs/{org}/whoami
 /v1/orgs/{org}/policy
+/v1/orgs/{org}/quota
 /v1/orgs/{org}/roleBindings
 /v1/orgs/{org}/roleBindings/{binding}
 /v1/orgs/{org}/roles
@@ -4239,6 +4257,7 @@ POST /v1/platform/identityProviders/{provider}:disable platform.identityProvider
 POST /v1/platform/identityProviders/{provider}:enable platform.identityProviders.update
 DELETE /v1/platform/identityProviders/{provider} platform.identityProviders.delete
 GET /v1/orgs/{org} tenancy.organizations.get
+GET /v1/orgs/{org}/quota tenancy.organizationQuotas.get
 PATCH /v1/orgs/{org} tenancy.organizations.update
 GET /v1/platform/freezes platform.freezes.list
 POST /v1/platform/freezes platform.freezes.create
@@ -4345,6 +4364,7 @@ POST /v1/orgs/{org}/folders/{folder}:move tenancy.folders.move
 GET /v1/orgs/{org}/projects tenancy.projects.list
 POST /v1/orgs/{org}/projects tenancy.projects.create
 GET /v1/orgs/{org}/projects/{project} tenancy.projects.get
+GET /v1/orgs/{org}/projects/{project}/quota tenancy.projectQuotas.get
 PATCH /v1/orgs/{org}/projects/{project} tenancy.projects.update
 DELETE /v1/orgs/{org}/projects/{project} tenancy.projects.delete
 POST /v1/orgs/{org}/projects/{project} tenancy.projects.move
@@ -4613,6 +4633,7 @@ POST /v1/platform/identityProviders/{provider}:disable: platform.admin
 POST /v1/platform/identityProviders/{provider}:enable: platform.admin
 DELETE /v1/platform/identityProviders/{provider}: platform.admin
 GET /v1/orgs/{org}: viewer, editor, admin, auditor
+GET /v1/orgs/{org}/quota: viewer, editor, admin, auditor
 PATCH /v1/orgs/{org}: admin
 GET /v1/platform/freezes: platform.viewer, platform.admin
 POST /v1/platform/freezes: platform.admin
@@ -4721,6 +4742,7 @@ POST /v1/orgs/{org}/folders/{folder}:move: admin
 GET /v1/orgs/{org}/projects: viewer, editor, admin, auditor
 POST /v1/orgs/{org}/projects: editor, admin
 GET /v1/orgs/{org}/projects/{project}: viewer, editor, admin, auditor
+GET /v1/orgs/{org}/projects/{project}/quota: viewer, editor, admin, auditor
 PATCH /v1/orgs/{org}/projects/{project}: admin
 DELETE /v1/orgs/{org}/projects/{project}: admin
 POST /v1/orgs/{org}/projects/{project}: admin

@@ -187,6 +187,22 @@ pub(crate) enum ConstraintsCmd {
 }
 
 #[derive(Subcommand, Debug)]
+pub(crate) enum OrgQuotaCmd {
+    /// Show the limits, and what the organization holds
+    Get(NameArg),
+}
+
+#[derive(Subcommand, Debug)]
+pub(crate) enum ProjectQuotaCmd {
+    /// Show what the project holds, and the limits of its organization
+    Get {
+        /// ORG/PROJECT
+        #[arg(value_parser = parse_project)]
+        name: ProjectName,
+    },
+}
+
+#[derive(Subcommand, Debug)]
 pub(crate) enum OrgCmd {
     List,
     #[command(visible_alias = "show")]
@@ -224,6 +240,10 @@ pub(crate) enum OrgCmd {
         #[arg(value_parser = parse_name)]
         name: Name,
     },
+    /// The most that an organization may have, and what it holds, all its projects together: for its own
+    /// people. The platform's operators set the limits, with `torngat quota`
+    #[command(subcommand)]
+    Quota(OrgQuotaCmd),
     /// The emergency account of an organization, for its own administrators: whether it opens, its
     /// passkeys, and how often it was used
     Emergency {
@@ -301,6 +321,9 @@ pub(crate) enum ProjectCmd {
         #[arg(value_parser = parse_project)]
         name: ProjectName,
     },
+    /// What a project holds, and the limits of its organization, which all its projects share
+    #[command(subcommand)]
+    Quota(ProjectQuotaCmd),
     /// Create a project in an organization
     Create {
         /// ORG/PROJECT
@@ -467,6 +490,7 @@ pub(crate) async fn org(c: &Client, cli: &Cli, cmd: &OrgCmd) -> Result<(), Strin
             patch_spec(c, &path, spec).await.map(drop)
         }
         OrgCmd::EmergencyStatus { name } => show(c, &format!("{ORGS_PATH}/{name}/emergency")).await,
+        OrgCmd::Quota(OrgQuotaCmd::Get(a)) => show(c, &format!("/v1/orgs/{}/quota", a.name)).await,
         OrgCmd::Emergency { name } => show(c, &format!("/v1/orgs/{name}/emergency")).await,
         OrgCmd::RemoveEmergencyPasskey { name, passkey } => {
             let path = format!("/v1/orgs/{name}/emergency:removePasskey");
@@ -551,6 +575,9 @@ pub(crate) async fn project(c: &Client, cli: &Cli, cmd: &ProjectCmd) -> Result<(
             show_list(c, cli, &path, &output::ORG_PROJECTS).await
         }
         ProjectCmd::Get { name } => show(c, &path(name)).await,
+        ProjectCmd::Quota(ProjectQuotaCmd::Get { name }) => {
+            show(c, &format!("{}/quota", path(name))).await
+        }
         ProjectCmd::Create {
             name,
             parent,

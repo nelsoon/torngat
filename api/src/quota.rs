@@ -1,4 +1,6 @@
-//! How much an organization may have, and what it holds (`/v1/platform/quotas`, #145).
+//! How much an organization may have, and what it holds (#145): for the platform's operator
+//! (`/v1/platform/quotas`), and for the organization's own people (`/v1/orgs/{org}/quota`, and `/quota` of a
+//! project).
 
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
@@ -45,6 +47,58 @@ pub struct OrganizationQuota {
     /// Its own limits cannot be read: set them again, or delete them.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unreadable: bool,
+}
+
+/// What an organization's own people see of its quota.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct OrganizationQuotaView {
+    pub organization: Name,
+    /// The limits that were set for this organization alone. What is left out follows the platform's
+    /// defaults, or cannot be read, when `in_force` lacks it too.
+    pub limits: QuotaLimits,
+    /// The limit of each now, its own or the default. One that is left out cannot be read: nothing more of
+    /// it can be made until it is set again.
+    pub in_force: QuotaLimits,
+    /// Of all its projects together.
+    pub usage: QuotaUsage,
+    /// What it holds more of than it may, as after a limit was lowered. Nothing of it is deleted or
+    /// stopped, and nothing more of it can be made.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub over: Vec<QuotaName>,
+}
+
+/// What the people of a project see of the quota.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ProjectQuotaView {
+    pub organization: Name,
+    pub project: Name,
+    /// Of this project alone.
+    pub usage: ProjectQuotaUsage,
+    /// The limits of the whole organization, which all its projects share. This is not room that the
+    /// project has: the other projects may hold a part of it, which is not said here. One that is left out
+    /// cannot be read.
+    pub organization_limits: QuotaLimits,
+}
+
+/// What a project holds, by the names and the rules of [`QuotaUsage`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ProjectQuotaUsage {
+    pub instances: u64,
+    /// As `memory_mib`: not of a stopped instance that has given its memory back, unless its start is
+    /// asked.
+    pub vcpus: u64,
+    pub memory_mib: u64,
+    /// The volumes that a customer made, and the boot disks with `keep`.
+    pub volumes: u64,
+    /// Of every volume: boot disks and the volumes of images are in it.
+    pub storage_gib: u64,
+    pub images: u64,
+    pub networks: u64,
+    /// How many of all these the server cannot read. Each counts as one above, and its size is in no sum.
+    pub unreadable: u64,
 }
 
 /// The limits of an organization that has none of its own (`/v1/platform/settings/quotas`).
@@ -208,8 +262,8 @@ impl QuotaLimits {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct QuotaUsage {
     pub instances: u64,
-    /// As `memory_mib`: not of a stopped instance that has given its node's memory back or is on no node,
-    /// unless its start is asked.
+    /// As `memory_mib`: not of a stopped instance that has given its memory back, unless its start is
+    /// asked.
     pub vcpus: u64,
     pub memory_mib: u64,
     /// The volumes that a customer made, and the boot disks with `keep`, from the moment that the instance
@@ -227,6 +281,15 @@ pub struct QuotaUsage {
 }
 
 impl QuotaUsage {
+    /// What there is more of than `limits` allow.
+    pub fn over(&self, limits: &QuotaLimits) -> Vec<QuotaName> {
+        let is_over = |name: &QuotaName| {
+            let limit = limits.get(*name);
+            limit.is_some_and(|limit| !limit.holds(self.get(*name)))
+        };
+        QuotaName::ALL.into_iter().filter(is_over).collect()
+    }
+
     pub fn get(&self, name: QuotaName) -> u64 {
         match name {
             QuotaName::Instances => self.instances,

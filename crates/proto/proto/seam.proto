@@ -245,7 +245,9 @@ service Operations {
   // summed in the controller program's memory from the stored records, as of a confirmation of the
   // lead made for the call. `failed { not_leader }` on a replica that does not lead;
   // `failed { unavailable }` when the records take longer to read than the call waits, by its `ask`:
-  // that goes on for the next call. Reads only, and writes no record.
+  // that goes on for the next call. Reads only, and writes no record. Since protocol 22 the answer has
+  // the limits too, and the customers' API may ask, by `QUOTA_ASK_AT_ONCE` alone and few at a time: one
+  // more is `failed { unavailable }`.
   rpc QuotaUse(QuotaUseRequest) returns (QuotaUseAnswer);
 }
 
@@ -1317,6 +1319,19 @@ message QuotaUse {
   uint64 projects = 8;
   // Among all these, the records that cannot be read: one each, their sizes in no sum.
   uint64 unreadable = 9;
+  // Protocol 22: the limits of the organization, also when a project is asked. Those of its own, and what
+  // is in force for each name; a name not in `in_force` has a limit that cannot be read.
+  repeated QuotaLimit limits = 10;
+  repeated QuotaLimit in_force = 11;
+}
+
+message QuotaLimit {
+  // As in `QuotaOver`.
+  string name = 1;
+  oneof limit {
+    uint64 at = 2;
+    Unit unlimited = 3;
+  }
 }
 
 message QuotaUseAnswer {
