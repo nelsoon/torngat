@@ -952,7 +952,7 @@ pub fn lifting_line(v: &Value, id: &str) -> String {
 
 /// What is still suspended where the suspension `resumed` was, by the suspensions `left` on its organization and
 /// projects (`None`: not known). Cleaned for the terminal.
-pub fn lifted_line(lifted: &Value, left: Option<&[Value]>) -> String {
+pub fn lifted_line(resumed: &Value, left: Option<&[Value]>) -> String {
     let (on, org) = (suspended(resumed), field(resumed, "/organization"));
     let list = format!("torngat suspension list --org {org}");
     let project = resumed["project"].as_str();

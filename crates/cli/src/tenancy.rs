@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 use torngat_api::Name;
 use torngat_api::iam::Node;
 
+use crate::suspension::{self, Target, Why};
 use crate::Cli;
 use crate::common::{
     NameArg, answer, org_and_project, parse, parse_name, patch_spec, print_json, show_list,
@@ -223,6 +224,27 @@ pub(crate) enum ProjectQuotaCmd {
 #[derive(Subcommand, Debug)]
 pub(crate) enum OrgCmd {
     List,
+    /// Suspend an organization: its changes are refused, and the instances of all its projects are stopped and none starts,
+    /// until the suspension ends. With `--level changes` they run on. Nothing is deleted. Asks you
+    /// to type the organization's name. For the operator
+    Suspend {
+        #[arg(value_parser = parse_name)]
+        name: Name,
+        #[command(flatten)]
+        why: Why,
+        /// Confirm without a terminal: the organization's name again
+        #[arg(long, value_parser = parse_name)]
+        confirm: Option<Name>,
+    },
+    /// End the suspension of an organization: the instances that should run start again, unless another
+    /// suspension is on them. For the operator
+    Resume {
+        #[arg(value_parser = parse_name)]
+        name: Name,
+        /// Why, at most 500 bytes. Kept with the suspension, for the operator
+        #[arg(long)]
+        reason: String,
+    },
     #[command(visible_alias = "show")]
     Get(NameArg),
     /// Create an organization. Its name never changes and is never given to another one
@@ -325,6 +347,29 @@ pub(crate) fn parse_project(s: &str) -> Result<ProjectName, &'static str> {
 
 #[derive(Subcommand, Debug)]
 pub(crate) enum ProjectCmd {
+    /// Suspend a project: its changes are refused, and its instances are stopped and none starts,
+    /// until the suspension ends. With `--level changes` they run on. Nothing is deleted. Asks you
+    /// to type the project's name. For the operator
+    Suspend {
+        /// ORG/PROJECT
+        #[arg(value_parser = parse_project)]
+        name: ProjectName,
+        #[command(flatten)]
+        why: Why,
+        /// Confirm without a terminal: the project's name again, without its organization
+        #[arg(long, value_parser = parse_name)]
+        confirm: Option<Name>,
+    },
+    /// End the suspension of a project: the instances that should run start again, unless another
+    /// suspension is on them. For the operator
+    Resume {
+        /// ORG/PROJECT
+        #[arg(value_parser = parse_project)]
+        name: ProjectName,
+        /// Why, at most 500 bytes. Kept with the suspension, for the operator
+        #[arg(long)]
+        reason: String,
+    },
     /// The projects of an organization, each with the folder that it is in
     List {
         #[arg(long, value_parser = parse_name)]
@@ -479,6 +524,12 @@ async fn delete(c: &Client, path: &str) -> Result<(), String> {
 pub(crate) async fn org(c: &Client, cli: &Cli, cmd: &OrgCmd) -> Result<(), String> {
     match cmd {
         OrgCmd::List => show_list(c, cli, ORGS_PATH, &output::ORGS).await,
+        OrgCmd::Suspend { name, why, confirm } => {
+            suspension::make(c, name, None, why, confirm.as_ref()).await
+        }
+        OrgCmd::Resume { name, reason } => {
+            suspension::resume(c, &Target::Of(name.clone(), None), reason).await
+        }
         OrgCmd::Get(a) => show(c, &format!("{ORGS_PATH}/{}", a.name)).await,
         OrgCmd::Create {
             name,
@@ -593,6 +644,14 @@ fn in_parent(mut path: String, sep: char, parent: &Option<Name>) -> String {
 pub(crate) async fn project(c: &Client, cli: &Cli, cmd: &ProjectCmd) -> Result<(), String> {
     let path = |n: &ProjectName| format!("/v1/orgs/{}/projects/{}", n.org, n.project);
     match cmd {
+        ProjectCmd::Suspend { name, why, confirm } => {
+            let ProjectName { org, project } = name;
+            suspension::make(c, org, Some(project), why, confirm.as_ref()).await
+        }
+        ProjectCmd::Resume { name, reason } => {
+            let ProjectName { org, project } = name;
+            suspension::resume(c, &Target::Of(org.clone(), Some(project.clone())), reason).await
+        }
         ProjectCmd::List { org, parent } => {
             let path = in_parent(format!("/v1/orgs/{org}/projects"), '?', parent);
             show_list(c, cli, &path, &output::ORG_PROJECTS).await

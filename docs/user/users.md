@@ -85,7 +85,7 @@ sessions end. The passkey that she makes with it replaces them all. For yourself
   afterwards only the `create_time` of her passkey says that it is new. She finds that her own passkey no longer works.
 - **Another `admin` is reset by the [super admin](access.md#the-super-admin) alone.** If Marie has the role `admin` on the
   organization, herself or by a [group](#groups), under a condition too, everybody else is refused with the reason `SUPER_ADMIN_ONLY`: sign in with the super admin and
-  run the same command with `--session acme-emergency`. The same holds when an [eligibility](access.md#say-who-may-get-a-role-for-a-time) on the
+  run the same command with `--session acme-super-admin`. The same holds when an [eligibility](access.md#say-who-may-get-a-role-for-a-time) on the
   organization lets her ask for `admin` or approve it, herself or by a group: whoever were her could become an `admin`, or make one. She can reset herself. The same refusal
   for any other user means that a role binding on the organization, or an eligibility, cannot be read: remove that one, or use the super
   admin. A role of your own does not count, whatever it allows, nor does `admin` on a folder or a project.

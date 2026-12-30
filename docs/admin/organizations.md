@@ -143,15 +143,15 @@ somebody in.**
    torngat login --super-admin --organization acme --sign-in https://signin.example.com
    ```
 
-3. With that session, which is named `acme-emergency`, they disable what they do not trust, and give one of their people `admin`. **Every
-   command of the account has `--session acme-emergency`**: without it `torngat` takes a key file or another session that is on that
+3. With that session, which is named `acme-super-admin`, they disable what they do not trust, and give one of their people `admin`. **Every
+   command of the account has `--session acme-super-admin`**: without it `torngat` takes a key file or another session that is on that
    machine, and `logout` ends that one:
 
    ```sh
-   torngat --session acme-emergency provider disable acme/old
-   torngat --session acme-emergency service-account disable acme/deploy
-   torngat --session acme-emergency access grant admin user:corp/00u9xy8zw --org acme
-   torngat --session acme-emergency logout
+   torngat --session acme-super-admin provider disable acme/old
+   torngat --session acme-super-admin service-account disable acme/deploy
+   torngat --session acme-super-admin access grant admin user:corp/00u9xy8zw --org acme
+   torngat --session acme-super-admin logout
    ```
 
    If no provider is left that works, they [record one](identity-providers.md#record-it) before that. Or they make a
@@ -174,14 +174,14 @@ If somebody hostile is in the organization, keep them out before you let anybody
    organizations can be `admin` here too, so they look at the agreements as well:
 
    ```sh
-   torngat --session acme-emergency provider list --org acme
-   torngat --session acme-emergency provider disable acme/corp
-   torngat --session acme-emergency user list --org acme
-   torngat --session acme-emergency user disable acme/marie
-   torngat --session acme-emergency service-account list --org acme
-   torngat --session acme-emergency service-account disable acme/deploy
-   torngat --session acme-emergency outside list --org acme
-   torngat --session acme-emergency outside delete acme/partner
+   torngat --session acme-super-admin provider list --org acme
+   torngat --session acme-super-admin provider disable acme/corp
+   torngat --session acme-super-admin user list --org acme
+   torngat --session acme-super-admin user disable acme/marie
+   torngat --session acme-super-admin service-account list --org acme
+   torngat --session acme-super-admin service-account disable acme/deploy
+   torngat --session acme-super-admin outside list --org acme
+   torngat --session acme-super-admin outside delete acme/partner
    ```
 
    A suspension lets everybody disable, and delete keys and agreements, whoever is hostile too. Each of these can refuse the command of step 2
@@ -190,7 +190,7 @@ If somebody hostile is in the organization, keep them out before you let anybody
    stops at once when the account disables the provider or the service account that they sign in with, or deletes the agreement that
    lets them in. A `503` can also mean that the pages serve as many requests as they can at the moment: try again a little later.
    If it cannot wait for the customer, use the code yourself, and recover once more for the customer afterwards.
-4. End the suspension. Then the account removes the rest: the roles that they do not know (`torngat --session acme-emergency access list --org acme`), those on
+4. End the suspension. Then the account removes the rest: the roles that they do not know (`torngat --session acme-super-admin access list --org acme`), those on
    projects too, the service accounts and the providers; and it gives `admin` to who shall have it.
 
 | The account is told | It does |
@@ -272,9 +272,9 @@ They do the rest without you, from the code to the first `admin`:
    session of the account:
 
    ```sh
-   torngat --session acme-emergency provider create acme/corp --issuer https://login.example.com/realms/acme --client-id torngat-acme
-   torngat --session acme-emergency access grant admin user:corp/00u1ab2cd --org acme
-   torngat --session acme-emergency logout
+   torngat --session acme-super-admin provider create acme/corp --issuer https://login.example.com/realms/acme --client-id torngat-acme
+   torngat --session acme-super-admin access grant admin user:corp/00u1ab2cd --org acme
+   torngat --session acme-super-admin logout
    ```
 
    `00u1ab2cd` stands for the person's id at the provider ([where it is](../user/access.md#give-list-and-take-back-a-role)).
@@ -290,10 +290,10 @@ They do the rest without you, from the code to the first `admin`:
    made on their own machine:
 
    ```sh
-   torngat --session acme-emergency project create acme/web
-   torngat --session acme-emergency service-account create acme/first
-   torngat --session acme-emergency service-account key create acme/first laptop --fingerprint torngatk1-sha256:...
-   torngat --session acme-emergency access grant editor orgs/acme/serviceAccounts/first --project acme/web
+   torngat --session acme-super-admin project create acme/web
+   torngat --session acme-super-admin service-account create acme/first
+   torngat --session acme-super-admin service-account key create acme/first laptop --fingerprint torngatk1-sha256:...
+   torngat --session acme-super-admin access grant editor orgs/acme/serviceAccounts/first --project acme/web
    ```
 
    Advise them not to give it `admin` on the organization: whoever gets the key would then have everything.
@@ -541,24 +541,24 @@ super admin**, and only with the right to it: read the contract first, since wha
 
 2. Use the code yourself, on the page in [`SIGN_IN`](install.md#browsers) (`https://signin.example.com/#acme`), with a passkey of
    your own, and sign in: `torngat login --super-admin --organization acme --sign-in https://signin.example.com`.
-3. With that session, which is named `acme-emergency`, delete from the inside out. It lasts an hour: sign in again to go on.
+3. With that session, which is named `acme-super-admin`, delete from the inside out. It lasts an hour: sign in again to go on.
 
    ```sh
-   torngat --session acme-emergency project list --org acme
+   torngat --session acme-super-admin project list --org acme
    # in each project, for each of its instances, volumes, images and networks:
-   torngat --session acme-emergency --project acme/web instance list
-   torngat --session acme-emergency --project acme/web instance delete vm1
+   torngat --session acme-super-admin --project acme/web instance list
+   torngat --session acme-super-admin --project acme/web instance delete vm1
    # a volume with delete_protection, before its delete:
-   echo '{"spec": {"delete_protection": false}}' | torngat --session acme-emergency \
+   echo '{"spec": {"delete_protection": false}}' | torngat --session acme-super-admin \
      api PATCH /v1/orgs/acme/projects/web/volumes/data --data -
-   torngat --session acme-emergency --project acme/web volume delete data
-   torngat --session acme-emergency project delete acme/web
+   torngat --session acme-super-admin --project acme/web volume delete data
+   torngat --session acme-super-admin project delete acme/web
    ```
 
 4. End that session, then delete the organization with your administrator's key:
 
    ```sh
-   torngat --session acme-emergency logout
+   torngat --session acme-super-admin logout
    torngat --key-file ~/.config/torngat/admin.pem org delete acme
    ```
 
@@ -566,7 +566,7 @@ super admin**, and only with the right to it: read the contract first, since wha
 
 **If the organization is suspended**, steps 1 and 2 work as they are. For step 3, allow deletes and leave the suspension:
 `torngat suspension change acme --deletes allowed --reason "the customer left"`. Projects with a suspension of their own need the same. A
-volume with `delete_protection` waits for the resume: nothing is changed under a suspension. Before step 4, End the suspension (`torngat suspension resume acme --reason "the customer left"`): a suspended organization is not deleted. With no
+volume with `delete_protection` waits for the resume: nothing is changed under a suspension. Before step 4, end the suspension (`torngat suspension resume acme --reason "the customer left"`): a suspended organization is not deleted. With no
 project left, the resume starts nothing.
 
 What stays in the logs of the controllers: a warning with `event=operator_recovery` for step 1, the use of the code and each sign-in
@@ -589,9 +589,9 @@ You can let the customer delete under a suspension.
 can change or erase what is on their disks. If something must stay as it is, use `stopped`.
 
 ```sh
-torngat suspension project acme/web --reason "unpaid since May" --note "ticket 4711"
-torngat suspension org acme --reason "unpaid since May"
-torngat suspension project acme/web --level changes --reason "payment is late"
+torngat project suspend acme/web --reason "unpaid since May" --note "ticket 4711"
+torngat org suspend acme --reason "unpaid since May"
+torngat project suspend acme/web --level changes --reason "payment is late"
 
 torngat suspension list [--org acme] [--resumed]
 torngat suspension show acme/web

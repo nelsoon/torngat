@@ -235,9 +235,9 @@ torngat login --super-admin --organization acme --sign-in https://signin.example
    command yourself, close the page**: whoever sent you there would get full control of your organization.
 3. Show the passkey. Go back to the terminal: it says until when you are signed in, an hour. Nothing makes it longer: sign in again.
 
-- The session is named `acme-emergency`, or as `--session NAME` says, and your own session stays as it is. While you have
-  another one, commands use that: give `--session acme-emergency` for this one. Each command that uses it says "as the super admin of acme".
-- It is administrator of the organization. Do what is needed and no more, then `torngat --session acme-emergency logout`.
+- The session is named `acme-super-admin`, or as `--session NAME` says, and your own session stays as it is. While you have
+  another one, commands use that: give `--session acme-super-admin` for this one. Each command that uses it says "as the super admin of acme".
+- It is administrator of the organization. Do what is needed and no more, then `torngat --session acme-super-admin logout`.
 - The account has one session: signing in here ends the one in a browser, and the other way round.
 - `--no-browser` and `--redirect-port PORT` are as [above](#sign-in), also for a machine that you reach over SSH.
 - Do it on a machine that nobody else uses: another user of it could have you open such a page for a command of theirs.

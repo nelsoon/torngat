@@ -575,8 +575,8 @@ See [organizations and projects](organizations.md).
 ## Suspensions
 
 ```sh
-torngat suspension org acme --reason TEXT [--note TEXT] [--level changes] [--deletes allowed] [--confirm acme]
-torngat suspension project acme/web --reason TEXT [--note TEXT] [--level changes] [--deletes allowed] [--confirm web]
+torngat org suspend acme --reason TEXT [--note TEXT] [--level changes] [--deletes allowed] [--confirm acme]
+torngat project suspend acme/web --reason TEXT [--note TEXT] [--level changes] [--deletes allowed] [--confirm web]
 torngat suspension list [--org acme] [--resumed]
 torngat suspension show ID|ORG|ORG/PROJECT
 torngat suspension change ID|ORG|ORG/PROJECT [--level stopped|changes] [--deletes allowed|refused] --reason TEXT [--confirm NAME]
@@ -592,7 +592,7 @@ torngat suspension resume ID|ORG|ORG/PROJECT --reason TEXT
 - With `--deletes allowed`, what is in the organization or project can be deleted while it is suspended, by its people too,
   unless another suspension on it refuses. A deleted disk is erased for good, with any evidence on it.
 - The customer reads the `--reason` of a suspension. It never reads the `--note`, nor the reason of a change or a resume.
-- `suspension org` and `suspension project` ask you to type the name again before they send anything; `--confirm` gives it, and
+- `org suspend` and `project suspend` ask you to type the name again before they send anything; `--confirm` gives it, and
   is needed without a terminal.
 - After a suspension, and with `show`, the last line counts the instances that their nodes have not reported stopped, and
   names the nodes. Those may still run.

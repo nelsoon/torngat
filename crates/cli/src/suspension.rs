@@ -71,31 +71,6 @@ pub(crate) struct Why {
 
 #[derive(Subcommand, Debug)]
 pub(crate) enum SuspensionCmd {
-    /// Suspend an organization: its changes are refused, and the instances of all its projects are
-    /// stopped and none starts, until the suspension ends. With `--level changes` they run on.
-    /// Nothing is deleted. Asks you to type the organization's name
-    Org {
-        #[arg(value_parser = parse_name)]
-        name: Name,
-        #[command(flatten)]
-        why: Why,
-        /// Confirm without a terminal: the organization's name again
-        #[arg(long, value_parser = parse_name)]
-        confirm: Option<Name>,
-    },
-    /// Suspend a project: its changes are refused, and its instances are stopped and none starts,
-    /// until the suspension ends. With `--level changes` they run on. Nothing is deleted. Asks you
-    /// to type the project's name
-    Project {
-        /// ORG/PROJECT
-        #[arg(value_parser = parse_project)]
-        name: ProjectName,
-        #[command(flatten)]
-        why: Why,
-        /// Confirm without a terminal: the project's name again, without its organization
-        #[arg(long, value_parser = parse_name)]
-        confirm: Option<Name>,
-    },
     /// Change how far a suspension goes, whether it allows deletes, or both. `--level stopped` asks you to
     /// type the name of what is suspended
     Change {
@@ -133,7 +108,7 @@ pub(crate) enum SuspensionCmd {
         org: Option<Name>,
         /// Those that were resumed
         #[arg(long)]
-        lifted: bool,
+        resumed: bool,
     },
     /// A suspension in force, and which of its instances their nodes have not reported stopped
     Show {
@@ -193,7 +168,7 @@ fn does<'a>(
 }
 
 /// Suspends `org`, or its project `project`, once its name is confirmed.
-async fn make(
+pub(crate) async fn make(
     c: &Client,
     org: &Name,
     project: Option<&Name>,
@@ -299,10 +274,10 @@ fn suspended_by(suspension: &Value) -> Result<(Name, Option<Name>), String> {
     Ok((org, name("project")?))
 }
 
-/// Lifts the suspension that `target` names, by its id, which it prints first: sent again by the names
+/// Ends the suspension that `target` names, by its id, which it prints first: sent again by the names
 /// after a lost answer, the command would find a later suspension. By the names only one whose record
 /// cannot be read, which has no id.
-async fn resume(c: &Client, target: &Target, reason: &str) -> Result<(), String> {
+pub(crate) async fn resume(c: &Client, target: &Target, reason: &str) -> Result<(), String> {
     let mut body = json!({"reason": reason});
     let by_id = |id: &str| format!("{SUSPENSIONS}/{id}:resume");
     let path = match target {
@@ -335,11 +310,6 @@ async fn resume(c: &Client, target: &Target, reason: &str) -> Result<(), String>
 
 pub(crate) async fn suspension(c: &Client, cli: &Cli, cmd: &SuspensionCmd) -> Result<(), String> {
     match cmd {
-        SuspensionCmd::Org { name, why, confirm } => make(c, name, None, why, confirm.as_ref()).await,
-        SuspensionCmd::Project { name, why, confirm } => {
-            let ProjectName { org, project } = name;
-            make(c, org, Some(project), why, confirm.as_ref()).await
-        }
         SuspensionCmd::Change {
             suspension,
             level,
