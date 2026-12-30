@@ -75,7 +75,7 @@ torngat access revoke 0f8c2f0e-6c1d-4a55-8a53-0d8f0c7f9b11 --project acme/web
   above, if you may list them there; if not, it says that they are not shown.
 - **COUNTS** is `no` with a reason when a grant gives nothing: `provider_disabled` or `provider_gone` for its identity
   provider, `account_gone` for a service account that was deleted, `user_gone` or `user_disabled` for a local user of your
-  organization, `unreadable` when what is stored is
+  organization, `group_gone` for a group of them, `unreadable` when what is stored is
   damaged. Revoke a damaged one, and give the role again. `unknown` means that it cannot be told now, and `conditional`
   that it has a [condition](#conditions-when-a-role-or-a-deny-rule-counts): it gives its role at most while that is true.
 - What you take back is gone from the next request on.
@@ -406,7 +406,8 @@ torngat access eligible remove 0f8c2f0e-6c1d-4a55-8a53-0d8f0c7f9b11 --org acme
   folder and project in it. Only an `admin` of the organization can make one there too: the `admin` of the folder alone cannot. With `--group` in place of `--user`, each person of the group may ask, for
   themselves alone. All of them are people of your own organization: no service account, and nobody of another organization.
 - A [local user](#local-users) of your organization is named by `local` and their name, `--user local/marie` or
-  `--approver user:local/marie`, or by their `uid` in its place ([how](users.md#name-a-user)).
+  `--approver user:local/marie`, or by their `uid` in its place ([how](users.md#name-a-user)). A [group](users.md#groups) of them is
+  named by `local` and its `uid` alone: `--group local/0f8c2f0e-6c1d-4a55-8a53-0d8f0c7f9b11`.
 - The time is 5 minutes (`5m`) to 24 hours (`24h`) at most.
 - An `admin` and an `auditor` see all of them, also one from another organization to whom you gave that role. Everybody else in your
   organization sees those that name them, as who may ask or as an approver, with the others whom they name.
@@ -483,6 +484,8 @@ torngat access request revoke 0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b --org acme
   - a **tag** that they change, so that a condition on a role of theirs becomes true;
   - an agreement with **another organization**: a new one with an organization of theirs, and a role for their account there; or one that they
     make again, so that the roles that its people had come back;
+  - a **[group of local users](users.md#groups)** to which they add a local user: that user has what the group has. Themself they cannot
+    add;
   - a **group** that they join later, or had joined after they signed in, when they gave it a role or named it in an eligibility as who may ask
     or who approves;
   - a **project** or a **folder** that they create in a folder where they have a role that does not end: they have that role in it too;
@@ -513,6 +516,8 @@ torngat access request revoke 0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b --org acme
 - When a request that was approved cannot be read any more, `cancel` by an `admin` removes it and ends the role that it gave.
 - A request of a local user who was disabled since cannot be approved, unless they are enabled again. A role that was approved for them gives
   nothing from the moment they are disabled, and works again if they are enabled before its end: `revoke` it too. A reset does not end it.
+- A request of a local user who was taken out of the [group](users.md#groups) that may ask cannot be approved: deny it. A role that was
+  approved before is theirs until its time: `revoke` it.
 - A request for a folder or a project that was deleted, or made again, cannot be approved: deny it. Nor can one for what was
   [moved](folders.md#move-a-folder-or-a-project) out of the eligibility's folder since. When a folder or a project is deleted while a role
   on it runs, the role gives nothing, and its request is shown as `active` until its time is over.

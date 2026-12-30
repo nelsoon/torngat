@@ -84,9 +84,9 @@ sessions end. The passkey that she makes with it replaces them all. For yourself
   who is no `admin` and cannot become or approve one. Nobody in your organization is told: until the code is used she shows as `reset`, and
   afterwards only the `create_time` of her passkey says that it is new. She finds that her own passkey no longer works.
 - **Another `admin` is reset by the [emergency account](access.md#the-emergency-account) alone.** If Marie has the role `admin` on the
-  organization, under a condition too, everybody else is refused with the reason `EMERGENCY_ACCOUNT_ONLY`: sign in with the emergency account and
+  organization, herself or by a [group](#groups), under a condition too, everybody else is refused with the reason `EMERGENCY_ACCOUNT_ONLY`: sign in with the emergency account and
   run the same command with `--session acme-emergency`. The same holds when an [eligibility](access.md#say-who-may-get-a-role-for-a-time) on the
-  organization lets her ask for `admin` or approve it: whoever were her could become an `admin`, or make one. She can reset herself. The same refusal
+  organization lets her ask for `admin` or approve it, herself or by a group: whoever were her could become an `admin`, or make one. She can reset herself. The same refusal
   for any other user means that a role binding on the organization, or an eligibility, cannot be read: remove that one, or use the emergency
   account. A role of your own does not count, whatever it allows, nor does `admin` on a folder or a project.
 - **This can be got around**: another `admin` takes the role or the eligibility away, resets her, and gives it back. And whoever left the
@@ -106,7 +106,7 @@ sessions end. The passkey that she makes with it replaces them all. For yourself
 ## Groups
 
 Local users can be in **groups**, which an `admin` makes in the API. A group of your identity provider is another thing: that one is
-managed there. No role, deny rule or eligibility can name a group of local users yet.
+managed there.
 
 ```
 POST /v1/orgs/acme/groups?group_id=network-team
@@ -121,7 +121,22 @@ POST /v1/orgs/acme/groups/network-team:addMember
 - `:removeMember`, with the same body, takes somebody out. `GET .../groups/network-team/members` says who is in it, and
   `status.groups` of a user which groups they are in, by the groups' `uid`.
 - `PATCH` changes the display name, and `:rename` with `{"name": "net"}` the name. It is the same group, with the same members.
-- `DELETE` deletes a group that has no members: remove them first. A group that is made later under the name is another.
+- **A role, a deny rule or an eligibility names a group by `local` and its `uid`**, never by its name:
+  `torngat access grant viewer group:local/0f8c2f0e-6c1d-4a55-8a53-0d8f0c7f9b11 --project acme/web`. In the API it is a `principal` of the kind
+  `group`, with `"provider": "local"`.
+- **To add somebody to a group gives them all that the group has**, also what [another organization](other-organizations.md) gave it. You do
+  not see that here: ask them. A deny rule that keeps somebody from giving roles
+  (`iam.roleBindings.create`) does not keep them from this: name `iam.groups.addMember` in it too. A group with the role `admin` makes
+  everybody in it an administrator: then only the emergency account [makes a new code](#a-passkey-is-lost-or-stolen) for them.
+  So add Marie to such a group once she has made her passkey, as with the role itself. When you give a group the role `admin`, or an eligibility
+  for it, the client [warns you](#add-a-user) of each member whose code can still be used. It does not when you add somebody later.
+- **A deny rule on a group holds who is in it.** It does not hold an `admin` of the organization: they can take themself
+  out, or delete the rule, which no rule can keep them from.
+- The last one who administers your organization by a group is taken out of it only when the request says `"acknowledge_lock_out": true`.
+- `DELETE` deletes a group that has no members and that nothing in your organization names. The refusal says how many members are to be removed, and which role
+  bindings, deny rules and eligibilities. An exception of a deny rule does not count: it then lets nobody through. A group that is made
+  later under the name is another. A role that another organization gave the group does not hold back the delete. It stays there, for nobody,
+  until they remove it.
 - An organization can have 64 groups, and a user can be in 32. An `admin` and an `auditor` see them all.
 - An `admin` whose role ends (it was [asked for](access.md#say-who-may-get-a-role-for-a-time)) adds others and not themself. One whose role has a
   condition adds nobody.

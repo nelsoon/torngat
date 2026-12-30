@@ -104,8 +104,8 @@ pub(crate) enum DenyRuleCmd {
         whole_org: bool,
         /// Who it is about: all, users, service_accounts, user:PROVIDER/ID, group:PROVIDER/ID or
         /// orgs/ORG/serviceAccounts/ACCOUNT, and user:local/NAME for a local user, or their uid in the
-        /// name's place. Of another organization, once both agreed that its people
-        /// may come: outside:ORG for everybody who comes from it, user:ORG:PROVIDER/ID or
+        /// name's place, and group:local/UID for a group of them. Of another organization, once both agreed
+        /// that its people may come: outside:ORG for everybody who comes from it, user:ORG:PROVIDER/ID or
         /// group:ORG:PROVIDER/ID. Several (at most 4): the option again
         #[arg(long = "for", value_name = "WHO", value_parser = parse_who, required = true)]
         principals: Vec<DenyPrincipal>,

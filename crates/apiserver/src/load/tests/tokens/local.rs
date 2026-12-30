@@ -4,6 +4,7 @@
 
 use torngat_accounts::User as LocalUser;
 use torngat_api::iam::MAX_ROLE_BINDINGS_PER_NODE;
+use torngat_api::identity::Groups;
 use torngat_api::session::SESSION_ENDED;
 use torngat_iam::{LOCAL_PROVIDER, Person, PersonOwner, StoredSession, Subject};
 use torngat_store::Prefix;
@@ -33,7 +34,8 @@ pub(super) fn local(of: Option<&str>, id: impl std::fmt::Display) -> Value {
     who
 }
 
-fn group(of: Option<&str>, id: Uuid) -> Value {
+/// The same, a group of them.
+pub(super) fn group(of: Option<&str>, id: impl std::fmt::Display) -> Value {
     let mut group = local(of, id);
     group["kind"] = json!("group");
     group
@@ -111,7 +113,7 @@ impl SignedIn {
             provider: Name::new(LOCAL_PROVIDER).unwrap(),
             provider_uid: self.e.acme,
             subject: Subject::new(&user.uid().to_string()).unwrap(),
-            groups: torngat_api::identity::Groups::Stated(Vec::new()),
+            groups: Groups::Stated(user.groups().iter().map(Uuid::to_string).collect()),
             groups_are_names: false,
             until: now() + Duration::from_secs(3600),
             emergency: false,
@@ -263,7 +265,7 @@ async fn a_visit_of_a_local_user_ends_with_their_sessions() {
 
 /// A role binding, a deny rule and an eligibility name a local user who is there, by their uid, disabled or not:
 /// with the organization's own uid in the provider's place, whatever provider is stored as `local`. They name
-/// nobody who is not there, and no group. What is said of a role binding and of an eligibility, of who may ask
+/// nobody who is not there, and no user as a group. What is said of a role binding and of an eligibility, of who may ask
 /// and of who approves, follows its user.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_role_names_only_a_user_who_is_there() {
@@ -285,7 +287,12 @@ async fn a_role_names_only_a_user_who_is_there() {
         (local(None, damaged), "cannot be read".into()),
         (local(None, "ann"), "named by their uid".into()),
         (local(None, &upper), "named by their uid".into()),
-        (group(None, ann.uid()), "cannot be named yet".into()),
+        // A user is no group.
+        (
+            group(None, ann.uid()),
+            format!("there is no group of local users {}", ann.uid()),
+        ),
+        (group(None, "ops"), "named by its uid".into()),
     ];
     let rules = |id: &str| format!("{RULES}?deny_rule_id={id}");
     let count = async || {
@@ -521,16 +528,22 @@ async fn a_delete_and_a_naming_do_not_both_pass() {
     s.end().await;
 }
 
-/// Who names a local user of another organization is not told whether they are there: one who is, one who is
-/// disabled and one who never was are named alike, and the same is said of their role.
+/// Who names a local user of another organization, or a group of them, is not told whether they are there: one who
+/// is, one who is disabled and one who never was are named alike, and the same is said of their role.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_guest_s_name_is_not_checked() {
     let s = SignedIn::agreed().await;
     let (ann, off) = (s.local_user("ann").await, s.local_user("bob").await);
     s.stores(&off.disabled().unwrap()).await;
-    let these = [ann.uid(), off.uid(), Uuid::now_v7()];
-    for (n, id) in these.into_iter().enumerate() {
-        let made = s.gives(PARTNERS, "viewer", local(Some("acme"), id)).await;
+    let these = [
+        local(Some("acme"), ann.uid()),
+        local(Some("acme"), off.uid()),
+        local(Some("acme"), Uuid::now_v7()),
+        group(Some("acme"), ann.uid()),
+        group(Some("acme"), Uuid::now_v7()),
+    ];
+    for (n, who) in these.into_iter().enumerate() {
+        let made = s.gives(PARTNERS, "viewer", who.clone()).await;
         assert_eq!(made["spec"]["principal"]["provider_uid"], json!(s.e.acme));
         let uid = made["metadata"]["uid"].as_str().unwrap();
         let one = format!("{PARTNERS}/{uid}");
@@ -539,10 +552,10 @@ async fn a_guest_s_name_is_not_checked() {
             assert_eq!(told["status"], json!({"applies": true}), "{told}");
         }
         let rules = format!("/v1/orgs/partner/denyRules?deny_rule_id=r{n}");
-        let about = rule("partner", &[local(Some("acme"), id)], &[]);
+        let about = rule("partner", &[who], &[]);
         s.e.done("POST", &rules, about).await;
     }
-    for who in [group(Some("acme"), ann.uid()), local(Some("acme"), "ann")] {
+    for who in [group(Some("acme"), "ops"), local(Some("acme"), "ann")] {
         s.refuses(PARTNERS, gives("viewer", who)).await;
     }
     s.end().await;

@@ -41,14 +41,14 @@ use crate::handlers::{
     DeleteQuery, ListQuery, OrEmpty, body, in_own_task, last_segment, name, now, page, query,
     store_key,
 };
-use crate::local_users::{refuse_without, user_key};
+use crate::local_users::{These, named_by, refuse_without, user_key};
 use crate::merge::{Only, Update};
 use crate::revision::{check_etag, etag};
 use crate::role_bindings::{is_only_administrator, may_make_admin, shown_author, still_there};
 use crate::routes::Target;
 use crate::tenancy::delete::state_as;
 use crate::tenancy::{Body, changed, log_change, path, resolved, unreadable, write_at};
-use crate::{ApiError, AppState, deny_rules, eligibilities, pages, role_bindings};
+use crate::{ApiError, AppState, eligibilities, pages};
 
 /// The custom method that keeps a user out: `{user}:disable`.
 pub(crate) const DISABLE: &str = ":disable";
@@ -635,7 +635,7 @@ async fn act_in(
             sent.compare(&read.shown(st, a.name.clone()))?;
         }
         if matches!(act, Act::ResetPasskeys(_)) {
-            may_reset(st, by, &a, (organization, uid)).await?;
+            may_reset(st, by, &a, organization, &user).await?;
         }
         let Some(decided) = decide(st, &a, organization, &user, &mut read, act)? else {
             return Ok((read.shown(st, a.name), None));
@@ -826,10 +826,11 @@ async fn delete_in(
             }
             None => unreadable_at(st, &a, organization, read.uid).await?,
         };
-        let (what, home) = (a.path(), (&a.org, organization));
-        role_bindings::none_names_user(st, by, home, &gone, &what).await?;
-        deny_rules::none_names_user(st, by, home, &gone, &what).await?;
-        eligibilities::none_names_user(st, by, home, &gone, &what).await?;
+        let (what, these) = (a.path(), These::new(organization, &gone, []));
+        let named = named_by(st, by, &a.org, &these, &what).await?;
+        if !named.is_empty() {
+            return Err(ApiError::FailedPrecondition(named.join("; ")));
+        }
         let mut keys = vec![name_key(&a.org, &a.name)?];
         for uid in &gone {
             keys.extend([
@@ -883,26 +884,31 @@ pub(crate) fn is_caller(by: &Authorized, uid: Uuid) -> bool {
 }
 
 /// Refuses `by` a new code for somebody else who has the role `admin` on the organization, or whom an
-/// eligibility lets ask for it or approve it, unless it is the emergency account: whoever has the code is that
-/// administrator (owner's decision Q864). Read after the organization's state key, on which the write is
-/// conditioned and which whoever gives a role or makes an eligibility puts again.
+/// eligibility lets ask for it or approve it, also by a group that they are in, unless it is the emergency
+/// account: whoever has the code is that administrator (owner's decision Q864). Read after the organization's state key, on which the write is
+/// conditioned and which whoever gives a role, makes an eligibility or adds to a group puts again.
 async fn may_reset(
     st: &AppState,
     by: &Authorized,
     a: &UserName,
-    (organization, uid): (Uuid, Uuid),
+    organization: Uuid,
+    user: &Stored,
 ) -> Result<(), ApiError> {
+    let uid = user.uid();
     if by.principal().is_emergency() || is_caller(by, uid) {
         return Ok(());
     }
-    let why = if let Some(found) = may_make_admin(st, &by.node()?.of, uid).await? {
+    let these = These::new(organization, [&uid], user.groups());
+    let why = if let Some(found) = may_make_admin(st, &by.node()?.of, &these).await? {
         match found.binding {
-            Some(_) => "has the role admin on the organization",
+            Some(_) => "has the role admin on the organization, itself or by a group",
             None => "may have the role admin, as a role binding on the organization cannot be read",
         }
     } else {
-        match eligibilities::may_lead_to_admin(st, (&a.org, organization), uid).await? {
-            Some(true) => "may ask for the role admin on the organization, or approve it",
+        match eligibilities::may_lead_to_admin(st, &a.org, &these).await? {
+            Some(true) => {
+                "may ask for the role admin on the organization, or approve it, itself or by a group"
+            }
             Some(false) => {
                 "may be allowed to ask for the role admin or approve it, as an eligibility cannot be read"
             }
@@ -927,7 +933,7 @@ async fn locks_nobody_out(
 ) -> Result<(), ApiError> {
     let why = if is_caller(by, uid) {
         "this is you, and it would lock you out"
-    } else if is_only_administrator(st, by.node()?, uid).await? {
+    } else if is_only_administrator(st, by.node()?, uid, None).await? {
         "nobody else has the role admin on the organization, so nobody but its emergency account could \
          administer it"
     } else {

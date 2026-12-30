@@ -724,6 +724,7 @@ const OPEN: [(&str, &[&str]); 21] = [
             "provider_gone",
             "user_gone",
             "user_disabled",
+            "group_gone",
             "outside_not_allowed",
         ],
     ),

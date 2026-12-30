@@ -37,10 +37,10 @@ use crate::crud::{CAS_RETRIES, Params, invalid, retry_wait};
 use crate::handlers::{
     DeleteQuery, ListQuery, body, in_own_task, last_segment, name, now, query, store_key,
 };
-use crate::local_users::{refuse_without, user_key};
+use crate::local_users::{These, named_by, refuse_without, user_key};
 use crate::merge::{Only, Update};
 use crate::revision::{check_etag, etag};
-use crate::role_bindings::{shown_author, still_there};
+use crate::role_bindings::{is_only_administrator, shown_author, still_there};
 use crate::routes::Target;
 use crate::tenancy::delete::state_as;
 use crate::tenancy::{Body, changed, log_change, resolved, unreadable, write_at};
@@ -100,27 +100,30 @@ fn name_key(org: &Name, group: &Name) -> Result<Key, ApiError> {
     store_key(keyspace, &path)
 }
 
-fn group_key(org: &Name, uid: Uuid) -> Result<Key, ApiError> {
+pub(crate) fn group_key(org: &Name, uid: Uuid) -> Result<Key, ApiError> {
     let uid = uid.to_string();
     let (keyspace, path) = local_group_path(org, &uid);
     store_key(keyspace, &path)
 }
 
 /// The groups and the users of an organization, in one view.
-struct View {
+pub(crate) struct View {
+    /// The organization's uid.
+    of: Uuid,
     /// What is stored at each name.
     names: BTreeMap<String, Versioned>,
     /// By their uid, with the revision; `None`: the record cannot be read.
     groups: BTreeMap<Uuid, (u64, Option<Stored>)>,
     /// By their name. One whose record cannot be read is in no group, as nothing says in which.
     users: BTreeMap<String, User>,
+    has_unread_user: bool,
     /// The names that a user has, those of whom no record can be read too.
     user_names: BTreeSet<String>,
 }
 
 impl View {
     /// Of the organization `org`, which has the `uid`.
-    async fn read(st: &AppState, org: &Name, uid: Uuid) -> Result<Self, ApiError> {
+    pub(crate) async fn read(st: &AppState, org: &Name, uid: Uuid) -> Result<Self, ApiError> {
         let of = vec![
             below(org, "groupnames")?,
             groups(org)?,
@@ -139,7 +142,14 @@ impl View {
         let mut next = || rows.next().unwrap_or_default().into_iter();
         let (names, groups, users, user_names) = (next(), next(), next(), next());
         let by_uid = |(key, v): (Key, Versioned)| Some((last_segment(&key).parse().ok()?, v));
+        let stored = users.len();
+        let users: BTreeMap<_, _> = users
+            .filter_map(by_uid)
+            .filter_map(|(id, v)| User::decode(uid, id, &v.value))
+            .map(|user| (user.name().to_owned(), user))
+            .collect();
         Ok(Self {
+            of: uid,
             names: names
                 .map(|(key, v)| (last_segment(&key).to_owned(), v))
                 .collect(),
@@ -147,11 +157,8 @@ impl View {
                 .filter_map(by_uid)
                 .map(|(id, v)| (id, (v.revision, Stored::decode(uid, id, &v.value))))
                 .collect(),
-            users: users
-                .filter_map(by_uid)
-                .filter_map(|(id, v)| User::decode(uid, id, &v.value))
-                .map(|user| (user.name().to_owned(), user))
-                .collect(),
+            has_unread_user: users.len() < stored,
+            users,
             user_names: user_names
                 .map(|(key, _)| last_segment(&key).to_owned())
                 .collect(),
@@ -173,7 +180,12 @@ impl View {
         })
     }
 
-    fn members(&self, group: Uuid) -> impl Iterator<Item = &User> {
+    /// Whether there is a user whose record cannot be read, who may be in any group.
+    pub(crate) fn has_unread_user(&self) -> bool {
+        self.has_unread_user
+    }
+
+    pub(crate) fn members(&self, group: Uuid) -> impl Iterator<Item = &User> {
         let users = self.users.values();
         users.filter(move |user| user.groups().contains(&group))
     }
@@ -540,7 +552,7 @@ fn create(
 /// What `act` does to the group of which `read` was read; `None`: nothing.
 async fn decide(
     st: &AppState,
-    by: (&Authorized, &mut Option<Uuid>),
+    (by, asked): (&Authorized, &mut Option<Uuid>),
     a: &GroupName,
     view: &View,
     read: &Read,
@@ -548,16 +560,24 @@ async fn decide(
 ) -> Result<Option<Decided>, ApiError> {
     if let Act::Delete(sent) = act {
         read.is_as_sent(st, sent.as_ref())?;
-        return delete(a, view, read).map(Some);
+        return delete(st, by, a, view, read).await.map(Some);
     }
     let group = read.group.as_ref();
-    if let Act::Remove(RemoveGroupMemberRequest { user }) = act {
+    if let Act::Remove(RemoveGroupMemberRequest {
+        user,
+        acknowledge_lock_out,
+    }) = act
+    {
         // A group that cannot be read is emptied as another is: it is deleted then.
         let all = view.uids(a.name.as_str(), read.uid);
         let of = view.users.get(user.as_str()).map_or(&[][..], User::groups);
         let is_in = of.iter().copied().find(|uid| all.contains(uid));
         if let Some(uid) = is_in.or(group.map(Stored::uid)) {
-            return change_member(by, a, view, (read, uid), (user, false)).await;
+            let change = change_member(a, view, (read, uid), (user, false))?;
+            if let (Some(change), false) = (&change, acknowledge_lock_out) {
+                leaves_an_administrator(st, by, change, uid).await?;
+            }
+            return Ok(change);
         }
     }
     let group =
@@ -566,7 +586,15 @@ async fn decide(
     let mut writes = Vec::new();
     let (after, said) = match act {
         Act::Add(AddGroupMemberRequest { user }) => {
-            return change_member(by, a, view, (read, uid), (user, true)).await;
+            let change = change_member(a, view, (read, uid), (user, true))?;
+            if let Some(change) = &change {
+                let user = change.of.2;
+                if *asked != Some(user) {
+                    may_add(by, is_caller(by, user)).await?;
+                    *asked = Some(user);
+                }
+            }
+            return Ok(change);
         }
         Act::Update(sent) => {
             read.is_as_sent(st, sent.etag())?;
@@ -619,8 +647,7 @@ async fn decide(
 }
 
 /// Puts the user into the group `uid`, of which `read` was read, or takes them out.
-async fn change_member(
-    (by, asked): (&Authorized, &mut Option<Uuid>),
+fn change_member(
     a: &GroupName,
     view: &View,
     (read, uid): (&Read, Uuid),
@@ -648,10 +675,6 @@ async fn change_member(
         return Ok(None);
     };
     let (members, how) = if is_added {
-        if *asked != Some(user.uid()) {
-            may_add(by, is_caller(by, user.uid())).await?;
-            *asked = Some(user.uid());
-        }
         (read.members + 1, "added to")
     } else {
         (read.members - 1, "removed from")
@@ -667,6 +690,24 @@ async fn change_member(
         said: format!("changed, {how} the group {} ({uid})", a.name),
         writes: vec![put(user_key(&a.org, user.uid())?, value)],
     }))
+}
+
+/// Refuses to take the user of `change` out of the group `uid` when nobody would have the role `admin` on the
+/// organization then, and somebody has it.
+async fn leaves_an_administrator(
+    st: &AppState,
+    by: &Authorized,
+    change: &Decided,
+    uid: Uuid,
+) -> Result<(), ApiError> {
+    let (_, who, user) = &change.of;
+    if !is_only_administrator(st, by.node()?, *user, Some(uid)).await? {
+        return Ok(());
+    }
+    Err(ApiError::WouldLockOut(format!(
+        "{who}: nobody would have the role admin on the organization then, so nobody but its emergency account \
+         could administer it. To take them out all the same, send acknowledge_lock_out"
+    )))
 }
 
 /// Refuses who has the permission to add only under a condition, and who has it only by an approval when they
@@ -694,17 +735,27 @@ async fn may_add(by: &Authorized, is_themself: bool) -> Result<(), ApiError> {
     })
 }
 
-/// The end of the group that the name `a` is of. One whose name or record cannot be read is deleted as it is: no
-/// other act is done to it but to take its members out.
-fn delete(a: &GroupName, view: &View, read: &Read) -> Result<Decided, ApiError> {
+/// The end of the group that the name `a` is of, once nobody is in it and nothing names it. One whose name or
+/// record cannot be read is deleted as it is: no other act is done to it but to take its members out.
+async fn delete(
+    st: &AppState,
+    by: &Authorized,
+    a: &GroupName,
+    view: &View,
+    read: &Read,
+) -> Result<Decided, ApiError> {
     let gone = view.uids(a.name.as_str(), read.uid);
-    let members = read.members;
+    let (what, members) = (a.path(), read.members);
+    let mut held = Vec::new();
     if members > 0 {
-        return Err(ApiError::FailedPrecondition(format!(
-            "{} has {members} member{}: {REMOVE_MEMBER} takes each out first",
-            a.path(),
+        held.push(format!(
+            "{what} has {members} member{}: {REMOVE_MEMBER} takes each out first",
             if members == 1 { "" } else { "s" }
-        )));
+        ));
+    }
+    held.extend(named_by(st, by, &a.org, &These::new(view.of, [], &gone), &what).await?);
+    if !held.is_empty() {
+        return Err(ApiError::FailedPrecondition(held.join("; ")));
     }
     let mut keys = vec![name_key(&a.org, &a.name)?];
     for uid in &gone {
@@ -713,7 +764,7 @@ fn delete(a: &GroupName, view: &View, read: &Read) -> Result<Decided, ApiError> 
     let deletes = keys.into_iter().map(|key| Operation::Delete { key });
     Ok(Decided {
         after: None,
-        of: (KIND, a.path(), gone.first().copied().unwrap_or_default()),
+        of: (KIND, what, gone.first().copied().unwrap_or_default()),
         said: "deleted".to_owned(),
         writes: deletes.collect(),
     })

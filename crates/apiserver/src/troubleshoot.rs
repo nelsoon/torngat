@@ -138,16 +138,13 @@ impl About {
                         "groups: the organization knows those of a local user, so leave them out",
                     ));
                 }
-                let ids = BTreeSet::from([user.id.as_str()]);
-                let mut found = local_users::find(st, (org, org_uid), ids, st.loads.by()).await?;
-                let read = found.remove(&user.id);
-                local_users::check_there(&user.id, read.as_ref())?;
-                let is_disabled = read.as_ref().is_some_and(|r| r.found == Found::Disabled);
-                let mut of = Vec::new();
-                if let Some(read) = read {
-                    user_name = read.name;
-                    of = read.groups;
-                }
+                let these = BTreeSet::from([(false, user.id.as_str())]);
+                let found = local_users::find(st, (org, org_uid), these, st.loads.by()).await?;
+                let read = found.of(user, false);
+                local_users::check_there(user, false, read)?;
+                let is_disabled = read.is_some_and(|r| r.found == Found::Disabled);
+                user_name = read.and_then(|r| r.name.clone());
+                let of = read.map_or(&[][..], |r| &r.groups);
                 // As their session says them: it ends when they are put into one or taken out.
                 let who = Who::User(User {
                     owner: Owner::Organization(org_uid),

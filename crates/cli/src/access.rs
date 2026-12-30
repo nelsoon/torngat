@@ -321,10 +321,11 @@ pub(crate) enum AccessCmd {
         role_owner: Option<String>,
         /// user:PROVIDER/ID or group:PROVIDER/ID, with the identifier exactly as the identity
         /// provider gives it: never an e-mail address or a display name for a user. A local user of the
-        /// organization: user:local/NAME, or their uid in the name's place. Of another
-        /// organization, once both agreed that its people may come: user:ORG:PROVIDER/ID or
-        /// group:ORG:PROVIDER/ID, with the name of its provider. A service account of
-        /// the organization: orgs/ORG/serviceAccounts/ACCOUNT, as `torngat access list` shows it
+        /// organization: user:local/NAME, or their uid in the name's place. A group of local users:
+        /// group:local/UID. Of another organization, once both agreed that its people may come:
+        /// user:ORG:PROVIDER/ID or group:ORG:PROVIDER/ID, with the name of its provider. A service
+        /// account of the organization: orgs/ORG/serviceAccounts/ACCOUNT, as `torngat access list`
+        /// shows it
         #[arg(value_parser = parse_principal)]
         principal: Principal,
         #[command(flatten)]
@@ -560,12 +561,16 @@ fn note_of_owner(nobody: bool) {
 }
 
 /// Whether the provider `provider` of `org` names groups by a name, that another group can have
-/// later. No, with a note, for who may not see it.
+/// later. No, with a note, for who may not see it. Nor does `local`, which stands for the organization's local users
+/// and is no provider that there is a record of: a group of them is named by its uid.
 pub(crate) async fn names_groups_by_name(
     c: &Client,
     org: &str,
     provider: &Name,
 ) -> Result<bool, String> {
+    if provider.as_str() == "local" {
+        return Ok(false);
+    }
     let path = format!("/v1/orgs/{org}/identityProviders/{provider}");
     match c.request("GET", &path, None).await {
         Ok(found) => Ok(parse(&found)?["spec"]["groups_are_names"] == true),
@@ -577,6 +582,16 @@ pub(crate) async fn names_groups_by_name(
     }
 }
 
+/// Who decides who is in a group of the organization `home`.
+fn note_of_their_group(home: &Name, provider: &Name) -> String {
+    let who = if provider.as_str() == "local" {
+        format!("an admin of {home} can put any of its local users in it")
+    } else {
+        format!("whoever runs its identity provider {provider} can put anyone in it")
+    };
+    format!("note: who is in this group is for {home} to say, not for you: {who}")
+}
+
 /// Asks before a role is given to a group that its provider names by a name.
 async fn ask_of_group(
     c: &Client,
@@ -585,11 +600,7 @@ async fn ask_of_group(
     confirmed: Option<&Name>,
 ) -> Result<(), String> {
     if let Some(home) = &who.organization {
-        eprintln!(
-            "note: who is in this group is for {home} to say, not for you: whoever runs its identity \
-             provider {} can put anyone in it",
-            who.provider
-        );
+        eprintln!("{}", note_of_their_group(home, &who.provider));
         return Ok(());
     }
     let org = path.split('/').nth(3).unwrap_or_default();
@@ -675,7 +686,7 @@ pub(crate) async fn access(c: &Client, cli: &Cli, cmd: &AccessCmd) -> Result<(),
             if let Some(condition) = condition {
                 body["spec"]["condition"] = json!(condition);
             }
-            if let (ADMIN, None, Principal::User(who), Some(org)) =
+            if let (ADMIN, None, Principal::User(who) | Principal::Group(who), Some(org)) =
                 (role.as_str(), role_owner, &principal, &on.on.org)
             {
                 let gets = "becomes administrator";
@@ -988,6 +999,25 @@ mod tests {
         for other in ["permissions[2]: x", "permissions[x", "another"] {
             assert_eq!(with_name(other.into(), &sent), other);
         }
+    }
+
+    #[test]
+    fn who_fills_a_group_of_another_organization_is_said() {
+        let note = |provider: &str| {
+            note_of_their_group(
+                &Name::new("partner").unwrap(),
+                &Name::new(provider).unwrap(),
+            )
+        };
+        let start = "note: who is in this group is for partner to say, not for you: ";
+        assert_eq!(
+            note("corp"),
+            format!("{start}whoever runs its identity provider corp can put anyone in it")
+        );
+        assert_eq!(
+            note("local"),
+            format!("{start}an admin of partner can put any of its local users in it")
+        );
     }
 
     #[test]

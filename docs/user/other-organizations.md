@@ -56,7 +56,10 @@ torngat access revoke 5b1d7c34-2f0a-4c0e-9c59-7a4a0b8d2e61 --project acme/web
 - **What they made stays when they go**: service accounts and their keys, roles they gave, identity providers, deny rules,
   [local users](users.md). After you end
   an agreement with an organization whose people had `admin`, look through these.
-- **A role for a group is for whoever the other organization puts in it.** Who runs its identity provider can put anyone there.
+- **A role for a group is for whoever the other organization puts in it.** Who runs its identity provider can put anyone there. An `admin` of
+  it can put any of its [local users](users.md#groups) into a group of them, which is named `group:partner:local/UID`.
+- **A deny rule about a group holds only those whom they leave in it**, for the same reason. For a rule that must hold, name
+  `outside:partner`, or the user.
 - They never count as your last `admin`: you need one of your own, or an emergency account that opens.
 - COUNTS in `access list` says `no` once their people may not come any more (`outside_not_allowed`), or the provider there is disabled
   or gone. The role stays, and counts again when they may come again or the provider is enabled: take it back if you do not want that.

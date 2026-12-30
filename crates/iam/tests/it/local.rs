@@ -20,6 +20,7 @@ const ACME: u128 = 1;
 const CORP: u128 = 10;
 const ANN: u128 = 100;
 const BOB: u128 = 101;
+const OPS: u128 = 200;
 
 fn provider(id: u128) -> Provider {
     Provider {
@@ -141,15 +142,20 @@ fn a_local_user_with_an_approval_gives_themself_nothing() {
     assert_eq!(gives("corp", ANN), Give::Yes);
 }
 
-/// The last administrator can be a local user, who counts while they are there and not disabled. A group of
-/// local users never does.
+/// Whether a principal is one of these local users, and no group.
+fn is_user_of(users: &[u128]) -> impl Fn(&Grantee) -> bool {
+    move |to| users.iter().any(|n| *to == granted(*n))
+}
+
+/// The last administrator can be a local user, who counts while they are there and not disabled, or a group of
+/// them, which counts while somebody in it does.
 #[test]
 fn a_local_user_who_does_not_sign_in_is_no_administrator() {
     let catalogue = Catalogue::predefined();
     let (acme, ann) = (org("acme"), uid(ANN).to_string());
     let last = |w: &World, signs_in: &[u128], id: u128| {
         let facts = w.facts(&acme);
-        let there = |who: &str| signs_in.iter().any(|n| uid(*n).to_string() == who);
+        let there = is_user_of(signs_in);
         let id = uid(id).to_string();
         is_last_administrator(&catalogue, &facts.chain[0], &facts.providers, there, &id)
     };
@@ -166,6 +172,21 @@ fn a_local_user_who_does_not_sign_in_is_no_administrator() {
     w.grant(1002, &acme, "admin", granted(BOB));
     assert!(!last(&w, &[ANN, BOB], 1000) && !last(&w, &[ANN, BOB], 1002));
     assert!(last(&w, &[ANN], 1000) && last(&w, &[BOB], 1002));
+    // While somebody in the group signs in, whoever that is, it is one beside her, and the last once she does not.
+    let mut w = world();
+    let ops = principal(ACME, &format!("group:{}", uid(OPS)));
+    w.grant(1000, &acme, "admin", granted(ANN));
+    w.grant(1001, &acme, "admin", ops.clone());
+    let facts = w.facts(&acme);
+    let last_with = |there: &[&Grantee], id: u128| {
+        let there = |to: &Grantee| there.contains(&to);
+        let (on, id) = (&facts.chain[0], uid(id).to_string());
+        is_last_administrator(&catalogue, on, &facts.providers, there, &id)
+    };
+    let her = granted(ANN);
+    assert!(!last_with(&[&her, &ops], 1000) && !last_with(&[&her, &ops], 1001));
+    assert!(last_with(&[&ops], 1001) && !last_with(&[&ops], 1000));
+    assert!(last_with(&[&her], 1000) && !last_with(&[], 1001));
     // Somebody of a provider counts whoever signs in here.
     let mut w = world();
     w.grant(1003, &acme, "admin", principal(CORP, &ann));
@@ -179,7 +200,7 @@ fn who_administers_an_organization() {
     let acme = org("acme");
     let has = |w: &World, signs_in: &[u128]| {
         let facts = w.facts(&acme);
-        let there = |who: &str| signs_in.iter().any(|n| uid(*n).to_string() == who);
+        let there = is_user_of(signs_in);
         has_administrator(&catalogue, &facts.chain[0], &facts.providers, there)
     };
     let mut w = world();

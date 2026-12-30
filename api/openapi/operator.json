@@ -9303,7 +9303,7 @@
         "type": "object"
       },
       "NotApplied": {
-        "description": "Why a role binding gives nothing. Known values: `provider_disabled`, `unreadable`, `another_incarnation`, `unknown_role`, `role_replaced`, `role_unreadable`, `misplaced_role`, `misplaced_account`, `account_gone`, `provider_gone`, `user_gone`, `user_disabled`, `outside_not_allowed`. A later release may add others.",
+        "description": "Why a role binding gives nothing. Known values: `provider_disabled`, `unreadable`, `another_incarnation`, `unknown_role`, `role_replaced`, `role_unreadable`, `misplaced_role`, `misplaced_account`, `account_gone`, `provider_gone`, `user_gone`, `user_disabled`, `group_gone`, `outside_not_allowed`. A later release may add others.",
         "type": "string"
       },
       "NotChecked": {
@@ -12120,6 +12120,10 @@
         "additionalProperties": false,
         "description": "The body of `POST .../groups/{group}:removeMember`. All sessions of the user are over. A user who is not in the group stays as they are.",
         "properties": {
+          "acknowledge_lock_out": {
+            "description": "The caller knows that nobody would be left who administers the organization. Without it that is refused, with `WOULD_LOCK_OUT`.",
+            "type": "boolean"
+          },
           "user": {
             "$ref": "#/components/schemas/Name",
             "description": "The local user's name."

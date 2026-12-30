@@ -11,6 +11,8 @@ use super::super::troubleshoot::{LIST, question};
 use super::users::{ANN, NEW_ANN, USERS, key_of, uid_of, with_ada};
 use super::*;
 
+mod named;
+
 const GROUPS: &str = "/v1/orgs/acme/groups";
 const NEW_OPS: &str = "/v1/orgs/acme/groups?group_id=ops";
 const OPS: &str = "/v1/orgs/acme/groups/ops";
@@ -368,7 +370,6 @@ async fn why_is_told_by_the_groups_of_the_record() {
     let (s, ada) = with_ada().await;
     let ops = uid_of(&s.does(&ada, "POST", NEW_OPS, json!({})).await);
     let ann = s.new_user(&ada, "ann").await;
-    // As nothing names a group yet, it is stored.
     let binding = Uuid::now_v7();
     let mut given = grant(binding, &org(), Some(s.e.acme), "viewer", "ops");
     given["principal"] = json!({

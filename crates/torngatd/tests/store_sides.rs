@@ -785,6 +785,11 @@ const KEYLESS: &[(&str, &str, &str)] = &[
         "a key of the `Owner` it is given, as `has_room`",
     ),
     (
+        "crates/apiserver/src/local_users.rs",
+        "is_in",
+        "`torngat_iam`'s path of a local user (`user_key`), of the organization whose eligibility is asked about",
+    ),
+    (
         "crates/apiserver/src/users.rs",
         "create_in",
         "`torngat_iam`'s paths of a local user: their name's (`name_key`), their record's and their code's, of the \
