@@ -162,7 +162,7 @@ torngat login --user --organization acme --sign-in https://signin.example.com
   another cluster's certificate (`--ca-file`, `TORNGAT_CA_FILE`), the client stops and sends nothing. For a new CA
   certificate of your cluster, see [Sign in](#sign-in).
 - To go to another organization that agreed with yours, make a session there of the one you have
-  ([People of other organizations](external-organizations.md#go-to-another-organization)).
+  ([People of other organizations](external-organizations.md#switch-to-another-organization)).
 - A session is of one organization, and works only for what is in it. For anything else the client stops and sends
   nothing.
 - Give the address of each controller to `--api`, not one name for all of them: only the one that leads takes a

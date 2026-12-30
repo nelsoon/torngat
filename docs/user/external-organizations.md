@@ -87,7 +87,7 @@ The rule above is `POST /v1/orgs/acme/denyRules?deny_rule_id=partner-reads-prod`
 }
 ```
 
-## Go to another organization
+## Switch to another organization
 
 Once both have agreed, sign in at your own organization as always ([Signing in](sign-in.md)), then:
 

@@ -3,7 +3,7 @@ import type { Kind } from './shared/problem'
 /** What a person reads when a step did not go on, unless the step has its own words for it. */
 const problems: Record<Kind, (org: string) => string> = {
   refused: (org) =>
-    `This passkey did not open the super admin of ${org}. Try once more. If it stays so, check the organization's name, or ask who runs the platform.`,
+    `This passkey did not open the super admin account of ${org}. Try once more. If it stays so, check the organization's name, or ask who runs the platform.`,
   invalid: () => 'The platform did not take what was sent. Check what you typed, then try again.',
   over: () => 'That took too long, or the platform was just restarted. Try again.',
   suspended: (org) => `${org} is suspended by the platform. No passkey can be added now.`,
@@ -73,7 +73,7 @@ export const strings = {
     noCompanyText:
       "Check the organization's name. If it is right, sign in with the torngat command, or ask your organization's administrator.",
     user: 'Sign in with a passkey',
-    super_admin: 'Use the super admin',
+    super_admin: 'Sign in as super admin',
     code: 'I have a code for the super admin',
     userCode: 'I have a code',
     waiting: 'Follow your browser: it asks for the passkey.',
@@ -83,11 +83,11 @@ export const strings = {
         title: (org: string) => `Super admin of ${org}`,
         text: 'For when nobody can sign in the usual way. Have the security key, phone or computer that keeps its passkey ready.',
         codeText:
-          'It opens the super admin, and earlier ones stop working. Whoever has it can do everything in the organization.',
+          'It opens the super admin account, and earlier ones stop working. Whoever has it can do everything in the organization.',
         codeRefused:
           'This code does not work, or no longer. Check the organization, then ask for a new code.',
         doneText: (name: string, org: string) =>
-          `"${name}" now opens the super admin of ${org}.`,
+          `"${name}" now opens the super admin account of ${org}.`,
         programText: (org: string) =>
           `The torngat command on this computer gets full control of ${org} for one hour. It signs in as the super admin.`,
         programClose: 'Close this page if you did not just type torngat login --super-admin.',
