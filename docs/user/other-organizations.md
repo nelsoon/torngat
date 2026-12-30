@@ -54,7 +54,7 @@ torngat access revoke 5b1d7c34-2f0a-4c0e-9c59-7a4a0b8d2e61 --project acme/web
   away the roles of your people, the last `admin` too while your [emergency account](access.md#the-emergency-account) opens. Give it
   only to who is meant to run your organization.
 - **What they made stays when they go**: service accounts and their keys, roles they gave, identity providers, deny rules,
-  [local users](access.md#local-users). After you end
+  [local users](users.md). After you end
   an agreement with an organization whose people had `admin`, look through these.
 - **A role for a group is for whoever the other organization puts in it.** Who runs its identity provider can put anyone there.
 - They never count as your last `admin`: you need one of your own, or an emergency account that opens.

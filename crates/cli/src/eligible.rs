@@ -4,13 +4,14 @@ use clap::Subcommand;
 use serde_json::json;
 use torngat_api::Name;
 use torngat_api::access::{CreateEligibilityRequest, EligibilitySpec, Member, check_seconds};
-use torngat_api::iam::{Node, Principal, RoleName, RoleOwner};
+use torngat_api::iam::{Identity, Node, Principal, RoleName, RoleOwner};
 
 use crate::Cli;
-use crate::access::{On, Where, parse_principal, parse_role};
+use crate::access::{ADMIN, On, Where, parse_principal, parse_role};
 use crate::common::{answer, encode, list_all, show_items};
 use crate::http::Client;
 use crate::output;
+use crate::user::{by_uid, warn_of_codes};
 
 #[derive(Subcommand, Debug)]
 pub(crate) enum EligibleCmd {
@@ -24,13 +25,13 @@ pub(crate) enum EligibleCmd {
         #[arg(long, value_parser = ["organization"])]
         role_owner: Option<String>,
         /// The person who may ask: PROVIDER/ID, with the identifier exactly as the identity provider
-        /// gives it; local/UID for a local user of the organization
+        /// gives it; local/NAME for a local user of the organization, or their uid in the name's place
         #[arg(long, value_name = "PROVIDER/ID", value_parser = parse_user, required_unless_present = "group")]
         user: Option<Box<Member>>,
         /// The group whose people may ask, each for themself: PROVIDER/ID
         #[arg(long, value_name = "PROVIDER/ID", value_parser = parse_group, conflicts_with = "user")]
         group: Option<Box<Member>>,
-        /// Who may approve: user:PROVIDER/ID, user:local/UID or group:PROVIDER/ID; repeated, 1 to 8. Any one
+        /// Who may approve: user:PROVIDER/ID, user:local/NAME or group:PROVIDER/ID; repeated, 1 to 8. Any one
         /// of them is enough, and they need no role
         #[arg(long = "approver", value_name = "WHO", value_parser = parse_member, required = true)]
         approvers: Vec<Member>,
@@ -128,22 +129,41 @@ pub(crate) async fn run(c: &Client, cli: &Cli, cmd: &EligibleCmd) -> Result<(), 
             let principal = principal.ok_or("give --user or --group")?;
             let node = on.node(cli)?;
             let path = collection(&node)?;
+            let mut principal = Member::clone(principal);
+            let mut approvers = approvers.clone();
+            for member in std::iter::once(&mut principal).chain(&mut approvers) {
+                if let Member::User(who) = member {
+                    by_uid(c, node.org(), who).await?;
+                }
+            }
             let asked = CreateEligibilityRequest {
                 node,
                 spec: EligibilitySpec {
                     role: role.clone(),
                     role_owner: role_owner.as_ref().map(|_| RoleOwner::Organization),
                     role_uid: None,
-                    principal: Member::clone(principal),
+                    principal,
                     max_seconds: *for_at_most,
-                    approvers: approvers.clone(),
+                    approvers,
                 },
             };
             asked.validate().map_err(|e| e.to_string())?;
             let body = json!(asked).to_string().into_bytes();
             answer(&c.request("POST", &path, Some(body)).await?);
-            if let Some(note) = note_of_one(approvers) {
+            if let Some(note) = note_of_one(&asked.spec.approvers) {
                 eprintln!("{note}");
+            }
+            // Who asks for it can have it, and who approves can be asked by another of theirs.
+            if let (ADMIN, None, Node::Organization { org }) =
+                (role.as_str(), role_owner, &asked.node)
+            {
+                let spec = &asked.spec;
+                let members = std::iter::once(&spec.principal).chain(&spec.approvers);
+                let users: Vec<&Identity> = members
+                    .filter(|m| matches!(m, Member::User(_)))
+                    .map(Member::identity)
+                    .collect();
+                warn_of_codes(c, org, &users).await;
             }
         }
         EligibleCmd::List { on } => {

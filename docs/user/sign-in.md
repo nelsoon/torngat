@@ -105,7 +105,7 @@ always sign in**. Go there, sign in, and you come back signed in.
 ## Sign in with a passkey
 
 When your organization keeps your account here, with no identity provider, you are a **local user**
-([how an administrator makes one](access.md#local-users)). You sign in in a browser with a passkey: a security key **with a PIN**, or the
+([how an administrator makes one](users.md)). You sign in in a browser with a passkey: a security key **with a PIN**, or the
 passkey of a phone or a computer. The administrator tells you the address of the page, the organization's name, your user name and a code.
 
 **The first time**, or after a reset:

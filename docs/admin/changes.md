@@ -33,17 +33,18 @@ node; without them no update can be made.
 ## Local users
 
 - An organization can have local users, people with an account here and no identity provider, up to 256: `/v1/orgs/{org}/users` in the
-  API ([how](../user/access.md#local-users)). They sign in with a passkey, on the sign-in page or with
+  API and `torngat user` ([how](../user/users.md)). They sign in with a passkey, on the sign-in page or with
   `torngat login --user --organization ORG --sign-in URL` ([how](../user/sign-in.md#sign-in-with-a-passkey)), which needs a controller and pages of this
-  version. There is no command to manage them yet.
+  version.
 - On the sign-in page the button "I have a code" is now "I have a code for the emergency account".
 - The permissions are new: `iam.users.list` and `.get` in `admin` and `auditor`, `.create`, `.update`, `.disable`,
   `.resetPasskeys`, `.removePasskey` and `.delete` in `admin` alone. A role of an organization's own can have the first two and `.delete`.
 - The passkeys of a user who has `admin` on the organization, or whom an eligibility there lets ask for it or approve it, are reset by the organization's emergency account alone, or by themself:
   anybody else gets `403` with the reason `EMERGENCY_ACCOUNT_ONLY`.
 - What names a local user of the organization by the `uid` shows the name too: a role binding and an eligibility in `user_name`, a deny rule
-  and a request for access in `local_users`, with whether they are active, disabled or gone. `whoami` and the answer to a sign-in tell a local user their own, in
-  `user_name`.
+  and a request for access in `local_users`, with whether they are active, disabled or gone.
+- Commands that name a local user take `user:local/NAME` too, look the user up and send the `uid`: `torngat access grant`, `torngat access
+  eligible add` and `torngat deny-rule create`. Their lists show the name beside it.
 - An organization with a local user is not empty: it gets no first code of its emergency account.
 
 ## Folders

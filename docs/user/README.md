@@ -102,7 +102,8 @@ read that. The text of a `status.message` or of an operation's error can still n
 ## Signing in
 
 Your own account at your organization's identity provider is your way in, once your organization has recorded that
-provider and given you a role: see [Signing in](sign-in.md).
+provider and given you a role: see [Signing in](sign-in.md). Without a provider you can be a
+[local user](users.md) of your organization, and sign in with a passkey.
 
 ## What the platform offers
 

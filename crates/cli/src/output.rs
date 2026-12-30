@@ -1035,6 +1035,20 @@ fn who_of(who: &Value) -> String {
     serde_json::from_value(who.clone()).map_or_else(|_| "-".into(), given_to)
 }
 
+/// The name that a local user has now, for beside their uid: nothing of anybody else.
+fn called(name: &Value) -> String {
+    name.as_str()
+        .map_or_else(String::new, |name| format!(" ({name})"))
+}
+
+/// [`called`] of the user `who`, where the answer has the names apart, in `users`.
+fn called_in(users: &Value, who: &Value) -> String {
+    let is_local = who["provider"] == "local" && who["organization"].is_null();
+    let mut users = users.as_array().into_iter().flatten();
+    let user = users.find(|user| is_local && who["kind"] == "user" && user["id"] == who["id"]);
+    user.map_or_else(String::new, |user| called(&user["name"]))
+}
+
 /// Whether somebody that an eligibility names counts, for beside their name: nothing when they do.
 fn not_counted(status: &Value) -> String {
     match status["applies"].as_bool() {
@@ -1068,7 +1082,10 @@ fn actor_of(who: &Value) -> String {
 /// The requests for a role for a time. What was approved is shown in the place of what was asked.
 pub const ACCESS_REQUESTS: Columns = Columns {
     headers: &["ID", "STATE", "WHO", "ROLE", "ON", "FOR", "UNTIL", "REASON"],
-    row: |v| request_row(v, actor_of(&v["asker"])),
+    row: |v| {
+        let asker = &v["asker"];
+        request_row(v, actor_of(asker) + &called_in(&v["local_users"], asker))
+    },
 };
 
 /// Those of the platform's support, as the operators read them: by the name of the key that asked.
@@ -1114,14 +1131,16 @@ pub const ELIGIBILITIES: Columns = Columns {
         let approvers = v["spec"]["approvers"].as_array().into_iter().flatten();
         let approvers = approvers.enumerate().map(|(i, who)| {
             let counts = not_counted(&status["approvers"][i]);
-            quoted(who_of(who)) + &counts
+            quoted(who_of(who)) + &called(&status["approvers"][i]["user_name"]) + &counts
         });
         let approvers: Vec<_> = approvers.collect();
         vec![
             field(v, "/metadata/uid"),
             role_of(v),
             node_of(v),
-            quoted(who_of(&v["spec"]["principal"])) + &not_counted(&status["principal"]),
+            quoted(who_of(&v["spec"]["principal"]))
+                + &called(&status["principal"]["user_name"])
+                + &not_counted(&status["principal"]),
             lasting(&v["spec"]["max_seconds"]),
             joined(approvers),
         ]
@@ -1152,7 +1171,7 @@ pub const ROLE_BINDINGS: Columns = Columns {
         vec![
             field(v, "/metadata/uid"),
             role_of(v),
-            who_of(&v["spec"]["principal"]),
+            who_of(&v["spec"]["principal"]) + &called(&v["status"]["user_name"]),
             node_of(v),
             counts,
         ]
@@ -1336,11 +1355,10 @@ fn quoted(s: String) -> String {
 /// Those of an array field, joined by commas; one that this version does not know is `unknown`.
 fn denied_list(v: &Value, pointer: &str) -> String {
     let who = v.pointer(pointer).and_then(Value::as_array);
-    let who = who
-        .into_iter()
-        .flatten()
-        .map(|w| serde_json::from_value(w.clone()).map_or_else(|_| "unknown".into(), denied))
-        .map(quoted);
+    let who = who.into_iter().flatten().map(|w| {
+        let who = serde_json::from_value(w.clone()).map_or_else(|_| "unknown".into(), denied);
+        quoted(who) + &called_in(&v["status"]["local_users"], w)
+    });
     joined(who.collect())
 }
 
@@ -1487,6 +1505,29 @@ pub const SERVICE_ACCOUNTS: Columns = Columns {
             keys.join(", ")
         };
         vec![field(v, "/metadata/name"), state.into(), keys]
+    },
+};
+
+pub const USERS: Columns = Columns {
+    headers: &[
+        "NAME",
+        "UID",
+        "STATE",
+        "PASSKEYS",
+        "CODE UNTIL",
+        "DISPLAY NAME",
+    ],
+    row: |v| {
+        let passkeys = v["status"]["passkeys"].as_array().into_iter().flatten();
+        let passkeys = passkeys.map(|p| quoted(field(p, "/name")));
+        vec![
+            field(v, "/metadata/name"),
+            field(v, "/metadata/uid"),
+            field(v, "/status/state"),
+            joined(passkeys.collect()),
+            field(v, "/status/code_expire_time"),
+            field(v, "/spec/display_name"),
+        ]
     },
 };
 
@@ -1913,6 +1954,19 @@ mod tests {
         ] {
             assert!(shown.contains(says), "{says}: {shown}");
         }
+        // A local user has a name beside the uid.
+        v["status"]["principal"]["user_name"] = json!("marie");
+        v["status"]["approvers"][1]["user_name"] = json!("bob");
+        let named = line(&v);
+        assert!(named.contains("  user:corp/ann (marie)  "), "{named}");
+        assert!(
+            named.contains("user:corp/carl (bob) (no: provider_gone)"),
+            "{named}"
+        );
+        for one in ["/status/principal", "/status/approvers/1"] {
+            let one = v.pointer_mut(one).unwrap().as_object_mut().unwrap();
+            one.remove("user_name");
+        }
         // Who may ask reads as one word, as each approver does.
         v["spec"]["principal"] = who("ann (no: x)");
         assert!(line(&v).contains(r#"  "user:corp/ann (no: x)"  "#));
@@ -1921,6 +1975,29 @@ mod tests {
         let unreadable = json!({"metadata": {"uid": "e2"}, "status": {"approvers": [],
             "principal": {"applies": false, "reason": "unreadable"}}});
         assert!(line(&unreadable).contains("(no: unreadable)"));
+    }
+
+    /// The names that an answer has apart are said of the organization's own local users alone, by the uid.
+    #[test]
+    fn a_name_is_shown_beside_its_own_local_user() {
+        let who =
+            |provider: &str, id: &str| json!({"kind": "user", "provider": provider, "id": id});
+        let users = json!([{"id": "u1", "name": "marie", "state": "active"}]);
+        let mut guest = who("local", "u1");
+        guest["organization"] = json!("partner");
+        for (one, shown) in [
+            (who("local", "u1"), "user:local/u1 (marie)"),
+            (who("local", "u2"), "user:local/u2"),
+            (who("corp", "u1"), "user:corp/u1"),
+            (guest, "user:partner:local/u1"),
+        ] {
+            let request = json!({"uid": "r1", "asker": one, "local_users": users});
+            let line = render(&ACCESS_REQUESTS, &[request]);
+            assert!(line.contains(&format!("  {shown}  ")), "{line}");
+            let rule = json!({"spec": {"principals": [one]}, "status": {"local_users": users}});
+            let line = render(&DENY_RULES, &[rule]);
+            assert!(line.contains(&format!("  {shown}  ")), "{line}");
+        }
     }
 
     /// A request's line has who asks, for what, for how long and why; once it is approved, what was given.

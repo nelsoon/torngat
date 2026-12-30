@@ -33,6 +33,7 @@ mod storage;
 mod support;
 mod tag;
 mod tenancy;
+mod user;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -232,6 +233,10 @@ enum Command {
     /// Service accounts of an organization: identities for programs, and their keys
     #[command(subcommand)]
     ServiceAccount(ServiceAccountCmd),
+    /// Local users of an organization: people whose account it keeps here, with no identity provider, and who
+    /// sign in with a passkey
+    #[command(subcommand)]
+    User(user::UserCmd),
     /// Nodes
     #[command(subcommand)]
     Node(NodeCmd),
@@ -521,6 +526,7 @@ async fn run_plain(cli: &Cli, body: Option<zeroize::Zeroizing<Vec<u8>>>) -> Resu
         Command::Role(cmd) => access::role(c, cli, cmd).await,
         Command::Tag(cmd) => tag::run(c, cli, cmd).await,
         Command::ServiceAccount(cmd) => service_account::run(c, cli, cmd).await,
+        Command::User(cmd) => user::run(c, cli, cmd).await,
         Command::Node(NodeCmd::Crud(k)) => crud(c, &NODE, cli, k).await,
         Command::Member(MemberCmd::List { removed: true }) => {
             show_removals(c, cli, None, true, |r| {
