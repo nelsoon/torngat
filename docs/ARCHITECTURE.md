@@ -1147,7 +1147,10 @@ Only the API writes a type's record; the controller's passes read it, whether it
   path by one read of its provider or account, and then makes the decision that the gate would make for them: `Loads::read`,
   `auth::with_bound_roles` and `conditions::judge` are the gate's own. So one call costs two decisions, the asker's and the one asked
   about, in the ordinary turns; it has no bound of its own. It is a read (`Group::Reads`) with a `POST` for its body. A record that
-  cannot be read is told as `undecided`; a list that does not account for the outcome is a `500`.
+  cannot be read is told as `undecided`, but that of the principal itself, which is refused, as it says who they are; a list
+  that does not account for the outcome is a `500`. A permission is explained only on a kind of place that a
+  request asks it on (`routes::asked_on`, made from the route table and from the few that a handler asks past its route). A provider
+  without a `groups_claim` says nobody's groups, so its people are decided as such, whatever the question says.
 
   The **limits of an organization** (`crates/apiserver/src/constraints.rs`, #561) are one record,
   `iam/orgs/<org>/constraints` (`api/src/constraints.rs`, version 1), read and replaced whole at

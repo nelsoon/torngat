@@ -2233,10 +2233,10 @@ async fn why_somebody_has_a_permission() {
     let asks = ["access", "troubleshoot", "--principal=user:corp/ann"];
     let (get, create) = (
         "--permission=network.networks.get",
-        "--permission=network.networks.create",
+        "--permission=tenancy.projects.create",
     );
-    let not_checked = "Not checked: their sign-in or key, constraints and quotas, the resource itself, what \
-                       giving a role takes too, and any other permission that a request needs\n";
+    let not_checked = "Not checked: their sign-in or key; constraints and quotas; the resource itself; what \
+                       giving a role takes too; any other permission that a request needs\n";
 
     let o = e
         .run(&[&asks[..], &[get, "--project=acme/web"]].concat())
@@ -2253,7 +2253,7 @@ async fn why_somebody_has_a_permission() {
 
     let of = [create, "--folder=acme/eng", "--no-groups"];
     let o = e.run(&[&asks[..], &of].concat()).await;
-    let first = "denied: network.networks.create on orgs/acme/folders/eng for user:corp/ann\n";
+    let first = "denied: tenancy.projects.create on orgs/acme/folders/eng for user:corp/ann\n";
     let roles = "Roles that would give it: editor, admin\n";
     assert_eq!(
         (o.code, o.stdout),
@@ -2277,6 +2277,10 @@ async fn why_somebody_has_a_permission() {
         (
             ["access", "troubleshoot", outsider, get, "--org=acme"],
             "administrator of that organization",
+        ),
+        (
+            [asks[0], asks[1], asks[2], get, "--org=acme"],
+            "is asked on a project,",
         ),
         (
             [

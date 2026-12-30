@@ -56,10 +56,28 @@ impl Env {
         if let Some(groups) = groups {
             who.0.groups = Groups::Stated(groups.iter().map(|g| (*g).to_owned()).collect());
         }
+        let mut body = question(person(id), "", &web());
+        if let Some(groups) = groups {
+            body["groups"] = json!(groups);
+        }
+        let told = self.why_as(who, body, method, groups.is_some()).await;
+        assert_eq!(told["principal"]["groups_stated"], groups.is_some());
+        told
+    }
+
+    /// The same of `body`, which is about `who`. `is_sure`: their groups are known.
+    async fn why_as(
+        &self,
+        who: impl Evaluator + 'static,
+        mut body: Value,
+        method: &str,
+        is_sure: bool,
+    ) -> Value {
         let (permission, uri) = match method {
             "GET" => (LIST, NETWORKS),
             _ => (CREATE, NEW_NETWORK),
         };
+        body["permission"] = json!(permission);
         let (status, _, v) = self.call(who, method, uri, network()).await;
         let reason = &parsed(&v)["error"]["details"][0]["reason"];
         let want: &[&str] = match status.as_u16() {
@@ -67,21 +85,13 @@ impl Env {
             200 | 409 => &["allowed"],
             503 => &["undecided"],
             403 if reason == "FROZEN" => &["frozen"],
-            403 if groups.is_some() => &["denied"],
+            403 if is_sure => &["denied"],
             403 => &["denied", "depends_on_groups"],
             other => unreachable!("{other}: {v}"),
         };
-        let mut body = question(person(id), permission, &web());
-        if let Some(groups) = groups {
-            body["groups"] = json!(groups);
-        }
         let told = self.why(body).await;
         let access = told["access"].as_str().unwrap();
-        assert!(
-            want.contains(&access),
-            "{id} {method}: {status} {v}, {told}"
-        );
-        assert_eq!(told["principal"]["groups_stated"], groups.is_some());
+        assert!(want.contains(&access), "{method}: {status} {v}, {told}");
         told
     }
 }
@@ -167,6 +177,131 @@ async fn what_is_told_is_what_their_own_request_gets() {
     // It is told beside another reason, and not where it refuses nothing.
     assert_eq!(e.why_as_own("vera", None, "POST").await["freeze"], held);
     assert_eq!(e.why_as_own("vera", None, "GET").await.get("freeze"), None);
+    e.store.shutdown().await.unwrap();
+}
+
+/// The same of a service account: a role that it has or not, and a deny rule about it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_is_told_of_an_account_is_what_its_own_request_gets() {
+    let e = Env::new().await;
+    let made = e.new_account("app").await;
+    let uid: Uuid = serde_json::from_value(made["metadata"]["uid"].clone()).unwrap();
+    let as_own = async |method: &str| {
+        let owner = AccountOwner::Organization {
+            org: Name::new("acme").unwrap(),
+        };
+        let who = AsAccount::of(owner, e.acme, uid);
+        let told = e.why_as(who, question(app(), "", &web()), method, true);
+        told.await["access"].clone()
+    };
+    let both = async || [as_own("GET").await, as_own("POST").await];
+    assert_eq!(both().await, ["denied", "denied"]);
+    let give = |role: &str| json!({"spec": {"role": role, "principal": app()}});
+    e.done("POST", ACME, give("viewer")).await;
+    assert_eq!(both().await, ["allowed", "denied"]);
+    e.done("POST", ACME, give("editor")).await;
+    assert_eq!(both().await, ["allowed", "allowed"]);
+    let mut rule = e.rule_on(&web(), "r").await;
+    rule["spec"]["principals"] = json!([{"kind": "service_accounts"}]);
+    e.put_rule("r", rule.to_string().into_bytes()).await;
+    assert_eq!(both().await, ["allowed", "denied"]);
+    e.store.shutdown().await.unwrap();
+}
+
+/// Where the provider's record names no claim for groups, no sign-in there says any: what is told is that,
+/// whatever was asked, and it is no guess. A deny rule about a group holds for these people.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_provider_that_says_no_groups_is_told_as_its_people_are_decided() {
+    let e = Env::new().await;
+    e.grant(&org(), "editor", "eddy").await;
+    let ops = json!({"kind": "group", "provider": "idp", "id": "ops"});
+    let to_ops = json!({"spec": {"role": "editor", "principal": ops}});
+    e.done("POST", ACME, to_ops).await;
+    let mut idp = provider(&org(), IDP);
+    idp["spec"]["groups_claim"] = json!("");
+    e.put(IDP_KEY, idp).await;
+    let as_own = async |id: &str, groups: Option<Value>| {
+        let mut body = question(person(id), "", &web());
+        if let Some(groups) = groups {
+            body["groups"] = groups;
+        }
+        let told = e.why_as(e.user(id), body, "POST", true).await;
+        assert_eq!(told["principal"]["groups_stated"], false);
+        told["access"].clone()
+    };
+    for groups in [None, Some(json!([]))] {
+        assert_eq!(as_own("eddy", groups.clone()).await, "allowed");
+        assert_eq!(as_own("nobody", groups).await, "denied");
+    }
+    let mut rule = e.rule_on(&web(), "r").await;
+    rule["spec"]["principals"] = json!([
+        {"kind": "group", "provider": "idp", "provider_uid": IDP, "id": "interns"},
+    ]);
+    e.put_rule("r", rule.to_string().into_bytes()).await;
+    for groups in [None, Some(json!([]))] {
+        assert_eq!(as_own("eddy", groups).await, "denied");
+    }
+    let mut body = question(person("eddy"), LIST, &web());
+    body["groups"] = json!(["ops"]);
+    let (status, v) = e.by_key("POST", WHY, body).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
+    let why = v["error"]["message"].as_str().unwrap();
+    assert!(why.contains("says no groups"), "{why}");
+    e.store.shutdown().await.unwrap();
+}
+
+/// A permission is explained where a request asks it, and nowhere else: a role on a project gives there
+/// what is only asked on the organization, and the request is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_permission_is_explained_where_it_is_asked() {
+    let e = Env::new().await;
+    e.grant(&web(), "admin", "pat").await;
+    let tag = json!({"name": "env", "values": [{"name": "prod"}]});
+    let (status, v) = e.asked(e.user("pat"), "POST", super::tags::KEYS, tag).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{v}");
+    for (permission, on, place) in [
+        ("iam.tagKeys.create", web(), "the organization"),
+        (TROUBLESHOOTER, web(), "the organization"),
+        ("tenancy.projectQuotas.update", web(), "the organization"),
+        (CREATE, org(), "a project"),
+        (
+            "tenancy.projects.create",
+            web(),
+            "the organization or a folder",
+        ),
+    ] {
+        let body = question(person("pat"), permission, &on);
+        let (status, v) = e.by_key("POST", WHY, body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{permission}: {v}");
+        let why = v["error"]["message"].as_str().unwrap();
+        assert!(why.contains(&format!("is asked on {place},")), "{why}");
+    }
+    let there = question(person("pat"), "iam.tagKeys.create", &org());
+    assert_eq!(e.why(there).await["access"], "denied");
+    e.store.shutdown().await.unwrap();
+}
+
+/// A role on a folder counts in the projects in it, and is told with the folder.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_role_on_a_folder_is_told_in_its_projects() {
+    let e = Env::new().await;
+    let eng = "/v1/orgs/acme/folders?folder_id=eng";
+    e.done("POST", eng, json!({"spec": {}})).await;
+    e.done(
+        "POST",
+        "/v1/orgs/acme/projects/web:move",
+        json!({"parent": "eng"}),
+    )
+    .await;
+    let to_ann = json!({"spec": {"role": "viewer", "principal": person("ann")}});
+    e.done("POST", "/v1/orgs/acme/folders/eng/roleBindings", to_ann)
+        .await;
+    let told = e.why_as_own("ann", Some(&[]), "GET").await;
+    assert_eq!(told["access"], "allowed");
+    assert_eq!(effects(&told), [("viewer", "gives")]);
+    let eng = json!({"kind": "folder", "org": "acme", "folder": "eng"});
+    let on = &told["role_bindings"][0]["role_binding"]["metadata"]["node"];
+    assert_eq!(*on, eng, "{told}");
     e.store.shutdown().await.unwrap();
 }
 
@@ -314,6 +449,7 @@ async fn a_question_that_has_no_answer_is_refused() {
 async fn who_they_are_now_is_told_beside_their_roles() {
     let e = Env::new().await;
     e.new_account("app").await;
+    e.role("listers", 1, &[LIST]).await;
     let give = |role: &str, to: Value| json!({"spec": {"role": role, "principal": to}});
     e.done("POST", ACME, give("viewer", app())).await;
     e.done("POST", ACME, give("viewer", person("ann"))).await;
@@ -359,6 +495,11 @@ async fn who_they_are_now_is_told_beside_their_roles() {
     let told = e.why(ann_lists()).await;
     assert_eq!(told["access"], "denied");
     assert_eq!(told["principal"], as_they_are(true, false, false));
+    // None would help while they do not belong there.
+    assert_eq!(
+        (&told["roles"], &told["custom_roles"]),
+        (&json!([]), &json!([]))
+    );
     assert_eq!(effects(&told), [("viewer", "not_applied")]);
     e.put(IDP_KEY, provider(&org(), Uuid::from_u128(77))).await;
     let told = e.why(ann_lists()).await;

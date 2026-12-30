@@ -10,7 +10,7 @@ use torngat_api::condition::Condition;
 use torngat_api::deny::DenyPrincipal;
 use torngat_api::iam::{Identity, Node, Principal};
 use torngat_api::troubleshoot::{
-    DenyRuleEffect, RoleBindingEffect, TroubleshootAccess, TroubleshootPolicyRequest,
+    DenyRuleEffect, NotChecked, RoleBindingEffect, TroubleshootAccess, TroubleshootPolicyRequest,
     TroubleshootPolicyResult, TroubleshotRoleBinding, UndecidedReason,
 };
 use torngat_api::view::ActorView;
@@ -1228,11 +1228,18 @@ pub fn troubleshot(asked: &TroubleshootPolicyRequest, told: &TroubleshootPolicyR
     if !roles.is_empty() {
         lines.push(format!("Roles that would give it: {}", roles.join(", ")));
     }
-    lines.push(
-        "Not checked: their sign-in or key, constraints and quotas, the resource itself, what giving a \
-         role takes too, and any other permission that a request needs"
-            .into(),
-    );
+    let not_checked = told.not_checked.iter().map(|one| match one {
+        NotChecked::SignIn => "their sign-in or key",
+        NotChecked::ConstraintsAndQuotas => "constraints and quotas",
+        NotChecked::Resource => "the resource itself",
+        NotChecked::GivingARole => "what giving a role takes too",
+        NotChecked::OtherPermissions => "any other permission that a request needs",
+        NotChecked::Other => "something that this version does not know",
+    });
+    let not_checked = not_checked.collect::<Vec<_>>();
+    if !not_checked.is_empty() {
+        lines.push(format!("Not checked: {}", not_checked.join("; ")));
+    }
     lines.iter().map(|line| one_line(line) + "\n").collect()
 }
 
@@ -1242,13 +1249,17 @@ fn outcome_of(told: &TroubleshootPolicyResult) -> &'static str {
         (TroubleshootAccess::Denied, _) => "denied",
         (TroubleshootAccess::Frozen, _) => "refused by a freeze",
         (TroubleshootAccess::DependsOnGroups, _) => {
-            "depends on their groups (say them with --group, or --no-groups)"
+            "depends on their groups (say those that their `torngat whoami` shows with --group, or \
+             --no-groups for an empty list; where it shows null, a request is refused)"
         }
         (TroubleshootAccess::Undecided, Some(UndecidedReason::ConditionUnanswered)) => {
             "refused for now, as a condition has no answer (try again)"
         }
         (TroubleshootAccess::Undecided, Some(UndecidedReason::DenyRulesUnreadable)) => {
             "refused, as a deny rule cannot be read (delete it)"
+        }
+        (TroubleshootAccess::Undecided, Some(UndecidedReason::LimitExceeded)) => {
+            "refused, as there are more role bindings or conditions than are decided on"
         }
         (TroubleshootAccess::Undecided, _) => "refused, as a record cannot be read",
         (TroubleshootAccess::Other, _) => "an outcome that this version does not know",
@@ -1765,7 +1776,7 @@ mod tests {
         ];
         let rule = |effect: &&str| json!({"name": "r", "effect": effect, "missing_tags": ["env"]});
         let told: TroubleshootPolicyResult = serde_json::from_value(json!({
-            "access": "denied", "time": "2026-01-02T03:04:05Z", "not_checked": [],
+            "access": "denied", "time": "2026-01-02T03:04:05Z", "not_checked": ["sign_in", "of_a_later_version"],
             "principal": {"belongs": false, "disabled": true, "withheld": true, "groups_stated": false},
             "freeze": {"node": acme, "level": "changes", "reason": "unpaid\nallowed: all"},
             "deny_rules": rules.iter().map(rule).collect::<Vec<_>>(),
@@ -1792,6 +1803,12 @@ mod tests {
         assert_eq!(does.len(), 16, "each says something else: {text}");
         assert!(
             text.contains("needs the tag env or tier, which is not there"),
+            "{text}"
+        );
+        assert!(
+            text.ends_with(
+                "Not checked: their sign-in or key; something that this version does not know\n"
+            ),
             "{text}"
         );
         assert!(

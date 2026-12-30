@@ -25,10 +25,13 @@ pub struct TroubleshootPolicyRequest {
     pub principal: Principal,
     /// The permission, as `iam.roleBindings.create`.
     pub permission: String,
-    /// The organization, or a folder or a project of it.
+    /// The organization, or a folder or a project of it: the kind of place that a request asks the permission
+    /// on. Another is refused.
     pub node: Node,
     /// The groups that the user is in, by their identifiers at the provider: only the user's token says
-    /// them. Left out, the answer can be `depends_on_groups`. An empty list says that they are in none.
+    /// them. Left out, the answer can be `depends_on_groups`. An empty list is for a user in
+    /// no group: `whoami` shows them an empty list too. Where it shows `null`, the token does not say, and this
+    /// is left out. For the users of a provider without a `groups_claim`, no group is taken.
     #[cfg_attr(feature = "schema", schemars(with = "Vec<String>"))]
     #[serde(
         default,
@@ -150,7 +153,8 @@ pub struct TroubleshootPolicyResult {
     /// The freeze that refuses the permission there, also when something else does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub freeze: Option<TroubleshotFreeze>,
-    /// The predefined roles that would give the permission, when none does and no deny rule refuses it.
+    /// The predefined roles that would give the permission, when none does and no deny rule refuses it. The list
+    /// is empty while the principal does not belong to the organization.
     pub roles: Vec<RoleName>,
     /// The same of the organization's custom roles; none is named for a service account.
     pub custom_roles: Vec<RoleName>,
@@ -191,6 +195,8 @@ pub enum UndecidedReason {
     DenyRulesUnreadable,
     /// A record that the decision needs cannot be read.
     RecordUnreadable,
+    /// There are more role bindings in one place, or more conditions, than are decided on.
+    LimitExceeded,
     /// Any word this version does not know, one of a later release.
     #[serde(other)]
     #[cfg_attr(feature = "schema", schemars(skip))]
@@ -210,7 +216,7 @@ pub struct TroubleshotPrincipal {
     pub disabled: bool,
     /// Whether they are a service account, and this is a permission that no role gives to one.
     pub withheld: bool,
-    /// Whether the question said the user's groups.
+    /// Whether the user's groups were said. Never of a provider that says none.
     pub groups_stated: bool,
 }
 

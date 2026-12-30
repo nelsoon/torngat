@@ -158,19 +158,29 @@ torngat access troubleshoot --principal user:corp/00u1ab2cd --permission compute
 denied: compute.instances.create on orgs/acme/projects/web for user:corp/00u1ab2cd
 deny rule no-changes: denies it
 role binding 5b1d7c34-2f0a-4c0e-9c59-7a4a0b8d2e61, editor to group:corp/3f0c9a4e-6d1b-4c55-9f1e-2f6a1b7c8d90 on orgs/acme: gives it
-Not checked: their sign-in or key, constraints and quotas, the resource itself, what giving a role takes too, and any other permission that a request needs
+Not checked: their sign-in or key; constraints and quotas; the resource itself; what giving a role takes too; any other permission that a request needs
 ```
 
 The first line is what a request of theirs would get now. Then comes what it is made of: whether they belong to the organization, a freeze,
 each deny rule about them, and each role binding about them there and above, with why it gives the permission or not. When a role would help,
 the last lines name those that would do. It changes nothing.
 
-- **Say the user's groups with `--group`**, once for each, or `--no-groups`. Only the user's own sign-in says them: they see them with
-  `torngat whoami`. Without them the answer can be that it depends on their groups.
+- **Say the user's groups with `--group`**, once for each. Only the user's own sign-in says them: they see them with `torngat whoami`.
+  Without them the answer can be that it depends on their groups.
+- **`--no-groups` is only for somebody whose `torngat whoami` shows an empty list**, `"groups": []`. Where it shows `null`, their
+  sign-in did not say their groups: a deny rule about a group then holds for them, and a role given to a group does not. Leave out both
+  options for them. When the answer is that it depends on their groups, a request of theirs is refused.
+- When your identity provider is set up to say no groups at all, the answer takes that into account, and `--group` is refused.
+- **Ask about the place where the permission is used**: `compute.instances.create` on a project, `iam.tagKeys.create` on the organization. On
+  another kind of place the question is refused, and the refusal says where to ask.
 - **It says nothing of people and service accounts of another organization**: ask an administrator of theirs about the account itself, and
   look at the role bindings here with `torngat access list`.
 - For a service account no role of the organization's own is named among those that would do.
-- An account or an identity provider that is disabled is said on a line of its own: what is said of the roles is then how it is once it is enabled.
+- **A service account that is disabled** is said on a line of its own. The first line is then what it would get once it is enabled: until then every
+  request of it is refused, also where the answer is `allowed`.
+- **An identity provider that is disabled** is said on a line of its own too. Its people do not belong to the organization while it is, so
+  the answer is `denied`, and no role is named: none counts until the provider is enabled.
+- A project or a folder that is being deleted cannot be asked about.
 - While a freeze holds the organization or the project, a request that only takes access away can still go through where the answer is
   `refused by a freeze`.
 - A role for a time whose time is over is shown as a condition that is false, with its end. That somebody may *ask* for a role is not shown:
@@ -178,7 +188,8 @@ the last lines name those that would do. It changes nothing.
 - **When a deny rule cannot be read**, everybody's requests are refused, this one too. The [emergency account](#the-emergency-account) can still ask, and
   delete the rule.
 - To let somebody else ask, give them a [role of your own](#roles-of-your-own) with `iam.policyTroubleshooter.get`, on the organization. It shows them
-  the role bindings and the deny rules about whoever they ask about, also when they may not list those. A deny rule on reading role
+  the role bindings and the deny rules about whoever they ask about, the reason of a freeze, and the names of tags that a condition needs, also when
+  they may not list those. A deny rule on reading role
   bindings does not stop it: to keep somebody from being told, name `iam.policyTroubleshooter.get` in the rule, on the organization.
 
 ## Deny rules: what nobody may do, whatever their roles
@@ -755,7 +766,7 @@ To ask why somebody has a permission or not. `node` is the organization, or a fo
 }
 ```
 
-`access` in the answer is `allowed`, `denied`, `frozen`, `depends_on_groups` or `undecided`; each entry of `role_bindings` and `deny_rules` has its `effect`.
+Leave `groups` out for a person whose `whoami` has `"groups": null`; `[]` is for one whose has `[]`. `access` in the answer is `allowed`, `denied`, `frozen`, `depends_on_groups` or `undecided`; each entry of `role_bindings` and `deny_rules` has its `effect`.
 
 The body of `:approve` is `{}` for all that was asked, or less of it: `{"seconds": 600, "node": {"kind": "project", "org": "acme",
 "project": "web"}}`. Add the `"etag"` of the request as you read it: when it was changed since, it is not approved (`409`).

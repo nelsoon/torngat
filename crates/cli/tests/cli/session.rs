@@ -95,6 +95,8 @@ struct State {
     ends_after: usize,
     /// What the API got: the method and path, the token, and whether a certificate was proved.
     api: Vec<(String, String, bool)>,
+    /// Whoever asks for the projects lacks the permission.
+    refuses: bool,
     /// The API holds its answers about projects.
     holds: bool,
     /// What the provider answers, after a wait and once it does not hold (renewals); with the status
@@ -504,6 +506,14 @@ fn api_double(state: Arc<Mutex<State>>) -> axum::Router {
         }
         if req.uri.path() == WHOAMI {
             return axum::Json(who).into_response();
+        }
+        if s.refuses && req.uri.path().ends_with("/projects") {
+            let on = req.uri.path().trim_start_matches("/v1/");
+            let on = on.trim_end_matches("/projects");
+            let details = json!([{"permission": "tenancy.projects.list", "resource": on}]);
+            let refused = json!({"error": {"code": 403, "status": "PERMISSION_DENIED",
+                "message": "not granted", "details": details}});
+            return (StatusCode::FORBIDDEN, axum::Json(refused)).into_response();
         }
         // An operation is done once the API made or renewed a session: a wait sees that with a renewed one only.
         if req.uri.path().contains("/operations/") {
@@ -1535,6 +1545,22 @@ async fn a_person_goes_to_another_organization() {
     assert_eq!(s.sent(), [sent(LEAVE, visit_token(2))]);
     assert!(!s.path("partner.json").exists() && s.path("acme.json").exists());
     assert!(s.state().sessions.contains_key(&session_token(0)));
+}
+
+/// Who is refused in their own organization is told where an administrator sees why. A guest is not: the
+/// organization that refuses them cannot explain them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_command_says_who_can_see_why_and_not_to_a_guest() {
+    let s = Signed::new(3600).await;
+    assert_eq!(s.run(&["visit", "partner"]).await.code, 0);
+    s.state().refuses = true;
+    let hint = "torngat access troubleshoot";
+    for (session, path, is_told) in [("acme", PROJECTS, true), ("partner", THERE, false)] {
+        let o = s.run(&["--session", session, "api", "GET", path]).await;
+        assert_eq!(o.code, 1, "{}", o.stdout);
+        assert!(o.stderr.contains("not granted"), "{}", o.stderr);
+        assert_eq!(o.stderr.contains(hint), is_told, "{session}: {}", o.stderr);
+    }
 }
 
 /// It is renewed by another visit: before its end, for which the session at home is renewed first, and

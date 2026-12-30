@@ -887,6 +887,15 @@ impl Client {
         Err(failed.join("; "))
     }
 
+    /// [`how_to_see_why`], but for who is at another organization than their own: that one cannot explain
+    /// them.
+    fn how_to_see_why(&self, body: &[u8]) -> &'static str {
+        if self.session.as_ref().is_some_and(Place::is_visit) {
+            return "";
+        }
+        how_to_see_why(body)
+    }
+
     /// The request to `api`, and its redirects to the leader.
     async fn follow(
         &self,
@@ -931,7 +940,7 @@ impl Client {
                 let (status, after) = (answer.status, answer.retry_after());
                 let (text, settles, nothing_done) = match answer.bytes().await {
                     Ok(body) => (
-                        error_text(status, &body) + how_to_see_why(&body),
+                        error_text(status, &body) + self.how_to_see_why(&body),
                         settles(status, &body),
                         says_nothing_done(&body),
                     ),
@@ -1730,6 +1739,15 @@ mod tests {
             br#"{"error":{"details":[{"metadata":{"resource":"orgs/acme"},"reason":"FROZEN"}]}}"#;
         assert_eq!(how_to_see_why(frozen), "");
         assert_eq!(how_to_see_why(b"<html>"), "");
+    }
+
+    /// A question changes nothing, so it goes on at the next address after any `503`.
+    #[test]
+    fn a_question_about_access_can_be_repeated() {
+        let asks = |path| can_repeat(&Method::POST, path);
+        assert!(asks("/v1/orgs/acme/policy:troubleshoot"));
+        assert!(!asks("/v1/orgs/acme/roleBindings"));
+        assert!(!asks("/v1/orgs/acme/projects/policy:troubleshoot"));
     }
 
     /// The commands that show the limits with a formula are given for those alone, and never with a

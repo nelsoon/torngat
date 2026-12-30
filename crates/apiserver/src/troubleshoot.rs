@@ -10,7 +10,9 @@
 
 use axum::extract::{Extension, Path, State};
 use torngat_api::Name;
-use torngat_api::iam::{AccountOwner, Node, NotApplied, Principal as Grantee, RoleBindingStatus};
+use torngat_api::iam::{
+    AccountOwner, Node, NodeKind, NotApplied, Principal as Grantee, RoleBindingStatus,
+};
 use torngat_api::identity::Groups;
 use torngat_api::troubleshoot::{
     DenyRuleEffect, NotChecked, RoleBindingEffect, TroubleshootAccess, TroubleshootError,
@@ -34,6 +36,7 @@ use crate::handlers::{body, name, now};
 use crate::identity_providers::{no_such_provider, provider_key, uid_to_name, whole_record};
 use crate::load::visitor::CheckedBy;
 use crate::role_bindings::{shown_as, shown_with};
+use crate::routes::asked_on;
 use crate::service_accounts::{account_key, no_such_account, unreadable_account};
 use crate::tenancy::{Body, resolved};
 use crate::{ApiError, AppState};
@@ -64,6 +67,15 @@ pub(crate) async fn troubleshoot_policy(
             "permission: it is of the platform, and nobody has it in an organization",
         ));
     }
+    let (kind, places) = (asked.node.kind(), asked_on(permission));
+    if !places.contains(&kind) {
+        let or: Vec<_> = places.iter().map(|k| a_place(*k)).collect();
+        return Err(invalid(format!(
+            "node: {permission} is asked on {}, and never on {}: a role there does not give it",
+            or.join(" or "),
+            a_place(kind)
+        )));
+    }
     let about = About::find(&st, (&org, org_uid), asked.principal, asked.groups).await?;
     let told = about
         .explained(&st, authorized.evaluator(), permission, &asked.node)
@@ -76,6 +88,15 @@ pub(crate) async fn troubleshoot_policy(
     Ok(Show(told))
 }
 
+fn a_place(kind: NodeKind) -> &'static str {
+    match kind {
+        NodeKind::Platform => "the platform",
+        NodeKind::Organization => "the organization",
+        NodeKind::Folder => "a folder",
+        NodeKind::Project => "a project",
+    }
+}
+
 /// Whom it is about, as they are now.
 struct About {
     asked: Grantee,
@@ -83,6 +104,9 @@ struct About {
     who: Who,
     /// The account, or the provider of the user.
     is_disabled: bool,
+    /// The user's provider says nobody's groups: that is what every request of theirs is decided on, and no
+    /// want of the question.
+    says_no_groups: bool,
 }
 
 impl About {
@@ -94,6 +118,7 @@ impl About {
         asked: Grantee,
         groups: Option<Vec<String>>,
     ) -> Result<Self, ApiError> {
+        let mut says_no_groups = false;
         let (who, is_disabled) = match &asked {
             Grantee::User(user) => {
                 let provider = &user.provider;
@@ -105,6 +130,14 @@ impl About {
                     Some(p) if p.spec.disabled => (p.metadata.uid, true),
                     record => (uid_to_name(provider, record.as_ref())?, false),
                 };
+                says_no_groups = record.is_some_and(|p| p.spec.groups_claim.is_empty());
+                if says_no_groups && groups.as_ref().is_some_and(|groups| !groups.is_empty()) {
+                    return Err(invalid(format!(
+                        "groups: the identity provider {provider} says no groups of anybody (it has no \
+                         groups_claim), so leave them out"
+                    )));
+                }
+                let groups = groups.filter(|_| !says_no_groups);
                 let who = Who::User(User {
                     owner: Owner::Organization(org_uid),
                     provider_uid,
@@ -135,6 +168,7 @@ impl About {
             asked,
             who,
             is_disabled,
+            says_no_groups,
         })
     }
 
@@ -179,26 +213,34 @@ impl About {
         };
         let judged = judge(st, &*with_bound, &mut facts, &mut read.places, &question).await;
         let (facts, outcome) = (judged.facts, &judged.outcome);
-        let undecided = outcome.as_ref().err().map(|e| match e {
-            Undecided::NoAnswer => UndecidedReason::ConditionUnanswered,
-            Undecided::TooManyDenyRules | Undecided::UnreadableDenyRule => {
-                st.loads.log_unusable_rules(facts, e);
-                UndecidedReason::DenyRulesUnreadable
+        let undecided = outcome.as_ref().err().map(|e| {
+            let reason = reason_of(e);
+            match reason {
+                // Logged with the condition ([`crate::load::Loads::log_unanswered`]).
+                UndecidedReason::ConditionUnanswered => {}
+                UndecidedReason::DenyRulesUnreadable => st.loads.log_unusable_rules(facts, e),
+                _ => tracing::error!(%permission, error = %e, "access could not be explained"),
             }
-            e => {
-                tracing::error!(%permission, error = %e, "access could not be explained");
-                UndecidedReason::RecordUnreadable
-            }
+            reason
         });
         let found = with_bound.explain(facts, who, &self.asked, permission, scope, outcome);
-        let found =
+        let mut found =
             found.map_err(|e| ApiError::Internal(format!("{permission} on {node}: {e}")))?;
+        if !found.belongs {
+            // No role counts for them.
+            found.held_by.clear();
+        }
         let custom_roles = match outcome {
             // No role would do while a rule refuses.
-            Ok(Outcome::Deny { rules, .. }) if rules.is_empty() => {
-                let all = with_custom(st, evaluator, read.roles(|_| true));
-                let all = all.map_err(|e| ApiError::Internal(e.to_string()))?;
-                all.custom_roles(facts, who, permission, scope)
+            Ok(Outcome::Deny { rules, .. }) if rules.is_empty() && found.belongs => {
+                match with_custom(st, evaluator, read.roles(|_| true)) {
+                    Ok(all) => all.custom_roles(facts, who, permission, scope),
+                    // Their own request is then not decided either.
+                    Err(e) => {
+                        tracing::error!(%permission, error = %e, "access could not be explained");
+                        return Ok(self.unreadable());
+                    }
+                }
             }
             _ => Vec::new(),
         };
@@ -229,6 +271,7 @@ impl About {
                 Access::Denied => TroubleshootAccess::Denied,
                 Access::Frozen => TroubleshootAccess::Frozen,
                 Access::Undecided => TroubleshootAccess::Undecided,
+                Access::DependsOnGroups if self.says_no_groups => TroubleshootAccess::Denied,
                 Access::DependsOnGroups => TroubleshootAccess::DependsOnGroups,
             },
             principal: TroubleshotPrincipal {
@@ -268,6 +311,21 @@ impl About {
             roles: Vec::new(),
             custom_roles: Vec::new(),
             not_checked: NotChecked::ALL.to_vec(),
+        }
+    }
+}
+
+fn reason_of(e: &Undecided) -> UndecidedReason {
+    match e {
+        Undecided::NoAnswer => UndecidedReason::ConditionUnanswered,
+        Undecided::TooManyDenyRules | Undecided::UnreadableDenyRule => {
+            UndecidedReason::DenyRulesUnreadable
+        }
+        Undecided::TooManyBindings(_) | Undecided::TooManyFormulas => {
+            UndecidedReason::LimitExceeded
+        }
+        Undecided::BrokenChain | Undecided::TagsNotRead(_) | Undecided::DenyRulesNotRead => {
+            UndecidedReason::RecordUnreadable
         }
     }
 }
@@ -328,5 +386,28 @@ fn rule(found: &ExplainedRule<'_>) -> TroubleshotDenyRule {
             Said::NotNeeded => E::ConditionNotNeeded,
         },
         missing_tags: missing(found.said),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Too many of something is no damage, and is not told as such.
+    #[test]
+    fn what_is_too_much_has_a_reason_of_its_own() {
+        use UndecidedReason as R;
+        for (e, want) in [
+            (
+                Undecided::TooManyBindings(Node::Platform {}),
+                R::LimitExceeded,
+            ),
+            (Undecided::TooManyFormulas, R::LimitExceeded),
+            (Undecided::BrokenChain, R::RecordUnreadable),
+            (Undecided::UnreadableDenyRule, R::DenyRulesUnreadable),
+            (Undecided::NoAnswer, R::ConditionUnanswered),
+        ] {
+            assert_eq!(reason_of(&e), want, "{e}");
+        }
     }
 }

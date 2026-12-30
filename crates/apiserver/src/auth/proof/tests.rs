@@ -152,6 +152,56 @@ fn nothing_decides_but_where_conditions_are_judged() {
     assert!(decisions("decide(state, evaluator, caller)").is_empty());
 }
 
+/// Each place where a handler asks a permission past its route's: the permission and where it is asked are in
+/// `routes::ASKED_BY_HANDLERS`, unless a route asks the same there, or the route's own had to be there
+/// first. A new line here is one to look at for that: without it the troubleshooter
+/// refuses a question that has an answer.
+#[test]
+fn every_place_that_a_handler_asks_on_is_known() {
+    let mut found = BTreeSet::new();
+    each_file(|file, code| {
+        if file == "auth/proof.rs" {
+            return;
+        }
+        let code = code.replace(" .", ".");
+        for asks in [
+            ".also(",
+            ".also_now(",
+            ".asking(",
+            ".moving(",
+            ".lacks(",
+            ".lacks_past_a_freeze(",
+            ".giving_in(",
+            "Sees::of(",
+        ] {
+            for (at, _) in code.match_indices(asks) {
+                found.insert(format!("{file} {}: {asks}", function(&code, at)));
+            }
+        }
+    });
+    let known = [
+        "access_requests.rs end_in: .lacks_past_a_freeze(",
+        "access_requests.rs get_access_request: Sees::of(",
+        "access_requests.rs list_access_requests: Sees::of(",
+        "custom_limits/trial.rs test_custom_limit: .also_now(",
+        "eligibilities.rs create_in: .giving_in(",
+        "eligibilities.rs get_eligibility: Sees::of(",
+        "eligibilities.rs list_eligibilities: Sees::of(",
+        "eligibilities.rs of: .lacks(",
+        "eligibilities.rs twice: .lacks(",
+        "platform/members.rs make: .asking(",
+        "platform/nodes.rs update_node: .also(",
+        "quotas.rs change: .also(",
+        "quotas.rs change: .also_now(",
+        "role_bindings.rs create_in: .also(",
+        "role_bindings.rs get_policy: .also(",
+        "role_bindings.rs named_to: .also_now(",
+        "tag_bindings.rs edited: .also_now(",
+        "tenancy/moves.rs asked: .moving(",
+    ];
+    assert_eq!(found, known.map(str::to_owned).into());
+}
+
 const KNOWN: &[&str] = &[
     // The proof itself, and who leads.
     "auth/proof.rs confirm_leader: confirm_leader",

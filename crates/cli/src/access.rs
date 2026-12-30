@@ -341,7 +341,9 @@ pub(crate) enum AccessCmd {
         /// sign-in says them, so without it the answer can be that it depends on their groups
         #[arg(long = "group", value_name = "ID")]
         groups: Vec<String>,
-        /// The user is in no group
+        /// The user is in no group: only for one whose `torngat whoami` shows an empty list of groups. Where it
+        /// shows `null`, their sign-in does not say them, and a deny rule about a group can hold for them:
+        /// leave out both options
         #[arg(long, conflicts_with = "groups")]
         no_groups: bool,
     },

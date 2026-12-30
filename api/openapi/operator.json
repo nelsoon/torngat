@@ -13822,7 +13822,7 @@
         "description": "The question.",
         "properties": {
           "groups": {
-            "description": "The groups that the user is in, by their identifiers at the provider: only the user's token says them. Left out, the answer can be `depends_on_groups`. An empty list says that they are in none.",
+            "description": "The groups that the user is in, by their identifiers at the provider: only the user's token says them. Left out, the answer can be `depends_on_groups`. An empty list is for a user in no group: `whoami` shows them an empty list too. Where it shows `null`, the token does not say, and this is left out. For the users of a provider without a `groups_claim`, no group is taken.",
             "items": {
               "type": "string"
             },
@@ -13830,7 +13830,7 @@
           },
           "node": {
             "$ref": "#/components/schemas/GrantNodeInput",
-            "description": "The organization, or a folder or a project of it."
+            "description": "The organization, or a folder or a project of it: the kind of place that a request asks the permission on. Another is refused."
           },
           "permission": {
             "description": "The permission, as `iam.roleBindings.create`.",
@@ -13897,7 +13897,7 @@
             "type": "array"
           },
           "roles": {
-            "description": "The predefined roles that would give the permission, when none does and no deny rule refuses it.",
+            "description": "The predefined roles that would give the permission, when none does and no deny rule refuses it. The list is empty while the principal does not belong to the organization.",
             "items": {
               "$ref": "#/components/schemas/RoleName"
             },
@@ -14011,7 +14011,7 @@
             "type": "boolean"
           },
           "groups_stated": {
-            "description": "Whether the question said the user's groups.",
+            "description": "Whether the user's groups were said. Never of a provider that says none.",
             "type": "boolean"
           },
           "withheld": {
@@ -14075,7 +14075,7 @@
         "type": "object"
       },
       "UndecidedReason": {
-        "description": "Why nothing could be decided. Known values: `condition_unanswered`, `deny_rules_unreadable`, `record_unreadable`. A later release may add others.",
+        "description": "Why nothing could be decided. Known values: `condition_unanswered`, `deny_rules_unreadable`, `record_unreadable`, `limit_exceeded`. A later release may add others.",
         "type": "string"
       },
       "Unlimited": {
