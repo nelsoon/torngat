@@ -390,6 +390,80 @@ async fn a_local_user_signs_in_with_a_passkey() {
     assert_eq!(s.kept(), before);
 }
 
+/// A session that the API made and that is not kept is ended, by a passkey and at a provider: the file cannot be
+/// written, or the answer does not say who it is. Where it does not end, how long it lasts is said.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_that_is_not_kept_is_ended() {
+    let s = Signed::unsigned().await;
+    let by_passkey = |account: &str| {
+        let w = s.waits(account, &[]);
+        s.shown(&w, GOOD);
+        w.post(GOOD);
+        w.end()
+    };
+    let is_refused = |o: &Out, n: usize, why: &str| {
+        assert_eq!(o.code, 1, "{}", o.stderr);
+        assert!(o.stderr.contains(why), "{}", o.stderr);
+        let ended = (END.to_owned(), session_token(n), false);
+        assert_eq!(s.sent().last(), Some(&ended));
+        for name in ["acme.json", "acme-emergency.json"] {
+            assert!(!s.path(name).exists());
+        }
+    };
+
+    s.state().names_no_user = true;
+    let o = by_passkey("--user");
+    is_refused(&o, 1, "does not say which user signed in");
+    assert!(!o.stderr.contains("was not ended"), "{}", o.stderr);
+    s.state().names_no_user = false;
+
+    // Where the new file goes first.
+    for name in ["acme.new", "acme-emergency.new"] {
+        std::fs::create_dir(s.path(name)).unwrap();
+    }
+    is_refused(&by_passkey("--user"), 2, "acme.new");
+    is_refused(&by_passkey("--emergency"), 3, "acme-emergency.new");
+    let l = s.login(&[]);
+    s.signs_in(&l, &json!({}));
+    l.succeed();
+    is_refused(&l.end(), 4, "acme.new");
+
+    s.state().ends_none = true;
+    let o = by_passkey("--user");
+    is_refused(&o, 5, "The new session was not ended");
+    assert!(
+        o.stderr.contains("ends by itself in 60 more minutes"),
+        "{}",
+        o.stderr
+    );
+    assert!(!o.stderr.contains('\u{1b}'), "{}", o.stderr);
+}
+
+/// Nobody is sent to their provider where the session kept is of who signed in with a passkey.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_provider_s_sign_in_takes_no_passkey_s_session() {
+    let s = Signed::unsigned().await;
+    for (whose, of) in [
+        (
+            json!({"kind": "local_user", "uid": "uid-of-marie"}),
+            "of a local user",
+        ),
+        (json!({"kind": "emergency"}), "of the emergency account"),
+    ] {
+        let mut session = s.session(&session_token(0), ahead(3600));
+        session["whose"] = whose;
+        session["refresh"] = json!(null);
+        s.keep(&session);
+        let said = refusal(s.login_command(&["--no-browser"]));
+        assert!(
+            said.contains(&format!("there is a session acme {of}")),
+            "{said}"
+        );
+        assert!(!said.contains("/authorize"), "{said}");
+        assert_eq!((s.kept(), s.sent()), (session, vec![]));
+    }
+}
+
 /// A passkey is of one account, and nothing of a provider's sign-in goes with `--user`.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_user_s_sign_in_takes_no_other_way_in() {

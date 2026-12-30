@@ -140,9 +140,12 @@ torngat login --user --organization acme --sign-in https://signin.example.com
   long as your organization chose for the command line, and is not renewed: sign in again.
 - A session of somebody else is not replaced: the command says so and signs nobody in. Give `--session NAME` to keep both.
 - `--no-browser` and `--redirect-port PORT` are as [above](#sign-in), also for a machine that you reach over SSH.
-- Do it on a machine that nobody else uses: another user of it could have you open such a page for a command of theirs.
+- Do it on a machine that nobody else uses: another user of it could have you open such a page for a command of theirs. If
+  they are a local user of your organization too, they could also answer your command with their own passkey, and you would then work as them:
+  **check the name that the client says**.
 - **If the page shows the usual ways to sign in**, and does not ask to let the command in, the address was cut, or the page is of another
-  version than your client: open the whole address that the command shows, or tell your operator.
+  version than your client: open the whole address that the command shows, or tell your operator. If it speaks of the emergency account, the
+  end of the address was cut, `/user`.
 
 ## Use a session
 

@@ -645,8 +645,8 @@ the last `admin`:
 ## Local users
 
 A **local user** is a person whose account your organization keeps here, with no identity provider: a contractor, or everybody in an
-organization that has no provider. They [sign in with a passkey](sign-in.md#sign-in-with-a-passkey), in a browser. There is no
-command for them yet: an `admin` creates one in the API.
+organization that has no provider. They [sign in with a passkey](sign-in.md#sign-in-with-a-passkey), in a browser, or with
+`torngat login --user`. There is no command to manage them yet: an `admin` creates one in the API.
 
 ```
 POST /v1/orgs/acme/users?user_id=marie

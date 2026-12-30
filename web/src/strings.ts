@@ -170,8 +170,6 @@ export const strings = {
     ending: (minutes: number) =>
       `Your session ends in ${minutes === 1 ? 'a minute' : `${minutes} minutes`}. Finish what you do, then sign in again.`,
     nothingHere: 'Nothing can be changed here yet: use the torngat command.',
-    /** The command signs none of them in. */
-    localCannot: 'Nothing can be changed here yet.',
     emergencyCannot:
       'So far this account can only sign in and add a passkey here. To change something, use the torngat command: torngat login --emergency.',
     signOut: 'Sign out',

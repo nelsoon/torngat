@@ -471,6 +471,12 @@ async fn each_kind_of_account_has_its_own_entry() {
     *other.uri_mut() = "/v1/orgs/acme/emergency:redeem".parse().unwrap();
     assert_eq!(m.s.send(other).await.0, 401);
     assert_eq!(m.s.send(redeems(&given)).await.0, 201);
+    // The account's own code, handed in by a program that waits for a user.
+    let given = m.given().await;
+    assert_eq!(m.s.send(redeems(&given)).await.0, 401);
+    let mut own = redeems(&given);
+    *own.uri_mut() = "/v1/orgs/acme/emergency:redeem".parse().unwrap();
+    assert_eq!(m.s.send(own).await.0, 201);
     let reset = m.acts(&ada, "resetPasskeys").await;
     let of_account = json!({"code": reset["code"]});
     assert_eq!(m.step("acme", "beginEnrolment", of_account).await.0, 401);

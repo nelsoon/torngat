@@ -90,6 +90,8 @@ struct State {
     codes: HashMap<String, String>,
     /// The local user whose passkey a code is for; none: `marie`.
     user: &'static str,
+    /// It does not say which user.
+    names_no_user: bool,
     /// What it answers where one is handed in: to no code, if not `400`, and to any code.
     to_no_code: Option<u16>,
     to_a_code: Option<u16>,
@@ -452,6 +454,9 @@ fn api_double(state: Arc<Mutex<State>>) -> axum::Router {
                 let user = if s.user.is_empty() { "marie" } else { s.user };
                 who["subject"] = json!(format!("uid-of-{user}"));
                 who["user_name"] = json!(user);
+                if s.names_no_user {
+                    who.as_object_mut().unwrap().remove("subject");
+                }
             }
             let answer = json!({"token": made, "session": {"id": "1", "client": "cli",
                 "create_time": at(ahead(0)), "expire_time": at(until), "expires_in": 3600},

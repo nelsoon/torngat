@@ -8,7 +8,9 @@
 //!
 //! Stated limit: other users of this machine can see the address the browser is opened with. They can send
 //! codes that do not hold, which are waited past; and one who gets the person to open such a page for a
-//! port of their own, at any time, is let in if the passkey is shown there.
+//! port of their own, at any time, is let in if the passkey is shown there. To a command that waits
+//! for a local user, another one of the same organization can send a code for their own passkey, and it is then
+//! signed in as them: it says as whom, and does not replace the session of another person.
 
 use tokio::time::{Instant, timeout_at};
 

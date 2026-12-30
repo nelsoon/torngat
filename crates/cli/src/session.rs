@@ -463,12 +463,7 @@ impl Session {
 
     /// For how long who has a copy of the file can use it, for a person; `None`: it has ended.
     fn still_good(&self) -> Option<String> {
-        let left = (self.copy_lasts() - OffsetDateTime::now_utc()).whole_seconds();
-        if left <= 0 {
-            return None;
-        }
-        let minutes = left / 60 + 1;
-        let plural = if minutes == 1 { "" } else { "s" };
+        let time = time_to(self.copy_lasts())?;
         let key = self.by_key().map_or("", |_| " and the key");
         let refresh = if self.refresh.is_some() {
             ", as it is renewed with your sign-in at your identity provider: end that one there"
@@ -476,8 +471,20 @@ impl Session {
             ""
         };
         Some(format!(
-            "Whoever has a copy of its file{key} can use it for {minutes} more minute{plural}{refresh}"
+            "Whoever has a copy of its file{key} can use it for {time}{refresh}"
         ))
+    }
+
+    /// Ends it, which was just made and is not kept: `why`, with how long it lasts where it was not ended.
+    async fn given_up(&self, c: &Client, why: String) -> String {
+        match (self.end(c, SHORT).await, time_to(self.until)) {
+            (Err(e), Some(time)) => format!(
+                "{why}. The new session was not ended: {}. It ends by itself in {time}. This command keeps \
+                 nothing of it, so there is nothing for you to do",
+                output::one_line(&e.text)
+            ),
+            _ => why,
+        }
     }
 
     /// Whether it is at another organization than its holder's own: another one takes its place, and
@@ -536,6 +543,14 @@ impl Session {
     fn copy_lasts(&self) -> OffsetDateTime {
         self.renewed_until().unwrap_or(self.until)
     }
+}
+
+/// How long it is until `end`, for a person; `None`: it is past.
+fn time_to(end: OffsetDateTime) -> Option<String> {
+    let left = (end - OffsetDateTime::now_utc()).whole_seconds();
+    let minutes = left / 60 + 1;
+    let plural = if minutes == 1 { "" } else { "s" };
+    (left > 0).then(|| format!("{minutes} more minute{plural}"))
 }
 
 /// What a request is sent with. A renewal leaves the token and moves the time: both tell whether the
@@ -1226,9 +1241,9 @@ impl Place {
         Ok(())
     }
 
-    /// Refuses a sign-in to `organization` at the API of `c` where a session of another one, or of
-    /// another cluster, is kept. A file that cannot be used is no reason: the sign-in replaces it.
-    /// A folder that others can open is one: nothing is kept there.
+    /// Refuses a sign-in at a provider to `organization` at the API of `c` where a session of another one, of
+    /// another cluster, or that a passkey gave, is kept. A file that cannot be used is no reason: the sign-in
+    /// replaces it. A folder that others can open is one: nothing is kept there.
     /// A session of the cluster `replaced` is one that the person agreed to replace.
     pub fn is_free_for(
         &self,
@@ -1237,7 +1252,12 @@ impl Place {
         replaced: Option<&str>,
     ) -> Result<(), String> {
         self.has_folder()?;
-        self.is_free(c, organization, replaced, None)
+        self.is_free(c, organization, replaced, None)?;
+        match self.read().map(|s| s.whose) {
+            Ok(Whose::LocalUser { .. }) => Err(self.taken("of a local user")),
+            Ok(Whose::Emergency {}) => Err(self.taken("of the emergency account")),
+            _ => Ok(()),
+        }
     }
 
     /// With the sign-in to keep, also where the session kept is another person's.
@@ -1405,10 +1425,14 @@ impl Place {
         };
         let s = Session::of(c, organization.clone(), whose, None, &made);
         // Another local user than the one whose session is here. Theirs, just made, is not left behind.
-        if let Err(why) = self.is_free(c, organization, None, Some(&s.whose)) {
-            let left = s.end(c, SHORT).await.err();
-            let left = left.map(|e| format!(". The new session was not ended: {e}"));
-            return Err(no(why + &left.unwrap_or_default()));
+        let is_free = match &s.whose {
+            Whose::LocalUser { uid } if uid.is_empty() => {
+                Err("the API's answer does not say which user signed in".into())
+            }
+            whose => self.is_free(c, organization, None, Some(whose)),
+        };
+        if let Err(why) = is_free {
+            return Err(no(s.given_up(c, why).await));
         }
         self.put(c, &lock, &s).await.map_err(no)?;
         made.told(&s).map_err(no)
@@ -1514,12 +1538,17 @@ impl Place {
         made.told(&s)
     }
 
-    /// Writes the new session `s`, and ends the one there was, at the same cluster.
+    /// Writes the new session `s`, and ends the one there was, at the same cluster. One that cannot be written
+    /// is ended itself.
     async fn put(&self, c: &Client, lock: &File, s: &Session) -> Result<(), String> {
         // Also from a file that others can open: somebody may have its token. Another cluster gets none.
         let old = self.bytes_if(own).and_then(|bytes| self.parse(&bytes));
         let old = old.ok().filter(|old| old.cluster == s.cluster);
-        self.write(lock, s)?;
+        if let Err(why) = self.write(lock, s) {
+            // What was written of it.
+            let _ = remove(&self.file("new"));
+            return Err(s.given_up(c, why).await);
+        }
         if let Some(old) = old
             && let Err(e) = old.end(c, SHORT).await
             && let Some(good) = old.still_good()

@@ -695,17 +695,21 @@ test.describe('the application', () => {
     await expect(page.getByText('use the torngat command.')).toBeVisible()
   })
 
-  test('of a local user it shows no uid, and names no command', async ({ page, api }) => {
+  test('of a local user it shows no uid', async ({ page, api }) => {
     const user = { kind: 'user', provider: 'local', subject: '0193b2a4' }
     api.answers['GET whoami'] = { body: user }
     await open(page)
     await expect(page.getByText('a local user')).toBeVisible()
-    await expect(page.getByText('Nothing can be changed here yet.', { exact: true })).toBeVisible()
-    await expect(page.getByText(/0193b2a4|torngat command/)).toHaveCount(0)
+    const command = page.getByText('Nothing can be changed here yet: use the torngat command.', {
+      exact: true,
+    })
+    await expect(command).toBeVisible()
+    await expect(page.getByText('0193b2a4')).toHaveCount(0)
     api.answers['GET whoami'] = { body: { ...user, user_name: 'marie' } }
     await page.reload()
     await expect(page.getByText('marie', { exact: true })).toBeVisible()
-    await expect(page.getByText(/0193b2a4|torngat command/)).toHaveCount(0)
+    await expect(command).toBeVisible()
+    await expect(page.getByText('0193b2a4')).toHaveCount(0)
   })
 
   test('nobody signed in: the way to sign in', async ({ page, api }) => {
