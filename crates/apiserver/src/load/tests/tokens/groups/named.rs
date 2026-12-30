@@ -1,10 +1,14 @@
 //! A group of local users as role bindings, deny rules and eligibilities name it, and what follows for who
 //! administers the organization.
 
+use super::super::super::conditions::{Says, cond};
 use super::super::super::grants::WEB;
 use super::super::emergency::Emergency;
 use super::super::local::{ELIGIBLE, all_of, gives, group, lets_ask, local, rule};
+use super::super::users::ANN;
+use super::super::web::{cooked, web_app_at};
 use super::*;
+use torngat_accounts::testing::ORIGIN;
 
 const RESET: &str = "/v1/orgs/acme/users/ann:resetPasskeys";
 const DISABLE: &str = "/v1/orgs/acme/users/ann:disable";
@@ -322,15 +326,29 @@ async fn who_may_give_no_role_still_adds_members_unless_that_is_denied_too() {
     s.end().await;
 }
 
-/// The guide's limit: an `admin` whom a deny rule names by their group takes themself out of the group, and is
-/// then not held by it. A rule that keeps them from that, and from the delete of the rule, holds.
+/// The guide's limit: no deny rule holds an `admin`. One whom a rule names by their group takes themself out of
+/// the group, and is then not held by it. A rule can deny them that, and never the delete of the rule. So does one
+/// who has `admin` under a condition.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn who_is_denied_by_their_group_stays_so_when_they_cannot_leave_it() {
-    let s = SignedIn::new().await;
+async fn an_admin_who_is_denied_by_their_group_leaves_it_or_deletes_the_rule() {
+    for under in [None, Some(cond("yes"))] {
+        leaves_it_or_deletes_the_rule(under).await;
+    }
+}
+
+async fn leaves_it_or_deletes_the_rule(under: Option<Value>) {
+    let mut s = SignedIn::new().await;
+    let _program = s.judged_by(&Says::new());
     let who = group(None, s.ops().await);
     let ann = s.member("ann").await;
-    s.gives(ACME, "admin", local(None, ann)).await;
-    let deletes_rules = "iam.denyRules.delete";
+    let made = s.gives(ACME, "admin", local(None, ann)).await;
+    if let Some(condition) = under {
+        let key = format!("iam/orgs/acme/bindings/{}", uid_of(&made));
+        let mut stored: Value = serde_json::from_slice(&s.e.raw(&key).await.value).unwrap();
+        stored["condition"] = condition;
+        s.e.put(&key, stored).await;
+    }
+    let (creates, removes) = (CREATE, "iam.groups.removeMember");
     let denies = |permissions: &[&str]| {
         json!({"node": all_of("acme"), "spec": {
             "principals": [who], "permissions": permissions,
@@ -409,7 +427,8 @@ async fn the_last_who_administers_by_a_group_is_not_lost_unsaid() {
     s.end().await;
 }
 
-/// Of the last two who administer by a group, both taken out at once, one stays.
+/// Of the last two who administer by a group, both taken out at once, one stays. So does one when the other is
+/// disabled meanwhile.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn one_of_two_who_are_taken_out_at_once_stays() {
     let s = SignedIn::new().await;
@@ -422,7 +441,54 @@ async fn one_of_two_who_are_taken_out_at_once_stays() {
     let (done, left) = if a.0 == 200 { (a, b) } else { (b, a) };
     assert_eq!((done.0, counted(&done.1)), (200, 1), "{}", done.1);
     locks_out(left, "nobody would have");
+
+    for name in ["ann", "bob"] {
+        s.e.done("POST", ADD, user(name)).await;
+    }
+    for round in 0..8 {
+        let (removed, disabled) = tokio::join!(out("bob"), s.keyed("POST", DISABLE, json!({})));
+        if removed.0 == 200 {
+            locks_out(disabled, "nobody else has the role admin");
+            s.e.done("POST", ADD, user("bob")).await;
+        } else {
+            assert_eq!(disabled.0, 200, "{round}: {}", disabled.1);
+            locks_out(removed, "nobody would have");
+            let ann = s.e.done("GET", ANN, json!(null)).await;
+            let etag = json!({"etag": ann["metadata"]["etag"]});
+            s.e.done("POST", &format!("{ANN}:enable"), etag).await;
+        }
+    }
     s.end().await;
+}
+
+/// The last who administers by a group is reset only once whoever does it says that they know, which nobody but the
+/// emergency account and they themself can.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reset_of_the_last_who_administers_by_a_group_is_not_unsaid() {
+    let mut m = Emergency::new().await;
+    m.s.app = web_app_at(&m.s.e.st, &m.s.keys, ORIGIN);
+    let s = &m.s;
+    let ops = s.ops().await;
+    let ann = s.member("ann").await;
+    s.gives(ACME, "admin", group(None, ops)).await;
+    let knows = json!({"acknowledge_lock_out": true});
+    let cookie = m.cookie().await;
+    let by_account = async |body: Value| {
+        let (status, _, v) = s.send(cooked("POST", RESET, &cookie, body)).await;
+        (status.as_u16(), v)
+    };
+    let as_ann = s.session_at(ann).await;
+    refused_for_the_account(&s.keyed("POST", RESET, knows.clone()).await);
+    locks_out(
+        by_account(json!({})).await,
+        "nobody else has the role admin",
+    );
+    locks_out(s.by(&as_ann, "POST", RESET, json!({})).await, "this is you");
+    assert_eq!(s.get(WHOAMI, &as_ann).await.0, 200);
+    let (status, v) = by_account(knows).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(s.get(WHOAMI, &as_ann).await.0, 401);
+    m.s.end().await;
 }
 
 /// Owner's decision Q864, by a group: who is in one that has the role `admin`, or that an eligibility lets ask for

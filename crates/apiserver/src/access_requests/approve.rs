@@ -143,7 +143,8 @@ async fn approve_in(
                     && !is_in(st, (org, org_uid), who, group).await?
                 {
                     return Err(ApiError::FailedPrecondition(format!(
-                        "{what} is of a local user who is not in the group any more that may ask for it: deny it"
+                        "{what} was asked for by a local user who is no longer in the group that may ask for it: \
+                         deny it"
                     )));
                 }
             }

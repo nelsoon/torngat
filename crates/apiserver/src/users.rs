@@ -901,12 +901,14 @@ async fn may_reset(
     let these = These::new(organization, [&uid], user.groups());
     let why = if let Some(found) = may_make_admin(st, &by.node()?.of, &these).await? {
         match found.binding {
-            Some(_) => "has the role admin on the organization",
+            Some(_) => "has the role admin on the organization, itself or by a group",
             None => "may have the role admin, as a role binding on the organization cannot be read",
         }
     } else {
         match eligibilities::may_lead_to_admin(st, &a.org, &these).await? {
-            Some(true) => "may ask for the role admin on the organization, or approve it",
+            Some(true) => {
+                "may ask for the role admin on the organization, or approve it, itself or by a group"
+            }
             Some(false) => {
                 "may be allowed to ask for the role admin or approve it, as an eligibility cannot be read"
             }

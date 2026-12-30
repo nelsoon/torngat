@@ -582,6 +582,16 @@ pub(crate) async fn names_groups_by_name(
     }
 }
 
+/// Who decides who is in a group of the organization `home`.
+fn note_of_their_group(home: &Name, provider: &Name) -> String {
+    let who = if provider.as_str() == "local" {
+        format!("an admin of {home} can put any of its local users in it")
+    } else {
+        format!("whoever runs its identity provider {provider} can put anyone in it")
+    };
+    format!("note: who is in this group is for {home} to say, not for you: {who}")
+}
+
 /// Asks before a role is given to a group that its provider names by a name.
 async fn ask_of_group(
     c: &Client,
@@ -590,11 +600,7 @@ async fn ask_of_group(
     confirmed: Option<&Name>,
 ) -> Result<(), String> {
     if let Some(home) = &who.organization {
-        eprintln!(
-            "note: who is in this group is for {home} to say, not for you: whoever runs its identity \
-             provider {} can put anyone in it",
-            who.provider
-        );
+        eprintln!("{}", note_of_their_group(home, &who.provider));
         return Ok(());
     }
     let org = path.split('/').nth(3).unwrap_or_default();
@@ -993,6 +999,25 @@ mod tests {
         for other in ["permissions[2]: x", "permissions[x", "another"] {
             assert_eq!(with_name(other.into(), &sent), other);
         }
+    }
+
+    #[test]
+    fn who_fills_a_group_of_another_organization_is_said() {
+        let note = |provider: &str| {
+            note_of_their_group(
+                &Name::new("partner").unwrap(),
+                &Name::new(provider).unwrap(),
+            )
+        };
+        let start = "note: who is in this group is for partner to say, not for you: ";
+        assert_eq!(
+            note("corp"),
+            format!("{start}whoever runs its identity provider corp can put anyone in it")
+        );
+        assert_eq!(
+            note("local"),
+            format!("{start}an admin of partner can put any of its local users in it")
+        );
     }
 
     #[test]

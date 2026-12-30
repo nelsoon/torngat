@@ -172,7 +172,7 @@ async fn who_is_in_a_group_asks_and_approves_until_they_are_not() {
     let id = s.wanted(&as_carl, by).await;
     s.stores(&carl.removed_from(ops).unwrap()).await;
     let v = s.answers(&as_ben, &id, "approve", 400).await;
-    assert!(said(&v).contains("not in the group"), "{v}");
+    assert!(said(&v).contains("no longer in the group"), "{v}");
     // Of one whose record cannot be read nothing says that they were taken out.
     let key = format!("iam/orgs/acme/local/users/{}", carl.uid());
     s.e.put_raw(&key, b"x".to_vec()).await;
@@ -188,6 +188,56 @@ async fn who_is_in_a_group_asks_and_approves_until_they_are_not() {
     let as_ann = s.session_of(&ann).await;
     assert_eq!(s.get(NETWORKS, &as_ann).await.0, 200);
     s.wants(&as_ann, asked(by), 403).await;
+    t.s.end().await;
+}
+
+/// Who is taken out of their group while an approval is made is out of it for that too: nothing is approved for who
+/// asked, nor by who approved.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_removal_from_a_group_during_an_approval_wins() {
+    let mut t = Timed::new().await;
+    let s = &mut t.s;
+    let mut groups = Vec::new();
+    for name in ["ops", "leads"] {
+        let new = format!("/v1/orgs/acme/groups?group_id={name}");
+        let made = s.e.done("POST", &new, json!({})).await;
+        groups.push(text(&made, "/metadata/uid").parse::<Uuid>().unwrap());
+    }
+    let (ops, leads) = (groups[0], groups[1]);
+    let mut asks = eligibility("viewer", group(None, ops), group(None, leads));
+    asks["node"] = json!(node(&web()));
+    let by = s.e.done("POST", ELIGIBLE, asks).await;
+    let by = text(&by, "/metadata/uid");
+    let seam = s.e.st.seam.clone();
+    for (is_asker, status) in [(true, 400), (false, 401)] {
+        let ann = s.local_user("ann").await.added_to(ops).unwrap().unwrap();
+        let ben = s.local_user("ben").await.added_to(leads).unwrap().unwrap();
+        s.stores(&ann).await;
+        s.stores(&ben).await;
+        let (as_ann, as_ben) = (s.session_of(&ann).await, s.session_of(&ben).await);
+        let id = s.wanted(&as_ann, by).await;
+        let after = match is_asker {
+            true => ann.removed_from(ops).unwrap(),
+            false => ben.removed_from(leads).unwrap(),
+        };
+        // The approval has then read that she is in the group.
+        let key = format!("iam/orgs/acme/local/users/{}", ann.uid());
+        let held = s.held_after_reading_of(key.leak());
+        s.app = customers(&s.e.st, &s.keys);
+        let removal = async {
+            held.until_entered(1).await;
+            s.stores(&after).await;
+            held.go.add_permits(9);
+        };
+        let approval = s.answers(&as_ben, &id, "approve", status);
+        let (v, ()) = tokio::join!(approval, removal);
+        if is_asker {
+            assert!(said(&v).contains("no longer in the group"), "{v}");
+        }
+        s.e.st.seam = seam.clone();
+        s.app = customers(&s.e.st, &s.keys);
+        assert_eq!(s.approved_at(ON_WEB).await.len(), 0);
+    }
     t.s.end().await;
 }
 
