@@ -896,7 +896,7 @@ impl Client {
     /// [`how_to_see_why`], but for who is at another organization than their own: that one cannot explain
     /// them.
     fn how_to_see_why(&self, body: &[u8]) -> &'static str {
-        if self.session.as_ref().is_some_and(Place::is_visit) {
+        if self.session.as_ref().is_some_and(Place::is_switch) {
             return "";
         }
         how_to_see_why(body)

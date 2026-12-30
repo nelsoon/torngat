@@ -1,5 +1,5 @@
 //! What an organization says of others: whose people it lets in, and to whom it lets its own out
-//! (#559). A decision about a guest reads it ([`agreed_since`]), and so does what makes a visit.
+//! (#559). A decision about a guest reads it ([`agreed_since`]), and so does what makes a switch.
 //!
 //! In the keyspace `iam`, `orgs/<org>/outside/<other>` ([`StoredAgreement`]), one record on each side,
 //! each written by its own organization alone. Two agree when one lets in and the other lets out.
@@ -34,7 +34,7 @@ use torngat_store::{
 use uuid::Uuid;
 
 use crate::answer::Show;
-use crate::auth::{Authorized, visit};
+use crate::auth::{Authorized, switch};
 use crate::crud::{CAS_RETRIES, Params, invalid, retry_wait};
 use crate::handlers::{
     DeleteQuery, ListQuery, ListResponse, body, in_own_task, last_segment, name, now, page, query,
@@ -97,7 +97,7 @@ pub(crate) fn both(at: &Name, home: &Name) -> Result<[Key; 2], ApiError> {
 /// newer revision of the two records. `None`: they may not. A record that cannot be read, or is of
 /// another organization than its key's, lets nobody in or out.
 ///
-/// A visit made before that is over, though they agree again: nothing else says that the agreement had
+/// A switch made before that is over, though they agree again: nothing else says that the agreement had
 /// ended in between.
 pub(crate) fn agreed_since(
     (at, lets_in): (&Name, Option<&Versioned>),
@@ -419,7 +419,7 @@ pub async fn delete_external_organization(
 }
 
 /// Makes `change`, if the record is the one that the request's etag is of; what is stored from then on.
-/// What is said again as it is is not written: a visit is to rest on the record's revision, so that an
+/// What is said again as it is is not written: a switch is to rest on the record's revision, so that an
 /// agreement ended and made again does not bring one back.
 async fn change(
     st: &AppState,
@@ -504,7 +504,7 @@ async fn change(
         if let Some(revision) =
             write_on(&within.by, &on.of, at, vec![was], vec![write], log).await?
         {
-            visit::clear(st, &named.org, &named.other, revision).await;
+            switch::clear(st, &named.org, &named.other, revision).await;
             return Ok(value.map(|value| Versioned { value, revision }));
         }
     }

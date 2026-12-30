@@ -202,7 +202,7 @@ fn what_is_read_with_no_bound_of_bytes_is_no_page() {
         // The handle that a request writes with, for its callers.
         "auth/proof.rs list: list",
         "auth/proof.rs read_prefixes: read_prefixes",
-        // To decide: who calls, what their roles, sessions and tokens say, and whether a visit stands.
+        // To decide: who calls, what their roles, sessions and tokens say, and whether a switch stands.
         "auth/browser.rs still_agreed: read_set",
         "auth/passkey.rs read_at: read_set",
         "auth/emergency/user.rs read_named: read_set",

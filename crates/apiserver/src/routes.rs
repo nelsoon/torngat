@@ -1033,7 +1033,7 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
     const PLATFORM_PROVIDERS: &str = "/v1/platform/identityProviders";
     const PLATFORM_PROVIDER: &str = "/v1/platform/identityProviders/{provider}";
     const OWN_SESSION: &str = "/v1/orgs/{org}/sessions/current";
-    const VISITS: &str = "/v1/orgs/{org}/visits";
+    const SWITCHES: &str = "/v1/orgs/{org}/sessions:switch";
     const PASSKEYS_CHALLENGE: &str = "/v1/orgs/{org}/passkeys:challenge";
     const PASSKEYS_SIGN_IN: &str = "/v1/orgs/{org}/passkeys:signIn";
     const SUPER_ADMIN_ACCOUNT: &str = "/v1/orgs/{org}/superAdmin";
@@ -2057,10 +2057,10 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
     )
     .add(
         Post,
-        VISITS,
+        SWITCHES,
         Writes,
         Access::Session,
-        crate::auth::visit::create_visit,
+        crate::auth::switch::create_switch,
     )
     .add(
         Post,
@@ -3441,8 +3441,8 @@ mod tests {
         assert_eq!(named, by_a_record);
         assert_eq!(exchange, [(Verb::Post, "/v1/orgs/{org}/sessions")]);
         let own = "/v1/orgs/{org}/sessions/current";
-        let visits = (Verb::Post, "/v1/orgs/{org}/visits");
-        assert_eq!(session, [(Verb::Get, own), (Verb::Delete, own), visits]);
+        let switches = (Verb::Post, "/v1/orgs/{org}/sessions:switch");
+        assert_eq!(session, [(Verb::Get, own), (Verb::Delete, own), switches]);
         // The whole of what is asked by nobody known.
         let of_nobody_known = [
             // By a browser itself, for a session whose cookie it sends (`crate::auth::browser`).
@@ -3671,7 +3671,7 @@ mod tests {
 /v1/orgs/{org}/sessions/current
 /v1/orgs/{org}/sessions/current:register
 /v1/orgs/{org}/sessions/current:refresh
-/v1/orgs/{org}/visits
+/v1/orgs/{org}/sessions:switch
 /v1/orgs/{org}/whoami
 /v1/orgs/{org}/policy
 /v1/orgs/{org}/policy:troubleshoot
@@ -3847,7 +3847,7 @@ mod tests {
             "POST /v1/orgs/{org}/sessions/current:register",
             "POST /v1/orgs/{org}/sessions/current:refresh",
             "GET /v1/orgs/{org}/signIn",
-            "POST /v1/orgs/{org}/visits",
+            "POST /v1/orgs/{org}/sessions:switch",
             "POST /v1/orgs/{org}/passkeys:challenge",
             "POST /v1/orgs/{org}/passkeys:signIn",
             "POST /v1/orgs/{org}/passkeys:signInProgram",
@@ -4777,7 +4777,7 @@ DELETE /v1/orgs/{org}/sessions/current own-session
 POST /v1/orgs/{org}/sessions/current:register nobody-known
 POST /v1/orgs/{org}/sessions/current:refresh nobody-known
 GET /v1/orgs/{org}/signIn nobody-known
-POST /v1/orgs/{org}/visits own-session
+POST /v1/orgs/{org}/sessions:switch own-session
 POST /v1/orgs/{org}/passkeys:challenge nobody-known
 POST /v1/orgs/{org}/passkeys:signIn nobody-known
 POST /v1/orgs/{org}/passkeys:signInProgram nobody-known
@@ -5214,7 +5214,7 @@ DELETE /v1/orgs/{org}/sessions/current: whose session it is
 POST /v1/orgs/{org}/sessions/current:register: nobody known
 POST /v1/orgs/{org}/sessions/current:refresh: nobody known
 GET /v1/orgs/{org}/signIn: nobody known
-POST /v1/orgs/{org}/visits: whose session it is
+POST /v1/orgs/{org}/sessions:switch: whose session it is
 POST /v1/orgs/{org}/passkeys:challenge: nobody known
 POST /v1/orgs/{org}/passkeys:signIn: nobody known
 POST /v1/orgs/{org}/passkeys:signInProgram: nobody known

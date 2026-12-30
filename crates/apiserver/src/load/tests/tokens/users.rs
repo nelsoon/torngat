@@ -483,7 +483,7 @@ async fn a_code_that_waits_goes_with_a_disable() {
 async fn a_guest_who_is_admin_creates_and_disables_a_user() {
     let s = SignedIn::agreed().await;
     let org = Name::new("partner").unwrap();
-    let guest = s.visits(&s.signed("ann").await).await;
+    let guest = s.switches(&s.signed("ann").await).await;
     let new = "/v1/orgs/partner/users?user_id=max";
     assert_eq!(s.by(&guest, "POST", new, json!({})).await.0, 403);
     s.grant_guest(&Scope::Organization { org }, "admin", "ann")

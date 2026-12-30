@@ -212,8 +212,8 @@ async fn a_group_has_a_role_at_another_organization() {
     s.gives(PARTNERS_WEB, "viewer", group(Some("acme"), ops))
         .await;
     for (uid, status) in [(ann, 200), (bob, 403)] {
-        let visit = s.visits(&s.session_at(uid).await).await;
-        assert_eq!(s.get(PARTNERS_NETWORK, &visit).await.0, status);
+        let switch = s.switches(&s.session_at(uid).await).await;
+        assert_eq!(s.get(PARTNERS_NETWORK, &switch).await.0, status);
     }
     s.end().await;
 }

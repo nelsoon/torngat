@@ -162,7 +162,7 @@ Your program asks for a session in the customer's organization, with its key, an
 1. Ask at **your own** organization, on a connection with the client certificate of the key:
 
 ```
-POST /v1/orgs/acme/visits
+POST /v1/orgs/acme/sessions:switch
 {"organization": "partner", "act_as": {"account": "backups", "reference": "00112233445566778899aabbccddeeff"}}
 ```
 
@@ -189,12 +189,12 @@ POST /v1/orgs/acme/visits
   leaves the entry there.
 - Your organization's suspension stops what your program changes at all your customers, a customer's suspension what it changes there.
 
-To try it, or in a script, `torngat` does all of this. `visit` needs the address and the CA certificate, as options or in the variables
+To try it, or in a script, `torngat` does all of this. `switch` needs the address and the CA certificate, as options or in the variables
 of [Use it](#use-it); the session keeps both:
 
 ```sh
 torngat --api https://192.0.2.11:8443,https://192.0.2.12:8443 --ca-file ./ca.pem --key-file ./deploy-ci.pem \
-  visit partner --from acme --account backups --reference 00112233445566778899aabbccddeeff
+  switch partner --from acme --account backups --reference 00112233445566778899aabbccddeeff
 torngat --session partner whoami                  # orgs/partner/serviceAccounts/backups, and in acting_for who acts as it
 torngat --session partner logout
 ```

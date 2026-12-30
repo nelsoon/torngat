@@ -201,7 +201,7 @@ pub struct NewExternalIdRequest {
 ///
 /// By itself it gives nothing. The other organization is to trust the account too, with this reference,
 /// and both have to agree (`externalOrganizations`). The account then gets a session there
-/// (`POST /v1/orgs/{org}/visits`).
+/// (`POST /v1/orgs/{org}/sessions:switch`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct AllowedExternal {

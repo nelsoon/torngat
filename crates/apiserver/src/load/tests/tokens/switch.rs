@@ -1,4 +1,4 @@
-//! Visits: a person of `acme` with a session at `partner`, which both agreed to (`crate::auth::visit`).
+//! Switches: a person of `acme` with a session at `partner`, which both agreed to (`crate::auth::switch`).
 
 mod folders;
 mod roles;
@@ -6,7 +6,7 @@ pub(super) mod services;
 
 use torngat_api::session::{ORGANIZATION_SESSIONS_FULL, SESSION_ENDED};
 use torngat_iam::SessionCount;
-use torngat_pki::{SessionToken, VisitToken};
+use torngat_pki::{SessionToken, SwitchToken};
 use torngat_store::Prefix;
 
 use super::super::conditions::{Says, cond};
@@ -18,10 +18,10 @@ use super::session::key_of;
 use super::web::{APP, cooked, from};
 use super::*;
 use crate::auth::exchange::{ARRIVING_IN_ORGANIZATION, MAX_SESSIONS_PER_PERSON};
-use crate::auth::visit::{MAX_VISITS, clear};
+use crate::auth::switch::{MAX_SWITCHES, clear};
 use crate::body_time::{BODY_TIME, SIGN_IN_BODY_TIME};
 
-pub(super) const VISITS: &str = "/v1/orgs/acme/visits";
+pub(super) const SWITCHES: &str = "/v1/orgs/acme/sessions:switch";
 /// Whose person somebody is there, and their session there.
 pub(super) const WHO: &str = "/v1/orgs/partner/whoami";
 pub(super) const HERE: &str = "/v1/orgs/partner/sessions/current";
@@ -51,7 +51,7 @@ fn ended((status, _, v): &Answered) -> bool {
     *status == 401 && reason(v) == SESSION_ENDED
 }
 
-/// What a visit rests on, each ended in the way that its writer does.
+/// What a switch rests on, each ended in the way that its writer does.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum End {
     SignOut,
@@ -108,11 +108,11 @@ impl SignedIn {
     /// Asks with the session `token` for one at `to`.
     async fn goes(&self, token: &str, to: &str) -> Answered {
         let body = json!({"organization": to});
-        self.send(request("POST", VISITS, token, body)).await
+        self.send(request("POST", SWITCHES, token, body)).await
     }
 
-    /// The token of a new visit made with the session `token`.
-    pub(super) async fn visits(&self, token: &str) -> String {
+    /// The token of a new switch made with the session `token`.
+    pub(super) async fn switches(&self, token: &str) -> String {
         let (status, _, v) = self.goes(token, "partner").await;
         assert_eq!(status, 201, "{v}");
         v["token"].as_str().unwrap().to_owned()
@@ -184,15 +184,15 @@ impl SignedIn {
         }
     }
 
-    async fn visit_rows(&self) -> usize {
+    async fn switch_rows(&self) -> usize {
         let all = Prefix::new("iam", ["orgs", "partner", "visits", "acme", "sessions"]).unwrap();
         let (rows, _) = self.e.store.read_prefixes(&[all]).await.unwrap();
         rows.len()
     }
 
     /// The count says how many there are: how many.
-    async fn exact_visits(&self) -> usize {
-        let rows = self.visit_rows().await;
+    async fn exact_switches(&self) -> usize {
+        let rows = self.switch_rows().await;
         let count = self.e.raw(COUNT).await.value;
         assert_eq!(SessionCount::decode(&count).unwrap().0, rows as u32);
         rows
@@ -203,62 +203,62 @@ impl SignedIn {
 /// they are and that they are a guest, and does there what a role there gives, and nothing before. It is
 /// nobody's anywhere else, and the session at home is none there.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_person_visits_an_organization_that_agreed() {
+async fn a_person_switches_an_organization_that_agreed() {
     let s = SignedIn::agreed().await;
     testing::write_project(&s.e.store, "partner", "back").await;
     testing::write_project(&s.e.store, "third", "web").await;
     let ann = s.signed("ann").await;
     let (status, _, v) = s.goes(&ann, "partner").await;
     assert_eq!(status, 201, "{v}");
-    let visit = v["token"].as_str().unwrap().to_owned();
-    assert!(visit.starts_with("torngatv1.acme."), "{visit}");
+    let switch = v["token"].as_str().unwrap().to_owned();
+    assert!(switch.starts_with("torngatv1.acme."), "{switch}");
     let who = json!({
         "kind": "user", "organization": "acme", "provider": "idp", "provider_uid": IDP,
         "subject": "ann", "groups": v["who"]["groups"], "guest": true,
         "groups_are_names": true, "until": v["session"]["expire_time"],
     });
     assert_eq!(v["who"], who);
-    let (_, _, told) = s.get(WHO, &visit).await;
+    let (_, _, told) = s.get(WHO, &switch).await;
     assert_eq!(told, who);
     let at_home = s.get(WHOAMI, &ann).await.2;
     assert_eq!(at_home.get("guest"), None, "{at_home}");
-    let (_, _, session) = s.get(HERE, &visit).await;
+    let (_, _, session) = s.get(HERE, &switch).await;
     assert_eq!(session["id"], v["session"]["id"]);
 
     for (uri, token) in [
         (WHO, &ann),
-        (WHOAMI, &visit),
-        (CURRENT, &visit),
-        ("/v1/orgs/third/whoami", &visit),
-        ("/v1/orgs/nowhere/whoami", &visit),
+        (WHOAMI, &switch),
+        (CURRENT, &switch),
+        ("/v1/orgs/third/whoami", &switch),
+        ("/v1/orgs/nowhere/whoami", &switch),
     ] {
         assert_eq!(s.get(uri, token).await.0, 401, "{uri}");
     }
-    let nobody = s.get(SITE, &visit).await;
+    let nobody = s.get(SITE, &switch).await;
     assert_eq!(nobody.0, 403, "{}", nobody.2);
     s.grant_guest(&site(), "viewer", "ann").await;
-    assert_eq!(s.get(SITE, &visit).await.0, 200);
+    assert_eq!(s.get(SITE, &switch).await.0, 200);
     for uri in [
         "/v1/orgs/partner/projects/back/networks",
         "/v1/orgs/partner",
     ] {
-        assert_eq!(s.get(uri, &visit).await.0, 403, "{uri}");
+        assert_eq!(s.get(uri, &switch).await.0, 403, "{uri}");
     }
-    let change = request("PATCH", SITE, &visit, json!({"labels": {"a": "b"}}));
+    let change = request("PATCH", SITE, &switch, json!({"labels": {"a": "b"}}));
     assert_eq!(s.send(change).await.0, 403);
     s.grant_guest(&site(), "editor", "ann").await;
-    let (status, v) = s.changes(&visit, async || ()).await;
+    let (status, v) = s.changes(&switch, async || ()).await;
     assert_eq!(status, 200, "{v}");
     // The role is of that person of that organization's: another one of it, and their own `ann`, get nothing.
-    let bob = s.visits(&s.signed("bob").await).await;
+    let bob = s.switches(&s.signed("bob").await).await;
     assert_eq!(s.get(SITE, &bob).await.0, 403);
 
-    assert_eq!(s.exact_visits().await, 2);
-    let out = request("DELETE", HERE, &visit, json!(null));
+    assert_eq!(s.exact_switches().await, 2);
+    let out = request("DELETE", HERE, &switch, json!(null));
     assert_eq!(s.send(out).await.0, 200);
-    assert_eq!(s.get(WHO, &visit).await.0, 401);
+    assert_eq!(s.get(WHO, &switch).await.0, 401);
     assert_eq!(s.get(WHOAMI, &ann).await.0, 200);
-    assert_eq!(s.exact_visits().await, 1);
+    assert_eq!(s.exact_switches().await, 1);
     let own = s.e.store.get(&at("iam/orgs/partner/sessioncount")).await;
     assert!(
         own.unwrap().is_none(),
@@ -267,11 +267,11 @@ async fn a_person_visits_an_organization_that_agreed() {
     s.end().await;
 }
 
-/// The record of a service's visit and its token let nobody in by themselves, though it is stored whole,
+/// The record of an impersonation and its token let nobody in by themselves, though it is stored whole,
 /// both organizations agree and the account has every role: not without the key that it was made with, nor
-/// before anybody allowed the service there and trusted it (`services` has the visits that are let in).
+/// before anybody allowed the service there and trusted it (`services` has the switches that are let in).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_stored_visit_of_a_service_lets_nobody_in_yet() {
+async fn a_stored_switch_of_a_service_lets_nobody_in_yet() {
     let s = SignedIn::agreed().await;
     let (partner, acme) = (Name::new("partner").unwrap(), Name::new("acme").unwrap());
     let of = Scope::Organization {
@@ -286,7 +286,7 @@ async fn a_stored_visit_of_a_service_lets_nobody_in_yet() {
     s.e.done("POST", "/v1/orgs/partner/roleBindings", admin)
         .await;
     let at_partner = uid(&s.e.store, &of).await;
-    let visit = torngat_iam::ServiceVisit {
+    let switch = torngat_iam::Impersonation {
         account: torngat_iam::Account {
             owner: AccountOwner::Organization {
                 org: partner.clone(),
@@ -306,32 +306,32 @@ async fn a_stored_visit_of_a_service_lets_nobody_in_yet() {
         key_name: Name::new("ci").unwrap(),
     };
     let (ends, cli) = (now() + time::Duration::hours(2), Name::new("cli").unwrap());
-    let made = torngat_iam::StoredSession::make_service(&visit, ends, cli, now());
+    let made = torngat_iam::StoredSession::make_service(&switch, ends, cli, now());
     let (session, stored) = made.unwrap();
-    let (keyspace, path) = torngat_iam::visit_path(&partner, &acme, session.id());
+    let (keyspace, path) = torngat_iam::switch_path(&partner, &acme, session.id());
     let key = format!("{keyspace}/{}", path.join("/"));
     let value = stored.encode().unwrap().unwrap();
     // It is not refused as damaged.
-    let read = torngat_iam::StoredSession::decode_visit(at_partner, &acme, session.id(), &value);
-    assert_eq!(read.unwrap().service(), Some(visit));
+    let read = torngat_iam::StoredSession::decode_switch(at_partner, &acme, session.id(), &value);
+    assert_eq!(read.unwrap().service(), Some(switch));
     s.e.put_raw(&key, value).await;
-    assert_eq!(s.visit_rows().await, 1);
+    assert_eq!(s.switch_rows().await, 1);
 
     let home = acme.clone();
-    let token = VisitToken { home, session }.encode();
+    let token = SwitchToken { home, session }.encode();
     for uri in [WHO, HERE, SITE, "/v1/orgs/partner", WHOAMI] {
         assert_eq!(s.get(uri, &token).await.0, 401, "{uri}");
     }
     s.end().await;
 }
 
-/// Whoever may not visit is told so in one way, byte for byte, so that nothing is learnt of an
+/// Whoever may not switch is told so in one way, byte for byte, so that nothing is learnt of an
 /// organization that did not agree: not that it is there, nor what is wrong with it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn who_may_not_visit_is_told_one_thing() {
+async fn who_may_not_switch_is_told_one_thing() {
     let s = SignedIn::agreed().await;
     let ann = s.signed("ann").await;
-    let visit = s.visits(&ann).await;
+    let switch = s.switches(&ann).await;
     let ask = async |to: &str| {
         let (status, _, v) = s.goes(&ann, to).await;
         (status.as_u16(), v)
@@ -374,18 +374,18 @@ async fn who_may_not_visit_is_told_one_thing() {
     s.e.put_raw(state, was).await;
     assert_eq!(ask("partner").await.0, 201);
 
-    // From a visit, though `partner` lets its own people out to an organization that lets them in.
+    // From a switch, though `partner` lets its own people out to an organization that lets them in.
     testing::write_project(&s.e.store, "third", "web").await;
     let out = "/v1/orgs/partner/externalOrganizations/third";
     s.e.done("PUT", out, says(false, true)).await;
     let back = "/v1/orgs/third/externalOrganizations/partner";
     s.e.done("PUT", back, says(true, false)).await;
-    let visit = {
-        assert_eq!(s.get(WHO, &visit).await.0, 401, "agreed again since");
-        s.visits(&ann).await
+    let switch = {
+        assert_eq!(s.get(WHO, &switch).await.0, 401, "agreed again since");
+        s.switches(&ann).await
     };
     let on = json!({"organization": "third"});
-    let on = request("POST", "/v1/orgs/partner/visits", &visit, on);
+    let on = request("POST", "/v1/orgs/partner/sessions:switch", &switch, on);
     let (status, _, v) = s.send(on).await;
     assert_eq!((status.as_u16(), v), nowhere);
 
@@ -394,17 +394,17 @@ async fn who_may_not_visit_is_told_one_thing() {
         assert_eq!(ask(bad).await.0, 400, "{bad}");
     }
     let (status, v) =
-        s.e.by_key("POST", VISITS, json!({"organization": "partner"}))
+        s.e.by_key("POST", SWITCHES, json!({"organization": "partner"}))
             .await;
     assert_eq!(status, 400, "a key has no session: {v}");
     s.end().await;
 }
 
-/// A visit is over as soon as what it rests on is, whichever side ended it, and then a write that was let
-/// in is not made. While the visit is stored every end has the same answer, and none is taken back: what
-/// is agreed again, and a provider that is started again, let nobody back in with the old visit.
+/// A switch is over as soon as what it rests on is, whichever side ended it, and then a write that was let
+/// in is not made. While the switch is stored every end has the same answer, and none is taken back: what
+/// is agreed again, and a provider that is started again, let nobody back in with the old switch.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_visit_ends_with_what_it_rests_on() {
+async fn a_switch_ends_with_what_it_rests_on() {
     let s = SignedIn::agreed().await;
     s.grant_guest(&site(), "editor", "ann").await;
     let mut told = Vec::new();
@@ -418,12 +418,12 @@ async fn a_visit_ends_with_what_it_rests_on() {
     ] {
         tokio::time::sleep(crate::tokens::KEPT).await;
         let ann = s.signed("ann").await;
-        let visit = s.visits(&ann).await;
-        assert_eq!(s.get(SITE, &visit).await.0, 200, "{what:?}");
+        let switch = s.switches(&ann).await;
+        assert_eq!(s.get(SITE, &switch).await.0, 200, "{what:?}");
         let was = s.e.raw(SITE_KEY).await;
-        let (status, v) = s.changes(&visit, async || s.ends(what, &ann).await).await;
+        let (status, v) = s.changes(&switch, async || s.ends(what, &ann).await).await;
         assert_eq!(s.e.raw(SITE_KEY).await, was, "{what:?}");
-        // Whoever changes what they say of the other removes the visits: they are nobody's then.
+        // Whoever changes what they say of the other removes the switches: they are nobody's then.
         let is_removed = matches!(what, End::LetsOut | End::LetsIn);
         let want = match is_removed {
             true => json!(null),
@@ -434,7 +434,7 @@ async fn a_visit_ends_with_what_it_rests_on() {
             told.push(v);
         }
         for uri in [WHO, SITE, HERE] {
-            let (status, _, v) = s.get(uri, &visit).await;
+            let (status, _, v) = s.get(uri, &switch).await;
             assert_eq!(
                 (status.as_u16(), reason(&v)),
                 (401, &want),
@@ -450,58 +450,58 @@ async fn a_visit_ends_with_what_it_rests_on() {
             }
             End::LetsOut | End::LetsIn => s.agree().await,
         }
-        assert_eq!(s.get(WHO, &visit).await.0, 401, "{what:?}: it came back");
+        assert_eq!(s.get(WHO, &switch).await.0, 401, "{what:?}: it came back");
     }
     assert!(told.iter().all(|v| *v == told[0]), "{told:?}");
     s.end().await;
 }
 
-/// Ended, agreed again: the old visit stays over, on either side, also when it was not removed when the
+/// Ended, agreed again: the old switch stays over, on either side, also when it was not removed when the
 /// agreement ended.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_visit_from_before_an_agreement_stays_over() {
+async fn a_switch_from_before_an_agreement_stays_over() {
     let s = SignedIn::agreed().await;
     let ann = s.signed("ann").await;
     for key in [LETS_OUT_KEY, LETS_IN_KEY] {
-        let visit = s.visits(&ann).await;
-        assert_eq!(s.get(WHO, &visit).await.0, 200, "{key}");
+        let switch = s.switches(&ann).await;
+        assert_eq!(s.get(WHO, &switch).await.0, 200, "{key}");
         let was = s.e.raw(key).await.value;
-        // By hand, so that nothing removes the visit.
+        // By hand, so that nothing removes the switch.
         s.e.delete(key).await;
-        assert!(ended(&s.get(WHO, &visit).await), "{key}");
+        assert!(ended(&s.get(WHO, &switch).await), "{key}");
         s.e.put_raw(key, was).await;
-        assert!(ended(&s.get(WHO, &visit).await), "{key}: agreed again");
+        assert!(ended(&s.get(WHO, &switch).await), "{key}: agreed again");
     }
     // Those are removed for the next one, and counted.
-    s.visits(&ann).await;
-    assert_eq!(s.exact_visits().await, 1);
-    // Said again as it was, nothing is written: the visit goes on.
-    let visit = s.visits(&ann).await;
+    s.switches(&ann).await;
+    assert_eq!(s.exact_switches().await, 1);
+    // Said again as it was, nothing is written: the switch goes on.
+    let switch = s.switches(&ann).await;
     s.agree().await;
-    assert_eq!(s.get(WHO, &visit).await.0, 200);
+    assert_eq!(s.get(WHO, &switch).await.0, 200);
     // Ended by its administrator, those there were are removed too.
     s.e.done("DELETE", LETS_OUT, json!({})).await;
-    assert_eq!(s.exact_visits().await, 0);
+    assert_eq!(s.exact_switches().await, 0);
     s.end().await;
 }
 
 /// The suspension of either organization keeps a guest from changing anything, says whose it is, and lets
 /// them read; also when it comes between the decision and the write.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_suspension_of_either_organization_holds_a_guest_s_visit() {
+async fn a_suspension_of_either_organization_holds_a_guest_s_switch() {
     for suspended in ["acme", "partner"] {
         let s = SignedIn::agreed().await;
         s.grant_guest(&site(), "editor", "ann").await;
         let ann = s.signed("ann").await;
-        let visit = s.visits(&ann).await;
+        let switch = s.switches(&ann).await;
         let was = s.e.raw(SITE_KEY).await;
         let suspension = async || {
             let suspension = json!({"organization": suspended, "level": "stopped", "reason": "unpaid"});
             s.e.done("POST", "/v1/platform/suspensions", suspension).await;
         };
-        let raced = s.changes(&visit, suspension).await;
+        let raced = s.changes(&switch, suspension).await;
         let body = json!({"labels": {"a": "b"}});
-        let after = s.send(request("PATCH", SITE, &visit, body)).await;
+        let after = s.send(request("PATCH", SITE, &switch, body)).await;
         for (status, v) in [raced, (after.0.as_u16(), after.2)] {
             assert_eq!(
                 (status, reason(&v)),
@@ -515,9 +515,9 @@ async fn a_suspension_of_either_organization_holds_a_guest_s_visit() {
             );
         }
         assert_eq!(s.e.raw(SITE_KEY).await, was, "{suspended}");
-        assert_eq!(s.get(SITE, &visit).await.0, 200, "{suspended}");
+        assert_eq!(s.get(SITE, &switch).await.0, 200, "{suspended}");
         // A session gives nothing that the suspension holds, so another is made.
-        s.visits(&ann).await;
+        s.switches(&ann).await;
         s.end().await;
     }
 }
@@ -566,8 +566,8 @@ async fn a_condition_holds_a_guest_as_anybody() {
         let person = format!("of-{text}");
         s.grant_guest_under(&site(), "viewer", &person, Some(under(text)))
             .await;
-        let visit = s.visits(&s.signed(&person).await).await;
-        let (status, _, v) = s.get(SITE, &visit).await;
+        let switch = s.switches(&s.signed(&person).await).await;
+        let (status, _, v) = s.get(SITE, &switch).await;
         assert!(!names_the_tag(&v), "{text}, to who may not read tags: {v}");
         told(&(status.as_u16(), v), want, text);
     }
@@ -575,10 +575,10 @@ async fn a_condition_holds_a_guest_as_anybody() {
     s.grant_guest_under(&site(), "editor", "ann", Some(under("yes")))
         .await;
     let ann = s.signed("ann").await;
-    let visit = s.visits(&ann).await;
+    let switch = s.switches(&ann).await;
     let change = async || {
         let body = json!({"labels": {"at": Uuid::now_v7()}});
-        let (status, _, v) = s.send(request("PATCH", SITE, &visit, body)).await;
+        let (status, _, v) = s.send(request("PATCH", SITE, &switch, body)).await;
         (status.as_u16(), v)
     };
     for (text, want) in [("yes", 403), ("no", 200), ("tagless", 403), ("silent", 503)] {
@@ -600,7 +600,7 @@ async fn a_condition_holds_a_guest_as_anybody() {
     s.e.done("POST", "/v1/platform/suspensions", suspension).await;
     let (status, v) = change().await;
     assert_eq!((status, reason(&v)), (403, &json!("SUSPENDED")), "{v}");
-    assert_eq!(s.get(SITE, &visit).await.0, 200);
+    assert_eq!(s.get(SITE, &switch).await.0, 200);
     s.end().await;
 }
 
@@ -614,7 +614,7 @@ async fn a_guest_makes_the_largest_deny_rule() {
         org: Name::new("partner").unwrap(),
     };
     s.grant_guest(&partner, "admin", "ann").await;
-    let visit = s.visits(&s.signed("ann").await).await;
+    let switch = s.switches(&s.signed("ann").await).await;
     let mut accounts = Vec::new();
     for i in 0..MAX_DENY_PRINCIPALS + MAX_DENY_EXCEPTIONS {
         let name = format!("a{i}");
@@ -628,7 +628,7 @@ async fn a_guest_makes_the_largest_deny_rule() {
     let spec = json!({"principals": about, "except": except, "sets": ["changes"]});
     let rule = json!({"node": on, "spec": spec});
     let make = "/v1/orgs/partner/denyRules?deny_rule_id=wide";
-    let (status, _, v) = s.send(request("POST", make, &visit, rule)).await;
+    let (status, _, v) = s.send(request("POST", make, &switch, rule)).await;
     assert_eq!(status, 200, "{v}");
     s.end().await;
 }
@@ -640,7 +640,7 @@ async fn a_guest_without_a_role_is_denied_on_every_route() {
     use crate::routes::{Access, Verb};
     let s = SignedIn::agreed().await;
     let ann = s.signed("ann").await;
-    let mut visit = s.visits(&ann).await;
+    let mut switch = s.switches(&ann).await;
     let table = crate::routes::table();
     let mut denied = 0;
     let of_customers = |r: &&crate::routes::Route| r.path.starts_with("/v1/orgs/");
@@ -649,7 +649,7 @@ async fn a_guest_without_a_role_is_denied_on_every_route() {
         let named = named.replace("{project}", "web").replace("{part}", "1");
         let uri = named.replace(['{', '}'], "");
         let method = format!("{:?}", route.verb).to_uppercase();
-        let (status, _, v) = s.send(request(&method, &uri, &visit, json!({}))).await;
+        let (status, _, v) = s.send(request(&method, &uri, &switch, json!({}))).await;
         let want = match (route.access, route.verb) {
             (Access::Session, Verb::Post) => 403,
             (Access::Session, _) => 200,
@@ -660,16 +660,16 @@ async fn a_guest_without_a_role_is_denied_on_every_route() {
         assert_eq!(status, want, "{method} {uri}: {v}");
         denied += usize::from(want == 403);
         if (route.access, route.verb) == (Access::Session, Verb::Delete) {
-            visit = s.visits(&ann).await;
+            switch = s.switches(&ann).await;
         }
     }
     assert!(denied > 20, "{denied}");
     s.end().await;
 }
 
-/// A visit lasts no longer than the session it was made with.
+/// A switch lasts no longer than the session it was made with.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_visit_ends_no_later_than_the_session_at_home() {
+async fn a_switch_ends_no_later_than_the_session_at_home() {
     let s = SignedIn::agreed().await;
     let soon = now().unix_timestamp() + 90;
     let ann = s.exchanged(&s.token_with(json!({"exp": soon}))).await;
@@ -682,17 +682,17 @@ async fn a_visit_ends_no_later_than_the_session_at_home() {
 /// The people of one organization have places of their own at another: when they are taken, nobody else
 /// is kept out, and one person has a few of them alone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn visits_have_places_of_their_own() {
+async fn switches_have_places_of_their_own() {
     let s = SignedIn::agreed().await;
     let ann = s.signed("ann").await;
-    let first = s.visits(&ann).await;
+    let first = s.switches(&ann).await;
     for _ in 0..MAX_SESSIONS_PER_PERSON {
-        s.visits(&ann).await;
+        s.switches(&ann).await;
     }
-    assert_eq!(s.exact_visits().await, MAX_SESSIONS_PER_PERSON);
+    assert_eq!(s.exact_switches().await, MAX_SESSIONS_PER_PERSON);
     assert_eq!(s.get(WHO, &first).await.0, 401, "the oldest went");
 
-    let full = SessionCount(MAX_VISITS).encode().unwrap();
+    let full = SessionCount(MAX_SWITCHES).encode().unwrap();
     s.e.put_raw(COUNT, full.clone()).await;
     let bob = s.signed("bob").await;
     let (status, _, v) = s.goes(&bob, "partner").await;
@@ -700,14 +700,14 @@ async fn visits_have_places_of_their_own() {
     assert_eq!(full_said, (429, &json!(ORGANIZATION_SESSIONS_FULL)), "{v}");
     assert_eq!(s.e.raw(COUNT).await.value, full);
     // Somebody who has one there already takes no other place.
-    s.visits(&ann).await;
+    s.switches(&ann).await;
     s.end().await;
 }
 
 /// While the people of one organization fill their places at another, that one's own people sign in and
-/// those of a third visit it.
+/// those of a third switch it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn full_visits_keep_nobody_else_out() {
+async fn full_switches_keep_nobody_else_out() {
     let s = SignedIn::agreed().await;
     s.provider_at("partner").await;
     testing::write_project(&s.e.store, "third", "web").await;
@@ -718,7 +718,7 @@ async fn full_visits_keep_nobody_else_out() {
     let lets_in = "/v1/orgs/partner/externalOrganizations/third";
     s.e.done("PUT", lets_in, says(true, false)).await;
 
-    let full = SessionCount(MAX_VISITS).encode().unwrap();
+    let full = SessionCount(MAX_SWITCHES).encode().unwrap();
     s.e.put_raw(COUNT, full.clone()).await;
     let ann = s.signed("ann").await;
     assert_eq!(s.goes(&ann, "partner").await.0, 429);
@@ -726,22 +726,22 @@ async fn full_visits_keep_nobody_else_out() {
     assert_eq!(s.signs_in_at("partner", "own").await.0, 201);
     let (status, _, v) = s.signs_in_at("third", "ann").await;
     assert_eq!(status, 201, "{v}");
-    let visit = request(
+    let switch = request(
         "POST",
-        "/v1/orgs/third/visits",
+        "/v1/orgs/third/sessions:switch",
         v["token"].as_str().unwrap(),
         json!({"organization": "partner"}),
     );
-    let (status, _, v) = s.send(visit).await;
+    let (status, _, v) = s.send(switch).await;
     assert_eq!(status, 201, "{v}");
     assert_eq!(s.e.raw(COUNT).await.value, full);
     s.end().await;
 }
 
-/// `n` requests for a visit from `org` with the session `token`, whose bodies never end.
+/// `n` requests for a switch from `org` with the session `token`, whose bodies never end.
 fn stuck(s: &SignedIn, (org, token): (&str, &str), read: &Arc<Semaphore>) -> Vec<Waiting> {
     let one = |_| {
-        let mut req = request("POST", &format!("/v1/orgs/{org}/visits"), token, json!({}));
+        let mut req = request("POST", &format!("/v1/orgs/{org}/sessions:switch"), token, json!({}));
         *req.body_mut() = endless(read);
         tokio::spawn(s.app.clone().oneshot(req))
     };
@@ -750,15 +750,15 @@ fn stuck(s: &SignedIn, (org, token): (&str, &str), read: &Arc<Semaphore>) -> Vec
 
 type Waiting = tokio::task::JoinHandle<Result<axum::response::Response, std::convert::Infallible>>;
 
-/// A guest asks for a visit where they are none's own person: refused without their body and without a
+/// A guest asks for a switch where they are none's own person: refused without their body and without a
 /// place, so that those who sign in there have all of them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_guest_takes_no_place_of_who_signs_in() {
     let s = SignedIn::agreed().await;
     s.provider_at("partner").await;
-    let visit = s.visits(&s.signed("ann").await).await;
+    let switch = s.switches(&s.signed("ann").await).await;
     let read = Arc::new(Semaphore::new(0));
-    let bodies = stuck(&s, ("partner", &visit), &read);
+    let bodies = stuck(&s, ("partner", &switch), &read);
     // Each is answered, or its body is waited for.
     let refused = futures_util::future::join_all(bodies);
     let refused = tokio::time::timeout(SIGN_IN_BODY_TIME / 2, refused).await;
@@ -770,10 +770,10 @@ async fn a_guest_takes_no_place_of_who_signs_in() {
     s.end().await;
 }
 
-/// A request for a visit has one of the places of its organization's sign-ins from before its body is
+/// A request for a switch has one of the places of its organization's sign-ins from before its body is
 /// read, and as little time for that.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_visit_that_arrives_holds_a_place_of_the_sign_ins() {
+async fn a_switch_that_arrives_holds_a_place_of_the_sign_ins() {
     let s = SignedIn::agreed().await;
     let ann = s.signed("ann").await;
     let read = Arc::new(Semaphore::new(0));
@@ -792,7 +792,7 @@ async fn a_visit_that_arrives_holds_a_place_of_the_sign_ins() {
     s.end().await;
 }
 
-/// What an agreement ended is removed wherever it is among the visits, and nothing is written into an
+/// What an agreement ended is removed wherever it is among the switches, and nothing is written into an
 /// organization that is deleted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn what_an_agreement_ended_is_removed_whole() {
@@ -811,7 +811,7 @@ async fn what_an_agreement_ended_is_removed_whole() {
         s.e.put_raw(&row(n), b"{}".to_vec()).await;
     }
     clear(&s.e.st, &partner, &acme, since).await;
-    assert_eq!(s.exact_visits().await, 120);
+    assert_eq!(s.exact_switches().await, 120);
 
     let state = "tenancy/state/organizations/partner";
     let mut gone: Value = serde_json::from_slice(&s.e.raw(state).await.value).unwrap();
@@ -860,28 +860,28 @@ async fn what_cannot_be_read_at_home_is_told_to_guests_alone() {
     let s = SignedIn::agreed().await;
     s.grant_guest(&site(), "viewer", "ann").await;
     let ann = s.signed("ann").await;
-    let visit = s.visits(&ann).await;
+    let switch = s.switches(&ann).await;
     for key in [ACME_STATE, IDP_KEY] {
         let was = s.e.raw(key).await.value;
         s.e.put(key, json!({"v": 9})).await;
         for uri in [WHO, SITE] {
-            let (status, headers, v) = s.get(uri, &visit).await;
+            let (status, headers, v) = s.get(uri, &switch).await;
             assert_eq!(status, 503, "{key} {uri}: {v}");
             assert!(headers.contains_key(header::RETRY_AFTER), "{key}");
         }
         s.e.done("GET", SITE, json!({})).await;
         s.e.put_raw(key, was).await;
-        assert_eq!(s.get(SITE, &visit).await.0, 200, "{key}");
+        assert_eq!(s.get(SITE, &switch).await.0, 200, "{key}");
     }
     // A session at home that cannot be read is nobody's, there and here.
     s.e.put(&key_of(&ann), json!({"v": 9})).await;
-    assert!(ended(&s.get(WHO, &visit).await));
+    assert!(ended(&s.get(WHO, &switch).await));
     s.end().await;
 }
 
-/// What ends between the reads of a visit and its commit wins: none is made.
+/// What ends between the reads of a switch and its commit wins: none is made.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn what_ends_while_a_visit_is_made_wins() {
+async fn what_ends_while_a_switch_is_made_wins() {
     for (what, want) in [
         (End::SignOut, 401),
         (End::ProviderStopped, 401),
@@ -891,7 +891,7 @@ async fn what_ends_while_a_visit_is_made_wins() {
     ] {
         let mut s = SignedIn::agreed().await;
         let ann = s.signed("ann").await;
-        // Only the reads that a visit is written on have it among their keys, for somebody at home.
+        // Only the reads that a switch is written on have it among their keys, for somebody at home.
         let held = s.held_after_reading_of(LETS_IN_KEY);
         let plain = std::mem::replace(&mut s.app, customers(&s.e.st, &s.keys));
         let meanwhile = async {
@@ -906,26 +906,26 @@ async fn what_ends_while_a_visit_is_made_wins() {
         };
         let ((status, _, v), ()) = tokio::join!(s.goes(&ann, "partner"), meanwhile);
         assert_eq!(status, want, "{what:?}: {v}");
-        assert_eq!(s.visit_rows().await, 0, "{what:?}");
+        assert_eq!(s.switch_rows().await, 0, "{what:?}");
         s.end().await;
     }
 }
 
-/// The web interface's: the visit is in the cookie of the other organization, of no other kind, no longer
+/// The web interface's: the switch is in the cookie of the other organization, of no other kind, no longer
 /// than that organization lets a session in a browser last, and made for its pages alone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_visit_in_a_browser_is_a_cookie_of_the_other_organization() {
+async fn a_switch_in_a_browser_is_a_cookie_of_the_other_organization() {
     let mut s = SignedIn::agreed().await;
     s.opens_to_browsers().await;
     // As long as the organization lets a session in a browser last, which is not as long as at home.
     let short = json!({"spec": {"web_session_seconds": 900}});
     s.e.done("PATCH", "/v1/orgs/partner", short).await;
     let ann = s.cookie("ann").await;
-    let ask = || cooked("POST", VISITS, &ann, json!({"organization": "partner"}));
+    let ask = || cooked("POST", SWITCHES, &ann, json!({"organization": "partner"}));
     for origin in [None, Some("https://blog.example")] {
         assert_eq!(s.send(from(origin, ask())).await.0, 403, "{origin:?}");
     }
-    assert_eq!(s.visit_rows().await, 0);
+    assert_eq!(s.switch_rows().await, 0);
     let (status, headers, v) = s.send(from(Some(APP), ask())).await;
     assert_eq!(status, 201, "{v}");
     assert_eq!(v.get("token"), None);
@@ -937,19 +937,19 @@ async fn a_visit_in_a_browser_is_a_cookie_of_the_other_organization() {
     );
     let set = headers[header::SET_COOKIE].to_str().unwrap();
     assert!(set.starts_with("__Host-torngat-session-partner=torngatv1.acme."));
-    let visit = set.split(';').next().unwrap();
-    let who = s.send(cooked("GET", WHO, visit, json!(null))).await;
+    let switch = set.split(';').next().unwrap();
+    let who = s.send(cooked("GET", WHO, switch, json!(null))).await;
     assert_eq!((who.0.as_u16(), &who.2["guest"]), (200, &json!(true)));
-    let text = visit.split_once('=').unwrap().1;
+    let text = switch.split_once('=').unwrap().1;
     assert_eq!(s.get(WHO, text).await.0, 401, "it is no bearer");
     s.end().await;
 }
 
-/// A visit comes by the door of its kind (`each_credential_has_one_door`): one in a cookie by the listener
+/// A switch comes by the door of its kind (`each_credential_has_one_door`): one in a cookie by the listener
 /// for browsers alone, and one of the command line never by that, where none is made of such a session
 /// either, for a page to read. Another client for the web interface at home ends it, as its session there.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_visit_has_one_door() {
+async fn a_switch_has_one_door() {
     let mut s = SignedIn::agreed().await;
     s.opens_to_browsers().await;
     let at = |door: Listener, mut req: Request<Body>| {
@@ -958,24 +958,24 @@ async fn a_visit_has_one_door() {
     };
     let to = json!({"organization": "partner"});
     let bob = s.signed("bob").await;
-    let of_bob = s.visits(&bob).await;
+    let of_bob = s.switches(&bob).await;
     for req in [
         request("GET", WHO, &of_bob, json!(null)),
-        request("POST", VISITS, &bob, to.clone()),
+        request("POST", SWITCHES, &bob, to.clone()),
     ] {
         assert_eq!(s.send(from(Some(APP), req)).await.0, 401);
     }
-    assert_eq!(s.visit_rows().await, 1);
+    assert_eq!(s.switch_rows().await, 1);
 
     let ann = s.cookie("ann").await;
-    let ask = || cooked("POST", VISITS, &ann, to.clone());
+    let ask = || cooked("POST", SWITCHES, &ann, to.clone());
     assert_eq!(s.send(at(Listener::Network, ask())).await.0, 401);
-    assert_eq!(s.visit_rows().await, 1);
+    assert_eq!(s.switch_rows().await, 1);
     let (status, headers, v) = s.send(ask()).await;
     assert_eq!(status, 201, "{v}");
     let set = headers[header::SET_COOKIE].to_str().unwrap();
-    let visit = set.split(';').next().unwrap();
-    let who = || cooked("GET", WHO, visit, json!(null));
+    let switch = set.split(';').next().unwrap();
+    let who = || cooked("GET", WHO, switch, json!(null));
     assert_eq!(s.send(who()).await.0, 200);
     for door in [Listener::Network, Listener::Loopback] {
         assert_eq!(s.send(at(door, who())).await.0, 401, "{door:?}");
@@ -985,12 +985,12 @@ async fn a_visit_has_one_door() {
     s.end().await;
 }
 
-/// Q762 a for a guest: none of the providers of the organization they visit vouches for them, so the record
+/// Q762 a for a guest: none of the providers of the organization they switch vouches for them, so the record
 /// of one that cannot be read, which refuses all its own people, holds a guest back from nothing. They stop
 /// another one, by their role there, and are not asked whether they know that it locks them out, though it
 /// has the name of their own. Of their own, that cannot be read, they stop none. A suspension of the organization
-/// they visit lets it pass, as from its own people. One of their own organization does not, nor anything else
-/// that passes a suspension, and is the one that is named; they still end their own visit.
+/// they switch lets it pass, as from its own people. One of their own organization does not, nor anything else
+/// that passes a suspension, and is the one that is named; they still end their own switch.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_guest_stops_a_provider_beside_a_damaged_one() {
     const THEIRS: &str = "iam/orgs/partner/providers/idp";
@@ -1003,8 +1003,8 @@ async fn a_guest_stops_a_provider_beside_a_damaged_one() {
     };
     s.grant_guest(&partner, "admin", "ann").await;
     s.grant_guest(&partner, "viewer", "bob").await;
-    let visit = s.visits(&s.signed("ann").await).await;
-    let of_bob = s.visits(&s.signed("bob").await).await;
+    let switch = s.switches(&s.signed("ann").await).await;
+    let of_bob = s.switches(&s.signed("bob").await).await;
     let (_, _, v) = s.signs_in_at("partner", "ann").await;
     let own = v["token"].as_str().unwrap().to_owned();
     assert_eq!(s.get(WHO, &own).await.0, 200);
@@ -1016,21 +1016,21 @@ async fn a_guest_stops_a_provider_beside_a_damaged_one() {
         s.e.moves(&partner, vec![Operation::Put { key, value }])
             .await;
     };
-    let stop = request("POST", STOP, &visit, json!({}));
+    let stop = request("POST", STOP, &switch, json!({}));
     let (status, v) = s.write(stop, THEIRS, damaged).await;
     assert_eq!((status, &v["spec"]["disabled"]), (200, &json!(true)), "{v}");
     assert_eq!(s.get(WHO, &own).await.0, 503);
-    assert_eq!(s.get(SITE, &visit).await.0, 200);
+    assert_eq!(s.get(SITE, &switch).await.0, 200);
 
     s.e.put_raw(THEIRS, was.clone()).await;
     assert_eq!(s.stop(STOP, &of_bob, json!({})).await.0, 403);
     let own_was = s.e.raw(IDP_KEY).await.value;
     s.e.put(IDP_KEY, json!({"v": 9})).await;
-    assert_eq!(s.stop(STOP, &visit, json!({})).await.0, 503);
+    assert_eq!(s.stop(STOP, &switch, json!({})).await.0, 503);
     s.e.put_raw(IDP_KEY, own_was).await;
     assert!(!s.is_stopped(THEIRS).await);
 
-    let ends_agreement = || request("DELETE", LETS_IN, &visit, json!(null));
+    let ends_agreement = || request("DELETE", LETS_IN, &switch, json!(null));
     let refused = |status: u16, v: &Value, by: &str| {
         assert_eq!((status, reason(v)), (403, &json!("SUSPENDED")), "{v}");
         let names = &v["error"]["details"][0]["metadata"]["resource"];
@@ -1042,7 +1042,7 @@ async fn a_guest_stops_a_provider_beside_a_damaged_one() {
         if both {
             s.e.suspension_to(&partner, "stopped").await;
         }
-        let (status, v) = s.stop(STOP, &visit, json!({})).await;
+        let (status, v) = s.stop(STOP, &switch, json!({})).await;
         refused(status, &v, "orgs/acme");
         let (status, _, v) = s.send(ends_agreement()).await;
         refused(status.as_u16(), &v, "orgs/acme");
@@ -1053,10 +1053,10 @@ async fn a_guest_stops_a_provider_beside_a_damaged_one() {
     assert_eq!(s.get(WHO, &of_bob).await.0, 401);
 
     s.e.resume(&home).await;
-    let (status, v) = s.stop(STOP, &visit, json!({})).await;
+    let (status, v) = s.stop(STOP, &switch, json!({})).await;
     assert_eq!(status, 200, "{v}");
     assert!(s.is_stopped(THEIRS).await);
-    let (status, v) = s.stop(START, &visit, json!({})).await;
+    let (status, v) = s.stop(START, &switch, json!({})).await;
     refused(status, &v, "orgs/partner");
     let (status, _, v) = s.send(ends_agreement()).await;
     assert_eq!(status, 200, "{v}");
@@ -1073,7 +1073,7 @@ async fn a_guest_s_write_does_not_rest_on_an_old_answer() {
     s.grant_guest_under(&site(), "editor", "ann", Some(cond("x")))
         .await;
     let ann = s.signed("ann").await;
-    let visit = s.visits(&ann).await;
+    let switch = s.switches(&ann).await;
     for (then, want) in [(Some(true), 200), (Some(false), 403), (None, 503)] {
         condition.now(Some(true));
         let (was, before) = (s.e.raw(SITE_KEY).await, program.asked().len());
@@ -1081,7 +1081,7 @@ async fn a_guest_s_write_does_not_rest_on_an_old_answer() {
             condition.now(then);
             passes().await;
         };
-        let (status, v) = s.changes(&visit, meanwhile).await;
+        let (status, v) = s.changes(&switch, meanwhile).await;
         assert_eq!(status, want, "{then:?}: {v}");
         assert_eq!(s.e.raw(SITE_KEY).await != was, want == 200, "{then:?}");
         assert_eq!(program.asked().len() - before, 2, "{then:?}");
@@ -1093,7 +1093,7 @@ async fn a_guest_s_write_does_not_rest_on_an_old_answer() {
         s.e.done("POST", "/v1/platform/suspensions", suspension).await;
         passes().await;
     };
-    let (status, v) = s.changes(&visit, suspension).await;
+    let (status, v) = s.changes(&switch, suspension).await;
     assert_eq!((status, reason(&v)), (403, &json!("SUSPENDED")), "{v}");
     assert_eq!(s.e.raw(SITE_KEY).await, was);
     s.end().await;
@@ -1116,26 +1116,26 @@ async fn a_guest_follows_the_operations_of_a_project() {
     let all = "/v1/orgs/partner/projects/web/operations";
     let one = format!("{all}/{}", Uuid::from_u128(1));
     let none = format!("{all}/{}", Uuid::from_u128(2));
-    let read = async |visit: &str| {
+    let read = async |switch: &str| {
         let mut told = Vec::new();
         for uri in [all, &one, &none] {
-            told.push(s.get(uri, visit).await.0.as_u16());
+            told.push(s.get(uri, switch).await.0.as_u16());
         }
         told
     };
-    let visitor = async |who: &str| s.visits(&s.signed(who).await).await;
+    let guest = async |who: &str| s.switches(&s.signed(who).await).await;
 
-    let bob = visitor("bob").await;
+    let bob = guest("bob").await;
     assert_eq!(read(&bob).await, [403, 403, 403]);
     assert_eq!(s.get(&one, &bob).await.2, s.get(&none, &bob).await.2);
     for (who, want) in [("yes", [200, 200, 404]), ("no", [403, 403, 403])] {
         s.grant_guest_under(&site(), "viewer", who, Some(cond(who)))
             .await;
-        assert_eq!(read(&visitor(who).await).await, want, "{who}");
+        assert_eq!(read(&guest(who).await).await, want, "{who}");
     }
 
     s.grant_guest(&site(), "editor", "ann").await;
-    let ann = visitor("ann").await;
+    let ann = guest("ann").await;
     let id = Uuid::now_v7();
     let new = format!("/v1/orgs/partner/projects/web/instances?instance_id=vm&request_id={id}");
     let body = json!({"spec": {"vcpus": 1, "memory_mib": 64}});
@@ -1198,9 +1198,9 @@ async fn a_guest_deletes_a_volume_and_follows_it() {
     let mut answers = Vec::new();
     for (who, role) in [("bob", "viewer"), ("ann", "editor"), ("eve", "editor")] {
         s.grant_guest(&site(), role, who).await;
-        let visit = s.visits(&s.signed(who).await).await;
+        let switch = s.switches(&s.signed(who).await).await;
         let uri = "/v1/orgs/partner/projects/web/volumes/data";
-        let (status, _, op) = s.send(request("DELETE", uri, &visit, json!(null))).await;
+        let (status, _, op) = s.send(request("DELETE", uri, &switch, json!(null))).await;
         if role == "viewer" {
             assert_eq!(status, 403);
             let there = s.e.store.get(&key).await.unwrap().unwrap();
@@ -1209,27 +1209,27 @@ async fn a_guest_deletes_a_volume_and_follows_it() {
         }
         assert_eq!((status.as_u16(), &op["done"]), (200, &json!(false)), "{op}");
         let name = format!("/v1/{}", op["name"].as_str().unwrap());
-        assert_eq!(s.get(&name, &visit).await.2, op);
+        assert_eq!(s.get(&name, &switch).await.2, op);
         answers.push(op);
     }
     assert_eq!(answers[0], answers[1], "one operation for both");
     s.end().await;
 }
 
-/// The place of a request for a visit, and of one with a visit, is held until its answer is sent, as every
+/// The place of a request for a switch, and of one with a switch, is held until its answer is sent, as every
 /// other's (`crate::sending`).
 #[tokio::test]
 async fn the_answers_to_a_guest_hold_their_places() {
     let s = SignedIn::agreed().await;
     s.grant_guest(&site(), "viewer", "ann").await;
     let ann = s.signed("ann").await;
-    let visit = s.visits(&ann).await;
+    let switch = s.switches(&ann).await;
     let to = json!({"organization": "partner"});
     let mut unread = Vec::new();
     for (taken, req) in [
-        request("POST", VISITS, &ann, to),
-        request("GET", WHO, &visit, json!(null)),
-        request("GET", SITE, &visit, json!(null)),
+        request("POST", SWITCHES, &ann, to),
+        request("GET", WHO, &switch, json!(null)),
+        request("GET", SITE, &switch, json!(null)),
     ]
     .into_iter()
     .enumerate()
@@ -1245,28 +1245,28 @@ async fn the_answers_to_a_guest_hold_their_places() {
     s.end().await;
 }
 
-/// Which session a visit was made with is in no answer to it and in no line of the log about it, and its
+/// Which session a switch was made with is in no answer to it and in no line of the log about it, and its
 /// secret nowhere.
 #[tokio::test]
 async fn the_session_at_home_is_not_told_there() {
     let s = SignedIn::agreed().await;
     let ann = s.signed("ann").await;
     let (_, _, v) = s.goes(&ann, "partner").await;
-    let visit = v["token"].as_str().unwrap().to_owned();
+    let switch = v["token"].as_str().unwrap().to_owned();
     let (_set, lines) = crate::places::tests::logged_from(tracing::Level::DEBUG, "");
     let mut told = vec![v["session"].to_string(), v["who"].to_string()];
     for uri in [WHO, HERE, SITE] {
-        told.push(s.get(uri, &visit).await.2.to_string());
+        told.push(s.get(uri, &switch).await.2.to_string());
     }
     s.ends(End::SignOut, &ann).await;
     let mut lines = lines();
     // The sign-out at home names the session that it ends.
     lines.retain(|l| l.contains("partner"));
-    told.push(s.get(WHO, &visit).await.2.to_string());
+    told.push(s.get(WHO, &switch).await.2.to_string());
     let all = told.join("\n") + &lines.join("\n");
     let home = SessionToken::parse(&ann).unwrap();
-    let secret = visit.rsplit('.').next().unwrap();
-    let id = VisitToken::parse(&visit).unwrap().session.id().clone();
+    let secret = switch.rsplit('.').next().unwrap();
+    let id = SwitchToken::parse(&switch).unwrap().session.id().clone();
     assert!(all.contains(id.id()), "{all}");
     for never in [home.id().id(), &home.secret_sha256(), secret] {
         assert!(!all.contains(never), "{all}");

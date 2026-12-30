@@ -373,7 +373,7 @@ wire!(
     torngat_api::user::ResetUserPasskeysRequest,
     torngat_api::user::RemoveUserPasskeyRequest,
     session::CreateSessionRequest,
-    session::CreateVisitRequest,
+    session::SwitchSessionRequest,
     settings::BootSettings,
     settings::ImageSettings,
     settings::LevelHold,

@@ -64,10 +64,10 @@ use crate::tenancy::{read_state, record_key, state_key};
 use crate::{ApiError, suspensions};
 
 pub(crate) mod folders;
-pub(crate) mod visitor;
+pub(crate) mod switched;
 
 use folders::Above;
-use visitor::{AtHome, CheckedBy};
+use switched::{AtHome, CheckedBy};
 
 /// Reads for a user's decision at once in one program, both listeners together. What each found
 /// counts until its decision is made, or waits for the formula program
@@ -563,7 +563,7 @@ fn unreadable(on: &Node, why: impl std::fmt::Display) -> ApiError {
 
 /// What a decision reads.
 struct Plan {
-    /// Whose the caller is, for a guest the organization they visit, and for a person the uid of the provider that vouched for them; `None` for
+    /// Whose the caller is, for a guest the organization they switch, and for a person the uid of the provider that vouched for them; `None` for
     /// the administrator's key. What is read for a person is read for a service account too: it is
     /// one of the users here.
     user_of: Option<(Owner, Option<Uuid>)>,
@@ -601,9 +601,9 @@ struct Plan {
     /// not among those that can be read is refused as for all else.
     stops_a_provider: bool,
     /// For a guest, what is read of their own organization, after everything else. The providers of
-    /// the one they visit are not read then: none of them vouches for the guest, and beside the
+    /// the one they switch are not read then: none of them vouches for the guest, and beside the
     /// guest's own the longest would not fit [`torngat_store::MAX_SET_BYTES`].
-    at_home: Option<visitor::Keys>,
+    at_home: Option<switched::Keys>,
 }
 
 impl Plan {
@@ -614,12 +614,12 @@ impl Plan {
         asked: Option<Permission>,
     ) -> Result<Self, ApiError> {
         let (on, checked) = (&on.into(), checked.into());
-        let at_home = checked.visitor.map(visitor::Keys::new).transpose()?;
+        let at_home = checked.guest.map(switched::Keys::new).transpose()?;
         let user_of = match who {
             Who::Key | Who::Support => None,
             Who::User(user) => {
-                let visited = checked.visitor.map(|v| Owner::Organization(v.at_uid));
-                Some((visited.unwrap_or(user.owner), Some(user.provider_uid)))
+                let switched_to = checked.guest.map(|v| Owner::Organization(v.at_uid));
+                Some((switched_to.unwrap_or(user.owner), Some(user.provider_uid)))
             }
             // The platform's have no uid of an owner: the gate refuses them before this.
             Who::Account(account) => {
@@ -720,7 +720,7 @@ impl Plan {
         let keys = keys.chain(self.checked.iter().filter(|_| !self.checked_is_provider));
         let keys = keys.chain(holds).chain(self.super_admin.iter().flatten());
         let keys = keys.chain(self.local.iter().map(|(_, key)| key));
-        let keys = keys.chain(self.at_home.iter().flat_map(visitor::Keys::all));
+        let keys = keys.chain(self.at_home.iter().flat_map(switched::Keys::all));
         let keys = keys.cloned().collect();
         ReadSet::new(keys, self.prefixes.clone())
     }

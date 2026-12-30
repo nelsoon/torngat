@@ -92,21 +92,21 @@ The rule above is `POST /v1/orgs/acme/denyRules?deny_rule_id=partner-reads-prod`
 Once both have agreed, sign in at your own organization as always ([Signing in](sign-in.md)), then:
 
 ```sh
-torngat --session partner visit acme         # of the session `partner`, a new one named `acme`
+torngat --session partner switch acme         # of the session `partner`, a new one named `acme`
 torngat --session acme whoami                # you, with "guest": true
 torngat --session acme logout                # leaves acme, and not your own organization
 ```
 
 - You do not sign in again: the session there is made of the one you have at your own organization, and **ends with it**. When
-  you sign out at your own, you are out everywhere. A visit lasts until your own session is to be renewed; the client then makes
+  you sign out at your own, you are out everywhere. A switch lasts until your own session is to be renewed; the client then makes
   another one by itself, until your own ends.
 - Give it another name with `--as NAME`.
 - You are out at once when your organization changes or stops the identity provider you signed in with, and when either
   organization changes **anything** of what it says of the other: a half taken back, but also the other direction added. That ends
-  the visits of the people of both. Where the agreement still holds, or is made again, you visit again: `torngat` does it by
+  the switches of the people of both. Where the agreement still holds, or is made again, you switch again: `torngat` does it by
   itself. A console that is open there closes within about a minute.
 - `you cannot go to that organization` is one answer for every reason: ask the administrators of both whether each said its
-  half (`torngat external-org show`), and check the name. From a visit you go nowhere else: use the session at your own.
+  half (`torngat external-org show`), and check the name. From a switch you go nowhere else: use the session at your own.
 - 256 sessions of the people and the service accounts of one organization fit in another, 8 of them yours.
 
 ## Before you agree
@@ -125,7 +125,7 @@ torngat --session acme logout                # leaves acme, and not your own org
 
 ## The API
 
-A person's session at another organization is made with the one at their own: `POST /v1/orgs/{org}/visits` with
+A person's session at another organization is made with the one at their own: `POST /v1/orgs/{org}/sessions:switch` with
 `{"organization": "acme"}`, where `{org}` is their own. The answer is that of a sign-in, and its token is for `acme` alone.
 
 | Operation | Request |

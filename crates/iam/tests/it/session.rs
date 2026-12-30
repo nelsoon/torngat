@@ -7,7 +7,7 @@ use torngat_api::identity::Groups;
 use torngat_api::external::ExternalId;
 use torngat_iam::{
     Account, ActingFor, SUPER_ADMIN_SESSION_LIFE, MAX_SESSION_LIFE, MAX_SESSION_RECORD_LEN,
-    NewSessionError, NotRenewed, Owner, Person, PersonOwner, SERVICE_SESSION_LIFE, ServiceVisit,
+    NewSessionError, NotRenewed, Owner, Person, PersonOwner, SERVICE_SESSION_LIFE, Impersonation,
     SessionCount, SessionDamage, SignIn, StoredSession, Subject,
 };
 use torngat_pki::admin::AdminFingerprint;
@@ -363,28 +363,28 @@ fn a_session_is_renewed_by_its_own_person_alone() {
     }
 
     let web = decode(STORED).unwrap();
-    let visit = visit_at(2, "acme", VISIT).unwrap();
+    let switch = switch_at(2, "acme", SWITCH).unwrap();
     let (acme, cli) = (Name::new("acme").unwrap(), Name::new("cli").unwrap());
     let [uid, account] = [1, 7].map(Uuid::from_u128);
     let emergency =
         StoredSession::make_super_admin(&acme, uid, account, "0011223344556677", cli, at(5));
     let (token, emergency) = emergency.unwrap();
-    for (other, id) in [(web, &id()), (visit, &id()), (emergency, token.id())] {
+    for (other, id) in [(web, &id()), (switch, &id()), (emergency, token.id())] {
         let refused = other.renewed(id, &renewable(&person, 0), at(10));
         assert_eq!(refused, Err(NotRenewed::NotOne));
     }
 }
 
-/// A visit ends no later than the provider vouches at the moment it is made: a renewal at home does not
-/// move that, and the next visit has the new end. It is renewed by nothing.
+/// A switch ends no later than the provider vouches at the moment it is made: a renewal at home does not
+/// move that, and the next switch has the new end. It is renewed by nothing.
 #[test]
-fn a_visit_ends_when_its_home_would_have_unrenewed() {
+fn a_switch_ends_when_its_home_would_have_unrenewed() {
     let home = decode(&stored_renewable()).unwrap();
     let make =
         |home: &StoredSession, lasts, now| home.visit(&id(), Uuid::from_u128(2), lasts, at(now));
-    let (token, visit) = make(&home, None, 10).unwrap();
-    let value = String::from_utf8(visit.encode().unwrap().unwrap()).unwrap();
-    assert_eq!(value.replace(&token.secret_sha256(), SECRET_SHA256), VISIT);
+    let (token, switch) = make(&home, None, 10).unwrap();
+    let value = String::from_utf8(switch.encode().unwrap().unwrap()).unwrap();
+    assert_eq!(value.replace(&token.secret_sha256(), SECRET_SHA256), SWITCH);
     let ended = make(&home, None, 3600).unwrap_err();
     assert!(matches!(ended, NewSessionError::Ended));
 
@@ -427,12 +427,12 @@ fn a_renewable_session_with_impossible_times_is_refused() {
     assert_eq!(iat("23T11:00:00"), Err(BadTimes));
     let null = with(vouched, r#""vouched_until":null"#);
     assert_eq!(null, Err(Unreadable));
-    let visit = known.replace(
+    let switch = known.replace(
         vouched,
         &format!(r#"{vouched},"home_session":"{}""#, "05".repeat(16)),
     );
-    let visit = visit.replacen(ACME, OTHER, 1);
-    assert_eq!(visit_at(2, "acme", &visit), Err(BadTimes));
+    let switch = switch.replacen(ACME, OTHER, 1);
+    assert_eq!(switch_at(2, "acme", &switch), Err(BadTimes));
 }
 
 #[test]
@@ -460,8 +460,8 @@ fn a_session_with_a_field_that_nothing_enforces_is_refused() {
     }
 }
 
-/// The visit of `ann` at `other`, as stored: a format, so what it has here never changes.
-const VISIT: &str = concat!(
+/// The switch of `ann` at `other`, as stored: a format, so what it has here never changes.
+const SWITCH: &str = concat!(
     r#"{"v":1,"secret_sha256":"8c0cc17a04942cc4f8e0fe0b302606d3108860c126428ba2ceeb5f9ed41c2b05","#,
     r#""owner_uid":"00000000-0000-0000-0000-000000000002","principal":{"kind":"user","#,
     r#""owner":{"kind":"organization","org":"acme","uid":"00000000-0000-0000-0000-000000000001"},"#,
@@ -473,16 +473,16 @@ const VISIT: &str = concat!(
     r#""home_session":"05050505050505050505050505050505"}"#
 );
 
-fn visit_at(at: u128, home: &str, value: &str) -> Result<StoredSession, SessionDamage> {
+fn switch_at(at: u128, home: &str, value: &str) -> Result<StoredSession, SessionDamage> {
     let home = Name::new(home).unwrap();
-    StoredSession::decode_visit(Uuid::from_u128(at), &home, &id(), value.as_bytes())
+    StoredSession::decode_switch(Uuid::from_u128(at), &home, &id(), value.as_bytes())
 }
 
-/// A visit is the person that the session at home is, at another organization, and names that session.
+/// A switch is the person that the session at home is, at another organization, and names that session.
 #[test]
-fn the_visit_record_known_answer() {
-    let read = visit_at(2, "acme", VISIT).unwrap();
-    assert_eq!(read.encode().unwrap().unwrap(), VISIT.as_bytes());
+fn the_switch_record_known_answer() {
+    let read = switch_at(2, "acme", SWITCH).unwrap();
+    assert_eq!(read.encode().unwrap().unwrap(), SWITCH.as_bytes());
     assert_eq!(read.home(), Some(id()));
 
     let home = decode(STORED).unwrap();
@@ -491,22 +491,22 @@ fn the_visit_record_known_answer() {
     assert_eq!(token.id().holder(), id().holder());
     assert_ne!(token.id(), &id());
     let value = String::from_utf8(made.encode().unwrap().unwrap()).unwrap();
-    assert_eq!(value.replace(&token.secret_sha256(), SECRET_SHA256), VISIT);
+    assert_eq!(value.replace(&token.secret_sha256(), SECRET_SHA256), SWITCH);
     assert!(made.person() == home.person() && home.home().is_none());
     // It lasts what it is told to, and never longer than the one at home.
     for (lasts, end) in [(900, 910), (3590, 3600), (86_400, 3600)] {
-        let (_, visit) = make(Some(Duration::seconds(lasts)), at(10)).unwrap();
-        assert_eq!(visit.expire_time(), at(end), "{lasts}");
+        let (_, switch) = make(Some(Duration::seconds(lasts)), at(10)).unwrap();
+        assert_eq!(switch.expire_time(), at(end), "{lasts}");
     }
     let late = make(None, at(3600)).unwrap_err();
     assert!(matches!(late, NewSessionError::Ended));
 }
 
-/// Nobody goes on from a visit to a third organization, nor visits their own; and neither an operator
-/// nor the super admin visits.
+/// Nobody goes on from a switch to a third organization, nor switches their own; and neither an operator
+/// nor the super admin switches.
 #[test]
-fn a_visit_is_made_of_a_person_s_session_at_home_alone() {
-    let visit = visit_at(2, "acme", VISIT).unwrap();
+fn a_switch_is_made_of_a_person_s_session_at_home_alone() {
+    let switch = switch_at(2, "acme", SWITCH).unwrap();
     let home = decode(STORED).unwrap();
     let operator = decode_at(Owner::Platform, &operator()).unwrap();
     let (acme, web) = (Name::new("acme").unwrap(), Name::new("web").unwrap());
@@ -515,8 +515,8 @@ fn a_visit_is_made_of_a_person_s_session_at_home_alone() {
         StoredSession::make_super_admin(&acme, uid, account, "0011223344556677", web, at(5));
     let (token, emergency) = emergency.unwrap();
     for (session, id, to) in [
-        (&visit, &id(), 3),
-        (&visit, &id(), 1),
+        (&switch, &id(), 3),
+        (&switch, &id(), 1),
         (&home, &id(), 1),
         (&operator, &id(), 2),
         (&emergency, token.id(), 2),
@@ -526,21 +526,21 @@ fn a_visit_is_made_of_a_person_s_session_at_home_alone() {
     }
 }
 
-/// A visit is never read as a session at home, a session at home never as a visit, and a visit only at
+/// A switch is never read as a session at home, a session at home never as a switch, and a switch only at
 /// the organization it is at and below the name of the one its person comes from.
 #[test]
-fn a_visit_is_read_only_as_one_and_in_its_place() {
+fn a_switch_is_read_only_as_one_and_in_its_place() {
     use SessionDamage::{AnotherOwner, BadIdentity, NotEnforced, Unreadable};
     let other = Owner::Organization(Uuid::from_u128(2));
-    assert_eq!(decode_at(other, VISIT), Err(AnotherOwner));
-    assert_eq!(decode(VISIT), Err(AnotherOwner));
-    assert_eq!(visit_at(1, "acme", STORED), Err(AnotherOwner));
-    assert_eq!(visit_at(3, "acme", VISIT), Err(AnotherOwner));
-    assert_eq!(visit_at(2, "corp", VISIT), Err(AnotherOwner));
+    assert_eq!(decode_at(other, SWITCH), Err(AnotherOwner));
+    assert_eq!(decode(SWITCH), Err(AnotherOwner));
+    assert_eq!(switch_at(1, "acme", STORED), Err(AnotherOwner));
+    assert_eq!(switch_at(3, "acme", SWITCH), Err(AnotherOwner));
+    assert_eq!(switch_at(2, "corp", SWITCH), Err(AnotherOwner));
 
     let with = |from: &str, to: &str| {
-        assert!(VISIT.contains(from), "{from}");
-        visit_at(2, "acme", &VISIT.replace(from, to)).err()
+        assert!(SWITCH.contains(from), "{from}");
+        switch_at(2, "acme", &SWITCH.replace(from, to)).err()
     };
     let home = r#","home_session":"05050505050505050505050505050505""#;
     // Without the session at home nothing would say that it ended.
@@ -549,21 +549,21 @@ fn a_visit_is_read_only_as_one_and_in_its_place() {
     assert_eq!(with(home, r#","home_session":"05""#), Some(BadIdentity));
     let nil = Uuid::nil().to_string();
     assert_eq!(with(ACME, &nil), Some(BadIdentity));
-    // One that is at home and says it is a visit is neither.
+    // One that is at home and says it is a switch is neither.
     let own = STORED.replace(
         r#""acting_for":null"#,
         &format!(r#""acting_for":null{home}"#),
     );
     assert_eq!(decode(&own), Err(BadIdentity));
-    assert_eq!(visit_at(1, "acme", &own), Err(BadIdentity));
+    assert_eq!(switch_at(1, "acme", &own), Err(BadIdentity));
     let platform = format!(r#"{{"kind":"organization","org":"acme","uid":"{ACME}"}}"#);
     let refused = with(&platform, r#"{"kind":"platform"}"#);
     assert_eq!(refused, Some(BadIdentity));
-    let shown = format!("{:?}", visit_at(2, "acme", VISIT).unwrap());
+    let shown = format!("{:?}", switch_at(2, "acme", SWITCH).unwrap());
     assert!(!shown.contains("0505") && !shown.contains("ann"));
 }
 
-/// The visit of `prog` of `partner` at `acme`, as `app`: a format, so what it has here never changes.
+/// The switch of `prog` of `partner` at `acme`, as `app`: a format, so what it has here never changes.
 const SERVICE: &str = concat!(
     r#"{"v":1,"secret_sha256":"8c0cc17a04942cc4f8e0fe0b302606d3108860c126428ba2ceeb5f9ed41c2b05","#,
     r#""owner_uid":"00000000-0000-0000-0000-000000000001","principal":{"kind":"service_account","#,
@@ -576,7 +576,7 @@ const SERVICE: &str = concat!(
     r#""reference":"00112233445566778899aabbccddeeff"}}"#
 );
 
-fn service() -> ServiceVisit {
+fn service() -> Impersonation {
     let name = |s| Name::new(s).unwrap();
     let app = Account {
         owner: AccountOwner::Organization { org: name("acme") },
@@ -591,7 +591,7 @@ fn service() -> ServiceVisit {
         }),
     };
     let key = format!("torngatk1-sha256:{}", "0f".repeat(32));
-    ServiceVisit {
+    Impersonation {
         account: app,
         reference: ExternalId::new("00112233445566778899aabbccddeeff").unwrap(),
         key: AdminFingerprint::parse(&key).unwrap(),
@@ -602,13 +602,13 @@ fn service() -> ServiceVisit {
 fn service_at(at: u128, home: &str, value: &str) -> Result<StoredSession, SessionDamage> {
     let id = Holder::service(Uuid::from_u128(8), Uuid::from_u128(7)).session(&"05".repeat(16));
     let home = Name::new(home).unwrap();
-    StoredSession::decode_visit(Uuid::from_u128(at), &home, &id.unwrap(), value.as_bytes())
+    StoredSession::decode_switch(Uuid::from_u128(at), &home, &id.unwrap(), value.as_bytes())
 }
 
-/// What a service's visit says is what it was made of; it is no person's, and lasts an hour, or as long as
+/// What an impersonation says is what it was made of; it is no person's, and lasts an hour, or as long as
 /// the key when that is less.
 #[test]
-fn the_service_visit_record_known_answer() {
+fn the_impersonation_record_known_answer() {
     let read = service_at(1, "partner", SERVICE).unwrap();
     assert_eq!(read.encode().unwrap().unwrap(), SERVICE.as_bytes());
     assert_eq!(read.service(), Some(service()));
@@ -639,7 +639,7 @@ fn the_service_visit_record_known_answer() {
 /// None is made where no service of another organization acts, nor for an account that is not an
 /// organization's own.
 #[test]
-fn a_service_visit_is_made_of_two_organizations_alone() {
+fn a_impersonation_is_made_of_two_organizations_alone() {
     let name = |s| Name::new(s).unwrap();
     let make = |change: &dyn Fn(&mut Account)| {
         let mut of = service();
@@ -667,10 +667,10 @@ fn a_service_visit_is_made_of_two_organizations_alone() {
     assert_eq!(web.map(|e| e.to_string()), Some(bad.to_string()));
 }
 
-/// It is read as a visit alone, in its place, and whole: whatever it does not say, or says otherwise than
+/// It is read as a switch alone, in its place, and whole: whatever it does not say, or says otherwise than
 /// the server writes it, makes it nobody's. What narrows it is still refused.
 #[test]
-fn a_service_visit_is_read_whole_or_not_at_all() {
+fn a_impersonation_is_read_whole_or_not_at_all() {
     use SessionDamage::{
         AnotherHolder, AnotherOwner, BadIdentity, BadService, BadTimes, NotEnforced, Unreadable,
     };
@@ -685,7 +685,7 @@ fn a_service_visit_is_read_whole_or_not_at_all() {
     assert_eq!(service_at(2, "partner", SERVICE), Err(AnotherOwner));
     assert_eq!(service_at(1, "acme", SERVICE), Err(AnotherOwner));
     // Under the holder of another, `ann`.
-    assert_eq!(visit_at(1, "partner", SERVICE), Err(AnotherHolder));
+    assert_eq!(switch_at(1, "partner", SERVICE), Err(AnotherHolder));
 
     let with = |from: &str, to: &str| {
         assert!(SERVICE.contains(from), "{from}");
@@ -1075,8 +1075,8 @@ fn no_other_session_is_bound_to_a_browser() {
     let program = SUPER_ADMIN.replace(r#""client":"web""#, r#""client":"cli""#);
     for (what, there) in [
         (
-            "a visit of the command line",
-            visit_at(2, "acme", &bind(VISIT)),
+            "a switch of the command line",
+            switch_at(2, "acme", &bind(SWITCH)),
         ),
         (
             "the account's of the command line",
@@ -1099,24 +1099,24 @@ fn no_other_session_is_bound_to_a_browser() {
 
 /// The binding of a guest's session and of the super admin's, as a person's at home.
 #[test]
-fn a_visit_and_the_super_admin_session_are_bound_as_any() {
-    let visit = visit_at(2, "acme", &bind(&of_a_browser(VISIT))).unwrap();
+fn a_switch_and_the_super_admin_session_are_bound_as_any() {
+    let switch = switch_at(2, "acme", &bind(&of_a_browser(SWITCH))).unwrap();
     let account = super_admin_at(&bind(SUPER_ADMIN)).unwrap();
-    for bound in [visit, account] {
+    for bound in [switch, account] {
         let browser = bound.browser().unwrap();
         assert_eq!(browser.key(), Some([7; 64]));
         assert_eq!(browser.bound_time(), Some(at(7)));
     }
 }
 
-/// A visit has a key of its own: nothing of the session at home's is in it, and it begins as any.
+/// A switch has a key of its own: nothing of the session at home's is in it, and it begins as any.
 #[test]
-fn a_visit_is_not_bound_as_the_session_at_home_is() {
+fn a_switch_is_not_bound_as_the_session_at_home_is() {
     let home = decode(&web(BOUND)).unwrap();
-    let visit = home.visit(&id(), Uuid::from_u128(2), None, at(10));
-    let (_, visit) = visit.unwrap();
-    assert!(visit.browser().is_none());
-    let written = String::from_utf8(visit.encode().unwrap().unwrap()).unwrap();
+    let switch = home.visit(&id(), Uuid::from_u128(2), None, at(10));
+    let (_, switch) = switch.unwrap();
+    assert!(switch.browser().is_none());
+    let written = String::from_utf8(switch.encode().unwrap().unwrap()).unwrap();
     assert!(written.contains(r#""bound_key":null"#), "{written}");
 }
 

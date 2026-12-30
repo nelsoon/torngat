@@ -5,9 +5,9 @@
 //! A record that is damaged, of another version, or states something that nothing enforces yet is
 //! nobody's session: it gives nothing, and stops no other.
 //!
-//! A visit (#559) is the session that a person of one organization has at another, made of their session
+//! A switch (#559) is the session that a person of one organization has at another, made of their session
 //! at home: the same record, which names that session and has a place of its own. Neither is ever read
-//! as the other. The visit of a service ([`ServiceVisit`]) is made of no session but by a key, and is bound
+//! as the other. The switch of a service ([`Impersonation`]) is made of no session but by a key, and is bound
 //! to it.
 
 use std::fmt;
@@ -65,10 +65,10 @@ pub fn session_count_path(org: &Name) -> (&'static str, [&str; 3]) {
 /// Where the platform's is.
 pub const PLATFORM_SESSION_COUNT_PATH: (&str, [&str; 2]) = ("iam", ["platform", "sessioncount"]);
 
-/// Where a visit is stored: the session at `at` of a person of the organization `home`. Apart from
+/// Where a switch is stored: the session at `at` of a person of the organization `home`. Apart from
 /// `at`'s own sessions, so that those of one organization can be counted, and found, by themselves:
 /// `iam/orgs/<at>/visits/<home>/sessions/<2 digits>/<62 digits>/<id>`.
-pub fn visit_path<'a>(
+pub fn switch_path<'a>(
     at: &'a Name,
     home: &'a Name,
     session: &'a SessionId,
@@ -81,8 +81,8 @@ pub fn visit_path<'a>(
     )
 }
 
-/// Where the [`SessionCount`] of the visits at `at` of the people of `home` is stored.
-pub fn visit_count_path<'a>(at: &'a Name, home: &'a Name) -> (&'static str, [&'a str; 5]) {
+/// Where the [`SessionCount`] of the switches at `at` of the people of `home` is stored.
+pub fn switch_count_path<'a>(at: &'a Name, home: &'a Name) -> (&'static str, [&'a str; 5]) {
     (
         "iam",
         ["orgs", at.as_str(), "visits", home.as_str(), "count"],
@@ -114,7 +114,7 @@ struct Record {
     #[serde(with = "time::serde::rfc3339")]
     expire_time: OffsetDateTime,
     client: Name,
-    // The three that narrow a session or say for whom it acts. A service's visit has the first and the
+    // The three that narrow a session or say for whom it acts. A service's switch has the first and the
     // last ([`Record::service`]), and a browser's session at home the first ([`BoundBrowser`]). Else nothing
     // enforces one yet: only `null`, `"none"` and `null` pass.
     bound_key: BoundKey,
@@ -129,8 +129,8 @@ struct Record {
         deserialize_with = "present_time"
     )]
     vouched_until: Option<OffsetDateTime>,
-    /// Of a visit alone, and always there: the id of the session at home that it was made of. Its
-    /// holder is the visit's own.
+    /// Of a switch alone, and always there: the id of the session at home that it was made of. Its
+    /// holder is the switch's own.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -180,7 +180,7 @@ struct SessionAccount {
     account_uid: Uuid,
 }
 
-/// The service, and the reference that its organization had for the account's when the visit was made.
+/// The service, and the reference that its organization had for the account's when the switch was made.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SessionActingFor {
@@ -193,17 +193,17 @@ struct SessionActingFor {
     reference: ExternalId,
 }
 
-/// What the visit of a service says: a service account of one organization, as an account of another. It
+/// What the switch of a service says: a service account of one organization, as an account of another. It
 /// holds only by the key that it is bound to, and while both organizations still say so: whoever takes one
 /// compares the uids and the reference with what is stored then.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ServiceVisit {
+pub struct Impersonation {
     /// The account that it acts as, with who it is in [`Account::acting_for`].
     pub account: Account,
     pub reference: ExternalId,
     /// The service's key.
     pub key: AdminFingerprint,
-    /// What that key was called when the visit was made. To show and to log, never compared.
+    /// What that key was called when the switch was made. To show and to log, never compared.
     pub key_name: Name,
 }
 
@@ -296,7 +296,7 @@ pub enum SessionDamage {
 pub enum NewSessionError {
     #[error("what the person signed in with has ended")]
     Ended,
-    #[error("no visit is made of this kind of session")]
+    #[error("no switch is made of this kind of session")]
     NoVisitor,
     #[error("the session cannot be stored: {0}")]
     Damage(#[from] SessionDamage),
@@ -492,9 +492,9 @@ impl StoredSession {
         Self::new(token, Owner::Organization(uid), principal, times, client)
     }
 
-    /// A visit: a session of this one's person at another organization, whose uid is `at`, and its token.
+    /// A switch: a session of this one's person at another organization, whose uid is `at`, and its token.
     /// `id` is this session's own. It never outlasts this one as it is now ([`Self::until`]), nor `lasts`:
-    /// a renewal of this one does not move its end, and its groups are those of now. A visit makes none,
+    /// a renewal of this one does not move its end, and its groups are those of now. A switch makes none,
     /// nor does the super admin's session or an operator's.
     pub fn visit(
         &self,
@@ -504,10 +504,10 @@ impl StoredSession {
         now: OffsetDateTime,
     ) -> Result<(SessionToken, Self), NewSessionError> {
         let home = &self.0;
-        let is_visitor = matches!(&home.principal, SessionPrincipal::User(_))
+        let is_guest = matches!(&home.principal, SessionPrincipal::User(_))
             && home.home_session.is_none()
             && home.owner_uid.is_some_and(|uid| uid != at);
-        if !is_visitor {
+        if !is_guest {
             return Err(NewSessionError::NoVisitor);
         }
         if self.ended(now) {
@@ -528,16 +528,16 @@ impl StoredSession {
             home_session: Some(id.id().to_owned()),
             ..home.clone()
         };
-        let visit = Self::checked(record, Owner::Organization(at), token.id())?;
-        Ok((token, visit))
+        let switch = Self::checked(record, Owner::Organization(at), token.id())?;
+        Ok((token, switch))
     }
 
-    /// The visit of a service at the organization of the account that it acts as, and its token. It lasts
+    /// The switch of a service at the organization of the account that it acts as, and its token. It lasts
     /// [`SERVICE_SESSION_LIFE`], and never longer than the key, which ends at `key_ends`. None is made for
     /// an account of a project or of the platform, or one as which no service of another organization acts,
     /// nor for a browser ([`WEB_CLIENT`]).
     pub fn make_service(
-        of: &ServiceVisit,
+        of: &Impersonation,
         key_ends: OffsetDateTime,
         client: Name,
         now: OffsetDateTime,
@@ -578,8 +578,8 @@ impl StoredSession {
             vouched_until: None,
             home_session: None,
         };
-        let visit = Self::checked(record, Owner::Organization(at), token.id())?;
-        Ok((token, visit))
+        let switch = Self::checked(record, Owner::Organization(at), token.id())?;
+        Ok((token, switch))
     }
 
     fn new(
@@ -615,36 +615,36 @@ impl StoredSession {
     }
 
     /// The session stored under `id` of `owner`: the organization there is now, by its uid, or the
-    /// platform. Never a visit.
+    /// platform. Never a switch.
     pub fn decode(owner: Owner, id: &SessionId, value: &[u8]) -> Result<Self, SessionDamage> {
         let session = Self::checked(read(value)?, owner, id)?;
-        let is_visit = session.0.home_session.is_some() || session.0.is_service();
-        (!is_visit)
+        let is_switch = session.0.home_session.is_some() || session.0.is_service();
+        (!is_switch)
             .then_some(session)
             .ok_or(SessionDamage::AnotherOwner)
     }
 
-    /// The visit stored under `id` at the organization there is now with the uid `at`, below the name
+    /// The switch stored under `id` at the organization there is now with the uid `at`, below the name
     /// `home`: of a person or a service of an organization of that name, and nothing else.
-    pub fn decode_visit(
+    pub fn decode_switch(
         at: Uuid,
         home: &Name,
         id: &SessionId,
         value: &[u8],
     ) -> Result<Self, SessionDamage> {
-        let visit = Self::checked(read(value)?, Owner::Organization(at), id)?;
-        let is_theirs = match &visit.0.principal {
+        let switch = Self::checked(read(value)?, Owner::Organization(at), id)?;
+        let is_theirs = match &switch.0.principal {
             SessionPrincipal::User(user) => {
-                visit.home().is_some() && user.owner.name() == Some(home)
+                switch.home().is_some() && user.owner.name() == Some(home)
             }
             SessionPrincipal::ServiceAccount(_) => {
-                let by = visit.service().and_then(|s| s.account.acting_for);
+                let by = switch.service().and_then(|s| s.account.acting_for);
                 by.is_some_and(|by| by.organization == *home)
             }
             SessionPrincipal::SuperAdmin(_) => false,
         };
         is_theirs
-            .then_some(visit)
+            .then_some(switch)
             .ok_or(SessionDamage::AnotherOwner)
     }
 
@@ -687,18 +687,18 @@ impl StoredSession {
                 (Owner::Organization(by.organization_uid), holder)
             }
         };
-        // A person of one organization with a session at another: a visit, which says so.
+        // A person of one organization with a session at another: a switch, which says so.
         match &record.home_session {
             None if owner != home && !is_service => {
                 return Err(SessionDamage::NotEnforced("principal's owner"));
             }
             None => {}
             Some(session) => {
-                let is_visit = owner != home
+                let is_switch = owner != home
                     && ![owner, home].contains(&Owner::Platform)
                     && matches!(record.principal, SessionPrincipal::User(_))
                     && torngat_pki::unhex::<16>(session).is_some();
-                if !is_visit {
+                if !is_switch {
                     return Err(SessionDamage::BadIdentity);
                 }
             }
@@ -755,12 +755,12 @@ impl StoredSession {
         Ok(Self(record))
     }
 
-    /// Of the visit of a service, what it says; `None` for any other session.
-    pub fn service(&self) -> Option<ServiceVisit> {
+    /// Of the switch of a service, what it says; `None` for any other session.
+    pub fn service(&self) -> Option<Impersonation> {
         self.0.service()
     }
 
-    /// Of a person's visit, the session at home that it was made of: it holds only while that one does.
+    /// Of a person's switch, the session at home that it was made of: it holds only while that one does.
     pub fn home(&self) -> Option<SessionId> {
         let (SessionPrincipal::User(user), Some(id)) = (&self.0.principal, &self.0.home_session)
         else {
@@ -899,7 +899,7 @@ impl Record {
     /// Of a service, all that it says of who acts as which account and by which key. `None`: it is not a
     /// service's, or does not say that whole, or the two are of one organization, or it is a browser's: a
     /// cookie carries no service.
-    fn service(&self) -> Option<ServiceVisit> {
+    fn service(&self) -> Option<Impersonation> {
         let SessionPrincipal::ServiceAccount(of) = &self.principal else {
             return None;
         };
@@ -915,7 +915,7 @@ impl Record {
         if !are_two || is_web || uids.iter().any(Uuid::is_nil) {
             return None;
         }
-        Some(ServiceVisit {
+        Some(Impersonation {
             account: Account {
                 owner: AccountOwner::Organization {
                     org: of.org.clone(),

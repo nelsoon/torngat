@@ -1,7 +1,7 @@
 //! Sessions of people who signed in: what a client sends once, with the token of an identity
 //! provider, and the session it gets for every other request
 //! (`POST /v1/orgs/{org}/sessions`); and what it sends with that session for one at another
-//! organization, a visit (`POST /v1/orgs/{org}/visits`). A service account asks for a visit too, with its
+//! organization, a switch (`POST /v1/orgs/{org}/sessions:switch`). A service account asks for a switch too, with its
 //! key.
 
 use std::fmt;
@@ -14,8 +14,8 @@ use crate::external::{ExternalId, ExternalError, two_customers};
 use crate::whoami::WhoAmI;
 
 /// The reason in a `401`: the session lets nobody in. One whose `renewable_until` is ahead is renewed, and
-/// goes on; after that, or when its renewal is told this too, a new sign-in gives another. Of a visit, a
-/// new visit does, for as long as the session at home lasts and the two organizations agree.
+/// goes on; after that, or when its renewal is told this too, a new sign-in gives another. Of a switch, a
+/// new switch does, for as long as the session at home lasts and the two organizations agree.
 pub const SESSION_ENDED: &str = "SESSION_ENDED";
 /// The reason in a `429`: the organization has as many sessions as it can.
 pub const ORGANIZATION_SESSIONS_FULL: &str = "ORGANIZATION_SESSIONS_FULL";
@@ -105,7 +105,7 @@ impl fmt::Debug for CreateSessionRequest {
     }
 }
 
-/// Body of `POST /v1/orgs/{org}/visits`: a session for the caller at another organization. The path has
+/// Body of `POST /v1/orgs/{org}/sessions:switch`: a session for the caller at another organization. The path has
 /// their own. Both must have agreed to it (`externalOrganizations`), and then the session alone gives
 /// nothing there: a role does.
 ///
@@ -115,7 +115,7 @@ impl fmt::Debug for CreateSessionRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
-pub struct CreateVisitRequest {
+pub struct SwitchSessionRequest {
     /// The name of the other organization.
     pub organization: Name,
     /// Of a service account, and always there: whom it acts as.
@@ -136,7 +136,7 @@ pub struct ActAs {
     pub reference: ExternalId,
 }
 
-impl CreateVisitRequest {
+impl SwitchSessionRequest {
     /// Checks it for a caller of the organization `home`.
     pub fn validate_from(&self, home: &Name) -> Result<(), ExternalError> {
         two_customers(home, &self.organization)
@@ -146,7 +146,7 @@ impl CreateVisitRequest {
 /// A session as the API shows it. One of the web interface lasts as long as its organization says
 /// (`web_session_seconds`). Any other is taken until the provider's token ends, and can be renewed for as
 /// long as the organization says (`cli_session_seconds`). Both count from the sign-in, as the provider's
-/// token dates it. A person's visit never lasts longer than the session that it was made with did then; a
+/// token dates it. A person's switch never lasts longer than the session that it was made with did then; a
 /// service account's lasts an hour, and never longer than the key that it was made with.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -246,7 +246,7 @@ pub struct BrowserCredential {
     pub attributes: String,
 }
 
-/// The answer to `POST /v1/orgs/{org}/sessions`, and to `POST /v1/orgs/{org}/visits`. Only the token's
+/// The answer to `POST /v1/orgs/{org}/sessions`, and to `POST /v1/orgs/{org}/sessions:switch`. Only the token's
 /// hash is stored: it is shown this once.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -354,15 +354,15 @@ mod tests {
     }
 
     #[test]
-    fn the_visit_request_known_answer() {
+    fn the_switch_request_known_answer() {
         let name = |s| Name::new(s).unwrap();
-        let to = |s| CreateVisitRequest {
+        let to = |s| SwitchSessionRequest {
             organization: name(s),
             act_as: None,
         };
         let known = r#"{"organization":"beta"}"#;
         assert_eq!(serde_json::to_string(&to("beta")).unwrap(), known);
-        let read = serde_json::from_str::<CreateVisitRequest>;
+        let read = serde_json::from_str::<SwitchSessionRequest>;
         assert_eq!(read(known).unwrap(), to("beta"));
         for bad in [
             "{}",
@@ -381,9 +381,9 @@ mod tests {
     }
 
     #[test]
-    fn the_visit_request_of_a_service_known_answer() {
+    fn the_switch_request_of_a_service_known_answer() {
         let reference = "0123456789abcdef0123456789abcdef";
-        let asked = CreateVisitRequest {
+        let asked = SwitchSessionRequest {
             organization: Name::new("beta").unwrap(),
             act_as: Some(ActAs {
                 account: Name::new("ci").unwrap(),
@@ -393,7 +393,7 @@ mod tests {
         let act_as = format!(r#"{{"account":"ci","reference":"{reference}"}}"#);
         let known = format!(r#"{{"organization":"beta","act_as":{act_as}}}"#);
         assert_eq!(serde_json::to_string(&asked).unwrap(), known);
-        let read = serde_json::from_str::<CreateVisitRequest>;
+        let read = serde_json::from_str::<SwitchSessionRequest>;
         assert_eq!(read(&known).unwrap(), asked);
         for bad in &[
             known.replace(reference, "0123"),

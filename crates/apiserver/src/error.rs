@@ -346,20 +346,20 @@ pub enum ApiError {
     /// it ends no other kind. The same answer.
     #[error("you have the most sessions you can have, none of them of a browser: sign out of one")]
     PersonSessionsFull,
-    /// A visit of a service account that has as many as it can as that account. The same answer.
+    /// A switch of a service account that has as many as it can as that account. The same answer.
     #[error(
         "this service account has the most sessions it can have as that account: use one of them for \
          many requests, until it ends"
     )]
     ServiceSessionsFull,
-    /// A visit that is not made, whatever the reason: the other organization is not there, is being
+    /// A switch that is not made, whatever the reason: the other organization is not there, is being
     /// deleted or does not let the caller's in, the caller's own does not let them out, or they came by a
-    /// visit themselves or by the super admin ([`crate::auth::visit`]). Which it is is not told.
+    /// switch themselves or by the super admin ([`crate::auth::switch`]). Which it is is not told.
     #[error(
         "you cannot go to that organization: both must allow it, and you go there from a sign-in of \
          your own at yours"
     )]
-    NoVisit,
+    NoSwitch,
     /// The same, to a service account: also when its own organization does not allow it there, when the
     /// account that it named is not there or is disabled, and when that one does not trust it with this
     /// reference or does not work from the caller's address.
@@ -368,7 +368,7 @@ pub enum ApiError {
          its own must allow it there, and the account there must trust it with this reference and work \
          from the address that this one calls from"
     )]
-    NoServiceVisit,
+    NoImpersonation,
     /// With a cookie, or for a session of the web interface, from anything but its own pages: any page
     /// under the same domain has the browser send the cookie. Nothing was looked at, and nothing is
     /// counted.
@@ -637,8 +637,8 @@ kinds! {
     SessionsFull: TOO_MANY_REQUESTS ResourceExhausted false,
     PersonSessionsFull: TOO_MANY_REQUESTS ResourceExhausted false,
     ServiceSessionsFull: TOO_MANY_REQUESTS ResourceExhausted false,
-    NoVisit: FORBIDDEN PermissionDenied false,
-    NoServiceVisit: FORBIDDEN PermissionDenied false,
+    NoSwitch: FORBIDDEN PermissionDenied false,
+    NoImpersonation: FORBIDDEN PermissionDenied false,
     OtherOrigin: FORBIDDEN PermissionDenied false,
     SignInRefusedForNow: SERVICE_UNAVAILABLE Unavailable true,
     SignInNotFinished: SERVICE_UNAVAILABLE Unavailable false,
@@ -1232,11 +1232,11 @@ mod tests {
                 r#"{"error":{"code":429,"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","domain":"api.torngat","metadata":{},"reason":"SERVICE_SESSIONS_FULL"}],"message":"this service account has the most sessions it can have as that account: use one of them for many requests, until it ends","status":"RESOURCE_EXHAUSTED"}}"#,
             ),
             (
-                ApiError::NoVisit,
+                ApiError::NoSwitch,
                 r#"{"error":{"code":403,"message":"you cannot go to that organization: both must allow it, and you go there from a sign-in of your own at yours","status":"PERMISSION_DENIED"}}"#,
             ),
             (
-                ApiError::NoServiceVisit,
+                ApiError::NoImpersonation,
                 r#"{"error":{"code":403,"message":"this service account cannot act there as that account: the two organizations must have agreed, its own must allow it there, and the account there must trust it with this reference and work from the address that this one calls from","status":"PERMISSION_DENIED"}}"#,
             ),
             (

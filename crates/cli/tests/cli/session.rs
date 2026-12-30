@@ -28,10 +28,10 @@ const WHOAMI: &str = "/v1/orgs/acme/whoami";
 const EXCHANGE: &str = "POST /v1/orgs/acme/sessions";
 const END: &str = "DELETE /v1/orgs/acme/sessions/current";
 /// Where that session is handed in for one at `partner`, and where that one is ended.
-const VISIT: &str = "POST /v1/orgs/acme/visits";
+const SWITCH: &str = "POST /v1/orgs/acme/sessions:switch";
 const LEAVE: &str = "DELETE /v1/orgs/partner/sessions/current";
 const THERE: &str = "/v1/orgs/partner/projects";
-/// The reference that `acme` has for `partner`, and a service account's visit there.
+/// The reference that `acme` has for `partner`, and a service account's switch there.
 const REFERENCE: &str = "00112233445566778899aabbccddeeff";
 const BY_KEY: [&str; 10] = [
     "--key-file",
@@ -69,11 +69,11 @@ struct State {
     sessions: HashMap<String, OffsetDateTime>,
     /// Those that it renews, and until when: also one that it does not take until then.
     renewable: HashMap<String, OffsetDateTime>,
-    /// The visits, by their token, with that of the session each was made of, and the key that made it.
-    visits: HashMap<String, (String, Option<AdminFingerprint>)>,
+    /// The switches, by their token, with that of the session each was made of, and the key that made it.
+    switches: HashMap<String, (String, Option<AdminFingerprint>)>,
     /// The key of the service account that may make one.
     service: Option<AdminFingerprint>,
-    /// An administrator's key: judged alone, whatever token is beside it, and good for all but a visit.
+    /// An administrator's key: judged alone, whatever token is beside it, and good for all but a switch.
     administrator: Option<AdminFingerprint>,
     /// What the API answers to the next sign-ins handed in, before it makes a session of one: a
     /// status, with a `Retry-After` or, for [`FULL`] and [`OVER`], a reason; 0 for no answer, 201 for one that is cut, and
@@ -266,7 +266,7 @@ impl Signed {
     }
 
     /// The session kept as `partner`.
-    fn visit_kept(&self) -> Value {
+    fn switch_kept(&self) -> Value {
         self.kept_as("partner")
     }
 
@@ -326,8 +326,8 @@ fn session_token(n: usize) -> String {
     format!("torngatu1.{0:064x}.{0:032x}.{0:064x}", n)
 }
 
-/// The token of its visit `n`.
-fn visit_token(n: usize) -> String {
+/// The token of its switch `n`.
+fn switch_token(n: usize) -> String {
     format!("torngatv1.acme.{0:064x}.{0:032x}.{0:064x}", n)
 }
 
@@ -365,7 +365,7 @@ fn api_double(state: Arc<Mutex<State>>) -> axum::Router {
             s.sessions.clear();
         }
         if proved && key == s.administrator {
-            let status = match asked == VISIT {
+            let status = match asked == SWITCH {
                 true => StatusCode::BAD_REQUEST,
                 false => StatusCode::OK,
             };
@@ -375,16 +375,16 @@ fn api_double(state: Arc<Mutex<State>>) -> axum::Router {
         if token.is_empty() && proved && key != s.service {
             s.sessions.remove("");
         }
-        // A visit is of the other organization alone, and over when the session it was made of is. One that
+        // A switch is of the other organization alone, and over when the session it was made of is. One that
         // a key made (`""`, see `takes_the_key`) is used beside that key alone, another one nowhere beside one.
         if token.starts_with("torngatv1") {
-            let made = s.visits.get(&token);
+            let made = s.switches.get(&token);
             let holds = made.is_some_and(|(home, by)| s.sessions.contains_key(home) && *by == key);
             if !holds || !req.uri.path().starts_with("/v1/orgs/partner/") {
                 s.sessions.remove(&token);
             }
         }
-        if [EXCHANGE, VISIT].contains(&asked.as_str())
+        if [EXCHANGE, SWITCH].contains(&asked.as_str())
             && let Some((status, after)) = s.not_yet.pop_front()
         {
             let code = StatusCode::from_u16(status).unwrap_or_default();
@@ -467,10 +467,10 @@ fn api_double(state: Arc<Mutex<State>>) -> axum::Router {
             return refused();
         };
         let who = json!({"kind": "user", "subject": "ada", "until": at(until)});
-        if [EXCHANGE, VISIT].contains(&asked.as_str()) {
+        if [EXCHANGE, SWITCH].contains(&asked.as_str()) {
             let body: Value = serde_json::from_slice(body).unwrap();
             let renewal = body["grant"] == "renewal";
-            let (made, ends) = if asked == VISIT {
+            let (made, ends) = if asked == SWITCH {
                 let asked = if token.is_empty() {
                     assert!(proved);
                     let act_as = json!({"account": "backups", "reference": REFERENCE});
@@ -479,8 +479,8 @@ fn api_double(state: Arc<Mutex<State>>) -> axum::Router {
                     json!({"organization": "partner"})
                 };
                 assert_eq!(body, asked);
-                let made = visit_token(s.made + 1);
-                s.visits.insert(made.clone(), (token, key));
+                let made = switch_token(s.made + 1);
+                s.switches.insert(made.clone(), (token, key));
                 (made, None)
             } else if renewal {
                 let session = body["session"].as_str().unwrap().to_owned();
@@ -1191,7 +1191,7 @@ async fn a_kept_token_renews_without_the_refresh_token() {
     assert_eq!((state.made, state.forms.len()), (1, 1));
 }
 
-/// Each answer that is lost counts. At home the same session is renewed again; of a visit each made another,
+/// Each answer that is lost counts. At home the same session is renewed again; of a switch each made another,
 /// and a person has a few: one more ends the oldest.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_wait_ends_after_three_sessions_whose_answers_are_lost() {
@@ -1523,8 +1523,8 @@ async fn a_person_goes_to_another_organization() {
     let said = ["partner", "ada", "session partner"];
     assert!(said.iter().all(|w| o.stdout.contains(w)), "{}", o.stdout);
     let sent = |what: &str, token| (what.to_owned(), token, false);
-    assert_eq!(s.sent(), [sent(VISIT, session_token(0))]);
-    let kept = s.visit_kept();
+    assert_eq!(s.sent(), [sent(SWITCH, session_token(0))]);
+    let kept = s.switch_kept();
     assert_eq!(kept["organization"], "partner");
     assert_eq!(
         kept["home"],
@@ -1536,7 +1536,7 @@ async fn a_person_goes_to_another_organization() {
     let there = ["--session", "partner", "api", "GET", THERE];
     let o = s.run(&there).await;
     assert_eq!(o.code, 0, "{}", o.stderr);
-    assert_eq!(s.sent(), [sent(&get, visit_token(1))]);
+    assert_eq!(s.sent(), [sent(&get, switch_token(1))]);
     let o = s
         .run(&["--session", "partner", "api", "GET", PROJECTS])
         .await;
@@ -1553,11 +1553,11 @@ async fn a_person_goes_to_another_organization() {
     // Again, in its place: the one before is ended.
     let o = s.run(&["--session", "acme", "visit", "partner"]).await;
     assert_eq!((o.code, o.stderr.as_str()), (0, ""));
-    let again = [sent(VISIT, session_token(0)), sent(LEAVE, visit_token(1))];
+    let again = [sent(SWITCH, session_token(0)), sent(LEAVE, switch_token(1))];
     assert_eq!(s.sent(), again);
     let o = s.run(&["--session", "partner", "logout"]).await;
     assert_eq!((o.code, o.stderr.as_str()), (0, ""));
-    assert_eq!(s.sent(), [sent(LEAVE, visit_token(2))]);
+    assert_eq!(s.sent(), [sent(LEAVE, switch_token(2))]);
     assert!(!s.path("partner.json").exists() && s.path("acme.json").exists());
     assert!(s.state().sessions.contains_key(&session_token(0)));
 }
@@ -1578,10 +1578,10 @@ async fn a_refused_command_says_who_can_see_why_and_not_to_a_guest() {
     }
 }
 
-/// It is renewed by another visit: before its end, for which the session at home is renewed first, and
+/// It is renewed by another switch: before its end, for which the session at home is renewed first, and
 /// when another sign-in took that one's place, which ended it.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_visit_is_renewed_with_the_session_at_home() {
+async fn a_switch_is_renewed_with_the_session_at_home() {
     let s = Signed::new(3600).await;
     assert_eq!(s.run(&["visit", "partner"]).await.code, 0);
     let there = ["--session", "partner", "api", "GET", THERE];
@@ -1593,7 +1593,7 @@ async fn a_visit_is_renewed_with_the_session_at_home() {
     let get = format!("GET {THERE}");
     let step = |what: &str, token: String| (what.to_owned(), token);
 
-    // A new sign-in at home, which ended the session that the visit is of.
+    // A new sign-in at home, which ended the session that the switch is of.
     s.state().renewable.insert(session_token(9), ahead(LENGTH));
     s.state().sessions.remove(&session_token(0));
     s.state().sessions.insert(session_token(9), ahead(3600));
@@ -1602,9 +1602,9 @@ async fn a_visit_is_renewed_with_the_session_at_home() {
     let o = s.run(&there).await;
     assert_eq!((o.code, o.stderr.as_str()), (0, ""));
     let want = [
-        step(&get, visit_token(1)),
-        step(VISIT, session_token(9)),
-        step(&get, visit_token(2)),
+        step(&get, switch_token(1)),
+        step(SWITCH, session_token(9)),
+        step(&get, switch_token(2)),
     ];
     assert_eq!(paths(s.sent()), want);
 
@@ -1612,7 +1612,7 @@ async fn a_visit_is_renewed_with_the_session_at_home() {
     let soon = ahead(30);
     s.state().sessions.insert(session_token(9), soon);
     s.keep(&s.session(&session_token(9), soon));
-    let mut kept = s.visit_kept();
+    let mut kept = s.switch_kept();
     kept["until"] = json!(soon.format(&Rfc3339).unwrap());
     write_private(&s.path("partner.json"), kept.to_string().as_bytes());
     let id = s.renews();
@@ -1620,17 +1620,17 @@ async fn a_visit_is_renewed_with_the_session_at_home() {
     assert_eq!((o.code, o.stderr.as_str()), (0, ""));
     let want = [
         step(EXCHANGE, id),
-        step(VISIT, session_token(9)),
-        step(LEAVE, visit_token(2)),
-        step(&get, visit_token(4)),
+        step(SWITCH, session_token(9)),
+        step(LEAVE, switch_token(2)),
+        step(&get, switch_token(4)),
     ];
     assert_eq!(paths(s.sent()), want);
 }
 
-/// A wait with a visit goes on as one with a session at home does: while that one cannot be renewed, for
-/// which the provider is asked once, and until three visits were made whose answers are lost.
+/// A wait with a switch goes on as one with a session at home does: while that one cannot be renewed, for
+/// which the provider is asked once, and until three switches were made whose answers are lost.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_wait_with_a_visit_goes_on_while_the_session_at_home_is_renewed() {
+async fn a_wait_with_a_switch_goes_on_while_the_session_at_home_is_renewed() {
     let mut wait = vec!["--session", "partner"];
     wait.extend(WAIT.map(|arg| {
         if arg == "acme/web" {
@@ -1642,7 +1642,7 @@ async fn a_wait_with_a_visit_goes_on_while_the_session_at_home_is_renewed() {
     for lost in [false, true] {
         let s = Signed::new(3600).await;
         assert_eq!(s.run(&["visit", "partner"]).await.code, 0);
-        let mut kept = s.visit_kept();
+        let mut kept = s.switch_kept();
         kept["until"] = json!(ahead(-5).format(&Rfc3339).unwrap());
         write_private(&s.path("partner.json"), kept.to_string().as_bytes());
         s.renews();
@@ -1659,15 +1659,15 @@ async fn a_wait_with_a_visit_goes_on_while_the_session_at_home_is_renewed() {
         let sent = s.sent();
         let asked = |what: &str| sent.iter().filter(|(a, ..)| a == what).count();
         let want = if lost { (0, 3) } else { (3, 1) };
-        assert_eq!((asked(EXCHANGE), asked(VISIT)), want, "{sent:?}");
+        assert_eq!((asked(EXCHANGE), asked(SWITCH)), want, "{sent:?}");
         assert_eq!(s.state().forms.len(), usize::from(!lost));
     }
 }
 
-/// A visit is of one session at home: what is another person's under its name now makes none, nor does a
-/// session that is a visit itself; and it takes the name of nothing else.
+/// A switch is of one session at home: what is another person's under its name now makes none, nor does a
+/// session that is a switch itself; and it takes the name of nothing else.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_visit_is_made_of_one_s_own_session_alone() {
+async fn a_switch_is_made_of_one_s_own_session_alone() {
     let s = Signed::new(3600).await;
     let refused = async |args: &[&str], why: &str| {
         let o = s.run(args).await;
@@ -1694,13 +1694,13 @@ async fn a_visit_is_made_of_one_s_own_session_alone() {
     let mut other = s.session(&session_token(0), ahead(3600));
     other["whose"]["subject"] = json!("bob");
     s.keep(&other);
-    let made = s.state().visits.len();
+    let made = s.state().switches.len();
     s.state()
         .sessions
         .retain(|token, _| !token.starts_with("torngatv1"));
     let there = ["--session", "partner", "api", "GET", THERE];
     refused(&there, "another one now").await;
-    assert_eq!(s.state().visits.len(), made);
+    assert_eq!(s.state().switches.len(), made);
 }
 
 /// A service account goes to another organization with its key: each request there has the key and the
@@ -1714,9 +1714,9 @@ async fn a_service_account_goes_to_another_organization_with_its_key() {
     assert_eq!((o.code, o.stderr.as_str()), (0, ""));
     assert!(o.stdout.contains("session partner"), "{}", o.stdout);
     let sent = |what: &str, token| (what.to_owned(), token, true);
-    let visit = sent(VISIT, String::new());
-    assert_eq!(s.sent(), std::slice::from_ref(&visit));
-    let kept = s.visit_kept();
+    let switch = sent(SWITCH, String::new());
+    assert_eq!(s.sent(), std::slice::from_ref(&switch));
+    let kept = s.switch_kept();
     let key_file = s.e.dir.path().join("deploy.pem");
     let act_as = json!({"account": "backups", "reference": REFERENCE});
     let key = s.state().service.unwrap().to_string();
@@ -1732,7 +1732,7 @@ async fn a_service_account_goes_to_another_organization_with_its_key() {
         assert_eq!((o.code, o.stderr.as_str()), (0, ""));
         assert_eq!(s.sent(), want);
     };
-    used(&[sent(&get, visit_token(1))]).await;
+    used(&[sent(&get, switch_token(1))]).await;
     let o = s
         .run(&["--session", "partner", "api", "GET", PROJECTS])
         .await;
@@ -1740,37 +1740,37 @@ async fn a_service_account_goes_to_another_organization_with_its_key() {
     assert_eq!(s.sent(), []);
 
     // Refused: another one, once.
-    s.state().sessions.remove(&visit_token(1));
+    s.state().sessions.remove(&switch_token(1));
     let again = [
-        sent(&get, visit_token(1)),
-        visit.clone(),
-        sent(&get, visit_token(2)),
+        sent(&get, switch_token(1)),
+        switch.clone(),
+        sent(&get, switch_token(2)),
     ];
     used(&again).await;
     // Near its end: the next one, and that one is ended.
-    let mut kept = s.visit_kept();
+    let mut kept = s.switch_kept();
     kept["until"] = json!(ahead(30).format(&Rfc3339).unwrap());
     write_private(&s.path("partner.json"), kept.to_string().as_bytes());
     let next = [
-        visit.clone(),
-        sent(LEAVE, visit_token(2)),
-        sent(&get, visit_token(3)),
+        switch.clone(),
+        sent(LEAVE, switch_token(2)),
+        sent(&get, switch_token(3)),
     ];
     used(&next).await;
 
     // Again by hand, in its place, with the session at the person's own organization untouched.
     assert_eq!(s.run(&BY_KEY).await.code, 0);
-    assert_eq!(s.sent(), [visit, sent(LEAVE, visit_token(3))]);
+    assert_eq!(s.sent(), [switch, sent(LEAVE, switch_token(3))]);
     let o = s.run(&["--session", "partner", "logout"]).await;
     assert_eq!((o.code, o.stderr.as_str()), (0, ""));
-    assert_eq!(s.sent(), [sent(LEAVE, visit_token(4))]);
+    assert_eq!(s.sent(), [sent(LEAVE, switch_token(4))]);
     assert!(!s.path("partner.json").exists() && s.path("acme.json").exists());
 }
 
-/// What a service account's visit is refused for: nothing is sent where the command says it already, a key
+/// What a service account's switch is refused for: nothing is sent where the command says it already, a key
 /// that the API takes no more is asked with once, and without its file the session is of no use.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_visit_by_a_key_says_why_there_is_none() {
+async fn a_switch_by_a_key_says_why_there_is_none() {
     let s = Signed::new(3600).await;
     s.takes_the_key(3600);
     let refused = async |args: &[&str], code: i32, why: &str| {
@@ -1785,7 +1785,7 @@ async fn a_visit_by_a_key_says_why_there_is_none() {
     let mut by_session = BY_KEY;
     by_session[..2].copy_from_slice(&["--session", "acme"]);
     refused(&by_session, 1, "not for a session").await;
-    // The name of a person's session is not taken, nor is that of a visit as another account.
+    // The name of a person's session is not taken, nor is that of a switch as another account.
     let own = [&BY_KEY[..], &["--as", "acme"]].concat();
     refused(&own, 1, "--as").await;
     assert_eq!(s.sent(), []);
@@ -1804,7 +1804,7 @@ async fn a_visit_by_a_key_says_why_there_is_none() {
     let there = ["--session", "partner", "api", "GET", THERE];
     refused(&there, 1, "too old").await;
     let sent: Vec<_> = s.sent().into_iter().map(|(what, ..)| what).collect();
-    assert_eq!(sent, [format!("GET {THERE}"), VISIT.to_owned()]);
+    assert_eq!(sent, [format!("GET {THERE}"), SWITCH.to_owned()]);
 
     // And its file here: nothing is sent, and a sign-out says that the API was not told.
     std::fs::remove_file(s.e.dir.path().join("deploy.pem")).unwrap();
@@ -1826,33 +1826,33 @@ async fn a_visit_by_a_key_says_why_there_is_none() {
 /// makes a new one at once; an administrator's, which the API would take alone, makes none, and no command
 /// goes on as the administrator.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_visit_is_never_used_with_another_key_than_made_it() {
+async fn a_switch_is_never_used_with_another_key_than_made_it() {
     let s = Signed::new(3600).await;
     s.takes_the_key(3600);
     assert_eq!(s.run(&BY_KEY).await.code, 0);
     let there = ["--session", "partner", "api", "GET", THERE];
-    let get = |n| (format!("GET {THERE}"), visit_token(n), true);
-    let visit = (VISIT.to_owned(), String::new(), true);
+    let get = |n| (format!("GET {THERE}"), switch_token(n), true);
+    let switch = (SWITCH.to_owned(), String::new(), true);
     s.sent();
 
     s.takes_the_key(3600);
     let new = s.state().service.unwrap().to_string();
-    for want in [&[visit.clone(), get(2)][..], &[get(2)]] {
+    for want in [&[switch.clone(), get(2)][..], &[get(2)]] {
         let o = s.run(&there).await;
         assert_eq!((o.code, o.stderr.as_str()), (0, ""));
         assert_eq!(s.sent(), want);
-        assert_eq!(s.visit_kept()["whose"]["key"], new);
+        assert_eq!(s.switch_kept()["whose"]["key"], new);
     }
 
-    let kept = s.visit_kept();
+    let kept = s.switch_kept();
     let administrator = s.puts_a_key();
     s.state().administrator = Some(administrator);
     let o = s.run(&there).await;
     assert_eq!((o.code, o.stdout.as_str()), (1, ""));
     let why = "gives no new session (400: a key has no session)";
     assert!(o.stderr.contains(why), "{}", o.stderr);
-    assert_eq!(s.sent(), std::slice::from_ref(&visit));
-    assert_eq!(s.visit_kept(), kept);
+    assert_eq!(s.sent(), std::slice::from_ref(&switch));
+    assert_eq!(s.switch_kept(), kept);
 
     // Nor is the API asked to end it with that key: it does not end, and that is said.
     s.takes_the_key(3600);
@@ -1860,7 +1860,7 @@ async fn a_visit_is_never_used_with_another_key_than_made_it() {
     assert_eq!(o.code, 0);
     let said = ["did not end the session partner", "for 60 more minutes"];
     assert!(said.iter().all(|s| o.stderr.contains(s)), "{}", o.stderr);
-    assert_eq!(s.sent(), [visit]);
+    assert_eq!(s.sent(), [switch]);
     s.puts_a_key();
     let o = s.run(&["--session", "partner", "logout"]).await;
     assert_eq!(o.code, 1);
@@ -1873,12 +1873,12 @@ async fn a_visit_is_never_used_with_another_key_than_made_it() {
 /// A `401` to the end of a service account's session does not say that it ended: the key or its address may
 /// be what is refused, for a while. The person is told how long a copy is good.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_visit_by_a_key_that_the_api_does_not_end_is_said() {
+async fn a_switch_by_a_key_that_the_api_does_not_end_is_said() {
     let s = Signed::new(3600).await;
     s.takes_the_key(3600);
-    let leave = |n| (LEAVE.to_owned(), visit_token(n), true);
+    let leave = |n| (LEAVE.to_owned(), switch_token(n), true);
     assert_eq!(s.run(&BY_KEY).await.code, 0);
-    s.state().sessions.remove(&visit_token(1));
+    s.state().sessions.remove(&switch_token(1));
     s.sent();
     let o = s.run(&BY_KEY).await;
     assert_eq!(o.code, 0);
@@ -1887,7 +1887,7 @@ async fn a_visit_by_a_key_that_the_api_does_not_end_is_said() {
     assert!(said.iter().all(|s| o.stderr.contains(s)), "{}", o.stderr);
     assert_eq!(s.sent().last(), Some(&leave(1)));
 
-    s.state().sessions.remove(&visit_token(2));
+    s.state().sessions.remove(&switch_token(2));
     let o = s.run(&["--session", "partner", "logout"]).await;
     assert_eq!(o.code, 1);
     let said = ["did not end it", "too old", good];
@@ -1898,18 +1898,18 @@ async fn a_visit_by_a_key_that_the_api_does_not_end_is_said() {
 
 /// A sign-in where a service account's session has the name is refused before anybody is sent to a browser.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_sign_in_does_not_take_the_name_of_a_visit_by_a_key() {
+async fn a_sign_in_does_not_take_the_name_of_a_switch_by_a_key() {
     let s = Signed::new(3600).await;
     s.takes_the_key(3600);
     assert_eq!(s.run(&BY_KEY).await.code, 0);
-    let kept = s.visit_kept();
+    let kept = s.switch_kept();
     let mut login = vec!["login", "--organization", "partner", "--no-browser"];
     login.extend(["--issuer", "https://idp.test", "--client-id", "torngat-cli"]);
     let o = s.run(&login).await;
     assert_eq!(o.code, 1);
     let why = "there is a session partner of a service account";
     assert!(o.stderr.contains(why), "{}", o.stderr);
-    assert_eq!(s.visit_kept(), kept);
+    assert_eq!(s.switch_kept(), kept);
 }
 
 /// The file goes whatever the API says; the person is told what a copy of it is still good for.
@@ -2179,11 +2179,11 @@ async fn a_session_that_cannot_be_written_is_used_by_its_command() {
         }
     }
 
-    // A visit, of which another is made: the one that the file still holds is not ended, and lets the
+    // A switch, of which another is made: the one that the file still holds is not ended, and lets the
     // next command in.
     let s = Signed::new(3600).await;
     assert_eq!(s.run(&["visit", "partner"]).await.code, 0);
-    let mut kept = s.visit_kept();
+    let mut kept = s.switch_kept();
     kept["until"] = json!(ahead(50).format(&Rfc3339).unwrap());
     write_private(&s.path("partner.json"), kept.to_string().as_bytes());
     std::fs::create_dir(s.path("partner.new")).unwrap();
@@ -2197,10 +2197,10 @@ async fn a_session_that_cannot_be_written_is_used_by_its_command() {
         assert_eq!(o.stderr.contains("is not kept"), !busy, "{}", o.stderr);
         let sent: Vec<_> = s.sent().into_iter().map(|(a, t, _)| (a, t)).collect();
         let want = [
-            (VISIT.to_owned(), session_token(0)),
-            (format!("GET {THERE}"), visit_token(n)),
+            (SWITCH.to_owned(), session_token(0)),
+            (format!("GET {THERE}"), switch_token(n)),
         ];
         assert_eq!(sent, want);
     }
-    assert_eq!(s.visit_kept(), kept);
+    assert_eq!(s.switch_kept(), kept);
 }

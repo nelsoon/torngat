@@ -21,7 +21,7 @@ mod renewal;
 mod requests;
 mod session;
 mod users;
-mod visit;
+mod switch;
 mod web;
 
 use super::custom::{READS as ROLE_READS, give_own};

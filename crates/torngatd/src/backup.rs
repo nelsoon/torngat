@@ -248,7 +248,7 @@ pub(crate) enum OfSessions {
 /// (`torngat_iam::session_path` and those beside it).
 ///
 /// The one of an organization's super admin (#557) is apart from the others, and not counted. Those of
-/// another organization's people (#559, `torngat_iam::visit_path`) have a count for each of these.
+/// another organization's people (#559, `torngat_iam::switch_path`) have a count for each of these.
 pub(crate) fn of_sessions(key: &Key) -> Option<OfSessions> {
     let segs: Vec<&str> = key.as_str().split('/').collect();
     match segs[..] {

@@ -433,7 +433,7 @@ async fn an_open_console_ends_with_what_let_it_in() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
-/// The console of a guest at another organization ends in the same way with what their visit rests on at
+/// The console of a guest at another organization ends in the same way with what their switch rests on at
 /// home, though nothing changed where it is open; and with their role there, or by a rule about them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_open_console_of_a_guest_ends_with_the_session_at_home() {
@@ -463,9 +463,9 @@ async fn an_open_console_of_a_guest_ends_with_the_session_at_home() {
         let role = s.e.done("POST", roles, role).await;
         let role = role["metadata"]["uid"].as_str().unwrap();
         let ann = s.signed("ann").await;
-        let visit = s.visits(&ann).await;
+        let switch = s.switches(&ann).await;
         let path = CONSOLE.replace("acme", "partner");
-        let open = a.asked_of(a.at[0], &path, Some(&visit)).await;
+        let open = a.asked_of(a.at[0], &path, Some(&switch)).await;
         let mut open = open.unwrap_or_else(|s| panic!("{s}"));
         open.stays_open(SOON * 4).await;
         match taken {
@@ -503,7 +503,7 @@ async fn an_open_console_of_a_guest_ends_with_the_session_at_home() {
 /// account's addresses are changed to others than the caller's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_open_console_of_a_service_ends_with_what_lets_it_act() {
-    use super::visit::services::{ALLOWED, APP_THERE, CI, PROG, TRUST};
+    use super::switch::services::{ALLOWED, APP_THERE, CI, PROG, TRUST};
     let key = format!("{PROG}/keys/ci");
     for (taken, why) in [
         (ALLOWED, SIGNED_OUT),

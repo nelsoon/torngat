@@ -51,7 +51,7 @@ impl Login {
     }
 
     /// What `address` answers to the browser that is sent to `target` there.
-    fn visit_at(&self, address: &str, host: &str, target: &str) -> String {
+    fn switch_at(&self, address: &str, host: &str, target: &str) -> String {
         let port = self.authority().rsplit_once(':').unwrap().1.to_owned();
         let mut tcp = std::net::TcpStream::connect(format!("{address}:{port}")).unwrap();
         write!(tcp, "GET {target} HTTP/1.1\r\nHost: {host}\r\n\r\n").unwrap();
@@ -61,7 +61,7 @@ impl Login {
     }
 
     fn visit(&self, target: &str) -> String {
-        self.visit_at("127.0.0.1", &self.authority(), target)
+        self.switch_at("127.0.0.1", &self.authority(), target)
     }
 
     /// The person signed in.
@@ -401,7 +401,7 @@ async fn only_the_answer_with_our_state_at_our_address_is_taken() {
             (&format!("rebound.example:{port}"), right.clone(), "400"),
             (name, right.clone(), "400"),
         ] {
-            let page = l.visit_at("127.0.0.1", host, &target);
+            let page = l.switch_at("127.0.0.1", host, &target);
             let expected = format!("HTTP/1.1 {status}");
             assert!(page.starts_with(&expected), "{host} {target}: {page}");
         }
@@ -414,7 +414,7 @@ async fn only_the_answer_with_our_state_at_our_address_is_taken() {
         } else {
             "127.0.0.1"
         };
-        let page = l.visit_at(address, &ours, &right);
+        let page = l.switch_at(address, &ours, &right);
         assert!(page.starts_with("HTTP/1.1 200"), "{page}");
         let o = l.end();
         assert_eq!(o.code, 0, "{}", o.stderr);

@@ -255,7 +255,7 @@ async fn an_answer_for_the_browser_is_no_good_for_a_program() {
 
 /// #559: a program's session of the account goes to no other organization either, though both agree.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_program_s_super_admin_session_visits_nobody() {
+async fn a_program_s_super_admin_session_switches_nobody() {
     let m = SuperAdmin::new().await;
     testing::write_project(&m.s.e.store, "partner", "web").await;
     for (one, other, says) in [
@@ -268,7 +268,7 @@ async fn a_program_s_super_admin_session_visits_nobody() {
     }
     let token = m.program().await;
     let body = json!({"organization": "partner"});
-    let asked = request("POST", "/v1/orgs/acme/visits", &token, body);
+    let asked = request("POST", "/v1/orgs/acme/sessions:switch", &token, body);
     assert_eq!(m.s.send(asked).await.0, 403);
     m.s.end().await;
 }

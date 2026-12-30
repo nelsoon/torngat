@@ -123,7 +123,7 @@ described! {
         ProgramCode, RedeemProgramCode, BeginPasskeyEnrolment, PasskeyEnrolment, EnrolPasskey,
         ConfirmPasskeyEnrolment, RemoveSuperAdminPasskey, SuperAdminAccount, SuperAdminAccountStatus,
         SuperAdminState, SuperAdminPasskey;
-    crate::session: CreateSessionRequest, CreateVisitRequest, ActAs, SessionInfo, CreateSessionResponse,
+    crate::session: CreateSessionRequest, SwitchSessionRequest, ActAs, SessionInfo, CreateSessionResponse,
         BrowserSession, BrowserInstructions, BrowserScope, BrowserScopeRule, BrowserCredential;
     crate::settings: TpmSettings, LevelSettings, LevelHold, BootSettings, NodeStreams,
         StreamsFrom, NodeStreamsSettings, BudgetMode, NodeWritesSettings, NodeWritesChange,

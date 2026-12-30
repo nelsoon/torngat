@@ -82,7 +82,7 @@ use placement::PlacementCmd;
 use provider::ProviderCmd;
 use quota::QuotaCmd;
 use service_account::ServiceAccountCmd;
-use session::{Chosen, Place, VisitArgs};
+use session::{Chosen, Place, SwitchArgs};
 use settings::{
     BOOT_SETTING, BootCmd, LevelCmd, NewNodesCmd, NodeWritesCmd, StreamsCmd, cert_sha256,
     change_boot, change_signer, level, new_nodes, node_writes, print_boot, signer_sha256, streams,
@@ -137,8 +137,8 @@ struct Cli {
     /// Default: ~/.config/torngat/admin.pem, for the operators' API alone
     #[arg(long, global = true, env = "TORNGAT_KEY_FILE", value_parser = path_arg())]
     key_file: Option<PathBuf>,
-    /// The session to act with, by its name: a person's sign-in, or a visit that a service account
-    /// made with its key (`torngat visit`), in place of a key file. An option goes before a variable,
+    /// The session to act with, by its name: a person's sign-in, or a switch that a service account
+    /// made with its key (`torngat switch`), in place of a key file. An option goes before a variable,
     /// of --key-file and this; both as options, or both as variables, are refused. Default: the one
     /// session there is; not for the operators' API if there is a key file
     #[arg(long, global = true, env = "TORNGAT_SESSION", value_parser = common::parse_name)]
@@ -328,7 +328,7 @@ enum Command {
     /// keep the session there. It is made of your session at your own (--session, or the one there is),
     /// renewed with it and over with it; what you may do there is what a role there gives. A service
     /// account goes with its key (--key-file, with --from, --account and --reference), as an account there
-    Visit(VisitArgs),
+    Switch(SwitchArgs),
     /// Remove a session from this machine (--session, or the one there is). The identity provider
     /// is not told
     Logout,
@@ -771,7 +771,7 @@ async fn run_plain(cli: &Cli, body: Option<zeroize::Zeroizing<Vec<u8>>>) -> Resu
         }
         Command::Backup(BackupCmd::Save { file }) => backup::save(c, file).await,
         Command::Whoami { organization } => session::whoami(c, organization.as_ref()).await,
-        Command::Visit(a) => session::visit(c, cli, a).await,
+        Command::Switch(a) => session::visit(c, cli, a).await,
         Command::Version
         | Command::Operation(_)
         | Command::Image(_)

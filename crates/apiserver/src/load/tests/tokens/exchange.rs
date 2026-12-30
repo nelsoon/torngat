@@ -1216,15 +1216,15 @@ async fn a_session_secret_never_reaches_the_log_or_an_error() {
 /// nothing to count, and in the count it would take a place from the people, or be refused in a full
 /// organization, which it must not be. That file names no other session.
 ///
-/// The visits of another organization's people (#559) are counted apart, by the same code.
+/// The switches of another organization's people (#559) are counted apart, by the same code.
 #[test]
 fn every_writer_of_a_session_writes_the_count() {
     const NAMES: [&str; 6] = [
         "session_path(",
         "\"sessions\"",
         "sessioncount",
-        "visit_path(",
-        "visit_count_path(",
+        "switch_path(",
+        "switch_count_path(",
         "\"visits\"",
     ];
     let mut dirs = vec![std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..")];
@@ -1259,7 +1259,7 @@ fn every_writer_of_a_session_writes_the_count() {
         "apiserver/src/auth/passkey.rs",
         "apiserver/src/auth/exchange.rs",
         "apiserver/src/auth/session.rs",
-        "apiserver/src/load/visitor.rs",
+        "apiserver/src/load/switched.rs",
         "iam/src/super_admin.rs",
         "torngatd/src/backup.rs",
     ];
@@ -1279,8 +1279,8 @@ fn every_writer_of_a_session_writes_the_count() {
     let session = include_str!("../../../auth/session.rs");
     assert!(!session.contains("Transaction::new(") && !session.contains(".transact("));
     // It reads the session at home of a guest.
-    let visitor = include_str!("../../visitor.rs");
-    assert!(!visitor.contains("Transaction") && !visitor.contains(".transact("));
+    let guest = include_str!("../../switched.rs");
+    assert!(!guest.contains("Transaction") && !guest.contains(".transact("));
     let source = include_str!("../../../auth/exchange.rs");
     let count = |what| source.matches(what).count();
     assert_eq!((count("Transaction::new("), count(".transact(")), (2, 2));

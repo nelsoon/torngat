@@ -88,10 +88,10 @@ async fn a_guest_gives_a_role_on_the_lowest_folder() {
     let on = |folder: &str| format!("/v1/orgs/partner/folders/{folder}/roleBindings");
     let admin = json!({"spec": {"role": "admin", "principal": of_acme("ann")}});
     s.e.done("POST", &on("f4"), admin).await;
-    let visit = s.visits(&s.signed("ann").await).await;
+    let switch = s.switches(&s.signed("ann").await).await;
     let ops = json!({"role": "ops", "role_owner": "organization", "principal": of_acme("bob")});
     for (folder, want) in [("f4", 200), ("f3", 403)] {
-        let ask = request("POST", &on(folder), &visit, json!({"spec": ops}));
+        let ask = request("POST", &on(folder), &switch, json!({"spec": ops}));
         let (status, _, v) = s.send(ask).await;
         assert_eq!(status, want, "{folder}: {v}");
     }
@@ -125,10 +125,10 @@ async fn a_guest_makes_the_largest_moves() {
         let on = format!("/v1/orgs/partner/folders/{folder}/roleBindings");
         s.e.done("POST", &on, admin.clone()).await;
     }
-    let visit = s.visits(&s.signed("ann").await).await;
+    let switch = s.switches(&s.signed("ann").await).await;
     let team = "/v1/orgs/partner/folders/team:move";
     for (uri, to, want) in [(web, "b4", (14, 4)), (team, "b3", (13, 3))] {
-        let ask = request("POST", uri, &visit, json!({ "parent": to }));
+        let ask = request("POST", uri, &switch, json!({ "parent": to }));
         let (status, _, v) = s.send(ask).await;
         assert_eq!(status, 200, "{uri}: {v}");
         assert_eq!(v["spec"]["parent"], to);
@@ -147,18 +147,18 @@ async fn a_guest_has_a_role_on_a_folder() {
     s.grant_guest(&site(), "editor", "ann").await;
     let given = s.puts_in_a_folder().await;
     let ann = s.signed("ann").await;
-    let visit = s.visits(&ann).await;
-    let bob = s.visits(&s.signed("bob").await).await;
-    assert_eq!(s.get(SITE, &visit).await.0, 200);
+    let switch = s.switches(&ann).await;
+    let bob = s.switches(&s.signed("bob").await).await;
+    assert_eq!(s.get(SITE, &switch).await.0, 200);
     assert_eq!(s.get(SITE, &bob).await.0, 403);
-    let (status, v) = s.changes(&visit, async || ()).await;
+    let (status, v) = s.changes(&switch, async || ()).await;
     assert_eq!(status, 200, "{v}");
 
     let was = s.e.raw(SITE_KEY).await;
     let ended = async || s.ends(End::SignOut, &ann).await;
-    let (status, v) = s.changes(&visit, ended).await;
+    let (status, v) = s.changes(&switch, ended).await;
     assert_eq!((status, reason(&v)), (401, &json!(SESSION_ENDED)), "{v}");
-    let again = s.visits(&s.signed("ann").await).await;
+    let again = s.switches(&s.signed("ann").await).await;
     assert_eq!(s.get(SITE, &again).await.0, 200);
     let taken = async || s.takes_away(&given[0]).await;
     let (status, v) = s.changes(&again, taken).await;
@@ -190,7 +190,7 @@ async fn the_largest_create_of_an_eligibility_fits_a_transaction() {
     s.grant_guest(&partner, "admin", "ann").await;
     let others = ["core", "team", "apps"];
     s.puts_below(&others).await;
-    let visit = s.visits(&s.signed("ann").await).await;
+    let switch = s.switches(&s.signed("ann").await).await;
 
     let approvers = people.split_off(1);
     let spec = json!({"role": "ops", "role_owner": "organization", "max_seconds": 300,
@@ -198,7 +198,7 @@ async fn the_largest_create_of_an_eligibility_fits_a_transaction() {
     let lowest = json!({"kind": "folder", "org": "partner", "folder": others[2]});
     for on in [json!(node(&site())), lowest] {
         let asked = json!({"node": on, "spec": spec});
-        let made = request("POST", "/v1/orgs/partner/eligibilities", &visit, asked);
+        let made = request("POST", "/v1/orgs/partner/eligibilities", &switch, asked);
         let (status, _, v) = s.send(made).await;
         assert_eq!(status, 200, "{v}");
     }
@@ -234,9 +234,9 @@ async fn the_largest_writes_that_name_local_users_are_made() {
         people.push(local(None, one.uid()));
     }
     s.puts_below(&["core", "team", "apps"]).await;
-    let visit = s.visits(&s.session_of(&user).await).await;
+    let switch = s.switches(&s.session_of(&user).await).await;
     let makes = async |uri: &str, body: Value| {
-        let (status, _, v) = s.send(request("POST", uri, &visit, body)).await;
+        let (status, _, v) = s.send(request("POST", uri, &switch, body)).await;
         assert_eq!(status, 200, "{uri}: {v}");
     };
     let (about, except) = people.split_at(MAX_DENY_PRINCIPALS);
@@ -258,7 +258,7 @@ async fn a_guest_s_session_ends_between_the_two_reads() {
     s.grant_guest(&site(), "editor", "ann").await;
     s.puts_in_a_folder().await;
     let ann = s.signed("ann").await;
-    let visit = s.visits(&ann).await;
+    let switch = s.switches(&ann).await;
     let seam = s.e.st.seam.clone();
     let mut reads = 0;
     for ends in [false, true] {
@@ -271,7 +271,7 @@ async fn a_guest_s_session_ends_between_the_two_reads() {
         let between = Between::new(&s.e.store, then);
         s.e.st.seam = seam.clone().with_read_index(between.clone());
         s.app = customers(&s.e.st, &s.keys);
-        let (status, _, v) = s.get(SITE, &visit).await;
+        let (status, _, v) = s.get(SITE, &switch).await;
         match ends {
             false => assert_eq!(status, 200, "{v}"),
             true => {

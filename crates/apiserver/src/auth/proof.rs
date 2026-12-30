@@ -450,7 +450,7 @@ impl Authorized {
 
     /// Whether the caller is of another organization, a person or a service.
     pub(crate) fn is_a_guest_s(&self) -> bool {
-        self.caller.visitor().is_some()
+        self.caller.guest().is_some()
     }
 
     /// Asks whether the caller holds all of what the request gives, on what it is about, as nobody

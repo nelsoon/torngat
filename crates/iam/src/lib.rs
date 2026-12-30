@@ -88,9 +88,9 @@ pub use record::Misread;
 pub use role::{Catalogue, CatalogueError, KEY_ONLY, Role};
 pub use session::{
     SUPER_ADMIN_SESSION_LIFE, MAX_SESSION_LIFE, MAX_SESSION_RECORD_LEN, NewSessionError, NotRenewed,
-    PLATFORM_SESSION_COUNT_PATH, SERVICE_SESSION_LIFE, ServiceVisit, SessionCount, SessionDamage,
+    PLATFORM_SESSION_COUNT_PATH, SERVICE_SESSION_LIFE, Impersonation, SessionCount, SessionDamage,
     SignIn, StoredSession, platform_session_path, session_count_path, session_path,
-    visit_count_path, visit_path,
+    switch_count_path, switch_path,
 };
 pub use tag::{
     MAX_NODE_TAGS_RECORD_LEN, MAX_TAG_KEY_RECORD_LEN, StoredTagKey, StoredTagValue, TagDamage,

@@ -26,7 +26,7 @@ use torngat_store::{MAX_SET_BYTES, MAX_SET_ROWS, Precondition, Store};
 use tower::ServiceExt as _;
 use uuid::Uuid;
 
-use super::visitor::{By, Visitor};
+use super::switched::{By, Guest};
 use super::*;
 use crate::routes::{self, Side};
 use crate::{AppState, testing};
@@ -1182,7 +1182,7 @@ fn the_load_s_worst_case_fits_its_bound() {
     // provider, and what the two say of each other; not the providers of the organization they are at.
     let theirs = As::of(Uuid::from_u128(1), "u").0;
     let provider_uid = theirs.provider_uid;
-    let home = Arc::new(Visitor {
+    let home = Arc::new(Guest {
         home: Name::new(format!("h{}", &long[1..])).unwrap(),
         home_uid: Uuid::from_u128(1),
         at: named(),
@@ -1200,7 +1200,7 @@ fn the_load_s_worst_case_fits_its_bound() {
     });
     let checked = CheckedBy {
         record: Some(&signed_in),
-        visitor: Some(&home),
+        guest: Some(&home),
     };
     let by_guest = Plan::new(&Who::User(theirs), &on, checked, asked).unwrap();
     let set = by_guest.set().unwrap();
@@ -1213,7 +1213,7 @@ fn the_load_s_worst_case_fits_its_bound() {
         "less than the providers not read: {of_home}"
     );
     // One who is a local user there: their record is read in the provider's place, and is shorter.
-    let of_local = Arc::new(Visitor {
+    let of_local = Arc::new(Guest {
         home: home.home.clone(),
         home_uid: home.home_uid,
         at: named(),
@@ -1233,7 +1233,7 @@ fn the_load_s_worst_case_fits_its_bound() {
     local.provider_uid = home.home_uid;
     let checked = CheckedBy {
         record: Some(&signed_in),
-        visitor: Some(&of_local),
+        guest: Some(&of_local),
     };
     let by_local = Plan::new(&Who::User(local), &on, checked, asked).unwrap();
     let its = by_local.set().unwrap();
@@ -1255,14 +1255,14 @@ fn the_load_s_worst_case_fits_its_bound() {
             account_uid: id,
         }),
     };
-    let service = Arc::new(Visitor {
+    let service = Arc::new(Guest {
         home: home.home.clone(),
         home_uid: home.home_uid,
         at: named(),
         at_uid: id,
         revision: 1,
         by: By::Service {
-            visit: torngat_iam::ServiceVisit {
+            switch: torngat_iam::Impersonation {
                 account: account.clone(),
                 reference: torngat_api::external::ExternalId::new(half.as_str()).unwrap(),
                 key: testing::admin_key().1,
@@ -1273,7 +1273,7 @@ fn the_load_s_worst_case_fits_its_bound() {
     });
     let checked = CheckedBy {
         record: Some(&signed_in),
-        visitor: Some(&service),
+        guest: Some(&service),
     };
     let by_service = Plan::new(&Who::Account(account), &on, checked, asked).unwrap();
     let set = by_service.set().unwrap();

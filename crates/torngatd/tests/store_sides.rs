@@ -618,7 +618,7 @@ const KEYLESS: &[(&str, &str, &str)] = &[
         "crates/apiserver/src/auth/browser.rs",
         "replace",
         "its callers': the session that a browser binds (`torngat_iam`'s path of its id), on itself as it was \
-         read, and for a visit on what its two organizations say of each other (`external::both`)",
+         read, and for a switch on what its two organizations say of each other (`external::both`)",
     ),
     (
         "crates/apiserver/src/auth/passkey.rs",
@@ -629,7 +629,7 @@ const KEYLESS: &[(&str, &str, &str)] = &[
     (
         "crates/apiserver/src/auth/exchange.rs",
         "commit",
-        "its `At`'s: sessions of an organization or visits there (`torngat_iam`'s paths) and their count, on what \
+        "its `At`'s: sessions of an organization or switches there (`torngat_iam`'s paths) and their count, on what \
          its callers read with them",
     ),
     (
@@ -4521,7 +4521,7 @@ const NAMES_AN_ORGANIZATION: &[(&str, &str, usize, &str)] = &[(
 /// calls the one that refuses something for it. A new one is one more thing in which that
 /// organization is not like any other: it is said in docs/SECURITY-NOTES.md (tenancy).
 const READS_THE_SYSTEM_ORGANIZATION_S_NAME: &[(&str, &str)] = &[
-    // It lets nobody in or out, no organization says so of it, and nobody visits it or from it.
+    // It lets nobody in or out, no organization says so of it, and nobody switches it or from it.
     ("api/src/outside.rs", "two_customers"),
     ("api/src/tenancy.rs", "is_on_operators_side"),
     ("crates/apiserver/src/auth.rs", "asked_of"),

@@ -1,6 +1,6 @@
 //! A session (`torngatu1.…`), which a person has of the exchange ([`super::exchange`], #558), as the
-//! credential of every other request, and the two routes about the caller's own. So is a visit
-//! (`torngatv1.…`, [`super::visit`], #559), a session at another organization than the person's own.
+//! credential of every other request, and the two routes about the caller's own. So is a switch
+//! (`torngatv1.…`, [`super::switch`], #559), a session at another organization than the person's own.
 //! That of a service account comes beside the key that it is bound to, and is nobody's without it.
 //!
 //! It is looked up under the organization in the path, by one read of its record and of that
@@ -11,7 +11,7 @@
 //! The record is what the caller's check rests on: when it is gone, whatever was let in with it writes
 //! nothing more ([`super::proof`]). A change of the provider's settings, its stop among them, is
 //! found by the decision, whose read has the provider's record too ([`still_vouched`]). So is, of a
-//! visit, all that it rests on in the visitor's own organization ([`crate::load::visitor`]).
+//! switch, all that it rests on in the guest's own organization ([`crate::load::switched`]).
 
 use axum::extract::Extension;
 use axum::http::header::SET_COOKIE;
@@ -20,10 +20,10 @@ use torngat_api::Name;
 use torngat_api::session::{SessionInfo, WEB_CLIENT};
 use torngat_api::view::Empty;
 use torngat_iam::{
-    Owner, PersonOwner, ServiceVisit, SessionDamage, StoredSession, local_uid, session_path,
-    visit_path,
+    Owner, PersonOwner, Impersonation, SessionDamage, StoredSession, local_uid, session_path,
+    switch_path,
 };
-use torngat_pki::{SessionId, SessionToken, VisitToken};
+use torngat_pki::{SessionId, SessionToken, SwitchToken};
 use torngat_store::{Key, ReadSet, Versioned};
 
 use super::bounds::{Kept, ReadPlace, UnknownKey};
@@ -33,7 +33,7 @@ use super::*;
 use crate::answer::{Answer, Answered, Show};
 use crate::crud::retry_wait;
 use crate::handlers::{now, store_key};
-use crate::load::visitor::{By, Visitor};
+use crate::load::switched::{By, Guest};
 use crate::load::{LOAD_WITHIN, Loaded};
 use crate::shape::Form;
 use crate::tenancy::{read_state, state_key};
@@ -49,29 +49,29 @@ pub const READS: usize = 64;
 pub(crate) enum SentToken {
     /// Of a session of the organization's own people.
     Own(SessionToken),
-    /// Of a visit.
-    Visit(VisitToken),
+    /// Of a switch.
+    Switch(SwitchToken),
 }
 
 impl SentToken {
     /// `None`: it is neither.
     pub(crate) fn parse(text: &str) -> Option<Self> {
         let own = SessionToken::parse(text).map(Self::Own);
-        own.or_else(|_| VisitToken::parse(text).map(Self::Visit))
+        own.or_else(|_| SwitchToken::parse(text).map(Self::Switch))
             .ok()
     }
 
     fn session(&self) -> &SessionToken {
         match self {
             Self::Own(session) => session,
-            Self::Visit(visit) => &visit.session,
+            Self::Switch(switch) => &switch.session,
         }
     }
 
     fn encode(&self) -> Zeroizing<String> {
         match self {
             Self::Own(session) => session.encode(),
-            Self::Visit(visit) => visit.encode(),
+            Self::Switch(switch) => switch.encode(),
         }
     }
 }
@@ -83,7 +83,7 @@ pub(super) struct Sent {
     token: Option<Arc<SentToken>>,
     /// What came beside it, in a cookie.
     cookie: Option<Beside>,
-    /// The key that the connection proved, beside a visit alone.
+    /// The key that the connection proved, beside a switch alone.
     key: Option<Proved>,
     /// Whether its secret is enough: it is sent to be ended ([`end_current`]), or by the browser that binds
     /// it ([`super::browser`]), and for nothing else.
@@ -127,8 +127,8 @@ pub(super) struct Open {
     /// Its name, which is no secret.
     pub(super) id: SessionId,
     pub(super) stored: StoredSession,
-    /// Of a visit, what it rests on elsewhere.
-    pub(super) visitor: Option<Arc<Visitor>>,
+    /// Of a switch, what it rests on elsewhere.
+    pub(super) guest: Option<Arc<Guest>>,
 }
 
 /// Why nothing was found of a credential.
@@ -185,7 +185,7 @@ impl Sent {
         }
     }
 
-    /// The visit `token`, on a connection that proved `key`.
+    /// The switch `token`, on a connection that proved `key`.
     pub(super) fn by_key(token: SentToken, key: Proved, org: Name, by: SignIn) -> Self {
         let key = Some(key);
         // One of a service is not renewed: ended, it is over.
@@ -247,8 +247,8 @@ impl Sent {
                 let (keyspace, path) = session_path(&self.org, token.id());
                 store_key(keyspace, &path)?
             }
-            SentToken::Visit(visit) => {
-                let (keyspace, path) = visit_path(&self.org, &visit.home, token.id());
+            SentToken::Switch(switch) => {
+                let (keyspace, path) = switch_path(&self.org, &switch.home, token.id());
                 store_key(keyspace, &path)?
             }
         };
@@ -267,7 +267,7 @@ impl Sent {
             let (id, value) = (token.id(), &v.value);
             let read = match sent {
                 SentToken::Own(_) => StoredSession::decode(Owner::Organization(uid), id, value),
-                SentToken::Visit(visit) => StoredSession::decode_visit(uid, &visit.home, id, value),
+                SentToken::Switch(switch) => StoredSession::decode_switch(uid, &switch.home, id, value),
             };
             match read {
                 Ok(session) => Some(session),
@@ -282,7 +282,7 @@ impl Sent {
         // The same work whether or not there is one.
         let proved = token.proves(stored.as_ref().map(StoredSession::secret_sha256));
         let stored = stored.filter(|s| {
-            let bound_to = s.service().map(|visit| visit.key);
+            let bound_to = s.service().map(|switch| switch.key);
             proved && is_web(s) == self.cookie.is_some() && bound_to.as_ref() == self.key()
         });
         let Some(stored) = stored else {
@@ -305,7 +305,7 @@ impl Sent {
                 let at = (&self.org, &key, token.id());
                 let home = match sent {
                     SentToken::Own(_) => None,
-                    SentToken::Visit(visit) => Some(&visit.home),
+                    SentToken::Switch(switch) => Some(&switch.home),
                 };
                 let admits = beside.admits(state, at, home, stored, revision).await?;
                 let Some(admitted) = admits else {
@@ -315,9 +315,9 @@ impl Sent {
             }
             None => (stored, revision),
         };
-        let is_visit = matches!(sent, SentToken::Visit(_));
+        let is_switch = matches!(sent, SentToken::Switch(_));
         let (principal, vouched) = match stored.service() {
-            Some(visit) => (acting(visit), None),
+            Some(switch) => (acting(switch), None),
             None => {
                 let person = stored.person().ok_or(ApiError::Unauthenticated)?;
                 let vouched = Vouched {
@@ -329,9 +329,9 @@ impl Sent {
                 (Principal::User(person), Some(vouched))
             }
         };
-        let at = owner.zip(revision).filter(|_| is_visit);
-        let visitor = at.and_then(|at| self.visitor(&stored, &principal, at));
-        if visitor.is_none() && is_visit {
+        let at = owner.zip(revision).filter(|_| is_switch);
+        let guest = at.and_then(|at| self.guest(&stored, &principal, at));
+        if guest.is_none() && is_switch {
             return Err(ApiError::Unauthenticated.into());
         }
         Ok(Some(Caller {
@@ -341,20 +341,20 @@ impl Sent {
             session: Some(Arc::new(Open {
                 id: token.id().clone(),
                 stored,
-                visitor: visitor.map(Arc::new),
+                guest: guest.map(Arc::new),
             })),
             key_ends: None,
         }))
     }
 
-    /// Of the visit `stored`, whose record has the `revision`, by `principal` at the organization with the
-    /// uid `at_uid`: what the decision reads of their own. `None`: it is no visit.
-    fn visitor(
+    /// Of the switch `stored`, whose record has the `revision`, by `principal` at the organization with the
+    /// uid `at_uid`: what the decision reads of their own. `None`: it is no switch.
+    fn guest(
         &self,
         stored: &StoredSession,
         principal: &Principal,
         (at_uid, revision): (Uuid, u64),
-    ) -> Option<Visitor> {
+    ) -> Option<Guest> {
         let (home, home_uid, by) = match principal {
             Principal::User(person) => {
                 let PersonOwner::Organization { name, uid } = &person.owner else {
@@ -373,14 +373,14 @@ impl Sent {
             Principal::ServiceAccount { account, .. } => {
                 let acts = account.acting_for.clone()?;
                 let by = By::Service {
-                    visit: stored.service()?,
+                    switch: stored.service()?,
                     address: self.key?.address,
                 };
                 (acts.organization, acts.organization_uid, by)
             }
             Principal::AdminKey { .. } | Principal::Support { .. } => return None,
         };
-        Some(Visitor {
+        Some(Guest {
             home,
             home_uid,
             at: self.org.clone(),
@@ -408,11 +408,11 @@ impl Sent {
     }
 }
 
-/// The caller that `visit` makes: the account, with the service that acts as it.
-pub(super) fn acting(visit: ServiceVisit) -> Principal {
+/// The caller that `switch` makes: the account, with the service that acts as it.
+pub(super) fn acting(switch: Impersonation) -> Principal {
     Principal::ServiceAccount {
-        account: visit.account,
-        key: visit.key_name,
+        account: switch.account,
+        key: switch.key_name,
     }
 }
 
@@ -423,7 +423,7 @@ pub(super) fn is_web(session: &StoredSession) -> bool {
 
 /// Refuses who came by a provider that has other settings now than they signed in under: stopped,
 /// everybody signed out, or gone; and the super admin unless it is open by the code that it had
-/// answered then ([`Loaded::opened_by`]); and a guest unless all that their visit rests on in their own
+/// answered then ([`Loaded::opened_by`]); and a guest unless all that their switch rests on in their own
 /// organization, and between the two, is as it was ([`Loaded::at_home`]). In the view of the decision that
 /// `read` is for; nothing to say where that read neither.
 pub(super) fn still_vouched(caller: &Caller, read: &Loaded) -> Result<(), ApiError> {
@@ -433,7 +433,7 @@ pub(super) fn still_vouched(caller: &Caller, read: &Loaded) -> Result<(), ApiErr
     let session = caller.session.as_ref();
     let holds = match session.and_then(|open| open.stored.answered_code()) {
         Some(code) => read.opened_by.as_deref() == Some(code),
-        None if caller.visitor().is_some() => read.at_home.as_ref().is_some_and(|h| h.holds),
+        None if caller.guest().is_some() => read.at_home.as_ref().is_some_and(|h| h.holds),
         // By a key: its record vouches.
         None => caller
             .vouched
@@ -457,8 +457,8 @@ impl Current {
     /// `None`: they came with none.
     pub(super) fn of(state: &AppState, caller: &Caller) -> Option<Self> {
         let open = caller.session.clone()?;
-        let (org, org_uid) = match (&open.visitor, &caller.principal) {
-            (Some(visitor), _) => (&visitor.at, visitor.at_uid),
+        let (org, org_uid) = match (&open.guest, &caller.principal) {
+            (Some(guest), _) => (&guest.at, guest.at_uid),
             (None, Principal::User(person)) => match &person.owner {
                 PersonOwner::Organization { name, uid } => (name, *uid),
                 PersonOwner::Platform => return None,
@@ -480,12 +480,12 @@ impl Current {
     /// has its key: that one stays. The log says that it was ended `by`.
     pub(super) async fn end(&self, by: &str) -> Result<(), ApiError> {
         let of_super_admin = self.open.stored.answered_code().is_some();
-        let visitor = self.open.visitor.as_deref();
+        let guest = self.open.guest.as_deref();
         let at = At {
             org: &self.org,
             uid: self.org_uid,
             // Which of the others are over is not asked.
-            visits: visitor.map(|visitor| (&visitor.home, 0)),
+            switches: guest.map(|guest| (&guest.home, 0)),
         };
         let stored = Stored::new(&self.state, at);
         for tried in 0..TRIES {

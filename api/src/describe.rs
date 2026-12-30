@@ -30,7 +30,7 @@ pub const EXCHANGE: &str = "Asks no permission: for people of this organization,
 pub const OWN_SESSION: &str = "Asks no permission: about the session that the request is made with. \
     An administrator's key has none.";
 /// Of the one that gives a session at another organization.
-pub const VISIT: &str = "Asks no permission: for a person of this organization, with their session \
+pub const SWITCH: &str = "Asks no permission: for a person of this organization, with their session \
     here, and for a service account of it, with its key. The answer has a session at the other \
     organization. An administrator's key gets none.";
 /// Of a call that nobody has to be known for.

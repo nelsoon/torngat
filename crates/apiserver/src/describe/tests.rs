@@ -733,7 +733,7 @@ fn an_operation_says_what_it_is_called_with() {
             json!([{"providerToken": []}, {}]),
         ),
         ("DELETE /v1/orgs/{org}/sessions/current", json!([session])),
-        ("POST /v1/orgs/{org}/visits", json!([key, session])),
+        ("POST /v1/orgs/{org}/sessions:switch", json!([key, session])),
         (
             "POST /v1/orgs/{org}/sessions/current:register",
             json!([session]),
@@ -807,7 +807,7 @@ fn a_new_session_is_told_as_201() {
         "POST /v1/orgs/{org}/passkeys:redeem 201",
         "POST /v1/orgs/{org}/passkeys:signIn 201",
         "POST /v1/orgs/{org}/sessions 201",
-        "POST /v1/orgs/{org}/visits 201",
+        "POST /v1/orgs/{org}/sessions:switch 201",
     ];
     assert_eq!(other, made);
 }
@@ -1219,7 +1219,7 @@ fn an_operation_says_how_it_is_called() {
                 }
                 (Some("provider-token"), Some("organization")) => Some(texts::EXCHANGE),
                 (Some("own-session"), Some("organization")) => Some(match &*call {
-                    "POST /v1/orgs/{org}/visits" => texts::VISIT,
+                    "POST /v1/orgs/{org}/sessions:switch" => texts::SWITCH,
                     "POST /v1/orgs/{org}/sessions/current:register"
                     | "POST /v1/orgs/{org}/sessions/current:refresh" => texts::BROWSER,
                     _ => texts::OWN_SESSION,

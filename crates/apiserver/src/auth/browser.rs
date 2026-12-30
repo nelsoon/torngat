@@ -1,6 +1,6 @@
 //! A session of the web interface that its browser binds to a key of its own ("Device Bound Session
 //! Credentials", a W3C draft that Chrome has; #558), so that a copy of its cookie is worth nothing elsewhere.
-//! A person's at their own organization, a visit, which is another session and gets another key, and the
+//! A person's at their own organization, a switch, which is another session and gets another key, and the
 //! super admin's.
 //!
 //! - The answer to a sign-in has an offer ([`registration`]). A browser that knows how answers it by itself,
@@ -120,7 +120,7 @@ impl Beside {
     ///
     /// A pass that is none, or of another session of this browser, is passed over until the session is
     /// bound. Then who has none is refused, and nobody pays for it: they have the session's own cookie. By
-    /// no clock: only a request that was let in already goes on without one. `home`: that of a visit.
+    /// no clock: only a request that was let in already goes on without one. `home`: that of a switch.
     pub(super) async fn admits(
         &self,
         state: &AppState,
@@ -166,19 +166,19 @@ impl Beside {
 /// Writes `session` over the one read at `key` with the `revision`: its new one. `None`: it changed since,
 /// or is gone, and nothing is written.
 ///
-/// A visit is one at the first and from the second organization of `visit`. It is told by the revision of its
+/// A switch is one at the first and from the second organization of `switch`. It is told by the revision of its
 /// record whether it was made before they agreed again ([`agreed_since`]), and this gives it a newer one: so
 /// it is written only while it stands by what they say, or the write would bring back one that is over.
 pub(crate) async fn replace(
     state: &AppState,
     (key, revision): (&Key, u64),
     session: &StoredSession,
-    visit: Option<(&Name, &Name)>,
+    switch: Option<(&Name, &Name)>,
 ) -> Result<Option<u64>, ApiError> {
     let (key, value) = (key.clone(), encoded(session)?);
     let mut as_read = vec![as_it_was(key.clone(), Some(revision))];
-    if let Some(visit) = visit {
-        as_read.extend(still_agreed(state, visit, revision).await?);
+    if let Some(switch) = switch {
+        as_read.extend(still_agreed(state, switch, revision).await?);
     }
     let txn = Transaction::new(as_read, vec![Operation::Put { key, value }]);
     match state.seam.transact(txn).await {
@@ -188,7 +188,7 @@ pub(crate) async fn replace(
     }
 }
 
-/// That what the two organizations of a visit say of each other is as it is now. Refused when the visit, of
+/// That what the two organizations of a switch say of each other is as it is now. Refused when the switch, of
 /// the `revision`, is over by it.
 async fn still_agreed(
     state: &AppState,
@@ -366,8 +366,8 @@ impl Asked {
             let (Some(registered), Some(revision)) = (registered, *revision) else {
                 return Err(ApiError::Internal("a session cannot be registered".into()));
             };
-            let visit = caller.visitor().map(|visit| (&visit.at, &visit.home));
-            match replace(&self.state, (key, revision), &registered, visit).await {
+            let switch = caller.guest().map(|switch| (&switch.at, &switch.home));
+            match replace(&self.state, (key, revision), &registered, switch).await {
                 Ok(Some(_)) => return self.pass(&secret),
                 Ok(None) => {}
                 Err(e) if is_over(&e) => return over(),

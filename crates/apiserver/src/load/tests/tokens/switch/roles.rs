@@ -79,12 +79,12 @@ async fn a_guest_asks_why_as_the_organization_s_own_people_do() {
     let s = SignedIn::agreed().await;
     s.provider_at("partner").await;
     s.keys.settled().await;
-    let visit = s.visits(&s.signed("ann").await).await;
+    let switch = s.switches(&s.signed("ann").await).await;
     let asks = async |principal: Value| {
         let on = json!({"kind": "organization", "org": "partner"});
         let body = json!({"principal": principal, "permission": "iam.policy.get", "node": on});
         let why = "/v1/orgs/partner/policy:troubleshoot";
-        let (status, _, v) = s.send(request("POST", why, &visit, body)).await;
+        let (status, _, v) = s.send(request("POST", why, &switch, body)).await;
         (status.as_u16(), v)
     };
     let own = || json!({"kind": "user", "provider": "idp", "id": "eve"});
@@ -111,16 +111,16 @@ async fn a_role_is_given_to_a_person_of_another_organization() {
     let s = SignedIn::agreed().await;
     s.provider_at("partner").await;
     s.keys.settled().await;
-    let visit = s.visits(&s.signed("ann").await).await;
+    let switch = s.switches(&s.signed("ann").await).await;
     for uri in [ON_ORG, ON_SITE] {
-        assert_eq!(s.get(SITE, &visit).await.0, 403);
+        assert_eq!(s.get(SITE, &switch).await.0, 403);
         let made = s.e.done("POST", uri, role("viewer", ann())).await;
         let mut want = ann();
         want["organization_uid"] = json!(s.e.acme);
         want["provider_uid"] = json!(IDP);
         assert_eq!(made["spec"]["principal"], want);
         assert_eq!(made["status"], json!({"applies": true}));
-        assert_eq!(s.get(SITE, &visit).await.0, 200, "{uri}");
+        assert_eq!(s.get(SITE, &switch).await.0, 200, "{uri}");
 
         let one = format!("{uri}/{}", made["metadata"]["uid"].as_str().unwrap());
         assert_eq!(s.e.done("GET", &one, json!({})).await, made);
@@ -136,7 +136,7 @@ async fn a_role_is_given_to_a_person_of_another_organization() {
         let own = s.e.done("POST", uri, role("viewer", own)).await;
         assert_ne!(own["spec"]["principal"]["provider_uid"], json!(IDP));
         s.e.done("DELETE", &one, json!({})).await;
-        assert_eq!(s.get(SITE, &visit).await.0, 403, "{uri}: taken back");
+        assert_eq!(s.get(SITE, &switch).await.0, 403, "{uri}: taken back");
     }
     s.end().await;
 }
@@ -145,15 +145,15 @@ async fn a_role_is_given_to_a_person_of_another_organization() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_role_is_given_to_a_group_of_another_organization() {
     let s = SignedIn::agreed().await;
-    let visit = s.visits(&s.signed("ann").await).await;
-    let (_, _, who) = s.get(WHO, &visit).await;
+    let switch = s.switches(&s.signed("ann").await).await;
+    let (_, _, who) = s.get(WHO, &switch).await;
     let group = who["groups"][0].as_str().unwrap().to_owned();
     let other = who_of("acme", "group", "idp", "nobody-is-in-it");
     s.e.done("POST", ON_SITE, role("viewer", other)).await;
-    assert_eq!(s.get(SITE, &visit).await.0, 403);
+    assert_eq!(s.get(SITE, &switch).await.0, 403);
     let theirs = who_of("acme", "group", "idp", &group);
     s.e.done("POST", ON_SITE, role("viewer", theirs)).await;
-    assert_eq!(s.get(SITE, &visit).await.0, 200);
+    assert_eq!(s.get(SITE, &switch).await.0, 200);
     s.end().await;
 }
 
@@ -437,9 +437,9 @@ async fn a_guest_administrator_is_an_administrator() {
     };
     let (first, second) = (grants(own("olga")).await, grants(own("omar")).await);
     let guest = grants(ann()).await;
-    let visit = s.visits(&s.signed("ann").await).await;
+    let switch = s.switches(&s.signed("ann").await).await;
     let asks = async |method: &str, uri: &str, body: Value| {
-        let (status, _, v) = s.send(request(method, uri, &visit, body)).await;
+        let (status, _, v) = s.send(request(method, uri, &switch, body)).await;
         (status.as_u16(), v)
     };
     let bob = who_of("acme", "user", "idp", "bob");
@@ -481,10 +481,10 @@ async fn a_guest_reads_who_may_ask_for_a_role_by_a_role_alone() {
 
     let (reference, _) = s.has_services().await;
     let service = s.acts(&reference).await;
-    let visit = s.visits(&s.signed("ann").await).await;
+    let switch = s.switches(&s.signed("ann").await).await;
     let read = async |status: u16| {
         let of_service = |uri: &str| beside(CI, &service, "GET", uri, json!(null));
-        let of_guest = |uri: &str| request("GET", uri, &visit, json!(null));
+        let of_guest = |uri: &str| request("GET", uri, &switch, json!(null));
         for (uri, want) in [(all, json!({"items": [made]})), (&one, made.clone())] {
             for asked in [of_service(uri), of_guest(uri)] {
                 let (got, _, v) = s.send(asked).await;
@@ -536,9 +536,9 @@ async fn a_guest_asks_for_no_role() {
     s.e.put(&format!("iam/orgs/partner/requests/{id}"), there)
         .await;
     let (one, end) = (format!("{all}/{id}"), format!("{all}/{id}:cancel"));
-    let visit = s.visits(&s.signed("ann").await).await;
+    let switch = s.switches(&s.signed("ann").await).await;
     let asks = async |method: &str, uri: &str, body: Value, status: u16| {
-        let (got, _, v) = s.send(request(method, uri, &visit, body)).await;
+        let (got, _, v) = s.send(request(method, uri, &switch, body)).await;
         assert_eq!(got, status, "{method} {uri}: {v}");
         v
     };
@@ -589,11 +589,11 @@ async fn a_guest_administrator_revokes_a_role_for_a_time() {
     let given = asks(&session("otto").await, &one("approve"), json!({}), 200).await;
     let binding = given["approved"]["binding"].as_str().unwrap();
     let binding = at(&format!("iam/orgs/partner/bindings/{binding}"));
-    let visit = s.visits(&s.signed("ann").await).await;
-    asks(&visit, &one("revoke"), json!({}), 403).await;
+    let switch = s.switches(&s.signed("ann").await).await;
+    asks(&switch, &one("revoke"), json!({}), 403).await;
     assert!(s.e.store.get(&binding).await.unwrap().is_some());
     s.e.done("POST", ON_ORG, role("admin", ann())).await;
-    let ended = asks(&visit, &one("revoke"), json!({}), 200).await;
+    let ended = asks(&switch, &one("revoke"), json!({}), 200).await;
     assert_eq!(ended["ended"]["who"]["organization"], "acme");
     assert!(s.e.store.get(&binding).await.unwrap().is_none());
     s.end().await;
@@ -617,16 +617,16 @@ async fn a_guest_administrator_does_not_answer_support() {
         v
     };
     let id = asked["uid"].as_str().unwrap();
-    let visit = s.visits(&s.signed("ann").await).await;
+    let switch = s.switches(&s.signed("ann").await).await;
     for how in ["approve", "deny"] {
-        let refused = answers(&visit, ("none", how), 403).await;
-        assert_eq!(answers(&visit, (id, how), 403).await, refused, "{how}");
+        let refused = answers(&switch, ("none", how), 403).await;
+        assert_eq!(answers(&switch, (id, how), 403).await, refused, "{how}");
     }
     let (status, _, v) = s.signs_in_at("partner", "otto").await;
     assert_eq!(status, 201, "{v}");
     let otto = v["token"].as_str().unwrap();
     answers(otto, (id, "approve"), 200).await;
-    let ended = answers(&visit, (id, "revoke"), 200).await;
+    let ended = answers(&switch, (id, "revoke"), 200).await;
     assert_eq!(ended["ended"]["who"]["organization"], "acme");
     s.end().await;
 }
@@ -642,9 +642,9 @@ async fn a_rule_is_made_about_people_of_another_organization() {
         s.e.done("POST", ON_SITE, role("editor", who)).await;
     }
     let changes = async |id: &str| {
-        let visit = s.visits(&s.signed(id).await).await;
+        let switch = s.switches(&s.signed(id).await).await;
         let body = json!({"labels": {"at": Uuid::now_v7()}});
-        let (status, _, _) = s.send(request("PATCH", SITE, &visit, body)).await;
+        let (status, _, _) = s.send(request("PATCH", SITE, &switch, body)).await;
         status.as_u16()
     };
     assert_eq!((changes("ann").await, changes("bob").await), (200, 200));
@@ -684,9 +684,9 @@ async fn a_guest_removes_the_last_admin() {
     let olga = json!({"kind": "user", "provider": "idp", "id": "olga"});
     let made = s.e.done("POST", ON_ORG, role("admin", olga)).await;
     let last = format!("{ON_ORG}/{}", made["metadata"]["uid"].as_str().unwrap());
-    let visit = s.visits(&s.signed("ann").await).await;
+    let switch = s.switches(&s.signed("ann").await).await;
     let removes = async |status: u16| {
-        let asked = request("DELETE", &last, &visit, json!(null));
+        let asked = request("DELETE", &last, &switch, json!(null));
         let (got, _, v) = s.send(asked).await;
         assert_eq!(got, status, "{v}");
     };
@@ -712,9 +712,9 @@ async fn a_guest_names_people_of_as_many_organizations_as_can_be() {
         s.agrees_too(&org).await;
         named.push(who_of(&org, "group", "idp", "ops"));
     }
-    let visit = s.visits(&s.signed("ann").await).await;
+    let switch = s.switches(&s.signed("ann").await).await;
     let makes = async |uri: &str, body: Value| {
-        let (status, _, v) = s.send(request("POST", uri, &visit, body)).await;
+        let (status, _, v) = s.send(request("POST", uri, &switch, body)).await;
         assert_eq!(status, 200, "{uri}: {v}");
         v
     };

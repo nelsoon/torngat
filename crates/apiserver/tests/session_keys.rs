@@ -6,7 +6,7 @@ use torngat_iam::{
     PLATFORM_SESSION_COUNT_PATH, super_admin_path, super_admin_code_path, super_admin_use_path,
     local_account_path, local_code_path, local_group_name_path, local_group_path,
     local_user_name_path, local_user_path, platform_session_path, session_count_path, session_path,
-    visit_count_path, visit_path,
+    switch_count_path, switch_path,
 };
 use torngat_pki::SessionId;
 use torngat_seam::{PLATFORM_WRITES, TENANT_WRITES};
@@ -115,13 +115,13 @@ fn the_session_keys_known_answer() {
         let count = Key::new(keyspace, path).unwrap();
         assert_eq!(count.as_str(), format!("iam/orgs/{org}/sessioncount"));
     }
-    // A visit's place names both organizations, the longest names too.
+    // A switch's place names both organizations, the longest names too.
     for (at, home) in [("acme", "corp"), (&longest, &longest)] {
         let [at_name, home_name] = [at, home].map(|name| Name::new(name).unwrap());
-        let (keyspace, path) = visit_path(&at_name, &home_name, &session);
+        let (keyspace, path) = switch_path(&at_name, &home_name, &session);
         let key = Key::new(keyspace, path).unwrap();
         assert_eq!(key.as_str(), format!("iam/orgs/{at}/visits/{home}/{below}"));
-        let (keyspace, path) = visit_count_path(&at_name, &home_name);
+        let (keyspace, path) = switch_count_path(&at_name, &home_name);
         let count = Key::new(keyspace, path).unwrap();
         let stored = format!("iam/orgs/{at}/visits/{home}/count");
         assert_eq!(count.as_str(), stored);

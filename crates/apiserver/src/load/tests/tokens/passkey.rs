@@ -575,7 +575,7 @@ async fn neither_a_suspension_nor_a_full_organization_keeps_the_account_out() {
 /// #559: it is for its own organization alone: it goes to no other, though both agree, and is told what
 /// anybody is who may not.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_super_admin_visits_nobody() {
+async fn the_super_admin_switches_nobody() {
     let m = SuperAdmin::new().await;
     testing::write_project(&m.s.e.store, "partner", "web").await;
     for (one, other, says) in [
@@ -589,7 +589,7 @@ async fn the_super_admin_visits_nobody() {
     let cookie = m.cookie().await;
     let ask = async |to: &str| {
         let body = json!({"organization": to});
-        let asked = cooked("POST", "/v1/orgs/acme/visits", &cookie, body);
+        let asked = cooked("POST", "/v1/orgs/acme/sessions:switch", &cookie, body);
         let (status, _, v) = m.s.send(asked).await;
         (status.as_u16(), v)
     };

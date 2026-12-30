@@ -34,7 +34,7 @@ use crate::crud::invalid;
 use crate::suspensions::terms;
 use crate::handlers::{body, name, now};
 use crate::identity_providers::{no_such_provider, provider_key, uid_to_name, whole_record};
-use crate::load::visitor::CheckedBy;
+use crate::load::switched::CheckedBy;
 use crate::local_users::{self, Found, is_local};
 use crate::role_bindings::{shown_as, shown_with, status_of};
 use crate::routes::{asked_below_too, asked_on};

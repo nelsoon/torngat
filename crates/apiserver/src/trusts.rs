@@ -13,7 +13,7 @@ use torngat_api::iam::AccountOwner;
 use torngat_api::external::{AccountTrust, TrustAccountRequest};
 use torngat_api::view::Empty;
 use torngat_api::{Etag, Name};
-use torngat_iam::{AccountRecord, ServiceVisit, StoredAllowed, StoredTrust};
+use torngat_iam::{AccountRecord, Impersonation, StoredAllowed, StoredTrust};
 use torngat_store::{Condition, Key, Versioned};
 
 use crate::allowed::{self, allowed_with};
@@ -88,10 +88,10 @@ impl Trusted {
     }
 }
 
-/// Where it is said that the service of `visit` may act as its account: what its own organization says of
+/// Where it is said that the service of `switch` may act as its account: what its own organization says of
 /// it and the other one, and the record of the account, which trusts it.
-pub(crate) fn says_so_at(visit: &ServiceVisit) -> Result<[Key; 2], ApiError> {
-    let account = &visit.account;
+pub(crate) fn says_so_at(switch: &Impersonation) -> Result<[Key; 2], ApiError> {
+    let account = &switch.account;
     let (AccountOwner::Organization { org }, Some(by)) = (&account.owner, &account.acting_for)
     else {
         return Err(ApiError::Internal("nobody acts as this account".into()));
@@ -102,28 +102,28 @@ pub(crate) fn says_so_at(visit: &ServiceVisit) -> Result<[Key; 2], ApiError> {
     ])
 }
 
-/// The account that the service of `visit` acts as, while both organizations say so still, by what is stored
-/// at the keys of [`says_so_at`]: of the same two accounts, by their uids, with the reference of the visit,
+/// The account that the service of `switch` acts as, while both organizations say so still, by what is stored
+/// at the keys of [`says_so_at`]: of the same two accounts, by their uids, with the reference of the switch,
 /// and the account is not disabled. A record that cannot be read says nothing. Where the account is used
 /// from is for the caller to ask.
 pub(crate) fn says_so(
-    visit: &ServiceVisit,
+    switch: &Impersonation,
     allowed: Option<&Versioned>,
     account: Option<&Versioned>,
 ) -> Option<AccountRecord> {
-    let to = &visit.account;
+    let to = &switch.account;
     let (AccountOwner::Organization { org }, Some(by)) = (&to.owner, &to.acting_for) else {
         return None;
     };
     let allowed = allowed
         .and_then(|v| StoredAllowed::decode(by.account.as_str(), org.as_str(), &v.value))
-        .is_some_and(|a| a.account_uid == by.account_uid && a.reference == visit.reference);
+        .is_some_and(|a| a.account_uid == by.account_uid && a.reference == switch.reference);
     let account =
         account.and_then(|v| AccountRecord::decode(&to.owner, to.name.as_str(), &v.value));
     let trusts = |t: &StoredTrust| {
         t.names(&by.organization, &by.account)
             && (t.organization_uid, t.account_uid) == (by.organization_uid, by.account_uid)
-            && t.reference == visit.reference
+            && t.reference == switch.reference
     };
     account.filter(|a| {
         allowed

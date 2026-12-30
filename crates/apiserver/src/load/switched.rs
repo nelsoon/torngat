@@ -1,7 +1,7 @@
 //! What a decision reads of a guest's own organization (#559): a person of one organization with a
-//! session at another, a visit ([`crate::auth`]'s `visit`), or a service account of one that acts as an
+//! session at another, a switch ([`crate::auth`]'s `switch`), or a service account of one that acts as an
 //! account of another. It is read in one view with everything that is read of the organization they
-//! visit, so that nothing which ended there lets them in here.
+//! switch, so that nothing which ended there lets them in here.
 
 use std::fmt;
 use std::net::IpAddr;
@@ -12,7 +12,7 @@ use torngat_api::identity::IdentityProvider;
 use torngat_api::tenancy::State as Life;
 use torngat_api::{Name, Scope};
 use torngat_iam::{
-    AccountKeyRecord, AccountRecord, Outside, Owner, Provider, ServiceVisit, StoredSession,
+    AccountKeyRecord, AccountRecord, Outside, Owner, Provider, Impersonation, StoredSession,
     session_path,
 };
 use torngat_pki::SessionId;
@@ -38,33 +38,33 @@ use crate::trusts::{says_so, says_so_at};
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct CheckedBy<'a> {
     pub(crate) record: Option<&'a Stamp>,
-    pub(crate) visitor: Option<&'a Arc<Visitor>>,
+    pub(crate) guest: Option<&'a Arc<Guest>>,
 }
 
 impl<'a> From<Option<&'a Stamp>> for CheckedBy<'a> {
     fn from(record: Option<&'a Stamp>) -> Self {
-        let visitor = None;
-        Self { record, visitor }
+        let guest = None;
+        Self { record, guest }
     }
 }
 
-/// A guest, as their visit's record says.
-pub(crate) struct Visitor {
+/// A guest, as their switch's record says.
+pub(crate) struct Guest {
     /// The organization that they are of.
     pub(crate) home: Name,
     pub(crate) home_uid: Uuid,
-    /// The one that they visit.
+    /// The one that they switch.
     pub(crate) at: Name,
     pub(crate) at_uid: Uuid,
-    /// The revision of the visit's record: what the two organizations agreed later is not what let it in.
+    /// The revision of the switch's record: what the two organizations agreed later is not what let it in.
     pub(crate) revision: u64,
     pub(crate) by: By,
 }
 
-/// What a visit rests on beside the two organizations and what they agreed.
+/// What a switch rests on beside the two organizations and what they agreed.
 pub(crate) enum By {
     Person {
-        /// The session at home that the visit was made of.
+        /// The session at home that the switch was made of.
         session: SessionId,
         provider: Name,
         provider_uid: Uuid,
@@ -75,7 +75,7 @@ pub(crate) enum By {
     },
     /// A service account, by its key.
     Service {
-        visit: ServiceVisit,
+        switch: Impersonation,
         /// The caller's address, as the connection has it.
         address: Option<IpAddr>,
     },
@@ -86,12 +86,12 @@ const OF_BOTH: usize = 4;
 
 /// What was found of a guest's own organization.
 pub(crate) struct AtHome {
-    /// Whether all that the visit rests on is as it must be.
+    /// Whether all that the switch rests on is as it must be.
     pub(crate) holds: bool,
     /// What a write by the guest needs unchanged: the state key of their organization, and a person's
     /// session there. Whoever changes a provider, an agreement, a suspension, an account, a key or where an
     /// account may act puts that state key again. The account that a service acts as is of the
-    /// organization it visits, whose state key is in the proof as for anybody.
+    /// organization it switches, whose state key is in the proof as for anybody.
     pub(crate) stamps: Vec<Stamp>,
     /// The suspension of their organization, with its record if that can be read.
     pub(crate) suspension: Option<(Scope, Option<Hold>)>,
@@ -100,14 +100,14 @@ pub(crate) struct AtHome {
 }
 
 /// The keys of what is read for a guest, in this order: their organization's state and suspension, what each
-/// organization says of the other, the visited one first, and those of [`By::keys`].
+/// organization says of the other, the switched to one first, and those of [`By::keys`].
 pub(super) struct Keys {
-    of: Arc<Visitor>,
+    of: Arc<Guest>,
     keys: Vec<Key>,
 }
 
 impl Keys {
-    pub(super) fn new(of: &Arc<Visitor>) -> Result<Self, ApiError> {
+    pub(super) fn new(of: &Arc<Guest>) -> Result<Self, ApiError> {
         let home = of.scope();
         let [lets_in, lets_out] = both(&of.at, &of.home)?;
         let mut keys = vec![state_key(&home)?, suspension_key(&home)?, lets_in, lets_out];
@@ -152,10 +152,10 @@ impl Keys {
                 let provider = of.provider(session.as_ref(), provider.as_ref());
                 provider.map_err(|Unreadable| keys[OF_BOTH + 1].clone())?
             }
-            By::Service { visit, address } => {
+            By::Service { switch, address } => {
                 let (key, allowed, account) = (next(), next(), next());
-                let there = says_so(visit, allowed.as_ref(), account.as_ref());
-                let both = good_key(visit, key.as_ref()).zip(there);
+                let there = says_so(switch, allowed.as_ref(), account.as_ref());
+                let both = good_key(switch, key.as_ref()).zip(there);
                 let both = both.filter(|(key, there)| work_from(*address, &of.home, key, there));
                 both.map(|_| Vec::new())
             }
@@ -197,9 +197,9 @@ impl By {
                 };
                 Ok(vec![store_key(keyspace, &session)?, vouches])
             }
-            Self::Service { visit, .. } => {
-                let [allowed, account] = says_so_at(visit)?;
-                Ok(vec![fingerprint_key(home, &visit.key)?, allowed, account])
+            Self::Service { switch, .. } => {
+                let [allowed, account] = says_so_at(switch)?;
+                Ok(vec![fingerprint_key(home, &switch.key)?, allowed, account])
             }
         }
     }
@@ -208,10 +208,10 @@ impl By {
 /// The record of a guest's provider cannot be read.
 struct Unreadable;
 
-/// The record of the key of `visit`, while it is one that its service may use.
-fn good_key(visit: &ServiceVisit, key: Option<&Versioned>) -> Option<AccountKeyRecord> {
+/// The record of the key of `switch`, while it is one that its service may use.
+fn good_key(switch: &Impersonation, key: Option<&Versioned>) -> Option<AccountKeyRecord> {
     let key = AccountKeyRecord::decode(&key?.value)?;
-    let by = visit.account.acting_for.as_ref()?;
+    let by = switch.account.acting_for.as_ref()?;
     let is_its = (key.organization_uid, key.account_uid) == (by.organization_uid, by.account_uid);
     (is_its && !key.disabled && key.expire_time > now()).then_some(key)
 }
@@ -244,10 +244,10 @@ fn work_from(
     true
 }
 
-/// Not what the visit rests on; of [`AtHome`] only whether it holds.
-impl fmt::Debug for Visitor {
+/// Not what the switch rests on; of [`AtHome`] only whether it holds.
+impl fmt::Debug for Guest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Visitor")
+        f.debug_struct("Guest")
             .field("home", &self.home)
             .field("at", &self.at)
             .field("revision", &self.revision)
@@ -261,14 +261,14 @@ impl fmt::Debug for AtHome {
     }
 }
 
-impl Visitor {
+impl Guest {
     fn scope(&self) -> Scope {
         let org = self.home.clone();
         Scope::Organization { org }
     }
 
     /// The provider that vouches for a person whose session at home, stored in `session`, goes on. `None`:
-    /// that is over, or the provider has other settings than the visit was made under, or is gone. Of a
+    /// that is over, or the provider has other settings than the switch was made under, or is gone. Of a
     /// local user `provider` is their own record, and one that cannot be read lets them in no more.
     fn provider(
         &self,
@@ -300,7 +300,7 @@ impl Visitor {
                 (Provider { uid, disabled }, Some(metadata.generation))
             }
         };
-        // The key's holder is the visit's own, so it is the same person's.
+        // The key's holder is the switch's own, so it is the same person's.
         let owner = Owner::Organization(self.home_uid);
         let session = session.and_then(|v| StoredSession::decode(owner, id, &v.value).ok());
         let is_signed_in = session.is_some_and(|s| !s.ended(now()));

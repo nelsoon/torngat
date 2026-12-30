@@ -46,7 +46,7 @@ use crate::admin_keys::admin_keys_key;
 use crate::conditions::{Question, judge};
 use crate::error::WouldDo;
 use crate::handlers::{name, project_scope};
-use crate::load::visitor::{CheckedBy, Visitor};
+use crate::load::switched::{CheckedBy, Guest};
 use crate::load::{AskedFor, Loaded, Loads, NodeRead, Stamp};
 use crate::places::Held;
 use crate::role_bindings::role_as;
@@ -64,14 +64,14 @@ pub(crate) mod passkey;
 pub mod exchange;
 pub(crate) mod proof;
 pub(crate) mod session;
-pub(crate) mod visit;
+pub(crate) mod switch;
 
 pub(crate) use account::is_from;
 use bounds::{UnknownKey, UnknownKeys};
 use exchange::Exchange;
 use proof::{Again, Proof};
 use session::NotIn;
-use visit::Visit;
+use switch::Switch;
 
 /// Refused requests a source may have in one [`REFUSAL_WINDOW`]; past it, it gets `429`.
 pub const MAX_REFUSALS: u32 = 10;
@@ -588,9 +588,9 @@ fn is_console(route: &routes::Route) -> bool {
 }
 
 /// Whether `route` takes a body from somebody who may have no role at all: that of a sign-in, or of a
-/// visit.
+/// switch.
 fn makes_a_session(route: &routes::Route) -> bool {
-    route.access == Access::Exchange || is_visit(route)
+    route.access == Access::Exchange || is_switch(route)
 }
 
 /// Whether `req` is of nobody known at the exchange: a page of the sign-in that hands over a code
@@ -602,7 +602,7 @@ fn may_have_a_code(gate: &Gate, route: &routes::Route, req: &Request) -> bool {
         && !req.headers().contains_key(header::AUTHORIZATION)
 }
 
-fn is_visit(route: &routes::Route) -> bool {
+fn is_switch(route: &routes::Route) -> bool {
     route.access == Access::Session && route.verb == routes::Verb::Post
 }
 
@@ -688,7 +688,7 @@ enum Credential {
     /// organization in its path.
     KeyThere(account::Sent),
     /// The session of a person of the organization in its path, or a bearer or a cookie that is none. Or a
-    /// visit, that of a service account with the key that its connection proved.
+    /// switch, that of a service account with the key that its connection proved.
     Session(session::Sent),
     /// A session's cookie, sent by something else than the web interface's pages.
     OtherOrigin,
@@ -711,7 +711,7 @@ impl From<Option<AdminFingerprint>> for Credential {
 /// and at the exchange, there alone, the token of a provider. It is read only
 /// where the gate has what it is checked with ([`Gate::tokens`]), on the network listener, for a
 /// request served here on a route that names an organization which this side serves (#553), and only
-/// when the connection proved no key, or the bearer has the form of a visit: a key beside any other
+/// when the connection proved no key, or the bearer has the form of a switch: a key beside any other
 /// bearer is judged alone. Every other request is one without a bearer. In the same place, but at the
 /// exchange, a key can be a service account's.
 ///
@@ -746,10 +746,10 @@ fn credential(gate: &Gate, admitted: &Admitted<'_>, req: &mut Request) -> Creden
         match (key, token) {
             (Some(key), token) if network && !exchange => {
                 let address = req.extensions().get::<Peer>().map(|peer| peer.0);
-                let visit = token.and_then(|token| token.session());
-                if let Some(visit @ session::SentToken::Visit(_)) = visit {
+                let switch = token.and_then(|token| token.session());
+                if let Some(switch @ session::SentToken::Switch(_)) = switch {
                     let key = session::Proved { key, address };
-                    return Credential::Session(session::Sent::by_key(visit, key, org, by));
+                    return Credential::Session(session::Sent::by_key(switch, key, org, by));
                 }
                 return Credential::KeyThere(account::Sent {
                     key,
@@ -861,15 +861,15 @@ impl Caller {
     }
 
     /// Of a guest, what their session rests on in their own organization.
-    fn visitor(&self) -> Option<&Arc<Visitor>> {
-        self.session.as_ref()?.visitor.as_ref()
+    fn guest(&self) -> Option<&Arc<Guest>> {
+        self.session.as_ref()?.guest.as_ref()
     }
 
     /// What a decision about them looks at again.
     fn checked_by(&self) -> CheckedBy<'_> {
         CheckedBy {
             record: self.checked.as_ref(),
-            visitor: self.visitor(),
+            guest: self.guest(),
         }
     }
 
@@ -1354,11 +1354,11 @@ async fn permit(
             Ok((caller, None))
         }
         Asked::Session(on) => {
-            let is_visit = route.is_some_and(is_visit);
+            let is_switch = route.is_some_and(is_switch);
             let has_one = match caller.principal {
                 Principal::User(_) => true,
-                // It asks for a visit with its key.
-                Principal::ServiceAccount { .. } => caller.session.is_some() || is_visit,
+                // It asks for a switch with its key.
+                Principal::ServiceAccount { .. } => caller.session.is_some() || is_switch,
                 Principal::AdminKey { .. } | Principal::Support { .. } => false,
             };
             if !has_one {
@@ -1369,11 +1369,11 @@ async fn permit(
             let on = on.asked_of(gate.only);
             let decided = authorize(gate, caller, || again.check(), None, &on, None).await?;
             let caller = decided.caller.clone();
-            if is_visit {
+            if is_switch {
                 let source = req.extensions().get::<Limited>().map(|l| l.source);
                 let address = req.extensions().get::<Peer>().map(|peer| peer.0);
-                let visit = Visit::new(gate, again, on, decided, (source, address))?;
-                req.extensions_mut().insert(visit);
+                let switch = Switch::new(gate, again, on, decided, (source, address))?;
+                req.extensions_mut().insert(switch);
                 return Ok((caller, None));
             }
             let current = session::Current::of(&gate.state, &caller);
@@ -1476,7 +1476,7 @@ async fn belongs(
     }
     session::still_vouched(caller, &read)?;
     let is_let_in = match on {
-        On::WithGuests(_) if caller.visitor().is_some() => torngat_iam::is_guest,
+        On::WithGuests(_) if caller.guest().is_some() => torngat_iam::is_guest,
         _ => torngat_iam::belongs,
     };
     match is_let_in(&read.facts, &who, on.scope()) {
@@ -1836,7 +1836,7 @@ struct Decided {
     caller: Caller,
     /// From the root down; none for the administrator's key on the platform.
     nodes: Vec<NodeRead>,
-    /// Of a guest, what else it rests on in their own organization ([`crate::load::visitor::AtHome`]).
+    /// Of a guest, what else it rests on in their own organization ([`crate::load::switched::AtHome`]).
     at_home: Vec<Stamp>,
     /// When it was decided, if a formula had a say in it ([`Judged::asked_at`]).
     asked_at: Option<tokio::time::Instant>,

@@ -166,7 +166,7 @@ impl Stranger {
         let here = At {
             org,
             uid,
-            visits: None,
+            switches: None,
         };
         let account = account(org, user.uid(), &after)?;
         let stored = Stored::of_user(&self.gate.state, here, account);

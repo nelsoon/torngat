@@ -10,7 +10,7 @@ fn a_person_s_own_sessions_are_not_among_the_others() {
     let at = At {
         org: &org,
         uid: uuid::Uuid::from_u128(8),
-        visits: None,
+        switches: None,
     };
     let holder = Holder::person(uuid::Uuid::from_u128(7), "ann");
     let (part, rest) = holder.parts();

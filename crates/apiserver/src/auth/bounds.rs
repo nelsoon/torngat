@@ -8,7 +8,7 @@
 //!    [`MAX_ASKS`] refusals in it is answered `429`, it alone, before anything is read for it
 //!    ([`UnknownKeys`]). So does the session in a browser's cookie: a page goes on sending it when it was
 //!    ended elsewhere. And so does the session of a service account at another organization
-//!    ([`super::visit`]), once it is no longer stored; a stored one with a wrong secret, or another key,
+//!    ([`super::switch`]), once it is no longer stored; a stored one with a wrong secret, or another key,
 //!    is a guess each time.
 //!
 //! A credential that ended, or is of a disabled account, was somebody's: it never counts, and has the

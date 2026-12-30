@@ -259,9 +259,9 @@ const KNOWN: &[&str] = &[
     // and its own record's (`what_ends_a_session_during_its_renewal_wins`).
     "auth/exchange.rs replace: transact",
     // The same session once its browser answered with a key, and once it showed its first pass, by whoever has
-    // its secret: on its own record as it was read, which only the binding of it changes, and for a visit on
+    // its secret: on its own record as it was read, which only the binding of it changes, and for a switch on
     // what the two organizations say of each other (`passes_that_come_together_bind_once`,
-    // `a_session_that_goes_is_not_written_back`, `an_agreement_that_ends_while_a_visit_is_bound_wins`).
+    // `a_session_that_goes_is_not_written_back`, `an_agreement_that_ends_while_a_switch_is_bound_wins`).
     "auth/browser.rs replace: transact",
     // The session of an organization's super admin, by whoever holds its passkey or has that session,
     // with what is recorded of the passkey: on the records that the passkey was checked against, or on the
@@ -596,7 +596,7 @@ fn every_create_and_resize_is_checked() {
         // Of its own too, an offer to a browser: it is in that session.
         "auth/browser.rs offered: make",
         // A session too, at another organization (#559), by the same `commit`.
-        "auth/visit.rs create_visit: make",
+        "auth/switch.rs create_switch: make",
     ];
     let known = [&CHECKED[..], &DIRECT, &OTHER];
     let calls = [

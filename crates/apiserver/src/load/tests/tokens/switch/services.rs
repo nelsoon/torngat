@@ -1,4 +1,4 @@
-//! A service account of `acme`, `prog`, that acts as `app` of `partner` (`crate::auth::visit`).
+//! A service account of `acme`, `prog`, that acts as `app` of `partner` (`crate::auth::switch`).
 
 use torngat_api::session::SERVICE_SESSIONS_FULL;
 use torngat_pki::admin::AdminFingerprint;
@@ -116,7 +116,7 @@ impl SignedIn {
     /// The answer to `prog`, which asks to act as `account` of `org`, with its key `ci`.
     async fn asks_to_act(&self, org: &str, account: &str, reference: &str) -> (u16, Value) {
         let asked = act_as(org, account, reference);
-        let (status, _, v) = self.send(by(CI, "POST", VISITS, asked)).await;
+        let (status, _, v) = self.send(by(CI, "POST", SWITCHES, asked)).await;
         (status.as_u16(), v)
     }
 
@@ -203,7 +203,7 @@ async fn a_service_acts_as_the_account_that_trusts_it() {
     let out = beside(CI, token, "DELETE", HERE, json!(null));
     assert_eq!(s.send(out).await.0, 200);
     assert_eq!(s.with_both(me, WHO).await, (401, nothing(&s).await));
-    assert_eq!(s.exact_visits().await, 0);
+    assert_eq!(s.exact_switches().await, 0);
     s.end().await;
 }
 
@@ -226,12 +226,12 @@ async fn each_pair_of_a_key_and_a_bearer_is_judged_by_one_rule() {
     s.grant_guest(&site(), "editor", "ann").await;
     let key = testing::admin_key().1;
     let ann = s.signed("ann").await;
-    let of_ann = s.visits(&ann).await;
+    let of_ann = s.switches(&ann).await;
     let service = s.acts(&reference).await;
     let wrong = format!("{}.{}", service.rsplit_once('.').unwrap().0, "0".repeat(64));
     let bearers = [
         ("none", None),
-        ("a service's visit", Some(service.as_str())),
+        ("an impersonation", Some(service.as_str())),
         ("the same with another secret", Some(&wrong)),
         ("a person's visit", Some(&of_ann)),
         ("a session at home", Some(&ann)),
@@ -251,7 +251,7 @@ async fn each_pair_of_a_key_and_a_bearer_is_judged_by_one_rule() {
         for (bearer, token) in bearers {
             let is = match (key, bearer) {
                 ("an administrator's", _) => Is::Administrator,
-                ("the service's", "a service's visit") => Is::Service,
+                ("the service's", "an impersonation") => Is::Service,
                 ("none", "a person's visit") => Is::Guest,
                 ("the account's own", "none" | "a session at home" | "no token") => Is::App,
                 _ => Is::Nobody,
@@ -287,13 +287,13 @@ async fn each_pair_of_a_key_and_a_bearer_is_judged_by_one_rule() {
                 Is::Service | Is::Guest => 200,
             };
             assert_eq!(ask("GET", HERE, json!(null)).await.0, session, "{what}");
-            let visit = match is {
+            let switch = match is {
                 Is::Nobody | Is::Administrator => refused,
                 Is::App => 400,
                 Is::Service | Is::Guest => 403,
             };
-            let (status, v) = ask("POST", "/v1/orgs/partner/visits", third).await;
-            assert_eq!(status, visit, "{what}: {v}");
+            let (status, v) = ask("POST", "/v1/orgs/partner/sessions:switch", third).await;
+            assert_eq!(status, switch, "{what}: {v}");
             // Of no organization, and no path here.
             let version = ask("GET", "/v1/version", json!(null)).await;
             assert_eq!(version.0, refused, "{what}");
@@ -367,11 +367,11 @@ async fn a_service_that_may_not_act_there_is_told_one_thing() {
     let ann = s.signed("ann").await;
     for (req, told) in [
         (
-            by(CI, "POST", VISITS, of_person.clone()),
+            by(CI, "POST", SWITCHES, of_person.clone()),
             "a service account sends",
         ),
         (
-            request("POST", VISITS, &ann, of_service.clone()),
+            request("POST", SWITCHES, &ann, of_service.clone()),
             "for a service account",
         ),
     ] {
@@ -379,7 +379,7 @@ async fn a_service_that_may_not_act_there_is_told_one_thing() {
         let said = v["error"]["message"].as_str().unwrap();
         assert!(status == 400 && said.contains(told), "{v}");
     }
-    let (status, v) = s.e.by_key("POST", VISITS, of_service).await;
+    let (status, v) = s.e.by_key("POST", SWITCHES, of_service).await;
     assert_eq!(status, 400, "an administrator's key: {v}");
     assert_eq!(s.asks_to_act("acme", "app", &now).await.0, 400);
     s.end().await;
@@ -388,7 +388,7 @@ async fn a_service_that_may_not_act_there_is_told_one_thing() {
 /// Whatever either organization does to end it ends it at the next request, and a write that was let in
 /// before is not made. The account there, asked with the old reference, is then no way back.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_service_s_visit_ends_with_what_it_rests_on() {
+async fn a_service_s_switch_ends_with_what_it_rests_on() {
     for what in [
         Ended::NewReference,
         Ended::NotAllowed,
@@ -415,7 +415,7 @@ async fn a_service_s_visit_ends_with_what_it_rests_on() {
             .write(req, SITE_KEY, async || s.ends_service(what).await)
             .await;
         assert_eq!(s.e.raw(SITE_KEY).await, was, "{what:?}");
-        // Whoever changes what one organization says of the other removes the visits.
+        // Whoever changes what one organization says of the other removes the switches.
         let want = match what {
             Ended::LetsOut | Ended::LetsIn => json!(null),
             _ => json!(SESSION_ENDED),
@@ -427,7 +427,7 @@ async fn a_service_s_visit_ends_with_what_it_rests_on() {
             assert_eq!(told, (401, &want), "{what:?} {uri}");
         }
         let asked = act_as("partner", "app", &reference);
-        let again = s.send(at_web(by(CI, "POST", VISITS, asked))).await;
+        let again = s.send(at_web(by(CI, "POST", SWITCHES, asked))).await;
         assert!([401, 403].contains(&again.0.as_u16()), "{what:?}");
         s.end().await;
     }
@@ -436,7 +436,7 @@ async fn a_service_s_visit_ends_with_what_it_rests_on() {
 /// Of the same names, another account and another organization are not those that were trusted; and a session
 /// from before an agreement that was ended and made again stays over, also when it was not removed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_service_s_visit_is_of_what_was_there_when_it_was_made() {
+async fn a_service_s_switch_is_of_what_was_there_when_it_was_made() {
     let (s, reference) = SignedIn::with_services().await;
     for key in [LETS_OUT_KEY, LETS_IN_KEY] {
         let token = s.acts(&reference).await;
@@ -489,20 +489,20 @@ async fn a_service_has_a_number_of_sessions_and_none_is_ended_for_another() {
     for _ in 1..MAX_SESSIONS_OF_SERVICE {
         s.acts(&reference).await;
     }
-    assert_eq!((MAX_SESSIONS_OF_SERVICE, s.exact_visits().await), (32, 32));
+    assert_eq!((MAX_SESSIONS_OF_SERVICE, s.exact_switches().await), (32, 32));
     let (status, v) = s.asks_to_act("partner", "app", &reference).await;
     let told = (status, reason(&v));
     assert_eq!(told, (429, &json!(SERVICE_SESSIONS_FULL)), "{v}");
-    assert_eq!(s.exact_visits().await, 32);
+    assert_eq!(s.exact_switches().await, 32);
     assert_eq!(s.with_both((CI, &first), WHO).await.0, 200);
     // People of the same organization still go there.
     let ann = s.signed("ann").await;
-    s.visits(&ann).await;
+    s.switches(&ann).await;
 
     let out = beside(CI, &first, "DELETE", HERE, json!(null));
     assert_eq!(s.send(out).await.0, 200);
     let last = s.acts(&reference).await;
-    assert_eq!(s.exact_visits().await, 33);
+    assert_eq!(s.exact_switches().await, 33);
     // One whose hour is over goes for the next.
     let id = last.rsplit('.').nth(1).unwrap();
     let all = Prefix::new("iam", ["orgs", "partner", "visits", "acme", "sessions"]).unwrap();
@@ -521,7 +521,7 @@ async fn a_service_has_a_number_of_sessions_and_none_is_ended_for_another() {
     let (status, v) = s.with_both((CI, &last), WHO).await;
     assert_eq!((status, reason(&v)), (401, &json!(SESSION_ENDED)));
     s.acts(&reference).await;
-    assert_eq!(s.exact_visits().await, 33);
+    assert_eq!(s.exact_switches().await, 33);
     assert_eq!(s.asks_to_act("partner", "app", &reference).await.0, 429);
     s.end().await;
 }
@@ -537,7 +537,7 @@ async fn sessions_that_let_nobody_in_do_not_keep_a_service_out() {
     s.ends_service(Ended::KeyRemoved).await;
     let spare = async |reference: &str| {
         let asked = act_as("partner", "app", reference);
-        let (status, _, v) = s.send(by(SPARE, "POST", VISITS, asked)).await;
+        let (status, _, v) = s.send(by(SPARE, "POST", SWITCHES, asked)).await;
         (status.as_u16(), v)
     };
     for made in 1..=MAX_SESSIONS_OF_SERVICE {
@@ -547,7 +547,7 @@ async fn sessions_that_let_nobody_in_do_not_keep_a_service_out() {
     let (status, v) = spare(&reference).await;
     let told = (status, reason(&v));
     assert_eq!(told, (429, &json!(SERVICE_SESSIONS_FULL)), "{v}");
-    assert_eq!(s.exact_visits().await, 64);
+    assert_eq!(s.exact_switches().await, 64);
 
     // Eight of those of the old reference go for each new one, as many as one write removes.
     s.ends_service(Ended::NewReference).await;
@@ -557,14 +557,14 @@ async fn sessions_that_let_nobody_in_do_not_keep_a_service_out() {
     for left in [57, 50] {
         let (status, v) = spare(&new).await;
         assert_eq!(status, 201, "{v}");
-        assert_eq!(s.exact_visits().await, left);
+        assert_eq!(s.exact_switches().await, left);
     }
     s.end().await;
 }
 
 /// A session lasts no longer than the key it was made with.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_service_s_visit_ends_no_later_than_its_key() {
+async fn a_service_s_switch_ends_no_later_than_its_key() {
     let (s, reference) = SignedIn::with_services().await;
     s.key_ends(CI, now() + time::Duration::minutes(10)).await;
     let (_, v) = s.asks_to_act("partner", "app", &reference).await;
@@ -576,14 +576,14 @@ async fn a_service_s_visit_ends_no_later_than_its_key() {
 /// session is over; at home, where it then goes, the key is refused as one that nobody has (S-R27), and
 /// `whoami` from a good address says what is compared.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_service_s_visit_is_used_from_its_addresses_alone() {
+async fn a_service_s_switch_is_used_from_its_addresses_alone() {
     const INSIDE: &str = "203.0.113.7:4000";
     const EXTERNAL: &str = "198.51.100.7:4000";
     let (s, reference) = SignedIn::with_services().await;
     let ranges = json!({"usable_from": {"addresses": ["203.0.113.0/24"]}});
     s.change_account(PROG, ranges).await;
     let asked = act_as("partner", "app", &reference);
-    let make = |peer| at_address(peer, by(CI, "POST", VISITS, asked.clone()));
+    let make = |peer| at_address(peer, by(CI, "POST", SWITCHES, asked.clone()));
     let (status, _, v) = s.send(make(INSIDE)).await;
     assert_eq!(status, 201, "{v}");
     let token = v["token"].as_str().unwrap();
@@ -606,7 +606,7 @@ async fn a_service_s_visit_is_used_from_its_addresses_alone() {
 /// let in, only from an address that both accounts have. The refusals are those of whatever else is missing,
 /// so nothing is told of the list there, and a list set later counts at the next request.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_service_s_visit_is_used_from_the_addresses_of_both_accounts() {
+async fn a_service_s_switch_is_used_from_the_addresses_of_both_accounts() {
     const PROG_S: &str = "203.0.113.7:4000";
     const BOTH: &str = "192.0.2.7:4000";
     const APP_S: &str = "198.51.100.7:4000";
@@ -616,7 +616,7 @@ async fn a_service_s_visit_is_used_from_the_addresses_of_both_accounts() {
         s.change_account(account, from).await;
     };
     let asked = async |peer: &str, reference: &str| {
-        let req = by(CI, "POST", VISITS, act_as("partner", "app", reference));
+        let req = by(CI, "POST", SWITCHES, act_as("partner", "app", reference));
         let (status, _, v) = s.send(at_address(peer, req)).await;
         (status.as_u16(), v)
     };
@@ -688,7 +688,7 @@ async fn the_log_says_whose_addresses_refused_a_service() {
     s.ends_service(Ended::AppElsewhere).await;
     {
         let (_set, lines) = logged("the account it would act as does not work from");
-        let ask = by(CI, "POST", VISITS, act_as("partner", "app", &reference));
+        let ask = by(CI, "POST", SWITCHES, act_as("partner", "app", &reference));
         assert_eq!(s.send(from(outside, ask)).await.0, 403);
         let lines = lines();
         assert_eq!(lines.len(), 1, "{lines:?}");
@@ -722,7 +722,7 @@ async fn the_log_says_whose_addresses_refused_a_service() {
 /// unknown key does. A session that is there with another secret, or beside another key, costs one each time,
 /// and one that is over none.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_service_s_visit_that_is_gone_counts_once() {
+async fn a_service_s_switch_that_is_gone_counts_once() {
     let (s, reference) = SignedIn::with_services().await;
     let (gone, good) = (s.acts(&reference).await, s.acts(&reference).await);
     let out = beside(CI, &gone, "DELETE", HERE, json!(null));
@@ -755,7 +755,7 @@ async fn a_service_s_visit_that_is_gone_counts_once() {
 /// The suspension of either organization keeps a service from changing anything, says whose it is, and lets it
 /// read; also when it comes between the decision and the write.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_suspension_of_either_organization_holds_a_service_s_visit() {
+async fn a_suspension_of_either_organization_holds_a_service_s_switch() {
     for suspended in ["acme", "partner"] {
         let (s, reference) = SignedIn::with_services().await;
         let token = s.acts(&reference).await;

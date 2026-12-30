@@ -7,7 +7,7 @@ use torngat_pki::SessionToken;
 
 use super::exchange::COUNT_KEY;
 use super::session::{key_of, nothing};
-use super::visit::VISITS;
+use super::switch::SWITCHES;
 use super::web::{APP, from};
 use super::*;
 
@@ -145,7 +145,7 @@ async fn a_lapsed_session_can_be_signed_out() {
     ended(s.get(CURRENT, &ann).await);
     ended(s.get(WHOAMI, &ann).await);
     let to = json!({"organization": "partner"});
-    ended(s.send(request("POST", VISITS, &ann, to)).await);
+    ended(s.send(request("POST", SWITCHES, &ann, to)).await);
     let sign_out = async |session: &str| {
         s.send(request("DELETE", CURRENT, session, json!(null)))
             .await
@@ -349,7 +349,7 @@ async fn a_renewal_is_of_one_person_s_own_session() {
     let out = request("DELETE", CURRENT, &gone, json!(null));
     assert_eq!(s.send(out).await.0, 200);
     let guess = format!("{}.{}", ann.rsplit_once('.').unwrap().0, "5a".repeat(32));
-    let visit = s.visits(&ann).await;
+    let switch = s.switches(&ann).await;
     let of_browser = s.cookie("ann").await;
     let of_browser = of_browser.split_once('=').unwrap().1;
     let next = s.refreshed("ann", json!({}));
@@ -358,12 +358,12 @@ async fn a_renewal_is_of_one_person_s_own_session() {
         s.e.store.read_prefixes(&[all]).await.unwrap().0
     };
     let was = all().await;
-    for session in [&*bob, &gone, &guess, &visit, of_browser, "", "x", &next] {
+    for session in [&*bob, &gone, &guess, &switch, of_browser, "", "x", &next] {
         let (status, _, v) = s.renews(&next, session).await;
         assert_eq!((status.as_u16(), &v), (401, &nothing), "{session}");
     }
     // A session renews none: only a provider's token does.
-    for bearer in [&ann, &visit] {
+    for bearer in [&ann, &switch] {
         assert_eq!(s.renews(bearer, &ann).await.0, 401);
     }
     // Nor does a page of a browser, or a token of a sign-in there.
@@ -565,11 +565,11 @@ async fn a_renewal_needs_no_count() {
     s.end().await;
 }
 
-/// A visit is not renewed, and has the end that it was made with: a renewal at home moves it neither way
-/// and ends none, and while the session at home lets nobody in, nor does the visit. A guest's write
+/// A switch is not renewed, and has the end that it was made with: a renewal at home moves it neither way
+/// and ends none, and while the session at home lets nobody in, nor does the switch. A guest's write
 /// during a renewal is decided again, and made.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_visit_keeps_its_end_when_the_session_at_home_is_renewed() {
+async fn a_switch_keeps_its_end_when_the_session_at_home_is_renewed() {
     const HERE: &str = "/v1/orgs/partner/sessions/current";
     const SITE_KEY: &str = "network/orgs/partner/projects/web/networks/n1";
     let s = SignedIn::agreed().await;
@@ -579,8 +579,8 @@ async fn a_visit_keeps_its_end_when_the_session_at_home_is_renewed() {
     };
     s.grant_guest(&site, "editor", "ann").await;
     let ann = s.signed("ann").await;
-    let visit = s.visits(&ann).await;
-    let (_, _, was) = s.get(HERE, &visit).await;
+    let switch = s.switches(&ann).await;
+    let (_, _, was) = s.get(HERE, &switch).await;
     assert!(was.get("renewable_until").is_none(), "{was}");
     let ends = now().unix_timestamp() + 3000;
     let next = s.refreshed("ann", json!({"exp": ends}));
@@ -590,15 +590,15 @@ async fn a_visit_keeps_its_end_when_the_session_at_home_is_renewed() {
     };
     let change = json!({"labels": {"at": "now"}});
     let uri = "/v1/orgs/partner/projects/web/networks/n1";
-    let change = request("PATCH", uri, &visit, change);
+    let change = request("PATCH", uri, &switch, change);
     let (status, v) = s.write(change, SITE_KEY, meanwhile).await;
     assert_eq!(status, 200, "{v}");
-    let (status, _, v) = s.get(HERE, &visit).await;
+    let (status, _, v) = s.get(HERE, &switch).await;
     assert_eq!(
         (status.as_u16(), &v["expire_time"]),
         (200, &was["expire_time"])
     );
-    let later = s.visits(&ann).await;
+    let later = s.switches(&ann).await;
     let (_, _, v) = s.get(HERE, &later).await;
     assert_eq!(v["expire_time"], time_of(ends), "the next has the new end");
 

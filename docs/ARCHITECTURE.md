@@ -951,7 +951,7 @@ Only the API writes a type's record; the controller's passes read it, whether it
      (`torngat_iam::belongs`: its own users through a provider that is not disabled, its
      service accounts, and in `system` the administrator's key; `GET /v1/orgs/{org}/whoami`, and its custom roles), or a person with a
      provider's token, for a session (`Exchange`: `POST /v1/orgs/{org}/sessions`), or whoever has a session
-     about that one, and a service account for a visit (`Session`: `GET` and `DELETE /v1/orgs/{org}/sessions/current`, `POST /v1/orgs/{org}/visits`). A
+     about that one, and a service account for a switch (`Session`: `GET` and `DELETE /v1/orgs/{org}/sessions/current`, `POST /v1/orgs/{org}/sessions:switch`). A
      person, or a service account, calls the routes of an organization and of what is in it, and no other, so not `GET /v1/roles`. The gate
      reads what the decision needs (`load.rs`, below) and the evaluator (`torngat_iam::Evaluator`) decides; only
      an allow goes on, a denial is `403`, a read or an evaluation that fails `503`. Where a role binding or a deny
@@ -991,29 +991,29 @@ Only the API writes a type's record; the controller's passes read it, whether it
   rule names people of another organization only while both agree. The API reads that, the other's state and its provider in one view
   (`agreed_with` in `crates/apiserver/src/outside.rs`), and writes on the condition that the other's state key is as it was.
 
-  They come by a **visit**, a session at the other organization made of the one that they have at their own
-  (`POST /v1/orgs/{org}/visits`, `crates/apiserver/src/auth/visit.rs`), without the provider's token. It is stored by the code
+  They come by a **switch**, a session at the other organization made of the one that they have at their own
+  (`POST /v1/orgs/{org}/sessions:switch`, `crates/apiserver/src/auth/switch.rs`), without the provider's token. It is stored by the code
   of the exchange, in places of its own, `iam/orgs/<at>/visits/<home>/sessions/<2>/<62>/<id>` with `.../visits/<home>/count`
   beside them, and names the session at home. Its token begins with `torngatv1.<home>.`, which tells the gate where to look.
-  A decision about a guest reads six keys more, in the same view (`load/visitor.rs`): their organization's state and suspension,
+  A decision about a guest reads six keys more, in the same view (`load/switched.rs`): their organization's state and suspension,
   the session at home, their provider, and what each organization says of the other. Any of them that is not as it was ends the
-  visit. The first two of a write's conditions for it are the state and the session at home, as whoever changes the others
+  switch. The first two of a write's conditions for it are the state and the session at home, as whoever changes the others
   puts the state again. With the tree of the folders it is 15 of the 16 keys that one read can have, and with two
-  left free the largest create has 16 of 16 conditions. When what one says of the other changes, the visits from before go (`visit::clear`, after the write).
+  left free the largest create has 16 of 16 conditions. When what one says of the other changes, the switches from before go (`switch::clear`, after the write).
 
   A **service** of another organization comes as a service account of this one: `Account::acting_for` says which service acts as
   it. Its roles are the account's; it is somebody only while the other organization is in `Facts::outside`, whose suspension holds
   it too, and `belongs` never takes it for the organization's own. It comes by the same route as a guest, with its key instead of
-  a session, and names the account there and the reference that its own organization has for that one. Its session is a visit
-  without a session at home (`StoredSession::make_service`, `ServiceVisit`), an hour long, bound to the key: every request there
+  a session, and names the account there and the reference that its own organization has for that one. Its session is a switch
+  without a session at home (`StoredSession::make_service`, `Impersonation`), an hour long, bound to the key: every request there
   is on a connection with that key and has the session as its bearer. `credential` in `auth.rs` takes the two together only for a
-  bearer with a visit's form; an administrator's key is still judged first and alone. A decision about it reads seven keys more:
+  bearer with a switch's form; an administrator's key is still judged first and alone. A decision about it reads seven keys more:
   its organization's state and suspension, what each organization says of the other, the record of its key, what its own organization
   says of it there (`outsideaccounts`), and the account there, whose `trusts` must have it (`says_so` in `trusts.rs`). With the tree of
   the folders that is all of the 16 keys that one read can have: one more needs a larger bound in the store, or a read of its
   own in one view with the first, as for the folders above. A write has one condition more than one of the organization's own,
   the state of the service's organization, which every change of the key, the account and what is allowed puts again. It has 32 sessions as one
-  account at most, in the places of its organization's visits, and one more ends none.
+  account at most, in the places of its organization's switches, and one more ends none.
 
   What each organization says of others (`crates/apiserver/src/outside.rs`, `/v1/orgs/{org}/externalOrganizations`) is one record
   a side, `iam/orgs/<org>/outside/<other>` (`crates/iam/src/agreement.rs`), written by that organization alone: whether it lets
@@ -1025,7 +1025,7 @@ Only the API writes a type's record; the controller's passes read it, whether it
   `/v1/orgs/{org}/serviceAccounts/{account}/externalOrganizations`) is one record for each,
   `iam/orgs/<org>/outsideaccounts/<account>/<other>` (`crates/iam/src/allowed.rs`), with the account's uid and a reference that the
   server makes: 16 random bytes, in the clear, as it is no secret. The other organization trusts the account with that reference (below),
-  and each decision about a visit of the account reads it. Every write puts the organization's state key again, as every
+  and each decision about a switch of the account reads it. Every write puts the organization's state key again, as every
   write of an account does, so there are 1,024 at most of all accounts together, and none for an account that is gone. An account's
   delete takes them with it: up to 8 in its own write, as a transaction has 16 operations; more are deleted before it, 15 in a write
   (`end_most`), and the account last.
@@ -1034,7 +1034,7 @@ Only the API writes a type's record; the controller's passes read it, whether it
   `/v1/orgs/{org}/serviceAccounts/{account}/trusts/{other}/{trusted}`): `trusts` of `AccountRecord` (`crates/iam/src/account.rs`), 4 at
   most and left out when there is none, each with both names, both uids and the reference. The server looks the uids up, and makes one
   only while both organizations agree and the other one allows its account here with that reference; the write is on the other's state
-  key too. Each decision about a visit reads it again.
+  key too. Each decision about a switch reads it again.
 
   A **deny rule** (`api/src/deny.rs`, `crates/iam/src/deny.rs`; #560) says what an organization's callers may not do in it, whatever their roles give. It is on the organization or
   on one of its projects and reaches all that is below; it names up to 4 principals (all, every user, every service
@@ -1246,7 +1246,7 @@ Only the API writes a type's record; the controller's passes read it, whether it
   Those addresses (`usable_from`, up to 16 ranges) are compared with the connection's own, which each listener puts on its
   requests (`auth::Peer`), when the key is checked: outside them it is a key that nobody has. No header is asked. A service of
   another organization that acts as the account is held by them too, beside those of its own account (`work_from` in
-  `load/visitor.rs`).
+  `load/switched.rs`).
   Every write is one transaction on the organization's state key, active, and puts it again; a key's record is
   written only with its account's. So the limits are exact: 256 accounts and 2,048 keys an organization, 2 keys an
   account, ended ones among them. An account whose record cannot be read is listed as `unreadable`, and takes no
@@ -1333,7 +1333,7 @@ Only the API writes a type's record; the controller's passes read it, whether it
   session's own text; it moves that second time and takes the new groups, writes over the one record on the condition that it is as
   read, and changes neither the session's end, id or secret nor the count. The clean-up and the counts go by the end. A
   sign-in is told from a renewal by a secret: the `nonce` that the client asked the provider with is made of its SHA-256
-  (`PROGRAM_NONCE_PREFIX`), and a token that a refresh gave has no such secret to go with it. A visit is made to end no later than the
+  (`PROGRAM_NONCE_PREFIX`), and a token that a refresh gave has no such secret to go with it. A switch is made to end no later than the
   session at home lets its person in at that moment, and is not renewed. The gate
   takes a provider's token at the exchange alone, and a session everywhere else
   (`crates/apiserver/src/auth/session.rs`): it reads the session's record with its organization's
@@ -1760,7 +1760,7 @@ instance's link cleared (one transaction).
   record, the account and the code as they were read. The session is one as anybody's (`exchange::Stored::add_one`). What names a user
   shows the name that their record has then (`local_users::named`), and keeps the uid alone. No identity
   provider can be named `local`, which stands for the provider in their names with the organization's own uid as its
-  uid (`crates/apiserver/src/local_users.rs`). A session of one, and a visit made of it, lets them in only while the
+  uid (`crates/apiserver/src/local_users.rs`). A session of one, and a switch made of it, lets them in only while the
   gate finds their record there, not disabled, with the generation that the session has: the record is one key more in
   the set of a decision, for a guest it is read in the place of the provider's. It is no condition of a write, as every
   act on a user puts the organization's state key again. A role binding, a deny rule and an eligibility name a user who is there,
@@ -1803,12 +1803,12 @@ instance's link cleared (one transaction).
   `torngat login` (`login.rs`) makes a session: discovery, the browser, a listener on loopback for its
   answer, the code exchanged, the ID token checked by `torngat_oidc` and its nonce, the exchange for a session with the secret that
   the nonce is made of, the file.
-  `torngat visit` makes one at another organization of a session kept beside it, whose name its file holds (`home`): it is
-  renewed by another visit, after that session is renewed if it must be, and holds nothing of the provider's.
-  With a service account's key (`--key-file`, `--from`, `--account`, `--reference`) it makes that account's visit. `whose` then
+  `torngat switch` makes one at another organization of a session kept beside it, whose name its file holds (`home`): it is
+  renewed by another switch, after that session is renewed if it must be, and holds nothing of the provider's.
+  With a service account's key (`--key-file`, `--from`, `--account`, `--reference`) it makes that account's switch. `whose` then
   says where the key's file is and the key's fingerprint, of which organization the account is, and whom it acts as with which
-  reference: every request has the key and the token, and the next visit is asked for with the key alone, also when the file has
-  another key than the visit was made with.
+  reference: every request has the key and the token, and the next switch is asked for with the key alone, also when the file has
+  another key than the switch was made with.
 - The platform's identity providers, those that operators will sign in through (`/v1/platform/identityProviders`,
   on the operators' side only; `crates/apiserver/src/platform/identity_providers.rs`): the same records, rules and code, for
   another `Owner`, at `iam/platform/providers/<name>`, `iam/gone/platform/providers/<name>` and
@@ -3104,7 +3104,7 @@ no socket to another program, no call outward, nothing of a person. A browser ta
 - *Application* (`src/application/`): `/orgs/<org>`, who is signed in and until when, by `whoami` and `sessions/current`. The end is
   counted from the seconds that were left, not from the computer's clock.
 - *A session tied to its browser* ("Device Bound Session Credentials", a W3C draft that Chrome has): the pages do nothing for
-  it. The answer that has a session's cookie has an offer (`Secure-Session-Registration`): of a person's sign-in, of a visit, and of
+  it. The answer that has a session's cookie has an offer (`Secure-Session-Registration`): of a person's sign-in, of a switch, and of
   the super admin's passkey (`browser::offered`, for each). A browser that
   knows it makes a key and asks `POST …/sessions/current:register` by itself, of the API's own origin; the answer
   (`BrowserSession` in `api/src/session.rs`) names the second cookie that it is to have, the *pass*, good for ten minutes, and which
@@ -3116,8 +3116,8 @@ no socket to another program, no call outward, nothing of a person. A browser ta
   - *Two steps to the bind*: the answer to a registration can be lost, so the cookie does alone until the first request that shows a pass,
     which writes the last step. The page's requests that were overtaken get `503` with `Retry-After` for a minute, and `request.ts`
     sends them again.
-  - *A visit's two writes* (`browser::replace`) read what the two organizations say of each other, and are on the condition of both
-    records: the revision of a visit's record says that it was made after they agreed, and a write gives it a newer one.
+  - *A switch's two writes* (`browser::replace`) read what the two organizations say of each other, and are on the condition of both
+    records: the revision of a switch's record says that it was made after they agreed, and a write gives it a newer one.
   - *Refusals*: a browser ends its session at a `4xx`, so those two routes answer `403` with a challenge, `503`, or `200` with
     `"continue": false` for a session that is over.
 - *Failures* (`src/shared/request.ts`, `problem.ts`, `src/strings.ts`): each by the answer's status and reason, with a sentence of the
@@ -3129,7 +3129,7 @@ no socket to another program, no call outward, nothing of a person. A browser ta
 - *Tests*: the built files as `torngatd web` serves them, an API that the test plays and holds to `api/openapi/customer.json`, and
   Chromium's made-up security key. `scripts/sign-in-check.sh` (workflow `sign-in`) does the whole way with the real programs: a code, two
   passkeys, in and out, with the sign-in and the last step sent twice, one after the other. And a service
-  account's visit to another organization, from the command line.
+  account's switch to another organization, from the command line.
 - *While controllers are updated one by one* a page of one can ask another for a file that only the first has. The page's own text
   then says to load it again. The files of the version before are not given too: that would help the other way round.
   Two cases do not show that text: where only the stylesheet changed, the page works without its looks; and a page of the new version works, but
