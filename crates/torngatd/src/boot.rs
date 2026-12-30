@@ -12,7 +12,7 @@ use torngat_pki::{BOOT_POLICY_VERSION, BootPolicy};
 
 use crate::Res;
 
-/// `torngatd init --boot-proof`.
+/// `torngatd init --boot-attestation`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum BootAttestation {
     /// Required when TPMs are and this machine's own boot shows the signers to accept; otherwise
@@ -60,7 +60,7 @@ pub fn for_init(mode: BootAttestation, tpm_required: bool, log: &Path) -> Res<(B
             Found::Missing(why) | Found::Unreadable(why) | Found::NoSigners(why),
         ) => {
             return Err(format!(
-                "--boot-proof required, but this machine's boot does not show which Secure Boot \
+                "--boot-attestation required, but this machine's boot does not show which Secure Boot \
                  certificates to accept ({why})"
             )
             .into());
@@ -68,7 +68,7 @@ pub fn for_init(mode: BootAttestation, tpm_required: bool, log: &Path) -> Res<(B
         (BootAttestation::Auto, Found::Unreadable(why)) if tpm_required => {
             return Err(format!(
                 "this machine's boot event log cannot be read ({why}): fix that, or choose with \
-                 --boot-proof optional"
+                 --boot-attestation optional"
             )
             .into());
         }
@@ -180,7 +180,7 @@ mod tests {
             assert!(line.contains("no boot event log"), "{line}");
         }
         let err = for_init(BootAttestation::Required, true, &none).unwrap_err();
-        assert!(err.to_string().contains("--boot-proof required"), "{err}");
+        assert!(err.to_string().contains("--boot-attestation required"), "{err}");
         // A log that is there but cannot be read: an error while TPMs are required, never a
         // silent "optional".
         std::fs::write(&log, b"junk").unwrap();
