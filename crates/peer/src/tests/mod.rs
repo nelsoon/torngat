@@ -316,9 +316,8 @@ impl Cluster {
 
     /// The loopback address of its member `k`, in a network of this cluster's own (never
     /// `127.0.0.k`): a test beside it may still dial a member it stopped, whose port the kernel can
-    /// have given to a listener of this cluster. From an address of no member here, such a call is
-    /// closed at once and takes no place; from the same `127.0.0.k` it was a member's here, and
-    /// took places or was shed (#139).
+    /// have given to a listener of this cluster. At one `127.0.0.k` for all, such a call came here,
+    /// from a member's address, and took places or was shed (#139).
     pub fn ip(&self, k: u8) -> IpAddr {
         let [a, b] = self.net;
         IpAddr::V4(Ipv4Addr::new(127, a.max(1), b, k))
@@ -345,6 +344,23 @@ impl Cluster {
         self.creds.insert(id, cred);
         self.listeners.insert(id, tcp);
         member
+    }
+
+    /// Its listeners also take calls from `127.0.0.1`, by one more record there: where a dial bound
+    /// to no address leaves from, as a removed member's is, or one of a member whose stored record
+    /// has that address.
+    pub fn take_localhost(&self) {
+        let there = Member {
+            id: 250,
+            node: name("localhost"),
+            address: SocketAddr::new(ip(1), 7445),
+            spki_sha256: "55".repeat(32),
+            kind: Kind::Standby,
+            removed: false,
+            learns: false,
+            removing: false,
+        };
+        self.roster.update(|m| m.push(there));
     }
 
     pub fn record(&self, id: NodeId) -> Member {

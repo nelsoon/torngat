@@ -125,6 +125,7 @@ async fn a_controller_member_takes_the_keys_on_its_peer_connection() {
         take(&c.dialer(4), c.store(other), WAIT).await,
         &Refusal::NotInMembership.status(),
     );
+    c.take_localhost();
     c.change(5, |m| m.removed = true);
     refused(
         take(&c.dialer(5), c.store(other), WAIT).await,
@@ -168,6 +169,7 @@ async fn an_old_membership_s_key_is_refused_as_removed_after_a_renewal() {
         spki_sha256: "22".repeat(32),
         ..c.record(other)
     };
+    c.take_localhost();
     c.change(other, |m| m.removed = true);
     c.roster.update(|ms| ms.push(renewed));
     refused(
@@ -193,6 +195,7 @@ async fn a_lagging_leader_refuses_a_key_of_no_removed_record_as_another_key() {
     let mut c = Cluster::new();
     let (giver, seen) = recording();
     let (_, other) = leader_and_controller_learner(&mut c, Some(giver)).await;
+    c.take_localhost();
     c.change(other, |m| {
         m.removed = true;
         m.spki_sha256 = "44".repeat(32);

@@ -105,6 +105,7 @@ async fn only_a_recorded_voter_may_say_it_was_recovered() {
         tell(&c.dialer(4), &to, 3, forced(4), age, WAIT).await,
         &Refusal::NotInMembership.status(),
     );
+    c.take_localhost();
     c.change(5, |m| m.removed = true);
     refused(
         tell(&c.dialer(5), &to, 3, forced(5), age, WAIT).await,

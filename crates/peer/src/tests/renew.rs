@@ -88,6 +88,7 @@ async fn a_member_renews_on_its_peer_connection() {
         renew(&c.dialer(3), c.store(other), b"csr".to_vec(), WAIT).await,
         &Refusal::NotInMembership.status(),
     );
+    c.take_localhost();
     c.change(4, |m| m.removed = true);
     refused(
         renew(&c.dialer(4), c.store(other), b"csr".to_vec(), WAIT).await,
