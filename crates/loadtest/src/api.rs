@@ -33,6 +33,7 @@ use serde::Deserialize;
 use torngat_agent::backoff::spread_seed;
 use torngat_api::tenancy::is_on_operators_side;
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 use crate::check::ApiView;
 use crate::stats::Stats;
@@ -78,6 +79,8 @@ pub struct Api {
     operators: Side,
     /// `Bearer` and the token sent with each call, for a person's session: marked as a secret.
     bearer: Option<HeaderValue>,
+    /// How often a call that is held back is sent to an address: [`HELD_BACK_TRIES`], or once.
+    tries: u64,
     stats: Arc<Stats>,
 }
 
@@ -135,9 +138,10 @@ enum Miss {
     Failed(ApiError),
 }
 
-/// An API answer that is not a success: its status (0 without one) and text.
+/// An API answer that is not a success: its status (0 without one), its text, and how long to wait before
+/// it is sent again, where `torngat login` would (`None`: it gives up).
 #[derive(Debug)]
-pub struct ApiError(pub u16, pub String);
+pub struct ApiError(pub u16, pub String, pub Option<Duration>);
 
 impl std::fmt::Display for ApiError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -148,7 +152,23 @@ impl std::fmt::Display for ApiError {
 impl std::error::Error for ApiError {}
 
 fn local(e: impl std::fmt::Display) -> ApiError {
-    ApiError(0, e.to_string())
+    ApiError(0, e.to_string(), None)
+}
+
+/// How long the client waits before it asks for a session again (`ask` and `may_pass` in `crates/cli`): not for
+/// a bound that is full, a `429` with a reason and no time to come back.
+fn again(status: u16, after: Option<u64>, body: &[u8]) -> Option<Duration> {
+    let is_full = || {
+        let v: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
+        let details = v["error"]["details"].as_array();
+        details.is_some_and(|d| d.iter().any(|d| d["reason"].is_string()))
+    };
+    match (status, after) {
+        (429 | 503, Some(s)) => Some(Duration::from_secs(s)),
+        (429, None) if is_full() => None,
+        (429 | 500.., _) => Some(Duration::ZERO),
+        _ => None,
+    }
 }
 
 fn read(file: &Path) -> Result<Vec<u8>, String> {
@@ -180,7 +200,7 @@ fn connector(
     let mut config = match key_file {
         None => config.with_no_client_auth(),
         Some(path) => {
-            let file = zeroize::Zeroizing::new(read(path)?);
+            let file = Zeroizing::new(read(path)?);
             let bad = || format!("{}: expected a certificate and a key (PEM)", path.display());
             let cert = CertificateDer::from_pem_slice(&file).map_err(|_| bad())?;
             let key = PrivateKeyDer::from_pem_slice(&file).map_err(|_| bad())?;
@@ -204,13 +224,25 @@ impl Api {
         project_key: Option<&Path>,
         stats: Arc<Stats>,
     ) -> Result<Self, String> {
+        let keys = (project_key, Some(key_file));
+        Self::with_keys((customers, operators), ca_file, keys, stats)
+    }
+
+    /// The same with the key file for each side, if any.
+    pub fn with_keys(
+        (customers, operators): (&[String], &[String]),
+        ca_file: &Path,
+        (of_customers, of_operators): (Option<&Path>, Option<&Path>),
+        stats: Arc<Stats>,
+    ) -> Result<Self, String> {
         let roots = roots_of(ca_file)?;
-        let of_customers = connector(&roots, project_key)?;
-        let of_operators = connector(&roots, Some(key_file))?;
+        let of_customers = connector(&roots, of_customers)?;
+        let of_operators = connector(&roots, of_operators)?;
         Ok(Self {
             customers: Side::new(torngat_pki::API_NAME, customers, of_customers)?,
             operators: Side::new(torngat_pki::PLATFORM_NAME, operators, of_operators)?,
             bearer: None,
+            tries: HELD_BACK_TRIES,
             stats,
         })
     }
@@ -229,20 +261,26 @@ impl Api {
             customers: side.clone(),
             operators: side,
             bearer: None,
+            tries: 1,
             stats,
         })
     }
 
     /// The same, its connections shared, with `token` sent as the bearer of each call.
     pub fn with_token(&self, token: &str) -> Result<Self, String> {
-        let bearer = zeroize::Zeroizing::new(format!("Bearer {token}"));
-        let bearer = HeaderValue::from_str(&bearer);
+        let bearer = Zeroizing::new(format!("Bearer {token}"));
+        let bearer = HeaderValue::from_maybe_shared(Bytes::from_owner(bearer));
         let mut bearer = bearer.map_err(|_| "a token that no header can hold")?;
         bearer.set_sensitive(true);
         Ok(Self {
             bearer: Some(bearer),
             ..self.clone()
         })
+    }
+
+    /// The same, each call of which is sent once to an address, held back or not.
+    pub fn once_each(self) -> Self {
+        Self { tries: 1, ..self }
     }
 
     /// A new connection to the current address of the side that has `path`, and the head of a request there
@@ -252,18 +290,27 @@ impl Api {
         method: &Method,
         path: &str,
         length: u64,
-    ) -> Result<(Connection, Vec<u8>), ApiError> {
+    ) -> Result<(Connection, Zeroizing<Vec<u8>>), ApiError> {
         let side = self.side(path);
         let tls = self.tls(side, side.current.load(Ordering::Relaxed));
         let tls = tokio::time::timeout(CONNECT_TIMEOUT, tls)
             .await
             .map_err(|_| local("connection timed out"))??;
-        let mut head = format!("{method} {path} HTTP/1.1\r\nhost: {}\r\n", side.name).into_bytes();
-        if let Some(bearer) = &self.bearer {
-            head.extend([b"authorization: ", bearer.as_bytes(), b"\r\n"].concat());
+        let plain = format!(
+            "{method} {path} HTTP/1.1\r\nhost: {}\r\ncontent-type: application/json\r\n\
+             content-length: {length}\r\n",
+            side.name
+        );
+        let bearer = self.bearer.as_ref().map_or(&b""[..], |b| b.as_bytes());
+        // With room for all of it: no part of the token is left behind.
+        let mut head = Zeroizing::new(Vec::with_capacity(plain.len() + bearer.len() + 32));
+        head.extend(plain.as_bytes());
+        if !bearer.is_empty() {
+            head.extend(b"authorization: ");
+            head.extend(bearer);
+            head.extend(b"\r\n");
         }
-        let of_body = format!("content-type: application/json\r\ncontent-length: {length}\r\n\r\n");
-        head.extend(of_body.as_bytes());
+        head.extend(b"\r\n");
         Ok((tls, head))
     }
 
@@ -332,6 +379,18 @@ impl Api {
         path: &str,
         body: Option<Vec<u8>>,
     ) -> Result<Vec<u8>, ApiError> {
+        let answer = self.call_with(what, method, path, body.map(Bytes::from));
+        answer.await.map(|body| body.to_vec())
+    }
+
+    /// The same, without a copy of the body or of the answer.
+    pub async fn call_with(
+        &self,
+        what: &str,
+        method: Method,
+        path: &str,
+        body: Option<Bytes>,
+    ) -> Result<Bytes, ApiError> {
         let started = Instant::now();
         let mut held_back = false;
         let sent = self.send_any(what, method, path, body, &mut held_back);
@@ -364,11 +423,11 @@ impl Api {
         what: &str,
         method: Method,
         path: &str,
-        body: Option<Vec<u8>>,
+        body: Option<Bytes>,
         held_back: &mut bool,
-    ) -> Result<(Vec<u8>, bool), ApiError> {
+    ) -> Result<(Bytes, bool), ApiError> {
         let json = body.is_some();
-        let body = Bytes::from(body.unwrap_or_default());
+        let body = body.unwrap_or_default();
         let side = self.side(path);
         let first = side.current.load(Ordering::Relaxed);
         let mut last = None;
@@ -378,7 +437,7 @@ impl Api {
             let sent = loop {
                 let sent = self.send((side, at), method.clone(), path, json, body.clone());
                 match sent.await {
-                    Err(Miss::HeldBack(_, after)) if tries < HELD_BACK_TRIES => {
+                    Err(Miss::HeldBack(_, after)) if tries < self.tries => {
                         self.stats.count(&format!("api.{what}.429"));
                         *held_back = true;
                         tokio::time::sleep(held_back_wait(after, spread_seed())).await;
@@ -422,7 +481,7 @@ impl Api {
         path: &str,
         json: bool,
         body: Bytes,
-    ) -> Result<Vec<u8>, Miss> {
+    ) -> Result<Bytes, Miss> {
         fn failed(e: impl std::fmt::Display) -> Miss {
             Miss::Failed(local(e))
         }
@@ -459,7 +518,7 @@ impl Api {
                 .push(sender);
         }
         if status.is_success() {
-            Ok(bytes.to_vec())
+            Ok(bytes)
         } else if status == http::StatusCode::TEMPORARY_REDIRECT {
             // Not followed: the next address given is tried.
             Err(Miss::Elsewhere(ApiError(
@@ -467,10 +526,11 @@ impl Api {
                 "no controller given leads: give every controller's API (`torngat member list` \
                  shows them)"
                     .into(),
+                None,
             )))
         } else {
             let text = String::from_utf8_lossy(&bytes).chars().take(300).collect();
-            let e = ApiError(status.as_u16(), text);
+            let e = ApiError(status.as_u16(), text, again(status.as_u16(), after, &bytes));
             Err(match after {
                 Some(s) if status == http::StatusCode::TOO_MANY_REQUESTS => {
                     Miss::HeldBack(e, Duration::from_secs(s))
@@ -811,7 +871,7 @@ mod tests {
         let (api, stats) = client(&pki, &[hung, leader]);
         let within = Duration::from_secs(5);
         let first = tokio::time::timeout(within, api.call("get", Method::GET, "/x", None)).await;
-        assert!(matches!(first, Ok(Err(ApiError(0, _)))), "{first:?}");
+        assert!(matches!(first, Ok(Err(ApiError(0, ..)))), "{first:?}");
         assert_eq!(taken.load(Ordering::SeqCst), 1);
         assert_eq!(served.load(Ordering::SeqCst), 0, "not sent again");
         let second = tokio::time::timeout(within, api.call("get", Method::GET, "/x", None)).await;

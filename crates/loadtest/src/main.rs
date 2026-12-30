@@ -77,6 +77,17 @@ impl ApiArgs {
         let given = (&self.api[..], &self.platform_api[..]);
         Api::new(given, &self.ca_file, &self.key_file, project_key, stats)
     }
+
+    /// A client that never has the administrator's key: with the one in `account` at the customers' API, or
+    /// with none.
+    fn client_without_admin(
+        &self,
+        account: Option<&Path>,
+        stats: Arc<Stats>,
+    ) -> Result<Api, String> {
+        let given = (&self.api[..], &self.platform_api[..]);
+        Api::with_keys(given, &self.ca_file, (account, None), stats)
+    }
 }
 
 /// Which nodes: `<prefix>-<n>` for n in `from..from+count`.

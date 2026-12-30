@@ -56,6 +56,19 @@ impl Pki {
         }
     }
 
+    /// Takes a client with a key that the CA vouches for, and one without.
+    fn asks_for_a_key(&self) -> Arc<dyn rustls::server::danger::ClientCertVerifier> {
+        let mut roots = rustls::RootCertStore::empty();
+        for c in CertificateDer::pem_slice_iter(self.ca.cert_pem().as_bytes()) {
+            roots.add(c.unwrap()).unwrap();
+        }
+        let provider = torngat_pki::tls::provider();
+        rustls::server::WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider)
+            .allow_unauthenticated()
+            .build()
+            .unwrap()
+    }
+
     pub fn server_config(&self, role: torngat_pki::ServerRole) -> rustls::ServerConfig {
         let issued = self.ca.issue_server(role).unwrap();
         let chain = CertificateDer::pem_slice_iter(issued.chain_pem.as_bytes())
@@ -65,7 +78,7 @@ impl Pki {
         let mut c = rustls::ServerConfig::builder_with_provider(torngat_pki::tls::provider())
             .with_safe_default_protocol_versions()
             .unwrap()
-            .with_no_client_auth()
+            .with_client_cert_verifier(self.asks_for_a_key())
             .with_single_cert(chain, key)
             .unwrap();
         c.alpn_protocols = vec![match role {

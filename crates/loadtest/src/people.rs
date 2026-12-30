@@ -12,7 +12,7 @@
 //! exit code is not 0 when a call that was to be served was not. No session and no token is printed: the
 //! file of the sessions alone has them, and its owner alone can read it.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::io::Write as _;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
@@ -24,29 +24,38 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use clap::{Args, Subcommand, value_parser};
 use http::Method;
-use serde::Deserialize;
+use hyper::body::Bytes;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::signal::unix::{SignalKind, signal};
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinSet;
-use tokio::time::{Instant, sleep, sleep_until, timeout};
+use tokio::time::{Instant, sleep, sleep_until, timeout, timeout_at};
 use torngat_agent::backoff::spread_seed;
 use torngat_api::Name;
-use torngat_api::session::{CreateSessionRequest, PROGRAM_NONCE_PREFIX};
+use torngat_api::session::PROGRAM_NONCE_PREFIX;
 use torngat_pki::{Holder, SessionToken};
 use zeroize::Zeroizing;
 
 use crate::api::{Api, ApiError};
-use crate::stats::Stats;
+use crate::stats::{Phase, Stats};
 use crate::{ApiArgs, Res};
 
 /// The host that the test provider proves to be.
 const PROVIDER: &str = "idp.test";
-/// How long one sign-in may take, all tries included: what the client gives it.
+/// How long one sign-in may take, all tries included, and the longest wait between two tries but for its
+/// random part: `LONG` and `MAX_BUSY_WAIT` of the client (`crates/cli/src/session.rs`).
 const SIGN_IN_WITHIN: Duration = Duration::from_secs(30);
-/// A call that begins later than this after its moment is counted (`late`): the rate was not held.
-const LATE: Duration = Duration::from_millis(50);
+const MAX_BUSY_WAIT: Duration = Duration::from_secs(8);
+/// A call that begins later than this after its moment is counted (`late`): less than half of the smallest
+/// difference that is looked for, 5 ms, and more than a timer is off.
+const LATE: Duration = Duration::from_millis(2);
+/// How long after the end of a step at a rate its last calls may still begin.
+const GRACE: Duration = Duration::from_millis(50);
+/// Counts that make a step fail, besides `failures`: answers other than the expected ones, and calls never made.
+const NOT_SERVED: &str = "not_served";
+const NOT_SENT: &str = "not_sent";
 /// Most sessions that one `sign-in` makes: more than an organization can have.
 const MOST_SESSIONS: u64 = 10_000;
 
@@ -68,7 +77,7 @@ pub struct PeopleArgs {
 enum Op {
     /// Sign in `p-<n>` for n in `from..from+people`, in each organization.
     SignIn(SignIn),
-    /// End the sessions of a file, and remove the file once all have ended.
+    /// End the sessions of a file: those that have not ended stay in it, and with the last one it goes.
     SignOut {
         #[arg(long)]
         sessions: PathBuf,
@@ -140,10 +149,11 @@ struct Requests {
     /// A path to read; repeated.
     #[arg(long, value_name = "PATH")]
     get: Vec<String>,
-    /// The path of an instance whose user data is changed; repeated.
-    #[arg(long, value_name = "PATH")]
+    /// Test instances only: the path of an instance whose user data is written over; repeated.
+    #[arg(long, value_name = "PATH", value_parser = instance)]
     touch: Vec<String>,
-    /// A path to delete, of something that is not there, so an error is no failure; repeated.
+    /// Test instances only: a path to delete, of something that is not there. Any answer but `404` and `409`
+    /// is a failure; repeated.
     #[arg(long, value_name = "PATH")]
     delete: Vec<String>,
 }
@@ -165,6 +175,9 @@ struct Work {
     rate: u32,
     #[arg(long, value_parser = value_parser!(u32).range(1..=3600))]
     secs: u32,
+    /// Seconds at that rate before those, when connections are made: their times are not in the report.
+    #[arg(long, default_value_t = 2, value_parser = value_parser!(u32).range(..=60))]
+    warm_up_secs: u32,
     /// Requests in flight at most; with all of them taken, the rate is not held.
     #[arg(long, default_value_t = 64, value_parser = value_parser!(u32).range(1..=1024))]
     in_flight: u32,
@@ -200,11 +213,36 @@ fn org_and_file(text: &str) -> Result<(Name, PathBuf), String> {
     Ok((name(org)?, file.into()))
 }
 
+/// The path of one instance: never of something else that has a `spec` to change.
+fn instance(path: &str) -> Result<String, String> {
+    let parts: Vec<_> = path.split('/').collect();
+    let is_name = |part: &&str| !part.is_empty() && !part.contains(['?', '#', '%', ':']);
+    match parts[..] {
+        [
+            "",
+            "v1",
+            "orgs",
+            org,
+            "projects",
+            project,
+            "instances",
+            name,
+        ] if [org, project, name].iter().all(is_name) => Ok(path.to_owned()),
+        _ => Err("expected /v1/orgs/ORG/projects/PROJECT/instances/INSTANCE".into()),
+    }
+}
+
 /// What a step reports to, and whether it is to end.
 #[derive(Clone)]
 struct On {
     stats: Arc<Stats>,
-    stop: Arc<AtomicBool>,
+    stop: Arc<watch::Sender<bool>>,
+}
+
+impl On {
+    async fn stopped(&self) {
+        let _ = self.stop.subscribe().wait_for(|stop| *stop).await;
+    }
 }
 
 pub async fn people(args: PeopleArgs) -> Res<()> {
@@ -227,31 +265,31 @@ pub async fn people(args: PeopleArgs) -> Res<()> {
         Some(out) => crate::report(&phase, out)?,
         None => println!("{}", phase.text()),
     }
-    match crate::failures(&phase) + not_served(&phase.counts) {
-        0 => Ok(()),
-        failed => Err(format!("{failed} failed").into()),
+    outcome(&phase)
+}
+
+/// The step's result: an error when something was not answered as expected, or was never sent.
+fn outcome(phase: &Phase) -> Res<()> {
+    let count = |what| phase.counts.get(what).copied().unwrap_or(0);
+    let failed = crate::failures(phase) + count(NOT_SERVED);
+    match (failed, count(NOT_SENT)) {
+        (0, 0) => Ok(()),
+        (_, 0) => Err(format!("{failed} failed").into()),
+        (_, not_sent) => Err(format!(
+            "{failed} failed, and {not_sent} were not sent: the rate was not reached, or the step was \
+             ended early"
+        )
+        .into()),
     }
 }
 
-/// The reads and changes that were not served. A change that another one came before (`409`) is none.
-fn not_served(counts: &BTreeMap<String, u64>) -> u64 {
-    let failed = |what: &str| {
-        let status = ["api.get.err.", "api.touch.err."]
-            .iter()
-            .find_map(|call| what.strip_prefix(call));
-        status.is_some_and(|status| status != "409")
-    };
-    let failed = counts.iter().filter(|(what, _)| failed(what));
-    failed.map(|(_, n)| n).sum()
-}
-
-fn stop_on_a_signal() -> Res<Arc<AtomicBool>> {
-    let stop = Arc::new(AtomicBool::new(false));
+fn stop_on_a_signal() -> Res<Arc<watch::Sender<bool>>> {
+    let stop = Arc::new(watch::Sender::new(false));
     for kind in [SignalKind::interrupt(), SignalKind::terminate()] {
         let (mut signal, stop) = (signal(kind)?, stop.clone());
         tokio::spawn(async move {
             signal.recv().await;
-            stop.store(true, Ordering::Relaxed);
+            stop.send_replace(true);
         });
     }
     Ok(stop)
@@ -268,10 +306,11 @@ struct Pace {
 }
 
 impl Pace {
-    /// Runs `f` for each number from 0 on, until a signal came, and waits for all that began.
+    /// Runs `f` for each number from 0 on and the moment it is due, until a signal comes, and waits for all
+    /// that began.
     async fn run<F, Fut>(self, on: &On, f: F)
     where
-        F: Fn(u64) -> Fut,
+        F: Fn(u64, Instant) -> Fut,
         Fut: Future<Output = ()> + Send + 'static,
     {
         let places = Arc::new(Semaphore::new(self.in_flight as usize));
@@ -279,20 +318,25 @@ impl Pace {
         let start = Instant::now();
         for n in 0..self.total {
             let due = start + self.over.mul_f64(n as f64 / self.total as f64);
-            sleep_until(due).await;
-            let Ok(place) = places.clone().acquire_owned().await else {
+            let turn = async {
+                sleep_until(due).await;
+                places.clone().acquire_owned().await.ok()
+            };
+            let place = tokio::select! {
+                biased;
+                () = on.stopped() => None,
+                place = turn => place,
+            };
+            let over = !self.all && start.elapsed() > self.over + GRACE;
+            let Some(place) = place.filter(|_| !over) else {
+                on.stats.add(NOT_SENT, self.total - n);
                 break;
             };
-            let over = !self.all && start.elapsed() > self.over;
-            if over || on.stop.load(Ordering::Relaxed) {
-                on.stats.add("not_sent", self.total - n);
-                break;
-            }
             if !self.over.is_zero() && due.elapsed() > LATE {
                 on.stats.count("late");
             }
             while begun.try_join_next().is_some() {}
-            let one = f(n);
+            let one = f(n, due);
             begun.spawn(async move {
                 one.await;
                 drop(place);
@@ -302,6 +346,13 @@ impl Pace {
     }
 }
 
+/// A new file that its owner alone can read.
+fn new_file(file: &Path) -> Result<std::fs::File, String> {
+    let mut new = std::fs::OpenOptions::new();
+    let new = new.write(true).create_new(true).mode(0o600).open(file);
+    new.map_err(|e| format!("{}: {e}", file.display()))
+}
+
 async fn sign_in(api: &ApiArgs, a: SignIn, on: &On) -> Res<()> {
     let orgs = a.orgs.len() as u64;
     let total = orgs * u64::from(a.people) * u64::from(a.each);
@@ -309,23 +360,18 @@ async fn sign_in(api: &ApiArgs, a: SignIn, on: &On) -> Res<()> {
         return Err(format!("{total} sign-ins: {MOST_SESSIONS} at most").into());
     }
     let provider = Api::of_other(PROVIDER, &a.provider, &a.provider_ca, on.stats.clone())?;
-    let api = api.client(None, on.stats.clone())?;
-    let kept = match &a.sessions {
-        None => None,
-        Some(file) => {
-            let mut new = std::fs::OpenOptions::new();
-            let new = new.write(true).create_new(true).mode(0o600).open(file);
-            let new = new.map_err(|e| format!("{}: {e}", file.display()))?;
-            Some(Arc::new(Mutex::new(new)))
-        }
-    };
+    let api = api
+        .client_without_admin(None, on.stats.clone())?
+        .once_each();
+    let kept = a.sessions.as_deref().map(new_file).transpose()?;
+    let kept = kept.map(|file| Arc::new(Mutex::new(file)));
     let pace = Pace {
         total,
         over: Duration::from_secs(a.within_secs.into()),
         all: true,
         in_flight: a.in_flight,
     };
-    pace.run(on, |n| {
+    pace.run(on, |n, due| {
         // One organization after the other, then the next person; all people before anybody's second time.
         let org = a.orgs[(n % orgs) as usize].clone();
         let person = u64::from(a.from) + n / orgs % u64::from(a.people);
@@ -334,6 +380,9 @@ async fn sign_in(api: &ApiArgs, a: SignIn, on: &On) -> Res<()> {
         let (kept, stats) = (kept.clone(), on.stats.clone());
         async move {
             let made = sign_in_one(&api, &provider, (&org, &client, &person), &stats).await;
+            if made.is_ok() {
+                stats.time("due.sign_in", due.elapsed());
+            }
             let done = match (made, kept) {
                 (Err(e), _) => Err(format!("sign-in: {e}")),
                 (Ok(token), None) => end(&api, org.as_str(), &token).await,
@@ -354,7 +403,8 @@ async fn sign_in(api: &ApiArgs, a: SignIn, on: &On) -> Res<()> {
 }
 
 /// A session for `person`: a token of the provider for a new secret, exchanged for the session as the client
-/// does it, again while the API is busy. Timed as `sign_in` from the token on, waits included.
+/// does it (`ask` in `crates/cli/src/session.rs`): again while the API is busy or fails, not after a lost
+/// connection. Timed as `sign_in` from the token on, waits included.
 async fn sign_in_one(
     api: &Api,
     provider: &Api,
@@ -369,37 +419,57 @@ async fn sign_in_one(
     struct Made {
         token: String,
     }
+    /// `CreateSessionRequest::ProviderToken`, without a copy of the secret.
+    #[derive(Serialize)]
+    struct Grant<'a> {
+        grant: &'a str,
+        client: &'a str,
+        secret: &'a str,
+    }
     // Never with what the parser says: it can quote an answer, which has a token.
-    let bad = |what: &str| ApiError(0, what.to_owned());
+    let bad = |what: &str| ApiError(0, what.to_owned(), None);
     let mut secret = Zeroizing::new([0; 32]);
     let random = torngat_pki::tls::provider().secure_random;
     let filled = random.fill(&mut *secret);
     filled.map_err(|_| bad("no random number"))?;
-    let secret = URL_SAFE_NO_PAD.encode(*secret);
-    let hash = URL_SAFE_NO_PAD.encode(Sha256::digest(&secret));
+    let secret = Zeroizing::new(URL_SAFE_NO_PAD.encode(*secret));
+    let hash = URL_SAFE_NO_PAD.encode(Sha256::digest(&*secret));
     let mint = format!("/mint?client={client}&sub={person}&nonce={PROGRAM_NONCE_PREFIX}{hash}");
-    let minted = provider.call("mint", Method::GET, &mint, None).await?;
+    let minted = provider.call_with("mint", Method::GET, &mint, None).await?;
     let minted: Minted =
         serde_json::from_slice(&minted).map_err(|_| bad("the provider gave no token"))?;
-    let api = api.with_token(&minted.id_token).map_err(|e| bad(&e))?;
-    let body = CreateSessionRequest::ProviderToken {
-        client: Name::new("loadtest").map_err(|_| bad("the client's name"))?,
-        secret: Some(secret),
+    let id_token = Zeroizing::new(minted.id_token);
+    let api = api.with_token(&id_token).map_err(|e| bad(&e))?;
+    let grant = Grant {
+        grant: "provider_token",
+        client: "loadtest",
+        secret: &secret,
     };
-    let body = serde_json::to_vec(&body).map_err(|_| bad("the request"))?;
+    // With room for all of it.
+    let mut body = Zeroizing::new(Vec::with_capacity(256));
+    serde_json::to_writer(&mut *body, &grant).map_err(|_| bad("the request"))?;
+    let body = Bytes::from_owner(body);
     let path = format!("/v1/orgs/{org}/sessions");
     let started = Instant::now();
-    let mut wait = Duration::from_secs(1);
+    let mut tries = 0;
     let made = loop {
-        let made = api.call("exchange", Method::POST, &path, Some(body.clone()));
-        match made.await {
-            Err(e) if e.0 == 503 && started.elapsed() + 2 * wait < SIGN_IN_WITHIN => {
-                stats.count("sign_in.sent_again");
-                sleep(wait + wait.mul_f64(spread_seed() as f64 / u64::MAX as f64)).await;
-                wait = (2 * wait).min(Duration::from_secs(8));
-            }
-            made => break made?,
-        }
+        let made = api.call_with("exchange", Method::POST, &path, Some(body.clone()));
+        let made = timeout_at(started + SIGN_IN_WITHIN, made).await;
+        let e = match made.unwrap_or_else(|_| Err(bad("no answer in time"))) {
+            Ok(made) => break made,
+            Err(e) => e,
+        };
+        let wait = e.2.map(|after| {
+            let after = after.max(Duration::from_secs(1));
+            let wait = after.saturating_mul(1 << tries).min(MAX_BUSY_WAIT);
+            wait + wait.mul_f64(spread_seed() as f64 / u64::MAX as f64)
+        });
+        let Some(wait) = wait.filter(|wait| started.elapsed() + *wait < SIGN_IN_WITHIN) else {
+            return Err(e);
+        };
+        stats.count("sign_in.sent_again");
+        sleep(wait).await;
+        tries += 1;
     };
     stats.time("sign_in", started.elapsed());
     let made: Made = serde_json::from_slice(&made).map_err(|_| bad("the answer is no session"))?;
@@ -431,32 +501,46 @@ fn sessions_of(file: &Path) -> Result<Vec<Session>, String> {
 }
 
 async fn sign_out(api: &ApiArgs, file: &Path, in_flight: u32, on: &On) -> Res<()> {
-    let sessions = Arc::new(sessions_of(file)?);
-    let api = api.client(None, on.stats.clone())?;
-    let ended = Arc::new(AtomicU64::new(0));
-    let total = sessions.len() as u64;
+    let sessions = sessions_of(file)?.into_iter();
+    let sessions: Arc<Vec<_>> = Arc::new(sessions.map(|s| (s, AtomicBool::new(false))).collect());
+    let api = api.client_without_admin(None, on.stats.clone())?;
     let pace = Pace {
-        total,
+        total: sessions.len() as u64,
         over: Duration::ZERO,
         all: true,
         in_flight,
     };
-    pace.run(on, |n| {
-        let (api, sessions, ended) = (api.clone(), sessions.clone(), ended.clone());
-        let stats = on.stats.clone();
+    pace.run(on, |n, _| {
+        let (api, sessions, stats) = (api.clone(), sessions.clone(), on.stats.clone());
         async move {
-            let (org, token) = &sessions[n as usize];
+            let ((org, token), ended) = &sessions[n as usize];
             match end(&api, org, token).await {
-                Ok(()) => _ = ended.fetch_add(1, Ordering::Relaxed),
+                Ok(()) => ended.store(true, Ordering::Relaxed),
                 Err(e) => stats.fail(format!("{org}: {e}")),
             }
         }
     })
     .await;
-    if ended.load(Ordering::Relaxed) == total {
-        std::fs::remove_file(file)?;
+    if sessions
+        .iter()
+        .all(|(_, ended)| ended.load(Ordering::Relaxed))
+    {
+        return Ok(std::fs::remove_file(file)?);
     }
-    Ok(())
+    // Without those that have ended: the next run would be refused for each, and after some of them the API
+    // refuses all that comes from this address.
+    let mut new = file.as_os_str().to_owned();
+    new.push(".left");
+    let new = PathBuf::from(new);
+    // What a run that was killed left there.
+    let _ = std::fs::remove_file(&new);
+    let mut to = new_file(&new)?;
+    for ((org, token), ended) in sessions.iter() {
+        if !ended.load(Ordering::Relaxed) {
+            to.write_all(Zeroizing::new(format!("{org} {}\n", **token)).as_bytes())?;
+        }
+    }
+    Ok(std::fs::rename(&new, file)?)
 }
 
 #[derive(Clone)]
@@ -468,8 +552,8 @@ struct Caller {
 
 impl Callers {
     fn all(&self, args: &ApiArgs, on: &On) -> Res<Vec<Caller>> {
-        // The administrator's key at the operators' side, none at the customers'.
-        let plain = args.client(None, on.stats.clone())?;
+        // Only `--as-admin` has the administrator's key: nobody else is ever taken for them.
+        let plain = args.client_without_admin(None, on.stats.clone())?;
         let mut all = Vec::new();
         let mut add = |org: &str, api: Api, guesses| {
             all.push(Caller {
@@ -486,15 +570,15 @@ impl Callers {
         for (org, key) in &self.account_key {
             add(
                 org.as_str(),
-                args.client(Some(key), on.stats.clone())?,
+                args.client_without_admin(Some(key), on.stats.clone())?,
                 false,
             );
         }
         if let Some(org) = &self.as_admin {
-            add(org.as_str(), plain.clone(), false);
+            add(org.as_str(), args.client(None, on.stats.clone())?, false);
         }
         if let Some(org) = &self.guess {
-            add(org.as_str(), plain, true);
+            add(org.as_str(), plain.once_each(), true);
         }
         if all.is_empty() {
             return Err("the files given have no session".into());
@@ -538,13 +622,7 @@ async fn work(api: &ApiArgs, a: Work, on: &On) -> Res<()> {
         .collect();
     let largest = Arc::new(AtomicU64::new(0));
     let pages: Pages = a.pages.then(Arc::default);
-    let pace = Pace {
-        total: u64::from(a.rate) * u64::from(a.secs),
-        over: Duration::from_secs(a.secs.into()),
-        all: false,
-        in_flight: a.in_flight,
-    };
-    pace.run(on, |n| {
+    let send = |n: u64, due: Instant| {
         let (caller, request, around) = turn(n, callers.len(), requests.len());
         let (caller, mut asks) = (callers[caller].clone(), requests[request].clone());
         let object = format!("{:06}", around % u64::from(a.objects));
@@ -554,19 +632,44 @@ async fn work(api: &ApiArgs, a: Work, on: &On) -> Res<()> {
         async move {
             if caller.guesses {
                 guess(&caller.api, asks, &stats).await;
-            } else if let Some(size) = ask(&caller.api, asks, n, pages).await {
+            } else {
+                let size = ask(&caller.api, asks, (n, due), pages, &stats).await;
                 largest.fetch_max(size, Ordering::Relaxed);
             }
         }
-    })
-    .await;
+    };
+    let warm_up = u64::from(a.rate) * u64::from(a.warm_up_secs);
+    for (secs, before) in [(a.warm_up_secs, 0), (a.secs, warm_up)] {
+        if before > 0 {
+            forget_the_times(&on.stats);
+        }
+        let pace = Pace {
+            total: u64::from(a.rate) * u64::from(secs),
+            over: Duration::from_secs(secs.into()),
+            all: false,
+            in_flight: a.in_flight,
+        };
+        pace.run(on, |n, due| send(before + n, due)).await;
+    }
     let largest = largest.load(Ordering::Relaxed);
     on.stats.add("largest_answer_bytes", largest);
     Ok(())
 }
 
-/// The bytes of the answer, if it was served.
-async fn ask(api: &Api, asks: Asks, n: u64, pages: Pages) -> Option<u64> {
+/// Begins the phase again after the warm-up, of which only what went wrong stays.
+fn forget_the_times(stats: &Stats) {
+    let warm_up = stats.rotate("");
+    stats.rotate(&warm_up.name);
+    for what in ["failures", NOT_SERVED, NOT_SENT] {
+        if let Some(n) = warm_up.counts.get(what) {
+            stats.add(what, *n);
+        }
+    }
+}
+
+/// The `n`th request of a run, timed as `due.<what>` from the moment it was due; the bytes of the answer, 0
+/// without one.
+async fn ask(api: &Api, asks: Asks, (n, due): (u64, Instant), pages: Pages, stats: &Stats) -> u64 {
     let Asks { what, method, path } = asks;
     // Of a running instance too, and never what it is already.
     let body = (method == Method::PATCH).then(|| {
@@ -584,14 +687,25 @@ async fn ask(api: &Api, asks: Asks, n: u64, pages: Pages) -> Option<u64> {
         format!("{path}{sign}page_token={token}")
     });
     let asked = asked.as_ref().unwrap_or(&path);
-    let answer = api.call(what, method, asked, body).await.ok()?;
+    let answer = api.call(what, method, asked, body).await;
+    let is_expected = match &answer {
+        Ok(_) => what != "delete",
+        // Another change came before it, or there is nothing.
+        Err(e) => matches!((what, e.0), ("touch" | "delete", 409) | ("delete", 404)),
+    };
+    if is_expected {
+        stats.time(&format!("due.{what}"), due.elapsed());
+    } else {
+        stats.count(NOT_SERVED);
+    }
+    let Ok(answer) = answer else { return 0 };
     if let Some(mut pages) = locked() {
         match next_page(&answer) {
             Some(token) => pages.insert(path, token),
             None => pages.remove(&path),
         };
     }
-    Some(answer.len() as u64)
+    answer.len() as u64
 }
 
 fn next_page(answer: &[u8]) -> Option<String> {
@@ -609,9 +723,11 @@ async fn guess(api: &Api, asks: Asks, stats: &Stats) {
         Ok(Ok(api)) => api,
         _ => return stats.fail("no made-up session".into()),
     };
-    let answer = api.call("guess", asks.method, &asks.path, None).await;
-    if answer.is_ok() {
-        stats.fail("a made-up session was let in".into());
+    match api.call("guess", asks.method, &asks.path, None).await {
+        Ok(_) => stats.fail("a made-up session was let in".into()),
+        Err(e) if matches!(e.0, 401 | 429) => {}
+        // Not known whether it would have been let in.
+        Err(_) => stats.count(NOT_SERVED),
     }
 }
 
@@ -628,12 +744,12 @@ async fn hold(api: &ApiArgs, a: Hold, on: &On) -> Res<()> {
         all: true,
         in_flight: a.count,
     };
-    pace.run(on, |n| {
+    pace.run(on, |n, _| {
         let caller = callers[n as usize % callers.len()].clone();
         let path = path.replace("{org}", &caller.org);
         let (method, on) = (method.clone(), on.clone());
         async move {
-            match hold_one(&caller.api, (&method, &path), a.bytes, until, &on.stop).await {
+            match hold_one(&caller.api, (&method, &path), a.bytes, until, &on).await {
                 Ok(None) => on.stats.count("hold.held"),
                 Ok(Some(status)) => on.stats.count(&format!("hold.answered.{status}")),
                 Err(e) => on.stats.fail(format!("a request was not held: {e}")),
@@ -651,7 +767,7 @@ async fn hold_one(
     (method, path): (&Method, &str),
     bytes: u32,
     until: Instant,
-    stop: &AtomicBool,
+    on: &On,
 ) -> Result<Option<String>, String> {
     let secs = until.saturating_duration_since(Instant::now()).as_secs();
     // More than is sent: a part at once, and one a second.
@@ -662,7 +778,7 @@ async fn hold_one(
     tls.write_all(&head).await.map_err(lost)?;
     let part = vec![b' '; bytes as usize];
     let mut answer = [0; 64];
-    while Instant::now() < until && !stop.load(Ordering::Relaxed) {
+    while Instant::now() < until && !*on.stop.borrow() {
         let write = async {
             tls.write_all(&part).await?;
             tls.flush().await
