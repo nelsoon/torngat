@@ -2,7 +2,7 @@
 # with `torngatd init`. Sourced, not run; needs img, SSH_KEY and NAME (for the work directory) set,
 # and `qemu_args` for more QEMU arguments.
 #
-# Secure Boot is on because `torngatd init` checks the boot event log (boot proof), which it cannot
+# Secure Boot is on because `torngatd init` checks the boot event log (boot attestation), which it cannot
 # do for a VM without it. The firmware trusts only CERT, the certificate the image is signed with
 # (dev-signing.crt for a --dev image; required, image/keys is readable by root only). A caller that
 # sets SECURE_BOOT_VARS to a variable store of its own does not need CERT.

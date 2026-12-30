@@ -1,5 +1,5 @@
 //! The seam's client, the two services the controller program asks of the serving program
-//! (protocol 6, #144 S2-6b): the boot proof's relay ([`Client::serve_relay`]) and the serving
+//! (protocol 6, #144 S2-6b): the boot attestation's relay ([`Client::serve_relay`]) and the serving
 //! program's state ([`Client::report_serving`]). The serving program opens each once and keeps it
 //! open; each returns when its call ends, and opening it again is the serving program's.
 
@@ -80,7 +80,7 @@ async fn answer(relay: &dyn BootRelay, asked: Asked) -> v1::relay_answer::Answer
 }
 
 impl Client {
-    /// Serves the controller program's boot proof requests (`Relay.ProveBoot`) with `relay`, the
+    /// Serves the controller program's boot attestation requests (`Relay.ProveBoot`) with `relay`, the
     /// serving program's own links, until the call ends: [`Ended`] when the controller program
     /// ended it (its server stopped, or a newer call replaced it), [`StoreError::Unavailable`]
     /// for any other status or a lost connection (a fault among them, [`Client::fault`]), or a

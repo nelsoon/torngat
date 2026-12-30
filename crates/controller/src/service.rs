@@ -2543,7 +2543,7 @@ mod tests {
     /// the serving value only. It is built from a handle of the second form alone (over a
     /// socket: no store in this process's value, no operation of its own) and serves: a call is
     /// refused for its missing certificate, as on any controller. The value's file names no
-    /// store, no key, no CA and no boot proof (a source check, on the code without its comments
+    /// store, no key, no CA and no boot attestation (a source check, on the code without its comments
     /// and tests). Not shown: in one process its handle is the first form, which holds the
     /// store, and its `Leader` may read the store's view (docs/SECURITY-NOTES.md).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

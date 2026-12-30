@@ -470,7 +470,7 @@ A `torngatd` command refused because another process holds the state directory i
 `torngatd member reset` while `torngatd` runs) exits with 75; most other failures exit with 1. An offline command refused
 in `/var/lib/torngat-controller` (its controller half) still exits with 1.
 
-## Boot proof
+## Boot attestation
 
 ```sh
 torngat boot show
@@ -480,13 +480,13 @@ torngat boot remove-signer <pk|kek|db|boot> --sha256 <hex>  # or the SHA-256 tha
 torngat boot set-required <true|false>
 ```
 
-`boot show` prints the boot proof setting: whether nodes must prove what they booted when they join, and the Secure
-Boot certificates accepted in each list (see [Boot proof](nodes.md#boot-proof)). `add-signer` takes the
+`boot show` prints the boot attestation setting: whether nodes must prove what they booted when they join, and the Secure
+Boot certificates accepted in each list (see [Boot attestation](nodes.md#boot-attestation)). `add-signer` takes the
 certificate file only: it computes the SHA-256 of the certificate's DER encoding itself, the value the setting lists.
 `add-signer` and `remove-signer` read the setting, change one list and write it back whole; the other lists and `required` are kept. `set-required`
 changes `required` only. Each writes only if the setting has not changed since it was read; otherwise it is refused and
 changes nothing: run it again. Adding a certificate already in the list, or removing one that is not, is refused and
-changes nothing. A file that is not one certificate is refused. While boot proof is required, a change that would refuse
+changes nothing. A file that is not one certificate is refused. While boot attestation is required, a change that would refuse
 every join is refused; `boot show` prints a note on standard error when the setting refuses every join. `node get`
 shows a node's last check in `status.boot`.
 

@@ -48,7 +48,7 @@
 //!   connection refused, once `Describe` had answered. **Another release** is [`Fault::Version`],
 //!   at [`Client::connect`] (Q288 a: matched exactly).
 //! - **The two services asked the other way** (protocol 6, the serving caller's): the boot
-//!   proof's relay, served with the serving program's own links ([`Client::serve_relay`]), and
+//!   attestation's relay, served with the serving program's own links ([`Client::serve_relay`]), and
 //!   the serving program's state ([`Client::report_serving`]). The scheduling caller's one of the
 //!   kind (protocol 16): the scheduler's state ([`Client::report_scheduler`]).
 //! - **The scheduling caller's calls** (S2-5d-3): its lead, a barrier and a write pinned to the

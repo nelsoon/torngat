@@ -6,7 +6,7 @@
 //!
 //! A controller member will hold the cluster CA's key and the platform key, so it is held to more:
 //! its node key is held in its TPM whatever the cluster's TPM setting, and the cluster's boot
-//! setting names certificates in its `boot` and `db` lists (without them no boot proof can pass, and
+//! setting names certificates in its `boot` and `db` lists (without them no boot attestation can pass, and
 //! the keys are only given after one). The cluster level is checked where every member is added to
 //! Raft (the reconciler's add step), for a controller as for a standby.
 
@@ -238,7 +238,7 @@ pub async fn admissible(
 
 /// The checks of a controller member beyond a standby's: its node key held in its TPM, whatever
 /// the cluster's TPM setting (`tpm`), and a boot setting whose `boot` and `db` lists name
-/// certificates (a missing setting accepts nothing, as the boot proof reads it).
+/// certificates (a missing setting accepts nothing, as the boot attestation reads it).
 async fn controller_checks(
     kv: &impl Kv,
     name: &torngat_api::Name,
@@ -261,7 +261,7 @@ async fn controller_checks(
     if boot.boot.is_empty() || boot.db.is_empty() {
         return Err(Refusal::Precondition(format!(
             "node {name} cannot become a controller: the cluster's boot setting accepts no \
-             certificate in its boot or db list, so no boot proof can pass, and a controller gets \
+             certificate in its boot or db list, so no boot attestation can pass, and a controller gets \
              its keys only after one (add the signers: `torngat boot add-signer`)"
         )));
     }

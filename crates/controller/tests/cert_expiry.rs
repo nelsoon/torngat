@@ -98,7 +98,7 @@ async fn a_stream_ends_once_its_certificate_expires() {
     e.store.shutdown().await.unwrap();
 }
 
-/// The controller's requests to a node (console output, console sessions, boot proofs) end with
+/// The controller's requests to a node (console output, console sessions, boot attestations) end with
 /// its enrollment: its open stream ends at the next re-check (every 5 seconds).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_requests_stream_ends_once_its_node_is_revoked() {

@@ -1,5 +1,5 @@
 //! TPM enrollment end to end, against a real (software) TPM: attested join, then mTLS with the
-//! TPM-held key; and boot proof, at join and on request. Needs `--features tpm-tests` and
+//! TPM-held key; and boot attestation, at join and on request. Needs `--features tpm-tests` and
 //! `TORNGAT_TEST_TCTI` / `TORNGAT_TEST_EK_CA` (`out=$(scripts/swtpm.sh start) && eval "$out"`); skipped
 //! without them, unless `TORNGAT_REQUIRE_TPM=1` or `CI` is set (then the test fails).
 
@@ -42,7 +42,7 @@ async fn set_boot_policy(store: &torngat_store::Store, policy: &torngat_pki::Boo
         .unwrap();
 }
 
-/// Boot proof not required (and nothing accepted).
+/// Boot attestation not required (and nothing accepted).
 fn not_required() -> torngat_pki::BootPolicy {
     torngat_pki::BootPolicy::missing(&torngat_pki::TpmPolicy { required: false })
 }
@@ -68,7 +68,7 @@ async fn tpm_join_and_mtls_with_the_tpm_key() {
     let key = NodeKey::Tpm(key);
 
     // Vendor anchors configured. This software TPM's boot is not what is tested here (see
-    // `boot_proof_at_join_and_on_request`): boot proof is not required.
+    // `boot_attestation_at_join_and_on_request`): boot attestation is not required.
     let e = env(anchors(), true).await;
     set_boot_policy(&e.store, &not_required()).await;
     // TPMs are required: a node that says its root file system is not sealed is refused before
@@ -152,13 +152,13 @@ async fn tpm_join_and_mtls_with_the_tpm_key() {
     e.store.shutdown().await.unwrap();
 }
 
-/// Boot proof with a real (software) TPM whose PCR 7 holds a real boot (`test_boot_log`): while
+/// Boot attestation with a real (software) TPM whose PCR 7 holds a real boot (`test_boot_log`): while
 /// required, a join without a proof is refused, and one whose boot is not accepted; one whose boot
 /// is accepted joins, with its attestation key recorded and the check shown. Not required, a join
 /// whose boot is not accepted goes through, its check recorded as failed. Then the controller asks
 /// the running node to prove its boot again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn boot_proof_at_join_and_on_request() {
+async fn boot_attestation_at_join_and_on_request() {
     use torngat_proto::v1::join_client::JoinClient;
     use torngat_proto::v1::{RootDisk, TpmJoinAnswer, TpmJoinRequest};
     let _one = TPM.lock().await;
@@ -227,7 +227,7 @@ async fn boot_proof_at_join_and_on_request() {
         .await
         .unwrap_err();
     assert_eq!(err.code(), tonic::Code::FailedPrecondition, "{err}");
-    assert!(err.message().contains("requires boot proof"), "{err}");
+    assert!(err.message().contains("requires boot attestation"), "{err}");
     assert!(e.token_exists(&text).await);
 
     // Its boot is not accepted (its boot loader's signer is not a boot signer): refused, the
@@ -239,7 +239,7 @@ async fn boot_proof_at_join_and_on_request() {
         .await
         .unwrap_err();
     assert!(
-        matches!(&err, JoinError::Refused(m) if m == "boot proof refused: a boot component was accepted by a signer this platform does not accept"),
+        matches!(&err, JoinError::Refused(m) if m == "boot attestation refused: a boot component was accepted by a signer this platform does not accept"),
         "{err}"
     );
     assert!(e.token_exists(&text).await);
@@ -263,7 +263,7 @@ async fn boot_proof_at_join_and_on_request() {
     assert!(e.identity("n1").await.ak_sha256.is_some());
 
     // Required and accepted, but on a leader just deposed (its store reads and writes, and refuses
-    // the confirmation): the boot proof passes, then the confirmation before the signature
+    // the confirmation): the boot attestation passes, then the confirmation before the signature
     // refuses the join (no controller leads: run again); the token is kept, and neither the
     // identity nor a boot check is recorded.
     set_boot_policy(&e.store, &accepted).await;
@@ -327,7 +327,7 @@ async fn boot_proof_at_join_and_on_request() {
     };
     assert_eq!((check.result, check.reason), (BootResult::Passed, None));
     assert_eq!(check.pcr7, Some(torngat_pki::hex(&log_pcr7)));
-    // A node joined before boot proof has no attestation key on record: it cannot prove.
+    // A node joined before boot attestation has no attestation key on record: it cannot prove.
     let mut old = e.identity("n1").await;
     old.ak_sha256 = None;
     e.store
@@ -349,7 +349,7 @@ async fn boot_proof_at_join_and_on_request() {
 }
 
 /// A controller member takes the keys end to end, with a real (software) TPM: a node joined with
-/// its TPM key and a boot proof, given the role `controller` (its record a controller's), is added
+/// its TPM key and a boot attestation, given the role `controller` (its record a controller's), is added
 /// to Raft as a learner by the reconciler and catches up; its member asks for the keys as the
 /// leader's peer listener hears it (`Desk::giver`, for member 2 presenting its pinned member key:
 /// the transport itself is `crates/controller/tests/membership.rs`'s); the leader proves its node's
@@ -400,7 +400,7 @@ async fn a_controller_member_proves_its_boot_and_takes_the_keys() {
     .await
     .unwrap();
 
-    // Joined with its TPM key and a passed boot proof; its agent runs (its `Requests` stream).
+    // Joined with its TPM key and a passed boot attestation; its agent runs (its `Requests` stream).
     let text = e.token(None, HOUR, None).await;
     let creds = join(&e.join, &text, &n("c2"), &key, false).await.unwrap();
     let cfg = AgentConfig {

@@ -2041,7 +2041,7 @@ pub enum BootResult {
     /// The node answered, and its answer does not prove such a boot.
     Failed,
     /// The node cannot answer: it holds its key in a file, it has no attestation key on record
-    /// (joined before boot proof), or it does not know the request (an older release).
+    /// (joined before boot attestation), or it does not know the request (an older release).
     CannotProve,
     /// The node did not answer in time, or is not connected.
     NoAnswer,
@@ -2086,7 +2086,7 @@ pub enum BootReason {
     ForeignSigner,
     /// The node holds its key in a file: it has no TPM to vouch for its boot.
     FileKey,
-    /// No attestation key is recorded for the node (it joined before boot proof).
+    /// No attestation key is recorded for the node (it joined before boot attestation).
     NoAttestationKey,
     /// The node could not answer, or does not know the request (an older release).
     NotAnswered,

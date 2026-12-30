@@ -1,6 +1,6 @@
 //! Protocol 6 over a real socket (#144 S2-6b, spec-144-s2-6 3.5 and section 7's S2-6b row): the
 //! run and the release `Describe` gives, the server that refuses a handle of the second form, the
-//! boot proof's relay and the serving program's state, both the serving socket's only. Since protocol
+//! boot attestation's relay and the serving program's state, both the serving socket's only. Since protocol
 //! 11 (#571 AS-3) the scheduler's state, the scheduling socket's only.
 
 use std::sync::Mutex;
@@ -743,7 +743,7 @@ async fn a_replaced_relay_call_gives_its_place_back() {
 }
 
 /// Review round 1, S4: a server given a relay attaches its calls to that relay, which the
-/// controller program's boot proof holds too.
+/// controller program's boot attestation holds too.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_server_given_a_relay_attaches_its_calls_to_it() {
     let given = crate::relay::RelayOverSeam::default();

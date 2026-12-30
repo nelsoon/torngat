@@ -1,4 +1,4 @@
-//! Boot proofs built here (a software AK signing `TPMS_ATTEST` structures marshalled as a TPM does)
+//! Boot attestations built here (a software AK signing `TPMS_ATTEST` structures marshalled as a TPM does)
 //! around the boot event logs of `torngat-boottrust`'s fixtures: each check of [`check`] and each
 //! reason, in order. A quote by a real (software) TPM: `crates/agent/tests/tpm.rs`.
 

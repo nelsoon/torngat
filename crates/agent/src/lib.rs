@@ -3106,7 +3106,7 @@ async fn answer_requests<R: Runtime>(
         return std::future::pending().await;
     };
     let (hubs, places) = (hub::Hubs::default(), hub::Places::default());
-    // Console sessions and a boot proof in progress end with the controller session.
+    // Console sessions and a boot attestation in progress end with the controller session.
     let mut sessions = tokio::task::JoinSet::new();
     while let Some(r) = requests.message().await? {
         while sessions.try_join_next().is_some() {}
@@ -3148,7 +3148,7 @@ async fn answer_requests<R: Runtime>(
                     });
                     continue;
                 }
-                tracing::warn!("a boot proof is already in progress: this one is refused");
+                tracing::warn!("a boot attestation is already in progress: this one is refused");
                 node_answer::Answer::Failed(Failed {})
             }
             // From a newer controller.
@@ -3271,22 +3271,22 @@ async fn console_session(
     }
 }
 
-/// Nonces taken for a boot proof: the controller sends 32 bytes; a TPM takes at most 64 as
+/// Nonces taken for a boot attestation: the controller sends 32 bytes; a TPM takes at most 64 as
 /// qualifying data.
 const BOOT_NONCE: std::ops::RangeInclusive<usize> = 16..=64;
 
-/// Set while this process's TPM quotes for a boot proof, until the TPM call returns (also past
+/// Set while this process's TPM quotes for a boot attestation, until the TPM call returns (also past
 /// the answer's timeout): one at a time in the process, whatever the controller connection that
 /// asks (a reconnect during a stuck quote does not start another).
 static BOOT_PROOF_IN_PROGRESS: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-/// A boot proof in progress ([`BOOT_PROOF_IN_PROGRESS`]); clears it when dropped, once the TPM
+/// A boot attestation in progress ([`BOOT_PROOF_IN_PROGRESS`]); clears it when dropped, once the TPM
 /// call is over.
 struct ProofDone(());
 
 impl ProofDone {
-    /// The right to quote now, unless a boot proof is in progress already.
+    /// The right to quote now, unless a boot attestation is in progress already.
     fn begin() -> Option<Self> {
         (!BOOT_PROOF_IN_PROGRESS.swap(true, std::sync::atomic::Ordering::SeqCst))
             .then_some(Self(()))
@@ -3321,7 +3321,7 @@ async fn prove_boot(key: NodeKey, nonce: Vec<u8>, done: ProofDone) -> node_answe
         _ => {
             tracing::warn!(
                 "cannot prove the boot: the TPM did not answer within 8 seconds (the quote goes \
-                 on; no other boot proof starts until it ends)"
+                 on; no other boot attestation starts until it ends)"
             );
             node_answer::Answer::Failed(Failed {})
         }
@@ -5082,7 +5082,7 @@ mod tests {
             "FileDisk",      // tests only: unlocks its lock file
             "FormatRunning", // ends a volume format's count in `storage::Formats`; runs no tool
             "Hub",           // aborts its console tasks
-            "ProofDone",     // clears the "boot proof in progress" flag; runs no tool
+            "ProofDone",     // clears the "boot attestation in progress" flag; runs no tool
             "SystemDisk",    // unlocks its lock file; runs no tool
         ];
         const TOOLS: [&str; 9] = [

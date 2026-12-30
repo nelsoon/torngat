@@ -606,7 +606,7 @@ pub(crate) struct InitArgs {
     pub name: String,
     pub admin_key: String,
     pub tpm: crate::TpmRequirement,
-    pub boot_proof: crate::boot::BootProof,
+    pub boot_attestation: crate::boot::BootAttestation,
     pub tpm_device: String,
     pub tpm_ca: Vec<PathBuf>,
     pub roles: Vec<crate::NodeRole>,
@@ -629,7 +629,7 @@ pub(crate) fn init(data: &Path, a: &InitArgs, launch: &Launch) -> Res<()> {
     crate::fresh_node_or_busy(data)?;
     let required = a.tpm == crate::TpmRequirement::Required;
     let key_cfg = node_key::for_controller(required, &a.tpm_device)?;
-    let (boot_policy, boot_line) = crate::boot::for_init(a.boot_proof, required, &a.boot_log)?;
+    let (boot_policy, boot_line) = crate::boot::for_init(a.boot_attestation, required, &a.boot_log)?;
     let mut tpm_ca = String::new();
     let mut roots = 0;
     for f in &a.tpm_ca {
@@ -709,7 +709,7 @@ pub(crate) fn init(data: &Path, a: &InitArgs, launch: &Launch) -> Res<()> {
             "optional (file keys allowed)"
         }
     );
-    println!("  Boot proof:  {boot_line}");
+    println!("  Boot attestation:  {boot_line}");
     if required && roots == 0 {
         println!(
             "  No TPM vendor roots (--tpm-ca): joins need a token pinned to the TPM (ek_sha256, see `torngatd tpm-pin`)."

@@ -3066,7 +3066,7 @@ const NAMED_AND_NOT_GIVEN: &[(&str, &str, &[&str])] = &[
 const CALLERS: &[&str] = &["Platform", "Scheduling", "Serving"];
 
 /// The words of `t` that name what the nodes' side of the serving program has: the links to nodes and
-/// when they were heard, their index, the control and the join endpoint, the boot proofs' relay, the
+/// when they were heard, their index, the control and the join endpoint, the boot attestations' relay, the
 /// liveness stream, what that program says of itself, and another caller than the customers'.
 fn names_a_link_or_an_endpoint(t: &[Tok]) -> BTreeSet<&str> {
     const WORDS: &[&str] = &[
@@ -3170,7 +3170,7 @@ fn the_customers_program_names_no_link_and_no_endpoint() {
 /// (`torngat_keys`, `torngat_pki`, `torngat_attest`, `torngat_boottrust`), the controller's key
 /// modules as paths (`volume_keys::`, `controller_keys::`), the controller itself, which holds
 /// them all (`Controller`, but a tuple variant of that name: `PlaceError::Controller(..)`), a
-/// field `links` or `ca` (`.links`, `.ca`), and the boot proofs' nonces (`boot_nonces`).
+/// field `links` or `ca` (`.links`, `.ca`), and the boot attestations' nonces (`boot_nonces`).
 fn names_a_key_a_ca_or_a_link(t: &[Tok]) -> BTreeSet<&'static str> {
     const WORDS: &[&str] = &[
         "platform_key",
@@ -3272,13 +3272,13 @@ fn the_scheduling_side_names_no_key_no_ca_and_no_link() {
 }
 
 /// #144 S2-4c (spec-144-s2-4 5.2; fails first: `boot.rs` asked `ctl.links.prove_boot` and
-/// `controller_keys.rs` compared `ctl.links.stream_of`): the boot proof's code, which makes the
+/// `controller_keys.rs` compared `ctl.links.stream_of`): the boot attestation's code, which makes the
 /// nonce and checks the quote, names no link (`.links`, [`names_a_key_a_ca_or_a_link`], without
 /// comments and tests). It reaches the node only through the relay the controller is given
 /// (`BootRelay`), which the serving code fills; a source check, so a link reached under another
 /// name would pass it.
 #[test]
-fn the_boot_proof_names_no_link() {
+fn the_boot_attestation_names_no_link() {
     let files = read_files(&root());
     for path in [
         "crates/controller/src/boot.rs",

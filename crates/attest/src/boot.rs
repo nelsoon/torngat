@@ -1,4 +1,4 @@
-//! Boot proof: with its TPM as witness, a node shows that it booted with Secure Boot on, through
+//! Boot attestation: with its TPM as witness, a node shows that it booted with Secure Boot on, through
 //! components accepted by this platform's signers only.
 //!
 //! The node's attestation key (AK, proven at join to live in the node's TPM, see the crate's
@@ -25,7 +25,7 @@
 //!    a certificate of db whose SHA-256 is in the policy's `boot` list.
 //!
 //! PCR 11 is recorded, not judged. What this proves and what it does not is in
-//! `docs/SECURITY-NOTES.md` (**boot proof**).
+//! `docs/SECURITY-NOTES.md` (**boot attestation**).
 
 use std::collections::BTreeSet;
 use std::sync::{Mutex, PoisonError};
@@ -327,11 +327,11 @@ pub fn signers_of(log: &[u8]) -> Result<Signers, BootReason> {
     })
 }
 
-/// How long a nonce sent for a boot proof stays good, and how many may be outstanding.
+/// How long a nonce sent for a boot attestation stays good, and how many may be outstanding.
 pub const NONCE_TTL: Duration = Duration::from_secs(120);
 pub const MAX_NONCES: usize = 256;
 
-/// Nonces sent for boot proofs whose requests have not ended. What ties an answer to its request
+/// Nonces sent for boot attestations whose requests have not ended. What ties an answer to its request
 /// is [`check`]'s comparison of the quote's qualifying data with the nonce sent for it; this store
 /// bounds how many requests are outstanding ([`MAX_NONCES`]) and how old a nonce may be
 /// ([`NONCE_TTL`]), and [`Nonces::redeem`] takes a nonce out, so that it is not good again.

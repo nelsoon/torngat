@@ -2,7 +2,7 @@
 //! and the clean-up of uploads are given. The serving handle and what the serving side keeps in
 //! memory (liveness, the links to nodes, uploads, the leader as named, `Current`), the store's
 //! cluster uid and the control protocol numbers. It names no store, no key, no CA and no boot
-//! proof (those are the controller program's, in [`crate::Controller`], which converts into this
+//! attestation (those are the controller program's, in [`crate::Controller`], which converts into this
 //! value in a process that has both, until S2-6e takes the serving code into a process of its
 //! own) and reaches the store only through its handle: the first form in one process (which
 //! holds the store), the second after S2-6e. Its `Leader` and `Current` read through
@@ -29,7 +29,7 @@ pub struct Serving {
     /// controller's process the scheduling code reads it too, through a clone in its
     /// [`crate::Sched`] (#144 S2-4c).
     pub live: Liveness,
-    /// Requests to the nodes connected to this controller (the consoles; the boot proof's relay
+    /// Requests to the nodes connected to this controller (the consoles; the boot attestation's relay
     /// in the controller's process).
     pub links: links::Links,
     /// Image uploads, if this controller keeps them.

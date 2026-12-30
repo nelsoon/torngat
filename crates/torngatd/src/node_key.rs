@@ -22,7 +22,7 @@ pub enum KeyConfig {
     #[default]
     File,
     /// `identity/node.tpmkey`: a blob only this TPM can load; beside it, once joined with boot
-    /// proof, `identity/ak.tpmkey`, the attestation key's (the same protections).
+    /// attestation, `identity/ak.tpmkey`, the attestation key's (the same protections).
     Tpm { tcti: String },
 }
 
@@ -182,7 +182,7 @@ pub fn load(ident: &Path, cfg: &KeyConfig) -> Res<NodeKey> {
                         path.display()
                     )
                 })?;
-            // The attestation key of the join, for boot proof: a node joined before it has none,
+            // The attestation key of the join, for boot attestation: a node joined before it has none,
             // and one that is refused still runs (it cannot prove its boot, and says so).
             match std::fs::read(ident.join(AK_FILE)) {
                 Ok(ak) => {

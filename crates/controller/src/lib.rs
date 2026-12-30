@@ -235,7 +235,7 @@ impl Heard for Liveness {
     }
 }
 
-/// The controller: the store, the keys it holds, the boot proof's nonces and relay, the
+/// The controller: the store, the keys it holds, the boot attestation's nonces and relay, the
 /// scheduling code's context ([`Sched`]), and the serving code's value ([`Serving`]), which it
 /// derefs to (read only) and converts into (`From`) while both run in one process (#144 S2-6a; S2-6e takes
 /// the serving code into a process of its own). The control service and the clean-up of uploads
@@ -245,14 +245,14 @@ pub struct Controller {
     pub store: Store,
     /// The serving code's value: its handle on [`Controller::store`] (`seam`), liveness, the
     /// links, uploads, the leader, `Current`, the cluster uid and the control protocol numbers.
-    /// The boot proof's relay is a clone of its links taken in [`Controller::new`]
+    /// The boot attestation's relay is a clone of its links taken in [`Controller::new`]
     /// (`boot_relay`): do not replace them afterwards.
     serving: Serving,
-    /// What carries a boot proof's nonce to its node and the quote back (#144 S2-4c,
-    /// [`boot::BootRelay`]): the serving value's links in this process. The boot proof's code
+    /// What carries a boot attestation's nonce to its node and the quote back (#144 S2-4c,
+    /// [`boot::BootRelay`]): the serving value's links in this process. The boot attestation's code
     /// names no link; it makes the nonce and checks the quote itself. A clone of `links` taken in
     /// [`Controller::new`], sharing its table: a `links` replaced later would leave the boot
-    /// proof on the old table.
+    /// attestation on the old table.
     boot_relay: Arc<dyn boot::BootRelay>,
     /// The platform key: for the keys it gives a controller member (`controller_keys`). The
     /// control service reaches volume keys only through the operation that uses it, on the
@@ -262,7 +262,7 @@ pub struct Controller {
     /// (`controller_keys`). The control service reaches it only through the operations that sign,
     /// on the serving handle ([`Controller::with_ca`]).
     ca: Option<Arc<torngat_pki::Ca>>,
-    /// Nonces sent for boot proofs ([`boot::prove_boot`]), each used once and briefly.
+    /// Nonces sent for boot attestations ([`boot::prove_boot`]), each used once and briefly.
     boot_nonces: Arc<torngat_attest::boot::Nonces>,
     /// The scheduling code's context (#144 S2-4b): the scheduling caller's handle on
     /// [`Controller::store`], and the scheduler's placements in flight, view and hold
@@ -362,7 +362,7 @@ impl Controller {
         self
     }
 
-    /// Carries its boot proofs on `relay` in place of its own links: the controller program's,
+    /// Carries its boot attestations on `relay` in place of its own links: the controller program's,
     /// whose nodes are connected to the serving program
     /// ([`torngat_seam::relay::RelayOverSeam`], #144 S2-6e).
     pub fn with_boot_relay(mut self, relay: Arc<dyn boot::BootRelay>) -> Self {

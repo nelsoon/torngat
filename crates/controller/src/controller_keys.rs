@@ -94,7 +94,7 @@ pub enum Refusal {
     )]
     FileKey,
     #[error(
-        "the cluster's boot setting accepts no certificate in its boot or db list: no boot proof \
+        "the cluster's boot setting accepts no certificate in its boot or db list: no boot attestation \
          can pass"
     )]
     NoBootLists,
@@ -103,7 +103,7 @@ pub enum Refusal {
          the role controller away from the node and give it again, which makes a new record)"
     )]
     AlreadyGiven,
-    #[error("this node's boot proof did not pass: {0}")]
+    #[error("this node's boot attestation did not pass: {0}")]
     Proof(String),
     #[error("this node's identity changed while its boot was proved: ask again")]
     IdentityChanged,
@@ -261,7 +261,7 @@ pub struct Cleared {
 }
 
 /// Checks 3 to 9 of the module's documentation for `caller` (as the peer gate admitted it), the
-/// boot proof of its node included.
+/// boot attestation of its node included.
 pub async fn clear(ctl: &Controller, caller: &Caller) -> Result<Cleared, NotGiven> {
     let id = caller.id;
     // 3. The confirmed leader.
@@ -1422,7 +1422,7 @@ mod tests {
     /// #144 S2-6b, N4 (spec section 5; fails first: the relay's word on the stream did not
     /// depend on which relay call carried the proof, and, with a proof of the same node carried
     /// by the newer call before the check, review round 1 S1: it did not depend on which call
-    /// carried the node's last proof): the serving program started again between the boot proof
+    /// carried the node's last proof): the serving program started again between the boot attestation
     /// and check 9 gives no keys (`ConnectionChanged`), though the node's stream is the same in
     /// the links: a proof is bound to the relay call and the stream of the node's last proof it
     /// carried. The next attempt, whose proof the newer call carries, gives them.

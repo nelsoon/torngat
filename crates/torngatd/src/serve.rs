@@ -17,7 +17,7 @@
 //! - **In mode services** ([`services`]): its two server certificates, asked through
 //!   `Server.Certificate` for keys it makes and keeps ([`crate::certs`]); the clean-up of
 //!   uploads; the control and the join endpoint; the operators' API's two listeners, kept up beside
-//!   them (#571, [`standby_api::serve`]); the boot proof's
+//!   them (#571, [`standby_api::serve`]); the boot attestation's
 //!   relay over its links; then it says that it serves (`Serving.State`), on which its controller
 //!   program opens the desk of the keys and reports that this node runs the controller's services
 //!   (Q521 a).
@@ -393,7 +393,7 @@ async fn services(a: &Args, client: Client) -> Res<Running> {
     });
     let (asked, links) = (client.clone(), Arc::new(serving.links));
     tasks.spawn(async move {
-        kept_open("the boot proof's relay", || {
+        kept_open("the boot attestation's relay", || {
             asked.serve_relay(links.clone())
         })
         .await

@@ -1,5 +1,5 @@
-//! The boot proof's relay (#144 S2-4c, S2-6b; spec-144-s2-6 3.5 point 2): what carries a boot
-//! proof's request from the controller program to a node's `Requests` stream and the node's quote
+//! The boot attestation's relay (#144 S2-4c, S2-6b; spec-144-s2-6 3.5 point 2): what carries a boot
+//! attestation's request from the controller program to a node's `Requests` stream and the node's quote
 //! back. It decides nothing: the controller program makes the nonce, takes it once and checks the
 //! quote (`torngat_controller::boot`); what a relay answers is the node's, untrusted, and the
 //! stream it names is the serving program's word.
@@ -22,7 +22,7 @@
 //! for it. A proof the relay answered with a failure marks nothing. So a serving program started
 //! again between a proof and the check of its connection gives another number, or none, and the
 //! keys a leader needs are refused (`ConnectionChanged`). It bounds its requests in flight
-//! ([`IN_FLIGHT`]); the bound of a proof's time is the boot proof's code's, which waits for
+//! ([`IN_FLIGHT`]); the bound of a proof's time is the boot attestation's code's, which waits for
 //! [`BootRelay::prove`] no longer than its own bound, so that a silent relay frees its nonce.
 
 use std::collections::HashMap;
@@ -37,7 +37,7 @@ use uuid::Uuid;
 
 use crate::wire::{Wire, WireError, refused};
 
-/// A node's quote as it answered a boot proof's request (the control protocol's message, with the
+/// A node's quote as it answered a boot attestation's request (the control protocol's message, with the
 /// attestation key it names), untrusted.
 pub type NodeQuote = torngat_proto::v1::BootQuote;
 
@@ -49,7 +49,7 @@ pub type RelayFuture<'a> =
 /// What [`BootRelay::stream_of`] answers, later.
 pub type StreamFuture<'a> = Pin<Box<dyn Future<Output = Option<u64>> + Send + 'a>>;
 
-/// What carries a boot proof's request to a node and its answer back (#144 S2-4c, spec-144-s2-4
+/// What carries a boot attestation's request to a node and its answer back (#144 S2-4c, spec-144-s2-4
 /// 5.2): the serving code's links in one process, [`RelayOverSeam`] across the seam (S2-6b).
 pub trait BootRelay: Send + Sync + std::fmt::Debug {
     /// Sends `nonce` to the node of id `node` on its `Requests` stream: its quote, and the stream
@@ -139,7 +139,7 @@ struct Shared {
 /// whose requests go to the serving program's relay call on the serving socket. Cheap to clone:
 /// clones share the call. The controller program makes one, gives it to the seam's server
 /// ([`crate::server::Server::with_relay`]), which attaches each call it is asked, and to its boot
-/// proof.
+/// attestation.
 #[derive(Debug, Clone)]
 pub struct RelayOverSeam(Arc<Shared>);
 

@@ -8,7 +8,7 @@
 //! They talk over the child's standard input and output, in frames: one byte of kind, four of
 //! length (big endian), then the bytes. The first request loads the key blob; each next one signs
 //! a message, loads the attestation key's blob, or quotes PCR 7 and PCR 11 with that key over a
-//! nonce (boot proof; the parent reads the boot event log itself). The child ends when its input
+//! nonce (boot attestation; the parent reads the boot event log itself). The child ends when its input
 //! closes (the parent is gone).
 
 use std::io::{Read, Write};

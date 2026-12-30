@@ -117,9 +117,9 @@ impl Links {
     }
 
     /// For tests, here and in other crates (feature `test-util`): plays `node` on a `Requests`
-    /// stream opened as its agent's would be. At each boot proof request, `before` runs first (what
+    /// stream opened as its agent's would be. At each boot attestation request, `before` runs first (what
     /// changes while the proof is in flight), then `answer` answers it (nothing for `None`). The
-    /// number of boot proof requests it got.
+    /// number of boot attestation requests it got.
     #[cfg(any(test, feature = "test-util"))]
     pub fn answer_proofs<F, Fut>(
         &self,
@@ -308,7 +308,7 @@ impl crate::boot::BootRelay for Links {
     }
 }
 
-/// A link's failure as the relay says it: the console's own refusals, which a boot proof's
+/// A link's failure as the relay says it: the console's own refusals, which a boot attestation's
 /// request never meets, as `Failed`.
 fn relay_failure(e: LinkError) -> crate::boot::RelayFailure {
     use crate::boot::RelayFailure;

@@ -369,7 +369,7 @@ mod tests {
         }
     }
 
-    /// `TpmJoinAnswer` as the release before boot proof defined it.
+    /// `TpmJoinAnswer` as the release before boot attestation defined it.
     #[derive(Clone, PartialEq, prost::Message)]
     struct PreviousTpmJoinAnswer {
         #[prost(string, tag = "1")]
@@ -382,11 +382,11 @@ mod tests {
         certify_signature: Vec<u8>,
     }
 
-    /// A node of the previous release sends no boot proof (read as absent); a controller of that
+    /// A node of the previous release sends no boot attestation (read as absent); a controller of that
     /// release reads this release's answer as before. A request of a kind it does not know reaches
     /// a node of that release as no request, which it answers `Failed`.
     #[test]
-    fn boot_proof_is_read_by_the_previous_release_and_from_it() {
+    fn boot_attestation_is_read_by_the_previous_release_and_from_it() {
         use super::v1::{BootQuote, NodeRequest, ProveBootRequest, node_request};
         use prost::Message;
         let previous = PreviousTpmJoinAnswer {
@@ -412,7 +412,7 @@ mod tests {
         let read = PreviousTpmJoinAnswer::decode(current.encode_to_vec().as_slice()).unwrap();
         assert_eq!(read, previous);
 
-        /// `NodeRequest` as the release before boot proof defined it (its other kinds left out).
+        /// `NodeRequest` as the release before boot attestation defined it (its other kinds left out).
         #[derive(Clone, PartialEq, prost::Message)]
         struct PreviousNodeRequest {
             #[prost(uint64, tag = "1")]

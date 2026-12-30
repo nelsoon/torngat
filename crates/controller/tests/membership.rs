@@ -2243,7 +2243,7 @@ async fn a_controller_member_asks_for_the_keys_on_its_peer_connection() {
     let (code, message) = status(take(&member.wired.dialer, member.store(), wait).await);
     assert_eq!(code, tonic::Code::PermissionDenied);
     assert!(
-        message.starts_with("this node's boot proof did not pass"),
+        message.starts_with("this node's boot attestation did not pass"),
         "{message}"
     );
     let m = torngat_members::read(&s).await.unwrap();

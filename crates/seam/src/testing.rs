@@ -260,7 +260,7 @@ impl OverSocket {
         self.serves.dir.join(crate::server::SOCKET_NAME)
     }
 
-    /// The boot proof's relay of the server running (the controller program's side); a relay
+    /// The boot attestation's relay of the server running (the controller program's side); a relay
     /// with no call (every proof `NotConnected`) while none runs.
     pub fn relay(&self) -> RelayOverSeam {
         self.server

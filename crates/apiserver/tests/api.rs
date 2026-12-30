@@ -8505,7 +8505,7 @@ async fn role_removals_take_the_parameters_of_a_read() {
     e.store.shutdown().await.unwrap();
 }
 
-/// `/v1/platform/settings/boot` (`docs/SECURITY-NOTES.md`, **boot proof**): administrators only;
+/// `/v1/platform/settings/boot` (`docs/SECURITY-NOTES.md`, **boot attestation**): administrators only;
 /// without a record, as required as TPMs are and nothing accepted; lists of SHA-256 digests,
 /// bounded, checked, stored as a versioned record.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

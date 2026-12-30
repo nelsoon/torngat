@@ -1848,7 +1848,7 @@ instance's link cleared (one transaction).
   federated through token exchange (RFC 8693).
 - Secrets in OpenBao. Volumes encrypted by default with per-project keys.
 - Node identity backed by the TPM, mTLS between all components.
-- Boot proof (`crates/attest/src/boot.rs`, `crates/controller/src/boot.rs`): the attestation key a
+- Boot attestation (`crates/attest/src/boot.rs`, `crates/controller/src/boot.rs`): the attestation key a
   node's join proves to live in its TPM is kept by the node (beside its node key) and recorded in
   its identity; the first node's is made and recorded by `init` (or a restore onto a new machine),
   proven by the join's code where its TPM has an endorsement certificate (one it cannot read
@@ -1859,7 +1859,7 @@ instance's link cleared (one transaction).
   certificate accepted for boot) against the cluster's setting (`platform/settings/boot`). It is
   done at join (a cluster that requires it refuses a node that cannot prove its boot) and when the
   controller asks (`boot::prove_boot`, over the node's `Requests` stream, carried by a
-  `boot::BootRelay` that decides nothing: the boot proof's code makes the nonce and checks the quote,
+  `boot::BootRelay` that decides nothing: the boot attestation's code makes the nonce and checks the quote,
   #144 S2-4c). The last check of each
   node is recorded and shown in its status (`status.boot`). A proof asked for the call, never the
   record of an earlier one, is what lets a controller member take the keys (below).
@@ -2017,7 +2017,7 @@ instance's link cleared (one transaction).
   connection are not on their path. Once per member record, given by the confirmed leader to a caller the peer gate
   admitted with its pinned key, whose record is its node's current one, a controller's, a `learner` and caught up
   (the leader's own Raft metrics), whose node key is in its TPM, while the boot setting's `boot` and `db` lists are
-  set, after a boot proof asked of its node (over the node's `Requests` stream) for that call that passed, with the
+  set, after a boot attestation asked of its node (over the node's `Requests` stream) for that call that passed, with the
   node's identity, the record, the pin and the `Requests` stream unchanged after it and the leadership confirmed
   again; the record is marked (`keys_sent`, compare-and-swap) before they are sent. The member
   checks them against its CA certificate and the store's platform key id (read on its replica behind the leader's
@@ -2251,7 +2251,7 @@ services out of the controller program, and S2-8c the scheduling loops (below):
 - The cluster keys (CA key and platform key) reach a new controller over its own peer
   connection to the leader, with the conditions of today, two of them
   reworded: the caller is a current controller member presenting its pinned key, and its node's
-  key is in its TPM. The boot proof is still asked of the node through the agent during the
+  key is in its TPM. The boot attestation is still asked of the node through the agent during the
   call, but the agent never sees the keys. Done in S1-4 on the single process: the control call
   that carried them is removed, the call is `Cluster.TakeControllerKeys`, and the code that takes and
   writes them moved out of the agent crate (`crates/controller/src/key_files.rs`); until S1-6 it
@@ -2389,14 +2389,14 @@ link. Since S2-4c it reads liveness through an interface, `Heard` (when each nod
 and since when the source has listened without a break), which since S2-8c the client of the
 liveness stream fills (`Streamed`); the table it is sent is the serving program's, counted as open
 no earlier than that program's present connection to the controller program
-(`serve::HeardThrough`); the boot proof reaches a node through another, `BootRelay` (`torngat_seam::relay` since
-S2-6b), which the serving code's links fill, so that the boot proof's code names no link; across the
-seam it is `RelayOverSeam`, and the boot proof's code bounds the relay's answer itself
+(`serve::HeardThrough`); the boot attestation reaches a node through another, `BootRelay` (`torngat_seam::relay` since
+S2-6b), which the serving code's links fill, so that the boot attestation's code names no link; across the
+seam it is `RelayOverSeam`, and the boot attestation's code bounds the relay's answer itself
 (`PROVE_WITHIN`). Since S2-6a the serving code runs on a value of its own too
 (`torngat_controller::Serving`: the serving handle, the liveness table, the links, uploads, the
 leader, `Current`, the cluster uid and the control protocol numbers), not the controller: the
 control service and the clean-up of uploads are given it (the node index, the `Sync` streams and the
-join endpoint already took only a handle). It names no store, no key, no CA and no boot proof, and
+join endpoint already took only a handle). It names no store, no key, no CA and no boot attestation, and
 reaches the store only through its handle, as its `Leader` and `Current` do. The `Controller`
 converts into it for the controller crate's own tests, which run both in one process. The re-signing of the
 node's own certificate with the CA left the server certificates' renewer: it is a task of the
@@ -2540,13 +2540,13 @@ S2-3c's operations are: plain functions in `crates/seam`) and Q399 (what the rem
   store's check, so that a serving program never goes on against a controller program started
   again (`Fault::OtherRun`), while one that reconnects to the same run goes on. Two services are
   asked the other way, on the serving socket (the scheduling socket refuses both by name):
-  `Relay.ProveBoot`, the boot proof's relay, whose requests the controller program sends and the
+  `Relay.ProveBoot`, the boot attestation's relay, whose requests the controller program sends and the
   serving program answers with its links (`torngat_seam::relay`: `RelayOverSeam` on the
   controller program's side, `Client::serve_relay` on the other; one call at a time, a newer one
   replacing the older, which ends `ABORTED`, 64 requests in flight, a proof bound to the call
   and the stream of the node's last proof it carried, by a stream number of the controller
   program's own; the controller program makes the relay and gives it to its server,
-  `Server::with_relay`, and to its boot proof); and `Serving.State`, a stream on which the
+  `Server::with_relay`, and to its boot attestation); and `Serving.State`, a stream on which the
   serving program says whether it serves, `false` once it ends in any way (`Server::serving`). Since protocol 17
   (#571) the customers' program says the same on its own socket, once its listeners are open
   (`Client::report_customers`).
@@ -2783,7 +2783,7 @@ S2-3c's operations are: plain functions in `crates/seam`) and Q399 (what the rem
   answers its refusal with the code and the message of before. It names no CA, no store, no
   vendor root and no record. Each operation does everything else, in the order the endpoint did:
   the CSR, both policies, the join token against its record, the root disk's value (sent as the
-  node's number), the vendor roots and the TPM's proof, the boot proof, the token's expiry at the
+  node's number), the vendor roots and the TPM's proof, the boot attestation, the token's expiry at the
   finish, the leadership before the signature, the one write; a resume reads the identity
   itself; a renewal token is parsed and redeemed there. The table of open TPM challenges is the
   controller program's memory: one per controller, whatever endpoint began a challenge. The

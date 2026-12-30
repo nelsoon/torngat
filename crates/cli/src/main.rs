@@ -286,7 +286,7 @@ enum Command {
     /// The node write budget: how many writes to the cluster's store each node may cause
     #[command(subcommand)]
     NodeWrites(NodeWritesCmd),
-    /// Boot proof: whether nodes must prove what they booted, and the Secure Boot certificates
+    /// Boot attestation: whether nodes must prove what they booted, and the Secure Boot certificates
     /// accepted
     #[command(subcommand)]
     Boot(BootCmd),

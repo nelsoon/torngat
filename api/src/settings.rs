@@ -77,13 +77,13 @@ impl BootSettings {
         }
         if self.pk.is_empty() || self.kek.is_empty() || self.db.is_empty() {
             return Some(
-                "boot proof is required and pk, kek or db accepts no certificate: every join \
+                "boot attestation is required and pk, kek or db accepts no certificate: every join \
                  would be refused",
             );
         }
         if self.boot.is_empty() {
             return Some(
-                "boot proof is required and no certificate is accepted for boot: every join \
+                "boot attestation is required and no certificate is accepted for boot: every join \
                  would be refused",
             );
         }

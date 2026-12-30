@@ -443,7 +443,7 @@ async fn tpm_join(
         crate::replace_private(path, blob)
             .map_err(|e| JoinError::Key(format!("{}: {e}", path.display())))?;
     }
-    // The boot proof, by the attestation key over the challenge's nonce: the controller records
+    // The boot attestation, by the attestation key over the challenge's nonce: the controller records
     // that key, so it is saved first (a resumed join keeps it). Without a quote, nothing is sent
     // and the key is not kept: the controller records none.
     let (boot, not_quoted) = match ans.boot {

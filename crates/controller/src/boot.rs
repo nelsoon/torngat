@@ -1,4 +1,4 @@
-//! Boot proof on the controller: the node's TPM vouches that it booted with Secure Boot on, through
+//! Boot attestation on the controller: the node's TPM vouches that it booted with Secure Boot on, through
 //! components accepted by this platform's signers only (`torngat_attest::boot` checks it, against
 //! the cluster's [`BootPolicy`]).
 //!
@@ -38,7 +38,7 @@ pub use torngat_seam::relay::{BootRelay, RelayFailure, RelayFuture, StreamFuture
 use crate::Controller;
 use crate::keys;
 
-/// How long a boot proof waits for its relay's answer (the node's quote): past it, no answer
+/// How long a boot attestation waits for its relay's answer (the node's quote): past it, no answer
 /// (`timed_out`), and its nonce is taken. The bound of the decision, whatever the relay does
 /// (#144 S2-6b; a node's link waits as long, `crate::links`).
 pub const PROVE_WITHIN: Duration = Duration::from_secs(10);
@@ -118,9 +118,9 @@ fn not_passed(result: BootResult, reason: BootReason, time: OffsetDateTime) -> B
     }
 }
 
-/// What a TPM join's boot proof gives: the attestation key to record (only when the node sent a
+/// What a TPM join's boot attestation gives: the attestation key to record (only when the node sent a
 /// proof, so kept the key) and the check to record; or the join's refusal while the cluster
-/// requires boot proof. `attest` has passed (`Pending::finish`): its AK lives in the node's TPM.
+/// requires boot attestation. `attest` has passed (`Pending::finish`): its AK lives in the node's TPM.
 pub(crate) fn at_join(
     policy: &BootPolicy,
     attest: &torngat_attest::Pending,
@@ -129,9 +129,9 @@ pub(crate) fn at_join(
     let Some(q) = boot else {
         if policy.required {
             return Err(Status::failed_precondition(
-                "this cluster requires boot proof, and the node sent none: its TPM could not \
+                "this cluster requires boot attestation, and the node sent none: its TPM could not \
                  quote its boot (the node's join error says why), or it runs a torngatd release \
-                 without boot proof",
+                 without boot attestation",
             ));
         }
         return Ok(None);
@@ -139,7 +139,7 @@ pub(crate) fn at_join(
     let checked = torngat_attest::boot::check(attest.ak(), attest.nonce(), &evidence(q), policy);
     if let (true, Err(r)) = (policy.required, &checked) {
         return Err(Status::permission_denied(format!(
-            "boot proof refused: {}",
+            "boot attestation refused: {}",
             r.reason.describe()
         )));
     }
@@ -362,7 +362,7 @@ mod tests {
             .unwrap();
     }
 
-    /// Plays `node` on its `Requests` link: each boot proof request is answered with
+    /// Plays `node` on its `Requests` link: each boot attestation request is answered with
     /// `answer(nonce)`, if it gives one.
     fn serve(
         ctl: &Controller,
@@ -463,7 +463,7 @@ mod tests {
 
     /// #144 S2-4c (spec-144-s2-4 5.2): the relay decides nothing. One that answers a request with
     /// the quote of an earlier one, by the node's own key on its own stream, gets the proof
-    /// refused for its nonce: the nonce is made and compared by the boot proof's code, here.
+    /// refused for its nonce: the nonce is made and compared by the boot attestation's code, here.
     #[tokio::test]
     async fn a_relay_that_answers_another_nonce_s_quote_is_refused() {
         let (_dir, mut ctl) = controller().await;
@@ -523,7 +523,7 @@ mod tests {
     #[tokio::test]
     async fn a_node_without_an_attestation_key_or_with_a_file_key_cannot_prove() {
         let (_dir, ctl) = controller().await;
-        // Joined before boot proof: no attestation key recorded. Not even asked.
+        // Joined before boot attestation: no attestation key recorded. Not even asked.
         enroll(&ctl, &n("old"), KeyStorage::Tpm, None).await;
         serve(&ctl, &n("old"), |_| unreachable!("not asked"));
         let check = prove_boot(&ctl, &n("old")).await.unwrap();
@@ -781,7 +781,7 @@ mod tests {
     }
 
     /// #144 S2-6b, N5 (fails first: the bound was the links' own, and a relay that never answered
-    /// held the proof and its nonce for ever): the boot proof's code bounds the relay's answer
+    /// held the proof and its nonce for ever): the boot attestation's code bounds the relay's answer
     /// ([`PROVE_WITHIN`]): a relay that never answers is no answer (`timed_out`) once the bound
     /// passed, and its nonce is taken, so every nonce can be issued again.
     #[tokio::test]
