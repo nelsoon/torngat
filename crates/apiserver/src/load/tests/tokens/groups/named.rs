@@ -247,9 +247,18 @@ async fn a_group_is_not_deleted_while_something_names_it() {
     }
     // The exception then lets nobody through.
     let caller = json!({"kind": "user", "provider": "idp", "id": "ada"});
-    let open = rule("acme", &[json!({"kind": "all"})], &[who, caller]);
+    let open = rule("acme", &[json!({"kind": "all"})], &[who.clone(), caller]);
     s.e.done("POST", NEW_RULE, open).await;
     s.does(&ada, "DELETE", OPS, json!({})).await;
+    // Nor whoever is in a new group of that name.
+    assert_ne!(group(None, s.ops().await), who);
+    let max = s.member("max").await;
+    s.gives(WEB, "editor", local(None, max)).await;
+    let as_max = s.session_at(max).await;
+    let (status, v) = s.by(&as_max, "POST", NEW_NETWORK, network()).await;
+    assert_eq!(status, 403, "{v}");
+    s.e.done("DELETE", RULE, json!({})).await;
+    s.does(&as_max, "POST", NEW_NETWORK, network()).await;
     s.end().await;
 }
 
@@ -310,6 +319,40 @@ async fn who_may_give_no_role_still_adds_members_unless_that_is_denied_too() {
     s.e.done("POST", NEW_RULE, both).await;
     let denied = (403, "iam.groups.addMember");
     s.is_refused(&ada, ("POST", ADD), user("ann"), denied).await;
+    s.end().await;
+}
+
+/// The guide's limit: an `admin` whom a deny rule names by their group takes themself out of the group, and is
+/// then not held by it. A rule that keeps them from that, and from the delete of the rule, holds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn who_is_denied_by_their_group_stays_so_when_they_cannot_leave_it() {
+    let s = SignedIn::new().await;
+    let who = group(None, s.ops().await);
+    let ann = s.member("ann").await;
+    s.gives(ACME, "admin", local(None, ann)).await;
+    let deletes_rules = "iam.denyRules.delete";
+    let denies = |permissions: &[&str]| {
+        json!({"node": all_of("acme"), "spec": {
+            "principals": [who], "permissions": permissions,
+        }})
+    };
+    let both = denies(&[deletes_rules, "iam.groups.removeMember"]);
+    s.e.done("POST", NEW_RULE, both).await;
+    let as_ann = s.session_at(ann).await;
+    for (method, uri, body, why) in [
+        ("DELETE", RULE, json!({}), deletes_rules),
+        ("POST", REMOVE, user("ann"), "iam.groups.removeMember"),
+    ] {
+        s.is_refused(&as_ann, (method, uri), body, (403, why)).await;
+    }
+    s.e.done("DELETE", RULE, json!({})).await;
+
+    s.e.done("POST", NEW_RULE, denies(&[deletes_rules])).await;
+    s.is_refused(&as_ann, ("DELETE", RULE), json!({}), (403, deletes_rules))
+        .await;
+    s.does(&as_ann, "POST", REMOVE, user("ann")).await;
+    let as_ann = s.session_at(ann).await;
+    s.does(&as_ann, "DELETE", RULE, json!({})).await;
     s.end().await;
 }
 
