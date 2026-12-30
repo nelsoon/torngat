@@ -340,8 +340,9 @@ answer to the last step of the code's use, they should try to sign in first: the
 ### After a break-in to a controller
 
 Whoever had the program of the customers' API could add passkeys, and those sign in after everybody was signed out too. Have
-each organization look through the passkeys of its emergency account and of all its [local users](../user/access.md#local-users). A user
-who has one that they do not know gets a reset, an emergency account a recovery.
+each organization look through the passkeys of its emergency account and of all its [local users](../user/access.md#local-users). Begin with
+the emergency account: only it can reset an administrator. If it has a passkey that nobody knows, it gets a recovery; a user who has one
+gets a reset.
 
 ## How long a session lasts
 
