@@ -266,7 +266,6 @@ async fn a_name_that_cannot_be_read_holds_up_no_answer() {
     assert_eq!(source.2.load(Ordering::SeqCst), 1);
     assert_eq!(given["state"], "active");
     assert!(given.get("local_users").is_none(), "{given}");
-    assert_eq!(s.approved_at(ON_WEB).await.len(), 2);
 
     let whoami = "/v1/orgs/acme/whoami";
     let who = s.looks(&as_ann, whoami, 200).await;
@@ -275,6 +274,8 @@ async fn a_name_that_cannot_be_read_holds_up_no_answer() {
     source.1.store(most, Ordering::SeqCst);
     let who = s.looks(&as_ann, whoami, 200).await;
     assert_eq!(who["user_name"], "ann");
+    // Both approvals gave their role. The role bindings are not listed while the users cannot be read.
+    assert_eq!(s.approved_at(ON_WEB).await.len(), 2);
     t.s.end().await;
 }
 
