@@ -1000,7 +1000,7 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
     };
     // The methods that share `POST {node}:<method>`: any other is `404`.
     let node_methods = platform(PlatformNodesCreateRenewalToken).with_methods(&[
-        (removals::WITHDRAW, PlatformNodesWithdrawForce),
+        (removals::WITHDRAW, PlatformNodesCancelForceRemoveRole),
         (removals::FORCE, PlatformNodesForceRemoveRole),
     ]);
     let member_methods =
@@ -1218,7 +1218,7 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
             renewal_tokens::create_renewal_token,
         ),
         vec![
-            custom(removals::WITHDRAW, removals::withdraw_force),
+            custom(removals::WITHDRAW, removals::cancel_force_remove),
             custom(removals::FORCE, removals::force_remove_role),
         ],
     )
@@ -4112,9 +4112,9 @@ mod tests {
                 "RenewalTokenInfo",
             ),
             (
-                ":withdrawForce",
-                "withdraw_force",
-                "WithdrawForce",
+                ":cancelForceRemoveRole",
+                "cancel_force_remove",
+                "CancelForceRemoveRole",
                 "RoleRemoval",
             ),
             (
@@ -4797,7 +4797,7 @@ GET /v1/platform/nodes/{node} platform.nodes.get
 PATCH /v1/platform/nodes/{node} platform.nodes.update
 DELETE /v1/platform/nodes/{node} platform.nodes.delete
 POST /v1/platform/nodes/{node} platform.nodes.createRenewalToken
-POST /v1/platform/nodes/{node}:withdrawForce platform.nodes.withdrawForce
+POST /v1/platform/nodes/{node}:cancelForceRemoveRole platform.nodes.cancelForceRemoveRole
 POST /v1/platform/nodes/{node}:forceRemoveRole platform.nodes.forceRemoveRole
 GET /v1/platform/members platform.members.list
 POST /v1/platform/members/{node} platform.members.renew
@@ -5232,7 +5232,7 @@ GET /v1/platform/nodes/{node}: platform.viewer, platform.admin
 PATCH /v1/platform/nodes/{node}: platform.admin
 DELETE /v1/platform/nodes/{node}: platform.admin
 POST /v1/platform/nodes/{node}: platform.admin
-POST /v1/platform/nodes/{node}:withdrawForce: platform.admin
+POST /v1/platform/nodes/{node}:cancelForceRemoveRole: platform.admin
 POST /v1/platform/nodes/{node}:forceRemoveRole: platform.admin
 GET /v1/platform/members: platform.viewer, platform.admin
 POST /v1/platform/members/{node}: platform.admin

@@ -1451,7 +1451,7 @@ wait up to about 950 ms before it is answered or refused with `409`.
   node; after 60 minutes with instances left it shows `failed` (a display only). See
   [Take compute away from a node](nodes.md#take-compute-away-from-a-node).
 - `torngat node force-remove <node> compute [--wait W]` forces it after a wait of 0 to 24 hours (60 minutes by
-  default), and `torngat node withdraw-force <node>` withdraws a force that has not started. Once it starts, every
+  default), and `torngat node cancel-force-remove <node>` withdraws a force that has not started. Once it starts, every
   guest on the node gets 120 seconds to shut down, then is stopped; instances without a disk on the node start
   elsewhere, the others wait for the node. Nothing is deleted.
 - `compute` cannot be given back while a force waits (withdraw it first) or once it started. A node is not removed
@@ -1463,7 +1463,7 @@ wait up to about 950 ms before it is answered or refused with `409`.
   transaction. A controller of the previous release cannot read either: it refuses a version 2 record, and it stops
   following the store at the first transaction. A record written by the previous release is still read, and written
   as version 2 at its next change. A force that record holds has no due moment: it never starts, and its removal does
-  not end `done` while it is there; withdraw it (`torngat node withdraw-force`) or ask for a new one
+  not end `done` while it is there; withdraw it (`torngat node cancel-force-remove`) or ask for a new one
   (`torngat node force-remove`).
 
 ## A node reports its instance side, and can stop every guest on it

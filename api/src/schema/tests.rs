@@ -98,7 +98,7 @@ described! {
         HostNetwork, ProviderNetwork, Network;
     crate::node: Role, MemberKind, MemberState, MemberStatus, MemberList, MemberHealth,
         RemovalState, RoleRemoval, ComputeRemoval, RemovalHolder, RoleRemovalList,
-        ForceRemoveRole, WithdrawForce, RemoveMember, RaftRole, MemberInstruction, MemberAction,
+        ForceRemoveRole, CancelForceRemoveRole, RemoveMember, RaftRole, MemberInstruction, MemberAction,
         MemberLeader, ControllerList, ListedController, ListedKind, NodeSpec, Placement,
         PlacementFrom, NodePhase, NodeStatus, SchedulerStatus, SchedulerRunState, Reachability,
         ReachabilityState, ComputeReport, ComputeState, MembershipReport, UnknownParts,

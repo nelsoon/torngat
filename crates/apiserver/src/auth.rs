@@ -3866,8 +3866,8 @@ mod tests {
                 ),
                 (
                     Method::POST,
-                    node(":withdrawForce"),
-                    "platform.nodes.withdrawForce platform",
+                    node(":cancelForceRemoveRole"),
+                    "platform.nodes.cancelForceRemoveRole platform",
                 ),
                 (
                     Method::POST,

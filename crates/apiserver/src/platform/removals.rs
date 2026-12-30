@@ -6,7 +6,7 @@
 //!   with a wait (`wait_seconds`, 0 to 24 hours, 60 minutes when absent; owner's decisions Q235,
 //!   Q238): one compare-and-swap of the removal record writes `forced`, `by` and `force_at`. Asked
 //!   again before it started, it replaces them, counted from the new request;
-//!   `POST /v1/platform/nodes/{node}:withdrawForce` ([`withdraw_force`]) clears them (Q239 c).
+//!   `POST /v1/platform/nodes/{node}:cancelForceRemoveRole` ([`cancel_force_remove`]) clears them (Q239 c).
 //!   Both are refused once the leader started the force. Each is logged at info with
 //!   who asked (a withdrawn force leaves no trace in the record).
 //!
@@ -40,7 +40,7 @@ use time::Duration;
 use torngat_api::compute::Instance;
 use torngat_api::node::{
     FORCE_WAIT_DEFAULT_SECONDS, ForceRemoveRole, RemoveMember, MemberState, MembershipReport, Node,
-    RemovalHolder, Role, RoleRemoval, RoleRemovalList, WithdrawForce,
+    RemovalHolder, Role, RoleRemoval, RoleRemovalList, CancelForceRemoveRole,
 };
 use torngat_iam::Principal;
 use torngat_members::cleared::How;
@@ -60,8 +60,8 @@ use crate::{ApiError, AppState};
 pub(crate) const FORCE: &str = ":forceRemoveRole";
 /// The custom method on a member: `{node}:remove`.
 pub(crate) const FORGET: &str = ":remove";
-/// The custom method on a node: `{node}:withdrawForce`.
-pub(crate) const WITHDRAW: &str = ":withdrawForce";
+/// The custom method on a node: `{node}:cancelForceRemoveRole`.
+pub(crate) const WITHDRAW: &str = ":cancelForceRemoveRole";
 
 /// Who asked, as the log calls them, and as the record of what they ask keeps them.
 type Asked = (String, Author);
@@ -212,7 +212,7 @@ async fn force_compute(
     shown(st, n, &r, now).await
 }
 
-/// `POST /v1/platform/nodes/{node}:withdrawForce` (body [`WithdrawForce`], owner's decision
+/// `POST /v1/platform/nodes/{node}:cancelForceRemoveRole` (body [`CancelForceRemoveRole`], owner's decision
 /// Q239 c): clears the force of removal `number` of `compute` while it waits, in one
 /// compare-and-swap of the removal record; the removal is a normal one again, and the role can be
 /// given back. Refused for a node that does not exist (`404`), a removal that is not that one or
@@ -220,11 +220,11 @@ async fn force_compute(
 /// asked, by label, and the fingerprint of an administrator key: the record keeps no trace of it, so
 /// a service account may withdraw a force, unlike the acts whose author a record names. The answer
 /// is the removal as now written.
-pub(crate) async fn withdraw_force(
+pub(crate) async fn cancel_force_remove(
     State(st): State<AppState>,
     Extension(Target(node)): Extension<Target>,
     Extension(authorized): Extension<Authorized>,
-    b: Result<Json<WithdrawForce>, JsonRejection>,
+    b: Result<Json<CancelForceRemoveRole>, JsonRejection>,
 ) -> Result<Json<RoleRemoval>, ApiError> {
     let n = name("node", &node)?;
     let req = body(b)?;
@@ -586,7 +586,7 @@ mod tests {
             assert!(matches!(e, ApiError::AdminKeyOnly), "{e:?}");
             assert_eq!(e.into_response().status(), StatusCode::FORBIDDEN);
         }
-        let withdrawn = withdraw_force(
+        let withdrawn = cancel_force_remove(
             state(),
             n1(),
             let_in(),
@@ -708,7 +708,7 @@ mod tests {
         assert_eq!(read().await.by, Some(by));
 
         let b = sent(json!({"role": "compute", "number": 1}));
-        let Json(shown) = withdraw_force(state(), n1(), ann(), b).await.unwrap();
+        let Json(shown) = cancel_force_remove(state(), n1(), ann(), b).await.unwrap();
         assert_eq!(shown.by, None);
         assert_eq!(read().await, Removal::open(1, requested));
 

@@ -490,7 +490,7 @@ async fn cli_against_the_api() {
         "{}",
         o.stderr
     );
-    let o = e.ok(&["node", "withdraw-force", "n1"]).await;
+    let o = e.ok(&["node", "cancel-force-remove", "n1"]).await;
     assert!(o.stdout.contains("force withdrawn"), "{}", o.stdout);
     e.ok(&["node", "set-roles", "n1", "compute,storage"]).await;
     // On a node: it stays, `deleting`, until its node has stopped it.

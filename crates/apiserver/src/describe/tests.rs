@@ -1041,7 +1041,7 @@ fn a_custom_method_has_its_own_path_and_permission() {
         [
             ":forceRemoveRole platform.nodes.forceRemoveRole",
             ":renewalToken platform.nodes.createRenewalToken",
-            ":withdrawForce platform.nodes.withdrawForce",
+            ":cancelForceRemoveRole platform.nodes.cancelForceRemoveRole",
         ]
     );
     let node = &operator["paths"]["/v1/platform/nodes/{node}"];

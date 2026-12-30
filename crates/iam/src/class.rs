@@ -192,7 +192,7 @@ impl Permission {
             | Self::PlatformNodesDelete
             | Self::PlatformNodesCreateRenewalToken
             | Self::PlatformNodesForceRemoveRole
-            | Self::PlatformNodesWithdrawForce
+            | Self::PlatformNodesCancelForceRemoveRole
             | Self::PlatformMembersList
             | Self::PlatformMembersRenew
             | Self::PlatformRoleRemovalsList
@@ -394,7 +394,7 @@ platform.nodes.delete: Open
 platform.nodes.makeController: KeyOnly
 platform.nodes.createRenewalToken: Open
 platform.nodes.forceRemoveRole: Open
-platform.nodes.withdrawForce: Open
+platform.nodes.cancelForceRemoveRole: Open
 platform.members.list: Open
 platform.members.renew: Open
 platform.members.remove: KeyOnly

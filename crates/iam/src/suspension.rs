@@ -164,7 +164,7 @@ impl Permission {
             | Self::PlatformNodesMakeController
             | Self::PlatformNodesCreateRenewalToken
             | Self::PlatformNodesForceRemoveRole
-            | Self::PlatformNodesWithdrawForce
+            | Self::PlatformNodesCancelForceRemoveRole
             | Self::PlatformMembersList
             | Self::PlatformMembersRenew
             | Self::PlatformMembersRemove

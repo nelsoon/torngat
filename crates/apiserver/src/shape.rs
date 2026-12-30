@@ -350,7 +350,7 @@ wire!(
     node::ForceRemoveRole,
     node::RemoveMember,
     node::NodeSpec,
-    node::WithdrawForce,
+    node::CancelForceRemoveRole,
     registration::CreateNodeRegistrationRequest,
     torngat_api::passkey::PasskeySignInRequest,
     torngat_api::passkey::RedeemProgramCode,

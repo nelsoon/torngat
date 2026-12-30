@@ -357,7 +357,7 @@ pub(crate) async fn compute_change(
         (false, Some(l)) if l.forced.is_some() => {
             return Err(ApiError::FailedPrecondition(format!(
                 "a force of removal {} of compute from node {n} waits: withdraw the force first \
-                 (`torngat node withdraw-force {n}`)",
+                 (`torngat node cancel-force-remove {n}`)",
                 l.number
             )));
         }

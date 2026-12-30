@@ -616,7 +616,7 @@ fn compute_line(r: &Value) -> Option<String> {
     let force = match (text("/compute/force_started"), text("/compute/force_at")) {
         (Some(t), _) => format!("; its force started at {t}: the node stops every guest on it"),
         (None, Some(t)) => format!(
-            "; a force is due at {t} (`torngat node withdraw-force {node}` withdraws it until then)"
+            "; a force is due at {t} (`torngat node cancel-force-remove {node}` withdraws it until then)"
         ),
         (None, None) => String::new(),
     };

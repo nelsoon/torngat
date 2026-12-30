@@ -479,7 +479,7 @@ has no error, and the role becomes `ready`.
 torngat node set-roles n2 storage                    # compute taken away: removal 1 of compute opens
 torngat node removals                                # what still holds the node
 torngat node force-remove n2 compute --wait 30m      # stop what is left, in 30 minutes
-torngat node withdraw-force n2                       # changed your mind before it started
+torngat node cancel-force-remove n2                       # changed your mind before it started
 torngat node set-roles n2 compute,storage            # give it back: the removal is cancelled
 ```
 
@@ -501,9 +501,9 @@ that still hold the node (`org/project/name`, and whether each has a disk on the
   for each instance, what the force will do to it, and asks you to type the node's name (`--confirm <node>` to give
   it on the command line). The force is due 60 minutes after you ask, or after `--wait` (`0`, `90s`, `30m`, `2h`; at
   most `24h`; `0` is at once). Until it starts you can ask it again with another wait (counted from the new request)
-  or withdraw it (`torngat node withdraw-force <node>`): the removal goes on as a normal one. Once it has started,
+  or withdraw it (`torngat node cancel-force-remove <node>`): the removal goes on as a normal one. Once it has started,
   nothing changes it. The API is `POST /v1/platform/nodes/{node}:forceRemoveRole` with
-  `{"role": "compute", "number": N, "wait_seconds": S}` and `POST /v1/platform/nodes/{node}:withdrawForce` with
+  `{"role": "compute", "number": N, "wait_seconds": S}` and `POST /v1/platform/nodes/{node}:cancelForceRemoveRole` with
   `{"role": "compute", "number": N}`.
 - **When the force is due**, the leading controller records that it started, once, and tells the node. The node gives
   every guest 120 seconds to shut down, then stops what is left ([below](#what-a-node-runs-from-its-roles)), and

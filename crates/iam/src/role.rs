@@ -374,7 +374,7 @@ fn predefined_roles() -> [Role; 7] {
         P::PlatformNodesDelete,
         P::PlatformNodesCreateRenewalToken,
         P::PlatformNodesForceRemoveRole,
-        P::PlatformNodesWithdrawForce,
+        P::PlatformNodesCancelForceRemoveRole,
         P::PlatformMembersRenew,
         P::PlatformJoinTokensList,
         P::PlatformJoinTokensCreate,

@@ -1345,9 +1345,9 @@ async fn every_validate_runs_on_the_other_requests() {
         ),
         (
             Method::POST,
-            "/v1/platform/nodes/n1:withdrawForce",
+            "/v1/platform/nodes/n1:cancelForceRemoveRole",
             json!({"role": "compute", "number": 0}),
-            refusal!(node::WithdrawForce),
+            refusal!(node::CancelForceRemoveRole),
         ),
         (
             Method::POST,

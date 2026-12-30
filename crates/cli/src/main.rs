@@ -69,7 +69,7 @@ use input::{
     without_input,
 };
 use login::LoginArgs;
-use members::{MemberCmd, end_waits, force_compute, show_removals, withdraw_force};
+use members::{MemberCmd, end_waits, force_compute, show_removals, cancel_force_remove};
 use network::{NetKind, NetworkArgs, NetworkCmd};
 use nodes::{
     NodeCmd, label_map, labels_arg, member_address_note, placement_change, relabelled,
@@ -566,7 +566,7 @@ async fn run_plain(cli: &Cli, body: Option<zeroize::Zeroizing<Vec<u8>>>) -> Resu
                 end_waits(c, cli, node, Some(*role), asked).await
             }
         },
-        Command::Node(NodeCmd::WithdrawForce { node }) => withdraw_force(c, cli, node).await,
+        Command::Node(NodeCmd::CancelForceRemoveRole { node }) => cancel_force_remove(c, cli, node).await,
         Command::Member(MemberCmd::List { removed: false }) => {
             let v = parse(&c.request("GET", "/v1/platform/members", None).await?)?;
             if cli.output == Some(Format::Json) {

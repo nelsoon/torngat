@@ -385,15 +385,15 @@ pub(crate) async fn force_compute(
     Ok(())
 }
 
-/// `torngat node withdraw-force <node>` (#240 RR-6): withdraws the force of the removal of compute
+/// `torngat node cancel-force-remove <node>` (#240 RR-6): withdraws the force of the removal of compute
 /// while it waits.
-pub(crate) async fn withdraw_force(c: &Client, cli: &Cli, node: &Name) -> Result<(), String> {
+pub(crate) async fn cancel_force_remove(c: &Client, cli: &Cli, node: &Name) -> Result<(), String> {
     let r = compute_removal(c, node).await?;
     let number = r["compute"]["number"].as_u64().unwrap_or_default();
     let out = c
         .request(
             "POST",
-            &format!("/v1/platform/nodes/{node}:withdrawForce"),
+            &format!("/v1/platform/nodes/{node}:cancelForceRemoveRole"),
             Some(
                 json!({"role": "compute", "number": number})
                     .to_string()

@@ -117,7 +117,7 @@ async fn force(e: &Env, node: &str, body: Value) -> (StatusCode, Value) {
 }
 
 async fn withdraw(e: &Env, node: &str, number: u64) -> (StatusCode, Value) {
-    let uri = format!("/v1/platform/nodes/{node}:withdrawForce");
+    let uri = format!("/v1/platform/nodes/{node}:cancelForceRemoveRole");
     let body = json!({"role": "compute", "number": number});
     call(&e.app, "POST", &uri, Some(body)).await
 }

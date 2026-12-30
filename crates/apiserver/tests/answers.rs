@@ -200,7 +200,7 @@ async fn a_custom_method_reaches_its_handler_and_any_other_is_404() {
     for (call_on, good, want, bad) in [
         ("nodes/n9:renewalToken", "{}", &no_node, r#"{"x":1}"#),
         (
-            "nodes/n9:withdrawForce",
+            "nodes/n9:cancelForceRemoveRole",
             r#"{"role":"compute","number":1}"#,
             &no_node,
             "{}",

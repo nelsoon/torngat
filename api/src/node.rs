@@ -359,7 +359,7 @@ pub struct RoleRemoval {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ComputeRemoval {
-    /// Its number, from 1: what `forceRemoveRole` and `withdrawForce` name.
+    /// Its number, from 1: what `forceRemoveRole` and `cancelForceRemoveRole` name.
     pub number: u64,
     /// When an administrator last asked to force it (`by` names whose key); absent: no force
     /// asked, or withdrawn.
@@ -515,18 +515,18 @@ impl ForceRemoveRole {
     }
 }
 
-/// Body of `POST /v1/platform/nodes/{node}:withdrawForce` (operator API, #240 RR-6, owner's
+/// Body of `POST /v1/platform/nodes/{node}:cancelForceRemoveRole` (operator API, #240 RR-6, owner's
 /// decision Q239 c): withdraws the force of `compute`'s removal `number` while it waits; the
 /// removal is a normal one again. Refused once the force has started.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
-pub struct WithdrawForce {
+pub struct CancelForceRemoveRole {
     pub role: Role,
     pub number: u64,
 }
 
-impl WithdrawForce {
+impl CancelForceRemoveRole {
     /// `compute`, whose removal has a force with a wait, and a number above 0.
     pub fn validate(&self) -> Result<(), String> {
         if self.role != Role::Compute {

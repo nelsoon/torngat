@@ -1888,7 +1888,7 @@ instance's link cleared (one transaction).
   force in the same write as it is given back (refused while a force waits or after it started),
   and deletes the record with its node (not while a removal is open). A force of it is an
   administrator's request with a wait of 0 to 24 hours (`forceRemoveRole`, `wait_seconds`),
-  replaced or withdrawn (`withdrawForce`) until it starts. Each round, after the member removal
+  replaced or withdrawn (`cancelForceRemoveRole`) until it starts. Each round, after the member removal
   pass, the leader's compute pass (`removals::compute_once`) opens a removal for a node whose role
   is gone, with none open and something still there (an instance, or a report that is not `off`
   and is not of the removal that ended last;

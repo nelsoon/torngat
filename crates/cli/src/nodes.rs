@@ -86,7 +86,7 @@ pub(crate) enum NodeCmd {
     /// Withdraw the force of the removal of compute from a node while it waits: the removal goes
     /// on as a normal one (nothing is stopped), and compute can be given back. Refused once the
     /// force has started
-    WithdrawForce {
+    CancelForceRemoveRole {
         #[arg(value_parser = parse_name)]
         node: Name,
     },

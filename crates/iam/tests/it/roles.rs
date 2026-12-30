@@ -175,7 +175,7 @@ platform.nodes.delete: platform.admin
 platform.nodes.makeController: the administrator's key only
 platform.nodes.createRenewalToken: platform.admin
 platform.nodes.forceRemoveRole: platform.admin
-platform.nodes.withdrawForce: platform.admin
+platform.nodes.cancelForceRemoveRole: platform.admin
 platform.members.list: platform.viewer, platform.admin
 platform.members.renew: platform.admin
 platform.members.remove: the administrator's key only

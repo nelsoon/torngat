@@ -9520,7 +9520,7 @@ async fn host_target_and_role_changes_log_the_administrator_key_s_name() {
     let gone = removed_standby(&e, "n2").await;
     let post = async |uri: &str, body: Value| call(&e.app, "POST", uri, Some(body), true).await;
     const FORCE: &str = "/v1/platform/nodes/n1:forceRemoveRole";
-    const WITHDRAW: &str = "/v1/platform/nodes/n1:withdrawForce";
+    const WITHDRAW: &str = "/v1/platform/nodes/n1:cancelForceRemoveRole";
     let removal = json!({"role": "compute", "number": 1});
     let logs = LogCapture::start();
     for (s, v) in [
