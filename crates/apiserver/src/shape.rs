@@ -341,6 +341,7 @@ wire!(
     network::HostNetworkSpec,
     network::NetworkSpec,
     network::ProviderNetworkSpec,
+    torngat_api::troubleshoot::TroubleshootPolicyRequest,
     torngat_api::outside::PutOutsideAgreementRequest,
     torngat_api::outside::AllowOutsideRequest,
     torngat_api::outside::NewReferenceRequest,

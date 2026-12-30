@@ -4,6 +4,7 @@
 use sha2::{Digest as _, Sha256};
 use torngat_accounts::User as LocalUser;
 
+use super::super::super::troubleshoot::{CREATE, LIST, question};
 use super::super::local::local;
 use super::super::users::{ANN, NEW_ANN, USERS, key_of as at_user, uid_of};
 use super::enrolment::{made, new_answer, why};
@@ -282,6 +283,34 @@ async fn a_user_enrols_with_a_code_and_signs_in() {
     let ann = m.s.does(&ada, "GET", ANN, json!(null)).await;
     assert_eq!(ann["status"]["state"], "active");
     assert!(ann["status"]["passkeys"][0]["last_use_time"].is_string());
+    m.s.end().await;
+}
+
+/// What an administrator is told of a user is what the session of the user's own passkey gets.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_is_told_of_a_user_is_what_their_own_sign_in_gets() {
+    let (m, ada) = Emergency::with_ada().await;
+    let Ann { uid, device } = m.ann(&ada, 2).await;
+    let cookie = cookie_of(&m.user_signs_in(&device).await);
+    let as_own = async || {
+        let new = cooked("POST", NEW_NETWORK, &cookie, network());
+        let own = [m.get(NETWORKS, &cookie).await.0, m.s.send(new).await.0];
+        let own = own.map(|status| status.as_u16());
+        for (permission, status) in [LIST, CREATE].into_iter().zip(own) {
+            let told =
+                m.s.e
+                    .why(question(local(None, uid), permission, &web()))
+                    .await;
+            let want = if status == 403 { "denied" } else { "allowed" };
+            assert_eq!(told["access"], want, "{permission}: {status}, {told}");
+        }
+        own
+    };
+    assert_eq!(as_own().await, [403, 403]);
+    m.s.gives(ON_WEB, "viewer", local(None, uid)).await;
+    assert_eq!(as_own().await, [200, 403]);
+    m.s.gives(ON_WEB, "editor", local(None, uid)).await;
+    assert_eq!(as_own().await, [200, 200]);
     m.s.end().await;
 }
 

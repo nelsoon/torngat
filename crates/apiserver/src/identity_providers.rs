@@ -408,6 +408,11 @@ pub(crate) fn no_such_provider(name: impl fmt::Display) -> ApiError {
     invalid(format!("there is no identity provider {name}"))
 }
 
+/// Where the record of the provider `name` of `org` is.
+pub(crate) fn provider_key(org: &Name, name: &Name) -> Result<Key, ApiError> {
+    organization(org, keys(org)?).provider(name.as_str())?.key()
+}
+
 /// [`uid_to_name`] of the provider `name` of `org` as it is now, and the condition that its record is
 /// still the same.
 pub(crate) async fn nameable(

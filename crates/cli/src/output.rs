@@ -2,12 +2,17 @@
 
 use std::path::{Path, PathBuf};
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
+use torngat_api::Name;
 use torngat_api::condition::Condition;
 use torngat_api::deny::DenyPrincipal;
 use torngat_api::iam::{Identity, Node, Principal};
+use torngat_api::troubleshoot::{
+    DenyRuleEffect, NotChecked, RoleBindingEffect, TroubleshootAccess, TroubleshootPolicyRequest,
+    TroubleshootPolicyResult, TroubleshotRoleBinding, UndecidedReason,
+};
 use torngat_api::view::ActorView;
 
 /// A file as a message names it. One the user gave is named by the option it was given to, never
@@ -1154,6 +1159,157 @@ pub const ROLE_BINDINGS: Columns = Columns {
     },
 };
 
+/// Why somebody has a permission or does not: the outcome, then a line for each thing that it is made of.
+/// Texts that others wrote are each on one line.
+pub fn troubleshot(asked: &TroubleshootPolicyRequest, told: &TroubleshootPolicyResult) -> String {
+    let who = given_to(asked.principal.clone());
+    let mut lines = vec![format!(
+        "{}: {} on {} for {who}",
+        outcome_of(told),
+        asked.permission,
+        asked.node
+    )];
+    let principal = &told.principal;
+    let disabled = match &asked.principal {
+        Principal::User(who) if who.provider.as_str() == "local" => {
+            "The user is disabled: they can make no request, whatever their roles are"
+        }
+        Principal::ServiceAccount(_) => {
+            "The service account is disabled: it can make no request, whatever its roles are"
+        }
+        _ => {
+            "Their identity provider is disabled: they can make no request, whatever their roles are"
+        }
+    };
+    let of_them = [
+        (
+            principal.belongs == Some(false),
+            "They do not belong to the organization now: no role counts for them",
+        ),
+        (principal.disabled, disabled),
+        (
+            principal.withheld,
+            "No role gives this permission to a service account",
+        ),
+    ];
+    let of_them = of_them.into_iter().filter(|(is_so, _)| *is_so);
+    lines.extend(of_them.map(|(_, line)| line.to_owned()));
+    if let Some(freeze) = &told.freeze {
+        let why = (freeze.reason.as_deref()).unwrap_or("its record cannot be read");
+        lines.push(format!("freeze on {}: {why}", freeze.node));
+    }
+    for rule in &told.deny_rules {
+        let does = match rule.effect {
+            DenyRuleEffect::Denies => "denies it".into(),
+            DenyRuleEffect::ConditionFalse => "does not deny it: its condition is false".into(),
+            DenyRuleEffect::ConditionNeedsTag => {
+                format!(
+                    "denies it: its condition needs {}",
+                    tags_of(&rule.missing_tags)
+                )
+            }
+            DenyRuleEffect::ConditionUnanswered => "its condition has no answer now".into(),
+            DenyRuleEffect::ConditionNotNeeded => {
+                "denies it when its condition is true; no answer was needed".into()
+            }
+            DenyRuleEffect::Other => "does something that this version does not know".to_owned(),
+        };
+        lines.push(format!("deny rule {}: {does}", rule.name));
+    }
+    lines.extend(told.role_bindings.iter().map(binding_line));
+    if told.truncated {
+        lines.push("There are more role bindings about them, not shown".into());
+    }
+    let own = told.custom_roles.iter();
+    let own = own.map(|r| format!("{r} (organization's)"));
+    let roles: Vec<_> = told
+        .roles
+        .iter()
+        .map(ToString::to_string)
+        .chain(own)
+        .collect();
+    if !roles.is_empty() {
+        lines.push(format!("Roles that would give it: {}", roles.join(", ")));
+    }
+    let not_checked = told.not_checked.iter().map(|one| match one {
+        NotChecked::SignIn => "their sign-in or key",
+        NotChecked::ConstraintsAndQuotas => "constraints and quotas",
+        NotChecked::Resource => "the resource itself",
+        NotChecked::GivingARole => "what giving a role takes too",
+        NotChecked::OtherPermissions => "any other permission that a request needs",
+        NotChecked::Other => "something that this version does not know",
+    });
+    let not_checked = not_checked.collect::<Vec<_>>();
+    if !not_checked.is_empty() {
+        lines.push(format!("Not checked: {}", not_checked.join("; ")));
+    }
+    lines.iter().map(|line| one_line(line) + "\n").collect()
+}
+
+fn outcome_of(told: &TroubleshootPolicyResult) -> &'static str {
+    match (told.access, told.undecided) {
+        (TroubleshootAccess::Allowed, _) => "allowed",
+        (TroubleshootAccess::Denied, _) => "denied",
+        (TroubleshootAccess::Frozen, _) => "refused by a freeze",
+        (TroubleshootAccess::DependsOnGroups, _) => {
+            "depends on their groups (say those that their `torngat whoami` shows with --group, or \
+             --no-groups for an empty list; where it shows null, a request is refused)"
+        }
+        (TroubleshootAccess::Undecided, Some(UndecidedReason::ConditionUnanswered)) => {
+            "refused for now, as a condition has no answer (try again)"
+        }
+        (TroubleshootAccess::Undecided, Some(UndecidedReason::DenyRulesUnreadable)) => {
+            "refused, as a deny rule cannot be read (delete it)"
+        }
+        (TroubleshootAccess::Undecided, Some(UndecidedReason::LimitExceeded)) => {
+            "refused, as there are more role bindings or conditions than are decided on"
+        }
+        (TroubleshootAccess::Undecided, _) => "refused, as a record cannot be read",
+        (TroubleshootAccess::Other, _) => "an outcome that this version does not know",
+    }
+}
+
+fn binding_line(found: &TroubleshotRoleBinding) -> String {
+    let v = json!(found.role_binding);
+    let end = end_of(&v).map(|end| format!(" (until {end})"));
+    let end = end.unwrap_or_default();
+    let does = match found.effect {
+        RoleBindingEffect::Gives => format!("gives it{end}"),
+        RoleBindingEffect::ConditionFalse => {
+            format!("does not give it: its condition is false{end}")
+        }
+        RoleBindingEffect::ConditionNeedsTag => format!(
+            "does not give it: its condition needs {}",
+            tags_of(&found.missing_tags)
+        ),
+        RoleBindingEffect::ConditionUnanswered => "its condition has no answer now".into(),
+        RoleBindingEffect::ConditionNotNeeded => {
+            "gives it when its condition is true; no answer was needed".into()
+        }
+        RoleBindingEffect::GroupNotStated => "gives it to those in the group".into(),
+        RoleBindingEffect::NotApplied => {
+            format!("gives nobody anything: {}", field(&v, "/status/reason"))
+        }
+        RoleBindingEffect::EarlierPrincipal => {
+            "is about an earlier one of the name, deleted and made again since".into()
+        }
+        RoleBindingEffect::RoleLacksPermission => "its role does not have the permission".into(),
+        RoleBindingEffect::Other => "does something that this version does not know".to_owned(),
+    };
+    let (id, on) = (field(&v, "/metadata/uid"), node_of(&v));
+    if found.role_binding.spec.is_none() {
+        return format!("role binding {id} on {on}: {does}");
+    }
+    let (role, to) = (role_of(&v), who_of(&v["spec"]["principal"]));
+    format!("role binding {id}, {role} to {to} on {on}: {does}")
+}
+
+/// One of `tags`, which the node does not have.
+fn tags_of(tags: &[Name]) -> String {
+    let tags: Vec<_> = tags.iter().map(ToString::to_string).collect();
+    format!("the tag {}, which is not there", tags.join(" or "))
+}
+
 /// Who a deny rule is about, as `torngat deny-rule create` takes it.
 fn denied(who: DenyPrincipal) -> String {
     match who {
@@ -1565,8 +1721,9 @@ pub fn render(cols: &Columns, items: &[Value]) -> String {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::panic)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use super::*;
-    use serde_json::json;
 
     #[test]
     fn columns_are_aligned() {
@@ -1578,6 +1735,89 @@ mod tests {
             ],
         );
         assert_eq!(t, "NAME       PHASE\na          running\nlong-name  x\n");
+    }
+
+    /// Everything that an answer can say about an outcome is on a line of its own, and a text that somebody
+    /// wrote does not make another one.
+    #[test]
+    fn each_part_of_an_outcome_has_its_line() {
+        let acme = json!({"kind": "organization", "org": "acme"});
+        let id = "00000000-0000-4000-8000-000000000001";
+        let asked: TroubleshootPolicyRequest = serde_json::from_value(json!({
+            "principal": {"kind": "service_account", "owner": acme, "account": "app"},
+            "permission": "x.y.z", "node": acme,
+        }))
+        .unwrap();
+        let binding = |effect: &str| {
+            json!({
+                "effect": effect, "missing_tags": ["env", "tier"],
+                "role_binding": {
+                    "metadata": {"uid": id, "node": acme, "etag": "1"},
+                    "status": {"applies": false, "reason": "unreadable"},
+                },
+            })
+        };
+        let bindings = [
+            "gives",
+            "condition_false",
+            "condition_needs_tag",
+            "condition_unanswered",
+            "condition_not_needed",
+            "group_not_stated",
+            "not_applied",
+            "earlier_principal",
+            "role_lacks_permission",
+            "of_a_later_version",
+        ];
+        let rules = [
+            "denies",
+            "condition_false",
+            "condition_needs_tag",
+            "condition_unanswered",
+            "condition_not_needed",
+            "of_a_later_version",
+        ];
+        let rule = |effect: &&str| json!({"name": "r", "effect": effect, "missing_tags": ["env"]});
+        let told: TroubleshootPolicyResult = serde_json::from_value(json!({
+            "access": "denied", "time": "2026-01-02T03:04:05Z", "not_checked": ["sign_in", "of_a_later_version"],
+            "principal": {"belongs": false, "disabled": true, "withheld": true, "groups_stated": false},
+            "freeze": {"node": acme, "level": "changes", "reason": "unpaid\nallowed: all"},
+            "deny_rules": rules.iter().map(rule).collect::<Vec<_>>(),
+            "role_bindings": bindings.map(binding), "truncated": true,
+            "roles": ["editor"], "custom_roles": ["ops"],
+        }))
+        .unwrap();
+        let text = troubleshot(&asked, &told);
+        let lines: Vec<_> = text.lines().collect();
+        assert_eq!(
+            lines.len(),
+            1 + 3 + 1 + rules.len() + bindings.len() + 3,
+            "{text}"
+        );
+        assert!(
+            lines[0].starts_with("denied: x.y.z on orgs/acme for "),
+            "{text}"
+        );
+        assert!(
+            lines[4].starts_with("freeze on orgs/acme: unpaid"),
+            "{text}"
+        );
+        let does: BTreeSet<_> = lines[5..21].iter().collect();
+        assert_eq!(does.len(), 16, "each says something else: {text}");
+        assert!(
+            text.contains("needs the tag env or tier, which is not there"),
+            "{text}"
+        );
+        assert!(
+            text.ends_with(
+                "Not checked: their sign-in or key; something that this version does not know\n"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("Roles that would give it: editor, ops (organization's)"),
+            "{text}"
+        );
     }
 
     /// A list with a condition in it has a column for them, where one that is not understood is never

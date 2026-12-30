@@ -634,7 +634,11 @@ async fn root_again(st: &AppState, of: &Node) -> Result<Option<(Condition, Opera
 }
 
 /// `stored`, on `node`, as it is answered with `status` ([`Given::shown`]).
-fn shown_with(stored: &StoredBinding, node: &Node, mut status: RoleBindingStatus) -> RoleBinding {
+pub(crate) fn shown_with(
+    stored: &StoredBinding,
+    node: &Node,
+    mut status: RoleBindingStatus,
+) -> RoleBinding {
     let read = stored.binding.clone();
     let read = read.filter(|_| status.reason != Some(NotApplied::Unreadable));
     let mut metadata = RoleBindingMeta {

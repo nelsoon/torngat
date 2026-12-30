@@ -9,12 +9,13 @@ use torngat_api::iam::{
     AccountOwner, AccountRef, Identity, Node, Principal, RoleBindingError, RoleName,
 };
 use torngat_api::identity::Groups;
+use torngat_api::troubleshoot::TroubleshootPolicyRequest;
 use torngat_api::whoami::WhoAmI;
 
 use crate::Cli;
 use crate::access_request::{self, RequestCmd};
 use crate::common::{
-    RMW_TRIES, answer, encode, list_all, org_and_project, parse, parse_name, print_json,
+    RMW_TRIES, answer, encode, list_all, org_and_project, parse, parse_name, print, print_json,
     project_path, say_of_variable, show_items, show_list,
 };
 use crate::eligible::{self, EligibleCmd};
@@ -194,6 +195,14 @@ pub(crate) fn parse_principal(s: &str) -> Result<Principal, &'static str> {
     }
 }
 
+/// Whom can be asked about: also the platform's support, whom nobody gives a role by its name.
+fn parse_asked(s: &str) -> Result<Principal, &'static str> {
+    match s {
+        "platform_support" => Ok(Principal::PlatformSupport {}),
+        s => parse_principal(s),
+    }
+}
+
 pub(crate) fn parse_role(s: &str) -> Result<RoleName, RoleBindingError> {
     RoleName::new(s)
 }
@@ -324,6 +333,28 @@ pub(crate) enum AccessCmd {
         /// provider's name again
         #[arg(long, value_parser = parse_name)]
         confirm: Option<Name>,
+    },
+    /// Why somebody has a permission in a place, or does not. For an administrator or an auditor of the
+    /// organization
+    Troubleshoot {
+        /// user:PROVIDER/ID or orgs/ORG/serviceAccounts/ACCOUNT, as `torngat access list` shows them. A local
+        /// user is user:local/UID, and the platform's support is `platform_support`
+        #[arg(long, value_parser = parse_asked)]
+        principal: Principal,
+        /// The permission, as a refusal names it: compute.instances.create
+        #[arg(long, value_parser = parse_permission)]
+        permission: String,
+        #[command(flatten)]
+        on: Where,
+        /// A group that the user is in, by its identifier at the provider; repeated. Only the user's own
+        /// sign-in says them, so without it the answer can be that it depends on their groups
+        #[arg(long = "group", value_name = "ID")]
+        groups: Vec<String>,
+        /// The user is in no group: only for one whose `torngat whoami` shows an empty list of groups. Where it
+        /// shows `null`, their sign-in does not say them, and a deny rule about a group can hold for them:
+        /// leave out both options
+        #[arg(long, conflicts_with = "groups")]
+        no_groups: bool,
     },
     /// Who may ask for a role for a time, and who approves it
     #[command(subcommand)]
@@ -640,6 +671,33 @@ pub(crate) async fn access(c: &Client, cli: &Cli, cmd: &AccessCmd) -> Result<(),
             if let Some(org) = &on.on.org {
                 warn_of_few(c, org).await;
             }
+            Ok(())
+        }
+        AccessCmd::Troubleshoot {
+            principal,
+            permission,
+            on,
+            groups,
+            no_groups,
+        } => {
+            let node = on.node(cli)?;
+            let org = node.org().ok_or("give a place in an organization")?;
+            let asked = TroubleshootPolicyRequest {
+                principal: principal.clone(),
+                permission: permission.clone(),
+                groups: (*no_groups || !groups.is_empty()).then(|| groups.clone()),
+                node: node.clone(),
+            };
+            asked.validate_in(org).map_err(|e| e.to_string())?;
+            let path = format!("/v1/orgs/{org}/policy:troubleshoot");
+            let told = c.request("POST", &path, Some(bytes(&json!(asked)))).await?;
+            let told = parse(&told)?;
+            if cli.output == Some(crate::Format::Json) {
+                print_json(&told);
+                return Ok(());
+            }
+            let told = serde_json::from_value(told).map_err(|e| format!("the answer: {e}"))?;
+            print(&output::troubleshot(&asked, &told));
             Ok(())
         }
         AccessCmd::Eligible(cmd) => eligible::run(c, cli, cmd).await,

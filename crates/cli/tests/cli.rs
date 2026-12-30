@@ -2208,6 +2208,98 @@ async fn roles_on_a_folder() {
     e.store.shutdown().await.unwrap();
 }
 
+/// Why somebody has a permission on a folder or a project: the outcome, and what it is made of. What has no
+/// answer is refused before anything is sent.
+#[tokio::test(flavor = "multi_thread")]
+async fn why_somebody_has_a_permission() {
+    let e = Env::new().await;
+    e.org_with_account("acme").await;
+    e.ok(&["project", "create", "acme/web"]).await;
+    let (idp, client) = ("--issuer=https://idp.example", "--client-id=t");
+    e.ok(&["provider", "create", "acme/corp", idp, client])
+        .await;
+    e.ok(&["folder", "create", "acme/eng"]).await;
+    let grant = [
+        "access",
+        "grant",
+        "viewer",
+        "user:corp/ann",
+        "--project=acme/web",
+    ];
+    e.ok(&grant).await;
+    let list = ["access", "list", "--project=acme/web", "-o", "json"];
+    let id = e.ok(&list).await.json()[0]["metadata"]["uid"].clone();
+    let id = id.as_str().unwrap();
+    let asks = ["access", "troubleshoot", "--principal=user:corp/ann"];
+    let (get, create) = (
+        "--permission=network.networks.get",
+        "--permission=tenancy.projects.create",
+    );
+    let not_checked = "Not checked: their sign-in or key; constraints and quotas; the resource itself; what \
+                       giving a role takes too; any other permission that a request needs\n";
+
+    let o = e
+        .run(&[&asks[..], &[get, "--project=acme/web"]].concat())
+        .await;
+    let web = "orgs/acme/projects/web";
+    let first = format!("allowed: network.networks.get on {web} for user:corp/ann\n");
+    let gives = format!("role binding {id}, viewer to user:corp/ann on {web}: gives it\n");
+    assert_eq!(
+        (o.code, o.stdout),
+        (0, first + &gives + not_checked),
+        "{}",
+        o.stderr
+    );
+
+    let of = [create, "--folder=acme/eng", "--no-groups"];
+    let o = e.run(&[&asks[..], &of].concat()).await;
+    let first = "denied: tenancy.projects.create on orgs/acme/folders/eng for user:corp/ann\n";
+    let roles = "Roles that would give it: editor, admin\n";
+    assert_eq!(
+        (o.code, o.stdout),
+        (0, format!("{first}{roles}{not_checked}"))
+    );
+
+    let of = [
+        create,
+        "--org=acme",
+        "--group=ops",
+        "--group=dev",
+        "-o",
+        "json",
+    ];
+    let told = e.ok(&[&asks[..], &of].concat()).await.json();
+    assert_eq!(told["access"], "denied");
+    assert_eq!(told["principal"]["groups_stated"], true);
+
+    let outsider = "--principal=user:partner:corp/ann";
+    for (args, why) in [
+        (
+            ["access", "troubleshoot", outsider, get, "--org=acme"],
+            "administrator of that organization",
+        ),
+        (
+            [asks[0], asks[1], asks[2], get, "--org=acme"],
+            "is asked on a project,",
+        ),
+        (
+            [
+                "access",
+                "troubleshoot",
+                "--principal=group:corp/ops",
+                get,
+                "--org=acme",
+            ],
+            "Give a user",
+        ),
+    ] {
+        let o = e.run(&args).await;
+        assert_eq!((o.code, o.stdout.as_str()), (1, ""), "{args:?}");
+        assert!(o.stderr.contains(why), "{args:?}: {}", o.stderr);
+    }
+    e.store.shutdown().await.unwrap();
+}
+
 /// The roles that an organization makes for itself: made, listed with the predefined ones, given by
 /// their owner, changed and deleted; what is refused says what to do.
 #[tokio::test(flavor = "multi_thread")]

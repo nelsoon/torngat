@@ -778,6 +778,11 @@ impl Place {
         self.parse(&self.bytes_if(|file, about| private(file, about, "0600"))?)
     }
 
+    /// Whether it is one at another organization than whose it is. Not where it cannot be read.
+    pub(crate) fn is_visit(&self) -> bool {
+        self.read().is_ok_and(|session| session.is_visit())
+    }
+
     fn parse(&self, bytes: &[u8]) -> Result<Session, String> {
         Session::parse(bytes).map_err(|e| format!("{} {e}", self.file("json")))
     }

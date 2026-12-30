@@ -682,6 +682,8 @@ fn a_grant_s_role_is_printed_with_its_owner() {
         "tests.rs: GET /v1/orgs/{org}/roles/{role} iam.roles.get",
         // The table of role bindings, where one has an owner.
         r#"output.rs: Some(owner) => format!("{role} ({owner}'s)"),"#,
+        // From a text that the table's function made.
+        r#"output.rs: format!("role binding {id}, {role} to {to} on {on}: {does}")"#,
         // `role_as` itself.
         r#"role_bindings.rs: Some(RoleOwner::Organization) => format!("{role} of the organization"),"#,
         r#"role_bindings.rs: Some(RoleOwner::Platform) => format!("{role} of the platform"),"#,

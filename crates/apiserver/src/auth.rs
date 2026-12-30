@@ -47,7 +47,7 @@ use crate::conditions::{Question, judge};
 use crate::error::WouldDo;
 use crate::handlers::{name, project_scope};
 use crate::load::visitor::{CheckedBy, Visitor};
-use crate::load::{AskedFor, Loads, NodeRead, Stamp};
+use crate::load::{AskedFor, Loaded, Loads, NodeRead, Stamp};
 use crate::places::Held;
 use crate::role_bindings::role_as;
 use crate::routes::{self, Access, Place, ScopeFrom, Side};
@@ -1218,25 +1218,13 @@ impl On {
     }
 
     fn scope(&self) -> torngat_iam::Scope<'_> {
-        use torngat_iam::Scope as InPath;
         let (Self::Node(of)
         | Self::PastAFreeze(of)
         | Self::Stop(of)
         | Self::WithGuests(of)
         | Self::UnlessFrozen(of)
         | Self::Elsewhere(of)) = self;
-        match of {
-            Node::Platform {} => InPath::Platform,
-            Node::Organization { org } => InPath::Organization { org: org.as_str() },
-            Node::Folder { org, folder } => InPath::Folder {
-                org: org.as_str(),
-                folder: folder.as_str(),
-            },
-            Node::Project { org, project } => InPath::Project {
-                org: org.as_str(),
-                project: project.as_str(),
-            },
-        }
+        of.into()
     }
 }
 
@@ -1599,18 +1587,12 @@ async fn decide(
         tracing::error!(%permission, error = %e, "a permission could not be checked: refused");
         ApiError::PermissionUnchecked
     };
-    let with = |stored| with_custom(state, evaluator, stored).map_err(|e| unchecked(&e));
     let given = match gives {
         Some(Gives::Role(role, ..)) => Some(role.as_str()),
         Some(Gives::Permissions(..) | Gives::Place) | None => None,
     };
-    let stored = read.roles(|name| given == Some(name) || read.binds(name));
-    let unread = stored
-        .damaged
-        .iter()
-        .any(|d| given == Some(d.name.as_str()));
-    let with_stored = with(stored)?;
-    state.loads.log_damaged(&with_stored.damaged(&read.facts));
+    let with_bound = with_bound_roles(state, evaluator, &read, given);
+    let (with_stored, unread) = with_bound.map_err(|e| unchecked(&e))?;
     let question = Question {
         who: &who,
         permission,
@@ -1660,7 +1642,7 @@ async fn decide(
                 ..WouldDo::default()
             }));
         }
-        let all = with(read.roles(|_| true))?;
+        let all = with_custom(state, evaluator, read.roles(|_| true)).map_err(|e| unchecked(&e))?;
         let custom = all.custom_roles(facts, &who, lacks, scope);
         Ok(Box::new(WouldDo {
             predefined: held_by.clone(),
@@ -1751,8 +1733,25 @@ async fn decide(
     }
 }
 
+/// `evaluator` with the custom roles that the role bindings of `read` name and the role `given`, and whether
+/// that one's record cannot be read. The role bindings that give nothing are logged: every decision about
+/// what was read begins with this, and is then made by [`judge`].
+pub(crate) fn with_bound_roles(
+    state: &AppState,
+    evaluator: &Arc<dyn Evaluator>,
+    read: &Loaded,
+    given: Option<&str>,
+) -> Result<(Arc<dyn Evaluator>, bool), CatalogueError> {
+    let stored = read.roles(|name| given == Some(name) || read.binds(name));
+    let mut damaged = stored.damaged.iter();
+    let unread = damaged.any(|d| given == Some(d.name.as_str()));
+    let with = with_custom(state, evaluator, stored)?;
+    state.loads.log_damaged(&with.damaged(&read.facts));
+    Ok((with, unread))
+}
+
 /// `evaluator` with the custom roles `stored`, read for one decision.
-fn with_custom(
+pub(crate) fn with_custom(
     state: &AppState,
     evaluator: &Arc<dyn Evaluator>,
     stored: StoredRoles,
@@ -1868,6 +1867,11 @@ impl Authorized {
     /// The same, as the evaluator knows them.
     pub(crate) fn who(&self) -> Who {
         self.gate.evaluator.who(&self.caller.principal)
+    }
+
+    /// What decides on this side.
+    pub(crate) fn evaluator(&self) -> &Arc<dyn Evaluator> {
+        &self.gate.evaluator
     }
 
     /// The nodes above [`Authorized::node`], from the top, as they were decided on.

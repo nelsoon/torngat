@@ -134,6 +134,9 @@ described! {
         TagBinding;
     crate::tenancy: OrganizationSpec, FolderSpec, ProjectSpec, TenancyPhase, OrganizationStatus,
         FolderStatus, ProjectStatus, Organization, Folder, Project, MoveRequest;
+    crate::troubleshoot: TroubleshootPolicyRequest, TroubleshootPolicyResult, TroubleshootAccess,
+        UndecidedReason, TroubleshotPrincipal, TroubleshotRoleBinding, RoleBindingEffect,
+        TroubleshotDenyRule, DenyRuleEffect, TroubleshotFreeze, NotChecked;
     crate::user: UserSpec, CreateUserRequest, CreateUserResponse, DisableUserRequest, EnableUserRequest,
         RevokeUserSessionsRequest, RenameUserRequest, ResetUserPasskeysRequest,
         ResetUserPasskeysResponse, RemoveUserPasskeyRequest, UserMeta, UserState, UserPasskey, UserStatus, User;
@@ -667,7 +670,7 @@ impl<'de> Deserialize<'de> for Own {";
 /// The enums that read a value they do not know, and the values of today. One added to an enum is
 /// added here: the description has it. `unknown`, which stands for such a value,
 /// is not one to expect.
-const OPEN: [(&str, &[&str]); 16] = [
+const OPEN: [(&str, &[&str]); 21] = [
     ("AccessRequestKind", &["member", "support"]),
     (
         "AccessRequestState",
@@ -675,6 +678,16 @@ const OPEN: [(&str, &[&str]); 16] = [
     ),
     ("AgreementState", &["agreed", "waiting"]),
     ("ComputeState", &["active", "held", "off"]),
+    (
+        "DenyRuleEffect",
+        &[
+            "denies",
+            "condition_false",
+            "condition_needs_tag",
+            "condition_unanswered",
+            "condition_not_needed",
+        ],
+    ),
     ("DenyRuleState", &["active", "node_gone", "unreadable"]),
     (
         "EndCause",
@@ -712,11 +725,54 @@ const OPEN: [(&str, &[&str]); 16] = [
             "outside_not_allowed",
         ],
     ),
+    (
+        "NotChecked",
+        &[
+            "sign_in",
+            "constraints_and_quotas",
+            "resource",
+            "giving_a_role",
+            "other_permissions",
+        ],
+    ),
     ("OperationVerb", &["create", "delete", "start", "stop"]),
     ("Origin", &["direct", "setup_code", "recovery", "approval"]),
     ("PlacementFrom", &["node", "role", "health"]),
     ("ReachabilityState", &["online", "offline"]),
+    (
+        "RoleBindingEffect",
+        &[
+            "gives",
+            "condition_false",
+            "condition_needs_tag",
+            "condition_unanswered",
+            "condition_not_needed",
+            "group_not_stated",
+            "not_applied",
+            "earlier_principal",
+            "role_lacks_permission",
+        ],
+    ),
     ("SchedulerRunState", &["placing", "paused"]),
+    (
+        "TroubleshootAccess",
+        &[
+            "allowed",
+            "denied",
+            "frozen",
+            "undecided",
+            "depends_on_groups",
+        ],
+    ),
+    (
+        "UndecidedReason",
+        &[
+            "condition_unanswered",
+            "deny_rules_unreadable",
+            "record_unreadable",
+            "limit_exceeded",
+        ],
+    ),
 ];
 
 /// E5: an enum that reads a value it does not know is described open, its values in words.

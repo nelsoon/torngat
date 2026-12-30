@@ -22,9 +22,10 @@
 //! has it (#553): the operators' the platform's own, the customers' every other
 //! ([`crate::auth::gate`]).
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use axum::Router;
 use axum::extract::{Path, Request, State};
@@ -32,6 +33,7 @@ use axum::handler::Handler;
 use axum::http::Method;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{MethodFilter, on};
+use torngat_api::iam::NodeKind;
 use torngat_iam::{Permission, Scope};
 use torngat_members::leader::{Known, Leading};
 
@@ -283,6 +285,15 @@ pub enum ScopeFrom {
 }
 
 impl ScopeFrom {
+    fn kind(self) -> NodeKind {
+        match self {
+            Self::Platform => NodeKind::Platform,
+            Self::Organization => NodeKind::Organization,
+            Self::Folder => NodeKind::Folder,
+            Self::Project => NodeKind::Project,
+        }
+    }
+
     /// The scope that a path with the parameters `param` names; `None`: it lacks one.
     pub(crate) fn of<'a>(self, param: impl Fn(&str) -> Option<&'a str>) -> Option<Scope<'a>> {
         Some(match self {
@@ -968,7 +979,7 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
         catalog, console, constraints, custom_limits, custom_roles, deny_rules, eligibilities,
         emergency_account, freezes, identity_providers, images, networks, outside, power,
         quotas as customers_quotas, role_bindings, service_accounts, storage, tag_bindings, tags,
-        tenancy, tokens, trusts, users,
+        tenancy, tokens, troubleshoot, trusts, users,
     };
     use Group::*;
     use Verb::*;
@@ -2487,6 +2498,13 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
         role_bindings::get_policy,
     )
     .add(
+        Post,
+        "/v1/orgs/{org}/policy:troubleshoot",
+        Reads,
+        organization(IamPolicyTroubleshooterGet),
+        troubleshoot::troubleshoot_policy,
+    )
+    .add(
         Get,
         PROJECT_POLICY,
         Reads,
@@ -2945,11 +2963,74 @@ pub fn table() -> Table {
     all(None).1
 }
 
+/// Where a handler asks a permission that no route asks there
+/// (`every_place_that_a_handler_asks_on_is_known`). Not those of [`ASKED_BELOW_TOO`].
+const ASKED_BY_HANDLERS: [(Permission, ScopeFrom); 11] = {
+    use Permission as P;
+    use ScopeFrom::{Folder, Organization, Platform};
+    [
+        (P::PlatformNodesMakeController, Platform),
+        // Whoever is named in one needs none of these.
+        (P::IamEligibilitiesList, Organization),
+        (P::IamEligibilitiesGet, Organization),
+        (P::IamAccessRequestsList, Organization),
+        (P::IamAccessRequestsGet, Organization),
+        (P::IamAccessRequestsCancel, Organization),
+        (P::IamAccessRequestsRevoke, Organization),
+        // Of a request of the platform's support, as its record says.
+        (P::IamAccessRequestsApproveSupport, Organization),
+        // Where something is moved from and to.
+        (P::TenancyProjectsMove, Organization),
+        (P::TenancyProjectsMove, Folder),
+        (P::TenancyFoldersMove, Organization),
+    ]
+};
+
+/// What a handler asks on a place in the organization too, once the route had it on the organization. To have
+/// one on that place alone lets nobody do anything, so [`asked_on`] has the organization alone.
+const ASKED_BELOW_TOO: [(Permission, &str); 2] = [
+    (Permission::TenancyProjectQuotasUpdate, "the project"),
+    (
+        Permission::IamEligibilitiesCreate,
+        "the folder or the project",
+    ),
+];
+
+/// Where `permission` is asked too, once it was asked on the organization.
+pub(crate) fn asked_below_too(permission: Permission) -> Option<&'static str> {
+    let of = ASKED_BELOW_TOO.iter().find(|(p, _)| *p == permission);
+    of.map(|(_, place)| *place)
+}
+
+/// The kinds of place that a request asks `permission` on. On another a role can hold it and gives nothing.
+pub(crate) fn asked_on(permission: Permission) -> &'static BTreeSet<NodeKind> {
+    static NOWHERE: BTreeSet<NodeKind> = BTreeSet::new();
+    static ASKED_ON: LazyLock<BTreeMap<Permission, BTreeSet<NodeKind>>> = LazyLock::new(|| {
+        let mut on: BTreeMap<_, BTreeSet<_>> = BTreeMap::new();
+        for route in table().routes() {
+            let Access::Needs(needs) = route.access else {
+                continue;
+            };
+            let methods = needs.methods.iter().map(|(_, permission)| *permission);
+            for permission in methods.chain([needs.permission]) {
+                let on = on.entry(permission).or_default();
+                on.insert(needs.scope.kind());
+                if route.takes_a_parent() {
+                    on.insert(NodeKind::Folder);
+                }
+            }
+        }
+        for (permission, scope) in ASKED_BY_HANDLERS {
+            on.entry(permission).or_default().insert(scope.kind());
+        }
+        on
+    });
+    ASKED_ON.get(&permission).unwrap_or(&NOWHERE)
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::panic)]
-    use std::collections::{BTreeMap, BTreeSet};
-
     use serde_json::json;
     use torngat_api::iam::RoleName;
     use torngat_api::tenancy::{State, StateKey};
@@ -3209,6 +3290,7 @@ mod tests {
                 || r.path == "/v1/orgs/{org}/emergency"
                 || r.path == "/v1/orgs/{org}/emergency:removePasskey"
                 || r.path == "/v1/orgs/{org}/policy"
+                || r.path == "/v1/orgs/{org}/policy:troubleshoot"
                 || r.path == "/v1/orgs/{org}/quota"
                 || r.path == "/v1/orgs/{org}/roleBindings"
                 || r.path == "/v1/orgs/{org}/roleBindings/{binding}"
@@ -3339,11 +3421,60 @@ mod tests {
         for p in after_the_body {
             assert!(used.insert(p), "{p}: a route names it");
         }
-        // The route of the access troubleshooter comes next (#560), and then this goes.
-        let without_a_route = Permission::IamPolicyTroubleshooterGet;
-        assert!(used.insert(without_a_route), "it has a route now");
         let all: BTreeSet<_> = Permission::ALL.iter().copied().collect();
         assert_eq!(used, all, "a permission that no route needs");
+    }
+
+    /// Every permission is asked somewhere, and one of the platform there alone. A known answer for those
+    /// that are asked in more than one kind of place, and for each that a handler asks past its route.
+    #[test]
+    fn where_a_permission_is_asked_known_answer() {
+        use NodeKind as K;
+        use Permission as P;
+        for &p in Permission::ALL {
+            let on = asked_on(p);
+            assert_eq!(on.contains(&K::Platform), p.is_platform(), "{p}");
+            assert!(!on.is_empty() && (!p.is_platform() || on.len() == 1), "{p}");
+        }
+        for (p, want) in [
+            (P::IamTagKeysCreate, &[K::Organization][..]),
+            (P::IamPolicyTroubleshooterGet, &[K::Organization]),
+            (P::TenancyProjectQuotasUpdate, &[K::Organization]),
+            (P::IamEligibilitiesCreate, &[K::Organization]),
+            (P::NetworkNetworksCreate, &[K::Project]),
+            (P::TenancyProjectsCreate, &[K::Organization, K::Folder]),
+            (
+                P::IamRoleBindingsCreate,
+                &[K::Organization, K::Folder, K::Project],
+            ),
+            (
+                P::TenancyProjectsMove,
+                &[K::Organization, K::Folder, K::Project],
+            ),
+            (P::TenancyFoldersMove, &[K::Organization, K::Folder]),
+            (P::IamTagKeysList, &[K::Organization, K::Project]),
+        ] {
+            assert_eq!(*asked_on(p), want.iter().copied().collect(), "{p}");
+        }
+        // One that a route asks there by now is taken out of the list.
+        let table = table();
+        for (p, scope) in ASKED_BY_HANDLERS {
+            let mut routes = table.routes().iter();
+            let by_a_route = routes.any(|r| match r.access {
+                Access::Needs(needs) => {
+                    let mut all = needs
+                        .methods
+                        .iter()
+                        .map(|(_, m)| *m)
+                        .chain([needs.permission]);
+                    let there =
+                        needs.scope == scope || r.takes_a_parent() && scope == ScopeFrom::Folder;
+                    there && all.any(|asked| asked == p)
+                }
+                _ => false,
+            });
+            assert!(!by_a_route, "{p} on {scope:?}");
+        }
     }
 
     /// #571: a route is on the side of what it asks: the operators' alone is asked on the platform,
@@ -3482,6 +3613,7 @@ mod tests {
 /v1/orgs/{org}/visits
 /v1/orgs/{org}/whoami
 /v1/orgs/{org}/policy
+/v1/orgs/{org}/policy:troubleshoot
 /v1/orgs/{org}/quota
 /v1/orgs/{org}/roleBindings
 /v1/orgs/{org}/roleBindings/{binding}
@@ -3613,7 +3745,7 @@ mod tests {
     /// turning off (`a_frozen_customer_can_still_turn_an_account_off`).
     #[test]
     fn what_passes_a_freeze_known_answer() {
-        const KNOWN: [&str; 15] = [
+        const KNOWN: [&str; 16] = [
             "GET /v1/orgs/{org}/projects/{project}/images/{image}/upload",
             "POST /v1/orgs/{org}/emergency:removePasskey",
             "POST /v1/orgs/{org}/identityProviders/{provider}:disable",
@@ -3623,6 +3755,8 @@ mod tests {
             "POST /v1/orgs/{org}/accessRequests/{request}:deny",
             "POST /v1/orgs/{org}/accessRequests/{request}:cancel",
             "POST /v1/orgs/{org}/accessRequests/{request}:revoke",
+            // It changes nothing: a question, whose body is too long for a path.
+            "POST /v1/orgs/{org}/policy:troubleshoot",
             // Not `:revokeSessions` beside it: what is disabled writes once.
             "POST /v1/orgs/{org}/users/{user}:disable",
             // Three times at most for a user, as the last passkey stays.
@@ -4451,6 +4585,7 @@ GET /v1/orgs/{org}/constraints/custom/{limit} tenancy.constraints.get
 PATCH /v1/orgs/{org}/constraints/custom/{limit} tenancy.constraints.update
 DELETE /v1/orgs/{org}/constraints/custom/{limit} tenancy.constraints.update
 GET /v1/orgs/{org}/policy iam.policy.get
+POST /v1/orgs/{org}/policy:troubleshoot iam.policyTroubleshooter.get
 GET /v1/orgs/{org}/folders/{folder}/policy iam.policy.get
 GET /v1/orgs/{org}/projects/{project}/policy iam.policy.get
 GET /v1/orgs/{org}/roles signed-in
@@ -4849,6 +4984,7 @@ GET /v1/orgs/{org}/constraints/custom/{limit}: viewer, editor, admin, auditor
 PATCH /v1/orgs/{org}/constraints/custom/{limit}: admin
 DELETE /v1/orgs/{org}/constraints/custom/{limit}: admin
 GET /v1/orgs/{org}/policy: admin, auditor
+POST /v1/orgs/{org}/policy:troubleshoot: admin, auditor
 GET /v1/orgs/{org}/folders/{folder}/policy: admin, auditor
 GET /v1/orgs/{org}/projects/{project}/policy: admin, auditor
 GET /v1/orgs/{org}/roles: who belongs

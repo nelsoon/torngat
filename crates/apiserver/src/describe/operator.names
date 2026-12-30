@@ -105,6 +105,7 @@ Deleted
 DenyPrincipal
 DenyPrincipalInput
 DenyRule
+DenyRuleEffect
 DenyRuleList
 DenyRuleMeta
 DenyRuleSpec
@@ -285,6 +286,7 @@ NodeStreamsSettingsInput
 NodeWritesChange
 NodeWritesSettings
 NotApplied
+NotChecked
 NumaNode
 ObjectMeta
 Operation
@@ -368,6 +370,7 @@ ResetUserPasskeysRequest
 ResetUserPasskeysResponse
 RevokeUserSessionsRequest
 RoleBinding
+RoleBindingEffect
 RoleBindingList
 RoleBindingMeta
 RoleBindingSpec
@@ -435,7 +438,15 @@ TpmSettings
 TpmSettingsInput
 TrafficRole
 TrafficRoleInput
+TroubleshootAccess
+TroubleshootPolicyRequest
+TroubleshootPolicyResult
+TroubleshotDenyRule
+TroubleshotFreeze
+TroubleshotPrincipal
+TroubleshotRoleBinding
 TrustAccountRequest
+UndecidedReason
 Unlimited
 UnlimitedInput
 Upload
