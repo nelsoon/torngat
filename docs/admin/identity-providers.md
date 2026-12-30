@@ -64,8 +64,8 @@ more: `--tokens-not-before` and `--new-keys` (below), `--no-provider-ca` to trus
 **Any change of a provider's settings ends the sessions of its people**: they sign in again.
 
 An organization has at most 4 providers, each with another issuer. A name is used once: after `delete` it is never free
-again in that organization. `emergency` and `local` are not names of a provider: they stand for the organization's super
-admin and for its [local users](../user/users.md).
+again in that organization. `super-admin`, `emergency` and `local` are not names of a provider: they stand for the
+organization's super admin and for its [local users](../user/users.md).
 
 ## For each provider
 
