@@ -56,7 +56,7 @@ impl Pki {
         }
     }
 
-    fn server_config(&self, role: torngat_pki::ServerRole) -> rustls::ServerConfig {
+    pub fn server_config(&self, role: torngat_pki::ServerRole) -> rustls::ServerConfig {
         let issued = self.ca.issue_server(role).unwrap();
         let chain = CertificateDer::pem_slice_iter(issued.chain_pem.as_bytes())
             .collect::<Result<Vec<_>, _>>()

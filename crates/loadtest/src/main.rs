@@ -10,6 +10,7 @@
 //!   makes every node reconnect at once, `SIGHUP` kills the controller (`--controller-pid`) and
 //!   times how long until every node has a set again, `SIGINT` or `SIGTERM` ends the run.
 //! - `api`: creates or changes instances through the API, timing each call.
+//! - `people`: what the people and the service accounts of organizations do ([`people`]).
 //! - `merge`: adds up the reports of several `run`s (one per load generator).
 
 #![forbid(unsafe_code)]
@@ -25,6 +26,7 @@ mod check;
 #[cfg(test)]
 mod fake;
 mod node;
+mod people;
 mod stats;
 
 use std::path::{Path, PathBuf};
@@ -132,6 +134,9 @@ enum Cmd {
         #[command(subcommand)]
         op: ApiOp,
     },
+    /// Sign people in at a test provider, and send requests at a fixed rate as them, as service
+    /// accounts, as an administrator or as somebody who guesses.
+    People(people::PeopleArgs),
     /// Add up the phases of several reports (JSON lines), by phase name.
     Merge { files: Vec<PathBuf> },
 }
@@ -271,6 +276,7 @@ async fn main_async(cli: Cli) -> Res<()> {
             out,
             op,
         } => api_op(api, (project, project_key_file), concurrency, out, op).await,
+        Cmd::People(args) => people::people(args).await,
         Cmd::Merge { files } => merge(&files),
     }
 }

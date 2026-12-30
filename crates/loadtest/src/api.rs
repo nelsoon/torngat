@@ -21,8 +21,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use http::header::{CONTENT_TYPE, HOST, RETRY_AFTER};
-use http::{Method, Request};
+use http::header::{AUTHORIZATION, CONTENT_TYPE, HOST, RETRY_AFTER};
+use http::{HeaderValue, Method, Request};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
 use hyper::client::conn::http1::SendRequest;
@@ -69,11 +69,15 @@ fn held_back_wait(after: Duration, jitter: u64) -> Duration {
 
 /// One HTTP/1.1 connection's sending side.
 type Sender = SendRequest<Full<Bytes>>;
+/// A connection, before anything was sent on it.
+pub type Connection = tokio_rustls::client::TlsStream<tokio::net::TcpStream>;
 
 #[derive(Clone)]
 pub struct Api {
     customers: Side,
     operators: Side,
+    /// `Bearer` and the token sent with each call, for a person's session: marked as a secret.
+    bearer: Option<HeaderValue>,
     stats: Arc<Stats>,
 }
 
@@ -151,6 +155,19 @@ fn read(file: &Path) -> Result<Vec<u8>, String> {
     std::fs::read(file).map_err(|e| format!("{}: {e}", file.display()))
 }
 
+/// The certificates in `ca_file`, the only ones trusted.
+fn roots_of(ca_file: &Path) -> Result<rustls::RootCertStore, String> {
+    let ca = torngat_pki::pem_certs(&read(ca_file)?)
+        .map_err(|_| format!("{}: expected PEM certificates", ca_file.display()))?;
+    let mut roots = rustls::RootCertStore::empty();
+    for c in ca {
+        roots
+            .add(CertificateDer::from(c))
+            .map_err(|e| format!("{}: {e}", ca_file.display()))?;
+    }
+    Ok(roots)
+}
+
 /// What connects to a server that `roots` vouch for, with the key in `key_file`, if any.
 fn connector(
     roots: &rustls::RootCertStore,
@@ -187,21 +204,67 @@ impl Api {
         project_key: Option<&Path>,
         stats: Arc<Stats>,
     ) -> Result<Self, String> {
-        let ca = torngat_pki::pem_certs(&read(ca_file)?)
-            .map_err(|_| format!("{}: expected PEM certificates", ca_file.display()))?;
-        let mut roots = rustls::RootCertStore::empty();
-        for c in ca {
-            roots
-                .add(CertificateDer::from(c))
-                .map_err(|e| format!("{}: {e}", ca_file.display()))?;
-        }
+        let roots = roots_of(ca_file)?;
         let of_customers = connector(&roots, project_key)?;
         let of_operators = connector(&roots, Some(key_file))?;
         Ok(Self {
             customers: Side::new(torngat_pki::API_NAME, customers, of_customers)?,
             operators: Side::new(torngat_pki::PLATFORM_NAME, operators, of_operators)?,
+            bearer: None,
             stats,
         })
+    }
+
+    /// A client of one other server, at `addr`, which proves `name` by the certificates in `ca_file`: the
+    /// test identity provider.
+    pub fn of_other(
+        name: &'static str,
+        addr: &str,
+        ca_file: &Path,
+        stats: Arc<Stats>,
+    ) -> Result<Self, String> {
+        let tls = connector(&roots_of(ca_file)?, None)?;
+        let side = Side::new(name, &[addr.to_owned()], tls)?;
+        Ok(Self {
+            customers: side.clone(),
+            operators: side,
+            bearer: None,
+            stats,
+        })
+    }
+
+    /// The same, its connections shared, with `token` sent as the bearer of each call.
+    pub fn with_token(&self, token: &str) -> Result<Self, String> {
+        let bearer = zeroize::Zeroizing::new(format!("Bearer {token}"));
+        let bearer = HeaderValue::from_str(&bearer);
+        let mut bearer = bearer.map_err(|_| "a token that no header can hold")?;
+        bearer.set_sensitive(true);
+        Ok(Self {
+            bearer: Some(bearer),
+            ..self.clone()
+        })
+    }
+
+    /// A new connection to the current address of the side that has `path`, and the head of a request there
+    /// with a body of `length` bytes, for a request that is sent by hand.
+    pub async fn open(
+        &self,
+        method: &Method,
+        path: &str,
+        length: u64,
+    ) -> Result<(Connection, Vec<u8>), ApiError> {
+        let side = self.side(path);
+        let tls = self.tls(side, side.current.load(Ordering::Relaxed));
+        let tls = tokio::time::timeout(CONNECT_TIMEOUT, tls)
+            .await
+            .map_err(|_| local("connection timed out"))??;
+        let mut head = format!("{method} {path} HTTP/1.1\r\nhost: {}\r\n", side.name).into_bytes();
+        if let Some(bearer) = &self.bearer {
+            head.extend([b"authorization: ", bearer.as_bytes(), b"\r\n"].concat());
+        }
+        let of_body = format!("content-type: application/json\r\ncontent-length: {length}\r\n\r\n");
+        head.extend(of_body.as_bytes());
+        Ok((tls, head))
     }
 
     /// The side that has `path`.
@@ -243,11 +306,15 @@ impl Api {
         idle.iter().all(|s| s.is_closed())
     }
 
-    async fn connect(&self, side: &Side, at: usize) -> Result<Sender, ApiError> {
+    async fn tls(&self, side: &Side, at: usize) -> Result<Connection, ApiError> {
         let tcp = tokio::net::TcpStream::connect(&side.addrs[at]);
         let tcp = tcp.await.map_err(local)?;
         let name = ServerName::try_from(side.name).map_err(local)?;
-        let tls = side.tls.connect(name, tcp).await.map_err(local)?;
+        side.tls.connect(name, tcp).await.map_err(local)
+    }
+
+    async fn connect(&self, side: &Side, at: usize) -> Result<Sender, ApiError> {
+        let tls = self.tls(side, at).await?;
         let (sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
             .await
             .map_err(local)?;
@@ -365,6 +432,9 @@ impl Api {
             .header(HOST, side.name);
         if json {
             req = req.header(CONTENT_TYPE, "application/json");
+        }
+        if let Some(bearer) = &self.bearer {
+            req = req.header(AUTHORIZATION, bearer);
         }
         let req = req.body(Full::new(body)).map_err(failed)?;
         let pool = &side.idle[at];
