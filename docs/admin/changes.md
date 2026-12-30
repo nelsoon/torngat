@@ -66,7 +66,7 @@ names one loses that permission alone.
 | `torngat node withdraw-force`, `:withdrawForce` | `torngat node cancel-force-remove`, `:cancelForceRemoveRole` |
 | custom limit, `torngat custom-limit` | custom constraint, `torngat custom-constraint` |
 | reasons `LIMITS_UNREADABLE`, `CUSTOM_LIMITS_UNREADABLE` | `CONSTRAINTS_UNREADABLE`, `CUSTOM_CONSTRAINTS_UNREADABLE` |
-| boot proof | boot attestation |
+| boot proof, `torngatd init --boot-proof` | boot attestation, `--boot-attestation` |
 | `torngat trust` | `torngat ca download` |
 | `torngat new-nodes show`, `set-roles` | `torngat default-node-roles show`, `set` |
 | `/v1/platform/settings/newnodes` | `/v1/platform/settings/defaultnoderoles` |

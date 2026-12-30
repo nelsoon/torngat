@@ -39,8 +39,8 @@ export const challenge = {
 export const enrolment = {
   ...challenge,
   sealed: 'sealed-2',
-  user_id: base64url('acme-emergency-1'),
-  user_name: 'acme emergency',
+  user_id: base64url('acme-super-admin-1'),
+  user_name: 'acme super admin',
   algorithms: [-7, -8, -257],
 }
 export const usual: Record<string, Answer> = {

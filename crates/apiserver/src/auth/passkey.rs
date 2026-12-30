@@ -675,7 +675,7 @@ pub(crate) fn removal(
     found: &Found,
     name: &str,
 ) -> Result<(Vec<Condition>, Vec<Operation>, usize), ApiError> {
-    let none = || ApiError::NotFound(format!("orgs/{org}/emergency: the passkey"));
+    let none = || ApiError::NotFound(format!("orgs/{org}/superAdmin: the passkey"));
     let account = found.account().ok_or_else(none)?;
     let (after, used) = account.removed(name, now()).map_err(|why| match why {
         Refused::Last => ApiError::WouldLockOut(

@@ -75,7 +75,7 @@ impl Found {
     /// What a device shows of the account.
     pub(super) fn shown_as(&self, org: &Name) -> String {
         match self.user() {
-            None => format!("{org} emergency"),
+            None => format!("{org} super admin"),
             Some(user) => format!("{}@{org}", user.name()),
         }
     }

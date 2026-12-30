@@ -94,7 +94,7 @@ impl SuperAdmin {
             .await;
         assert_eq!(status, 200, "{v}");
         assert_eq!(v["algorithms"], json!([-7, -257]));
-        assert_eq!(v["user_name"], json!(format!("{org} emergency")));
+        assert_eq!(v["user_name"], json!(format!("{org} super admin")));
         let (status, v) = self.step(org, "enrol", made(device, code, &v)).await;
         assert_eq!(status, 200, "{v}");
         confirmed(device, code, &v)
