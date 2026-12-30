@@ -1750,8 +1750,8 @@ instance's link cleared (one transaction).
   `accounts/<uid>` and `codes/<uid>`, under `iam/orgs/<org>/local/`. An `admin` makes one at `/v1/orgs/{org}/users` (`api/src/user.rs`,
   `crates/apiserver/src/users.rs`), at most 256, and is answered the code for their first passkey, once; `:disable`, `:enable`
   and `:revokeSessions` on one stop them, let them in again and end their sessions, `:resetPasskeys` answers a new code and shuts the
-  account until it is used (of another administrator by the emergency account alone), `:removePasskey` takes one passkey away, never the last, and `:rename` moves the name. A user is
-  deleted once they are disabled and no role binding and no deny rule names them. A user signs in, enrols
+  account until it is used (of another administrator, or of one whom an eligibility names for `admin`, by the emergency account alone), `:removePasskey` takes one passkey away, never the last, and `:rename` moves the name. A user is
+  deleted once they are disabled and no role binding, no deny rule and no eligibility names them. A user signs in, enrols
   a passkey and signs a program in by the emergency account's requests with `?account=user` (`crates/apiserver/src/auth/emergency/user.rs`):
   the device says the uid, an administrator's code comes with the user's name, and what is written rests on the user's
   record, the account and the code as they were read. The session is one as anybody's (`exchange::Stored::add_one`). The pages of
@@ -1760,7 +1760,7 @@ instance's link cleared (one transaction).
   uid (`crates/apiserver/src/local_users.rs`). A session of one, and a visit made of it, lets them in only while the
   gate finds their record there, not disabled, with the generation that the session has: the record is one key more in
   the set of a decision, for a guest it is read in the place of the provider's. It is no condition of a write, as every
-  act on a user puts the organization's state key again. A role binding and a deny rule name a user who is there,
+  act on a user puts the organization's state key again. A role binding, a deny rule and an eligibility name a user who is there,
   and those of another organization without a look; the last administrator can be one who is not disabled.
 - An organization's identity providers (`api/src/identity.rs`, `crates/apiserver/src/identity_providers.rs`):
   recorded, changed and deleted at `/v1/orgs/{org}/identityProviders`. One of a provider's client ids can be

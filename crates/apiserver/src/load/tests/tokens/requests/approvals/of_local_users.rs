@@ -1,0 +1,269 @@
+//! Local users of the organization (#557) as who asks for a role for a time and who approves it.
+
+use torngat_accounts::User as LocalUser;
+
+use super::super::super::local::{gives, local};
+use super::*;
+
+const NEW_ANN: &str = "/v1/orgs/acme/users?user_id=ann";
+const ANN: &str = "/v1/orgs/acme/users/ann";
+
+/// `user` as a record has them.
+fn recorded(s: &SignedIn, user: &LocalUser) -> Value {
+    let mut who = local(None, user.uid());
+    who["provider_uid"] = json!(s.e.acme);
+    who
+}
+
+fn said(v: &Value) -> &str {
+    text(v, "/error/message")
+}
+
+impl SignedIn {
+    /// The id of an eligibility of `who` for `role` on `on`, which `by` approves: both local users.
+    async fn eligible_local(
+        &self,
+        on: &Scope,
+        role: &str,
+        who: &LocalUser,
+        by: &LocalUser,
+    ) -> String {
+        let mut asked = eligibility(role, local(None, who.uid()), local(None, by.uid()));
+        asked["node"] = json!(node(on));
+        let made = self.e.done("POST", ELIGIBLE, asked).await;
+        text(&made, "/metadata/uid").to_owned()
+    }
+
+    /// The id of a new request by the eligibility `by`, by who has the session `who`.
+    async fn wanted(&self, who: &str, by: &str) -> String {
+        let made = self.wants(who, asked(by), 200).await;
+        text(&made, "/uid").to_owned()
+    }
+
+    /// The answer to `how` on the request `id`, by who has the session `by`.
+    async fn answers(&self, by: &str, id: &str, how: &str, status: u16) -> Value {
+        let uri = format!("{ALL}/{id}:{how}");
+        self.has(by, ("POST", &uri), json!({}), status).await
+    }
+}
+
+/// A local user whom an eligibility names asks, and another whom it names approves; nobody else does. Whoever
+/// asked never answers it themself, though the eligibility names them as approver too. The role ends at its time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_users_ask_and_approve() {
+    let t = Timed::new().await;
+    let s = &t.s;
+    let (ann, ben) = (s.local_user("ann").await, s.local_user("ben").await);
+    let carl = s.local_user("carl").await;
+    let by = s.eligible_local(&web(), "viewer", &ann, &ben).await;
+    let both = json!([recorded(s, &ann), recorded(s, &ben)]);
+    s.approved_by(&by, both).await;
+    let (as_ann, as_ben) = (s.session_of(&ann).await, s.session_of(&ben).await);
+    let as_carl = s.session_of(&carl).await;
+    for other in [&as_ben, &as_carl] {
+        s.wants(other, asked(&by), 403).await;
+    }
+    let made = s.wants(&as_ann, asked(&by), 200).await;
+    assert_eq!(made["asker"], recorded(s, &ann));
+    let id = text(&made, "/uid");
+    for how in ["approve", "deny"] {
+        s.answers(&as_carl, id, how, 403).await;
+        s.answers(&as_ann, id, how, 403).await;
+    }
+    assert_eq!(s.approved_at(ON_WEB).await.len(), 0);
+    let seen = s.looks(&as_ben, &of(id), 200).await;
+    assert_eq!(seen["state"], "pending");
+    assert_eq!(s.get(NETWORKS, &as_ann).await.0, 403);
+    let given = s.answers(&as_ben, id, "approve", 200).await;
+    assert_eq!(given["approved"]["who"], recorded(s, &ben));
+    let made = s.approved_at(ON_WEB).await;
+    assert_eq!(made[0]["spec"]["principal"], recorded(s, &ann));
+    // It has a condition, its end: that it applies is not said.
+    assert_eq!(made[0]["status"], json!({}));
+    assert_eq!(s.get(NETWORKS, &as_ann).await.0, 200);
+    for other in [&as_ben, &as_carl] {
+        assert_eq!(s.get(NETWORKS, other).await.0, 403);
+    }
+    t.later.store(3600, Ordering::SeqCst);
+    assert_eq!(s.get(NETWORKS, &as_ann).await.0, 403);
+    t.s.end().await;
+}
+
+/// A local user who has `admin` by an approval gives roles and eligibilities to others, and none that names
+/// themself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_local_user_with_admin_for_a_time_gives_themself_nothing() {
+    let t = Timed::new().await;
+    let s = &t.s;
+    let (ann, ben) = (s.local_user("ann").await, s.local_user("ben").await);
+    let by = s.eligible_local(&org(), "admin", &ann, &ben).await;
+    let (as_ann, as_ben) = (s.session_of(&ann).await, s.session_of(&ben).await);
+    let id = s.wanted(&as_ann, &by).await;
+    s.answers(&as_ben, &id, "approve", 200).await;
+    let (me, other) = (local(None, ann.uid()), local(None, ben.uid()));
+    for role in ["viewer", "admin"] {
+        for (uri, body) in [
+            (ON_ORG, gives(role, me.clone())),
+            (ON_WEB, gives(role, me.clone())),
+            (ELIGIBLE, eligibility(role, me.clone(), other.clone())),
+            (ELIGIBLE, eligibility(role, other.clone(), me.clone())),
+        ] {
+            let v = s.has(&as_ann, ("POST", uri), body, 403).await;
+            assert!(said(&v).contains("only for a time"), "{uri} {role}: {v}");
+        }
+    }
+    let zoe = named("user", "zoe");
+    for (uri, body) in [
+        (ON_ORG, gives("viewer", other.clone())),
+        (ELIGIBLE, eligibility("viewer", other.clone(), zoe.clone())),
+        (ELIGIBLE, eligibility("viewer", zoe, other)),
+    ] {
+        s.has(&as_ann, ("POST", uri), body, 200).await;
+    }
+    t.s.end().await;
+}
+
+/// Nothing is approved for a local user who was disabled or is gone since they asked, also when that comes while
+/// the approval is made. Once they are enabled the request is approved, if it still waits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nothing_is_approved_for_a_user_who_is_disabled_or_gone() {
+    let mut t = Timed::new().await;
+    let s = &mut t.s;
+    let (ann, ben) = (s.local_user("ann").await, s.local_user("ben").await);
+    let by = s.eligible_local(&web(), "viewer", &ann, &ben).await;
+    let (as_ann, as_ben) = (s.session_of(&ann).await, s.session_of(&ben).await);
+    let id = s.wanted(&as_ann, &by).await;
+    let key = format!("iam/orgs/acme/local/users/{}", ann.uid());
+    let off = ann.disabled().unwrap();
+
+    s.stores(&off).await;
+    let v = s.answers(&as_ben, &id, "approve", 400).await;
+    assert!(said(&v).contains("user_disabled"), "{v}");
+    let gone = Operation::Delete { key: at(&key) };
+    s.e.moves(&org(), vec![gone]).await;
+    let v = s.answers(&as_ben, &id, "approve", 400).await;
+    assert!(said(&v).contains("user_gone"), "{v}");
+
+    // They are read for the eligibility, and once more for the role: after that, only the state key of the
+    // organization tells the approval.
+    s.stores(&ann).await;
+    let seam = s.e.st.seam.clone();
+    let held = s.held_after_reading_of(key.leak());
+    s.app = customers(&s.e.st, &s.keys);
+    let disable = async {
+        held.until_entered(1).await;
+        held.go.add_permits(1);
+        held.until_entered(2).await;
+        s.stores(&off).await;
+        held.go.add_permits(9);
+    };
+    let (v, ()) = tokio::join!(s.answers(&as_ben, &id, "approve", 400), disable);
+    assert!(said(&v).contains("user_disabled"), "{v}");
+    s.e.st.seam = seam;
+    s.app = customers(&s.e.st, &s.keys);
+    assert_eq!(s.approved_at(ON_WEB).await.len(), 0);
+
+    s.stores(&off.enabled().unwrap()).await;
+    s.answers(&as_ben, &id, "approve", 200).await;
+    assert_eq!(s.approved_at(ON_WEB).await.len(), 1);
+    t.s.end().await;
+}
+
+/// An approver who is disabled while they approve gives nothing: the approval is decided again, and they have no
+/// session by then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_approver_who_is_disabled_meanwhile_approves_nothing() {
+    let mut t = Timed::new().await;
+    let s = &mut t.s;
+    let (ann, ben) = (s.local_user("ann").await, s.local_user("ben").await);
+    let by = s.eligible_local(&web(), "viewer", &ann, &ben).await;
+    let (as_ann, as_ben) = (s.session_of(&ann).await, s.session_of(&ben).await);
+    let id = s.wanted(&as_ann, &by).await;
+    let seam = s.e.st.seam.clone();
+    // The one who asked is read once the approver was let in.
+    let key = format!("iam/orgs/acme/local/users/{}", ann.uid());
+    let held = s.held_after_reading_of(key.leak());
+    s.app = customers(&s.e.st, &s.keys);
+    let disable = async {
+        held.until_entered(1).await;
+        s.stores(&ben.disabled().unwrap()).await;
+        held.go.add_permits(9);
+    };
+    let _ = tokio::join!(s.answers(&as_ben, &id, "approve", 401), disable);
+    s.e.st.seam = seam;
+    s.app = customers(&s.e.st, &s.keys);
+    assert_eq!(s.approved_at(ON_WEB).await.len(), 0);
+    s.stores(&ben).await;
+    s.answers(&as_ben, &id, "approve", 200).await;
+    t.s.end().await;
+}
+
+/// Nothing is approved for a user whose record cannot be read, and the log says whose it is. It says too when an
+/// eligibility that cannot be read is passed over at a delete.
+#[tokio::test]
+async fn what_names_a_user_and_cannot_be_read_is_logged() {
+    let t = Timed::new().await;
+    let s = &t.s;
+    let (ann, ben) = (s.local_user("ann").await, s.local_user("ben").await);
+    let by = s.eligible_local(&web(), "viewer", &ann, &ben).await;
+    let (as_ann, as_ben) = (s.session_of(&ann).await, s.session_of(&ben).await);
+    let id = s.wanted(&as_ann, &by).await;
+    let key = format!("iam/orgs/acme/local/users/{}", ann.uid());
+    s.e.put(&key, json!({"name": "ann-of-old"})).await;
+    let (_set, lines) = crate::places::tests::logged("cannot be read");
+    s.answers(&as_ben, &id, "approve", 503).await;
+    assert_eq!(s.approved_at(ON_WEB).await.len(), 0);
+    let said = lines();
+    assert!(!said.is_empty());
+    for line in &said {
+        let whose = line.contains("acme") && line.contains(&ann.uid().to_string());
+        assert!(whose && !line.contains("ann-of-old"), "{line}");
+    }
+
+    s.e.done("POST", "/v1/orgs/acme/users?user_id=bob", json!({}))
+        .await;
+    let bob = "/v1/orgs/acme/users/bob";
+    s.e.done("POST", &format!("{bob}:disable"), json!({})).await;
+    s.e.put("iam/orgs/acme/eligible/damaged", json!({"v": 99}))
+        .await;
+    s.e.done("DELETE", bob, json!(null)).await;
+    let passed_over = |l: &String| l.contains("eligibilities that cannot be read");
+    let said: Vec<_> = lines().into_iter().filter(passed_over).collect();
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].contains("damaged=1"), "{said:?}");
+    t.s.end().await;
+}
+
+/// A role that was approved ends with its user: nothing is left of it at the next request once they are
+/// disabled. They are not deleted while its role binding or an eligibility names them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_approved_role_ends_with_its_user() {
+    let t = Timed::new().await;
+    let s = &t.s;
+    let made = s.e.done("POST", NEW_ANN, json!({})).await;
+    let uid: Uuid = text(&made, "/user/metadata/uid").parse().unwrap();
+    let (ann, ben) = (s.user_at(uid).await, s.local_user("ben").await);
+    let by = s.eligible_local(&web(), "viewer", &ann, &ben).await;
+    let (as_ann, as_ben) = (s.session_of(&ann).await, s.session_of(&ben).await);
+    let id = s.wanted(&as_ann, &by).await;
+    s.answers(&as_ben, &id, "approve", 200).await;
+    assert_eq!(s.get(NETWORKS, &as_ann).await.0, 200);
+    s.e.done("POST", &format!("{ANN}:disable"), json!({})).await;
+    assert_eq!(s.get(NETWORKS, &as_ann).await.0, 401);
+    let given = s.approved_at(ON_WEB).await;
+    let is_off = json!({"applies": false, "reason": "user_disabled"});
+    assert_eq!(given[0]["status"], is_off);
+
+    let kept = async |by_what: &str| {
+        let (status, v) = s.e.by_key("DELETE", ANN, json!(null)).await;
+        assert_eq!(status, 400, "{v}");
+        assert!(said(&v).contains(by_what), "{v}");
+    };
+    kept(text(&given[0], "/metadata/uid")).await;
+    s.answers(&as_ben, &id, "revoke", 200).await;
+    kept(&format!("orgs/acme/eligibilities/{by}")).await;
+    s.e.done("DELETE", &format!("{ELIGIBLE}/{by}"), json!({}))
+        .await;
+    s.e.done("DELETE", ANN, json!(null)).await;
+    t.s.end().await;
+}

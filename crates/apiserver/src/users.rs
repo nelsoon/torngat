@@ -48,7 +48,7 @@ use crate::role_bindings::{is_only_administrator, may_make_admin, shown_author, 
 use crate::routes::Target;
 use crate::tenancy::delete::state_as;
 use crate::tenancy::{Body, changed, log_change, path, resolved, unreadable, write_at};
-use crate::{ApiError, AppState, deny_rules, pages, role_bindings};
+use crate::{ApiError, AppState, deny_rules, eligibilities, pages, role_bindings};
 
 /// The custom method that keeps a user out: `{user}:disable`.
 pub(crate) const DISABLE: &str = ":disable";
@@ -633,7 +633,7 @@ async fn act_in(
             sent.compare(&read.shown(st, a.name.clone()))?;
         }
         if matches!(act, Act::ResetPasskeys(_)) {
-            may_reset(st, by, &a, uid).await?;
+            may_reset(st, by, &a, (organization, uid)).await?;
         }
         let Some(decided) = decide(st, &a, organization, &user, &mut read, act)? else {
             return Ok((read.shown(st, a.name), None));
@@ -827,6 +827,7 @@ async fn delete_in(
         let (what, home) = (a.path(), (&a.org, organization));
         role_bindings::none_names_user(st, by, home, &gone, &what).await?;
         deny_rules::none_names_user(st, by, home, &gone, &what).await?;
+        eligibilities::none_names_user(st, by, home, &gone, &what).await?;
         let mut keys = vec![name_key(&a.org, &a.name)?];
         for uid in &gone {
             keys.extend([
@@ -879,24 +880,32 @@ fn is_caller(by: &Authorized, uid: Uuid) -> bool {
     matches!(by.who(), Who::User(user) if user.local_uid() == Some(uid))
 }
 
-/// Refuses `by` a new code for somebody else who has the role `admin` on the organization, unless it is the
-/// emergency account: whoever has the code is that administrator (owner's decision Q864). Read after the
-/// organization's state key, on which the write is conditioned and which whoever gives a role puts again.
+/// Refuses `by` a new code for somebody else who has the role `admin` on the organization, or whom an
+/// eligibility lets ask for it or approve it, unless it is the emergency account: whoever has the code is that
+/// administrator (owner's decision Q864). Read after the organization's state key, on which the write is
+/// conditioned and which whoever gives a role or makes an eligibility puts again.
 async fn may_reset(
     st: &AppState,
     by: &Authorized,
     a: &UserName,
-    uid: Uuid,
+    (organization, uid): (Uuid, Uuid),
 ) -> Result<(), ApiError> {
     if by.principal().is_emergency() || is_caller(by, uid) {
         return Ok(());
     }
-    let Some(found) = may_make_admin(st, &by.node()?.of, uid).await? else {
-        return Ok(());
-    };
-    let why = match found.binding {
-        Some(_) => "has the role admin on the organization",
-        None => "may have the role admin, as a role binding on the organization cannot be read",
+    let why = if let Some(found) = may_make_admin(st, &by.node()?.of, uid).await? {
+        match found.binding {
+            Some(_) => "has the role admin on the organization",
+            None => "may have the role admin, as a role binding on the organization cannot be read",
+        }
+    } else {
+        match eligibilities::may_lead_to_admin(st, (&a.org, organization), uid).await? {
+            Some(true) => "may ask for the role admin on the organization, or approve it",
+            Some(false) => {
+                "may be allowed to ask for the role admin or approve it, as an eligibility cannot be read"
+            }
+            None => return Ok(()),
+        }
     };
     Err(ApiError::EmergencyOnly(format!(
         "{} {why}: only the organization's emergency account resets the passkeys of another \

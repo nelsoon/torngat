@@ -14,8 +14,8 @@ use std::collections::BTreeMap;
 
 use axum::extract::{Extension, Path, State};
 use torngat_api::access::{
-    AccessError, CreateEligibilityRequest, Eligibility, EligibilityMeta, EligibilityStatus,
-    MAX_ELIGIBILITIES_PER_ORGANIZATION, Member,
+    AccessError, CreateEligibilityRequest, Eligibility, EligibilityMeta, EligibilitySpec,
+    EligibilityStatus, MAX_ELIGIBILITIES_PER_ORGANIZATION, Member,
 };
 use torngat_api::iam::{Node, NotApplied, Origin, Principal as Grantee, RoleBindingStatus};
 use torngat_api::tenancy::StateKey;
@@ -23,7 +23,7 @@ use torngat_api::view::Empty;
 use torngat_api::{Name, Scope};
 use torngat_iam::{
     BindingRecord, EligibilityRecord, Format, Gives, NodeFacts, Permission, Principal, Reach,
-    StoredBinding, Who,
+    StoredBinding, Who, gives_admin,
 };
 use torngat_store::{Condition, Key, Operation, Prefix, Versioned};
 use uuid::Uuid;
@@ -36,7 +36,9 @@ use crate::handlers::{ListQuery, ListResponse, body, in_own_task, last_segment, 
 use crate::load::NodeRead;
 use crate::merge::Tagged;
 use crate::pages;
-use crate::role_bindings::{Given, role_as, shown_as, shown_author, still_there, write_on};
+use crate::role_bindings::{
+    Given, named_to, role_as, shown_as, shown_author, still_there, write_on,
+};
 use crate::tenancy::{Body, changed, log_change, path, resolved, state_key, state_now};
 use crate::{ApiError, AppState};
 
@@ -72,6 +74,35 @@ pub(crate) fn below(on: &Node) -> Option<&Node> {
     Some(on).filter(|on| !matches!(on, Node::Organization { .. }))
 }
 
+/// Those whom `spec` names: who may ask, and who approves.
+fn members(spec: &EligibilitySpec) -> impl Iterator<Item = &Member> {
+    std::iter::once(&spec.principal).chain(&spec.approvers)
+}
+
+/// [`members`], as a role binding names them.
+fn named(spec: &EligibilitySpec) -> Vec<Grantee> {
+    members(spec).cloned().map(Grantee::from).collect()
+}
+
+/// The role binding, never stored, that gives who may ask by `record` its role for good.
+fn as_given(record: &EligibilityRecord) -> BindingRecord {
+    BindingRecord {
+        v: Format,
+        uid: record.uid,
+        node: record.node.clone(),
+        node_uid: Some(record.node_uid),
+        role: record.spec.role.clone(),
+        role_owner: record.spec.role_owner,
+        role_uid: record.spec.role_uid,
+        principal: record.spec.principal.clone().into(),
+        create_time: record.create_time,
+        created_by: record.created_by.clone(),
+        origin: Origin::Direct,
+        request: None,
+        condition: None,
+    }
+}
+
 /// What says of eligibilities whether those whom they name count.
 pub(crate) struct Judge<'a> {
     st: &'a AppState,
@@ -81,12 +112,25 @@ pub(crate) struct Judge<'a> {
 }
 
 impl<'a> Judge<'a> {
-    pub(crate) fn new(st: &'a AppState, given: Given) -> Self {
+    /// `given`: with the local users whom the eligibilities to be judged name, asked for.
+    fn new(st: &'a AppState, given: Given) -> Self {
         Self {
             st,
             given,
             places: BTreeMap::new(),
         }
+    }
+
+    /// To judge `these`, by what there is now of the organization `on`.
+    pub(crate) async fn of(
+        st: &'a AppState,
+        on: &NodeRead,
+        these: impl IntoIterator<Item = &EligibilityRecord>,
+    ) -> Result<Self, ApiError> {
+        let mut given = Given::read(st, on, false).await?;
+        let all: Vec<_> = these.into_iter().flat_map(|r| named(&r.spec)).collect();
+        given.ask_users(st, &all, st.loads.by()).await?;
+        Ok(Self::new(st, given))
     }
 
     async fn state_of(&mut self, place: &Node) -> Option<Option<StateKey>> {
@@ -100,26 +144,12 @@ impl<'a> Judge<'a> {
     }
 
     /// Whether each of those that `record` names counts: who may ask, as a role binding that gives them
-    /// the role would; an approver, who needs no role, while their provider does.
+    /// the role would; an approver, who needs no role, while their provider does, or a local user while they
+    /// are there and not disabled.
     pub(crate) async fn status(&mut self, record: &EligibilityRecord) -> EligibilityStatus {
-        // Never stored.
         let as_if_given = StoredBinding {
             id: record.uid.to_string(),
-            binding: Some(BindingRecord {
-                v: Format,
-                uid: record.uid,
-                node: record.node.clone(),
-                node_uid: Some(record.node_uid),
-                role: record.spec.role.clone(),
-                role_owner: record.spec.role_owner,
-                role_uid: record.spec.role_uid,
-                principal: record.spec.principal.clone().into(),
-                create_time: record.create_time,
-                created_by: record.created_by.clone(),
-                origin: Origin::Direct,
-                request: None,
-                condition: None,
-            }),
+            binding: Some(as_given(record)),
         };
         let principal = match below(&record.node) {
             None => self.given.status(&as_if_given),
@@ -238,8 +268,8 @@ pub async fn list_eligibilities(
     let (found, next) = found.await?;
     let mut items = Vec::with_capacity(found.len());
     if !found.is_empty() {
-        let given = Given::read(&st, authorized.node()?, false).await?;
-        let mut judge = Judge::new(&st, given);
+        let these = found.iter().filter_map(|(_, record)| record.as_ref());
+        let mut judge = Judge::of(&st, authorized.node()?, these).await?;
         for (id, record) in found {
             let shown = judge.shown(&id, record).await;
             items.push((id, shown));
@@ -268,8 +298,8 @@ pub async fn get_eligibility(
     if found.is_none() {
         return Err(ApiError::NotFound(eligibility_path(&org, &id)));
     }
-    let given = Given::read(&st, authorized.node()?, false).await?;
-    Ok(Show(Judge::new(&st, given).shown(&id, record).await))
+    let mut judge = Judge::of(&st, authorized.node()?, &record).await?;
+    Ok(Show(judge.shown(&id, record).await))
 }
 
 pub async fn create_eligibility(
@@ -300,9 +330,7 @@ async fn create_in(
     asked: CreateEligibilityRequest,
 ) -> Result<Show<Eligibility>, ApiError> {
     let place = below(&asked.node).cloned();
-    // Who may ask, and who may give it to those.
-    let named = std::iter::once(&asked.spec.principal).chain(&asked.spec.approvers);
-    let named: Vec<_> = named.cloned().map(Grantee::from).collect();
+    let named = named(&asked.spec);
     let reach = Reach::of(by, org, &named);
     let gives = Gives::Role(asked.spec.role.clone(), asked.spec.role_owner, reach);
     match &place {
@@ -334,8 +362,9 @@ async fn create_in(
         if failed > 0 {
             retry_wait(failed).await;
         }
-        let given = Given::read(st, on, false).await?;
+        let mut given = Given::read(st, on, false).await?;
         record.node_uid = resolved(&on.of, Some(given.state))?;
+        given.ask_users(st, &named, st.loads.by()).await?;
         // Each that is stored counts, whether it can be read or not.
         let most = MAX_ELIGIBILITIES_PER_ORGANIZATION;
         let rows = st.seam.list(&eligibilities_of(org)?, None, most).await?;
@@ -359,10 +388,11 @@ async fn create_in(
         let mut providers = BTreeMap::new();
         let approvers = record.spec.approvers.iter_mut();
         for member in [&mut record.spec.principal].into_iter().chain(approvers) {
+            let is_group = matches!(member, Member::Group(_));
             let who = member.identity_mut();
-            let (uid, at) = given.provider(&who.provider)?;
+            let (uid, at) = given.named(who, is_group)?;
             who.provider_uid = Some(uid);
-            providers.insert(uid, at);
+            providers.extend(at.map(|at| (uid, at)));
         }
         was.extend(providers.into_values());
         let same = rows.iter().find_map(|(key, v)| {
@@ -464,4 +494,73 @@ async fn delete_in(
         }
     }
     Err(changed(&on.of))
+}
+
+/// The eligibilities of `org` that name one of `users`, local users of it, as who may ask or as an approver,
+/// each by its id. One that cannot be read, `None`, could name them.
+async fn naming(
+    st: &AppState,
+    (org, uid): (&Name, Uuid),
+    users: &[Uuid],
+) -> Result<Vec<(String, Option<EligibilityRecord>)>, ApiError> {
+    let ids: Vec<String> = users.iter().map(Uuid::to_string).collect();
+    let is_one = |member: &Member| match member {
+        Member::User(who) => who.provider_uid == Some(uid) && ids.contains(&who.id),
+        Member::Group(_) => false,
+    };
+    let most = MAX_ELIGIBILITIES_PER_ORGANIZATION;
+    let rows = st.seam.list(&eligibilities_of(org)?, None, most).await?;
+    let read = rows.iter().map(|(key, v)| {
+        let id = last_segment(key);
+        let record = EligibilityRecord::decode(org.as_str(), id, &v.value);
+        (id.to_owned(), record.ok())
+    });
+    let names = |r: &EligibilityRecord| members(&r.spec).any(is_one);
+    let found = read.filter(|(_, record)| record.as_ref().is_none_or(names));
+    Ok(found.collect())
+}
+
+/// Refuses the delete of the local users `users`, `what`, of the organization `org` with the `uid`, while an
+/// eligibility names one, also one whose place is gone: it would name nobody. One that cannot be read lets
+/// nobody ask or approve, and does not hold them back.
+///
+/// The order of a delete and a create is as for a role binding ([`crate::role_bindings::none_names_user`]).
+pub(crate) async fn none_names_user(
+    st: &AppState,
+    by: &Authorized,
+    (org, uid): (&Name, Uuid),
+    users: &[Uuid],
+    what: &str,
+) -> Result<(), ApiError> {
+    let found = naming(st, (org, uid), users).await?.into_iter();
+    let (found, damaged): (Vec<_>, Vec<_>) = found.partition(|(_, record)| record.is_some());
+    if !damaged.is_empty() {
+        tracing::warn!(owner = %org, damaged = damaged.len(),
+            "eligibilities that cannot be read do not hold back a delete");
+    }
+    let found: Vec<_> = found
+        .into_iter()
+        .map(|(id, _)| eligibility_path(org, &id))
+        .collect();
+    if found.is_empty() {
+        return Ok(());
+    }
+    let these = named_to(by, Permission::IamEligibilitiesList, org, found).await?;
+    Err(ApiError::FailedPrecondition(format!(
+        "{what} may ask for a role or approve one, remove these eligibilities first{these}"
+    )))
+}
+
+/// Whether an eligibility on the organization `org` with the `uid` itself names its local user `user`, as who
+/// may ask or as an approver, for the predefined role `admin`. `None`: none does; `Some(false)`: one cannot be
+/// read, and could.
+pub(crate) async fn may_lead_to_admin(
+    st: &AppState,
+    home: (&Name, Uuid),
+    user: Uuid,
+) -> Result<Option<bool>, ApiError> {
+    let is_admin = |r: &EligibilityRecord| below(&r.node).is_none() && gives_admin(&as_given(r));
+    let found = naming(st, home, &[user]).await?.into_iter();
+    let mut found = found.filter(|(_, record)| record.as_ref().is_none_or(is_admin));
+    Ok(found.next().map(|(_, record)| record.is_some()))
 }

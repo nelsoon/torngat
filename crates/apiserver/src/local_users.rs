@@ -108,6 +108,9 @@ pub(crate) async fn find(
                 None => Found::Unreadable,
                 Some(read) => Found::decode(uid, *user, read.get(n).and_then(Option::as_ref)),
             };
+            if one == Found::Unreadable {
+                tracing::error!(%org, %user, "a local user's record cannot be read: they have nothing");
+            }
             found.insert(user.to_string(), one);
         }
     }

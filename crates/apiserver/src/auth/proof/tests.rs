@@ -197,6 +197,7 @@ fn every_place_that_a_handler_asks_on_is_known() {
         ("eligibilities.rs create_in: .giving_in(", 2),
         ("eligibilities.rs get_eligibility: Sees::of(", 1),
         ("eligibilities.rs list_eligibilities: Sees::of(", 1),
+        ("eligibilities.rs none_names_user:  named_to(", 1),
         ("eligibilities.rs of: .lacks(", 1),
         ("eligibilities.rs twice: .lacks(", 1),
         ("platform/members.rs make: .asking(", 1),
