@@ -220,28 +220,19 @@ async fn a_local_user_is_named_by_their_name() {
     u.end().await;
 }
 
-/// A user whose name is the uid of another gets nothing that was meant for that one.
+/// A user whose name has the form of a uid gets nothing that was meant for whoever has that uid.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_text_that_is_a_uid_is_looked_up_by_nobody_s_name() {
     let u = Users::new().await;
-    // A uid can begin with a letter, and so be a name. The API makes them at random.
-    let marie = loop {
-        let uid = u.create("marie").await;
-        if uid.starts_with(|c: char| c.is_ascii_alphabetic()) {
-            break uid;
-        }
-        std::fs::remove_file(u.file("marie")).unwrap();
-        u.ok("user disable marie --org acme").await;
-        u.ok("user delete marie --org acme --confirm marie").await;
-    };
-    let other = u.create(&marie).await;
-    assert_ne!(other, marie);
+    // One that the API makes begins with the time, so with a digit for ages, and a name with a letter.
+    let uid = "abcdef01-2345-7000-8000-000000000001";
+    assert_ne!(u.create(uid).await, uid);
     let o = u
-        .ok(&format!(
-            "access grant viewer user:local/{marie} --org acme"
-        ))
+        .run(&format!("access grant viewer user:local/{uid} --org acme"))
         .await;
-    assert_eq!(o.json()["spec"]["principal"]["id"], *marie);
-    assert_eq!(o.json()["status"]["user_name"], "marie");
+    assert_eq!(o.code, 1, "{}", o.stdout);
+    let none = format!("there is no local user {uid}");
+    assert!(o.stderr.contains(&none), "{}", o.stderr);
+    assert!(!o.stderr.contains("by their name"), "{}", o.stderr);
     u.end().await;
 }
