@@ -105,7 +105,7 @@ pub(crate) fn agreed_since(
 ) -> Option<u64> {
     let says = |of: &Name, v: &Versioned| StoredAgreement::decode(of.as_str(), &v.value).ok();
     let (inbound_access, outbound_access) = (inbound_access?, outbound_access?);
-    let agreed = says(home, inbound_access)?.inbound_access && says(at, outbound_access)?.outbound_access;
+    let agreed = says(home, inbound_access)?.lets_in && says(at, outbound_access)?.lets_out;
     agreed.then_some(inbound_access.revision.max(outbound_access.revision))
 }
 
@@ -310,14 +310,14 @@ fn shown(
             _ => AgreementState::Waiting,
         })
     };
-    let inbound_access = read.as_ref().map(|r| r.inbound_access);
-    let outbound_access = read.as_ref().map(|r| r.outbound_access);
+    let inbound_access = read.as_ref().map(|r| r.lets_in);
+    let outbound_access = read.as_ref().map(|r| r.lets_out);
     ExternalAgreement {
         name,
         inbound_access,
         outbound_access,
-        inbound_state: state(inbound_access, theirs.map(|t| t.outbound_access)),
-        outbound_state: state(outbound_access, theirs.map(|t| t.inbound_access)),
+        inbound_state: state(inbound_access, theirs.map(|t| t.lets_out)),
+        outbound_state: state(outbound_access, theirs.map(|t| t.lets_in)),
         etag: etag(st.cluster, v.revision),
         update_time: read.as_ref().map(|r| r.update_time),
         unreadable: read.is_none(),
@@ -459,7 +459,7 @@ async fn change(
                         }
                         let says = StoredAgreement::decode(named.other.as_str(), &old.value);
                         let as_asked = |r: StoredAgreement| {
-                            r.inbound_access == new.inbound_access && r.outbound_access == new.outbound_access
+                            r.lets_in == new.inbound_access && r.lets_out == new.outbound_access
                         };
                         if says.is_ok_and(as_asked) {
                             return Ok(Some(old.clone()));
@@ -475,8 +475,8 @@ async fn change(
                 let record = StoredAgreement {
                     v: Format,
                     organization: named.other.clone(),
-                    inbound_access: new.inbound_access,
-                    outbound_access: new.outbound_access,
+                    lets_in: new.inbound_access,
+                    lets_out: new.outbound_access,
                     update_time: now(),
                     updated_by: by.author(),
                 };
@@ -524,7 +524,7 @@ async fn has_room(
         let rows = st.seam.list(&all, after.as_ref(), MAX_PAGE).await?;
         for (key, v) in rows.iter().filter(|(key, _)| *key != own) {
             let read = StoredAgreement::decode(last_segment(key), &v.value);
-            let says = read.map_or((true, true), |r| (r.inbound_access, r.outbound_access));
+            let says = read.map_or((true, true), |r| (r.lets_in, r.lets_out));
             inbound_access += usize::from(says.0);
             outbound_access += usize::from(says.1);
         }

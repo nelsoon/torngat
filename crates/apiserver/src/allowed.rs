@@ -126,9 +126,9 @@ fn shown(
     AllowedExternal {
         name: other,
         etag: etag(st.cluster, v.revision),
-        reference_time: read.as_ref().map(|r| r.reference_time),
+        external_id_time: read.as_ref().map(|r| r.reference_time),
         unreadable: read.is_none(),
-        reference: read.map(|r| r.reference),
+        external_id: read.map(|r| r.reference),
     }
 }
 

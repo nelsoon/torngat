@@ -63,7 +63,7 @@ fn limits_key(org: &Name) -> Result<Key, ApiError> {
 }
 
 fn limit_path(org: &Name, limit: &Name) -> String {
-    format!("orgs/{org}/constraints/custom/{constraint}")
+    format!("orgs/{org}/constraints/custom/{limit}")
 }
 
 /// The custom constraints of `org`, and what they were read from: at revision 0 while there are none.

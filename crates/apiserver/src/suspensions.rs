@@ -77,7 +77,7 @@ pub(crate) fn shown(
         time: None,
         changes: Vec::new(),
         etag: None,
-        lifted: None,
+        resumed: None,
         enforced: now.enforced().map(Into::into).into(),
         not_enforced_yet: NOT_ENFORCED_YET.map(Into::into).into(),
         instances: None,
@@ -90,7 +90,7 @@ pub(crate) fn shown(
         suspension.reason = Some(h.reason);
         suspension.by = Some(h.by);
         suspension.time = Some(h.time);
-        suspension.lifted = h.lifted.map(|l| Resumed {
+        suspension.resumed = h.lifted.map(|l| Resumed {
             by: l.by,
             time: l.time,
             reason: l.reason,

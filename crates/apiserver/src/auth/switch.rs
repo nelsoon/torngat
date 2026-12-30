@@ -284,7 +284,7 @@ impl Switch {
     /// then who they are now.
     async fn once(
         &mut self,
-        asked: &SwitchSessionRequest,
+        asked: &Asked,
     ) -> Result<Option<(SwitchToken, StoredSession, Option<Offer>)>, ApiError> {
         let to = &asked.organization;
         let (making, holder) = self.making(asked).await?;

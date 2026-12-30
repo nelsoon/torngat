@@ -977,7 +977,7 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
         auth::browser,
         auth::passkey::{enrolment, program, providers},
         catalog, console, constraints, custom_constraints, custom_roles, deny_rules, eligibilities,
-        super_admin, suspensions, groups, identity_providers, images, networks, outside, power,
+        super_admin, suspensions, groups, identity_providers, images, networks, external, power,
         quotas as customers_quotas, role_bindings, service_accounts, storage, tag_bindings, tags,
         tenancy, tokens, troubleshoot, trusts, users,
     };

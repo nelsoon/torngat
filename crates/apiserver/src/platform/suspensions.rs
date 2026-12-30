@@ -625,7 +625,7 @@ async fn resume(
         }
         let mut suspension = shown(st, of, hold, done?)?;
         // Also of a record that could not be read, which has none.
-        suspension.lifted = Some(api::Resumed {
+        suspension.resumed = Some(api::Resumed {
             by: resumed.by,
             time: resumed.time,
             reason: resumed.reason,

@@ -74,13 +74,13 @@ impl Trusted {
         let mut agreed = agreed_with(st, at, &others, st.loads.by()).await?;
         // Its state key was read before the rest, and every change of the rest puts it again.
         let home = agreed.remove(&self.org).ok_or_else(refused)?;
-        let found = allowed_with(st, (&self.org, &self.account), at, &asked.reference).await?;
+        let found = allowed_with(st, (&self.org, &self.account), at, &asked.external_id).await?;
         let trust = StoredTrust {
             organization: self.org.clone(),
             organization_uid: home.uid(),
             account: self.account.clone(),
             account_uid: found.ok_or_else(refused)?,
-            reference: asked.reference.clone(),
+            reference: asked.external_id.clone(),
             create_time: now(),
             created_by: by.principal().author(),
         };
@@ -148,7 +148,7 @@ pub(crate) fn shown(trust: StoredTrust) -> AccountTrust {
     AccountTrust {
         organization,
         account,
-        reference,
+        external_id: reference,
         create_time,
         created_by: shown_author(created_by),
     }

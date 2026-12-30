@@ -374,6 +374,7 @@ wire!(
     torngat_api::user::RemoveUserPasskeyRequest,
     session::CreateSessionRequest,
     session::SwitchSessionRequest,
+    session::ImpersonateRequest,
     settings::BootSettings,
     settings::ImageSettings,
     settings::LevelHold,
