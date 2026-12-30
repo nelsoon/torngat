@@ -4,15 +4,15 @@ import { applicationOf, isName } from '../shared/config'
 import { Asks, Going, Press, Shell, Title, Trouble, useOrganization, Words } from '../shared/parts'
 import type { Provider } from '../shared/journey'
 import { useTask } from '../shared/useTask'
-import { strings } from '../strings'
+import { problemOf, strings } from '../strings'
 import { Company, providersOf } from './Company'
-import { signIn, signInProgram } from './emergency'
+import { signIn, signInProgram, type Account } from './emergency'
 import { NewPasskey } from './NewPasskey'
 import { handOver, programIn, type Program } from './program'
 
 const text = strings.signIn
 
-type At = 'start' | 'company' | 'emergency' | 'code' | 'another'
+type At = 'start' | 'company' | 'account' | 'code' | 'another'
 
 /** What the address fills in: an organization, or a program that waits. Nothing else of it is read. */
 const named = () => window.location.hash.slice(1)
@@ -36,6 +36,7 @@ export function SignIn() {
 function WaysIn() {
   const [at, setAt] = useState<At>('start')
   const [org, setOrg] = useState(named)
+  const [kind, setKind] = useState<Account['kind']>('emergency')
   const [providers, setProviders] = useState<Provider[]>([])
   // Whether a step was left for this one, whose heading then gets the focus.
   const [moved, setMoved] = useState(false)
@@ -50,7 +51,9 @@ function WaysIn() {
     window.addEventListener('hashchange', read)
     return () => window.removeEventListener('hashchange', read)
   }, [at])
-  const emergency = () => go('emergency')
+  const of = { org, kind }
+  const account = () => go('account')
+  const start = () => go('start')
   return (
     <Shell>
       {at === 'start' && (
@@ -58,23 +61,32 @@ function WaysIn() {
           key={org}
           org={org}
           first={!moved}
-          onGo={(next, name) => {
+          onGo={(next, name, kind = 'emergency') => {
             setOrg(name)
+            setKind(kind)
             go(next)
           }}
           onProviders={setProviders}
         />
       )}
-      {at === 'company' && <Company org={org} providers={providers} onBack={() => go('start')} />}
-      {at === 'emergency' && (
-        <Emergency org={org} onAnother={() => go('another')} onBack={() => go('start')} />
+      {at === 'company' && <Company org={org} providers={providers} onBack={start} />}
+      {at === 'account' && (
+        <WithPasskey
+          of={of}
+          onCode={() => go('code')}
+          onAnother={() => go('another')}
+          onBack={start}
+        />
       )}
       {at === 'code' && (
-        <NewPasskey by="code" org={org} onSignIn={emergency} onBack={() => go('start')} />
+        <NewPasskey
+          by="code"
+          of={of}
+          onSignIn={account}
+          onBack={kind === 'user' ? account : start}
+        />
       )}
-      {at === 'another' && (
-        <NewPasskey by="passkey" org={org} onSignIn={emergency} onBack={emergency} />
-      )}
+      {at === 'another' && <NewPasskey by="passkey" of={of} onSignIn={account} onBack={account} />}
     </Shell>
   )
 }
@@ -87,7 +99,7 @@ function Start({
 }: {
   org: string
   first: boolean
-  onGo: (next: At, org: string) => void
+  onGo: (next: At, org: string, kind?: Account['kind']) => void
   onProviders: (found: Provider[]) => void
 }) {
   const { field, withName } = useOrganization(org)
@@ -106,7 +118,10 @@ function Start({
         <Press busy={busy}>{text.company}</Press>
       </Asks>
       <Going busy={busy} wait={wait} doing={strings.asking} />
-      <Press look="other" onPress={() => withName((name) => onGo('emergency', name))}>
+      <Press look="other" onPress={() => withName((name) => onGo('account', name, 'user'))}>
+        {text.user}
+      </Press>
+      <Press look="other" onPress={() => withName((name) => onGo('account', name))}>
         {text.emergency}
       </Press>
       <Press look="other" onPress={() => withName((name) => onGo('code', name))}>
@@ -116,30 +131,38 @@ function Start({
   )
 }
 
-function Emergency({
-  org,
+function WithPasskey({
+  of,
+  onCode,
   onAnother,
   onBack,
 }: {
-  org: string
+  of: Account
+  onCode: () => void
   onAnother: () => void
   onBack: () => void
 }) {
   const { run, busy, wait, device, problem } = useTask()
+  const words = text.accounts[of.kind]
   const start = () =>
     run(async (waits) => {
-      await signIn(org, waits)
-      window.location.assign(applicationOf(org))
+      await signIn(of, waits)
+      window.location.assign(applicationOf(of.org))
     })
   return (
     <>
-      <Title>{text.account(org)}</Title>
-      <Words>{text.accountText}</Words>
-      {problem && <Trouble>{strings.problems[problem](org)}</Trouble>}
+      <Title>{words.title(of.org)}</Title>
+      <Words>{words.text}</Words>
+      {problem && <Trouble>{problemOf(of, problem)}</Trouble>}
       <Press busy={busy} onPress={start}>
         {text.withPasskey}
       </Press>
       <Going busy={busy} wait={wait} doing={device ? text.waiting : strings.asking} />
+      {of.kind === 'user' && (
+        <Press look="plain" onPress={onCode}>
+          {text.userCode}
+        </Press>
+      )}
       <Press look="plain" onPress={onAnother}>
         {text.another}
       </Press>

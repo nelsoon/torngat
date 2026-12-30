@@ -43,7 +43,7 @@ export const enrolment = {
   user_name: 'acme emergency',
   algorithms: [-7, -8, -257],
 }
-const usual: Record<string, Answer> = {
+export const usual: Record<string, Answer> = {
   'POST emergency:challenge': { body: challenge },
   'POST emergency:challenge?purpose=enrolment': { body: challenge },
   [`POST emergency:challenge?purpose=program&program=${hash}`]: { body: challenge },

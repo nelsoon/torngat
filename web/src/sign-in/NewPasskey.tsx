@@ -2,16 +2,25 @@ import { useEffect, useState } from 'react'
 import { flushSync } from 'react-dom'
 
 import { Asks, Field, Going, Press, Title, Trouble, Words } from '../shared/parts'
+import { isName } from '../shared/config'
 import { ofTheDevice, type Kind } from '../shared/problem'
 import type { Waits } from '../shared/request'
 import { useTask } from '../shared/useTask'
-import { strings } from '../strings'
-import { beginWithCode, beginWithPasskey, confirm, enrol, showNew, type New } from './emergency'
+import { problemOf, strings } from '../strings'
+import {
+  beginWithCode,
+  beginWithPasskey,
+  confirm,
+  enrol,
+  showNew,
+  type Account,
+  type New,
+} from './emergency'
 import type { Enrolment, Until } from './passkey'
 
 const text = strings.signIn
 
-/** An emergency account's code, as the API writes one. */
+/** An account's code, as the API writes one. */
 const isCode = (code: string) => /^torngate1\.[0-9a-f]{16}\.[0-9a-f]{64}$/.test(code)
 
 /** What the API refuses in a name (`is_hidden`): nobody sees it on a screen. */
@@ -26,19 +35,21 @@ type Step =
   | { at: 'confirm'; made: New }
   | { at: 'done' }
 
-/** Gives the emergency account a passkey: its only one by a code, or one more by one that it has. */
+/** Gives an account a passkey: its only one by a code, or one more by one that it has. */
 export function NewPasskey({
   by,
-  org,
+  of,
   onSignIn,
   onBack,
 }: {
   by: 'code' | 'passkey'
-  org: string
+  of: Account
   onSignIn: () => void
   onBack: () => void
 }) {
+  const { org, kind } = of
   const [step, setStep] = useState<Step>({ at: 'form' })
+  const [user, setUser] = useState('')
   const [code, setCode] = useState('')
   const [name, setName] = useState('')
   const [sent, setSent] = useState(false)
@@ -48,7 +59,9 @@ export function NewPasskey({
   const [maybeDone, setMaybeDone] = useState(false)
   const { run, busy, wait, device, problem } = useTask()
 
-  const own = by === 'code' ? code.trim() : undefined
+  const who = user.trim()
+  const own =
+    by === 'code' ? { code: code.trim(), ...(kind === 'user' && { user: who }) } : undefined
   const called = name.trim()
 
   // A browser can keep a page that was left, and show it again as it was.
@@ -68,15 +81,16 @@ export function NewPasskey({
   }
   const enrolled = async (begun: Until<Enrolment>, waits: Waits) => {
     setAct('enrol')
-    setStep({ at: 'confirm', made: await enrol(org, begun, own, waits) })
+    setStep({ at: 'confirm', made: await enrol(of, begun, own, waits) })
   }
   const begin = () => {
     setSent(true)
-    if (!isPasskeyName(called) || (own !== undefined && !isCode(own))) return
+    if (!isPasskeyName(called)) return
+    if (own && (!isCode(own.code) || (own.user !== undefined && !isName(own.user)))) return
     setAct('begin')
     void run(async (waits) => {
-      if (own === undefined) setStep({ at: 'new', begun: await beginWithPasskey(org, waits) })
-      else await enrolled(await beginWithCode(org, own, waits), waits)
+      if (own === undefined) setStep({ at: 'new', begun: await beginWithPasskey(of, waits) })
+      else await enrolled(await beginWithCode(of, own, waits), waits)
     }, again)
   }
   const make = (begun: Until<Enrolment>) => run((waits) => enrolled(begun, waits), again)
@@ -86,7 +100,7 @@ export function NewPasskey({
       async (waits) => {
         const answer = await showNew(made, waits)
         setMaybeDone(true)
-        await confirm(org, answer, called, own, waits)
+        await confirm(of, answer, called, own, waits)
         setCode('')
         setStep({ at: 'done' })
       },
@@ -97,14 +111,15 @@ export function NewPasskey({
     )
   }
 
-  const words = (kind: Kind) => {
+  const words = text.accounts[kind]
+  const said = (kind: Kind) => {
     if (kind === 'over') return text.over[act === 'begin' && own !== undefined ? 'code' : act]
-    if (kind === 'refused' && own !== undefined) return text.codeRefused
-    return strings.problems[kind](org)
+    if (kind === 'refused' && own !== undefined) return words.codeRefused
+    return problemOf(of, kind)
   }
   const trouble = problem && (
     <Trouble>
-      {words(problem)}
+      {said(problem)}
       {maybeDone && !ofTheDevice(problem) && ` ${text.maybeDone}`}
     </Trouble>
   )
@@ -119,7 +134,7 @@ export function NewPasskey({
     return (
       <>
         <Title>{text.doneTitle}</Title>
-        <Words>{text.doneText(called, org)}</Words>
+        <Words>{words.doneText(called, org)}</Words>
         <Words>{text.doneMore}</Words>
         <Press onPress={onSignIn}>{text.signInNow}</Press>
       </>
@@ -156,16 +171,25 @@ export function NewPasskey({
   return (
     <>
       <Title key="form">{own !== undefined ? text.codeTitle(org) : text.addTitle(org)}</Title>
-      <Words>{own !== undefined ? text.codeText : text.addText}</Words>
+      <Words>{own !== undefined ? words.codeText : text.addText}</Words>
       {trouble}
       <Asks onSubmit={begin}>
+        {own?.user !== undefined && (
+          <Field
+            label={text.userLabel}
+            hint={text.userHint}
+            value={user}
+            onChange={setUser}
+            wrong={sent && !isName(who) && strings.noName}
+          />
+        )}
         {own !== undefined && (
           <Field
             label={text.codeLabel}
             hint={text.codeHint}
             value={code}
             onChange={setCode}
-            wrong={sent && !isCode(own) && text.noCode}
+            wrong={sent && !isCode(own.code) && text.noCode}
           />
         )}
         <Field

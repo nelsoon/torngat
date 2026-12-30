@@ -31,6 +31,16 @@ const problems: Record<Kind, (org: string) => string> = {
     "Your company's sign-in cannot be used from here: it cannot be reached, or is not set up for a browser. Try again later, or tell your organization's administrator.",
 }
 
+/** The same for a local user. */
+const userProblems: Partial<typeof problems> = {
+  refused: (org) =>
+    `This passkey did not sign you in to ${org}. Try once more. If it stays so, check the organization's name, or ask its administrator.`,
+}
+
+/** What went wrong with an account's passkey. */
+export const problemOf = (of: { org: string; kind: 'emergency' | 'user' }, kind: Kind) =>
+  ((of.kind === 'user' && userProblems[kind]) || problems[kind])(of.org)
+
 /** The same where no passkey is asked for. */
 const companyProblems: Partial<typeof problems> = {
   refused: () =>
@@ -62,13 +72,32 @@ export const strings = {
     noCompany: (org: string) => `Nobody signs in to ${org} here with a company account`,
     noCompanyText:
       "Check the organization's name. If it is right, sign in with the torngat command, or ask your organization's administrator.",
+    user: 'Sign in with a passkey',
     emergency: 'Use the emergency account',
-    code: 'I have a code',
+    code: 'I have a code for the emergency account',
+    userCode: 'I have a code',
     waiting: 'Follow your browser: it asks for the passkey.',
 
-    account: (org: string) => `Emergency account of ${org}`,
-    accountText:
-      'For when nobody can sign in the usual way. Have the security key, phone or computer that keeps its passkey ready.',
+    accounts: {
+      emergency: {
+        title: (org: string) => `Emergency account of ${org}`,
+        text: 'For when nobody can sign in the usual way. Have the security key, phone or computer that keeps its passkey ready.',
+        codeText:
+          'It opens the emergency account, and earlier ones stop working. Whoever has it can do everything in the organization.',
+        codeRefused:
+          'This code does not work, or no longer. Check the organization, then ask for a new code.',
+        doneText: (name: string, org: string) =>
+          `"${name}" now opens the emergency account of ${org}.`,
+      },
+      user: {
+        title: (org: string) => `Sign in to ${org} with a passkey`,
+        text: 'The first time, choose "I have a code".',
+        codeText: 'It signs you in from now on, and earlier ones stop working.',
+        codeRefused:
+          "This code does not work, or no longer. Check the organization and your user name, then ask your organization's administrator for a new code.",
+        doneText: (name: string, org: string) => `"${name}" now signs you in to ${org}.`,
+      },
+    },
     withPasskey: 'Sign in with the passkey',
     another: 'Add another passkey',
 
@@ -79,8 +108,8 @@ export const strings = {
     programLetIn: 'Let it in with the passkey',
 
     codeTitle: (org: string) => `Make a passkey for ${org}`,
-    codeText:
-      'It opens the emergency account, and earlier ones stop working. Whoever has it can do everything in the organization.',
+    userLabel: 'User name',
+    userHint: 'The one that came with your code, such as marie.',
     codeLabel: 'Code',
     codeHint: 'It begins with torngate1.',
     noCode: 'That is not a whole code. Copy all of it.',
@@ -101,13 +130,9 @@ export const strings = {
     confirmIt: 'Show the new passkey',
 
     doneTitle: 'The passkey is ready',
-    doneText: (name: string, org: string) => `"${name}" now opens the emergency account of ${org}.`,
     doneMore: 'Have a second one, kept in another place: a lost passkey cannot be made again.',
     signInNow: 'Sign in now',
 
-    /** Of a code. */
-    codeRefused:
-      'This code does not work, or no longer. Check the organization, then ask for a new code.',
     /** One answer of the API has several causes: those that a step can have. */
     over: {
       /** With a code: nothing was asked of a device yet, and it takes the place of all passkeys. */
@@ -136,11 +161,14 @@ export const strings = {
     signedInTo: 'Signed in to',
     as: 'As',
     emergencyAccount: 'the emergency account',
+    localUser: 'a local user',
     person: (name: string, provider: string) => `${name}, of ${provider}`,
     until: 'Until',
     ending: (minutes: number) =>
       `Your session ends in ${minutes === 1 ? 'a minute' : `${minutes} minutes`}. Finish what you do, then sign in again.`,
     nothingHere: 'Nothing can be changed here yet: use the torngat command.',
+    /** The command signs none of them in. */
+    localCannot: 'Nothing can be changed here yet.',
     emergencyCannot:
       'So far this account can only sign in and add a passkey here. To change something, use the torngat command: torngat login --emergency.',
     signOut: 'Sign out',

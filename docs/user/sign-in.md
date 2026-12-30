@@ -102,6 +102,29 @@ always sign in**. Go there, sign in, and you come back signed in.
 - It does not protect you from a program that runs on your own computer and uses your browser.
 - What you can do there today is to see who you are signed in as, and to sign out. For the rest, use the `torngat` client.
 
+## Sign in with a passkey
+
+When your organization keeps your account here, with no identity provider, you are a **local user**
+([how an administrator makes one](access.md#local-users)). You sign in in a browser with a passkey: a security key **with a PIN**, or the
+passkey of a phone or a computer. The administrator tells you the address of the page, the organization's name, your user name and a code.
+
+**The first time**, or after a reset:
+
+1. Look at the address in the browser: it must be the one that you were told, to the letter. **Type a code nowhere else.**
+2. Choose "Sign in with a passkey", then "I have a code". Type your user name and the code, and give the passkey a name that says where it is
+   kept, such as "phone".
+3. "Make the passkey", then "Show the new passkey": only then is it yours, and the code is used up. Passkeys that you had before a reset stop
+   working.
+4. Sign in with it. Then add a second one, on the sign-in page again: "Sign in with a passkey", then "Add another passkey". Keep it in another place: without one, a lost passkey needs a new code.
+
+**Later**: "Sign in with a passkey", then "Sign in with the passkey". Nobody asks for your user name: the passkey says who you are.
+
+- An account has four passkeys at most. An administrator can take one away.
+- A code or a passkey that does not work says no more than that: the code can be over, a newer one can have been made, or you can be
+  disabled. Ask your administrator.
+- **Your passkey suddenly does not work**: an administrator reset or disabled your account, or somebody who acts as one. Ask.
+- The `torngat` client cannot sign you in yet.
+
 ## Use a session
 
 | To | Run |
@@ -164,7 +187,7 @@ security key **with a PIN**, or the passkey of a phone or a computer; and Chrome
 **The first time**, with the code that the operator gave you:
 
 1. Look at the address in the browser: it must be the one that you were told, to the letter. **Type a code nowhere else.**
-2. Choose "I have a code", type the code, and give the passkey a name that says where it is kept, such as "safe in the office".
+2. Choose "I have a code for the emergency account", type the code, and give the passkey a name that says where it is kept, such as "safe in the office".
 3. "Make the passkey": your browser asks for the security key, its PIN and a touch, or for your phone.
 4. "Show the new passkey": once more. Only then is it the account's, and the code is used up.
 5. Sign in with it, to see that it works.

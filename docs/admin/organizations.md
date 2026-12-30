@@ -8,9 +8,9 @@ from a program such as a billing system.
 
 - **A damaged record of an organization's folders cannot be repaired by a command.** Until it is, no folder of that organization
   is made or deleted and no project is made in one, and so an organization with folders cannot be deleted either: see [Troubleshooting](troubleshooting.md).
-- **An organization's [local users](../user/access.md#local-users) cannot sign in yet**, only be created. The one account here that signs in is
-  the [emergency account](#its-emergency-account) of each organization. Their people sign in with the organization's own [identity provider](identity-providers.md) and need a [role](cli.md#roles-and-access). [How the first
-  of them gets both](#its-first-administrator).
+- An organization's people sign in with its own [identity provider](identity-providers.md), or as its [local users](../user/access.md#local-users)
+  with a passkey, and need a [role](cli.md#roles-and-access). [How the first of them gets both](#its-first-administrator). Each organization also
+  has its [emergency account](#its-emergency-account).
 
 ## Names
 
@@ -227,7 +227,7 @@ torngat org emergency-status acme
   from a minute to 7 days. A new code ends the one before.
 - **Whoever has the code becomes administrator.** Hand it over in person, or by a way that only they read, then delete the file.
 - Tell them the address too, by another way: the one in `SIGN_IN` with the organization's name, such as `https://signin.example.com/#acme`. There
-  they choose "I have a code": [what they do](../user/sign-in.md#the-emergency-account).
+  they choose "I have a code for the emergency account": [what they do](../user/sign-in.md#the-emergency-account).
 - The organization must be **empty** and not frozen when the code is made and when it is used: without an identity provider, a role
   given on it, a folder, a project, a service account, or an agreement with [another organization](../user/other-organizations.md), damaged
   ones too. So have it used before you make anything else there. For an organization that is in use and has no emergency account, or

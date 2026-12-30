@@ -585,15 +585,17 @@ the last `admin`:
 ## Local users
 
 A **local user** is a person whose account your organization keeps here, with no identity provider: a contractor, or everybody in an
-organization that has no provider. **They cannot sign in yet**, and there is no command for them: an `admin` creates one in the API.
+organization that has no provider. They [sign in with a passkey](sign-in.md#sign-in-with-a-passkey), in a browser. There is no
+command for them yet: an `admin` creates one in the API.
 
 ```
 POST /v1/orgs/acme/users?user_id=marie
 {"spec": {"display_name": "Marie Tremblay"}}
 ```
 
-- The answer has the user, with a `metadata.uid`, and a **code**, which is shown this once. With it Marie will make her first passkey. Give it to
-  her in a way that nobody else can read: whoever uses it is Marie. It can be used for a day, or for `code_ttl_seconds`, a minute
+- The answer has the user, with a `metadata.uid`, and a **code**, which is shown this once. With it Marie makes her first passkey, on the
+  [sign-in page](sign-in.md#sign-in-with-a-passkey). Give her four things: the page's address, your organization's name, her user name and the code, the
+  code in a way that nobody else can read: whoever uses it is Marie. It can be used for a day, or for `code_ttl_seconds`, a minute
   to a week.
 - **If the answer is lost, so is the code.** The user was created: they keep the name, and one of the 256 places. Make a new code with
   `:resetPasskeys`, or delete the user.
