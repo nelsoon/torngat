@@ -280,6 +280,21 @@
         ],
         "type": "object"
       },
+      "AccountKind": {
+        "description": "Whose account such a request is for, its query's `account`. A passkey or a code of the other kind does not do.",
+        "oneOf": [
+          {
+            "const": "emergency",
+            "description": "The organization's emergency account.",
+            "type": "string"
+          },
+          {
+            "const": "user",
+            "description": "That of one of the organization's local users.",
+            "type": "string"
+          }
+        ]
+      },
       "AccountOwner": {
         "anyOf": [
           {
@@ -907,6 +922,17 @@
               "string",
               "null"
             ]
+          },
+          "user": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Name"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The name of the local user whose code it is: with one of a user, and only then."
           }
         },
         "type": "object"
@@ -1951,6 +1977,17 @@
           "name": {
             "description": "What the passkey is called: where it is kept, not whose it is. 1 to 64 characters, no space first or last, and not the name of another of the account's.",
             "type": "string"
+          },
+          "user": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Name"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The name of the local user whose code it is: with one of a user, and only then."
           }
         },
         "required": [
@@ -4242,6 +4279,17 @@
           "sealed": {
             "description": "Of the challenge.",
             "type": "string"
+          },
+          "user": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Name"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The name of the local user whose code it is: with one of a user, and only then."
           }
         },
         "required": [
@@ -18294,6 +18342,15 @@
             "schema": {
               "$ref": "#/components/schemas/Name"
             }
+          },
+          {
+            "description": "The service account's name.",
+            "in": "query",
+            "name": "account",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/AccountKind"
+            }
           }
         ],
         "requestBody": {
@@ -18371,6 +18428,15 @@
             "required": true,
             "schema": {
               "$ref": "#/components/schemas/Name"
+            }
+          },
+          {
+            "description": "The service account's name.",
+            "in": "query",
+            "name": "account",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/AccountKind"
             }
           },
           {
@@ -18458,6 +18524,15 @@
             "schema": {
               "$ref": "#/components/schemas/Name"
             }
+          },
+          {
+            "description": "The service account's name.",
+            "in": "query",
+            "name": "account",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/AccountKind"
+            }
           }
         ],
         "requestBody": {
@@ -18536,6 +18611,15 @@
             "schema": {
               "$ref": "#/components/schemas/Name"
             }
+          },
+          {
+            "description": "The service account's name.",
+            "in": "query",
+            "name": "account",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/AccountKind"
+            }
           }
         ],
         "requestBody": {
@@ -18613,6 +18697,15 @@
             "required": true,
             "schema": {
               "$ref": "#/components/schemas/Name"
+            }
+          },
+          {
+            "description": "The service account's name.",
+            "in": "query",
+            "name": "account",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/AccountKind"
             }
           }
         ],
@@ -18776,6 +18869,15 @@
             "schema": {
               "$ref": "#/components/schemas/Name"
             }
+          },
+          {
+            "description": "The service account's name.",
+            "in": "query",
+            "name": "account",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/AccountKind"
+            }
           }
         ],
         "requestBody": {
@@ -18853,6 +18955,15 @@
             "required": true,
             "schema": {
               "$ref": "#/components/schemas/Name"
+            }
+          },
+          {
+            "description": "The service account's name.",
+            "in": "query",
+            "name": "account",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/AccountKind"
             }
           }
         ],

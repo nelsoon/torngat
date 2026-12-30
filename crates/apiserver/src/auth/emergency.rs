@@ -316,16 +316,18 @@ pub(crate) struct Found {
 impl Found {
     /// Whether the account and its code are those of `before`, of the same organization.
     fn is_as(&self, before: &Self) -> bool {
-        let of_user = |found: &Self| found.user.as_ref().map(|u| u.stamp.clone());
-        self.owner() == before.owner()
-            && self.stamps[1..] == before.stamps[1..]
-            && of_user(self) == of_user(before)
+        self.owner() == before.owner() && self.records().eq(before.records())
     }
 
-    /// The conditions that all that was read is as it was; `but_state`: without the organization's state.
-    fn as_read(&self, but_state: bool) -> Vec<Condition> {
-        let read = self.stamps.iter().skip(usize::from(but_state));
-        conditions(read.chain(self.user.iter().map(|u| &u.stamp)))
+    /// What was read of the account: it, its code, and the user whose it is.
+    fn records(&self) -> impl Iterator<Item = &Stamp> {
+        let user = self.user.iter().map(|u| &u.stamp);
+        self.stamps[1..].iter().chain(user)
+    }
+
+    /// [`Found::as_read`], and that its organization's state is as it was read.
+    fn all_as_read(&self) -> Vec<Condition> {
+        conditions(self.stamps[..1].iter().chain(self.records()))
     }
 
     /// The writes of the account as it is `after` it was `used`. The uses of a user's are not kept.
@@ -347,10 +349,10 @@ impl Found {
         as_it_was(code.key.clone(), code.revision)
     }
 
-    /// The conditions of a write that the account and its code are as they were read. Its organization's
-    /// state is not among them.
-    pub(crate) fn as_read(&self) -> Vec<torngat_store::Condition> {
-        unchanged(&self.stamps[1..])
+    /// The conditions of a write that the account and its code are as they were read, and the user whose it
+    /// is. Its organization's state is not among them.
+    pub(crate) fn as_read(&self) -> Vec<Condition> {
+        conditions(self.records())
     }
 
     /// The uid of the organization.

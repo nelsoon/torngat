@@ -421,7 +421,7 @@ impl Found {
 
     /// That all that the try rests on is as it was read, and the organization's state unless `but_state`.
     fn rests_are_as_they_were(&self, but_state: bool) -> Vec<Condition> {
-        let state = Some(&self.state).filter(|_| !but_state);
+        let state = (!but_state).then_some(&self.state);
         let rests = self.rests.iter().chain(state);
         let was = |(key, v): &(Key, Option<Versioned>)| {
             as_it_was(key.clone(), v.as_ref().map(|v| v.revision))

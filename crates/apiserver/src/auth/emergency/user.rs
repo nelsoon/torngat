@@ -167,9 +167,7 @@ impl Stranger {
         let account = account(org, user.uid(), &after)?;
         let stored = Stored::of_user(&self.gate.state, here, account);
         let says_how_long = record_key(&organization(org))?;
-        let [_, account, code] = &found.stamps;
-        let records = found.user.iter().map(|u| &u.stamp).chain([account, code]);
-        let records: Vec<&Stamp> = records.collect();
+        let records: Vec<&Stamp> = found.records().collect();
         let client = Name::new(client).map_err(|e| internal(&e))?;
         let principal = Principal::User(person.clone());
         for tried in 0..TRIES {

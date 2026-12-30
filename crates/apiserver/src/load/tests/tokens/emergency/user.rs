@@ -9,6 +9,7 @@ use super::super::users::{ANN, NEW_ANN, USERS, key_of as at_user, uid_of};
 use super::enrolment::{made, new_answer, why};
 use super::passkeys::device;
 use super::*;
+use crate::auth::exchange::KEPT_FOR_ROLES;
 
 const SESSIONS: &str = "iam/orgs/acme/sessions";
 const ON_WEB: &str = super::super::super::grants::WEB;
@@ -264,8 +265,8 @@ async fn a_user_s_code_is_the_newest_and_the_user_s_own() {
         assert_eq!(status, 401, "{name}: {v}");
     }
     // A name goes with a user's code and with nothing else.
-    let answer = m.user_answers("acme", &device(2), "&purpose=enrolment");
-    let answer = answer.await;
+    let two = device(2);
+    let answer = m.user_answers("acme", &two, "&purpose=enrolment").await;
     for body in [
         json!({"code": code}),
         json!({"user": "ann", "answer": answer}),
@@ -691,7 +692,8 @@ async fn a_user_s_sessions_are_bounded_as_anybody_s() {
     m.acts(&ada, "revokeSessions").await;
     assert_eq!(m.user_signs_in(&ann.device).await.0, 201);
 
-    let full = json!({"v": 1, "sessions": MAX_SESSIONS});
+    // The last places are for who has a role on the organization.
+    let full = json!({"v": 1, "sessions": MAX_SESSIONS - KEPT_FOR_ROLES});
     let bobs = m.created(&ada, &format!("{USERS}?user_id=bob")).await;
     let mut device = device(4);
     let last = m.user_until_confirmed("bob", &bobs.1, &mut device).await;

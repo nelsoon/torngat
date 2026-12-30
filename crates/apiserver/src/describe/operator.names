@@ -2,6 +2,7 @@ AccessRequestKind
 AccessRequestState
 AccessRequestView
 AccessRequestViewList
+AccountKind
 AccountOwner
 AccountOwnerInput
 AccountReference
