@@ -227,7 +227,7 @@ torngat org emergency-status acme
   from a minute to 7 days. A new code ends the one before.
 - **Whoever has the code becomes administrator.** Hand it over in person, or by a way that only they read, then delete the file.
 - Tell them the address too, by another way: the one in `SIGN_IN` with the organization's name, such as `https://signin.example.com/#acme`. There
-  they choose "I have a code": [what they do](../user/sign-in.md#the-emergency-account).
+  they choose "I have a code for the emergency account": [what they do](../user/sign-in.md#the-emergency-account).
 - The organization must be **empty** and not frozen when the code is made and when it is used: without an identity provider, a role
   given on it, a folder, a project, a service account, or an agreement with [another organization](../user/other-organizations.md), damaged
   ones too. So have it used before you make anything else there. For an organization that is in use and has no emergency account, or

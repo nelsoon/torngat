@@ -18,6 +18,7 @@ import {
   programCode,
   refused,
   signInPage,
+  usual,
 } from './played'
 
 /** Every test ends with what no page may do. */
@@ -60,7 +61,7 @@ async function openEmergency(page: Page) {
 async function openCode(page: Page) {
   await page.goto('about:blank')
   await page.goto(`${signInPage}/#acme`)
-  await press(page, 'I have a code')
+  await press(page, 'I have a code for the emergency account')
   await page.getByLabel('Code').fill(code)
   await nameField(page).fill('safe in the office')
 }
@@ -100,6 +101,51 @@ test('a code makes the passkey, and the passkey signs in', async ({ page, api })
   await expect(heading(page)).toHaveText('acme')
   await expect(page.getByText('the emergency account')).toBeVisible()
   await expect(page.getByText('So far this account can only sign in')).toBeVisible()
+})
+
+test('a local user makes a passkey with their name and code, and signs in', async ({
+  page,
+  api,
+}) => {
+  const answers = Object.entries(usual).filter(([act]) => act.includes(' emergency:'))
+  for (const [act, answer] of answers) {
+    api.answers[`${act}${act.includes('?') ? '&' : '?'}account=user`] = answer
+  }
+  await plugIn(page)
+  await page.goto(`${signInPage}/#acme`)
+  await press(page, 'Sign in with a passkey')
+  await expect(heading(page)).toHaveText('Sign in to acme with a passkey')
+  await press(page, 'I have a code')
+  await page.getByLabel('User name').fill('Marie')
+  await page.getByLabel('Code').fill(code)
+  await nameField(page).fill('phone')
+  await press(page, 'Make the passkey')
+  await expect(page.getByLabel('User name')).toBeFocused()
+  expect(api.acts()).toEqual([])
+  await page.getByLabel('User name').fill(' marie ')
+  await press(page, 'Make the passkey')
+  await press(page, 'Show the new passkey')
+  await expect(page.getByText('"phone" now signs you in to acme.')).toBeVisible()
+  const made = ['beginEnrolment', 'enrol', 'confirmEnrolment'].map((act) => `${act}?account=user`)
+  expect(api.acts()).toEqual(made)
+  const withName = { code, user: 'marie' }
+  for (const act of made) expect(api.body(`POST emergency:${act}`)).toMatchObject(withName)
+
+  // One more passkey is asked for by one that they have: neither a name nor a code goes with it.
+  await press(page, 'Sign in now')
+  api.asked.length = 0
+  api.answers['POST emergency:beginEnrolment?account=user'] = refused
+  await press(page, 'Add another passkey')
+  await nameField(page).fill('at home')
+  await press(page, 'Show a passkey the account has')
+  await expect(trouble(page)).toHaveText(/This passkey did not sign you in to acme/)
+  expect(api.acts()).toEqual(['challenge?purpose=enrolment&account=user', made[0]])
+  expect(Object.keys(api.body(`POST emergency:${made[0]}`)!)).toEqual(['answer'])
+
+  await press(page, 'Back')
+  await press(page, 'Sign in with the passkey')
+  await expect(page).toHaveURL(`${consolePage}/orgs/acme`)
+  expect(api.acts()).toContain('signIn?account=user')
 })
 
 test('a passkey adds another one, on another device', async ({ page, api }) => {
@@ -484,12 +530,12 @@ test('what cannot be right is not sent', async ({ page, api }) => {
   await page.goto(`${signInPage}/#Not%20a%20name`)
   await expect(page.getByLabel('Organization')).toHaveValue('')
   await page.getByLabel('Organization').fill('../acme')
-  await press(page, 'I have a code')
+  await press(page, 'I have a code for the emergency account')
   await expect(page.getByLabel('Organization')).toBeFocused()
   await press(page, 'Use the emergency account')
   await expect(page.getByText('Small letters, digits and dashes')).toBeVisible()
   await page.getByLabel('Organization').fill(' acme ')
-  await press(page, 'I have a code')
+  await press(page, 'I have a code for the emergency account')
   await page.getByLabel('Code').fill(code.slice(0, -1))
   await press(page, 'Make the passkey')
   await expect(page.getByLabel('Code')).toBeFocused()
@@ -521,7 +567,7 @@ test('the whole way by the keyboard alone', async ({ page }) => {
   await enter('Use the emergency account')
   await expect(heading(page)).toHaveText('Emergency account of acme')
   await enter('Back')
-  await enter('I have a code')
+  await enter('I have a code for the emergency account')
   await expect(heading(page)).toBeFocused()
   await page.keyboard.press('Tab')
   await page.keyboard.type(code)
@@ -625,7 +671,7 @@ for (const colorScheme of ['light', 'dark'] as const) {
     await plugIn(page)
     await page.goto(`${signInPage}/#acme`)
     await check('Sign in')
-    await press(page, 'I have a code')
+    await press(page, 'I have a code for the emergency account')
     await press(page, 'Make the passkey')
     await check('Make a passkey for acme')
     await makeByCode(page)

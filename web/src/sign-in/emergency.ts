@@ -3,32 +3,49 @@ import { request, type Waits } from '../shared/request'
 import { make, show, type Challenge, type Enrolment, type Shown, type Until } from './passkey'
 import type { Program } from './program'
 
+/** The account that a step is about: the emergency account of `org`, or one of its local users'. */
+export interface Account {
+  org: string
+  kind: 'emergency' | 'user'
+}
+
+/** What begins an enrolment without a passkey. A local user's code comes with their name. */
+export interface Code {
+  code: string
+  user?: string
+}
+
 /** Asks for a challenge. `once` when the answer to one is in `body`. */
 async function challenge<Asked extends Challenge>(
-  org: string,
+  of: Account,
   act: string,
   waits: Waits,
   body?: object,
   once = false,
 ): Promise<Until<Asked>> {
-  const came = await request<Asked>('POST', at(org, act), waits, body, once)
+  const came = await request<Asked>('POST', at(of, act), waits, body, once)
   return { ...came, until: Date.now() + came.expires_in * 1000 }
 }
-const at = (org: string, act: string) => `/v1/orgs/${org}/emergency:${act}`
+/** `act` can have a query. */
+function at({ org, kind }: Account, act: string) {
+  const user = kind === 'user' ? `${act.includes('?') ? '&' : '?'}account=user` : ''
+  return `/v1/orgs/${org}/emergency:${act}${user}`
+}
 
-/** Signs the emergency account of `org` in: from then on the browser has the session's cookie. */
-export async function signIn(org: string, waits: Waits): Promise<void> {
-  const answer = await show(await challenge(org, 'challenge', waits), waits)
-  await request('POST', at(org, 'signIn'), waits, answer, true)
+/** Signs the account in: from then on the browser has the session's cookie. */
+export async function signIn(of: Account, waits: Waits): Promise<void> {
+  const answer = await show(await challenge(of, 'challenge', waits), waits)
+  await request('POST', at(of, 'signIn'), waits, answer, true)
 }
 
 /** Has the passkey let `program` in: a code for it, and nothing for this browser. */
 export async function signInProgram({ org, hash }: Program, waits: Waits): Promise<string> {
-  const asked = await challenge(org, `challenge?purpose=program&program=${hash}`, waits)
+  const of: Account = { org, kind: 'emergency' }
+  const asked = await challenge(of, `challenge?purpose=program&program=${hash}`, waits)
   const answer = await show(asked, waits)
   const { code } = await request<{ code: string }>(
     'POST',
-    at(org, 'signInProgram'),
+    at(of, 'signInProgram'),
     waits,
     answer,
     true,
@@ -37,13 +54,13 @@ export async function signInProgram({ org, hash }: Program, waits: Waits): Promi
 }
 
 /** Begins the enrolment of a passkey with a code. */
-export const beginWithCode = (org: string, code: string, waits: Waits) =>
-  challenge<Enrolment>(org, 'beginEnrolment', waits, { code })
+export const beginWithCode = (of: Account, code: Code, waits: Waits) =>
+  challenge<Enrolment>(of, 'beginEnrolment', waits, code)
 
 /** Begins that of one more, with a passkey that the account has. */
-export async function beginWithPasskey(org: string, waits: Waits) {
-  const answer = await show(await challenge(org, 'challenge?purpose=enrolment', waits), waits)
-  return challenge<Enrolment>(org, 'beginEnrolment', waits, { answer }, true)
+export async function beginWithPasskey(of: Account, waits: Waits) {
+  const answer = await show(await challenge(of, 'challenge?purpose=enrolment', waits), waits)
+  return challenge<Enrolment>(of, 'beginEnrolment', waits, { answer }, true)
 }
 
 /** A passkey that was made and does not count yet: it is asked for once more. */
@@ -54,15 +71,15 @@ export interface New {
 
 /** Makes the passkey. */
 export async function enrol(
-  org: string,
+  of: Account,
   begun: Until<Enrolment>,
-  code: string | undefined,
+  code: Code | undefined,
   waits: Waits,
 ): Promise<New> {
   const { id, made } = await make(begun, waits)
   return {
     id,
-    asks: await challenge(org, 'enrol', waits, { ...(code && { code }), ...made }, true),
+    asks: await challenge(of, 'enrol', waits, { ...code, ...made }, true),
   }
 }
 
@@ -76,10 +93,9 @@ export async function showNew({ id, asks }: New, waits: Waits): Promise<Shown> {
 
 /** With that the new passkey is the account's. */
 export const confirm = (
-  org: string,
+  of: Account,
   answer: Shown,
   name: string,
-  code: string | undefined,
+  code: Code | undefined,
   waits: Waits,
-) =>
-  request('POST', at(org, 'confirmEnrolment'), waits, { ...(code && { code }), name, answer }, true)
+) => request('POST', at(of, 'confirmEnrolment'), waits, { ...code, name, answer }, true)
