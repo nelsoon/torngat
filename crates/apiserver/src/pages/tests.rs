@@ -210,6 +210,8 @@ fn what_is_read_with_no_bound_of_bytes_is_no_page() {
         "load.rs read_in: read_set",
         // The states of the folders above a project, four at most.
         "load/folders.rs above: read_set",
+        // The state and the record of one place, and the tree that says which folders it is in.
+        "load/folders.rs placed: read_set",
         // The records of the local users that role bindings and deny rules name, a few in one view.
         "local_users.rs find: read_set",
         "outside.rs agreed_with: read_set",

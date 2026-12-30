@@ -19,8 +19,7 @@ use crate::world::{folder, name, person, role, uid};
 const ID: &str = "0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b";
 
 /// Eligibilities as stored, version 1: for a predefined role on the organization, with two approvers;
-/// for a custom role on a project, for a group; and on a folder, which no request names yet. Only ever
-/// added to.
+/// for a custom role on a project, for a group; and on a folder. Only ever added to.
 const ELIGIBLE: [&str; 3] = [
     r#"{"v":1,"uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b","node":{"kind":"organization","org":"acme"},"node_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6c","spec":{"role":"admin","principal":{"kind":"user","provider":"corp","provider_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6d","id":"ann"},"max_seconds":3600,"approvers":[{"kind":"user","provider":"corp","provider_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6d","id":"bob"},{"kind":"group","provider":"corp","provider_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6d","id":"leads"}]},"create_time":"2026-12-28T10:00:00Z","created_by":"laptop"}"#,
     r#"{"v":1,"uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b","node":{"kind":"project","org":"acme","project":"web"},"node_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6c","spec":{"role":"billing","role_owner":"organization","role_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6e","principal":{"kind":"group","provider":"corp","provider_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6d","id":"ops"},"max_seconds":86400,"approvers":[{"kind":"user","provider":"corp","provider_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6d","id":"bob"}]},"create_time":"2026-12-28T10:00:00Z","created_by":"laptop"}"#,
@@ -494,6 +493,45 @@ fn a_request_says_who_approved_and_who_ended_it() {
     ] {
         let other = changed(approved, "/ended/who", Some(who));
         assert_eq!(request(&other).is_ok(), is_read, "{other}");
+    }
+}
+
+/// An eligibility lets somebody ask for its own place, of the uid that it had, and for one that can be in it:
+/// of a folder for any folder or project of the organization, as only the tree says which are in it.
+#[test]
+fn an_eligibility_lets_ask_for_what_can_be_in_its_place() {
+    let organization = json!({"kind": "organization", "org": "acme"});
+    let folder = |org: &str, name: &str| json!({"kind": "folder", "org": org, "folder": name});
+    let project = |org: &str| json!({"kind": "project", "org": org, "project": "web"});
+    let [_, _, eligible] = ELIGIBLE;
+    let [_, _, asked, ..] = REQUESTS;
+    let (eng, ops) = (folder("acme", "eng"), folder("acme", "ops"));
+    for (on, wants, is_let) in [
+        (&eng, &ops, true),
+        (&eng, &project("acme"), true),
+        (&eng, &organization, false),
+        (&organization, &eng, true),
+        (&project("acme"), &eng, false),
+    ] {
+        let eligible = eligibility(&changed(eligible, "/node", Some(on.clone()))).unwrap();
+        let mut asked = changed(asked, "/asked/node", Some(wants.clone()));
+        asked = changed(&asked, "/asked/seconds", Some(json!(300)));
+        if *wants == organization {
+            let uid: Value = serde_json::from_str(&asked).unwrap();
+            asked = changed(&asked, "/asked/node_uid", Some(uid["org_uid"].clone()));
+        }
+        let asked = request(&asked).unwrap();
+        assert_eq!(eligible.lets(&asked), is_let, "{wants} of {on}");
+    }
+    let eligible = eligibility(eligible).unwrap();
+    let mut wants = request(&changed(asked, "/asked/seconds", Some(json!(300)))).unwrap();
+    // The folder itself, but of another uid.
+    assert!(!eligible.lets(&wants));
+    wants.asked.node_uid = eligible.node_uid;
+    assert!(eligible.lets(&wants));
+    for of_other in [folder("other", "ops"), project("other")] {
+        wants.asked.node = serde_json::from_value(of_other).unwrap();
+        assert!(!eligible.lets(&wants));
     }
 }
 

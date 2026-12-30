@@ -5,7 +5,7 @@ one, up to four deep, and an organization has at most 256.
 
 ## What does not work yet
 
-- A role on a folder is all that can be put on one: no deny rule, no tag, no limit.
+- A role on a folder, or access to one for a time, is all that can be put on one: no deny rule, no tag, no limit.
 
 ## Use folders
 
@@ -73,6 +73,8 @@ A [role of your own](access.md) has what you add to it: `tenancy.folders.list`, 
 - An `admin` of a folder gives and takes back roles on it and on all below it, not above it or beside it. That includes the roles that
   an administrator of the organization gave there. A role that nobody in the folder is to take back is given on the organization.
 - A role on a folder goes with the folder: one created later under the same name has none of its roles.
+- A role on a folder can also be given [for a time](access.md#say-who-may-get-a-role-for-a-time): somebody asks for it, and somebody else
+  approves. What is left of that on a deleted folder counts for no later one.
 
 ## Move a folder or a project
 
@@ -113,6 +115,9 @@ is now.
 - the roles on the folders it was in, and on those above them, no longer count in it. Who had access only by one of those has none, and
   an open console of theirs closes after about a minute;
 - the roles on the folders it comes into, and on those above them, count in it.
+
+Who [may ask for a role](access.md#say-who-may-get-a-role-for-a-time) on a folder can then ask for it in what is moved in, and a request that
+waits for the folder covers it too. The command does not show these: see `torngat access eligible list`.
 
 All else stays: roles on the project or the folder itself and on what is in it (one that was approved for a time, until its end), deny
 rules, tags, limits, service accounts and their keys, and every name and address. Running instances are not touched.

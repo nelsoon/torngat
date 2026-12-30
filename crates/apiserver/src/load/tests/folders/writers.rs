@@ -283,27 +283,8 @@ impl Writers {
         let rules = format!("{ACME}/denyRules");
         self.post(&format!("{rules}?deny_rule_id=r"), rule).await;
         self.delete(&format!("{rules}/r")).await;
-        let eligible = format!("{ACME}/eligibilities");
         for on in [org(), web()] {
-            let person = |id: &str| json!({"kind": "user", "provider": "idp", "id": id});
-            let spec = json!({"role": "viewer", "principal": person("ann"), "max_seconds": 300,
-                "approvers": [person("bob")]});
-            let asked = json!({"node": node(&on), "spec": spec});
-            let made = self.post(&eligible, asked).await;
-            let made = made["metadata"]["uid"].as_str().unwrap();
-            // Only a person whom it names asks for its role, and approves or denies it.
-            let requests = &format!("{ACME}/accessRequests");
-            let (ann, bob) = (self.ann.clone(), self.bob.clone());
-            let wants = json!({"eligibility": made, "reason": "the disk is full"});
-            for ends in [&["cancel"], &["deny"], &["approve", "revoke"][..]] {
-                let asked = self.by(&ann, "POST", requests, wants.clone()).await;
-                let one = format!("{requests}/{}", asked["uid"].as_str().unwrap());
-                for how in ends {
-                    self.by(&bob, "POST", &format!("{one}:{how}"), json!({}))
-                        .await;
-                }
-            }
-            self.delete(&format!("{eligible}/{made}")).await;
+            self.of_access_for_a_time(json!(node(&on))).await;
         }
 
         let keys = &format!("{ACME}/tagKeys");
@@ -324,6 +305,30 @@ impl Writers {
         }
         self.delete(&format!("{values}/test")).await;
         self.delete(&format!("{keys}/env")).await;
+    }
+
+    /// An eligibility on `on`, and what somebody asks for by it, with each answer.
+    async fn of_access_for_a_time(&mut self, on: Value) {
+        let eligible = format!("{ACME}/eligibilities");
+        let person = |id: &str| json!({"kind": "user", "provider": "idp", "id": id});
+        let spec = json!({"role": "viewer", "principal": person("ann"), "max_seconds": 300,
+            "approvers": [person("bob")]});
+        let asked = json!({"node": on, "spec": spec});
+        let made = self.post(&eligible, asked).await;
+        let made = made["metadata"]["uid"].as_str().unwrap();
+        // Only a person whom it names asks for its role, and approves or denies it.
+        let requests = &format!("{ACME}/accessRequests");
+        let (ann, bob) = (self.ann.clone(), self.bob.clone());
+        let wants = json!({"eligibility": made, "reason": "the disk is full"});
+        for ends in [&["cancel"], &["deny"], &["approve", "revoke"][..]] {
+            let asked = self.by(&ann, "POST", requests, wants.clone()).await;
+            let one = format!("{requests}/{}", asked["uid"].as_str().unwrap());
+            for how in ends {
+                self.by(&bob, "POST", &format!("{one}:{how}"), json!({}))
+                    .await;
+            }
+        }
+        self.delete(&format!("{eligible}/{made}")).await;
     }
 
     /// A local user, and each act on them.
@@ -387,6 +392,7 @@ impl Writers {
         let given = self.post(all, give("viewer", "user", "vic")).await;
         let given = given["metadata"]["uid"].as_str().unwrap();
         self.delete(&format!("{all}/{given}")).await;
+        self.of_access_for_a_time(json!(folder("team"))).await;
         self.post(all, give("viewer", "user", "vera")).await;
         for folder in ["team", "eng"] {
             let state = self.e.value(&state_at(folder)).await.unwrap();

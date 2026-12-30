@@ -8,7 +8,7 @@ use torngat_api::iam::Node;
 use uuid::Uuid;
 
 use crate::Cli;
-use crate::access::On;
+use crate::access::{On, Where};
 use crate::common::{answer, encode, list_all, parse, show_items};
 use crate::eligible::parse_time;
 use crate::http::Client;
@@ -28,7 +28,7 @@ pub(crate) enum RequestCmd {
     },
     /// Give the role that was asked for, until its time is over: for the approvers that the eligibility
     /// names, and never for who asked. A request of the platform's support is approved by an `admin` of
-    /// the organization. `--for`, `--project` and `--role` give less. It shows the request first, and
+    /// the organization. `--for`, `--folder`, `--project` and `--role` give less. It shows the request first, and
     /// approves nothing if that changed meanwhile.
     /// Who gets `admin` can give roles to others meanwhile, and those keep them
     Approve {
@@ -41,9 +41,9 @@ pub(crate) enum RequestCmd {
         /// `viewer` where the platform's support asks for `editor`: it reads and changes nothing
         #[arg(long, value_parser = parse_role)]
         role: Option<SupportRole>,
-        /// `--org` for all that was asked for; `--project` for that project alone
+        /// `--org` for all that was asked for; `--folder` or `--project` for that folder or project alone
         #[command(flatten)]
-        on: On,
+        on: Where,
     },
     /// Deny a request that is pending: for the approvers that the eligibility names, and of the platform's
     /// support for an `admin` of the organization
@@ -86,25 +86,22 @@ pub(crate) struct Ask {
     /// How long you need the role, 5m to 24h; the longest that the eligibility allows if left out
     #[arg(long = "for", value_name = "TIME", value_parser = parse_time)]
     seconds: Option<u32>,
-    /// `--org` for all that the eligibility is on; `--project` for that project alone
+    /// `--org` for all that the eligibility is on; `--folder` or `--project` for that folder or project alone
     #[command(flatten)]
-    on: On,
+    on: Where,
 }
 
-/// The path of the requests of the organization that `on` is, or is in.
-fn collection(on: &On, cli: &Cli) -> Result<String, String> {
-    let node = on.node(cli)?;
+/// The path of the requests of the organization that `node` is, or is in.
+fn collection(node: &Node) -> Result<String, String> {
     let org: &Name = node.org().ok_or("no organization is named")?;
     Ok(format!("/v1/orgs/{org}/accessRequests"))
 }
 
 impl Ask {
     fn body(&self, cli: &Cli) -> Result<CreateAccessRequest, String> {
-        let on = self.on.node(cli)?;
         let asked = CreateAccessRequest {
             eligibility: self.eligibility,
-            // Of an eligibility on a project, `--org` says only where it is recorded.
-            node: matches!(on, Node::Project { .. }).then_some(on),
+            node: part(self.on.node(cli)?),
             seconds: self.seconds,
             reason: self.reason.clone(),
             reference: self.reference.clone(),
@@ -114,9 +111,14 @@ impl Ask {
     }
 }
 
-/// The path of what is done, `how`, to the request `id`.
-fn one(on: &On, cli: &Cli, id: &str, how: &str) -> Result<String, String> {
-    Ok(format!("{}/{}:{how}", collection(on, cli)?, encode(id)))
+/// `on`, where it is less than all that is asked for: `--org` says only where that is recorded.
+fn part(on: Node) -> Option<Node> {
+    Some(on).filter(|on| !matches!(on, Node::Organization { .. }))
+}
+
+/// The path of what is done, `how`, to the request `id` of the organization that `node` is, or is in.
+fn one(node: &Node, id: &str, how: &str) -> Result<String, String> {
+    Ok(format!("{}/{}:{how}", collection(node)?, encode(id)))
 }
 
 /// What to know before a request is approved, on stderr: of support's for `editor`, what that lets them do.
@@ -130,13 +132,10 @@ fn tell(one: &Value) {
 fn less(
     read: &Value,
     (seconds, role): (Option<u32>, Option<SupportRole>),
-    on: &On,
-    cli: &Cli,
+    on: Node,
 ) -> Result<ApproveAccessRequest, String> {
-    let on = on.node(cli)?;
     let less = ApproveAccessRequest {
-        // Of what was asked for on a project, `--org` says only where it is recorded.
-        node: matches!(on, Node::Project { .. }).then_some(on),
+        node: part(on),
         seconds,
         role,
         etag: Some(
@@ -151,11 +150,11 @@ pub(crate) async fn run(c: &Client, cli: &Cli, cmd: &RequestCmd) -> Result<(), S
     match cmd {
         RequestCmd::Create(ask) => {
             let body = json!(ask.body(cli)?).to_string().into_bytes();
-            let path = collection(&ask.on, cli)?;
+            let path = collection(&ask.on.node(cli)?)?;
             answer(&c.request("POST", &path, Some(body)).await?);
         }
         RequestCmd::List { on } => {
-            let all = list_all(c, &collection(on, cli)?).await?;
+            let all = list_all(c, &collection(&on.node(cli)?)?).await?;
             all.iter().for_each(tell);
             show_items(cli, all, &output::ACCESS_REQUESTS);
         }
@@ -165,30 +164,34 @@ pub(crate) async fn run(c: &Client, cli: &Cli, cmd: &RequestCmd) -> Result<(), S
             role,
             on,
         } => {
-            let one_read = format!("{}/{}", collection(on, cli)?, encode(id));
+            let on = on.node(cli)?;
+            let one_read = format!("{}/{}", collection(&on)?, encode(id));
+            let path = one(&on, id, "approve")?;
             let read = parse(&c.request("GET", &one_read, None).await?)?;
-            let less = less(&read, (*seconds, *role), on, cli)?;
+            let less = less(&read, (*seconds, *role), on)?;
             eprint!(
                 "{}",
                 output::render(&output::ACCESS_REQUESTS, std::slice::from_ref(&read))
             );
             tell(&read);
             let less = json!(less).to_string().into_bytes();
-            let path = one(on, cli, id, "approve")?;
             answer(&c.request("POST", &path, Some(less)).await?);
         }
         RequestCmd::Deny { id, on } => {
-            answer(&c.request("POST", &one(on, cli, id, "deny")?, None).await?);
+            answer(
+                &c.request("POST", &one(&on.node(cli)?, id, "deny")?, None)
+                    .await?,
+            );
         }
         RequestCmd::Revoke { id, on } => {
             answer(
-                &c.request("POST", &one(on, cli, id, "revoke")?, None)
+                &c.request("POST", &one(&on.node(cli)?, id, "revoke")?, None)
                     .await?,
             );
         }
         RequestCmd::Cancel { id, on } => {
             answer(
-                &c.request("POST", &one(on, cli, id, "cancel")?, None)
+                &c.request("POST", &one(&on.node(cli)?, id, "cancel")?, None)
                     .await?,
             );
         }
@@ -208,7 +211,9 @@ mod tests {
         let body = |args: &str| {
             let words = format!("torngat access request create {args} --reason full");
             let typed = <Cli as clap::Parser>::try_parse_from(words.split(' '));
-            let cli = typed.map_err(|e| e.to_string())?;
+            let mut cli = typed.map_err(|e| e.to_string())?;
+            // As `main` says of it.
+            cli.project_typed = args.contains("--project");
             use crate::access::AccessCmd;
             let crate::Command::Access(AccessCmd::Request(RequestCmd::Create(ask))) = &cli.command
             else {
@@ -228,9 +233,19 @@ mod tests {
                 "node": {"kind": "project", "org": "acme", "project": "web"},
             })
         );
+        assert_eq!(
+            body(&format!("{ID} --folder acme/eng")).unwrap(),
+            json!({
+                "eligibility": ID, "reason": "full",
+                "node": {"kind": "folder", "org": "acme", "folder": "eng"},
+            })
+        );
         for bad in [
             "--org acme".to_owned(),
             "viewer --org acme".to_owned(),
+            format!("{ID} --org acme --folder acme/eng"),
+            format!("{ID} --project acme/web --folder acme/eng"),
+            format!("{ID} --folder eng"),
             format!("{ID} --org acme --for 1m"),
             format!("{ID} --org acme --for 25h"),
         ] {
@@ -259,17 +274,23 @@ mod tests {
             else {
                 panic!("{cmd:?}");
             };
-            let path = one(on, &cli, id, "approve").unwrap();
+            let on = on.node(&cli)?;
+            let path = one(&on, id, "approve").unwrap();
             assert_eq!(path, "/v1/orgs/acme/accessRequests/r1:approve");
             let read = json!({"uid": "r1", "etag": "7"});
-            assert!(less(&json!({}), (*seconds, *role), on, &cli).is_err());
-            less(&read, (*seconds, *role), on, &cli).map(|b| json!(b))
+            assert!(less(&json!({}), (*seconds, *role), on.clone()).is_err());
+            less(&read, (*seconds, *role), on).map(|b| json!(b))
         };
         assert_eq!(body("--org acme").unwrap(), json!({"etag": "7"}));
         let node = json!({"kind": "project", "org": "acme", "project": "web"});
         assert_eq!(
             body("--project acme/web --for 5m").unwrap(),
             json!({"seconds": 300, "node": node, "etag": "7"})
+        );
+        let node = json!({"kind": "folder", "org": "acme", "folder": "eng"});
+        assert_eq!(
+            body("--folder acme/eng").unwrap(),
+            json!({"node": node, "etag": "7"})
         );
         assert_eq!(
             body("--org acme --role viewer").unwrap(),

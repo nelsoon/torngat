@@ -8,7 +8,8 @@
 use axum::extract::{Extension, Path, State};
 use time::{Duration, OffsetDateTime};
 use torngat_api::access::{
-    AccessRequest, AccessRequestKind, Actor, ApproveAccessRequest, ApprovedAccess, SupportRole,
+    AccessError, AccessRequest, AccessRequestKind, Actor, ApproveAccessRequest, ApprovedAccess,
+    SupportRole,
 };
 use torngat_api::iam::{Node, Origin, Principal as Grantee, RoleName};
 use torngat_api::view::AccessRequestView;
@@ -21,7 +22,7 @@ use torngat_store::{Condition, Operation};
 use uuid::Uuid;
 
 use super::{
-    Found, KIND, counts, found, is_open, is_to_answer, place, request_path, shown, stays,
+    Found, KIND, Place, counts, found, is_open, is_to_answer, place, request_path, shown,
     still_counts,
 };
 use crate::answer::Show;
@@ -69,11 +70,11 @@ pub(crate) async fn approve_access_request(
 /// The rest of [`approve_access_request`]. All of it is on the organization's state key: a freeze, a change of
 /// the eligibility and another answer each move it.
 ///
-/// Of the 16 conditions that a write can have, this one has 7 at most: the state keys of the organization and
-/// the project, the record of the caller, the request, the provider, a role of the organization's own, and
-/// that the role binding is not there. An approver is never a guest. One of support has no provider and no
-/// role of the organization's own. No folder's state key is among them: who approves was decided about on the
-/// organization, which has none above it.
+/// Of the 16 conditions that a write can have, this one has 8 at most: the state keys of the organization and of
+/// the folder or project, the tree of the folders, the record of the caller, the request, the provider, a role
+/// of the organization's own, and that the role binding is not there. An approver is never a guest. One of
+/// support has no provider and no role of the organization's own. The state keys of the folders above are not
+/// among them: who approves was decided about on the organization, which has none above it.
 async fn approve_in(
     st: &AppState,
     by: &Principal,
@@ -117,12 +118,17 @@ async fn approve_in(
         let now = now();
         is_open(&what, &record, now, true)?;
         // As when it was asked for: it is this eligibility that gives, and not what the request says of it.
-        if eligibility.as_ref().is_some_and(|e| !e.lets(&record)) {
-            return Err(ApiError::FailedPrecondition(format!(
+        let is_let = |lets: bool| match lets {
+            true => Ok(()),
+            false => Err(ApiError::FailedPrecondition(format!(
                 "{what} is not what its eligibility allows: deny it"
-            )));
-        }
-        let (node, node_uid, project) = approved_place(st, &what, org_uid, &record, &less).await?;
+            ))),
+        };
+        is_let(eligibility.as_ref().is_none_or(|e| e.lets(&record)))?;
+        let place = approved_place(st, &what, org_uid, &record, &less).await?;
+        // What was asked for may have been moved out of the eligibility's folder since.
+        let from = eligibility.as_ref().map(|e| (&e.node, e.node_uid));
+        is_let(from.is_none_or(|from| place.is_in(from)))?;
         let role = role_of(&record, less.role)?;
         match &eligibility {
             Some(eligibility) => still_counts(st, on, eligibility).await?,
@@ -154,8 +160,8 @@ async fn approve_in(
         let made = BindingRecord {
             v: Format,
             uid: binding,
-            node: node.clone(),
-            node_uid: Some(node_uid),
+            node: place.on.clone(),
+            node_uid: Some(place.uid),
             role,
             role_owner: asked.role_owner,
             role_uid: asked.role_uid,
@@ -170,7 +176,8 @@ async fn approve_in(
             id: binding.to_string(),
             binding: Some(made.clone()),
         };
-        let mut given = Given::read(st, project.as_ref().unwrap_or(on), false).await?;
+        let below = place.below.as_ref().map(|b| &b.node);
+        let mut given = Given::read(st, below.unwrap_or(on), false).await?;
         counts(&given.status(&stored), "what was asked for")?;
         let ran_out = given.without_run_out(now, REMOVED_AT_ONCE);
         let keys = ran_out.iter().map(|b| given.key_of(&b.id));
@@ -192,10 +199,10 @@ async fn approve_in(
             was.push(given.provider(&who.provider)?.1);
         }
         was.extend(role);
-        if let Some(project) = &project {
-            was.extend(stays(project));
+        was.extend(place.stays());
+        if below.is_some() {
             let state = given.state;
-            changes.push(state_as(&project.of, state.uid, state.state)?);
+            changes.push(state_as(&place.on, state.uid, state.state)?);
         }
         // Gives back its turn: the write can be decided again, and wait for the formula program.
         drop(given);
@@ -210,26 +217,26 @@ async fn approve_in(
             })?,
             time: now,
             role: made.role,
-            node,
-            node_uid,
+            node: place.on.clone(),
+            node_uid: place.uid,
             seconds,
             until,
             binding,
         };
         let said = format!(
-            "approved: {} to {} on {node_uid} for {seconds} seconds, by the role binding {binding}",
+            "approved: {} to {} on {} for {seconds} seconds, by the role binding {binding}",
             role_as(&approved.role, made.role_owner),
-            shown_as(&made.principal)
+            shown_as(&made.principal),
+            place.uid
         );
         record.approved = Some(approved);
         let value = record.encode();
         let value = value.map_err(|e| ApiError::Internal(e.to_string()))?;
         changes.push(Operation::Put { key, value });
-        let place = project.as_ref().unwrap_or(on);
         let log = |done: &_| {
             log_change(by, KIND, &what, record.uid, &said, done);
             for one in &ran_out {
-                role_bindings::log(by, &place.of, one, "removed, as its time was over", done);
+                role_bindings::log(by, &place.on, one, "removed, as its time was over", done);
             }
         };
         if let Some(revision) = write_on(authorized, &on.of, at, was, changes, log).await? {
@@ -255,31 +262,43 @@ fn role_of(record: &AccessRequestRecord, less: Option<SupportRole>) -> Result<Ro
 }
 
 /// Where the role is given: the place that was asked for, which must be the object that was there then, or a
-/// project in it.
+/// folder or a project in it. Support is given no folder, whatever its request, which the operators' program
+/// wrote, says.
 async fn approved_place(
     st: &AppState,
     what: &str,
     org_uid: Uuid,
     record: &AccessRequestRecord,
     less: &ApproveAccessRequest,
-) -> Result<(Node, Uuid, Option<NodeRead>), ApiError> {
+) -> Result<Place, ApiError> {
     let asked = &record.asked;
     let gone = || {
         ApiError::FailedPrecondition(format!(
             "the place that {what} asks for is gone, or another has its name: deny it"
         ))
     };
+    if record.kind == AccessRequestKind::Support {
+        let is_folder = |node: &Node| matches!(node, Node::Folder { .. });
+        if is_folder(&asked.node) {
+            let why = AccessError::Folder;
+            return Err(ApiError::FailedPrecondition(format!(
+                "{what}: {why}: deny it"
+            )));
+        }
+        if less.node.as_ref().is_some_and(is_folder) {
+            return Err(AccessError::Folder.into());
+        }
+    }
     let is_the_same = less.node.as_ref().is_none_or(|n| *n == asked.node);
-    let found = place(st, (&asked.node, asked.node_uid), less.node.as_ref()).await;
-    let (node, uid, project) = match found {
+    let of = (&asked.node, asked.node_uid);
+    let place = match place(st, org_uid, of, less.node.as_ref()).await {
         Err(ApiError::NotFound(_)) if is_the_same => return Err(gone()),
         found => found?,
     };
-    let there = if project.is_some() { uid } else { org_uid };
-    if is_the_same && there != asked.node_uid {
+    if is_the_same && place.uid != asked.node_uid {
         return Err(gone());
     }
-    Ok((node, uid, project))
+    Ok(place)
 }
 
 /// The condition of the role binding that `record` gets: it is before `until`.

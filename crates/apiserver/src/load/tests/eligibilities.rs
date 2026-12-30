@@ -333,8 +333,54 @@ async fn an_eligibility_is_not_made_twice() {
     e.store.shutdown().await.unwrap();
 }
 
+/// An eligibility on a folder is made by who administers the organization and may give the role on the folder. No
+/// role on the folder is enough: neither makes one there who has `admin` on it or above it. A deny rule that
+/// keeps somebody from giving roles keeps them from this. A second one of the same is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_eligibility_takes_a_folder() {
+    let e = Env::new().await;
+    e.grant(&org(), "admin", "ada").await;
+    e.grant(&org(), "admin", "ruth").await;
+    let folders = "/v1/orgs/acme/folders";
+    for new in ["?folder_id=eng", "?folder_id=team&parent=eng"] {
+        let new = format!("{folders}{new}");
+        e.key_gets(("POST", &new, json!({"spec": {}})), 200).await;
+    }
+    let pat = json!({"spec": {"role": "admin", "principal": person("pat")}});
+    let on_eng = format!("{folders}/eng/roleBindings");
+    e.key_gets(("POST", &on_eng, pat), 200).await;
+    let mut asked = body(&org(), "admin");
+    asked["node"] = json!({"kind": "folder", "org": "acme", "folder": "team"});
+    e.gets(e.user("pat"), post(asked.clone()), 403).await;
+
+    let before = e.state(&org()).await;
+    let made = e.gets(e.user("ada"), post(asked.clone()), 200).await;
+    assert!(e.state(&org()).await.revision > before.revision);
+    let team = e.key_gets(get(&format!("{folders}/team")), 200).await;
+    assert_eq!(made["metadata"]["node"], asked["node"]);
+    assert_eq!(made["metadata"]["node_uid"], team["metadata"]["uid"]);
+    assert_eq!(made["status"]["principal"], json!({"applies": true}));
+    let one = of(&id_of(&made));
+    assert_eq!(e.gets(e.user("ada"), get(&one), 200).await, made);
+    let v = e.gets(e.user("ada"), post(asked.clone()), 409).await;
+    assert!(why(&v).contains("in the same place"), "{v}");
+    // The same on the folder above is another.
+    asked["node"]["folder"] = json!("eng");
+    e.gets(e.user("ada"), post(asked.clone()), 200).await;
+
+    let spec = json!({"principals": [person("ruth")], "permissions": ["iam.roleBindings.create"]});
+    let rule = json!({"node": node(&org()), "spec": spec});
+    let rules = "/v1/orgs/acme/denyRules?deny_rule_id=none";
+    e.key_gets(("POST", rules, rule), 200).await;
+    asked["spec"]["role"] = json!("viewer");
+    e.gets(e.user("ruth"), post(asked.clone()), 403).await;
+    e.gets(e.user("ada"), post(asked), 200).await;
+    e.gets(e.user("ada"), delete(&one), 200).await;
+    e.store.shutdown().await.unwrap();
+}
+
 /// What an eligibility cannot say, or who is not there to be named, is refused, whoever asks, and
-/// nothing is written. A folder is refused until role bindings on folders exist.
+/// nothing is written.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_eligibility_is_made_only_of_what_there_is() {
     let e = Env::new().await;
@@ -349,11 +395,16 @@ async fn an_eligibility_is_made_only_of_what_there_is() {
     guest["organization"] = json!("partner");
     let mut own_role = body(&org(), "viewer");
     own_role["spec"]["role_owner"] = json!("organization");
-    let folder = json!({"kind": "folder", "org": "acme", "folder": "eng"});
+    let folder = |org: &str| json!({"kind": "folder", "org": org, "folder": "eng"});
     let project =
         |org: &str, project: &str| json!({"kind": "project", "org": org, "project": project});
     for (asked, status, says) in [
-        (with("/node", folder), 400, "folder"),
+        (with("/node", folder("acme")), 404, "orgs/acme/folders/eng"),
+        (
+            with("/node", folder("umbrella")),
+            400,
+            "not in this organization",
+        ),
         (
             with("/node", json!({"kind": "platform"})),
             400,
