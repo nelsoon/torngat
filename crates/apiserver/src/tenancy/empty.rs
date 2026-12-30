@@ -3,7 +3,7 @@
 //! that code is used.
 //!
 //! Whoever writes on this answer does it on the revision of the organization's state key that was read
-//! before: a provider, a role binding, a service account, what the organization says of another
+//! before: a provider, a role binding, a local user, a service account, what the organization says of another
 //! ([`crate::outside`]), a freeze and an emergency account each move that key. A project and a folder do
 //! not; one that appears meanwhile was made with an administrator's key, as nobody has a role there.
 
@@ -14,14 +14,15 @@ use super::delete::freeze_key;
 use super::path;
 use crate::load::given_on;
 use crate::pages::DEFAULT_PAGE;
+use crate::users::users;
 use crate::{ApiError, AppState, freezes};
 
 /// Refuses what only an empty organization gets once `org` has something. Asked of the keys: what cannot
-/// be read is there too. A service account and what the organization says of another count: whoever is
-/// let in as its administrator could make the account a key, and so be that account where others let it
-/// in. Not asked of what lets nobody in by itself: a custom role, a deny rule, a tag, and a code for its
-/// emergency account that was not used. Nor of an entry of a folder's list, which is there without its
-/// project only by damage ([`super::in_folder`]).
+/// be read is there too. A local user, a service account and what the organization says of another count:
+/// whoever is let in as its administrator could make the user a code or the account a key, and so be that
+/// user or account where others let them in. Not asked of what lets nobody in by itself: a custom role, a
+/// deny rule, a tag, and a code for its emergency account that was not used. Nor of an entry of a folder's
+/// list, which is there without its project only by damage ([`super::in_folder`]).
 pub(crate) async fn refuse_in_use(st: &AppState, org: &Name) -> Result<(), ApiError> {
     let of = Scope::Organization { org: org.clone() };
     let internal = |e: KeyError| ApiError::Internal(e.to_string());
@@ -37,6 +38,7 @@ pub(crate) async fn refuse_in_use(st: &AppState, org: &Name) -> Result<(), ApiEr
             "an agreement with another organization",
             given_on(&of, "outside")?,
         ),
+        ("a local user", users(org)?),
         ("an emergency account", local),
     ] {
         if !st.seam.list(&at, None, 1).await?.is_empty() {

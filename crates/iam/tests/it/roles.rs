@@ -103,6 +103,11 @@ iam.tagKeys.create: admin
 iam.tagKeys.delete: admin
 iam.tagBindings.create: admin
 iam.tagBindings.delete: admin
+iam.users.list: admin, auditor
+iam.users.create: admin
+iam.users.get: admin, auditor
+iam.users.update: admin
+iam.users.disable: admin
 iam.serviceAccounts.list: admin, auditor, service-account-key-admin
 iam.serviceAccounts.create: admin
 iam.serviceAccounts.get: admin, auditor, service-account-key-admin

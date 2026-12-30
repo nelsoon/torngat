@@ -1710,15 +1710,17 @@ instance's link cleared (one transaction).
   `emergency:removePasskey` (`crates/apiserver/src/emergency_account.rs`), never the last. The platform's
   administrator reads at `GET /v1/platform/organizations/{org}/emergency` whether the account opens, since when, by how
   many passkeys, and until when a code waits; no more.
-  An organization's local users are to have the same two records each, under their uid. Who such a user is, whether
+  An organization's local users have the same two records each, under their uid. Who such a user is, whether
   they are disabled and the number that ends their sessions is a third one (`crates/accounts/src/user.rs`), and a
   fourth has the uid at the user's name. `crates/iam/src/local.rs` says where: `users/<uid>`, `usernames/<name>`,
-  `accounts/<uid>` and `codes/<uid>`, under `iam/orgs/<org>/local/`. No route makes one yet. No identity
+  `accounts/<uid>` and `codes/<uid>`, under `iam/orgs/<org>/local/`. An `admin` makes one at `/v1/orgs/{org}/users` (`api/src/user.rs`,
+  `crates/apiserver/src/users.rs`), at most 256, and is answered the code for their first passkey, once; `:disable`, `:enable`
+  and `:revokeSessions` on one stop them, let them in again and end their sessions. Nobody signs in as one yet. No identity
   provider can be named `local`, which stands for the provider in their names with the organization's own uid as its
   uid (`crates/apiserver/src/local_users.rs`). A session of one, and a visit made of it, lets them in only while the
   gate finds their record there, not disabled, with the generation that the session has: the record is one key more in
   the set of a decision, for a guest it is read in the place of the provider's. It is no condition of a write, as every
-  act on a user is to put the organization's state key again. A role binding and a deny rule name a user who is there,
+  act on a user puts the organization's state key again. A role binding and a deny rule name a user who is there,
   and those of another organization without a look; the last administrator can be one who is not disabled.
 - An organization's identity providers (`api/src/identity.rs`, `crates/apiserver/src/identity_providers.rs`):
   recorded, changed and deleted at `/v1/orgs/{org}/identityProviders`. One of a provider's client ids can be

@@ -370,6 +370,11 @@ iam.tagKeys.create: changes
 iam.tagKeys.delete: changes
 iam.tagBindings.create: changes
 iam.tagBindings.delete: changes
+iam.users.list: deniable
+iam.users.create: changes
+iam.users.get: deniable
+iam.users.update: changes
+iam.users.disable: changes
 iam.serviceAccounts.list: deniable
 iam.serviceAccounts.create: changes
 iam.serviceAccounts.get: deniable

@@ -30,6 +30,14 @@ it again, under a new name. On a controller, [restore](backup.md) a backup.
 Keep the signing keys safe and backed up. Who has them can make an image that unlocks every
 node; without them no update can be made.
 
+## Local users
+
+- An organization can have local users, people with an account here and no identity provider, up to 256: `/v1/orgs/{org}/users` in the
+  API ([how](../user/access.md#local-users)). They cannot sign in yet, and there is no command for them.
+- The permissions are new: `iam.users.list` and `.get` in `admin` and `auditor`, `.create`, `.update` and `.disable` in `admin`
+  alone. A role of an organization's own can have the first two.
+- An organization with a local user is not empty: it gets no first code of its emergency account.
+
 ## Folders
 
 - An organization can have folders, one in another, up to 256 and four deep: `torngat folder create`, `list`, `show`,

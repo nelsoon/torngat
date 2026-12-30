@@ -1,6 +1,6 @@
 //! An organization's local users (`crate::local_users`): through the gate, at another organization that
-//! they visit, and named by role bindings and deny rules. No route creates one yet: they are stored as the
-//! acts on them are to store them, with the organization's state key put again.
+//! they visit, and named by role bindings and deny rules. They are stored here as the acts on them
+//! ([`super::users`]) store them, with the organization's state key put again.
 
 use torngat_accounts::User as LocalUser;
 use torngat_api::iam::MAX_ROLE_BINDINGS_PER_NODE;
@@ -334,7 +334,7 @@ async fn system_has_no_local_user() {
     let made = crate::ensure_platform_organization(&s.e.store).await;
     made.unwrap();
     let new = "/v1/orgs/system/projects?project_id=web";
-    s.e.done("POST", new, json!({"spec": {}})).await;
+    let project = s.e.done("POST", new, json!({"spec": {}})).await;
     let id = Uuid::now_v7();
     let own = "it has no local users";
     // Refused of any provider, before this one is looked at.
@@ -361,6 +361,27 @@ async fn system_has_no_local_user() {
         let said = s.refuses(&rules, rule(org, &[who], &[])).await;
         assert!(said.contains(why), "{org}: {said}");
     }
+    // None is made, so there is none to read or change.
+    let users = |of: &str| format!("/v1/orgs/system/users{of}");
+    let was = s.everything().await;
+    let new = json!({"spec": {"display_name": "Ann"}});
+    let (status, v) = s.e.by_key("POST", &users("?user_id=ann"), new).await;
+    assert_eq!(status, 400, "{v}");
+    assert!(message(&v).contains(own), "{v}");
+    let (status, v) = s.e.by_key("GET", &users(""), Value::Null).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["items"], json!([]));
+    let etag = json!({"etag": project["metadata"]["etag"]});
+    for (method, uri, body) in [
+        ("GET", users("/ann"), Value::Null),
+        ("POST", users("/ann:disable"), json!({})),
+        ("POST", users("/ann:enable"), etag),
+        ("POST", users("/ann:revokeSessions"), json!({})),
+    ] {
+        let (status, v) = s.e.by_key(method, &uri, body).await;
+        assert_eq!(status, 404, "{method} {uri}: {v}");
+    }
+    assert_eq!(s.everything().await, was);
     s.end().await;
 }
 

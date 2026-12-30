@@ -820,6 +820,8 @@ fn a_body_that_may_be_left_out_is_not_required() {
         [
             "POST /v1/orgs/{org}/identityProviders/{provider}:disable",
             "POST /v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations/{other}:newReference",
+            "POST /v1/orgs/{org}/users/{user}:disable",
+            "POST /v1/orgs/{org}/users/{user}:revokeSessions",
             "POST /v1/platform/identityProviders/{provider}:disable",
         ]
     );
@@ -958,6 +960,7 @@ POST /v1/orgs/{org}/sessions/current:refresh iam.sessions.refreshCurrent
 POST /v1/orgs/{org}/sessions/current:register iam.sessions.registerCurrent
 POST /v1/orgs/{org}/tagBindings iam.organizationTagBindings.create
 POST /v1/orgs/{org}/tagKeys/{key}/values iam.tagValues.create
+POST /v1/orgs/{org}/users/{user}:revokeSessions iam.users.revokeSessions
 POST /v1/orgs/{org}/visits iam.visits.create
 POST /v1/platform/freezes:lift platform.freezes.liftUnreadable
 POST /v1/platform/identityProviders/{provider}:disable platform.identityProviders.disable

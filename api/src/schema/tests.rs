@@ -132,6 +132,8 @@ described! {
         TagBinding;
     crate::tenancy: OrganizationSpec, FolderSpec, ProjectSpec, TenancyPhase, OrganizationStatus,
         FolderStatus, ProjectStatus, Organization, Folder, Project, MoveRequest;
+    crate::user: UserSpec, CreateUserRequest, CreateUserResponse, DisableUserRequest, EnableUserRequest,
+        RevokeUserSessionsRequest, UserMeta, UserState, UserPasskey, UserStatus, User;
     crate::version: VersionInfo;
     crate::view: List<InstanceView>, Upload, UploadPart, Deleted, Empty, ViewMeta,
         InstanceStatusView, InterfaceStatusView, VolumeStatusView, VolumeOwnerView, FillView,

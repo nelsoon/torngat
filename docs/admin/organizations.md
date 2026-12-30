@@ -8,8 +8,8 @@ from a program such as a billing system.
 
 - **A damaged record of an organization's folders cannot be repaired by a command.** Until it is, no folder of that organization
   is made or deleted and no project is made in one, and so an organization with folders cannot be deleted either: see [Troubleshooting](troubleshooting.md).
-- **There are no accounts for tenants here**, but for one [emergency account](#its-emergency-account) for each. Their people sign in with the
-  organization's own [identity provider](identity-providers.md) and need a [role](cli.md#roles-and-access). [How the first
+- **An organization's [local users](../user/access.md#local-users) cannot sign in yet**, only be created. The one account here that signs in is
+  the [emergency account](#its-emergency-account) of each organization. Their people sign in with the organization's own [identity provider](identity-providers.md) and need a [role](cli.md#roles-and-access). [How the first
   of them gets both](#its-first-administrator).
 
 ## Names

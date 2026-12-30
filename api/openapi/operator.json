@@ -2504,6 +2504,43 @@
         ],
         "type": "object"
       },
+      "CreateUserRequest": {
+        "additionalProperties": false,
+        "description": "The body that creates a user.",
+        "properties": {
+          "code_ttl_seconds": {
+            "description": "How long the code for the first passkey can be used, in seconds: 60 to 604800, 86400 if absent.",
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "spec": {
+            "$ref": "#/components/schemas/UserSpecInput"
+          }
+        },
+        "type": "object"
+      },
+      "CreateUserResponse": {
+        "description": "The answer to `POST /v1/orgs/{org}/users`.",
+        "properties": {
+          "code": {
+            "description": "The code with which the user enrols their first passkey, once, until `user.status.code_expire_time`. Only its hash is stored: it is shown this once. Whoever has it can sign in as the user.",
+            "type": "string"
+          },
+          "user": {
+            "$ref": "#/components/schemas/User"
+          }
+        },
+        "required": [
+          "user",
+          "code"
+        ],
+        "type": "object"
+      },
       "CreateVisitRequest": {
         "additionalProperties": false,
         "description": "Body of `POST /v1/orgs/{org}/visits`: a session for the caller at another organization. The path has their own. Both must have agreed to it (`outsideOrganizations`), and then the session alone gives nothing there: a role does.",
@@ -3283,6 +3320,17 @@
         },
         "type": "object"
       },
+      "DisableUserRequest": {
+        "additionalProperties": false,
+        "description": "The body of `POST .../users/{user}:disable`; none is `{}`. The user signs in no more, all their sessions are over, and a code that was not used is gone. A user who is disabled already stays as they are. It names no version, so that no other change holds it back.",
+        "properties": {
+          "acknowledge_lock_out": {
+            "description": "The caller knows that this is themself, or the only user left who administers the organization. Without it either is refused, with `WOULD_LOCK_OUT`.",
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      },
       "DiskLimits": {
         "description": "What each disk of a volume type may do. A kind (IOPS, bytes per second) is limited in total or for reads and writes apart, not both.",
         "properties": {
@@ -3976,6 +4024,24 @@
               }
             ],
             "description": "The provider's `metadata.etag` as it was read. Without it the request is refused: one that comes late must not undo a stop made since."
+          }
+        },
+        "type": "object"
+      },
+      "EnableUserRequest": {
+        "additionalProperties": false,
+        "description": "The body of `POST .../users/{user}:enable`: the user can sign in again, with the passkeys that they had. No session comes back, and no code.",
+        "properties": {
+          "etag": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Etag"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The user's `metadata.etag` as it was read. Without it the request is refused: one that comes late must not undo a `:disable` made since."
           }
         },
         "type": "object"
@@ -11618,6 +11684,11 @@
         ],
         "type": "object"
       },
+      "RevokeUserSessionsRequest": {
+        "additionalProperties": false,
+        "description": "The body of `POST .../users/{user}:revokeSessions`; none is `{}`. All sessions of the user are over; they can sign in again.",
+        "type": "object"
+      },
       "RoleBinding": {
         "description": "One role, given in one place to one user, one group or one service account.",
         "properties": {
@@ -13403,6 +13474,180 @@
         },
         "required": [
           "addresses"
+        ],
+        "type": "object"
+      },
+      "User": {
+        "description": "A local user of an organization.",
+        "properties": {
+          "metadata": {
+            "$ref": "#/components/schemas/UserMeta"
+          },
+          "spec": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/UserSpec"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Absent when what is stored cannot be read."
+          },
+          "status": {
+            "$ref": "#/components/schemas/UserStatus"
+          }
+        },
+        "required": [
+          "metadata",
+          "status"
+        ],
+        "type": "object"
+      },
+      "UserList": {
+        "description": "One page of a list. It can have fewer items than asked for, or none, and not be the last.",
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/User"
+            },
+            "type": "array"
+          },
+          "next_page_token": {
+            "description": "Given back as `page_token`, it asks for the next page. Absent on the last one only.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
+      "UserMeta": {
+        "properties": {
+          "create_time": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Time"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "created_by": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "etag": {
+            "$ref": "#/components/schemas/Etag",
+            "description": "It changes with the user, and not when they sign in or enrol a passkey."
+          },
+          "name": {
+            "$ref": "#/components/schemas/Name",
+            "description": "Unique among the organization's local users."
+          },
+          "uid": {
+            "description": "Who the user is: role bindings and deny rules name them by it. No other user ever gets it. Absent when what is stored cannot be read.",
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "name",
+          "etag"
+        ],
+        "type": "object"
+      },
+      "UserPasskey": {
+        "description": "A passkey of a user.",
+        "properties": {
+          "create_time": {
+            "$ref": "#/components/schemas/Time"
+          },
+          "last_use_time": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Time"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "create_time"
+        ],
+        "type": "object"
+      },
+      "UserSpec": {
+        "description": "What a client says of a user.",
+        "properties": {
+          "display_name": {
+            "description": "A name for people to read, at most 64 bytes.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "display_name"
+        ],
+        "type": "object"
+      },
+      "UserSpecInput": {
+        "additionalProperties": false,
+        "description": "What a client says of a user.",
+        "properties": {
+          "display_name": {
+            "description": "A name for people to read, at most 64 bytes.",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "UserState": {
+        "description": "Known values: `invited`, `active`, `disabled`, `reset`, `unreadable`. A later release may add others.",
+        "type": "string"
+      },
+      "UserStatus": {
+        "properties": {
+          "code_expire_time": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Until when the newest code can be used, if it was not used."
+          },
+          "passkeys": {
+            "description": "Four at most. They sign in only while the user is `active`.",
+            "items": {
+              "$ref": "#/components/schemas/UserPasskey"
+            },
+            "type": "array"
+          },
+          "state": {
+            "$ref": "#/components/schemas/UserState"
+          }
+        },
+        "required": [
+          "state",
+          "passkeys"
         ],
         "type": "object"
       },
@@ -30301,6 +30546,590 @@
           }
         ],
         "x-torngat-permission": "iam.tagKeys.delete",
+        "x-torngat-scope": "organization"
+      }
+    },
+    "/v1/orgs/{org}/users": {
+      "get": {
+        "operationId": "iam.users.list",
+        "parameters": [
+          {
+            "description": "The organization's name.",
+            "in": "path",
+            "name": "org",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Name"
+            }
+          },
+          {
+            "description": "Most objects in a page: 100 if absent, never more than 1000. A page has fewer when more would be over 4 MiB: only a page without `next_page_token` is the last.",
+            "in": "query",
+            "name": "page_size",
+            "required": false,
+            "schema": {
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "The `next_page_token` of the page before; absent for the first page.",
+            "in": "query",
+            "name": "page_token",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "`leader`: a read is answered from the newest state, never from a copy that may be some seconds old.",
+            "in": "query",
+            "name": "consistency",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/Consistency"
+            }
+          },
+          {
+            "description": "A state at least as new as this one is read: an etag that the server gave, without its quotes.",
+            "in": "query",
+            "name": "min_revision",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UserList"
+                }
+              }
+            },
+            "description": "The answer."
+          },
+          "307": {
+            "$ref": "#/components/responses/Error307"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "405": {
+            "$ref": "#/components/responses/Error405"
+          },
+          "408": {
+            "$ref": "#/components/responses/Error408"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "431": {
+            "$ref": "#/components/responses/Error431"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        },
+        "security": [
+          {
+            "adminKey": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "x-torngat-paged": true,
+        "x-torngat-permission": "iam.users.list",
+        "x-torngat-scope": "organization"
+      },
+      "post": {
+        "operationId": "iam.users.create",
+        "parameters": [
+          {
+            "description": "The organization's name.",
+            "in": "path",
+            "name": "org",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Name"
+            }
+          },
+          {
+            "description": "The name of the new local user.",
+            "in": "query",
+            "name": "user_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateUserRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CreateUserResponse"
+                }
+              }
+            },
+            "description": "The answer."
+          },
+          "307": {
+            "$ref": "#/components/responses/Error307"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "405": {
+            "$ref": "#/components/responses/Error405"
+          },
+          "408": {
+            "$ref": "#/components/responses/Error408"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "431": {
+            "$ref": "#/components/responses/Error431"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        },
+        "security": [
+          {
+            "adminKey": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "x-torngat-permission": "iam.users.create",
+        "x-torngat-scope": "organization"
+      }
+    },
+    "/v1/orgs/{org}/users/{user}": {
+      "get": {
+        "operationId": "iam.users.get",
+        "parameters": [
+          {
+            "description": "The organization's name.",
+            "in": "path",
+            "name": "org",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Name"
+            }
+          },
+          {
+            "description": "The local user's name.",
+            "in": "path",
+            "name": "user",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Name"
+            }
+          },
+          {
+            "description": "`leader`: a read is answered from the newest state, never from a copy that may be some seconds old.",
+            "in": "query",
+            "name": "consistency",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/Consistency"
+            }
+          },
+          {
+            "description": "A state at least as new as this one is read: an etag that the server gave, without its quotes.",
+            "in": "query",
+            "name": "min_revision",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/User"
+                }
+              }
+            },
+            "description": "The answer."
+          },
+          "307": {
+            "$ref": "#/components/responses/Error307"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "405": {
+            "$ref": "#/components/responses/Error405"
+          },
+          "408": {
+            "$ref": "#/components/responses/Error408"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "431": {
+            "$ref": "#/components/responses/Error431"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        },
+        "security": [
+          {
+            "adminKey": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "x-torngat-permission": "iam.users.get",
+        "x-torngat-scope": "organization"
+      }
+    },
+    "/v1/orgs/{org}/users/{user}:disable": {
+      "post": {
+        "operationId": "iam.users.disable",
+        "parameters": [
+          {
+            "description": "The organization's name.",
+            "in": "path",
+            "name": "org",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Name"
+            }
+          },
+          {
+            "description": "The local user's name.",
+            "in": "path",
+            "name": "user",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Name"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DisableUserRequest"
+              }
+            }
+          },
+          "required": false
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/User"
+                }
+              }
+            },
+            "description": "The answer."
+          },
+          "307": {
+            "$ref": "#/components/responses/Error307"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "405": {
+            "$ref": "#/components/responses/Error405"
+          },
+          "408": {
+            "$ref": "#/components/responses/Error408"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "431": {
+            "$ref": "#/components/responses/Error431"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        },
+        "security": [
+          {
+            "adminKey": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "x-torngat-permission": "iam.users.disable",
+        "x-torngat-scope": "organization"
+      }
+    },
+    "/v1/orgs/{org}/users/{user}:enable": {
+      "post": {
+        "operationId": "iam.users.update",
+        "parameters": [
+          {
+            "description": "The organization's name.",
+            "in": "path",
+            "name": "org",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Name"
+            }
+          },
+          {
+            "description": "The local user's name.",
+            "in": "path",
+            "name": "user",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Name"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EnableUserRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/User"
+                }
+              }
+            },
+            "description": "The answer."
+          },
+          "307": {
+            "$ref": "#/components/responses/Error307"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "405": {
+            "$ref": "#/components/responses/Error405"
+          },
+          "408": {
+            "$ref": "#/components/responses/Error408"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "431": {
+            "$ref": "#/components/responses/Error431"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        },
+        "security": [
+          {
+            "adminKey": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "x-torngat-permission": "iam.users.update",
+        "x-torngat-scope": "organization"
+      }
+    },
+    "/v1/orgs/{org}/users/{user}:revokeSessions": {
+      "post": {
+        "operationId": "iam.users.revokeSessions",
+        "parameters": [
+          {
+            "description": "The organization's name.",
+            "in": "path",
+            "name": "org",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Name"
+            }
+          },
+          {
+            "description": "The local user's name.",
+            "in": "path",
+            "name": "user",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Name"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RevokeUserSessionsRequest"
+              }
+            }
+          },
+          "required": false
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/User"
+                }
+              }
+            },
+            "description": "The answer."
+          },
+          "307": {
+            "$ref": "#/components/responses/Error307"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "405": {
+            "$ref": "#/components/responses/Error405"
+          },
+          "408": {
+            "$ref": "#/components/responses/Error408"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "431": {
+            "$ref": "#/components/responses/Error431"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        },
+        "security": [
+          {
+            "adminKey": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "x-torngat-permission": "iam.users.disable",
         "x-torngat-scope": "organization"
       }
     },

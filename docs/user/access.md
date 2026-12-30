@@ -27,8 +27,8 @@ They run the machines that your instances and disks are on: this is about the pl
 |---|---|
 | `viewer` | read the projects and what is in them, and the [folders](folders.md); no console, and no console output |
 | `editor` | all of that, and create projects, also in a [folder](folders.md); create and change folders; create, change and delete what is in projects; use consoles |
-| `admin` | all that an editor can do, and change and delete projects, delete folders, manage the identity providers and the [tag](tags.md) keys, attach tags and take them off, set the [limits](projects.md#limits-of-the-organization) of the organization, give and take back roles, and make and delete deny rules. An `admin` of one project alone can neither make tag keys nor attach tags |
-| `auditor` | read the projects' settings, the folders, the identity providers, who has which role, who may ask for one, the deny rules, and the organization's emergency account; not what is in the projects |
+| `admin` | all that an editor can do, and change and delete projects, delete folders, manage the identity providers, the [local users](#local-users) and the [tag](tags.md) keys, attach tags and take them off, set the [limits](projects.md#limits-of-the-organization) of the organization, give and take back roles, and make and delete deny rules. An `admin` of one project alone can neither make tag keys nor attach tags |
+| `auditor` | read the projects' settings, the folders, the identity providers, the [local users](#local-users), who has which role, who may ask for one, the deny rules, and the organization's emergency account; not what is in the projects |
 | `service-account-key-admin` | read the [service accounts](service-accounts.md), and make and delete their keys; nothing else |
 
 **Whoever has `service-account-key-admin` can act as any service account of the organization**, one that is `admin` too: they
@@ -413,6 +413,8 @@ torngat access request revoke 0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b --org acme
     role that does not end**: see [below](#keys-and-trusts-stay-after-the-hour);
   - an **identity provider** that they add, change or enable again: whoever controls it can later sign in as anybody of it, a permanent `admin`
     or an approver included;
+  - a **[local user](#local-users)** that they create, with whatever role they give them, or a disabled one that they let in again: they hold the
+    code, and can be that user later;
   - a **deny rule** that they remove, which held them or somebody else;
   - a **tag** that they change, so that a condition on a role of theirs becomes true;
   - an agreement with **another organization**: a new one with an organization of theirs, and a role for their account there; or one that they
@@ -426,7 +428,7 @@ torngat access request revoke 0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b --org acme
   the instance, not into the API.
 
   Afterwards look at the organization's role bindings, eligibilities, own roles, service accounts with their keys and trusts, identity
-  providers, tags, other organizations and deny rules, at who is in the groups named there, at the projects and folders created in that time in
+  providers, local users, tags, other organizations and deny rules, at who is in the groups named there, at the projects and folders created in that time in
   a folder where they have a role that does not end, and at the instances made in that time.
 - A person with an account at two of your identity providers is two people here: nobody can tell that they approve their own request.
   Choose approvers of the provider that who asks signs in with.
@@ -527,6 +529,45 @@ the last `admin`:
   administers the organization in between but who has `admin` for a time.
 - The last passkey cannot be taken away, with an `admin` or without.
 
+## Local users
+
+A **local user** is a person whose account your organization keeps here, with no identity provider: a contractor, or everybody in an
+organization that has no provider. **They cannot sign in yet**, and there is no command for them: an `admin` creates one in the API.
+
+```
+POST /v1/orgs/acme/users?user_id=marie
+{"spec": {"display_name": "Marie Tremblay"}}
+```
+
+- The answer has the user, with a `metadata.uid`, and a **code**, which is shown this once. With it Marie will make her first passkey. Give it to
+  her in a way that nobody else can read: whoever uses it is Marie. It can be used for a day, or for `code_ttl_seconds`, a minute
+  to a week.
+- **If the answer is lost, so is the code.** The user was created: they keep the name, and one of the 256 places. That cannot be
+  undone yet: create the user under another name, and disable the first one.
+- A new user has no role. Give one, or make a deny rule, with the provider `local` and the `uid`, not the name:
+  `torngat access grant viewer user:local/0f8c2f0e-6c1d-4a55-8a53-0d8f0c7f9b11 --org acme`.
+- `POST .../users/marie:disable` keeps her out from the next request on, and ends her sessions. It works while the operator has frozen
+  the organization. If it is yourself, or the only one left who is `admin` of the organization, it is refused (`WOULD_LOCK_OUT`)
+  unless you send `{"acknowledge_lock_out": true}`.
+- `:disable` also ends a code that was not used yet. A code cannot be made again for now, so only disable who has no passkey yet if they are not
+  to come back.
+- `:enable` lets her in again, **with all the passkeys that she had**, a stolen one too. Send the `metadata.etag` that you read. No session
+  comes back: she signs in again.
+- `:revokeSessions` ends her sessions and nothing else: for a lost laptop, for example. While your organization is frozen, use `:disable`.
+- `status.state` is `invited` (no passkey yet), `active`, `disabled`, `reset` (no passkey signs in until a new code is used) or `unreadable`
+  (what is stored is damaged: call the operator).
+- An `admin` and an `auditor` see them all. An organization can have 256, disabled ones included. A user cannot be deleted or renamed
+  yet. Service accounts are not among them.
+- **To have no local users**, make a deny rule for everyone on the two permissions that create one and let one in again:
+
+  ```sh
+  torngat deny-rule create acme/no-local-users --whole-org --for all --permission iam.users.create --permission iam.users.update
+  ```
+
+  Those who are there stay until you disable them. Any `admin` can delete the rule, and the emergency account passes it.
+- **An organization that you [let in](other-organizations.md) brings its local users too**, as it does the people of its identity
+  provider: a role that you give to one of them counts.
+
 ## Keep access small
 
 - **Have few people with `admin` on the organization.** They can do everything in it, and lift every deny rule. Give a role on a project when
@@ -545,7 +586,9 @@ the last `admin`:
   iam.tagBindings.delete --permission iam.tagKeys.delete`. An `admin` can still delete the rules.
 - **Do not give `admin` on the organization under a condition on tags.** Who has it can change the tags, and so where they are `admin`.
 - **When access ends at a date, look at the keys.** A [service account](service-accounts.md)'s key that somebody made before the date works
-  after it, with the roles of the account. Delete those that are not needed.
+  after it, with the roles of the account. Delete those that are not needed. Look at the [local users](#local-users) too: one that they created is
+  still there, with a passkey that they may have made themselves. `created_by` says who created each. Do the same when the key of a service
+  account with `admin` was stolen: to delete the key does not undo what was done with it.
 
 ## The API
 
@@ -560,6 +603,8 @@ the last `admin`:
 | List | `GET` on the same |
 | Read, take back | `GET`, `DELETE .../roleBindings/{id}` |
 | What was given there and above it, with whether it counts | `GET /v1/orgs/{org}/policy`, `GET /v1/orgs/{org}/projects/{project}/policy` |
+| Local users: create, list, read | `POST /v1/orgs/{org}/users?user_id=NAME`, `GET` on the same, `GET /v1/orgs/{org}/users/{user}` |
+| Keep one out; let them in again; end their sessions | `POST /v1/orgs/{org}/users/{user}:disable`, `:enable`, `:revokeSessions` |
 | The roles of the organization | `GET /v1/orgs/{org}/roles`, `GET /v1/orgs/{org}/roles/{role}` |
 | Make, change, delete one of its own | `POST /v1/orgs/{org}/roles?role_id=NAME`, `PATCH`, `DELETE /v1/orgs/{org}/roles/{role}` |
 | Deny rules: make, list | `POST /v1/orgs/{org}/denyRules?deny_rule_id=<name>`, `GET` on the same |

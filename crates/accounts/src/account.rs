@@ -316,6 +316,15 @@ impl Found {
         };
         Account::decode(organization, value).map_or(Self::Unreadable, Self::Account)
     }
+
+    /// The same at a place that is for the account `uid` alone, as that of a [`crate::User`]: another
+    /// account there is one that cannot be read.
+    pub fn decode_of(organization: Uuid, uid: Uuid, stored: Option<&[u8]>) -> Self {
+        match Self::decode(organization, stored) {
+            Self::Account(a) if a.uid != uid => Self::Unreadable,
+            found => found,
+        }
+    }
 }
 
 fn is_label(label: &str) -> bool {

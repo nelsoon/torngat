@@ -220,6 +220,9 @@ fn an_account_and_a_code_at_a_user_s_place_are_that_user_s_or_none() {
         assert!(CodeRecord::decode(ORG, &code).is_some(), "{whose}");
         let read = Account::decode_of(ORG, UID, &account);
         assert_eq!(read.is_some(), is_theirs, "{whose}");
+        let read = Found::decode_of(ORG, UID, Some(&account));
+        assert_eq!(matches!(read, Found::Account(_)), is_theirs, "{whose}");
+        assert_eq!(matches!(read, Found::Unreadable), !is_theirs, "{whose}");
         let read = CodeRecord::decode_of(ORG, UID, &code);
         assert_eq!(read.is_some(), is_theirs, "{whose}");
         // Nor is it one of another organization.

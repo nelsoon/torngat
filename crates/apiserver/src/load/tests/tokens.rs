@@ -19,6 +19,7 @@ mod providers;
 mod renewal;
 mod requests;
 mod session;
+mod users;
 mod visit;
 mod web;
 

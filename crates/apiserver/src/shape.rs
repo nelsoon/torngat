@@ -304,6 +304,7 @@ wire!(
     crate::tenancy::ListInQuery,
     crate::tenancy::folders::CreateFolderQuery,
     crate::tenancy::delete::DeleteTenancyQuery,
+    crate::users::CreateUserQuery,
 );
 
 // The bodies, some of them answers too.
@@ -354,6 +355,10 @@ wire!(
     torngat_api::emergency::EnrolEmergencyPasskey,
     torngat_api::emergency::ConfirmEmergencyEnrolment,
     torngat_api::emergency::RemoveEmergencyPasskey,
+    torngat_api::user::CreateUserRequest,
+    torngat_api::user::DisableUserRequest,
+    torngat_api::user::EnableUserRequest,
+    torngat_api::user::RevokeUserSessionsRequest,
     session::CreateSessionRequest,
     session::CreateVisitRequest,
     settings::BootSettings,

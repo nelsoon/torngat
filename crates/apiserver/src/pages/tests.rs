@@ -231,6 +231,7 @@ fn what_is_read_with_no_bound_of_bytes_is_no_page() {
         "service_accounts.rs create: list",
         "tags.rs by: list",
         "tags.rs create_in: list",
+        "users.rs has_room: list",
         // To search for one, or for what still uses something.
         "crud.rs any_keyed: list",
         "freezes.rs find_row: list",
@@ -259,6 +260,8 @@ fn what_is_read_with_no_bound_of_bytes_is_no_page() {
         "tenancy.rs load: read_prefixes",
         // The records and the states of eight entries of a page of a folder's projects.
         "tenancy/in_folder.rs found: read_set",
+        // The records of five of a page's local users, with their accounts and codes.
+        "users.rs read: read_set",
         // A page's items, all of them read for each page: the operator makes few.
         "platform/provider_networks.rs list_provider_networks: read_prefixes",
         // Answers that are no pages: the members with the nodes, the removals.

@@ -785,6 +785,17 @@ const KEYLESS: &[(&str, &str, &str)] = &[
         "a key of the `Owner` it is given, as `has_room`",
     ),
     (
+        "crates/apiserver/src/users.rs",
+        "create_in",
+        "`torngat_iam`'s paths of a local user: their name's (`name_key`), their record's and their code's, of the \
+         organization in the path, with its state",
+    ),
+    (
+        "crates/apiserver/src/users.rs",
+        "read_one",
+        "`torngat_iam`'s path of a local user's name (`name_key`), of the organization in the path",
+    ),
+    (
         "crates/apiserver/src/networks.rs",
         "exists",
         "the key of the `Kind` given, named by its caller's constant (`PROVIDER_NETWORKS`)",
@@ -4500,8 +4511,9 @@ const READS_THE_SYSTEM_ORGANIZATION_S_NAME: &[(&str, &str)] = &[
     ("crates/apiserver/src/auth.rs", "is_a_customer_s"),
     ("crates/apiserver/src/auth/emergency.rs", "let_in"),
     ("crates/apiserver/src/identity_providers.rs", "new_provider"),
-    // It has no local users: none is named in it, and no session is one's (below, of `torngat-iam`).
-    ("crates/apiserver/src/local_users.rs", "check_named"),
+    // It has no local users: none is made or named in it, and no session is one's (below, of
+    // `torngat-iam`).
+    ("crates/apiserver/src/local_users.rs", "refuse_without"),
     ("crates/apiserver/src/platform/emergency_codes.rs", "make"),
     ("crates/apiserver/src/routes.rs", "of_organization"),
     ("crates/apiserver/src/tenancy/delete.rs", "delete"),

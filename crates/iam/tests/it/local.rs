@@ -7,7 +7,7 @@ use torngat_api::identity::Groups;
 use torngat_iam::{
     Answer, Catalogue, Give, Gives, LOCAL_PROVIDER, NewSessionError, Owner, Permission, Person,
     PersonOwner, Principal, Provider, Reach, SessionDamage, SignIn, StoredSession, Subject, User,
-    Who, is_last_administrator, local_uid, may_give_this,
+    Who, has_administrator, is_last_administrator, local_uid, may_give_this,
 };
 use uuid::Uuid;
 
@@ -170,6 +170,29 @@ fn a_local_user_who_does_not_sign_in_is_no_administrator() {
     let mut w = world();
     w.grant(1003, &acme, "admin", principal(CORP, &ann));
     assert!(last(&w, &[], 1003));
+}
+
+/// An organization has an administrator while somebody who counts has `admin` on it with no condition.
+#[test]
+fn who_administers_an_organization() {
+    let catalogue = Catalogue::predefined();
+    let acme = org("acme");
+    let has = |w: &World, signs_in: &[u128]| {
+        let facts = w.facts(&acme);
+        let there = |who: &str| signs_in.iter().any(|n| uid(*n).to_string() == who);
+        has_administrator(&catalogue, &facts.chain[0], &facts.providers, there)
+    };
+    let mut w = world();
+    assert!(!has(&w, &[ANN]));
+    w.grant(1000, &acme, "editor", granted(ANN));
+    w.grant(1001, &project("acme", "web"), "admin", granted(ANN));
+    assert!(!has(&w, &[ANN]));
+    w.grant(1002, &acme, "admin", granted(ANN));
+    assert!(has(&w, &[ANN]) && has(&w, &[ANN, BOB]));
+    assert!(!has(&w, &[]) && !has(&w, &[BOB]));
+    let ann = uid(ANN).to_string();
+    w.grant(1003, &acme, "admin", principal(CORP, &ann));
+    assert!(has(&w, &[]));
 }
 
 /// A session is a local user's by all of the provider's name, its uid and their own, or by none: with a part

@@ -250,6 +250,8 @@ pub const PARAMETERS: &[(&str, &str)] = &[
         "uid",
         "The object's `metadata.uid`: another object of the same name is not meant.",
     ),
+    ("user", "The local user's name."),
+    ("user_id", "The name of the new local user."),
     ("value", "The tag value's name."),
     ("volume", "The volume's name."),
     ("volume_id", "The name of the new volume."),

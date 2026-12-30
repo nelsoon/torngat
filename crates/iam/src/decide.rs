@@ -688,22 +688,9 @@ pub fn damaged<'a>(
     })
 }
 
-/// Whether `b` gives a person, or a group of them, the predefined `admin` role with no condition: on an
-/// organization, whoever counts of these administers it ([`is_last_administrator`]).
-pub fn gives_admin(b: &BindingRecord) -> bool {
-    b.role.as_str() == "admin"
-        && b.role_owner.is_none()
-        && b.condition.is_none()
-        && !matches!(b.principal, Grantee::ServiceAccount(_))
-}
-
 /// Whether the role binding `id` is the last that gives a person, or a group of them, the
 /// predefined `admin` role on the organization `on`: without it, nobody could administer the
-/// organization. A service account never counts: its keys end on a date. Nor does one with a
-/// condition: it can stop being true, and nobody could answer it. Nor does a guest: another
-/// organization can end what lets them in. A local user ([`crate::LOCAL_PROVIDER`]) counts while
-/// `signs_in` says of their uid that they are there and not disabled, whether they ever enrolled or
-/// not. A group of them does not: nobody is in one yet (#557).
+/// organization ([`has_administrator`]).
 pub fn is_last_administrator(
     catalogue: &Catalogue,
     on: &NodeFacts,
@@ -711,22 +698,55 @@ pub fn is_last_administrator(
     signs_in: impl Fn(&str) -> bool,
     id: &str,
 ) -> bool {
+    let mut administrators = administrators(catalogue, on, providers, signs_in);
+    on.node.kind() == NodeKind::Organization
+        && administrators.next().is_some_and(|only| only.id == id)
+        && administrators.next().is_none()
+}
+
+/// Whether a person, or a group of them, administers the organization `on`: has the predefined
+/// `admin` role on it. A service account never counts: its keys end on a date. Nor does one with a
+/// condition: it can stop being true, and nobody could answer it. Nor does a guest: another
+/// organization can end what lets them in. A local user ([`crate::LOCAL_PROVIDER`]) counts while
+/// `signs_in` says of their uid that they are there and not disabled, whether they ever enrolled or
+/// not. A group of them does not: nobody is in one yet (#557).
+pub fn has_administrator(
+    catalogue: &Catalogue,
+    on: &NodeFacts,
+    providers: &[Provider],
+    signs_in: impl Fn(&str) -> bool,
+) -> bool {
+    let mut administrators = administrators(catalogue, on, providers, signs_in);
+    administrators.next().is_some()
+}
+
+/// Whether `b` gives a person, or a group of them, the predefined `admin` role with no condition: on an
+/// organization, whoever counts of these administers it ([`has_administrator`]).
+pub fn gives_admin(b: &BindingRecord) -> bool {
+    b.role.as_str() == "admin"
+        && b.role_owner.is_none()
+        && b.condition.is_none()
+        && !matches!(b.principal, Grantee::ServiceAccount(_))
+}
+
+fn administrators<'a>(
+    catalogue: &'a Catalogue,
+    on: &'a NodeFacts,
+    providers: &'a [Provider],
+    signs_in: impl Fn(&str) -> bool + 'a,
+) -> impl Iterator<Item = &'a StoredBinding> {
     let is_local = |who: &Identity| who.provider_uid.is_some() && who.provider_uid == on.uid();
-    let counts = |to: &Grantee| match to {
+    let counts = move |to: &Grantee| match to {
         Grantee::User(who) => !is_local(who) || signs_in(&who.id),
         Grantee::Group(who) => !is_local(who),
         Grantee::ServiceAccount(_) => false,
     };
     // With no other organization to come from, a guest's role gives nothing.
-    let administers = |stored: &&StoredBinding| {
+    on.bindings.iter().filter(move |stored| {
         let binding = stored.binding.as_ref().filter(|b| gives_admin(b));
         binding.is_some_and(|b| counts(&b.principal))
             && standing(catalogue, on, providers, &[], stored).is_none()
-    };
-    let mut administrators = on.bindings.iter().filter(administers).map(|b| &b.id);
-    on.node.kind() == NodeKind::Organization
-        && administrators.next().is_some_and(|only| only == id)
-        && administrators.next().is_none()
+    })
 }
 
 /// Whether the provider of this uid is disabled; `None`: it is not among `providers`. Read twice and

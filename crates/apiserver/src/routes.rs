@@ -967,7 +967,7 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
         catalog, console, constraints, custom_limits, custom_roles, deny_rules, eligibilities,
         emergency_account, freezes, identity_providers, images, networks, outside, power,
         quotas as customers_quotas, role_bindings, service_accounts, storage, tag_bindings, tags,
-        tenancy, tokens, trusts,
+        tenancy, tokens, trusts, users,
     };
     use Group::*;
     use Verb::*;
@@ -1054,6 +1054,8 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
     const PROJECT_TAG: &str = "/v1/orgs/{org}/projects/{project}/tagBindings/{key}";
     const ORGANIZATION_POLICY: &str = "/v1/orgs/{org}/policy";
     const PROJECT_POLICY: &str = "/v1/orgs/{org}/projects/{project}/policy";
+    const USERS: &str = "/v1/orgs/{org}/users";
+    const USER: &str = "/v1/orgs/{org}/users/{user}";
     const ACCOUNTS: &str = "/v1/orgs/{org}/serviceAccounts";
     const ACCOUNT: &str = "/v1/orgs/{org}/serviceAccounts/{account}";
     const ACCOUNT_KEYS: &str = "/v1/orgs/{org}/serviceAccounts/{account}/keys";
@@ -2542,6 +2544,40 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
     )
     .add(
         Get,
+        USERS,
+        Reads,
+        organization(IamUsersList),
+        users::list_users,
+    )
+    .add(
+        Post,
+        USERS,
+        Writes,
+        organization(IamUsersCreate),
+        users::create_user,
+    )
+    .add(Get, USER, Reads, organization(IamUsersGet), users::get_user)
+    .add_methods(
+        Post,
+        USER,
+        Writes,
+        organization(IamUsersUpdate)
+            .with_methods(&[
+                (users::DISABLE, IamUsersDisable),
+                (users::ENABLE, IamUsersUpdate),
+                // Not under a freeze: each call moves the organization's state key, on which the recovery of
+                // its emergency account is written.
+                (users::REVOKE_SESSIONS, IamUsersDisable),
+            ])
+            .with_past_a_freeze(&[users::DISABLE]),
+        custom(users::DISABLE, users::disable_user),
+        vec![
+            custom(users::ENABLE, users::enable_user),
+            custom(users::REVOKE_SESSIONS, users::revoke_user_sessions),
+        ],
+    )
+    .add(
+        Get,
         ACCOUNTS,
         Reads,
         organization(IamServiceAccountsList),
@@ -3120,6 +3156,7 @@ mod tests {
                 || r.path == "/v1/orgs/{org}/denyRules/{rule}"
                 || r.path.starts_with("/v1/orgs/{org}/eligibilities")
                 || r.path.starts_with("/v1/orgs/{org}/tagKeys")
+                || r.path.starts_with("/v1/orgs/{org}/users")
                 || r.path.starts_with("/v1/orgs/{org}/serviceAccounts")
                 || r.path == "/v1/orgs/{org}/outsideOrganizations"
                 || r.path == "/v1/orgs/{org}/outsideOrganizations/{other}"
@@ -3133,7 +3170,7 @@ mod tests {
             {
                 // The organization itself, the collections of its folders and its projects, the freezes in it, its
                 // identity providers, its limits, its emergency account, its own roles, its deny rules and tag keys, the role
-                // bindings on it, its service accounts, what it says of other organizations, the catalog
+                // bindings on it, its local users, its service accounts, what it says of other organizations, the catalog
                 // as it is read in it.
                 Scope::Organization { org: "a-org" }
             } else if r.path.starts_with("/v1/orgs/{org}/folders/{folder}") {
@@ -3407,6 +3444,8 @@ mod tests {
 /v1/orgs/{org}/tagBindings/{key}
 /v1/orgs/{org}/projects/{project}/tagBindings
 /v1/orgs/{org}/projects/{project}/tagBindings/{key}
+/v1/orgs/{org}/users
+/v1/orgs/{org}/users/{user}
 /v1/orgs/{org}/serviceAccounts
 /v1/orgs/{org}/serviceAccounts/{account}
 /v1/orgs/{org}/serviceAccounts/{account}/keys
@@ -3505,7 +3544,7 @@ mod tests {
     /// turning off (`a_frozen_customer_can_still_turn_an_account_off`).
     #[test]
     fn what_passes_a_freeze_known_answer() {
-        const KNOWN: [&str; 13] = [
+        const KNOWN: [&str; 14] = [
             "GET /v1/orgs/{org}/projects/{project}/images/{image}/upload",
             "POST /v1/orgs/{org}/emergency:removePasskey",
             "POST /v1/orgs/{org}/identityProviders/{provider}:disable",
@@ -3515,6 +3554,8 @@ mod tests {
             "POST /v1/orgs/{org}/accessRequests/{request}:deny",
             "POST /v1/orgs/{org}/accessRequests/{request}:cancel",
             "POST /v1/orgs/{org}/accessRequests/{request}:revoke",
+            // Not `:revokeSessions` beside it: what is disabled writes once.
+            "POST /v1/orgs/{org}/users/{user}:disable",
             "PATCH /v1/orgs/{org}/serviceAccounts/{account}",
             "DELETE /v1/orgs/{org}/serviceAccounts/{account}/keys/{key}",
             "DELETE /v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations/{other}",
@@ -3745,6 +3786,8 @@ mod tests {
             known(
                 "POST /v1/orgs/{org}/identityProviders/{provider}:disable\n\
                  POST /v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations/{other}:newReference\n\
+                 POST /v1/orgs/{org}/users/{user}:disable\n\
+                 POST /v1/orgs/{org}/users/{user}:revokeSessions\n\
                  POST /v1/platform/identityProviders/{provider}:disable"
             )
         );
@@ -3868,6 +3911,14 @@ mod tests {
             (":deny", "deny_access_request", "-", "AccessRequestView"),
             (":cancel", "cancel_access_request", "-", "AccessRequestView"),
             (":revoke", "revoke_access_request", "-", "AccessRequestView"),
+            (":disable", "disable_user", "DisableUserRequest", "User"),
+            (":enable", "enable_user", "EnableUserRequest", "User"),
+            (
+                ":revokeSessions",
+                "revoke_user_sessions",
+                "RevokeUserSessionsRequest",
+                "User",
+            ),
             (
                 ":newReference",
                 "new_allowed_reference",
@@ -4353,6 +4404,13 @@ GET /v1/orgs/{org}/projects/{project}/roleBindings iam.roleBindings.list
 POST /v1/orgs/{org}/projects/{project}/roleBindings iam.roleBindings.create
 GET /v1/orgs/{org}/projects/{project}/roleBindings/{binding} iam.roleBindings.get
 DELETE /v1/orgs/{org}/projects/{project}/roleBindings/{binding} iam.roleBindings.delete
+GET /v1/orgs/{org}/users iam.users.list
+POST /v1/orgs/{org}/users iam.users.create
+GET /v1/orgs/{org}/users/{user} iam.users.get
+POST /v1/orgs/{org}/users/{user} iam.users.update
+POST /v1/orgs/{org}/users/{user}:disable iam.users.disable
+POST /v1/orgs/{org}/users/{user}:enable iam.users.update
+POST /v1/orgs/{org}/users/{user}:revokeSessions iam.users.disable
 GET /v1/orgs/{org}/serviceAccounts iam.serviceAccounts.list
 POST /v1/orgs/{org}/serviceAccounts iam.serviceAccounts.create
 GET /v1/orgs/{org}/serviceAccounts/{account} iam.serviceAccounts.get
@@ -4733,6 +4791,13 @@ GET /v1/orgs/{org}/projects/{project}/roleBindings: admin, auditor
 POST /v1/orgs/{org}/projects/{project}/roleBindings: admin
 GET /v1/orgs/{org}/projects/{project}/roleBindings/{binding}: admin, auditor
 DELETE /v1/orgs/{org}/projects/{project}/roleBindings/{binding}: admin
+GET /v1/orgs/{org}/users: admin, auditor
+POST /v1/orgs/{org}/users: admin
+GET /v1/orgs/{org}/users/{user}: admin, auditor
+POST /v1/orgs/{org}/users/{user}: admin
+POST /v1/orgs/{org}/users/{user}:disable: admin
+POST /v1/orgs/{org}/users/{user}:enable: admin
+POST /v1/orgs/{org}/users/{user}:revokeSessions: admin
 GET /v1/orgs/{org}/serviceAccounts: admin, auditor, service-account-key-admin
 POST /v1/orgs/{org}/serviceAccounts: admin
 GET /v1/orgs/{org}/serviceAccounts/{account}: admin, auditor, service-account-key-admin
