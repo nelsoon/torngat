@@ -115,7 +115,7 @@ passkey of a phone or a computer. The administrator tells you the address of the
    kept, such as "phone".
 3. "Make the passkey", then "Show the new passkey": only then is it yours, and the code is used up. Passkeys that you had before a reset stop
    working.
-4. Sign in with it. Then add a second one, "Add another passkey", and keep it in another place: without one, a lost passkey needs a new code.
+4. Sign in with it. Then add a second one, on the sign-in page again: "Sign in with a passkey", then "Add another passkey". Keep it in another place: without one, a lost passkey needs a new code.
 
 **Later**: "Sign in with a passkey", then "Sign in with the passkey". Nobody asks for your user name: the passkey says who you are.
 

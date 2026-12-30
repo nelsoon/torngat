@@ -593,8 +593,9 @@ POST /v1/orgs/acme/users?user_id=marie
 {"spec": {"display_name": "Marie Tremblay"}}
 ```
 
-- The answer has the user, with a `metadata.uid`, and a **code**, which is shown this once. With it Marie will make her first passkey. Give it to
-  her in a way that nobody else can read: whoever uses it is Marie. It can be used for a day, or for `code_ttl_seconds`, a minute
+- The answer has the user, with a `metadata.uid`, and a **code**, which is shown this once. With it Marie makes her first passkey, on the
+  [sign-in page](sign-in.md#sign-in-with-a-passkey). Give her four things: the page's address, your organization's name, her user name and the code, the
+  code in a way that nobody else can read: whoever uses it is Marie. It can be used for a day, or for `code_ttl_seconds`, a minute
   to a week.
 - **If the answer is lost, so is the code.** The user was created: they keep the name, and one of the 256 places. Make a new code with
   `:resetPasskeys`, or delete the user.

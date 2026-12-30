@@ -29,6 +29,13 @@ async function look(org: string, waits: Pick<Waits, 'signal' | 'onWait'>) {
   return { who, ends: asked + session.expires_in * 1000 }
 }
 
+/** Who it is, and what they cannot do here. */
+function shown({ provider, subject }: Who) {
+  if (provider === 'emergency') return { as: text.emergencyAccount, cannot: text.emergencyCannot }
+  if (provider === 'local') return { as: text.localUser, cannot: text.localCannot }
+  return { as: text.person(subject, provider), cannot: text.nothingHere }
+}
+
 /** The time, looked at again and again and not waited for: a computer may have slept. */
 function useNow(): number {
   const [now, setNow] = useState(() => Date.now())
@@ -79,7 +86,7 @@ export function Organization({ org }: { org: string }) {
   }
 
   const { who, ends } = data
-  const isEmergency = who.provider === 'emergency'
+  const { as, cannot } = shown(who)
   const minutes = Math.ceil((ends - now) / 60_000)
   const signOut = () =>
     leaving.run(async (waits) => {
@@ -95,16 +102,14 @@ export function Organization({ org }: { org: string }) {
       <Title key="in">{org}</Title>
       <dl className="grid grid-cols-[auto_1fr] gap-x-6 gap-y-2">
         <dt>{text.as}</dt>
-        <dd className="break-words">
-          {isEmergency ? text.emergencyAccount : text.person(who.subject, who.provider)}
-        </dd>
+        <dd className="break-words">{as}</dd>
         <dt>{text.until}</dt>
         <dd>{new Date(ends).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })}</dd>
       </dl>
       <p role="status" className="font-medium">
         {minutes <= WARNED_MINUTES && text.ending(minutes)}
       </p>
-      <Words>{isEmergency ? text.emergencyCannot : text.nothingHere}</Words>
+      <Words>{cannot}</Words>
       {leaving.problem && (
         <Trouble>
           {text.notSignedOut} {strings.problems[leaving.problem](org)}

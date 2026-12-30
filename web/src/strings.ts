@@ -35,7 +35,6 @@ const problems: Record<Kind, (org: string) => string> = {
 const userProblems: Partial<typeof problems> = {
   refused: (org) =>
     `This passkey did not sign you in to ${org}. Try once more. If it stays so, check the organization's name, or ask its administrator.`,
-  over: () => 'That took too long, or your account was changed meanwhile. Try again.',
 }
 
 /** What went wrong with an account's passkey. */
@@ -72,7 +71,7 @@ export const strings = {
     goTo: (host: string, name: string | false) => `Go to ${host}${name ? ` (${name})` : ''}`,
     noCompany: (org: string) => `Nobody signs in to ${org} here with a company account`,
     noCompanyText:
-      "Check the organization's name. If it is right, sign in with the torngat command, or ask your organization's administrator.",
+      "Check the organization's name. If it is right, ask your organization's administrator.",
     user: 'Sign in with a passkey',
     emergency: 'Use the emergency account',
     code: 'I have a code for the emergency account',
@@ -92,7 +91,7 @@ export const strings = {
       },
       user: {
         title: (org: string) => `Sign in to ${org} with a passkey`,
-        text: 'For who got a code from an administrator of the organization. The first time, choose "I have a code" below. Then have the device that keeps your passkey ready.',
+        text: 'The first time, choose "I have a code".',
         codeText: 'It signs you in from now on, and earlier ones stop working.',
         codeRefused:
           "This code does not work, or no longer. Check the organization and your user name, then ask your organization's administrator for a new code.",
@@ -162,11 +161,14 @@ export const strings = {
     signedInTo: 'Signed in to',
     as: 'As',
     emergencyAccount: 'the emergency account',
+    localUser: 'a local user',
     person: (name: string, provider: string) => `${name}, of ${provider}`,
     until: 'Until',
     ending: (minutes: number) =>
       `Your session ends in ${minutes === 1 ? 'a minute' : `${minutes} minutes`}. Finish what you do, then sign in again.`,
     nothingHere: 'Nothing can be changed here yet: use the torngat command.',
+    /** The command signs none of them in. */
+    localCannot: 'Nothing can be changed here yet.',
     emergencyCannot:
       'So far this account can only sign in and add a passkey here. To change something, use the torngat command: torngat login --emergency.',
     signOut: 'Sign out',

@@ -148,6 +148,42 @@ test('a local user makes a passkey with their name and code, and signs in', asyn
   expect(api.acts()).toContain('signIn?account=user')
 })
 
+test('a code of a local user that is refused says what to look at', async ({ page, api }) => {
+  api.answers['POST emergency:beginEnrolment?account=user'] = refused
+  await plugIn(page)
+  await page.goto(`${signInPage}/#acme`)
+  await press(page, 'Sign in with a passkey')
+  await press(page, 'I have a code')
+  await page.getByLabel('User name').fill('marie')
+  await page.getByLabel('Code').fill(code)
+  await nameField(page).fill('phone')
+  await press(page, 'Make the passkey')
+  await expect(trouble(page)).toHaveText(/Check the organization and your user name/)
+  expect(api.acts()).toEqual(['beginEnrolment?account=user'])
+})
+
+test('who turns back from the user sign-in is the emergency account after all', async ({
+  page,
+  api,
+}) => {
+  await plugIn(page)
+  await makeByCode(page)
+  await press(page, 'Show the new passkey')
+  await expect(heading(page)).toHaveText('The passkey is ready')
+  await page.goto('about:blank')
+  await page.goto(`${signInPage}/#acme`)
+  await press(page, 'Sign in with a passkey')
+  await expect(heading(page)).toHaveText('Sign in to acme with a passkey')
+  await press(page, 'Back')
+  await press(page, 'Use the emergency account')
+  await expect(heading(page)).toHaveText('Emergency account of acme')
+  api.asked.length = 0
+  await press(page, 'Sign in with the passkey')
+  await expect(page).toHaveURL(`${consolePage}/orgs/acme`)
+  expect(api.acts()).toContain('signIn')
+  expect(api.acts().filter((act) => act.includes('account='))).toEqual([])
+})
+
 test('a passkey adds another one, on another device', async ({ page, api }) => {
   const old = await plugIn(page)
   await makeByCode(page)
@@ -601,6 +637,15 @@ test.describe('the application', () => {
     await expect(page).toHaveURL(`${consolePage}/orgs/acme`)
     await expect(page.getByText('00u1, of okta')).toBeVisible()
     await expect(page.getByText('use the torngat command.')).toBeVisible()
+  })
+
+  test('of a local user it shows no uid, and names no command', async ({ page, api }) => {
+    const user = { kind: 'user', provider: 'local', subject: '0193b2a4' }
+    api.answers['GET whoami'] = { body: user }
+    await open(page)
+    await expect(page.getByText('a local user')).toBeVisible()
+    await expect(page.getByText('Nothing can be changed here yet.', { exact: true })).toBeVisible()
+    await expect(page.getByText(/0193b2a4|torngat command/)).toHaveCount(0)
   })
 
   test('nobody signed in: the way to sign in', async ({ page, api }) => {
