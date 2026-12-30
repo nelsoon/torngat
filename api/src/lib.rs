@@ -48,7 +48,7 @@ pub mod settings;
 pub mod storage;
 pub mod tag;
 pub mod tenancy;
-pub mod user;
+pub mod troubleshoot;
 #[cfg(any(test, feature = "test-util"))]
 pub mod validate;
 pub mod version;

@@ -72,6 +72,37 @@ impl SignedIn {
     }
 }
 
+/// A guest with a role on the organization itself may ask why somebody has a permission in it, as its own people
+/// with that role may; one without may not. About the guest nobody is told anything, the guest neither.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_guest_asks_why_as_the_organization_s_own_people_do() {
+    let s = SignedIn::agreed().await;
+    s.provider_at("partner").await;
+    s.keys.settled().await;
+    let visit = s.visits(&s.signed("ann").await).await;
+    let asks = async |principal: Value| {
+        let on = json!({"kind": "organization", "org": "partner"});
+        let body = json!({"principal": principal, "permission": "iam.policy.get", "node": on});
+        let why = "/v1/orgs/partner/policy:troubleshoot";
+        let (status, _, v) = s.send(request("POST", why, &visit, body)).await;
+        (status.as_u16(), v)
+    };
+    let own = || json!({"kind": "user", "provider": "idp", "id": "eve"});
+    s.grant_guest(&site(), "admin", "ann").await;
+    assert_eq!(asks(own()).await.0, 403);
+    s.grant_guest(&partner(), "auditor", "ann").await;
+    let (status, told) = asks(own()).await;
+    assert_eq!((status, &told["access"]), (200, &json!("denied")), "{told}");
+    assert_eq!(told["role_bindings"], json!([]), "nothing of the guest's");
+    let (status, v) = asks(ann()).await;
+    assert_eq!(status, 400);
+    assert!(
+        v.to_string().contains("administrator of that organization"),
+        "{v}"
+    );
+    s.end().await;
+}
+
 /// An administrator gives a role to a person of another organization, on the organization or a project of it,
 /// and it counts from the next request on, until it is taken back. It is stored and answered with whose
 /// person it is, and is no role of the organization's own `ann`.

@@ -586,7 +586,7 @@ mod tests {
     /// later with a message that names no part of it (`--api` and `--platform-api`, whose address a
     /// message shows only when it has the shape of one: `Api::is_shown`; `--project`, the
     /// fingerprints, `--sha256`, `--sha512`, `--url`), or sent to the API, whose checks name none
-    /// either (`--description`, `--source`, `--uplink`, `--reason`, `--reference`, `--note`, a provider's texts). A
+    /// either (`--description`, `--source`, `--uplink`, `--reason`, `--reference`, `--note`, `--group`, a provider's texts). A
     /// value the API takes and keeps is printed in its answer, like any stored value. PEM armour in
     /// any of them is refused before parsing
     /// (`armoured`, `key_armour_is_refused_before_parsing`).
@@ -616,6 +616,7 @@ mod tests {
         "scope",
         "expression",
         "message",
+        "group",
     ];
 
     /// The path options: they refuse clear key text and take anything else, which no message

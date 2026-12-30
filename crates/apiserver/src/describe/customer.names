@@ -77,6 +77,7 @@ Deleted
 DenyPrincipal
 DenyPrincipalInput
 DenyRule
+DenyRuleEffect
 DenyRuleList
 DenyRuleMeta
 DenyRuleSpec
@@ -188,6 +189,7 @@ NewCondition
 NewReferenceRequest
 NewRoleBindingSpec
 NotApplied
+NotChecked
 Operation
 OperationError
 OperationList
@@ -234,6 +236,7 @@ ResetUserPasskeysRequest
 ResetUserPasskeysResponse
 RevokeUserSessionsRequest
 RoleBinding
+RoleBindingEffect
 RoleBindingList
 RoleBindingMeta
 RoleBindingSpec
@@ -272,7 +275,15 @@ TestCustomLimitResult
 Time
 TokenAlgorithm
 TokenAlgorithmInput
+TroubleshootAccess
+TroubleshootPolicyRequest
+TroubleshootPolicyResult
+TroubleshotDenyRule
+TroubleshotFreeze
+TroubleshotPrincipal
+TroubleshotRoleBinding
 TrustAccountRequest
+UndecidedReason
 Unlimited
 Upload
 UploadPart

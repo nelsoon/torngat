@@ -931,7 +931,7 @@ impl Client {
                 let (status, after) = (answer.status, answer.retry_after());
                 let (text, settles, nothing_done) = match answer.bytes().await {
                     Ok(body) => (
-                        error_text(status, &body),
+                        error_text(status, &body) + how_to_see_why(&body),
                         settles(status, &body),
                         says_nothing_done(&body),
                     ),
@@ -1064,13 +1064,15 @@ fn is_read(method: &Method) -> bool {
 
 /// Whether the request does no harm when it is made twice: any `503` to it is passed over to the
 /// next address. A read; a sign-in, or a session, handed in for a session (one whose answer was lost is
-/// nobody's, and ends by itself); the end of a session; and a formula tried, which changes nothing.
+/// nobody's, and ends by itself); the end of a session; and a formula tried or a permission asked
+/// about, which change nothing.
 fn can_repeat(method: &Method, path: &str) -> bool {
     let path: Vec<_> = path.split('/').collect();
     match path[..] {
         ["", "v1", "orgs", _, "sessions" | "visits"] if *method == Method::POST => true,
         ["", "v1", "orgs", _, "sessions", "current"] if *method == Method::DELETE => true,
         ["", "v1", "orgs", _, "constraints", "custom:test"] => true,
+        ["", "v1", "orgs", _, "policy:troubleshoot"] => true,
         _ => is_read(method),
     }
 }
@@ -1296,6 +1298,19 @@ fn what_would_do(message: &str, detail: &Value) -> String {
         );
     }
     would_do
+}
+
+/// The line after a refusal for want of a permission in an organization, or by a deny rule there. Not
+/// everyone who is refused may ask why: who may is an administrator, whom they can go to.
+fn how_to_see_why(body: &[u8]) -> &'static str {
+    let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+    let detail = &v["error"]["details"][0];
+    let on = detail["resource"].as_str().unwrap_or_default();
+    if detail["permission"].is_string() && on.starts_with("orgs/") {
+        "\nAn administrator of the organization can see why with `torngat access troubleshoot`"
+    } else {
+        ""
+    }
 }
 
 /// Whether the reason (AIP-193, `ErrorInfo`) in the API's error `body` makes it [`ApiError::settled`]:
@@ -1698,6 +1713,23 @@ mod tests {
         detail["decided_by"] = serde_json::json!(["orgs/acme/denyRules/freeze"]);
         let told = error_text(403, given.to_string().as_bytes());
         assert_eq!(told, format!("PERMISSION_DENIED: {why}"));
+    }
+
+    /// Who is refused a permission in an organization is told who can see why; of the platform's nobody can.
+    #[test]
+    fn a_refused_permission_says_who_can_see_why() {
+        let refused = |on: &str| {
+            let detail = serde_json::json!({"permission": "x", "resource": on});
+            serde_json::json!({"error": {"message": "no", "details": [detail]}}).to_string()
+        };
+        let told = how_to_see_why(refused("orgs/acme/projects/web").as_bytes());
+        assert!(told.contains("torngat access troubleshoot"), "{told}");
+        assert_eq!(told.lines().count(), 2, "a line of its own");
+        assert_eq!(how_to_see_why(refused("platform").as_bytes()), "");
+        let frozen =
+            br#"{"error":{"details":[{"metadata":{"resource":"orgs/acme"},"reason":"FROZEN"}]}}"#;
+        assert_eq!(how_to_see_why(frozen), "");
+        assert_eq!(how_to_see_why(b"<html>"), "");
     }
 
     /// The commands that show the limits with a formula are given for those alone, and never with a

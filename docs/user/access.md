@@ -27,8 +27,8 @@ They run the machines that your instances and disks are on: this is about the pl
 |---|---|
 | `viewer` | read the projects and what is in them, and the [folders](folders.md); no console, and no console output |
 | `editor` | all of that, and create projects, also in a [folder](folders.md); create and change folders; create, change and delete what is in projects; use consoles |
-| `admin` | all that an editor can do, and change and delete projects, delete folders, manage the identity providers, the [local users](#local-users) and the [tag](tags.md) keys, attach tags and take them off, set the [limits](projects.md#limits-of-the-organization) of the organization, give and take back roles, and make and delete deny rules. An `admin` of one project alone can neither make tag keys nor attach tags |
-| `auditor` | read the projects' settings, the folders, the identity providers, the [local users](#local-users), who has which role, who may ask for one, the deny rules, and the organization's emergency account; not what is in the projects |
+| `admin` | all that an editor can do, and change and delete projects, delete folders, manage the identity providers and the [tag](tags.md) keys, attach tags and take them off, set the [limits](projects.md#limits-of-the-organization) of the organization, give and take back roles, and make and delete deny rules. An `admin` of one project alone can neither make tag keys nor attach tags |
+| `auditor` | read the projects' settings, the folders, the identity providers, who has which role and [why](#why-somebody-may-do-something-or-may-not), who may ask for one, the deny rules, and the organization's emergency account; not what is in the projects |
 | `service-account-key-admin` | read the [service accounts](service-accounts.md), and make and delete their keys; nothing else |
 
 **Whoever has `service-account-key-admin` can act as any service account of the organization**, one that is `admin` too: they
@@ -143,6 +143,43 @@ them all that it gives your own.
 - **A role with `metadata.origin` `recovery` is of an earlier version**, in which the platform's operator had a command to name an
   `admin`: you can take it back as any other. They give nobody a role in your organization any more.
 - The same role given twice to the same user or group in one place, under the same formula or both without one (`ALREADY_EXISTS`, with the ID of the first).
+
+## Why somebody may do something, or may not
+
+An `admin` or an `auditor` of the organization can ask why a user or a service account has a permission in a place, or does not. The
+permission is the one that the refusal names:
+
+```sh
+torngat access troubleshoot --principal user:corp/00u1ab2cd --permission compute.instances.create \
+  --project acme/web --group 3f0c9a4e-6d1b-4c55-9f1e-2f6a1b7c8d90
+```
+
+```
+denied: compute.instances.create on orgs/acme/projects/web for user:corp/00u1ab2cd
+deny rule no-changes: denies it
+role binding 5b1d7c34-2f0a-4c0e-9c59-7a4a0b8d2e61, editor to group:corp/3f0c9a4e-6d1b-4c55-9f1e-2f6a1b7c8d90 on orgs/acme: gives it
+Not checked: their sign-in or key, constraints and quotas, the resource itself, what giving a role takes too, and any other permission that a request needs
+```
+
+The first line is what a request of theirs would get now. Then comes what it is made of: whether they belong to the organization, a freeze,
+each deny rule about them, and each role binding about them there and above, with why it gives the permission or not. When a role would help,
+the last lines name those that would do. It changes nothing.
+
+- **Say the user's groups with `--group`**, once for each, or `--no-groups`. Only the user's own sign-in says them: they see them with
+  `torngat whoami`. Without them the answer can be that it depends on their groups.
+- **It says nothing of people and service accounts of another organization**: ask an administrator of theirs about the account itself, and
+  look at the role bindings here with `torngat access list`.
+- For a service account no role of the organization's own is named among those that would do.
+- An account or an identity provider that is disabled is said on a line of its own: what is said of the roles is then how it is once it is enabled.
+- While a freeze holds the organization or the project, a request that only takes access away can still go through where the answer is
+  `refused by a freeze`.
+- A role for a time whose time is over is shown as a condition that is false, with its end. That somebody may *ask* for a role is not shown:
+  see `torngat access eligible list`.
+- **When a deny rule cannot be read**, everybody's requests are refused, this one too. The [emergency account](#the-emergency-account) can still ask, and
+  delete the rule.
+- To let somebody else ask, give them a [role of your own](#roles-of-your-own) with `iam.policyTroubleshooter.get`, on the organization. It shows them
+  the role bindings and the deny rules about whoever they ask about, also when they may not list those. A deny rule on reading role
+  bindings does not stop it: to keep somebody from being told, name `iam.policyTroubleshooter.get` in the rule, on the organization.
 
 ## Deny rules: what nobody may do, whatever their roles
 
@@ -685,10 +722,7 @@ POST /v1/orgs/acme/users?user_id=marie
 | List | `GET` on the same |
 | Read, take back | `GET`, `DELETE .../roleBindings/{id}` |
 | What was given there and above it, with whether it counts | `GET /v1/orgs/{org}/policy`, `GET /v1/orgs/{org}/projects/{project}/policy` |
-| Local users: create, list, read | `POST /v1/orgs/{org}/users?user_id=NAME`, `GET` on the same, `GET /v1/orgs/{org}/users/{user}` |
-| Keep one out; let them in again; end their sessions | `POST /v1/orgs/{org}/users/{user}:disable`, `:enable`, `:revokeSessions` |
-| Make a new code for one; take a passkey away; rename | `POST /v1/orgs/{org}/users/{user}:resetPasskeys`, `:removePasskey`, `:rename` |
-| Change a display name; delete one | `PATCH`, `DELETE /v1/orgs/{org}/users/{user}` |
+| Why somebody has a permission in a place, or not | `POST /v1/orgs/{org}/policy:troubleshoot` |
 | The roles of the organization | `GET /v1/orgs/{org}/roles`, `GET /v1/orgs/{org}/roles/{role}` |
 | Make, change, delete one of its own | `POST /v1/orgs/{org}/roles?role_id=NAME`, `PATCH`, `DELETE /v1/orgs/{org}/roles/{role}` |
 | Deny rules: make, list | `POST /v1/orgs/{org}/denyRules?deny_rule_id=<name>`, `GET` on the same |
@@ -709,6 +743,19 @@ To ask for a role for a time, with the time in seconds; `node`, `seconds` and `r
   "reference": "T-1"
 }
 ```
+
+To ask why somebody has a permission or not. `node` is the organization, or a folder or a project of it; `groups` can be left out:
+
+```json
+{
+  "principal": {"kind": "user", "provider": "corp", "id": "00u1ab2cd"},
+  "permission": "compute.instances.create",
+  "node": {"kind": "project", "org": "acme", "project": "web"},
+  "groups": ["3f0c9a4e-6d1b-4c55-9f1e-2f6a1b7c8d90"]
+}
+```
+
+`access` in the answer is `allowed`, `denied`, `frozen`, `depends_on_groups` or `undecided`; each entry of `role_bindings` and `deny_rules` has its `effect`.
 
 The body of `:approve` is `{}` for all that was asked, or less of it: `{"seconds": 600, "node": {"kind": "project", "org": "acme",
 "project": "web"}}`. Add the `"etag"` of the request as you read it: when it was changed since, it is not approved (`409`).

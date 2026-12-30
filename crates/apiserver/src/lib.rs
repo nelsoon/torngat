@@ -83,6 +83,7 @@ mod tenancy;
 #[cfg(feature = "test-util")]
 pub mod testing;
 pub mod tokens;
+mod troubleshoot;
 mod trusts;
 mod users;
 pub mod web;

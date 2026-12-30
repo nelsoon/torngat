@@ -178,6 +178,19 @@ pub enum Frozen {
     Whole,
 }
 
+impl Frozen {
+    /// Whether it refuses `permission` to who has it otherwise.
+    #[must_use]
+    pub fn refuses(self, permission: Permission) -> bool {
+        match (self, permission.under_a_freeze()) {
+            (Self::No, _)
+            | (_, UnderFreeze::Stays)
+            | (Self::ExceptDeletes, UnderFreeze::RefusedUnlessDeletes) => false,
+            (Self::ExceptDeletes | Self::Whole, _) => true,
+        }
+    }
+}
+
 /// One node of a chain.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NodeFacts {
@@ -227,7 +240,8 @@ pub enum Outcome {
     Frozen,
 }
 
-/// What allowed a request. For the server's log, never for an answer: it says where a grant is.
+/// What allowed a request. For the server's log, and for the troubleshooter, whose caller holds its
+/// permission on the organization. Never for a refusal: it says where a grant is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum By {
     /// The rule that an administrator's key may do everything.
@@ -243,7 +257,7 @@ pub enum By {
     },
 }
 
-/// Why nothing was decided. For the log.
+/// Why nothing was decided. For the log, and for the troubleshooter as [`By`] is.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum Undecided {
     #[error("the nodes read are not the chain of the node asked about")]
@@ -1071,13 +1085,8 @@ impl Steps {
         if let Some(refused) = q.refused_by(&rules)? {
             return Ok(refused);
         }
-        let stays = match (q.frozen()?, q.permission.under_a_freeze()) {
-            (Frozen::No, _)
-            | (_, UnderFreeze::Stays)
-            | (Frozen::ExceptDeletes, UnderFreeze::RefusedUnlessDeletes) => true,
-            (Frozen::ExceptDeletes | Frozen::Whole, _) => false,
-        };
-        Ok(if stays { outcome } else { Outcome::Frozen })
+        let is_refused = q.frozen()?.refuses(q.permission);
+        Ok(if is_refused { Outcome::Frozen } else { outcome })
     }
 }
 

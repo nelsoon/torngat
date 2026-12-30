@@ -20,7 +20,7 @@ use crate::revision::etag;
 use crate::tenancy::delete::freeze_key;
 use crate::{ApiError, AppState};
 
-fn terms(t: Terms) -> FreezeTerms {
+pub(crate) fn terms(t: Terms) -> FreezeTerms {
     FreezeTerms {
         level: match t.level {
             Level::Changes => FreezeLevel::Changes,

@@ -690,6 +690,7 @@ torngat access grant admin user:corp/00u1ab2cd --org acme
 torngat access list --org acme
 torngat access grant viewer user:corp/00u1ab2cd --folder acme/team
 torngat access list --project acme/web --inherited
+torngat access troubleshoot --principal user:corp/00u1ab2cd --permission compute.instances.create --project acme/web
 torngat access revoke 0f8c2f0e-6c1d-4a55-8a53-0d8f0c7f9b11 --org acme
 ```
 
@@ -723,6 +724,9 @@ torngat access revoke 0f8c2f0e-6c1d-4a55-8a53-0d8f0c7f9b11 --org acme
 - `list --inherited` with `-o json` prints the API's whole answer, not only the list; with `--role`, only the grants of
   that role are in it.
 - An answer `PERMISSION_DENIED` also names the roles that would do, those of the organization's own apart.
+- `access troubleshoot --principal WHO --permission PERMISSION`, with `--org`, `--folder` or `--project`, says why a user or a service account
+  has a permission there or does not. It is for an administrator or an auditor of the organization. `--group ID`, repeated, or `--no-groups`
+  says the user's groups. See [why somebody may do something, or may not](../user/access.md#why-somebody-may-do-something-or-may-not).
 
 See [who may do what](../user/access.md) for the roles and the rules.
 

@@ -3196,6 +3196,10 @@
         ],
         "type": "object"
       },
+      "DenyRuleEffect": {
+        "description": "What a deny rule does to the permission. Known values: `denies`, `condition_false`, `condition_needs_tag`, `condition_unanswered`, `condition_not_needed`. A later release may add others.",
+        "type": "string"
+      },
       "DenyRuleList": {
         "description": "One page of a list. It can have fewer items than asked for, or none, and not be the last.",
         "properties": {
@@ -9085,6 +9089,10 @@
         "description": "Why a role binding gives nothing. Known values: `provider_disabled`, `unreadable`, `another_incarnation`, `unknown_role`, `role_replaced`, `role_unreadable`, `misplaced_role`, `misplaced_account`, `account_gone`, `provider_gone`, `user_gone`, `user_disabled`, `outside_not_allowed`. A later release may add others.",
         "type": "string"
       },
+      "NotChecked": {
+        "description": "What an answer does not say. Known values: `sign_in`, `constraints_and_quotas`, `resource`, `giving_a_role`, `other_permissions`. A later release may add others.",
+        "type": "string"
+      },
       "NumaNode": {
         "properties": {
           "cpus": {
@@ -12025,6 +12033,10 @@
         ],
         "type": "object"
       },
+      "RoleBindingEffect": {
+        "description": "What a role binding does to the permission. Known values: `gives`, `condition_false`, `condition_needs_tag`, `condition_unanswered`, `condition_not_needed`, `group_not_stated`, `not_applied`, `earlier_principal`, `role_lacks_permission`. A later release may add others.",
+        "type": "string"
+      },
       "RoleBindingList": {
         "description": "One page of a list. It can have fewer items than asked for, or none, and not be the last.",
         "properties": {
@@ -13801,6 +13813,242 @@
           }
         ]
       },
+      "TroubleshootAccess": {
+        "description": "What a request of theirs that needs this one permission would be told. Known values: `allowed`, `denied`, `frozen`, `undecided`, `depends_on_groups`. A later release may add others.",
+        "type": "string"
+      },
+      "TroubleshootPolicyRequest": {
+        "additionalProperties": false,
+        "description": "The question.",
+        "properties": {
+          "groups": {
+            "description": "The groups that the user is in, by their identifiers at the provider: only the user's token says them. Left out, the answer can be `depends_on_groups`. An empty list says that they are in none.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "node": {
+            "$ref": "#/components/schemas/GrantNodeInput",
+            "description": "The organization, or a folder or a project of it."
+          },
+          "permission": {
+            "description": "The permission, as `iam.roleBindings.create`.",
+            "type": "string"
+          },
+          "principal": {
+            "$ref": "#/components/schemas/PrincipalInput",
+            "description": "A user or a service account of this organization, named as in a role binding."
+          }
+        },
+        "required": [
+          "principal",
+          "permission",
+          "node"
+        ],
+        "type": "object"
+      },
+      "TroubleshootPolicyResult": {
+        "description": "The answer.",
+        "properties": {
+          "access": {
+            "$ref": "#/components/schemas/TroubleshootAccess"
+          },
+          "custom_roles": {
+            "description": "The same of the organization's custom roles; none is named for a service account.",
+            "items": {
+              "$ref": "#/components/schemas/RoleName"
+            },
+            "type": "array"
+          },
+          "deny_rules": {
+            "description": "The deny rules about the principal and the permission, by name. While one of them denies, a new role does not help.",
+            "items": {
+              "$ref": "#/components/schemas/TroubleshotDenyRule"
+            },
+            "type": "array"
+          },
+          "freeze": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TroubleshotFreeze"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The freeze that refuses the permission there, also when something else does."
+          },
+          "not_checked": {
+            "description": "What a request needs too, and this answer does not say.",
+            "items": {
+              "$ref": "#/components/schemas/NotChecked"
+            },
+            "type": "array"
+          },
+          "principal": {
+            "$ref": "#/components/schemas/TroubleshotPrincipal"
+          },
+          "role_bindings": {
+            "description": "The role bindings about the principal, in the place asked about and above it. Those that give the permission come first. One that cannot be read is here too, as it can be about anybody.",
+            "items": {
+              "$ref": "#/components/schemas/TroubleshotRoleBinding"
+            },
+            "type": "array"
+          },
+          "roles": {
+            "description": "The predefined roles that would give the permission, when none does and no deny rule refuses it.",
+            "items": {
+              "$ref": "#/components/schemas/RoleName"
+            },
+            "type": "array"
+          },
+          "time": {
+            "$ref": "#/components/schemas/Time",
+            "description": "When it was decided. A condition can say something else at another time."
+          },
+          "truncated": {
+            "description": "Whether there are more role bindings than are shown.",
+            "type": "boolean"
+          },
+          "undecided": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/UndecidedReason"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Why nothing could be decided. Only with `undecided`."
+          }
+        },
+        "required": [
+          "access",
+          "time",
+          "principal",
+          "role_bindings",
+          "truncated",
+          "deny_rules",
+          "roles",
+          "custom_roles",
+          "not_checked"
+        ],
+        "type": "object"
+      },
+      "TroubleshotDenyRule": {
+        "description": "A deny rule, and what it does to the permission.",
+        "properties": {
+          "effect": {
+            "$ref": "#/components/schemas/DenyRuleEffect"
+          },
+          "missing_tags": {
+            "description": "With `condition_needs_tag`: the tags that the condition needs and that are not there.",
+            "items": {
+              "$ref": "#/components/schemas/Name"
+            },
+            "type": "array"
+          },
+          "name": {
+            "$ref": "#/components/schemas/Name"
+          }
+        },
+        "required": [
+          "name",
+          "effect"
+        ],
+        "type": "object"
+      },
+      "TroubleshotFreeze": {
+        "description": "The freeze that refuses the permission, as a refusal names it.",
+        "properties": {
+          "level": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/FreezeLevel"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "node": {
+            "$ref": "#/components/schemas/GrantNode",
+            "description": "The organization or the project that is frozen."
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "uid": {
+            "description": "Absent, as are the other two, when its record cannot be read.",
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "node"
+        ],
+        "type": "object"
+      },
+      "TroubleshotPrincipal": {
+        "description": "The principal as they are now.",
+        "properties": {
+          "belongs": {
+            "description": "Whether they belong to the organization now: who does not has nothing in it, whatever the role bindings say. Absent when that could not be read.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "disabled": {
+            "description": "Whether the service account, or the identity provider of the user, is disabled: they cannot make a request then, whatever `access` says.",
+            "type": "boolean"
+          },
+          "groups_stated": {
+            "description": "Whether the question said the user's groups.",
+            "type": "boolean"
+          },
+          "withheld": {
+            "description": "Whether they are a service account, and this is a permission that no role gives to one.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "disabled",
+          "withheld",
+          "groups_stated"
+        ],
+        "type": "object"
+      },
+      "TroubleshotRoleBinding": {
+        "description": "A role binding, and what it does to the permission.",
+        "properties": {
+          "effect": {
+            "$ref": "#/components/schemas/RoleBindingEffect"
+          },
+          "missing_tags": {
+            "description": "With `condition_needs_tag`: the tags that the condition needs and that are not there.",
+            "items": {
+              "$ref": "#/components/schemas/Name"
+            },
+            "type": "array"
+          },
+          "role_binding": {
+            "$ref": "#/components/schemas/RoleBinding"
+          }
+        },
+        "required": [
+          "effect",
+          "role_binding"
+        ],
+        "type": "object"
+      },
       "TrustAccountRequest": {
         "additionalProperties": false,
         "description": "The body of the `PUT` that makes a service account trust one of another organization. The same again changes nothing; another reference takes the place of the one before.",
@@ -13825,6 +14073,10 @@
           "reference"
         ],
         "type": "object"
+      },
+      "UndecidedReason": {
+        "description": "Why nothing could be decided. Known values: `condition_unanswered`, `deny_rules_unreadable`, `record_unreadable`. A later release may add others.",
+        "type": "string"
       },
       "Unlimited": {
         "description": "The word. Known values: `unlimited`. A later release may add others.",
@@ -21796,6 +22048,90 @@
           }
         ],
         "x-torngat-permission": "iam.policy.get",
+        "x-torngat-scope": "organization"
+      }
+    },
+    "/v1/orgs/{org}/policy:troubleshoot": {
+      "post": {
+        "operationId": "iam.policyTroubleshooter.get",
+        "parameters": [
+          {
+            "description": "The organization's name.",
+            "in": "path",
+            "name": "org",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Name"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TroubleshootPolicyRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TroubleshootPolicyResult"
+                }
+              }
+            },
+            "description": "The answer."
+          },
+          "307": {
+            "$ref": "#/components/responses/Error307"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "405": {
+            "$ref": "#/components/responses/Error405"
+          },
+          "408": {
+            "$ref": "#/components/responses/Error408"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "431": {
+            "$ref": "#/components/responses/Error431"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        },
+        "security": [
+          {
+            "adminKey": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "x-torngat-permission": "iam.policyTroubleshooter.get",
         "x-torngat-scope": "organization"
       }
     },

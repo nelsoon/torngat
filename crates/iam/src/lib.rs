@@ -264,6 +264,23 @@ pub enum Scope<'a> {
     Project { org: &'a str, project: &'a str },
 }
 
+impl<'a> From<&'a Node> for Scope<'a> {
+    fn from(node: &'a Node) -> Self {
+        match node {
+            Node::Platform {} => Self::Platform,
+            Node::Organization { org } => Self::Organization { org: org.as_str() },
+            Node::Folder { org, folder } => Self::Folder {
+                org: org.as_str(),
+                folder: folder.as_str(),
+            },
+            Node::Project { org, project } => Self::Project {
+                org: org.as_str(),
+                project: project.as_str(),
+            },
+        }
+    }
+}
+
 impl fmt::Display for Scope<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

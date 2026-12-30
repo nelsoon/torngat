@@ -183,6 +183,8 @@ const KNOWN: &[&str] = &[
     "platform/members.rs renew: to renewable",
     "platform/nodes.rs on_node: to on_node",
     "platform/settings.rs get_level: to read",
+    // What the gate would decide about somebody else, who is asked about.
+    "troubleshoot.rs explained: to read",
     // A new session, by somebody who needs no permission, and the count of an organization's
     // sessions: on conditions of their own, the provider's record and the organization's state as the
     // token was checked against (`a_stop_during_an_exchange_wins`).

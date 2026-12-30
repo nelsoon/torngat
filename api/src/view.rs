@@ -138,7 +138,7 @@ use crate::tenancy::{
     FolderSpec, FolderStatus, OrganizationSpec, OrganizationStatus, ProjectSpec, ProjectStatus,
     TenancyPhase,
 };
-use crate::user::{CreateUserResponse, ResetUserPasskeysResponse, User};
+use crate::troubleshoot::TroubleshootPolicyResult;
 use crate::whoami::WhoAmI;
 use crate::{Etag, Name, Object, ObjectMeta, Operation, Scope};
 
@@ -181,6 +181,7 @@ shown!(
     FreezeView,
     RoleBinding,
     Policy,
+    TroubleshootPolicyResult,
     Role,
     DenyRule,
     Eligibility,

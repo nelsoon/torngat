@@ -127,6 +127,18 @@ impl Evaluator for As {
         self.1.formulas_asked(facts, who, permission, gives, scope)
     }
 
+    fn explain<'a>(
+        &self,
+        facts: &'a Facts,
+        who: &Who,
+        asked: &torngat_api::iam::Principal,
+        permission: Permission,
+        scope: torngat_iam::Scope<'_>,
+        outcome: &Result<Outcome, Undecided>,
+    ) -> Result<torngat_iam::Explained<'a>, torngat_iam::Unexplained> {
+        (self.1).explain(facts, who, asked, permission, scope, outcome)
+    }
+
     fn with_stored(
         &self,
         stored: StoredRoles,
@@ -1781,4 +1793,5 @@ mod rule_routes;
 mod rules;
 mod tags;
 mod tokens;
+mod troubleshoot;
 mod trusts;

@@ -61,6 +61,33 @@ const BINDING: &str = "00000000-0000-0000-0000-00000000000a";
 const GUEST: &[u8] = b"login: ";
 /// The part that is uploaded.
 const PART: &str = "hello";
+/// Why somebody has a permission or does not, without what each role binding is
+/// ([`samples::ROLE_BINDING_SHOWN`]) but for the folder that it can be on.
+const TROUBLESHOT: &[&str] = &[
+    "access",
+    "custom_roles[]",
+    "deny_rules[].effect",
+    "deny_rules[].missing_tags[]",
+    "deny_rules[].name",
+    "freeze.level",
+    "freeze.node.kind",
+    "freeze.node.org",
+    "freeze.node.project",
+    "freeze.reason",
+    "freeze.uid",
+    "not_checked[]",
+    "principal.belongs",
+    "principal.disabled",
+    "principal.groups_stated",
+    "principal.withheld",
+    "role_bindings[].effect",
+    "role_bindings[].missing_tags[]",
+    "role_bindings[].role_binding.metadata.node.folder",
+    "roles[]",
+    "time",
+    "truncated",
+    "undecided",
+];
 const ACCOUNT_TRUST: &str = "/v1/orgs/{org}/serviceAccounts/{account}/trusts/{other}/{trusted}";
 /// In each parameter of a path: the names of the samples.
 const NAMES: [(&str, &str); 23] = [
@@ -1247,6 +1274,19 @@ fn row(route: &Route) -> Option<Row> {
                 .refuses(409, ask(Stored::limited(), "", sent(etag(1)))),
             _ => return None,
         });
+    }
+
+    if route.path == "/v1/orgs/{org}/policy:troubleshoot" {
+        let on = json!({"kind": "project", "org": "acme", "project": "web"});
+        let asked = |provider: &str| {
+            let who = json!({"kind": "user", "provider": provider, "id": "ann"});
+            json!({"principal": who, "permission": "network.networks.create", "node": on})
+        };
+        let mut row = Row::new(&[TROUBLESHOT], ask(live(), "", asked("corp")));
+        let of_binding = samples::ROLE_BINDING_SHOWN.iter();
+        let of_binding = of_binding.map(|p| format!("role_bindings[].role_binding.{p}"));
+        row.shown.extend(of_binding);
+        return Some(row.refuses(400, ask(live(), "", asked("none"))));
     }
 
     if route.path == "/v1/orgs/{org}/constraints/custom:test" {

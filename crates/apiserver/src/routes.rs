@@ -968,7 +968,7 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
         catalog, console, constraints, custom_limits, custom_roles, deny_rules, eligibilities,
         emergency_account, freezes, identity_providers, images, networks, outside, power,
         quotas as customers_quotas, role_bindings, service_accounts, storage, tag_bindings, tags,
-        tenancy, tokens, trusts, users,
+        tenancy, tokens, troubleshoot, trusts,
     };
     use Group::*;
     use Verb::*;
@@ -2487,6 +2487,13 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
         role_bindings::get_policy,
     )
     .add(
+        Post,
+        "/v1/orgs/{org}/policy:troubleshoot",
+        Reads,
+        organization(IamPolicyTroubleshooterGet),
+        troubleshoot::troubleshoot_policy,
+    )
+    .add(
         Get,
         PROJECT_POLICY,
         Reads,
@@ -3209,6 +3216,7 @@ mod tests {
                 || r.path == "/v1/orgs/{org}/emergency"
                 || r.path == "/v1/orgs/{org}/emergency:removePasskey"
                 || r.path == "/v1/orgs/{org}/policy"
+                || r.path == "/v1/orgs/{org}/policy:troubleshoot"
                 || r.path == "/v1/orgs/{org}/quota"
                 || r.path == "/v1/orgs/{org}/roleBindings"
                 || r.path == "/v1/orgs/{org}/roleBindings/{binding}"
@@ -3339,9 +3347,6 @@ mod tests {
         for p in after_the_body {
             assert!(used.insert(p), "{p}: a route names it");
         }
-        // The route of the access troubleshooter comes next (#560), and then this goes.
-        let without_a_route = Permission::IamPolicyTroubleshooterGet;
-        assert!(used.insert(without_a_route), "it has a route now");
         let all: BTreeSet<_> = Permission::ALL.iter().copied().collect();
         assert_eq!(used, all, "a permission that no route needs");
     }
@@ -3482,6 +3487,7 @@ mod tests {
 /v1/orgs/{org}/visits
 /v1/orgs/{org}/whoami
 /v1/orgs/{org}/policy
+/v1/orgs/{org}/policy:troubleshoot
 /v1/orgs/{org}/quota
 /v1/orgs/{org}/roleBindings
 /v1/orgs/{org}/roleBindings/{binding}
@@ -3613,7 +3619,7 @@ mod tests {
     /// turning off (`a_frozen_customer_can_still_turn_an_account_off`).
     #[test]
     fn what_passes_a_freeze_known_answer() {
-        const KNOWN: [&str; 15] = [
+        const KNOWN: [&str; 14] = [
             "GET /v1/orgs/{org}/projects/{project}/images/{image}/upload",
             "POST /v1/orgs/{org}/emergency:removePasskey",
             "POST /v1/orgs/{org}/identityProviders/{provider}:disable",
@@ -3623,10 +3629,8 @@ mod tests {
             "POST /v1/orgs/{org}/accessRequests/{request}:deny",
             "POST /v1/orgs/{org}/accessRequests/{request}:cancel",
             "POST /v1/orgs/{org}/accessRequests/{request}:revoke",
-            // Not `:revokeSessions` beside it: what is disabled writes once.
-            "POST /v1/orgs/{org}/users/{user}:disable",
-            // Three times at most for a user, as the last passkey stays.
-            "POST /v1/orgs/{org}/users/{user}:removePasskey",
+            // It changes nothing: a question, whose body is too long for a path.
+            "POST /v1/orgs/{org}/policy:troubleshoot",
             "PATCH /v1/orgs/{org}/serviceAccounts/{account}",
             "DELETE /v1/orgs/{org}/serviceAccounts/{account}/keys/{key}",
             "DELETE /v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations/{other}",
@@ -4451,6 +4455,7 @@ GET /v1/orgs/{org}/constraints/custom/{limit} tenancy.constraints.get
 PATCH /v1/orgs/{org}/constraints/custom/{limit} tenancy.constraints.update
 DELETE /v1/orgs/{org}/constraints/custom/{limit} tenancy.constraints.update
 GET /v1/orgs/{org}/policy iam.policy.get
+POST /v1/orgs/{org}/policy:troubleshoot iam.policyTroubleshooter.get
 GET /v1/orgs/{org}/folders/{folder}/policy iam.policy.get
 GET /v1/orgs/{org}/projects/{project}/policy iam.policy.get
 GET /v1/orgs/{org}/roles signed-in
@@ -4849,6 +4854,7 @@ GET /v1/orgs/{org}/constraints/custom/{limit}: viewer, editor, admin, auditor
 PATCH /v1/orgs/{org}/constraints/custom/{limit}: admin
 DELETE /v1/orgs/{org}/constraints/custom/{limit}: admin
 GET /v1/orgs/{org}/policy: admin, auditor
+POST /v1/orgs/{org}/policy:troubleshoot: admin, auditor
 GET /v1/orgs/{org}/folders/{folder}/policy: admin, auditor
 GET /v1/orgs/{org}/projects/{project}/policy: admin, auditor
 GET /v1/orgs/{org}/roles: who belongs

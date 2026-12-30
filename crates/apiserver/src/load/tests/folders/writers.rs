@@ -21,8 +21,9 @@ const NOT_BY_STATE: [&str; 3] = ["sessions", "sessioncount", "visits"];
 
 /// The calls that write nothing which a decision on a project of theirs rests on: the resources in a
 /// project, limits, sessions, the emergency account, whose own record no role binding has, and the secret
-/// of a provider's client, which has a key of its own.
-const OF_NOTHING_READ: [&str; 11] = [
+/// of a provider's client, which has a key of its own. And the question why somebody has a permission, which
+/// writes nothing at all.
+const OF_NOTHING_READ: [&str; 12] = [
     "/instances",
     "/volumes",
     "/images",
@@ -34,6 +35,7 @@ const OF_NOTHING_READ: [&str; 11] = [
     "mergency",
     ":newSetupCode",
     "WebClientSecret",
+    "/policy:troubleshoot",
 ];
 
 /// The state keys of which a write of `key` is to put one again, that of its own node first, if a decision

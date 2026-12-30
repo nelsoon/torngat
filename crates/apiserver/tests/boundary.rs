@@ -22,7 +22,7 @@ use torngat_api::iam::{CreateRoleBindingRequest, CreateRoleRequest, Node, Update
 use torngat_api::join::{CreateJoinTokenRequest, CreateRenewalTokenRequest};
 use torngat_api::settings::{BootSettings, ImageSettings};
 use torngat_api::tag::{CreateTagKeyRequest, NewTagValue};
-use torngat_api::user::CreateUserRequest;
+use torngat_api::troubleshoot::TroubleshootPolicyRequest;
 use torngat_api::{Name, compute, freeze, identity, image, network, node, storage, tenancy};
 use torngat_apiserver::{routes, testing};
 use torngat_iam::Permission;
@@ -1209,13 +1209,7 @@ async fn every_validate_runs_on_the_other_requests() {
         let asked: PutConstraintsRequest = serde_json::from_value(body.clone()).unwrap();
         asked.spec.validate().err().map(|e| e.to_string())
     };
-    let cases: [(Method, &str, Value, Refusal); 24] = [
-        (
-            Method::POST,
-            "/v1/orgs/acme/users?user_id=ann",
-            json!({"spec": {"display_name": "a\nb"}}),
-            refusal!(CreateUserRequest),
-        ),
+    let cases: [(Method, &str, Value, Refusal); 23] = [
         (
             Method::POST,
             "/v1/orgs/acme/constraints/custom?custom_limit_id=size",
@@ -1237,6 +1231,20 @@ async fn every_validate_runs_on_the_other_requests() {
             "/v1/orgs/acme/constraints/custom:test",
             json!({"expression": "true"}),
             refusal!(TestCustomLimitRequest),
+        ),
+        (
+            Method::POST,
+            "/v1/orgs/acme/policy:troubleshoot",
+            json!({
+                "principal": {"kind": "group", "provider": "corp", "id": "ops"},
+                "permission": "iam.policy.get", "node": {"kind": "organization", "org": "acme"},
+            }),
+            |body| {
+                let asked: TroubleshootPolicyRequest =
+                    serde_json::from_value(body.clone()).unwrap();
+                let refused = asked.validate_in(&Name::new("acme").unwrap());
+                refused.err().map(|e| e.to_string())
+            },
         ),
         (
             Method::POST,
