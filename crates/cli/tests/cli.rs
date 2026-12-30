@@ -166,6 +166,9 @@ fn command(
         // Relative to the test's directory, or any text (a key pasted there by mistake).
         .env("TORNGAT_KEY_FILE", key_file)
         .env("HOME", dir.join("home"))
+        // No program is found, so that no `torngat login` of a test opens the real browser. A test that is of the
+        // browser puts its own program there.
+        .env("PATH", dir.join("no-programs"))
         .env_remove("TORNGAT_SESSION")
         .env_remove("TORNGAT_PROJECT");
     match ca {

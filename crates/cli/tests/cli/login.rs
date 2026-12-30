@@ -521,8 +521,8 @@ async fn a_session_is_not_replaced_by_another_person_s() {
 async fn a_sign_in_is_the_current_session_only_where_there_is_one() {
     let s = Signed::unsigned().await;
     let signs_in = |name: &str, variable: bool| {
-        let named = ["--session", name];
-        let mut cmd = s.login_command(if variable { &[] } else { &named });
+        let args = ["--no-browser", "--session", name];
+        let mut cmd = s.login_command(if variable { &args[..1] } else { &args });
         if variable {
             cmd.env("TORNGAT_SESSION", name);
         }
