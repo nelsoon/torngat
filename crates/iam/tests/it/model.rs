@@ -406,7 +406,7 @@ pub fn means(role: &str, permission: &str, on: NodeKind) -> bool {
                 && !any(&[
                     "adminKeys.",
                     "backup.",
-                    "members.forget",
+                    "members.remove",
                     "nodes.makeController",
                     "organizations.recoverSuperAdmin",
                     "accessRequests.create",
