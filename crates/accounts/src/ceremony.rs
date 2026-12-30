@@ -31,6 +31,9 @@ pub struct Enrolling {
     pub code: Option<String>,
     /// When it does, how often its passkeys had changed: so any change ends what was begun before it.
     pub changes: Option<u64>,
+    /// Of a local user, their [`crate::User::generation`], for the caller to put in: so what was begun ends
+    /// when they are signed out or disabled, too.
+    pub generation: Option<u64>,
 }
 
 /// What a program's code stands for, once it held ([`Passkeys::redeemed`]): the account as it was right
@@ -43,6 +46,8 @@ pub struct ForProgram {
     changes: u64,
     /// The next use of the account is that of this code, or the code is over: so it does once.
     uses: u64,
+    /// Of a local user, their generation: a disable, also one that was taken back, ends the code.
+    generation: Option<u64>,
     #[serde(with = "base64url")]
     pub(crate) credential_id: Vec<u8>,
 }
@@ -54,17 +59,19 @@ impl ForProgram {
         self.account
     }
 
-    /// By the passkey `credential_id` of `account`, if that is open.
+    /// By the passkey `credential_id` of `account`, if that is open, of a user of this `generation`.
     pub(crate) fn of(
         account: &Account,
         code: Option<&CodeRecord>,
         credential_id: &[u8],
+        generation: Option<u64>,
     ) -> Result<Self, Refused> {
         Ok(Self {
             account: account.uid(),
             code: account.opened_by(code)?.to_owned(),
             changes: account.changes(),
             uses: account.uses(),
+            generation,
             credential_id: credential_id.to_owned(),
         })
     }
@@ -80,6 +87,7 @@ impl Enrolling {
             account: Some(self.account),
             code: self.code.clone(),
             changes: self.changes,
+            generation: self.generation,
             program: None,
         }
     }
@@ -93,6 +101,7 @@ fn of_any(purpose: Purpose, organization: Uuid) -> Bound {
         account: None,
         code: None,
         changes: None,
+        generation: None,
         program: None,
     }
 }
@@ -267,13 +276,15 @@ impl Passkeys {
 
     /// The code for the program that the challenge `sealed` was for, once its answer held, by the passkey
     /// `credential_id`, and `account` is written as it is now. It passes through a page and a browser: it is
-    /// worth nothing without the program's secret, and lasts [`crate::LIFETIME`].
+    /// worth nothing without the program's secret, and lasts [`crate::LIFETIME`]. `generation` is that of the
+    /// local user whose account it is, if it is one.
     pub fn code_for(
         &self,
         sealed: &str,
         account: &Account,
         code: Option<&CodeRecord>,
         credential_id: &[u8],
+        generation: Option<u64>,
         now: OffsetDateTime,
     ) -> Result<String, Refused> {
         let asked = self.seal.bound(sealed, now)?;
@@ -281,7 +292,7 @@ impl Passkeys {
             purpose: Purpose::Code,
             ..asked
         };
-        let of = ForProgram::of(account, code, credential_id)?;
+        let of = ForProgram::of(account, code, credential_id, generation)?;
         let of = serde_json::to_value(of).map_err(|_| Refused::Unusable)?;
         self.seal.close(bound, of, None, now)
     }

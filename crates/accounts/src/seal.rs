@@ -47,6 +47,8 @@ pub(crate) struct Bound {
     pub account: Option<Uuid>,
     pub code: Option<String>,
     pub changes: Option<u64>,
+    /// The generation of the local user who enrols.
+    pub generation: Option<u64>,
     /// The hash of the secret that the program keeps, in hex.
     pub program: Option<String>,
 }

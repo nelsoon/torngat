@@ -419,9 +419,10 @@ impl Found {
         Ok(time::Duration::seconds(seconds.into()))
     }
 
-    /// That the organization's state and all that the try rests on are as they were read.
-    fn rests_are_as_they_were(&self) -> Vec<Condition> {
-        let rests = self.rests.iter().chain([&self.state]);
+    /// That all that the try rests on is as it was read, and the organization's state unless `but_state`.
+    fn rests_are_as_they_were(&self, but_state: bool) -> Vec<Condition> {
+        let state = Some(&self.state).filter(|_| !but_state);
+        let rests = self.rests.iter().chain(state);
         let was = |(key, v): &(Key, Option<Versioned>)| {
             as_it_was(key.clone(), v.as_ref().map(|v| v.revision))
         };
@@ -458,11 +459,113 @@ impl Room {
 pub(super) struct Stored<'a> {
     state: &'a AppState,
     at: At<'a>,
+    /// For the sign-in of a local user ([`super::emergency`]), the write of their account, which goes with
+    /// that of the session. What is written then does not rest on the organization's state, but on the
+    /// user's record, which is among the rests: every act on them writes it, and an organization that has one is not deleted.
+    of_user: Option<Operation>,
 }
+
+/// A session that was made, and what its browser is offered.
+pub(super) type Made = (SessionToken, StoredSession, Option<Offer>);
 
 impl<'a> Stored<'a> {
     pub(super) fn new(state: &'a AppState, at: At<'a>) -> Self {
-        Self { state, at }
+        let of_user = None;
+        Self { state, at, of_user }
+    }
+
+    pub(super) fn of_user(state: &'a AppState, at: At<'a>, account: Operation) -> Self {
+        let of_user = Some(account);
+        Self { state, at, of_user }
+    }
+
+    /// One try of a new session for the `client` of the `caller`, whose own are `own`, by the sign-in `from`;
+    /// their provider's record was `checked`. `None`: something it rests on changed, or the sessions had to
+    /// be counted.
+    pub(super) async fn add_one(
+        &self,
+        gate: &Gate,
+        (found, own): (&Found, Rows),
+        (caller, checked): (&Principal, Option<&Stamp>),
+        from: &SignIn<'_>,
+        client: &Name,
+    ) -> Result<Option<Made>, ApiError> {
+        let Some(count) = found.sessions() else {
+            self.count_again(found).await?;
+            return Ok(None);
+        };
+        let now = now();
+        let made = StoredSession::make(from, client.clone(), now);
+        let (token, session) = made.map_err(|e| match e {
+            // Within the minute that a token is accepted for after its end, or it was issued longer ago than
+            // a session lasts.
+            NewSessionError::Ended => ApiError::TokenRefused(Refusal::TokenExpired),
+            e => ApiError::Internal(e.to_string()),
+        })?;
+        let (session, offer) = browser::offered(session, token.id())?;
+        let new = (&token, &session);
+        let room = self.room(found, count, own, new, now).await?;
+        let Some(room) = room else { return Ok(None) };
+        let full = room.is_past(MAX_SESSIONS)
+            || room.is_past(MAX_SESSIONS - KEPT_FOR_ROLES)
+                && match self.has_a_role(gate, caller, checked, found).await? {
+                    Some(has) => !has,
+                    None => return Ok(None),
+                };
+        let made = self.add(found, room, full, new, now).await?;
+        Ok(made.then_some((token, session, offer)))
+    }
+
+    /// Whether the `caller` has a role on the organization itself, a custom one too: one that reads it,
+    /// as every predefined one does. The deny rules are left out: one takes a permission away and not the
+    /// role, and one that cannot be read must not keep out who deletes it. `None`: what they were `checked`
+    /// against, or the organization, changed since `found`. It refuses nobody a request, so it is neither
+    /// counted nor logged as that.
+    async fn has_a_role(
+        &self,
+        gate: &Gate,
+        caller: &Principal,
+        checked: Option<&Stamp>,
+        found: &Found,
+    ) -> Result<Option<bool>, ApiError> {
+        let (state, evaluator, org) = (self.state, &gate.evaluator, self.at.org);
+        let who = evaluator.who(caller);
+        let on = Node::from(&organization(org));
+        let loads = &state.loads;
+        let read = loads.read(&state.seam, &who, &on, checked, true, None);
+        let mut read = read.await?;
+        read.facts.rules = Some(Vec::new());
+        let now = read.nodes.first().and_then(|n| n.stamp.revision);
+        if read.checked.as_ref() != checked || now != found.state.1.as_ref().map(|v| v.revision) {
+            return Ok(None);
+        }
+        let (reads, on) = (Permission::TenancyOrganizationsGet, On::Node(on));
+        let unchecked = |e: &dyn std::fmt::Display| {
+            tracing::error!(%org, error = %e, "a role could not be checked");
+            ApiError::PermissionUnchecked
+        };
+        let custom = read.roles(|name| read.binds(name));
+        let evaluator = with_custom(state, evaluator, custom).map_err(|e| unchecked(&e))?;
+        let question = Question {
+            who: &who,
+            permission: reads,
+            scope: on.scope(),
+            gives: None,
+        };
+        let judged = judge(
+            state,
+            &*evaluator,
+            &mut read.facts,
+            &mut read.places,
+            &question,
+        )
+        .await;
+        match judged.outcome {
+            Ok(outcome) => Ok(Some(matches!(outcome, Outcome::Allow { .. }))),
+            // They may have one, under a condition.
+            Err(Undecided::NoAnswer) => Err(ApiError::ConditionUnanswered),
+            Err(e) => Err(unchecked(&e)),
+        }
     }
 
     /// The organization's state and count, what is at `rests`, and what is under `own`.
@@ -589,7 +692,7 @@ impl<'a> Stored<'a> {
         removed: Vec<Key>,
     ) -> Result<bool, ApiError> {
         let count_key = self.at.count_key()?;
-        let mut conditions = found.rests_are_as_they_were();
+        let mut conditions = found.rests_are_as_they_were(self.of_user.is_some());
         let counted = found.count.as_ref().map(|v| v.revision);
         conditions.push(as_it_was(count_key.clone(), counted));
         let mut operations = vec![Operation::Put {
@@ -599,6 +702,7 @@ impl<'a> Stored<'a> {
         if let Some((key, value)) = new {
             conditions.push(Condition::Absent { key: key.clone() });
             operations.push(Operation::Put { key, value });
+            operations.extend(self.of_user.clone());
         }
         operations.extend(removed.into_iter().map(|key| Operation::Delete { key }));
         let txn = Transaction::new(conditions, operations);
@@ -614,7 +718,7 @@ impl<'a> Stored<'a> {
         session: &StoredSession,
     ) -> Result<bool, ApiError> {
         let value = encoded(session)?;
-        let conditions = found.rests_are_as_they_were();
+        let conditions = found.rests_are_as_they_were(false);
         let txn = Transaction::new(conditions, vec![Operation::Put { key, value }]);
         is_written(self.state.seam.transact(txn).await)
     }
@@ -855,11 +959,7 @@ impl Exchange {
 
     /// One try. `None`: something it rests on changed, or the sessions had to be counted; `caller` is
     /// then who the token names now.
-    async fn once(
-        &self,
-        caller: &mut Caller,
-        client: &Name,
-    ) -> Result<Option<(SessionToken, StoredSession, Option<Offer>)>, ApiError> {
+    async fn once(&self, caller: &mut Caller, client: &Name) -> Result<Option<Made>, ApiError> {
         let by = SignedInNow::of(caller)?;
         let holder = Holder::person(by.person.provider_uid, by.person.subject.as_str());
         let at = At {
@@ -893,13 +993,7 @@ impl Exchange {
                     .into(),
             ));
         }
-        let Some(count) = found.sessions() else {
-            stored.count_again(&found).await?;
-            return Ok(None);
-        };
-
         let lasts = found.session_length(&says_how_long, (by.org, by.uid), web)?;
-        let now = now();
         let from = SignIn {
             person: by.person,
             token_iat: by.vouched.issued,
@@ -907,76 +1001,10 @@ impl Exchange {
             lasts: Some(lasts),
             renewable: !web,
         };
-        let made = StoredSession::make(&from, client.clone(), now);
-        let (token, session) = made.map_err(|e| match e {
-            // Within the minute that a token is accepted for after its end, or it was issued longer ago than
-            // a session lasts.
-            NewSessionError::Ended => ApiError::TokenRefused(Refusal::TokenExpired),
-            e => ApiError::Internal(e.to_string()),
-        })?;
-        let (session, offer) = browser::offered(session, token.id())?;
-        let new = (&token, &session);
-        let room = stored.room(&found, count, own, new, now).await?;
-        let Some(room) = room else { return Ok(None) };
-        let full = room.is_past(MAX_SESSIONS)
-            || room.is_past(MAX_SESSIONS - KEPT_FOR_ROLES)
-                && match self.has_a_role(caller, &by, &found).await? {
-                    Some(has) => !has,
-                    None => return Ok(None),
-                };
-        let made = stored.add(&found, room, full, new, now).await?;
-        Ok(made.then_some((token, session, offer)))
-    }
-
-    /// Whether the person has a role on the organization itself, a custom one too: one that reads it,
-    /// as every predefined one does. The deny rules are left out: one takes a permission away and not the
-    /// role, and one that cannot be read must not keep out who deletes it. `None`: what they were checked
-    /// against, or the organization, changed since `found`. It refuses nobody a request, so it is neither
-    /// counted nor logged as that.
-    async fn has_a_role(
-        &self,
-        caller: &Caller,
-        by: &SignedInNow<'_>,
-        found: &Found,
-    ) -> Result<Option<bool>, ApiError> {
-        let (state, evaluator) = (&self.gate.state, &self.gate.evaluator);
-        let who = evaluator.who(&caller.principal);
-        let (on, checked) = (Node::from(&organization(by.org)), caller.checked.as_ref());
-        let loads = &state.loads;
-        let read = loads.read(&state.seam, &who, &on, checked, true, None);
-        let mut read = read.await?;
-        read.facts.rules = Some(Vec::new());
-        let now = read.nodes.first().and_then(|n| n.stamp.revision);
-        if read.checked.as_ref() != checked || now != found.state.1.as_ref().map(|v| v.revision) {
-            return Ok(None);
-        }
-        let (reads, on) = (Permission::TenancyOrganizationsGet, On::Node(on));
-        let unchecked = |e: &dyn std::fmt::Display| {
-            tracing::error!(org = %by.org, error = %e, "a role could not be checked");
-            ApiError::PermissionUnchecked
-        };
-        let custom = read.roles(|name| read.binds(name));
-        let evaluator = with_custom(state, evaluator, custom).map_err(|e| unchecked(&e))?;
-        let question = Question {
-            who: &who,
-            permission: reads,
-            scope: on.scope(),
-            gives: None,
-        };
-        let judged = judge(
-            state,
-            &*evaluator,
-            &mut read.facts,
-            &mut read.places,
-            &question,
-        )
-        .await;
-        match judged.outcome {
-            Ok(outcome) => Ok(Some(matches!(outcome, Outcome::Allow { .. }))),
-            // They may have one, under a condition.
-            Err(Undecided::NoAnswer) => Err(ApiError::ConditionUnanswered),
-            Err(e) => Err(unchecked(&e)),
-        }
+        let who = (&caller.principal, caller.checked.as_ref());
+        stored
+            .add_one(&self.gate, (&found, own), who, &from, client)
+            .await
     }
 
     fn answer(

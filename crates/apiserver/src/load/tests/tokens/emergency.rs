@@ -4,6 +4,7 @@ mod enrolment;
 mod last_admin;
 mod passkeys;
 mod program;
+mod user;
 mod way_in;
 
 use base64::Engine as _;

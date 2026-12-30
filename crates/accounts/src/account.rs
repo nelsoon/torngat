@@ -264,6 +264,7 @@ impl CodeRecord {
             account: self.account,
             code: Some(self.code.clone()),
             changes: None,
+            generation: None,
         })
     }
 
@@ -410,14 +411,16 @@ impl Account {
 
     /// The account after the sign-in of a program by the code that `of` is of ([`crate::Passkeys::redeemed`]).
     /// Refused once anything was done with the account since that code was given, this sign-in too: what
-    /// makes it do once is that the account is written with the program's session, as it was read.
+    /// makes it do once is that the account is written with the program's session, as it was read. Refused too
+    /// when `generation`, that of the local user whose account it is, is another by now.
     pub fn redeemed(
         &self,
         of: &ForProgram,
         code: Option<&CodeRecord>,
+        generation: Option<u64>,
         now: OffsetDateTime,
     ) -> Result<(Self, Use), Refused> {
-        if *of != ForProgram::of(self, code, &of.credential_id)? {
+        if *of != ForProgram::of(self, code, &of.credential_id, generation)? {
             return Err(Refused::Code);
         }
         let mut held = self.passkeys.iter();
@@ -451,6 +454,7 @@ impl Account {
             account: self.uid,
             code: Some(self.opened_by(code)?.to_owned()),
             changes: Some(self.changes),
+            generation: None,
         })
     }
 
