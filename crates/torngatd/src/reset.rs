@@ -102,6 +102,7 @@ pub(crate) fn reset_replaced(
 pub(crate) fn controller_half(cdata: &Path, found: impl FnOnce(Found) -> Res<()>) -> Res<Done> {
     let void = crate::recover::void_or_refuse(cdata)?;
     let store = member::store_dir(cdata);
+    // Until this returns, however it does: dropped after all that the wipe opens.
     let _store = torngat_store::lock(&store).map_err(|e| {
         format!(
             "{e}: is torngatd running? Stop both units before `torngatd member reset`: \

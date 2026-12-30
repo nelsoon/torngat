@@ -407,9 +407,23 @@ impl std::fmt::Debug for Store {
 
 /// The locks an open store holds on its directory (its log's and its database's), held by
 /// someone else than an open store: [`lock`].
-#[derive(Debug)]
+///
+/// Unlocked when dropped, not only closed: a process that another thread starts holds a copy of
+/// each descriptor, and the `flock` with it, until it executes its program, so a directory only
+/// closed could still be refused just after (#139). The log and the database unlock theirs too.
+/// The directory is free from the drop on, so who writes in it drops this last.
+#[derive(Debug, Default)]
 pub struct DirLock {
-    _held: Vec<std::fs::File>,
+    held: Vec<std::fs::File>,
+}
+
+impl Drop for DirLock {
+    fn drop(&mut self) {
+        for f in &self.held {
+            // Nothing to do on an error: the close lets it go.
+            let _ = f.unlock();
+        }
+    }
 }
 
 /// Takes the locks that [`Store::open`] takes on the store in `dir` (its log's and its database's
@@ -418,7 +432,7 @@ pub struct DirLock {
 /// a store) are not made: nothing holds them. Released when the result is dropped.
 pub fn lock(dir: &Path) -> std::io::Result<DirLock> {
     // The log's (`chunked_wal`'s `LOCK`) and the database's (`fjall`'s `lock`): both `flock`.
-    let mut held = Vec::new();
+    let mut lock = DirLock::default();
     for file in [dir.join("log").join("LOCK"), dir.join("sm").join("lock")] {
         let f = match std::fs::OpenOptions::new()
             .read(true)
@@ -430,7 +444,7 @@ pub fn lock(dir: &Path) -> std::io::Result<DirLock> {
             Err(e) => return Err(e),
         };
         match f.try_lock() {
-            Ok(()) => held.push(f),
+            Ok(()) => lock.held.push(f),
             Err(std::fs::TryLockError::WouldBlock) => {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::WouldBlock,
@@ -440,7 +454,7 @@ pub fn lock(dir: &Path) -> std::io::Result<DirLock> {
             Err(std::fs::TryLockError::Error(e)) => return Err(e),
         }
     }
-    Ok(DirLock { _held: held })
+    Ok(lock)
 }
 
 /// The rows under `prefix` as the state machine of the stopped store in `dir` applied them (not
@@ -2128,6 +2142,26 @@ mod tests {
             StoreError::from,
         );
         assert!(matches!(e, StoreError::Raft(_)), "{e}");
+    }
+
+    /// #139: a store's directory let go is free at once, also while other copies of the
+    /// descriptors are open, as a process just started by another thread has until it executes
+    /// its program.
+    #[test]
+    fn a_directory_let_go_is_free_while_copies_of_its_descriptors_are_open() {
+        let dir = tempfile::tempdir().unwrap();
+        for file in ["log/LOCK", "sm/lock"] {
+            let file = dir.path().join(file);
+            std::fs::create_dir(file.parent().unwrap()).unwrap();
+            std::fs::write(file, "").unwrap();
+        }
+        let held = lock(dir.path()).unwrap();
+        let copies: Vec<_> = held.held.iter().map(|f| f.try_clone().unwrap()).collect();
+        assert_eq!(copies.len(), 2);
+        assert!(lock(dir.path()).is_err(), "held");
+        drop(held);
+        drop(lock(dir.path()).unwrap());
+        drop(copies);
     }
 
     /// Pins each setting and its reason (see their documentation).
