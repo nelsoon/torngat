@@ -20,12 +20,16 @@ use torngat_api::iam::AccountOwner;
 use torngat_api::identity::{Groups, TOKEN_AGE_SECONDS};
 use torngat_api::outside::AccountReference;
 use torngat_api::session::WEB_CLIENT;
+use torngat_api::tenancy::SYSTEM_ORGANIZATION;
 use torngat_pki::admin::AdminFingerprint;
 use torngat_pki::{Holder, PkiError, SessionId, SessionToken};
 use uuid::Uuid;
 
 use crate::bound::{BoundBrowser, BoundKey};
-use crate::{Account, ActingFor, EMERGENCY_PROVIDER, Format, Owner, Person, PersonOwner, Subject};
+use crate::{
+    Account, ActingFor, EMERGENCY_PROVIDER, Format, LOCAL_PROVIDER, Owner, Person, PersonOwner,
+    Subject, local_uid,
+};
 
 /// Longest session as the server stores it, in bytes: its groups are those of a token, which has at
 /// most 16 KiB.
@@ -231,6 +235,19 @@ struct SessionUser {
     subject: String,
     groups: Groups,
     groups_are_names: bool,
+}
+
+impl SessionUser {
+    /// Whether who has [`LOCAL_PROVIDER`] in the provider's place has all that a local user of their
+    /// organization has, and nobody else has any of it. The platform's own organization has none.
+    fn is_local_whole_or_not(&self) -> bool {
+        let ProviderOwner::Organization { org, uid } = &self.owner else {
+            return true;
+        };
+        let is_local = self.provider.as_str() == LOCAL_PROVIDER;
+        let is_user = || org.as_str() != SYSTEM_ORGANIZATION && local_uid(&self.subject).is_some();
+        is_local == (self.provider_uid == *uid) && (!is_local || is_user())
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -691,6 +708,7 @@ impl StoredSession {
                 !user.provider_uid.is_nil()
                     && user.provider_generation != 0
                     && Subject::new(&user.subject).is_ok()
+                    && user.is_local_whole_or_not()
             }
             SessionPrincipal::Emergency(of) => {
                 !of.account.is_nil() && torngat_pki::unhex::<8>(&of.code).is_some()

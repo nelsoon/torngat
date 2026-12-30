@@ -74,7 +74,8 @@ torngat access revoke 0f8c2f0e-6c1d-4a55-8a53-0d8f0c7f9b11 --project acme/web
 - `list` shows an ID for each: `revoke` takes it. `--inherited` adds those given on the organization and on the folders
   above, if you may list them there; if not, it says that they are not shown.
 - **COUNTS** is `no` with a reason when a grant gives nothing: `provider_disabled` or `provider_gone` for its identity
-  provider, `account_gone` for a service account that was deleted, `unreadable` when what is stored is
+  provider, `account_gone` for a service account that was deleted, `user_gone` or `user_disabled` for a local user of your
+  organization, `unreadable` when what is stored is
   damaged. Revoke a damaged one, and give the role again. `unknown` means that it cannot be told now, and `conditional`
   that it has a [condition](#conditions-when-a-role-or-a-deny-rule-counts): it gives its role at most while that is true.
 - What you take back is gone from the next request on.

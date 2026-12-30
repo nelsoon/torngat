@@ -8811,7 +8811,7 @@
         "type": "object"
       },
       "NotApplied": {
-        "description": "Why a role binding gives nothing. Known values: `provider_disabled`, `unreadable`, `another_incarnation`, `unknown_role`, `role_replaced`, `role_unreadable`, `misplaced_role`, `misplaced_account`, `account_gone`, `provider_gone`, `outside_not_allowed`. A later release may add others.",
+        "description": "Why a role binding gives nothing. Known values: `provider_disabled`, `unreadable`, `another_incarnation`, `unknown_role`, `role_replaced`, `role_unreadable`, `misplaced_role`, `misplaced_account`, `account_gone`, `provider_gone`, `user_gone`, `user_disabled`, `outside_not_allowed`. A later release may add others.",
         "type": "string"
       },
       "NumaNode": {

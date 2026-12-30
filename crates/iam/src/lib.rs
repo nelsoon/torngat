@@ -63,8 +63,8 @@ pub use custom::{
 pub use decide::{
     By, Facts, Frozen, Give, NodeFacts, Outcome, Outside, Owner, Provider, Undecided, User,
     WITHHELD_FROM_ACCOUNTS, Who, belongs, custom_roles_for, damaged, decide, decide_for_giving,
-    first_lacking, formulas_asked, is_guest, is_last_administrator, may_give, may_give_role,
-    may_give_this, standing, unusable_rules,
+    first_lacking, formulas_asked, gives_admin, is_guest, is_last_administrator, may_give,
+    may_give_role, may_give_this, standing, unusable_rules,
 };
 pub use deny::{
     DenyRule, DenyRuleDamage, DenyRuleRecord, MAX_DENY_RULE_RECORD_LEN, StoredDenyRule,
@@ -76,7 +76,8 @@ pub use emergency::{
 pub use freeze::UnderFreeze;
 pub use grant::{BindingRecord, StoredBinding};
 pub use local::{
-    LOCAL_PROVIDER, local_account_path, local_code_path, local_user_name_path, local_user_path,
+    LOCAL_PROVIDER, local_account_path, local_code_path, local_uid, local_user_name_path,
+    local_user_path,
 };
 pub use permission::Permission;
 pub use person::{BadSubject, Person, PersonOwner, Subject};

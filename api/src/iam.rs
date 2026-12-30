@@ -696,6 +696,10 @@ pub enum NotApplied {
     /// The identity provider was deleted.
     ProviderGone,
     ProviderDisabled,
+    /// The local user was deleted; one created again under their name is another.
+    UserGone,
+    /// The local user is disabled.
+    UserDisabled,
     /// It is for people of another organization, and the two do not agree that they come here. Not
     /// told apart from an organization that was deleted.
     OutsideNotAllowed,

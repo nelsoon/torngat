@@ -10,7 +10,7 @@
 //! nothing that does so here needs a rule to be readable, or their number to be one there can be: the
 //! organization's administrator can repair them, whatever is stored.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use axum::extract::{Extension, Path, State};
 use serde::Deserialize;
@@ -36,6 +36,7 @@ use crate::handlers::{
 };
 use crate::identity_providers::nameable;
 use crate::load::NodeRead;
+use crate::local_users::{self, is_local};
 use crate::merge::Tagged;
 use crate::outside::{Agreed, Others, agreed_with, not_agreed};
 use crate::pages;
@@ -258,7 +259,7 @@ async fn create_in(
             let key = state_key(of)?;
             was.extend(now.map(|(_, at)| as_read(key, at)));
         }
-        was.extend(with_uids(st, org, &mut record.spec).await?);
+        was.extend(with_uids(st, (org, at.0.uid), &mut record.spec).await?);
         if let Some(condition) = &condition {
             record.condition = Some(condition.with_uids(st, org).await?);
         }
@@ -278,23 +279,35 @@ async fn create_in(
 
 /// Gives each principal of `spec`, an exception too, the uid of what has its name now: the conditions
 /// that it still has, one for each, as the store takes no two on one key. Of another organization there is
-/// one in all, on its state key, whatever is named of it.
+/// one in all, on its state key, whatever is named of it. For the local users of the organization itself,
+/// which has the `uid`, there is none: its state key, read before this, is the condition of the write.
 async fn with_uids(
     st: &AppState,
-    org: &Name,
+    (org, uid): (&Name, Uuid),
     spec: &mut NewDenyRuleSpec,
 ) -> Result<Vec<Condition>, ApiError> {
     let mut providers = BTreeMap::new();
     let mut accounts = BTreeMap::new();
     let mut others = Others::new();
+    let mut local = BTreeSet::new();
     for p in spec.principals.iter().chain(&spec.except) {
+        let who = match p {
+            DenyPrincipal::User(who) | DenyPrincipal::Group(who) => Some(who),
+            _ => None,
+        };
+        let of_local = who.filter(|who| is_local(&who.provider));
+        if let Some(who) = of_local {
+            local_users::check_named(org, who, matches!(p, DenyPrincipal::Group(_)))?;
+        }
         if let Some(home) = p.organization() {
             let named = others.entry(home.clone()).or_default();
-            if let DenyPrincipal::User(who) | DenyPrincipal::Group(who) = p {
-                named.insert(who.provider.clone());
-            }
+            let provider = who.filter(|_| of_local.is_none());
+            named.extend(provider.map(|who| who.provider.clone()));
+        } else {
+            local.extend(of_local.map(|who| who.id.as_str()));
         }
     }
+    let users = local_users::find(st, (org, uid), local, st.loads.by()).await?;
     let agreed = agreed_with(st, org, &others, st.loads.by()).await?;
     for p in spec.principals.iter_mut().chain(&mut spec.except) {
         let home = p.organization().map(|home| {
@@ -307,6 +320,11 @@ async fn with_uids(
                 if let Some(home) = home {
                     who.organization_uid = Some(home.uid());
                     who.provider_uid = Some(home.provider(&who.provider)?);
+                    continue;
+                }
+                if is_local(&who.provider) {
+                    local_users::check_there(&who.id, users.get(&who.id))?;
+                    who.provider_uid = Some(uid);
                     continue;
                 }
                 if !providers.contains_key(&who.provider) {

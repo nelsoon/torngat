@@ -374,7 +374,13 @@ fn an_account_is_not_the_last_administrator() {
     let last = |w: &World, on: &Node, id: u128| {
         let facts = w.facts(on);
         let on = facts.chain.last().unwrap();
-        is_last_administrator(&catalogue, on, &facts.providers, &uid(id).to_string())
+        is_last_administrator(
+            &catalogue,
+            on,
+            &facts.providers,
+            |_| false,
+            &uid(id).to_string(),
+        )
     };
     let mut w = world();
     w.grant(100, &acme, "admin", to(&account(&acme, 50)));

@@ -18,6 +18,8 @@
 //!
 //! For an organization's emergency account (#557), which is there for when the rest is wrong: the states,
 //! the freezes, the account and its newest code, and nothing that others of the organization write.
+//! For a local user of one ([`crate::local_users`]) also their own record: it says of their session what
+//! a provider's record says of anybody else's.
 //!
 //! At most [`SETS`] of these reads run at once in one program for users, [`FOLDER_SETS`] of the second
 //! ones beside them, and [`KEY_SETS`] for the administrator's keys, whose reads users therefore cannot
@@ -51,6 +53,7 @@ use uuid::Uuid;
 use crate::conditions::Unanswered;
 use crate::handlers::{last_segment, store_key};
 use crate::identity_providers::whole_record;
+use crate::local_users::{self, Found};
 use crate::platform::state;
 use crate::tags::tags_at;
 use crate::tenancy::delete::freeze_key;
@@ -159,7 +162,8 @@ pub(crate) struct Loaded {
     pub(crate) checked: Option<Stamp>,
     /// The nodes of the chain that are frozen, each with its freeze's record if that can be read.
     pub(crate) freezes: Vec<(Scope, Option<Hold>)>,
-    /// The `metadata.generation` of the record of the caller's provider; `None`: there is none.
+    /// The generation that the caller's session must be of: that of the record of their provider, or of a
+    /// local user's own. `None`: there is no such record, or it lets the user in no more.
     pub(crate) provider_generation: Option<u64>,
     /// Of a guest, what was found of their own organization. `None`: the caller is none.
     pub(crate) at_home: Option<AtHome>,
@@ -585,6 +589,8 @@ struct Plan {
     /// code are stored. Of the rest that is read for a user it needs nothing, and nothing of that can
     /// refuse it: no role binding, provider, tag or deny rule. Custom roles are read when it gives a role.
     emergency: Option<[Key; 2]>,
+    /// For a local user who is no guest, their uid and where their record is.
+    local: Option<(Uuid, Key)>,
     /// Whether it is for the stop of an identity provider, and nothing else (Q762 a). A provider whose
     /// record cannot be read is then left out, and gives nobody anything. A person whose own provider is
     /// not among those that can be read is refused as for all else.
@@ -625,6 +631,13 @@ impl Plan {
             }
             _ => None,
         };
+        let local = match (who, on.org()) {
+            (Who::User(user), Some(org)) if at_home.is_none() => {
+                let at = |uid| local_users::user_key(org, uid).map(|key| (uid, key));
+                user.local_uid().map(at).transpose()?
+            }
+            _ => None,
+        };
         // What is read for a user, and not for the emergency account.
         let user = user_of.is_some() && emergency.is_none();
         let mut plan = Self {
@@ -639,6 +652,7 @@ impl Plan {
             prefixes: Vec::new(),
             rules: user && on.org().is_some() && asked.is_some_and(Permission::deniable),
             emergency,
+            local,
             stops_a_provider: false,
             at_home,
         };
@@ -695,6 +709,7 @@ impl Plan {
         let keys = keys.chain(&self.tags);
         let keys = keys.chain(self.checked.iter().filter(|_| !self.checked_is_provider));
         let keys = keys.chain(holds).chain(self.emergency.iter().flatten());
+        let keys = keys.chain(self.local.iter().map(|(_, key)| key));
         let keys = keys.chain(self.at_home.iter().flat_map(visitor::Keys::all));
         let keys = keys.cloned().collect();
         ReadSet::new(keys, self.prefixes.clone())
@@ -822,6 +837,15 @@ impl Plan {
                 found.provider_generation = Some(metadata.generation);
             }
             found.facts.providers.push(Provider { uid, disabled });
+        }
+        if let (Some((user, _)), Some(Owner::Organization(org))) = (self.local, owner) {
+            let stored = values.next().flatten().filter(|_| !stranger);
+            let user = Found::decode(org, user, stored.as_ref());
+            found.provider_generation = user.generation();
+            let there = found
+                .provider_generation
+                .map(|_| local_users::provider(org));
+            found.facts.providers.extend(there);
         }
         // A service account has no provider: its own record vouched for it.
         let is_vouched = provider.is_none() || found.provider_generation.is_some();
