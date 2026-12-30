@@ -42,6 +42,10 @@ impl Record {
         stored: Option<&Versioned>,
     ) -> Self {
         let user = stored.and_then(|v| User::decode(of, uid, &v.value));
+        // Whoever asks is told what everybody is; one line for each such refusal, as for the others.
+        if stored.is_some() && user.is_none() && !of.is_nil() {
+            tracing::warn!(%org, user = %uid, "the record of a local user cannot be read: they cannot sign in");
+        }
         let active = user.filter(|u| !u.is_disabled() && refuse_without(org).is_ok());
         let revision = stored.map(|v| v.revision);
         let stamp = Stamp { key, revision };

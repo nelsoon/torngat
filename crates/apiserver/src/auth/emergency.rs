@@ -637,7 +637,7 @@ impl Stranger {
     /// The one answer to everything that says nothing of why.
     fn unknown(&self, of: &Of, why: Refused) -> ApiError {
         let (org, source, whose) = (&of.org, self.source, of.whose());
-        tracing::info!(%org, ?source, ?why, "a request for the account of {whose} was refused");
+        tracing::info!(%org, ?source, ?why, "a request for {whose} was refused");
         ApiError::Unauthenticated
     }
 

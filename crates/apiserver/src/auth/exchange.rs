@@ -94,10 +94,15 @@ pub const MAX_SESSIONS: u32 = 4096;
 /// Of those, the last ones, which only people with a role on the organization itself get: a provider
 /// that vouches for strangers does not keep out who can stop it.
 pub const KEPT_FOR_ROLES: u32 = 256;
-/// Rows of other people read to find sessions that ended, and how many of those are removed: with a
-/// person's own, one transaction holds them ([`torngat_store::MAX_OPERATIONS`]).
+/// Rows of other people read to find sessions that ended, and how many of those are removed: with what
+/// else is [`WRITTEN`] and a person's own, one transaction holds them.
 const LOOKED_AT: usize = 32;
 const REMOVED: usize = 5;
+/// What the write of a new session puts, at most: it, the count, and a local user's account.
+const WRITTEN: usize = 3;
+// There is no place left. Whoever writes one thing more takes it from `REMOVED`, or a person with many old
+// sessions does not sign in any more.
+const _: () = assert!(WRITTEN + MAX_SESSIONS_PER_PERSON + REMOVED <= torngat_store::MAX_OPERATIONS);
 /// Exchanges let in at once and not answered yet, in one organization and in one program: a part of
 /// the places of the whole API ([`crate::places`]), which slow bodies would fill. Chosen, not measured.
 pub const ARRIVING_IN_ORGANIZATION: usize = 16;

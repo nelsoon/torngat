@@ -10,6 +10,7 @@ use super::enrolment::{made, new_answer, why};
 use super::passkeys::device;
 use super::*;
 use crate::auth::exchange::KEPT_FOR_ROLES;
+use crate::tenancy::delete::freeze_key;
 
 const SESSIONS: &str = "iam/orgs/acme/sessions";
 const ON_WEB: &str = super::super::super::grants::WEB;
@@ -131,6 +132,43 @@ impl Emergency {
         let last = self.user_until_confirmed("ann", &code, &mut device).await;
         assert_eq!(self.user_step("confirmEnrolment", last).await.0, 200);
         Ann { uid, device }
+    }
+
+    /// The request of the last `step` of Ann, just `made`, by `device`: all that comes before it is done.
+    async fn last_of(&self, step: &str, made: &Value, device: &mut Device) -> Request<Body> {
+        let code = made["code"].as_str().unwrap();
+        let last = self.user_until_confirmed("ann", code, device).await;
+        let last = of_user("acme", "confirmEnrolment", last);
+        if step == "enrol with a code" {
+            return last;
+        }
+        assert_eq!(self.s.send(last).await.0, 200, "{step}");
+        match step {
+            "show for another" => {
+                let answer = self.user_answers("acme", device, "&purpose=enrolment");
+                of_user("acme", "beginEnrolment", json!({"answer": answer.await}))
+            }
+            "add" => {
+                let body = self
+                    .user_until_added(device, &mut passkeys::device(3))
+                    .await;
+                of_user("acme", "confirmEnrolment", body)
+            }
+            "sign in" => of_user(
+                "acme",
+                "signIn",
+                self.user_answers("acme", device, "").await,
+            ),
+            "redeem" => redeems(&self.user_given(device).await),
+            step => panic!("{step}"),
+        }
+    }
+
+    /// Takes away all that is stored of local users.
+    async fn without_users(&self) {
+        for (key, _) in self.of_users().await {
+            self.s.e.delete(key.as_str()).await;
+        }
     }
 
     /// What `act` of `ada` on Ann answers.
@@ -440,129 +478,201 @@ async fn a_user_s_code_gives_no_access_under_a_freeze() {
     m.s.e.lift(&freeze).await;
 
     // One that comes between the last look and the write.
-    for uid in [bob, ann.uid] {
-        let held = m.held_at(uid);
-        let body = match uid == bob {
+    let frozen = freeze_key(&org()).unwrap();
+    for by_a_code in [true, false] {
+        let body = match by_a_code {
             true => m.user_until_confirmed("bob", &code, &mut device(4)).await,
             false => m.user_until_added(&ann.device, &mut device(3)).await,
         };
         let before = m.of_users().await;
-        let mut freeze = None;
-        let freezes = async || freeze = Some(m.s.e.freeze_to(&org(), "changes").await);
-        let last = of_user("acme", "confirmEnrolment", body);
-        let (status, _, v) = m.meanwhile(&held, 0, last, freezes).await;
-        assert_eq!(status, 403, "{v}");
+        let (looked, go) = m.s.e.store.pause_after_next_get(frozen.clone());
+        let freezes = async {
+            looked.await.unwrap();
+            let freeze = m.s.e.freeze_to(&org(), "changes").await;
+            drop(go);
+            freeze
+        };
+        let last = m.user_step("confirmEnrolment", body);
+        let ((status, v), freeze) = tokio::join!(last, freezes);
+        assert_eq!(status, 403, "{by_a_code}: {v}");
         assert_eq!(m.of_users().await, before);
-        m.s.e.lift(&freeze.unwrap()).await;
+        m.s.e.lift(&freeze).await;
     }
     m.s.end().await;
 }
 
-/// A user who was deleted, disabled or reset between a read and the write that rests on it gets nothing by that
-/// write: no session and no passkey, and what the administrator did stays as it was done.
+/// The writes of a user, each with how often the user is read before the read that the write rests on.
+const WRITES: [(&str, usize); 7] = [
+    ("enrol with a code", 0),
+    ("show for another", 0),
+    ("add", 0),
+    // Before the passkey is checked, and before the session is written.
+    ("sign in", 0),
+    ("sign in", 1),
+    ("redeem", 0),
+    ("redeem", 1),
+];
+
+/// What an administrator does to a user between a read and the write that rests on it stays as it was done, and
+/// the user gets nothing by that write: no session and no passkey.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn what_an_administrator_does_meanwhile_wins() {
-    for act in ["delete", "disable", "resetPasskeys"] {
+    for act in [
+        "delete",
+        "disable",
+        "resetPasskeys",
+        "revokeSessions",
+        "rename",
+    ] {
         let (mut m, ada) = Emergency::with_ada().await;
         // An API that does not wait, for the administrator.
         let calm = m.s.app.clone();
-        let done =
-            async |method: &str, uri: &str| done_by((&calm, &ada), method, uri, json!({})).await;
-        for (step, reads) in [
-            ("enrol with a code", 0),
-            ("show for another", 0),
-            ("add", 0),
-            ("sign in", 0),
-            ("redeem", 0),
-        ] {
+        let done = async |method: &str, uri: &str, body: Value| {
+            done_by((&calm, &ada), method, uri, body).await
+        };
+        for (step, reads) in WRITES {
             let what = format!("{act} while: {step}, {reads}");
-            let made = done("POST", NEW_ANN).await;
-            let uid = uid_of(&made["user"]);
-            let code = made["code"].as_str().unwrap().to_owned();
-            let held = m.held_at(uid);
+            let made = done("POST", NEW_ANN, json!({})).await;
+            let held = m.held_at(uid_of(&made["user"]));
             let mut device = device(2);
-            let last = m.user_until_confirmed("ann", &code, &mut device).await;
-            let last = of_user("acme", "confirmEnrolment", last);
-            let req = if step == "enrol with a code" {
-                last
-            } else {
-                assert_eq!(m.s.send(last).await.0, 200, "{what}");
-                match step {
-                    "show for another" => {
-                        let answer = m.user_answers("acme", &device, "&purpose=enrolment");
-                        let body = json!({"answer": answer.await});
-                        of_user("acme", "beginEnrolment", body)
-                    }
-                    "add" => {
-                        let mut more = passkeys::device(3);
-                        let body = m.user_until_added(&device, &mut more).await;
-                        of_user("acme", "confirmEnrolment", body)
-                    }
-                    "sign in" => {
-                        let answer = m.user_answers("acme", &device, "").await;
-                        of_user("acme", "signIn", answer)
-                    }
-                    _ => redeems(&m.user_given(&device).await),
-                }
-            };
+            let req = m.last_of(step, &made, &mut device).await;
             let sessions = m.rows(SESSIONS).await;
             let mut after = Vec::new();
             let acts = async || {
-                if act == "delete" {
-                    done("POST", &format!("{ANN}:disable")).await;
-                    done("DELETE", ANN).await;
-                } else {
-                    done("POST", &format!("{ANN}:{act}")).await;
-                }
+                let on_ann = format!("{ANN}:{act}");
+                match act {
+                    "delete" => {
+                        done("POST", &format!("{ANN}:disable"), json!({})).await;
+                        done("DELETE", ANN, json!({})).await
+                    }
+                    "rename" => done("POST", &on_ann, json!({"name": "anna"})).await,
+                    _ => done("POST", &on_ann, json!({})).await,
+                };
                 after = m.of_users().await;
             };
             let (status, _, v) = m.meanwhile(&held, reads, req, acts).await;
-            // A passkey that was shown before says so once more, and counts for nothing any more.
-            let is_shown = step == "show for another" && status == 200;
-            assert!(
-                is_shown || [400, 401].contains(&status.as_u16()),
-                "{what}: {v}"
-            );
+            assert!([400, 401].contains(&status.as_u16()), "{what}: {v}");
             assert_eq!(m.of_users().await, after, "{what}");
             assert_eq!(m.rows(SESSIONS).await, sessions, "{what}");
-            assert_ne!(m.user_signs_in(&device).await.0, 201, "{what}");
-            // The next begins with no user.
-            for (key, _) in m.of_users().await {
-                m.s.e.delete(key.as_str()).await;
-            }
+            // The passkey of who was signed out or renamed is theirs still, once it was enrolled.
+            let is_theirs = ["revokeSessions", "rename"].contains(&act);
+            let signs_in = m.user_signs_in(&device).await.0 == 201;
+            assert_eq!(signs_in, is_theirs && step != "enrol with a code", "{what}");
+            m.without_users().await;
         }
         m.s.end().await;
     }
+}
+
+/// Each write of a user rests on the user's record, on the account and on the code, each by itself: when one
+/// alone was written since it was read, nothing is written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_user_s_write_rests_on_each_of_their_records() {
+    let (mut m, ada) = Emergency::with_ada().await;
+    for (step, reads) in WRITES {
+        for record in ["users", "accounts", "codes"] {
+            // With a code there is no account yet: another enrolment makes one.
+            if (step, record) == ("enrol with a code", "accounts") {
+                continue;
+            }
+            let what = format!("{record} while: {step}, {reads}");
+            let made = m.s.does(&ada, "POST", NEW_ANN, json!({})).await;
+            let uid = uid_of(&made["user"]);
+            let held = m.held_at(uid);
+            let req = m.last_of(step, &made, &mut device(2)).await;
+            let sessions = m.rows(SESSIONS).await;
+            let mut after = Vec::new();
+            let again = async || {
+                let key = at_user(record, uid);
+                let as_it_is = m.s.e.raw(&key).await.value;
+                m.s.e.put_raw(&key, as_it_is).await;
+                after = m.of_users().await;
+            };
+            let (status, _, v) = m.meanwhile(&held, reads, req, again).await;
+            assert_eq!(status, 400, "{what}: {v}");
+            assert_eq!(m.of_users().await, after, "{what}");
+            assert_eq!(m.rows(SESSIONS).await, sessions, "{what}");
+            m.without_users().await;
+        }
+    }
+
+    // How long the organization lets a session last, too: it is made as long as it says by then.
+    let made = m.s.does(&ada, "POST", NEW_ANN, json!({})).await;
+    let held = m.held_at(uid_of(&made["user"]));
+    let req = m.last_of("sign in", &made, &mut device(2)).await;
+    let shortens = async || {
+        let short = json!({"spec": {"web_session_seconds": 1800}});
+        assert_eq!(m.s.e.by_key("PATCH", "/v1/orgs/acme", short).await.0, 200);
+    };
+    let (status, _, v) = m.meanwhile(&held, 1, req, shortens).await;
+    assert_eq!(status, 201, "{v}");
+    let left = v["session"]["expires_in"].as_i64().unwrap();
+    assert!((1700..=1800).contains(&left), "{left}");
+    m.s.end().await;
+}
+
+/// Of two enrolments with one code at once, one is made.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_code_that_two_use_at_once_enrols_one() {
+    let (mut m, ada) = Emergency::with_ada().await;
+    let made = m.s.does(&ada, "POST", NEW_ANN, json!({})).await;
+    let calm = m.s.app.clone();
+    let held = m.held_at(uid_of(&made["user"]));
+    let (mut one, mut other) = (device(2), device(3));
+    let slow = m.last_of("enrol with a code", &made, &mut one).await;
+    let fast = m.last_of("enrol with a code", &made, &mut other).await;
+    let enrols = async || assert_eq!(answer_of(calm, fast).await.0, 200);
+    let (status, _, v) = m.meanwhile(&held, 0, slow, enrols).await;
+    assert_eq!(status, 400, "{v}");
+    assert_eq!(m.user_signs_in(&one).await.0, 401);
+    assert_eq!(m.user_signs_in(&other).await.0, 201);
+    m.s.end().await;
 }
 
 /// A disable takes a code away that was not used when it looked. When it is used before that write, the disable
 /// looks again and leaves it, as the account is open by it: once enabled, the passkey signs in.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_disable_leaves_the_code_that_was_used_meanwhile() {
-    let (m, ada) = Emergency::with_ada().await;
-    let (uid, code) = m.created(&ada, NEW_ANN).await;
+    let (mut m, ada) = Emergency::with_ada().await;
+    let made = m.s.does(&ada, "POST", NEW_ANN, json!({})).await;
     let mut device = device(2);
-    let last = m.user_until_confirmed("ann", &code, &mut device).await;
-    let last = of_user("acme", "confirmEnrolment", last);
-    // What the disable reads: with the account and the code, or the last of them.
-    let (read, go) = m.s.e.store.pause_after_next_get(at(
-        &at_user("usernames", uid).replace(&uid.to_string(), "ann")
-    ));
-    let enrols = async {
-        read.await.unwrap();
-        let told = m.s.send(last).await;
-        drop(go);
-        told
-    };
-    let disable = format!("{ANN}:disable");
-    let disable = m.s.by(&ada, "POST", &disable, json!({}));
-    let ((status, v), told) = tokio::join!(disable, enrols);
+    let last = m.last_of("enrol with a code", &made, &mut device).await;
+    let calm = m.s.app.clone();
+    // Once the disable read the user, the account and the code.
+    let held = m.held_at(uid_of(&made["user"]));
+    let mut told = None;
+    let enrols = async || told = Some(answer_of(calm, last).await);
+    let disable = request("POST", &format!("{ANN}:disable"), &ada, json!({}));
+    let (status, _, v) = m.meanwhile(&held, 0, disable, enrols).await;
+    let told = told.unwrap();
     assert_eq!(told.0, 200, "{}", told.2);
     assert_eq!(status, 200, "{v}");
     assert_eq!(v["status"]["passkeys"][0]["name"], "laptop");
     assert_eq!(m.user_signs_in(&device).await.0, 401);
     assert_eq!(m.acts(&ada, "enable").await["status"]["state"], "active");
     assert_eq!(m.user_signs_in(&device).await.0, 201);
+    m.s.end().await;
+}
+
+/// Who signs in again and again, with a stolen passkey, does not hold back who disables the user: the disable is
+/// written at its first try, whatever sign-in came since it looked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_disable_is_not_held_back_by_sign_ins() {
+    let (mut m, ada) = Emergency::with_ada().await;
+    let ann = m.ann(&ada, 2).await;
+    let answer = m.user_answers("acme", &ann.device, "").await;
+    let calm = m.s.app.clone();
+    let held = m.held_at(ann.uid);
+    let before = held.entered.load(Ordering::SeqCst);
+    let signs_in = async || {
+        let told = answer_of(calm, of_user("acme", "signIn", answer)).await;
+        assert_eq!(told.0, 201, "{}", told.2);
+    };
+    let disable = request("POST", &format!("{ANN}:disable"), &ada, json!({}));
+    let (status, _, v) = m.meanwhile(&held, 0, disable, signs_in).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(held.entered.load(Ordering::SeqCst), before + 1);
+    assert_eq!(m.user_signs_in(&ann.device).await.0, 401);
     m.s.end().await;
 }
 

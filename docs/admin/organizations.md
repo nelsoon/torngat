@@ -12,6 +12,10 @@ from a program such as a billing system.
   the [emergency account](#its-emergency-account) of each organization. Their people sign in with the organization's own [identity provider](identity-providers.md) and need a [role](cli.md#roles-and-access). [How the first
   of them gets both](#its-first-administrator).
 
+- **After a break-in to the customers' API of a controller, each organization looks through its passkeys**: those of all its
+  [local users](../user/access.md#local-users) and of its [emergency account](#its-emergency-account). Whoever had that program could add one, and it
+  signs in after everybody was signed out. A user with a passkey that they do not know gets a reset.
+
 ## Names
 
 Each organization and each project has three things that say which one it is:
