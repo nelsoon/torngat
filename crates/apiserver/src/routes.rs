@@ -2967,9 +2967,9 @@ pub fn table() -> Table {
 /// (`every_place_that_a_handler_asks_on_is_known`). What a handler asks on a project once the route
 /// had it on the organization (`tenancy.projectQuotas.update`, `iam.eligibilities.create`) is not here: to
 /// have it on the project alone lets nobody do anything.
-const ASKED_BY_HANDLERS: [(Permission, ScopeFrom); 11] = {
+const ASKED_BY_HANDLERS: [(Permission, ScopeFrom); 10] = {
     use Permission as P;
-    use ScopeFrom::{Folder, Organization, Platform, Project};
+    use ScopeFrom::{Folder, Organization, Platform};
     [
         (P::PlatformNodesMakeController, Platform),
         // Whoever is named in one needs none of these.
@@ -2983,8 +2983,6 @@ const ASKED_BY_HANDLERS: [(Permission, ScopeFrom); 11] = {
         (P::TenancyProjectsMove, Organization),
         (P::TenancyProjectsMove, Folder),
         (P::TenancyFoldersMove, Organization),
-        // To try a limit with a formula on what is in a project.
-        (P::IamTagKeysList, Project),
     ]
 };
 

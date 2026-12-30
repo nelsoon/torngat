@@ -767,6 +767,7 @@ const OPEN: [(&str, &[&str]); 20] = [
             "condition_unanswered",
             "deny_rules_unreadable",
             "record_unreadable",
+            "limit_exceeded",
         ],
     ),
 ];
