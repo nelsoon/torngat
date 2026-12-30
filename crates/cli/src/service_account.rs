@@ -28,12 +28,13 @@ use crate::http::{ApiError, Client, KeyFile};
 use crate::input::path_arg;
 use crate::members::confirm;
 use crate::output::{self, FileArg};
+use crate::session::{ImpersonateArgs, impersonate};
 
 /// `ORG/ACCOUNT`.
 #[derive(Debug, Clone)]
 pub(crate) struct AccountName {
-    org: Name,
-    account: Name,
+    pub(crate) org: Name,
+    pub(crate) account: Name,
 }
 
 impl std::fmt::Display for AccountName {
@@ -42,7 +43,7 @@ impl std::fmt::Display for AccountName {
     }
 }
 
-fn parse_account(s: &str) -> Result<AccountName, &'static str> {
+pub(crate) fn parse_account(s: &str) -> Result<AccountName, &'static str> {
     // Two names, as ORG/PROJECT is.
     let (org, account) = org_and_project(s).ok_or("ORG/ACCOUNT, with valid names")?;
     Ok(AccountName { org, account })
@@ -138,6 +139,10 @@ pub(crate) enum ServiceAccountCmd {
     /// administrator there, who then trusts it
     #[command(subcommand)]
     ExternalOrg(ExternalCmd),
+    /// Get a session as a service account of another organization, with the key of one of yours
+    /// (--key-file): both organizations must have agreed, yours must allow it there, and that account
+    /// must trust it
+    Impersonate(ImpersonateArgs),
     /// The service accounts of other organizations that may come to act as this one; `get` shows them
     #[command(subcommand)]
     Trust(TrustCmd),
@@ -317,6 +322,7 @@ pub(crate) async fn run(c: &Client, cli: &Cli, cmd: &ServiceAccountCmd) -> Resul
         ServiceAccountCmd::Key(KeyCmd::Create(new)) => create_key(c, new).await,
         ServiceAccountCmd::Key(KeyCmd::Delete { one, key }) => delete_key(c, one, key).await,
         ServiceAccountCmd::ExternalOrg(cmd) => external(c, cli, cmd).await,
+        ServiceAccountCmd::Impersonate(a) => impersonate(c, cli, a).await,
         ServiceAccountCmd::Trust(cmd) => trust(c, cmd).await,
     }
 }

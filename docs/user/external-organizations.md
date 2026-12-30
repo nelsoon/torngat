@@ -89,10 +89,12 @@ The rule above is `POST /v1/orgs/acme/denyRules?deny_rule_id=partner-reads-prod`
 
 ## Switch to another organization
 
+`torngat org switch` keeps a session at the other organization. It does not switch yet: later commands need `--session ORG`.
+
 Once both have agreed, sign in at your own organization as always ([Signing in](sign-in.md)), then:
 
 ```sh
-torngat --session partner switch acme         # of the session `partner`, a new one named `acme`
+torngat --session partner org switch acme     # of the session `partner`, a new one named `acme`
 torngat --session acme whoami                # you, with "guest": true
 torngat --session acme logout                # leaves acme, and not your own organization
 ```
@@ -105,8 +107,8 @@ torngat --session acme logout                # leaves acme, and not your own org
   organization changes **anything** of what it says of the other: a half taken back, but also the other direction added. That ends
   the switches of the people of both. Where the agreement still holds, or is made again, you switch again: `torngat` does it by
   itself. A console that is open there closes within about a minute.
-- `you cannot go to that organization` is one answer for every reason: ask the administrators of both whether each said its
-  half (`torngat external-org show`), and check the name. From a switch you go nowhere else: use the session at your own.
+- `you cannot switch to that organization` is one answer for every reason: ask the administrators of both whether each said its
+  half (`torngat external-org show`), and check the name. From a switched session you switch nowhere else: use the session at your own.
 - 256 sessions of the people and the service accounts of one organization fit in another, 8 of them yours.
 
 ## Before you agree

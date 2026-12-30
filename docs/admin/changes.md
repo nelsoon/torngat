@@ -352,8 +352,8 @@ What else changes:
 
 - An `admin` says whose people may come into their organization, and to which others its own may go: `torngat external-org set`,
   `/v1/orgs/{org}/externalOrganizations`. See [people of other organizations](../user/external-organizations.md).
-- Once both say so, a person of one can go to the other with the session they have: `torngat switch ORG`,
-  `POST /v1/orgs/{org}/sessions:switch`.
+- Once both say so, a person of one can go to the other with the session they have: `torngat org switch ORG`,
+  `POST /v1/orgs/{org}/visits`.
 - They may do there what a role allows that names them: `torngat access grant editor user:ORG:PROVIDER/ID`, in the API
   `organization` in the principal of a role binding. It gives them what it gives the organization's own people, `admin` too, but
   that they are never the last `admin`. A deny rule can name them too, or everybody who comes from an organization
@@ -372,12 +372,12 @@ What else changes:
 - The other organization's `admin` makes a service account of theirs trust that one, with the reference:
   `torngat service-account trust add`, `/v1/orgs/{org}/serviceAccounts/{account}/trusts/{other}/{trusted}`. See
   [trust another organization's](../user/service-accounts.md#trust-another-organizations-service-account).
-- The program then asks for a session there with its key (`POST /v1/orgs/{org}/sessions:switch`, with `act_as`), and uses
+- The program then asks for a session there with its key (`POST /v1/orgs/{org}/sessions:impersonate`), and uses
   the session with the key: see [use it in your program](../user/service-accounts.md#use-it-in-your-program). It lasts an hour. What it
   does there is recorded as done by the account there, for that service account. `whoami` there says so too, in `acting_for`.
 - The addresses set on an account (`usable_from`) hold a service of another organization that acts as it too: it works only from
   addresses that both accounts have. Whoever sets them adds that service's.
-- `torngat --key-file FILE switch ORG --from --account --reference` does it from the command line, and keeps the session as `torngat switch`
+- `torngat --key-file FILE service-account impersonate ORG/ACCOUNT --from ORG --external-id ID` does it from the command line, and keeps the session as `torngat org switch`
   of a person does.
 - A request that comes with a key and with the token of a switch is now judged by both. Before, the token was ignored. A client that
   sends such a token beside a key by mistake is refused (`401`).

@@ -43,13 +43,14 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use torngat_api::Name;
 use torngat_api::external::ExternalId;
-use torngat_api::session::{ActAs, SwitchSessionRequest};
+use torngat_api::session::{ImpersonateRequest, SwitchSessionRequest};
 use zeroize::Zeroizing;
 
 use crate::Cli;
 use crate::common::{
     config_file, key_file, make_folder_of, parse, print, print_json, write_new_private,
 };
+use crate::service_account::AccountName;
 use crate::http::{ApiError, Client, ClusterCa, KeyFile, TIMEOUT, customer_in, local, settled};
 use crate::issuer::{self, NotRenewed, Renewed};
 use crate::login_file::LoginFile;
@@ -184,6 +185,14 @@ pub struct AtProvider {
     pub subject: String,
 }
 
+/// The service account of another organization that one acts as, as the session's file keeps it.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ActAs {
+    account: Name,
+    reference: ExternalId,
+}
+
 /// A service account of `organization`, by its key, and whom it acts as.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -204,19 +213,30 @@ impl ByKey {
     }
 }
 
-/// The path and the body that ask `home` for a session at `to`.
+/// The path and the body that ask `home` for a session at `to`: a switch, or with `act_as` an
+/// impersonation.
 fn switch_request(
     home: &Name,
     to: &Name,
     act_as: Option<ActAs>,
 ) -> Result<(String, Bytes), ApiError> {
     let organization = to.clone();
-    let asked = SwitchSessionRequest {
-        organization,
-        act_as,
+    let (verb, body) = match act_as {
+        None => (
+            "switch",
+            serde_json::to_vec(&SwitchSessionRequest { organization }),
+        ),
+        Some(ActAs { account, reference }) => (
+            "impersonate",
+            serde_json::to_vec(&ImpersonateRequest {
+                organization,
+                service_account: account,
+                external_id: reference,
+            }),
+        ),
     };
-    let body = serde_json::to_vec(&asked).map_err(|e| settled(e.to_string()))?;
-    Ok((format!("/v1/orgs/{home}/sessions:switch"), body.into()))
+    let body = body.map_err(|e| settled(e.to_string()))?;
+    Ok((format!("/v1/orgs/{home}/sessions:{verb}"), body.into()))
 }
 
 /// A session at a person's own organization, kept beside.
@@ -1763,64 +1783,78 @@ pub(crate) async fn logout(cli: &Cli) -> Result<(), String> {
 
 #[derive(clap::Args, Debug)]
 pub(crate) struct SwitchArgs {
-    /// The organization to go to
+    /// The organization to switch to
     #[arg(value_parser = crate::common::parse_name)]
     organization: Name,
     /// The name to keep the session there by. Default: the organization's
     #[arg(long = "as", value_name = "NAME", value_parser = crate::common::parse_name)]
     name: Option<Name>,
-    /// With the key of a service account (--key-file): the organization that it is of
-    #[arg(long, value_name = "ORG", requires = "account", value_parser = crate::common::parse_name)]
-    from: Option<Name>,
-    /// With a key: the service account of the other organization to act as, which trusts the key's
-    #[arg(long, requires = "reference", value_parser = crate::common::parse_name)]
-    account: Option<Name>,
-    /// With a key: the reference that your organization has for the other one (`torngat service-account
-    /// outside show`)
-    #[arg(long, requires = "from", value_parser = crate::service_account::parse_external_id)]
-    reference: Option<ExternalId>,
 }
 
-/// `torngat switch`: a session at another organization for the one chosen, which is at the person's own, or
-/// for the service account whose key is chosen.
-pub(crate) async fn visit(c: &Client, cli: &Cli, a: &SwitchArgs) -> Result<(), String> {
-    const NOT_BY_SESSION: &str = "--from, --account and --reference are for the key of a service \
-                                  account (--key-file), not for a session";
-    const BY_WHAT: &str = "this needs your session (--session), or with the key of a service \
-                           account --from, --account and --reference";
-    let c = c.customer()?;
-    let to = &a.organization;
-    let name = a.name.as_ref().unwrap_or(to).clone();
-    let place = Place::new(config_file("sessions")?, name);
-    let by = (&a.from, &a.account, &a.reference);
-    let (told, with) = match (c.session(), by) {
-        (Some(home), (None, None, None)) => {
-            let told = place.keep_switch(c, home, to).await?;
-            (told, format!("the session {}", home.name))
-        }
-        (None, (Some(from), Some(account), Some(reference))) => {
-            let file = std::path::absolute(key_file(cli)?.path());
-            let by = ByKey {
-                key_file: file.map_err(|e| format!("cannot tell where the key file is: {e}"))?,
-                key: c.key().ok_or(BY_WHAT)?.to_owned(),
-                organization: from.clone(),
-                act_as: ActAs {
-                    account: account.clone(),
-                    reference: reference.clone(),
-                },
-            };
-            let told = place.keep_switch_by_key(c, by, to).await?;
-            (told, "the key file, which stays where it is".into())
-        }
-        (Some(_), _) => return Err(NOT_BY_SESSION.into()),
-        (None, _) => return Err(BY_WHAT.into()),
-    };
+#[derive(clap::Args, Debug)]
+pub(crate) struct ImpersonateArgs {
+    /// The service account of the other organization to act as, which trusts the key's: ORG/ACCOUNT
+    #[arg(value_parser = crate::service_account::parse_account)]
+    target: AccountName,
+    /// The organization that the key's service account is of
+    #[arg(long, value_name = "ORG", value_parser = crate::common::parse_name)]
+    from: Name,
+    /// The external ID that your organization has for the other one (`torngat service-account
+    /// external-org show`)
+    #[arg(long, value_parser = crate::service_account::parse_external_id)]
+    external_id: ExternalId,
+    /// The name to keep the session there by. Default: the organization's
+    #[arg(long = "as", value_name = "NAME", value_parser = crate::common::parse_name)]
+    name: Option<Name>,
+}
+
+/// Where the session at `to` is kept.
+fn kept_at(to: &Name, name: Option<&Name>) -> Result<Place, String> {
+    Ok(Place::new(config_file("sessions")?, name.unwrap_or(to).clone()))
+}
+
+fn say_made(to: &Name, place: &Place, told: Told, with: &str) {
     let Told { subject, until, .. } = told;
     let text = format!(
         "at {to} as {subject}, session {}, until {until}, then renewed with {with}\n",
         place.name
     );
     print(&output::sanitize(text.as_bytes()));
+}
+
+/// `torngat org switch`: a session at another organization for the one chosen, which is at the person's own.
+pub(crate) async fn switch(c: &Client, a: &SwitchArgs) -> Result<(), String> {
+    let c = c.customer()?;
+    let to = &a.organization;
+    let place = kept_at(to, a.name.as_ref())?;
+    let home = c.session().ok_or("this needs your session (--session)")?;
+    let told = place.keep_switch(c, home, to).await?;
+    say_made(to, &place, told, &format!("the session {}", home.name));
+    Ok(())
+}
+
+/// `torngat service-account impersonate`: a session as a service account of another organization, for the
+/// service account whose key is chosen.
+pub(crate) async fn impersonate(c: &Client, cli: &Cli, a: &ImpersonateArgs) -> Result<(), String> {
+    const BY_KEY: &str = "this needs the key of a service account (--key-file), not a session";
+    let c = c.customer()?;
+    if c.session().is_some() {
+        return Err(BY_KEY.into());
+    }
+    let (to, account) = (&a.target.org, &a.target.account);
+    let place = kept_at(to, a.name.as_ref())?;
+    let file = std::path::absolute(key_file(cli)?.path());
+    let by = ByKey {
+        key_file: file.map_err(|e| format!("cannot tell where the key file is: {e}"))?,
+        key: c.key().ok_or(BY_KEY)?.to_owned(),
+        organization: a.from.clone(),
+        act_as: ActAs {
+            account: account.clone(),
+            reference: a.external_id.clone(),
+        },
+    };
+    let told = place.keep_switch_by_key(c, by, to).await?;
+    say_made(to, &place, told, "the key file, which stays where it is");
     Ok(())
 }
 

@@ -1033,7 +1033,8 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
     const PLATFORM_PROVIDERS: &str = "/v1/platform/identityProviders";
     const PLATFORM_PROVIDER: &str = "/v1/platform/identityProviders/{provider}";
     const OWN_SESSION: &str = "/v1/orgs/{org}/sessions/current";
-    const SWITCHES: &str = "/v1/orgs/{org}/sessions:switch";
+    const SESSIONS_SWITCH: &str = "/v1/orgs/{org}/sessions:switch";
+    const SESSIONS_IMPERSONATE: &str = "/v1/orgs/{org}/sessions:impersonate";
     const PASSKEYS_CHALLENGE: &str = "/v1/orgs/{org}/passkeys:challenge";
     const PASSKEYS_SIGN_IN: &str = "/v1/orgs/{org}/passkeys:signIn";
     const SUPER_ADMIN_ACCOUNT: &str = "/v1/orgs/{org}/superAdmin";
@@ -2057,10 +2058,17 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
     )
     .add(
         Post,
-        SWITCHES,
+        SESSIONS_SWITCH,
         Writes,
         Access::Session,
         crate::auth::switch::create_switch,
+    )
+    .add(
+        Post,
+        SESSIONS_IMPERSONATE,
+        Writes,
+        Access::Session,
+        crate::auth::switch::create_impersonation,
     )
     .add(
         Post,

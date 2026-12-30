@@ -162,11 +162,11 @@ Your program asks for a session in the customer's organization, with its key, an
 1. Ask at **your own** organization, on a connection with the client certificate of the key:
 
 ```
-POST /v1/orgs/acme/visits
-{"organization": "partner", "act_as": {"account": "backups", "external_id": "00112233445566778899aabbccddeeff"}}
+POST /v1/orgs/acme/sessions:impersonate
+{"organization": "partner", "service_account": "backups", "external_id": "00112233445566778899aabbccddeeff"}
 ```
 
-   `account` is the service account of the customer that trusts yours. The answer (`201`) has the session in `token`, and when it ends
+   `service_account` is the service account of the customer that trusts yours. The answer (`201`) has the session in `token`, and when it ends
    in `session.expire_time`.
 
 2. Call the customer's organization with **both** on each request: the same client certificate, and `Authorization: Bearer TOKEN`. One
@@ -189,12 +189,12 @@ POST /v1/orgs/acme/visits
   leaves the entry there.
 - Your organization's suspension stops what your program changes at all your customers, a customer's suspension what it changes there.
 
-To try it, or in a script, `torngat` does all of this. `switch` needs the address and the CA certificate, as options or in the variables
+To try it, or in a script, `torngat` does all of this. `service-account impersonate` needs the address and the CA certificate, as options or in the variables
 of [Use it](#use-it); the session keeps both:
 
 ```sh
 torngat --api https://192.0.2.11:8443,https://192.0.2.12:8443 --ca-file ./ca.pem --key-file ./deploy-ci.pem \
-  switch partner --from acme --account backups --external-id 00112233445566778899aabbccddeeff
+  service-account impersonate partner/backups --from acme --external-id 00112233445566778899aabbccddeeff
 torngat --session partner whoami                  # orgs/partner/serviceAccounts/backups, and in acting_for who acts as it
 torngat --session partner logout
 ```

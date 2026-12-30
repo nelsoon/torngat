@@ -6,7 +6,7 @@
 //! person's provider is as it was and the agreement stands: each decision about them reads all of it
 //! again ([`crate::load::switched`]).
 //!
-//! A service account asks for one with its key, to act as an account of the other organization that
+//! A service account impersonates (`POST /v1/orgs/{org}/sessions:impersonate`): it asks with its key, to act as an account of the other organization that
 //! trusts it, by the reference that its own organization has for that one ([`crate::trusts`]). It lasts
 //! an hour and is bound to the key: the gate takes it only on a connection that proved it. Each decision
 //! reads again what both organizations say of the two accounts, and the key's record. It has the roles
@@ -30,7 +30,8 @@
 
 use axum::extract::Extension;
 use torngat_accounts::browser::Offer;
-use torngat_api::session::{ActAs, SwitchSessionRequest};
+use torngat_api::external::ExternalId;
+use torngat_api::session::{ImpersonateRequest, SwitchSessionRequest};
 use torngat_api::tenancy::State as Life;
 use torngat_iam::{
     Account, AccountRecord, ActingFor, NewSessionError, Impersonation, StoredSession,
@@ -76,6 +77,14 @@ pub(crate) struct Switch {
     address: Option<IpAddr>,
     /// Held until the request is over.
     _arriving: Arc<Taken>,
+}
+
+/// What is asked: a switch, or with `service` an impersonation.
+#[derive(Debug)]
+pub(crate) struct Asked {
+    organization: Name,
+    /// The account there to act as, and the external ID that one's own organization has for that one.
+    service: Option<(Name, ExternalId)>,
 }
 
 /// What a switch is made of, and its record.
@@ -175,7 +184,7 @@ impl Switch {
         })
     }
 
-    async fn make(mut self, asked: SwitchSessionRequest) -> Result<NewSession, ApiError> {
+    async fn make(mut self, asked: Asked) -> Result<NewSession, ApiError> {
         let tokens = self.gate.tokens.as_ref();
         let tokens = tokens.ok_or(ApiError::Unauthenticated)?;
         let _place = tokens.exchanges().made.take(&self.org)?;
@@ -184,7 +193,7 @@ impl Switch {
         made.await.unwrap_or(Err(ApiError::SignInBusy))
     }
 
-    async fn tries(&mut self, asked: &SwitchSessionRequest) -> Result<NewSession, ApiError> {
+    async fn tries(&mut self, asked: &Asked) -> Result<NewSession, ApiError> {
         for tried in 0..TRIES {
             if tried > 0 {
                 retry_wait(tried).await;
@@ -206,9 +215,9 @@ impl Switch {
     }
 
     /// What to make for who asks, and whose it is to be.
-    async fn making(&self, asked: &SwitchSessionRequest) -> Result<(Making<'_>, Holder), ApiError> {
+    async fn making(&self, asked: &Asked) -> Result<(Making<'_>, Holder), ApiError> {
         let to = &asked.organization;
-        let (by, act_as) = match (&self.at_home, &asked.act_as) {
+        let (by, name, reference) = match (&self.at_home, &asked.service) {
             (AtHome::Person(open, _), None) => {
                 let record = is_web(&open.stored).then(|| record_key(&organization(to)));
                 let making = Making::Person {
@@ -217,30 +226,28 @@ impl Switch {
                 };
                 return Ok((making, open.id.holder().clone()));
             }
-            (AtHome::Service(by, _), Some(act_as)) => (by, act_as),
+            (AtHome::Service(by, _), Some((name, reference))) => (by, name, reference),
             (AtHome::Person(..), Some(_)) => {
                 return Err(invalid(
-                    "act_as is for a service account: a person goes as themselves",
+                    "sessions:impersonate is for a service account: a person uses sessions:switch",
                 ));
             }
             (AtHome::Service(..), None) => {
                 return Err(invalid(
-                    "a service account sends act_as: the account there, and the reference for that \
-                     organization",
+                    "a service account uses sessions:impersonate, with the account there and the \
+                     external ID for that organization",
                 ));
             }
         };
-        self.making_service(to, by, act_as).await
+        self.making_service(to, by, name, reference).await
     }
 
     async fn making_service(
         &self,
         to: &Name,
         by: &ByKey,
-        ActAs {
-            account: name,
-            reference,
-        }: &ActAs,
+        name: &Name,
+        reference: &ExternalId,
     ) -> Result<(Making<'_>, Holder), ApiError> {
         let owner = AccountOwner::Organization { org: to.clone() };
         let found = self.gate.state.seam.get(&account_key(to, name)?).await?;
@@ -428,13 +435,35 @@ pub(crate) async fn clear(state: &AppState, one: &Name, other: &Name, since: u64
     tokio::join!(of(one, other), of(other, one));
 }
 
-/// `POST /v1/orgs/{org}/sessions:switch`: a session at another organization for the person whose session at this one
-/// the request came with, or for the service account of this one whose key it came with. It needs no role.
+/// `POST /v1/orgs/{org}/sessions:switch`: a session at another organization for the person whose session at
+/// this one the request came with. It needs no role.
 pub(crate) async fn create_switch(
     Extension(switch): Extension<Switch>,
     asked: Body<Only<SwitchSessionRequest>>,
 ) -> Result<NewSession, ApiError> {
     let Only(asked) = body(asked)?;
     asked.validate_from(&switch.org)?;
+    let organization = asked.organization;
+    let asked = Asked {
+        organization,
+        service: None,
+    };
+    switch.make(asked).await
+}
+
+/// `POST /v1/orgs/{org}/sessions:impersonate`: a session as an account of another organization for the
+/// service account of this one whose key the request came with. It needs no role.
+pub(crate) async fn create_impersonation(
+    Extension(switch): Extension<Switch>,
+    asked: Body<Only<ImpersonateRequest>>,
+) -> Result<NewSession, ApiError> {
+    let Only(asked) = body(asked)?;
+    asked.validate_from(&switch.org)?;
+    let service = Some((asked.service_account, asked.external_id));
+    let organization = asked.organization;
+    let asked = Asked {
+        organization,
+        service,
+    };
     switch.make(asked).await
 }

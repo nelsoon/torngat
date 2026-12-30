@@ -1084,7 +1084,13 @@ fn is_read(method: &Method) -> bool {
 fn can_repeat(method: &Method, path: &str) -> bool {
     let path: Vec<_> = path.split('/').collect();
     match path[..] {
-        ["", "v1", "orgs", _, "sessions" | "visits"] if *method == Method::POST => true,
+        [
+            "",
+            "v1",
+            "orgs",
+            _,
+            "sessions" | "sessions:switch" | "sessions:impersonate",
+        ] if *method == Method::POST => true,
         ["", "v1", "orgs", _, "sessions", "current"] if *method == Method::DELETE => true,
         ["", "v1", "orgs", _, "constraints", "custom:test"] => true,
         ["", "v1", "orgs", _, "policy:troubleshoot"] => true,

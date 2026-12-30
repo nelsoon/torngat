@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 use torngat_api::Name;
 use torngat_api::iam::Node;
 
+use crate::session::{self, SwitchArgs};
 use crate::suspension::{self, Target, Why};
 use crate::Cli;
 use crate::common::{
@@ -224,6 +225,11 @@ pub(crate) enum ProjectQuotaCmd {
 #[derive(Subcommand, Debug)]
 pub(crate) enum OrgCmd {
     List,
+    /// Switch to another organization whose administrator and yours both allow it (`torngat external-org`),
+    /// and keep the session there. It is made of your session at your own (--session, or the one there is),
+    /// renewed with it and over with it; what you may do there is what a role there gives. Later commands
+    /// need `--session ORG`: this keeps a session, it does not switch yet
+    Switch(SwitchArgs),
     /// Suspend an organization: its changes are refused, and the instances of all its projects are stopped and none starts,
     /// until the suspension ends. With `--level changes` they run on. Nothing is deleted. Asks you
     /// to type the organization's name. For the operator
@@ -524,6 +530,7 @@ async fn delete(c: &Client, path: &str) -> Result<(), String> {
 pub(crate) async fn org(c: &Client, cli: &Cli, cmd: &OrgCmd) -> Result<(), String> {
     match cmd {
         OrgCmd::List => show_list(c, cli, ORGS_PATH, &output::ORGS).await,
+        OrgCmd::Switch(a) => session::switch(c, a).await,
         OrgCmd::Suspend { name, why, confirm } => {
             suspension::make(c, name, None, why, confirm.as_ref()).await
         }

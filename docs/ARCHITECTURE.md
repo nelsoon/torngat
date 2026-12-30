@@ -1803,9 +1803,9 @@ instance's link cleared (one transaction).
   `torngat login` (`login.rs`) makes a session: discovery, the browser, a listener on loopback for its
   answer, the code exchanged, the ID token checked by `torngat_oidc` and its nonce, the exchange for a session with the secret that
   the nonce is made of, the file.
-  `torngat switch` makes one at another organization of a session kept beside it, whose name its file holds (`home`): it is
+  `torngat org switch` makes one at another organization of a session kept beside it, whose name its file holds (`home`): it is
   renewed by another switch, after that session is renewed if it must be, and holds nothing of the provider's.
-  With a service account's key (`--key-file`, `--from`, `--account`, `--reference`) it makes that account's switch. `whose` then
+  With a service account's key, `torngat service-account impersonate` (`--key-file`, `--from`, `--external-id`) makes an impersonation. `whose` then
   says where the key's file is and the key's fingerprint, of which organization the account is, and whom it acts as with which
   reference: every request has the key and the token, and the next switch is asked for with the key alone, also when the file has
   another key than the switch was made with.

@@ -101,7 +101,7 @@ no option to skip the check.
   variables, are refused. `torngat login` makes one, `torngat login --user` one of a [local user](../user/sign-in.md#sign-in-with-a-passkey), and `torngat login --super-admin` one of the organization's [super admin](../user/sign-in.md#the-super-admin), which is used
   without `--session` only when there is no other. A session keeps the API's addresses and the CA certificate it was made with: they are used when neither
   `--api` nor `TORNGAT_API`, or neither `--ca-file` nor `TORNGAT_CA_FILE`, is given. `torngat whoami` says who the API takes you for (with a key, give
-  `--organization`), and `torngat logout` ends a session and removes it. `torngat switch ORG` makes one at another organization
+  `--organization`), and `torngat logout` ends a session and removes it. `torngat org switch ORG` makes one at another organization
   of the session you have ([people of other organizations](../user/external-organizations.md#switch-to-another-organization)),
   or of a service account's key ([service accounts](../user/service-accounts.md#use-it-in-your-program)): that session is used
   beside the key, whose file it names, and only with the key it was made with: another key in the file makes a new one.

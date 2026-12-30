@@ -341,7 +341,11 @@ pub(super) const SHARED: [(&str, &str); 115] = [
         "iam.sessions.refreshCurrent",
     ),
     ("GET /v1/orgs/{org}/signIn", "iam.signIn.listProviders"),
-    ("POST /v1/orgs/{org}/visits", "iam.visits.create"),
+    ("POST /v1/orgs/{org}/sessions:switch", "iam.sessions.switch"),
+    (
+        "POST /v1/orgs/{org}/sessions:impersonate",
+        "iam.sessions.impersonate",
+    ),
     (
         "POST /v1/orgs/{org}/passkeys:challenge",
         "iam.passkeys.challenge",
