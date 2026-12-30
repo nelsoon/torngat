@@ -83,7 +83,7 @@ impl Permission {
             | Self::PlatformNodeRegistrationsCreate
             | Self::PlatformTpmSettingsUpdate
             | Self::PlatformBootSettingsUpdate
-            | Self::PlatformNewNodesSettingsUpdate
+            | Self::PlatformDefaultNodeRolesSettingsUpdate
             | Self::PlatformImageSettingsUpdate
             | Self::PlatformImagesCreate
             | Self::PlatformImagesUpload => Class::PredefinedOnly,
@@ -208,7 +208,7 @@ impl Permission {
             | Self::PlatformBootSettingsGet
             | Self::PlatformNodeStreamsSettingsGet
             | Self::PlatformNodeStreamsSettingsUpdate
-            | Self::PlatformNewNodesSettingsGet
+            | Self::PlatformDefaultNodeRolesSettingsGet
             | Self::PlatformNodeWritesSettingsGet
             | Self::PlatformNodeWritesSettingsUpdate
             | Self::PlatformImageSettingsGet
@@ -419,8 +419,8 @@ platform.bootSettings.get: Open
 platform.bootSettings.update: PredefinedOnly
 platform.nodeStreamsSettings.get: Open
 platform.nodeStreamsSettings.update: Open
-platform.newNodesSettings.get: Open
-platform.newNodesSettings.update: PredefinedOnly
+platform.defaultNodeRolesSettings.get: Open
+platform.defaultNodeRolesSettings.update: PredefinedOnly
 platform.nodeWritesSettings.get: Open
 platform.nodeWritesSettings.update: Open
 platform.imageSettings.get: Open

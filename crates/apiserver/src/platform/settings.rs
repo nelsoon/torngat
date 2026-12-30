@@ -5,7 +5,7 @@ use axum::extract::rejection::JsonRejection;
 use axum::{Extension, Json};
 use torngat_api::Etag;
 use torngat_api::settings::{
-    BootSettings, ImageSettings, LevelHold, LevelSettings, NewNodes, NewNodesSettings, NodeStreams,
+    BootSettings, ImageSettings, LevelHold, LevelSettings, NewNodes, DefaultNodeRolesSettings, NodeStreams,
     NodeStreamsSettings, NodeWrites, NodeWritesChange, NodeWritesSettings, StreamsFrom,
     TpmSettings,
 };
@@ -218,7 +218,7 @@ fn new_nodes_key() -> Result<Key, ApiError> {
 
 /// The setting and the etag of its record (that of revision 0: no record yet, which reads no
 /// role). A stored value that does not decode is an error, never read as a value.
-pub async fn get_new_nodes(State(st): State<AppState>) -> Result<Json<NewNodesSettings>, ApiError> {
+pub async fn get_new_nodes(State(st): State<AppState>) -> Result<Json<DefaultNodeRolesSettings>, ApiError> {
     let (roles, etag) = match st.seam.get(&new_nodes_key()?).await? {
         Some(v) => (
             NewNodes::decode(&v.value)
@@ -233,7 +233,7 @@ pub async fn get_new_nodes(State(st): State<AppState>) -> Result<Json<NewNodesSe
         ),
         None => (Default::default(), etag(st.cluster, 0)),
     };
-    Ok(Json(NewNodesSettings {
+    Ok(Json(DefaultNodeRolesSettings {
         roles,
         etag: Some(etag),
     }))
@@ -246,8 +246,8 @@ pub async fn get_new_nodes(State(st): State<AppState>) -> Result<Json<NewNodesSe
 pub async fn put_new_nodes(
     State(st): State<AppState>,
     Extension(by): Extension<Authorized>,
-    b: Result<Json<NewNodesSettings>, JsonRejection>,
-) -> Result<Json<NewNodesSettings>, ApiError> {
+    b: Result<Json<DefaultNodeRolesSettings>, JsonRejection>,
+) -> Result<Json<DefaultNodeRolesSettings>, ApiError> {
     let req = body(b)?;
     let setting = NewNodes::new(req.roles).map_err(ApiError::InvalidArgument)?;
     let precondition = precondition(&st, req.etag.as_ref())?;
@@ -266,7 +266,7 @@ pub async fn put_new_nodes(
         })?;
     let names: Vec<&str> = setting.roles().iter().map(|r| r.name()).collect();
     tracing::info!(roles = ?names, "the roles new nodes receive at their join changed");
-    Ok(Json(NewNodesSettings {
+    Ok(Json(DefaultNodeRolesSettings {
         roles: setting.roles().clone(),
         etag: Some(etag(st.cluster, rev)),
     }))

@@ -1400,8 +1400,8 @@ wait up to about 950 ms before it is answered or refused with `409`.
 
 ## Roles for new nodes
 
-- `torngat new-nodes set-roles compute` (or `compute,storage`, `gateway`, `none`) sets the roles every node receives
-  when it joins; `torngat new-nodes show` prints them. By default a new node receives none, as before. `controller`
+- `torngat default-node-roles set compute` (or `compute,storage`, `gateway`, `none`) sets the roles every node receives
+  when it joins; `torngat default-node-roles show` prints them. By default a new node receives none, as before. `controller`
   and `standby-controller` are refused. See [Give roles to new nodes
   automatically](nodes.md#give-roles-to-new-nodes-automatically).
 - A node receives them once, in its join. Nodes already listed are not changed, and a role you take away from a node

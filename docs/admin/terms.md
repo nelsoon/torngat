@@ -79,7 +79,7 @@ and the role takes new work; `starting`: given, not run yet; also `error`, `remo
 [A node that is offline](nodes.md#a-node-that-is-offline).
 
 <a id="automatic-setup"></a>**Automatic setup**: the roles an administrator sets for new nodes
-(`torngat new-nodes set-roles`). A node receives them once, when it joins; changing the setting later changes no node
+(`torngat default-node-roles set`). A node receives them once, when it joins; changing the setting later changes no node
 that has already joined. Only `compute`, `storage` and `gateway`. See [Give roles to new nodes
 automatically](nodes.md#give-roles-to-new-nodes-automatically).
 

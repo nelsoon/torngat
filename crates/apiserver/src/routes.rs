@@ -1362,16 +1362,16 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
     )
     .add(
         Get,
-        "/v1/platform/settings/newnodes",
+        "/v1/platform/settings/defaultnoderoles",
         Security,
-        platform(PlatformNewNodesSettingsGet),
+        platform(PlatformDefaultNodeRolesSettingsGet),
         settings::get_new_nodes,
     )
     .add(
         Put,
-        "/v1/platform/settings/newnodes",
+        "/v1/platform/settings/defaultnoderoles",
         Security,
-        platform(PlatformNewNodesSettingsUpdate),
+        platform(PlatformDefaultNodeRolesSettingsUpdate),
         settings::put_new_nodes,
     )
     .add(
@@ -3763,7 +3763,7 @@ mod tests {
 /v1/platform/settings/boot
 /v1/platform/settings/images
 /v1/platform/settings/level
-/v1/platform/settings/newnodes
+/v1/platform/settings/defaultnoderoles
 /v1/platform/settings/nodestreams
 /v1/platform/settings/nodewrites
 /v1/platform/settings/quotas
@@ -4819,8 +4819,8 @@ GET /v1/platform/settings/boot platform.bootSettings.get
 PUT /v1/platform/settings/boot platform.bootSettings.update
 GET /v1/platform/settings/nodestreams platform.nodeStreamsSettings.get
 PUT /v1/platform/settings/nodestreams platform.nodeStreamsSettings.update
-GET /v1/platform/settings/newnodes platform.newNodesSettings.get
-PUT /v1/platform/settings/newnodes platform.newNodesSettings.update
+GET /v1/platform/settings/defaultnoderoles platform.defaultNodeRolesSettings.get
+PUT /v1/platform/settings/defaultnoderoles platform.defaultNodeRolesSettings.update
 GET /v1/platform/settings/nodewrites platform.nodeWritesSettings.get
 PUT /v1/platform/settings/nodewrites platform.nodeWritesSettings.update
 GET /v1/platform/settings/images platform.imageSettings.get
@@ -5254,8 +5254,8 @@ GET /v1/platform/settings/boot: platform.admin
 PUT /v1/platform/settings/boot: platform.admin
 GET /v1/platform/settings/nodestreams: platform.admin
 PUT /v1/platform/settings/nodestreams: platform.admin
-GET /v1/platform/settings/newnodes: platform.admin
-PUT /v1/platform/settings/newnodes: platform.admin
+GET /v1/platform/settings/defaultnoderoles: platform.admin
+PUT /v1/platform/settings/defaultnoderoles: platform.admin
 GET /v1/platform/settings/nodewrites: platform.admin
 PUT /v1/platform/settings/nodewrites: platform.admin
 GET /v1/platform/settings/images: platform.admin

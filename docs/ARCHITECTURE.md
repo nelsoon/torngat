@@ -430,7 +430,7 @@ Only the API writes a type's record; the controller's passes read it, whether it
   automatic setup, or none; the first node's by `torngatd init`,
   with the roles chosen there, in phase `provisioning`. The automatic setup
   (`platform/settings/newnodes`, `torngat_api::settings::NewNodes`, versioned, strict reader; set
-  by an administrator through `PUT /v1/platform/settings/newnodes`) names the roles a new node
+  by an administrator through `PUT /v1/platform/settings/defaultnoderoles`) names the roles a new node
   receives: `compute`, `storage`, `gateway`, never a member role (Q251 a). It is read in the join's
   write only, and that write is conditional on it as read (at its revision, or absent; if the
   setting or the registration below changes in between, the join reads both again and writes

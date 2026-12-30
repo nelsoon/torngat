@@ -275,9 +275,9 @@ pub(crate) async fn streams(c: &Client, cmd: &StreamsCmd) -> Result<(), String> 
     Ok(())
 }
 
-/// `new-nodes show`, `new-nodes set-roles`: the answer is the setting as stored after.
+/// `default-node-roles show`, `default-node-roles set`: the answer is the setting as stored after.
 pub(crate) async fn new_nodes(c: &Client, cmd: &NewNodesCmd) -> Result<(), String> {
-    const PATH: &str = "/v1/platform/settings/newnodes";
+    const PATH: &str = "/v1/platform/settings/defaultnoderoles";
     let out = match cmd {
         NewNodesCmd::Show => c.request("GET", PATH, None).await?,
         NewNodesCmd::SetRoles { roles } => {
@@ -391,13 +391,13 @@ mod tests {
         }
     }
 
-    /// #167: `new-nodes show` and `new-nodes set-roles <roles|none>`; an unknown role name is
+    /// #167: `default-node-roles show` and `default-node-roles set <roles|none>`; an unknown role name is
     /// refused here (a member role is refused by the API).
     #[test]
     fn new_nodes_commands() {
         use torngat_api::node::Role;
         assert!(matches!(
-            parsed(&["new-nodes", "show"]),
+            parsed(&["default-node-roles", "show"]),
             Command::NewNodes(NewNodesCmd::Show)
         ));
         for (arg, want) in [
@@ -405,7 +405,7 @@ mod tests {
             ("compute,storage", vec![Role::Compute, Role::Storage]),
             ("none", vec![]),
         ] {
-            match parsed(&["new-nodes", "set-roles", arg]) {
+            match parsed(&["default-node-roles", "set-roles", arg]) {
                 Command::NewNodes(NewNodesCmd::SetRoles { roles }) => {
                     assert_eq!(roles.0, want, "{arg}")
                 }
@@ -413,10 +413,10 @@ mod tests {
             }
         }
         for bad in [
-            &["new-nodes"][..],
-            &["new-nodes", "set-roles"],
-            &["new-nodes", "set-roles", "worker"],
-            &["new-nodes", "show", "now"],
+            &["default-node-roles"][..],
+            &["default-node-roles", "set-roles"],
+            &["default-node-roles", "set-roles", "worker"],
+            &["default-node-roles", "show", "now"],
         ] {
             let mut v = vec!["torngat"];
             v.extend_from_slice(bad);

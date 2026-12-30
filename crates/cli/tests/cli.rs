@@ -3926,26 +3926,26 @@ async fn set_roles_keeps_a_placement() {
     e.store.shutdown().await.unwrap();
 }
 
-/// #167: `new-nodes show` and `new-nodes set-roles` through the API; a member role is refused
+/// #167: `default-node-roles show` and `default-node-roles set` through the API; a member role is refused
 /// by it, and the setting is as it was.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_new_nodes_setting_is_shown_and_set_through_the_api() {
     let e = Env::new().await;
     let roles = |o: &Out| o.json()["roles"].clone();
-    let o = e.ok(&["new-nodes", "show"]).await;
+    let o = e.ok(&["default-node-roles", "show"]).await;
     assert_eq!(roles(&o), json!([]));
-    let o = e.ok(&["new-nodes", "set-roles", "storage,compute"]).await;
+    let o = e.ok(&["default-node-roles", "set-roles", "storage,compute"]).await;
     assert_eq!(roles(&o), json!(["compute", "storage"]));
-    let o = e.ok(&["new-nodes", "show"]).await;
+    let o = e.ok(&["default-node-roles", "show"]).await;
     assert_eq!(roles(&o), json!(["compute", "storage"]));
     let o = e
-        .run(&["new-nodes", "set-roles", "compute,controller"])
+        .run(&["default-node-roles", "set-roles", "compute,controller"])
         .await;
     assert_ne!(o.code, 0);
     assert!(o.stderr.contains("controller"), "{}", o.stderr);
-    let o = e.ok(&["new-nodes", "show"]).await;
+    let o = e.ok(&["default-node-roles", "show"]).await;
     assert_eq!(roles(&o), json!(["compute", "storage"]));
-    let o = e.ok(&["new-nodes", "set-roles", "none"]).await;
+    let o = e.ok(&["default-node-roles", "set-roles", "none"]).await;
     assert_eq!(roles(&o), json!([]));
     e.store.shutdown().await.unwrap();
 }

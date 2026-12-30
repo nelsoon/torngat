@@ -189,8 +189,8 @@ impl Permission {
             | Self::PlatformBootSettingsUpdate
             | Self::PlatformNodeStreamsSettingsGet
             | Self::PlatformNodeStreamsSettingsUpdate
-            | Self::PlatformNewNodesSettingsGet
-            | Self::PlatformNewNodesSettingsUpdate
+            | Self::PlatformDefaultNodeRolesSettingsGet
+            | Self::PlatformDefaultNodeRolesSettingsUpdate
             | Self::PlatformNodeWritesSettingsGet
             | Self::PlatformNodeWritesSettingsUpdate
             | Self::PlatformImageSettingsGet

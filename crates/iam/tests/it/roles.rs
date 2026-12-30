@@ -200,8 +200,8 @@ platform.bootSettings.get: platform.admin
 platform.bootSettings.update: platform.admin
 platform.nodeStreamsSettings.get: platform.admin
 platform.nodeStreamsSettings.update: platform.admin
-platform.newNodesSettings.get: platform.admin
-platform.newNodesSettings.update: platform.admin
+platform.defaultNodeRolesSettings.get: platform.admin
+platform.defaultNodeRolesSettings.update: platform.admin
 platform.nodeWritesSettings.get: platform.admin
 platform.nodeWritesSettings.update: platform.admin
 platform.imageSettings.get: platform.admin

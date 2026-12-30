@@ -1897,7 +1897,7 @@ async fn set_new_nodes(api: &axum::Router, roles: Value) {
     let (s, v) = call(
         api,
         "PUT",
-        "/v1/platform/settings/newnodes",
+        "/v1/platform/settings/defaultnoderoles",
         Some(json!({ "roles": roles })),
     )
     .await;

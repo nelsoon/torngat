@@ -127,7 +127,7 @@ described! {
         BrowserSession, BrowserInstructions, BrowserScope, BrowserScopeRule, BrowserCredential;
     crate::settings: TpmSettings, LevelSettings, LevelHold, BootSettings, NodeStreams,
         StreamsFrom, NodeStreamsSettings, BudgetMode, NodeWritesSettings, NodeWritesChange,
-        NewNodesSettings, ImageSettings;
+        DefaultNodeRolesSettings, ImageSettings;
     crate::storage: StorageDriver, StoragePoolSpec, StorageCapabilities, StoragePoolStatus,
         PoolHealthState, ScanKind, PoolScan, PoolHealth, VolumeTypeSpec, Limit, Burst, DiskLimits,
         VolumeSpec, VolumePhase, VolumeOwner, Fill, PoolRef, VolumeStatus, StoragePool,

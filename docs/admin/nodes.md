@@ -73,7 +73,7 @@ name. A token without `node` is not concerned, and neither is a name you only
 |---|---|
 | List nodes | `GET /v1/platform/nodes` |
 | Set a node's roles or target host version | `PATCH /v1/platform/nodes/{node}` ([Roles](#roles), [Target host version](#target-host-version)) |
-| Roles new nodes receive | `GET`, `PUT /v1/platform/settings/newnodes` ([Give roles to new nodes automatically](#give-roles-to-new-nodes-automatically)) |
+| Roles new nodes receive | `GET`, `PUT /v1/platform/settings/defaultnoderoles` ([Give roles to new nodes automatically](#give-roles-to-new-nodes-automatically)) |
 | Register a node in advance, list, delete | `POST /v1/platform/nodeRegistrations?node_registration_id={node}`, `GET /v1/platform/nodeRegistrations[/{node}]`, `DELETE /v1/platform/nodeRegistrations/{node}` ([Register a node in advance](#register-a-node-in-advance)) |
 | Set a node's labels | `PATCH /v1/platform/nodes/{node}` with `{"etag": ..., "labels": {...}}` ([Labels](#labels)) |
 | List, revoke tokens | `GET /v1/platform/joinTokens`, `DELETE /v1/platform/joinTokens/{id}` |
@@ -205,10 +205,10 @@ You can set the roles every node receives when it joins, so that a new machine t
 `set-roles` of its own:
 
 ```sh
-torngat new-nodes show                      # {"roles": [], "etag": "..."}: no role, the default
-torngat new-nodes set-roles compute         # every node that joins from now on gets compute
-torngat new-nodes set-roles compute,storage
-torngat new-nodes set-roles none            # back to no role
+torngat default-node-roles show                      # {"roles": [], "etag": "..."}: no role, the default
+torngat default-node-roles set compute         # every node that joins from now on gets compute
+torngat default-node-roles set compute,storage
+torngat default-node-roles set none            # back to no role
 ```
 
 - **Only at the join.** A node receives these roles in the same step as its join, and never afterwards. Changing the
@@ -225,7 +225,7 @@ torngat new-nodes set-roles none            # back to no role
 - **A machine that must not get these roles** (a future controller, for example): best, [register it in
   advance](#register-a-node-in-advance) with no role (`torngat node register <node>`): its registration decides,
   not this setting. Or run
-  `torngat new-nodes set-roles none` before its `torngatd join`, and set the roles back once it has joined. The
+  `torngat default-node-roles set none` before its `torngatd join`, and set the roles back once it has joined. The
   setting is for the whole cluster: any other node that joins meanwhile also gets no role. Otherwise, run
   `torngat node set-roles <node> none` after `torngatd join` and **before** you start `torngatd` on it: nothing is
   placed on a `joining` node, and taking `compute` away then removes it at once. Once `torngatd` has connected, the
@@ -235,10 +235,10 @@ torngat new-nodes set-roles none            # back to no role
   kept: run `torngatd join` again.
 - The controller logs each join with the roles the node received (`roles=compute, from the automatic setup`, or
   `roles=none`). If the stored setting cannot be read (written by another release, for example), nodes join with no
-  role and the controller logs an error; `torngat new-nodes show` then fails, and `torngat new-nodes set-roles`
+  role and the controller logs an error; `torngat default-node-roles show` then fails, and `torngat default-node-roles set`
   replaces the value.
 
-The API takes the same setting at `/v1/platform/settings/newnodes`: `{"roles": ["compute"]}`. Send back the `etag`
+The API takes the same setting at `/v1/platform/settings/defaultnoderoles`: `{"roles": ["compute"]}`. Send back the `etag`
 that `GET` gave to make the change only if nobody changed it since (`409` otherwise). Only an administrator can read
 or change it.
 

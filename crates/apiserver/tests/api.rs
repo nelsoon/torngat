@@ -2849,7 +2849,7 @@ async fn put_voters_is_not_checked_against_the_level() {
     e.store.shutdown().await.unwrap();
 }
 
-const NEW_NODES: &str = "/v1/platform/settings/newnodes";
+const NEW_NODES: &str = "/v1/platform/settings/defaultnoderoles";
 
 /// Where the automatic setup is stored: the key the controller's join reads.
 fn new_nodes_key() -> torngat_store::Key {

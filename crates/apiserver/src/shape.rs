@@ -377,7 +377,7 @@ wire!(
     settings::BootSettings,
     settings::ImageSettings,
     settings::LevelHold,
-    settings::NewNodesSettings,
+    settings::DefaultNodeRolesSettings,
     settings::NodeStreamsSettings,
     settings::NodeWritesChange,
     settings::TpmSettings,
