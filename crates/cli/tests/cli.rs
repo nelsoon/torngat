@@ -1373,8 +1373,8 @@ async fn a_customer_is_suspended_and_the_suspension_lifted() {
     let e = Env::new().await;
     e.ok(&["org", "create", "acme"]).await;
     e.ok(&["project", "create", "acme/web"]).await;
-    let web = ["suspension", "project", "acme/web", "--reason", "unpaid"];
-    let of_org = ["suspension", "org", "acme", "--reason", "abuse"];
+    let web = ["project", "suspend", "acme/web", "--reason", "unpaid"];
+    let of_org = ["org", "suspend", "acme", "--reason", "abuse"];
     for (args, what) in [(web, "project web"), (of_org, "organization acme")] {
         let name = what.split(' ').next_back().unwrap();
         for (confirm, why) in [
@@ -1461,7 +1461,7 @@ async fn a_suspension_is_changed() {
     let e = Env::new().await;
     e.ok(&["org", "create", "acme"]).await;
     e.ok(&["project", "create", "acme/web"]).await;
-    let web = ["suspension", "project", "acme/web", "--reason", "abuse"];
+    let web = ["project", "suspend", "acme/web", "--reason", "abuse"];
     let made = e.ok(&[&web[..], &["--confirm", "web"]].concat()).await;
     assert_eq!(made.json()["deletes"], "refused");
     let uid = made.json()["uid"].as_str().unwrap().to_owned();
@@ -1494,8 +1494,8 @@ async fn a_suspension_is_changed() {
         assert!(list.contains(deletes), "{list}");
     }
     let org = [
-        "suspension",
         "org",
+        "suspend",
         "acme",
         "--reason",
         "x",
@@ -1536,7 +1536,7 @@ async fn a_suspension_s_level_is_changed() {
     let e = Env::new().await;
     e.ok(&["org", "create", "acme"]).await;
     e.ok(&["project", "create", "acme/web"]).await;
-    let web = ["suspension", "project", "acme/web", "--reason", "abuse"];
+    let web = ["project", "suspend", "acme/web", "--reason", "abuse"];
     let changes = ["--level", "changes", "--confirm", "web"];
     let made = e.ok(&[&web[..], &changes].concat()).await;
     let uid = made.json()["uid"].as_str().unwrap().to_owned();
@@ -1934,7 +1934,7 @@ async fn a_new_provider_has_a_client_for_the_web_interface() {
 async fn a_code_for_the_super_admin_goes_to_a_file() {
     let e = Env::new().await;
     e.ok(&["org", "create", "acme"]).await;
-    let state = async || e.ok(&["org", "emergency", "acme"]).await.json()["state"].clone();
+    let state = async || e.ok(&["org", "super-admin", "acme"]).await.json()["state"].clone();
     assert_eq!(state().await, "none");
     let status = async || {
         let shown = e.ok(&["org", "super-admin-status", "acme"]).await;
@@ -3579,7 +3579,7 @@ async fn the_defaults_are_the_controllers_own_listener_and_ca() {
     // `trust` writes it there and says that no option is needed.
     let fp = std::fs::read_to_string(e.dir.path().join("ca-fingerprint")).unwrap();
     let o = e
-        .exec_ca(&["trust", "--ca-fingerprint", &fp], "missing", &e.api, None)
+        .exec_ca(&["ca", "download", "--ca-fingerprint", &fp], "missing", &e.api, None)
         .await;
     assert_eq!(o.code, 0, "{}", o.stderr);
     assert!(
@@ -3934,18 +3934,18 @@ async fn the_new_nodes_setting_is_shown_and_set_through_the_api() {
     let roles = |o: &Out| o.json()["roles"].clone();
     let o = e.ok(&["default-node-roles", "show"]).await;
     assert_eq!(roles(&o), json!([]));
-    let o = e.ok(&["default-node-roles", "set-roles", "storage,compute"]).await;
+    let o = e.ok(&["default-node-roles", "set", "storage,compute"]).await;
     assert_eq!(roles(&o), json!(["compute", "storage"]));
     let o = e.ok(&["default-node-roles", "show"]).await;
     assert_eq!(roles(&o), json!(["compute", "storage"]));
     let o = e
-        .run(&["default-node-roles", "set-roles", "compute,controller"])
+        .run(&["default-node-roles", "set", "compute,controller"])
         .await;
     assert_ne!(o.code, 0);
     assert!(o.stderr.contains("controller"), "{}", o.stderr);
     let o = e.ok(&["default-node-roles", "show"]).await;
     assert_eq!(roles(&o), json!(["compute", "storage"]));
-    let o = e.ok(&["default-node-roles", "set-roles", "none"]).await;
+    let o = e.ok(&["default-node-roles", "set", "none"]).await;
     assert_eq!(roles(&o), json!([]));
     e.store.shutdown().await.unwrap();
 }
@@ -5167,7 +5167,7 @@ async fn a_ca_is_kept_only_under_its_fingerprint() {
     ] {
         let o = e
             .exec_ca(
-                &["trust", "--ca-fingerprint", fp, "--out", out_s],
+                &["ca", "download", "--ca-fingerprint", fp, "--out", out_s],
                 "missing",
                 &e.api,
                 None,
@@ -5179,7 +5179,7 @@ async fn a_ca_is_kept_only_under_its_fingerprint() {
     }
     let o = e
         .exec_ca(
-            &["trust", "--ca-fingerprint", &ca, "--out", out_s],
+            &["ca", "download", "--ca-fingerprint", &ca, "--out", out_s],
             "missing",
             &e.api,
             None,
@@ -5204,7 +5204,7 @@ async fn a_ca_is_kept_only_under_its_fingerprint() {
     // certificate: refused without --force, the file as it was; replaced with it.
     let trust = async |extra: &[&str]| {
         let args = [
-            &["trust", "--ca-fingerprint", &ca, "--out", out_s][..],
+            &["ca", "download", "--ca-fingerprint", &ca, "--out", out_s][..],
             extra,
         ]
         .concat();
@@ -6115,14 +6115,14 @@ async fn pasted_key_text_is_never_printed() {
     ];
     let writes: [(&[&str], &str); 4] = [
         (&["backup", "save", "@"], "backup save"),
-        (&["trust", "--ca-fingerprint", &ca, "--out=@"], "--out"),
+        (&["ca", "download", "--ca-fingerprint", &ca, "--out=@"], "--out"),
         (&["node", "renewal-token", "n1", "--out=@"], "--out"),
         (&["admin-key", "new", "--key-file=@"], "--key-file"),
     ];
     // Elsewhere: refused, whatever the message (`--label` may take a bare line: it goes in the
     // certificate, never printed).
     let others: [&[&str]; 20] = [
-        &["trust", "--ca-fingerprint=@"],
+        &["ca", "download", "--ca-fingerprint=@"],
         &["admin-key", "add", "x", "@"],
         &["admin-key", "remove", "x", "--fingerprint=@"],
         &["api", "@", "/v1/platform/nodes"],
@@ -6136,7 +6136,7 @@ async fn pasted_key_text_is_never_printed() {
         // API's chain does not have).
         &["boot", "remove-signer", "db", "--sha256=@"],
         &["boot", "add-signer", "db", "--sha256=@"],
-        &["trust", "--ca-fingerprint=sha256:@"],
+        &["ca", "download", "--ca-fingerprint=sha256:@"],
         // The API's address and the project, as options and as their variables (#257).
         &["--api=@", "node", "list"],
         &["--api=https://@:8443", "api", "GET", "/v1/orgs/acme"],
@@ -6291,13 +6291,13 @@ async fn key_armour_is_refused_in_every_free_text_input() {
         vec!["--api=@", "node", "list"],
         vec!["--platform-api=@", "node", "list"],
         vec!["--project=@", "volume", "list"],
-        vec!["trust", "--ca-fingerprint=@"],
+        vec!["ca", "download", "--ca-fingerprint=@"],
         vec!["org", "create", "acme", "--display-name=@"],
         vec!["org", "create", "acme", "--request-id=@"],
         vec!["project", "update", "acme/web", "--description=@"],
         vec!["project", "delete", "acme/web", "--uid=@"],
-        vec!["suspension", "org", "acme", "--reason=@"],
-        vec!["suspension", "project", "acme/web", "--reason", "x", "--note=@"],
+        vec!["org", "suspend", "acme", "--reason=@"],
+        vec!["project", "suspend", "acme/web", "--reason", "x", "--note=@"],
         vec![
             "suspension",
             "change",
@@ -6340,9 +6340,9 @@ async fn key_armour_is_refused_in_every_free_text_input() {
         vec!["role", "delete", "@"],
         vec!["role", "list", "--org=acme", "--permission=@"],
         vec!["access", "list", "--org=acme", "--role=@"],
-        vec!["outside", "list", "--org=@"],
-        vec!["outside", "get", "@"],
-        vec!["outside", "set", "@", "--inbound"],
+        vec!["external-org", "list", "--org=@"],
+        vec!["external-org", "get", "@"],
+        vec!["external-org", "set", "@", "--inbound"],
         vec!["deny-rule", "delete", "@"],
         vec!["deny-rule", "create", "acme/x", "--for=@", "--changes"],
         vec![
@@ -6371,9 +6371,9 @@ async fn key_armour_is_refused_in_every_free_text_input() {
             "ci",
             "--fingerprint=@",
         ],
-        vec!["service-account", "outside", "list", "@"],
-        vec!["service-account", "outside", "allow", "acme/app", "@"],
-        vec!["service-account", "outside", "delete", "@", "partner"],
+        vec!["service-account", "external-org", "list", "@"],
+        vec!["service-account", "external-org", "allow", "acme/app", "@"],
+        vec!["service-account", "external-org", "delete", "@", "partner"],
         vec![
             "service-account",
             "trust",
@@ -6849,7 +6849,7 @@ async fn drop_report_time_ends_a_wait_refused_for_a_report_stamped_ahead() {
     use torngat_api::node::MemberKind;
     for (command, how) in [
         (
-            &["member", "forget", "n1", "--confirm", "n1"][..],
+            &["member", "remove", "n1", "--confirm", "n1"][..],
             "forgotten",
         ),
         (
@@ -6946,8 +6946,8 @@ async fn the_confirmation_names_what_may_remain() {
     );
     // Not confirmed (no terminal), or confirmed with another name: shown, refused, nothing written.
     for args in [
-        &["member", "forget", "n1"][..],
-        &["member", "forget", "n1", "--confirm", "n2"][..],
+        &["member", "remove", "n1"][..],
+        &["member", "remove", "n1", "--confirm", "n2"][..],
     ] {
         let o = e.run(args).await;
         assert_eq!(o.code, 1, "{args:?}: {}", o.stdout);
@@ -6969,7 +6969,7 @@ async fn the_confirmation_names_what_may_remain() {
         o.stdout
     );
     // Confirmed: ended with this administrator's key; the answer says what may remain.
-    let o = e.ok(&["member", "forget", "n1", "--confirm", "n1"]).await;
+    let o = e.ok(&["member", "remove", "n1", "--confirm", "n1"]).await;
     assert!(
         o.stdout.contains(&format!(
             "member {standby} (n1): the wait ended (forgotten). {standby_text}"
@@ -7003,7 +7003,7 @@ async fn the_confirmation_names_what_may_remain() {
     }
     let o = e.ok(&["node", "removals", "-o", "json"]).await;
     assert_eq!(o.json()["removals"], json!([]));
-    let o = e.run(&["member", "forget", "n1", "--confirm", "n1"]).await;
+    let o = e.run(&["member", "remove", "n1", "--confirm", "n1"]).await;
     assert_eq!(o.code, 1);
     assert!(
         o.stderr
@@ -7064,7 +7064,7 @@ async fn the_confirmation_names_what_may_remain() {
     // gate left such a pair; written as it was): refused before anything is shown or asked.
     let old = removed_member(&e, "n2", MemberKind::NonVoting).await;
     let next = raw_record(&e, "n2", MemberState::Ready).await;
-    let o = e.run(&["member", "forget", "n2", "--confirm", "n2"]).await;
+    let o = e.run(&["member", "remove", "n2", "--confirm", "n2"]).await;
     assert_eq!(o.code, 1, "{}", o.stdout);
     assert!(
         o.stderr
@@ -7107,7 +7107,7 @@ async fn the_confirmation_names_what_may_remain() {
         )
         .await
         .unwrap();
-    let o = e.run(&["member", "forget", "n3", "--confirm", "n3"]).await;
+    let o = e.run(&["member", "remove", "n3", "--confirm", "n3"]).await;
     assert_eq!(o.code, 1, "{}", o.stdout);
     assert!(
         o.stderr
@@ -7130,7 +7130,7 @@ async fn the_confirmation_names_what_may_remain() {
     // record is current, so the call is refused before anything is asked).
     let waits = removed_member(&e, "n5", MemberKind::NonVoting).await;
     let requested = raw_record(&e, "n5", MemberState::Removing).await;
-    let o = e.run(&["member", "forget", "n5", "--confirm", "n5"]).await;
+    let o = e.run(&["member", "remove", "n5", "--confirm", "n5"]).await;
     assert_eq!(o.code, 1, "{}", o.stdout);
     assert!(
         o.stderr.contains(&format!(
@@ -7201,7 +7201,7 @@ async fn key_text_is_never_a_confirmation() {
         line.as_str(),
     ] {
         for args in [
-            &["member", "forget", "n1", "--confirm", text][..],
+            &["member", "remove", "n1", "--confirm", text][..],
             &[
                 "node",
                 "force-remove",

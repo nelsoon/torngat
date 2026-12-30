@@ -36,7 +36,7 @@ const REFERENCE: &str = "00112233445566778899aabbccddeeff";
 const BY_KEY: [&str; 10] = [
     "--key-file",
     "deploy.pem",
-    "visit",
+    "org", "switch",
     "partner",
     "--from",
     "acme",
@@ -617,7 +617,7 @@ async fn a_session_sends_its_token_without_a_certificate_and_to_its_organization
     for args in [
         &["whoami"][..],
         &["api", "GET", "/v1/orgs/acme/projects"],
-        &["visit", "partner"],
+        &["org", "switch", "partner"],
     ] {
         let o = s.run(args).await;
         assert_eq!(o.code, 1, "{args:?}");
@@ -1518,7 +1518,7 @@ async fn logout_ends_the_session_at_the_api() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_person_goes_to_another_organization() {
     let s = Signed::new(3600).await;
-    let o = s.run(&["visit", "partner"]).await;
+    let o = s.run(&["org", "switch", "partner"]).await;
     assert_eq!((o.code, o.stderr.as_str()), (0, ""));
     let said = ["partner", "ada", "session partner"];
     assert!(said.iter().all(|w| o.stdout.contains(w)), "{}", o.stdout);
@@ -1551,7 +1551,7 @@ async fn a_person_goes_to_another_organization() {
     assert_eq!(s.sent(), []);
 
     // Again, in its place: the one before is ended.
-    let o = s.run(&["--session", "acme", "visit", "partner"]).await;
+    let o = s.run(&["--session", "acme", "org", "switch", "partner"]).await;
     assert_eq!((o.code, o.stderr.as_str()), (0, ""));
     let again = [sent(SWITCH, session_token(0)), sent(LEAVE, switch_token(1))];
     assert_eq!(s.sent(), again);
@@ -1567,7 +1567,7 @@ async fn a_person_goes_to_another_organization() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_refused_command_says_who_can_see_why_and_not_to_a_guest() {
     let s = Signed::new(3600).await;
-    assert_eq!(s.run(&["visit", "partner"]).await.code, 0);
+    assert_eq!(s.run(&["org", "switch", "partner"]).await.code, 0);
     s.state().refuses = true;
     let hint = "torngat access troubleshoot";
     for (session, path, is_told) in [("acme", PROJECTS, true), ("partner", THERE, false)] {
@@ -1583,7 +1583,7 @@ async fn a_refused_command_says_who_can_see_why_and_not_to_a_guest() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_switch_is_renewed_with_the_session_at_home() {
     let s = Signed::new(3600).await;
-    assert_eq!(s.run(&["visit", "partner"]).await.code, 0);
+    assert_eq!(s.run(&["org", "switch", "partner"]).await.code, 0);
     let there = ["--session", "partner", "api", "GET", THERE];
     let paths = |sent: Vec<(String, String, bool)>| -> Vec<_> {
         sent.into_iter()
@@ -1641,7 +1641,7 @@ async fn a_wait_with_a_switch_goes_on_while_the_session_at_home_is_renewed() {
     }));
     for lost in [false, true] {
         let s = Signed::new(3600).await;
-        assert_eq!(s.run(&["visit", "partner"]).await.code, 0);
+        assert_eq!(s.run(&["org", "switch", "partner"]).await.code, 0);
         let mut kept = s.switch_kept();
         kept["until"] = json!(ahead(-5).format(&Rfc3339).unwrap());
         write_private(&s.path("partner.json"), kept.to_string().as_bytes());
@@ -1674,12 +1674,12 @@ async fn a_switch_is_made_of_one_s_own_session_alone() {
         assert_eq!(o.code, 1, "{args:?}: {}", o.stdout);
         assert!(o.stderr.contains(why), "{args:?}: {}", o.stderr);
     };
-    refused(&["visit", "partner", "--as", "acme"], "--as").await;
+    refused(&["org", "switch", "partner", "--as", "acme"], "--as").await;
     assert_eq!(s.sent(), []);
     let mut own = s.session(&session_token(7), ahead(3600));
     own["organization"] = json!("partner");
     write_private(&s.path("partner.json"), own.to_string().as_bytes());
-    let args = ["--session", "acme", "visit", "partner"];
+    let args = ["--session", "acme", "org", "switch", "partner"];
     refused(&args, "--as").await;
     assert_eq!(s.sent(), []);
     std::fs::remove_file(s.path("partner.json")).unwrap();
@@ -1690,7 +1690,7 @@ async fn a_switch_is_made_of_one_s_own_session_alone() {
     assert!(!s.path("partner.json").exists());
     assert_eq!(s.run(&args).await.code, 0);
     s.sent();
-    refused(&["--session", "partner", "visit", "third"], "--session").await;
+    refused(&["--session", "partner", "org", "switch", "third"], "--session").await;
     let mut other = s.session(&session_token(0), ahead(3600));
     other["whose"]["subject"] = json!("bob");
     s.keep(&other);
@@ -2182,7 +2182,7 @@ async fn a_session_that_cannot_be_written_is_used_by_its_command() {
     // A switch, of which another is made: the one that the file still holds is not ended, and lets the
     // next command in.
     let s = Signed::new(3600).await;
-    assert_eq!(s.run(&["visit", "partner"]).await.code, 0);
+    assert_eq!(s.run(&["org", "switch", "partner"]).await.code, 0);
     let mut kept = s.switch_kept();
     kept["until"] = json!(ahead(50).format(&Rfc3339).unwrap());
     write_private(&s.path("partner.json"), kept.to_string().as_bytes());

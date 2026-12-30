@@ -342,32 +342,32 @@ async fn a_deny_rule_names_a_service_account() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_service_account_is_allowed_outside_and_taken_back() {
     let a = Accounts::new().await;
-    let made = a.ok(&["outside", "allow", "acme/app", "partner"]).await;
+    let made = a.ok(&["external-org", "allow", "acme/app", "partner"]).await;
     let made = made.json();
     let first = made["reference"].as_str().unwrap().to_owned();
     assert_eq!(first.len(), 32, "{made}");
-    let again = a.ok(&["outside", "allow", "acme/app", "partner"]).await;
+    let again = a.ok(&["external-org", "allow", "acme/app", "partner"]).await;
     assert_eq!(again.json(), made);
-    let shown = a.ok(&["outside", "show", "acme/app", "partner"]).await;
+    let shown = a.ok(&["external-org", "show", "acme/app", "partner"]).await;
     assert_eq!(shown.json(), made);
-    let table = a.ok(&["outside", "list", "acme/app"]).await.stdout;
+    let table = a.ok(&["external-org", "list", "acme/app"]).await.stdout;
     let rows: Vec<Vec<_>> = table
         .lines()
         .map(|line| line.split_whitespace().collect())
         .collect();
     let want = [["ORGANIZATION", "REFERENCE"], ["partner", &first]];
     assert_eq!(rows, want);
-    let new = ["outside", "new-external-id", "acme/app", "partner"];
+    let new = ["external-org", "new-external-id", "acme/app", "partner"];
     let new = a.ok(&new).await.json();
     assert_ne!(new["reference"], *first);
-    a.ok(&["outside", "delete", "acme/app", "partner"]).await;
-    let gone = a.run(&["outside", "get", "acme/app", "partner"]).await;
+    a.ok(&["external-org", "delete", "acme/app", "partner"]).await;
+    let gone = a.run(&["external-org", "get", "acme/app", "partner"]).await;
     assert_eq!(gone.code, 1);
     assert!(gone.stderr.contains("NOT_FOUND"), "{}", gone.stderr);
 
     // Refused here, before anything is sent.
     let sent = a.bodies.lock().unwrap().len();
-    let own = a.run(&["outside", "allow", "acme/app", "acme"]).await;
+    let own = a.run(&["external-org", "allow", "acme/app", "acme"]).await;
     assert_eq!(own.code, 1);
     assert_eq!(a.bodies.lock().unwrap().len(), sent, "{}", own.stderr);
 }
@@ -382,10 +382,10 @@ async fn a_service_account_trusts_another_organization_s() {
         ["acme/partner", "--inbound"],
         ["partner/acme", "--outbound"],
     ] {
-        a.e.ok(&[&["outside", "set"], &half[..]].concat()).await;
+        a.e.ok(&[&["external-org", "set"], &half[..]].concat()).await;
     }
     a.ok(&["create", "partner/prog"]).await;
-    let theirs = a.ok(&["outside", "allow", "partner/prog", "acme"]).await;
+    let theirs = a.ok(&["external-org", "allow", "partner/prog", "acme"]).await;
     let theirs = theirs.json()["reference"].clone();
     let add = |reference: &str| {
         let reference = format!("--reference={reference}");

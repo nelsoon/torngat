@@ -417,8 +417,8 @@ mod tests {
         }
         for bad in [
             &["default-node-roles"][..],
-            &["default-node-roles", "set-roles"],
-            &["default-node-roles", "set-roles", "worker"],
+            &["default-node-roles", "set"],
+            &["default-node-roles", "set", "worker"],
             &["default-node-roles", "show", "now"],
         ] {
             let mut v = vec!["torngat"];
