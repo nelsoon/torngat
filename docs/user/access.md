@@ -98,7 +98,7 @@ torngat role delete acme/night-shift
 
 - `torngat role show acme/admin` lists the names of the permissions. A few of them are only in the roles above, as they
   would let a person take over others' access, or resume what holds for everybody: managing the identity providers is one, and
-  setting the limits of the organization another. The answer names the one that is.
+  setting the constraints of the organization another. The answer names the one that is.
 - **`--role-owner organization` says that the role is one of yours.** Without it, `grant` gives the role above of that name,
   or is refused when there is none.
 - A change counts at once for everyone who has the role, wherever it was given to them. Nobody is told.

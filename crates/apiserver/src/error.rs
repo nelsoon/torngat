@@ -1,7 +1,7 @@
 //! Errors, answered as an [`ErrorBody`] (the AIP-193 shape), with `details` where a client may want
 //! the reason apart from the text ([`ApiError::PrincipalInFlight`],
 //! [`ApiError::ApiBusy`], [`ApiError::PermissionDenied`], [`ApiError::Suspended`],
-//! [`ApiError::ConstraintViolated`], [`ApiError::LimitsUnreadable`], [`ApiError::QuotaExceeded`]).
+//! [`ApiError::ConstraintViolated`], [`ApiError::ConstraintsUnreadable`], [`ApiError::QuotaExceeded`]).
 
 use std::collections::BTreeMap;
 
@@ -233,14 +233,14 @@ pub enum ApiError {
         .0.first().map_or("the organization", |f| f.set_on.as_str())
     )]
     ConstraintFailed(Vec<Failure>),
-    /// The limits of the organization, which the request must be checked against, cannot be read:
+    /// The constraints of the organization, which the request must be checked against, cannot be read:
     /// `503` without `Retry-After`, as it stays so until they are set again. Its reason is what
     /// tells a client that nothing was done, which a `503` like that does not say otherwise.
     #[error(
-        "the limits of orgs/{0} cannot be read, so nothing was made or changed: its administrator \
+        "the constraints of orgs/{0} cannot be read, so nothing was made or changed: its administrator \
          sets them again"
     )]
-    LimitsUnreadable(torngat_api::Name),
+    ConstraintsUnreadable(torngat_api::Name),
     /// The same of its custom constraints, which are one record of their own.
     #[error(
         "the custom constraints of orgs/{0} cannot be read, so nothing was made or changed: its \
@@ -260,7 +260,7 @@ pub enum ApiError {
     QuotaExceeded(Vec<QuotaOver>),
     /// The limits that the request must be checked against cannot be read: nothing was done, and it stays
     /// so until they are set again, by whom depends on the layer. `503` without `Retry-After`, as
-    /// [`ApiError::LimitsUnreadable`].
+    /// [`ApiError::ConstraintsUnreadable`].
     #[error(
         "the limits of the {layer}'s quota cannot be read, so nothing was made or changed: {} sets \
          them again",
@@ -617,7 +617,7 @@ kinds! {
     QuotaExceeded: FORBIDDEN ResourceExhausted false,
     QuotaUnreadable: SERVICE_UNAVAILABLE Unavailable false,
     QuotaBusy: SERVICE_UNAVAILABLE Unavailable true,
-    LimitsUnreadable: SERVICE_UNAVAILABLE Unavailable false,
+    ConstraintsUnreadable: SERVICE_UNAVAILABLE Unavailable false,
     CustomConstraintsUnreadable: SERVICE_UNAVAILABLE Unavailable false,
     ProjectUnreadable: SERVICE_UNAVAILABLE Unavailable false,
     FormulasUnanswered: SERVICE_UNAVAILABLE Unavailable true,
@@ -792,7 +792,7 @@ impl ApiError {
             ApiError::SuperAdminOnly(_) => (SUPER_ADMIN_ONLY, none),
             ApiError::DenyRulesUnreadable => ("DENY_RULES_UNREADABLE", none),
             ApiError::ConditionUnanswered => ("CONDITION_UNANSWERED", none),
-            ApiError::LimitsUnreadable(_) => ("LIMITS_UNREADABLE", none),
+            ApiError::ConstraintsUnreadable(_) => ("CONSTRAINTS_UNREADABLE", none),
             ApiError::CustomConstraintsUnreadable(_) => ("CUSTOM_CONSTRAINTS_UNREADABLE", none),
             ApiError::QuotaUnreadable { .. } => (QUOTA_UNREADABLE, none),
             ApiError::KeyRecorded(name) => {
@@ -1152,8 +1152,8 @@ mod tests {
                 r#"{"error":{"code":503,"message":"other requests on their way may take what is left of the quota: this one did nothing, retry","status":"UNAVAILABLE"}}"#,
             ),
             (
-                ApiError::LimitsUnreadable(acme.clone()),
-                r#"{"error":{"code":503,"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","domain":"api.torngat","metadata":{},"reason":"LIMITS_UNREADABLE"}],"message":"the limits of orgs/acme cannot be read, so nothing was made or changed: its administrator sets them again","status":"UNAVAILABLE"}}"#,
+                ApiError::ConstraintsUnreadable(acme.clone()),
+                r#"{"error":{"code":503,"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","domain":"api.torngat","metadata":{},"reason":"CONSTRAINTS_UNREADABLE"}],"message":"the constraints of orgs/acme cannot be read, so nothing was made or changed: its administrator sets them again","status":"UNAVAILABLE"}}"#,
             ),
             (
                 ApiError::CustomConstraintsUnreadable(acme.clone()),

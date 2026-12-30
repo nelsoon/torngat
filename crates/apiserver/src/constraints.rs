@@ -1,4 +1,4 @@
-//! The limits of an organization (#561): their route, and what asks them.
+//! The constraints of an organization (#561): their route, and what asks them.
 //!
 //! They bind what a request makes or makes larger in a project, whoever sends it: a person, an
 //! account, and the administrator's key too, which can change them. The organization's own limits
@@ -243,7 +243,7 @@ async fn fixed(
             let read = ConstraintsRecord::decode(&v.value);
             let record = read.map_err(|e| {
                 log_unreadable(org, e);
-                ApiError::LimitsUnreadable(org.clone())
+                ApiError::ConstraintsUnreadable(org.clone())
             })?;
             let revision = v.revision;
             (record.spec, Condition::Revision { key, revision })

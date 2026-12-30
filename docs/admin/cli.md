@@ -115,7 +115,7 @@ Errors go to standard error as `error: <status>: <message>`, with exit code 1. F
 not reachable, the answer is not JSON, a timeout) also print `error: ...` and exit with 1. A change (create,
 update, delete) answered `503` without `Retry-After`, or with no answer at all, may have been made: the error says
 so. Read before you send it again; a `409` (`ALREADY_EXISTS`, or a changed object) or a `404` right after you run a
-create or a delete again may mean that the first one was done. When the limits of an organization cannot be read, the
+create or a delete again may mean that the first one was done. When the constraints of an organization cannot be read, the
 `503` says that nothing was made; so it does for its limits with a formula. A wrong command line
 exits with 2. Hidden characters in what the server says (control, bidi and zero-width characters) are shown as
 `^X` or `\u{XXXX}` in tables, errors and console output, and as JSON escapes in JSON.

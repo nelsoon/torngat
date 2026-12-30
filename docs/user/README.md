@@ -33,7 +33,7 @@ change or delete answered `503` without it (or not answered at all) may still ha
 then repeat only what is missing (a create repeated after it was made answers `409 ALREADY_EXISTS`, a delete `404
 NOT_FOUND`; a change sent with the old `etag` is refused if the first one was made). So a `409` or `404` right after
 you sent a create or delete again may mean that the first one was done. A `503` without the header can be an exception: with
-the reason `LIMITS_UNREADABLE` in `error.details` nothing was made or changed, and sending it again does not help. An `admin` of
+the reason `CONSTRAINTS_UNREADABLE` in `error.details` nothing was made or changed, and sending it again does not help. An `admin` of
 the organization [sets its limits again](projects.md#limits-of-the-organization). So it is with `QUOTA_UNREADABLE`, but
 the platform's operator sets those, unless the message says that they are the project's.
 

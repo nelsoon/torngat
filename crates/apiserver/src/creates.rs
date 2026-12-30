@@ -180,7 +180,7 @@ where
     }
     let what = match scope {
         Scope::Platform => "the volume type",
-        _ => "the volume type, or the limits of the organization,",
+        _ => "the volume type, or the constraints of the organization,",
     };
     Err(ApiError::Aborted(format!("{what} kept changing: retry")))
 }

@@ -91,7 +91,7 @@ torngat org constraints set acme --max-vcpus none
   limit any more: read them, change `spec`, and send `{"spec": ..., "etag": ...}` with the etag you read. What else you read may stay in,
   as it was: another `update_time` or `unreadable` is refused with `400`. `409 ABORTED`
   means that they changed since: read them again.
-- `503` "the limits of orgs/acme cannot be read" (reason `LIMITS_UNREADABLE`): what is stored is damaged. Nothing was made or
+- `503` "the constraints of orgs/acme cannot be read" (reason `CONSTRAINTS_UNREADABLE`): what is stored is damaged. Nothing was made or
   changed, and sending the request again does not help. An
   `admin` of the organization sets all the limits again, with `--replace`.
 
@@ -150,7 +150,7 @@ POST /v1/orgs/acme/constraints/custom?custom_constraint_id=prod-size
 - `GET /v1/orgs/{org}/constraints/custom` lists them, and `GET`, `PATCH` and `DELETE .../custom/{name}` are for one. A
   `PATCH` with any of `on`, `expression` and `message` replaces the limit in one step: there is no moment without it. Its kind
   stays. `torngat custom-constraint update` does the same.
-- There is one `etag` for all the limits of the organization: a change of one makes the `etag` of the others old, and a request
+- There is one `etag` for all the constraints of the organization: a change of one makes the `etag` of the others old, and a request
   with an old one is refused (`409`). Leave it out when you change several at once.
 
 #### Try a formula

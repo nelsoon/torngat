@@ -80,7 +80,7 @@ Most objects have three parts:
 The platform sets `metadata` (except the labels) and `status`. `uid` tells an object from a later one with the same
 name. `generation` goes up when `spec` changes.
 
-A few kinds, such as roles and the limits of an organization, are built differently: the OpenAPI file shows each.
+A few kinds, such as roles and the constraints of an organization, are built differently: the OpenAPI file shows each.
 
 Labels: at most 64. A key has at most 63 characters of `a-z`, `0-9`, `-`, `_` and `.`. A value has at most 255 bytes,
 without control or hidden characters.
@@ -131,7 +131,7 @@ For other creates, read the object before you send the create again.
   not change, and never send `null` for it.
 - A change that changes nothing answers the object and writes nothing.
 
-`PUT` sets the whole of what it names, such as the limits of an organization.
+`PUT` sets the whole of what it names, such as the constraints of an organization.
 
 **Sending back what you read.** You may send `metadata` and `status` with a `PATCH`. A value equal to what the object has
 now is ignored. A different one is refused with `400`, and the message names it. This includes `metadata.etag` and
@@ -247,7 +247,7 @@ The reason `SUSPENDED` with a `403` means that the platform's operator
   can mean that the first one was done.
 - **A create with a `request_id`**: send it again with the same id, no need to read first. A `409 ALREADY_EXISTS` then
   means that another create took the name, and yours made nothing.
-- **`503` with the reason `LIMITS_UNREADABLE` or `CUSTOM_CONSTRAINTS_UNREADABLE`**: nothing was done, and sending again does
+- **`503` with the reason `CONSTRAINTS_UNREADABLE` or `CUSTOM_CONSTRAINTS_UNREADABLE`**: nothing was done, and sending again does
   not help. An admin of the organization sets the limits again. The same with `QUOTA_UNREADABLE`, but the platform's operator
   sets them, unless the message says that they are the project's.
 

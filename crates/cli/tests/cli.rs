@@ -571,7 +571,7 @@ async fn a_list_goes_on_after_a_page_that_is_short() {
     e.store.shutdown().await.unwrap();
 }
 
-/// The limits of an organization are shown and changed: those not given are kept, or taken away with
+/// The constraints of an organization are shown and changed: those not given are kept, or taken away with
 /// `--replace`, which also sets them again when what is stored cannot be read.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_limits_of_an_organization_against_the_api() {

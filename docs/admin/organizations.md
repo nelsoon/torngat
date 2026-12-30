@@ -378,7 +378,7 @@ customer's: an `admin` of the organization sets them. You cannot, with an admini
 - They are no quota: each is about one instance, volume, image or network, and none counts what there is in all: that is a
   [quota](#quotas).
 - What the platform makes by itself is not held back: a boot disk of an instance that was accepted, the volumes of an image.
-- `503` "the limits of orgs/ORG cannot be read" for the creates in one organization: the stored limits are damaged, and it stays
+- `503` "the constraints of orgs/ORG cannot be read" for the creates in one organization: the stored limits are damaged, and it stays
   so until they are set again. `torngat org constraints show ORG` says `"unreadable": true`. The customer
   sets them again, with the super admin if need be: `torngat org constraints set ORG ... --replace`.
 - An `admin` can add [limits with a formula](../user/projects.md#custom-constraints), with
@@ -841,7 +841,7 @@ is missing can be made again under its name, but has a new `uid`.
 What was deleted since the backup is back. A project deleted since is there again, with its key: delete it again. An
 organization deleted since is `active` again: delete it again, or its name is in use. The name of one that was both made and deleted since the backup is free again.
 
-The limits of an organization are those of the backup too: a limit set since is gone, and one taken away since is back. What the
+The constraints of an organization are those of the backup too: a limit set since is gone, and one taken away since is back. What the
 backup holds is restored also when it is over a limit.
 
 A request id from after the backup is forgotten too: sent again, it makes the organization, with a new `uid`.

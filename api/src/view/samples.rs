@@ -473,7 +473,7 @@ pub const DENY_RULE_SHOWN: &[&str] = &[
     "status.state",
 ];
 
-/// The fields of the limits of an organization ([`constraints`]), all shown.
+/// The fields of the constraints of an organization ([`constraints`]), all shown.
 pub const CONSTRAINTS_SHOWN: &[&str] = &[
     "etag",
     "spec.compute.max_instance.memory_mib",
@@ -1595,7 +1595,7 @@ pub fn deny_rule() -> DenyRule {
     }
 }
 
-/// The limits of an organization with every field; no answer has both the limits and that they
+/// The constraints of an organization with every field; no answer has both the limits and that they
 /// cannot be read.
 pub fn constraints() -> Constraints {
     Constraints {

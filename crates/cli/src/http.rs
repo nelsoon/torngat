@@ -1211,11 +1211,11 @@ async fn fetch_ca_at(api: &str, want: &torngat_pki::CaHash) -> Result<Vec<u8>, S
 const CUSTOM_CONSTRAINTS_UNREADABLE: &str = "CUSTOM_CONSTRAINTS_UNREADABLE";
 
 /// Whether the API error `body` has a reason of the `503`s without `Retry-After` that are given
-/// before anything is written: the limits of the organization, of either sort, cannot be read.
+/// before anything is written: the constraints of the organization, of either sort, cannot be read.
 fn says_nothing_done(body: &[u8]) -> bool {
     let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
     let reason = &v["error"]["details"][0]["reason"];
-    reason == "LIMITS_UNREADABLE" || reason == CUSTOM_CONSTRAINTS_UNREADABLE
+    reason == "CONSTRAINTS_UNREADABLE" || reason == CUSTOM_CONSTRAINTS_UNREADABLE
 }
 
 /// `<status>: <message>` from an API error body, or from the HTTP status if there is none.

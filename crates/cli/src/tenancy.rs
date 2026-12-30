@@ -79,7 +79,7 @@ pub(crate) fn parse_uuid(s: &str) -> Result<String, &'static str> {
     }
 }
 
-/// The limits of an organization that a command changes.
+/// The constraints of an organization that a command changes.
 #[derive(Args, Debug)]
 #[group(required = true, multiple = true)]
 pub(crate) struct Limits {

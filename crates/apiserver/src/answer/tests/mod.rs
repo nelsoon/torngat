@@ -174,7 +174,7 @@ struct Stored {
     suspension: Option<Hold>,
     /// Whether there are role bindings, which name the provider, and tags, which name the tag key.
     bindings: bool,
-    /// The limits of the organization, if some are set.
+    /// The constraints of the organization, if some are set.
     limits: Option<ConstraintsSpec>,
     /// Whether its custom constraint, which is always there, can be read.
     custom_constraints_read: bool,

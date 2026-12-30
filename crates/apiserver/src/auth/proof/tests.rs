@@ -438,7 +438,7 @@ fn nothing_removes_a_node_before_a_proved_commit() {
     );
 }
 
-/// Every way there is to change an object, named with who takes it: the limits of the organization
+/// Every way there is to change an object, named with who takes it: the constraints of the organization
 /// are asked (`held`) of every create (`creates::make`) and of what [`crate::crud::Kind::update`] and
 /// `put_held` write (#561), and each write that goes past them is here with what it writes. A new
 /// line in the second list makes or changes something without them: say why. It does not see a write

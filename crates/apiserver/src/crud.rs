@@ -707,7 +707,7 @@ pub(crate) async fn put_held<S: Asks, So>(
         }
     }
     Err(ApiError::Aborted(
-        "the limits of the organization kept changing: retry".into(),
+        "the constraints of the organization kept changing: retry".into(),
     ))
 }
 
