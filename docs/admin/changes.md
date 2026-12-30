@@ -34,8 +34,11 @@ node; without them no update can be made.
 
 - An organization can have local users, people with an account here and no identity provider, up to 256: `/v1/orgs/{org}/users` in the
   API ([how](../user/access.md#local-users)). They cannot sign in yet, and there is no command for them.
-- The permissions are new: `iam.users.list` and `.get` in `admin` and `auditor`, `.create`, `.update` and `.disable` in `admin`
-  alone. A role of an organization's own can have the first two.
+- The permissions are new: `iam.users.list` and `.get` in `admin` and `auditor`, `.create`, `.update`, `.disable`,
+  `.resetPasskeys`, `.removePasskey` and `.delete` in `admin` alone. A role of an organization's own can have the first two and `.delete`.
+- The passkeys of a user who has `admin` on the organization are reset by the organization's emergency account alone, or by themself:
+  anybody else gets `403` with the reason `EMERGENCY_ACCOUNT_ONLY`.
+- A deny rule says in `status.local_users` which of the organization's local users that it names are disabled or gone.
 - An organization with a local user is not empty: it gets no first code of its emergency account.
 
 ## Folders

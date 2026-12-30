@@ -13,16 +13,19 @@
 //! The platform's own organization has no local users: none is made in it, so its list is empty and no name
 //! is a user's.
 
+use std::collections::BTreeMap;
+
 use axum::extract::{Extension, Path, State};
 use serde::Deserialize;
 use time::OffsetDateTime;
-use torngat_accounts::{CodeKind, CodeRecord, Found, Refused, User as Stored};
+use torngat_accounts::{CodeKind, CodeRecord, EnrolmentCode, Found, Refused, User as Stored};
 use torngat_api::user::{
     CreateUserRequest, CreateUserResponse, DisableUserRequest, EnableUserRequest,
-    MAX_USERS_PER_ORGANIZATION, RevokeUserSessionsRequest, User, UserError, UserMeta, UserPasskey,
-    UserSpec, UserState, UserStatus,
+    MAX_USERS_PER_ORGANIZATION, RemoveUserPasskeyRequest, RenameUserRequest,
+    ResetUserPasskeysRequest, ResetUserPasskeysResponse, RevokeUserSessionsRequest, User,
+    UserError, UserMeta, UserPasskey, UserSpec, UserState, UserStatus,
 };
-use torngat_api::view::List;
+use torngat_api::view::{Empty, List};
 use torngat_api::{Etag, Name};
 use torngat_iam::{Who, local_account_path, local_code_path, local_user_name_path};
 use torngat_store::{
@@ -33,15 +36,19 @@ use uuid::Uuid;
 use crate::answer::{Show, ShowOnce};
 use crate::auth::Authorized;
 use crate::crud::{CAS_RETRIES, Params, invalid, retry_wait};
-use crate::handlers::{ListQuery, OrEmpty, body, in_own_task, name, now, page, query, store_key};
+use crate::custom_roles::as_read;
+use crate::handlers::{
+    DeleteQuery, ListQuery, OrEmpty, body, in_own_task, last_segment, name, now, page, query,
+    store_key,
+};
 use crate::local_users::{refuse_without, user_key};
-use crate::merge::Only;
+use crate::merge::{Only, Update};
 use crate::revision::{check_etag, etag};
-use crate::role_bindings::{is_only_administrator, shown_author, still_there};
+use crate::role_bindings::{is_only_administrator, may_make_admin, shown_author, still_there};
 use crate::routes::Target;
 use crate::tenancy::delete::state_as;
 use crate::tenancy::{Body, changed, log_change, path, resolved, unreadable, write_at};
-use crate::{ApiError, AppState, pages};
+use crate::{ApiError, AppState, deny_rules, pages, role_bindings};
 
 /// The custom method that keeps a user out: `{user}:disable`.
 pub(crate) const DISABLE: &str = ":disable";
@@ -49,6 +56,12 @@ pub(crate) const DISABLE: &str = ":disable";
 pub(crate) const ENABLE: &str = ":enable";
 /// The custom method that ends their sessions.
 pub(crate) const REVOKE_SESSIONS: &str = ":revokeSessions";
+/// The custom method that gives them another name.
+pub(crate) const RENAME: &str = ":rename";
+/// The custom method that makes a new code, after which none of their passkeys signs in.
+pub(crate) const RESET_PASSKEYS: &str = ":resetPasskeys";
+/// The custom method that takes one passkey away.
+pub(crate) const REMOVE_PASSKEY: &str = ":removePasskey";
 
 const KIND: &str = "local user";
 
@@ -127,6 +140,8 @@ struct Read {
     /// `None`: it is not the record of the user of that name.
     user: Option<Stored>,
     account: Found,
+    /// Of what is at the account's place; `None`: nothing is.
+    account_revision: Option<u64>,
     code: Option<CodeRecord>,
 }
 
@@ -134,6 +149,15 @@ impl Read {
     /// Whether the account's passkeys sign in, but for a disable of the user.
     fn is_open(&self) -> bool {
         matches!(&self.account, Found::Account(a) if a.opened_by(self.code.as_ref()).is_ok())
+    }
+
+    /// Refuses when `sent` is not the etag of what was read. None goes with whatever is there.
+    fn is_as_sent(&self, st: &AppState, sent: Option<&Etag>) -> Result<(), ApiError> {
+        let now = Versioned {
+            value: Vec::new(),
+            revision: self.revision,
+        };
+        check_etag(st.cluster, sent, &now)
     }
 
     fn state(&self) -> UserState {
@@ -225,6 +249,7 @@ async fn read(
                 revision: record.map_or(at_name.revision, |v| v.revision),
                 user: decoded.filter(|user| user.name() == name.as_str()),
                 account: Found::decode_of(uid, of, account.as_ref().map(|v| &v.value[..])),
+                account_revision: account.map(|v| v.revision),
                 code: code.and_then(|v| CodeRecord::decode_of(uid, of, &v.value)),
             });
         }
@@ -233,11 +258,27 @@ async fn read(
 }
 
 /// What is stored of the user `a`: `NOT_FOUND` when nobody has the name.
+///
+/// The name is read before the rest. After a rename or a delete between the two, what was read is no user of
+/// the name: so only one that still has the name is said to be unreadable.
 async fn read_one(st: &AppState, a: &UserName, uid: Uuid) -> Result<Read, ApiError> {
-    let at = st.seam.get(&name_key(&a.org, &a.name)?).await?;
-    let named = [(a.name.clone(), at.ok_or_else(|| a.not_found())?)];
-    let one = read(st, (&a.org, uid), &named).await?.pop();
-    one.ok_or_else(|| a.not_found())
+    let key = name_key(&a.org, &a.name)?;
+    let not_there = || a.not_found();
+    let mut at = st.seam.get(&key).await?.ok_or_else(not_there)?;
+    for _ in 0..CAS_RETRIES {
+        let named = [(a.name.clone(), at)];
+        let one = read(st, (&a.org, uid), &named).await?.pop();
+        let one = one.ok_or_else(not_there)?;
+        if one.user.is_some() {
+            return Ok(one);
+        }
+        let [(_, was)] = named;
+        at = st.seam.get(&key).await?.ok_or_else(not_there)?;
+        if at.revision == was.revision {
+            return Ok(one);
+        }
+    }
+    Err(ApiError::Aborted(format!("{} changed: retry", a.path())))
 }
 
 // ---------- the routes ----------
@@ -257,8 +298,22 @@ pub(crate) async fn list_users(
     let named = rows.map(|(user, (_, at))| Ok((name("user", &user)?, at)));
     let named: Vec<_> = named.collect::<Result<_, ApiError>>()?;
     let found = read(&st, (&org, uid), &named).await?;
-    let shown = named.into_iter().zip(found);
-    let shown = shown.map(|((name, _), read)| (name.to_string(), read.shown(&st, name)));
+    let mut shown = Vec::with_capacity(found.len());
+    for ((name, _), mut read) in named.into_iter().zip(found) {
+        if read.user.is_none() {
+            let org = org.clone();
+            let a = UserName {
+                org,
+                name: name.clone(),
+            };
+            read = match read_one(&st, &a, uid).await {
+                // Deleted or renamed since the page was read.
+                Err(ApiError::NotFound(_)) => continue,
+                read => read?,
+            };
+        }
+        shown.push((name.to_string(), read.shown(&st, name)));
+    }
     Ok(Show(pages::of(size, shown, next)))
 }
 
@@ -303,7 +358,6 @@ async fn create_in(
     let within = by.within()?;
     let (of, by) = (&within.of, &within.by);
     let at_name = name_key(&a.org, &a.name)?;
-    let not_made = |e: Refused| ApiError::Internal(format!("no user was made: {e:?}"));
     for failed in 0..CAS_RETRIES {
         if failed > 0 {
             retry_wait(failed).await;
@@ -318,14 +372,17 @@ async fn create_in(
         let shown = &asked.spec.display_name;
         let author = by.principal().author();
         let user = Stored::new(organization, uid, a.name.as_str(), shown, &author, now);
-        let user = user.map_err(not_made)?;
+        let user = user.map_err(not_written)?;
         let ttl = asked.code_ttl();
         let code = CodeRecord::for_account(organization, uid, CodeKind::First, ttl, now);
-        let (code, record) = code.map_err(not_made)?;
+        let (code, record) = code.map_err(not_written)?;
         let writes = vec![
-            put(user_key(&a.org, uid)?, user.encode().map_err(not_made)?),
-            put(at_name.clone(), user.at_name().map_err(not_made)?),
-            put(code_key(&a.org, uid)?, record.encode().map_err(not_made)?),
+            put(user_key(&a.org, uid)?, user.encode().map_err(not_written)?),
+            put(at_name.clone(), user.at_name().map_err(not_written)?),
+            put(
+                code_key(&a.org, uid)?,
+                record.encode().map_err(not_written)?,
+            ),
             state_as(of, organization, state.state)?,
         ];
         let new = Condition::Absent {
@@ -340,6 +397,7 @@ async fn create_in(
                     revision,
                     user: Some(user),
                     account: Found::Nothing,
+                    account_revision: None,
                     code: Some(record),
                 };
                 return Ok(ShowOnce(CreateUserResponse {
@@ -380,6 +438,36 @@ enum Act {
     /// If the user is still as this names them.
     Enable(Etag),
     RevokeSessions,
+    Update(Update<UserSpec>),
+    Rename(RenameUserRequest),
+    /// A new code: the account opens again only by the passkey that is enrolled with it.
+    ResetPasskeys(ResetUserPasskeysRequest),
+    RemovePasskey(String),
+}
+
+impl Act {
+    /// How a refusal starts to say what a caller sends who knows that it can lock somebody out; `None`: it
+    /// locks nobody out, or they sent that.
+    fn locks_out(&self) -> Option<&'static str> {
+        let (knows, how) = match self {
+            Self::Disable { acknowledged } => (*acknowledged, "To disable it"),
+            Self::ResetPasskeys(asked) => (asked.acknowledge_lock_out, "To reset its passkeys"),
+            _ => return None,
+        };
+        (!knows).then_some(how)
+    }
+}
+
+/// An act as decided on what was read of a user.
+struct Decided {
+    /// The user after it.
+    user: Stored,
+    /// What the log says of it.
+    said: String,
+    conditions: Vec<Condition>,
+    writes: Vec<Operation>,
+    /// The code that it made.
+    code: Option<EnrolmentCode>,
 }
 
 /// `POST /v1/orgs/{org}/users/{user}:disable`.
@@ -393,7 +481,7 @@ pub(crate) async fn disable_user(
     let a = UserName::parse(&org, &user)?;
     let acknowledged = body(b)?.acknowledge_lock_out;
     let act = Act::Disable { acknowledged };
-    in_own_task(async move { act_in(&st, &by, a, &act).await }).await
+    act_on(st, by, a, act).await
 }
 
 /// `POST /v1/orgs/{org}/users/{user}:enable`.
@@ -411,7 +499,7 @@ pub(crate) async fn enable_user(
             a.path()
         ))
     })?;
-    in_own_task(async move { act_in(&st, &by, a, &Act::Enable(etag)).await }).await
+    act_on(st, by, a, Act::Enable(etag)).await
 }
 
 /// `POST /v1/orgs/{org}/users/{user}:revokeSessions`.
@@ -424,15 +512,96 @@ pub(crate) async fn revoke_user_sessions(
 ) -> Result<Show<User>, ApiError> {
     let a = UserName::parse(&org, &user)?;
     let RevokeUserSessionsRequest {} = body(b)?;
-    in_own_task(async move { act_in(&st, &by, a, &Act::RevokeSessions).await }).await
+    act_on(st, by, a, Act::RevokeSessions).await
 }
 
+/// `PATCH /v1/orgs/{org}/users/{user}`.
+pub(crate) async fn update_user(
+    State(st): State<AppState>,
+    Extension(by): Extension<Authorized>,
+    Path((org, user)): Path<(String, String)>,
+    b: Body<Update<UserSpec>>,
+) -> Result<Show<User>, ApiError> {
+    let a = UserName::parse(&org, &user)?;
+    let sent = body(b)?;
+    if sent.relabel(&mut BTreeMap::new()) {
+        return Err(invalid("a local user has no labels"));
+    }
+    act_on(st, by, a, Act::Update(sent)).await
+}
+
+/// `POST /v1/orgs/{org}/users/{user}:rename`.
+pub(crate) async fn rename_user(
+    State(st): State<AppState>,
+    Extension(by): Extension<Authorized>,
+    Path((org, _)): Path<(String, String)>,
+    Extension(Target(user)): Extension<Target>,
+    b: Body<RenameUserRequest>,
+) -> Result<Show<User>, ApiError> {
+    let a = UserName::parse(&org, &user)?;
+    let act = Act::Rename(body(b)?);
+    act_on(st, by, a, act).await
+}
+
+/// `POST /v1/orgs/{org}/users/{user}:resetPasskeys`. Sent again after an answer that was lost, it makes
+/// another code: that of the lost answer is then good for nothing.
+pub(crate) async fn reset_user_passkeys(
+    State(st): State<AppState>,
+    Extension(by): Extension<Authorized>,
+    Path((org, _)): Path<(String, String)>,
+    Extension(Target(user)): Extension<Target>,
+    OrEmpty(b): OrEmpty<ResetUserPasskeysRequest>,
+) -> Result<ShowOnce<ResetUserPasskeysResponse>, ApiError> {
+    let a = UserName::parse(&org, &user)?;
+    let asked = body(b)?;
+    asked.validate()?;
+    let act = Act::ResetPasskeys(asked);
+    let done = in_own_task(async move { act_in(&st, &by, a, &act).await }).await?;
+    let (user, Some(code)) = done else {
+        return Err(ApiError::Internal("a reset that made no code".into()));
+    };
+    Ok(ShowOnce(ResetUserPasskeysResponse {
+        user,
+        code: code.encode().to_string(),
+    }))
+}
+
+/// `POST /v1/orgs/{org}/users/{user}:removePasskey`. A freeze does not keep it, as a stolen passkey is taken
+/// away then too. The last one stays, so it writes three times at most for a user.
+pub(crate) async fn remove_user_passkey(
+    State(st): State<AppState>,
+    Extension(by): Extension<Authorized>,
+    Path((org, _)): Path<(String, String)>,
+    Extension(Target(user)): Extension<Target>,
+    b: Body<RemoveUserPasskeyRequest>,
+) -> Result<Show<User>, ApiError> {
+    let a = UserName::parse(&org, &user)?;
+    let act = Act::RemovePasskey(body(b)?.name);
+    act_on(st, by, a, act).await
+}
+
+/// The user after `act`, which makes no code and is made in a task of its own.
+async fn act_on(
+    st: AppState,
+    by: Authorized,
+    a: UserName,
+    act: Act,
+) -> Result<Show<User>, ApiError> {
+    let (user, _) = in_own_task(async move { act_in(&st, &by, a, &act).await }).await?;
+    Ok(Show(user))
+}
+
+/// Makes `act`: the user after it, and the code that it made.
 async fn act_in(
     st: &AppState,
     by: &Authorized,
     a: UserName,
     act: &Act,
-) -> Result<Show<User>, ApiError> {
+) -> Result<(User, Option<EnrolmentCode>), ApiError> {
+    let compares = match act {
+        Act::Update(sent) => sent.compares(by).await?,
+        _ => false,
+    };
     let within = by.within()?;
     let (of, by) = (&within.of, &within.by);
     // Another user who has the name by now is not the one that was asked for.
@@ -444,50 +613,52 @@ async fn act_in(
         let (state, at) = still_there(st, by.node()?).await?;
         let organization = resolved(of, Some(state))?;
         let mut read = read_one(st, &a, organization).await?;
+        if let Act::Rename(RenameUserRequest { name, .. }) = act {
+            let is_taken =
+                *name != a.name && st.seam.get(&name_key(&a.org, name)?).await?.is_some();
+            if is_taken {
+                let (org, name) = (a.org.clone(), name.clone());
+                return Err(ApiError::AlreadyExists(UserName { org, name }.path()));
+            }
+        }
         let user = read
             .user
-            .as_ref()
+            .clone()
             .ok_or_else(|| unreadable(&a.path(), "it is not a record this version writes"))?;
         let uid = user.uid();
         if *first.get_or_insert(uid) != uid {
             return Err(ApiError::Aborted(format!("{} changed: retry", a.path())));
         }
-        let (after, said) = match act {
-            Act::Disable { .. } => (user.disabled(), "changed, disabled"),
-            Act::Enable(sent) => {
-                let now = Versioned {
-                    value: Vec::new(),
-                    revision: read.revision,
-                };
-                check_etag(st.cluster, Some(sent), &now)?;
-                (user.enabled(), "changed, enabled")
-            }
-            Act::RevokeSessions => (Some(user.signed_out()), "changed, signed out"),
-        };
-        let Some(after) = after else {
-            return Ok(Show(read.shown(st, a.name)));
-        };
-        if matches!(act, Act::Disable { acknowledged } if !acknowledged) {
-            locks_nobody_out(st, by, &a, uid).await?;
+        if let (Act::Update(sent), true) = (act, compares) {
+            sent.compare(&read.shown(st, a.name.clone()))?;
         }
-        let value = after.encode();
-        let value = value.map_err(|e| ApiError::Internal(format!("a user: {e:?}")))?;
-        let mut writes = vec![
-            put(user_key(&a.org, uid)?, value),
+        if matches!(act, Act::ResetPasskeys(_)) {
+            may_reset(st, by, &a, uid).await?;
+        }
+        let Some(decided) = decide(st, &a, organization, &user, &mut read, act)? else {
+            return Ok((read.shown(st, a.name), None));
+        };
+        if let Some(how) = act.locks_out() {
+            locks_nobody_out(st, by, &a, uid, how).await?;
+        }
+        let Decided {
+            user,
+            said,
+            conditions,
+            mut writes,
+            code,
+        } = decided;
+        writes.extend([
+            put(user_key(&a.org, uid)?, user.encode().map_err(not_written)?),
             state_as(of, organization, state.state)?,
-        ];
-        // The code that the account answered stays: it is what the account is open by.
-        if matches!(act, Act::Disable { .. }) && !read.is_open() {
-            let key = code_key(&a.org, uid)?;
-            writes.push(Operation::Delete { key });
-            read.code = None;
-        }
-        let done = write_at(by, of, Some(at), [], writes).await?;
-        log_change(by.principal(), KIND, &a.path(), uid, said, &done);
+        ]);
+        let done = write_at(by, of, Some(at), conditions, writes).await?;
+        log_change(by.principal(), KIND, &a.path(), uid, &said, &done);
         match done {
             Ok(revision) => {
-                (read.revision, read.user) = (revision, Some(after));
-                return Ok(Show(read.shown(st, a.name)));
+                let name = name("user", user.name())?;
+                (read.revision, read.user) = (revision, Some(user));
+                return Ok((read.shown(st, name), code));
             }
             Err(StoreError::ConditionFailed { .. }) => {}
             Err(e) => return Err(e.into()),
@@ -496,16 +667,255 @@ async fn act_in(
     Err(changed(of))
 }
 
-/// Refuses to disable the caller, and the only one left who administers the organization.
-async fn locks_nobody_out(
+fn not_written(e: Refused) -> ApiError {
+    ApiError::Internal(format!("a local user is not written: {e:?}"))
+}
+
+/// What `act` does to `user`, of whom `read` was read, which is then as it is after it; `None`: nothing.
+fn decide(
+    st: &AppState,
+    a: &UserName,
+    organization: Uuid,
+    user: &Stored,
+    read: &mut Read,
+    act: &Act,
+) -> Result<Option<Decided>, ApiError> {
+    let uid = user.uid();
+    let (mut conditions, mut writes, mut code) = (Vec::new(), Vec::new(), None);
+    let (after, said) = match act {
+        Act::Disable { .. } => {
+            let mut after = user.disabled();
+            // The code that the account answered stays: it is what the account is open by. Another goes, also
+            // one that a reset made since they were disabled. One that cannot be read is not known to be there,
+            // so it is taken away when they are disabled, whether there is one or not.
+            if (after.is_some() || read.code.is_some()) && !read.is_open() {
+                after = after.or_else(|| Some(user.clone()));
+                let key = code_key(&a.org, uid)?;
+                writes.push(Operation::Delete { key });
+                read.code = None;
+            }
+            (after, "changed, disabled")
+        }
+        Act::Enable(sent) => {
+            read.is_as_sent(st, Some(sent))?;
+            (user.enabled(), "changed, enabled")
+        }
+        Act::RevokeSessions => (Some(user.signed_out()), "changed, signed out"),
+        Act::Update(sent) => {
+            read.is_as_sent(st, sent.etag())?;
+            let stored = UserSpec {
+                display_name: user.display_name().to_owned(),
+            };
+            let Some(spec) = sent.spec_on(&stored)? else {
+                return Ok(None);
+            };
+            spec.validate()?;
+            let after = user.renamed(user.name(), &spec.display_name);
+            (after.map_err(not_written)?, "changed")
+        }
+        Act::Rename(asked) => {
+            read.is_as_sent(st, asked.etag.as_ref())?;
+            let after = user.renamed(asked.name.as_str(), user.display_name());
+            let after = after.map_err(not_written)?;
+            if let Some(after) = &after {
+                let key = name_key(&a.org, &asked.name)?;
+                conditions.push(Condition::Absent { key: key.clone() });
+                writes.extend([
+                    put(key, after.at_name().map_err(not_written)?),
+                    Operation::Delete {
+                        key: name_key(&a.org, &a.name)?,
+                    },
+                ]);
+            }
+            (after, "renamed")
+        }
+        Act::ResetPasskeys(asked) => {
+            let kind = if read.account_revision.is_some() {
+                CodeKind::Recovery
+            } else {
+                // Not for an account that is made meanwhile, with the code before this one.
+                conditions.push(Condition::Absent {
+                    key: account_key(&a.org, uid)?,
+                });
+                CodeKind::First
+            };
+            let made = CodeRecord::for_account(organization, uid, kind, asked.code_ttl(), now());
+            let (new, record) = made.map_err(not_written)?;
+            let value = record.encode().map_err(not_written)?;
+            writes.push(put(code_key(&a.org, uid)?, value));
+            (read.code, code) = (Some(record), Some(new));
+            (Some(user.signed_out()), "changed, passkeys reset")
+        }
+        Act::RemovePasskey(name) => {
+            let none = || ApiError::NotFound(format!("{}: the passkey", a.path()));
+            let (Found::Account(account), Some(revision)) = (&read.account, read.account_revision)
+            else {
+                return Err(none());
+            };
+            let (after, _) = account.removed(name, now()).map_err(|why| match why {
+                Refused::Last => ApiError::WouldLockOut(format!(
+                    "{}: it is the last passkey, and nothing else signs in: {RESET_PASSKEYS} makes a code \
+                     for another, {DISABLE} keeps the user out",
+                    a.path()
+                )),
+                _ => none(),
+            })?;
+            let key = account_key(&a.org, uid)?;
+            conditions.push(as_read(key.clone(), revision));
+            writes.push(put(key, after.encode().map_err(not_written)?));
+            read.account = Found::Account(after);
+            (Some(user.signed_out()), "changed, a passkey removed")
+        }
+    };
+    let said = match act {
+        Act::Rename(asked) => format!("{said} to {}", asked.name),
+        _ => said.to_owned(),
+    };
+    Ok(after.map(|user| Decided {
+        user,
+        said,
+        conditions,
+        writes,
+        code,
+    }))
+}
+
+/// `DELETE /v1/orgs/{org}/users/{user}`.
+pub(crate) async fn delete_user(
+    State(st): State<AppState>,
+    Extension(by): Extension<Authorized>,
+    Path((org, user)): Path<(String, String)>,
+    q: Params<DeleteQuery>,
+) -> Result<Show<Empty>, ApiError> {
+    let a = UserName::parse(&org, &user)?;
+    let sent = query(q)?.etag.map(Etag);
+    in_own_task(async move { delete_in(&st, &by, a, sent).await }).await
+}
+
+/// The rest of [`delete_user`]: of a user who is disabled and whom nothing names, so that nobody's session or
+/// role ends by it. One whose name or record cannot be read is deleted as they are: no other act is done to them.
+async fn delete_in(
+    st: &AppState,
+    by: &Authorized,
+    a: UserName,
+    sent: Option<Etag>,
+) -> Result<Show<Empty>, ApiError> {
+    let within = by.within()?;
+    let (of, by) = (&within.of, &within.by);
+    let mut first = None;
+    for failed in 0..CAS_RETRIES {
+        if failed > 0 {
+            retry_wait(failed).await;
+        }
+        let (state, at) = still_there(st, by.node()?).await?;
+        let organization = resolved(of, Some(state))?;
+        let read = read_one(st, &a, organization).await?;
+        if *first.get_or_insert(read.uid) != read.uid {
+            return Err(ApiError::Aborted(format!("{} changed: retry", a.path())));
+        }
+        read.is_as_sent(st, sent.as_ref())?;
+        let gone = match &read.user {
+            Some(user) if user.is_disabled() => vec![user.uid()],
+            Some(_) => {
+                return Err(ApiError::FailedPrecondition(format!(
+                    "{} is not disabled: {DISABLE} comes first",
+                    a.path()
+                )));
+            }
+            None => unreadable_at(st, &a, organization, read.uid).await?,
+        };
+        let (what, home) = (a.path(), (&a.org, organization));
+        role_bindings::none_names_user(st, by, home, &gone, &what).await?;
+        deny_rules::none_names_user(st, by, home, &gone, &what).await?;
+        let mut keys = vec![name_key(&a.org, &a.name)?];
+        for uid in &gone {
+            keys.extend([
+                user_key(&a.org, *uid)?,
+                account_key(&a.org, *uid)?,
+                code_key(&a.org, *uid)?,
+            ]);
+        }
+        let deletes = keys.into_iter().map(|key| Operation::Delete { key });
+        let mut writes: Vec<_> = deletes.collect();
+        writes.push(state_as(of, organization, state.state)?);
+        let done = write_at(by, of, Some(at), [], writes).await?;
+        let uid = gone.first().copied().unwrap_or_default();
+        log_change(by.principal(), KIND, &what, uid, "deleted", &done);
+        match done {
+            Ok(_) => return Ok(Show(Empty {})),
+            Err(StoreError::ConditionFailed { .. }) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err(changed(of))
+}
+
+/// Who goes with the name `a`, at which there is no readable user of that name: the one `at_name`, unless
+/// their record is that of a user with another name, and the one whose record has this name. At most these
+/// two, so the write has few operations.
+async fn unreadable_at(
+    st: &AppState,
+    a: &UserName,
+    organization: Uuid,
+    at_name: Option<Uuid>,
+) -> Result<Vec<Uuid>, ApiError> {
+    let most = MAX_USERS_PER_ORGANIZATION;
+    let rows = st.seam.list(&users(&a.org)?, None, most).await?;
+    let read = rows.iter().filter_map(|(key, v)| {
+        let uid = last_segment(key).parse().ok()?;
+        Stored::decode(organization, uid, &v.value)
+    });
+    let read: Vec<_> = read.collect();
+    let of_the_name = read.iter().find(|user| user.name() == a.name.as_str());
+    let damaged = at_name.filter(|uid| read.iter().all(|user| user.uid() != *uid));
+    Ok(damaged
+        .into_iter()
+        .chain(of_the_name.map(Stored::uid))
+        .collect())
+}
+
+/// Whether the local user `uid` is who asks.
+fn is_caller(by: &Authorized, uid: Uuid) -> bool {
+    matches!(by.who(), Who::User(user) if user.local_uid() == Some(uid))
+}
+
+/// Refuses `by` a new code for somebody else who has the role `admin` on the organization, unless it is the
+/// emergency account: whoever has the code is that administrator (owner's decision Q864). Read after the
+/// organization's state key, on which the write is conditioned and which whoever gives a role puts again.
+async fn may_reset(
     st: &AppState,
     by: &Authorized,
     a: &UserName,
     uid: Uuid,
 ) -> Result<(), ApiError> {
-    let is_caller = matches!(by.who(), Who::User(user) if user.local_uid() == Some(uid));
-    let why = if is_caller {
-        "this is you: disabling it locks you out"
+    if by.principal().is_emergency() || is_caller(by, uid) {
+        return Ok(());
+    }
+    let Some(found) = may_make_admin(st, &by.node()?.of, uid).await? else {
+        return Ok(());
+    };
+    let why = match found.binding {
+        Some(_) => "has the role admin on the organization",
+        None => "may have the role admin, as a role binding on the organization cannot be read",
+    };
+    Err(ApiError::EmergencyOnly(format!(
+        "{} {why}: only the organization's emergency account resets the passkeys of another \
+         administrator. Sign in with it",
+        a.path()
+    )))
+}
+
+/// Refuses an act after which a user does not sign in, on the caller and on the only one left who administers
+/// the organization. `how`: [`Act::locks_out`].
+async fn locks_nobody_out(
+    st: &AppState,
+    by: &Authorized,
+    a: &UserName,
+    uid: Uuid,
+    how: &str,
+) -> Result<(), ApiError> {
+    let why = if is_caller(by, uid) {
+        "this is you, and it would lock you out"
     } else if is_only_administrator(st, by.node()?, uid).await? {
         "nobody else has the role admin on the organization, so nobody but its emergency account could \
          administer it"
@@ -513,7 +923,7 @@ async fn locks_nobody_out(
         return Ok(());
     };
     Err(ApiError::WouldLockOut(format!(
-        "{}: {why}. To do it all the same, send acknowledge_lock_out",
+        "{}: {why}. {how} all the same, send acknowledge_lock_out",
         a.path()
     )))
 }

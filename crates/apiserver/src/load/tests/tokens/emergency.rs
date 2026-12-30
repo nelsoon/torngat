@@ -154,7 +154,7 @@ impl Emergency {
     }
 
     /// The cookie of a new session, which its browser may bind.
-    async fn cookie(&self) -> String {
+    pub(super) async fn cookie(&self) -> String {
         let told = self.sign_in().await;
         assert_eq!(told.0, 201, "{}", told.2);
         assert!(told.1.contains_key(REGISTRATION));

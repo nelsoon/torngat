@@ -16,7 +16,8 @@ use axum::extract::{Extension, Path, State};
 use serde::Deserialize;
 use torngat_api::deny::{
     CreateDenyRuleRequest, DenyPrincipal, DenyRule, DenyRuleError, DenyRuleMeta, DenyRuleSpec,
-    DenyRuleState, DenyRuleStatus, MAX_DENY_RULES_PER_ORGANIZATION, NewDenyRuleSpec,
+    DenyRuleState, DenyRuleStatus, MAX_DENY_RULES_PER_ORGANIZATION, NamedUser, NamedUserState,
+    NewDenyRuleSpec,
 };
 use torngat_api::iam::{AccountOwner, Node};
 use torngat_api::tenancy::State as Life;
@@ -36,12 +37,12 @@ use crate::handlers::{
 };
 use crate::identity_providers::nameable;
 use crate::load::NodeRead;
-use crate::local_users::{self, is_local};
+use crate::local_users::{self, Found, is_local};
 use crate::merge::Tagged;
 use crate::outside::{Agreed, Others, agreed_with, not_agreed};
 use crate::pages;
 use crate::revision::{check_etag, etag};
-use crate::role_bindings::{shown_author, some_of, still_there, write_on};
+use crate::role_bindings::{named_to, shown_author, some_of, still_there, write_on};
 use crate::tenancy::{Body, changed, log_change, path, resolved, state_key, state_now};
 use crate::{ApiError, AppState, service_accounts};
 
@@ -85,8 +86,14 @@ pub(crate) fn project_of(on: &Node) -> Result<Option<Scope>, ApiError> {
 const KIND: &str = "deny rule";
 
 /// The rule stored as `v` under the name `rule` of the organization `on`, as it is answered. Of one
-/// that cannot be used, that alone is said, with what deletes it.
-async fn shown(st: &AppState, on: &NodeRead, rule: &str, v: &Versioned) -> DenyRule {
+/// that cannot be used, that alone is said, with what deletes it. `are_read` is as [`out_of_it`] says.
+async fn shown(
+    st: &AppState,
+    on: &NodeRead,
+    rule: &str,
+    v: &Versioned,
+    are_read: &mut bool,
+) -> DenyRule {
     let mut metadata = DenyRuleMeta {
         name: rule.to_owned(),
         etag: Some(etag(st.cluster, v.revision)),
@@ -102,7 +109,10 @@ async fn shown(st: &AppState, on: &NodeRead, rule: &str, v: &Versioned) -> DenyR
         return DenyRule {
             metadata,
             spec: None,
-            status: DenyRuleStatus { state },
+            status: DenyRuleStatus {
+                state,
+                local_users: Vec::new(),
+            },
         };
     };
     let record = read.record().clone();
@@ -121,6 +131,7 @@ async fn shown(st: &AppState, on: &NodeRead, rule: &str, v: &Versioned) -> DenyR
             }
         }),
     };
+    let local_users = out_of_it(st, on, &record.spec, are_read).await;
     metadata.uid = Some(record.uid);
     metadata.node = Some(record.node);
     metadata.node_uid = Some(record.node_uid);
@@ -130,8 +141,52 @@ async fn shown(st: &AppState, on: &NodeRead, rule: &str, v: &Versioned) -> DenyR
     DenyRule {
         metadata,
         spec: Some(DenyRuleSpec::new(record.spec, condition)),
-        status: DenyRuleStatus { state },
+        status: DenyRuleStatus { state, local_users },
     }
+}
+
+/// The uid of the organization's own local user that `p` is.
+fn own_local(p: &DenyPrincipal) -> Option<&str> {
+    match p {
+        DenyPrincipal::User(who) if who.organization.is_none() && is_local(&who.provider) => {
+            Some(&who.id)
+        }
+        _ => None,
+    }
+}
+
+/// The local users of the organization `on` that `spec` names and who are disabled or gone. None when they
+/// cannot be read, which is in the log: that holds up no list, and no answer to who made the rule. `are_read`
+/// is then false, and they are not asked for again: a read that fails can take long.
+async fn out_of_it(
+    st: &AppState,
+    on: &NodeRead,
+    spec: &NewDenyRuleSpec,
+    are_read: &mut bool,
+) -> Vec<NamedUser> {
+    let named = spec.principals.iter().chain(&spec.except);
+    let named: BTreeSet<_> = named.filter_map(own_local).collect();
+    let (Some(org), Some(state), false) = (on.of.org(), on.state, named.is_empty()) else {
+        return Vec::new();
+    };
+    if !*are_read {
+        return Vec::new();
+    }
+    let found = local_users::find(st, (org, state.uid), named, st.loads.by()).await;
+    let found = found.unwrap_or_else(|why| {
+        tracing::warn!(%org, %why, "the local users that a deny rule names were not read: it is shown without them");
+        *are_read = false;
+        BTreeMap::new()
+    });
+    let out = found.into_iter().filter_map(|(id, found)| {
+        let state = match found {
+            Found::Disabled => NamedUserState::Disabled,
+            Found::NotThere => NamedUserState::Gone,
+            Found::Active(_) | Found::Unreadable => return None,
+        };
+        Some(NamedUser { id, state })
+    });
+    out.collect()
 }
 
 // ---------- the routes ----------
@@ -155,9 +210,11 @@ pub async fn list_deny_rules(
     .await?;
     let on = authorized.node()?;
     let mut items = Vec::with_capacity(read.rows.len());
+    let mut are_read = true;
     for (key, v) in &read.rows {
         let id = last_segment(key);
-        items.push((id.to_owned(), shown(&st, on, id, v).await));
+        let rule = shown(&st, on, id, v, &mut are_read).await;
+        items.push((id.to_owned(), rule));
     }
     let next = items.last().filter(|_| read.more);
     let next = next.map(|(id, _)| id.clone());
@@ -173,7 +230,8 @@ pub async fn get_deny_rule(
     authorized.there()?;
     let found = st.seam.get(&rule_key(&org, &rule)?).await?;
     let found = found.ok_or_else(|| ApiError::NotFound(rule_path(&org, &rule)))?;
-    Ok(Show(shown(&st, authorized.node()?, &rule, &found).await))
+    let on = authorized.node()?;
+    Ok(Show(shown(&st, on, &rule, &found, &mut true).await))
 }
 
 #[derive(Debug, Deserialize)]
@@ -271,7 +329,9 @@ async fn create_in(
         let log = |done: &_| log_change(by, KIND, &what, record.uid, "made", done);
         if let Some(revision) = write_on(authorized, &on.of, at, was, vec![put], log).await? {
             let made = Versioned { value, revision };
-            return Ok(Show(shown(st, on, record.name.as_str(), &made).await));
+            return Ok(Show(
+                shown(st, on, record.name.as_str(), &made, &mut true).await,
+            ));
         }
     }
     Err(changed(&on.of))
@@ -446,6 +506,45 @@ pub(crate) async fn none_names_account(
     none_is_about(st, org, is_it, &format!("deny rules name {what}")).await
 }
 
+/// Refuses the delete of the local users `users`, `what`, of the organization `org` with the `uid`, while a
+/// deny rule is about one of them. An exception, and a rule that cannot be read, are as for a provider
+/// ([`none_names`]); the order of a delete and a create is as for an account ([`none_names_account`]). The
+/// rules are named to a caller who may list them.
+pub(crate) async fn none_names_user(
+    st: &AppState,
+    by: &Authorized,
+    (org, uid): (&Name, Uuid),
+    users: &[Uuid],
+    what: &str,
+) -> Result<(), ApiError> {
+    let ids: Vec<String> = users.iter().map(Uuid::to_string).collect();
+    let is_it = |p: &DenyPrincipal| match p {
+        DenyPrincipal::User(who) => who.provider_uid == Some(uid) && ids.contains(&who.id),
+        _ => false,
+    };
+    let found = about(st, org, is_it).await?;
+    if found.is_empty() {
+        return Ok(());
+    }
+    let these = named_to(by, Permission::IamDenyRulesList, org, found).await?;
+    Err(ApiError::FailedPrecondition(format!(
+        "deny rules name {what}, delete these rules first{these}"
+    )))
+}
+
+/// The deny rules of `org` that are about a principal that `is_it`; refused when one cannot be read.
+async fn about(
+    st: &AppState,
+    org: &Name,
+    is_it: impl Fn(&DenyPrincipal) -> bool,
+) -> Result<Vec<String>, ApiError> {
+    let rules = all_of(st, org).await?;
+    let rules = rules.map_err(ApiError::FailedPrecondition)?;
+    let named = rules.iter().map(torngat_iam::DenyRule::record);
+    let found = named.filter(|r| r.spec.principals.iter().any(&is_it));
+    Ok(found.map(|r| rule_path(org, r.name.as_str())).collect())
+}
+
 /// Refuses while a deny rule of `org` is about a principal that `is_it`, which `names` says, or cannot
 /// be read.
 async fn none_is_about(
@@ -454,11 +553,7 @@ async fn none_is_about(
     is_it: impl Fn(&DenyPrincipal) -> bool,
     names: &str,
 ) -> Result<(), ApiError> {
-    let rules = all_of(st, org).await?;
-    let rules = rules.map_err(ApiError::FailedPrecondition)?;
-    let named = rules.iter().map(torngat_iam::DenyRule::record);
-    let found = named.filter(|r| r.spec.principals.iter().any(&is_it));
-    let found: Vec<_> = found.map(|r| rule_path(org, r.name.as_str())).collect();
+    let found = about(st, org, is_it).await?;
     if found.is_empty() {
         return Ok(());
     }

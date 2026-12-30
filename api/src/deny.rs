@@ -286,13 +286,43 @@ pub enum DenyRuleState {
     Other,
 }
 
-/// Computed when a rule is read, never stored.
+/// What became of a local user that a deny rule names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(transform = crate::schema::open))]
+#[serde(rename_all = "snake_case")]
+pub enum NamedUserState {
+    /// Nothing signs in as them. The rule holds once they are enabled again.
+    Disabled,
+    /// They were deleted: the rule is about nobody there. One created again under their name is another.
+    Gone,
+    /// Any word this version does not know, one of a later release: in an answer alone.
+    #[cfg_attr(feature = "schema", schemars(skip))]
+    #[serde(other)]
+    Other,
+}
+
+/// A local user that a deny rule names and who cannot call now.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct NamedUser {
+    /// The user's uid, as the rule has it.
+    pub id: String,
+    pub state: NamedUserState,
+}
+
+/// Computed when a rule is read, never stored.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct DenyRuleStatus {
     /// Absent while what it is on cannot be read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state: Option<DenyRuleState>,
+    /// The organization's own local users among the rule's principals and exceptions who are disabled or
+    /// gone. One of another organization is never said to be either. Absent: there is none, or it could not
+    /// be told.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub local_users: Vec<NamedUser>,
 }
 
 /// What a deny rule says: what was asked, with the uids that the server set.

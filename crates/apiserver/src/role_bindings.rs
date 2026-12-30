@@ -615,8 +615,8 @@ impl Given {
 
 /// The state key of the organization that the folder or project `of` is in, for a condition on it: the
 /// condition that it is as read here, before the tags and what the organization agreed with others are,
-/// and the write that puts it again as it is. Who deletes a tag looks for what names it by that key
-/// alone, and a role binding on a folder or a project does not move it.
+/// and the write that puts it again as it is. Who deletes a tag or a local user looks for what names it by
+/// that key alone, and a role binding on a folder or a project does not move it.
 /// `None`: `of` is the organization, whose own state key does both.
 async fn root_again(st: &AppState, of: &Node) -> Result<Option<(Condition, Operation)>, ApiError> {
     let (Node::Folder { org, .. } | Node::Project { org, .. }) = of else {
@@ -730,6 +730,26 @@ pub(crate) async fn is_only_administrator(
     let mut given = Given::read(st, on, true).await?;
     given.ask_administrators(st).await?;
     Ok(given.is_only_administrator(&user.to_string()))
+}
+
+/// The first role binding on `of` that has the predefined role `admin` for the organization's own local user
+/// `user`, whatever its condition or end, or that cannot be read and so may have it.
+pub(crate) async fn may_make_admin(
+    st: &AppState,
+    of: &Node,
+    user: Uuid,
+) -> Result<Option<StoredBinding>, ApiError> {
+    let (rows, _) = st.seam.read_prefixes(&[given_on(of, "bindings")?]).await?;
+    let user = user.to_string();
+    let is_admin = |b: &BindingRecord| {
+        let always = BindingRecord {
+            condition: None,
+            ..b.clone()
+        };
+        own_local(&b.principal).is_some_and(|who| who.id == user) && gives_admin(&always)
+    };
+    let mut bindings = decoded(rows).into_iter();
+    Ok(bindings.find(|stored| stored.binding.as_ref().is_none_or(is_admin)))
 }
 
 /// The other organization that `to` is of.
@@ -974,6 +994,34 @@ async fn searched(
     let found = resting(st, root, rests).await?;
     let paths = found.iter().map(|(of, b)| binding_path(of, &b.id));
     Ok(paths.collect())
+}
+
+/// Refuses the delete of the local users `users`, `what`, of the organization `org` with the `uid`, while a
+/// role binding on it or in it names one: it would give nothing, and nobody could tell whose it was.
+///
+/// The delete and what names a user are both made on the organization's state key as it was read before, and
+/// put it again: whichever comes second is decided again.
+pub(crate) async fn none_names_user(
+    st: &AppState,
+    by: &Authorized,
+    (org, uid): (&Name, Uuid),
+    users: &[Uuid],
+    what: &str,
+) -> Result<(), ApiError> {
+    let ids: Vec<String> = users.iter().map(Uuid::to_string).collect();
+    let root = Scope::Organization { org: org.clone() };
+    let found = searched(st, &root, |b| {
+        own_local(&b.principal)
+            .is_some_and(|who| who.provider_uid == Some(uid) && ids.contains(&who.id))
+    });
+    let found = found.await?;
+    if found.is_empty() {
+        return Ok(());
+    }
+    let these = named_to(by, Permission::IamRoleBindingsList, org, found).await?;
+    Err(ApiError::FailedPrecondition(format!(
+        "{what} has a role, remove these role bindings first{these}"
+    )))
 }
 
 /// The role binding that the approval of the request `id`, one of support when `is_support`, made: for a
@@ -1301,8 +1349,8 @@ async fn create_in(
             None => None,
             Some(asked) => Some(asked.with_uids(st, org).await?),
         };
-        // Only a tag is looked for by it.
-        let again = again.filter(|_| condition.is_some());
+        // Who deletes a tag or a local user looks for what names it by that key alone.
+        let again = again.filter(|_| condition.is_some() || own_local(to).is_some());
         let record = BindingRecord {
             v: Format,
             uid,

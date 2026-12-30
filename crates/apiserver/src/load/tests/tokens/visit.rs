@@ -78,6 +78,13 @@ impl SignedIn {
         self.e.done("PUT", LETS_IN, says(true, false)).await;
     }
 
+    /// Each lets the other's people in, and its own go to the other.
+    pub(super) async fn agree_both_ways(&self) {
+        for uri in [LETS_OUT, LETS_IN] {
+            self.e.done("PUT", uri, says(true, true)).await;
+        }
+    }
+
     /// The organization `org` has a provider of its own, the same as `acme`'s by its settings.
     async fn provider_at(&self, org: &str) {
         let of = Scope::Organization {

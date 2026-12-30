@@ -414,7 +414,9 @@ torngat access request revoke 0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b --org acme
   - an **identity provider** that they add, change or enable again: whoever controls it can later sign in as anybody of it, a permanent `admin`
     or an approver included;
   - a **[local user](#local-users)** that they create, with whatever role they give them, or a disabled one that they let in again: they hold the
-    code, and can be that user later;
+    code, and can be that user later. With a **reset** they get one with which they can sign in as a user who is there and is no `admin`. If they take
+    the role away from an `admin`, reset them and give it back, they hold the account of an `admin` for good. You see only that the role
+    binding is new, with who made it and when, and that the user is `reset` until the code is used;
   - a **deny rule** that they remove, which held them or somebody else;
   - a **tag** that they change, so that a condition on a role of theirs becomes true;
   - an agreement with **another organization**: a new one with an organization of theirs, and a role for their account there; or one that they
@@ -583,26 +585,51 @@ POST /v1/orgs/acme/users?user_id=marie
 - The answer has the user, with a `metadata.uid`, and a **code**, which is shown this once. With it Marie will make her first passkey. Give it to
   her in a way that nobody else can read: whoever uses it is Marie. It can be used for a day, or for `code_ttl_seconds`, a minute
   to a week.
-- **If the answer is lost, so is the code.** The user was created: they keep the name, and one of the 256 places. That cannot be
-  undone yet: create the user under another name, and disable the first one.
+- **If the answer is lost, so is the code.** The user was created: they keep the name, and one of the 256 places. Make a new code with
+  `:resetPasskeys`, or delete the user.
 - A new user has no role. Give one, or make a deny rule, with the provider `local` and the `uid`, not the name:
   `torngat access grant viewer user:local/0f8c2f0e-6c1d-4a55-8a53-0d8f0c7f9b11 --org acme`.
 - `POST .../users/marie:disable` keeps her out from the next request on, and ends her sessions. It works while the operator has frozen
   the organization. If it is yourself, or the only one left who is `admin` of the organization, it is refused (`WOULD_LOCK_OUT`)
-  unless you send `{"acknowledge_lock_out": true}`.
-- `:disable` also ends a code that was not used yet. A code cannot be made again for now, so only disable who has no passkey yet if they are not
-  to come back.
-- `:enable` lets her in again, **with all the passkeys that she had**, a stolen one too. Send the `metadata.etag` that you read. No session
+  unless you send `{"acknowledge_lock_out": true}`. Look first whether your [emergency account](#the-emergency-account) opens: when it does
+  not, only the operator can let somebody in again, by a recovery of it.
+- `:disable` also ends a code that was not used yet. After `:enable` such a user needs a new one.
+  Sent again for a user who is disabled already, it ends a code that a reset made since then.
+- `:enable` lets her in again, **with all the passkeys that she had**, a stolen one too: remove that
+  one, or reset, before you enable. Send the `metadata.etag` that you read. No session
   comes back: she signs in again.
 - `:revokeSessions` ends her sessions and nothing else: for a lost laptop, for example. While your organization is frozen, use `:disable`.
+- `POST .../users/marie:resetPasskeys` is for who lost every passkey. The answer has a new code, once, as when she was created, and
+  `code_ttl_seconds` is the same. **None of her passkeys signs in from then on**, also if the code is never used, and her sessions end. The passkey
+  that she makes with it replaces them all. For yourself, or the last `admin`, it asks for `acknowledge_lock_out` as `:disable` does.
+- **Another `admin` is reset by the [emergency account](#the-emergency-account) alone.** If Marie has the role `admin` on the organization,
+  under a condition too, everybody else is refused with the reason `EMERGENCY_ACCOUNT_ONLY`: sign in with the emergency account and send the
+  same request. She can reset herself. The same refusal for a user who is no `admin` means that a role binding on the organization cannot be
+  read: remove that one, or use the emergency account. A role of your own does not count, whatever it allows.
+- **This can be got around**: another `admin` takes the role away, resets her, and gives it back. And whoever left the emergency account
+  [only a passkey that is lost](#without-an-admin-for-good) keeps every reset of an `admin` from you, until the operator recovers the account.
+- **Whoever has the code is Marie**, with all her roles, and every `admin` can make one for every user who is no `admin`. So **give the role
+  `admin` once she has made her passkey**: a code that was made before is still good after it. If she has the role already and lost her first code, the
+  emergency account makes another, or you take the role away first. Nobody in your
+  organization is told: until the code is used she shows as `reset`, and afterwards only the `create_time` of her passkey says that it is
+  new. She finds that her own passkey no longer works.
+- `:removePasskey` with `{"name": "phone"}` takes one passkey away, for a phone that was stolen, and ends her sessions. It works while your
+  organization is frozen. The last one is never taken away: use `:resetPasskeys` or `:disable`.
+- `PATCH .../users/marie` changes the display name. `:rename` with `{"name": "marie-t"}` gives her another name to sign in with. She is the same
+  user: her roles, passkeys and sessions stay. The earlier name is free, and somebody else can get it.
+- `DELETE .../users/marie` deletes her, for good: disable her first, and remove the role bindings and the deny rules that name her. The refusal
+  says which they are. An exception of a deny rule does not count: a deleted user is let through no more. Somebody created later under the
+  name is another person, with none of her roles.
+- A deny rule says in `status.local_users` which of your local users that it names are `disabled` or `gone`.
 - `status.state` is `invited` (no passkey yet), `active`, `disabled`, `reset` (no passkey signs in until a new code is used) or `unreadable`
-  (what is stored is damaged: call the operator).
-- An `admin` and an `auditor` see them all. An organization can have 256, disabled ones included. A user cannot be deleted or renamed
-  yet. Service accounts are not among them.
-- **To have no local users**, make a deny rule for everyone on the two permissions that create one and let one in again:
+  (what is stored is damaged: she cannot sign in, and all that can be done is to delete her and create her again).
+- An `admin` and an `auditor` see them all. An organization can have 256, disabled ones included. Service
+  accounts are not among them.
+- **To have no local users**, make a deny rule for everyone on the three permissions that create one, let one in again and make a new code:
 
   ```sh
-  torngat deny-rule create acme/no-local-users --whole-org --for all --permission iam.users.create --permission iam.users.update
+  torngat deny-rule create acme/no-local-users --whole-org --for all --permission iam.users.create --permission iam.users.update \
+    --permission iam.users.resetPasskeys
   ```
 
   Those who are there stay until you disable them. Any `admin` can delete the rule, and the emergency account passes it.
@@ -646,6 +673,8 @@ POST /v1/orgs/acme/users?user_id=marie
 | What was given there and above it, with whether it counts | `GET /v1/orgs/{org}/policy`, `GET /v1/orgs/{org}/projects/{project}/policy` |
 | Local users: create, list, read | `POST /v1/orgs/{org}/users?user_id=NAME`, `GET` on the same, `GET /v1/orgs/{org}/users/{user}` |
 | Keep one out; let them in again; end their sessions | `POST /v1/orgs/{org}/users/{user}:disable`, `:enable`, `:revokeSessions` |
+| Make a new code for one; take a passkey away; rename | `POST /v1/orgs/{org}/users/{user}:resetPasskeys`, `:removePasskey`, `:rename` |
+| Change a display name; delete one | `PATCH`, `DELETE /v1/orgs/{org}/users/{user}` |
 | The roles of the organization | `GET /v1/orgs/{org}/roles`, `GET /v1/orgs/{org}/roles/{role}` |
 | Make, change, delete one of its own | `POST /v1/orgs/{org}/roles?role_id=NAME`, `PATCH`, `DELETE /v1/orgs/{org}/roles/{role}` |
 | Deny rules: make, list | `POST /v1/orgs/{org}/denyRules?deny_rule_id=<name>`, `GET` on the same |

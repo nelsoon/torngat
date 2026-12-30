@@ -732,6 +732,11 @@ async fn every_update_takes_the_object_as_it_was_read() {
     assert_eq!(s, StatusCode::OK, "{v}");
     let mut all: Vec<_> = kinds.iter().map(|k| k.one.as_str()).collect();
     all.push("/v1/orgs/acme/serviceAccounts/app");
+    // As a local user: `a_user_sent_back_as_read_is_taken_and_no_other`.
+    let user = "/v1/orgs/acme/users?user_id=max";
+    let (s, v) = call(&e.app, Method::POST, user, Some(&json!({}))).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    all.push("/v1/orgs/acme/users/max");
     all.extend(tops.keys().map(String::as_str));
     let table = routes::table();
     for r in table

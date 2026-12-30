@@ -583,6 +583,12 @@ fn user_shown_fields() {
     assert_eq!(fields["code"], "CODE");
     fields.as_object_mut().unwrap().remove("code");
     assert_eq!(fields, json!({"user": made.user}));
+    let reset = crate::user::ResetUserPasskeysResponse {
+        user: made.user.clone(),
+        code: made.code.clone(),
+    };
+    is_shown(&reset);
+    assert_eq!(to_json(&reset), to_json(&made));
 }
 
 /// The answers of an upload and of a delete are made for their readers, with no stored object

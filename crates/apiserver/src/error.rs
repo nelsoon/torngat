@@ -20,6 +20,7 @@ use torngat_api::session::{
     ORGANIZATION_SESSIONS_FULL, PERSON_SESSIONS_FULL, SERVICE_SESSIONS_FULL, SESSION_ENDED,
     SIGN_IN_NOT_FINISHED,
 };
+use torngat_api::user::EMERGENCY_ACCOUNT_ONLY;
 use torngat_api::{Name, Scope};
 use torngat_seam::OpError;
 use torngat_seam::holds::Hold;
@@ -489,6 +490,10 @@ pub enum ApiError {
         "only the organization's emergency account (in `system`, an administrator's key) can make this change"
     )]
     KeyOrEmergencyOnly,
+    /// The change is the organization's emergency account's alone: the message says why, and that one signs in
+    /// with it.
+    #[error("{0}")]
+    EmergencyOnly(String),
     /// Whether the caller has the permission could not be decided (logged): nothing was done,
     /// `503` with `Retry-After`. Never an allow.
     #[error("the permission this request needs cannot be checked now: retry")]
@@ -652,6 +657,7 @@ kinds! {
     AdminKeyOnlyEmptyRole: FORBIDDEN PermissionDenied false,
     AdminKeyRefused: FORBIDDEN PermissionDenied false,
     KeyOrEmergencyOnly: FORBIDDEN PermissionDenied false,
+    EmergencyOnly: FORBIDDEN PermissionDenied false,
     PermissionUnchecked: SERVICE_UNAVAILABLE Unavailable true,
     PermissionUnread: SERVICE_UNAVAILABLE Unavailable true,
     DenyRulesUnreadable: SERVICE_UNAVAILABLE Unavailable true,
@@ -783,6 +789,7 @@ impl ApiError {
             }
             ApiError::DeniedAfter(e) => return e.denied.detail(),
             ApiError::AdminKeyRefused => ("ADMIN_KEY_REFUSED", none),
+            ApiError::EmergencyOnly(_) => (EMERGENCY_ACCOUNT_ONLY, none),
             ApiError::DenyRulesUnreadable => ("DENY_RULES_UNREADABLE", none),
             ApiError::ConditionUnanswered => ("CONDITION_UNANSWERED", none),
             ApiError::LimitsUnreadable(_) => ("LIMITS_UNREADABLE", none),
@@ -1330,6 +1337,10 @@ mod tests {
                 r#"{"error":{"code":403,"message":"only the organization's emergency account (in `system`, an administrator's key) can make this change","status":"PERMISSION_DENIED"}}"#,
             ),
             (
+                ApiError::EmergencyOnly(s("x")),
+                r#"{"error":{"code":403,"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","domain":"api.torngat","metadata":{},"reason":"EMERGENCY_ACCOUNT_ONLY"}],"message":"x","status":"PERMISSION_DENIED"}}"#,
+            ),
+            (
                 ApiError::PermissionUnchecked,
                 r#"{"error":{"code":503,"message":"the permission this request needs cannot be checked now: retry","status":"UNAVAILABLE"}}"#,
             ),
@@ -1481,7 +1492,7 @@ mod tests {
                 "NotCleared",
             ]
         );
-        assert_eq!(ApiError::kinds().len(), 71);
+        assert_eq!(ApiError::kinds().len(), 72);
     }
 
     /// What an open console waits for: a store that does not answer, in each form that a check of a

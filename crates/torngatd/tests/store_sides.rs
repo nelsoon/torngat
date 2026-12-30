@@ -792,6 +792,12 @@ const KEYLESS: &[(&str, &str, &str)] = &[
     ),
     (
         "crates/apiserver/src/users.rs",
+        "act_in",
+        "`torngat_iam`'s path of a local user's name (`name_key`), the new one of a rename, of the organization in \
+         the path",
+    ),
+    (
+        "crates/apiserver/src/users.rs",
         "read_one",
         "`torngat_iam`'s path of a local user's name (`name_key`), of the organization in the path",
     ),
@@ -3603,6 +3609,13 @@ const API_OFF_LIST: &[(&str, &str, &str, &str, &str)] = &[
         "Tenant",
         "iam/platform/state",
         "of a decision on the platform, which no customers' route asks",
+    ),
+    (
+        "crates/apiserver/src/role_bindings.rs",
+        "may_make_admin",
+        "Tenant",
+        "iam/platform",
+        "by the function that names any scope's: the users' routes ask it of their organization",
     ),
     (
         "crates/apiserver/src/role_bindings.rs",

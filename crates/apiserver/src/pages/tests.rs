@@ -213,6 +213,7 @@ fn what_is_read_with_no_bound_of_bytes_is_no_page() {
         // The records of the local users that role bindings and deny rules name, a few in one view.
         "local_users.rs find: read_set",
         "outside.rs agreed_with: read_set",
+        "role_bindings.rs may_make_admin: read_prefixes",
         "role_bindings.rs read_set: read_set",
         "role_bindings.rs read_with: read_prefixes",
         "tag_bindings.rs tags_by_name: list",
@@ -238,6 +239,7 @@ fn what_is_read_with_no_bound_of_bytes_is_no_page() {
         "role_bindings.rs resting: list",
         "tags.rs attached: list",
         "tenancy/delete.rs what_is_in: list",
+        "users.rs unreadable_at: list",
         "tenancy/empty.rs an_object_of: list",
         "tenancy/empty.rs refuse_in_use: list",
         "tenancy/folders.rs read: list",

@@ -2610,13 +2610,33 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
                 // Not under a freeze: each call moves the organization's state key, on which the recovery of
                 // its emergency account is written.
                 (users::REVOKE_SESSIONS, IamUsersDisable),
+                (users::RENAME, IamUsersUpdate),
+                (users::RESET_PASSKEYS, IamUsersResetPasskeys),
+                (users::REMOVE_PASSKEY, IamUsersRemovePasskey),
             ])
-            .with_past_a_freeze(&[users::DISABLE]),
+            .with_past_a_freeze(&[users::DISABLE, users::REMOVE_PASSKEY]),
         custom(users::DISABLE, users::disable_user),
         vec![
             custom(users::ENABLE, users::enable_user),
             custom(users::REVOKE_SESSIONS, users::revoke_user_sessions),
+            custom(users::RENAME, users::rename_user),
+            custom(users::RESET_PASSKEYS, users::reset_user_passkeys),
+            custom(users::REMOVE_PASSKEY, users::remove_user_passkey),
         ],
+    )
+    .add(
+        Patch,
+        USER,
+        Writes,
+        organization(IamUsersUpdate),
+        users::update_user,
+    )
+    .add(
+        Delete,
+        USER,
+        Writes,
+        organization(IamUsersDelete),
+        users::delete_user,
     )
     .add(
         Get,
@@ -3590,7 +3610,7 @@ mod tests {
     /// turning off (`a_frozen_customer_can_still_turn_an_account_off`).
     #[test]
     fn what_passes_a_freeze_known_answer() {
-        const KNOWN: [&str; 14] = [
+        const KNOWN: [&str; 15] = [
             "GET /v1/orgs/{org}/projects/{project}/images/{image}/upload",
             "POST /v1/orgs/{org}/emergency:removePasskey",
             "POST /v1/orgs/{org}/identityProviders/{provider}:disable",
@@ -3602,6 +3622,8 @@ mod tests {
             "POST /v1/orgs/{org}/accessRequests/{request}:revoke",
             // Not `:revokeSessions` beside it: what is disabled writes once.
             "POST /v1/orgs/{org}/users/{user}:disable",
+            // Three times at most for a user, as the last passkey stays.
+            "POST /v1/orgs/{org}/users/{user}:removePasskey",
             "PATCH /v1/orgs/{org}/serviceAccounts/{account}",
             "DELETE /v1/orgs/{org}/serviceAccounts/{account}/keys/{key}",
             "DELETE /v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations/{other}",
@@ -3833,6 +3855,7 @@ mod tests {
                 "POST /v1/orgs/{org}/identityProviders/{provider}:disable\n\
                  POST /v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations/{other}:newReference\n\
                  POST /v1/orgs/{org}/users/{user}:disable\n\
+                 POST /v1/orgs/{org}/users/{user}:resetPasskeys\n\
                  POST /v1/orgs/{org}/users/{user}:revokeSessions\n\
                  POST /v1/platform/identityProviders/{provider}:disable"
             )
@@ -3967,6 +3990,19 @@ mod tests {
                 ":revokeSessions",
                 "revoke_user_sessions",
                 "RevokeUserSessionsRequest",
+                "User",
+            ),
+            (":rename", "rename_user", "RenameUserRequest", "User"),
+            (
+                ":resetPasskeys",
+                "reset_user_passkeys",
+                "ResetUserPasskeysRequest",
+                "ResetUserPasskeysResponse",
+            ),
+            (
+                ":removePasskey",
+                "remove_user_passkey",
+                "RemoveUserPasskeyRequest",
                 "User",
             ),
             (
@@ -4467,6 +4503,11 @@ POST /v1/orgs/{org}/users/{user} iam.users.update
 POST /v1/orgs/{org}/users/{user}:disable iam.users.disable
 POST /v1/orgs/{org}/users/{user}:enable iam.users.update
 POST /v1/orgs/{org}/users/{user}:revokeSessions iam.users.disable
+POST /v1/orgs/{org}/users/{user}:rename iam.users.update
+POST /v1/orgs/{org}/users/{user}:resetPasskeys iam.users.resetPasskeys
+POST /v1/orgs/{org}/users/{user}:removePasskey iam.users.removePasskey
+PATCH /v1/orgs/{org}/users/{user} iam.users.update
+DELETE /v1/orgs/{org}/users/{user} iam.users.delete
 GET /v1/orgs/{org}/serviceAccounts iam.serviceAccounts.list
 POST /v1/orgs/{org}/serviceAccounts iam.serviceAccounts.create
 GET /v1/orgs/{org}/serviceAccounts/{account} iam.serviceAccounts.get
@@ -4860,6 +4901,11 @@ POST /v1/orgs/{org}/users/{user}: admin
 POST /v1/orgs/{org}/users/{user}:disable: admin
 POST /v1/orgs/{org}/users/{user}:enable: admin
 POST /v1/orgs/{org}/users/{user}:revokeSessions: admin
+POST /v1/orgs/{org}/users/{user}:rename: admin
+POST /v1/orgs/{org}/users/{user}:resetPasskeys: admin
+POST /v1/orgs/{org}/users/{user}:removePasskey: admin
+PATCH /v1/orgs/{org}/users/{user}: admin
+DELETE /v1/orgs/{org}/users/{user}: admin
 GET /v1/orgs/{org}/serviceAccounts: admin, auditor, service-account-key-admin
 POST /v1/orgs/{org}/serviceAccounts: admin
 GET /v1/orgs/{org}/serviceAccounts/{account}: admin, auditor, service-account-key-admin

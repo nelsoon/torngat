@@ -1727,7 +1727,9 @@ instance's link cleared (one transaction).
   fourth has the uid at the user's name. `crates/iam/src/local.rs` says where: `users/<uid>`, `usernames/<name>`,
   `accounts/<uid>` and `codes/<uid>`, under `iam/orgs/<org>/local/`. An `admin` makes one at `/v1/orgs/{org}/users` (`api/src/user.rs`,
   `crates/apiserver/src/users.rs`), at most 256, and is answered the code for their first passkey, once; `:disable`, `:enable`
-  and `:revokeSessions` on one stop them, let them in again and end their sessions. Nobody signs in as one yet. No identity
+  and `:revokeSessions` on one stop them, let them in again and end their sessions, `:resetPasskeys` answers a new code and shuts the
+  account until it is used (of another administrator by the emergency account alone), `:removePasskey` takes one passkey away, never the last, and `:rename` moves the name. A user is
+  deleted once they are disabled and no role binding and no deny rule names them. Nobody signs in as one yet. No identity
   provider can be named `local`, which stands for the provider in their names with the organization's own uid as its
   uid (`crates/apiserver/src/local_users.rs`). A session of one, and a visit made of it, lets them in only while the
   gate finds their record there, not disabled, with the generation that the session has: the record is one key more in
