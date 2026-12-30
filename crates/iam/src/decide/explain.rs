@@ -411,8 +411,21 @@ fn is_of_the_name(principal: &Grantee, asked: &Grantee, who: &Who) -> bool {
         (Grantee::ServiceAccount(to), Grantee::ServiceAccount(asked)) => {
             to.owner == asked.owner && to.account == asked.account
         }
-        // A group asks for nothing.
-        (Grantee::User(_) | Grantee::Group(_), Grantee::Group(_) | Grantee::ServiceAccount(_))
-        | (Grantee::ServiceAccount(_), Grantee::User(_) | Grantee::Group(_)) => false,
+        // A group asks for nothing. Nor is there an earlier support.
+        (
+            Grantee::User(_) | Grantee::Group(_),
+            Grantee::Group(_) | Grantee::ServiceAccount(_) | Grantee::PlatformSupport {},
+        )
+        | (
+            Grantee::ServiceAccount(_),
+            Grantee::User(_) | Grantee::Group(_) | Grantee::PlatformSupport {},
+        )
+        | (
+            Grantee::PlatformSupport {},
+            Grantee::User(_)
+            | Grantee::Group(_)
+            | Grantee::ServiceAccount(_)
+            | Grantee::PlatformSupport {},
+        ) => false,
     }
 }
