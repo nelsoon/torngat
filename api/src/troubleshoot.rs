@@ -208,7 +208,7 @@ pub enum UndecidedReason {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct TroubleshotPrincipal {
     /// Whether they belong to the organization now: who does not has nothing in it, whatever the role
-    /// bindings say. Absent when that could not be read.
+    /// bindings say. Always true for the platform's support. Absent when that could not be read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub belongs: Option<bool>,
     /// Whether the service account, or the identity provider of the user, is disabled: they cannot make a

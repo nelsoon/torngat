@@ -173,8 +173,15 @@ the last lines name those that would do. It changes nothing.
 - When your identity provider is set up to say no groups at all, the answer takes that into account, and `--group` is refused.
 - **Ask about the place where the permission is used**: `compute.instances.create` on a project, `iam.tagKeys.create` on the organization. On
   another kind of place the question is refused, and the refusal says where to ask.
+  `tenancy.projectQuotas.update` and `iam.eligibilities.create` are asked on the organization, and then on the project too (the second one on a folder
+  too): ask on the organization. A deny rule on the project can still refuse them, and the refusal names that rule.
 - **It says nothing of people and service accounts of another organization**: ask an administrator of theirs about the account itself, and
   look at the role bindings here with `torngat access list`.
+- **A [local user](#local-users)** is asked about as `user:local/UID`, with the uid and not the name. They are in no group. One
+  who is disabled is told as the people of a disabled identity provider are: `denied`, on a line of its own, with no role named.
+- `allowed` for `iam.users.resetPasskeys` does not cover the passkeys of another `admin`: only the
+  [emergency account](#the-emergency-account) resets those.
+- **The [platform's support](#let-the-platforms-support-in)** is asked about as `platform_support`. The roles named for it are those that you can approve.
 - For a service account no role of the organization's own is named among those that would do.
 - **A service account that is disabled** is said on a line of its own. The first line is then what it would get once it is enabled: until then every
   request of it is refused, also where the answer is `allowed`.

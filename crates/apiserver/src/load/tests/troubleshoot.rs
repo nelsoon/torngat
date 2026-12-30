@@ -276,6 +276,22 @@ async fn a_permission_is_explained_where_it_is_asked() {
         let why = v["error"]["message"].as_str().unwrap();
         assert!(why.contains(&format!("is asked on {place},")), "{why}");
     }
+    // Not "never on a project": a refusal there names the project.
+    for (permission, place) in [
+        ("tenancy.projectQuotas.update", "the project"),
+        ("iam.eligibilities.create", "the folder or the project"),
+    ] {
+        let body = question(person("pat"), permission, &web());
+        let (status, v) = e.by_key("POST", WHY, body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{permission}: {v}");
+        let why = v["error"]["message"].as_str().unwrap();
+        let want = format!(
+            "and then on {place} too: ask on the organization. A deny rule on the project can"
+        );
+        assert!(why.contains(&want) && !why.contains("never"), "{why}");
+        let there = question(person("pat"), permission, &org());
+        assert_eq!(e.why(there).await["access"], "denied");
+    }
     let there = question(person("pat"), "iam.tagKeys.create", &org());
     assert_eq!(e.why(there).await["access"], "denied");
     e.store.shutdown().await.unwrap();

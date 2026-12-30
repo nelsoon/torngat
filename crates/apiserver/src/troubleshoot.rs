@@ -69,6 +69,13 @@ pub(crate) async fn troubleshoot_policy(
     }
     let (kind, places) = (asked.node.kind(), asked_on(permission));
     if !places.contains(&kind) {
+        if let Some(place) = asked_below_too(permission) {
+            return Err(invalid(format!(
+                "node: {permission} is asked on the organization, and then on {place} too: ask on the \
+                 organization. A deny rule on the project can still refuse it, and the refusal names \
+                 that rule"
+            )));
+        }
         let or: Vec<_> = places.iter().map(|k| a_place(*k)).collect();
         return Err(invalid(format!(
             "node: {permission} is asked on {}, and never on {}: a role there does not give it",
