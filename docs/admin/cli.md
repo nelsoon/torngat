@@ -95,14 +95,14 @@ no option to skip the check.
   that you name is used on both, and an administrator's key is refused by the customers' API (`403`,
   [what you cannot do there](organizations.md#what-you-cannot-do-in-a-customers-organization)). The key is never taken on the command line, never printed, and never sent: the
   client proves it in the TLS handshake. See [Administrator keys](#administrator-keys).
-- `--session NAME` (`TORNGAT_SESSION`): act with a [session](../user/sign-in.md), a person's sign-in or a service account's switch to another
+- `--session NAME` (`TORNGAT_SESSION`): act with a [session](../user/sign-in.md), a person's sign-in or a service account's impersonation in another
   organization, not with a key file alone. Without it, the key file that you name is used; else, for the operators' API, the one at its default place, if it is there; else
   the one session there is. Of a session and a key file both given, an option goes before a variable; both as options, or both as
   variables, are refused. `torngat login` makes one, `torngat login --user` one of a [local user](../user/sign-in.md#sign-in-with-a-passkey), and `torngat login --super-admin` one of the organization's [super admin](../user/sign-in.md#the-super-admin), which is used
   without `--session` only when there is no other. A session keeps the API's addresses and the CA certificate it was made with: they are used when neither
   `--api` nor `TORNGAT_API`, or neither `--ca-file` nor `TORNGAT_CA_FILE`, is given. `torngat whoami` says who the API takes you for (with a key, give
   `--organization`), and `torngat logout` ends a session and removes it. `torngat org switch ORG` makes one at another organization
-  of the session you have ([people of other organizations](../user/external-organizations.md#switch-to-another-organization)),
+  of the session you have ([external organizations](../user/external-organizations.md#switch-to-another-organization)),
   or of a service account's key ([service accounts](../user/service-accounts.md#use-it-in-your-program)): that session is used
   beside the key, whose file it names, and only with the key it was made with: another key in the file makes a new one.
 - `--project ORG/PROJECT` (`TORNGAT_PROJECT`): for volumes, instances, and the images and networks of a project. A delete
@@ -116,7 +116,7 @@ not reachable, the answer is not JSON, a timeout) also print `error: ...` and ex
 update, delete) answered `503` without `Retry-After`, or with no answer at all, may have been made: the error says
 so. Read before you send it again; a `409` (`ALREADY_EXISTS`, or a changed object) or a `404` right after you run a
 create or a delete again may mean that the first one was done. When the constraints of an organization cannot be read, the
-`503` says that nothing was made; so it does for its limits with a formula. A wrong command line
+`503` says that nothing was made; so it does for its custom constraints. A wrong command line
 exits with 2. Hidden characters in what the server says (control, bidi and zero-width characters) are shown as
 `^X` or `\u{XXXX}` in tables, errors and console output, and as JSON escapes in JSON.
 
@@ -549,7 +549,7 @@ torngat project delete acme/web [--uid UID]
 - `torngat service-account` works on the service accounts of an organization and their keys: see
   [service accounts](../user/service-accounts.md).
 - `torngat external-org` works on what an organization says of others: see
-  [people of other organizations](../user/external-organizations.md).
+  [external organizations](../user/external-organizations.md).
 - A delete is refused while something is in the object. Without `--uid`, the delete of a project or a folder is of the one that has the
   name now; give it in a script that may send the delete again.
 - `org delete` asks you to type the organization's name before it sends anything, because that name can never be used
@@ -769,20 +769,20 @@ torngat custom-constraint delete acme/size
 torngat custom-constraint delete-all acme [--confirm acme]
 ```
 
-- A limit is written `ORG/LIMIT` and is for all the projects of the organization: `--project` is refused.
+- A constraint is written `ORG/CONSTRAINT` and is for all the projects of the organization: `--project` is refused.
 - `test` tries a formula on an object in a file, or on one that exists, and stores nothing
   ([an example](../user/projects.md#try-a-formula)). It succeeds whatever the formula says: look at `result`.
-- `--on` says when the limit counts; without it, `create` and `update` both. `update` replaces what is given in one step and
+- `--on` says when the constraint counts; without it, `create` and `update` both. `update` replaces what is given in one step and
   keeps the rest.
 - Everybody with a role on the organization can read a formula and its message. A file that holds a private key is not sent.
-- A create or a change that a limit refuses (`CONSTRAINT_VIOLATED`), or that has no answer (`CONSTRAINT_FAILED`), prints
-  the command that shows each of these limits. `503` "a formula cannot be checked now" was tried twice already: see
+- A create or a change that a constraint refuses (`CONSTRAINT_VIOLATED`), or that has no answer (`CONSTRAINT_FAILED`), prints
+  the command that shows each of these constraints. `503` "a formula cannot be checked now" was tried twice already: see
   [troubleshooting](troubleshooting.md).
-- `delete-all` works only when the limits cannot be read, and asks you to type the organization's name. After an update of the
+- `delete-all` works only when the constraints cannot be read, and asks you to type the organization's name. After an update of the
   platform, or a return to the version before, look first whether the other version reads them.
-- The limits hold for the organization's super admin too.
+- The constraints hold for the organization's super admin too.
 
-See [limits with a formula](../user/projects.md#custom-constraints).
+See [custom constraints](../user/projects.md#custom-constraints).
 
 ## Tags
 

@@ -1454,7 +1454,7 @@ mod tests {
         )
         .await;
         assert!(
-            matches!(&r, Err(ApiError::FailedPrecondition(m)) if m.contains("withdraw the force first")),
+            matches!(&r, Err(ApiError::FailedPrecondition(m)) if m.contains("cancel the force first")),
             "{r:?}"
         );
         assert_eq!(read(key.clone()).await.revision, cur.revision);
@@ -1582,7 +1582,7 @@ mod tests {
             matches!(&e, ApiError::FailedPrecondition(m)
                 if m.contains("192.0.2.6:7445 was not applied")
                     && m.contains("was set back")
-                    && m.contains("withdraw the force first")),
+                    && m.contains("cancel the force first")),
             "{e:?}"
         );
         let after = read().await;
@@ -1965,7 +1965,7 @@ mod tests {
             matches!(e, ApiError::FailedPrecondition(m)
                 if m.contains("cannot be made a controller now")
                     && m.contains("this update was not undone")
-                    && m.contains("withdraw the force first")
+                    && m.contains("cancel the force first")
                     && m.contains("is still a standby controller's")
                     && m.contains("may mark that record removing")),
             "{e:?}"

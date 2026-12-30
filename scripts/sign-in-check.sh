@@ -138,7 +138,7 @@ as_super_admin provider web-secret set acme/corp --secret-file "$tmp/provider/se
 sleep 2 # The customers' program keeps the list of providers for a second.
 WITH_SECRET=1 browse real/sso.spec.ts
 # The session of a person in Chrome, which binds it to a key, and of the same person at another organization that
-# lets the people of theirs in (docs/user/other-organizations.md). Its own super admin does what is its own.
+# lets the people of theirs in (docs/user/external-organizations.md). Its own super admin does what is its own.
 "$torngat" org create partner >/dev/null
 "$torngat" org super-admin-code partner --out "$tmp/partner-code" >/dev/null
 CODE_FILE=$tmp/partner-code browse real/partner.spec.ts

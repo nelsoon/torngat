@@ -200,7 +200,7 @@ The cluster is then as it was at the backup:
 - **The suspensions are those of then.** One that was resumed since is back: the customer's instances stop again. One that was
   made since is gone: **the instances it kept stopped start** as soon as their node connects. Compare
   `torngat suspension list` with the list you saved as soon as the restored controller answers, if you can before the other
-  nodes reach it (step 4): suspension again what is missing, and resume what came back. Compare LEVEL and DELETES too, and set
+  nodes reach it (step 4): suspend again what is missing, and resume what came back. Compare LEVEL and DELETES too, and set
   them right with `torngat suspension change`: a suspension is back as it was then. **One that you raised to `stopped` since is at
   `changes` again, and its instances run**; one that you made refuse deletes since can allow them again. Without a saved
   list, the logs of the old API servers have a line with `operator_suspension` for each suspension, each change and each resume. A

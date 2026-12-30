@@ -145,7 +145,7 @@ async fn the_super_admin_sign_in_leaves_the_person_s_file() {
 
 /// A person's session goes before the super admin's, which is used only when it is alone or named.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_super_admin_session_is_chosen_by_its_name_beside_another() {
+async fn a_super_admin_session_is_chosen_by_its_name_beside_another() {
     let s = Signed::new(3600).await;
     let person = s.kept()["token"].as_str().unwrap().to_owned();
     s.signs_in_as_super_admin(&[]);
@@ -284,7 +284,7 @@ async fn a_refusal_that_no_passkey_changes_is_not_waited_past() {
 /// Refused before a passkey is asked for: a file that is a person's, a name that cannot be, options that are
 /// for a provider.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_super_admin_sign_in_takes_no_other_session_s_name() {
+async fn a_super_admin_sign_in_takes_no_other_session_s_name() {
     let s = Signed::new(3600).await;
     let before = s.kept();
     let refused = async |mut cmd: Command, why: &str| {

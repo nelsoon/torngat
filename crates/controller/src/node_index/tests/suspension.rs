@@ -85,7 +85,7 @@ async fn only_the_nodes_of_a_scope_are_woken() {
 /// A record that does not decode suspends the scope its key names, read at the build or seen
 /// later. A node is told only of what is on it, of its organization and of its project alike.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_suspension_record_that_does_not_decode_suspensions_its_scope() {
+async fn a_suspension_record_that_does_not_decode_suspends_its_scope() {
     let (_dir, store) = store().await;
     suspension_with(&store, &acme(), b"not a record".to_vec()).await;
     let index = three_nodes(&store).await;

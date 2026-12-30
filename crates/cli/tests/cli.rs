@@ -442,7 +442,7 @@ async fn cli_against_the_api() {
     e.ok(&["node", "set-roles", "n1", "compute"]).await;
     // Taken away also while an instance is on the node (owner's decision Q28 a, #240 RR-6): its
     // removal opens and names the instance; its force waits `--wait`, asked with the typed
-    // confirmation, and is withdrawn; given back, the removal is cancelled.
+    // confirmation, and is cancelled; given back, the removal is cancelled.
     e.ok(&["node", "set-roles", "n1", "storage"]).await;
     let o = e.ok(&["node", "removals"]).await;
     assert!(
@@ -485,13 +485,9 @@ async fn cli_against_the_api() {
     );
     let o = e.run(&["node", "set-roles", "n1", "compute,storage"]).await;
     assert_eq!(o.code, 1);
-    assert!(
-        o.stderr.contains("withdraw the force first"),
-        "{}",
-        o.stderr
-    );
+    assert!(o.stderr.contains("cancel the force first"), "{}", o.stderr);
     let o = e.ok(&["node", "cancel-force-remove", "n1"]).await;
-    assert!(o.stdout.contains("force withdrawn"), "{}", o.stdout);
+    assert!(o.stdout.contains("force cancelled"), "{}", o.stdout);
     e.ok(&["node", "set-roles", "n1", "compute,storage"]).await;
     // On a node: it stays, `deleting`, until its node has stopped it.
     let o = e.ok(&run(&["instance", "delete", "onnode"])).await;
@@ -2744,7 +2740,7 @@ async fn organizations_let_people_in_and_out() {
         let line = |l: &str| l.split_whitespace().collect::<Vec<_>>().join(" ");
         listed.lines().map(line).collect::<Vec<_>>()
     };
-    const HEAD: &str = "ORGANIZATION LETS IN LETS OUT";
+    const HEAD: &str = "ORGANIZATION INBOUND OUTBOUND";
     ok("org create acme").await;
     ok("org create partner").await;
     ok("external-org set acme/partner --inbound").await;
@@ -2985,7 +2981,7 @@ async fn custom_constraints_are_made_changed_and_deleted() {
         ),
         (new(&["--expression-file=pasted"]), 1, "holds a private key"),
         (limit(&["update", "acme/size"]), 2, "--expression"),
-        (limit(&["delete", "size"]), 2, "ORG/LIMIT"),
+        (limit(&["delete", "size"]), 2, "ORG/CONSTRAINT"),
         (limit(&["list"]), 2, "--org"),
         (
             limit(&["list", "--org=acme", "--project=acme/web"]),

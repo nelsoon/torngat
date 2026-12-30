@@ -165,7 +165,7 @@ mod tests {
     /// An object that cannot be read, or is of another version, frees nothing: what was suspended
     /// stays so, and the rest is neither started nor stopped; the next one that reads decides.
     #[test]
-    fn an_object_that_cannot_be_read_frees_and_suspensions_nothing() {
+    fn an_object_that_cannot_be_read_frees_and_suspends_nothing() {
         let v2 = br#"{"v":2,"orgs":[],"projects":[]}"#.as_slice();
         for bad in [b"not json".as_slice(), b"{}", v2] {
             let mut h = Holds::default();

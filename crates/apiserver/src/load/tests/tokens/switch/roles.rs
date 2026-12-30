@@ -691,7 +691,7 @@ async fn a_guest_removes_the_last_admin() {
         assert_eq!(got, status, "{v}");
     };
     removes(409).await;
-    s.an_super_admin("partner").await;
+    s.a_super_admin("partner").await;
     removes(200).await;
     removes(404).await;
     s.end().await;

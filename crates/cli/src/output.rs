@@ -616,7 +616,7 @@ fn compute_line(r: &Value) -> Option<String> {
     let force = match (text("/compute/force_started"), text("/compute/force_at")) {
         (Some(t), _) => format!("; its force started at {t}: the node stops every guest on it"),
         (None, Some(t)) => format!(
-            "; a force is due at {t} (`torngat node cancel-force-remove {node}` withdraws it until then)"
+            "; a force is due at {t} (`torngat node cancel-force-remove {node}` cancels it until then)"
         ),
         (None, None) => String::new(),
     };
@@ -1392,7 +1392,7 @@ pub const DENY_RULES: Columns = Columns {
 
 /// What an organization says of others: whether each way is allowed and the other agrees.
 pub const EXTERNAL: Columns = Columns {
-    headers: &["ORGANIZATION", "LETS IN", "LETS OUT"],
+    headers: &["ORGANIZATION", "INBOUND", "OUTBOUND"],
     row: |v| {
         let way = |says: &str, state: &str| match v[says].as_bool() {
             // What says neither cannot be read.
@@ -1417,7 +1417,7 @@ pub const ALLOWED_EXTERNAL: Columns = Columns {
     },
 };
 
-/// The limits with a formula of an organization: flat records, no metadata.
+/// The custom constraints of an organization: flat records, no metadata.
 pub const CUSTOM_CONSTRAINTS: Columns = Columns {
     headers: &["NAME", "KIND", "ON", "FORMULA", "MESSAGE"],
     row: |v| {

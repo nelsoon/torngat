@@ -106,7 +106,7 @@ torngat support revoke acme 0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b
 - An organization can have 8 that are pending or active. 512 that are over are kept.
 - You see that the customer approved, denied or ended it, not who did.
 - What you were not given is refused with `403` and `ADMIN_KEY_REFUSED`, as without an access. You cannot give anybody a role.
-- A suspended organization or project is not asked for: End the suspension first, or change nothing. An access that runs while you suspend it goes on
+- A suspended organization or project is not asked for: end the suspension first, or change nothing. An access that runs while you suspend it goes on
   reading, and changes nothing.
 
 ## Its first administrator
@@ -162,7 +162,7 @@ Two things that this costs:
 - **It needs the sign-in's page and a passkey.** While [the pages](install.md#browsers) do not work, or the name in `SIGN_IN` is not
   right, nobody uses the code, and you have no other way to let somebody in: repair the pages first.
 - **While the organization is suspended nobody is made `admin`.** The account signs in, reads, and disables providers and service
-  accounts. Everything else waits until you End the suspension.
+  accounts. Everything else waits until you end the suspension.
 
 If somebody hostile is in the organization, keep them out before you let anybody in:
 
@@ -180,8 +180,8 @@ If somebody hostile is in the organization, keep them out before you let anybody
    torngat --session acme-super-admin user disable acme/marie
    torngat --session acme-super-admin service-account list --org acme
    torngat --session acme-super-admin service-account disable acme/deploy
-   torngat --session acme-super-admin outside list --org acme
-   torngat --session acme-super-admin outside delete acme/partner
+   torngat --session acme-super-admin external-org list --org acme
+   torngat --session acme-super-admin external-org delete acme/partner
    ```
 
    A suspension lets everybody disable, and delete keys and agreements, whoever is hostile too. Each of these can refuse the command of step 2
@@ -323,7 +323,7 @@ Or somebody hostile has one, or an organization in use never had the account: ma
 torngat org super-admin-code acme --recover --out acme-code
 ```
 
-1. If somebody hostile is in the organization, first [suspension it](#suspend-a-customer), and go on as [there](#when-nobody-administers-it-any-more).
+1. If somebody hostile is in the organization, first [suspend it](#suspend-a-customer), and go on as [there](#when-nobody-administers-it-any-more).
    A recovery goes through a suspension, and so does the use of its code. Suspend it also when the command says "changed: read it
    again", or the code's use is answered `503`: something in the organization changes all the time. Then send it again.
 2. **Be sure who asks you for it**: the platform cannot tell whether that person speaks for the customer.
@@ -621,10 +621,10 @@ torngat suspension resume acme/web --reason "paid"
 - A [restore](backup.md#restore) brings back the suspensions of the backup's day, at their level and `deletes` of then, and
   loses later ones. Compare them after it, the level and `deletes` too, and set those right with `torngat suspension change`: a
   suspension that you raised to `stopped` after the backup is at `changes` again, and its instances run.
-- An organization or a project that is being deleted cannot be suspended. One that is suspended is not deleted: End the suspension
+- An organization or a project that is being deleted cannot be suspended. One that is suspended is not deleted: end the suspension
   first.
 - Removing a node, or its `compute` role, waits for the suspended instances on it, at both levels, and the customer cannot stop
-  or delete them. Force the removal; or End the suspension; or allow deletes, so that they can be deleted. The level `stopped`
+  or delete them. Force the removal; or end the suspension; or allow deletes, so that they can be deleted. The level `stopped`
   alone does not help: the removal waits for instances that their owner wants running, also when a suspension stopped them.
 - There can be 6,000 suspensions at a time. Suspend an organization rather than each of its projects.
 - Each suspension, each change of one and each resume is a line in the API server's log, with `operator_suspension`, what it is on, the suspension's id, its
@@ -653,7 +653,7 @@ start of an instance is one.
   you allow deletes.
 - **A record that is damaged counts as `stopped`, with deletes refused, whatever it said before**: the instances under a
   suspension at `changes` then go off. `torngat suspension list` shows it as `unreadable`. Resume it by the name of what it is on, then
-  suspension again with `--level changes`. The instances are off until the suspension ends, and the customer can change things between the
+  suspend again with `--level changes`. The instances are off until the suspension ends, and the customer can change things between the
   two.
 - **Use `changes` only once every controller is updated.** One of an earlier version cannot read such a suspension and stops the
   instances. Before you go back to an earlier version, resume these suspensions or set them to `stopped`.
@@ -677,7 +677,7 @@ an organization is suspended, its projects. Everything else stays refused.
 - A suspension keeps its changes, with who, when and why, in `changes` (`torngat suspension show`). The customer reads whether
   deletes are allowed and the level, not the reason of the change. A suspension takes 16 changes, fewer with long reasons. After
   that you can still make it stricter (refuse deletes, or set `stopped`), but not loosen it, also not in one thing while the
-  other gets stricter: for that, End the suspension and suspend again, and the instances start in between. That last change is in the API server's log, with who and when, and not in `changes`; its reason is not kept. So
+  other gets stricter: for that, end the suspension and suspend again, and the instances start in between. That last change is in the API server's log, with who and when, and not in `changes`; its reason is not kept. So
   if the last of `changes` does not match what the suspension says, a later change is only in the log.
 - **Allow deletes only once every controller is updated.** One of an earlier version cannot read such a suspension: it still
   suspensions, and refuses deletes and changes of the suspension.

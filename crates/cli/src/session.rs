@@ -1795,7 +1795,7 @@ pub(crate) struct SwitchArgs {
 #[derive(clap::Args, Debug)]
 pub(crate) struct ImpersonateArgs {
     /// The service account of the other organization to act as, which trusts the key's: ORG/ACCOUNT
-    #[arg(value_parser = crate::service_account::parse_account)]
+    #[arg(value_name = "ORG/ACCOUNT", value_parser = crate::service_account::parse_account)]
     target: AccountName,
     /// The organization that the key's service account is of
     #[arg(long, value_name = "ORG", value_parser = crate::common::parse_name)]

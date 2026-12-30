@@ -9562,7 +9562,7 @@ async fn host_target_and_role_changes_log_the_administrator_key_s_name() {
             ("host target changed", 1),
             ("compute taken away", 1),
             ("a force of the removal of compute was asked", 1),
-            ("the force of a removal of compute was withdrawn", 1),
+            ("the force of a removal of compute was cancelled", 1),
             ("compute given back", 1),
             ("the wait for a removed member was ended", 1),
             ("placement changed", 1),
@@ -9746,7 +9746,7 @@ async fn an_undone_node_update_logs_the_administrator_key_s_name() {
         to(adding, learner).await;
     })
     .await;
-    refused(answer, "withdraw the force first");
+    refused(answer, "cancel the force first");
     assert_named(
         &logs.text(),
         &[

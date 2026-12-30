@@ -1,7 +1,7 @@
-//! `torngat custom-constraint`: an organization's own limits, each with a formula, on what is made and
+//! `torngat custom-constraint`: an organization's own constraints, each with a formula, on what is made and
 //! changed in all its projects.
 //!
-//! A limit is always named with its organization, `ORG/LIMIT`. The API checks the formula; here is
+//! A constraint is always named with its organization, `ORG/CONSTRAINT`. The API checks the formula; here is
 //! only what can be said without reading it as CEL.
 
 use std::collections::BTreeMap;
@@ -24,7 +24,7 @@ use crate::members::confirm;
 use crate::output::{self, FileArg};
 use crate::tag::parse_tag;
 
-/// `ORG/LIMIT`.
+/// `ORG/CONSTRAINT`.
 #[derive(Debug, Clone)]
 pub(crate) struct LimitName {
     org: Name,
@@ -33,13 +33,13 @@ pub(crate) struct LimitName {
 
 fn parse_limit(s: &str) -> Result<LimitName, &'static str> {
     // Two names, as ORG/PROJECT is.
-    let (org, limit) = org_and_project(s).ok_or("ORG/LIMIT, with valid names")?;
+    let (org, limit) = org_and_project(s).ok_or("ORG/CONSTRAINT, with valid names")?;
     Ok(LimitName { org, limit })
 }
 
 #[derive(Args, Debug)]
 pub(crate) struct One {
-    /// ORG/LIMIT
+    /// ORG/CONSTRAINT
     #[arg(value_parser = parse_limit)]
     name: LimitName,
 }
@@ -108,14 +108,14 @@ fn read(path: &Path, option: &'static str) -> Result<String, String> {
 
 #[derive(Subcommand, Debug)]
 pub(crate) enum CustomConstraintCmd {
-    /// The limits with a formula of an organization
+    /// The custom constraints of an organization
     List {
         #[arg(long, value_parser = parse_name)]
         org: Name,
     },
     #[command(visible_alias = "show")]
     Get(One),
-    /// Make a limit, in all the projects of the organization. It counts from the next request on, for
+    /// Make a constraint, in all the projects of the organization. It counts from the next request on, for
     /// `admin` too; what exists stays as it is. At most 8 on one kind
     #[command(group = ArgGroup::new("formula").required(true).args(["expression", "expression_file"]))]
     Create {
@@ -133,7 +133,7 @@ pub(crate) enum CustomConstraintCmd {
         #[arg(long)]
         message: String,
     },
-    /// Change what is given of a limit, in one step: there is no moment without it. Its kind stays. Of
+    /// Change what is given of a constraint, in one step: there is no moment without it. Its kind stays. Of
     /// two changes of the same field at once, the later stays
     #[command(group = ArgGroup::new("change").required(true).multiple(true)
         .args(["on", "expression", "expression_file", "message"]))]
@@ -176,9 +176,9 @@ pub(crate) enum CustomConstraintCmd {
         #[arg(long, value_name = "KEY=VALUE", value_parser = parse_tag, conflicts_with = "existing")]
         tag: Vec<(Name, Name)>,
     },
-    /// Delete a limit: what it refused can be made again from the next request on
+    /// Delete a constraint: what it refused can be made again from the next request on
     Delete(One),
-    /// Delete all the limits with a formula of an organization, only when they cannot be read. After an
+    /// Delete all the custom constraints of an organization, only when they cannot be read. After an
     /// update of the platform ask its operator first: they may be read again later. Asks you to type
     /// the organization's name
     DeleteAll {
@@ -193,7 +193,7 @@ pub(crate) enum CustomConstraintCmd {
 pub(crate) async fn run(c: &Client, cli: &Cli, cmd: &CustomConstraintCmd) -> Result<(), String> {
     if cli.project_typed {
         return Err(
-            "a limit with a formula is for all the projects of its organization: --project is not \
+            "a custom constraint is for all the projects of its organization: --project is not \
              for it, and nothing was done. A formula can read project.name"
                 .into(),
         );
@@ -286,7 +286,7 @@ pub(crate) async fn run(c: &Client, cli: &Cli, cmd: &CustomConstraintCmd) -> Res
             confirm: confirmed,
         } => {
             eprintln!(
-                "Deleting all the limits with a formula of {org} cannot be undone: nothing is held \
+                "Deleting all the custom constraints of {org} cannot be undone: nothing is held \
                  to them any more."
             );
             confirm(("organization", org), confirmed.as_ref())?;

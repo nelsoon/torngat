@@ -1788,7 +1788,7 @@ async fn a_switch_by_a_key_says_why_there_is_none() {
         assert!(!o.stderr.contains("sign in"), "{}", o.stderr);
     };
     // A key that says not whom it acts as, half of it, and a session that does.
-    refused(&BY_KEY[..4], 2, "<TARGET>").await;
+    refused(&BY_KEY[..4], 2, "<ORG/ACCOUNT>").await;
     refused(&BY_KEY[..7], 2, "--external-id").await;
     let mut by_session = BY_KEY;
     by_session[..2].copy_from_slice(&["--session", "acme"]);

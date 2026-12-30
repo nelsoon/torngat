@@ -204,7 +204,7 @@ pub(crate) enum ProjectQuotaCmd {
         #[arg(value_parser = parse_project)]
         name: ProjectName,
     },
-    /// Set limits of one project; those not given stay. They hold beside the organization's and never resume
+    /// Set limits of one project; those not given stay. They hold beside the organization's and never lift
     /// them. A limit below what the project holds deletes and stops nothing: nothing more of it can be made.
     /// For who has `tenancy.projectQuotas.update` on the organization, as its `admin` has
     Set {

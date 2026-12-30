@@ -116,7 +116,7 @@ async fn the_last_admin_stays_while_the_account_does_not_open() {
     s.e.delete(ACCOUNT_KEY).await;
     s.e.delete(CODE_KEY).await;
     refused(s.removes(&ann, &binding).await);
-    s.an_super_admin("acme").await;
+    s.a_super_admin("acme").await;
     assert_eq!(s.removes(&ann, &binding).await.0, 200);
     m.s.end().await;
 }
@@ -164,7 +164,7 @@ async fn two_admins_removed_at_once_leave_the_account_or_one() {
         for _ in 0..4 {
             let (ann, bea) = (s.an_admin("ann").await, s.an_admin("bea").await);
             if has_account {
-                s.an_super_admin("acme").await;
+                s.a_super_admin("acme").await;
             }
             let (one, other) = tokio::join!(s.removes(&cid, &ann), s.removes(&cid, &bea));
             let mut told = [one.0, other.0];

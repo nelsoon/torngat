@@ -1,4 +1,4 @@
-# People of other organizations
+# External organizations
 
 Two organizations can agree that the people of one may come into the other: a customer and the company that runs their
 machines, for example. Each says its half, and neither can say both:
@@ -21,7 +21,7 @@ torngat external-org delete acme/partner
 ```
 
 - An agreement is written `ORG/OTHER`: what `ORG` says of `OTHER`. It takes an `admin` of `ORG`; an `auditor` can read it.
-- **LETS IN** and **LETS OUT** say `no`, `waiting` or `agreed`. `waiting` means that the other organization does not say its
+- **INBOUND** and **OUTBOUND** say `no`, `waiting` or `agreed`. `waiting` means that the other organization does not say its
   half. **You are not told why**: maybe not yet, maybe not any more, maybe there is no organization of that name. Check the
   name with the people you know there: **what you say of a name that nobody has yet waits for whoever gets that name**. That
   alone gives them nothing: they need a role in your organization too.
@@ -59,16 +59,16 @@ torngat access revoke 5b1d7c34-2f0a-4c0e-9c59-7a4a0b8d2e61 --project acme/web
 - **A role for a group is for whoever the other organization puts in it.** Who runs its identity provider can put anyone there. An `admin` of
   it can put any of its [local users](users.md#groups) into a group of them, which is named `group:partner:local/UID`.
 - **A deny rule about a group holds only those whom they leave in it**, for the same reason. For a rule that must hold, name
-  `outside:partner`, or the user.
+  `external:partner`, or the user.
 - They never count as your last `admin`: you need one of your own, or a super admin that opens.
 - COUNTS in `access list` says `no` once their people may not come any more (`external_not_allowed`), or the provider there is disabled
   or gone. The role stays, and counts again when they may come again or the provider is enabled: take it back if you do not want that.
   A provider that is gone does not come back, also when one is made again under its name: give the role again.
-- To hold all of them at once, make a [deny rule](access.md#deny-rules-what-nobody-may-do-whatever-their-roles) for `outside:partner`.
+- To hold all of them at once, make a [deny rule](access.md#deny-rules-what-nobody-may-do-whatever-their-roles) for `external:partner`.
   Rules for `all` and `users` hold them too.
 
 ```sh
-torngat deny-rule create acme/partner-reads-prod --project acme/prod --for outside:partner --changes
+torngat deny-rule create acme/partner-reads-prod --project acme/prod --for external:partner --changes
 ```
 
 The API takes them in the same places as your own people, with `organization` beside the provider. The body of
@@ -83,7 +83,7 @@ The rule above is `POST /v1/orgs/acme/denyRules?deny_rule_id=partner-reads-prod`
 ```json
 {
   "node": {"kind": "project", "org": "acme", "project": "prod"},
-  "spec": {"principals": [{"kind": "outside", "organization": "partner"}], "sets": ["changes"]}
+  "spec": {"principals": [{"kind": "external", "organization": "partner"}], "sets": ["changes"]}
 }
 ```
 

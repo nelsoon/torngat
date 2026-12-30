@@ -23,7 +23,7 @@ const NOT_BY_STATE: [&str; 3] = ["sessions", "sessioncount", "visits"];
 /// project, limits, sessions, the super admin, whose own record no role binding has, and the secret
 /// of a provider's client, which has a key of its own. And the question why somebody has a permission, which
 /// writes nothing at all.
-const OF_NOTHING_READ: [&str; 13] = [
+const OF_NOTHING_READ: [&str; 12] = [
     "/instances",
     "/volumes",
     "/images",
@@ -31,7 +31,6 @@ const OF_NOTHING_READ: [&str; 13] = [
     "/constraints",
     "/quota",
     "/sessions",
-    "/visits",
     "uperAdmin",
     "/passkeys:",
     ":newSetupCode",

@@ -314,7 +314,7 @@ impl Switch {
             return Err(self.refused(to));
         };
         let there = found.state_of(to).map_err(|_| {
-            tracing::error!(org = %to, "the state of an organization cannot be read: nobody switches it");
+            tracing::error!(org = %to, "the state of an organization cannot be read: nobody switches to it");
             ApiError::SignInUnreadable
         })?;
         let Some(there) = there.filter(|s| s.state == Life::Active) else {

@@ -7,7 +7,7 @@ import (
 )
 
 // Views has the files of views/: what a formula can read of each kind, with the type of every
-// field (api/src/custom_limit/views.rs).
+// field (api/src/custom_constraint/views.rs).
 //
 //go:embed views/*.json
 var Views embed.FS
@@ -16,6 +16,6 @@ var Views embed.FS
 var conditions embed.FS
 
 // Conditions has the view of the conditions of role bindings and deny rules
-// (crates/formula-client/src/condition.rs), as Views has those of the limits. It is apart, as a program
+// (crates/formula-client/src/condition.rs), as Views has those of the constraints. It is apart, as a program
 // serves the one or the other.
 func Conditions() (fs.FS, error) { return fs.Sub(conditions, "conditions") }

@@ -49,10 +49,16 @@ names one loses that permission alone.
 | `emergency:challenge`, `:signIn`, `:signInProgram`, `:redeem`, `:beginEnrolment`, `:enrol`, `:confirmEnrolment` | the same under `passkeys:`, for the super admin and local users, `?account=super_admin` or `user` |
 | `GET /v1/platform/organizations/{org}/emergency`, `:recoverEmergencyAccount` | `.../superAdmin`, `:recoverSuperAdmin` |
 | provider `emergency` in `whoami` and in new records | `super-admin`; older records keep their text |
+| actor kind `emergency_account` in answers | `super_admin` |
 | freeze, lift | suspension, resume |
 | `torngat freeze org`, `freeze project` | `torngat org suspend`, `project suspend` |
 | `torngat freeze change`, `lift`, `list`, `show` | `torngat suspension change`, `resume`, `list`, `show` |
 | `/v1/orgs/{org}/freezes`, `/v1/platform/freezes`, `:lift` | `.../suspensions`, `:resume` |
+| `torngat freeze lift` of an organization or a project by its name | `torngat org resume`, `project resume` |
+| list filter `state=lifted`, field `lifted` of a suspension | `state=resumed`, `resumed` |
+| refusal metadata `freeze`, `freeze_reason` | `suspension`, `suspension_reason` |
+| log event `operator_freeze` | `operator_suspension` |
+| troubleshooter: `access: frozen`, field `freeze` | `access: suspended`, `suspension` |
 | reason `FROZEN` | `SUSPENDED` |
 | visit, `torngat visit ORG` | switch, `torngat org switch ORG` |
 | `torngat visit` with `--from --account --reference` | `torngat service-account impersonate ORG/ACCOUNT --from ORG --external-id ID` |
@@ -61,21 +67,36 @@ names one loses that permission alone.
 | outside organizations, `torngat outside`, `service-account outside` | external organizations, `torngat external-org`, `service-account external-org` |
 | `.../outsideOrganizations`, deny principal `outside` | `.../externalOrganizations`, `external` |
 | reference (of a service account), `--reference`, `:newReference` | external ID, `--external-id`, `:newExternalId` |
+| fields `reference`, `reference_time`; `service-account outside new-reference` | `external_id`, `external_id_time`; `service-account external-org new-external-id` |
+| fields `in_state`, `out_state`; table columns LETS IN, LETS OUT | `inbound_state`, `outbound_state`; INBOUND, OUTBOUND |
+| `--for outside:ORG` of a deny rule; why a role does not count: `outside_not_allowed` | `--for external:ORG`; `external_not_allowed` |
 | `lets_in`, `lets_out`, `--lets-in`, `--lets-out` | `inbound_access`, `outbound_access`, `--inbound`, `--outbound` |
 | `torngat member forget`, `/v1/platform/members/{node}:forget` | `torngat member remove`, `:remove` |
 | `torngat node withdraw-force`, `:withdrawForce` | `torngat node cancel-force-remove`, `:cancelForceRemoveRole` |
 | custom limit, `torngat custom-limit` | custom constraint, `torngat custom-constraint` |
+| query `custom_limit_id` | `custom_constraint_id` |
 | reasons `LIMITS_UNREADABLE`, `CUSTOM_LIMITS_UNREADABLE` | `CONSTRAINTS_UNREADABLE`, `CUSTOM_CONSTRAINTS_UNREADABLE` |
 | boot proof, `torngatd init --boot-proof` | boot attestation, `--boot-attestation` |
 | `torngat trust` | `torngat ca download` |
 | `torngat new-nodes show`, `set-roles` | `torngat default-node-roles show`, `set` |
 | `/v1/platform/settings/newnodes` | `/v1/platform/settings/defaultnoderoles` |
 | reason `EMERGENCY_ACCOUNT_ONLY` | `SUPER_ADMIN_ONLY` |
+| operation ids `iam.emergency.*`, `iam.visits.create`, `iam.outsideOrganizations.*`, `iam.serviceAccounts.*Outside`, `tenancy.customLimits.*`, `platform.freezes.*` and the others of a renamed route | the same words as the routes and permissions: `iam.passkeys.*`, `iam.superAdmin.*`, `iam.sessions.switch`, `.impersonate`, and so on |
+| type names in the API description, such as `Freeze`, `CreateVisitRequest`, `OutsideAgreement` | `Suspension`, `SwitchSessionRequest`, `ExternalAgreement`, and so on |
 
 Old permission names, each renamed as its route above: `tenancy.freezes.list`; `platform.freezes.list`, `.create`, `.get`,
 `.update`, `.lift`; `iam.outsideOrganizations.list`, `.get`, `.set`, `.delete`; `iam.serviceAccounts.allowOutside`;
 `platform.members.forget`; `platform.nodes.withdrawForce`; `platform.newNodesSettings.get`, `.update`; `iam.emergency.get`,
 `.removePasskey`; `platform.organizations.getEmergencyAccount`, `.recoverEmergencyAccount`.
+
+What does not change:
+
+- An operation that ended before the update keeps its reason `FROZEN`.
+- `?account` left out on the `passkeys:` routes means the super admin, as the requests that they replace did.
+- `torngat org switch` makes a session at the other organization; it does not yet change which session the next command takes.
+
+**Before you update:** delete an identity provider that is named `super-admin`. The web interface would show its people as the super
+admin. No right follows from the name.
 
 ## Local users
 
@@ -398,7 +419,7 @@ What else changes:
 ## Two organizations can agree on their people
 
 - An `admin` says whose people may come into their organization, and to which others its own may go: `torngat external-org set`,
-  `/v1/orgs/{org}/externalOrganizations`. See [people of other organizations](../user/external-organizations.md).
+  `/v1/orgs/{org}/externalOrganizations`. See [external organizations](../user/external-organizations.md).
 - Once both say so, a person of one can go to the other with the session they have: `torngat org switch ORG`,
   `POST /v1/orgs/{org}/sessions:switch`.
 - They may do there what a role allows that names them: `torngat access grant editor user:ORG:PROVIDER/ID`, in the API
@@ -473,7 +494,7 @@ What else changes:
   See [its super admin](organizations.md#its-super-admin). The pages
   where a code is used are in the web interface (next).
 - **The first code is for an empty organization**: one with a provider, a role, a project, a service account or an agreement about
-  [people of other organizations](../user/external-organizations.md) is not. A code that you handed out before does not work
+  [external organizations](../user/external-organizations.md) is not. A code that you handed out before does not work
   while one of these is there.
 - With `--recover` it ends every passkey of the account at once, takes an administrator's key, and writes a warning with
   `event=operator_recovery` in the log. It also makes the account for an organization that is in use and has none.
@@ -1107,7 +1128,7 @@ of its reads, lists, creates and changes:
 
 - These log lines of the API say which administrator key made the change, `by_name=`, the key's name in
   `torngat admin-key list`: a node's target host version, its roles (`roles changed`, with the roles before and after)
-  or its placement changed; its role `compute` taken away or given back; a role removal forced, withdrawn or
+  or its placement changed; its role `compute` taken away or given back; a role removal forced, cancelled or
   forgotten; and a node update that the server undid, whole or in part (`node update undone`, `node update partly
   undone`). Read them with `journalctl -u torngat-controller-serve` on the controller that led at the time.
 - When the server undoes an update that changed `compute`, its line for `compute` put back has no `by_name=`; the
@@ -1498,10 +1519,10 @@ wait up to about 950 ms before it is answered or refused with `409`.
   node; after 60 minutes with instances left it shows `failed` (a display only). See
   [Take compute away from a node](nodes.md#take-compute-away-from-a-node).
 - `torngat node force-remove <node> compute [--wait W]` forces it after a wait of 0 to 24 hours (60 minutes by
-  default), and `torngat node cancel-force-remove <node>` withdraws a force that has not started. Once it starts, every
+  default), and `torngat node cancel-force-remove <node>` cancels a force that has not started. Once it starts, every
   guest on the node gets 120 seconds to shut down, then is stopped; instances without a disk on the node start
   elsewhere, the others wait for the node. Nothing is deleted.
-- `compute` cannot be given back while a force waits (withdraw it first) or once it started. A node is not removed
+- `compute` cannot be given back while a force waits (cancel it first) or once it started. A node is not removed
   while a removal of `compute` is open.
 - `status.role_removals` and `GET /v1/platform/roleRemovals` show removals of `compute` too, with a `compute` object
   (its number, the force's request, due moment and start, and the instances that hold the node).
@@ -1510,7 +1531,7 @@ wait up to about 950 ms before it is answered or refused with `409`.
   transaction. A controller of the previous release cannot read either: it refuses a version 2 record, and it stops
   following the store at the first transaction. A record written by the previous release is still read, and written
   as version 2 at its next change. A force that record holds has no due moment: it never starts, and its removal does
-  not end `done` while it is there; withdraw it (`torngat node cancel-force-remove`) or ask for a new one
+  not end `done` while it is there; cancel it (`torngat node cancel-force-remove`) or ask for a new one
   (`torngat node force-remove`).
 
 ## A node reports its instance side, and can stop every guest on it

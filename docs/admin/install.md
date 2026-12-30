@@ -203,7 +203,7 @@ sees who they are and until when. Nothing can be changed there yet: that is the 
    ```
 
 5. Open the address in `SIGN_IN` in a browser: a page with the title "Sign in" and the buttons "Sign in with your company
-   account", "Sign in with a passkey", "Use the super admin" and "I have a code for the super admin". Then make an
+   account", "Sign in with a passkey", "Sign in as super admin" and "I have a code for the super admin". Then make a
    [super admin](organizations.md#its-super-admin) for a first organization: its code, its passkey and its sign-in go
    through every part of this.
 

@@ -1213,7 +1213,7 @@ async fn fetch_ca_at(api: &str, want: &torngat_pki::CaHash) -> Result<Vec<u8>, S
         })
 }
 
-/// The reason of a `503` when the limits with a formula of the organization cannot be read.
+/// The reason of a `503` when the custom constraints of the organization cannot be read.
 const CUSTOM_CONSTRAINTS_UNREADABLE: &str = "CUSTOM_CONSTRAINTS_UNREADABLE";
 
 /// Whether the API error `body` has a reason of the `503`s without `Retry-After` that are given
@@ -1244,7 +1244,7 @@ pub fn error_text(http_status: u16, body: &[u8]) -> String {
     }
 }
 
-/// What a refusal by an organization's limits with a formula adds to its message: the commands that
+/// What a refusal by an organization's custom constraints adds to its message: the commands that
 /// show them, and what helps when there is no answer or they cannot be read.
 fn of_custom_constraints(detail: &Value) -> String {
     if detail["reason"] == CUSTOM_CONSTRAINTS_UNREADABLE {
@@ -1762,7 +1762,7 @@ mod tests {
         assert!(!asks("/v1/orgs/acme/projects/policy:troubleshoot"));
     }
 
-    /// The commands that show the limits with a formula are given for those alone, and never with a
+    /// The commands that show the custom constraints are given for those alone, and never with a
     /// name that is none.
     #[test]
     fn a_refusal_by_a_custom_constraint_says_how_to_see_it() {

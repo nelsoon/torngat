@@ -1338,7 +1338,7 @@ const EMERGENCIES: &[Caller] = &[
 /// What each may do with one grant to anybody, itself too, where a node or a provider is not as it should
 /// be: `acme`'s has in `acme` what `admin` has, and nobody else has anything.
 #[test]
-fn an_super_admin_has_what_admin_has_at_home() {
+fn a_super_admin_has_what_admin_has_at_home() {
     let of = Size {
         gives: &[
             Gives::Predefined("admin"),

@@ -362,7 +362,7 @@ pub struct ComputeRemoval {
     /// Its number, from 1: what `forceRemoveRole` and `cancelForceRemoveRole` name.
     pub number: u64,
     /// When an administrator last asked to force it (`by` names whose key); absent: no force
-    /// asked, or withdrawn.
+    /// asked, or cancelled.
     #[cfg_attr(feature = "schema", schemars(with = "Option<crate::schema::Time>"))]
     #[serde(
         default,
@@ -516,7 +516,7 @@ impl ForceRemoveRole {
 }
 
 /// Body of `POST /v1/platform/nodes/{node}:cancelForceRemoveRole` (operator API, #240 RR-6, owner's
-/// decision Q239 c): withdraws the force of `compute`'s removal `number` while it waits; the
+/// decision Q239 c): cancels the force of `compute`'s removal `number` while it waits; the
 /// removal is a normal one again. Refused once the force has started.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -531,7 +531,7 @@ impl CancelForceRemoveRole {
     pub fn validate(&self) -> Result<(), String> {
         if self.role != Role::Compute {
             return Err(format!(
-                "the role {} has no force that waits: only that of compute can be withdrawn",
+                "the role {} has no force that waits: only that of compute can be cancelled",
                 self.role.name()
             ));
         }

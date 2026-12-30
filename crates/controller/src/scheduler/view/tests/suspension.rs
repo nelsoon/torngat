@@ -41,7 +41,7 @@ async fn a_lifted_instance_on_no_node_is_placed() {
 /// A suspension whose record does not decode, or is of another version, suspends what its key names:
 /// read at the view's build, and seen by its feed. Another project's instances are placed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_suspension_record_that_does_not_decode_suspensions_its_scope() {
+async fn a_suspension_record_that_does_not_decode_suspends_its_scope() {
     for built_before in [false, true] {
         let (_dir, ctl) = controller().await;
         put_node(&ctl, "n1", 1024, true).await;

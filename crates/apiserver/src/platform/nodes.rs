@@ -308,7 +308,7 @@ pub(crate) struct ComputeChange {
 /// Decides what the change of `compute` on node `n` writes with its record, from its removal
 /// record as read now: taken away (`had`), a new removal opens, number plus 1 (an open one
 /// stays); given back, an open one without a force ends `cancelled`, and one with a force refuses
-/// the change: "withdraw the force first" while it waits, "cannot be cancelled" once it started
+/// the change: "cancel the force first" while it waits, "cannot be cancelled" once it started
 /// (owner's decisions Q248 a, Q41 a as narrowed). A record that cannot be read decides nothing,
 /// either way.
 pub(crate) async fn compute_change(
@@ -356,7 +356,7 @@ pub(crate) async fn compute_change(
         }
         (false, Some(l)) if l.forced.is_some() => {
             return Err(ApiError::FailedPrecondition(format!(
-                "a force of removal {} of compute from node {n} waits: withdraw the force first \
+                "a force of removal {} of compute from node {n} waits: cancel the force first \
                  (`torngat node cancel-force-remove {n}`)",
                 l.number
             )));
@@ -911,7 +911,7 @@ mod tests {
     }
 
     /// A force that lands between the give-back's read of the removal record and its write
-    /// refuses the give-back ("withdraw the force first"): the transaction's condition on the
+    /// refuses the give-back ("cancel the force first"): the transaction's condition on the
     /// record fails, and the check made again from the record as it is now is the answer.
     /// Nothing is written: the node keeps its roles, the record its force.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -934,7 +934,7 @@ mod tests {
         let given = with_roles(&value, json!(["compute"]));
         match role_write(&st, &st.seam, key.clone(), given, rev, change).await {
             Err(ApiError::FailedPrecondition(m)) => {
-                assert!(m.contains("withdraw the force first"), "{m}")
+                assert!(m.contains("cancel the force first"), "{m}")
             }
             other => panic!("{:?}", other.map(|r| r.map_err(|e| e.to_string()))),
         }

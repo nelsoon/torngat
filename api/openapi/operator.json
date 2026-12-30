@@ -1380,7 +1380,7 @@
       },
       "CancelForceRemoveRole": {
         "additionalProperties": false,
-        "description": "Body of `POST /v1/platform/nodes/{node}:cancelForceRemoveRole`: withdraws the force of `compute`'s removal `number` while it waits; the removal is a normal one again. Refused once the force has started.",
+        "description": "Body of `POST /v1/platform/nodes/{node}:cancelForceRemoveRole`: cancels the force of `compute`'s removal `number` while it waits; the removal is a normal one again. Refused once the force has started.",
         "properties": {
           "number": {
             "format": "uint64",
@@ -1803,7 +1803,7 @@
                 "type": "null"
               }
             ],
-            "description": "When an administrator last asked to force it (`by` names whose key); absent: no force asked, or withdrawn."
+            "description": "When an administrator last asked to force it (`by` names whose key); absent: no force asked, or cancelled."
           },
           "force_at": {
             "anyOf": [

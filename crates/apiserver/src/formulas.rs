@@ -166,7 +166,7 @@ impl Formulas {
     pub(crate) async fn turn(&self, org: &Name) -> Result<Turn<'_>, ApiError> {
         let Some(program) = &self.0 else {
             return Err(ApiError::FailedPrecondition(format!(
-                "orgs/{org} is the platform's own: it has no limits with a formula"
+                "orgs/{org} is the platform's own: it has no custom constraints"
             )));
         };
         let turn = program.of_limits.of(org, PER_ORGANIZATION);

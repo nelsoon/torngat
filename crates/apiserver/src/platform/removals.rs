@@ -141,7 +141,7 @@ async fn compute_step(
 }
 
 /// Why a request on removal `number` of `compute` on node `n` did not apply to the record there
-/// (`r`), for a force (`what`: "changed") or a withdrawal ("withdrawn"): none of that number waits,
+/// (`r`), for a force (`what`: "changed") or a cancel ("cancelled"): none of that number waits,
 /// or its force has started (owner's decision Q239 c: nothing changes it then).
 fn not_applied(n: &Name, number: u64, r: Option<&Removal>, what: &str) -> ApiError {
     match r.filter(|r| r.number == number && !r.is_over()) {
@@ -208,7 +208,7 @@ async fn force_compute(
     let at = r.force_at.map(|t| t.to_string()).unwrap_or_default();
     tracing::info!(node = %n, number, %by, %by_name, wait_seconds,
         force_at = %at,
-        "a force of the removal of compute was asked: it starts once due, unless withdrawn");
+        "a force of the removal of compute was asked: it starts once due, unless cancelled");
     shown(st, n, &r, now).await
 }
 
@@ -239,11 +239,11 @@ pub(crate) async fn cancel_force_remove(
     .await?;
     let r = match r {
         Some(r) if applied && r.number == number && r.forced.is_none() => r,
-        other => return Err(not_applied(&n, number, other.as_ref(), "withdrawn")),
+        other => return Err(not_applied(&n, number, other.as_ref(), "cancelled")),
     };
     let by_key = by.admin_key().map(|(_, key)| tracing::field::display(key));
     tracing::info!(node = %n, number, by = by_key, by_name = %by.author(),
-        "the force of a removal of compute was withdrawn: a normal removal again");
+        "the force of a removal of compute was cancelled: a normal removal again");
     shown(&st, &n, &r, OffsetDateTime::now_utc()).await
 }
 

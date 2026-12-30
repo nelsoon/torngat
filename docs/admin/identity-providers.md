@@ -244,7 +244,7 @@ torngat provider disable --platform ops
    `disable` stops that one only. **An `admin` who signed in with that same provider adds `--acknowledge-lock-out`**: without it they are
    refused, and the provider is NOT stopped. The super admin does not need it, and no deny rule holds it back. An `admin` can be
    refused by a [deny rule](../user/access.md#deny-rules-what-nobody-may-do-whatever-their-roles): they delete the rule first, or use
-   that account. When nobody of the organization can do it now, you can [suspension it](organizations.md#suspend-a-customer) and
+   that account. When nobody of the organization can do it now, you can [suspend it](organizations.md#suspend-a-customer) and
    [recover its super admin](organizations.md#when-every-passkey-is-lost).
    If the platform uses the provider too (`torngat provider list --platform`), disable it there, with your administrator's key:
    `torngat provider disable --platform ops`.

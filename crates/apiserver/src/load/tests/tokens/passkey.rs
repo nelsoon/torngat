@@ -76,7 +76,7 @@ fn cookie_of(told: &Answered) -> String {
 
 impl SignedIn {
     /// Gives the organization `name` a super admin, which opens.
-    pub(super) async fn an_super_admin(&self, name: &str) {
+    pub(super) async fn a_super_admin(&self, name: &str) {
         let org = Name::new(name).unwrap();
         let of = uid(&self.e.store, &Scope::Organization { org }).await;
         let (code, account) = opened(&site(), &mut Device::es256(), of, now());
@@ -727,7 +727,7 @@ async fn the_super_admin_stops_every_way_in_under_a_suspension() {
 /// N2: the log says which organization, session and address, and nothing of the secret, the challenge or
 /// the answer; nor of a refused one.
 #[tokio::test]
-async fn an_super_admin_sign_in_is_logged_without_its_secrets() {
+async fn a_super_admin_sign_in_is_logged_without_its_secrets() {
     let m = SuperAdmin::new().await;
     let (_set, lines) = crate::places::tests::logged("");
     let answer = m.answered_at("acme", &m.device).await;

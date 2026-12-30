@@ -10,7 +10,7 @@ import (
 )
 
 const (
-	// MaxBytes is the longest formula: MAX_EXPRESSION_LEN of api/src/custom_limit.rs.
+	// MaxBytes is the longest formula: MAX_EXPRESSION_LEN of api/src/custom_constraint.rs.
 	MaxBytes = 1024
 	// MaxDepth and MaxNodes bound a formula once parsed, with what all() and exists() turn into.
 	MaxDepth = 32
@@ -19,7 +19,7 @@ const (
 	maxRecursion = 32
 )
 
-// functions is the allowed part of the language in limits: each function with its overloads. A
+// functions is the allowed part of the language in constraints: each function with its overloads. A
 // function whose price cel-go does not count is not here (conversions, format), nor one that runs a
 // language of its own (matches).
 var functions = map[string][]string{
@@ -58,7 +58,7 @@ type language struct {
 
 var ofLimits = language{macros: []string{"all", "exists", "has"}, functions: functions}
 
-// ofConditions is a list of its own and not that of the limits with more in it: what can do nothing
+// ofConditions is a list of its own and not that of the constraints with more in it: what can do nothing
 // with tags of exact values and a time is not in it, as a part can be added later and never taken
 // away. cel-go counts 1 for timestamp() and for the order of two times. That is right for the order;
 // for timestamp() it is as long as its text is short, so it takes only a text that is a time (isTime).

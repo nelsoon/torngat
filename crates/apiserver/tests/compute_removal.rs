@@ -252,7 +252,7 @@ async fn giving_compute_back_cancels_its_removal_in_the_same_write() {
     e.store.shutdown().await.unwrap();
 }
 
-/// While a force waits, `compute` is not given back: "withdraw the force first" (owner's
+/// While a force waits, `compute` is not given back: "cancel the force first" (owner's
 /// decision Q248 a), and nothing is written.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn compute_is_not_given_back_while_a_force_waits() {
@@ -270,7 +270,7 @@ async fn compute_is_not_given_back_while_a_force_waits() {
     refused(
         set_roles(&e, "n1", json!(["compute"])).await,
         "FAILED_PRECONDITION",
-        "withdraw the force first",
+        "cancel the force first",
     );
     assert_eq!(record(&e, "n1").await.unwrap(), before);
     let (_, node) = call(&e.app, "GET", "/v1/platform/nodes/n1", None).await;
@@ -486,7 +486,7 @@ async fn nothing_changes_a_force_that_has_started() {
     refused(
         withdraw(&e, "n1", 1).await,
         "FAILED_PRECONDITION",
-        "has started: it cannot be withdrawn",
+        "has started: it cannot be cancelled",
     );
     refused(
         set_roles(&e, "n1", json!(["compute"])).await,

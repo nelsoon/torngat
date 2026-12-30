@@ -4521,7 +4521,7 @@ const NAMES_AN_ORGANIZATION: &[(&str, &str, usize, &str)] = &[(
 /// calls the one that refuses something for it. A new one is one more thing in which that
 /// organization is not like any other: it is said in docs/SECURITY-NOTES.md (tenancy).
 const READS_THE_SYSTEM_ORGANIZATION_S_NAME: &[(&str, &str)] = &[
-    // It lets nobody in or out, no organization says so of it, and nobody switches it or from it.
+    // It lets nobody in or out, no organization says so of it, and nobody switches to it or from it.
     ("api/src/external.rs", "two_customers"),
     ("api/src/tenancy.rs", "is_on_operators_side"),
     ("crates/apiserver/src/auth.rs", "asked_of"),

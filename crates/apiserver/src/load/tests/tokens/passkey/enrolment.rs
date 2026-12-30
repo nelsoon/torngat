@@ -185,7 +185,7 @@ async fn an_empty_organization_gets_its_super_admin() {
 /// and since when, by how many passkeys, and whether a code waits. No name of a passkey and no use. It is
 /// for the platform's administrator and not its viewer, and of an organization that there is.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_operator_sees_whether_an_super_admin_opens() {
+async fn the_operator_sees_whether_a_super_admin_opens() {
     let m = SuperAdmin::new().await;
     let e = &m.s.e;
     m.make_fresh().await;

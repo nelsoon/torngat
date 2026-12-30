@@ -951,7 +951,7 @@ Only the API writes a type's record; the controller's passes read it, whether it
      (`torngat_iam::belongs`: its own users through a provider that is not disabled, its
      service accounts, and in `system` the administrator's key; `GET /v1/orgs/{org}/whoami`, and its custom roles), or a person with a
      provider's token, for a session (`Exchange`: `POST /v1/orgs/{org}/sessions`), or whoever has a session
-     about that one, and a service account for a switch (`Session`: `GET` and `DELETE /v1/orgs/{org}/sessions/current`, `POST /v1/orgs/{org}/sessions:switch`). A
+     about that one, a person to switch and a service account to impersonate (`Session`: `GET` and `DELETE /v1/orgs/{org}/sessions/current`, `POST /v1/orgs/{org}/sessions:switch` and `:impersonate`). A
      person, or a service account, calls the routes of an organization and of what is in it, and no other, so not `GET /v1/roles`. The gate
      reads what the decision needs (`load.rs`, below) and the evaluator (`torngat_iam::Evaluator`) decides; only
      an allow goes on, a denial is `403`, a read or an evaluation that fails `503`. Where a role binding or a deny
@@ -989,7 +989,7 @@ Only the API writes a type's record; the controller's passes read it, whether it
   person of one as somebody, for whom only a role binding counts that says their organization, with its uid, beside the
   provider. The role gives them what it gives anybody; docs/SECURITY-NOTES.md says what else holds. A role binding or a deny
   rule names people of another organization only while both agree. The API reads that, the other's state and its provider in one view
-  (`agreed_with` in `crates/apiserver/src/outside.rs`), and writes on the condition that the other's state key is as it was.
+  (`agreed_with` in `crates/apiserver/src/external.rs`), and writes on the condition that the other's state key is as it was.
 
   They come by a **switch**, a session at the other organization made of the one that they have at their own
   (`POST /v1/orgs/{org}/sessions:switch`, `crates/apiserver/src/auth/switch.rs`), without the provider's token. It is stored by the code
@@ -1015,7 +1015,7 @@ Only the API writes a type's record; the controller's passes read it, whether it
   the state of the service's organization, which every change of the key, the account and what is allowed puts again. It has 32 sessions as one
   account at most, in the places of its organization's switches, and one more ends none.
 
-  What each organization says of others (`crates/apiserver/src/outside.rs`, `/v1/orgs/{org}/externalOrganizations`) is one record
+  What each organization says of others (`crates/apiserver/src/external.rs`, `/v1/orgs/{org}/externalOrganizations`) is one record
   a side, `iam/orgs/<org>/outside/<other>` (`crates/iam/src/agreement.rs`), written by that organization alone: whether it lets
   the other's people in, and its own out. The two agree one way when one lets in and the other lets out. A read answers
   `agreed`, or `waiting` for all other cases, a name that nobody has among them, from the same reads each time: the other's state
@@ -1729,19 +1729,19 @@ instance's link cleared (one transaction).
   An account is two records (`src/account.rs`): the newest code that lets somebody enrol, which the
   operators' side writes, and the account with its passkeys, which the customers' API writes and which is
   open only while it has answered that code. The one there will be first is an organization's super
-  admin: `crates/iam/src/emergency.rs` says where both are stored (`iam/emergency/orgs/<org>` and
-  `iam/orgs/<org>/local/emergency/...`), and `decide` gives a `Person` with the mark `emergency` what
+  admin: `crates/iam/src/super_admin.rs` says where both are stored (`iam/emergency/orgs/<org>` and
+  `iam/orgs/<org>/local/emergency/...`), and `decide` gives a `Person` with the mark `super_admin` what
   `admin` has in its organization. It signs in at `/v1/orgs/{org}/passkeys:challenge` and `:signIn`
   (`crates/apiserver/src/auth/passkey.rs`), for one session at a fixed key. The operators' API makes the
   codes (`:newSetupCode` for an organization with nothing in it, `:recoverSuperAdmin`;
   `crates/apiserver/src/platform/super_admin_codes.rs`), and a code is used at `passkeys:beginEnrolment`,
-  `:enrol` and `:confirmEnrolment` (`crates/apiserver/src/auth/emergency/enrolment.rs`). A program is signed in
-  with a passkey too (`torngat login --super-admin`; `crates/apiserver/src/auth/emergency/program.rs`): it opens the sign-in's page with the
+  `:enrol` and `:confirmEnrolment` (`crates/apiserver/src/auth/passkey/enrolment.rs`). A program is signed in
+  with a passkey too (`torngat login --super-admin`; `crates/apiserver/src/auth/passkey/program.rs`): it opens the sign-in's page with the
   hash of a secret and the port that it listens on, the page gets a code for the passkey at `passkeys:signInProgram` and posts it there, and the
   program hands code and secret in at `passkeys:redeem`, on the listener for programs. These seven,
   `GET /v1/orgs/{org}/signIn` and the exchange of a provider's code (below) are all that takes a request of nobody known. The same three enrol another passkey, up to four, for
   the account itself, which brings no code but the answer of a passkey that it has. An `admin` removes one at
-  `emergency:removePasskey` (`crates/apiserver/src/super_admin.rs`), never the last. The platform's
+  `superAdmin:removePasskey` (`crates/apiserver/src/super_admin.rs`), never the last. The platform's
   administrator reads at `GET /v1/platform/organizations/{org}/superAdmin` whether the account opens, since when, by how
   many passkeys, and until when a code waits; no more.
   An organization's local users have the same two records each, under their uid. Who such a user is, whether
@@ -1755,7 +1755,7 @@ instance's link cleared (one transaction).
   (`/v1/orgs/{org}/groups`, `api/src/group.rs`, `crates/apiserver/src/groups.rs`), at most 64: a group is a record at `groups/<uid>`
   (`crates/accounts/src/group.rs`) and its uid at `groupnames/<name>`, beside the users, and who is in it is in the users' own records, by the
   group's uid. `:addMember` and `:removeMember` write the user, whose sessions end by it, and a group is deleted once nobody is in it and no role binding, no deny rule and no eligibility names it. These name it by `local` and its uid. A user signs in, enrols
-  a passkey and signs a program in (`torngat login --user`, whose page has `/user` at the end of its address) by the super admin's requests with `?account=user` (`crates/apiserver/src/auth/emergency/user.rs`):
+  a passkey and signs a program in (`torngat login --user`, whose page has `/user` at the end of its address) by the super admin's requests with `?account=user` (`crates/apiserver/src/auth/passkey/user.rs`):
   the device says the uid, an administrator's code comes with the user's name, and what is written rests on the user's
   record, the account and the code as they were read. The session is one as anybody's (`exchange::Stored::add_one`). What names a user
   shows the name that their record has then (`local_users::named`), and keeps the uid alone. No identity
@@ -1768,7 +1768,7 @@ instance's link cleared (one transaction).
 - An organization's identity providers (`api/src/identity.rs`, `crates/apiserver/src/identity_providers.rs`):
   recorded, changed and deleted at `/v1/orgs/{org}/identityProviders`. One of a provider's client ids can be
   the web interface's (`web_client_id`): `GET /v1/orgs/{org}/signIn` tells a page of the sign-in, before anybody is
-  known, the providers that have one (`crates/apiserver/src/auth/emergency/providers.rs`), and the exchange makes a session of
+  known, the providers that have one (`crates/apiserver/src/auth/passkey/providers.rs`), and the exchange makes a session of
   the web interface only of a token for that client. In the keyspace `iam`:
 
   | Key | Holds |
@@ -1792,7 +1792,7 @@ instance's link cleared (one transaction).
   etag read; a `PATCH` that changes it is refused.
 - A person's session at the CLI (`crates/cli/src/session.rs`): a file (format 3) with the token of a session that the
   API made, until when the API takes it (`until`) and renews it (`ends`), who signed in (`whose`: of the kind `provider`, with the
-  issuer, client id and `sub`, or `emergency`; a kind it does not know is refused), the refresh token and the
+  issuer, client id and `sub`, or `emergency`, the super admin's; a kind it does not know is refused), the refresh token and the
   cluster's CA (another cluster's API gets nothing). `Client::fetch` reads the
   file for each request and sends the session's token with no client certificate (but for a service account's, below). A minute before the end, or once in a
   command after a `401`, it renews under a lock on `<name>.lock`: a new ID token from the provider, handed to
@@ -1807,8 +1807,8 @@ instance's link cleared (one transaction).
   renewed by another switch, after that session is renewed if it must be, and holds nothing of the provider's.
   With a service account's key, `torngat service-account impersonate` (`--key-file`, `--from`, `--external-id`) makes an impersonation. `whose` then
   says where the key's file is and the key's fingerprint, of which organization the account is, and whom it acts as with which
-  reference: every request has the key and the token, and the next switch is asked for with the key alone, also when the file has
-  another key than the switch was made with.
+  reference: every request has the key and the token, and the next impersonation is asked for with the key alone, also when the file has
+  another key than the impersonation was made with.
 - The platform's identity providers, those that operators will sign in through (`/v1/platform/identityProviders`,
   on the operators' side only; `crates/apiserver/src/platform/identity_providers.rs`): the same records, rules and code, for
   another `Owner`, at `iam/platform/providers/<name>`, `iam/gone/platform/providers/<name>` and
@@ -1826,7 +1826,7 @@ instance's link cleared (one transaction).
   kept, which the caller then checks as any other.
   The sign-in itself: `server_finishes` of `GET /v1/orgs/{org}/signIn` tells the page to send the code, its PKCE verifier and
   the `nonce` to the exchange (grant `provider_code`), with no token. The gate lets it in as a request of nobody known
-  (`emergency::let_in`). `SignIn::by_code` (`crates/apiserver/src/tokens/code.rs`) reads the provider once, waits up to 5 s for its keys,
+  (`passkey::let_in`). `SignIn::by_code` (`crates/apiserver/src/tokens/code.rs`) reads the provider once, waits up to 5 s for its keys,
   has the secret opened for that very record, asks the provider, and checks the token and its `nonce`; from there on
   it is the exchange of a page's token. All of it from the first wait on is in a task of its own, in places of its own
   (`crates/apiserver/src/auth/exchange/code.rs`: 2 of an organization, 8 in all). Once the code was sent, and when
@@ -1888,7 +1888,7 @@ instance's link cleared (one transaction).
   force in the same write as it is given back (refused while a force waits or after it started),
   and deletes the record with its node (not while a removal is open). A force of it is an
   administrator's request with a wait of 0 to 24 hours (`forceRemoveRole`, `wait_seconds`),
-  replaced or withdrawn (`cancelForceRemoveRole`) until it starts. Each round, after the member removal
+  replaced or cancelled (`cancelForceRemoveRole`) until it starts. Each round, after the member removal
   pass, the leader's compute pass (`removals::compute_once`) opens a removal for a node whose role
   is gone, with none open and something still there (an instance, or a report that is not `off`
   and is not of the removal that ended last;
@@ -2986,7 +2986,7 @@ the planned seam are the step 2 spec's; the scan shows where the code differs fr
 | `holds/orgs/` (the operator's suspensions, #552) | read, write | read, write | read | read |
 | `holds/ended/`, `platform/holdnotes/` (suspensions resumed, the operator's notes) | read, write | read, write | no | no |
 | `iam/orgs/`, `iam/gone/orgs/` | read, write | read, write (#557) | no | no |
-| `iam/emergency/orgs/` (the codes of emergency accounts, #557; the customers' API reads it and never writes it) | read, write | read; write by the operators' API alone | no | no |
+| `iam/emergency/orgs/` (the codes of super admin accounts, #557; the customers' API reads it and never writes it) | read, write | read; write by the operators' API alone | no | no |
 | `iam/platform/`, `iam/gone/platform/` | read, write | read, for the gate's decisions (#556); write of its `providers`, `providerchange` and `state`, for the platform's identity providers (#557) | no | no |
 | `platform/providernetworks/` | read, write | read, write | read | read (since S2-4n an address is given in the network's allocation record, under `network/`; the network's key is only in the transaction's condition) |
 | `platform/volumetypes/` | read, write | read, write | read | read (the scan also counts it written) |
@@ -3091,7 +3091,7 @@ no socket to another program, no call outward, nothing of a person. A browser ta
 - *Sign-in* (`src/sign-in/`): where a person's organization signs in, the super admin's sign-in, its first passkey with a code, one more with one that it has. One page,
   whose steps are not in the address: `/#acme` fills in the organization. `/#acme/program/<port>/<hash>` is for a program that waits for a passkey of
   the super admin (`src/sign-in/program.ts`): the page then does that alone. Nothing else is taken from there. It asks the API by
-  `emergency:*`, gets the session's cookie from it and goes to the application's page of that organization.
+  `passkeys:*`, gets the session's cookie from it and goes to the application's page of that organization.
 - *The way to an identity provider and back* (`src/sso/`, at `/sso/<org>/<provider>`): a page of its own, as it alone may ask other
   sites (`connect-src https:`) and it may use no passkeys: a mistake in one page then does little in the other. It is no boundary, as
   both are of one origin.

@@ -219,7 +219,7 @@ is one, `details[0]`: it has an `@type`, and often a `reason`.
 | 400 | `INVALID_ARGUMENT` | the request is wrong | no, correct it |
 | 400 | `FAILED_PRECONDITION` | the object is not in a state for this | after that changes |
 | 400 | `CONSTRAINT_VIOLATED` | over a [constraint of the organization](projects.md#constraints-of-the-organization) | ask for less |
-| 400 | `CONSTRAINT_FAILED` | a [limit with a formula](projects.md#custom-constraints) could not be checked | no, an admin corrects it |
+| 400 | `CONSTRAINT_FAILED` | a [custom constraint](projects.md#custom-constraints) could not be checked | no, an admin corrects it |
 | 401 | `UNAUTHENTICATED` | no valid key or session, or no such call | after you correct it |
 | 403 | `PERMISSION_DENIED` | you may not; `details` can name what is missing | no |
 | 403 | `RESOURCE_EXHAUSTED` | over the [quota](projects.md#quota) of the organization or the project | after you delete something, or are given more |

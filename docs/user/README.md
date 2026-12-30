@@ -39,8 +39,8 @@ the platform's operator sets those, unless the message says that they are the pr
 
 `400 CONSTRAINT_VIOLATED` means that the request goes over a [limit of the
 organization](projects.md#constraints-of-the-organization). Nothing was done: ask for less, or ask an `admin` of the organization
-to change the limit. `400 CONSTRAINT_FAILED` means that a [limit with a formula](projects.md#custom-constraints) could not be
-checked for this request. Nothing was done, and sending it again does not help: an `admin` of the organization corrects that limit.
+to change the limit. `400 CONSTRAINT_FAILED` means that a [custom constraint](projects.md#custom-constraints) could not be
+checked for this request. Nothing was done, and sending it again does not help: an `admin` of the organization corrects that constraint.
 
 `403 RESOURCE_EXHAUSTED` means that the request goes over the [quota](projects.md#quota) of the organization or of the
 project. Nothing was done: delete something, or ask for more. The message says whom.

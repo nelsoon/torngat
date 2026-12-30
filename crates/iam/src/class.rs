@@ -9,7 +9,7 @@ pub enum Class {
     KeyOnly,
     /// In predefined roles, and in no custom one: who holds it can become somebody else, let
     /// somebody else in with more than they hold themselves, change how what comes in is checked, or
-    /// resume the limits that hold for everybody in the organization, themselves included. Who writes
+    /// lift the limits that hold for everybody in the organization, themselves included. Who writes
     /// an identity provider signs in as any of its users, and who sets an organization up names its
     /// administrator. Who adds a key to a service account is that
     /// account, and who changes an account makes a disabled one's keys good again. Who creates a local
@@ -19,7 +19,7 @@ pub enum Class {
     /// Who renames one can give its name to another, to which an administrator then adds by mistake.
     /// Who adds a platform image, or changes
     /// where images may come from, gets into the instances that customers start from platform
-    /// images. Who deletes a deny rule resumes it, and who makes one takes away what others hold.
+    /// images. Who deletes a deny rule lifts it, and who makes one takes away what others hold.
     /// Who removes a passkey of the super admin can leave it only one that is lost.
     /// Who allows a service account into another organization lets it out, as an agreement lets people,
     /// and who has an account trust one of another organization lets that one be it.

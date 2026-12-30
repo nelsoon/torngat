@@ -501,7 +501,7 @@ that still hold the node (`org/project/name`, and whether each has a disk on the
   for each instance, what the force will do to it, and asks you to type the node's name (`--confirm <node>` to give
   it on the command line). The force is due 60 minutes after you ask, or after `--wait` (`0`, `90s`, `30m`, `2h`; at
   most `24h`; `0` is at once). Until it starts you can ask it again with another wait (counted from the new request)
-  or withdraw it (`torngat node cancel-force-remove <node>`): the removal goes on as a normal one. Once it has started,
+  or cancel it (`torngat node cancel-force-remove <node>`): the removal goes on as a normal one. Once it has started,
   nothing changes it. The API is `POST /v1/platform/nodes/{node}:forceRemoveRole` with
   `{"role": "compute", "number": N, "wait_seconds": S}` and `POST /v1/platform/nodes/{node}:cancelForceRemoveRole` with
   `{"role": "compute", "number": N}`.
@@ -516,7 +516,7 @@ that still hold the node (`org/project/name`, and whether each has a disk on the
 - **A node that does not report** (off, unreachable) keeps its instances: nothing is taken off a node that has not
   said it stopped them. Bring it back, or [remove the node](#remove-a-node) once it is gone for good.
 - **Giving `compute` back** cancels a removal that has no force, in the same write. It is refused while a force
-  waits (`withdraw the force first`) and once the force has started (`the removal cannot be cancelled`): give it back
+  waits (`cancel the force first`) and once the force has started (`the removal cannot be cancelled`): give it back
   once the removal is over.
 - The controller logs every step with the fingerprint of the administrator's key that asked it (`by`), or, for a
   person, what they are called and the uid of their identity provider.

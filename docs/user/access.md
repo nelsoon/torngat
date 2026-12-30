@@ -13,7 +13,7 @@ people, roles, limits, consoles. They can:
 - see which instances, volumes and images there are, to run the machines: the name, the project, the state, the size and the machine of each.
   Not what you wrote in them, such as labels, descriptions, user data or SSH keys. The platform's backups hold them too, encrypted; whoever
   has a backup and its recovery code can read them;
-- [suspension](projects.md) it, which stops its instances or refuses changes, with a reason that you read; and delete it, once no project is
+- [suspend](projects.md) it, which stops its instances or refuses changes, with a reason that you read; and delete it, once no project is
   in it;
 - recover its [super admin](#the-super-admin): every passkey that you have for it stops, and whoever gets the new code
   is administrator. That is how a lost account comes back, and it is **the one way in they have**. You see it: your passkeys no longer
@@ -97,7 +97,7 @@ torngat role delete acme/night-shift
 ```
 
 - `torngat role show acme/admin` lists the names of the permissions. A few of them are only in the roles above, as they
-  would let a person take over others' access, or resume what holds for everybody: managing the identity providers is one, and
+  would let a person take over others' access, or lift what holds for everybody: managing the identity providers is one, and
   setting the constraints of the organization another. The answer names the one that is.
 - **`--role-owner organization` says that the role is one of yours.** Without it, `grant` gives the role above of that name,
   or is refused when there is none.
@@ -121,7 +121,7 @@ torngat role delete acme/night-shift
 ## People of another organization
 
 A role can be for a person or a group of another organization that you let in, written `user:ORG:PROVIDER/ID` or
-`group:ORG:PROVIDER/ID`. Read [people of other organizations](external-organizations.md#give-them-a-role) first: such a role gives
+`group:ORG:PROVIDER/ID`. Read [external organizations](external-organizations.md#give-them-a-role) first: such a role gives
 them all that it gives your own.
 
 ## What is refused

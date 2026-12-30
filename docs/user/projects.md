@@ -63,7 +63,7 @@ torngat project delete acme/web
 
 ## Constraints of the organization
 
-An `admin` of the organization can constraint what is made in all its projects. Everybody with a role on the organization can read the
+An `admin` of the organization can limit what is made in all its projects. Everybody with a role on the organization can read the
 constraints. With a role on a project only, you cannot (`403`): a refusal then tells you the constraint you met. There are none until
 somebody sets them.
 
@@ -112,7 +112,7 @@ torngat custom-constraint update acme/prod-size --message 'At most 8 vCPUs.'
 torngat custom-constraint delete acme/prod-size
 ```
 
-A constraint is written `ORG/LIMIT`. Put a formula in single quotes, or in a file: `--expression-file size.cel`. `--on create` or
+A constraint is written `ORG/CONSTRAINT`. Put a formula in single quotes, or in a file: `--expression-file size.cel`. `--on create` or
 `--on update` makes the constraint count for one of the two only. To see a constraint
 (`list`, `show`) you need a role on the organization: with one on a project alone, ask an `admin`.
 
@@ -273,7 +273,7 @@ torngat project quota reset acme/web
 
 ## When the operator suspended it
 
-The platform's operator can **suspension** a project, or your whole organization: nothing in it can be changed until the operator
+The platform's operator can **suspend** a project, or your whole organization: nothing in it can be changed until the operator
 resumes the suspension, and, at the level `stopped`, the instances in it are stopped and none starts. The suspension deletes nothing.
 Your settings stay: the instances that should run start again by themselves then.
 
@@ -318,7 +318,7 @@ Your settings stay: the instances that should run start again by themselves then
 - An upload that was not finished can go on after the suspension ends. The parts that you sent are kept, and you have a day again
   before an unfinished upload is removed. A part that you were sending when the suspension came may have arrived or not: read
   the upload to see.
-- Only the operator can End a suspension. Ask them, and name what is suspended.
+- Only the operator can end a suspension. Ask them, and name what is suspended.
 
 ## Delete a project
 

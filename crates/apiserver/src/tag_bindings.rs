@@ -157,7 +157,7 @@ pub struct DeleteTagsQuery {
 
 /// Takes off the tag of the key `key_uid`, also when no key of that uid can be read; or `all` of the
 /// node's, also when they cannot be read. That is for the administrator's key and the organization's
-/// super admin, as nobody can say which rules it resumes: no rule holds either of them. Tags that
+/// super admin, as nobody can say which rules it lifts: no rule holds either of them. Tags that
 /// cannot be read keep everybody else of the organization out.
 pub async fn delete_tag_bindings(
     State(st): State<AppState>,

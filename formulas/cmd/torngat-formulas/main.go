@@ -1,7 +1,7 @@
 // torngat-formulas checks and runs the formulas that customers write (#561), for the API and in a
 // process of its own without rights: docs/ARCHITECTURE.md.
 //
-//	torngat-formulas SOCKET             serves the views of the custom limits
+//	torngat-formulas SOCKET             serves the views of the custom constraints
 //	torngat-formulas SOCKET conditions  serves that of the conditions of access, and no other
 package main
 

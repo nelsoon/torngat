@@ -349,7 +349,7 @@ pub(crate) async fn force_compute(
         None => "in 60 minutes".to_owned(),
     };
     eprintln!(
-        "The force starts {when}, unless the node is empty by then or the force is withdrawn. Then \
+        "The force starts {when}, unless the node is empty by then or the force is cancelled. Then \
          every guest still on node {node} is asked to shut down, gets 120 s, and is stopped."
     );
     for h in &holders {
@@ -385,7 +385,7 @@ pub(crate) async fn force_compute(
     Ok(())
 }
 
-/// `torngat node cancel-force-remove <node>` (#240 RR-6): withdraws the force of the removal of compute
+/// `torngat node cancel-force-remove <node>` (#240 RR-6): cancels the force of the removal of compute
 /// while it waits.
 pub(crate) async fn cancel_force_remove(c: &Client, cli: &Cli, node: &Name) -> Result<(), String> {
     let r = compute_removal(c, node).await?;
@@ -406,7 +406,7 @@ pub(crate) async fn cancel_force_remove(c: &Client, cli: &Cli, node: &Name) -> R
         print_json(&a);
     } else {
         print(&format!(
-            "removal {number} of compute ({node}): force withdrawn, the removal goes on without it\n"
+            "removal {number} of compute ({node}): force cancelled, the removal goes on without it\n"
         ));
     }
     Ok(())

@@ -118,7 +118,7 @@ async fn nothing_of_the_organization_keeps_its_super_admin_out() {
 
 /// Another organization's is nobody there, and none is anybody on the platform.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_super_admin_is_nobody_elsewhere() {
+async fn a_super_admin_is_nobody_elsewhere() {
     let e = Env::new().await;
     let (_, account) = e.super_admin().await;
     let other = || As::super_admin(Uuid::from_u128(99), account.uid());
