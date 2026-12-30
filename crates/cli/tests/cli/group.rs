@@ -48,7 +48,7 @@ async fn a_group_is_managed_by_the_commands() {
     let o = u.run("group delete acme/developers").await;
     assert_eq!(o.code, 1);
     assert!(o.stderr.contains("--confirm developers"), "{}", o.stderr);
-    u.ok("group get acme/developers").await;
+    u.ok("group show acme/developers").await;
     u.ok(delete).await;
     assert_eq!(u.run("group get acme/developers").await.code, 1);
     u.end().await;
@@ -134,17 +134,25 @@ async fn a_code_of_who_is_put_into_an_admin_group_is_warned_of() {
     }
 
     // Nobody could look: that is said, and the user is put in.
-    let unseen = u.e.api_failing(Arc::new(|_, path, _| {
-        path.ends_with("/roleBindings").then_some(403)
-    }));
-    let unseen = unseen.await;
-    let o = u.ok("group remove-member acme/dev marie").await;
-    assert_eq!(o.stderr, "");
     let line = ["group", "add-member", "acme/dev", "marie"];
-    let o = u.e.exec(&line, "key", &unseen).await;
-    assert_eq!(o.code, 0, "{}", o.stderr);
-    let said = o.stderr.matches("it could not be checked").count();
-    assert_eq!(said, 1, "{}", o.stderr);
+    for unseen in ["/users/marie", "/roleBindings", "/eligibilities"] {
+        let o = u.ok("group remove-member acme/dev marie").await;
+        assert_eq!(o.stderr, "");
+        let api = u.e.api_failing(Arc::new(move |_, path, _| {
+            path.ends_with(unseen).then_some(403)
+        }));
+        let o = u.e.exec(&line, "key", &api.await).await;
+        assert_eq!(o.code, 0, "{unseen}: {}", o.stderr);
+        assert_eq!(o.json()["status"]["member_count"], 2, "{unseen}");
+        let said = o.stderr.matches("it could not be checked").count();
+        assert_eq!(said, 1, "{unseen}: {}", o.stderr);
+    }
+
+    // Of a name that nobody has, only the API's refusal is there.
+    let o = u.run("group add-member acme/admins mari").await;
+    assert_eq!(o.code, 1, "{}", o.stdout);
+    assert!(o.stderr.contains("no local user"), "{}", o.stderr);
+    assert!(!o.stderr.contains("warning"), "{}", o.stderr);
     u.end().await;
 }
 

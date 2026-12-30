@@ -283,6 +283,21 @@ pub(crate) fn answer(body: &[u8]) {
     }
 }
 
+/// The etag of the object at `path`, for a change that is made on it as it is now.
+pub(crate) async fn etag_of(c: &Client, path: &str) -> Result<String, String> {
+    let read = parse(&c.request("GET", path, None).await?)?;
+    let etag = read["metadata"]["etag"].as_str();
+    Ok(etag.ok_or("the object has no etag")?.to_owned())
+}
+
+/// Does `act` to the object at `path`, `:rename` for one, and prints the answer.
+pub(crate) async fn act_on(c: &Client, path: &str, act: &str, body: &Value) -> Result<(), String> {
+    let body = body.to_string().into_bytes();
+    let path = format!("{path}:{act}");
+    answer(&c.request("POST", &path, Some(body)).await?);
+    Ok(())
+}
+
 /// Sends a change of the object at `path`, and prints the answer. `change` holds only what changes:
 /// the server keeps the rest as it is.
 pub(crate) async fn patch(c: &Client, path: &str, change: &Value) -> Result<Vec<u8>, ApiError> {

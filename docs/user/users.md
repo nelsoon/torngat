@@ -22,9 +22,9 @@ The answer has the user, with a `metadata.uid`. The file has a **code**, which i
 - **Give the role `admin`, or an [eligibility](access.md#say-who-may-get-a-role-for-a-time) for it, once she has made her passkey.** A code that was
   made before is still good after either, and whoever has it is then an `admin`, or can become one. The client
   warns you, before it asks for the role, when a code of hers can still be used. If somebody else can have the code, take the role or the
-  eligibility away first, then run `torngat user reset-passkeys acme/marie`: once she has `admin`, only the emergency account can make her next code.
+  eligibility away first, then run `torngat user reset-passkeys acme/marie --out marie-code`: once she has `admin`, only the emergency account can make her next code.
 - **If the file is lost, or the client says that the code may be lost**, the user can be there all the same: they keep the name, and one of the 256 places.
-  Make a new code with `torngat user reset-passkeys acme/marie`, or delete the user.
+  Make a new code with `torngat user reset-passkeys acme/marie --out marie-code`, or delete the user.
 - An organization can have 256 local users, disabled ones included. Service accounts are not among them.
 
 ## Name a user

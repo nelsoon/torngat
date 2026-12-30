@@ -7,7 +7,10 @@ use torngat_api::iam::Identity;
 
 use crate::Cli;
 use crate::access::ADMIN;
-use crate::common::{answer, encode, list_all, org_and_project, parse, parse_name, show_list};
+use crate::common::{
+    act_on, answer, encode, etag_of, list_all, org_and_project, parse, parse_name, patch_spec,
+    show_list,
+};
 use crate::http::Client;
 use crate::members::confirm;
 use crate::output;
@@ -43,25 +46,6 @@ impl GroupName {
     fn path(&self) -> String {
         format!("{}/{}", collection(&self.org), self.group)
     }
-
-    async fn read(&self, c: &Client) -> Result<Value, String> {
-        parse(&c.request("GET", &self.path(), None).await?)
-    }
-
-    /// The etag, for a change that is made on the group as it is now.
-    async fn etag(&self, c: &Client) -> Result<String, String> {
-        let group = self.read(c).await?;
-        let etag = group["metadata"]["etag"].as_str();
-        Ok(etag.ok_or("the answer is not a group")?.to_owned())
-    }
-
-    /// Does `act`, `:addMember` for one, and prints the group after it.
-    async fn does(&self, c: &Client, act: &str, body: &Value) -> Result<(), String> {
-        let path = format!("{}:{act}", self.path());
-        let body = body.to_string().into_bytes();
-        answer(&c.request("POST", &path, Some(body)).await?);
-        Ok(())
-    }
 }
 
 #[derive(Subcommand, Debug)]
@@ -72,6 +56,7 @@ pub(crate) enum GroupCmd {
         org: Name,
     },
     /// One group, with how many users are in it
+    #[command(visible_alias = "show")]
     Get(One),
     /// Create a group, with nobody in it and no role
     Create {
@@ -164,24 +149,23 @@ pub(crate) async fn run(c: &Client, cli: &Cli, cmd: &GroupCmd) -> Result<(), Str
             one: One { name },
             display_name,
         } => {
-            let body = json!({"spec": {"display_name": display_name}});
-            let body = body.to_string().into_bytes();
-            answer(&c.request("PATCH", &name.path(), Some(body)).await?);
-            Ok(())
+            let spec = json!({"display_name": display_name});
+            patch_spec(c, &name.path(), spec).await.map(drop)
         }
         GroupCmd::Rename {
             one: One { name },
             new_name,
         } => {
-            let body = json!({"name": new_name, "etag": name.etag(c).await?});
-            name.does(c, "rename", &body).await
+            let path = name.path();
+            let body = json!({"name": new_name, "etag": etag_of(c, &path).await?});
+            act_on(c, &path, "rename", &body).await
         }
         GroupCmd::Delete {
             one: One { name },
             confirm: confirmed,
         } => {
             // So that another group made under the name meanwhile stays.
-            let etag = encode(&name.etag(c).await?);
+            let etag = encode(&etag_of(c, &name.path()).await?);
             eprintln!("Deleting the group {name} cannot be undone.");
             confirm(("group", &name.group), confirmed.as_ref())?;
             let path = format!("{}?etag={etag}", name.path());
@@ -203,7 +187,7 @@ pub(crate) async fn run(c: &Client, cli: &Cli, cmd: &GroupCmd) -> Result<(), Str
                     output::one_line(&e)
                 );
             }
-            name.does(c, "addMember", &json!({"user": user})).await
+            act_on(c, &name.path(), "addMember", &json!({"user": user})).await
         }
         GroupCmd::RemoveMember {
             one: One { name },
@@ -211,7 +195,7 @@ pub(crate) async fn run(c: &Client, cli: &Cli, cmd: &GroupCmd) -> Result<(), Str
             acknowledge_lock_out,
         } => {
             let body = json!({"user": user, "acknowledge_lock_out": acknowledge_lock_out});
-            name.does(c, "removeMember", &body).await
+            act_on(c, &name.path(), "removeMember", &body).await
         }
     }
 }
@@ -220,11 +204,15 @@ pub(crate) async fn run(c: &Client, cli: &Cli, cmd: &GroupCmd) -> Result<(), Str
 /// to it. Said before they are put into the group, and never a refusal.
 async fn warn_of_code(c: &Client, group: &GroupName, user: &Name) -> Result<(), String> {
     let path = format!("{}/{user}", user::collection(&group.org));
-    let read = parse(&c.request("GET", &path, None).await?)?;
+    let read = match c.request("GET", &path, None).await {
+        // The API says so when they are to be put in.
+        Err(e) if e.status == 404 => return Ok(()),
+        read => parse(&read?)?,
+    };
     if read["status"]["code_expire_time"].is_null() {
         return Ok(());
     }
-    let read = group.read(c).await?;
+    let read = parse(&c.request("GET", &group.path(), None).await?)?;
     let uid = &read["metadata"]["uid"];
     if !uid.is_string() {
         return Err("what is stored of the group cannot be read".into());
@@ -295,6 +283,9 @@ mod tests {
             has(&given("admin", who("g1"))),
             Some("becomes administrator")
         );
+        let mut at_times = given("admin", who("g1"));
+        at_times["spec"]["condition"] = json!({"expression": "false"});
+        assert_eq!(has(&at_times), Some("becomes administrator"));
         let mut own = given("admin", who("g1"));
         own["spec"]["role_owner"] = json!("organization");
         let mut user = who("g1");
