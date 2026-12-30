@@ -18,6 +18,8 @@ use crate::custom::{IMPLIES, Implies, imply};
 use crate::record::{Misread, exactly, written};
 use crate::{Condition, Format, Formula, Permission, User, Who};
 
+mod stored;
+
 /// Longest record of a deny rule as stored, in bytes, its condition too. Every rule without one that a
 /// request can ask for fits; one with a condition may not, and is then not stored.
 pub const MAX_DENY_RULE_RECORD_LEN: usize = 8 * 1024;
@@ -56,6 +58,7 @@ pub struct DenyRuleRecord {
     pub node_uid: Uuid,
     /// Each principal with the uid of its provider's record, or of the account; never with a condition,
     /// which is beside it.
+    #[serde(with = "stored::Spec")]
     pub spec: NewDenyRuleSpec,
     #[serde(with = "time::serde::rfc3339")]
     pub create_time: OffsetDateTime,

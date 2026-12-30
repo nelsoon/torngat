@@ -26,8 +26,8 @@ use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
 use crate::condition::{Condition, ConditionError, NewCondition};
-use crate::network::IpRange;
 use crate::external::{AccountTrust, ExternalError, two_customers};
+use crate::network::IpRange;
 use crate::{Etag, Name, Scope};
 
 /// Longest identifier of a user or a group, in bytes.
@@ -95,7 +95,7 @@ pub enum RoleBindingError {
     ServerSet,
     /// The platform itself counts as its own organization.
     #[error("principal.organization: {0}")]
-    Outside(#[from] ExternalError),
+    External(#[from] ExternalError),
     #[error("role_owner is \"organization\" or \"platform\", or left out for a predefined role")]
     RoleOwner,
     #[error("a role with a role_owner is named as other objects are, without a \".\"")]

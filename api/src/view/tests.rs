@@ -386,6 +386,21 @@ fn a_request_of_support_shown_on_each_side() {
     assert!(ended.get("key").is_none(), "{ended}");
 }
 
+/// The super admin is stored in the word it always was, and shown in the new one: a record written
+/// before the rename is read.
+#[test]
+fn a_stored_emergency_account_is_shown_as_the_super_admin() {
+    let stored = r#"{"kind":"emergency_account"}"#;
+    let who: Actor = serde_json::from_str(stored).unwrap();
+    assert_eq!(who, Actor::SuperAdmin {});
+    assert_eq!(serde_json::to_string(&who).unwrap(), stored);
+    assert_eq!(
+        to_json(&ActorView::from(who)),
+        json!({"kind": "super_admin"})
+    );
+    assert!(serde_json::from_str::<Actor>(r#"{"kind":"super_admin"}"#).is_err());
+}
+
 /// Whoever approves is told what the role lets support do, while they can still approve less or deny it.
 #[test]
 fn the_notice_is_of_a_pending_request_of_support() {

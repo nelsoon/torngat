@@ -16,8 +16,8 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::condition::{Condition, ConditionError, NewCondition};
-use crate::iam::{AccountRef, Identity, Node, NodeKind, present, valid_principal_id};
 use crate::external::{ExternalError, two_customers};
+use crate::iam::{AccountRef, Identity, Node, NodeKind, present, valid_principal_id};
 use crate::{Etag, Name};
 
 /// Most deny rules of an organization, those on its projects among them.
@@ -49,7 +49,7 @@ pub enum DenyRuleError {
     #[error("a principal's organization is another one than the rule's own")]
     OwnOrganization,
     #[error("a principal's organization: {0}")]
-    Outside(ExternalError),
+    External(ExternalError),
     #[error(
         "a deny rule names a permission or a set, and at most {MAX_DENY_PERMISSIONS} permissions"
     )]
@@ -74,11 +74,11 @@ pub enum DenyPrincipal {
     All {},
     /// Every person, of any provider of the organization or of another one. In `except`: the
     /// organization's own people alone, as somebody of another one is let through only by name or by
-    /// `outside`.
+    /// `external`.
     Users {},
     /// Every service account, whoever acts as it. In `except`: the organization's own programs alone, as a
     /// service of another organization that acts as one is let through only by that account's name or by
-    /// `outside`.
+    /// `external`.
     ServiceAccounts {},
     User(Identity),
     /// Every user of a group. No service account is in one.
@@ -86,7 +86,7 @@ pub enum DenyPrincipal {
     ServiceAccount(AccountRef),
     /// Everybody who comes from another organization: its people and, once they can come, its services.
     /// In a request, both must have agreed that its people may come (`externalOrganizations`).
-    Outside(ExternalOrganization),
+    External(ExternalOrganization),
 }
 
 impl DenyPrincipal {
@@ -524,8 +524,8 @@ mod tests {
         let uid = json!(Uuid::from_u128(1));
         let group =
             json!({"kind": "group", "organization": "partner", "provider": "corp", "id": "g"});
-        let outside = json!({"kind": "outside", "organization": "partner"});
-        for mut who in [group, outside] {
+        let external = json!({"kind": "external", "organization": "partner"});
+        for mut who in [group, external] {
             for at in ["/spec/principals/1", "/spec/except/0"] {
                 assert_eq!(check(&with(at, who.clone())), Ok(()));
                 let system = Err(DenyRuleError::External(ExternalError::System));

@@ -172,6 +172,26 @@ fn a_rule_that_half_names_another_organization_is_not_read() {
     }
 }
 
+/// The API says `external` of another organization, and the record says `outside`, as it always did.
+#[test]
+fn another_organization_is_stored_in_the_record_s_own_word() {
+    let stored = StoredDenyRule::decode("no-prod-deletes", KNOWN_OUTSIDE.as_bytes());
+    let spec = stored.rule.unwrap().record().spec.clone();
+    let api = serde_json::to_value(&spec).unwrap();
+    assert_eq!(api["principals"][0]["kind"], "external");
+
+    let mut record: DenyRuleRecord = serde_json::from_str(KNOWN_OUTSIDE).unwrap();
+    record.spec = serde_json::from_value(api).unwrap();
+    assert_eq!(record.encode().unwrap(), KNOWN_OUTSIDE.as_bytes());
+
+    let new_word = KNOWN_OUTSIDE.replace(r#""kind":"outside""#, r#""kind":"external""#);
+    let value: Value = serde_json::from_str(&new_word).unwrap();
+    assert_eq!(
+        read(&value),
+        Err(DenyRuleDamage::Misread(Misread::Unreadable))
+    );
+}
+
 /// A condition that is damaged is never read as none, nor passed over: the rule is not read, which
 /// stops what it could be about. Its title alone, which decides nothing, stops nobody. It takes its
 /// part of the bound of the record.
@@ -461,7 +481,11 @@ fn a_rule_reaches_what_is_below_it_and_nothing_else() {
     let mut w = with(vec![rule("suspension", on_acme(), &[users()], &[])]);
     w.grant(110, &prod, "admin", principal(CORP, "ann"));
     for on in [&acme, &eng, &prod, &dev] {
-        assert_eq!(w.ask(&ann(), WRITE, on), refused_by(&["suspension"]), "{on}");
+        assert_eq!(
+            w.ask(&ann(), WRITE, on),
+            refused_by(&["suspension"]),
+            "{on}"
+        );
         assert!(w.allows(&ann(), READ, on), "{on}");
     }
     let w = with(vec![rule("prod-only", (prod.clone(), 3), &[users()], &[])]);
