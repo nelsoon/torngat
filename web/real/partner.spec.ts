@@ -13,7 +13,7 @@ test('the emergency account of a second organization, for the command', async ({
   const press = (name: string) => page.getByRole('button', { name, exact: true }).click()
   await plugIn(page)
   await page.goto(`${signInPage}/#partner`)
-  await press('I have a code')
+  await press('I have a code for the emergency account')
   await page.getByLabel('Code').fill(readFileSync(process.env.CODE_FILE!, 'utf8').trim())
   await page.getByLabel('Name of the new passkey').fill('safe')
   await press('Make the passkey')

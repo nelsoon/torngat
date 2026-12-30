@@ -38,7 +38,7 @@ test('the emergency account: its first passkey by the code, a second one, in and
   test.setTimeout(120_000)
   const first = await plugIn(page)
   await page.goto(`${signInPage}/#acme`)
-  await press(page, 'I have a code')
+  await press(page, 'I have a code for the emergency account')
   await page.getByLabel('Code').fill(readFileSync(process.env.CODE_FILE!, 'utf8').trim())
   await page.getByLabel('Name of the new passkey').fill('safe in the office')
   await press(page, 'Make the passkey')
