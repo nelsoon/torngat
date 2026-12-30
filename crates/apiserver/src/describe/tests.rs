@@ -823,7 +823,7 @@ fn a_body_that_may_be_left_out_is_not_required() {
         Vec::from_iter(free),
         [
             "POST /v1/orgs/{org}/identityProviders/{provider}:disable",
-            "POST /v1/orgs/{org}/serviceAccounts/{account}/externalOrganizations/{other}:newReference",
+            "POST /v1/orgs/{org}/serviceAccounts/{account}/externalOrganizations/{other}:newExternalId",
             "POST /v1/orgs/{org}/users/{user}:disable",
             "POST /v1/orgs/{org}/users/{user}:resetPasskeys",
             "POST /v1/orgs/{org}/users/{user}:revokeSessions",
@@ -961,7 +961,7 @@ POST /v1/orgs/{org}/projects/{project}/instances/{instance}:stop compute.instanc
 POST /v1/orgs/{org}/projects/{project}/roleBindings iam.projectRoleBindings.create
 POST /v1/orgs/{org}/projects/{project}/tagBindings iam.projectTagBindings.create
 POST /v1/orgs/{org}/roleBindings iam.organizationRoleBindings.create
-POST /v1/orgs/{org}/serviceAccounts/{account}/externalOrganizations/{other}:newReference iam.serviceAccounts.newExternalId
+POST /v1/orgs/{org}/serviceAccounts/{account}/externalOrganizations/{other}:newExternalId iam.serviceAccounts.newExternalId
 POST /v1/orgs/{org}/sessions iam.sessions.create
 POST /v1/orgs/{org}/sessions/current:refresh iam.sessions.refreshCurrent
 POST /v1/orgs/{org}/sessions/current:register iam.sessions.registerCurrent

@@ -4054,7 +4054,7 @@ mod tests {
             named(&|c| c.shape.may_be_empty),
             known(
                 "POST /v1/orgs/{org}/identityProviders/{provider}:disable\n\
-                 POST /v1/orgs/{org}/serviceAccounts/{account}/externalOrganizations/{other}:newReference\n\
+                 POST /v1/orgs/{org}/serviceAccounts/{account}/externalOrganizations/{other}:newExternalId\n\
                  POST /v1/orgs/{org}/users/{user}:disable\n\
                  POST /v1/orgs/{org}/users/{user}:resetPasskeys\n\
                  POST /v1/orgs/{org}/users/{user}:revokeSessions\n\
@@ -4220,9 +4220,9 @@ mod tests {
                 "Group",
             ),
             (
-                ":newReference",
+                ":newExternalId",
                 "new_allowed_reference",
-                "NewReferenceRequest",
+                "NewExternalIdRequest",
                 "AllowedExternal",
             ),
             (":move", "move_folder", "MoveRequest", "FolderStatusView>"),
@@ -4744,7 +4744,7 @@ GET /v1/orgs/{org}/serviceAccounts/{account}/externalOrganizations iam.serviceAc
 GET /v1/orgs/{org}/serviceAccounts/{account}/externalOrganizations/{other} iam.serviceAccounts.get
 PUT /v1/orgs/{org}/serviceAccounts/{account}/externalOrganizations/{other} iam.serviceAccounts.allowExternal
 POST /v1/orgs/{org}/serviceAccounts/{account}/externalOrganizations/{other} iam.serviceAccounts.allowExternal
-POST /v1/orgs/{org}/serviceAccounts/{account}/externalOrganizations/{other}:newReference iam.serviceAccounts.allowExternal
+POST /v1/orgs/{org}/serviceAccounts/{account}/externalOrganizations/{other}:newExternalId iam.serviceAccounts.allowExternal
 DELETE /v1/orgs/{org}/serviceAccounts/{account}/externalOrganizations/{other} iam.serviceAccounts.allowExternal
 PUT /v1/orgs/{org}/serviceAccounts/{account}/trusts/{other}/{trusted} iam.serviceAccounts.trust
 DELETE /v1/orgs/{org}/serviceAccounts/{account}/trusts/{other}/{trusted} iam.serviceAccounts.deleteTrust
@@ -5153,7 +5153,7 @@ GET /v1/orgs/{org}/serviceAccounts/{account}/externalOrganizations: admin, audit
 GET /v1/orgs/{org}/serviceAccounts/{account}/externalOrganizations/{other}: admin, auditor, service-account-key-admin
 PUT /v1/orgs/{org}/serviceAccounts/{account}/externalOrganizations/{other}: admin
 POST /v1/orgs/{org}/serviceAccounts/{account}/externalOrganizations/{other}: admin
-POST /v1/orgs/{org}/serviceAccounts/{account}/externalOrganizations/{other}:newReference: admin
+POST /v1/orgs/{org}/serviceAccounts/{account}/externalOrganizations/{other}:newExternalId: admin
 DELETE /v1/orgs/{org}/serviceAccounts/{account}/externalOrganizations/{other}: admin
 PUT /v1/orgs/{org}/serviceAccounts/{account}/trusts/{other}/{trusted}: admin
 DELETE /v1/orgs/{org}/serviceAccounts/{account}/trusts/{other}/{trusted}: admin

@@ -148,7 +148,7 @@ impl SignedIn {
         let elsewhere = json!({"usable_from": {"addresses": ["198.51.100.0/24"]}});
         match what {
             Ended::NewReference => {
-                done("POST", &format!("{ALLOWED}:newReference"), json!({})).await;
+                done("POST", &format!("{ALLOWED}:newExternalId"), json!({})).await;
             }
             Ended::NotAllowed => done("DELETE", ALLOWED, json!({})).await,
             Ended::KeyRemoved => done("DELETE", &format!("{PROG}/keys/ci"), json!({})).await,

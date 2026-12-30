@@ -15,7 +15,7 @@ use torngat_api::iam::{
 };
 use torngat_api::network::IpRange;
 use torngat_api::external::{
-    AccountReference, AllowExternalRequest, NoReference, TrustAccountRequest,
+    ExternalId, AllowExternalRequest, NotExternalId, TrustAccountRequest,
 };
 use torngat_pki::admin::AdminFingerprint;
 
@@ -55,8 +55,8 @@ pub(crate) struct One {
     name: AccountName,
 }
 
-pub(crate) fn parse_reference(s: &str) -> Result<AccountReference, NoReference> {
-    AccountReference::new(s)
+pub(crate) fn parse_reference(s: &str) -> Result<ExternalId, NotExternalId> {
+    ExternalId::new(s)
 }
 
 fn collection(org: &Name) -> String {
@@ -170,7 +170,7 @@ pub(crate) enum TrustCmd {
         /// The reference that the other organization's administrator gave you, for your organization
         /// alone
         #[arg(long, value_parser = parse_reference)]
-        reference: AccountReference,
+        reference: ExternalId,
     },
     /// Trust it no longer. Works while ORG is suspended too
     Delete(Trusted),
@@ -351,7 +351,7 @@ async fn outside(c: &Client, cli: &Cli, cmd: &ExternalCmd) -> Result<(), String>
             send(c, "PUT", &of.path(), &json!({})).await
         }
         ExternalCmd::NewReference(of) => {
-            let path = format!("{}:newReference", of.path());
+            let path = format!("{}:newExternalId", of.path());
             send(c, "POST", &path, &json!({})).await
         }
         ExternalCmd::Delete(of) => {

@@ -357,7 +357,7 @@ async fn a_service_account_is_allowed_outside_and_taken_back() {
         .collect();
     let want = [["ORGANIZATION", "REFERENCE"], ["partner", &first]];
     assert_eq!(rows, want);
-    let new = ["outside", "new-reference", "acme/app", "partner"];
+    let new = ["outside", "new-external-id", "acme/app", "partner"];
     let new = a.ok(&new).await.json();
     assert_ne!(new["reference"], *first);
     a.ok(&["outside", "delete", "acme/app", "partner"]).await;

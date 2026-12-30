@@ -18,7 +18,7 @@ use time::{Duration, OffsetDateTime};
 use torngat_api::Name;
 use torngat_api::iam::AccountOwner;
 use torngat_api::identity::{Groups, TOKEN_AGE_SECONDS};
-use torngat_api::external::AccountReference;
+use torngat_api::external::ExternalId;
 use torngat_api::session::WEB_CLIENT;
 use torngat_api::tenancy::SYSTEM_ORGANIZATION;
 use torngat_pki::admin::AdminFingerprint;
@@ -190,7 +190,7 @@ struct SessionActingFor {
     account_uid: Uuid,
     /// The name that its key had, for people alone: `bound_key` says which key it is.
     key: Name,
-    reference: AccountReference,
+    reference: ExternalId,
 }
 
 /// What the visit of a service says: a service account of one organization, as an account of another. It
@@ -200,7 +200,7 @@ struct SessionActingFor {
 pub struct ServiceVisit {
     /// The account that it acts as, with who it is in [`Account::acting_for`].
     pub account: Account,
-    pub reference: AccountReference,
+    pub reference: ExternalId,
     /// The service's key.
     pub key: AdminFingerprint,
     /// What that key was called when the visit was made. To show and to log, never compared.

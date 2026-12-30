@@ -1957,7 +1957,7 @@ async fn no_tenant_route_shows_an_operator_field() {
             (Verb::Post, INSTANCE) => ":start",
             (Verb::Post, PROVIDER | USER) => ":disable",
             (Verb::Post, GROUP) => ":removeMember",
-            (Verb::Post, ALLOWED_ORGANIZATION) => ":newReference",
+            (Verb::Post, ALLOWED_ORGANIZATION) => ":newExternalId",
             (Verb::Post, crate::routes::ACCESS_REQUEST) => ":cancel",
             (Verb::Post, FOLDER | PROJECT) => ":move",
             _ => "",

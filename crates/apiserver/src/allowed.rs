@@ -17,8 +17,8 @@
 use axum::extract::{Extension, Path, State};
 use torngat_api::iam::Node;
 use torngat_api::external::{
-    AccountReference, AllowExternalRequest, AllowedExternal, MAX_ACCOUNTS_LET_OUT,
-    NewReferenceRequest,
+    ExternalId, AllowExternalRequest, AllowedExternal, MAX_ACCOUNTS_LET_OUT,
+    NewExternalIdRequest,
 };
 use torngat_api::tenancy::StateKey;
 use torngat_api::view::Empty;
@@ -45,8 +45,8 @@ use crate::{ApiError, AppState};
 
 const KIND: &str = "allowed organization";
 
-/// The custom method that makes a new reference: `{other}:newReference`.
-pub(crate) const NEW_REFERENCE: &str = ":newReference";
+/// The custom method that makes a new reference: `{other}:newExternalId`.
+pub(crate) const NEW_REFERENCE: &str = ":newExternalId";
 
 /// What `org` says of its `account` and `other`, as a path names it.
 struct Named {
@@ -138,7 +138,7 @@ pub(crate) async fn allowed_with(
     st: &AppState,
     (org, account): (&Name, &Name),
     other: &Name,
-    reference: &AccountReference,
+    reference: &ExternalId,
 ) -> Result<Option<Uuid>, ApiError> {
     let of = match uid_there(st, org, account).await {
         Err(ApiError::NotFound(_)) => None,
@@ -211,14 +211,14 @@ pub async fn put_allowed_organization(
     kept(st, authorized, named, Change::Allow { asked, compares }).await
 }
 
-/// `POST .../externalOrganizations/{other}:newReference`. Whoever was told the reference before needs the
+/// `POST .../externalOrganizations/{other}:newExternalId`. Whoever was told the reference before needs the
 /// new one.
 pub(crate) async fn new_allowed_reference(
     State(st): State<AppState>,
     Extension(authorized): Extension<Authorized>,
     Path((org, account, _)): Path<(String, String, String)>,
     Extension(Target(other)): Extension<Target>,
-    OrEmpty(b): OrEmpty<NewReferenceRequest>,
+    OrEmpty(b): OrEmpty<NewExternalIdRequest>,
 ) -> Result<Show<AllowedExternal>, ApiError> {
     let named = Named::parse(&org, &account, &other)?;
     let etag = body(b)?.etag;
@@ -335,8 +335,8 @@ async fn change(
 /// that nobody had before.
 fn with_new_reference(named: &Named, of: Uuid, by: &Authorized) -> Result<Vec<u8>, ApiError> {
     let failed = |e: &dyn std::fmt::Display| ApiError::Internal(e.to_string());
-    let made = torngat_pki::random::<{ AccountReference::LEN / 2 }>().map_err(|e| failed(&e))?;
-    let reference = AccountReference::new(torngat_pki::hex(&made)).map_err(|e| failed(&e))?;
+    let made = torngat_pki::random::<{ ExternalId::LEN / 2 }>().map_err(|e| failed(&e))?;
+    let reference = ExternalId::new(torngat_pki::hex(&made)).map_err(|e| failed(&e))?;
     let record = StoredAllowed {
         v: Format,
         account: named.account.clone(),

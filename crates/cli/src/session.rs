@@ -42,7 +42,7 @@ use serde_json::Value;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use torngat_api::Name;
-use torngat_api::external::AccountReference;
+use torngat_api::external::ExternalId;
 use torngat_api::session::{ActAs, CreateVisitRequest};
 use zeroize::Zeroizing;
 
@@ -1778,7 +1778,7 @@ pub(crate) struct VisitArgs {
     /// With a key: the reference that your organization has for the other one (`torngat service-account
     /// outside show`)
     #[arg(long, requires = "from", value_parser = crate::service_account::parse_reference)]
-    reference: Option<AccountReference>,
+    reference: Option<ExternalId>,
 }
 
 /// `torngat visit`: a session at another organization for the one chosen, which is at the person's own, or

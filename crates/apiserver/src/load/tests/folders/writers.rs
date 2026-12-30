@@ -437,7 +437,7 @@ impl Writers {
         self.done("PUT", &theirs, both).await;
         let there = &format!("{app}/externalOrganizations/partner");
         self.done("PUT", there, json!({})).await;
-        self.post(&format!("{there}:newReference"), json!({})).await;
+        self.post(&format!("{there}:newExternalId"), json!({})).await;
         self.delete(there).await;
         let new = format!("{PARTNER}/serviceAccounts?service_account_id=prog");
         self.post(&new, json!({})).await;

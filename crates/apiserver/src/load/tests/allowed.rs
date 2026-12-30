@@ -14,7 +14,7 @@ use crate::tenancy::race_tests::{Meanwhile, change_state};
 const APP: &str = "/v1/orgs/acme/serviceAccounts/app";
 const ALL: &str = "/v1/orgs/acme/serviceAccounts/app/externalOrganizations";
 const ONE: &str = "/v1/orgs/acme/serviceAccounts/app/externalOrganizations/partner";
-const ANEW: &str = "/v1/orgs/acme/serviceAccounts/app/externalOrganizations/partner:newReference";
+const ANEW: &str = "/v1/orgs/acme/serviceAccounts/app/externalOrganizations/partner:newExternalId";
 const ONE_KEY: &str = "iam/orgs/acme/outsideaccounts/app/partner";
 const APP_KEY: &str = "iam/orgs/acme/serviceaccounts/app";
 const ACME_STATE: &str = "tenancy/state/organizations/acme";
@@ -221,7 +221,7 @@ async fn only_an_account_that_is_there_is_allowed() {
         ("GET", none.to_owned()),
         ("GET", format!("{none}/partner")),
         ("PUT", format!("{none}/partner")),
-        ("POST", format!("{none}/partner:newReference")),
+        ("POST", format!("{none}/partner:newExternalId")),
         ("DELETE", format!("{none}/partner")),
     ] {
         refused(e.by_key(method, &uri, json!({})).await, 404, "none");

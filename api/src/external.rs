@@ -133,17 +133,17 @@ pub const MAX_ACCOUNTS_LET_OUT: usize = 1024;
 /// one's service account to it has another reference than that one, and so does not get in there.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 #[serde(transparent)]
-pub struct AccountReference(String);
+pub struct ExternalId(String);
 
-impl AccountReference {
+impl ExternalId {
     /// How many digits it has: 16 random bytes.
     pub const LEN: usize = 32;
 
-    pub fn new(s: impl Into<String>) -> Result<Self, NoReference> {
+    pub fn new(s: impl Into<String>) -> Result<Self, NotExternalId> {
         let s = s.into();
         let digits = s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
         if s.len() != Self::LEN || !digits {
-            return Err(NoReference);
+            return Err(NotExternalId);
         }
         Ok(Self(s))
     }
@@ -153,7 +153,7 @@ impl AccountReference {
     }
 }
 
-impl<'de> Deserialize<'de> for AccountReference {
+impl<'de> Deserialize<'de> for ExternalId {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         Self::new(String::deserialize(d)?).map_err(serde::de::Error::custom)
     }
@@ -161,8 +161,8 @@ impl<'de> Deserialize<'de> for AccountReference {
 
 /// A text is no reference.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("a reference is {} digits, 0-9 and a-f", AccountReference::LEN)]
-pub struct NoReference;
+#[error("a reference is {} digits, 0-9 and a-f", ExternalId::LEN)]
+pub struct NotExternalId;
 
 /// The body of the `PUT` that allows a service account into another organization: `{}`. The platform makes
 /// the reference. When the account is allowed there already nothing changes, and the reference stays.
@@ -191,7 +191,7 @@ impl AllowExternalRequest {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
-pub struct NewReferenceRequest {
+pub struct NewExternalIdRequest {
     /// Of what is there now, as it was read: refused if it has changed since.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub etag: Option<Etag>,
@@ -210,7 +210,7 @@ pub struct AllowedExternal {
     /// For that organization's administrator, who gives it when they trust the account. Absent when
     /// what is stored cannot be read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reference: Option<AccountReference>,
+    pub reference: Option<ExternalId>,
     pub etag: Etag,
     /// When the reference was made.
     #[cfg_attr(feature = "schema", schemars(with = "Option<crate::schema::Time>"))]
@@ -240,7 +240,7 @@ pub const MAX_ACCOUNT_TRUSTS: usize = 4;
 #[serde(deny_unknown_fields)]
 pub struct TrustAccountRequest {
     /// As the other organization's administrator gave it.
-    pub reference: AccountReference,
+    pub reference: ExternalId,
     /// Of this organization's service account, as it was read: refused if it has changed since. Send it:
     /// without it, a request that arrives late makes a trust again that somebody has ended meanwhile.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -267,7 +267,7 @@ pub struct AccountTrust {
     pub organization: Name,
     /// Its service account's name.
     pub account: Name,
-    pub reference: AccountReference,
+    pub reference: ExternalId,
     #[cfg_attr(feature = "schema", schemars(with = "crate::schema::Time"))]
     #[serde(with = "time::serde::rfc3339")]
     pub create_time: OffsetDateTime,
@@ -323,10 +323,10 @@ mod tests {
     #[test]
     fn a_reference_is_read_only_as_one() {
         let one = "0123456789abcdef".repeat(2);
-        let read = AccountReference::new(one.clone()).unwrap();
+        let read = ExternalId::new(one.clone()).unwrap();
         assert_eq!(read.as_str(), one);
         assert_eq!(json!(read), json!(one));
-        let again: AccountReference = serde_json::from_value(json!(one)).unwrap();
+        let again: ExternalId = serde_json::from_value(json!(one)).unwrap();
         assert_eq!(again, read);
         for bad in [
             String::new(),
@@ -337,8 +337,8 @@ mod tests {
             one.replace('0', " "),
             "é".repeat(16),
         ] {
-            assert_eq!(AccountReference::new(bad.clone()), Err(NoReference));
-            assert!(serde_json::from_value::<AccountReference>(json!(bad)).is_err());
+            assert_eq!(ExternalId::new(bad.clone()), Err(NotExternalId));
+            assert!(serde_json::from_value::<ExternalId>(json!(bad)).is_err());
         }
     }
 
@@ -347,7 +347,7 @@ mod tests {
     fn who_allows_an_account_chooses_no_reference() {
         let one = "0123456789abcdef".repeat(2);
         let asked = |body: Value| serde_json::from_value::<AllowExternalRequest>(body).is_ok();
-        let anew = |body: Value| serde_json::from_value::<NewReferenceRequest>(body).is_ok();
+        let anew = |body: Value| serde_json::from_value::<NewExternalIdRequest>(body).is_ok();
         for (body, good) in [
             (json!({}), true),
             (json!({"etag": "x"}), true),

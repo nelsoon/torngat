@@ -135,7 +135,7 @@ service account of theirs, with the roles that they give that one.
 ```sh
 torngat service-account external-org allow acme/deploy partner            # prints the reference for partner
 torngat service-account external-org list acme/deploy
-torngat service-account external-org new-reference acme/deploy partner
+torngat service-account external-org new-external-id acme/deploy partner
 torngat service-account external-org delete acme/deploy partner
 ```
 
@@ -144,15 +144,15 @@ torngat service-account external-org delete acme/deploy partner
 - **Give each customer the reference made for them, and no other.** Your program has one key for all of them, and is to send the reference
   of the customer that it works for: keep the reference with that customer, never take it from what a customer sends you. A customer who
   gives you the name of somebody else's organization then gets nothing there.
-- `allow` for an organization that has a reference keeps it. `new-reference` makes another one: the old one is over, and the
+- `allow` for an organization that has a reference keeps it. `new-external-id` makes another one: the old one is over, and the
   administrator there needs the new one.
 - **You are not told whether there is an organization of that name.** Check it with the people you know there.
-- `allow`, `new-reference` and `delete` take an `admin` of your organization. While it is suspended, `allow` and `new-reference` are
+- `allow`, `new-external-id` and `delete` take an `admin` of your organization. While it is suspended, `allow` and `new-external-id` are
   refused; `delete` and reading still work.
 - All your service accounts together can have 1,024 of them. An account that you delete takes its own with it.
 
 In the API it is `GET`, `PUT` (with the body `{}`) and `DELETE` of
-`/v1/orgs/{org}/serviceAccounts/{account}/externalOrganizations/{other}`, `POST` with `:newReference` after it, and `GET` without
+`/v1/orgs/{org}/serviceAccounts/{account}/externalOrganizations/{other}`, `POST` with `:newExternalId` after it, and `GET` without
 `/{other}` for all of them.
 
 ## Use it in your program

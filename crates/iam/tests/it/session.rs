@@ -4,7 +4,7 @@ use time::{Duration, OffsetDateTime};
 use torngat_api::Name;
 use torngat_api::iam::AccountOwner;
 use torngat_api::identity::Groups;
-use torngat_api::external::AccountReference;
+use torngat_api::external::ExternalId;
 use torngat_iam::{
     Account, ActingFor, SUPER_ADMIN_SESSION_LIFE, MAX_SESSION_LIFE, MAX_SESSION_RECORD_LEN,
     NewSessionError, NotRenewed, Owner, Person, PersonOwner, SERVICE_SESSION_LIFE, ServiceVisit,
@@ -593,7 +593,7 @@ fn service() -> ServiceVisit {
     let key = format!("torngatk1-sha256:{}", "0f".repeat(32));
     ServiceVisit {
         account: app,
-        reference: AccountReference::new("00112233445566778899aabbccddeeff").unwrap(),
+        reference: ExternalId::new("00112233445566778899aabbccddeeff").unwrap(),
         key: AdminFingerprint::parse(&key).unwrap(),
         key_name: name("ci"),
     }

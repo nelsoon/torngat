@@ -301,7 +301,7 @@ async fn a_stored_visit_of_a_service_lets_nobody_in_yet() {
                 account_uid: Uuid::now_v7(),
             }),
         },
-        reference: torngat_api::external::AccountReference::new("00".repeat(16)).unwrap(),
+        reference: torngat_api::external::ExternalId::new("00".repeat(16)).unwrap(),
         key: testing::admin_key().1,
         key_name: Name::new("ci").unwrap(),
     };

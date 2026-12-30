@@ -54,7 +54,7 @@ use crate::network::{
     PoolScope, ProviderNetwork, ProviderNetworkSpec,
 };
 use crate::external::{
-    AccountReference, AccountTrust, AgreementState, AllowedExternal, ExternalAgreement,
+    ExternalId, AccountTrust, AgreementState, AllowedExternal, ExternalAgreement,
 };
 use crate::storage::{
     Burst, DiskLimits, Fill, Limit, PoolRef, Volume, VolumeOwner, VolumePhase, VolumeSpec,
@@ -1682,7 +1682,7 @@ pub fn external_agreement() -> ExternalAgreement {
 /// Another organization that a service account may act in with every field, also the one that says it
 /// cannot be read.
 pub fn allowed_outside() -> AllowedExternal {
-    let reference = AccountReference::new("0123456789abcdef".repeat(2));
+    let reference = ExternalId::new("0123456789abcdef".repeat(2));
     AllowedExternal {
         name: name("partner"),
         reference: Some(reference.unwrap_or_else(|e| unreachable!("{e}"))),
@@ -1716,7 +1716,7 @@ pub fn role() -> Role {
 /// A service account of another organization that one trusts: its fields are among
 /// [`SERVICE_ACCOUNT_SHOWN`].
 pub fn account_trust() -> AccountTrust {
-    let reference = AccountReference::new("0123456789abcdef".repeat(2));
+    let reference = ExternalId::new("0123456789abcdef".repeat(2));
     AccountTrust {
         organization: name("partner"),
         account: name("prog"),

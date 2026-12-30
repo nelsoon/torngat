@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
 use crate::Name;
-use crate::external::{AccountReference, ExternalError, two_customers};
+use crate::external::{ExternalId, ExternalError, two_customers};
 use crate::whoami::WhoAmI;
 
 /// The reason in a `401`: the session lets nobody in. One whose `renewable_until` is ahead is renewed, and
@@ -133,7 +133,7 @@ pub struct ActAs {
     /// The reference that the caller's own organization has for the other one (`externalOrganizations` of
     /// the caller's account). Send the one of the customer that you work for, never one that a customer
     /// sent you.
-    pub reference: AccountReference,
+    pub reference: ExternalId,
 }
 
 impl CreateVisitRequest {
@@ -387,7 +387,7 @@ mod tests {
             organization: Name::new("beta").unwrap(),
             act_as: Some(ActAs {
                 account: Name::new("ci").unwrap(),
-                reference: AccountReference::new(reference).unwrap(),
+                reference: ExternalId::new(reference).unwrap(),
             }),
         };
         let act_as = format!(r#"{{"account":"ci","reference":"{reference}"}}"#);

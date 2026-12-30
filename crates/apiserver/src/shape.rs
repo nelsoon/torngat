@@ -345,7 +345,7 @@ wire!(
     torngat_api::troubleshoot::TroubleshootPolicyRequest,
     torngat_api::external::PutExternalAgreementRequest,
     torngat_api::external::AllowExternalRequest,
-    torngat_api::external::NewReferenceRequest,
+    torngat_api::external::NewExternalIdRequest,
     torngat_api::external::TrustAccountRequest,
     node::ForceRemoveRole,
     node::ForgetMember,

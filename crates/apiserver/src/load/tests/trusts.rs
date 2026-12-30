@@ -113,7 +113,7 @@ async fn an_account_trusts_one_of_another_organization() {
     assert_eq!(ada("PUT", TRUST, with(&reference)).await, made);
     assert_eq!(e.store.export().await.unwrap(), before);
 
-    let anew = format!("{ALLOWED}:newReference");
+    let anew = format!("{ALLOWED}:newExternalId");
     let anew = e.done("POST", &anew, json!({})).await["reference"].clone();
     let old = e.says(e.user("ada"), ("PUT", TRUST, with(&reference)));
     refused(old.await, 400, "cannot be trusted");
@@ -282,7 +282,7 @@ async fn an_account_trusts_four_at_most() {
         400,
         "the most it can",
     );
-    let anew = format!("{ALLOWED}:newReference");
+    let anew = format!("{ALLOWED}:newExternalId");
     let anew = e.done("POST", &anew, json!({})).await["reference"].clone();
     e.done("PUT", TRUST, with(&anew)).await;
     e.done("DELETE", &of("p2"), json!({})).await;
@@ -411,7 +411,7 @@ async fn a_trust_is_written_on_what_was_checked() {
             reached.await.unwrap();
             match change {
                 "a new reference" => {
-                    let anew = format!("{ALLOWED}:newReference");
+                    let anew = format!("{ALLOWED}:newExternalId");
                     e.done("POST", &anew, json!({})).await;
                 }
                 "no account" => {

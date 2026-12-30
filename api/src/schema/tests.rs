@@ -107,8 +107,8 @@ described! {
         NodeCertificate, Arch, Inventory, NumaNode, DeviceKind, Device, AttrValue, Node,
         HealthState, RoleStatus, RolePlacement, RoleHealth, LastHealth, HealthRemoval, HoldLevel;
     crate::operation: Operation, OperationError, OperationVerb;
-    crate::external: PutExternalAgreementRequest, AgreementState, ExternalAgreement, AccountReference,
-        AllowExternalRequest, NewReferenceRequest, AllowedExternal, TrustAccountRequest,
+    crate::external: PutExternalAgreementRequest, AgreementState, ExternalAgreement, ExternalId,
+        AllowExternalRequest, NewExternalIdRequest, AllowedExternal, TrustAccountRequest,
         AccountTrust;
     crate::placement: PlacedKind, Placed<compute::InstancePhase>, Placed<storage::VolumePhase>,
         Placed<image::ImagePhase>;

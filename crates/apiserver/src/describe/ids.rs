@@ -384,7 +384,7 @@ pub(super) const SHARED: [(&str, &str); 115] = [
         "iam.serviceAccounts.allowExternal",
     ),
     (
-        "POST /v1/orgs/{org}/serviceAccounts/{account}/externalOrganizations/{other}:newReference",
+        "POST /v1/orgs/{org}/serviceAccounts/{account}/externalOrganizations/{other}:newExternalId",
         "iam.serviceAccounts.newExternalId",
     ),
     (

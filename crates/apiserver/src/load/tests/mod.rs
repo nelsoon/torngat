@@ -1264,7 +1264,7 @@ fn the_load_s_worst_case_fits_its_bound() {
         by: By::Service {
             visit: torngat_iam::ServiceVisit {
                 account: account.clone(),
-                reference: torngat_api::external::AccountReference::new(half.as_str()).unwrap(),
+                reference: torngat_api::external::ExternalId::new(half.as_str()).unwrap(),
                 key: testing::admin_key().1,
                 key_name: named(),
             },
