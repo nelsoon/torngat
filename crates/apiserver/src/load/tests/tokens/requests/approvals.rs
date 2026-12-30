@@ -681,7 +681,7 @@ impl SignedIn {
     }
 
     /// Gives `ann` the role `admin` of `acme` for an hour, by an approval.
-    async fn admin_for_an_hour(&self) {
+    pub(super) async fn admin_for_an_hour(&self) {
         let by = self.eligible(&org(), "admin", named("user", "ann")).await;
         let id = self.requested("ann", &by).await;
         self.approves("bob", &id, 200).await;

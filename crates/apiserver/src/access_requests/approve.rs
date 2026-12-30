@@ -15,7 +15,7 @@ use torngat_api::view::AccessRequestView;
 use torngat_api::{Name, Scope};
 use torngat_iam::{
     AccessRequestRecord, BindingRecord, Condition as Bound, Format, Formula, Gives, Permission,
-    Principal, StoredBinding, actor,
+    Principal, Reach, StoredBinding, actor,
 };
 use torngat_store::{Condition, Operation};
 use uuid::Uuid;
@@ -138,7 +138,7 @@ async fn approve_in(
                 // Asked once: every later decision of the request asks it again.
                 if gives.as_ref() != Some(&role) {
                     let give = Permission::IamAccessRequestsApproveSupport;
-                    let role_of_it = Gives::Role(role.clone(), None);
+                    let role_of_it = Gives::Role(role.clone(), None, Reach::Others);
                     authorized.giving_in(give, &on.of, role_of_it).await?;
                     gives = Some(role.clone());
                 }

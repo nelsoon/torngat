@@ -4511,6 +4511,9 @@ const READS_THE_SYSTEM_ORGANIZATION_S_NAME: &[(&str, &str)] = &[
     ("crates/apiserver/src/auth.rs", "is_a_customer_s"),
     ("crates/apiserver/src/auth/emergency.rs", "let_in"),
     ("crates/apiserver/src/identity_providers.rs", "new_provider"),
+    // It has no local users: none is made or named in it, and no session is one's (below, of
+    // `torngat-iam`).
+    ("crates/apiserver/src/local_users.rs", "refuse_without"),
     // Support asks a customer: in this one the administrator's key does everything (#552).
     (
         "crates/apiserver/src/platform/access_requests.rs",
@@ -4681,6 +4684,7 @@ fn only_these_places_read_the_platform_organization_s_name() {
             ("api/src/outside.rs", 1),
             ("api/src/tenancy.rs", 2),
             ("crates/apiserver/src/identity_providers.rs", 1),
+            ("crates/apiserver/src/local_users.rs", 1),
             ("crates/apiserver/src/platform/access_requests.rs", 1),
             ("crates/apiserver/src/platform/emergency_codes.rs", 1),
             ("crates/apiserver/src/tenancy.rs", 1),

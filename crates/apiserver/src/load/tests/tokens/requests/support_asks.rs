@@ -1,5 +1,7 @@
 //! The platform's support asks an organization for access, and the organization answers (#552).
 
+use std::sync::atomic::Ordering;
+
 use torngat_api::access::MAX_OPEN_SUPPORT_REQUESTS;
 use torngat_api::view::samples::SUPPORT_REQUEST_SHOWN;
 use torngat_api::view::{SUPPORT_EDITOR_NOTICE, SUPPORT_VIEWER_NOTICE};
@@ -192,6 +194,47 @@ async fn who_answers_support() {
     assert_eq!(read["ended"]["cause"], "denied");
     assert!(!read.to_string().contains("cid"), "{read}");
     s.end().await;
+}
+
+/// A local user with `admin` answers as anybody of the organization.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_local_user_answers_support() {
+    let t = Timed::new().await;
+    let s = &t.s;
+    let lou = s.local_user("lou").await;
+    let who = super::super::local::local(None, lou.uid());
+    s.gives(ON_ORG, "admin", who).await;
+    let session = s.session_of(&lou).await;
+    let id = s.supports(on_web("viewer")).await;
+    let approve = format!("{ALL}/{id}:approve");
+    let given = s.has(&session, ("POST", &approve), json!({}), 200).await;
+    assert_eq!(given["approved"]["who"]["id"], json!(lou.uid().to_string()));
+    assert_eq!(reads(s, NETWORKS).await.0, 200);
+    t.s.end().await;
+}
+
+/// Somebody who has `admin` for a time lets support in, as they give any role to others (Q838). What they
+/// approved goes on after their own time, to its own end; then they approve nothing more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_temporary_admin_lets_support_in() {
+    let t = Timed::new().await;
+    let s = &t.s;
+    s.admin_for_an_hour().await;
+    let mut two_hours = on_web("viewer");
+    two_hours["seconds"] = json!(7200);
+    let id = s.supports(two_hours).await;
+    let late = s.supports(on_web("viewer")).await;
+    let given = s.says("ann", (&id, "approve"), json!({}), 200).await;
+    assert_eq!(given["approved"]["who"], person("ann"));
+    assert_eq!(reads(s, NETWORKS).await.0, 200);
+    t.later.store(3600, Ordering::SeqCst);
+    assert_eq!(s.networks("ann").await, 403);
+    s.says("ann", (&late, "approve"), json!({}), 403).await;
+    assert_eq!(s.stored_support(&late).await["approved"], json!(null));
+    assert_eq!(reads(s, NETWORKS).await.0, 200);
+    t.later.store(7200, Ordering::SeqCst);
+    assert_refused(s, ("GET", NETWORKS), json!(null)).await;
+    t.s.end().await;
 }
 
 /// What is approved is what was asked or less: `viewer` for `editor`, a shorter time, a project of the

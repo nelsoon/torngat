@@ -1204,7 +1204,13 @@ async fn every_validate_runs_on_the_other_requests() {
         let asked: PutConstraintsRequest = serde_json::from_value(body.clone()).unwrap();
         asked.spec.validate().err().map(|e| e.to_string())
     };
-    let cases: [(Method, &str, Value, Refusal); 23] = [
+    let cases: [(Method, &str, Value, Refusal); 24] = [
+        (
+            Method::POST,
+            "/v1/orgs/acme/users?user_id=ann",
+            json!({"spec": {"display_name": "a\nb"}}),
+            refusal!(CreateUserRequest),
+        ),
         (
             Method::POST,
             "/v1/orgs/acme/constraints/custom?custom_limit_id=size",
