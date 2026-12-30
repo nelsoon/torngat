@@ -2,6 +2,8 @@
 //! interface's texts and the API's error texts. What the CLI says of itself is scanned in
 //! `torngat`'s own tests. Stored words keep their old form and are not read here.
 
+#![allow(clippy::unwrap_used, clippy::panic)]
+
 use std::path::{Path, PathBuf};
 
 /// Old names, lower case. `outside`, `reference` and `forget` alone are ordinary words and stay.
