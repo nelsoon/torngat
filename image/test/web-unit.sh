@@ -71,6 +71,11 @@ chmod -R a+rX "$own"
 chmod 0640 "$own/etc/tls/pages/key.pem"
 [ ${#user[@]} != 0 ] || chgrp "$real" "$own/etc/tls/pages/key.pem"
 
+# A unit with a network of its own is one that nobody reaches. The line put in below would hide that.
+if [ ${#user[@]} = 0 ] && grep -Ei '^\s*(PrivateNetwork|NetworkNamespacePath|JoinsNamespaceOf)\s*=' "$unit" |
+  grep -Eivq '^\s*PrivateNetwork\s*=\s*(no|n|false|f|off|0)\s*$'; then
+  fail "the unit is not in the machine's network"
+fi
 # The unit as it is but for the paths and the network; without root, also without what only root can set up
 # (systemd would go on without some of it), and on another port, in the machine's network.
 sed -e "s|/etc/torngat|$own/etc|g" -e "s|/usr/share/torngat/web|$own/pages|g" \
