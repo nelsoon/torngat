@@ -167,10 +167,7 @@ test('a code of a local user that is refused says what to look at', async ({ pag
   expect(api.acts()).toEqual(['beginEnrolment?account=user'])
 })
 
-test('who turns back from the user sign-in is the super admin after all', async ({
-  page,
-  api,
-}) => {
+test('who turns back from the user sign-in is the super admin after all', async ({ page, api }) => {
   await plugIn(page)
   await makeByCode(page)
   await press(page, 'Show the new passkey')

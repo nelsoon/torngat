@@ -5,11 +5,11 @@ React Aria Components, Tailwind CSS, pnpm.
 
 Two sites, each with a build and a name of its own, so that the one where people sign in runs none of the other's code:
 
-| Site        | Source                           | Pages                                                                                                                                                                                                    |
-| ----------- | -------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Site        | Source                           | Pages                                                                                                                                                                                              |
+| ----------- | -------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | sign-in     | `sign-in.html`, `src/sign-in/`   | `/`: the ways to sign in, the super admin's sign-in, its first passkey by a code, one more passkey; the same for a local user, with their name beside the code. `/#acme` fills in the organization |
-| sign-in     | `sso.html`, `src/sso/`           | `/sso/<org>/<provider>`: to an identity provider and back. It asks that provider, wherever it is, and uses no passkey                                                                                    |
-| application | `index.html`, `src/application/` | `/` asks for the organization, `/orgs/<org>` shows who is signed in and until when                                                                                                                       |
+| sign-in     | `sso.html`, `src/sso/`           | `/sso/<org>/<provider>`: to an identity provider and back. It asks that provider, wherever it is, and uses no passkey                                                                              |
+| application | `index.html`, `src/application/` | `/` asks for the organization, `/orgs/<org>` shows who is signed in and until when                                                                                                                 |
 
 `src/shared/` is of both: the request to the API, its failures, the parts of a page.
 
