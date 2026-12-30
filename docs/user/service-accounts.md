@@ -133,18 +133,18 @@ in which ones. Each of them then [trusts the account](#trust-another-organizatio
 service account of theirs, with the roles that they give that one.
 
 ```sh
-torngat service-account external-org allow acme/deploy partner            # prints the reference for partner
+torngat service-account external-org allow acme/deploy partner            # prints the external ID for partner
 torngat service-account external-org list acme/deploy
 torngat service-account external-org new-external-id acme/deploy partner
 torngat service-account external-org delete acme/deploy partner
 ```
 
-- Each organization that the account may act in has a **reference** of its own. The platform makes it; you cannot choose one. It is no
+- Each organization that the account may act in has an **external ID** of its own. The platform makes it; you cannot choose one. It is no
   secret, and you can read it again at any time (`show`).
-- **Give each customer the reference made for them, and no other.** Your program has one key for all of them, and is to send the reference
-  of the customer that it works for: keep the reference with that customer, never take it from what a customer sends you. A customer who
+- **Give each customer the external ID made for them, and no other.** Your program has one key for all of them, and is to send the external ID
+  of the customer that it works for: keep the external ID with that customer, never take it from what a customer sends you. A customer who
   gives you the name of somebody else's organization then gets nothing there.
-- `allow` for an organization that has a reference keeps it. `new-external-id` makes another one: the old one is over, and the
+- `allow` for an organization that has an external ID keeps it. `new-external-id` makes another one: the old one is over, and the
   administrator there needs the new one.
 - **You are not told whether there is an organization of that name.** Check it with the people you know there.
 - `allow`, `new-external-id` and `delete` take an `admin` of your organization. While it is suspended, `allow` and `new-external-id` are
@@ -162,8 +162,8 @@ Your program asks for a session in the customer's organization, with its key, an
 1. Ask at **your own** organization, on a connection with the client certificate of the key:
 
 ```
-POST /v1/orgs/acme/sessions:switch
-{"organization": "partner", "act_as": {"account": "backups", "reference": "00112233445566778899aabbccddeeff"}}
+POST /v1/orgs/acme/visits
+{"organization": "partner", "act_as": {"account": "backups", "external_id": "00112233445566778899aabbccddeeff"}}
 ```
 
    `account` is the service account of the customer that trusts yours. The answer (`201`) has the session in `token`, and when it ends
@@ -172,7 +172,7 @@ POST /v1/orgs/acme/sessions:switch
 2. Call the customer's organization with **both** on each request: the same client certificate, and `Authorization: Bearer TOKEN`. One
    without the other is refused.
 
-- **Send the reference that you keep for the customer you are working for.** Never one that a customer sent you with a job, and never one
+- **Send the external ID that you keep for the customer you are working for.** Never one that a customer sent you with a job, and never one
   that you look up by the name of an organization that they typed. Test it: a job of one customer that names another one's organization
   must be refused.
 - **One session is for many requests.** It lasts an hour, and no longer than the key. Share one between the threads of a program, and
@@ -185,7 +185,7 @@ POST /v1/orgs/acme/sessions:switch
 - **A customer can limit the addresses that your program calls from.** Give each one your addresses, as `whoami` at your own
   organization shows them in `source`, and tell them before these change: from an address that is not on their list your program is
   refused.
-- **When a customer leaves, take the entry away**: `torngat service-account external-org delete acme/deploy partner`. A new reference alone
+- **When a customer leaves, take the entry away**: `torngat service-account external-org delete acme/deploy partner`. A new external ID alone
   leaves the entry there.
 - Your organization's suspension stops what your program changes at all your customers, a customer's suspension what it changes there.
 
@@ -194,7 +194,7 @@ of [Use it](#use-it); the session keeps both:
 
 ```sh
 torngat --api https://192.0.2.11:8443,https://192.0.2.12:8443 --ca-file ./ca.pem --key-file ./deploy-ci.pem \
-  switch partner --from acme --account backups --reference 00112233445566778899aabbccddeeff
+  switch partner --from acme --account backups --external-id 00112233445566778899aabbccddeeff
 torngat --session partner whoami                  # orgs/partner/serviceAccounts/backups, and in acting_for who acts as it
 torngat --session partner logout
 ```
@@ -210,7 +210,7 @@ its end. The key stays in its file, which must stay where it is: the session is 
 
 | You see | It means |
 |---|---|
-| `403` when you ask for a session, "cannot act there as that account" | The two organizations did not agree, your account is not allowed there, or theirs does not trust it with this reference, is disabled, or has [addresses](#let-its-keys-work-from-your-addresses-only) without yours. You are not told which: check your side, then ask them. |
+| `403` when you ask for a session, "cannot act there as that account" | The two organizations did not agree, your account is not allowed there, or theirs does not trust it with this external ID, is disabled, or has [addresses](#let-its-keys-work-from-your-addresses-only) without yours. You are not told which: check your side, then ask them. |
 | `401` `SESSION_ENDED`, and then a new session | The session was over. Go on. |
 | `401` `SESSION_ENDED`, and then that `403` | Something of the `403` above is not so any more. If your program works from one machine and not from another, give the customer both addresses: `whoami` at your own organization, asked on each, shows them in `source`. |
 | `401` `SESSION_ENDED`, and then a plain `401` at your own organization | The key is not good any more, or it comes from an [address](#let-its-keys-work-from-your-addresses-only) that your account does not have. `whoami` at your own organization, from a machine where the key works, shows in `source` the address that the platform sees. |
@@ -227,16 +227,16 @@ what the roles that you give that one allow, and nothing more, and you give it n
 2. [Agree](external-organizations.md) with the other organization: you let its people in, and it lets them out. The agreement is for its
    service accounts too.
 3. Its administrator [allows their account](#let-it-act-in-another-organization) into your organization, and gives you the name of
-   the account and the reference.
+   the account and the external ID.
 4. Trust it:
 
 ```sh
-torngat service-account trust add acme/backups vendor/agent --reference 00112233445566778899aabbccddeeff
+torngat service-account trust add acme/backups vendor/agent --external-id 00112233445566778899aabbccddeeff
 torngat service-account get acme/backups                             # shows it, under trusts
 torngat service-account trust delete acme/backups vendor/agent
 ```
 
-- **"cannot be trusted … with this reference"**: something of the steps above is missing, or the reference is not the one for your
+- **"cannot be trusted … with this external ID"**: something of the steps above is missing, or the external ID is not the one for your
   organization. You are not told which, as that is the other organization's to say. Ask them, and check your side of the agreement.
 - **Make a service account for each vendor**, with a role on what the vendor needs. With one account for all of them you cannot stop one
   of them alone by its roles, nor see from a change whose it was.
@@ -244,7 +244,7 @@ torngat service-account trust delete acme/backups vendor/agent
   vendor which addresses its program calls from, as the platform sees them, and add these. With a wrong list, or an old one after the
   vendor moved, the program stops at its next request. The vendor is not told why, so look at your list first when they ask. The
   vendor can set addresses on its own account too: the program then works only from those that both accounts have.
-- When they make a new reference, run `trust add` with it. It takes the place of the old one.
+- When they make a new external ID, run `trust add` with it. It takes the place of the old one.
 - An account of theirs that is deleted and made again under the same name is another one, and is not trusted.
 - A service account can trust four. An account that you delete ends its trusts.
 - `trust add` takes a person with `admin` of your organization: a service account cannot, whatever its role. `trust delete` takes
@@ -252,7 +252,7 @@ torngat service-account trust delete acme/backups vendor/agent
   suspended, `add` is refused; `delete` still works.
 - `trust add` reads the account first: when somebody changes it meanwhile, it is refused with a conflict, and you run it again.
 
-In the API it is `PUT` (with the body `{"reference": "...", "etag": "..."}`) and `DELETE` of
+In the API it is `PUT` (with the body `{"external_id": "...", "etag": "..."}`) and `DELETE` of
 `/v1/orgs/{org}/serviceAccounts/{account}/trusts/{other}/{trusted}`; `GET` of the account shows them in `status.trusts`. The etag is that
 of your account as you read it: without it, a request that arrives late would bring back a trust that was ended meanwhile.
 

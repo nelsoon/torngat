@@ -65,7 +65,7 @@ fn parse_who(s: &str) -> Result<DenyPrincipal, &'static str> {
     const FORM: &str = "all, users, service_accounts, user:PROVIDER/ID, group:PROVIDER/ID or \
                         orgs/ORG/serviceAccounts/ACCOUNT, and external:ORG, user:ORG:PROVIDER/ID or \
                         group:ORG:PROVIDER/ID of another organization";
-    if let Some(org) = s.strip_prefix("outside:") {
+    if let Some(org) = s.strip_prefix("external:") {
         return Ok(DenyPrincipal::External(ExternalOrganization {
             organization: Name::new(org).map_err(|_| FORM)?,
             organization_uid: None,

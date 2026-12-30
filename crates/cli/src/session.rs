@@ -1777,7 +1777,7 @@ pub(crate) struct SwitchArgs {
     account: Option<Name>,
     /// With a key: the reference that your organization has for the other one (`torngat service-account
     /// outside show`)
-    #[arg(long, requires = "from", value_parser = crate::service_account::parse_reference)]
+    #[arg(long, requires = "from", value_parser = crate::service_account::parse_external_id)]
     reference: Option<ExternalId>,
 }
 

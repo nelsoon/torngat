@@ -221,7 +221,7 @@ enum Command {
     DenyRule(DenyRuleCmd),
     /// Other organizations: whose people an organization lets in, and to whom it lets its own out
     #[command(subcommand)]
-    Outside(ExternalCmd),
+    ExternalOrg(ExternalCmd),
     /// Custom constraints of an organization: what may be made and changed in all its projects
     #[command(subcommand)]
     CustomConstraint(CustomConstraintCmd),
@@ -525,7 +525,7 @@ async fn run_plain(cli: &Cli, body: Option<zeroize::Zeroizing<Vec<u8>>>) -> Resu
         Command::Provider(cmd) => provider::run(c, cli, cmd).await,
         Command::Access(cmd) => access::access(c, cli, cmd).await,
         Command::DenyRule(cmd) => deny_rule::run(c, cli, cmd).await,
-        Command::External(cmd) => external::run(c, cli, cmd).await,
+        Command::ExternalOrg(cmd) => external::run(c, cli, cmd).await,
         Command::CustomConstraint(cmd) => custom_constraint::run(c, cli, cmd).await,
         Command::Role(cmd) => access::role(c, cli, cmd).await,
         Command::Tag(cmd) => tag::run(c, cli, cmd).await,

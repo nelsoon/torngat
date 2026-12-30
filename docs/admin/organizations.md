@@ -322,7 +322,7 @@ torngat org super-admin-code acme --recover --out acme-code
 ```
 
 1. If somebody hostile is in the organization, first [suspension it](#suspend-a-customer), and go on as [there](#when-nobody-administers-it-any-more).
-   A recovery goes through a suspension, and so does the use of its code. Suspension it also when the command says "changed: read it
+   A recovery goes through a suspension, and so does the use of its code. Suspend it also when the command says "changed: read it
    again", or the code's use is answered `503`: something in the organization changes all the time. Then send it again.
 2. **Be sure who asks you for it**: the platform cannot tell whether that person speaks for the customer.
 3. From the moment the command answers, no passkey of the account signs in and its session is over. It stays so until the code

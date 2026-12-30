@@ -55,7 +55,7 @@ pub(crate) struct One {
     name: AccountName,
 }
 
-pub(crate) fn parse_reference(s: &str) -> Result<ExternalId, NotExternalId> {
+pub(crate) fn parse_external_id(s: &str) -> Result<ExternalId, NotExternalId> {
     ExternalId::new(s)
 }
 
@@ -68,7 +68,7 @@ impl One {
         format!("{}/{}", collection(&self.name.org), self.name.account)
     }
 
-    fn outside(&self) -> String {
+    fn external(&self) -> String {
         format!("{}/externalOrganizations", self.path())
     }
 
@@ -121,7 +121,7 @@ pub(crate) enum ServiceAccountCmd {
     Disable(One),
     /// Let the keys of a disabled service account work again
     Enable(One),
-    /// Delete a service account, its keys and where it may act outside. One made later under its name is another one, and gets
+    /// Delete a service account, its keys and where it may act in other organizations. One made later under its name is another one, and gets
     /// none of its roles. Asks you to type the account's name
     Delete {
         #[command(flatten)]
@@ -134,10 +134,10 @@ pub(crate) enum ServiceAccountCmd {
     /// the place of an old one
     #[command(subcommand)]
     Key(KeyCmd),
-    /// The other organizations that a service account may act in, each with a reference for the
+    /// The other organizations that a service account may act in, each with an external ID for the
     /// administrator there, who then trusts it
     #[command(subcommand)]
-    Outside(ExternalCmd),
+    ExternalOrg(ExternalCmd),
     /// The service accounts of other organizations that may come to act as this one; `get` shows them
     #[command(subcommand)]
     Trust(TrustCmd),
@@ -163,14 +163,14 @@ impl Trusted {
 #[derive(Subcommand, Debug)]
 pub(crate) enum TrustCmd {
     /// Trust it. Both organizations must have agreed (`torngat external-org`), and the other one must have
-    /// allowed its account into yours. With another reference than before, that one takes its place
+    /// allowed its account into yours. With another external ID than before, that one takes its place
     Add {
         #[command(flatten)]
         of: Trusted,
-        /// The reference that the other organization's administrator gave you, for your organization
+        /// The external ID that the other organization's administrator gave you, for your organization
         /// alone
-        #[arg(long, value_parser = parse_reference)]
-        reference: ExternalId,
+        #[arg(long, value_parser = parse_external_id)]
+        external_id: ExternalId,
     },
     /// Trust it no longer. Works while ORG is suspended too
     Delete(Trusted),
@@ -188,21 +188,21 @@ pub(crate) struct In {
 
 impl In {
     fn path(&self) -> String {
-        format!("{}/{}", self.one.outside(), self.other)
+        format!("{}/{}", self.one.external(), self.other)
     }
 }
 
 #[derive(Subcommand, Debug)]
 pub(crate) enum ExternalCmd {
-    /// Where it may act, with the reference for each
+    /// Where it may act, with the external ID for each
     List(One),
     #[command(visible_alias = "show")]
     Get(In),
-    /// Allow it into OTHER, and print the reference that the administrator there needs. Allowed
-    /// already, it keeps the reference it has
+    /// Allow it into OTHER, and print the external ID that the administrator there needs. Allowed
+    /// already, it keeps the external ID it has
     Allow(In),
-    /// Make a new reference: the one before is over, and the administrator there needs the new one
-    NewReference(In),
+    /// Make a new external ID: the one before is over, and the administrator there needs the new one
+    NewExternalId(In),
     /// Take it back. Works while ORG is suspended too
     Delete(In),
 }
@@ -316,19 +316,19 @@ pub(crate) async fn run(c: &Client, cli: &Cli, cmd: &ServiceAccountCmd) -> Resul
         }
         ServiceAccountCmd::Key(KeyCmd::Create(new)) => create_key(c, new).await,
         ServiceAccountCmd::Key(KeyCmd::Delete { one, key }) => delete_key(c, one, key).await,
-        ServiceAccountCmd::External(cmd) => outside(c, cli, cmd).await,
+        ServiceAccountCmd::ExternalOrg(cmd) => external(c, cli, cmd).await,
         ServiceAccountCmd::Trust(cmd) => trust(c, cmd).await,
     }
 }
 
 async fn trust(c: &Client, cmd: &TrustCmd) -> Result<(), String> {
     match cmd {
-        TrustCmd::Add { of, reference } => {
+        TrustCmd::Add { of, external_id } => {
             let (org, other) = (&of.one.name.org, &of.trusted.org);
             TrustAccountRequest::validate_between(org, other).map_err(|e| e.to_string())?;
             // Its etag, so that this, arriving late, brings back no trust that was ended meanwhile.
             let etag = of.one.read(c).await?.metadata.etag;
-            let body = json!({"reference": reference, "etag": etag});
+            let body = json!({"external_id": external_id, "etag": etag});
             send(c, "PUT", &of.path(), &body).await
         }
         TrustCmd::Delete(of) => {
@@ -338,9 +338,9 @@ async fn trust(c: &Client, cmd: &TrustCmd) -> Result<(), String> {
     }
 }
 
-async fn outside(c: &Client, cli: &Cli, cmd: &ExternalCmd) -> Result<(), String> {
+async fn external(c: &Client, cli: &Cli, cmd: &ExternalCmd) -> Result<(), String> {
     match cmd {
-        ExternalCmd::List(one) => show_list(c, cli, &one.outside(), &output::ALLOWED_EXTERNAL).await,
+        ExternalCmd::List(one) => show_list(c, cli, &one.external(), &output::ALLOWED_EXTERNAL).await,
         ExternalCmd::Get(of) => {
             print_json(&parse(&c.request("GET", &of.path(), None).await?)?);
             Ok(())
@@ -350,7 +350,7 @@ async fn outside(c: &Client, cli: &Cli, cmd: &ExternalCmd) -> Result<(), String>
             AllowExternalRequest::validate_between(org, &of.other).map_err(|e| e.to_string())?;
             send(c, "PUT", &of.path(), &json!({})).await
         }
-        ExternalCmd::NewReference(of) => {
+        ExternalCmd::NewExternalId(of) => {
             let path = format!("{}:newExternalId", of.path());
             send(c, "POST", &path, &json!({})).await
         }

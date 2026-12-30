@@ -1408,10 +1408,10 @@ pub const EXTERNAL: Columns = Columns {
 
 /// The other organizations that a service account may act in.
 pub const ALLOWED_EXTERNAL: Columns = Columns {
-    headers: &["ORGANIZATION", "REFERENCE"],
+    headers: &["ORGANIZATION", "EXTERNAL ID"],
     row: |v| {
-        let reference = v["reference"].as_str().unwrap_or("unreadable");
-        vec![field(v, "/name"), reference.into()]
+        let id = v["external_id"].as_str().unwrap_or("unreadable");
+        vec![field(v, "/name"), id.into()]
     },
 };
 
