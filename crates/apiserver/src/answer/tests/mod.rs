@@ -464,18 +464,21 @@ impl Stored {
             user = user.disabled().unwrap();
         }
         let id = user.uid().to_string();
-        let code = |kind| {
+        let code = |uid, kind| {
             let lasts = EnrolmentCode::DEFAULT_TTL;
-            CodeRecord::for_account(of, user.uid(), kind, lasts, at).unwrap()
+            CodeRecord::for_account(of, uid, kind, lasts, at).unwrap()
         };
-        let (first, record) = code(CodeKind::First);
-        let key = passkeys::passkey(&passkeys::site(), &passkeys::Device::es256());
-        let opened = record.enrolled(&first, &Found::Nothing, key, "laptop", at);
-        let (_, waits) = code(CodeKind::Recovery);
+        let opened = |uid| {
+            let (first, record) = code(uid, CodeKind::First);
+            let key = passkeys::passkey(&passkeys::site(), &passkeys::Device::es256());
+            let opened = record.enrolled(&first, &Found::Nothing, key, "laptop", at);
+            opened.unwrap().0.encode()
+        };
+        let (_, waits) = code(user.uid(), CodeKind::Recovery);
         for (kind, name, value) in [
             ("users", &id[..], user.encode()),
             ("usernames", user.name(), user.at_name()),
-            ("accounts", &id, opened.unwrap().0.encode()),
+            ("accounts", &id, opened(user.uid())),
             ("codes", &id, waits.encode()),
         ] {
             put(
@@ -483,6 +486,18 @@ impl Stored {
                 &["orgs", "acme", "local", kind, name],
                 value.unwrap(),
             );
+        }
+        // Another, disabled, whom what names people names below.
+        let mark = LocalUser::new(of, Uuid::from_u128(22), "mark", "Mark", MARKERS[0], at);
+        let mark = mark.unwrap().disabled().unwrap();
+        let named = Identity::at_home(Name::new("local").unwrap(), of, mark.uid().to_string());
+        for (kind, name, value) in [
+            ("users", &named.id[..], mark.encode()),
+            ("usernames", mark.name(), mark.at_name()),
+            ("accounts", &named.id, opened(mark.uid())),
+        ] {
+            let at = ["orgs", "acme", "local", kind, name];
+            put("iam", &at, value.unwrap());
         }
         for (keyspace, kind, objects) in [
             ("compute", "instances", each(&self.instances)),
