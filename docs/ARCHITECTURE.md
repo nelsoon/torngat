@@ -1710,6 +1710,11 @@ instance's link cleared (one transaction).
   `emergency:removePasskey` (`crates/apiserver/src/emergency_account.rs`), never the last. The platform's
   administrator reads at `GET /v1/platform/organizations/{org}/emergency` whether the account opens, since when, by how
   many passkeys, and until when a code waits; no more.
+  An organization's local users are to have the same two records each, under their uid. Who such a user is, whether
+  they are disabled and the number that ends their sessions is a third one (`crates/accounts/src/user.rs`), and a
+  fourth has the uid at the user's name. `crates/iam/src/local.rs` says where: `users/<uid>`, `usernames/<name>`,
+  `accounts/<uid>` and `codes/<uid>`, under `iam/orgs/<org>/local/`. No route makes one yet, and no identity
+  provider can be named `local`, which will stand for the provider in their names.
 - An organization's identity providers (`api/src/identity.rs`, `crates/apiserver/src/identity_providers.rs`):
   recorded, changed and deleted at `/v1/orgs/{org}/identityProviders`. One of a provider's client ids can be
   the web interface's (`web_client_id`): `GET /v1/orgs/{org}/signIn` tells a page of the sign-in, before anybody is

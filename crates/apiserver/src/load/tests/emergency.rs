@@ -131,20 +131,39 @@ async fn an_emergency_account_is_nobody_elsewhere() {
     e.store.shutdown().await.unwrap();
 }
 
+/// Creates the identity provider `name` of `acme`.
+async fn new_provider(e: &Env, name: &str) -> (StatusCode, String) {
+    let uri = format!("/v1/orgs/acme/identityProviders?identity_provider_id={name}");
+    let new = json!({"spec": {"issuer": "https://new.example", "audiences": ["torngat"]}});
+    let (status, _, v) = e.call(Roles::default(), "POST", &uri, new).await;
+    (status, v)
+}
+
+/// Whoever a provider vouches for is never shown as a local user, of whom `local` stands in the provider's
+/// place.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_provider_is_named_local() {
+    let e = Env::new().await;
+    e.emergency().await;
+    let (status, v) = new_provider(&e, "local").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
+    let why = "no identity provider is named local: it stands for the organization's local users";
+    assert!(v.contains(why), "{v}");
+    let (status, v) = new_provider(&e, "locals").await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    e.store.shutdown().await.unwrap();
+}
+
 /// Whoever a provider vouches for is never shown as the emergency account.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn no_identity_provider_has_the_emergency_account_s_name() {
     let e = Env::new().await;
     e.emergency().await;
-    let make = async |name: &str| {
-        let uri = format!("/v1/orgs/acme/identityProviders?identity_provider_id={name}");
-        let new = json!({"spec": {"issuer": "https://new.example", "audiences": ["torngat"]}});
-        e.call(Roles::default(), "POST", &uri, new).await
-    };
-    let (status, _, v) = make("emergency").await;
+    let make = async |name: &str| new_provider(&e, name).await;
+    let (status, v) = make("emergency").await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
     assert!(v.contains("no identity provider is named emergency"), "{v}");
-    let (status, _, v) = make("emergencies").await;
+    let (status, v) = make("emergencies").await;
     assert_eq!(status, StatusCode::OK, "{v}");
     e.store.shutdown().await.unwrap();
 }

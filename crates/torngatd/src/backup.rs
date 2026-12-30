@@ -1342,6 +1342,11 @@ mod tests {
             (vec!["platform", "state"], true),
             (vec!["orgs", "acme", "local", "emergency", "session"], false),
             (vec!["orgs", "acme", "local", "emergency", "account"], true),
+            // A local user may be named so.
+            (vec!["orgs", "acme", "local", "usernames", "session"], true),
+            (vec!["orgs", "acme", "local", "users", binding[1]], true),
+            (vec!["orgs", "acme", "local", "accounts", binding[1]], true),
+            (vec!["orgs", "acme", "local", "codes", binding[1]], true),
             (vec!["emergency", "orgs", "acme"], true),
         ] {
             let key = Key::new("iam", path).unwrap();

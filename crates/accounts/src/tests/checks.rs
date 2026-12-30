@@ -129,8 +129,8 @@ fn an_enrolment_by_the_account_ends_with_any_change_of_it() {
     }
     let next = s.enrol(&itself(1), &asked.sealed, &answer, now()).unwrap();
     for sealed in [&asked.sealed, &next.sealed] {
-        assert_eq!(s.is_by_itself(sealed, now()), Ok(()));
-        let late = s.is_by_itself(sealed, now() + LIFETIME);
+        assert_eq!(s.enrols_by_itself(sealed, now()), Ok(who().account));
+        let late = s.enrols_by_itself(sealed, now() + LIFETIME);
         assert_eq!(late, Err(Refused::AskAgain));
     }
     let with_a_code = s.begin_enrolment(&who(), "ann", &[], now());
@@ -139,7 +139,7 @@ fn an_enrolment_by_the_account_ends_with_any_change_of_it() {
         s.begin_sign_in(ORG, now()),
         s.begin_proof(ORG, now()),
     ] {
-        let held = s.is_by_itself(&asked.unwrap().sealed, now());
+        let held = s.enrols_by_itself(&asked.unwrap().sealed, now());
         assert_eq!(held, Err(Refused::Challenge), "no other shows it");
     }
     let confirmed = |who: &Enrolling| s.confirm(who, &next.sealed, &d.signed(&next), now());

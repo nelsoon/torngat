@@ -29,7 +29,7 @@ use torngat_api::identity::{
 };
 use torngat_api::view::{Empty, IdentityProviderView};
 use torngat_api::{Etag, Name, Scope};
-use torngat_iam::{EMERGENCY_PROVIDER, Principal};
+use torngat_iam::{EMERGENCY_PROVIDER, LOCAL_PROVIDER, Principal};
 use torngat_seam::provider_secret::{self, ProviderSecretRecord, Text};
 use torngat_seam::{OpError, ProviderAt};
 use torngat_store::{Condition, Key, Operation, Prefix, StoreError, Versioned};
@@ -599,11 +599,15 @@ async fn new_provider(
             org,
             "it has no identity provider of its own, the people in it are the platform's",
         )?;
-        if p.name.as_str() == EMERGENCY_PROVIDER {
-            return Err(invalid(format!(
-                "no identity provider is named {EMERGENCY_PROVIDER}: it stands for the organization's \
-                 emergency account"
-            )));
+        for (name, stands_for) in [
+            (EMERGENCY_PROVIDER, "emergency account"),
+            (LOCAL_PROVIDER, "local users"),
+        ] {
+            if p.name.as_str() == name {
+                return Err(invalid(format!(
+                    "no identity provider is named {name}: it stands for the organization's {stands_for}"
+                )));
+            }
         }
     }
     let status = IdentityProviderStatus {
