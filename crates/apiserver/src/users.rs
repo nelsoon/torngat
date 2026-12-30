@@ -44,7 +44,7 @@ use crate::handlers::{
 use crate::local_users::{refuse_without, user_key};
 use crate::merge::{Only, Update};
 use crate::revision::{check_etag, etag};
-use crate::role_bindings::{is_only_administrator, shown_author, still_there};
+use crate::role_bindings::{is_only_administrator, may_make_admin, shown_author, still_there};
 use crate::routes::Target;
 use crate::tenancy::delete::state_as;
 use crate::tenancy::{Body, changed, log_change, path, resolved, unreadable, write_at};
@@ -632,6 +632,9 @@ async fn act_in(
         if let (Act::Update(sent), true) = (act, compares) {
             sent.compare(&read.shown(st, a.name.clone()))?;
         }
+        if matches!(act, Act::ResetPasskeys(_)) {
+            may_reset(st, by, &a, uid).await?;
+        }
         let Some(decided) = decide(st, &a, organization, &user, &mut read, act)? else {
             return Ok((read.shown(st, a.name), None));
         };
@@ -870,6 +873,37 @@ async fn unreadable_at(
         .collect())
 }
 
+/// Whether the local user `uid` is who asks.
+fn is_caller(by: &Authorized, uid: Uuid) -> bool {
+    matches!(by.who(), Who::User(user) if user.local_uid() == Some(uid))
+}
+
+/// Refuses `by` a new code for somebody else who has the role `admin` on the organization, unless it is the
+/// emergency account: whoever has the code is that administrator (owner's decision Q864). Read after the
+/// organization's state key, on which the write is conditioned and which whoever gives a role puts again.
+async fn may_reset(
+    st: &AppState,
+    by: &Authorized,
+    a: &UserName,
+    uid: Uuid,
+) -> Result<(), ApiError> {
+    if by.principal().is_emergency() || is_caller(by, uid) {
+        return Ok(());
+    }
+    let Some(found) = may_make_admin(st, &by.node()?.of, uid).await? else {
+        return Ok(());
+    };
+    let why = match found.binding {
+        Some(_) => "has the role admin on the organization",
+        None => "may have the role admin, as a role binding on the organization cannot be read",
+    };
+    Err(ApiError::EmergencyOnly(format!(
+        "{} {why}: only the organization's emergency account resets the passkeys of another \
+         administrator. Sign in with it",
+        a.path()
+    )))
+}
+
 /// Refuses an act after which a user does not sign in, on the caller and on the only one left who administers
 /// the organization. `how`: [`Act::locks_out`].
 async fn locks_nobody_out(
@@ -879,8 +913,7 @@ async fn locks_nobody_out(
     uid: Uuid,
     how: &str,
 ) -> Result<(), ApiError> {
-    let is_caller = matches!(by.who(), Who::User(user) if user.local_uid() == Some(uid));
-    let why = if is_caller {
+    let why = if is_caller(by, uid) {
         "this is you, and it would lock you out"
     } else if is_only_administrator(st, by.node()?, uid).await? {
         "nobody else has the role admin on the organization, so nobody but its emergency account could \

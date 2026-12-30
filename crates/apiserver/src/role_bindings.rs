@@ -732,6 +732,22 @@ pub(crate) async fn is_only_administrator(
     Ok(given.is_only_administrator(&user.to_string()))
 }
 
+/// The first role binding on `of` that has the predefined role `admin` for the organization's own local user
+/// `user`, whatever its condition or end, or that cannot be read and so may have it.
+pub(crate) async fn may_make_admin(
+    st: &AppState,
+    of: &Node,
+    user: Uuid,
+) -> Result<Option<StoredBinding>, ApiError> {
+    let (rows, _) = st.seam.read_prefixes(&[given_on(of, "bindings")?]).await?;
+    let user = user.to_string();
+    Ok(decoded(rows).into_iter().find(|stored| {
+        stored.binding.as_ref().is_none_or(|b| {
+            b.role.as_str() == "admin" && own_local(&b.principal).is_some_and(|who| who.id == user)
+        })
+    }))
+}
+
 /// The other organization that `to` is of.
 fn home_of(to: &Grantee) -> Option<&Name> {
     match to {

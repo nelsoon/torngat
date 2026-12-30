@@ -405,8 +405,8 @@ torngat access request revoke 0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b --org acme
   - an **identity provider** that they add or change: whoever controls it can later sign in as anybody of it, a permanent `admin` or an
     approver included;
   - a **[local user](#local-users)** that they create, with whatever role they give them, or a disabled one that they let in again. With a
-    reset they get a code with which they can sign in as a user who is there, a permanent `admin` too, who then notices that their own passkey
-    does not work;
+    reset they get a code with which they can sign in as a user who is there and is no `admin`, who then notices that their own passkey
+    does not work. To reset an `admin` they must first take the role away, which the role bindings show;
   - a **deny rule** that they remove, which held them or somebody else.
 
   What they made or changed on **resources** stays too: an instance with their SSH key or their user data keeps running. That lets them into
@@ -583,7 +583,13 @@ POST /v1/orgs/acme/users?user_id=marie
 - `POST .../users/marie:resetPasskeys` is for who lost every passkey. The answer has a new code, once, as when she was created, and
   `code_ttl_seconds` is the same. **None of her passkeys signs in from then on**, also if the code is never used, and her sessions end. The passkey
   that she makes with it replaces them all. For yourself, or the last `admin`, it asks for `acknowledge_lock_out` as `:disable` does.
-- **Whoever has the code is Marie**, with all her roles, and every `admin` can make one for every other user, an `admin` too. Nobody in your
+- **Another `admin` is reset by the [emergency account](#the-emergency-account) alone.** If Marie has the role `admin` on the organization,
+  under a condition too, everybody else is refused with the reason `EMERGENCY_ACCOUNT_ONLY`: sign in with the emergency account and send the
+  same request. She can reset herself. The same refusal for a user who is no `admin` means that a role binding on the organization cannot be
+  read: remove that one, or use the emergency account.
+- **Whoever has the code is Marie**, with all her roles, and every `admin` can make one for every user who is no `admin`. So **give the role
+  `admin` once she has made her passkey**: a code that was made before is still good after it. If she has the role already and lost her first code, the
+  emergency account makes another, or you take the role away first. Nobody in your
   organization is told: until the code is used she shows as `reset`, and afterwards only the `create_time` of her passkey says that it is
   new. She finds that her own passkey no longer works.
 - `:removePasskey` with `{"name": "phone"}` takes one passkey away, for a phone that was stolen, and ends her sessions. It works while your

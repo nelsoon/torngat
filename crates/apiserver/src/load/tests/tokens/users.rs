@@ -1,14 +1,18 @@
 //! An organization's local users as its administrators make and change them (`crate::users`), and what each
 //! act does to the user's sessions.
 
-use torngat_accounts::testing::{Device, passkey, site};
+use torngat_accounts::testing::{Device, ORIGIN, passkey, site};
 use torngat_accounts::{Account, CodeRecord, EnrolmentCode, Found, User as LocalUser};
 use torngat_api::session::SESSION_ENDED;
 use torngat_api::user::{MAX_USERS_PER_ORGANIZATION, UserState};
 
-use super::super::conditions::cond;
+use super::super::accounts::acme_s;
+use super::super::conditions::{Says, cond};
 use super::super::grants::WEB;
+use super::account::by as by_account;
+use super::emergency::Emergency;
 use super::local::{gives, local, rule};
+use super::web::{cooked, web_app_at};
 use super::*;
 
 const USERS: &str = "/v1/orgs/acme/users";
@@ -1044,7 +1048,8 @@ async fn sessions_are_not_revoked_under_a_freeze() {
 /// know it. Who says so does: a passkey that was stolen can always be stopped.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_disable_that_locks_out_is_acknowledged() {
-    let s = SignedIn::new().await;
+    let m = Emergency::new().await;
+    let s = &m.s;
     let mut both = Vec::new();
     for name in ["ann", "bob"] {
         let new = format!("{USERS}?user_id={name}");
@@ -1100,12 +1105,18 @@ async fn a_disable_that_locks_out_is_acknowledged() {
         "nobody else has the role admin",
     );
 
-    // A reset of the last one shuts everybody out until the code is used, and is asked for in the same way.
+    // A reset of the last one shuts everybody out until the code is used, and is asked for in the same way, of
+    // the one account that may reset an administrator.
+    let cookie = m.cookie().await;
+    let by_account = async |body: Value| {
+        let (status, _, v) = s.send(cooked("POST", &reset(uri), &cookie, body)).await;
+        (status.as_u16(), v)
+    };
     locks(
-        by_key(&reset(uri), json!({})).await,
+        by_account(json!({})).await,
         "nobody else has the role admin",
     );
-    assert_eq!(by_key(&reset(uri), acknowledged()).await.0, 200);
+    assert_eq!(by_account(acknowledged()).await.0, 200);
 
     // By themself, who is the last one too.
     let (n, name) = if *uri == ann { (0, "ann") } else { (1, "bob") };
@@ -1117,6 +1128,140 @@ async fn a_disable_that_locks_out_is_acknowledged() {
     s.e.done("POST", &format!("{USERS}?user_id=max"), json!({}))
         .await;
     s.e.done("POST", &disable("max"), json!({})).await;
+    m.s.end().await;
+}
+
+/// That a reset was refused as one of the emergency account's alone.
+fn refused_for_the_account((status, v): &(u16, Value)) {
+    assert_eq!(*status, 403, "{v}");
+    let reason = &v["error"]["details"][0]["reason"];
+    assert_eq!(reason, "EMERGENCY_ACCOUNT_ONLY", "{v}");
+    assert!(message(v).contains("Sign in with it"), "{v}");
+}
+
+/// Owner's decision Q864: whoever has a user's code is that user, so nobody who has `admin`, for good or for a
+/// time, a person or a program, resets another administrator, nor does the operator. The emergency account does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_emergency_account_alone_resets_an_administrator() {
+    let mut m = Emergency::new().await;
+    let says = Says::new();
+    let _program = m.s.e.judged_by(move |request| says.of(request));
+    m.s.app = web_app_at(&m.s.e.st, &m.s.keys, ORIGIN);
+    let s = &m.s;
+    s.e.grant(&org(), "admin", "ada").await;
+    s.e.grant_under(&org(), "admin", "tim", cond("x")).await;
+    s.e.grant(&org(), "viewer", "eve").await;
+    s.e.new_account("app").await;
+    s.e.new_key("app", "ci", 1).await;
+    s.e.done("POST", ACME, acme_s("admin", "app")).await;
+    let (ada, tim) = (s.signed("ada").await, s.signed("tim").await);
+    let eve = s.signed("eve").await;
+    let made = s.does(&ada, "POST", NEW_ANN, json!({})).await;
+    let uid = uid_of(&made["user"]);
+    let new_bob = format!("{USERS}?user_id=bob");
+    s.does(&ada, "POST", &new_bob, json!({})).await;
+    let reset = format!("{ANN}:resetPasskeys");
+    let bobs = format!("{USERS}/bob:resetPasskeys");
+    let by_app = async |uri: &str| {
+        let (status, _, v) = s.send(by_account(1, "POST", uri, json!({}))).await;
+        (status.as_u16(), v)
+    };
+    // Another role, and `admin` on a project, keep nobody from it.
+    s.gives(ACME, "editor", local(None, uid)).await;
+    s.gives(WEB, "admin", local(None, uid)).await;
+    s.does(&tim, "POST", &reset, json!({})).await;
+    assert_eq!(by_app(&reset).await.0, 200);
+
+    s.gives(ACME, "admin", local(None, uid)).await;
+    let before = s.everything().await;
+    for body in [json!({}), acknowledged()] {
+        for who in [&ada, &tim] {
+            refused_for_the_account(&s.by(who, "POST", &reset, body.clone()).await);
+        }
+        let (status, v) = s.e.by_key("POST", &reset, body).await;
+        refused_for_the_account(&(status.as_u16(), v));
+    }
+    refused_for_the_account(&by_app(&reset).await);
+    // Who may reset nobody learns nothing by it of who is an administrator.
+    let told = async |uri: &str| {
+        let (status, v) = s.by(&eve, "POST", uri, json!({})).await;
+        (status, v["error"]["details"].clone())
+    };
+    let told_of_bob = told(&bobs).await;
+    assert_eq!(told_of_bob.0, 403);
+    assert_eq!(told(&reset).await, told_of_bob);
+    assert_eq!(s.everything().await, before);
+
+    // Everybody else is still reset, and an administrator by themself once they say that they know.
+    s.does(&tim, "POST", &bobs, json!({})).await;
+    let ann = s.session_of(&s.user_at(uid).await).await;
+    assert_eq!(s.by(&ann, "POST", &reset, json!({})).await.0, 409);
+    s.does(&ann, "POST", &reset, acknowledged()).await;
+    let cookie = m.cookie().await;
+    let (status, _, v) = s.send(cooked("POST", &reset, &cookie, json!({}))).await;
+    assert_eq!(status, 200, "{v}");
+    assert!(v["code"].is_string());
+    // What lets nobody in as them is every administrator's.
+    s.does(&tim, "POST", &format!("{ANN}:disable"), json!({}))
+        .await;
+    refused_for_the_account(&s.by(&ada, "POST", &reset, json!({})).await);
+    m.s.end().await;
+}
+
+/// Q864: a role binding counts whatever its condition says now, and one that cannot be read may be of that user:
+/// neither opens a reset to an administrator.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_role_that_does_not_apply_now_still_guards_a_reset() {
+    let m = Emergency::new().await;
+    let s = &m.s;
+    s.e.grant(&org(), "admin", "ada").await;
+    let ada = s.signed("ada").await;
+    let made = s.does(&ada, "POST", NEW_ANN, json!({})).await;
+    let uid = uid_of(&made["user"]);
+    let reset = format!("{ANN}:resetPasskeys");
+    let given = s.gives(ACME, "admin", local(None, uid)).await;
+    let id = given["metadata"]["uid"].as_str().unwrap();
+    let key = format!("iam/orgs/acme/bindings/{id}");
+    let mut under: Value = serde_json::from_slice(&s.e.raw(&key).await.value).unwrap();
+    under["condition"] = cond("no");
+    for stored in [under, json!({"v": 99})] {
+        s.e.put(&key, stored.clone()).await;
+        refused_for_the_account(&s.by(&ada, "POST", &reset, json!({})).await);
+        let cookie = m.cookie().await;
+        let (status, _, v) = s.send(cooked("POST", &reset, &cookie, json!({}))).await;
+        assert_eq!(status, 200, "{stored}: {v}");
+    }
+    s.e.delete(&key).await;
+    s.does(&ada, "POST", &reset, json!({})).await;
+    m.s.end().await;
+}
+
+/// Q864: of a reset and a role `admin` for that user, given once the reset has looked for one, the reset is
+/// decided again and refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_user_made_administrator_beside_a_reset_is_not_reset() {
+    let (s, ada) = with_ada().await;
+    let made = s.does(&ada, "POST", NEW_ANN, json!({})).await;
+    let uid = uid_of(&made["user"]);
+    // The reset reads the state key first of all, and again once it has looked for the role, for the question
+    // who else administers the organization.
+    let state = crate::tenancy::state_key(&org()).unwrap();
+    let (first, go) = s.e.store.pause_next_get(state.clone());
+    let naming = async {
+        first.await.unwrap();
+        let (again, go_on) = s.e.store.pause_next_get(state);
+        drop(go);
+        again.await.unwrap();
+        s.gives(ACME, "admin", local(None, uid)).await;
+        let stored = s.e.raw(&key_of("codes", uid)).await;
+        drop(go_on);
+        stored
+    };
+    let reset = format!("{ANN}:resetPasskeys");
+    let reset = s.by(&ada, "POST", &reset, json!({}));
+    let (told, code) = tokio::join!(reset, naming);
+    refused_for_the_account(&told);
+    assert_eq!(s.e.raw(&key_of("codes", uid)).await, code);
     s.end().await;
 }
 

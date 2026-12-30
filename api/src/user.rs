@@ -16,6 +16,8 @@ use crate::{Etag, Name};
 
 /// Local users of one organization, those that are disabled too.
 pub const MAX_USERS_PER_ORGANIZATION: usize = 256;
+/// The reason in the refusal of a change that the organization's emergency account alone makes.
+pub const EMERGENCY_ACCOUNT_ONLY: &str = "EMERGENCY_ACCOUNT_ONLY";
 /// Longest `display_name` of a user, in bytes.
 pub const MAX_USER_DISPLAY_NAME_LEN: usize = 64;
 
@@ -147,7 +149,8 @@ pub struct RenameUserRequest {
 /// The body of `POST .../users/{user}:resetPasskeys`; none is `{}`. The answer has a new code. The passkeys
 /// that the user has do not sign in from then on, also if the code is never used; with it the user enrols a
 /// new one, which replaces them all. A code that was made before is good for nothing. All sessions of the user are
-/// over. A user who is disabled stays so.
+/// over. A user who is disabled stays so. For somebody else who has the role `admin` on the organization, also
+/// under a condition or for a time that is over, only the organization's emergency account can do it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
