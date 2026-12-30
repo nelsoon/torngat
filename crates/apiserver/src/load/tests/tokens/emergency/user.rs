@@ -159,8 +159,10 @@ impl Emergency {
                 "signIn",
                 self.user_answers("acme", device, "").await,
             ),
-            "redeem" => redeems(&self.user_given(device).await),
-            step => panic!("{step}"),
+            _ => {
+                assert_eq!(step, "redeem");
+                redeems(&self.user_given(device).await)
+            }
         }
     }
 
