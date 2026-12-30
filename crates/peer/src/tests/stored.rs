@@ -1897,7 +1897,9 @@ async fn a_wired_member_sends_in_its_lowest_number_from_its_first_request() {
         .unwrap();
     store.shutdown().await.unwrap();
 
-    // The learner, of the previous release, takes its first data from member 1.
+    // The learner, of the previous release, takes its first data from member 1, whose own record
+    // is at `127.0.0.1` ([`solo_store`]).
+    c.take_localhost();
     let first = c.record(1);
     c.start(2, Some(Bootstrap { leader: first })).await;
     assert_eq!(c.protocol(2).own(), 1);

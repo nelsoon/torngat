@@ -216,7 +216,7 @@ async fn a_listener_resumes_only_its_own_sessions() {
     authorized(ask_read_index(dial(&c, &config, 1, 2), envelope(&c.uid, 2, 1)).await);
     assert_eq!(get(&c.stats(1).resumed_handshakes), 1);
     // A second listener of member 1, on the same store and certificate.
-    let tcp = tokio::net::TcpListener::bind(SocketAddr::new(ip(1), 0))
+    let tcp = tokio::net::TcpListener::bind(SocketAddr::new(c.ip(1), 0))
         .await
         .unwrap();
     let second = tcp.local_addr().unwrap();
@@ -225,7 +225,7 @@ async fn a_listener_resumes_only_its_own_sessions() {
     let listener = PeerListener::new(authority, c.ca.cert_der(), c.creds[&1].cert(&c.ca));
     let stats = listener.stats();
     let task = tokio::spawn(listener.serve(tcp, std::future::pending()));
-    let ch = channel(config.clone(), &c.creds[&1].node, second, Some(ip(2)));
+    let ch = channel(config.clone(), &c.creds[&1].node, second, Some(c.ip(2)));
     authorized(ask_read_index(ch, envelope(&c.uid, 2, 1)).await);
     assert_eq!(
         (get(&stats.full_handshakes), get(&stats.resumed_handshakes)),

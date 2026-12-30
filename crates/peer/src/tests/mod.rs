@@ -1,6 +1,6 @@
 //! Tests of the peer transport: decisions without a network ([`unit`]), and real TLS between
 //! stores on loopback sockets ([`sockets`]), with software keys. Members listen on addresses of
-//! their own (`127.0.0.k`), so that the listener's check of source addresses is real.
+//! their own ([`Cluster::ip`]), so that the listener's check of source addresses is real.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -50,7 +50,7 @@ pub(crate) fn name(s: &str) -> Name {
     Name::new(s).unwrap()
 }
 
-/// The loopback address of member `k`.
+/// The loopback address of member `k` where nothing of a [`Cluster`] listens or dials.
 pub(crate) fn ip(k: u8) -> IpAddr {
     IpAddr::V4(Ipv4Addr::new(127, 0, 0, k))
 }
@@ -267,6 +267,8 @@ pub(crate) struct Cluster {
     pub config: openraft::Config,
     pub nodes: BTreeMap<NodeId, Running>,
     listeners: BTreeMap<NodeId, tokio::net::TcpListener>,
+    /// The network of its members' addresses ([`Cluster::ip`]).
+    net: [u8; 2],
     /// The meeting rule's answer of the listeners started from now on (none: they refuse it).
     pub meeting: Option<crate::recovered::Meeting>,
     /// The renewal signer of the listeners started from now on (none: they refuse the call).
@@ -301,6 +303,7 @@ impl Cluster {
             config: torngat_store::default_config(),
             nodes: BTreeMap::new(),
             listeners: BTreeMap::new(),
+            net: torngat_pki::random().unwrap(),
             meeting: None,
             renewal: None,
             keys: None,
@@ -311,11 +314,20 @@ impl Cluster {
         }
     }
 
-    /// Makes member `id` (named `m<id>`, at `127.0.0.<id>`) known: its key, its certificate and
+    /// The loopback address of its member `k`, in a network of this cluster's own (never
+    /// `127.0.0.k`): a test beside it may still dial a member it stopped, whose port the kernel can
+    /// have given to a listener of this cluster. At one `127.0.0.k` for all, such a call came here,
+    /// from a member's address, and took places or was shed (#139).
+    pub fn ip(&self, k: u8) -> IpAddr {
+        let [a, b] = self.net;
+        IpAddr::V4(Ipv4Addr::new(127, a.max(1), b, k))
+    }
+
+    /// Makes member `id` (named `m<id>`, at [`Cluster::ip`]) known: its key, its certificate and
     /// its record, and binds its listening socket.
     pub async fn add(&mut self, id: NodeId, kind: Kind) -> Member {
         let cred = Cred::new(&self.ca, &format!("m{id}"), OffsetDateTime::now_utc());
-        let tcp = tokio::net::TcpListener::bind(SocketAddr::new(ip(id as u8), 0))
+        let tcp = tokio::net::TcpListener::bind(SocketAddr::new(self.ip(id as u8), 0))
             .await
             .unwrap();
         let member = Member {
@@ -332,6 +344,23 @@ impl Cluster {
         self.creds.insert(id, cred);
         self.listeners.insert(id, tcp);
         member
+    }
+
+    /// Its listeners also take calls from `127.0.0.1`, by one more record there: where a dial bound
+    /// to no address leaves from, as a removed member's is, or one of a member whose stored record
+    /// has that address.
+    pub fn take_localhost(&self) {
+        let there = Member {
+            id: 250,
+            node: name("localhost"),
+            address: SocketAddr::new(ip(1), 7445),
+            spki_sha256: "55".repeat(32),
+            kind: Kind::Standby,
+            removed: false,
+            learns: false,
+            removing: false,
+        };
+        self.roster.update(|m| m.push(there));
     }
 
     pub fn record(&self, id: NodeId) -> Member {

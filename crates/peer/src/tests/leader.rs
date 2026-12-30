@@ -950,7 +950,7 @@ async fn a_snapshot_begun_under_an_introduction_ends_after_it() {
     let member = Member {
         id: 9,
         node: name("m9"),
-        address: SocketAddr::new(ip(9), 7445),
+        address: SocketAddr::new(c.ip(9), 7445),
         spki_sha256: d_spki,
         kind: Kind::Controller,
         removed: false,
@@ -962,7 +962,7 @@ async fn a_snapshot_begun_under_an_introduction_ends_after_it() {
         peer_config(&c, 9, 1),
         &c.creds[&1].node,
         c.record(1).address,
-        Some(ip(9)),
+        Some(c.ip(9)),
     );
     let data = vec![0u8; 3];
     let first = SnapshotChunk {
@@ -1521,10 +1521,10 @@ async fn the_source_filter_takes_a_leader_taken_by_name_and_closes_with_it() {
 }
 
 /// `d`'s member asks `to` which leader it follows, as a joining member asks the leader it was
-/// named: from `127.0.0.<from>`, within 5 s.
-async fn ask_from(d: &Dialer, to: &Member, from: u8) -> Result<Said, crate::dial::CallError> {
+/// named: from the address `from`, within 5 s.
+async fn ask_from(d: &Dialer, to: &Member, from: IpAddr) -> Result<Said, crate::dial::CallError> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    crate::leader::ask_named(d, to, ip(from), &[4; 16], deadline).await
+    crate::leader::ask_named(d, to, from, &[4; 16], deadline).await
 }
 
 /// #404 U9. On sockets: a joining member asks its named leader from its own address and gets its
@@ -1538,7 +1538,7 @@ async fn a_joining_member_asks_its_named_leader_from_its_own_address() {
     for id in 2..=6 {
         c.add(id, Kind::Controller).await;
     }
-    // Member 3, the named leader, at 127.0.0.3.
+    // Member 3, the named leader.
     c.leader = Some(Arc::new(|| Box::pin(async { follows(9) })));
     c.start(3, None).await;
     lead_alone(c.store(3)).await;
@@ -1571,22 +1571,31 @@ async fn a_joining_member_asks_its_named_leader_from_its_own_address() {
         .unwrap();
     let (asker, stranger) = (c.dialer(2), c.dialer(6));
     let admitted = get(&c.stats(3).admitted_calls);
-    assert_eq!(ask_from(&asker, &c.record(3), 2).await.unwrap(), follows(9));
+    let own = c.ip(2);
+    assert_eq!(
+        ask_from(&asker, &c.record(3), own).await.unwrap(),
+        follows(9)
+    );
     assert_eq!(get(&c.stats(3).refused_source), 0);
     assert!(get(&c.stats(3).admitted_calls) > admitted);
-    let e = ask_from(&stranger, &c.record(3), 6).await.unwrap_err();
+    let e = ask_from(&stranger, &c.record(3), c.ip(6))
+        .await
+        .unwrap_err();
     assert!(
         matches!(&e, crate::dial::CallError::Status { code, .. } if *code == Code::PermissionDenied),
         "{e:?}"
     );
-    let e = ask_from(&asker, &c.record(5), 2).await.unwrap_err();
+    let e = ask_from(&asker, &c.record(5), own).await.unwrap_err();
     assert!(
         matches!(&e, crate::dial::CallError::Status { code, .. } if *code == Code::Unimplemented),
         "{e:?}"
     );
-    assert_eq!(ask_from(&asker, &c.record(4), 2).await.unwrap(), Said::None);
+    assert_eq!(
+        ask_from(&asker, &c.record(4), own).await.unwrap(),
+        Said::None
+    );
     // From 127.0.0.1, the address an unbound dial leaves from: closed before TLS.
-    assert!(ask_from(&asker, &c.record(3), 1).await.is_err());
+    assert!(ask_from(&asker, &c.record(3), ip(1)).await.is_err());
     assert_eq!(get(&c.stats(3).refused_source), 1);
     c.stop_all().await;
 }

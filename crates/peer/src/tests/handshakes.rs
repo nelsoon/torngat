@@ -59,7 +59,7 @@ async fn hears(c: &Cluster, id: NodeId, want: &str) {
     }
 }
 
-/// `n` silent connections to member 1 from `127.0.0.<source>`, none closed.
+/// `n` silent connections to member 1 from member `source`'s address, none closed.
 async fn silent(c: &Cluster, source: u8, n: usize) -> Vec<TcpStream> {
     let shed = get(&c.stats(1).shed);
     let mut held = Vec::new();
@@ -76,7 +76,8 @@ async fn silent(c: &Cluster, source: u8, n: usize) -> Vec<TcpStream> {
     held
 }
 
-/// Whether one more connection from `127.0.0.<source>` is closed at once, for want of a place.
+/// Whether one more connection from member `source`'s address is closed at once, for want of a
+/// place.
 async fn shed(c: &Cluster, source: u8) -> bool {
     let before = get(&c.stats(1).shed);
     let mut one = connect_from(source, c.record(1).address).await;
@@ -334,14 +335,14 @@ async fn no_other_address_keeps_a_member_from_connecting() {
     gets_through(&c, 2).await;
 }
 
-/// Introduces a leader at `127.0.0.9`, which has no record here.
+/// Introduces a leader, member 9, which has no record here.
 fn introduce(c: &Cluster) {
     let introduced = Cred::new(&c.ca, "m9", OffsetDateTime::now_utc());
     c.introductions.hold(
         Member {
             id: 9,
             node: introduced.node.clone(),
-            address: SocketAddr::new(ip(9), 7445),
+            address: SocketAddr::new(c.ip(9), 7445),
             spki_sha256: introduced.spki(),
             ..c.record(3)
         },
@@ -424,7 +425,7 @@ async fn an_address_that_changes_during_its_handshakes_keeps_their_places() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_members_at_one_address_share_its_places() {
     let c = solo(NEVER).await;
-    c.change(3, |m| m.address.set_ip(ip(2)));
+    c.change(3, |m| m.address.set_ip(c.ip(2)));
     let _held = silent(&c, 2, 4).await;
     assert!(shed(&c, 2).await);
 }
@@ -437,11 +438,14 @@ async fn an_address_is_a_current_members_before_a_former_ones() {
     c.change(2, |m| m.removed = true);
     let store = c.store(1).clone();
     let gate = c.authority(&store).with_formers();
-    assert_eq!(gate.source(ip(3)), Some(Source::Member));
-    assert_eq!(gate.source(ip(2)), Some(Source::Other));
-    assert_eq!(gate.source(ip(9)), None);
-    c.change(3, |m| m.address.set_ip(ip(2)));
-    assert_eq!(gate.source(ip(2)), Some(Source::Member));
-    let mapped = IpAddr::V6(Ipv4Addr::new(127, 0, 0, 2).to_ipv6_mapped());
+    assert_eq!(gate.source(c.ip(3)), Some(Source::Member));
+    assert_eq!(gate.source(c.ip(2)), Some(Source::Other));
+    assert_eq!(gate.source(c.ip(9)), None);
+    c.change(3, |m| m.address.set_ip(c.ip(2)));
+    assert_eq!(gate.source(c.ip(2)), Some(Source::Member));
+    let IpAddr::V4(two) = c.ip(2) else {
+        unreachable!("an IPv4 address")
+    };
+    let mapped = IpAddr::V6(two.to_ipv6_mapped());
     assert_eq!(gate.source(mapped), Some(Source::Member));
 }
