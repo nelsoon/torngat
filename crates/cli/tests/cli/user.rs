@@ -295,6 +295,62 @@ async fn a_local_user_is_named_by_their_name() {
     u.end().await;
 }
 
+/// When a group is to get `admin` or a way to it, it is said of each member whose code can still be used.
+#[tokio::test(flavor = "multi_thread")]
+async fn who_is_in_a_group_that_gets_admin_is_warned_of() {
+    let u = Users::new().await;
+    let marie = u.create("marie").await;
+    u.create("bob").await;
+    let at = |kind: &str, uid: &str| Key::new("iam", ["orgs", "acme", "local", kind, uid]).unwrap();
+    let ops = "0f8c2f0e-6c1d-4a55-8a53-0d8f0c7f9b11";
+    // As the API stores them.
+    let key = at("users", &marie);
+    let stored = u.e.store.get(&key).await.unwrap().unwrap().value;
+    let mut stored: Value = serde_json::from_slice(&stored).unwrap();
+    stored["groups"] = json!([ops]);
+    let group = json!({
+        "version": stored["version"], "organization": stored["organization"], "uid": ops,
+        "name": "ops", "display_name": "", "create_time": stored["create_time"], "created_by": "test",
+    });
+    for (key, record) in [(key, stored), (at("groups", ops), group)] {
+        let value = serde_json::to_vec(&record).unwrap();
+        let put = u.e.store.put(key, value, Precondition::None);
+        put.await.unwrap();
+    }
+
+    let grant = format!("access grant admin group:local/{ops}");
+    let add = "access eligible add --org acme --role admin";
+    let other = "user:local/00000000-0000-0000-0000-000000000007";
+    for (line, gets) in [
+        (format!("{grant} --org acme"), "becomes administrator"),
+        (
+            format!("{add} --group local/{ops} --approver user:corp/ann"),
+            "can become administrator",
+        ),
+        (
+            format!("{add} --user corp/ann --approver group:local/{ops}"),
+            "can make somebody administrator",
+        ),
+    ] {
+        let o = u.run(&line).await;
+        let warning = format!(
+            "warning: a code for a passkey of marie can still be used: whoever has it {gets} of acme."
+        );
+        assert!(o.stderr.contains(&warning), "{line}: {}", o.stderr);
+        assert!(!o.stderr.contains("bob"), "{line}: {}", o.stderr);
+    }
+    for line in [
+        format!("access grant viewer group:local/{ops} --org acme"),
+        format!("access grant admin {other} --org acme"),
+    ] {
+        let o = u.run(&line).await;
+        assert!(!o.stderr.contains(STILL_USED), "{line}: {}", o.stderr);
+    }
+    let roles = u.ok("access list --org acme").await.stdout;
+    assert!(roles.contains(&format!("group:local/{ops}")), "{roles}");
+    u.end().await;
+}
+
 /// The warning of a code is there before the role or the eligibility is asked for, so also when the answer is
 /// lost; and when nobody could look, that is said and the role is given.
 #[tokio::test(flavor = "multi_thread")]

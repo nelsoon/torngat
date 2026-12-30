@@ -686,7 +686,7 @@ pub(crate) async fn access(c: &Client, cli: &Cli, cmd: &AccessCmd) -> Result<(),
             if let Some(condition) = condition {
                 body["spec"]["condition"] = json!(condition);
             }
-            if let (ADMIN, None, Principal::User(who), Some(org)) =
+            if let (ADMIN, None, Principal::User(who) | Principal::Group(who), Some(org)) =
                 (role.as_str(), role_owner, &principal, &on.on.org)
             {
                 let gets = "becomes administrator";

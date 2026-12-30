@@ -155,12 +155,11 @@ pub(crate) async fn run(c: &Client, cli: &Cli, cmd: &EligibleCmd) -> Result<(), 
                 let asks = (&asked.spec.principal, "can become administrator");
                 let approve = asked.spec.approvers.iter();
                 let approve = approve.map(|m| (m, "can make somebody administrator"));
-                let users: Vec<Gets<'_>> = std::iter::once(asks)
+                let these: Vec<Gets<'_>> = std::iter::once(asks)
                     .chain(approve)
-                    .filter(|(m, _)| matches!(m, Member::User(_)))
                     .map(|(m, gets)| (m.identity(), gets))
                     .collect();
-                warn_of_codes(c, org, "eligibility", &users).await;
+                warn_of_codes(c, org, "eligibility", &these).await;
             }
             let body = json!(asked).to_string().into_bytes();
             answer(&c.request("POST", &path, Some(body)).await?);

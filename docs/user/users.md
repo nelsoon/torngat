@@ -128,7 +128,8 @@ POST /v1/orgs/acme/groups/network-team:addMember
   not see that here: ask them. A deny rule that keeps somebody from giving roles
   (`iam.roleBindings.create`) does not keep them from this: name `iam.groups.addMember` in it too. A group with the role `admin` makes
   everybody in it an administrator: then only the emergency account [makes a new code](#a-passkey-is-lost-or-stolen) for them.
-  So add Marie to such a group once she has made her passkey, as with the role itself.
+  So add Marie to such a group once she has made her passkey, as with the role itself. When you give a group the role `admin`, or an eligibility
+  for it, the client [warns you](#add-a-user) of each member whose code can still be used. It does not when you add somebody later.
 - **A deny rule on a group holds who is in it.** It does not hold an `admin` of the organization: they can take themself
   out, or delete the rule, which no rule can keep them from.
 - The last one who administers your organization by a group is taken out of it only when the request says `"acknowledge_lock_out": true`.

@@ -357,9 +357,9 @@ pub(crate) async fn by_uid(
 /// passkey `becomes administrator` of it, for one.
 pub(crate) type Gets<'a> = (&'a Identity, &'static str);
 
-/// Warns when a code of one of `these`, who are to get the role `admin` on `org` or a way to it by `what`, can
-/// still be used: whoever has it gets that. Said before it is given, so that no lost answer keeps it back. Never
-/// a refusal.
+/// Warns when a code of one of `these`, users and groups who are to get the role `admin` on `org` or a way to it by
+/// `what`, can still be used: whoever has it gets that. A group stands for who is in it. Said before it is given,
+/// so that no lost answer keeps it back. Never a refusal.
 pub(crate) async fn warn_of_codes(c: &Client, org: &Name, what: &str, these: &[Gets<'_>]) {
     if !these.iter().any(|(who, _)| is_local(who)) {
         return;
@@ -368,7 +368,7 @@ pub(crate) async fn warn_of_codes(c: &Client, org: &Name, what: &str, these: &[G
         Ok(users) => users,
         Err(e) => {
             eprintln!(
-                "warning: it could not be checked whether a code for a passkey of the local user can still be \
+                "warning: it could not be checked whether a code for a passkey of a local user can still be \
                  used, by whoever has it: {}",
                 output::one_line(&e)
             );
@@ -384,12 +384,16 @@ pub(crate) async fn warn_of_codes(c: &Client, org: &Name, what: &str, these: &[G
     }
 }
 
-/// The names of those of `these` for whom a code can still be used, each with the first power that they get.
+/// The names of those of `these`, and of who is in a group that is one, for whom a code can still be used, each
+/// with the first power that they get.
 fn with_a_code(users: &[Value], these: &[Gets<'_>]) -> Vec<(String, &'static str)> {
     let waits = users.iter().filter_map(|user| {
         user["status"]["code_expire_time"].as_str()?;
+        // No user has the uid of a group.
+        let groups = user["status"]["groups"].as_array().into_iter().flatten();
+        let uids: Vec<&Value> = groups.chain([&user["metadata"]["uid"]]).collect();
         let is_theirs =
-            |(who, _): &&Gets<'_>| is_local(who) && user["metadata"]["uid"] == who.id.as_str();
+            |(who, _): &&Gets<'_>| is_local(who) && uids.iter().any(|uid| **uid == who.id.as_str());
         let (_, gets) = these.iter().find(is_theirs)?;
         Some((
             output::one_line(&output::field(user, "/metadata/name")),
@@ -454,5 +458,21 @@ mod tests {
             with_a_code(&users, &these),
             found.map(|(n, gets)| (n.to_owned(), gets))
         );
+
+        // Who is in a group that gets it, once, also when they are named beside it.
+        let mut users = users;
+        for of in [0, 2, 4] {
+            users[of]["status"]["groups"] = json!(["uid-dev", "uid-ops"]);
+        }
+        users[1]["status"]["groups"] = json!(["uid-dev"]);
+        let ops = who(LOCAL, "ops");
+        let found = [("invited", "asks"), ("disabled", "approves")];
+        assert_eq!(
+            with_a_code(&users, &[(&named[0], "approves"), (&ops, "asks")]),
+            found.map(|(n, gets)| (n.to_owned(), gets))
+        );
+        let groups = [who("corp", "ops"), who(LOCAL, "none")];
+        let groups = groups.each_ref().map(|who| (who, "asks"));
+        assert_eq!(with_a_code(&users, &groups), []);
     }
 }
