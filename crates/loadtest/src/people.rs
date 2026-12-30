@@ -117,10 +117,14 @@ struct SignIn {
     #[arg(long, value_parser = name)]
     client: Name,
     /// The new file that keeps the sessions (0600).
-    #[arg(long, required_unless_present = "sign_out")]
+    #[arg(
+        long,
+        required_unless_present = "sign_out",
+        conflicts_with = "sign_out"
+    )]
     sessions: Option<PathBuf>,
     /// End each session as soon as it is made.
-    #[arg(long, conflicts_with = "sessions")]
+    #[arg(long)]
     sign_out: bool,
 }
 
