@@ -228,7 +228,7 @@ pub struct Suspension {
     pub etag: Option<Etag>,
     /// Absent while it is in force.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub lifted: Option<Resumed>,
+    pub resumed: Option<Resumed>,
     /// What the suspension does, in words.
     ///
     /// [`SuspensionTerms::enforced`].
@@ -390,7 +390,10 @@ mod tests {
         ] {
             assert_eq!(change(asked.clone()), Ok(()), "{asked}");
         }
-        assert_eq!(change(json!({"reason": "x"})), Err(SuspensionError::NoChange));
+        assert_eq!(
+            change(json!({"reason": "x"})),
+            Err(SuspensionError::NoChange)
+        );
         // Not taken for one left out.
         for field in ["level", "deletes", "etag"] {
             let mut asked = json!({"level": "changes", "deletes": "allowed", "reason": "x"});

@@ -123,7 +123,7 @@ described! {
         ProgramCode, RedeemProgramCode, BeginPasskeyEnrolment, PasskeyEnrolment, EnrolPasskey,
         ConfirmPasskeyEnrolment, RemoveSuperAdminPasskey, SuperAdminAccount, SuperAdminAccountStatus,
         SuperAdminState, SuperAdminPasskey;
-    crate::session: CreateSessionRequest, SwitchSessionRequest, ActAs, SessionInfo, CreateSessionResponse,
+    crate::session: CreateSessionRequest, SwitchSessionRequest, ImpersonateRequest, SessionInfo, CreateSessionResponse,
         BrowserSession, BrowserInstructions, BrowserScope, BrowserScopeRule, BrowserCredential;
     crate::settings: TpmSettings, LevelSettings, LevelHold, BootSettings, NodeStreams,
         StreamsFrom, NodeStreamsSettings, BudgetMode, NodeWritesSettings, NodeWritesChange,
@@ -159,7 +159,10 @@ described! {
 const NOT_DESCRIBED: [(&str, &str); 14] = [
     ("constraints::ConstraintsRecord", "the store"),
     ("custom_constraint::CustomConstraintsRecord", "the store"),
-    ("custom_constraint::Input", "the program that reads formulas"),
+    (
+        "custom_constraint::Input",
+        "the program that reads formulas",
+    ),
     ("custom_constraint::RequestView", "in Input"),
     ("custom_constraint::StoredCustomConstraint", "the store"),
     ("node::HeldOrg", "in NodeHolds"),

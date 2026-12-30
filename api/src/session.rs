@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
 use crate::Name;
-use crate::external::{ExternalId, ExternalError, two_customers};
+use crate::external::{ExternalError, ExternalId, two_customers};
 use crate::whoami::WhoAmI;
 
 /// The reason in a `401`: the session lets nobody in. One whose `renewable_until` is ahead is renewed, and
@@ -105,38 +105,43 @@ impl fmt::Debug for CreateSessionRequest {
     }
 }
 
-/// Body of `POST /v1/orgs/{org}/sessions:switch`: a session for the caller at another organization. The path has
-/// their own. Both must have agreed to it (`externalOrganizations`), and then the session alone gives
-/// nothing there: a role does.
-///
-/// A person asks with their session at their own organization, and names the other one alone. A service
-/// account asks with its key, and says in `act_as` which service account there it is to act as: one that
-/// trusts it. Its session works only on a connection with the same key.
+/// Body of `POST /v1/orgs/{org}/sessions:switch`: a session for a person at another organization. The
+/// path has their own, and they ask with their session there. Both organizations must have agreed to it
+/// (`externalOrganizations`), and then the session alone gives nothing: a role does.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct SwitchSessionRequest {
     /// The name of the other organization.
     pub organization: Name,
-    /// Of a service account, and always there: whom it acts as.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub act_as: Option<ActAs>,
-}
-
-/// The service account of another organization that one is to act as.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(deny_unknown_fields)]
-pub struct ActAs {
-    /// Its name there.
-    pub account: Name,
-    /// The reference that the caller's own organization has for the other one (`externalOrganizations` of
-    /// the caller's account). Send the one of the customer that you work for, never one that a customer
-    /// sent you.
-    pub reference: ExternalId,
 }
 
 impl SwitchSessionRequest {
+    /// Checks it for a caller of the organization `home`.
+    pub fn validate_from(&self, home: &Name) -> Result<(), ExternalError> {
+        two_customers(home, &self.organization)
+    }
+}
+
+/// Body of `POST /v1/orgs/{org}/sessions:impersonate`: a session in which a service account of the path's
+/// organization acts as a service account of another one, which trusts it. It asks with its key, and the
+/// session works only on a connection with the same key. Both organizations must have agreed to it
+/// (`externalOrganizations`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct ImpersonateRequest {
+    /// The name of the other organization.
+    pub organization: Name,
+    /// The name there of the account to act as.
+    pub service_account: Name,
+    /// The external ID that the caller's own organization has for the other one (`externalOrganizations`
+    /// of the caller's account). Send the one of the customer that you work for, never one that a
+    /// customer sent you.
+    pub external_id: ExternalId,
+}
+
+impl ImpersonateRequest {
     /// Checks it for a caller of the organization `home`.
     pub fn validate_from(&self, home: &Name) -> Result<(), ExternalError> {
         two_customers(home, &self.organization)
@@ -358,7 +363,6 @@ mod tests {
         let name = |s| Name::new(s).unwrap();
         let to = |s| SwitchSessionRequest {
             organization: name(s),
-            act_as: None,
         };
         let known = r#"{"organization":"beta"}"#;
         assert_eq!(serde_json::to_string(&to("beta")).unwrap(), known);
@@ -383,28 +387,44 @@ mod tests {
     #[test]
     fn the_switch_request_of_a_service_known_answer() {
         let reference = "0123456789abcdef0123456789abcdef";
-        let asked = SwitchSessionRequest {
-            organization: Name::new("beta").unwrap(),
-            act_as: Some(ActAs {
-                account: Name::new("ci").unwrap(),
-                reference: ExternalId::new(reference).unwrap(),
-            }),
-        };
         let act_as = format!(r#"{{"account":"ci","reference":"{reference}"}}"#);
         let known = format!(r#"{{"organization":"beta","act_as":{act_as}}}"#);
-        assert_eq!(serde_json::to_string(&asked).unwrap(), known);
+        // The body that a service account sent before it had a request of its own: refused, by the
+        // switch and by what took its place.
         let read = serde_json::from_str::<SwitchSessionRequest>;
+        assert!(read(&known).is_err());
+        assert!(serde_json::from_str::<ImpersonateRequest>(&known).is_err());
+    }
+
+    #[test]
+    fn the_impersonation_request_known_answer() {
+        let external_id = "0123456789abcdef0123456789abcdef";
+        let asked = ImpersonateRequest {
+            organization: Name::new("beta").unwrap(),
+            service_account: Name::new("ci").unwrap(),
+            external_id: ExternalId::new(external_id).unwrap(),
+        };
+        let known = format!(
+            r#"{{"organization":"beta","service_account":"ci","external_id":"{external_id}"}}"#
+        );
+        assert_eq!(serde_json::to_string(&asked).unwrap(), known);
+        let read = serde_json::from_str::<ImpersonateRequest>;
         assert_eq!(read(&known).unwrap(), asked);
         for bad in &[
-            known.replace(reference, "0123"),
+            known.replace(external_id, "0123"),
             known.replace(r#""ci""#, r#""C I""#),
-            known.replace("}}", r#","client":"cli"}}"#),
-            known.replace(r#""account":"ci","#, ""),
-            known.replace(&act_as, r#"{"account":"ci"}"#),
-            known.replace(&act_as, "{}"),
+            known.replace('}', r#","client":"cli"}"#),
+            known.replace(r#""service_account":"ci","#, ""),
+            known.replace(&format!(r#","external_id":"{external_id}""#), ""),
+            known.replace(r#""organization":"beta","#, ""),
         ] {
             assert!(read(bad).is_err(), "{bad}");
         }
+        // Between two customers, as a switch.
+        let acme = Name::new("acme").unwrap();
+        assert!(asked.validate_from(&acme).is_ok());
+        assert!(asked.validate_from(&asked.organization).is_err());
+        assert!(asked.validate_from(&Name::new("system").unwrap()).is_err());
     }
 
     #[test]

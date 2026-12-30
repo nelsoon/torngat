@@ -130,7 +130,7 @@ pub const MAX_ACCOUNTS_OUTBOUND: usize = 1024;
 /// it, another one for each organization, and it is no secret.
 ///
 /// A program that acts for many customers holds one key for all of them. A customer that names another
-/// one's service account to it has another reference than that one, and so does not get in there.
+/// one's service account to it has another external ID than that one, and so does not get in there.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 #[serde(transparent)]
 pub struct ExternalId(String);
@@ -159,13 +159,13 @@ impl<'de> Deserialize<'de> for ExternalId {
     }
 }
 
-/// A text is no reference.
+/// A text is no external ID.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("a reference is {} digits, 0-9 and a-f", ExternalId::LEN)]
+#[error("an external ID is {} digits, 0-9 and a-f", ExternalId::LEN)]
 pub struct NotExternalId;
 
 /// The body of the `PUT` that allows a service account into another organization: `{}`. The platform makes
-/// the reference. When the account is allowed there already nothing changes, and the reference stays.
+/// the external ID. When the account is allowed there already nothing changes, and the external ID stays.
 ///
 /// What is allowed for a name that no organization has yet waits for the one that gets it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -186,7 +186,7 @@ impl AllowExternalRequest {
     }
 }
 
-/// The body of the `POST` that makes a new reference: the one before is over. The other organization
+/// The body of the `POST` that makes a new external ID: the one before is over. The other organization
 /// needs the new one.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -199,9 +199,9 @@ pub struct NewExternalIdRequest {
 
 /// Another organization that a service account may act in: that is what its own organization says of it.
 ///
-/// By itself it gives nothing. The other organization is to trust the account too, with this reference,
+/// By itself it gives nothing. The other organization is to trust the account too, with this external ID,
 /// and both have to agree (`externalOrganizations`). The account then gets a session there
-/// (`POST /v1/orgs/{org}/sessions:switch`).
+/// (`POST /v1/orgs/{org}/sessions:impersonate`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct AllowedExternal {
@@ -210,16 +210,16 @@ pub struct AllowedExternal {
     /// For that organization's administrator, who gives it when they trust the account. Absent when
     /// what is stored cannot be read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reference: Option<ExternalId>,
+    pub external_id: Option<ExternalId>,
     pub etag: Etag,
-    /// When the reference was made.
+    /// When the external ID was made.
     #[cfg_attr(feature = "schema", schemars(with = "Option<crate::schema::Time>"))]
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
         with = "time::serde::rfc3339::option"
     )]
-    pub reference_time: Option<OffsetDateTime>,
+    pub external_id_time: Option<OffsetDateTime>,
     /// What is stored cannot be read: it allows nothing until the account is allowed there again, or it
     /// is deleted.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -230,17 +230,17 @@ pub struct AllowedExternal {
 pub const MAX_ACCOUNT_TRUSTS: usize = 4;
 
 /// The body of the `PUT` that makes a service account trust one of another organization. The same again
-/// changes nothing; another reference takes the place of the one before.
+/// changes nothing; another external ID takes the place of the one before.
 ///
 /// Refused, with one text for every reason, unless both organizations have agreed that the other's people
 /// may come here (`externalOrganizations`) and the other one has allowed its service account in here with
-/// this reference.
+/// this external ID.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct TrustAccountRequest {
     /// As the other organization's administrator gave it.
-    pub reference: ExternalId,
+    pub external_id: ExternalId,
     /// Of this organization's service account, as it was read: refused if it has changed since. Send it:
     /// without it, a request that arrives late makes a trust again that somebody has ended meanwhile.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -259,7 +259,7 @@ impl TrustAccountRequest {
 ///
 /// It says who may come to act as this service account, with what the roles given to it allow and nothing
 /// more. By itself it lets nobody in: both organizations have to agree (`externalOrganizations`), and the
-/// other one has to allow its account in here with this reference.
+/// other one has to allow its account in here with this external ID.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct AccountTrust {
@@ -267,7 +267,7 @@ pub struct AccountTrust {
     pub organization: Name,
     /// Its service account's name.
     pub account: Name,
-    pub reference: ExternalId,
+    pub external_id: ExternalId,
     #[cfg_attr(feature = "schema", schemars(with = "crate::schema::Time"))]
     #[serde(with = "time::serde::rfc3339")]
     pub create_time: OffsetDateTime,
@@ -290,7 +290,9 @@ mod tests {
     fn what_an_organization_can_say_of_another() {
         let name = |n: &str| Name::new(n).unwrap();
         let says = |inbound_access, outbound_access, org: &str, other: &str| {
-            let asked = read(json!({"inbound_access": inbound_access, "outbound_access": outbound_access})).unwrap();
+            let asked =
+                read(json!({"inbound_access": inbound_access, "outbound_access": outbound_access}))
+                    .unwrap();
             asked.validate_between(&name(org), &name(other))
         };
         for (inbound_access, outbound_access) in [(true, false), (false, true), (true, true)] {
@@ -352,6 +354,7 @@ mod tests {
             (json!({}), true),
             (json!({"etag": "x"}), true),
             (json!({"reference": one}), false),
+            (json!({"external_id": one}), false),
             (json!({"name": "partner"}), false),
         ] {
             assert_eq!((asked(body.clone()), anew(body)), (good, good));

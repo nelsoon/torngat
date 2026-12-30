@@ -492,7 +492,10 @@ fn super_admin_shown_fields() {
     let account = samples::super_admin();
     is_shown(&account);
     let seen = paths(&to_json(&account));
-    assert!(seen.iter().eq(samples::SUPER_ADMIN_ACCOUNT_SHOWN), "{seen:?}");
+    assert!(
+        seen.iter().eq(samples::SUPER_ADMIN_ACCOUNT_SHOWN),
+        "{seen:?}"
+    );
 }
 
 /// A project's says nothing of what its organization holds.
@@ -535,7 +538,10 @@ fn external_agreement_shown_fields() {
     let agreement = samples::external_agreement();
     is_shown(&agreement);
     let seen = paths(&to_json(&agreement));
-    assert!(seen.iter().eq(samples::EXTERNAL_AGREEMENT_SHOWN), "{seen:?}");
+    assert!(
+        seen.iter().eq(samples::EXTERNAL_AGREEMENT_SHOWN),
+        "{seen:?}"
+    );
 }
 
 #[test]

@@ -116,10 +116,7 @@ use crate::compute::{InstancePhase, InstanceSpec, InstanceStatus};
 use crate::constraints::Constraints;
 use crate::custom_constraint::{CustomConstraintView, TestCustomConstraintResult};
 use crate::deny::{DenyRule, NamedUser};
-use crate::passkey::{
-    SuperAdminAccount, PasskeyChallenge, PasskeyEnrolment, ProgramCode,
-};
-use crate::suspension::{Suspension, SuspensionDeletes, SuspensionLevel};
+use crate::external::{AccountTrust, AllowedExternal, ExternalAgreement};
 use crate::group::{Group, GroupMember};
 use crate::iam::{
     AccountRef, Identity, Node, Policy, Role, RoleBinding, RoleName, ServiceAccount,
@@ -130,10 +127,11 @@ use crate::identity::{
 };
 use crate::image::{ImageFormat, ImagePhase, ImageSpec, ImageStatus};
 use crate::network::{InterfaceStatus, NetworkSpec, NetworkStatus};
-use crate::external::{AccountTrust, AllowedExternal, ExternalAgreement};
+use crate::passkey::{PasskeyChallenge, PasskeyEnrolment, ProgramCode, SuperAdminAccount};
 use crate::quota::{OrganizationQuotaView, ProjectQuotaView};
 use crate::session::{BrowserSession, CreateSessionResponse, SessionInfo};
 use crate::storage::{Fill, VolumeOwner, VolumePhase, VolumeSpec, VolumeStatus};
+use crate::suspension::{Suspension, SuspensionDeletes, SuspensionLevel};
 use crate::tag::{TagBinding, TagKey};
 use crate::tenancy::{
     FolderSpec, FolderStatus, OrganizationSpec, OrganizationStatus, ProjectSpec, ProjectStatus,
@@ -305,7 +303,7 @@ impl From<Suspension> for SuspensionView {
             time,
             changes: _,
             etag: _,
-            lifted: _,
+            resumed: _,
             enforced,
             not_enforced_yet,
             instances: _,

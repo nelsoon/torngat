@@ -28,14 +28,13 @@ use crate::constraints::{
     ComputeConstraints, Constraints, ConstraintsSpec, MaxInstance, NetworkConstraints,
     ProjectImages, StorageConstraints,
 };
-use crate::custom_constraint::{CustomConstraintView, ConstrainedKind, ConstrainedMethod};
+use crate::custom_constraint::{ConstrainedKind, ConstrainedMethod, CustomConstraintView};
 use crate::deny::{
     DenyPrincipal, DenyRule, DenyRuleMeta, DenyRuleSpec, DenyRuleState, DenyRuleStatus, NamedUser,
     NamedUserState, PermissionSet,
 };
-use crate::suspension::{
-    ENFORCED, Suspension, SuspensionChange, SuspensionDeletes, SuspensionLevel, SuspensionTerms, SuspendedInstances,
-    Resumed,
+use crate::external::{
+    AccountTrust, AgreementState, AllowedExternal, ExternalAgreement, ExternalId,
 };
 use crate::group::{Group, GroupMeta, GroupSpec, GroupStatus};
 use crate::iam::{
@@ -53,12 +52,13 @@ use crate::network::{
     Cidr, InterfaceRef, InterfaceStatus, IpPool, IpRange, Network, NetworkSpec, NetworkStatus,
     PoolScope, ProviderNetwork, ProviderNetworkSpec,
 };
-use crate::external::{
-    ExternalId, AccountTrust, AgreementState, AllowedExternal, ExternalAgreement,
-};
 use crate::storage::{
     Burst, DiskLimits, Fill, Limit, PoolRef, Volume, VolumeOwner, VolumePhase, VolumeSpec,
     VolumeStatus, VolumeType, VolumeTypeSpec,
+};
+use crate::suspension::{
+    ENFORCED, Resumed, SuspendedInstances, Suspension, SuspensionChange, SuspensionDeletes,
+    SuspensionLevel, SuspensionTerms,
 };
 use crate::tag::{TagBinding, TagKey, TagValue};
 use crate::tenancy::{
@@ -677,8 +677,13 @@ pub const EXTERNAL_AGREEMENT_SHOWN: &[&str] = &[
 ];
 
 /// The fields of another organization that a service account may act in ([`allowed_outside`]), all shown.
-pub const ALLOWED_EXTERNAL_SHOWN: &[&str] =
-    &["etag", "name", "reference", "reference_time", "unreadable"];
+pub const ALLOWED_EXTERNAL_SHOWN: &[&str] = &[
+    "etag",
+    "external_id",
+    "external_id_time",
+    "name",
+    "unreadable",
+];
 
 /// The fields of a role ([`role`]), all shown.
 pub const ROLE_SHOWN: &[&str] = &[
@@ -720,8 +725,8 @@ pub const SERVICE_ACCOUNT_SHOWN: &[&str] = &[
     "status.trusts[].account",
     "status.trusts[].create_time",
     "status.trusts[].created_by",
+    "status.trusts[].external_id",
     "status.trusts[].organization",
-    "status.trusts[].reference",
     "status.unreadable",
 ];
 
@@ -1197,7 +1202,7 @@ pub fn suspension() -> Suspension {
             },
         }],
         etag: serde_json::from_str(r#""opaque""#).ok(),
-        lifted: Some(Resumed {
+        resumed: Some(Resumed {
             by: "marker-node".to_owned(),
             time: time(5),
             reason: "marker-message".to_owned(),
@@ -1682,12 +1687,12 @@ pub fn external_agreement() -> ExternalAgreement {
 /// Another organization that a service account may act in with every field, also the one that says it
 /// cannot be read.
 pub fn allowed_outside() -> AllowedExternal {
-    let reference = ExternalId::new("0123456789abcdef".repeat(2));
+    let external_id = ExternalId::new("0123456789abcdef".repeat(2));
     AllowedExternal {
         name: name("partner"),
-        reference: Some(reference.unwrap_or_else(|e| unreachable!("{e}"))),
+        external_id: Some(external_id.unwrap_or_else(|e| unreachable!("{e}"))),
         etag: serde_json::from_str(r#""opaque""#).unwrap_or_else(|e| unreachable!("{e}")),
-        reference_time: Some(time(1)),
+        external_id_time: Some(time(1)),
         unreadable: true,
     }
 }
@@ -1716,11 +1721,11 @@ pub fn role() -> Role {
 /// A service account of another organization that one trusts: its fields are among
 /// [`SERVICE_ACCOUNT_SHOWN`].
 pub fn account_trust() -> AccountTrust {
-    let reference = ExternalId::new("0123456789abcdef".repeat(2));
+    let external_id = ExternalId::new("0123456789abcdef".repeat(2));
     AccountTrust {
         organization: name("partner"),
         account: name("prog"),
-        reference: reference.unwrap_or_else(|e| unreachable!("{e}")),
+        external_id: external_id.unwrap_or_else(|e| unreachable!("{e}")),
         create_time: time(1),
         created_by: "test".to_owned(),
     }
