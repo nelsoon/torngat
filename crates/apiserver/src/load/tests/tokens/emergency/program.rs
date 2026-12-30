@@ -40,7 +40,7 @@ impl Emergency {
     }
 
     /// The code that the page is given for that program.
-    async fn given(&self) -> String {
+    pub(super) async fn given(&self) -> String {
         let answer = self.answers_for_it().await;
         let (status, head, v) = self.s.send(page(LET_IN, answer)).await;
         assert_eq!((status.as_u16(), &v["expires_in"]), (200, &json!(60)));

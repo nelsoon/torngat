@@ -306,8 +306,8 @@ enum Command {
         #[arg(long)]
         force: bool,
     },
-    /// Sign in to an organization at its identity provider, in a browser, and keep the session (named
-    /// by --session, or by the organization)
+    /// Sign in to an organization in a browser, at its identity provider, or with a passkey (--user,
+    /// --emergency), and keep the session (named by --session, or by the organization)
     Login(LoginArgs),
     /// Who the API takes you for: with a session, the person, their groups and until when
     Whoami {

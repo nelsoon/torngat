@@ -1,5 +1,6 @@
-//! `torngat login --emergency`: this command is let in with a passkey of an organization's emergency
-//! account, for when nobody can sign in at an identity provider, or there is none yet.
+//! `torngat login --user` and `--emergency`: this command is let in with a passkey of a local user of an
+//! organization, or of its emergency account, for when nobody can sign in at an identity provider, or there is
+//! none yet.
 //!
 //! The passkey is shown on the platform's sign-in page, which gets a code for it and posts that to this
 //! command, on this machine's loopback address. The code is of no use without the secret whose hash the page
@@ -7,61 +8,72 @@
 //!
 //! Stated limit: other users of this machine can see the address the browser is opened with. They can send
 //! codes that do not hold, which are waited past; and one who gets the person to open such a page for a
-//! port of their own, at any time, is let in if the passkey is shown there.
+//! port of their own, at any time, is let in if the passkey is shown there. To a command that waits
+//! for a local user, another one of the same organization can send a code for their own passkey, and it is then
+//! signed in as them: it says as whom, and does not replace the session of another person.
 
 use tokio::time::{Instant, timeout_at};
 
 use super::*;
+use crate::output::one_line;
 use crate::session::{self, NotSignedIn};
 
-/// Signs in as the emergency account of `organization`, on the sign-in's `page` ([`page_at`]).
+/// Signs in as the `account` of `organization`, on the sign-in's `page` ([`page_at`]).
 pub(super) async fn login(
     cli: &Cli,
     a: &LoginArgs,
-    organization: &Name,
+    (organization, account): (&Name, Account),
     page: &str,
 ) -> Result<(), String> {
-    let place = session::of_the_emergency_account(cli, organization)?;
+    let place = session::of_account(cli, organization, account)?;
     // What can be refused is refused before the person is sent to a browser.
     let api = Client::anonymous(&cli.api, None, ClusterCa::read(&ca_file(cli))?)?;
-    place.is_free_for_the_emergency_account(&api, organization)?;
-    let takes = session::takes_codes(&api, organization).await;
+    place.is_free_for_account(&api, organization, account)?;
+    let takes = session::takes_codes(&api, organization, account).await;
     takes.map_err(|e| format!("no passkey was asked for: {e}"))?;
 
     let listener = Listener::bind(RedirectHost::Address, &a.redirect_port).await?;
     let secret = random()?;
     let hash = URL_SAFE_NO_PAD.encode(Sha256::digest(secret.expose()));
     let (_, port) = listener.authority.rsplit_once(':').unwrap_or_default();
-    let url = format!("{page}/#{organization}/program/{port}/{hash}");
+    let (of, whose) = match account {
+        Account::Emergency => ("", "a passkey of its emergency account"),
+        Account::User => ("/user", "your passkey"),
+    };
+    let url = format!("{page}/#{organization}/program/{port}/{hash}{of}");
     eprintln!(
-        "Let this command into {organization} with a passkey of its emergency account, in a browser on \
-         this machine:\n{url}"
+        "Let this command into {organization} with {whose}, in a browser on this machine:\n{url}"
     );
     a.show(&url);
     let authority = listener.authority.clone();
     let mut codes = listener.listen(Expects::Code { authority });
     let deadline = Instant::now() + WAIT;
-    let until = loop {
+    let Told { subject, until, .. } = loop {
         let Ok(Some(code)) = timeout_at(deadline, codes.next()).await else {
             return Err(format!(
-                "no passkey was shown within {} minutes: run it again",
+                "no passkey was shown within {} minutes: run it again. If the page did not ask to let the \
+                 torngat command in, it is of another version than this torngat: tell your operator",
                 WAIT.as_secs() / 60
             ));
         };
         let code = code?;
-        let kept = place.keep_emergency(&api, organization, &code, &secret);
+        let kept = place.keep_by_passkey(&api, (organization, account), &code, &secret);
         match kept.await {
-            Ok(told) => break told.until,
+            Ok(told) => break told,
             Err(NotSignedIn::ByAny(why)) => return Err(why),
             Err(NotSignedIn::ByThis(why)) => eprintln!(
                 "{}. Still waiting: go back in the browser and show the passkey again",
-                crate::output::one_line(&why)
+                one_line(&why)
             ),
         }
     };
-    let name = place.name();
+    let (name, user) = (place.name(), one_line(&subject));
+    let who = match account {
+        Account::Emergency => "its emergency account",
+        Account::User => &user,
+    };
     print(&format!(
-        "signed in to {organization} as its emergency account, session {name}, until {until}\n"
+        "signed in to {organization} as {who}, session {name}, until {until}\n"
     ));
     note_a_key_file(cli, name);
     Ok(())

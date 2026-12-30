@@ -98,7 +98,7 @@ no option to skip the check.
 - `--session NAME` (`TORNGAT_SESSION`): act with a [session](../user/sign-in.md), a person's sign-in or a service account's visit to another
   organization, not with a key file alone. Without it, the key file that you name is used; else, for the operators' API, the one at its default place, if it is there; else
   the one session there is. Of a session and a key file both given, an option goes before a variable; both as options, or both as
-  variables, are refused. `torngat login` makes one, and `torngat login --emergency` one of the organization's [emergency account](../user/sign-in.md#the-emergency-account), which is used
+  variables, are refused. `torngat login` makes one, `torngat login --user` one of a [local user](../user/sign-in.md#sign-in-with-a-passkey), and `torngat login --emergency` one of the organization's [emergency account](../user/sign-in.md#the-emergency-account), which is used
   without `--session` only when there is no other. A session keeps the API's addresses and the CA certificate it was made with: they are used when neither
   `--api` nor `TORNGAT_API`, or neither `--ca-file` nor `TORNGAT_CA_FILE`, is given. `torngat whoami` says who the API takes you for (with a key, give
   `--organization`), and `torngat logout` ends a session and removes it. `torngat visit ORG` makes one at another organization

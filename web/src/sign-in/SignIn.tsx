@@ -176,7 +176,8 @@ function WithPasskey({
 /** Says what is let in before a device is asked: the device's own window names this site alone. */
 function LetIn({ program }: { program: Program }) {
   const { run, busy, wait, device, problem } = useTask()
-  const { org } = program
+  const { org, kind } = program
+  const words = text.accounts[kind]
   const start = () =>
     run(async (waits) => {
       handOver(program, await signInProgram(program, waits))
@@ -184,9 +185,9 @@ function LetIn({ program }: { program: Program }) {
   return (
     <Shell>
       <Title first>{text.program(org)}</Title>
-      <Words>{text.programText(org)}</Words>
-      <Words>{text.programClose}</Words>
-      {problem && <Trouble>{strings.problems[problem](org)}</Trouble>}
+      <Words>{words.programText(org)}</Words>
+      <Words>{words.programClose}</Words>
+      {problem && <Trouble>{problemOf(program, problem)}</Trouble>}
       <Press busy={busy} onPress={start}>
         {text.programLetIn}
       </Press>
