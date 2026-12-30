@@ -353,7 +353,11 @@ for (const [title, answer, words] of [
     expect(api.acts().filter((act) => act === 'signIn')).toHaveLength(1)
     await press(page, 'Sign in with the passkey')
     await expect(page).toHaveURL(`${consolePage}/orgs/acme`)
-    expect(api.acts().slice(-4)).toEqual(['challenge', 'signIn', 'challenge', 'signIn'])
+    // What the organization's page asks may have come by now, or not yet.
+    const later = ['GET whoami', 'GET sessions/current']
+    const made = ['beginEnrolment', 'enrol']
+    const twice = ['challenge', 'signIn', 'challenge', 'signIn']
+    expect(api.acts().filter((act) => !later.includes(act))).toEqual([...made, ...twice])
   })
 }
 
