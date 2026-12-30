@@ -84,8 +84,8 @@ use quota::QuotaCmd;
 use service_account::ServiceAccountCmd;
 use session::{Chosen, Place};
 use settings::{
-    BOOT_SETTING, BootCmd, LevelCmd, NewNodesCmd, NodeWritesCmd, StreamsCmd, cert_sha256,
-    change_boot, change_signer, level, new_nodes, node_writes, print_boot, signer_sha256, streams,
+    BOOT_SETTING, BootCmd, DefaultNodeRolesCmd, LevelCmd, NodeWritesCmd, StreamsCmd, cert_sha256,
+    change_boot, change_signer, default_node_roles, level, node_writes, print_boot, signer_sha256, streams,
 };
 use storage::{PoolCmd, TypeCmd, VolumeCmd, pool_body, type_body, volume_body};
 use tag::TagCmd;
@@ -304,7 +304,7 @@ enum Command {
     Streams(StreamsCmd),
     /// The roles a new node receives when it joins (the automatic setup)
     #[command(subcommand)]
-    NewNodes(NewNodesCmd),
+    DefaultNodeRoles(DefaultNodeRolesCmd),
     /// The node write budget: how many writes to the cluster's store each node may cause
     #[command(subcommand)]
     NodeWrites(NodeWritesCmd),
@@ -671,7 +671,7 @@ async fn run_plain(cli: &Cli, body: Option<zeroize::Zeroizing<Vec<u8>>>) -> Resu
         }
         Command::Level(cmd) => level(c, cmd).await,
         Command::Streams(cmd) => streams(c, cmd).await,
-        Command::NewNodes(cmd) => new_nodes(c, cmd).await,
+        Command::DefaultNodeRoles(cmd) => default_node_roles(c, cmd).await,
         Command::NodeWrites(cmd) => node_writes(c, cmd).await,
         Command::Boot(BootCmd::Show) => {
             print_boot(&parse(&c.request("GET", BOOT_SETTING, None).await?)?);

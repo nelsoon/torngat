@@ -29,13 +29,13 @@ pub(crate) enum StreamsCmd {
 }
 
 #[derive(Subcommand, Debug)]
-pub(crate) enum NewNodesCmd {
+pub(crate) enum DefaultNodeRolesCmd {
     /// Show the roles a new node receives when it joins
     Show,
     /// Replace the roles a new node receives when it joins: comma-separated among `compute`,
     /// `storage` and `gateway`, or `none`. Only nodes that join afterwards get them; a node
     /// already listed keeps its roles
-    SetRoles {
+    Set {
         /// Comma-separated role names, or `none`
         #[arg(value_parser = parse_roles)]
         roles: Roles,
@@ -276,11 +276,11 @@ pub(crate) async fn streams(c: &Client, cmd: &StreamsCmd) -> Result<(), String> 
 }
 
 /// `default-node-roles show`, `default-node-roles set`: the answer is the setting as stored after.
-pub(crate) async fn new_nodes(c: &Client, cmd: &NewNodesCmd) -> Result<(), String> {
+pub(crate) async fn default_node_roles(c: &Client, cmd: &DefaultNodeRolesCmd) -> Result<(), String> {
     const PATH: &str = "/v1/platform/settings/defaultnoderoles";
     let out = match cmd {
-        NewNodesCmd::Show => c.request("GET", PATH, None).await?,
-        NewNodesCmd::SetRoles { roles } => {
+        DefaultNodeRolesCmd::Show => c.request("GET", PATH, None).await?,
+        DefaultNodeRolesCmd::Set { roles } => {
             let body = json!({ "roles": roles.0 });
             c.request("PUT", PATH, Some(body.to_string().into_bytes()))
                 .await?
