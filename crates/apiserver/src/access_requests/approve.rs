@@ -9,7 +9,7 @@ use axum::extract::{Extension, Path, State};
 use time::{Duration, OffsetDateTime};
 use torngat_api::access::{
     AccessError, AccessRequest, AccessRequestKind, Actor, ApproveAccessRequest, ApprovedAccess,
-    SupportRole,
+    Member, SupportRole,
 };
 use torngat_api::iam::{Node, Origin, Principal as Grantee, RoleName};
 use torngat_api::view::AccessRequestView;
@@ -31,6 +31,7 @@ use crate::crud::{CAS_RETRIES, invalid, retry_wait};
 use crate::custom_roles::as_read;
 use crate::handlers::{body, in_own_task, name, now};
 use crate::load::NodeRead;
+use crate::local_users::{is_in, is_own};
 use crate::revision::check_etag;
 use crate::role_bindings::{
     self, Given, of_request, role_as, shown_as, still_there, too_long, write_on,
@@ -132,7 +133,20 @@ async fn approve_in(
         is_let(from.is_none_or(|from| place.is_in(from)))?;
         let role = role_of(&record, less.role)?;
         match &eligibility {
-            Some(eligibility) => still_counts(st, on, eligibility).await?,
+            Some(eligibility) => {
+                still_counts(st, on, eligibility).await?;
+                // Who asks is in the groups of their sign-in, which is over once they are taken out of one. What
+                // they asked for before is not.
+                if let (Member::Group(group), Actor::User(who)) =
+                    (&eligibility.spec.principal, &record.asker)
+                    && is_own(group)
+                    && !is_in(st, (org, org_uid), who, group).await?
+                {
+                    return Err(ApiError::FailedPrecondition(format!(
+                        "{what} is of a local user who is not in the group any more that may ask for it: deny it"
+                    )));
+                }
+            }
             None => {
                 // What the request says of it is the operators' program's.
                 let of = Scope::Organization { org: org.clone() };

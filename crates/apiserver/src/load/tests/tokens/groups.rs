@@ -11,6 +11,8 @@ use super::super::troubleshoot::{LIST, question};
 use super::users::{ANN, NEW_ANN, USERS, key_of, uid_of, with_ada};
 use super::*;
 
+mod named;
+
 const GROUPS: &str = "/v1/orgs/acme/groups";
 const NEW_OPS: &str = "/v1/orgs/acme/groups?group_id=ops";
 const OPS: &str = "/v1/orgs/acme/groups/ops";

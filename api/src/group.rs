@@ -80,6 +80,10 @@ pub struct AddGroupMemberRequest {
 pub struct RemoveGroupMemberRequest {
     /// The local user's name.
     pub user: Name,
+    /// The caller knows that nobody would be left who administers the organization. Without it that is refused,
+    /// with `WOULD_LOCK_OUT`.
+    #[serde(default)]
+    pub acknowledge_lock_out: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

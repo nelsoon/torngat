@@ -710,6 +710,8 @@ pub enum NotApplied {
     UserGone,
     /// The local user is disabled.
     UserDisabled,
+    /// The group of local users was deleted; one created again under its name is another.
+    GroupGone,
     /// It is for people of another organization, and the two do not agree that they come here. Not
     /// told apart from an organization that was deleted.
     OutsideNotAllowed,

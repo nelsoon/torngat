@@ -2065,6 +2065,14 @@ async fn roles_are_given_and_taken_back() {
         "INVALID_ARGUMENT",
     )
     .await;
+    // No provider is asked whether it names groups by a name: the API says that there is no such group.
+    let nobody = "group:local/00000000-0000-0000-0000-000000000007";
+    refused(
+        &access(&["grant", "viewer", nobody], WEB),
+        1,
+        "no group of local users",
+    )
+    .await;
 
     let own = e.ok(&access(&["list"], WEB)).await.stdout;
     let pad = " ".repeat(34);

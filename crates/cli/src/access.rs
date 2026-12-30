@@ -323,7 +323,8 @@ pub(crate) enum AccessCmd {
         /// provider gives it: never an e-mail address or a display name for a user. A local user of the
         /// organization: user:local/NAME, or their uid in the name's place. Of another
         /// organization, once both agreed that its people may come: user:ORG:PROVIDER/ID or
-        /// group:ORG:PROVIDER/ID, with the name of its provider. A service account of
+        /// group:ORG:PROVIDER/ID, with the name of its provider. A local user of
+        /// the organization or a group of them: user:local/UID, group:local/UID. A service account of
         /// the organization: orgs/ORG/serviceAccounts/ACCOUNT, as `torngat access list` shows it
         #[arg(value_parser = parse_principal)]
         principal: Principal,
@@ -560,12 +561,16 @@ fn note_of_owner(nobody: bool) {
 }
 
 /// Whether the provider `provider` of `org` names groups by a name, that another group can have
-/// later. No, with a note, for who may not see it.
+/// later. No, with a note, for who may not see it. Nor does `local`, which stands for the organization's local users
+/// and is no provider that there is a record of: a group of them is named by its uid.
 pub(crate) async fn names_groups_by_name(
     c: &Client,
     org: &str,
     provider: &Name,
 ) -> Result<bool, String> {
+    if provider.as_str() == "local" {
+        return Ok(false);
+    }
     let path = format!("/v1/orgs/{org}/identityProviders/{provider}");
     match c.request("GET", &path, None).await {
         Ok(found) => Ok(parse(&found)?["spec"]["groups_are_names"] == true),

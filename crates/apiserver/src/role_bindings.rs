@@ -32,7 +32,7 @@ use torngat_api::{Name, Scope};
 use torngat_iam::{
     AccountRecord, BindingRecord, Catalogue, ConditionBound, Format, Formula, Gives, NodeFacts,
     Permission, Principal, Provider, Reach, StoredBinding, gives_admin, has_administrator,
-    is_last_administrator, room_for, standing,
+    is_last_administrator, local_uid, room_for, standing,
 };
 use torngat_store::{
     Condition, Key, MAX_SET_KEYS, Operation, Prefix, ReadSet, Rows, StoreError, Versioned,
@@ -45,10 +45,11 @@ use crate::auth::{Authorized, Own, emergency, no_such_role};
 use crate::conditions::save::Checked;
 use crate::crud::{CAS_RETRIES, Params, invalid, retry_wait};
 use crate::emergency_account::opens;
+use crate::groups::View;
 use crate::handlers::{ListResponse, body, in_own_task, last_segment, now, query, store_key};
 use crate::identity_providers::{no_such_provider, uid_to_name, whole_record};
 use crate::load::{NodeRead, SearchTurn, custom_roles, decoded, folders, given_on};
-use crate::local_users::{self, Found, UserRead, Users, is_local};
+use crate::local_users::{self, Found, Locals, These, is_local, is_own};
 use crate::merge::Tagged;
 use crate::outside::{Agreed, Others, agreed_with, not_agreed};
 use crate::pages;
@@ -125,8 +126,10 @@ pub(crate) struct Given {
     /// The uid of the organization, which stands for the provider of its local users
     /// ([`crate::local_users`]). On a project or a folder it is read when one of them is asked for.
     org_uid: Option<Uuid>,
-    /// Of the organization's own local users, those that were asked for.
-    users: Users,
+    /// Of the organization's own local users and the groups of them, those that were asked for.
+    locals: Locals,
+    /// Who is in which group of them, once that was asked for.
+    groups: Option<View>,
     /// Of the other organizations whose people were asked for, those they may come from.
     outside: BTreeMap<Name, Agreed>,
     /// The predefined roles and the organization's own.
@@ -169,9 +172,8 @@ impl Given {
         these: impl IntoIterator<Item = &'a Grantee>,
         by: Instant,
     ) -> Result<(), ApiError> {
-        let ids = these.into_iter().filter_map(own_local);
-        let ids: BTreeSet<_> = ids.map(|who| who.id.as_str()).collect();
-        if ids.is_empty() {
+        let these: Vec<_> = these.into_iter().filter_map(own_local).collect();
+        if these.is_empty() {
             return Ok(());
         }
         if self.org_uid.is_none() {
@@ -180,7 +182,7 @@ impl Given {
             self.org_uid = now.map(|(state, _)| state.uid);
         }
         if let Some(uid) = self.org_uid {
-            self.users = local_users::find(st, (&self.org, uid), ids, by).await?;
+            self.locals = local_users::find(st, (&self.org, uid), these, by).await?;
         }
         Ok(())
     }
@@ -244,7 +246,8 @@ impl Given {
             providers: rows.into_iter().map(provider).collect(),
             accounts,
             org_uid: matches!(of, Node::Organization { .. }).then_some(state.uid),
-            users: Users::new(),
+            locals: Locals::default(),
+            groups: None,
             outside: BTreeMap::new(),
             org,
             catalogue,
@@ -259,13 +262,38 @@ impl Given {
         found.ok_or_else(|| ApiError::NotFound(binding_path(&self.of, id)))
     }
 
-    /// The local users that administer the organization while they are there: whom
-    /// [`Given::is_last_administrator`] asks about.
+    /// The local users that administer the organization while they are there, and who is in the groups of them
+    /// that do: whom [`Given::is_last_administrator`] asks about.
     async fn ask_administrators(&mut self, st: &AppState) -> Result<(), ApiError> {
         let stored = self.on.bindings.iter().filter_map(|b| b.binding.as_ref());
         let admins = stored.filter(|b| gives_admin(b));
         let admins: Vec<_> = admins.map(|b| b.principal.clone()).collect();
-        self.ask_users(st, &admins, st.loads.by()).await
+        self.ask_users(st, &admins, st.loads.by()).await?;
+        let mut locals = admins.iter().filter_map(own_local);
+        if let (true, Some(uid)) = (locals.any(|(_, is_group)| is_group), self.org_uid) {
+            self.groups = Some(View::read(st, &self.org, uid).await?);
+        }
+        Ok(())
+    }
+
+    /// Whether the local user `to`, or somebody in the group of them `to`, is there and not disabled. The user of
+    /// `without` counts as not there, or as not in the group that it has.
+    fn signs_in(&self, to: &Grantee, without: Option<(Uuid, Option<Uuid>)>) -> bool {
+        let Some((who, is_group)) = own_local(to) else {
+            return false;
+        };
+        let Some(uid) = local_uid(&who.id) else {
+            return false;
+        };
+        if !is_group {
+            let is_active = matches!(self.locals.of(who, false), Some(Found::Active(_)));
+            return is_active && without != Some((uid, None));
+        }
+        let is_out = |user: Uuid| {
+            without.is_some_and(|(out, of)| out == user && of.is_none_or(|group| group == uid))
+        };
+        let mut members = self.groups.iter().flat_map(|view| view.members(uid));
+        members.any(|user| !user.is_disabled() && !is_out(user.uid()))
     }
 
     /// The providers whose record can be read, and what stands for the one of the local users.
@@ -279,11 +307,11 @@ impl Given {
         .collect()
     }
 
-    /// What there is of the local user that `who` is; the outer `None`: it is none of the organization
-    /// itself.
-    fn user(&self, who: &Identity) -> Option<Option<&UserRead>> {
-        let is_own = is_own_local(who) && who.provider_uid == self.org_uid;
-        is_own.then(|| self.users.get(&who.id))
+    /// Why the local user or the group of them that `who` is has nothing, as [`why_not`] says it; the outer
+    /// `None`: it is none of the organization itself.
+    fn local(&self, who: &Identity, is_group: bool) -> Option<Option<Option<NotApplied>>> {
+        let is_own = is_own(who) && who.provider_uid == self.org_uid;
+        is_own.then(|| why_not(self.locals.of(who, is_group), is_group))
     }
 
     /// The account that `to` is, where it is one of the organization's own that was asked for.
@@ -344,9 +372,10 @@ impl Given {
                 Some(_) => reason = Some(NotApplied::AccountGone),
             }
         }
-        let user = to.and_then(own_local).and_then(|who| self.user(who));
-        if let (None, Some(found)) = (reason, user) {
-            match why_not(found) {
+        let local = to.and_then(own_local);
+        let local = local.and_then(|(who, is_group)| self.local(who, is_group));
+        if let (None, Some(why)) = (reason, local) {
+            match why {
                 None => return RoleBindingStatus::default(),
                 Some(why) => reason = why,
             }
@@ -378,8 +407,8 @@ impl Given {
     }
 
     /// Whether `who`, somebody of the organization itself, counts, as [`Given::status`] and of no role: by
-    /// their provider, or a local user by themself.
-    pub(crate) fn vouched(&self, who: &Identity) -> RoleBindingStatus {
+    /// their provider, or a local user by themself, and a group of these while it is there.
+    pub(crate) fn vouched(&self, who: &Identity, is_group: bool) -> RoleBindingStatus {
         let providers = self.providers();
         let theirs = providers.iter().filter(|p| Some(p.uid) == who.provider_uid);
         let by_provider = || match theirs.map(|p| p.disabled).max() {
@@ -388,9 +417,11 @@ impl Given {
             Some(true) => Some(Some(NotApplied::ProviderDisabled)),
             Some(false) => Some(None),
         };
-        let reason = self.user(who).map_or_else(by_provider, why_not);
-        let status = reason.map_or_else(RoleBindingStatus::default, status_of);
-        self.with_name(who, status)
+        let reason = self.local(who, is_group).unwrap_or_else(by_provider);
+        reason.map_or_else(RoleBindingStatus::default, |reason| RoleBindingStatus {
+            applies: Some(reason.is_none()),
+            reason,
+        })
     }
 
     /// Why `stored` gives nothing, as [`standing`] says it by what was read here.
@@ -411,8 +442,8 @@ impl Given {
     /// Whether nobody could administer the organization without `stored`. While the record of a
     /// provider cannot be read, one that may be of that provider counts as giving its role: it does
     /// again once the record is repaired. So does that of a local user whose own record cannot be read,
-    /// when it is `stored`; beside it, one lets nobody in and does not count. The local users are asked
-    /// for before ([`Given::ask_users`]).
+    /// and that of a group of them while anybody's cannot, who may be in it, when it is `stored`; beside it,
+    /// one lets nobody in and does not count. They are asked for before ([`Given::ask_administrators`]).
     fn is_last_administrator(&self, stored: &StoredBinding) -> bool {
         let mut providers = self.providers();
         let unread = self.status(stored).applies.is_none();
@@ -423,28 +454,28 @@ impl Given {
                 disabled: false,
             }));
         }
-        let signs_in = |id: &str| match self.users.get(id).map(|named| named.found) {
-            Some(Found::Active(_)) => true,
-            Some(Found::Disabled | Found::NotThere) => false,
-            None | Some(Found::Unreadable) => {
-                matches!(named, Some(Grantee::User(who)) if who.id == id)
+        let may_sign_in = |to: &Grantee| match own_local(to) {
+            Some((_, true)) => self.groups.as_ref().is_none_or(View::has_unread_user),
+            Some((who, false)) => {
+                matches!(self.locals.of(who, false), None | Some(Found::Unreadable))
             }
+            None => false,
         };
+        let signs_in =
+            |to: &Grantee| self.signs_in(to, None) || (named == Some(to) && may_sign_in(to));
         is_last_administrator(&self.catalogue, &self.on, &providers, signs_in, &stored.id)
     }
 
-    /// Whether nobody but the local user `user` administers the organization ([`has_administrator`]).
-    /// Another whose own record cannot be read does not count.
-    fn is_only_administrator(&self, user: &str) -> bool {
+    /// Whether somebody administers the organization ([`has_administrator`]), and nobody would without the local
+    /// user `user`, or once they are not in the group `from`. Another whose own record cannot be read does not
+    /// count.
+    fn is_only_administrator(&self, user: Uuid, from: Option<Uuid>) -> bool {
         let providers = self.providers();
-        let is_there = |id: &str| {
-            let user = self.users.get(id);
-            user.is_some_and(|named| matches!(named.found, Found::Active(_)))
-        };
-        let has = |signs_in: &dyn Fn(&str) -> bool| {
+        let has = |without| {
+            let signs_in = |to: &Grantee| self.signs_in(to, without);
             has_administrator(&self.catalogue, &self.on, &providers, signs_in)
         };
-        has(&is_there) && !has(&|id| id != user && is_there(id))
+        has(None) && !has(Some((user, from)))
     }
 
     /// `stored` as it is answered. Of one that gives nothing because it cannot be read, that alone
@@ -493,7 +524,7 @@ impl Given {
             return Ok((uid, Some(at)));
         }
         local_users::check_named(&self.org, who, is_group)?;
-        local_users::check_there(&who.id, self.users.get(&who.id))?;
+        local_users::check_there(who, is_group, self.locals.of(who, is_group))?;
         let uid = self.org_uid;
         let uid = uid.ok_or_else(|| ApiError::Internal("an organization not read".into()))?;
         Ok((uid, None))
@@ -750,32 +781,34 @@ pub(crate) async fn write_on(
     }
 }
 
-/// Whether nobody but the local user `user` administers the organization `on` now.
+/// Whether somebody administers the organization `on`, and nobody would without the local user `user`, or once
+/// they are not in the group of local users `from`.
 pub(crate) async fn is_only_administrator(
     st: &AppState,
     on: &NodeRead,
     user: Uuid,
+    from: Option<Uuid>,
 ) -> Result<bool, ApiError> {
     let mut given = Given::read(st, on, true).await?;
     given.ask_administrators(st).await?;
-    Ok(given.is_only_administrator(&user.to_string()))
+    Ok(given.is_only_administrator(user, from))
 }
 
-/// The first role binding on `of` that has the predefined role `admin` for the organization's own local user
-/// `user`, whatever its condition or end, or that cannot be read and so may have it.
+/// The first role binding on `of` that has the predefined role `admin` for one of `these`, whatever its
+/// condition or end, or that cannot be read and so may have it.
 pub(crate) async fn may_make_admin(
     st: &AppState,
     of: &Node,
-    user: Uuid,
+    these: &These,
 ) -> Result<Option<StoredBinding>, ApiError> {
     let (rows, _) = st.seam.read_prefixes(&[given_on(of, "bindings")?]).await?;
-    let user = user.to_string();
     let is_admin = |b: &BindingRecord| {
         let always = BindingRecord {
             condition: None,
             ..b.clone()
         };
-        own_local(&b.principal).is_some_and(|who| who.id == user) && gives_admin(&always)
+        own_local(&b.principal).is_some_and(|(who, is_group)| these.has(who, is_group))
+            && gives_admin(&always)
     };
     let mut bindings = decoded(rows).into_iter();
     Ok(bindings.find(|stored| stored.binding.as_ref().is_none_or(is_admin)))
@@ -789,26 +822,25 @@ fn home_of(to: &Grantee) -> Option<&Name> {
     }
 }
 
-/// Whether `who` is in the place of a local user of the organization itself.
-pub(crate) fn is_own_local(who: &Identity) -> bool {
-    who.organization.is_none() && is_local(&who.provider)
+/// `to`, if they are in the place of a local user of the organization itself or of a group of them, and whether
+/// they are a group.
+fn own_local(to: &Grantee) -> Option<(&Identity, bool)> {
+    let (who, is_group) = match to {
+        Grantee::User(who) => (who, false),
+        Grantee::Group(who) => (who, true),
+        Grantee::ServiceAccount(_) | Grantee::PlatformSupport {} => return None,
+    };
+    is_own(who).then_some((who, is_group))
 }
 
-/// `to`, if they are in the place of a local user of the organization itself.
-fn own_local(to: &Grantee) -> Option<&Identity> {
-    match to {
-        Grantee::User(who) if is_own_local(who) => Some(who),
-        _ => None,
-    }
-}
-
-/// Why a local user of whom there is `found` has nothing; the inner `None`: they do. The outer one: it is not
-/// known, as they were not asked for or their record cannot be read.
-fn why_not(found: Option<&UserRead>) -> Option<Option<NotApplied>> {
-    match found?.found {
+/// Why a local user or a group of whom there is `found` has nothing; the inner `None`: they do. The outer one: it
+/// is not known, as they were not asked for or their record cannot be read.
+fn why_not(found: Option<Found>, is_group: bool) -> Option<Option<NotApplied>> {
+    match found? {
         Found::Unreadable => None,
-        Found::Active(_) => Some(None),
+        Found::Active(_) | Found::Group => Some(None),
         Found::Disabled => Some(Some(NotApplied::UserDisabled)),
+        Found::NotThere if is_group => Some(Some(NotApplied::GroupGone)),
         Found::NotThere => Some(Some(NotApplied::UserGone)),
     }
 }
@@ -1041,31 +1073,26 @@ async fn searched(
     Ok(paths.collect())
 }
 
-/// Refuses the delete of the local users `users`, `what`, of the organization `org` with the `uid`, while a
-/// role binding on it or in it names one: it would give nothing, and nobody could tell whose it was.
-///
-/// The delete and what names a user are both made on the organization's state key as it was read before, and
-/// put it again: whichever comes second is decided again.
-pub(crate) async fn none_names_user(
+/// What holds back the delete of `these`, `what`, of the organization `org`: the role bindings on it or in it that
+/// name one ([`local_users::named_by`]).
+pub(crate) async fn that_name(
     st: &AppState,
     by: &Authorized,
-    (org, uid): (&Name, Uuid),
-    users: &[Uuid],
+    org: &Name,
+    these: &These,
     what: &str,
-) -> Result<(), ApiError> {
-    let ids: Vec<String> = users.iter().map(Uuid::to_string).collect();
+) -> Result<Option<String>, ApiError> {
     let root = Scope::Organization { org: org.clone() };
     let found = searched(st, &root, |b| {
-        own_local(&b.principal)
-            .is_some_and(|who| who.provider_uid == Some(uid) && ids.contains(&who.id))
+        own_local(&b.principal).is_some_and(|(who, is_group)| these.has(who, is_group))
     });
     let found = found.await?;
     if found.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
-    let these = named_to(by, Permission::IamRoleBindingsList, org, found).await?;
-    Err(ApiError::FailedPrecondition(format!(
-        "{what} has a role, remove these role bindings first{these}"
+    let which = named_to(by, Permission::IamRoleBindingsList, org, found).await?;
+    Ok(Some(format!(
+        "{what} has a role, remove these role bindings first{which}"
     )))
 }
 

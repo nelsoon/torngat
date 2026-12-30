@@ -10,7 +10,7 @@
 //! nothing that does so here needs a rule to be readable, or their number to be one there can be: the
 //! organization's administrator can repair them, whatever is stored.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use axum::extract::{Extension, Path, State};
 use serde::Deserialize;
@@ -18,7 +18,7 @@ use torngat_api::deny::{
     CreateDenyRuleRequest, DenyPrincipal, DenyRule, DenyRuleError, DenyRuleMeta, DenyRuleSpec,
     DenyRuleState, DenyRuleStatus, MAX_DENY_RULES_PER_ORGANIZATION, NamedUser, NewDenyRuleSpec,
 };
-use torngat_api::iam::{AccountOwner, Node};
+use torngat_api::iam::{AccountOwner, Identity, Node};
 use torngat_api::tenancy::State as Life;
 use torngat_api::view::Empty;
 use torngat_api::{Etag, Name, Scope};
@@ -36,7 +36,7 @@ use crate::handlers::{
 };
 use crate::identity_providers::nameable;
 use crate::load::NodeRead;
-use crate::local_users::{self, is_local};
+use crate::local_users::{self, Found, Locals, These, is_local, is_own};
 use crate::merge::Tagged;
 use crate::outside::{Agreed, Others, agreed_with, not_agreed};
 use crate::pages;
@@ -144,12 +144,15 @@ async fn shown(
     }
 }
 
-/// The uid of the organization's own local user that `p` is.
-fn own_local(p: &DenyPrincipal) -> Option<&str> {
-    match p {
-        DenyPrincipal::User(who) if is_own_local(who) => Some(&who.id),
-        _ => None,
-    }
+/// `p`, if they are in the place of a local user of the organization itself or of a group of them, and whether
+/// they are a group.
+fn own_local(p: &DenyPrincipal) -> Option<(&Identity, bool)> {
+    let (who, is_group) = match p {
+        DenyPrincipal::User(who) => (who, false),
+        DenyPrincipal::Group(who) => (who, true),
+        _ => return None,
+    };
+    is_own(who).then_some((who, is_group))
 }
 
 /// The local users of the organization `on` that `spec` names and of whom something is known. None when they
@@ -162,16 +165,34 @@ async fn users_named(
     are_read: &mut bool,
 ) -> Vec<NamedUser> {
     let named = spec.principals.iter().chain(&spec.except);
-    let named: BTreeSet<_> = named.filter_map(own_local).collect();
+    let named: Vec<_> = named
+        .filter_map(own_local)
+        .filter(|(_, is_group)| !is_group)
+        .collect();
     let (Some(org), Some(state), false) = (on.of.org(), on.state, named.is_empty()) else {
         return Vec::new();
     };
     if !*are_read {
         return Vec::new();
     }
-    let found = local_users::named(st, (org, state.uid), named).await;
-    *are_read = found.is_some();
-    found.unwrap_or_default()
+    let found = local_users::find(st, (org, state.uid), named.iter().copied(), st.loads.by()).await;
+    let found = found.unwrap_or_else(|why| {
+        tracing::warn!(%org, %why, "the local users that a deny rule names were not read: it is shown without them");
+        *are_read = false;
+        Locals::default()
+    });
+    let out = named.into_iter().filter_map(|(who, _)| {
+        let state = match found.of(who, false)? {
+            Found::Disabled => NamedUserState::Disabled,
+            Found::NotThere => NamedUserState::Gone,
+            Found::Active(_) | Found::Unreadable | Found::Group => return None,
+        };
+        Some((who.id.clone(), state))
+    });
+    // Each once, in the order of their uids.
+    let out: BTreeMap<_, _> = out.collect();
+    let out = out.into_iter();
+    out.map(|(id, state)| NamedUser { id, state }).collect()
 }
 
 // ---------- the routes ----------
@@ -334,7 +355,6 @@ async fn with_uids(
     let mut providers = BTreeMap::new();
     let mut accounts = BTreeMap::new();
     let mut others = Others::new();
-    let mut local = BTreeSet::new();
     for p in spec.principals.iter().chain(&spec.except) {
         let who = match p {
             DenyPrincipal::User(who) | DenyPrincipal::Group(who) => Some(who),
@@ -348,13 +368,14 @@ async fn with_uids(
             let named = others.entry(home.clone()).or_default();
             let provider = who.filter(|_| of_local.is_none());
             named.extend(provider.map(|who| who.provider.clone()));
-        } else {
-            local.extend(of_local.map(|who| who.id.as_str()));
         }
     }
-    let users = local_users::find(st, (org, uid), local, st.loads.by()).await?;
+    let local = spec.principals.iter().chain(&spec.except);
+    let local = local.filter_map(own_local);
+    let locals = local_users::find(st, (org, uid), local, st.loads.by()).await?;
     let agreed = agreed_with(st, org, &others, st.loads.by()).await?;
     for p in spec.principals.iter_mut().chain(&mut spec.except) {
+        let is_group = matches!(p, DenyPrincipal::Group(_));
         let home = p.organization().map(|home| {
             let agreed = agreed.get(home);
             agreed.ok_or_else(|| not_agreed(org, home))
@@ -368,7 +389,7 @@ async fn with_uids(
                     continue;
                 }
                 if is_local(&who.provider) {
-                    local_users::check_there(&who.id, users.get(&who.id))?;
+                    local_users::check_there(who, is_group, locals.of(who, is_group))?;
                     who.provider_uid = Some(uid);
                     continue;
                 }
@@ -491,29 +512,25 @@ pub(crate) async fn none_names_account(
     none_is_about(st, org, is_it, &format!("deny rules name {what}")).await
 }
 
-/// Refuses the delete of the local users `users`, `what`, of the organization `org` with the `uid`, while a
-/// deny rule is about one of them. An exception, and a rule that cannot be read, are as for a provider
-/// ([`none_names`]); the order of a delete and a create is as for an account ([`none_names_account`]). The
-/// rules are named to a caller who may list them.
-pub(crate) async fn none_names_user(
+/// What holds back the delete of `these`, `what`, of the organization `org`: the deny rules that are about one
+/// ([`local_users::named_by`]). An exception, and a rule that cannot be read, are as for a provider
+/// ([`none_names`]).
+pub(crate) async fn that_name(
     st: &AppState,
     by: &Authorized,
-    (org, uid): (&Name, Uuid),
-    users: &[Uuid],
+    org: &Name,
+    these: &These,
     what: &str,
-) -> Result<(), ApiError> {
-    let ids: Vec<String> = users.iter().map(Uuid::to_string).collect();
-    let is_it = |p: &DenyPrincipal| match p {
-        DenyPrincipal::User(who) => who.provider_uid == Some(uid) && ids.contains(&who.id),
-        _ => false,
-    };
+) -> Result<Option<String>, ApiError> {
+    let is_it =
+        |p: &DenyPrincipal| own_local(p).is_some_and(|(who, is_group)| these.has(who, is_group));
     let found = about(st, org, is_it).await?;
     if found.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
-    let these = named_to(by, Permission::IamDenyRulesList, org, found).await?;
-    Err(ApiError::FailedPrecondition(format!(
-        "deny rules name {what}, delete these rules first{these}"
+    let which = named_to(by, Permission::IamDenyRulesList, org, found).await?;
+    Ok(Some(format!(
+        "deny rules name {what}, delete these rules first{which}"
     )))
 }
 

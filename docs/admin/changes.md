@@ -48,8 +48,9 @@ node; without them no update can be made.
   eligible add`, `torngat access troubleshoot` and `torngat deny-rule create`. The lists show the name beside it.
 - Local users can be in groups, up to 64 in an organization: `/v1/orgs/{org}/groups` ([how](../user/users.md#groups)). Whoever is added
   to one or removed is signed out. The permissions are new: `iam.groups.list` and `.get` in `admin` and `auditor`, `.create`, `.update`, `.delete`,
-  `.addMember` and `.removeMember` in `admin` alone. A role of an organization's own can have none of
-  `.update`, `.addMember` and `.removeMember`. No role, deny rule or eligibility can name such a group yet.
+  `.addMember` and `.removeMember` in `admin` alone. A role of an organization's own can have all but the last two.
+- Role bindings, deny rules and eligibilities name such a group by the provider `local` and its uid. A role binding can say `group_gone`, a new
+  reason, when it gives nothing.
 - An organization with a local user, or a group of them, is not empty: it gets no first code of its emergency account.
 
 ## Folders

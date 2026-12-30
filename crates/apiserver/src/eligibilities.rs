@@ -34,6 +34,7 @@ use crate::crud::{CAS_RETRIES, Params, invalid, retry_wait};
 use crate::custom_roles::as_read;
 use crate::handlers::{ListQuery, ListResponse, body, in_own_task, last_segment, name, now, query};
 use crate::load::NodeRead;
+use crate::local_users::These;
 use crate::merge::Tagged;
 use crate::pages;
 use crate::role_bindings::{
@@ -172,7 +173,10 @@ impl<'a> Judge<'a> {
         EligibilityStatus {
             principal,
             approvers: approvers
-                .map(|m| self.given.vouched(m.identity()))
+                .map(|m| {
+                    let is_group = matches!(m, Member::Group(_));
+                    self.given.vouched(m.identity(), is_group)
+                })
                 .collect(),
         }
     }
@@ -492,18 +496,14 @@ async fn delete_in(
     Err(changed(&on.of))
 }
 
-/// The eligibilities of `org` that name one of `users`, local users of it, as who may ask or as an approver,
-/// each by its id. One that cannot be read, `None`, could name them.
+/// The eligibilities of `org` that name one of `these`, as who may ask or as an approver, each by its id. One
+/// that cannot be read, `None`, could name them.
 async fn naming(
     st: &AppState,
-    (org, uid): (&Name, Uuid),
-    users: &[Uuid],
+    org: &Name,
+    these: &These,
 ) -> Result<Vec<(String, Option<EligibilityRecord>)>, ApiError> {
-    let ids: Vec<String> = users.iter().map(Uuid::to_string).collect();
-    let is_one = |member: &Member| match member {
-        Member::User(who) => who.provider_uid == Some(uid) && ids.contains(&who.id),
-        Member::Group(_) => false,
-    };
+    let is_one = |m: &Member| these.has(m.identity(), matches!(m, Member::Group(_)));
     let most = MAX_ELIGIBILITIES_PER_ORGANIZATION;
     let rows = st.seam.list(&eligibilities_of(org)?, None, most).await?;
     let read = rows.iter().map(|(key, v)| {
@@ -516,19 +516,17 @@ async fn naming(
     Ok(found.collect())
 }
 
-/// Refuses the delete of the local users `users`, `what`, of the organization `org` with the `uid`, while an
-/// eligibility names one, also one whose place is gone: it would name nobody. One that cannot be read lets
-/// nobody ask or approve, and does not hold them back.
-///
-/// The order of a delete and a create is as for a role binding ([`crate::role_bindings::none_names_user`]).
-pub(crate) async fn none_names_user(
+/// What holds back the delete of `these`, `what`, of the organization `org`: the eligibilities that name one, also
+/// one whose place is gone ([`crate::local_users::named_by`]). One that cannot be read lets nobody ask or
+/// approve, and does not hold them back.
+pub(crate) async fn that_name(
     st: &AppState,
     by: &Authorized,
-    (org, uid): (&Name, Uuid),
-    users: &[Uuid],
+    org: &Name,
+    these: &These,
     what: &str,
-) -> Result<(), ApiError> {
-    let found = naming(st, (org, uid), users).await?.into_iter();
+) -> Result<Option<String>, ApiError> {
+    let found = naming(st, org, these).await?.into_iter();
     let (found, damaged): (Vec<_>, Vec<_>) = found.partition(|(_, record)| record.is_some());
     if !damaged.is_empty() {
         tracing::warn!(owner = %org, damaged = damaged.len(),
@@ -539,24 +537,24 @@ pub(crate) async fn none_names_user(
         .map(|(id, _)| eligibility_path(org, &id))
         .collect();
     if found.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
-    let these = named_to(by, Permission::IamEligibilitiesList, org, found).await?;
-    Err(ApiError::FailedPrecondition(format!(
-        "{what} may ask for a role or approve one, remove these eligibilities first{these}"
+    let which = named_to(by, Permission::IamEligibilitiesList, org, found).await?;
+    Ok(Some(format!(
+        "{what} may ask for a role or approve one, remove these eligibilities first{which}"
     )))
 }
 
-/// Whether an eligibility on the organization `org` with the `uid` itself names its local user `user`, as who
-/// may ask or as an approver, for the predefined role `admin`. `None`: none does; `Some(false)`: one cannot be
+/// Whether an eligibility on the organization `org` itself names one of `these`, as who may ask or as an
+/// approver, for the predefined role `admin`. `None`: none does; `Some(false)`: one cannot be
 /// read, and could.
 pub(crate) async fn may_lead_to_admin(
     st: &AppState,
-    home: (&Name, Uuid),
-    user: Uuid,
+    org: &Name,
+    these: &These,
 ) -> Result<Option<bool>, ApiError> {
     let is_admin = |r: &EligibilityRecord| below(&r.node).is_none() && gives_admin(&as_given(r));
-    let found = naming(st, home, &[user]).await?.into_iter();
+    let found = naming(st, org, these).await?.into_iter();
     let mut found = found.filter(|(_, record)| record.as_ref().is_none_or(is_admin));
     Ok(found.next().map(|(_, record)| record.is_some()))
 }

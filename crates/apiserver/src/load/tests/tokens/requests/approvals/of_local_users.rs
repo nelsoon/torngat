@@ -1,14 +1,8 @@
 //! Local users of the organization (#557) as who asks for a role for a time and who approves it.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use torngat_accounts::{Group as LocalGroup, User as LocalUser};
 
-use torngat_accounts::User as LocalUser;
-use torngat_api::access::Actor;
-use torngat_api::iam::Identity;
-
-use super::super::super::local::{gives, local, named as user_of};
-use super::super::super::users::UsersUnread;
+use super::super::super::local::{gives, group, local};
 use super::*;
 use crate::access_requests::own_users;
 
@@ -137,6 +131,97 @@ async fn a_local_user_with_admin_for_a_time_gives_themself_nothing() {
     assert!(s.user_at(ann.uid()).await.groups().is_empty());
     s.has(&as_ann, ("POST", add), json!({"user": "ben"}), 200)
         .await;
+    t.s.end().await;
+}
+
+/// Who is in a group of local users asks as an eligibility for the group says, and who is in another approves. The
+/// role is that one person's. Nothing is approved for one who was taken out of the group since they asked, whom it
+/// would not let ask now; what was approved before stays to its end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn who_is_in_a_group_asks_and_approves_until_they_are_not() {
+    let t = Timed::new().await;
+    let s = &t.s;
+    let (ops, leads) = (Uuid::now_v7(), Uuid::now_v7());
+    for (uid, name) in [(ops, "ops"), (leads, "leads")] {
+        let group = LocalGroup::new(s.e.acme, uid, name, "", "test", now()).unwrap();
+        let key = format!("iam/orgs/acme/local/groups/{uid}");
+        s.e.put_raw(&key, group.encode().unwrap()).await;
+    }
+    let is_in = async |name: &str, of: Uuid| {
+        let user = s.local_user(name).await.added_to(of).unwrap().unwrap();
+        s.stores(&user).await;
+        user
+    };
+    let (ann, carl) = (is_in("ann", ops).await, is_in("carl", ops).await);
+    let ben = is_in("ben", leads).await;
+    let mut asks = eligibility("viewer", group(None, ops), group(None, leads));
+    asks["node"] = json!(node(&web()));
+    let by = s.e.done("POST", ELIGIBLE, asks).await;
+    let by = text(&by, "/metadata/uid");
+    let (as_ann, as_ben) = (s.session_of(&ann).await, s.session_of(&ben).await);
+    let as_carl = s.session_of(&carl).await;
+    s.wants(&as_ben, asked(by), 403).await;
+    let first = s.wanted(&as_ann, by).await;
+    s.answers(&as_carl, &first, "approve", 403).await;
+    s.answers(&as_ben, &first, "approve", 200).await;
+    let given = s.approved_at(ON_WEB).await;
+    assert_eq!(given[0]["spec"]["principal"], recorded(s, &ann));
+    assert_eq!(s.get(NETWORKS, &as_ann).await.0, 200);
+    assert_eq!(s.get(NETWORKS, &as_carl).await.0, 403);
+
+    let id = s.wanted(&as_carl, by).await;
+    s.stores(&carl.removed_from(ops).unwrap()).await;
+    let v = s.answers(&as_ben, &id, "approve", 400).await;
+    assert!(said(&v).contains("not in the group"), "{v}");
+    // Of one whose record cannot be read nothing says that they were taken out.
+    let key = format!("iam/orgs/acme/local/users/{}", carl.uid());
+    s.e.put_raw(&key, b"x".to_vec()).await;
+    s.answers(&as_ben, &id, "approve", 503).await;
+    assert_eq!(s.approved_at(ON_WEB).await.len(), 1);
+    let back = carl.signed_out();
+    s.stores(&back).await;
+    s.answers(&as_ben, &id, "approve", 200).await;
+
+    // What she was approved for is hers, and not the group's.
+    let ann = ann.removed_from(ops).unwrap();
+    s.stores(&ann).await;
+    let as_ann = s.session_of(&ann).await;
+    assert_eq!(s.get(NETWORKS, &as_ann).await.0, 200);
+    s.wants(&as_ann, asked(by), 403).await;
+    t.s.end().await;
+}
+
+/// Who has `admin` by an approval gives nothing to a group of local users that they are in, as they would have it
+/// too; to another they do.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn who_has_admin_for_a_time_gives_their_group_nothing() {
+    let t = Timed::new().await;
+    let s = &t.s;
+    let new = |name: &str| format!("/v1/orgs/acme/groups?group_id={name}");
+    let ops = s.e.done("POST", &new("ops"), json!({})).await;
+    let dev = s.e.done("POST", &new("dev"), json!({})).await;
+    let (ops, dev) = (text(&ops, "/metadata/uid"), text(&dev, "/metadata/uid"));
+    let (ann, ben) = (s.local_user("ann").await, s.local_user("ben").await);
+    let ann = ann.added_to(ops.parse().unwrap()).unwrap().unwrap();
+    s.stores(&ann).await;
+    let by = s.eligible_local(&org(), "admin", &ann, &ben).await;
+    let (as_ann, as_ben) = (s.session_of(&ann).await, s.session_of(&ben).await);
+    let id = s.wanted(&as_ann, &by).await;
+    s.answers(&as_ben, &id, "approve", 200).await;
+    let zoe = named("user", "zoe");
+    for (id, status) in [(ops, 403), (dev, 200)] {
+        let who = group(None, id);
+        for (uri, body) in [
+            (ON_ORG, gives("viewer", who.clone())),
+            (ON_WEB, gives("viewer", who.clone())),
+            (ELIGIBLE, eligibility("viewer", who.clone(), zoe.clone())),
+            (ELIGIBLE, eligibility("viewer", zoe.clone(), who.clone())),
+        ] {
+            let v = s.has(&as_ann, ("POST", uri), body, status).await;
+            let is_told = status == 200 || said(&v).contains("only for a time");
+            assert!(is_told, "{uri}: {v}");
+        }
+    }
     t.s.end().await;
 }
 

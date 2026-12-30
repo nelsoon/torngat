@@ -736,7 +736,7 @@ pub fn is_last_administrator(
     catalogue: &Catalogue,
     on: &NodeFacts,
     providers: &[Provider],
-    signs_in: impl Fn(&str) -> bool,
+    signs_in: impl Fn(&Grantee) -> bool,
     id: &str,
 ) -> bool {
     let mut administrators = administrators(catalogue, on, providers, signs_in);
@@ -749,13 +749,13 @@ pub fn is_last_administrator(
 /// `admin` role on it. A service account never counts: its keys end on a date. Nor does one with a
 /// condition: it can stop being true, and nobody could answer it. Nor does a guest: another
 /// organization can end what lets them in. A local user ([`crate::LOCAL_PROVIDER`]) counts while
-/// `signs_in` says of their uid that they are there and not disabled, whether they ever enrolled or
-/// not. A group of them does not: nothing names one yet (#557).
+/// `signs_in` says of them that they are there and not disabled, whether they ever enrolled or not,
+/// and a group of them while it says that somebody in it is.
 pub fn has_administrator(
     catalogue: &Catalogue,
     on: &NodeFacts,
     providers: &[Provider],
-    signs_in: impl Fn(&str) -> bool,
+    signs_in: impl Fn(&Grantee) -> bool,
 ) -> bool {
     let mut administrators = administrators(catalogue, on, providers, signs_in);
     administrators.next().is_some()
@@ -774,12 +774,11 @@ fn administrators<'a>(
     catalogue: &'a Catalogue,
     on: &'a NodeFacts,
     providers: &'a [Provider],
-    signs_in: impl Fn(&str) -> bool + 'a,
+    signs_in: impl Fn(&Grantee) -> bool + 'a,
 ) -> impl Iterator<Item = &'a StoredBinding> {
     let is_local = |who: &Identity| who.provider_uid.is_some() && who.provider_uid == on.uid();
     let counts = move |to: &Grantee| match to {
-        Grantee::User(who) => !is_local(who) || signs_in(&who.id),
-        Grantee::Group(who) => !is_local(who),
+        Grantee::User(who) | Grantee::Group(who) => !is_local(who) || signs_in(to),
         Grantee::ServiceAccount(_) | Grantee::PlatformSupport {} => false,
     };
     // With no other organization to come from, a guest's role gives nothing.
