@@ -339,10 +339,8 @@ pub const ELIGIBILITY_SHOWN: &[&str] = &[
     "spec.role_uid",
     "status.approvers[].applies",
     "status.approvers[].reason",
-    "status.approvers[].user_name",
     "status.principal.applies",
     "status.principal.reason",
-    "status.principal.user_name",
 ];
 
 /// The fields of a request for a role for a time ([`access_request`]) that its view shows.
@@ -1441,7 +1439,8 @@ pub fn eligibility() -> Eligibility {
     let whether = RoleBindingStatus {
         applies: Some(true),
         reason: Some(NotApplied::ProviderDisabled),
-        user_name: Some("marie".to_owned()),
+        // Nor does one name a local user yet.
+        user_name: None,
     };
     Eligibility {
         metadata: EligibilityMeta {
