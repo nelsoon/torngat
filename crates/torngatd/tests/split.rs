@@ -1606,7 +1606,8 @@ fn server_keys(n: &Node) -> usize {
         .count()
 }
 
-/// The serving program's directory of `n`, held as a serving program holds it.
+/// The serving program's directory of `n`, held as a serving program holds it. To let it go, unlock
+/// it: closed only, it stays held by a process that another test just started (#139).
 fn hold_serving(n: &Node) -> std::fs::File {
     let held = std::fs::File::open(common::serving(&n.a)).unwrap();
     held.try_lock().unwrap();
@@ -1658,7 +1659,7 @@ fn the_start_wipes_the_serving_directory_s_leftovers_too() {
         assert!(!common::ctl(&n.a).join(gone).exists(), "{gone}");
     }
     assert_eq!(server_keys(&n), 2);
-    drop(held);
+    held.unlock().unwrap();
 
     std::fs::remove_dir_all(common::ctl(&n.a)).unwrap();
     let mut agent = n.agent();
@@ -1702,7 +1703,7 @@ fn member_reset_empties_the_serving_directory() {
     assert!(!done && said.contains("is not emptied"), "{said}");
     assert!(!common::ctl(&n.a).join("store").exists());
     assert_eq!(server_keys(&n), 2);
-    drop(held);
+    held.unlock().unwrap();
     // A plain node now: neither asked nor given an address.
     let (done, said) = reset(&[]);
     assert!(done, "{said}");
@@ -3170,7 +3171,7 @@ fn member_reset_empties_the_customers_directory() {
     );
     assert!(key.exists());
     assert_eq!(server_keys(&n), 0, "the serving program's goes first");
-    drop(held);
+    held.unlock().unwrap();
     let (done, said) = reset(&[]);
     assert!(done, "{said}");
     let removed = format!("Removed {}.", n.tenant_dir().join("tls").display());

@@ -1455,6 +1455,8 @@ fn a_recovery_refused_leaves_the_node_as_it_was() {
         let held = std::fs::File::open(d).unwrap();
         held.try_lock().unwrap();
         refused(&both, &confirm, "torngatd is running");
+        // Not only closed: a process that another test just started has a copy (#139).
+        held.unlock().unwrap();
     }
 
     // Files of the node changed, each refused, then put back.
@@ -1867,7 +1869,7 @@ fn a_recovery_whose_node_half_dies_is_a_cut_recovery() {
         );
         std::thread::sleep(Duration::from_millis(50));
     }
-    drop(dir);
+    dir.unlock().unwrap();
     assert!(ctl.join("store.new").is_dir(), "its copy is left");
     assert!(!ctl.join("recover.json").exists());
     assert!(tree(&ctl.join("store")) == store, "the store is untouched");
