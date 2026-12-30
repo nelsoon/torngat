@@ -19,6 +19,8 @@ const USERS: &str = "/v1/orgs/acme/users";
 const NEW_ANN: &str = "/v1/orgs/acme/users?user_id=ann";
 const ANN: &str = "/v1/orgs/acme/users/ann";
 const NAME_KEY: &str = "iam/orgs/acme/local/usernames/ann";
+const NEW_TEAM: &str = "/v1/orgs/acme/folders?folder_id=team";
+const ON_TEAM: &str = "/v1/orgs/acme/folders/team/roleBindings";
 
 fn key_of(kind: &str, uid: Uuid) -> String {
     format!("iam/orgs/acme/local/{kind}/{uid}")
@@ -759,7 +761,7 @@ async fn a_user_who_cannot_be_read_is_deleted() {
 }
 
 /// Of a delete and a write that names the user, made once the delete has looked for one, the delete is decided
-/// again and refused: on a project too, whose own state key the delete does not read.
+/// again and refused: on a project and a folder too, whose own state keys the delete does not read.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_user_named_beside_their_delete_stays() {
     let (s, ada) = with_ada().await;
@@ -769,7 +771,7 @@ async fn a_user_named_beside_their_delete_stays() {
         .await;
     s.e.done("POST", NEW_TEAM, json!({"spec": {}})).await;
     let new_rule = format!("{RULES}?deny_rule_id=r");
-    for uri in [ACME, WEB, &new_rule] {
+    for uri in [ACME, WEB, ON_TEAM, &new_rule] {
         let who = local(None, uid);
         let body = match uri == new_rule {
             true => rule("acme", &[who], &[]),

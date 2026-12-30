@@ -1024,8 +1024,13 @@ pub(crate) async fn none_names_user(
     )))
 }
 
-/// The role binding that the approval of the request `id` made, looked for in all of `root`: for a request
-/// that cannot be read, which would say where it is. One that cannot be read itself gives nothing.
+/// The role binding that the approval of the request `id`, one of support when `is_support`, made: for a
+/// request that cannot be read, which would say where it is, or whose word is not taken for it. One that cannot
+/// be read itself gives nothing.
+///
+/// The one that the request says it is, `named` on its node, is looked at first, and taken only if it says the
+/// same; else all of `root` is searched. That waits a little for its turn, as an access that is to end must not
+/// go on for another search.
 pub(crate) async fn of_request(
     st: &AppState,
     root: &Scope,
