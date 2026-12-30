@@ -138,7 +138,7 @@ pub(crate) async fn find(
                     Some(stored) => UserRead::of(User::decode(uid, *user, &stored.value).as_ref()),
                 },
             };
-            if one == Found::Unreadable {
+            if one.found == Found::Unreadable {
                 tracing::error!(%org, %user, "a local user's record cannot be read: they have nothing");
             }
             found.insert(user.to_string(), one);
