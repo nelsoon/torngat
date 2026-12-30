@@ -105,11 +105,11 @@ impl SignedIn {
     /// The reference of `partner` for `prog`, which is allowed there from now on.
     async fn reference(&self) -> String {
         let allowed = self.e.done("PUT", ALLOWED, json!({})).await;
-        allowed["reference"].as_str().unwrap().to_owned()
+        allowed["external_id"].as_str().unwrap().to_owned()
     }
 
     async fn trusts(&self, reference: &str) {
-        let asked = json!({"reference": reference});
+        let asked = json!({"external_id": reference});
         self.e.done("PUT", TRUST, asked).await;
     }
 
@@ -323,7 +323,7 @@ async fn a_service_that_may_not_act_there_is_told_one_thing() {
     let (s, reference) = SignedIn::with_services().await;
     testing::write_project(&s.e.store, "third", "web").await;
     let of_third = ALLOWED.replace("partner", "third");
-    let of_third = s.e.done("PUT", &of_third, json!({})).await["reference"].clone();
+    let of_third = s.e.done("PUT", &of_third, json!({})).await["external_id"].clone();
     let of_third = of_third.as_str().unwrap();
     let new = "/v1/orgs/partner/serviceAccounts?service_account_id=other";
     s.e.done("POST", new, json!({})).await;

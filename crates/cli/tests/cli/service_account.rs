@@ -344,7 +344,7 @@ async fn a_service_account_is_allowed_outside_and_taken_back() {
     let a = Accounts::new().await;
     let made = a.ok(&["external-org", "allow", "acme/app", "partner"]).await;
     let made = made.json();
-    let first = made["reference"].as_str().unwrap().to_owned();
+    let first = made["external_id"].as_str().unwrap().to_owned();
     assert_eq!(first.len(), 32, "{made}");
     let again = a.ok(&["external-org", "allow", "acme/app", "partner"]).await;
     assert_eq!(again.json(), made);
@@ -359,7 +359,7 @@ async fn a_service_account_is_allowed_outside_and_taken_back() {
     assert_eq!(rows, want);
     let new = ["external-org", "new-external-id", "acme/app", "partner"];
     let new = a.ok(&new).await.json();
-    assert_ne!(new["reference"], *first);
+    assert_ne!(new["external_id"], *first);
     a.ok(&["external-org", "delete", "acme/app", "partner"]).await;
     let gone = a.run(&["external-org", "get", "acme/app", "partner"]).await;
     assert_eq!(gone.code, 1);
@@ -386,7 +386,7 @@ async fn a_service_account_trusts_another_organization_s() {
     }
     a.ok(&["create", "partner/prog"]).await;
     let theirs = a.ok(&["external-org", "allow", "partner/prog", "acme"]).await;
-    let theirs = theirs.json()["reference"].clone();
+    let theirs = theirs.json()["external_id"].clone();
     let add = |reference: &str| {
         let reference = format!("--reference={reference}");
         ["trust", "add", "acme/app", "partner/prog", &reference].map(str::to_owned)
@@ -395,7 +395,7 @@ async fn a_service_account_trusts_another_organization_s() {
     let given: Vec<_> = given.iter().map(String::as_str).collect();
     let before = a.ok(&["get", "acme/app"]).await.json();
     let made = a.ok(&given).await.json();
-    assert_eq!(made["reference"], theirs);
+    assert_eq!(made["external_id"], theirs);
     // As it was read, so that one that arrives late brings back no trust that was ended.
     let sent = a.bodies.lock().unwrap().last().unwrap().clone();
     let sent: serde_json::Value = serde_json::from_str(&sent).unwrap();

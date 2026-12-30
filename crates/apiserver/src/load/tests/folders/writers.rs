@@ -444,7 +444,7 @@ impl Writers {
         let here = format!("{PARTNER}/serviceAccounts/prog/externalOrganizations/acme");
         let allowed = self.done("PUT", &here, json!({})).await;
         let trust = &format!("{app}/trusts/partner/prog");
-        let with = json!({"reference": allowed["reference"]});
+        let with = json!({"external_id": allowed["external_id"]});
         self.done("PUT", trust, with).await;
         self.delete(trust).await;
         self.delete(ours).await;

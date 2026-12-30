@@ -28,7 +28,7 @@ fn uid_of(account: &Value) -> Uuid {
 }
 
 fn reference(allowed: &Value) -> String {
-    let text = allowed["reference"].as_str().unwrap();
+    let text = allowed["external_id"].as_str().unwrap();
     assert_eq!(text.len(), 32, "{text}");
     text.to_owned()
 }
@@ -100,7 +100,7 @@ async fn a_service_account_is_allowed_into_another_organization() {
     };
     let made = ada("PUT", ONE, json!({})).await;
     let fields: Vec<_> = made.as_object().unwrap().keys().collect();
-    assert_eq!(fields, ["etag", "name", "reference", "reference_time"]);
+    assert_eq!(fields, ["etag", "external_id", "external_id_time", "name"]);
     assert_eq!(made["name"], "partner");
     let stored = e.raw(ONE_KEY).await;
     let record = StoredAllowed::decode("app", "partner", &stored.value).unwrap();
@@ -136,7 +136,7 @@ async fn a_service_account_is_allowed_into_another_organization() {
 async fn a_reference_is_new_each_time_and_never_one_that_was_sent() {
     let (e, _) = Env::with_accounts().await;
     let sent = "ab".repeat(16);
-    let choice = json!({"reference": sent});
+    let choice = json!({"external_id": sent});
     let before = e.store.export().await.unwrap();
     refused(
         e.by_key("PUT", ONE, choice.clone()).await,
@@ -304,7 +304,7 @@ async fn an_account_is_allowed_into_another_organization_alone() {
     for other in ["partner", "nowhere"] {
         let mut made = e.done("PUT", &format!("{ALL}/{other}"), json!({})).await;
         assert_eq!(made["name"], other);
-        for own in ["name", "etag", "reference", "reference_time"] {
+        for own in ["name", "etag", "external_id", "external_id_time"] {
             made[own] = Value::Null;
         }
         said.push(made);

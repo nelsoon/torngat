@@ -704,7 +704,7 @@ async fn a_service_account_with_admin_makes_no_account_trust_another() {
     let s = SignedIn::with_app().await;
     s.give_app(ACME, "admin").await;
     let trust = format!("{ALL}/app/trusts/partner/prog");
-    let asked = json!({"reference": "0".repeat(32)});
+    let asked = json!({"external_id": "0".repeat(32)});
     let (status, v) = s.asks(1, "PUT", &trust, asked).await;
     let lacks = &v["error"]["details"][0]["permission"];
     assert_eq!((status, lacks), (403, &json!("iam.serviceAccounts.trust")));

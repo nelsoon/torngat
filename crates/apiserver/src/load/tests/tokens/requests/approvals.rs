@@ -866,7 +866,7 @@ async fn a_deny_rule_keeps_keys_from_a_temporary_admin_until_they_delete_it() {
         let make = format!("{rules}?deny_rule_id=lasting");
         s.has(&ada, ("POST", &make), rule, 200).await;
         let made = key(&format!("k{n}"), n);
-        let reference = json!({"reference": "0".repeat(32)});
+        let reference = json!({"external_id": "0".repeat(32)});
         for (method, uri, body) in [("POST", keys, made.clone()), ("PUT", trust, reference)] {
             let v = s.has(&ann, (method, uri), body, 403).await;
             let by = &v["error"]["details"][0]["decided_by"];

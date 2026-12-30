@@ -31,7 +31,7 @@ fn both(inbound_access: bool, outbound_access: bool) -> Value {
 }
 
 fn with(reference: &Value) -> Value {
-    json!({ "reference": reference })
+    json!({ "external_id": reference })
 }
 
 fn trusts(account: &Value) -> Vec<Value> {
@@ -57,7 +57,7 @@ impl Env {
         let new = format!("{THEIRS}?service_account_id={name}");
         self.done("POST", &new, json!({})).await;
         let allow = format!("{THEIRS}/{name}/externalOrganizations/acme");
-        self.done("PUT", &allow, json!({})).await["reference"].clone()
+        self.done("PUT", &allow, json!({})).await["external_id"].clone()
     }
 
     pub(super) async fn json_at(&self, key: &str) -> Value {
@@ -95,7 +95,7 @@ async fn an_account_trusts_one_of_another_organization() {
     let made = ada("PUT", TRUST, with(&reference)).await;
     assert_eq!(made["organization"], "partner");
     assert_eq!(made["account"], "prog");
-    assert_eq!(made["reference"], reference);
+    assert_eq!(made["external_id"], reference);
     let read = ada("GET", APP, json!({})).await;
     assert_eq!(json!(trusts(&read)), json!([made]));
 
@@ -114,11 +114,11 @@ async fn an_account_trusts_one_of_another_organization() {
     assert_eq!(e.store.export().await.unwrap(), before);
 
     let anew = format!("{ALLOWED}:newExternalId");
-    let anew = e.done("POST", &anew, json!({})).await["reference"].clone();
+    let anew = e.done("POST", &anew, json!({})).await["external_id"].clone();
     let old = e.says(e.user("ada"), ("PUT", TRUST, with(&reference)));
     refused(old.await, 400, "cannot be trusted");
     let changed = ada("PUT", TRUST, with(&anew)).await;
-    assert_eq!(changed["reference"], anew);
+    assert_eq!(changed["external_id"], anew);
     // What else changes in the account leaves it.
     e.new_key("app", "ci", 1).await;
     ada("PATCH", APP, json!({"spec": {"disabled": true}})).await;
@@ -283,7 +283,7 @@ async fn an_account_trusts_four_at_most() {
         "the most it can",
     );
     let anew = format!("{ALLOWED}:newExternalId");
-    let anew = e.done("POST", &anew, json!({})).await["reference"].clone();
+    let anew = e.done("POST", &anew, json!({})).await["external_id"].clone();
     e.done("PUT", TRUST, with(&anew)).await;
     e.done("DELETE", &of("p2"), json!({})).await;
     e.done("PUT", &of("p5"), with(&fifth)).await;
