@@ -64,10 +64,10 @@ pub(crate) enum ExternalCmd {
         one: One,
         /// The people of OTHER may come into ORG, and its service accounts that you trust one
         /// by one: a role in ORG is what lets them do something
-        #[arg(long, group = "ways")]
+        #[arg(long = "inbound", group = "ways")]
         inbound_access: bool,
         /// The people of ORG may go to OTHER, and its service accounts
-        #[arg(long, group = "ways")]
+        #[arg(long = "outbound", group = "ways")]
         outbound_access: bool,
     },
     /// Take back all that ORG says of OTHER, both ways. Works while ORG is suspended too
