@@ -688,15 +688,6 @@ pub fn damaged<'a>(
     })
 }
 
-/// Whether `b` gives a person, or a group of them, the predefined `admin` role with no condition: on an
-/// organization, whoever counts of these administers it ([`is_last_administrator`]).
-pub fn gives_admin(b: &BindingRecord) -> bool {
-    b.role.as_str() == "admin"
-        && b.role_owner.is_none()
-        && b.condition.is_none()
-        && !matches!(b.principal, Grantee::ServiceAccount(_))
-}
-
 /// Whether the role binding `id` is the last that gives a person, or a group of them, the
 /// predefined `admin` role on the organization `on`: without it, nobody could administer the
 /// organization ([`has_administrator`]).

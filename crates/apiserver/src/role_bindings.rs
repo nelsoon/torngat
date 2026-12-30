@@ -31,7 +31,7 @@ use torngat_api::view::Empty;
 use torngat_api::{Name, Scope};
 use torngat_iam::{
     AccountRecord, BindingRecord, Catalogue, ConditionBound, Format, Formula, Gives, NodeFacts,
-    Permission, Principal, Provider, StoredBinding, gives_admin, has_administrator,
+    Permission, Principal, Provider, Reach, StoredBinding, gives_admin, has_administrator,
     is_last_administrator, room_for, standing,
 };
 use torngat_store::{

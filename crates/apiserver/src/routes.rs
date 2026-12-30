@@ -966,8 +966,8 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
         auth::emergency::{enrolment, program, providers},
         catalog, console, constraints, custom_limits, custom_roles, deny_rules, eligibilities,
         emergency_account, freezes, identity_providers, images, networks, outside, power,
-        role_bindings, service_accounts, storage, tag_bindings, tags, tenancy, tokens, trusts,
-        users,
+        quotas as customers_quotas, role_bindings, service_accounts, storage, tag_bindings, tags,
+        tenancy, tokens, trusts, users,
     };
     use Group::*;
     use Verb::*;
@@ -2512,6 +2512,34 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
         PROJECT_BINDING,
         Writes,
         project(IamRoleBindingsDelete),
+        role_bindings::delete_role_binding,
+    )
+    .add(
+        Get,
+        FOLDER_BINDINGS,
+        Reads,
+        folder(IamRoleBindingsList),
+        role_bindings::list_role_bindings,
+    )
+    .add(
+        Post,
+        FOLDER_BINDINGS,
+        Writes,
+        folder(IamRoleBindingsCreate),
+        role_bindings::create_role_binding,
+    )
+    .add(
+        Get,
+        FOLDER_BINDING,
+        Reads,
+        folder(IamRoleBindingsGet),
+        role_bindings::get_role_binding,
+    )
+    .add(
+        Delete,
+        FOLDER_BINDING,
+        Writes,
+        folder(IamRoleBindingsDelete),
         role_bindings::delete_role_binding,
     )
     .add(

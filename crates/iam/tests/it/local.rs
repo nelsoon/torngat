@@ -5,9 +5,9 @@ use time::{Duration, OffsetDateTime};
 use torngat_api::iam::{Identity, Origin, Principal as Grantee};
 use torngat_api::identity::Groups;
 use torngat_iam::{
-    Catalogue, LOCAL_PROVIDER, NewSessionError, Owner, Permission, Person, PersonOwner, Provider,
-    SessionDamage, SignIn, StoredSession, Subject, User, Who, has_administrator,
-    is_last_administrator, local_uid,
+    Answer, Catalogue, Give, Gives, LOCAL_PROVIDER, NewSessionError, Owner, Permission, Person,
+    PersonOwner, Principal, Provider, Reach, SessionDamage, SignIn, StoredSession, Subject, User,
+    Who, has_administrator, is_last_administrator, local_uid, may_give_this,
 };
 use uuid::Uuid;
 
