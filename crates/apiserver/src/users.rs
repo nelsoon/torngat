@@ -686,8 +686,9 @@ fn decide(
         Act::Disable { .. } => {
             let mut after = user.disabled();
             // The code that the account answered stays: it is what the account is open by. Another goes, also
-            // one that a reset made since they were disabled.
-            if read.code.is_some() && !read.is_open() {
+            // one that a reset made since they were disabled. One that cannot be read is not known to be there,
+            // so it is taken away when they are disabled, whether there is one or not.
+            if (after.is_some() || read.code.is_some()) && !read.is_open() {
                 after = after.or_else(|| Some(user.clone()));
                 let key = code_key(&a.org, uid)?;
                 writes.push(Operation::Delete { key });

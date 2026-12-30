@@ -416,6 +416,11 @@ async fn a_code_that_waits_goes_with_a_disable() {
     assert_eq!(off_and_on().await["state"], "reset");
     assert!(!is_there(&code_at).await && is_there(&account_at).await);
 
+    // One that cannot be read goes too: whoever holds it is not known.
+    s.e.put_raw(&code_at, b"{".to_vec()).await;
+    assert_eq!(off_and_on().await["state"], "reset");
+    assert!(!is_there(&code_at).await);
+
     // One that a reset made while the user was disabled goes when they are disabled again.
     s.does(&ada, "POST", &disable, json!({})).await;
     let reset = format!("{ANN}:resetPasskeys");
@@ -678,7 +683,8 @@ async fn a_user_is_deleted_once_disabled_and_not_named() {
         .does(&ada, "POST", &format!("{ANN}:disable"), json!({}))
         .await;
     let who = || local(None, uid);
-    for uri in [ACME, WEB] {
+    s.e.done("POST", NEW_TEAM, json!({"spec": {}})).await;
+    for uri in [ACME, WEB, ON_TEAM] {
         let given = s.gives(uri, "viewer", who()).await;
         let id = given["metadata"]["uid"].as_str().unwrap().to_owned();
         refused(&id).await;
@@ -761,6 +767,7 @@ async fn a_user_named_beside_their_delete_stays() {
     let uid = uid_of(&made["user"]);
     s.does(&ada, "POST", &format!("{ANN}:disable"), json!({}))
         .await;
+    s.e.done("POST", NEW_TEAM, json!({"spec": {}})).await;
     let new_rule = format!("{RULES}?deny_rule_id=r");
     for uri in [ACME, WEB, &new_rule] {
         let who = local(None, uid);
@@ -881,8 +888,9 @@ async fn a_deny_rule_says_who_is_gone_or_disabled() {
     s.end().await;
 }
 
-/// Reads as the store does, but for local users' records alone, which it reads so many times and no more.
-struct UsersUnread(Store, AtomicUsize);
+/// Reads as the store does, but for local users' records alone, which it reads so many times and no more. It
+/// counts in how many reads it did not.
+struct UsersUnread(Store, AtomicUsize, AtomicUsize);
 
 impl ReadIndexed for UsersUnread {
     fn apply_read_index(&self, _: Instant) -> Answer<'_, u64> {
@@ -900,6 +908,7 @@ impl ReadIndexed for UsersUnread {
                     .fetch_update(Ordering::SeqCst, Ordering::SeqCst, left))
                 .is_err()
             {
+                self.2.fetch_add(1, Ordering::SeqCst);
                 return Err("no answer".into());
             }
             Ok(self.0.read_set(&set).await?)
@@ -916,16 +925,25 @@ async fn a_deny_rule_is_shown_when_its_users_are_not_read() {
     let disabled = off.disabled().unwrap().encode().unwrap();
     s.e.put_raw(&key_of("users", off.uid()), disabled).await;
     // Once for the check of who is named, and not for the answer.
-    let source = Arc::new(UsersUnread(s.e.store.clone(), AtomicUsize::new(1)));
-    s.e.st.seam = s.e.st.seam.clone().with_read_index(source);
-    let about = rule("acme", &[local(None, off.uid())], &[]);
-    let new = format!("{RULES}?deny_rule_id=r");
-    let made = s.e.done("POST", &new, about).await;
+    let (reads, failed) = (AtomicUsize::new(1), AtomicUsize::new(0));
+    let source = Arc::new(UsersUnread(s.e.store.clone(), reads, failed));
+    s.e.st.seam = s.e.st.seam.clone().with_read_index(source.clone());
+    let about = || rule("acme", &[local(None, off.uid())], &[]);
+    let new = |name: &str| format!("{RULES}?deny_rule_id={name}");
+    let made = s.e.done("POST", &new("r"), about()).await;
     assert_eq!(made["status"], json!({"state": "active"}));
+    source.2.store(0, Ordering::SeqCst);
     let one = s.e.done("GET", &format!("{RULES}/r"), json!(null)).await;
     assert_eq!(one, made);
+    let for_one = source.2.swap(0, Ordering::SeqCst);
+    source.1.store(1, Ordering::SeqCst);
+    let second = s.e.done("POST", &new("s"), about()).await;
+    source.2.store(0, Ordering::SeqCst);
     let list = s.e.done("GET", RULES, json!(null)).await;
-    assert_eq!(list["items"], json!([made]));
+    assert_eq!(list["items"], json!([made, second]));
+    // The second rule does not ask again.
+    assert_eq!(source.2.load(Ordering::SeqCst), for_one);
+    assert!(for_one > 0);
     s.end().await;
 }
 
