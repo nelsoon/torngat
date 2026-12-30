@@ -125,6 +125,7 @@ pub fn named(who: &Who) -> Principal {
             account: account.name.clone(),
             account_uid: Some(account.uid),
         }),
+        Who::Support => Principal::PlatformSupport {},
     }
 }
 
@@ -142,7 +143,7 @@ pub fn assert_explained(
     let here = facts.chain.first().and_then(|n| n.state);
     let here = here.filter(|s| !matches!(s.state, State::Gone(_)));
     let is_from_outside = here.is_some_and(|here| match who {
-        Who::Key => false,
+        Who::Key | Who::Support => false,
         Who::User(user) => {
             matches!(user.owner, Owner::Organization(uid) if uid != here.uid)
         }

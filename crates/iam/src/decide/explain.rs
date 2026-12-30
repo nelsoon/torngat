@@ -14,7 +14,8 @@ pub const MAX_EXPLAINED_BINDINGS: usize = 64;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Explained<'a> {
     pub access: Access,
-    /// Whether they belong there ([`belongs`]). Who does not has nothing there, whatever is in the list.
+    /// Whether they belong there ([`belongs`]), or are the platform's support, which comes to each
+    /// organization. Who does not has nothing there, whatever is in the list.
     pub belongs: bool,
     /// Whether they are a service account, and it is what none has ([`WITHHELD_FROM_ACCOUNTS`]).
     pub withheld: bool,
@@ -179,9 +180,15 @@ pub fn explain<'a>(
     };
     let is_above = *who == Who::Key || is_emergency(who);
     let root = root.filter(|_| !is_above);
+    let is_somebody = root.is_some_and(|root| is_somebody(who, root, facts));
+    // Support belongs to no organization and comes to each, where a role binding then gives.
+    let has_a_place = match who {
+        Who::Support => is_somebody,
+        _ => belongs(facts, who, scope).unwrap_or(false),
+    };
     let mut found = Explained {
         access: Access::Undecided,
-        belongs: belongs(facts, who, scope).unwrap_or(false),
+        belongs: has_a_place,
         withheld: question.is_withheld(),
         frozen: question.frozen().unwrap_or(facts.frozen),
         held_by: match outcome {
@@ -192,7 +199,6 @@ pub fn explain<'a>(
         truncated: false,
         deny_rules: reasons.rules(rules.as_deref().unwrap_or_default()),
     };
-    let is_somebody = root.is_some_and(|root| is_somebody(who, root, facts));
     if !found.accounts_for(outcome, is_above, is_somebody) {
         return Err(Unexplained::Unaccounted);
     }

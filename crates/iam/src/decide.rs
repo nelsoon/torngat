@@ -1275,8 +1275,10 @@ fn names_caller(principal: &Grantee, who: &Who, root: &NodeFacts) -> Named {
         (Grantee::ServiceAccount(to), Who::Account(account)) => {
             to.account_uid == Some(account.uid) && to.owner == account.owner
         }
-        (Grantee::User(_) | Grantee::Group(_), Who::Key | Who::Account(_))
-        | (Grantee::ServiceAccount(_), Who::Key | Who::User(_)) => false,
+        (Grantee::PlatformSupport {}, Who::Support) => true,
+        (Grantee::User(_) | Grantee::Group(_), Who::Key | Who::Account(_) | Who::Support)
+        | (Grantee::ServiceAccount(_), Who::Key | Who::User(_) | Who::Support)
+        | (Grantee::PlatformSupport {}, Who::Key | Who::User(_) | Who::Account(_)) => false,
     };
     if is_named { Named::Yes } else { Named::No }
 }

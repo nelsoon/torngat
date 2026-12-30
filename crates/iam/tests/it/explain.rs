@@ -189,6 +189,46 @@ fn who_does_not_belong_there_is_told_so_beside_the_role_that_would_give() {
     assert_eq!((told.access, told.belongs), (Access::Allowed, true));
 }
 
+/// The platform's support is explained as anybody else: by the role binding of the approval, by a condition of
+/// it that is over, and by there being none. It has a place in an organization though it belongs to none, and
+/// not on the platform. No rule is about it, and nothing about it is told of somebody else.
+#[test]
+fn support_is_told_the_role_binding_of_the_approval() {
+    let mut world = world();
+    let told_of = |world: &World, answers: &[(&str, Answer)]| {
+        let facts = answered(world, answers);
+        let (_, told) = asked(&facts, &Who::Support, WRITE);
+        assert!(told.deny_rules.is_empty());
+        let effects: Vec<_> = bindings(&told)
+            .iter()
+            .map(|(id, e)| (*id, format!("{e:?}")))
+            .collect();
+        (told.access, told.belongs, effects)
+    };
+    world.rules = vec![rule("all", WRITE, &[DenyPrincipal::All {}], &[], None)];
+    assert_eq!(told_of(&world, &[]), (Access::Denied, true, vec![]));
+    world.grant(100, &org("acme"), "editor", Grantee::PlatformSupport {});
+    when(&mut world, 100, "in time");
+    let gives = |said: Said<'_>| vec![(100, format!("{:?}", BindingEffect::Gives(said)))];
+    let now = told_of(&world, &[("in time", Answer::True)]);
+    assert_eq!(now, (Access::Allowed, true, gives(Said::True)));
+    let over = told_of(&world, &[("in time", Answer::False)]);
+    assert_eq!(over, (Access::Denied, true, gives(Said::False)));
+
+    world.rules.clear();
+    let facts = answered(&world, &[("in time", Answer::True)]);
+    let (_, told) = asked(&facts, &ann(in_groups(&[])), WRITE);
+    assert_eq!((told.access, bindings(&told)), (Access::Denied, vec![]));
+    let on_the_platform = Node::Platform {};
+    let facts = world.facts(&on_the_platform);
+    let at = scope(&on_the_platform);
+    let nodes = Permission::PlatformNodesList;
+    let got = decide(&Catalogue::predefined(), &facts, &Who::Support, nodes, at);
+    let (catalogue, named) = (Catalogue::predefined(), named(&Who::Support));
+    let told = explain(&catalogue, &facts, &Who::Support, &named, nodes, at, &got).unwrap();
+    assert_eq!((told.access, told.belongs), (Access::Denied, false));
+}
+
 /// A rule without a condition decides alone. Another whose formula was asked for a role binding has an
 /// answer all the same, and is told as one that refuses: more than the decision names, and accounted for.
 #[test]

@@ -64,8 +64,9 @@ pub use decide::{
     Access, BindingEffect, By, Explained, ExplainedBinding, ExplainedRule, Facts, Frozen, Give,
     MAX_EXPLAINED_BINDINGS, NodeFacts, Outcome, Outside, Owner, Provider, Said, Undecided,
     Unexplained, User, WITHHELD_FROM_ACCOUNTS, Who, belongs, custom_roles_for, damaged, decide,
-    decide_for_giving, explain, first_lacking, formulas_asked, is_guest, is_last_administrator,
-    may_give, may_give_role, may_give_this, standing, unusable_rules,
+    decide_for_giving, explain, first_lacking, formulas_asked, gives_admin, has_administrator,
+    is_guest, is_last_administrator, may_give, may_give_role, may_give_this, standing,
+    unusable_rules,
 };
 pub use deny::{
     DenyRule, DenyRuleDamage, DenyRuleRecord, MAX_DENY_RULE_RECORD_LEN, StoredDenyRule,
