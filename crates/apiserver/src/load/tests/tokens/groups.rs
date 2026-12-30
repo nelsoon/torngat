@@ -370,7 +370,6 @@ async fn why_is_told_by_the_groups_of_the_record() {
     let (s, ada) = with_ada().await;
     let ops = uid_of(&s.does(&ada, "POST", NEW_OPS, json!({})).await);
     let ann = s.new_user(&ada, "ann").await;
-    // As nothing names a group yet, it is stored.
     let binding = Uuid::now_v7();
     let mut given = grant(binding, &org(), Some(s.e.acme), "viewer", "ops");
     given["principal"] = json!({

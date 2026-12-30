@@ -10,7 +10,7 @@
 //! nothing that does so here needs a rule to be readable, or their number to be one there can be: the
 //! organization's administrator can repair them, whatever is stored.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use axum::extract::{Extension, Path, State};
 use serde::Deserialize;
@@ -36,7 +36,7 @@ use crate::handlers::{
 };
 use crate::identity_providers::nameable;
 use crate::load::NodeRead;
-use crate::local_users::{self, Found, Locals, These, is_local, is_own};
+use crate::local_users::{self, These, is_local};
 use crate::merge::Tagged;
 use crate::outside::{Agreed, Others, agreed_with, not_agreed};
 use crate::pages;
@@ -152,7 +152,7 @@ fn own_local(p: &DenyPrincipal) -> Option<(&Identity, bool)> {
         DenyPrincipal::Group(who) => (who, true),
         _ => return None,
     };
-    is_own(who).then_some((who, is_group))
+    is_own_local(who).then_some((who, is_group))
 }
 
 /// The local users of the organization `on` that `spec` names and of whom something is known. None when they
@@ -165,34 +165,18 @@ async fn users_named(
     are_read: &mut bool,
 ) -> Vec<NamedUser> {
     let named = spec.principals.iter().chain(&spec.except);
-    let named: Vec<_> = named
-        .filter_map(own_local)
-        .filter(|(_, is_group)| !is_group)
-        .collect();
+    let named = named.filter_map(own_local);
+    let named = named.filter_map(|(who, is_group)| (!is_group).then_some(&*who.id));
+    let named: BTreeSet<_> = named.collect();
     let (Some(org), Some(state), false) = (on.of.org(), on.state, named.is_empty()) else {
         return Vec::new();
     };
     if !*are_read {
         return Vec::new();
     }
-    let found = local_users::find(st, (org, state.uid), named.iter().copied(), st.loads.by()).await;
-    let found = found.unwrap_or_else(|why| {
-        tracing::warn!(%org, %why, "the local users that a deny rule names were not read: it is shown without them");
-        *are_read = false;
-        Locals::default()
-    });
-    let out = named.into_iter().filter_map(|(who, _)| {
-        let state = match found.of(who, false)? {
-            Found::Disabled => NamedUserState::Disabled,
-            Found::NotThere => NamedUserState::Gone,
-            Found::Active(_) | Found::Unreadable | Found::Group => return None,
-        };
-        Some((who.id.clone(), state))
-    });
-    // Each once, in the order of their uids.
-    let out: BTreeMap<_, _> = out.collect();
-    let out = out.into_iter();
-    out.map(|(id, state)| NamedUser { id, state }).collect()
+    let found = local_users::named(st, (org, state.uid), named).await;
+    *are_read = found.is_some();
+    found.unwrap_or_default()
 }
 
 // ---------- the routes ----------
@@ -372,6 +356,7 @@ async fn with_uids(
     }
     let local = spec.principals.iter().chain(&spec.except);
     let local = local.filter_map(own_local);
+    let local = local.map(|(who, is_group)| (is_group, &*who.id)).collect();
     let locals = local_users::find(st, (org, uid), local, st.loads.by()).await?;
     let agreed = agreed_with(st, org, &others, st.loads.by()).await?;
     for p in spec.principals.iter_mut().chain(&mut spec.except) {

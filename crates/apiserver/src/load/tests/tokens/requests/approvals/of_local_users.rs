@@ -1,8 +1,14 @@
 //! Local users of the organization (#557) as who asks for a role for a time and who approves it.
 
-use torngat_accounts::{Group as LocalGroup, User as LocalUser};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
-use super::super::super::local::{gives, group, local};
+use torngat_accounts::{Group as LocalGroup, User as LocalUser};
+use torngat_api::access::Actor;
+use torngat_api::iam::Identity;
+
+use super::super::super::local::{gives, group, local, named as user_of};
+use super::super::super::users::UsersUnread;
 use super::*;
 use crate::access_requests::own_users;
 

@@ -405,9 +405,9 @@ torngat access eligible remove 0f8c2f0e-6c1d-4a55-8a53-0d8f0c7f9b11 --org acme
 - With `--project acme/web` the role is for that project. With `--folder acme/team` it is for that [folder](folders.md), and so for every
   folder and project in it. Only an `admin` of the organization can make one there too: the `admin` of the folder alone cannot. With `--group` in place of `--user`, each person of the group may ask, for
   themselves alone. All of them are people of your own organization: no service account, and nobody of another organization.
-- A [local user](#local-users) of your organization is named by `local` and their `uid`, not their name:
-  `--user local/0f8c2f0e-6c1d-4a55-8a53-0d8f0c7f9b11`, or `--approver user:local/0f8c2f0e-6c1d-4a55-8a53-0d8f0c7f9b11`. A [group](#groups-of-local-users) of them is named
-  by `local` and its `uid` too: `--group local/...`.
+- A [local user](#local-users) of your organization is named by `local` and their name, `--user local/marie` or
+  `--approver user:local/marie`, or by their `uid` in its place ([how](users.md#name-a-user)). A [group](users.md#groups) of them is
+  named by `local` and its `uid` alone: `--group local/0f8c2f0e-6c1d-4a55-8a53-0d8f0c7f9b11`.
 - The time is 5 minutes (`5m`) to 24 hours (`24h`) at most.
 - An `admin` and an `auditor` see all of them, also one from another organization to whom you gave that role. Everybody else in your
   organization sees those that name them, as who may ask or as an approver, with the others whom they name.
@@ -484,7 +484,7 @@ torngat access request revoke 0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b --org acme
   - a **tag** that they change, so that a condition on a role of theirs becomes true;
   - an agreement with **another organization**: a new one with an organization of theirs, and a role for their account there; or one that they
     make again, so that the roles that its people had come back;
-  - a **[group of local users](#groups-of-local-users)** to which they add a local user: that user has what the group has. Themself they cannot
+  - a **[group of local users](users.md#groups)** to which they add a local user: that user has what the group has. Themself they cannot
     add;
   - a **group** that they join later, or had joined after they signed in, when they gave it a role or named it in an eligibility as who may ask
     or who approves;
@@ -516,7 +516,7 @@ torngat access request revoke 0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b --org acme
 - When a request that was approved cannot be read any more, `cancel` by an `admin` removes it and ends the role that it gave.
 - A request of a local user who was disabled since cannot be approved, unless they are enabled again. A role that was approved for them gives
   nothing from the moment they are disabled, and works again if they are enabled before its end: `revoke` it too. A reset does not end it.
-- A request of a local user who was taken out of the [group](#groups-of-local-users) that may ask cannot be approved: deny it. A role that was
+- A request of a local user who was taken out of the [group](users.md#groups) that may ask cannot be approved: deny it. A role that was
   approved before is theirs until its time: `revoke` it.
 - A request for a folder or a project that was deleted, or made again, cannot be approved: deny it. Nor can one for what was
   [moved](folders.md#move-a-folder-or-a-project) out of the eligibility's folder since. When a folder or a project is deleted while a role
@@ -651,108 +651,8 @@ the last `admin`:
 
 ## Local users
 
-A **local user** is a person whose account your organization keeps here, with no identity provider: a contractor, or everybody in an
-organization that has no provider. They [sign in with a passkey](sign-in.md#sign-in-with-a-passkey), in a browser. There is no
-command for them yet: an `admin` creates one in the API.
-
-```
-POST /v1/orgs/acme/users?user_id=marie
-{"spec": {"display_name": "Marie Tremblay"}}
-```
-
-- The answer has the user, with a `metadata.uid`, and a **code**, which is shown this once. With it Marie makes her first passkey, on the
-  [sign-in page](sign-in.md#sign-in-with-a-passkey). Give her four things: the page's address, your organization's name, her user name and the code, the
-  code in a way that nobody else can read: whoever uses it is Marie. It can be used for a day, or for `code_ttl_seconds`, a minute
-  to a week.
-- **If the answer is lost, so is the code.** The user was created: they keep the name, and one of the 256 places. Make a new code with
-  `:resetPasskeys`, or delete the user.
-- A new user has no role. Give one, make a deny rule, or say that they
-  [may ask for a role or approve one](#say-who-may-get-a-role-for-a-time), with the provider `local` and the `uid`, not the name:
-  `torngat access grant viewer user:local/0f8c2f0e-6c1d-4a55-8a53-0d8f0c7f9b11 --org acme`.
-- `POST .../users/marie:disable` keeps her out from the next request on, and ends her sessions. It works while the operator has frozen
-  the organization. If it is yourself, or the only one left who is `admin` of the organization, it is refused (`WOULD_LOCK_OUT`)
-  unless you send `{"acknowledge_lock_out": true}`. Look first whether your [emergency account](#the-emergency-account) opens: when it does
-  not, only the operator can let somebody in again, by a recovery of it.
-- `:disable` also ends a code that was not used yet. After `:enable` such a user needs a new one.
-  Sent again for a user who is disabled already, it ends a code that a reset made since then.
-- `:enable` lets her in again, **with all the passkeys that she had**, a stolen one too: remove that
-  one, or reset, before you enable. Send the `metadata.etag` that you read. No session
-  comes back: she signs in again.
-- `:revokeSessions` ends her sessions and nothing else: for a lost laptop, for example. While your organization is frozen, use `:disable`.
-- `POST .../users/marie:resetPasskeys` is for who lost every passkey. The answer has a new code, once, as when she was created, and
-  `code_ttl_seconds` is the same. **None of her passkeys signs in from then on**, also if the code is never used, and her sessions end. The passkey
-  that she makes with it replaces them all. For yourself, or the last `admin`, it asks for `acknowledge_lock_out` as `:disable` does.
-- **Another `admin` is reset by the [emergency account](#the-emergency-account) alone.** If Marie has the role `admin` on the organization,
-  under a condition too, everybody else is refused with the reason `EMERGENCY_ACCOUNT_ONLY`: sign in with the emergency account and send the
-  same request. The same holds when an [eligibility](#say-who-may-get-a-role-for-a-time) on the organization lets her ask for `admin` or approve
-  it: whoever were her could become an `admin`, or make one. She can reset herself. The same refusal for any other user means that a role binding
-  on the organization, or an eligibility, cannot be read: remove that one, or use the emergency account. A role of your own does not count,
-  whatever it allows, nor does `admin` on a folder or a project.
-- **This can be got around**: another `admin` takes the role or the eligibility away, resets her, and gives it back. And whoever left the emergency account
-  [only a passkey that is lost](#without-an-admin-for-good) keeps every reset of an `admin` from you, until the operator recovers the account.
-- **Whoever has the code is Marie**, with all her roles, and every `admin` can make one for every user who is no `admin` and
-  cannot become or approve one. So **give the role `admin`, or such an eligibility, once she has made her passkey**: a code that was made before
-  is still good after either. If she has the role already and lost her first code, the
-  emergency account makes another, or you take the role away first. Nobody in your
-  organization is told: until the code is used she shows as `reset`, and afterwards only the `create_time` of her passkey says that it is
-  new. She finds that her own passkey no longer works.
-- `:removePasskey` with `{"name": "phone"}` takes one passkey away, for a phone that was stolen, and ends her sessions. It works while your
-  organization is frozen. The last one is never taken away: use `:resetPasskeys` or `:disable`.
-  **If somebody uses the stolen passkey now, `:disable` her first**, then take it away, then `:enable`: who signs in again and
-  again can make `:removePasskey` fail, but not `:disable`.
-- `PATCH .../users/marie` changes the display name. `:rename` with `{"name": "marie-t"}` gives her another name to sign in with. She is the same
-  user: her roles, passkeys and sessions stay. The earlier name is free, and somebody else can get it.
-- `DELETE .../users/marie` deletes her, for good: disable her first, and remove the role bindings, the deny rules and the
-  eligibilities that name her, as who may ask or as an approver. The refusal says which they are. An exception of a deny rule does not count: a deleted user is let through no more. Somebody created later under the
-  name is another person, with none of her roles.
-- A deny rule says in `status.local_users` which of your local users that it names are `disabled` or `gone`.
-- `status.state` is `invited` (no passkey yet), `active`, `disabled`, `reset` (no passkey signs in until a new code is used) or `unreadable`
-  (what is stored is damaged: she cannot sign in, and all that can be done is to delete her and create her again).
-- An `admin` and an `auditor` see them all. An organization can have 256, disabled ones included. Service
-  accounts are not among them.
-- **To have no local users**, make a deny rule for everyone on the three permissions that create one, let one in again and make a new code:
-
-  ```sh
-  torngat deny-rule create acme/no-local-users --whole-org --for all --permission iam.users.create --permission iam.users.update \
-    --permission iam.users.resetPasskeys
-  ```
-
-  Those who are there stay until you disable them. Any `admin` can delete the rule, and the emergency account passes it.
-- **An organization that you [let in](other-organizations.md) brings its local users too**, as it does the people of its identity
-  provider: a role that you give to one of them counts.
-
-### Groups of local users
-
-Local users can be in **groups**, which an `admin` makes in the API. A group of your identity provider is another thing: that one is
-managed there.
-
-```
-POST /v1/orgs/acme/groups?group_id=network-team
-{"spec": {"display_name": "Network team"}}
-
-POST /v1/orgs/acme/groups/network-team:addMember
-{"user": "marie"}
-```
-
-- **Whoever is added or removed is signed out**, and has the groups of now once they sign in again. To add somebody who is in the group
-  already changes nothing, and so does to remove somebody who is not.
-- `:removeMember`, with the same body, takes somebody out. `GET .../groups/network-team/members` says who is in it, and
-  `status.groups` of a user which groups they are in, by the groups' `uid`.
-- `PATCH` changes the display name, and `:rename` with `{"name": "net"}` the name. It is the same group, with the same members.
-- **A role, a deny rule or an eligibility names a group by `local` and its `uid`**, never by its name:
-  `torngat access grant viewer group:local/0f8c2f0e-6c1d-4a55-8a53-0d8f0c7f9b11 --project acme/web`. In the API it is a `principal` of the kind
-  `group`, with `"provider": "local"`.
-- **To add somebody to a group gives them all that the group has.** A deny rule that keeps somebody from giving roles
-  (`iam.roleBindings.create`) does not keep them from this: name `iam.groups.addMember` in it too. A group with the role `admin` makes
-  everybody in it an administrator: then only the emergency account [makes a new code](#local-users) for them.
-- The last one who administers your organization by a group is taken out of it only when the request says `"acknowledge_lock_out": true`.
-- `DELETE` deletes a group that has no members and that nothing names. The refusal says how many members are to be removed, and which role
-  bindings, deny rules and eligibilities. An exception of a deny rule does not count: it then lets nobody through. A group that is made
-  later under the name is another.
-- An organization can have 64 groups, and a user can be in 32. An `admin` and an `auditor` see them all.
-- An `admin` whose role ends (it was [asked for](#say-who-may-get-a-role-for-a-time)) adds others and not themself. One whose role has a
-  condition adds nobody.
-- While the operator has frozen your organization no group changes. To keep somebody out then, `:disable` them.
+A **local user** is a person whose account your organization keeps here, with no identity provider. An `admin` creates them, gives them a
+code for their first passkey, disables, resets or deletes them, and puts them into groups: see [Local users](users.md).
 
 ## Keep access small
 

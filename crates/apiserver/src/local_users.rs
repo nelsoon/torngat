@@ -26,17 +26,13 @@ use crate::auth::Authorized;
 use crate::crud::invalid;
 use crate::groups::group_key;
 use crate::handlers::store_key;
+use crate::role_bindings::is_own_local;
 use crate::tenancy::{refuse_for_the_platform_s, unreadable};
 use crate::{ApiError, AppState, deny_rules, eligibilities, role_bindings};
 
 /// Whether `name`, in the place of a provider's, stands for the local users of an organization.
 pub(crate) fn is_local(name: &Name) -> bool {
     name.as_str() == LOCAL_PROVIDER
-}
-
-/// Whether `who` is in the place of a local user, or of a group of them, of the organization that names them.
-pub(crate) fn is_own(who: &Identity) -> bool {
-    who.organization.is_none() && is_local(&who.provider)
 }
 
 /// What stands for the provider of the local users of the organization `uid`: always there.
@@ -83,15 +79,6 @@ impl Found {
         }
     }
 
-    /// What `stored` is, at the place of the group `uid` of the organization `org`.
-    fn decode_group(org: Uuid, uid: Uuid, stored: Option<&Versioned>) -> Self {
-        let Some(stored) = stored else {
-            return Self::NotThere;
-        };
-        let group = Group::decode(org, uid, &stored.value);
-        group.map_or(Self::Unreadable, |_| Self::Group)
-    }
-
     /// The generation that a session of the user must have; `None`: none lets them in.
     pub(crate) fn generation(self) -> Option<u64> {
         match self {
@@ -101,30 +88,60 @@ impl Found {
     }
 }
 
-/// The users and the groups of them that were asked for.
-#[derive(Debug, Default)]
-pub(crate) struct Locals(BTreeMap<(bool, String), Found>);
+/// What there is of a user, or of a group of them, whom something names by their uid.
+#[derive(Debug)]
+pub(crate) struct LocalRead {
+    pub(crate) found: Found,
+    /// The name that a user has now, for who reads the answer; `None`: it is a group, there is nobody, or their
+    /// record cannot be read. Nothing is decided on it.
+    pub(crate) name: Option<String>,
+    /// The groups that a user is in now.
+    pub(crate) groups: Vec<Uuid>,
+}
 
-impl Locals {
-    /// What there is of `who`, a group when `is_group`; `None`: they were not asked for.
-    pub(crate) fn of(&self, who: &Identity, is_group: bool) -> Option<Found> {
-        self.0.get(&(is_group, who.id.clone())).copied()
+impl LocalRead {
+    const fn nameless(found: Found) -> Self {
+        Self {
+            found,
+            name: None,
+            groups: Vec::new(),
+        }
+    }
+
+    fn of(record: Option<&User>) -> Self {
+        Self {
+            found: Found::of(record),
+            name: record.map(|user| user.name().to_owned()),
+            groups: record.map_or_else(Vec::new, |user| user.groups().to_vec()),
+        }
     }
 }
 
-/// What there is of `these`, users of the organization `org`, which has the `uid`, or groups of them where that
-/// is said, read by `by`: a few in one view. Of an identifier that is no uid there is nobody.
-pub(crate) async fn find<'a>(
+/// The users and the groups of them that were asked for, each by whether it is a group and its identifier.
+#[derive(Debug, Default)]
+pub(crate) struct Locals(BTreeMap<(bool, String), LocalRead>);
+
+impl Locals {
+    /// What there is of `who`, a group when `is_group`; `None`: they were not asked for.
+    pub(crate) fn of(&self, who: &Identity, is_group: bool) -> Option<&LocalRead> {
+        self.0.get(&(is_group, who.id.clone()))
+    }
+}
+
+/// What there is of `these` of the organization `org`, which has the `uid`, each whether it is a group of users
+/// and its identifier, read by `by`: a few in one view. Of an identifier that is no uid there is nobody.
+pub(crate) async fn find(
     st: &AppState,
     (org, uid): (&Name, Uuid),
-    these: impl IntoIterator<Item = (&'a Identity, bool)>,
+    these: BTreeSet<(bool, &str)>,
     by: Instant,
 ) -> Result<Locals, ApiError> {
-    let these = these.into_iter();
-    let asked = these.map(|(who, is_group)| ((is_group, who.id.clone()), Found::NotThere));
-    let mut found: BTreeMap<_, _> = asked.collect();
-    let known = found.keys();
-    let known = known.filter_map(|(is_group, id)| Some((*is_group, local_uid(id)?)));
+    let not_there = || LocalRead::nameless(Found::NotThere);
+    let nobody = these.iter();
+    let nobody = nobody.map(|(is_group, id)| ((*is_group, (*id).to_owned()), not_there()));
+    let mut found: BTreeMap<_, _> = nobody.collect();
+    let known = these.into_iter();
+    let known = known.filter_map(|(is_group, id)| Some((is_group, local_uid(id)?)));
     let known: Vec<(bool, Uuid)> = known.collect();
     for some in known.chunks(MAX_SET_KEYS) {
         let keys = some.iter().map(|(is_group, one)| match is_group {
@@ -142,16 +159,17 @@ pub(crate) async fn find<'a>(
         };
         for (n, (is_group, one)) in some.iter().enumerate() {
             let there = match &read {
-                None => Found::Unreadable,
-                Some(read) => {
-                    let stored = read.get(n).and_then(Option::as_ref);
-                    match is_group {
-                        true => Found::decode_group(uid, *one, stored),
-                        false => Found::decode(uid, *one, stored),
+                None => LocalRead::nameless(Found::Unreadable),
+                Some(read) => match read.get(n).and_then(Option::as_ref) {
+                    None => not_there(),
+                    Some(stored) if *is_group => {
+                        let group = Group::decode(uid, *one, &stored.value);
+                        LocalRead::nameless(group.map_or(Found::Unreadable, |_| Found::Group))
                     }
-                }
+                    Some(stored) => LocalRead::of(User::decode(uid, *one, &stored.value).as_ref()),
+                },
             };
-            if there == Found::Unreadable {
+            if there.found == Found::Unreadable {
                 tracing::error!(%org, uid = %one, is_group, "a local user's or group's record cannot be read: they have nothing");
             }
             found.insert((*is_group, one.to_string()), there);
@@ -204,7 +222,7 @@ impl These {
     /// Whether `who`, as something stored in the organization names them, is one of these.
     pub(crate) fn has(&self, who: &Identity, is_group: bool) -> bool {
         let of = if is_group { &self.groups } else { &self.users };
-        is_own(who) && who.provider_uid == Some(self.org) && of.contains(&who.id)
+        is_own_local(who) && who.provider_uid == Some(self.org) && of.contains(&who.id)
     }
 }
 
@@ -237,16 +255,17 @@ pub(crate) async fn named(
     (org, uid): (&Name, Uuid),
     ids: BTreeSet<&str>,
 ) -> Option<Vec<NamedUser>> {
+    let ids = ids.into_iter().map(|id| (false, id)).collect();
     let found = find(st, (org, uid), ids, st.loads.by()).await;
     let found = found.inspect_err(|why| {
         tracing::warn!(%org, %why, "the local users that something names were not read: it is shown without them");
     });
-    let known = found.ok()?.into_iter().filter_map(|(id, read)| {
+    let known = found.ok()?.0.into_iter().filter_map(|((_, id), read)| {
         let state = match read.found {
             Found::Active(_) => NamedUserState::Active,
             Found::Disabled => NamedUserState::Disabled,
             Found::NotThere => NamedUserState::Gone,
-            Found::Unreadable => return None,
+            Found::Unreadable | Found::Group => return None,
         };
         let name = read.name;
         Some(NamedUser { id, name, state })
@@ -262,10 +281,16 @@ pub(crate) async fn name_of(st: &AppState, org: &Name, who: &Who) -> Option<Stri
     };
     // What stands for the provider of a local user has their organization's uid.
     let (id, uid) = (user.local_uid()?.to_string(), user.provider_uid);
-    let found = find(st, (org, uid), BTreeSet::from([&*id]), st.loads.by()).await;
+    let found = find(
+        st,
+        (org, uid),
+        BTreeSet::from([(false, &*id)]),
+        st.loads.by(),
+    )
+    .await;
     let found =
         found.inspect_err(|why| tracing::warn!(%org, %why, "a local user's name was not read"));
-    found.ok()?.remove(&id)?.name
+    found.ok()?.0.remove(&(false, id))?.name
 }
 
 /// Refuses the platform's own organization, which has no local users.
@@ -284,12 +309,12 @@ pub(crate) fn check_named(org: &Name, who: &Identity, is_group: bool) -> Result<
     }
 }
 
-/// Refuses to name `who`, a group when `is_group`, of whom `found` is there, for something new. A user who is
+/// Refuses to name `who`, a group when `is_group`, of whom `named` is there, for something new. A user who is
 /// disabled can be named, as a service account can: they have their roles once they are enabled.
 pub(crate) fn check_there(
     who: &Identity,
     is_group: bool,
-    found: Option<Found>,
+    named: Option<&LocalRead>,
 ) -> Result<(), ApiError> {
     let kind = if is_group {
         "group of local users"
@@ -297,7 +322,7 @@ pub(crate) fn check_there(
         "local user"
     };
     let id = &who.id;
-    match found {
+    match named.map(|named| named.found) {
         Some(Found::Active(_) | Found::Disabled | Found::Group) => Ok(()),
         Some(Found::Unreadable) => Err(ApiError::FailedPrecondition(format!(
             "{kind} {id} has a record that cannot be read"

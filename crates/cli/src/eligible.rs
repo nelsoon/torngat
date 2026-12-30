@@ -32,8 +32,9 @@ pub(crate) enum EligibleCmd {
         /// of local users of the organization
         #[arg(long, value_name = "PROVIDER/ID", value_parser = parse_group, conflicts_with = "user")]
         group: Option<Box<Member>>,
-        /// Who may approve: user:PROVIDER/ID or group:PROVIDER/ID, with local/UID for a
-        /// local user or a group of them; repeated, 1 to 8. Any one of them is enough, and they need no role
+        /// Who may approve: user:PROVIDER/ID or group:PROVIDER/ID, with user:local/NAME for a local
+        /// user and group:local/UID for a group of them; repeated, 1 to 8. Any one of them is enough,
+        /// and they need no role
         #[arg(long = "approver", value_name = "WHO", value_parser = parse_member, required = true)]
         approvers: Vec<Member>,
         /// The longest that the role is given for at once, 5m to 24h

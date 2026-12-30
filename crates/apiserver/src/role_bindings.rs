@@ -49,7 +49,7 @@ use crate::groups::View;
 use crate::handlers::{ListResponse, body, in_own_task, last_segment, now, query, store_key};
 use crate::identity_providers::{no_such_provider, uid_to_name, whole_record};
 use crate::load::{NodeRead, SearchTurn, custom_roles, decoded, folders, given_on};
-use crate::local_users::{self, Found, Locals, These, is_local, is_own};
+use crate::local_users::{self, Found, LocalRead, Locals, These, is_local};
 use crate::merge::Tagged;
 use crate::outside::{Agreed, Others, agreed_with, not_agreed};
 use crate::pages;
@@ -172,7 +172,8 @@ impl Given {
         these: impl IntoIterator<Item = &'a Grantee>,
         by: Instant,
     ) -> Result<(), ApiError> {
-        let these: Vec<_> = these.into_iter().filter_map(own_local).collect();
+        let these = these.into_iter().filter_map(own_local);
+        let these: BTreeSet<_> = these.map(|(who, is_group)| (is_group, &*who.id)).collect();
         if these.is_empty() {
             return Ok(());
         }
@@ -286,7 +287,8 @@ impl Given {
             return false;
         };
         if !is_group {
-            let is_active = matches!(self.locals.of(who, false), Some(Found::Active(_)));
+            let read = self.locals.of(who, false);
+            let is_active = read.is_some_and(|read| matches!(read.found, Found::Active(_)));
             return is_active && without != Some((uid, None));
         }
         let is_out = |user: Uuid| {
@@ -307,11 +309,11 @@ impl Given {
         .collect()
     }
 
-    /// Why the local user or the group of them that `who` is has nothing, as [`why_not`] says it; the outer
-    /// `None`: it is none of the organization itself.
-    fn local(&self, who: &Identity, is_group: bool) -> Option<Option<Option<NotApplied>>> {
-        let is_own = is_own(who) && who.provider_uid == self.org_uid;
-        is_own.then(|| why_not(self.locals.of(who, is_group), is_group))
+    /// What there is of the local user or the group of them that `who` is; the outer `None`: it is none of the
+    /// organization itself.
+    fn local(&self, who: &Identity, is_group: bool) -> Option<Option<&LocalRead>> {
+        let is_own = is_own_local(who) && who.provider_uid == self.org_uid;
+        is_own.then(|| self.locals.of(who, is_group))
     }
 
     /// The account that `to` is, where it is one of the organization's own that was asked for.
@@ -373,7 +375,8 @@ impl Given {
             }
         }
         let local = to.and_then(own_local);
-        let local = local.and_then(|(who, is_group)| self.local(who, is_group));
+        let local =
+            local.and_then(|(who, is_group)| Some(why_not(self.local(who, is_group)?, is_group)));
         if let (None, Some(why)) = (reason, local) {
             match why {
                 None => return RoleBindingStatus::default(),
@@ -392,16 +395,22 @@ impl Given {
         }
         let status = status_of(reason);
         match to.and_then(own_local) {
-            Some(who) => self.with_name(who, status),
+            Some((who, is_group)) => self.with_name(who, is_group, status),
             None => status,
         }
     }
 
     /// `status`, of `who`, with the name that they have now where they are a local user of the organization
     /// itself who was asked for.
-    fn with_name(&self, who: &Identity, status: RoleBindingStatus) -> RoleBindingStatus {
+    fn with_name(
+        &self,
+        who: &Identity,
+        is_group: bool,
+        status: RoleBindingStatus,
+    ) -> RoleBindingStatus {
+        let read = self.local(who, is_group).flatten();
         RoleBindingStatus {
-            user_name: self.user(who).flatten().and_then(|read| read.name.clone()),
+            user_name: read.and_then(|read| read.name.clone()),
             ..status
         }
     }
@@ -417,11 +426,10 @@ impl Given {
             Some(true) => Some(Some(NotApplied::ProviderDisabled)),
             Some(false) => Some(None),
         };
-        let reason = self.local(who, is_group).unwrap_or_else(by_provider);
-        reason.map_or_else(RoleBindingStatus::default, |reason| RoleBindingStatus {
-            applies: Some(reason.is_none()),
-            reason,
-        })
+        let local = self.local(who, is_group);
+        let reason = local.map_or_else(by_provider, |read| why_not(read, is_group));
+        let status = reason.map_or_else(RoleBindingStatus::default, status_of);
+        self.with_name(who, is_group, status)
     }
 
     /// Why `stored` gives nothing, as [`standing`] says it by what was read here.
@@ -457,7 +465,8 @@ impl Given {
         let may_sign_in = |to: &Grantee| match own_local(to) {
             Some((_, true)) => self.groups.as_ref().is_none_or(View::has_unread_user),
             Some((who, false)) => {
-                matches!(self.locals.of(who, false), None | Some(Found::Unreadable))
+                let read = self.locals.of(who, false);
+                read.is_none_or(|read| read.found == Found::Unreadable)
             }
             None => false,
         };
@@ -822,6 +831,11 @@ fn home_of(to: &Grantee) -> Option<&Name> {
     }
 }
 
+/// Whether `who` is in the place of a local user of the organization itself, or of a group of them.
+pub(crate) fn is_own_local(who: &Identity) -> bool {
+    who.organization.is_none() && is_local(&who.provider)
+}
+
 /// `to`, if they are in the place of a local user of the organization itself or of a group of them, and whether
 /// they are a group.
 fn own_local(to: &Grantee) -> Option<(&Identity, bool)> {
@@ -830,13 +844,13 @@ fn own_local(to: &Grantee) -> Option<(&Identity, bool)> {
         Grantee::Group(who) => (who, true),
         Grantee::ServiceAccount(_) | Grantee::PlatformSupport {} => return None,
     };
-    is_own(who).then_some((who, is_group))
+    is_own_local(who).then_some((who, is_group))
 }
 
 /// Why a local user or a group of whom there is `found` has nothing; the inner `None`: they do. The outer one: it
 /// is not known, as they were not asked for or their record cannot be read.
-fn why_not(found: Option<Found>, is_group: bool) -> Option<Option<NotApplied>> {
-    match found? {
+fn why_not(found: Option<&LocalRead>, is_group: bool) -> Option<Option<NotApplied>> {
+    match found?.found {
         Found::Unreadable => None,
         Found::Active(_) | Found::Group => Some(None),
         Found::Disabled => Some(Some(NotApplied::UserDisabled)),

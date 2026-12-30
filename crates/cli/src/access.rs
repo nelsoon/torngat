@@ -321,11 +321,11 @@ pub(crate) enum AccessCmd {
         role_owner: Option<String>,
         /// user:PROVIDER/ID or group:PROVIDER/ID, with the identifier exactly as the identity
         /// provider gives it: never an e-mail address or a display name for a user. A local user of the
-        /// organization: user:local/NAME, or their uid in the name's place. Of another
-        /// organization, once both agreed that its people may come: user:ORG:PROVIDER/ID or
-        /// group:ORG:PROVIDER/ID, with the name of its provider. A local user of
-        /// the organization or a group of them: user:local/UID, group:local/UID. A service account of
-        /// the organization: orgs/ORG/serviceAccounts/ACCOUNT, as `torngat access list` shows it
+        /// organization: user:local/NAME, or their uid in the name's place. A group of local users:
+        /// group:local/UID. Of another organization, once both agreed that its people may come:
+        /// user:ORG:PROVIDER/ID or group:ORG:PROVIDER/ID, with the name of its provider. A service
+        /// account of the organization: orgs/ORG/serviceAccounts/ACCOUNT, as `torngat access list`
+        /// shows it
         #[arg(value_parser = parse_principal)]
         principal: Principal,
         #[command(flatten)]

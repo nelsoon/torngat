@@ -106,7 +106,7 @@ sessions end. The passkey that she makes with it replaces them all. For yourself
 ## Groups
 
 Local users can be in **groups**, which an `admin` makes in the API. A group of your identity provider is another thing: that one is
-managed there. No role, deny rule or eligibility can name a group of local users yet.
+managed there.
 
 ```
 POST /v1/orgs/acme/groups?group_id=network-team

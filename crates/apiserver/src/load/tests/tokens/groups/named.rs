@@ -3,6 +3,7 @@
 
 use super::super::super::conditions::{Says, cond};
 use super::super::super::grants::WEB;
+use super::super::super::troubleshoot::{CREATE, LIST, question};
 use super::super::emergency::Emergency;
 use super::super::local::{ELIGIBLE, all_of, gives, group, lets_ask, local, rule};
 use super::super::users::ANN;
@@ -166,6 +167,12 @@ async fn who_is_in_a_group_has_what_it_is_given() {
     };
     assert_eq!(changes().await, 200);
     assert_eq!(s.get(NETWORKS, &as_bob).await.0, 403);
+    // Why is told by the same groups.
+    let told = async |of: Uuid| {
+        let about = question(local(None, of), LIST, &web());
+        s.e.why(about).await["access"].clone()
+    };
+    assert_eq!([told(ann).await, told(bob).await], ["allowed", "denied"]);
 
     let everyone = [json!({"kind": "all"})];
     for (about, except, status) in [
@@ -182,6 +189,7 @@ async fn who_is_in_a_group_has_what_it_is_given() {
     s.e.done("POST", REMOVE, user("ann")).await;
     let as_ann = s.session_at(ann).await;
     assert_eq!(s.get(NETWORKS, &as_ann).await.0, 403);
+    assert_eq!(told(ann).await, "denied");
 
     // A group of the name that is created later is another.
     s.e.done("DELETE", &at_of(WEB, &role), json!({})).await;
@@ -354,23 +362,26 @@ async fn leaves_it_or_deletes_the_rule(under: Option<Value>) {
             "principals": [who], "permissions": permissions,
         }})
     };
-    let both = denies(&[deletes_rules, "iam.groups.removeMember"]);
-    s.e.done("POST", NEW_RULE, both).await;
-    let as_ann = s.session_at(ann).await;
-    for (method, uri, body, why) in [
-        ("DELETE", RULE, json!({}), deletes_rules),
-        ("POST", REMOVE, user("ann"), "iam.groups.removeMember"),
-    ] {
-        s.is_refused(&as_ann, (method, uri), body, (403, why)).await;
-    }
-    s.e.done("DELETE", RULE, json!({})).await;
+    let no_rule = denies(&["iam.denyRules.delete"]);
+    let (status, v) = s.keyed("POST", NEW_RULE, no_rule).await;
+    assert_eq!(status, 400, "{v}");
+    assert!(message(&v).contains("no deny rule can take"), "{v}");
 
-    s.e.done("POST", NEW_RULE, denies(&[deletes_rules])).await;
-    s.is_refused(&as_ann, ("DELETE", RULE), json!({}), (403, deletes_rules))
+    s.e.done("POST", NEW_RULE, denies(&[creates, removes]))
+        .await;
+    let as_ann = s.session_at(ann).await;
+    s.is_refused(&as_ann, ("POST", NEW_NETWORK), network(), (403, creates))
+        .await;
+    s.is_refused(&as_ann, ("POST", REMOVE), user("ann"), (403, removes))
+        .await;
+    s.does(&as_ann, "DELETE", RULE, json!({})).await;
+
+    s.e.done("POST", NEW_RULE, denies(&[creates])).await;
+    s.is_refused(&as_ann, ("POST", NEW_NETWORK), network(), (403, creates))
         .await;
     s.does(&as_ann, "POST", REMOVE, user("ann")).await;
     let as_ann = s.session_at(ann).await;
-    s.does(&as_ann, "DELETE", RULE, json!({})).await;
+    s.does(&as_ann, "POST", NEW_NETWORK, network()).await;
     s.end().await;
 }
 

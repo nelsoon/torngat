@@ -31,7 +31,7 @@ use crate::crud::{CAS_RETRIES, invalid, retry_wait};
 use crate::custom_roles::as_read;
 use crate::handlers::{body, in_own_task, name, now};
 use crate::load::NodeRead;
-use crate::local_users::{is_in, is_own};
+use crate::local_users::is_in;
 use crate::revision::check_etag;
 use crate::role_bindings::{
     self, Given, of_request, role_as, shown_as, still_there, too_long, write_on,
@@ -139,7 +139,7 @@ async fn approve_in(
                 // they asked for before is not.
                 if let (Member::Group(group), Actor::User(who)) =
                     (&eligibility.spec.principal, &record.asker)
-                    && is_own(group)
+                    && role_bindings::is_own_local(group)
                     && !is_in(st, (org, org_uid), who, group).await?
                 {
                     return Err(ApiError::FailedPrecondition(format!(

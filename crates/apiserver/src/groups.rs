@@ -117,12 +117,19 @@ pub(crate) struct View {
     /// By their name. One whose record cannot be read is in no group, as nothing says in which.
     users: BTreeMap<String, User>,
     has_unread_user: bool,
+    /// The names that a user has, those of whom no record can be read too.
+    user_names: BTreeSet<String>,
 }
 
 impl View {
     /// Of the organization `org`, which has the `uid`.
     pub(crate) async fn read(st: &AppState, org: &Name, uid: Uuid) -> Result<Self, ApiError> {
-        let of = vec![below(org, "groupnames")?, groups(org)?, users(org)?];
+        let of = vec![
+            below(org, "groupnames")?,
+            groups(org)?,
+            users(org)?,
+            user_names(org)?,
+        ];
         let set = ReadSet::new(Vec::new(), of)?;
         let read = match st.seam.read_set(set, st.loads.by()).await {
             // As only records that this server did not write are.
@@ -152,6 +159,9 @@ impl View {
                 .collect(),
             has_unread_user: users.len() < stored,
             users,
+            user_names: user_names
+                .map(|(key, _)| last_segment(&key).to_owned())
+                .collect(),
         })
     }
 
@@ -542,7 +552,7 @@ fn create(
 /// What `act` does to the group of which `read` was read; `None`: nothing.
 async fn decide(
     st: &AppState,
-    by: (&Authorized, &mut Option<Uuid>),
+    (by, asked): (&Authorized, &mut Option<Uuid>),
     a: &GroupName,
     view: &View,
     read: &Read,
@@ -578,7 +588,11 @@ async fn decide(
         Act::Add(AddGroupMemberRequest { user }) => {
             let change = change_member(a, view, (read, uid), (user, true))?;
             if let Some(change) = &change {
-                may_add(by, is_caller(by, change.of.2)).await?;
+                let user = change.of.2;
+                if *asked != Some(user) {
+                    may_add(by, is_caller(by, user)).await?;
+                    *asked = Some(user);
+                }
             }
             return Ok(change);
         }
