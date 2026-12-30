@@ -340,7 +340,7 @@ pub(crate) enum AccessCmd {
     /// organization
     Troubleshoot {
         /// user:PROVIDER/ID or orgs/ORG/serviceAccounts/ACCOUNT, as `torngat access list` shows them. A local
-        /// user is user:local/UID, and the platform's support is `platform_support`
+        /// user is user:local/NAME, and the platform's support is `platform_support`
         #[arg(long, value_parser = parse_asked)]
         principal: Principal,
         /// The permission, as a refusal names it: compute.instances.create
@@ -695,8 +695,12 @@ pub(crate) async fn access(c: &Client, cli: &Cli, cmd: &AccessCmd) -> Result<(),
         } => {
             let node = on.node(cli)?;
             let org = node.org().ok_or("give a place in an organization")?;
+            let mut principal = principal.clone();
+            if let Principal::User(who) = &mut principal {
+                user::by_uid(c, Some(org), who).await?;
+            }
             let asked = TroubleshootPolicyRequest {
-                principal: principal.clone(),
+                principal,
                 permission: permission.clone(),
                 groups: (*no_groups || !groups.is_empty()).then(|| groups.clone()),
                 node: node.clone(),

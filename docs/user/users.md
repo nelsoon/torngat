@@ -33,8 +33,9 @@ allowed to read users. With `user:local/UID` nobody is looked for: a program tha
 - A role stays hers when she is renamed, and somebody created later under her name gets none of it.
 - What names her shows the name that she has now, beside the `uid`: a role binding in `status.user_name`, an eligibility in the
   `user_name` of `status.principal` and of each of `status.approvers`, and a deny rule in `status.local_users`, which also says whether she is
-  `active`, `disabled` or `gone`. A request for a role for a time says the same in `local_users`, of who asked, approved and ended it. Whoever
-  can read one of these sees the names in it.
+  `active`, `disabled` or `gone`. A request for a role for a time says the same in `local_users`, of who asked, approved and ended it. The answer to
+  [why somebody has access](access.md#why-somebody-may-do-something-or-may-not) shows it in the role bindings. Whoever can read one of these sees the names in
+  it. `torngat whoami` tells Marie her own, and `GET /v1/orgs/acme/whoami` in `user_name`.
 
 ## Keep somebody out
 

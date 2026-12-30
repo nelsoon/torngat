@@ -44,7 +44,7 @@ node; without them no update can be made.
 - What names a local user of the organization by the `uid` shows the name too: a role binding and an eligibility in `user_name`, a deny rule
   and a request for access in `local_users`, with whether they are active, disabled or gone.
 - Commands that name a local user take `user:local/NAME` too, look the user up and send the `uid`: `torngat access grant`, `torngat access
-  eligible add` and `torngat deny-rule create`. Their lists show the name beside it.
+  eligible add`, `torngat access troubleshoot` and `torngat deny-rule create`. The lists show the name beside it.
 - An organization with a local user is not empty: it gets no first code of its emergency account.
 
 ## Folders

@@ -177,7 +177,7 @@ the last lines name those that would do. It changes nothing.
   too): ask on the organization. A deny rule on the project can still refuse them, and the refusal names that rule.
 - **It says nothing of people and service accounts of another organization**: ask an administrator of theirs about the account itself, and
   look at the role bindings here with `torngat access list`.
-- **A [local user](#local-users)** is asked about as `user:local/UID`, with the uid and not the name. They are in no group. One
+- **A [local user](#local-users)** is asked about as `user:local/marie`. They are in no group. One
   who is disabled is told as the people of a disabled identity provider are: `denied`, on a line of its own, with no role named.
 - `allowed` for `iam.users.resetPasskeys` does not cover the passkeys of another `admin`, or of one whom an
   eligibility names for it: only the [emergency account](#the-emergency-account) resets those.

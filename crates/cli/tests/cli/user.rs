@@ -168,6 +168,10 @@ async fn a_local_user_is_named_by_their_name() {
     assert!(!o.stderr.contains("passkey that signs in"), "{}", o.stderr);
     let list = u.ok("access list --org acme").await.stdout;
     assert!(list.contains(&shown), "{list}");
+    let why =
+        "access troubleshoot --principal user:local/marie --permission iam.users.list --org acme";
+    let told = u.ok(why).await.stdout;
+    assert!(told.contains(&format!("for user:local/{marie}")), "{told}");
     let o = u
         .ok(&format!("access grant admin user:local/{marie} --org acme"))
         .await;
