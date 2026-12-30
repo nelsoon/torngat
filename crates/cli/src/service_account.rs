@@ -9,14 +9,12 @@ use serde_json::{Value, json};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use torngat_api::Name;
+use torngat_api::external::{AllowExternalRequest, ExternalId, NotExternalId, TrustAccountRequest};
 use torngat_api::iam::{
     CreateServiceAccountKeyRequest, ServiceAccount, ServiceAccountKey, ServiceAccountSpec,
     UsableFrom,
 };
 use torngat_api::network::IpRange;
-use torngat_api::external::{
-    ExternalId, AllowExternalRequest, NotExternalId, TrustAccountRequest,
-};
 use torngat_pki::admin::AdminFingerprint;
 
 use crate::Cli;
@@ -346,7 +344,9 @@ async fn trust(c: &Client, cmd: &TrustCmd) -> Result<(), String> {
 
 async fn external(c: &Client, cli: &Cli, cmd: &ExternalCmd) -> Result<(), String> {
     match cmd {
-        ExternalCmd::List(one) => show_list(c, cli, &one.external(), &output::ALLOWED_EXTERNAL).await,
+        ExternalCmd::List(one) => {
+            show_list(c, cli, &one.external(), &output::ALLOWED_EXTERNAL).await
+        }
         ExternalCmd::Get(of) => {
             print_json(&parse(&c.request("GET", &of.path(), None).await?)?);
             Ok(())

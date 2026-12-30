@@ -10,7 +10,7 @@ mod compute;
 mod custom_constraint;
 mod deny_rule;
 mod eligible;
-mod suspension;
+mod external;
 mod group;
 mod http;
 mod input;
@@ -23,7 +23,6 @@ mod network;
 mod nodes;
 mod operation;
 mod output;
-mod external;
 mod placement;
 mod provider;
 mod quota;
@@ -32,6 +31,7 @@ mod session;
 mod settings;
 mod storage;
 mod support;
+mod suspension;
 mod tag;
 mod tenancy;
 mod user;
@@ -62,14 +62,14 @@ use common::{
 use compute::{ImageArgs, ImageCmd, InstanceCmd, image_body, instance_body, parse_ssh_keys};
 use custom_constraint::CustomConstraintCmd;
 use deny_rule::DenyRuleCmd;
-use suspension::SuspensionCmd;
+use external::ExternalCmd;
 use http::{Client, ClusterCa};
 use input::{
     ARMOUR_REFUSED, PRIVATE_KEY_REFUSED, api_body, armoured, holds_private_key, path_arg,
     without_input,
 };
 use login::LoginArgs;
-use members::{MemberCmd, end_waits, force_compute, show_removals, cancel_force_remove};
+use members::{MemberCmd, cancel_force_remove, end_waits, force_compute, show_removals};
 use network::{NetKind, NetworkArgs, NetworkCmd};
 use nodes::{
     NodeCmd, label_map, labels_arg, member_address_note, placement_change, relabelled,
@@ -77,7 +77,6 @@ use nodes::{
 };
 use operation::OperationCmd;
 use output::FileArg;
-use external::ExternalCmd;
 use placement::PlacementCmd;
 use provider::ProviderCmd;
 use quota::QuotaCmd;
@@ -85,9 +84,11 @@ use service_account::ServiceAccountCmd;
 use session::{Chosen, Place};
 use settings::{
     BOOT_SETTING, BootCmd, DefaultNodeRolesCmd, LevelCmd, NodeWritesCmd, StreamsCmd, cert_sha256,
-    change_boot, change_signer, default_node_roles, level, node_writes, print_boot, signer_sha256, streams,
+    change_boot, change_signer, default_node_roles, level, node_writes, print_boot, signer_sha256,
+    streams,
 };
 use storage::{PoolCmd, TypeCmd, VolumeCmd, pool_body, type_body, volume_body};
+use suspension::SuspensionCmd;
 use tag::TagCmd;
 use tenancy::{FolderCmd, OrgCmd, ProjectCmd};
 
@@ -568,7 +569,9 @@ async fn run_plain(cli: &Cli, body: Option<zeroize::Zeroizing<Vec<u8>>>) -> Resu
                 end_waits(c, cli, node, Some(*role), asked).await
             }
         },
-        Command::Node(NodeCmd::CancelForceRemoveRole { node }) => cancel_force_remove(c, cli, node).await,
+        Command::Node(NodeCmd::CancelForceRemoveRole { node }) => {
+            cancel_force_remove(c, cli, node).await
+        }
         Command::Member(MemberCmd::List { removed: false }) => {
             let v = parse(&c.request("GET", "/v1/platform/members", None).await?)?;
             if cli.output == Some(Format::Json) {
@@ -880,6 +883,70 @@ mod tests {
         }
         assert!(cli.ca_file.is_some() && cli.key_file.is_some());
         assert!(matches!(cli.command, Command::Whoami { organization } if organization.is_some()));
+    }
+
+    /// No old name is left in what `torngat` says of itself: its commands, options, value names and help.
+    /// The rest of what users read is scanned in `torngat-apiserver`'s `names` test.
+    #[test]
+    fn help_has_no_old_name() {
+        const REFUSED: &[&str] = &[
+            "emergency",
+            "visit",
+            "freez",
+            "froz",
+            "thaw",
+            "lifted",
+            "suspension lift",
+            "outside organization",
+            "torngat outside",
+            "account outside",
+            "newreference",
+            "new-reference",
+            "reference_time",
+            "--reference",
+            "member forget",
+            "withdraw",
+            "force-withdraw",
+            "custom limit",
+            "custom-limit",
+            "lets_in",
+            "lets_out",
+            "lets-",
+            "boot proof",
+            "boot-proof",
+            "torngat trust",
+            "new-nodes",
+        ];
+        fn said(command: &clap::Command, path: String, out: &mut Vec<(String, String)>) {
+            let mut text = vec![path.clone()];
+            text.extend(command.get_all_aliases().map(str::to_owned));
+            let about = [command.get_about(), command.get_long_about()];
+            text.extend(about.into_iter().flatten().map(ToString::to_string));
+            for arg in command.get_arguments() {
+                text.extend(arg.get_long().map(|l| format!("--{l}")));
+                let names = arg.get_value_names().unwrap_or_default();
+                text.extend(names.iter().map(ToString::to_string));
+                let help = [arg.get_help(), arg.get_long_help()];
+                text.extend(help.into_iter().flatten().map(ToString::to_string));
+            }
+            for sub in command.get_subcommands() {
+                said(sub, format!("{path} {}", sub.get_name()), out);
+            }
+            out.push((path, text.join("\n").to_lowercase()));
+        }
+        let mut commands = Vec::new();
+        said(&Cli::command(), "torngat".to_owned(), &mut commands);
+        assert!(commands.len() > 100, "{}", commands.len());
+        let mut found = Vec::new();
+        for (path, mut text) in commands {
+            // A request for access or for support says which of the caller's own it is for.
+            if path.contains("request") || path.starts_with("torngat support") {
+                text = text.replace("--reference", "");
+            }
+            let old = REFUSED.iter().filter(|old| text.contains(*old));
+            found.extend(old.map(|old| format!("{path}: {old}")));
+        }
+        assert!(found.is_empty(), "{found:#?}");
     }
 
     #[test]

@@ -238,7 +238,9 @@ async fn every_state_of_an_organization_has_a_way_in() {
             }
             Was::Suspended(_) => {
                 refused(new_provider("corp"), 403, "suspended").await;
-                let (_, v) = m.operator("GET", "/v1/platform/suspensions", json!({})).await;
+                let (_, v) = m
+                    .operator("GET", "/v1/platform/suspensions", json!({}))
+                    .await;
                 m.s.e.resume(v["items"][0]["uid"].as_str().unwrap()).await;
             }
             _ => {}

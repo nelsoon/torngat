@@ -957,7 +957,9 @@ pub fn lifted_line(resumed: &Value, left: Option<&[Value]>) -> String {
     let list = format!("torngat suspension list --org {org}");
     let project = resumed["project"].as_str();
     let line = match left {
-        None => format!("The suspension has ended. Whether another is on {on} is not known: {list}"),
+        None => {
+            format!("The suspension has ended. Whether another is on {on} is not known: {list}")
+        }
         Some(left) => {
             // Of a project: its organization's, or a later one of its own; of an organization: any.
             let on_it = |f: &&Value| {
@@ -2746,7 +2748,10 @@ mod tests {
             line.contains("at T, for the reason \"unpaid^[[2J\". If"),
             "{line}"
         );
-        assert!(line.contains("torngat suspension resume u1 --reason"), "{line}");
+        assert!(
+            line.contains("torngat suspension resume u1 --reason"),
+            "{line}"
+        );
     }
 
     /// A resume says when what it was on stays suspended by another suspension: a project by its
@@ -2759,7 +2764,11 @@ mod tests {
         for (resumed, left, want) in [
             (&org, vec![], free),
             (&of("web"), vec![of("db")], free),
-            (&of("web"), vec![of("web")], "but acme/web is still suspended"),
+            (
+                &of("web"),
+                vec![of("web")],
+                "but acme/web is still suspended",
+            ),
             (
                 &of("web"),
                 vec![org.clone(), of("db")],

@@ -50,11 +50,11 @@ use crate::Cli;
 use crate::common::{
     config_file, key_file, make_folder_of, parse, print, print_json, write_new_private,
 };
-use crate::service_account::AccountName;
 use crate::http::{ApiError, Client, ClusterCa, KeyFile, TIMEOUT, customer_in, local, settled};
 use crate::issuer::{self, NotRenewed, Renewed};
 use crate::login_file::LoginFile;
 use crate::output::{self, FileArg};
+use crate::service_account::AccountName;
 
 /// The file's format.
 const VERSION: u32 = 3;
@@ -148,7 +148,8 @@ enum Whose {
     /// A person, at an identity provider.
     Provider(AtProvider),
     /// The organization's super admin.
-    #[serde(rename = "emergency")] SuperAdmin {},
+    #[serde(rename = "emergency")]
+    SuperAdmin {},
     /// A local user of the organization, by their uid.
     LocalUser { uid: String },
     /// A service account of another organization, on a switch.
@@ -1810,7 +1811,10 @@ pub(crate) struct ImpersonateArgs {
 
 /// Where the session at `to` is kept.
 fn kept_at(to: &Name, name: Option<&Name>) -> Result<Place, String> {
-    Ok(Place::new(config_file("sessions")?, name.unwrap_or(to).clone()))
+    Ok(Place::new(
+        config_file("sessions")?,
+        name.unwrap_or(to).clone(),
+    ))
 }
 
 fn say_made(to: &Name, place: &Place, told: Told, with: &str) {

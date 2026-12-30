@@ -532,9 +532,10 @@ impl Node {
             until_ready(&sent, uri)
         };
         let from = "Origin: https://login.example\r\n";
-        let step = |step: &str, body| page(from, &format!("/emergency:{step}"), &body);
+        let step = |step: &str, body| page(from, &format!("/passkeys:{step}"), &body);
         let code = code["code"].as_str().unwrap();
-        let key = torngat_apiserver::testing::use_super_admin_code(code, |of, body| step(of, body).0);
+        let key =
+            torngat_apiserver::testing::use_super_admin_code(code, |of, body| step(of, body).0);
         let asked = step("challenge", json!({})).0;
         let (_, told) = step("signIn", key.answer(&asked));
         let told = String::from_utf8(told).unwrap();

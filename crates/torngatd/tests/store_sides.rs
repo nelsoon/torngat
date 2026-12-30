@@ -3488,7 +3488,7 @@ const OPERATORS_TOO: [(&str, &str); 22] = [
     ("images.rs", SHARED),
     ("load.rs", SHARED),
     ("networks.rs", OF_SYSTEM),
-    ("outside.rs", OF_SYSTEM),
+    ("external.rs", OF_SYSTEM),
     ("role_bindings.rs", SHARED),
     ("storage.rs", SHARED),
     ("tag_bindings.rs", OF_SYSTEM),
@@ -4522,7 +4522,7 @@ const NAMES_AN_ORGANIZATION: &[(&str, &str, usize, &str)] = &[(
 /// organization is not like any other: it is said in docs/SECURITY-NOTES.md (tenancy).
 const READS_THE_SYSTEM_ORGANIZATION_S_NAME: &[(&str, &str)] = &[
     // It lets nobody in or out, no organization says so of it, and nobody switches it or from it.
-    ("api/src/outside.rs", "two_customers"),
+    ("api/src/external.rs", "two_customers"),
     ("api/src/tenancy.rs", "is_on_operators_side"),
     ("crates/apiserver/src/auth.rs", "asked_of"),
     ("crates/apiserver/src/auth.rs", "credential"),
@@ -4699,7 +4699,7 @@ fn only_these_places_read_the_platform_organization_s_name() {
     assert_eq!(
         outside,
         [
-            ("api/src/outside.rs", 1),
+            ("api/src/external.rs", 1),
             ("api/src/tenancy.rs", 2),
             ("crates/apiserver/src/identity_providers.rs", 1),
             ("crates/apiserver/src/local_users.rs", 1),

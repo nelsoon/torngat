@@ -9,8 +9,8 @@ use clap::{Args, Subcommand};
 use serde_json::{Value, json};
 use torngat_api::Name;
 use torngat_api::deny::{
-    CreateDenyRuleRequest, DenyPrincipal, MAX_DENY_RULES_PER_ORGANIZATION, NewDenyRuleSpec,
-    ExternalOrganization, PermissionSet,
+    CreateDenyRuleRequest, DenyPrincipal, ExternalOrganization, MAX_DENY_RULES_PER_ORGANIZATION,
+    NewDenyRuleSpec, PermissionSet,
 };
 use torngat_api::iam::{Node, Principal};
 
@@ -349,7 +349,13 @@ mod tests {
         assert!(of(&format!("acme/{long}")).is_ok());
         assert!(of(&format!("acme/{long}a")).is_err());
         for bad in [
-            "suspension", "acme/", "/x", "acme/a/b", "acme/..", "acme/a?b", "acme/A",
+            "suspension",
+            "acme/",
+            "/x",
+            "acme/a/b",
+            "acme/..",
+            "acme/a?b",
+            "acme/A",
         ] {
             assert!(of(bad).is_err(), "{bad}");
         }

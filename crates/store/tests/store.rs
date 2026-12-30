@@ -2476,7 +2476,7 @@ fn transact_is_called_only_where_allowed() {
         "crates/apiserver/src/auth/exchange.rs",
         "crates/apiserver/src/load/tests/tokens/exchange.rs",
         "crates/apiserver/src/auth/passkey.rs",
-        "crates/apiserver/src/load/tests/tokens/emergency.rs",
+        "crates/apiserver/src/load/tests/tokens/passkey.rs",
         "crates/controller/src/join.rs",
         "crates/apiserver/src/handlers.rs",
         "crates/apiserver/src/platform/nodes.rs",
@@ -2626,7 +2626,7 @@ fn a_transaction_entry_is_made_only_where_allowed() {
             || f == "crates/apiserver/src/auth/browser.rs"
             || f == "crates/apiserver/src/load/tests/tokens/exchange.rs"
             || f == "crates/apiserver/src/auth/passkey.rs"
-            || f == "crates/apiserver/src/load/tests/tokens/emergency.rs"
+            || f == "crates/apiserver/src/load/tests/tokens/passkey.rs"
             || f == "crates/controller/tests/suspension.rs"
             || f == "crates/members/src/proved.rs"
             || f == "crates/apiserver/src/power.rs"

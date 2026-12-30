@@ -5,8 +5,6 @@ use serde_json::{Value, json};
 use torngat_api::Name;
 use torngat_api::iam::Node;
 
-use crate::session::{self, SwitchArgs};
-use crate::suspension::{self, Target, Why};
 use crate::Cli;
 use crate::common::{
     NameArg, answer, org_and_project, parse, parse_name, patch_spec, print_json, show_list,
@@ -18,6 +16,8 @@ use crate::moves::{self, To};
 use crate::nodes::made_until;
 use crate::output;
 use crate::quota::ProjectLimits;
+use crate::session::{self, SwitchArgs};
+use crate::suspension::{self, Target, Why};
 
 const ORGS_PATH: &str = "/v1/platform/organizations";
 
@@ -572,7 +572,9 @@ pub(crate) async fn org(c: &Client, cli: &Cli, cmd: &OrgCmd) -> Result<(), Strin
             }
             patch_spec(c, &path, spec).await.map(drop)
         }
-        OrgCmd::SuperAdminStatus { name } => show(c, &format!("{ORGS_PATH}/{name}/superAdmin")).await,
+        OrgCmd::SuperAdminStatus { name } => {
+            show(c, &format!("{ORGS_PATH}/{name}/superAdmin")).await
+        }
         OrgCmd::Quota(OrgQuotaCmd::Get(a)) => show(c, &format!("/v1/orgs/{}/quota", a.name)).await,
         OrgCmd::SuperAdmin { name } => show(c, &format!("/v1/orgs/{name}/superAdmin")).await,
         OrgCmd::RemoveSuperAdminPasskey { name, passkey } => {

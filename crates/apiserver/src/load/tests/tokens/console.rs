@@ -484,7 +484,7 @@ async fn an_open_console_of_a_guest_ends_with_the_session_at_home() {
             }
             _ => {
                 let on = json!({"kind": "organization", "org": "partner"});
-                let everybody = json!([{"kind": "outside", "organization": "acme"}]);
+                let everybody = json!([{"kind": "external", "organization": "acme"}]);
                 let rule = json!({
                     "node": on, "spec": {"principals": everybody, "sets": ["changes"]},
                 });

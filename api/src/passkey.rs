@@ -482,7 +482,8 @@ mod tests {
     #[test]
     fn a_user_s_enrolment_known_answers() {
         assert_eq!(AccountKind::default(), AccountKind::SuperAdmin);
-        known(&AccountKind::SuperAdmin, r#""emergency""#);
+        known(&AccountKind::SuperAdmin, r#""super_admin""#);
+        assert!(serde_json::from_str::<AccountKind>(r#""emergency""#).is_err());
         known(&AccountKind::User, r#""user""#);
         let ann = Name::new("ann").unwrap();
         let begin = BeginPasskeyEnrolment {

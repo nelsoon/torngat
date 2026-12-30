@@ -82,7 +82,7 @@ impl SuperAdmin {
     }
 
     pub(super) async fn step(&self, org: &str, step: &str, body: Value) -> (u16, Value) {
-        let uri = format!("/v1/orgs/{org}/emergency:{step}");
+        let uri = format!("/v1/orgs/{org}/passkeys:{step}");
         let (status, _, v) = self.s.send(page(&uri, body)).await;
         (status.as_u16(), v)
     }
@@ -158,7 +158,7 @@ async fn an_empty_organization_gets_its_super_admin() {
     let who = m.get("/v1/orgs/fresh/whoami", &cookie_of(&told)).await;
     assert_eq!(
         (who.0.as_u16(), &who.2["provider"]),
-        (200, &json!("emergency"))
+        (200, &json!("super-admin"))
     );
     let v = m.seen("fresh").await;
     assert_eq!(
@@ -176,10 +176,7 @@ async fn an_empty_organization_gets_its_super_admin() {
         .await;
     assert_eq!(status, 401, "used");
     let (status, v) = m.new_code("fresh", FIRST).await;
-    assert!(
-        status == 409 && why(&v).contains("a super admin"),
-        "{v}"
-    );
+    assert!(status == 409 && why(&v).contains("a super admin"), "{v}");
     assert_eq!(m.all().await, before);
     m.s.end().await;
 }

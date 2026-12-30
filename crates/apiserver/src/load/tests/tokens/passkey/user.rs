@@ -24,10 +24,7 @@ struct Ann {
 
 /// What a page or a program sends for a local user of `org`.
 fn of_user(org: &str, act: &str, body: Value) -> Request<Body> {
-    page(
-        &format!("/v1/orgs/{org}/emergency:{act}?account=user"),
-        body,
-    )
+    page(&format!("/v1/orgs/{org}/passkeys:{act}?account=user"), body)
 }
 
 /// `body` of the enrolment with the `code` of the user `name`.

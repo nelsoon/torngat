@@ -105,10 +105,10 @@ pub(crate) struct LoginArgs {
     #[arg(long, value_name = "URL", requires = "passkey", value_parser = passkey::page_at)]
     sign_in: Option<String>,
     /// The identity provider's address, exactly as the organization recorded it
-    #[arg(long, required_unless_present_any = ["file", "emergency", "user"])]
+    #[arg(long, required_unless_present_any = ["file", "super_admin", "user"])]
     pub issuer: Option<String>,
     /// The client id made at the provider for signing in to Torngat
-    #[arg(long, required_unless_present_any = ["file", "emergency", "user"])]
+    #[arg(long, required_unless_present_any = ["file", "super_admin", "user"])]
     pub client_id: Option<String>,
     /// Another scope to ask for besides `openid` and the login file's; again for more. Many providers let a session be
     /// renewed only with `offline_access`

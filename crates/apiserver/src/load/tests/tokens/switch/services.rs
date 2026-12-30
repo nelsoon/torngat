@@ -40,8 +40,10 @@ pub(in super::super) fn beside(
 
 /// Asks to act as `account` of `org`.
 fn act_as(org: &str, account: &str, reference: &str) -> Value {
-    json!({"organization": org, "act_as": {"account": account, "reference": reference}})
+    json!({"organization": org, "service_account": account, "external_id": reference})
 }
+
+const IMPERSONATE: &str = "/v1/orgs/acme/sessions:impersonate";
 
 fn labels() -> Value {
     json!({"labels": {"at": Uuid::now_v7()}})
@@ -116,7 +118,7 @@ impl SignedIn {
     /// The answer to `prog`, which asks to act as `account` of `org`, with its key `ci`.
     async fn asks_to_act(&self, org: &str, account: &str, reference: &str) -> (u16, Value) {
         let asked = act_as(org, account, reference);
-        let (status, _, v) = self.send(by(CI, "POST", SWITCHES, asked)).await;
+        let (status, _, v) = self.send(by(CI, "POST", IMPERSONATE, asked)).await;
         (status.as_u16(), v)
     }
 
@@ -368,10 +370,10 @@ async fn a_service_that_may_not_act_there_is_told_one_thing() {
     for (req, told) in [
         (
             by(CI, "POST", SWITCHES, of_person.clone()),
-            "a service account sends",
+            "a service account uses",
         ),
         (
-            request("POST", SWITCHES, &ann, of_service.clone()),
+            request("POST", IMPERSONATE, &ann, of_service.clone()),
             "for a service account",
         ),
     ] {
@@ -379,7 +381,7 @@ async fn a_service_that_may_not_act_there_is_told_one_thing() {
         let said = v["error"]["message"].as_str().unwrap();
         assert!(status == 400 && said.contains(told), "{v}");
     }
-    let (status, v) = s.e.by_key("POST", SWITCHES, of_service).await;
+    let (status, v) = s.e.by_key("POST", IMPERSONATE, of_service).await;
     assert_eq!(status, 400, "an administrator's key: {v}");
     assert_eq!(s.asks_to_act("acme", "app", &now).await.0, 400);
     s.end().await;
@@ -427,7 +429,7 @@ async fn a_service_s_switch_ends_with_what_it_rests_on() {
             assert_eq!(told, (401, &want), "{what:?} {uri}");
         }
         let asked = act_as("partner", "app", &reference);
-        let again = s.send(at_web(by(CI, "POST", SWITCHES, asked))).await;
+        let again = s.send(at_web(by(CI, "POST", IMPERSONATE, asked))).await;
         assert!([401, 403].contains(&again.0.as_u16()), "{what:?}");
         s.end().await;
     }
@@ -489,7 +491,10 @@ async fn a_service_has_a_number_of_sessions_and_none_is_ended_for_another() {
     for _ in 1..MAX_SESSIONS_OF_SERVICE {
         s.acts(&reference).await;
     }
-    assert_eq!((MAX_SESSIONS_OF_SERVICE, s.exact_switches().await), (32, 32));
+    assert_eq!(
+        (MAX_SESSIONS_OF_SERVICE, s.exact_switches().await),
+        (32, 32)
+    );
     let (status, v) = s.asks_to_act("partner", "app", &reference).await;
     let told = (status, reason(&v));
     assert_eq!(told, (429, &json!(SERVICE_SESSIONS_FULL)), "{v}");
@@ -537,7 +542,7 @@ async fn sessions_that_let_nobody_in_do_not_keep_a_service_out() {
     s.ends_service(Ended::KeyRemoved).await;
     let spare = async |reference: &str| {
         let asked = act_as("partner", "app", reference);
-        let (status, _, v) = s.send(by(SPARE, "POST", SWITCHES, asked)).await;
+        let (status, _, v) = s.send(by(SPARE, "POST", IMPERSONATE, asked)).await;
         (status.as_u16(), v)
     };
     for made in 1..=MAX_SESSIONS_OF_SERVICE {
@@ -583,7 +588,7 @@ async fn a_service_s_switch_is_used_from_its_addresses_alone() {
     let ranges = json!({"usable_from": {"addresses": ["203.0.113.0/24"]}});
     s.change_account(PROG, ranges).await;
     let asked = act_as("partner", "app", &reference);
-    let make = |peer| at_address(peer, by(CI, "POST", SWITCHES, asked.clone()));
+    let make = |peer| at_address(peer, by(CI, "POST", IMPERSONATE, asked.clone()));
     let (status, _, v) = s.send(make(INSIDE)).await;
     assert_eq!(status, 201, "{v}");
     let token = v["token"].as_str().unwrap();
@@ -616,7 +621,7 @@ async fn a_service_s_switch_is_used_from_the_addresses_of_both_accounts() {
         s.change_account(account, from).await;
     };
     let asked = async |peer: &str, reference: &str| {
-        let req = by(CI, "POST", SWITCHES, act_as("partner", "app", reference));
+        let req = by(CI, "POST", IMPERSONATE, act_as("partner", "app", reference));
         let (status, _, v) = s.send(at_address(peer, req)).await;
         (status.as_u16(), v)
     };
@@ -688,7 +693,12 @@ async fn the_log_says_whose_addresses_refused_a_service() {
     s.ends_service(Ended::AppElsewhere).await;
     {
         let (_set, lines) = logged("the account it would act as does not work from");
-        let ask = by(CI, "POST", SWITCHES, act_as("partner", "app", &reference));
+        let ask = by(
+            CI,
+            "POST",
+            IMPERSONATE,
+            act_as("partner", "app", &reference),
+        );
         assert_eq!(s.send(from(outside, ask)).await.0, 403);
         let lines = lines();
         assert_eq!(lines.len(), 1, "{lines:?}");
@@ -761,8 +771,10 @@ async fn a_suspension_of_either_organization_holds_a_service_s_switch() {
         let token = s.acts(&reference).await;
         let was = s.e.raw(SITE_KEY).await;
         let suspension = async || {
-            let suspension = json!({"organization": suspended, "level": "stopped", "reason": "unpaid"});
-            s.e.done("POST", "/v1/platform/suspensions", suspension).await;
+            let suspension =
+                json!({"organization": suspended, "level": "stopped", "reason": "unpaid"});
+            s.e.done("POST", "/v1/platform/suspensions", suspension)
+                .await;
         };
         let write = || beside(CI, &token, "PATCH", SITE, labels());
         let raced = s.write(write(), SITE_KEY, suspension).await;

@@ -189,10 +189,16 @@ fn every_place_that_a_handler_asks_on_is_known() {
         ("access_requests.rs end_in: .lacks_past_a_suspension(", 2),
         ("access_requests.rs get_access_request: Sees::of(", 1),
         ("access_requests.rs is_to_answer: .lacks(", 1),
-        ("access_requests.rs is_to_answer: .lacks_past_a_suspension(", 1),
+        (
+            "access_requests.rs is_to_answer: .lacks_past_a_suspension(",
+            1,
+        ),
         ("access_requests.rs list_access_requests: Sees::of(", 1),
         ("access_requests/approve.rs approve_in: .giving_in(", 1),
-        ("custom_constraints/trial.rs test_custom_constraint: .also_now(", 1),
+        (
+            "custom_constraints/trial.rs test_custom_constraint: .also_now(",
+            1,
+        ),
         ("deny_rules.rs that_name:  named_to(", 1),
         ("eligibilities.rs create_in: .giving_in(", 2),
         ("eligibilities.rs get_eligibility: Sees::of(", 1),
@@ -235,12 +241,12 @@ const KNOWN: &[&str] = &[
     "auth.rs decide: to read",
     "auth.rs signed_in: to check",
     "auth/browser.rs let_in: to read",
-    "auth/emergency/providers.rs list: to providers_of",
     "auth/exchange.rs has_a_role: to read",
     // Of a sign-in with a provider's code: the providers, and the controller program's opening of the
     // client's secret, which writes nothing.
     "auth/exchange/code.rs session_by: to finishing",
     "auth/exchange/code.rs made: to by_code",
+    "auth/passkey/providers.rs list: to providers_of",
     "platform/admin_keys.rs add_key: to read",
     "platform/admin_keys.rs get_keys: to read",
     "platform/admin_keys.rs remove_key: to read",
@@ -500,6 +506,7 @@ fn every_create_and_resize_is_checked() {
         "access_requests.rs end_in: write_on",
         "access_requests/approve.rs approve_in: write_on",
         "eligibilities.rs delete_in: write_on",
+        "external.rs change: write_on",
         "identity_providers.rs create_in: write_in",
         "identity_providers.rs delete_in: write_in",
         "identity_providers.rs put: write_in",
@@ -510,7 +517,6 @@ fn every_create_and_resize_is_checked() {
         "identity_providers.rs update_in: put",
         "identity_providers.rs write_in: state::write",
         "identity_providers.rs write_in: transact_within",
-        "outside.rs change: write_on",
         // The code for an organization's super admin, made by the operator.
         "platform/super_admin_codes.rs make: write_at",
         "platform/super_admin_codes.rs new_setup_code: make",

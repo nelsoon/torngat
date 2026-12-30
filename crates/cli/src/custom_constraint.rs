@@ -12,7 +12,8 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use torngat_api::Name;
 use torngat_api::custom_constraint::{
-    CreateCustomConstraintRequest, ConstrainedKind, ConstrainedMethod, UpdateCustomConstraintRequest, scan,
+    ConstrainedKind, ConstrainedMethod, CreateCustomConstraintRequest,
+    UpdateCustomConstraintRequest, scan,
 };
 
 use crate::Cli;

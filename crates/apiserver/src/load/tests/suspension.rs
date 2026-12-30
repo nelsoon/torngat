@@ -336,7 +336,11 @@ async fn a_suspension_is_told_before_a_limit() {
         let suspension = e.suspension(&on).await;
         let (status, told) = ask("POST", VOLUME, &volume).await;
         let reason = &told["error"]["details"][0]["reason"];
-        assert_eq!((status, reason), (403, &json!("SUSPENDED")), "{on:?}: {told}");
+        assert_eq!(
+            (status, reason),
+            (403, &json!("SUSPENDED")),
+            "{on:?}: {told}"
+        );
         assert_eq!(ask("GET", LIMITS, &json!(null)).await, (200, set.clone()));
         if on == org() {
             let (status, told) = ask("PUT", LIMITS, &looser).await;
@@ -640,7 +644,7 @@ async fn a_side_tells_of_no_suspension_of_an_organization_it_does_not_serve() {
                 let by_key = e.call_on(only, true, by_key, method, &uri, json!({})).await;
                 let of_strangers = path.ends_with("/signIn")
                     || path.contains("/sessions/current:")
-                    || path.starts_with("/v1/orgs/{org}/emergency:")
+                    || path.starts_with("/v1/orgs/{org}/passkeys:")
                         && !path.ends_with(":removePasskey");
                 if of_strangers && side == Side::Tenant {
                     // It looks at no credential, and nobody signs in so here.

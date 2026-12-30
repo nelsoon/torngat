@@ -188,7 +188,7 @@ async fn who_is_named_of_another_organization_must_be_let_in() {
         for provider in ["idp", "none"] {
             assert_eq!(asks("acme", provider).await, nothing, "{what}");
         }
-        let everybody = json!([{"kind": "outside", "organization": "acme"}]);
+        let everybody = json!([{"kind": "external", "organization": "acme"}]);
         let everybody = rule(everybody, json!([]));
         let told = s.not_named(&new_rule("r"), everybody).await;
         assert_eq!(told, nothing, "{what}");
@@ -648,7 +648,7 @@ async fn a_rule_is_made_about_people_of_another_organization() {
         status.as_u16()
     };
     assert_eq!((changes("ann").await, changes("bob").await), (200, 200));
-    let everybody = || json!([{"kind": "outside", "organization": "acme"}]);
+    let everybody = || json!([{"kind": "external", "organization": "acme"}]);
     for (name, body, want) in [
         ("all-but-ann", rule(everybody(), json!([ann()])), (200, 403)),
         ("ann", rule(json!([ann()]), json!([])), (403, 200)),

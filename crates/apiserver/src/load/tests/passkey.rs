@@ -163,6 +163,12 @@ async fn no_identity_provider_has_the_super_admin_s_name() {
     let (status, v) = make("emergency").await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
     assert!(v.contains("no identity provider is named emergency"), "{v}");
+    let (status, v) = make("super-admin").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
+    assert!(
+        v.contains("no identity provider is named super-admin"),
+        "{v}"
+    );
     let (status, v) = make("emergencies").await;
     assert_eq!(status, StatusCode::OK, "{v}");
     e.store.shutdown().await.unwrap();

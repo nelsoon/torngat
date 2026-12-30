@@ -101,7 +101,7 @@ async fn a_code_redeems_once_with_its_secret_alone() {
     let session = &v["session"];
     let kind = (&session["client"], session.get("renewable_until"));
     assert_eq!(kind, (&json!("cli"), None));
-    assert_eq!(v["who"]["provider"], "emergency");
+    assert_eq!(v["who"]["provider"], "super-admin");
     assert_eq!(m.stored().await.uses(), 2, "shown, and signed in");
     assert_eq!(m.rows(USES).await, 2);
 

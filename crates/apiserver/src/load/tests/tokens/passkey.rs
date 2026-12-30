@@ -18,16 +18,16 @@ use torngat_pki::SessionToken;
 use torngat_store::Transaction;
 
 use super::super::custom::{READS, give_own};
-use super::super::suspension::LEVELS;
 use super::super::grants::parsed;
+use super::super::suspension::LEVELS;
 use super::bound::REGISTRATION;
 use super::exchange::{COUNT_KEY, endless};
 use super::session::key_of;
 use super::web::{APP, cooked, from, sent_from, web_app_at};
 use super::*;
 use crate::auth::MAX_REFUSALS;
-use crate::auth::passkey::{AT_ONCE, AT_ONCE_EACH};
 use crate::auth::exchange::MAX_SESSIONS;
+use crate::auth::passkey::{AT_ONCE, AT_ONCE_EACH};
 use crate::body_time::{BODY_TIME, SIGN_IN_BODY_TIME};
 
 const CHALLENGE: &str = "/v1/orgs/acme/passkeys:challenge";
@@ -191,7 +191,7 @@ async fn the_super_admin_signs_in_with_its_passkey() {
     let left = v["session"]["expires_in"].as_i64().unwrap();
     assert!((3590..=SUPER_ADMIN_SESSION_LIFE.whole_seconds()).contains(&left));
     let who = |v: &Value| (v["provider"].clone(), v["subject"].clone());
-    let itself = (json!("emergency"), json!("account"));
+    let itself = (json!("super-admin"), json!("account"));
     assert_eq!(who(&v["who"]), itself, "{v}");
 
     let (status, _, v) = m.get(WHOAMI, &cookie).await;
@@ -778,7 +778,7 @@ async fn the_super_admin_asks_for_no_role_and_cancels() {
     let one = format!("{REQUESTS}/{}:cancel", made["uid"].as_str().unwrap());
     let (status, _, v) = m.s.send(cooked("POST", &one, &cookie, json!({}))).await;
     assert_eq!(status, 200, "{v}");
-    assert_eq!(v["ended"]["who"], json!({"kind": "emergency_account"}));
+    assert_eq!(v["ended"]["who"], json!({"kind": "super_admin"}));
     assert_eq!(v["ended"]["cause"], "cancelled");
     m.s.end().await;
 }
@@ -800,7 +800,7 @@ async fn the_super_admin_answers_support() {
         let (status, _, v) = m.s.send(cooked("POST", &uri, &cookie, json!({}))).await;
         assert_eq!(status, 200, "{how}: {v}");
         let who = v.pointer(says).unwrap();
-        assert_eq!(*who, json!({"kind": "emergency_account"}), "{how}");
+        assert_eq!(*who, json!({"kind": "super_admin"}), "{how}");
     }
     m.s.end().await;
 }
@@ -831,7 +831,7 @@ async fn the_super_admin_revokes_a_role_for_a_time() {
     let revoke = cooked("POST", &one("revoke"), &cookie, json!({}));
     let (status, _, v) = m.s.send(revoke).await;
     assert_eq!(status, 200, "{v}");
-    assert_eq!(v["ended"]["who"], json!({"kind": "emergency_account"}));
+    assert_eq!(v["ended"]["who"], json!({"kind": "super_admin"}));
     assert!(m.s.e.store.get(&binding).await.unwrap().is_none());
     m.s.end().await;
 }

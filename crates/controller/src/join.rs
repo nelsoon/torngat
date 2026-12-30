@@ -1468,11 +1468,9 @@ mod tests {
     /// parts would pass it; a prefix reader such as the backup sees every key).
     #[test]
     fn the_setting_is_read_only_in_the_join() {
-        const ALLOWED: [&str; 5] = [
+        const ALLOWED: [&str; 3] = [
             "crates/controller/src/join.rs",
             "crates/apiserver/src/platform/settings.rs",
-            "crates/apiserver/src/routes.rs",
-            "crates/cli/src/settings.rs",
             "api/src/settings.rs",
         ];
         let found = platform_files_naming("newnodes");

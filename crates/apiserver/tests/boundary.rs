@@ -25,7 +25,7 @@ use torngat_api::settings::{BootSettings, ImageSettings};
 use torngat_api::tag::{CreateTagKeyRequest, NewTagValue};
 use torngat_api::troubleshoot::TroubleshootPolicyRequest;
 use torngat_api::user::CreateUserRequest;
-use torngat_api::{Name, compute, suspension, identity, image, network, node, storage, tenancy};
+use torngat_api::{Name, compute, identity, image, network, node, storage, suspension, tenancy};
 use torngat_apiserver::{routes, testing};
 use torngat_iam::Permission;
 use torngat_store::{Key, Precondition, Store};
@@ -1242,7 +1242,8 @@ async fn every_validate_runs_on_the_other_requests() {
             "/v1/orgs/acme/constraints/custom?custom_constraint_id=size",
             json!({"kind": "instance", "on": ["create"], "expression": "(", "message": "No."}),
             |body| {
-                let asked: CreateCustomConstraintRequest = serde_json::from_value(body.clone()).unwrap();
+                let asked: CreateCustomConstraintRequest =
+                    serde_json::from_value(body.clone()).unwrap();
                 let refused = asked.named(Name::new("size").unwrap()).validate();
                 refused.err().map(|e| e.to_string())
             },
@@ -1476,6 +1477,7 @@ fn the_kinds_checked_are_every_kind_a_client_writes() {
                 | "/v1/orgs/{org}/serviceAccounts/{account}/trusts/{other}/{trusted}"
                 // The name of an organization: `who_may_not_switch_is_told_one_thing`.
                 | "/v1/orgs/{org}/sessions:switch"
+                | "/v1/orgs/{org}/sessions:impersonate"
         ) {
             continue;
         }

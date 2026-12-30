@@ -966,19 +966,19 @@ pub(crate) const SESSIONS: &str = "/v1/orgs/{org}/sessions";
 pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
     use crate::handlers::*;
     use crate::platform::{
-        self, access_requests as support, admin_keys, backup, super_admin_codes, super_admin_status,
-        suspensions as platform_suspensions, host_networks, identity_providers as operators, join_tokens,
-        members, nodes, operations, organizations, placement, pools, provider_networks, quotas,
-        registrations, removals, renewal_tokens, roles, settings, version::get_version,
-        volume_types,
+        self, access_requests as support, admin_keys, backup, host_networks,
+        identity_providers as operators, join_tokens, members, nodes, operations, organizations,
+        placement, pools, provider_networks, quotas, registrations, removals, renewal_tokens,
+        roles, settings, super_admin_codes, super_admin_status,
+        suspensions as platform_suspensions, version::get_version, volume_types,
     };
     use crate::{
         access_requests, allowed,
         auth::browser,
         auth::passkey::{enrolment, program, providers},
         catalog, console, constraints, custom_constraints, custom_roles, deny_rules, eligibilities,
-        super_admin, suspensions, groups, identity_providers, images, networks, external, power,
-        quotas as customers_quotas, role_bindings, service_accounts, storage, tag_bindings, tags,
+        external, groups, identity_providers, images, networks, power, quotas as customers_quotas,
+        role_bindings, service_accounts, storage, super_admin, suspensions, tag_bindings, tags,
         tenancy, tokens, troubleshoot, trusts, users,
     };
     use Group::*;
@@ -1982,7 +1982,10 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
         Security,
         platform(PlatformSuspensionsResume)
             .with_methods(&[(platform_suspensions::LIFT, PlatformSuspensionsResume)]),
-        custom(platform_suspensions::LIFT, platform_suspensions::resume_suspension),
+        custom(
+            platform_suspensions::LIFT,
+            platform_suspensions::resume_suspension,
+        ),
         vec![],
     )
     .add(
@@ -3103,8 +3106,8 @@ mod tests {
     use torngat_api::iam::RoleName;
     use torngat_api::tenancy::{State, StateKey};
     use torngat_iam::{
-        Catalogue, Facts, NodeFacts, Outcome, Owner, Provider, StoredBinding, UnderSuspension, User,
-        Who, decide,
+        Catalogue, Facts, NodeFacts, Outcome, Owner, Provider, StoredBinding, UnderSuspension,
+        User, Who, decide,
     };
 
     use super::*;
@@ -3450,7 +3453,11 @@ mod tests {
         assert_eq!(exchange, [(Verb::Post, "/v1/orgs/{org}/sessions")]);
         let own = "/v1/orgs/{org}/sessions/current";
         let switches = (Verb::Post, "/v1/orgs/{org}/sessions:switch");
-        assert_eq!(session, [(Verb::Get, own), (Verb::Delete, own), switches]);
+        let acts_as = (Verb::Post, "/v1/orgs/{org}/sessions:impersonate");
+        assert_eq!(
+            session,
+            [(Verb::Get, own), (Verb::Delete, own), switches, acts_as]
+        );
         // The whole of what is asked by nobody known.
         let of_nobody_known = [
             // By a browser itself, for a session whose cookie it sends (`crate::auth::browser`).
@@ -3680,6 +3687,7 @@ mod tests {
 /v1/orgs/{org}/sessions/current:register
 /v1/orgs/{org}/sessions/current:refresh
 /v1/orgs/{org}/sessions:switch
+/v1/orgs/{org}/sessions:impersonate
 /v1/orgs/{org}/whoami
 /v1/orgs/{org}/policy
 /v1/orgs/{org}/policy:troubleshoot
@@ -3856,6 +3864,7 @@ mod tests {
             "POST /v1/orgs/{org}/sessions/current:refresh",
             "GET /v1/orgs/{org}/signIn",
             "POST /v1/orgs/{org}/sessions:switch",
+            "POST /v1/orgs/{org}/sessions:impersonate",
             "POST /v1/orgs/{org}/passkeys:challenge",
             "POST /v1/orgs/{org}/passkeys:signIn",
             "POST /v1/orgs/{org}/passkeys:signInProgram",
@@ -4159,7 +4168,12 @@ mod tests {
                 "EnableIdentityProvider",
                 provider,
             ),
-            (":resume", "resume_suspension", "ResumeRequest", "Suspension"),
+            (
+                ":resume",
+                "resume_suspension",
+                "ResumeRequest",
+                "Suspension",
+            ),
             (
                 ":disable",
                 "disable_identity_provider",
@@ -4786,6 +4800,7 @@ POST /v1/orgs/{org}/sessions/current:register nobody-known
 POST /v1/orgs/{org}/sessions/current:refresh nobody-known
 GET /v1/orgs/{org}/signIn nobody-known
 POST /v1/orgs/{org}/sessions:switch own-session
+POST /v1/orgs/{org}/sessions:impersonate own-session
 POST /v1/orgs/{org}/passkeys:challenge nobody-known
 POST /v1/orgs/{org}/passkeys:signIn nobody-known
 POST /v1/orgs/{org}/passkeys:signInProgram nobody-known
@@ -5223,6 +5238,7 @@ POST /v1/orgs/{org}/sessions/current:register: nobody known
 POST /v1/orgs/{org}/sessions/current:refresh: nobody known
 GET /v1/orgs/{org}/signIn: nobody known
 POST /v1/orgs/{org}/sessions:switch: whose session it is
+POST /v1/orgs/{org}/sessions:impersonate: whose session it is
 POST /v1/orgs/{org}/passkeys:challenge: nobody known
 POST /v1/orgs/{org}/passkeys:signIn: nobody known
 POST /v1/orgs/{org}/passkeys:signInProgram: nobody known

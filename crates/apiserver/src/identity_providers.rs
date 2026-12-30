@@ -606,6 +606,8 @@ async fn new_provider(
         )?;
         for (name, stands_for) in [
             (SUPER_ADMIN_PROVIDER, "super admin"),
+            // What records made before it was renamed call the super admin.
+            ("emergency", "super admin"),
             (LOCAL_PROVIDER, "local users"),
         ] {
             if p.name.as_str() == name {
