@@ -8489,7 +8489,7 @@
         "description": "The principal as they are now.",
         "properties": {
           "belongs": {
-            "description": "Whether they belong to the organization now: who does not has nothing in it, whatever the role bindings say. Absent when that could not be read.",
+            "description": "Whether they belong to the organization now: who does not has nothing in it, whatever the role bindings say. Always true for the platform's support. Absent when that could not be read.",
             "type": [
               "boolean",
               "null"
