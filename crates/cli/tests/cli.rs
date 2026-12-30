@@ -69,7 +69,7 @@ impl Env {
         let store = testing::open_store(dir.path()).await;
         let ca = torngat_pki::Ca::generate().unwrap();
         std::fs::write(dir.path().join(CA), ca.cert_pem()).unwrap();
-        // As `torngatd init` prints it, for `torngat trust`.
+        // As `torngatd init` prints it, for `torngat ca download`.
         std::fs::write(dir.path().join("ca-fingerprint"), ca.hash().to_string()).unwrap();
         let api_tls = both_names(&ca);
         let api = serve_api(
@@ -3568,7 +3568,7 @@ async fn the_defaults_are_the_controllers_own_listener_and_ca() {
         assert!(o.stdout.contains(default), "{default}: {}", o.stdout);
     }
     // Without --ca-file or TORNGAT_CA_FILE: ~/.config/torngat/ca.pem if it exists (as `torngat
-    // trust` writes it), else the node's copy.
+    // ca download` writes it), else the node's copy.
     let o = e.exec_ca(&["node", "list"], "key", &e.api, None).await;
     assert_eq!(o.code, 1);
     assert!(

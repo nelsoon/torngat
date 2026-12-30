@@ -725,7 +725,7 @@ pub(crate) fn init(data: &Path, a: &InitArgs, launch: &Launch) -> Res<()> {
          CA above); https://127.0.0.1:8081 for operators on this machine (torngat's default)"
     );
     println!(
-        "On the administrator's machine, take the CA with: torngat trust --api \
+        "On the administrator's machine, take the CA with: torngat ca download --api \
          https://<this host>:{api} --ca-fingerprint {ca}"
     );
     println!(

@@ -261,7 +261,7 @@ torngat org super-admin-status acme
 They do the rest without you, from the code to the first `admin`:
 
 1. They use the code: a passkey, a sign-in to see that it works, a second passkey that they keep elsewhere.
-2. They install the client, take the cluster's CA certificate (`torngat trust`, with the fingerprint that you tell them by another way), and sign in:
+2. They install the client, take the cluster's CA certificate (`torngat ca download`, with the fingerprint that you tell them by another way), and sign in:
 
    ```sh
    export TORNGAT_API=https://<controller>:8443

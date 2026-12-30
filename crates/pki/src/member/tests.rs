@@ -1006,7 +1006,7 @@ fn no_verifier_accepts_a_server_by_its_chain_alone() {
     const REVIEWED: &[&str] = &[
         // The join's CA discovery: WebPKI with `controller.torngat`, once the pinned CA is found.
         "crates/agent/src/join.rs",
-        // `torngat trust`: a server verifier that refuses every server; it only keeps the chain
+        // `torngat ca download`: a server verifier that refuses every server; it only keeps the chain
         // presented, of which one certificate is written if its SHA-256 is the one given.
         "crates/cli/src/http.rs",
         // The administrator's client verifier on the API: no issuer by design; it checks the

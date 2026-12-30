@@ -7,7 +7,7 @@
 //! unless they signed in with the same before, or repeat the fingerprint, the issuer and the
 //! organization themselves. The organization counts as much as the others: another customer of the
 //! same cluster can record this person's provider and client in an organization of their own.
-//! The cluster's CA certificate goes into the session alone; the file that `torngat trust` keeps for
+//! The cluster's CA certificate goes into the session alone; the file that `torngat ca download` keeps for
 //! the whole computer is neither read nor written.
 
 use std::io::{IsTerminal as _, Read as _};

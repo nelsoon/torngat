@@ -128,7 +128,7 @@ struct Cli {
     /// The cluster CA certificate (PEM, that one alone) that the API is verified against, whatever
     /// its address: the customers' as api.torngat, the operators' as platform.torngat. Default:
     /// with a session, the one kept in it; else ~/.config/torngat/ca.pem if it exists (`torngat
-    /// trust` writes it), else the node's own copy, /var/lib/torngat/identity/ca.pem
+    /// ca download` writes it), else the node's own copy, /var/lib/torngat/identity/ca.pem
     #[arg(long, global = true, env = "TORNGAT_CA_FILE", value_parser = path_arg())]
     ca_file: Option<PathBuf>,
     /// The key file (certificate and private key, PEM) of an administrator, made with `torngat

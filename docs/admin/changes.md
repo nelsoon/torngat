@@ -2006,7 +2006,7 @@ fingerprint the cluster keeps ([Administrator keys](cli.md#administrator-keys)).
 administrator any more: the key is made and kept on the administrator's own machine.
 
 - `torngatd init --admin-key <fingerprint>` is required: run `torngat admin-key new` on your own machine first. `init`
-  writes no `admin-token` file. It prints the CA's fingerprint, and the `torngat trust` command that takes the CA
+  writes no `admin-token` file. It prints the CA's fingerprint, and the `torngat ca download` command that takes the CA
   certificate from the cluster against it ([Connect](cli.md#connect)).
 - The client's `--token-file` (`TORNGAT_TOKEN_FILE`) is gone: `--key-file` (`TORNGAT_KEY_FILE`, default
   `~/.config/torngat/admin.pem`) takes its place. On a controller there is no default credential any more. A request

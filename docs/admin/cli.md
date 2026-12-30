@@ -22,15 +22,15 @@ members, settings, organizations and so on), port 8444 for the operators' API. G
 
 ```sh
 # Once: take the cluster's CA certificate, checked against the CA: sha256:... line that torngatd init printed.
-torngat trust --api https://<controller>:8443 --ca-fingerprint sha256:...
+torngat ca download --api https://<controller>:8443 --ca-fingerprint sha256:...
 export TORNGAT_API=https://<controller>:8443
 torngat node list
 ```
 
-`torngat trust` connects, takes from the certificates the server presents the one whose SHA-256 is the fingerprint
+`torngat ca download` connects, takes from the certificates the server presents the one whose SHA-256 is the fingerprint
 given, writes it to `~/.config/torngat/ca.pem` (or `--out FILE`, mode 0600), and uses nothing else from that
 connection: it sends no request. A standby has no customers' API: to take the CA from one, name its port 8444
-(`torngat trust --api https://<standby>:8444 ...`, or add `--platform-api https://<standby>:8444`).
+(`torngat ca download --api https://<standby>:8444 ...`, or add `--platform-api https://<standby>:8444`).
 If no certificate has that fingerprint, it writes nothing; check the address and the line you kept.
 If the file already holds another CA certificate (a cluster set up again has a new CA), or anything
 that is not one CA certificate, it is refused and the file is left as it is: check that the new fingerprint is the
@@ -77,7 +77,7 @@ no option to skip the check.
   `https://` at an IP address (never to a name) where the API's certificate checks as above, proves your key there
   again, and sends the request there (its body too). Your machine must reach ports 8443 and 8444 of every controller: if the
   one that leads cannot be reached, the error names its address. After 3 redirects, when no address is left, the
-  error says that the cluster has no leader: try again a moment later. `torngat trust` uses the first address that presents the CA.
+  error says that the cluster has no leader: try again a moment later. `torngat ca download` uses the first address that presents the CA.
 - `--platform-api URL` (`TORNGAT_PLATFORM_API`): the operators' API, for what is under `/v1/platform/` and for
   [your own organization](organizations.md#your-own-workloads), `system`. Without it, the
   client uses each host of `--api` at port 8444, or at 8081 for a loopback address, whatever the port given to `--api`.
@@ -86,7 +86,7 @@ no option to skip the check.
   `api.torngat`. `torngat api METHOD PATH` chooses by the path. The error `cannot connect` names the address it made and
   this option.
 - `--ca-file PATH` (`TORNGAT_CA_FILE`): the cluster's CA certificate. Default: with a session, the one kept in it; else `~/.config/torngat/ca.pem` if that
-  file exists (`torngat trust` writes it there), else `/var/lib/torngat/identity/ca.pem` (on a node of the cluster,
+  file exists (`torngat ca download` writes it there), else `/var/lib/torngat/identity/ca.pem` (on a node of the cluster,
   readable by root only). If it cannot be read, or the server cannot be verified against it,
   the client stops before it sends any request.
 - `--key-file PATH` (`TORNGAT_KEY_FILE`): the key file (its certificate, then its key, PEM) of an administrator or of a
