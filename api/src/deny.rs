@@ -286,15 +286,17 @@ pub enum DenyRuleState {
     Other,
 }
 
-/// What became of a local user that a deny rule names.
+/// What became of a local user whom a deny rule or a request for access names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[cfg_attr(feature = "schema", schemars(transform = crate::schema::open))]
 #[serde(rename_all = "snake_case")]
 pub enum NamedUserState {
-    /// Nothing signs in as them. The rule holds once they are enabled again.
+    /// They are there, and are not disabled.
+    Active,
+    /// Nothing signs in as them. A rule about them holds once they are enabled again.
     Disabled,
-    /// They were deleted: the rule is about nobody there. One created again under their name is another.
+    /// They were deleted: a rule about them is about nobody. One created again under their name is another.
     Gone,
     /// Any word this version does not know, one of a later release: in an answer alone.
     #[cfg_attr(feature = "schema", schemars(skip))]
@@ -302,12 +304,15 @@ pub enum NamedUserState {
     Other,
 }
 
-/// A local user that a deny rule names and who cannot call now.
+/// A local user of the organization that a deny rule names, or who asked for access, approved it or ended it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct NamedUser {
-    /// The user's uid, as the rule has it.
+    /// The user's uid, as what names them has it.
     pub id: String,
+    /// The name that they have now. Absent when they are gone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     pub state: NamedUserState,
 }
 
@@ -318,9 +323,9 @@ pub struct DenyRuleStatus {
     /// Absent while what it is on cannot be read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state: Option<DenyRuleState>,
-    /// The organization's own local users among the rule's principals and exceptions who are disabled or
-    /// gone. One of another organization is never said to be either. Absent: there is none, or it could not
-    /// be told.
+    /// The organization's own local users among the rule's principals and exceptions. Of one of another
+    /// organization nothing is said, and one whose record cannot be read is left out. Absent: there is
+    /// none, or it could not be told.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub local_users: Vec<NamedUser>,
 }

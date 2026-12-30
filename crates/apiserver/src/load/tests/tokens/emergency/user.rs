@@ -408,7 +408,10 @@ async fn a_user_s_program_signs_in_once_and_in_one_generation() {
     let kind = (&session["client"], session.get("renewable_until"));
     assert_eq!(kind, (&json!("cli"), None));
     let token = v["token"].as_str().unwrap();
-    assert_eq!(m.s.get(WHOAMI, token).await.0, 200);
+    let (status, _, who) = m.s.get(WHOAMI, token).await;
+    assert_eq!(status, 200);
+    assert_eq!(who["user_name"], "ann");
+    assert_eq!(v["who"], who);
     assert_eq!(m.s.send(redeems(&code)).await.0, 401, "twice");
 
     for acts in [&["revokeSessions"][..], &["disable", "enable"]] {

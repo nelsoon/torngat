@@ -48,7 +48,7 @@ use crate::emergency_account::opens;
 use crate::handlers::{ListResponse, body, in_own_task, last_segment, now, query, store_key};
 use crate::identity_providers::{no_such_provider, uid_to_name, whole_record};
 use crate::load::{NodeRead, SearchTurn, custom_roles, decoded, folders, given_on};
-use crate::local_users::{self, Found, Users, is_local};
+use crate::local_users::{self, Found, UserRead, Users, is_local};
 use crate::merge::Tagged;
 use crate::outside::{Agreed, Others, agreed_with, not_agreed};
 use crate::pages;
@@ -281,9 +281,9 @@ impl Given {
 
     /// What there is of the local user that `who` is; the outer `None`: it is none of the organization
     /// itself.
-    fn user(&self, who: &Identity) -> Option<Option<Found>> {
+    fn user(&self, who: &Identity) -> Option<Option<&UserRead>> {
         let is_own = is_own_local(who) && who.provider_uid == self.org_uid;
-        is_own.then(|| self.users.get(&who.id).copied())
+        is_own.then(|| self.users.get(&who.id))
     }
 
     /// The account that `to` is, where it is one of the organization's own that was asked for.
@@ -361,9 +361,19 @@ impl Given {
         if reason == Some(NotApplied::ProviderGone) && unread() {
             return RoleBindingStatus::default();
         }
+        let status = status_of(reason);
+        match to.and_then(own_local) {
+            Some(who) => self.with_name(who, status),
+            None => status,
+        }
+    }
+
+    /// `status`, of `who`, with the name that they have now where they are a local user of the organization
+    /// itself who was asked for.
+    fn with_name(&self, who: &Identity, status: RoleBindingStatus) -> RoleBindingStatus {
         RoleBindingStatus {
-            applies: Some(reason.is_none()),
-            reason,
+            user_name: self.user(who).flatten().and_then(|read| read.name.clone()),
+            ..status
         }
     }
 
@@ -379,10 +389,8 @@ impl Given {
             Some(false) => Some(None),
         };
         let reason = self.user(who).map_or_else(by_provider, why_not);
-        reason.map_or_else(RoleBindingStatus::default, |reason| RoleBindingStatus {
-            applies: Some(reason.is_none()),
-            reason,
-        })
+        let status = reason.map_or_else(RoleBindingStatus::default, status_of);
+        self.with_name(who, status)
     }
 
     /// Why `stored` gives nothing, as [`standing`] says it by what was read here.
@@ -415,7 +423,7 @@ impl Given {
                 disabled: false,
             }));
         }
-        let signs_in = |id: &str| match self.users.get(id) {
+        let signs_in = |id: &str| match self.users.get(id).map(|named| named.found) {
             Some(Found::Active(_)) => true,
             Some(Found::Disabled | Found::NotThere) => false,
             None | Some(Found::Unreadable) => {
@@ -429,7 +437,10 @@ impl Given {
     /// Another whose own record cannot be read does not count.
     fn is_only_administrator(&self, user: &str) -> bool {
         let providers = self.providers();
-        let is_there = |id: &str| matches!(self.users.get(id), Some(Found::Active(_)));
+        let is_there = |id: &str| {
+            let user = self.users.get(id);
+            user.is_some_and(|named| matches!(named.found, Found::Active(_)))
+        };
         let has = |signs_in: &dyn Fn(&str) -> bool| {
             has_administrator(&self.catalogue, &self.on, &providers, signs_in)
         };
@@ -638,6 +649,15 @@ async fn root_again(st: &AppState, of: &Node) -> Result<Option<(Condition, Opera
     Ok(Some((Condition::Revision { key, revision }, again)))
 }
 
+/// The status of what gives nothing for this reason; `None`: it gives its role.
+pub(crate) fn status_of(reason: Option<NotApplied>) -> RoleBindingStatus {
+    RoleBindingStatus {
+        applies: Some(reason.is_none()),
+        reason,
+        user_name: None,
+    }
+}
+
 /// `stored`, on `node`, as it is answered with `status` ([`Given::shown`]).
 pub(crate) fn shown_with(
     stored: &StoredBinding,
@@ -770,7 +790,7 @@ fn home_of(to: &Grantee) -> Option<&Name> {
 }
 
 /// Whether `who` is in the place of a local user of the organization itself.
-fn is_own_local(who: &Identity) -> bool {
+pub(crate) fn is_own_local(who: &Identity) -> bool {
     who.organization.is_none() && is_local(&who.provider)
 }
 
@@ -784,8 +804,8 @@ fn own_local(to: &Grantee) -> Option<&Identity> {
 
 /// Why a local user of whom there is `found` has nothing; the inner `None`: they do. The outer one: it is not
 /// known, as they were not asked for or their record cannot be read.
-fn why_not(found: Option<Found>) -> Option<Option<NotApplied>> {
-    match found? {
+fn why_not(found: Option<&UserRead>) -> Option<Option<NotApplied>> {
+    match found?.found {
         Found::Unreadable => None,
         Found::Active(_) => Some(None),
         Found::Disabled => Some(Some(NotApplied::UserDisabled)),

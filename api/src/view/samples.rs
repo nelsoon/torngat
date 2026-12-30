@@ -277,6 +277,7 @@ pub const ROLE_BINDING_SHOWN: &[&str] = &[
     "spec.role_uid",
     "status.applies",
     "status.reason",
+    "status.user_name",
 ];
 
 /// The fields of the role bindings that count on a node ([`policy`]), all shown.
@@ -307,6 +308,7 @@ pub const POLICY_SHOWN: &[&str] = &[
     "bindings[].spec.role_uid",
     "bindings[].status.applies",
     "bindings[].status.reason",
+    "bindings[].status.user_name",
     "etag",
     "inherited_hidden",
     "node.kind",
@@ -337,8 +339,10 @@ pub const ELIGIBILITY_SHOWN: &[&str] = &[
     "spec.role_uid",
     "status.approvers[].applies",
     "status.approvers[].reason",
+    "status.approvers[].user_name",
     "status.principal.applies",
     "status.principal.reason",
+    "status.principal.user_name",
 ];
 
 /// The fields of a request for a role for a time ([`access_request`]) that its view shows.
@@ -377,6 +381,9 @@ pub const ACCESS_REQUEST_SHOWN: &[&str] = &[
     "ended.who.kind",
     "etag",
     "kind",
+    "local_users[].id",
+    "local_users[].name",
+    "local_users[].state",
     "reason",
     "reference",
     "request_time",
@@ -460,6 +467,7 @@ pub const DENY_RULE_SHOWN: &[&str] = &[
     "spec.principals[].provider_uid",
     "spec.sets[]",
     "status.local_users[].id",
+    "status.local_users[].name",
     "status.local_users[].state",
     "status.state",
 ];
@@ -1436,6 +1444,7 @@ pub fn eligibility() -> Eligibility {
     let whether = RoleBindingStatus {
         applies: Some(true),
         reason: Some(NotApplied::ProviderDisabled),
+        user_name: Some("marie".to_owned()),
     };
     Eligibility {
         metadata: EligibilityMeta {
@@ -1457,7 +1466,7 @@ pub fn eligibility() -> Eligibility {
             approvers: vec![Member::User(of_corp("ann"))],
         }),
         status: EligibilityStatus {
-            principal: whether,
+            principal: whether.clone(),
             approvers: vec![whether],
         },
     }
@@ -1515,6 +1524,16 @@ pub fn access_request() -> AccessRequest {
             }),
             time: time(4),
         }),
+        local_users: vec![disabled_user()],
+    }
+}
+
+/// A local user as what names them shows them.
+fn disabled_user() -> NamedUser {
+    NamedUser {
+        id: Uuid::from_u128(21).to_string(),
+        name: Some("marie".to_owned()),
+        state: NamedUserState::Disabled,
     }
 }
 
@@ -1555,10 +1574,7 @@ pub fn deny_rule() -> DenyRule {
         }),
         status: DenyRuleStatus {
             state: Some(DenyRuleState::Active),
-            local_users: vec![NamedUser {
-                id: Uuid::from_u128(21).to_string(),
-                state: NamedUserState::Gone,
-            }],
+            local_users: vec![disabled_user()],
         },
     }
 }
@@ -1790,6 +1806,7 @@ pub fn role_binding() -> RoleBinding {
         status: RoleBindingStatus {
             applies: Some(true),
             reason: Some(NotApplied::ProviderDisabled),
+            user_name: Some("marie".to_owned()),
         },
     }
 }

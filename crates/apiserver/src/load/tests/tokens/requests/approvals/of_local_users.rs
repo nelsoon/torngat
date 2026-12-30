@@ -1,9 +1,16 @@
 //! Local users of the organization (#557) as who asks for a role for a time and who approves it.
 
-use torngat_accounts::User as LocalUser;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
-use super::super::super::local::{gives, local};
+use torngat_accounts::User as LocalUser;
+use torngat_api::access::Actor;
+use torngat_api::iam::Identity;
+
+use super::super::super::local::{gives, local, named as user_of};
+use super::super::super::users::UsersUnread;
 use super::*;
+use crate::access_requests::own_users;
 
 const NEW_ANN: &str = "/v1/orgs/acme/users?user_id=ann";
 const ANN: &str = "/v1/orgs/acme/users/ann";
@@ -79,7 +86,7 @@ async fn local_users_ask_and_approve() {
     let made = s.approved_at(ON_WEB).await;
     assert_eq!(made[0]["spec"]["principal"], recorded(s, &ann));
     // It has a condition, its end: that it applies is not said.
-    assert_eq!(made[0]["status"], json!({}));
+    assert_eq!(made[0]["status"], json!({"user_name": "ann"}));
     assert_eq!(s.get(NETWORKS, &as_ann).await.0, 200);
     for other in [&as_ben, &as_carl] {
         assert_eq!(s.get(NETWORKS, other).await.0, 403);
@@ -169,6 +176,185 @@ async fn nothing_is_approved_for_a_user_who_is_disabled_or_gone() {
     t.s.end().await;
 }
 
+/// Each answer about a request says of the local users who asked, approved and ended it what they are called and
+/// whether they are disabled or gone, as it is then. One who cannot be read is left out, and holds up nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_says_who_its_local_users_are() {
+    let t = Timed::new().await;
+    let s = &t.s;
+    let (ann, ben) = (s.local_user("ann").await, s.local_user("ben").await);
+    let by = s.eligible_local(&web(), "viewer", &ann, &ben).await;
+    let (as_ann, as_ben) = (s.session_of(&ann).await, s.session_of(&ben).await);
+    let says = |v: &Value, want: &[(&LocalUser, Option<&str>, &str)]| {
+        let named = want.iter().map(|(user, name, state)| {
+            let one = json!({"id": user.uid(), "state": state});
+            let named = json!({"id": user.uid(), "name": name, "state": state});
+            if name.is_some() { named } else { one }
+        });
+        let mut want: Vec<_> = named.collect();
+        want.sort_by_key(|one| text(one, "/id").to_owned());
+        let said = v.get("local_users").cloned().unwrap_or(json!([]));
+        assert_eq!(said, json!(want), "{v}");
+    };
+    let (hers, his) = ((&ann, Some("ann"), "active"), (&ben, Some("ben"), "active"));
+
+    let made = s.wants(&as_ann, asked(&by), 200).await;
+    says(&made, &[hers]);
+    let id = text(&made, "/uid");
+    says(&s.looks(&as_ben, &of(id), 200).await, &[hers]);
+    says(&s.answers(&as_ben, id, "approve", 200).await, &[hers, his]);
+    says(&s.answers(&as_ann, id, "revoke", 200).await, &[hers, his]);
+    // Another, by one of the organization's identity provider: it names no local user.
+    let hers = eligibility("viewer", named("user", "zoe"), named("user", "carl"));
+    let theirs = s.e.done("POST", ELIGIBLE, hers).await;
+    let zoe = s.signed("zoe").await;
+    let by = asked(text(&theirs, "/metadata/uid"));
+    let made = s.wants(&zoe, by, 200).await;
+    says(&made, &[]);
+    let of_zoe = text(&made, "/uid");
+
+    let renamed = ann.renamed("anna", "Anna").unwrap().unwrap();
+    let key = at(&format!("iam/orgs/acme/local/users/{}", ann.uid()));
+    let put = |value: Vec<u8>| Operation::Put {
+        key: key.clone(),
+        value,
+    };
+    let gone = Operation::Delete { key: key.clone() };
+    let is_now = |name, state| vec![(&ann, name, state), his];
+    for (write, want) in [
+        (
+            put(renamed.encode().unwrap()),
+            is_now(Some("anna"), "active"),
+        ),
+        (
+            put(renamed.disabled().unwrap().encode().unwrap()),
+            is_now(Some("anna"), "disabled"),
+        ),
+        (put(b"x".to_vec()), vec![his]),
+        (gone, is_now(None, "gone")),
+    ] {
+        s.e.moves(&org(), vec![write]).await;
+        let one = s.e.done("GET", &of(id), json!(null)).await;
+        says(&one, &want);
+        let all = s.e.done("GET", ALL, json!(null)).await;
+        let all = all["items"].as_array().unwrap();
+        assert!(all.contains(&one), "{one}");
+        let other = all.iter().find(|one| one["uid"] == of_zoe);
+        says(other.unwrap(), &[]);
+    }
+    t.s.end().await;
+}
+
+/// When the users' records are not read for their names, an approval that was written is answered as one, and who
+/// asks who they are is told the rest.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_name_that_cannot_be_read_holds_up_no_answer() {
+    let mut t = Timed::new().await;
+    let (ann, ben) = (t.s.local_user("ann").await, t.s.local_user("ben").await);
+    let by = t.s.eligible_local(&web(), "viewer", &ann, &ben).await;
+    let and = t.s.eligible_local(&web(), "editor", &ann, &ben).await;
+    let as_ann = t.s.session_of(&ann).await;
+    let as_ben = t.s.session_of(&ben).await;
+    let (first, second) = (
+        t.s.wanted(&as_ann, &by).await,
+        t.s.wanted(&as_ann, &and).await,
+    );
+    let most = 1000;
+    let (reads, failed) = (AtomicUsize::new(most), AtomicUsize::new(0));
+    let source = Arc::new(UsersUnread(t.s.e.store.clone(), reads, failed));
+    t.s.e.st.seam = t.s.e.st.seam.clone().with_read_index(source.clone());
+    t.s.app = customers(&t.s.e.st, &t.s.keys);
+    let s = &t.s;
+    let given = s.answers(&as_ben, &first, "approve", 200).await;
+    assert_eq!(given["local_users"].as_array().unwrap().len(), 2);
+    // The last read of an approval is the one for the names.
+    let reads = most - source.1.load(Ordering::SeqCst);
+    source.1.store(reads - 1, Ordering::SeqCst);
+    let given = s.answers(&as_ben, &second, "approve", 200).await;
+    assert_eq!(source.2.load(Ordering::SeqCst), 1);
+    assert_eq!(given["state"], "active");
+    assert!(given.get("local_users").is_none(), "{given}");
+
+    let whoami = "/v1/orgs/acme/whoami";
+    let who = s.looks(&as_ann, whoami, 200).await;
+    assert_eq!(who["subject"], json!(ann.uid()));
+    assert!(who.get("user_name").is_none(), "{who}");
+    source.1.store(most, Ordering::SeqCst);
+    let who = s.looks(&as_ann, whoami, 200).await;
+    assert_eq!(who["user_name"], "ann");
+    // Both approvals gave their role. The role bindings are not listed while the users cannot be read.
+    assert_eq!(s.approved_at(ON_WEB).await.len(), 2);
+    t.s.end().await;
+}
+
+/// Who may not read a request learns no name from it: neither somebody of the organization whom it does not
+/// concern, nor a guest. A guest whom a role there lets read the requests reads them as anybody who may.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_who_may_read_a_request_reads_its_names() {
+    let s = SignedIn::agreed().await;
+    let (asks, gives) = (
+        s.local_user("annabel").await,
+        s.local_user("benedict").await,
+    );
+    let carl = s.local_user("carl").await;
+    let by = s.eligible_local(&web(), "viewer", &asks, &gives).await;
+    let id = s.wanted(&s.session_of(&asks).await, &by).await;
+    let tells = |v: &Value| v.to_string().contains("annabel");
+    let as_gives = s.session_of(&gives).await;
+    assert!(tells(&s.looks(&as_gives, ALL, 200).await));
+    let as_carl = s.session_of(&carl).await;
+    let v = s.looks(&as_carl, &of(&id), 403).await;
+    assert!(!tells(&v), "{v}");
+    assert_eq!(s.looks(&as_carl, ALL, 200).await, json!({"items": []}));
+
+    // The same at `partner`, of a user there.
+    let partner = Scope::Organization {
+        org: Name::new("partner").unwrap(),
+    };
+    let there = uid(&s.e.store, &partner).await;
+    let theirs = user_of(there, Uuid::now_v7(), "annabel");
+    let key = format!("iam/orgs/partner/local/users/{}", theirs.uid());
+    s.e.put_raw(&key, theirs.encode().unwrap()).await;
+    let mut record = s.stored_request(&id).await;
+    record["org_uid"] = json!(there);
+    record["asker"]["provider_uid"] = json!(there);
+    record["asker"]["id"] = json!(theirs.uid());
+    record["asked"]["node"]["org"] = json!("partner");
+    s.e.put(&format!("iam/orgs/partner/requests/{id}"), record)
+        .await;
+    let all = "/v1/orgs/partner/accessRequests";
+    let one = format!("{all}/{id}");
+    let guest = s.visits(&s.signed("ann").await).await;
+    for uri in [all, &one] {
+        let v = s.looks(&guest, uri, 403).await;
+        assert!(!tells(&v), "{v}");
+    }
+    s.grant_guest(&partner, "auditor", "ann").await;
+    for uri in [all, &one] {
+        let v = s.looks(&guest, uri, 200).await;
+        assert!(tells(&v), "{v}");
+    }
+    s.end().await;
+}
+
+/// Nothing is said of a local user of another organization, nor of one of this name whose organization is another.
+#[test]
+fn a_request_says_nothing_of_another_organization_s_users() {
+    let (acme, other) = (Uuid::from_u128(1), Uuid::from_u128(2));
+    let local = |org| {
+        let id = Uuid::from_u128(3).to_string();
+        Identity::at_home(Name::new("local").unwrap(), org, id)
+    };
+    let mut guest = local(acme);
+    guest.organization = Name::new("partner").ok();
+    let mut one = torngat_api::view::samples::access_request();
+    for (who, is_own) in [(local(acme), true), (local(other), false), (guest, false)] {
+        one.asker = Some(Actor::User(who));
+        let own = own_users(&one, acme);
+        assert_eq!(own.len(), usize::from(is_own), "{own:?}");
+    }
+}
+
 /// An approver who is disabled while they approve gives nothing: the approval is decided again, and they have no
 /// session by then.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -251,7 +437,7 @@ async fn an_approved_role_ends_with_its_user() {
     s.e.done("POST", &format!("{ANN}:disable"), json!({})).await;
     assert_eq!(s.get(NETWORKS, &as_ann).await.0, 401);
     let given = s.approved_at(ON_WEB).await;
-    let is_off = json!({"applies": false, "reason": "user_disabled"});
+    let is_off = json!({"applies": false, "reason": "user_disabled", "user_name": "ann"});
     assert_eq!(given[0]["status"], is_off);
 
     let kept = async |by_what: &str| {

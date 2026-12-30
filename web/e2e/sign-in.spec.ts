@@ -646,6 +646,10 @@ test.describe('the application', () => {
     await expect(page.getByText('a local user')).toBeVisible()
     await expect(page.getByText('Nothing can be changed here yet.', { exact: true })).toBeVisible()
     await expect(page.getByText(/0193b2a4|torngat command/)).toHaveCount(0)
+    api.answers['GET whoami'] = { body: { ...user, user_name: 'marie' } }
+    await page.reload()
+    await expect(page.getByText('marie', { exact: true })).toBeVisible()
+    await expect(page.getByText(/0193b2a4|torngat command/)).toHaveCount(0)
   })
 
   test('nobody signed in: the way to sign in', async ({ page, api }) => {

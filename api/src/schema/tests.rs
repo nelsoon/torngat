@@ -706,7 +706,7 @@ const OPEN: [(&str, &[&str]); 21] = [
     ),
     ("HoldLevel", &["stopped"]),
     ("ListedKind", &["controller"]),
-    ("NamedUserState", &["disabled", "gone"]),
+    ("NamedUserState", &["active", "disabled", "gone"]),
     (
         "NotApplied",
         &[

@@ -16,8 +16,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use tokio::time::Instant;
 use torngat_accounts::User;
 use torngat_api::Name;
+use torngat_api::deny::{NamedUser, NamedUserState};
 use torngat_api::iam::Identity;
-use torngat_iam::{LOCAL_PROVIDER, Provider, local_uid, local_user_path};
+use torngat_iam::{LOCAL_PROVIDER, Provider, Who, local_uid, local_user_path};
 use torngat_store::{Key, MAX_SET_KEYS, ReadSet, StoreError, Versioned};
 use uuid::Uuid;
 
@@ -59,10 +60,14 @@ pub(crate) enum Found {
 impl Found {
     /// What `stored` is, at the place of the user `uid` of the organization `org`.
     pub(crate) fn decode(org: Uuid, uid: Uuid, stored: Option<&Versioned>) -> Self {
-        let Some(stored) = stored else {
-            return Self::NotThere;
-        };
-        match User::decode(org, uid, &stored.value) {
+        stored.map_or(Self::NotThere, |stored| {
+            Self::of(User::decode(org, uid, &stored.value).as_ref())
+        })
+    }
+
+    /// What `record`, which is at a user's place, says of them; `None`: it is not that user's.
+    fn of(record: Option<&User>) -> Self {
+        match record {
             None => Self::Unreadable,
             Some(user) if user.is_disabled() => Self::Disabled,
             Some(user) => Self::Active(user.generation()),
@@ -78,8 +83,30 @@ impl Found {
     }
 }
 
+/// What there is of a user whom something names by their uid.
+#[derive(Debug)]
+pub(crate) struct UserRead {
+    pub(crate) found: Found,
+    /// The name that they have now, for who reads the answer; `None`: there is nobody, or their record
+    /// cannot be read. Nothing is decided on it.
+    pub(crate) name: Option<String>,
+}
+
+impl UserRead {
+    const fn without_name(found: Found) -> Self {
+        Self { found, name: None }
+    }
+
+    fn of(record: Option<&User>) -> Self {
+        Self {
+            found: Found::of(record),
+            name: record.map(|user| user.name().to_owned()),
+        }
+    }
+}
+
 /// Those that were asked for, by the identifier that names them.
-pub(crate) type Users = BTreeMap<String, Found>;
+pub(crate) type Users = BTreeMap<String, UserRead>;
 
 /// What there is of the users `ids` of the organization `org`, which has the `uid`, read by `by`: a few in
 /// one view. Of an identifier that is no uid there is nobody.
@@ -89,7 +116,8 @@ pub(crate) async fn find(
     ids: BTreeSet<&str>,
     by: Instant,
 ) -> Result<Users, ApiError> {
-    let nobody = ids.iter().map(|id| ((*id).to_owned(), Found::NotThere));
+    let not_there = || UserRead::without_name(Found::NotThere);
+    let nobody = ids.iter().map(|id| ((*id).to_owned(), not_there()));
     let mut found: Users = nobody.collect();
     let users: Vec<Uuid> = ids.into_iter().filter_map(local_uid).collect();
     for some in users.chunks(MAX_SET_KEYS) {
@@ -105,16 +133,58 @@ pub(crate) async fn find(
         };
         for (n, user) in some.iter().enumerate() {
             let one = match &read {
-                None => Found::Unreadable,
-                Some(read) => Found::decode(uid, *user, read.get(n).and_then(Option::as_ref)),
+                None => UserRead::without_name(Found::Unreadable),
+                Some(read) => match read.get(n).and_then(Option::as_ref) {
+                    None => not_there(),
+                    Some(stored) => UserRead::of(User::decode(uid, *user, &stored.value).as_ref()),
+                },
             };
-            if one == Found::Unreadable {
+            if one.found == Found::Unreadable {
                 tracing::error!(%org, %user, "a local user's record cannot be read: they have nothing");
             }
             found.insert(user.to_string(), one);
         }
     }
     Ok(found)
+}
+
+/// What is shown of the users `ids` of the organization `org`, which has the `uid`, beside what names them:
+/// those of whom something is known. `None`: they cannot be read, which is in the log. Nothing is decided on
+/// it, so that holds up no answer.
+pub(crate) async fn named(
+    st: &AppState,
+    (org, uid): (&Name, Uuid),
+    ids: BTreeSet<&str>,
+) -> Option<Vec<NamedUser>> {
+    let found = find(st, (org, uid), ids, st.loads.by()).await;
+    let found = found.inspect_err(|why| {
+        tracing::warn!(%org, %why, "the local users that something names were not read: it is shown without them");
+    });
+    let known = found.ok()?.into_iter().filter_map(|(id, read)| {
+        let state = match read.found {
+            Found::Active(_) => NamedUserState::Active,
+            Found::Disabled => NamedUserState::Disabled,
+            Found::NotThere => NamedUserState::Gone,
+            Found::Unreadable => return None,
+        };
+        let name = read.name;
+        Some(NamedUser { id, name, state })
+    });
+    Some(known.collect())
+}
+
+/// The name that the local user `who` has now in their own organization `org`; `None`: `who` is none, or it
+/// cannot be read, which is in the log.
+pub(crate) async fn name_of(st: &AppState, org: &Name, who: &Who) -> Option<String> {
+    let Who::User(user) = who else {
+        return None;
+    };
+    // What stands for the provider of a local user has their organization's uid.
+    let (id, uid) = (user.local_uid()?.to_string(), user.provider_uid);
+    let found = find(st, (org, uid), BTreeSet::from([&*id]), st.loads.by()).await;
+    let found =
+        found.inspect_err(|why| tracing::warn!(%org, %why, "a local user's name was not read"));
+    found.ok()?.remove(&id)?.name
 }
 
 /// Refuses the platform's own organization, which has no local users.
@@ -136,10 +206,10 @@ pub(crate) fn check_named(org: &Name, who: &Identity, is_group: bool) -> Result<
     Ok(())
 }
 
-/// Refuses to name the user `id`, of whom `found` is there, for something new. One who is disabled can be
+/// Refuses to name the user `id`, of whom `named` is there, for something new. One who is disabled can be
 /// named, as a service account can: they have their roles once they are enabled.
-pub(crate) fn check_there(id: &str, found: Option<&Found>) -> Result<(), ApiError> {
-    match found {
+pub(crate) fn check_there(id: &str, named: Option<&UserRead>) -> Result<(), ApiError> {
+    match named.map(|named| named.found) {
         Some(Found::Active(_) | Found::Disabled) => Ok(()),
         Some(Found::Unreadable) => Err(ApiError::FailedPrecondition(format!(
             "local user {id} has a record that cannot be read"

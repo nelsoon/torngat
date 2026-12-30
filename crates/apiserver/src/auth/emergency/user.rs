@@ -203,7 +203,8 @@ impl Stranger {
                 let (id, source) = (token.id().id(), self.source);
                 tracing::info!(person = %principal.name(), session = id, %client, ?source,
                     "signed in with a passkey: a session was made");
-                return told_once(principal, org, (id, token.encode()), &session, offer);
+                let told = told_once(principal, org, (id, token.encode()), &session, offer)?;
+                return Ok(told.named(user.name()));
             }
         }
         Err(ApiError::SignInBusy)

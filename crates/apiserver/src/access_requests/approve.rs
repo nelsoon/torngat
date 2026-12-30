@@ -23,7 +23,7 @@ use uuid::Uuid;
 
 use super::{
     Found, KIND, Place, counts, found, is_open, is_to_answer, place, request_path, shown,
-    still_counts,
+    still_counts, view,
 };
 use crate::answer::Show;
 use crate::auth::Authorized;
@@ -60,9 +60,10 @@ pub(crate) async fn approve_access_request(
     let on = authorized.node()?.clone();
     let within = authorized.within()?;
     in_own_task(async move {
-        // Boxed: the compiler refuses a future as deep as this one is within the route's.
+        // Both boxed: the compiler refuses a future as deep as these are within the route's.
         let one = Box::pin(approve_in(&st, &by, &within.by, &on, (&org, &id), less));
-        Ok(Show(one.await?.into()))
+        let one = one.await?;
+        Ok(Box::pin(view(&st, &on, one)).await)
     })
     .await
 }

@@ -370,7 +370,7 @@ fn a_request_of_support_shown_on_each_side() {
     let seen = paths(&to_json(&SupportRequest::from(whole.clone())));
     assert!(seen.iter().eq(samples::SUPPORT_REQUEST_SHOWN), "{seen:?}");
     let operators = to_json(&SupportRequest::from(whole.clone())).to_string();
-    for of_theirs in ["bob", "corp"] {
+    for of_theirs in ["bob", "corp", "marie"] {
         assert!(!operators.contains(of_theirs), "{operators}");
     }
     let customer = to_json(&AccessRequestView::from(whole.clone()));

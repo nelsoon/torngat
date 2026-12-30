@@ -17,6 +17,8 @@ const WARNED_MINUTES = 5
 interface Who {
   provider: string
   subject: string
+  /** Of a local user, whose subject says nothing to anybody. */
+  user_name?: string
 }
 
 async function look(org: string, waits: Pick<Waits, 'signal' | 'onWait'>) {
@@ -30,9 +32,9 @@ async function look(org: string, waits: Pick<Waits, 'signal' | 'onWait'>) {
 }
 
 /** Who it is, and what they cannot do here. */
-function shown({ provider, subject }: Who) {
+function shown({ provider, subject, user_name }: Who) {
   if (provider === 'emergency') return { as: text.emergencyAccount, cannot: text.emergencyCannot }
-  if (provider === 'local') return { as: text.localUser, cannot: text.localCannot }
+  if (provider === 'local') return { as: user_name ?? text.localUser, cannot: text.localCannot }
   return { as: text.person(subject, provider), cannot: text.nothingHere }
 }
 

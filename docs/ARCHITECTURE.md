@@ -1754,8 +1754,8 @@ instance's link cleared (one transaction).
   deleted once they are disabled and no role binding, no deny rule and no eligibility names them. A user signs in, enrols
   a passkey and signs a program in by the emergency account's requests with `?account=user` (`crates/apiserver/src/auth/emergency/user.rs`):
   the device says the uid, an administrator's code comes with the user's name, and what is written rests on the user's
-  record, the account and the code as they were read. The session is one as anybody's (`exchange::Stored::add_one`). The pages of
-  the sign-in do not ask for one yet. No identity
+  record, the account and the code as they were read. The session is one as anybody's (`exchange::Stored::add_one`). What names a user
+  shows the name that their record has then (`local_users::named`), and keeps the uid alone. No identity
   provider can be named `local`, which stands for the provider in their names with the organization's own uid as its
   uid (`crates/apiserver/src/local_users.rs`). A session of one, and a visit made of it, lets them in only while the
   gate finds their record there, not disabled, with the generation that the session has: the record is one key more in

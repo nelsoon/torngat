@@ -211,6 +211,13 @@
               }
             ]
           },
+          "local_users": {
+            "description": "The organization's own local users among who asked, who approved and who ended it, as they are now. Of one of another organization nothing is said, and one whose record cannot be read is left out. Absent: there is none, or it could not be told.",
+            "items": {
+              "$ref": "#/components/schemas/NamedUser"
+            },
+            "type": "array"
+          },
           "notice": {
             "description": "What to know before approving it, for people. Only of a pending request of the platform's support.",
             "type": [
@@ -2626,7 +2633,7 @@
         "description": "Computed when a rule is read, never stored.",
         "properties": {
           "local_users": {
-            "description": "The organization's own local users among the rule's principals and exceptions who are disabled or gone. One of another organization is never said to be either. Absent: there is none, or it could not be told.",
+            "description": "The organization's own local users among the rule's principals and exceptions. Of one of another organization nothing is said, and one whose record cannot be read is left out. Absent: there is none, or it could not be told.",
             "items": {
               "$ref": "#/components/schemas/NamedUser"
             },
@@ -5513,11 +5520,18 @@
         "type": "string"
       },
       "NamedUser": {
-        "description": "A local user that a deny rule names and who cannot call now.",
+        "description": "A local user of the organization that a deny rule names, or who asked for access, approved it or ended it.",
         "properties": {
           "id": {
-            "description": "The user's uid, as the rule has it.",
+            "description": "The user's uid, as what names them has it.",
             "type": "string"
+          },
+          "name": {
+            "description": "The name that they have now. Absent when they are gone.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "state": {
             "$ref": "#/components/schemas/NamedUserState"
@@ -5530,7 +5544,7 @@
         "type": "object"
       },
       "NamedUserState": {
-        "description": "What became of a local user that a deny rule names. Known values: `disabled`, `gone`. A later release may add others.",
+        "description": "What became of a local user whom a deny rule or a request for access names. Known values: `active`, `disabled`, `gone`. A later release may add others.",
         "type": "string"
       },
       "NetworkConstraints": {
@@ -7472,6 +7486,13 @@
               }
             ],
             "description": "Why not, when it does not."
+          },
+          "user_name": {
+            "description": "The name that this local user has now: whoever is given the role, may ask for it or approves it. What names them has their uid, as a name can change and be somebody else's later. Of the organization's own users alone; absent also when it could not be told.",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "type": "object"
@@ -9253,6 +9274,13 @@
               "until": {
                 "$ref": "#/components/schemas/Time",
                 "description": "The end of the session, which is that of the provider's token it was made from: the token's own, or when it is older than its provider's tokens may be, if that is sooner."
+              },
+              "user_name": {
+                "description": "The name that a local user has now, whose `subject` is a uid. Left out for anybody else, when it could not be told, and in the answer that makes a session at another organization: `whoami` there says it.",
+                "type": [
+                  "string",
+                  "null"
+                ]
               }
             },
             "required": [

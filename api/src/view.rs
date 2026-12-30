@@ -115,7 +115,7 @@ use crate::access::{
 use crate::compute::{InstancePhase, InstanceSpec, InstanceStatus};
 use crate::constraints::Constraints;
 use crate::custom_limit::{CustomLimitView, TestCustomLimitResult};
-use crate::deny::DenyRule;
+use crate::deny::{DenyRule, NamedUser};
 use crate::emergency::{
     EmergencyAccount, EmergencyChallenge, EmergencyEnrolment, EmergencyProgramCode,
 };
@@ -493,6 +493,11 @@ pub struct AccessRequestView {
     pub approved: Option<ApprovedAccessView>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended: Option<EndedAccessView>,
+    /// The organization's own local users among who asked, who approved and who ended it, as they are now.
+    /// Of one of another organization nothing is said, and one whose record cannot be read is left out.
+    /// Absent: there is none, or it could not be told.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub local_users: Vec<NamedUser>,
     /// What to know before approving it, for people. Only of a pending request of the platform's support.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notice: Option<String>,
@@ -524,6 +529,7 @@ impl From<AccessRequest> for AccessRequestView {
             answer_by,
             approved,
             ended,
+            local_users,
         } = r;
         let is_told =
             state == AccessRequestState::Pending && kind == Some(AccessRequestKind::Support);
@@ -549,6 +555,7 @@ impl From<AccessRequest> for AccessRequestView {
             answer_by,
             approved: approved.map(Into::into),
             ended: ended.map(Into::into),
+            local_users,
         }
     }
 }

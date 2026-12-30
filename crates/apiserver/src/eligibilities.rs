@@ -37,7 +37,7 @@ use crate::load::NodeRead;
 use crate::merge::Tagged;
 use crate::pages;
 use crate::role_bindings::{
-    Given, named_to, role_as, shown_as, shown_author, still_there, write_on,
+    Given, named_to, role_as, shown_as, shown_author, status_of, still_there, write_on,
 };
 use crate::tenancy::{Body, changed, log_change, path, resolved, state_key, state_now};
 use crate::{ApiError, AppState};
@@ -188,15 +188,11 @@ impl<'a> Judge<'a> {
             created_by: None,
         };
         let Some(record) = record else {
-            let principal = RoleBindingStatus {
-                applies: Some(false),
-                reason: Some(NotApplied::Unreadable),
-            };
             return Eligibility {
                 metadata,
                 spec: None,
                 status: EligibilityStatus {
-                    principal,
+                    principal: status_of(Some(NotApplied::Unreadable)),
                     approvers: Vec::new(),
                 },
             };

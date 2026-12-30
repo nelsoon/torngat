@@ -16,8 +16,7 @@ use axum::extract::{Extension, Path, State};
 use serde::Deserialize;
 use torngat_api::deny::{
     CreateDenyRuleRequest, DenyPrincipal, DenyRule, DenyRuleError, DenyRuleMeta, DenyRuleSpec,
-    DenyRuleState, DenyRuleStatus, MAX_DENY_RULES_PER_ORGANIZATION, NamedUser, NamedUserState,
-    NewDenyRuleSpec,
+    DenyRuleState, DenyRuleStatus, MAX_DENY_RULES_PER_ORGANIZATION, NamedUser, NewDenyRuleSpec,
 };
 use torngat_api::iam::{AccountOwner, Node};
 use torngat_api::tenancy::State as Life;
@@ -37,12 +36,12 @@ use crate::handlers::{
 };
 use crate::identity_providers::nameable;
 use crate::load::NodeRead;
-use crate::local_users::{self, Found, is_local};
+use crate::local_users::{self, is_local};
 use crate::merge::Tagged;
 use crate::outside::{Agreed, Others, agreed_with, not_agreed};
 use crate::pages;
 use crate::revision::{check_etag, etag};
-use crate::role_bindings::{named_to, shown_author, some_of, still_there, write_on};
+use crate::role_bindings::{is_own_local, named_to, shown_author, some_of, still_there, write_on};
 use crate::tenancy::{Body, changed, log_change, path, resolved, state_key, state_now};
 use crate::{ApiError, AppState, service_accounts};
 
@@ -86,7 +85,7 @@ fn project_of(on: &Node) -> Result<Option<Scope>, ApiError> {
 const KIND: &str = "deny rule";
 
 /// The rule stored as `v` under the name `rule` of the organization `on`, as it is answered. Of one
-/// that cannot be used, that alone is said, with what deletes it. `are_read` is as [`out_of_it`] says.
+/// that cannot be used, that alone is said, with what deletes it. `are_read` is as [`users_named`] says.
 async fn shown(
     st: &AppState,
     on: &NodeRead,
@@ -131,7 +130,7 @@ async fn shown(
             }
         }),
     };
-    let local_users = out_of_it(st, on, &record.spec, are_read).await;
+    let local_users = users_named(st, on, &record.spec, are_read).await;
     metadata.uid = Some(record.uid);
     metadata.node = Some(record.node);
     metadata.node_uid = Some(record.node_uid);
@@ -148,17 +147,15 @@ async fn shown(
 /// The uid of the organization's own local user that `p` is.
 fn own_local(p: &DenyPrincipal) -> Option<&str> {
     match p {
-        DenyPrincipal::User(who) if who.organization.is_none() && is_local(&who.provider) => {
-            Some(&who.id)
-        }
+        DenyPrincipal::User(who) if is_own_local(who) => Some(&who.id),
         _ => None,
     }
 }
 
-/// The local users of the organization `on` that `spec` names and who are disabled or gone. None when they
+/// The local users of the organization `on` that `spec` names and of whom something is known. None when they
 /// cannot be read, which is in the log: that holds up no list, and no answer to who made the rule. `are_read`
 /// is then false, and they are not asked for again: a read that fails can take long.
-async fn out_of_it(
+async fn users_named(
     st: &AppState,
     on: &NodeRead,
     spec: &NewDenyRuleSpec,
@@ -172,21 +169,9 @@ async fn out_of_it(
     if !*are_read {
         return Vec::new();
     }
-    let found = local_users::find(st, (org, state.uid), named, st.loads.by()).await;
-    let found = found.unwrap_or_else(|why| {
-        tracing::warn!(%org, %why, "the local users that a deny rule names were not read: it is shown without them");
-        *are_read = false;
-        BTreeMap::new()
-    });
-    let out = found.into_iter().filter_map(|(id, found)| {
-        let state = match found {
-            Found::Disabled => NamedUserState::Disabled,
-            Found::NotThere => NamedUserState::Gone,
-            Found::Active(_) | Found::Unreadable => return None,
-        };
-        Some(NamedUser { id, state })
-    });
-    out.collect()
+    let found = local_users::named(st, (org, state.uid), named).await;
+    *are_read = found.is_some();
+    found.unwrap_or_default()
 }
 
 // ---------- the routes ----------

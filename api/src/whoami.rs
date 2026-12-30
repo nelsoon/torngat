@@ -34,6 +34,11 @@ pub enum WhoAmI {
         /// The person's identifier at the provider, exactly as it gives it: what a grant to them
         /// has as its `id`.
         subject: String,
+        /// The name that a local user has now, whose `subject` is a uid. Left out for anybody else, when
+        /// it could not be told, and in the answer that makes a session at another organization: `whoami`
+        /// there says it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        user_name: Option<String>,
         groups: Groups,
         /// Whether the provider names groups by a name that another group can have later, not by an
         /// id.
@@ -85,6 +90,7 @@ mod tests {
             provider: name("corp"),
             provider_uid: Uuid::from_u128(7),
             subject: "a \"b\"".into(),
+            user_name: None,
             groups,
             groups_are_names: true,
             until: OffsetDateTime::UNIX_EPOCH,
@@ -136,6 +142,15 @@ mod tests {
         let known = known_user("null").replacen(r#""user","#, r#""user","guest":true,"#, 1);
         assert_eq!(serde_json::to_string(&visitor).unwrap(), known);
         assert_eq!(serde_json::from_str::<WhoAmI>(&known).unwrap(), visitor);
+
+        // The name of a local user goes beside the uid that they are known by.
+        let mut local = user(Groups::NotStated);
+        if let WhoAmI::User { user_name, .. } = &mut local {
+            *user_name = Some("marie".into());
+        }
+        let known = known_user("null").replace(r#""groups":"#, r#""user_name":"marie","groups":"#);
+        assert_eq!(serde_json::to_string(&local).unwrap(), known);
+        assert_eq!(serde_json::from_str::<WhoAmI>(&known).unwrap(), local);
     }
 
     /// Who acts as an account of another organization is said beside it, byte for byte.
@@ -169,6 +184,7 @@ mod tests {
             provider: Name::new("staff").unwrap(),
             provider_uid: Uuid::from_u128(7),
             subject: "ann".into(),
+            user_name: None,
             groups: Groups::NotStated,
             groups_are_names: false,
             until: OffsetDateTime::UNIX_EPOCH,
