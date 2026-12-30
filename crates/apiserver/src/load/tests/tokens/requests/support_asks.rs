@@ -232,7 +232,8 @@ async fn who_answers_support() {
     s.end().await;
 }
 
-/// A local user with `admin` answers as anybody of the organization.
+/// A local user with `admin` answers as anybody of the organization, which reads their name; the operators read
+/// neither that nor who they are.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_local_user_answers_support() {
     let t = Timed::new().await;
@@ -245,7 +246,26 @@ async fn a_local_user_answers_support() {
     let approve = format!("{ALL}/{id}:approve");
     let given = s.has(&session, ("POST", &approve), json!({}), 200).await;
     assert_eq!(given["approved"]["who"]["id"], json!(lou.uid().to_string()));
+    let is_lou = json!([{"id": lou.uid(), "name": "lou", "state": "active"}]);
+    assert_eq!(given["local_users"], is_lou);
     assert_eq!(reads(s, NETWORKS).await.0, 200);
+    let one = format!("{ASKS}/{id}");
+    for (method, uri) in [
+        ("GET", ASKS),
+        ("GET", &one),
+        ("POST", &format!("{one}:revoke")),
+    ] {
+        let body = if method == "GET" {
+            json!(null)
+        } else {
+            json!({})
+        };
+        let read = s.operators((method, uri), body, 200).await.to_string();
+        assert!(read.contains(&id), "{read}");
+        for of_theirs in ["local_users", "\"lou\"", &lou.uid().to_string()] {
+            assert!(!read.contains(of_theirs), "{method} {uri}: {read}");
+        }
+    }
     t.s.end().await;
 }
 

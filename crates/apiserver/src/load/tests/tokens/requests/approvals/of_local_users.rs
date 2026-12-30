@@ -2,7 +2,7 @@
 
 use torngat_accounts::User as LocalUser;
 
-use super::super::super::local::{gives, local};
+use super::super::super::local::{gives, local, named as user_of};
 use super::*;
 
 const NEW_ANN: &str = "/v1/orgs/acme/users?user_id=ann";
@@ -232,6 +232,74 @@ async fn what_names_a_user_and_cannot_be_read_is_logged() {
     assert_eq!(said.len(), 1, "{said:?}");
     assert!(said[0].contains("damaged=1"), "{said:?}");
     t.s.end().await;
+}
+
+/// Who may not read a request learns no name from it: neither somebody of the organization whom it does not
+/// concern, nor a guest. A guest whom a role there lets read the requests reads them as anybody who may.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_who_may_read_a_request_reads_its_names() {
+    let s = SignedIn::agreed().await;
+    let (asks, gives) = (
+        s.local_user("annabel").await,
+        s.local_user("benedict").await,
+    );
+    let carl = s.local_user("carl").await;
+    let by = s.eligible_local(&web(), "viewer", &asks, &gives).await;
+    let id = s.wanted(&s.session_of(&asks).await, &by).await;
+    let tells = |v: &Value| v.to_string().contains("annabel");
+    let as_gives = s.session_of(&gives).await;
+    assert!(tells(&s.looks(&as_gives, ALL, 200).await));
+    let as_carl = s.session_of(&carl).await;
+    let v = s.looks(&as_carl, &of(&id), 403).await;
+    assert!(!tells(&v), "{v}");
+    assert_eq!(s.looks(&as_carl, ALL, 200).await, json!({"items": []}));
+
+    // The same at `partner`, of a user there.
+    let partner = Scope::Organization {
+        org: Name::new("partner").unwrap(),
+    };
+    let there = uid(&s.e.store, &partner).await;
+    let theirs = user_of(there, Uuid::now_v7(), "annabel");
+    let key = format!("iam/orgs/partner/local/users/{}", theirs.uid());
+    s.e.put_raw(&key, theirs.encode().unwrap()).await;
+    let mut record = s.stored_request(&id).await;
+    record["org_uid"] = json!(there);
+    record["asker"]["provider_uid"] = json!(there);
+    record["asker"]["id"] = json!(theirs.uid());
+    record["asked"]["node"]["org"] = json!("partner");
+    s.e.put(&format!("iam/orgs/partner/requests/{id}"), record)
+        .await;
+    let all = "/v1/orgs/partner/accessRequests";
+    let one = format!("{all}/{id}");
+    let guest = s.visits(&s.signed("ann").await).await;
+    for uri in [all, &one] {
+        let v = s.looks(&guest, uri, 403).await;
+        assert!(!tells(&v), "{v}");
+    }
+    s.grant_guest(&partner, "auditor", "ann").await;
+    for uri in [all, &one] {
+        let v = s.looks(&guest, uri, 200).await;
+        assert!(tells(&v), "{v}");
+    }
+    s.end().await;
+}
+
+/// Nothing is said of a local user of another organization, nor of one of this name whose organization is another.
+#[test]
+fn a_request_says_nothing_of_another_organization_s_users() {
+    let (acme, other) = (Uuid::from_u128(1), Uuid::from_u128(2));
+    let local = |org| {
+        let id = Uuid::from_u128(3).to_string();
+        Identity::at_home(Name::new("local").unwrap(), org, id)
+    };
+    let mut guest = local(acme);
+    guest.organization = Name::new("partner").ok();
+    let mut one = torngat_api::view::samples::access_request();
+    for (who, is_own) in [(local(acme), true), (local(other), false), (guest, false)] {
+        one.asker = Some(Actor::User(who));
+        let own = own_users(&one, acme);
+        assert_eq!(own.len(), usize::from(is_own), "{own:?}");
+    }
 }
 
 /// A role that was approved ends with its user: nothing is left of it at the next request once they are
