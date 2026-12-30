@@ -161,7 +161,7 @@ torngat login --user --organization acme --sign-in https://signin.example.com
 - A session is of one cluster, whose CA certificate it holds. If the server at its address is not of that cluster, or you give
   another cluster's certificate (`--ca-file`, `TORNGAT_CA_FILE`), the client stops and sends nothing. For a new CA
   certificate of your cluster, see [Sign in](#sign-in).
-- To go to another organization that agreed with yours, make a session there of the one you have
+- To switch to another organization that agreed with yours, make a session there of the one you have
   ([People of other organizations](external-organizations.md#switch-to-another-organization)).
 - A session is of one organization, and works only for what is in it. For anything else the client stops and sends
   nothing.
@@ -201,6 +201,8 @@ With the command-line client:
 - After an update of the client that says that the session's file `has format 1` or `has format 2`, sign in again.
 
 ## The super admin
+
+An organization's **super admin** is an account, not a role: it cannot be given to anybody.
 
 Your organization has one account that needs no identity provider ([what it is for](access.md#the-super-admin)). It signs in
 in a browser, on a page whose address your platform's operator gives you, such as `https://signin.example.com/#acme`. You need a passkey: a

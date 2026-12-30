@@ -356,7 +356,7 @@ pub enum ApiError {
     /// deleted or does not let the caller's in, the caller's own does not let them out, or they came by a
     /// switch themselves or by the super admin ([`crate::auth::switch`]). Which it is is not told.
     #[error(
-        "you cannot go to that organization: both must allow it, and you go there from a sign-in of \
+        "you cannot switch to that organization: both must allow it, and you switch from a sign-in of \
          your own at yours"
     )]
     NoSwitch,
@@ -364,9 +364,9 @@ pub enum ApiError {
     /// account that it named is not there or is disabled, and when that one does not trust it with this
     /// reference or does not work from the caller's address.
     #[error(
-        "this service account cannot act there as that account: the two organizations must have agreed, \
-         its own must allow it there, and the account there must trust it with this reference and work \
-         from the address that this one calls from"
+        "this service account cannot impersonate that account: the two organizations must have agreed, \
+         its own must allow it there, and that account must trust it with this external ID and work from \
+         the address that this one calls from"
     )]
     NoImpersonation,
     /// With a cookie, or for a session of the web interface, from anything but its own pages: any page

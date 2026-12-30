@@ -210,7 +210,7 @@ its end. The key stays in its file, which must stay where it is: the session is 
 
 | You see | It means |
 |---|---|
-| `403` when you ask for a session, "cannot act there as that account" | The two organizations did not agree, your account is not allowed there, or theirs does not trust it with this external ID, is disabled, or has [addresses](#let-its-keys-work-from-your-addresses-only) without yours. You are not told which: check your side, then ask them. |
+| `403` when you ask for a session, "cannot impersonate that account" | The two organizations did not agree, your account is not allowed there, or theirs does not trust it with this external ID, is disabled, or has [addresses](#let-its-keys-work-from-your-addresses-only) without yours. You are not told which: check your side, then ask them. |
 | `401` `SESSION_ENDED`, and then a new session | The session was over. Go on. |
 | `401` `SESSION_ENDED`, and then that `403` | Something of the `403` above is not so any more. If your program works from one machine and not from another, give the customer both addresses: `whoami` at your own organization, asked on each, shows them in `source`. |
 | `401` `SESSION_ENDED`, and then a plain `401` at your own organization | The key is not good any more, or it comes from an [address](#let-its-keys-work-from-your-addresses-only) that your account does not have. `whoami` at your own organization, from a machine where the key works, shows in `source` the address that the platform sees. |

@@ -210,6 +210,8 @@ and the delete of the deny rules: `torngat deny-rule list --org acme`.
 
 ## Its super admin
 
+An organization's **super admin** is an account, not a role: it cannot be given to anybody.
+
 The first account of an organization needs no identity provider, and comes before one is recorded: it signs in with a passkey (a security key, or the one
 of a phone or a computer), is administrator of the organization, and no deny rule and no provider that is down keeps it out.
 You make a code, and somebody of the organization uses it, once, to make their passkey the account's.

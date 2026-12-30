@@ -3283,7 +3283,7 @@ and onboarded with TPM attestation.
 | M1 | VMs on one node, local storage, cloud-init metadata, console |
 | R1 Single node | M1 made releasable on one node: node certificate renewal, separate release signing keys, release process with build attestations, CLI image and network commands, extension trust (in-place image update moved to R2) |
 | R2 Cluster | Three controllers, API on the network, node roles, witness, node placement states, lost-node removal, beginning of the binary split, TPM policy review |
-| R3 Tenancy | Organizations, folders and projects, users from an external OIDC provider, access control, organization policies, audit log, API description, Terraform |
+| R3 Tenancy | Organizations, folders and projects, users from an external OIDC provider, access control, organization policies, audit log, API description |
 | R4 Storage | Storage release, before network: disk uses and storage profiles, image uploads kept on storage every controller can reach, Ceph RBD run by the storage role (hyperconverged or dedicated nodes), encryption on every backend, live moves of volumes |
 | R4-v2 Storage | Second storage release: snapshots, clones as full copies, storage QoS, object storage, file storage, external storage, standby replica |
 | R5 Network | VPCs, security groups, NAT, floating IPs, IPv6, L4 load balancer, DNS, VPN; first web UI |

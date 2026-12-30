@@ -604,6 +604,8 @@ torngat access request revoke 0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b --org acme
 
 ## The super admin
 
+An organization's **super admin** is an account, not a role: it cannot be given to anybody.
+
 The first account of your organization needs no identity provider. You begin with it, and after that it is for the day when nobody can sign in the usual way:
 the provider is down, was set up wrongly, or a deny rule keeps everybody out. It signs in with a **passkey**: a security key, or
 the passkey of a phone or a computer.
