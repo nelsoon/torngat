@@ -1582,7 +1582,7 @@ wait up to about 950 ms before it is answered or refused with `409`.
 
 ## After a force or a forget, the node reports again first
 
-- After `torngat member forget` or `torngat node force-remove`, a node is given a member role again only on a report
+- After `torngat member remove` or `torngat node force-remove`, a node is given a member role again only on a report
   of its membership the controller received after that command: one received before may come from before the node
   joined. A node that stays connected does not report again by itself while nothing changes on it: restart
   `torngatd` on it (`systemctl restart torngatd`), or wait for it to connect again (for example to a new leading
@@ -1591,7 +1591,7 @@ wait up to about 950 ms before it is answered or refused with `409`.
 - The controller keeps when it received each node's report: `status.membership_time`, set by the controller, never by
   the node. Nodes need no update. Reports received by a controller of an earlier release have no time, and count as
   received before any force or forget.
-- `torngat member forget` and `torngat node force-remove` are refused while the node's last report was stamped more
+- `torngat member remove` and `torngat node force-remove` are refused while the node's last report was stamped more
   than 5 minutes ahead of the clock of the controller you ask (the controllers' clocks disagree): correct that clock,
   restart `torngatd` on the node, then run the command again; for a node that cannot report (it is off), run it again
   with `--drop-report-time` (API: `"drop_report_time": true`), which clears that time first (only a time more than
@@ -1702,7 +1702,7 @@ Going back to the previous release is a plain update back: it ignores the number
   own: the node joined) can never be reported cleared: their node wrote no mark when it left, and
   `torngatd member reset` writes none afterwards, so it reports holding nothing. Each shows in `torngat member list`
   as waiting, then `failed`, and its node can neither be given the role `controller` or `standby-controller` again
-  nor be removed, until you end the wait from the controller (`torngat member forget`, see
+  nor be removed, until you end the wait from the controller (`torngat member remove`, see
   [An administrator can end a removal's wait](#an-administrator-can-end-a-removals-wait)). Nothing is lost meanwhile:
   its other roles, instances and volumes work as before. A restore records every membership of the backup as over.
 - A membership made before members had keys of their own looks like one whose node never joined: the controller
@@ -1722,7 +1722,7 @@ Going back to the previous release is a plain update back: it ignores the number
 
 ## An administrator can end a removal's wait
 
-- `torngat member forget <node>` and `torngat node force-remove <node> <role>` stop the cluster's wait for a removed
+- `torngat member remove <node>` and `torngat node force-remove <node> <role>` stop the cluster's wait for a removed
   membership whose node never reported it cleared: a node that is gone, or a membership that ended before
   [the release where a node is made a member again only once it cleared its old
   membership](#a-node-is-made-a-member-again-only-once-it-cleared-its-old-membership). Nothing is erased on the node:
@@ -1738,7 +1738,7 @@ Going back to the previous release is a plain update back: it ignores the number
   as before.
 - A removed membership left by a `torngat member renew` made before the member gate (an earlier release made the node
   a member again while that one waited) cannot be ended while the node holds its current membership: it ends once that
-  one is removed and cleared too, or by `torngat member forget` then.
+  one is removed and cleared too, or by `torngat member remove` then.
 
 ## No process debugs another or opens its memory; the node daemon is bounded (breaking)
 

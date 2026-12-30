@@ -143,7 +143,7 @@ pub(crate) fn confirm(named: (&str, &Name), given: Option<&Name>) -> Result<(), 
     confirm_name(named, given, tty, input, out)
 }
 
-/// `torngat node force-remove <node> <role>` (`role` given) and `torngat member forget <node>`:
+/// `torngat node force-remove <node> <role>` (`role` given) and `torngat member remove <node>`:
 /// reads the removals that wait for the node (of that role), shows each with what its node reports
 /// and what ending its wait does and may leave (owner's decision Q85 a), asks once for the typed
 /// confirmation, then ends each, one call per member id it showed (owner's decision Q81 a), and
@@ -209,7 +209,7 @@ pub(crate) async fn end_waits(
     {
         return Err(match e.status {
             404 => format!(
-                "node {node} does not exist: a force needs it (`torngat member forget {node}` \
+                "node {node} does not exist: a force needs it (`torngat member remove {node}` \
                  ends the wait of a membership whose node is gone)"
             ),
             _ => e.into(),
@@ -240,7 +240,7 @@ pub(crate) async fn end_waits(
                 json!({"role": ro, "member": id}),
             ),
             None => (
-                format!("/v1/platform/members/{node}:forget"),
+                format!("/v1/platform/members/{node}:remove"),
                 json!({ "member": id }),
             ),
         };

@@ -7834,7 +7834,7 @@ async fn raw_record_of(
 }
 
 /// A controller lost for good (its record `removed` with no cleared mark, as the recovery of the
-/// store leaves it): its node is not deleted, and the refusal says why. `member forget` ends the
+/// store leaves it): its node is not deleted, and the refusal says why. `member remove` ends the
 /// wait, and then the node is deleted. With an instance still on the node the refusal after the
 /// forget no longer names the member's removal but still names the instances.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -7885,7 +7885,7 @@ async fn a_lost_controller_is_deleted_once_forgotten() {
         );
     }
     for (n, id) in [("n1", lost), ("n2", lost2)] {
-        let uri = format!("/v1/platform/members/{n}:forget");
+        let uri = format!("/v1/platform/members/{n}:remove");
         let (s, v) = call(&e.app, "POST", &uri, Some(json!({"member": id})), true).await;
         assert_eq!(s, StatusCode::OK, "{v}");
     }
@@ -7941,7 +7941,7 @@ async fn force_and_forget_are_for_administrators_and_only_for_a_removal_that_wai
     let old = raw_record(&e, "n4", MemberState::Removed).await;
     let live = raw_record(&e, "n4", MemberState::Ready).await;
     const FORCE: &str = "/v1/platform/nodes/n1:forceRemoveRole";
-    const FORGET: &str = "/v1/platform/members/n1:forget";
+    const FORGET: &str = "/v1/platform/members/n1:remove";
     let force = |n: &str, body: Value| {
         let app = e.app.clone();
         let uri = format!("/v1/platform/nodes/{n}:forceRemoveRole");
@@ -7949,7 +7949,7 @@ async fn force_and_forget_are_for_administrators_and_only_for_a_removal_that_wai
     };
     let forget = |n: &str, body: Value| {
         let app = e.app.clone();
-        let uri = format!("/v1/platform/members/{n}:forget");
+        let uri = format!("/v1/platform/members/{n}:remove");
         async move { call(&app, "POST", &uri, Some(body), true).await }
     };
     let standby = |id: u64| json!({"role": "standby-controller", "member": id});
@@ -8189,7 +8189,7 @@ async fn force_and_forget_refuse_a_report_stamped_far_ahead() {
             "/v1/platform/nodes/n1:forceRemoveRole",
             json!({"role": "standby-controller", "member": gone}),
         );
-        let forget = ("/v1/platform/members/n1:forget", json!({"member": gone}));
+        let forget = ("/v1/platform/members/n1:remove", json!({"member": gone}));
         for (uri, body) in [&force, &forget] {
             let (s, v) = call(&e.app, "POST", uri, Some(body.clone()), true).await;
             for part in [
@@ -8282,7 +8282,7 @@ async fn an_ended_wait_lets_the_node_back_only_on_its_own_report() {
     let (s, v) = call(
         &e.app,
         "POST",
-        "/v1/platform/members/n2:forget",
+        "/v1/platform/members/n2:remove",
         Some(json!({"member": gone2})),
         true,
     )
@@ -8302,7 +8302,7 @@ async fn an_ended_wait_lets_the_node_back_only_on_its_own_report() {
     let (s, v) = call(
         &e.app,
         "POST",
-        "/v1/platform/members/n3:forget",
+        "/v1/platform/members/n3:remove",
         Some(json!({"member": gone3})),
         true,
     )
@@ -8392,7 +8392,7 @@ async fn role_removals_are_listed_running_or_ended_with_what_may_remain() {
     let (s, v) = call(
         &e.app,
         "POST",
-        "/v1/platform/members/n3:forget",
+        "/v1/platform/members/n3:remove",
         Some(json!({"member": gone3})),
         true,
     )
@@ -9539,7 +9539,7 @@ async fn host_target_and_role_changes_log_the_administrator_key_s_name() {
             json!({"roles": ["compute"], "host_version": "2026.2.0"}),
         )
         .await,
-        post("/v1/platform/members/n2:forget", json!({"member": gone})).await,
+        post("/v1/platform/members/n2:remove", json!({"member": gone})).await,
         set_spec(
             &e,
             "n3",

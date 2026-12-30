@@ -122,7 +122,7 @@ pub fn gate(node: &Node, members: &Members) -> Result<(), Refusal> {
             "node {name} was member {id} of the store, removed since {since}, and has not \
              reported that membership cleared (what it reports of it: {said}): it becomes a member \
              again only once it has; wait for it, or run `torngatd member reset` on the node, or \
-             end the wait from here (`torngat member forget {name}`: nothing is erased on the \
+             end the wait from here (`torngat member remove {name}`: nothing is erased on the \
              node)",
             since = crate::cleared::rfc3339(r.since),
             said = torngat_api::node::MembershipReport::of_member(report, *id),

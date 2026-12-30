@@ -38,7 +38,7 @@ impl Permission {
     /// no arm takes the rest (`the_class_of_a_permission_has_no_catch_all`).
     pub const fn class(self) -> Class {
         match self {
-            Self::PlatformMembersForget
+            Self::PlatformMembersRemove
             | Self::PlatformOrganizationsRecoverSuperAdmin
             | Self::PlatformAccessRequestsCreate
             | Self::PlatformAccessRequestsCancel
@@ -397,7 +397,7 @@ platform.nodes.forceRemoveRole: Open
 platform.nodes.withdrawForce: Open
 platform.members.list: Open
 platform.members.renew: Open
-platform.members.forget: KeyOnly
+platform.members.remove: KeyOnly
 platform.roleRemovals.list: Open
 platform.joinTokens.list: Open
 platform.joinTokens.create: PredefinedOnly

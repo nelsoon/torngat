@@ -1351,9 +1351,9 @@ async fn every_validate_runs_on_the_other_requests() {
         ),
         (
             Method::POST,
-            "/v1/platform/members/n1:forget",
+            "/v1/platform/members/n1:remove",
             json!({"member": 0}),
-            refusal!(node::ForgetMember),
+            refusal!(node::RemoveMember),
         ),
         (
             Method::POST,

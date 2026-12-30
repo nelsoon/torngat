@@ -348,7 +348,7 @@ wire!(
     torngat_api::external::NewExternalIdRequest,
     torngat_api::external::TrustAccountRequest,
     node::ForceRemoveRole,
-    node::ForgetMember,
+    node::RemoveMember,
     node::NodeSpec,
     node::WithdrawForce,
     registration::CreateNodeRegistrationRequest,

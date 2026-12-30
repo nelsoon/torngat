@@ -1004,7 +1004,7 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
         (removals::FORCE, PlatformNodesForceRemoveRole),
     ]);
     let member_methods =
-        platform(PlatformMembersRenew).with_methods(&[(removals::FORGET, PlatformMembersForget)]);
+        platform(PlatformMembersRenew).with_methods(&[(removals::FORGET, PlatformMembersRemove)]);
     const INSTANCES: &str = "/v1/orgs/{org}/projects/{project}/instances";
     const INSTANCE: &str = "/v1/orgs/{org}/projects/{project}/instances/{instance}";
     const NODE: &str = "/v1/platform/nodes/{node}";
@@ -1229,7 +1229,7 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
         platform(PlatformMembersList),
         members::list,
     )
-    // `{node}:renew`, `{node}:forget`: writes (a forget writes a cleared mark). If `Nodes` reads
+    // `{node}:renew`, `{node}:remove`: writes (a forget writes a cleared mark). If `Nodes` reads
     // are ever served from any controller's copy (8d), these stay with the leader, as
     // `{node}:forceRemoveRole` does (`Security`).
     .add_methods(
@@ -4124,7 +4124,7 @@ mod tests {
                 "RoleRemoval",
             ),
             (":renew", "renew", "-", "MemberStatus"),
-            (":forget", "forget", "ForgetMember", "RoleRemoval"),
+            (":remove", "forget", "RemoveMember", "RoleRemoval"),
             (
                 ":newSetupCode",
                 "new_setup_code",
@@ -4342,7 +4342,7 @@ mod tests {
         assert_eq!(
             marked,
             [
-                "POST /v1/platform/members/{node}:forget",
+                "POST /v1/platform/members/{node}:remove",
                 "POST /v1/platform/adminKeys",
                 "DELETE /v1/platform/adminKeys/{name}",
             ]
@@ -4801,7 +4801,7 @@ POST /v1/platform/nodes/{node}:withdrawForce platform.nodes.withdrawForce
 POST /v1/platform/nodes/{node}:forceRemoveRole platform.nodes.forceRemoveRole
 GET /v1/platform/members platform.members.list
 POST /v1/platform/members/{node} platform.members.renew
-POST /v1/platform/members/{node}:forget platform.members.forget
+POST /v1/platform/members/{node}:remove platform.members.remove
 GET /v1/platform/roleRemovals platform.roleRemovals.list
 GET /v1/platform/joinTokens platform.joinTokens.list
 POST /v1/platform/joinTokens platform.joinTokens.create
@@ -5236,7 +5236,7 @@ POST /v1/platform/nodes/{node}:withdrawForce: platform.admin
 POST /v1/platform/nodes/{node}:forceRemoveRole: platform.admin
 GET /v1/platform/members: platform.viewer, platform.admin
 POST /v1/platform/members/{node}: platform.admin
-POST /v1/platform/members/{node}:forget: the administrator's key only
+POST /v1/platform/members/{node}:remove: the administrator's key only
 GET /v1/platform/roleRemovals: platform.viewer, platform.admin
 GET /v1/platform/joinTokens: platform.admin
 POST /v1/platform/joinTokens: platform.admin

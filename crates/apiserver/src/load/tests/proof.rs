@@ -1243,7 +1243,7 @@ async fn a_member_request_decided_before_its_grant_went_writes_nothing() {
         let (uri, body) = match what {
             "renew" => ("/v1/platform/members/n1:renew", json!({})),
             "force" => (FORCE, json!({"role": "standby-controller", "member": id})),
-            _ => ("/v1/platform/members/n1:forget", json!({"member": id})),
+            _ => ("/v1/platform/members/n1:remove", json!({"member": id})),
         };
         let asked: Asked = ("POST", uri, body, NODE_KEY);
         let stored = async || {

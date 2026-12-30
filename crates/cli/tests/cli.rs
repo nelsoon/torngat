@@ -6841,7 +6841,7 @@ async fn removed_member(e: &Env, node: &str, kind: torngat_api::node::MemberKind
 }
 
 /// `--drop-report-time` (#240, owner's decision Q140 c): while the node's last report is stamped
-/// far ahead of the controller's clock, `torngat member forget` and `torngat node force-remove` are
+/// far ahead of the controller's clock, `torngat member remove` and `torngat node force-remove` are
 /// refused, naming the flag, and nothing is written; with the flag each ends the wait and the
 /// node's report time is gone.
 #[tokio::test(flavor = "multi_thread")]
@@ -6915,7 +6915,7 @@ async fn drop_report_time_ends_a_wait_refused_for_a_report_stamped_ahead() {
     }
 }
 
-/// `torngat member forget` and `torngat node force-remove` (spec row 6, owner's decisions Q81 a,
+/// `torngat member remove` and `torngat node force-remove` (spec row 6, owner's decisions Q81 a,
 /// Q85 a): before anything is sent they show the removal, what its node reports and what ending
 /// its wait leaves (fixed texts: a standby's, a controller's keys not revoked); without a terminal
 /// they refuse unless `--confirm` names the node, and nothing is written; confirmed, the wait ends

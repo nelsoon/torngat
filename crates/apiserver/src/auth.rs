@@ -3876,8 +3876,8 @@ mod tests {
                 ),
                 (
                     Method::POST,
-                    member(":forget"),
-                    "platform.members.forget platform",
+                    member(":remove"),
+                    "platform.members.remove platform",
                 ),
                 (
                     Method::POST,

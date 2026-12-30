@@ -178,7 +178,7 @@ platform.nodes.forceRemoveRole: platform.admin
 platform.nodes.withdrawForce: platform.admin
 platform.members.list: platform.viewer, platform.admin
 platform.members.renew: platform.admin
-platform.members.forget: the administrator's key only
+platform.members.remove: the administrator's key only
 platform.roleRemovals.list: platform.viewer, platform.admin
 platform.joinTokens.list: platform.admin
 platform.joinTokens.create: platform.admin

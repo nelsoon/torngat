@@ -16,7 +16,7 @@ pub const KEY_ONLY: [Permission; 10] = [
     Permission::PlatformAdminKeysCreate,
     Permission::PlatformAdminKeysDelete,
     Permission::PlatformBackupDownload,
-    Permission::PlatformMembersForget,
+    Permission::PlatformMembersRemove,
     Permission::PlatformNodesMakeController,
     Permission::PlatformOrganizationsRecoverSuperAdmin,
     Permission::PlatformAccessRequestsCreate,

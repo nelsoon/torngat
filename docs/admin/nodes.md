@@ -959,7 +959,7 @@ cluster CA's key and the platform key until it reports its membership cleared.
 
 ### End a removal's wait from the controller
 
-`torngat member forget <node>` (or `torngat node force-remove <node> <role>`, for one role) stops the cluster's wait
+`torngat member remove <node>` (or `torngat node force-remove <node> <role>`, for one role) stops the cluster's wait
 for a removed membership the node never reported cleared. It erases nothing on the node, and sends it nothing: it
 only records that the wait ended, by your administrator key. It shows first what that machine may still hold, and
 asks you to type the node's name:
@@ -1004,7 +1004,7 @@ for the machine to report its membership cleared, which it never will. To take i
 1. If the cluster lost its majority with it, do
    [a recovery](backup.md#a-cluster-that-lost-most-of-its-controllers) first. Otherwise take its role away
    ([Removing a controller](#removing-a-controller)) and wait until its membership is `removed`.
-2. Run `torngat member forget <node>` ([above](#end-a-removals-wait-from-the-controller)). `torngat node removals`
+2. Run `torngat member remove <node>` ([above](#end-a-removals-wait-from-the-controller)). `torngat node removals`
    no longer lists it as waiting. The forget revokes nothing: the lost machine may still hold the cluster CA's key and
    the platform key, and anyone who holds its disk holds them (see
    [End a removal's wait from the controller](#end-a-removals-wait-from-the-controller)).

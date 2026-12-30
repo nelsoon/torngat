@@ -420,7 +420,7 @@ pub const HOW_NEVER_JOINED: &str = "never_joined";
 pub const HOW_RESTORE: &str = "restore";
 /// `how`: an administrator forced the removal (`torngat node force-remove`).
 pub const HOW_FORCED: &str = "forced";
-/// `how`: an administrator forgot the membership (`torngat member forget`).
+/// `how`: an administrator forgot the membership (`torngat member remove`).
 pub const HOW_FORGOTTEN: &str = "forgotten";
 /// `how`, of a removal of `compute`: nothing was left on the node, by the controller's own facts
 /// and the node's report (#240 RR-6). Its forced end is [`HOW_FORCED`].
@@ -542,12 +542,12 @@ impl WithdrawForce {
     }
 }
 
-/// Body of `POST /v1/platform/members/{node}:forget` (operator API): ends the wait for member
+/// Body of `POST /v1/platform/members/{node}:remove` (operator API): ends the wait for member
 /// `member` of that node (one id per call) without its node's word.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
-pub struct ForgetMember {
+pub struct RemoveMember {
     pub member: u64,
     /// Forget when the node last reported its membership before the wait is ended: for a node whose
     /// report has a time far ahead, as its removal is otherwise refused until it reports again. The
@@ -563,7 +563,7 @@ pub struct ForgetMember {
     pub drop_report_time: bool,
 }
 
-impl ForgetMember {
+impl RemoveMember {
     /// A member id above 0.
     pub fn validate(&self) -> Result<(), String> {
         if self.member == 0 {
@@ -3413,11 +3413,11 @@ mod tests {
             force(serde_json::json!({"role": "controller", "member": 4, "all": true})).is_err()
         );
         // Forget: one member id, above 0.
-        let forget = |v: serde_json::Value| serde_json::from_value::<ForgetMember>(v);
+        let forget = |v: serde_json::Value| serde_json::from_value::<RemoveMember>(v);
         let f = forget(serde_json::json!({"member": 5})).unwrap_or_else(|e| unreachable!("{e}"));
         assert_eq!(
             f,
-            ForgetMember {
+            RemoveMember {
                 member: 5,
                 drop_report_time: false
             }

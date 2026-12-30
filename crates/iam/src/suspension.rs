@@ -167,7 +167,7 @@ impl Permission {
             | Self::PlatformNodesWithdrawForce
             | Self::PlatformMembersList
             | Self::PlatformMembersRenew
-            | Self::PlatformMembersForget
+            | Self::PlatformMembersRemove
             | Self::PlatformRoleRemovalsList
             | Self::PlatformJoinTokensList
             | Self::PlatformJoinTokensCreate

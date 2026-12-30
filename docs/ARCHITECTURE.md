@@ -1922,7 +1922,7 @@ instance's link cleared (one transaction).
   what its machine may still hold) and lists the removed records whose removal is not over in
   the member list; neither is stored. `GET /v1/platform/roleRemovals` lists them for every node, a node record gone
   included, or with `?state=ended` the ones that ended (how, when, by whom). An administrator ends a wait by hand
-  (RR-4, `crates/apiserver/src/platform/removals.rs`): `:forget` on a member, `:forceRemoveRole` on a node, one removed record
+  (RR-4, `crates/apiserver/src/platform/removals.rs`): `:remove` on a member, `:forceRemoveRole` on a node, one removed record
   per call, which writes its mark (`forgotten`, `forced`, with the proved client key's fingerprint,
   `torngat_members::cleared::end_wait`) and nothing else: nothing reaches the node. `torngatd init` records its node as member 1, a controller voter, at the peer address
   given with `--peer-address` (required: a controller without one could get no other member), and
@@ -2316,7 +2316,7 @@ services out of the controller program, and S2-8c the scheduling loops (below):
   command: the half that opens the controller's directory runs as the controller user.
 - Last in step 1: the gate of issue 240. A role is given back to a node only once the node has
   finished removing it, including the states where the node is removed and still clearing its
-  data. `torngat member forget` and `torngat node force-remove` end a wait by hand.
+  data. `torngat member remove` and `torngat node force-remove` end a wait by hand.
 
 Limit of the member key: the peer key leaves the TPM and becomes a file. Anyone who reads the
 controller's directory gets it. At the first issuance the leader cannot tell the controller

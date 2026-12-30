@@ -43,7 +43,7 @@ const CONTROLLER_MEMBER: &str = "a member record of the store (take its controll
     not removed)";
 const MEMBER_REMOVAL: &str = "a removal of a member role that is not over (its node has not reported the membership \
     cleared, see `torngat node removals`: wait for it, run `torngatd member reset` on the \
-    node, or end the wait from here with `torngat member forget`, which erases nothing on \
+    node, or end the wait from here with `torngat member remove`, which erases nothing on \
     the node)";
 const MEMBER_REMOVAL_UNREAD: &str =
     "a removal of a member role that cannot be told (a cleared mark that cannot be read)";

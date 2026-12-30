@@ -11,7 +11,7 @@
 //!   who asked (a withdrawn force leaves no trace in the record).
 //!
 //! - `POST /v1/platform/nodes/{node}:forceRemoveRole` ([`force_remove_role`]) and
-//!   `POST /v1/platform/members/{node}:forget` ([`forget`]) end the wait for one removed member
+//!   `POST /v1/platform/members/{node}:remove` ([`forget`]) end the wait for one removed member
 //!   record of the node, named by its id (one per call, owner's decision Q81 a), by writing its
 //!   cleared mark (`forced`, `forgotten`) with who asked it, the caller the gate knows
 //!   (`torngat_members::cleared::end_wait`). Nothing is sent to the node and nothing is erased
@@ -39,7 +39,7 @@ use torngat_api::{Name, Scope};
 use time::Duration;
 use torngat_api::compute::Instance;
 use torngat_api::node::{
-    FORCE_WAIT_DEFAULT_SECONDS, ForceRemoveRole, ForgetMember, MemberState, MembershipReport, Node,
+    FORCE_WAIT_DEFAULT_SECONDS, ForceRemoveRole, RemoveMember, MemberState, MembershipReport, Node,
     RemovalHolder, Role, RoleRemoval, RoleRemovalList, WithdrawForce,
 };
 use torngat_iam::Principal;
@@ -58,8 +58,8 @@ use crate::{ApiError, AppState};
 
 /// The custom method on a node: `{node}:forceRemoveRole`.
 pub(crate) const FORCE: &str = ":forceRemoveRole";
-/// The custom method on a member: `{node}:forget`.
-pub(crate) const FORGET: &str = ":forget";
+/// The custom method on a member: `{node}:remove`.
+pub(crate) const FORGET: &str = ":remove";
 /// The custom method on a node: `{node}:withdrawForce`.
 pub(crate) const WITHDRAW: &str = ":withdrawForce";
 
@@ -361,7 +361,7 @@ fn unreadable(key: &torngat_store::Key) -> RoleRemoval {
     }
 }
 
-/// `POST /v1/platform/members/{node}:forget` (body [`ForgetMember`]): ends the wait for member
+/// `POST /v1/platform/members/{node}:remove` (body [`RemoveMember`]): ends the wait for member
 /// `member` of the node, as forgotten ([`end`]). Also for a record whose node record is gone (a
 /// node deleted under an earlier release, before a removal had to be over first): nothing else
 /// ends such a wait.
@@ -369,7 +369,7 @@ pub(crate) async fn forget(
     State(st): State<AppState>,
     Extension(Target(node)): Extension<Target>,
     Extension(by): Extension<Authorized>,
-    b: Result<Json<ForgetMember>, JsonRejection>,
+    b: Result<Json<RemoveMember>, JsonRejection>,
 ) -> Result<Json<RoleRemoval>, ApiError> {
     let (_, key) = admin_keys::author(by.principal())?;
     let n = name("node", &node)?;

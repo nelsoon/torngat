@@ -201,7 +201,7 @@ its machine may still hold, until the node reports that membership cleared (`sin
 `node force-remove <node> <role>` stops the cluster's wait for the node to clear a `controller` or
 `standby-controller` membership that was taken away (see
 [End a removal's wait from the controller](nodes.md#end-a-removals-wait-from-the-controller)): it does exactly what
-`member forget` does (below), for that role only, `--drop-report-time` included. `compute` has no removal to force
+`member remove` does (below), for that role only, `--drop-report-time` included. `compute` has no removal to force
 in this release.
 
 ## Administrator keys
@@ -393,7 +393,7 @@ torngat member list
 torngat member list -o json
 torngat member list --removed
 torngat member renew n2
-torngat member forget n2 [--confirm n2] [--drop-report-time]
+torngat member remove n2 [--confirm n2] [--drop-report-time]
 ```
 
 `member list` shows every member of the controllers' store that is not removed, then each removed one whose removal
@@ -430,7 +430,7 @@ fails, the time stays cleared, with the same effect; run the command again. A ti
 kept: the flag then changes nothing. The API refuses it with `compute` in a `forceRemoveRole` body. Without the flag, wait until the controller's clock
 is within 5 minutes of the time the error shows, or restart `torngatd` on the node so that it reports again.
 
-`member forget <node>` stops the cluster's wait for a node whose `controller` or `standby-controller` role was taken
+`member remove <node>` stops the cluster's wait for a node whose `controller` or `standby-controller` role was taken
 away and that never reported that membership cleared (see
 [End a removal's wait from the controller](nodes.md#end-a-removals-wait-from-the-controller)). Nothing is erased on
 the node. It first shows each membership of the node that waits, what the node reports of it, and what its machine
@@ -452,7 +452,7 @@ majority that answers, see
 [A cluster that lost most of its controllers](backup.md#a-cluster-that-lost-most-of-its-controllers)). It is also
 refused before anything is asked while the node holds a current membership, and when nothing waits. It works for a
 node whose record was deleted under an earlier release; `node force-remove` needs the node, and says so first.
-`torngat api` can make the same calls (`POST /v1/platform/members/<node>:forget` with `{"member": 7}`,
+`torngat api` can make the same calls (`POST /v1/platform/members/<node>:remove` with `{"member": 7}`,
 `POST /v1/platform/nodes/<node>:forceRemoveRole` with `{"role": "standby-controller", "member": 7}`) without the
 confirmation. A controller of a release without these commands answers `the controller runs a release without this
 command: update the controllers first`.
