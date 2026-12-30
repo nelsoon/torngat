@@ -53,7 +53,7 @@ const nameField = (page: Page) => page.getByLabel('Name of the new passkey')
 
 /** Has the API answer for a local user what it answers for the super admin. */
 function forUsers(api: Api) {
-  const answers = Object.entries(usual).filter(([act]) => act.includes(' emergency:'))
+  const answers = Object.entries(usual).filter(([act]) => act.includes(' passkeys:'))
   for (const [act, answer] of answers) {
     api.answers[`${act}${act.includes('?') ? '&' : '?'}account=user`] = answer
   }
@@ -134,7 +134,7 @@ test('a local user makes a passkey with their name and code, and signs in', asyn
   const made = ['beginEnrolment', 'enrol', 'confirmEnrolment'].map((act) => `${act}?account=user`)
   expect(api.acts()).toEqual(made)
   const withName = { code, user: 'marie' }
-  for (const act of made) expect(api.body(`POST emergency:${act}`)).toMatchObject(withName)
+  for (const act of made) expect(api.body(`POST passkeys:${act}`)).toMatchObject(withName)
 
   // One more passkey is asked for by one that they have: neither a name nor a code goes with it.
   await press(page, 'Sign in now')
@@ -145,7 +145,7 @@ test('a local user makes a passkey with their name and code, and signs in', asyn
   await press(page, 'Show a passkey the account has')
   await expect(trouble(page)).toHaveText(/This passkey did not sign you in to acme/)
   expect(api.acts()).toEqual(['challenge?purpose=enrolment&account=user', made[0]])
-  expect(Object.keys(api.body(`POST emergency:${made[0]}`)!)).toEqual(['answer'])
+  expect(Object.keys(api.body(`POST passkeys:${made[0]}`)!)).toEqual(['answer'])
 
   await press(page, 'Back')
   await press(page, 'Sign in with the passkey')
@@ -309,7 +309,7 @@ test('a program is let in as a local user, and the page says so first', async ({
 
   const act = 'signInProgram?account=user'
   const given = { body: { code: programCode, expires_in: 60 } }
-  api.answers[`POST emergency:${act}`] = [refused, given]
+  api.answers[`POST passkeys:${act}`] = [refused, given]
   await press(page, 'Let it in with the passkey')
   await expect(trouble(page)).toHaveText(/This passkey did not sign you in to acme/)
   expect(program.got).toEqual([])
@@ -501,7 +501,7 @@ for (const [title, act, answer, words] of [
 ] as const) {
   test(`${title}: the form is there, as it was`, async ({ page, api }) => {
     await plugIn(page)
-    api.answers[`POST emergency:${act}`] = answer
+    api.answers[`POST passkeys:${act}`] = answer
     await openCode(page)
     await press(page, 'Make the passkey')
     if (act === 'confirmEnrolment') await press(page, 'Show the new passkey')
@@ -560,7 +560,7 @@ for (const act of ['challenge', 'beginEnrolment'] as const) {
     const key = await plugIn(page)
     await key.takeAway()
     const body = act === 'challenge' ? challenge : enrolment
-    api.answers[`POST emergency:${act}`] = { body: { ...body, expires_in: 2 } }
+    api.answers[`POST passkeys:${act}`] = { body: { ...body, expires_in: 2 } }
     await (act === 'challenge' ? openSuperAdmin(page) : openCode(page))
     await press(page, act === 'challenge' ? 'Sign in with the passkey' : 'Make the passkey')
     await expect(page.getByRole('status')).toHaveText(/it asks for the passkey/)

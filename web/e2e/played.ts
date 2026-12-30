@@ -101,7 +101,7 @@ export class Api {
   readonly console: string[] = []
   readonly answers: Record<string, Told | Told[]> = {}
 
-  acts = () => this.asked.map(({ act }) => act.replace(/^POST emergency:/, ''))
+  acts = () => this.asked.map(({ act }) => act.replace(/^POST passkeys:/, ''))
   body = (act: string) => this.asked.filter((one) => one.act === act).at(-1)?.body
 
   /** `kept`: what a page may leave in the storage of its tab. */

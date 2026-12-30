@@ -104,7 +104,7 @@ test('the super admin: its first passkey by the code, a second one, in and out',
   await press(page, 'Let it in with the passkey')
   await expect(page.getByText('Go back to the terminal')).toBeVisible()
   expect(page.url()).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/$/)
-  const signedIn = 'signed in to acme as its super admin, session acme-emergency'
+  const signedIn = 'signed in to acme as its super admin, session acme-super-admin'
   await expect.poll(() => said).toContain(signedIn)
   expect(await ended).toBe(0)
 })

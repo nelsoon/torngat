@@ -36,6 +36,6 @@ test('the super admin of a second organization, for the command', async ({ page 
   await page.goto('about:blank')
   await page.goto(address.exec(said)![0].trim())
   await press('Let it in with the passkey')
-  await expect.poll(() => said).toContain('session partner-emergency')
+  await expect.poll(() => said).toContain('session partner-super-admin')
   expect(await ended).toBe(0)
 })
