@@ -33,7 +33,9 @@ node; without them no update can be made.
 ## Local users
 
 - An organization can have local users, people with an account here and no identity provider, up to 256: `/v1/orgs/{org}/users` in the
-  API ([how](../user/access.md#local-users)). They cannot sign in yet, and there is no command for them.
+  API ([how](../user/access.md#local-users)). They sign in with a passkey on the sign-in page; there is no command for them, and the `torngat` client
+  signs none of them in yet.
+- On the sign-in page the button "I have a code" is now "I have a code for the emergency account".
 - The permissions are new: `iam.users.list` and `.get` in `admin` and `auditor`, `.create`, `.update`, `.disable`,
   `.resetPasskeys`, `.removePasskey` and `.delete` in `admin` alone. A role of an organization's own can have the first two and `.delete`.
 - The passkeys of a user who has `admin` on the organization are reset by the organization's emergency account alone, or by themself:
