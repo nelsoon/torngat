@@ -2,13 +2,13 @@
 
 use time::OffsetDateTime;
 use torngat_api::Name;
-use torngat_api::iam::{Identity, Node, NotApplied, Origin, Principal, RoleName};
+use torngat_api::iam::{AccountRef, Identity, Node, NotApplied, Origin, Principal, RoleName};
 use torngat_api::identity::Groups;
 use torngat_api::tenancy::{State, StateKey};
 use torngat_iam::{
-    BindingRecord, Catalogue, Condition, Facts, Format, Formula, FormulaEnv, NodeFacts, Outcome,
-    Outside, Permission, Person, PersonOwner, Principal as Caller, Provider, Scope, StoredBinding,
-    StoredDenyRule, Subject, Undecided, Who, decide,
+    Access, BindingRecord, Catalogue, Condition, Facts, Format, Formula, FormulaEnv, NodeFacts,
+    Outcome, Outside, Owner, Permission, Person, PersonOwner, Principal as Caller, Provider, Scope,
+    StoredBinding, StoredDenyRule, Subject, Undecided, Unexplained, User, Who, decide, explain,
 };
 use uuid::Uuid;
 
@@ -113,6 +113,84 @@ pub fn outsider((from, from_uid): (&str, u128), provider: u128, who: &str) -> Pr
         who.organization_uid = Some(uid(from_uid));
     }
     to
+}
+
+/// `who` as a request names them where they are at home; the administrator's key as somebody there is not.
+pub fn named(who: &Who) -> Principal {
+    match who {
+        Who::Key => principal(9_999, "nobody"),
+        Who::User(user) => principal(user.provider_uid.as_u128(), &user.id),
+        Who::Account(account) => Principal::ServiceAccount(AccountRef {
+            owner: account.owner.clone(),
+            account: account.name.clone(),
+            account_uid: Some(account.uid),
+        }),
+        Who::Support => Principal::PlatformSupport {},
+    }
+}
+
+/// Asserts what the explanation of every decision `got` has to be, whatever was asked. It accounts for the
+/// decision, in the same word, but for who comes from another organization; and nobody whose groups are not
+/// stated is told that they are denied, when one of these sets of groups gives another answer.
+pub fn assert_explained(
+    (catalogue, facts): (&Catalogue, &Facts),
+    who: &Who,
+    p: Permission,
+    node: &Node,
+    got: &Result<Outcome, Undecided>,
+) {
+    let told = || format!("{who:?}, {p} on {node}: {got:?}\nfrom {facts:#?}");
+    let here = facts.chain.first().and_then(|n| n.state);
+    let here = here.filter(|s| !matches!(s.state, State::Gone(_)));
+    let is_from_outside = here.is_some_and(|here| match who {
+        Who::Key | Who::Support => false,
+        Who::User(user) => {
+            matches!(user.owner, Owner::Organization(uid) if uid != here.uid)
+        }
+        Who::Account(account) => account.acting_for.is_some(),
+    });
+    let found = explain(catalogue, facts, who, &named(who), p, scope(node), got);
+    let found = match found {
+        Err(Unexplained::FromOutside) => {
+            assert!(is_from_outside, "{}", told());
+            return;
+        }
+        Err(e) => panic!("{e}: {}", told()),
+        Ok(found) => found,
+    };
+    let is_broken = *got == Err(Undecided::BrokenChain);
+    assert!(!is_from_outside || is_broken, "{}", told());
+    // The roles that would do are those of the refusal, and none where nothing is refused.
+    let held_by = match got {
+        Ok(Outcome::Deny { held_by, .. }) => held_by.as_slice(),
+        _ => &[],
+    };
+    assert_eq!(found.held_by, held_by, "{}", told());
+    let silent = match who {
+        Who::User(user) if user.groups == Groups::NotStated => Some(user),
+        _ => None,
+    };
+    match got {
+        Err(_) => assert_eq!(found.access, Access::Undecided, "{}", told()),
+        Ok(Outcome::Allow { .. }) => assert_eq!(found.access, Access::Allowed, "{}", told()),
+        Ok(Outcome::Frozen) => assert_eq!(found.access, Access::Frozen, "{}", told()),
+        Ok(Outcome::Deny { .. }) if found.access == Access::DependsOnGroups => {
+            assert!(silent.is_some(), "{}", told());
+        }
+        Ok(Outcome::Deny { .. }) => {
+            assert_eq!(found.access, Access::Denied, "{}", told());
+            for groups in [&[][..], &["staff"], &["p0"], &["p1"], &["p0", "p1"]] {
+                let Some(user) = silent else { break };
+                let who = Who::User(User {
+                    groups: Groups::Stated(groups.iter().map(ToString::to_string).collect()),
+                    ..user.clone()
+                });
+                let other = decide(catalogue, facts, &who, p, scope(node));
+                let is_denied = matches!(other, Ok(Outcome::Deny { .. }));
+                assert!(is_denied, "{groups:?}: {other:?}: {}", told());
+            }
+        }
+    }
 }
 
 /// The condition that `text` is true.

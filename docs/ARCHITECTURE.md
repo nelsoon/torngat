@@ -1139,6 +1139,11 @@ Only the API writes a type's record; the controller's passes read it, whether it
   Otherwise `inherited_hidden` is `true`. Its etag is of the node's state key, so it changes with the node's
   own role bindings and not with those above.
 
+  **Why a principal has a permission, or does not** (#560) is said by `explain` (`crates/iam/src/decide/explain.rs`),
+  for the access troubleshooter, whose route comes next (`iam.policyTroubleshooter.get`, of `auditor` and `admin`). It is given
+  the outcome of `decide` and never decides: it lists each role binding and each deny rule about the principal with what
+  it does, and is an error when the list does not account for the outcome.
+
   The **limits of an organization** (`crates/apiserver/src/constraints.rs`, #561) are one record,
   `iam/orgs/<org>/constraints` (`api/src/constraints.rs`, version 1), read and replaced whole at
   `/v1/orgs/{org}/constraints`; no record is no limit. Each kind made in a project says what it asks that a

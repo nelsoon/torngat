@@ -16,8 +16,8 @@ use torngat_iam::{
 
 use crate::roles::net_ops;
 use crate::world::{
-    DAMAGES, World, active, condition, folder, name, of_org, org, outsider, person, person_of,
-    principal, project, role, scope, stored, uid,
+    DAMAGES, World, active, assert_explained, condition, folder, name, of_org, org, outsider,
+    person, person_of, principal, project, role, scope, stored, uid,
 };
 
 /// splitmix64: a failure is found again by its seed.
@@ -463,7 +463,9 @@ fn the_evaluator_agrees_with_an_independent_model() {
             .filter(|g| plan.gives(&plan.grants[*g], p, spot))
             .map(|g| uid(1000 + g as u128))
             .collect();
-        match decide(&catalogue, &facts, who, p, scope(&node)).unwrap() {
+        let got = decide(&catalogue, &facts, who, p, scope(&node));
+        assert_explained((&catalogue, &facts), who, p, &node, &got);
+        match got.unwrap() {
             Outcome::Allow {
                 by: By::Binding { id, .. },
             } => {
@@ -539,8 +541,9 @@ fn guests_have_what_the_model_says() {
         let formulas: Vec<_> = formulas.into_keys().cloned().collect();
         let answers = formulas.into_iter().map(|f| (f, answer.into()));
         facts.answers.extend(answers);
-        let after = decide(&catalogue, &facts, who, p, scope(&node)).unwrap();
-        let allowed = matches!(after, Outcome::Allow { .. });
+        let after = decide(&catalogue, &facts, who, p, scope(&node));
+        assert_explained((&catalogue, &facts), who, p, &node, &after);
+        let allowed = matches!(after.unwrap(), Outcome::Allow { .. });
         assert_eq!(allowed, answer && !gives.is_empty(), "{told}");
     });
     assert!(
@@ -670,6 +673,7 @@ fn a_condition_without_a_clear_answer_never_allows() {
         let could: Vec<_> = (0..plan.grants.len()).filter(could).collect();
         let any = |w| could.iter().any(|g| when[*g] == w);
         let got = decide(&catalogue, &facts, who, p, scope(&node));
+        assert_explained((&catalogue, &facts), who, p, &node, &got);
         let told = format!("{p} on {node}: {plan:?}, {when:?}");
         if any(Err(())) || any(Ok(Some(true))) {
             assert!(matches!(got, Ok(Outcome::Allow { .. })), "{told}: {got:?}");

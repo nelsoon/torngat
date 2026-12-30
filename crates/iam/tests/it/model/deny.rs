@@ -200,8 +200,9 @@ fn the_evaluator_agrees_with_an_independent_model_of_deny_rules() {
             .enumerate()
             .filter(|(_, r)| r.refuses(plan, stated, p, spot));
         let refusing: Vec<_> = refusing.map(|(n, _)| name(&format!("r{n}"))).collect();
-        let answer = decide(&catalogue, &facts, who, p, scope(&node)).unwrap();
-        match &answer {
+        let answer = decide(&catalogue, &facts, who, p, scope(&node));
+        assert_explained((&catalogue, &facts), who, p, &node, &answer);
+        match &answer.unwrap() {
             Outcome::Allow { .. } => {
                 assert!(
                     gives && refusing.is_empty(),

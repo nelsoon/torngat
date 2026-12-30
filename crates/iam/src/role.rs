@@ -249,6 +249,7 @@ fn predefined_roles() -> [Role; 7] {
         P::IamRoleBindingsList,
         P::IamRoleBindingsGet,
         P::IamPolicyGet,
+        P::IamPolicyTroubleshooterGet,
         P::IamEmergencyGet,
         P::IamDenyRulesList,
         P::IamDenyRulesGet,

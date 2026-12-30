@@ -49,6 +49,7 @@ impl Permission {
             | Self::IamRoleBindingsList
             | Self::IamRoleBindingsGet
             | Self::IamPolicyGet
+            | Self::IamPolicyTroubleshooterGet
             | Self::IamEmergencyGet
             | Self::IamTagKeysList
             | Self::IamDenyRulesList
@@ -285,6 +286,7 @@ iam.roleBindings.create: Refused
 iam.roleBindings.get: Stays
 iam.roleBindings.delete: Refused
 iam.policy.get: Stays
+iam.policyTroubleshooter.get: Stays
 iam.emergency.get: Stays
 iam.emergency.removePasskey: Refused
 iam.roles.create: Refused
