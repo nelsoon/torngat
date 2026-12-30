@@ -2,8 +2,8 @@
 //! provider, and who sign in with a passkey.
 //!
 //! A user is created by an administrator (`POST /v1/orgs/{org}/users?user_id=`), and the answer has a code,
-//! shown this once, with which the user enrols their first passkey. Role bindings and deny rules name a user
-//! by the provider `local` and their uid.
+//! shown this once, with which the user enrols their first passkey. Role bindings, deny rules and
+//! eligibilities name a user by the provider `local` and their uid.
 
 use std::fmt;
 

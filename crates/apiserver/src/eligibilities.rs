@@ -533,8 +533,15 @@ pub(crate) async fn none_names_user(
     what: &str,
 ) -> Result<(), ApiError> {
     let found = naming(st, (org, uid), users).await?.into_iter();
-    let found = found.filter(|(_, record)| record.is_some());
-    let found: Vec<_> = found.map(|(id, _)| eligibility_path(org, &id)).collect();
+    let (found, damaged): (Vec<_>, Vec<_>) = found.partition(|(_, record)| record.is_some());
+    if !damaged.is_empty() {
+        tracing::warn!(owner = %org, damaged = damaged.len(),
+            "eligibilities that cannot be read do not hold back a delete");
+    }
+    let found: Vec<_> = found
+        .into_iter()
+        .map(|(id, _)| eligibility_path(org, &id))
+        .collect();
     if found.is_empty() {
         return Ok(());
     }

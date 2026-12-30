@@ -901,7 +901,9 @@ async fn may_reset(
     } else {
         match eligibilities::may_lead_to_admin(st, (&a.org, organization), uid).await? {
             Some(true) => "may ask for the role admin on the organization, or approve it",
-            Some(false) => "may be let ask for the role admin, as an eligibility cannot be read",
+            Some(false) => {
+                "may be allowed to ask for the role admin or approve it, as an eligibility cannot be read"
+            }
             None => return Ok(()),
         }
     };

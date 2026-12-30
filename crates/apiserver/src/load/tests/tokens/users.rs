@@ -3,6 +3,7 @@
 
 use torngat_accounts::testing::{Device, ORIGIN, passkey, site};
 use torngat_accounts::{Account, CodeRecord, EnrolmentCode, Found, User as LocalUser};
+use torngat_api::access::MAX_ELIGIBILITIES_PER_ORGANIZATION;
 use torngat_api::session::SESSION_ENDED;
 use torngat_api::user::{MAX_USERS_PER_ORGANIZATION, UserState};
 
@@ -47,6 +48,15 @@ fn naming(on: &Value, role: &str, uid: Uuid) -> [Value; 2] {
         lets_ask(on.clone(), role, who(), zoe()),
         lets_ask(on.clone(), role, zoe(), who()),
     ]
+}
+
+/// An eligibility for `role` on `on` that names the user `id` of the provider, as who may ask and as one of two who
+/// approve.
+fn naming_as(on: &Value, role: &str, id: &str) -> Value {
+    let who = |id: &str| json!({"kind": "user", "provider": "idp", "id": id});
+    let mut asked = lets_ask(on.clone(), role, who(id), who(id));
+    asked["spec"]["approvers"] = json!([who(id), who("rob")]);
+    asked
 }
 
 fn uid_of(user: &Value) -> Uuid {
@@ -740,6 +750,9 @@ async fn a_user_is_deleted_once_disabled_and_not_named() {
             s.e.done("DELETE", &at, json!({})).await;
         }
     }
+    // One of a provider's user whose identifier is the text of her uid does not name her.
+    s.lets(naming_as(&all_of("acme"), "viewer", &uid.to_string()))
+        .await;
     // One that cannot be read lets nobody ask, and holds nobody back.
     s.e.put("iam/orgs/acme/eligible/damaged", json!({"v": 99}))
         .await;
@@ -1354,7 +1367,8 @@ async fn the_emergency_account_alone_resets_who_may_become_administrator() {
         own["spec"]["role_owner"] = json!("organization");
         s.lets(own).await;
     }
-    // Nor does one for somebody else.
+    // Nor does one for somebody else, one whose identifier at the provider is the text of her uid too.
+    s.lets(naming_as(&all, "admin", &uid.to_string())).await;
     let [bob_s, _] = naming(&all, "admin", Uuid::now_v7());
     let bob = json!({"kind": "user", "provider": "idp", "id": "bob"});
     let mut bob_s = bob_s;
@@ -1386,6 +1400,36 @@ async fn the_emergency_account_alone_resets_who_may_become_administrator() {
     s.e.delete(damaged).await;
     s.does(&ada, "POST", &reset, json!({})).await;
     m.s.end().await;
+}
+
+/// All eligibilities that an organization can have are looked through for the user, the last one too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_last_eligibility_of_many_names_a_user_too() {
+    let (s, ada) = with_ada().await;
+    let made = s.does(&ada, "POST", NEW_ANN, json!({})).await;
+    let [asks, _] = naming(&all_of("acme"), "admin", uid_of(&made["user"]));
+    let last = s.lets(asks).await;
+    let zoe_s = s.lets(naming_as(&all_of("acme"), "viewer", "zoe")).await;
+    let key_of = |id: &str| format!("iam/orgs/acme/eligible/{id}");
+    let zoe_s = zoe_s.rsplit('/').next().unwrap();
+    let stored = s.e.raw(&key_of(zoe_s)).await.value;
+    let mut stored: Value = serde_json::from_slice(&stored).unwrap();
+    s.e.delete(&key_of(zoe_s)).await;
+    for n in 1..u128::try_from(MAX_ELIGIBILITIES_PER_ORGANIZATION).unwrap() {
+        let id = Uuid::from_u128(n).to_string();
+        stored["uid"] = json!(id);
+        s.e.put(&key_of(&id), stored.clone()).await;
+    }
+    let reset = format!("{ANN}:resetPasskeys");
+    let (status, v) = s.by(&ada, "POST", &reset, json!({})).await;
+    refused_for_the_account(&(status, v.clone()));
+    assert!(message(&v).contains("may ask for the role admin"), "{v}");
+    s.does(&ada, "POST", &format!("{ANN}:disable"), json!({}))
+        .await;
+    let (status, v) = s.by(&ada, "DELETE", ANN, json!(null)).await;
+    let named = message(&v).contains(last.strip_prefix("/v1/").unwrap());
+    assert!(status == 400 && named, "{v}");
+    s.end().await;
 }
 
 /// Q864: of a reset and an eligibility for `admin` that names the user, or a role `admin` for them, given once the

@@ -475,8 +475,8 @@ torngat access request revoke 0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b --org acme
     or an approver included;
   - a **[local user](#local-users)** that they create, with whatever role they give them, or a disabled one that they let in again: they hold the
     code, and can be that user later. With a **reset** they get one with which they can sign in as a user who is there and is no `admin`, nor may ask for
-    it or approve it. If they take the role away from an `admin`, reset them and give it back, they hold the account of an `admin` for good. You see only that the role
-    binding is new, with who made it and when, and that the user is `reset` until the code is used;
+    it or approve it. If they take the role, or the eligibility for it, away from such a user, reset them and give it back, they hold the account of somebody who is `admin` or can become it. You see only that the role
+    binding or the eligibility is new, with who made it and when, and that the user is `reset` until the code is used;
   - a **deny rule** that they remove, which held them or somebody else;
   - a **tag** that they change, so that a condition on a role of theirs becomes true;
   - an agreement with **another organization**: a new one with an organization of theirs, and a role for their account there; or one that they
@@ -493,8 +493,8 @@ torngat access request revoke 0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b --org acme
   Afterwards look at the organization's role bindings, eligibilities, own roles, service accounts with their keys and trusts, identity
   providers, local users, tags, other organizations and deny rules, at who is in the groups named there, at the projects and folders created in that time in
   a folder where they have a role that does not end, and at the instances made in that time.
-- A person with an account at two of your identity providers is two people here: nobody can tell that they approve their own request.
-  Choose approvers of the provider that who asks signs in with.
+- A person with an account at two of your identity providers, or with one at a provider and a [local user](#local-users), is two people here:
+  nobody can tell that they approve their own request. Choose approvers who sign in the same way as who asks.
 - You can give less than was asked: a shorter time with `--for`, one project or one folder of the place with `--project` or `--folder`.
   Never more.
 - An approval makes a role binding for that person, which `torngat access list` shows with the others; COUNTS says `until` and the time
@@ -510,7 +510,7 @@ torngat access request revoke 0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b --org acme
   when it is approved. When the operator restores a backup, a role that was revoked after it is there again, until its time.
 - When a request that was approved cannot be read any more, `cancel` by an `admin` removes it and ends the role that it gave.
 - A request of a local user who was disabled since cannot be approved, unless they are enabled again. A role that was approved for them gives
-  nothing from the moment they are disabled.
+  nothing from the moment they are disabled, and works again if they are enabled before its end: `revoke` it too. A reset does not end it.
 - A request for a folder or a project that was deleted, or made again, cannot be approved: deny it. Nor can one for what was
   [moved](folders.md#move-a-folder-or-a-project) out of the eligibility's folder since. When a folder or a project is deleted while a role
   on it runs, the role gives nothing, and its request is shown as `active` until its time is over.
@@ -685,7 +685,7 @@ POST /v1/orgs/acme/users?user_id=marie
   [only a passkey that is lost](#without-an-admin-for-good) keeps every reset of an `admin` from you, until the operator recovers the account.
 - **Whoever has the code is Marie**, with all her roles, and every `admin` can make one for every user who is no `admin` and
   cannot become or approve one. So **give the role `admin`, or such an eligibility, once she has made her passkey**: a code that was made before
-  is still good after it. If she has the role already and lost her first code, the
+  is still good after either. If she has the role already and lost her first code, the
   emergency account makes another, or you take the role away first. Nobody in your
   organization is told: until the code is used she shows as `reset`, and afterwards only the `create_time` of her passkey says that it is
   new. She finds that her own passkey no longer works.

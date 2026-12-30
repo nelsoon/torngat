@@ -169,6 +169,71 @@ async fn nothing_is_approved_for_a_user_who_is_disabled_or_gone() {
     t.s.end().await;
 }
 
+/// An approver who is disabled while they approve gives nothing: the approval is decided again, and they have no
+/// session by then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_approver_who_is_disabled_meanwhile_approves_nothing() {
+    let mut t = Timed::new().await;
+    let s = &mut t.s;
+    let (ann, ben) = (s.local_user("ann").await, s.local_user("ben").await);
+    let by = s.eligible_local(&web(), "viewer", &ann, &ben).await;
+    let (as_ann, as_ben) = (s.session_of(&ann).await, s.session_of(&ben).await);
+    let id = s.wanted(&as_ann, &by).await;
+    let seam = s.e.st.seam.clone();
+    // The one who asked is read once the approver was let in.
+    let key = format!("iam/orgs/acme/local/users/{}", ann.uid());
+    let held = s.held_after_reading_of(key.leak());
+    s.app = customers(&s.e.st, &s.keys);
+    let disable = async {
+        held.until_entered(1).await;
+        s.stores(&ben.disabled().unwrap()).await;
+        held.go.add_permits(9);
+    };
+    let _ = tokio::join!(s.answers(&as_ben, &id, "approve", 401), disable);
+    s.e.st.seam = seam;
+    s.app = customers(&s.e.st, &s.keys);
+    assert_eq!(s.approved_at(ON_WEB).await.len(), 0);
+    s.stores(&ben).await;
+    s.answers(&as_ben, &id, "approve", 200).await;
+    t.s.end().await;
+}
+
+/// Nothing is approved for a user whose record cannot be read, and the log says whose it is. It says too when an
+/// eligibility that cannot be read is passed over at a delete.
+#[tokio::test]
+async fn what_names_a_user_and_cannot_be_read_is_logged() {
+    let t = Timed::new().await;
+    let s = &t.s;
+    let (ann, ben) = (s.local_user("ann").await, s.local_user("ben").await);
+    let by = s.eligible_local(&web(), "viewer", &ann, &ben).await;
+    let (as_ann, as_ben) = (s.session_of(&ann).await, s.session_of(&ben).await);
+    let id = s.wanted(&as_ann, &by).await;
+    let key = format!("iam/orgs/acme/local/users/{}", ann.uid());
+    s.e.put(&key, json!({"name": "ann-of-old"})).await;
+    let (_set, lines) = crate::places::tests::logged("cannot be read");
+    s.answers(&as_ben, &id, "approve", 503).await;
+    assert_eq!(s.approved_at(ON_WEB).await.len(), 0);
+    let said = lines();
+    assert!(!said.is_empty());
+    for line in &said {
+        let whose = line.contains("acme") && line.contains(&ann.uid().to_string());
+        assert!(whose && !line.contains("ann-of-old"), "{line}");
+    }
+
+    s.e.done("POST", "/v1/orgs/acme/users?user_id=bob", json!({}))
+        .await;
+    let bob = "/v1/orgs/acme/users/bob";
+    s.e.done("POST", &format!("{bob}:disable"), json!({})).await;
+    s.e.put("iam/orgs/acme/eligible/damaged", json!({"v": 99}))
+        .await;
+    s.e.done("DELETE", bob, json!(null)).await;
+    let passed_over = |l: &String| l.contains("eligibilities that cannot be read");
+    let said: Vec<_> = lines().into_iter().filter(passed_over).collect();
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].contains("damaged=1"), "{said:?}");
+    t.s.end().await;
+}
+
 /// A role that was approved ends with its user: nothing is left of it at the next request once they are
 /// disabled. They are not deleted while its role binding or an eligibility names them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
