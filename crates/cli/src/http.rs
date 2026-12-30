@@ -79,7 +79,13 @@ impl ApiError {
         self.text.contains(UNKNOWN_OUTCOME)
     }
 
-    /// Whether the API may answer otherwise a little later: it is busy, fails, or was not reached.
+    /// Whether what was asked for, a code for one, may be made all the same and is lost: besides that, the API
+    /// failed, or its answer said that it is made and could not be kept.
+    pub fn may_be_made(&self) -> bool {
+        self.is_unknown() || self.status == 200 || self.status >= 500
+    }
+
+    /// Whether the API may answer otherwise a little later:it is busy, fails, or was not reached.
     pub fn may_pass(&self) -> bool {
         !self.settled && matches!(self.status, 0 | 429 | 500..)
     }

@@ -8,7 +8,7 @@ from a program such as a billing system.
 
 - **A damaged record of an organization's folders cannot be repaired by a command.** Until it is, no folder of that organization
   is made or deleted and no project is made in one, and so an organization with folders cannot be deleted either: see [Troubleshooting](troubleshooting.md).
-- An organization's people sign in with its own [identity provider](identity-providers.md), or as its [local users](../user/access.md#local-users)
+- An organization's people sign in with its own [identity provider](identity-providers.md), or as its [local users](../user/users.md)
   with a passkey, and need a [role](cli.md#roles-and-access). [How the first of them gets both](#its-first-administrator). Each organization also
   has its [emergency account](#its-emergency-account).
 
@@ -154,7 +154,8 @@ somebody in.**
    torngat --session acme-emergency logout
    ```
 
-   If no provider is left that works, they [record one](identity-providers.md#record-it) before that.
+   If no provider is left that works, they [record one](identity-providers.md#record-it) before that. Or they make a
+   [local user](../user/users.md#add-a-user), who needs none, and give `admin` to `user:local/NAME` once that user has a passkey.
 
 Two things that this costs:
 
@@ -175,6 +176,8 @@ If somebody hostile is in the organization, keep them out before you let anybody
    ```sh
    torngat --session acme-emergency provider list --org acme
    torngat --session acme-emergency provider disable acme/corp
+   torngat --session acme-emergency user list --org acme
+   torngat --session acme-emergency user disable acme/marie
    torngat --session acme-emergency service-account list --org acme
    torngat --session acme-emergency service-account disable acme/deploy
    torngat --session acme-emergency outside list --org acme
@@ -340,7 +343,7 @@ answer to the last step of the code's use, they should try to sign in first: the
 ### After a break-in to a controller
 
 Whoever had the program of the customers' API could add passkeys, and those sign in after everybody was signed out too. Have
-each organization look through the passkeys of its emergency account and of all its [local users](../user/access.md#local-users). Begin with
+each organization look through the passkeys of its emergency account and of all its [local users](../user/users.md). Begin with
 the emergency account: only it can reset an administrator. If it has a passkey that nobody knows, it gets a recovery; a user who has one
 gets a reset.
 

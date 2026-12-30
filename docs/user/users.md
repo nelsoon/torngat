@@ -1,0 +1,143 @@
+# Local users
+
+A **local user** is a person whose account your organization keeps here, with no identity provider: a contractor, or everybody in an
+organization that has no provider. They [sign in with a passkey](sign-in.md#sign-in-with-a-passkey), in a browser and with the command-line
+client. An `admin` manages them, and an `auditor` sees them. The [emergency account](access.md#the-emergency-account) can do it too, so it can make
+the first one.
+
+## Add a user
+
+```sh
+torngat user create acme/marie --display-name "Marie Tremblay" --out marie-code
+```
+
+The answer has the user, with a `metadata.uid`. The file has a **code**, which is shown nowhere else. With it Marie makes her first passkey.
+
+1. Give her four things: the address of the [sign-in page](sign-in.md#sign-in-with-a-passkey), your organization's name, her user name and the
+   code, the code in a way that nobody else can read. **Whoever uses it is Marie.** Then delete the file.
+2. She makes her passkey. The code can be used once, for a day, or for `--ttl-seconds`, a minute to a week. `torngat user get acme/marie` then
+   says `active`.
+3. A new user has no role. Give her one: `torngat access grant viewer user:local/marie --org acme`.
+
+- **Give the role `admin`, or an [eligibility](access.md#say-who-may-get-a-role-for-a-time) for it, once she has made her passkey.** A code that was
+  made before is still good after either, and whoever has it is then an `admin`, or can become one. The client
+  warns you, before it asks for the role, when a code of hers can still be used. If somebody else can have the code, take the role or the
+  eligibility away first, then run `torngat user reset-passkeys acme/marie`: once she has `admin`, only the emergency account can make her next code.
+- **If the file is lost, or the client says that the code may be lost**, the user can be there all the same: they keep the name, and one of the 256 places.
+  Make a new code with `torngat user reset-passkeys acme/marie`, or delete the user.
+- An organization can have 256 local users, disabled ones included. Service accounts are not among them.
+
+## Name a user
+
+Commands take the name, `user:local/marie`, and find her `uid`: that is what a role, a deny rule or an eligibility keeps. For that you must be
+allowed to read users. With `user:local/UID` nobody is looked for: a program that uses the API sends the `uid`.
+
+- A role stays hers when she is renamed, and somebody created later under her name gets none of it.
+- What names her shows the name that she has now, beside the `uid`: a role binding in `status.user_name`, an eligibility in the
+  `user_name` of `status.principal` and of each of `status.approvers`, and a deny rule in `status.local_users`, which also says whether she is
+  `active`, `disabled` or `gone`. A request for a role for a time says the same in `local_users`, of who asked, approved and ended it. The answer to
+  [why somebody has access](access.md#why-somebody-may-do-something-or-may-not) shows it in the role bindings. Whoever can read one of these sees the names in
+  it. `torngat whoami` tells Marie her own, and `GET /v1/orgs/acme/whoami` in `user_name`.
+
+## Keep somebody out
+
+```sh
+torngat user disable acme/marie
+```
+
+She is out from the next request on, and her sessions end. A code that was not used yet is gone. It works while the operator has frozen the
+organization.
+
+- If it is yourself, or the only one left who is `admin` of the organization, it is refused (`WOULD_LOCK_OUT`) unless you add
+  `--acknowledge-lock-out`. Look first whether your [emergency account](access.md#the-emergency-account) opens: when it does
+  not, only the operator can let somebody in again, by a recovery of it.
+- Sent again for a user who is disabled already, it ends a code that a reset made since then.
+- `torngat user enable acme/marie` lets her in again, **with all the passkeys that she had**, a stolen one too: remove that
+  one, or reset, before you enable. No session comes back: she signs in again. If she had no passkey yet, make a new code.
+- `torngat user revoke-sessions acme/marie` ends her sessions and nothing else: for a lost laptop, for example. While your
+  organization is frozen, use `disable`.
+
+## A passkey is lost or stolen
+
+**She has another one**: take the lost one away. Her sessions end too.
+
+```sh
+torngat user remove-passkey acme/marie phone
+```
+
+It works while your organization is frozen. The last one is never taken away: use `reset-passkeys` or `disable`.
+**If somebody uses the stolen passkey now, disable her first**, then take it away, then enable: who signs in again and
+again can make `remove-passkey` fail, but not `disable`.
+
+**She lost every passkey**: reset her.
+
+```sh
+torngat user reset-passkeys acme/marie --out marie-code
+```
+
+The file has a new code; `--ttl-seconds` says how long it can be used, as at `create`. **None of her passkeys signs in from then on**, also if the code is never used, and her
+sessions end. The passkey that she makes with it replaces them all. For yourself, or the last `admin`, it asks for `--acknowledge-lock-out` too.
+
+- The client shows her `uid` and her display name, and asks for her name again (`--confirm marie` without a terminal). If the name went to
+  somebody else meanwhile, it is their passkeys that stop: the client says whose, and deletes the file with their code. Tell them, and reset them for a code of their own.
+- **Be sure that it is Marie who asks.** Whoever has the code is Marie, with all her roles, and every `admin` can make one for every user
+  who is no `admin` and cannot become or approve one. Nobody in your organization is told: until the code is used she shows as `reset`, and
+  afterwards only the `create_time` of her passkey says that it is new. She finds that her own passkey no longer works.
+- **Another `admin` is reset by the [emergency account](access.md#the-emergency-account) alone.** If Marie has the role `admin` on the
+  organization, under a condition too, everybody else is refused with the reason `EMERGENCY_ACCOUNT_ONLY`: sign in with the emergency account and
+  run the same command with `--session acme-emergency`. The same holds when an [eligibility](access.md#say-who-may-get-a-role-for-a-time) on the
+  organization lets her ask for `admin` or approve it: whoever were her could become an `admin`, or make one. She can reset herself. The same refusal
+  for any other user means that a role binding on the organization, or an eligibility, cannot be read: remove that one, or use the emergency
+  account. A role of your own does not count, whatever it allows, nor does `admin` on a folder or a project.
+- **This can be got around**: another `admin` takes the role or the eligibility away, resets her, and gives it back. And whoever left the
+  emergency account [only a passkey that is lost](access.md#without-an-admin-for-good) keeps every reset of an `admin` from you, until the operator
+  recovers the account.
+- If she is `admin` already and lost her first code, the emergency account makes another, or you take the role away first.
+
+## Rename and delete
+
+- `torngat user update acme/marie --display-name "Marie T."` changes the name for people to read.
+- `torngat user rename acme/marie marie-t` gives her another name to sign in with. She is the same
+  user: her roles, passkeys and sessions stay. The earlier name is free, and somebody else can get it.
+- `torngat user delete acme/marie` deletes her, for good: disable her first, and remove the role bindings, the deny rules and the
+  eligibilities that name her, as who may ask or as an approver. The refusal says which they are. An exception of a deny rule does not count: a
+  deleted user is let through no more. Somebody created later under the name is another person, with none of her roles.
+
+## What the list shows
+
+`torngat user list --org acme` has the name, the `uid`, the state, the passkeys and until when a code can be used.
+
+| State | It means |
+|---|---|
+| `invited` | No passkey yet: the first code was not used |
+| `active` | Their passkeys sign in |
+| `disabled` | Nothing signs in until you enable them |
+| `reset` | No passkey signs in until the new code is used |
+| `unreadable` | What is stored is damaged: they cannot sign in, and all that can be done is to delete them and create them again |
+
+## Without local users
+
+Make a deny rule for everyone on the three permissions that create one, let one in again and make a new code:
+
+```sh
+torngat deny-rule create acme/no-local-users --whole-org --for all --permission iam.users.create --permission iam.users.update \
+  --permission iam.users.resetPasskeys
+```
+
+Those who are there stay until you disable them. Any `admin` can delete the rule, and the emergency account passes it.
+
+**An organization that you [let in](other-organizations.md) brings its local users too**, as it does the people of its identity
+provider: a role that you give to one of them counts.
+
+## In the API
+
+| To | Send |
+|---|---|
+| Create one, with `{"spec": {"display_name": "Marie Tremblay"}}` | `POST /v1/orgs/{org}/users?user_id=NAME` |
+| List, read | `GET /v1/orgs/{org}/users`, `GET /v1/orgs/{org}/users/{user}` |
+| Keep one out, or make a new code | `POST /v1/orgs/{org}/users/{user}:disable`, `:resetPasskeys`: `{"acknowledge_lock_out": true}` for yourself or the last `admin` |
+| Let one in again | `POST /v1/orgs/{org}/users/{user}:enable` with the `metadata.etag` that you read |
+| End the sessions; take a passkey away; rename | `POST /v1/orgs/{org}/users/{user}:revokeSessions`; `:removePasskey` with `{"name": "phone"}`; `:rename` with `{"name": "marie-t"}` |
+| Change the display name; delete one | `PATCH`, `DELETE /v1/orgs/{org}/users/{user}` |
+
+The answer that has a `code` shows it this once. `code_ttl_seconds` says how long it can be used.

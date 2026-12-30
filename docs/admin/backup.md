@@ -220,7 +220,7 @@ The cluster is then as it was at the backup:
 - From a backup made by a version whose project keys went by name, the [disks of
   projects](changes.md#the-disks-of-projects-are-lost-at-this-update-breaking) cannot be opened.
 - The session of everybody who signed in does not come back: they sign in again.
-- **The [local users](../user/access.md#local-users) of organizations are those of then, with their passkeys.** One who was deleted since is there again,
+- **The [local users](../user/users.md) of organizations are those of then, with their passkeys.** One who was deleted since is there again,
   a passkey that was taken away or reset since signs in again, and a code that was used since can be used again until its
   time is over. Tell each organization to look through its users and their passkeys. An organization's [emergency
   account](organizations.md#its-emergency-account) comes back as it was, too: ask for another recovery if one was made since.

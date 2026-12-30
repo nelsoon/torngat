@@ -24,6 +24,7 @@ use crate::members::confirm;
 use crate::output;
 use crate::session::whoami_path;
 use crate::tenancy::{FolderName, parse_folder};
+use crate::user;
 
 /// Where a role counts. For a project, `--project` (or `TORNGAT_PROJECT`).
 #[derive(Args, Debug)]
@@ -319,7 +320,8 @@ pub(crate) enum AccessCmd {
         #[arg(long, value_parser = ["organization"])]
         role_owner: Option<String>,
         /// user:PROVIDER/ID or group:PROVIDER/ID, with the identifier exactly as the identity
-        /// provider gives it: never an e-mail address or a display name for a user. Of another
+        /// provider gives it: never an e-mail address or a display name for a user. A local user of the
+        /// organization: user:local/NAME, or their uid in the name's place. Of another
         /// organization, once both agreed that its people may come: user:ORG:PROVIDER/ID or
         /// group:ORG:PROVIDER/ID, with the name of its provider. A service account of
         /// the organization: orgs/ORG/serviceAccounts/ACCOUNT, as `torngat access list` shows it
@@ -338,7 +340,7 @@ pub(crate) enum AccessCmd {
     /// organization
     Troubleshoot {
         /// user:PROVIDER/ID or orgs/ORG/serviceAccounts/ACCOUNT, as `torngat access list` shows them. A local
-        /// user is user:local/UID, and the platform's support is `platform_support`
+        /// user is user:local/NAME, and the platform's support is `platform_support`
         #[arg(long, value_parser = parse_asked)]
         principal: Principal,
         /// The permission, as a refusal names it: compute.instances.create
@@ -436,6 +438,9 @@ pub(crate) enum RoleCmd {
     },
 }
 
+/// The predefined role that can do everything.
+pub(crate) const ADMIN: &str = "admin";
+
 /// How many role bindings make a user or a group administrator of the organization; `None` when the
 /// server could not tell whether one of them counts. One with a condition does not: it can stop giving
 /// its role with nobody left to change it. Nor does one for people of another organization: they
@@ -449,7 +454,7 @@ fn administrators(bindings: &[Value]) -> Option<usize> {
 /// Whether the role binding `b` on an organization makes one, if it counts.
 fn is_administrator(b: &Value) -> bool {
     let principal = &b["spec"]["principal"];
-    b["spec"]["role"] == "admin"
+    b["spec"]["role"] == ADMIN
         && b["spec"]["role_owner"].is_null()
         && b["spec"]["condition"].is_null()
         && principal["organization"].is_null()
@@ -658,6 +663,10 @@ pub(crate) async fn access(c: &Client, cli: &Cli, cmd: &AccessCmd) -> Result<(),
             if let Principal::Group(who) = principal {
                 ask_of_group(c, &path, who, confirm.as_ref()).await?;
             }
+            let mut principal = principal.clone();
+            if let Principal::User(who) = &mut principal {
+                user::by_uid(c, on.node(cli)?.org(), who).await?;
+            }
             let roles = format!("{path}/roleBindings");
             let mut body = json!({"spec": {"role": role, "principal": principal}});
             if let Some(owner) = role_owner {
@@ -665,6 +674,12 @@ pub(crate) async fn access(c: &Client, cli: &Cli, cmd: &AccessCmd) -> Result<(),
             }
             if let Some(condition) = condition {
                 body["spec"]["condition"] = json!(condition);
+            }
+            if let (ADMIN, None, Principal::User(who), Some(org)) =
+                (role.as_str(), role_owner, &principal, &on.on.org)
+            {
+                let gets = "becomes administrator";
+                user::warn_of_codes(c, org, "role", &[(who, gets)]).await;
             }
             let body = body.to_string().into_bytes();
             answer(&c.request("POST", &roles, Some(body)).await?);
@@ -682,8 +697,12 @@ pub(crate) async fn access(c: &Client, cli: &Cli, cmd: &AccessCmd) -> Result<(),
         } => {
             let node = on.node(cli)?;
             let org = node.org().ok_or("give a place in an organization")?;
+            let mut principal = principal.clone();
+            if let Principal::User(who) = &mut principal {
+                user::by_uid(c, Some(org), who).await?;
+            }
             let asked = TroubleshootPolicyRequest {
-                principal: principal.clone(),
+                principal,
                 permission: permission.clone(),
                 groups: (*no_groups || !groups.is_empty()).then(|| groups.clone()),
                 node: node.clone(),

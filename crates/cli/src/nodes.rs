@@ -9,6 +9,7 @@ use crate::output;
 use clap::Subcommand;
 use serde_json::{Value, json};
 use torngat_api::Name;
+use zeroize::Zeroizing;
 
 #[derive(Subcommand, Debug)]
 pub(crate) enum NodeCmd {
@@ -324,7 +325,7 @@ pub(crate) async fn renewal_token(
     ttl_seconds: Option<u64>,
 ) -> Result<(), String> {
     let path = format!("{}:renewalToken", NODE.item_path(None, name)?);
-    let expire_time = made_secret(c, &path, "token", out, ttl_seconds).await?;
+    let expire_time = made_until(c, &path, "token", out, ttl_seconds).await?;
     println!(
         "Renewal token for {name} written to the file given to --out (single use, expires \
          {expire_time})."
@@ -333,16 +334,32 @@ pub(crate) async fn renewal_token(
     Ok(())
 }
 
-/// Has the API make a one-time secret at `path`, and writes the text it answers in `field` to the new
-/// file `out`, which only its owner reads. When it ends. The status of a failure is `200` when the secret
-/// was made and could not be written.
-pub(crate) async fn made_secret(
+/// [`made_secret`] for as long as `ttl_seconds` says: when it ends.
+pub(crate) async fn made_until(
     c: &Client,
     path: &str,
     field: &str,
     out: &std::path::Path,
     ttl_seconds: Option<u64>,
 ) -> Result<String, ApiError> {
+    let body = match ttl_seconds {
+        Some(t) => json!({ "ttl_seconds": t }),
+        None => json!({}),
+    };
+    let answer = made_secret(c, path, field, out, &body).await?;
+    Ok(answer["expire_time"].as_str().unwrap_or("?").to_owned())
+}
+
+/// Has the API make a one-time secret at `path`, and writes the text it answers in `field` to the new
+/// file `out`, which only its owner reads. The rest of the answer. The status of a failure is `200` when the
+/// secret was made and could not be written.
+pub(crate) async fn made_secret(
+    c: &Client,
+    path: &str,
+    field: &str,
+    out: &std::path::Path,
+    body: &Value,
+) -> Result<Value, ApiError> {
     use std::os::unix::fs::OpenOptionsExt;
     // A path the user gave is never printed: named by its option.
     let fail = |e: std::io::Error| format!("cannot write the file given to --out: {e}");
@@ -356,20 +373,18 @@ pub(crate) async fn made_secret(
         .mode(0o600)
         .open(out)
         .map_err(|e| local(fail(e)))?;
-    let body = match ttl_seconds {
-        Some(t) => json!({ "ttl_seconds": t }),
-        None => json!({}),
-    };
     let written = async {
         let body = Some(body.to_string().into_bytes());
-        let answer = parse(&c.request("POST", path, body).await?).map_err(made)?;
-        let secret = answer[field]
-            .as_str()
-            .ok_or_else(|| made(format!("the answer holds no {field}")))?;
-        file.write_all(format!("{secret}\n").as_bytes())
+        let mut answer = parse(&c.request("POST", path, body).await?).map_err(made)?;
+        let Value::String(secret) = answer[field].take() else {
+            return Err(made(format!("the answer holds no {field}")));
+        };
+        let secret = Zeroizing::new(secret);
+        file.write_all(secret.as_bytes())
+            .and_then(|()| file.write_all(b"\n"))
             .and_then(|()| file.sync_all())
             .map_err(|e| made(fail(e)))?;
-        Ok::<_, ApiError>(answer["expire_time"].as_str().unwrap_or("?").to_owned())
+        Ok::<_, ApiError>(answer)
     }
     .await;
     written.inspect_err(|_| {

@@ -697,7 +697,8 @@ torngat access revoke 0f8c2f0e-6c1d-4a55-8a53-0d8f0c7f9b11 --org acme
 - `--org` is the organization itself, `--folder` a folder with all below it, `--project` (or `TORNGAT_PROJECT`) one project.
   Give one of them: two on the command line are refused. With `--org` or `--folder`, `TORNGAT_PROJECT` is not used.
 - Whom a role is for is written `user:PROVIDER/ID` or `group:PROVIDER/ID`, with the identifier as the provider gives it, or
-  `orgs/ORG/serviceAccounts/ACCOUNT` for a service account of the organization. Of another organization, once both agreed, it is
+  `orgs/ORG/serviceAccounts/ACCOUNT` for a service account of the organization. A [local user](../user/users.md#name-a-user) is
+  `user:local/NAME`. Of another organization, once both agreed, it is
   `user:ORG:PROVIDER/ID` or `group:ORG:PROVIDER/ID`; lists show it so too. In a deny rule `outside:ORG` is everybody who comes from it.
 - `grant` to a group of a provider marked with `--groups-are-names true` asks for the provider's name; `--confirm` gives it
   without a terminal.

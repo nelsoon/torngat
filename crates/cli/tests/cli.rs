@@ -15,6 +15,8 @@ mod operation;
 mod service_account;
 #[path = "cli/session.rs"]
 mod session;
+#[path = "cli/user.rs"]
+mod user;
 
 /// The file, in the test's directory, of the CA that [`Env`]'s API is verified against.
 const CA: &str = "cluster-ca.pem";
