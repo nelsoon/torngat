@@ -1544,7 +1544,7 @@ async fn a_person_goes_to_another_organization() {
         .await;
     assert_eq!(o.code, 1, "it reaches nothing at home");
     let says = |o: &Out, what: &str| assert!(o.stderr.contains(what), "{what}: {}", o.stderr);
-    for what in ["torngat login", "torngat visit", "--session"] {
+    for what in ["torngat login", "torngat org switch", "--session"] {
         says(&o, what);
     }
     assert!(!o.stderr.contains("key"), "{}", o.stderr);

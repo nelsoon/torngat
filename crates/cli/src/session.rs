@@ -1049,7 +1049,7 @@ impl Place {
             let what_does = match customer_in(path) {
                 Some(_) => {
                     "for another organization, sign in there with `torngat login`, or make a session \
-                     there from this one with `torngat switch`, and give its name with --session"
+                     there from this one with `torngat org switch`, and give its name with --session"
                 }
                 None => "this needs an administrator's key (--key-file, without --session)",
             };
@@ -1076,7 +1076,7 @@ impl Place {
     fn key_of(&self, s: &Session) -> Result<Option<KeyFile>, String> {
         s.key(&format!(
             "the session {} is used with that key: put it back, or make the session again with \
-             `torngat switch` and the key's new place",
+             `torngat service-account impersonate` and the key's new place",
             self.name
         ))
     }

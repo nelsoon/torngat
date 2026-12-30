@@ -131,11 +131,11 @@ async fn the_super_admin_sign_in_leaves_the_person_s_file() {
     }
     let o = w.end();
     assert_eq!(o.code, 0, "{}", o.stderr);
-    let said = "signed in to acme as its super admin, session acme-emergency, until ";
+    let said = "signed in to acme as its super admin, session acme-super-admin, until ";
     assert!(o.stdout.contains(said), "{}", o.stdout);
 
     assert_eq!(s.kept(), before);
-    let kept = s.kept_as("acme-emergency");
+    let kept = s.kept_as("acme-super-admin");
     let whole = json!({"version": 3, "ca": before["ca"], "apis": [s.api], "organization": "acme",
         "whose": {"kind": "emergency"}, "token": session_token(1), "until": kept["until"],
         "refresh": null});
@@ -159,7 +159,7 @@ async fn an_super_admin_session_is_chosen_by_its_name_beside_another() {
     assert!(!o.stderr.contains(as_super_admin), "{}", o.stderr);
     assert_eq!(s.sent(), asked(&person));
     let o = s
-        .run(&[&["--session", "acme-emergency"], &get[..]].concat())
+        .run(&[&["--session", "acme-super-admin"], &get[..]].concat())
         .await;
     assert_eq!(o.code, 0, "{}", o.stderr);
     assert!(o.stderr.contains(as_super_admin), "{}", o.stderr);
@@ -169,7 +169,7 @@ async fn an_super_admin_session_is_chosen_by_its_name_beside_another() {
     std::fs::copy(s.path("acme.json"), s.path("work.json")).unwrap();
     let o = s.run(&get).await;
     assert!(
-        o.stderr.contains("(acme, acme-emergency, work)"),
+        o.stderr.contains("(acme, acme-super-admin, work)"),
         "{}",
         o.stderr
     );
@@ -183,13 +183,21 @@ async fn an_super_admin_session_is_chosen_by_its_name_beside_another() {
     assert_eq!(o.code, 0, "{}", o.stderr);
     assert!(o.stderr.contains(as_super_admin), "{}", o.stderr);
     assert_eq!(s.sent(), asked(&session_token(1)));
-    std::fs::copy(s.path("acme-emergency.json"), s.path("other.json")).unwrap();
+    std::fs::copy(s.path("acme-super-admin.json"), s.path("other.json")).unwrap();
     let o = s.run(&get).await;
-    assert!(o.stderr.contains("(acme-emergency, other)"), "{}", o.stderr);
+    assert!(
+        o.stderr.contains("(acme-super-admin, other)"),
+        "{}",
+        o.stderr
+    );
     std::fs::remove_file(s.path("other.json")).unwrap();
     s.sent();
     let o = s.run(&["logout"]).await;
-    assert_eq!(o.stdout, "session acme-emergency removed\n", "{}", o.stderr);
+    assert_eq!(
+        o.stdout, "session acme-super-admin removed\n",
+        "{}",
+        o.stderr
+    );
     assert_eq!(s.sent(), [(END.to_owned(), session_token(1), false)]);
 }
 
@@ -270,7 +278,7 @@ async fn a_refusal_that_no_passkey_changes_is_not_waited_past() {
     assert_eq!(o.code, 1, "{}", o.stderr);
     assert!(o.stderr.contains("no session was given"), "{}", o.stderr);
     assert!(!o.stderr.contains("Still waiting"), "{}", o.stderr);
-    assert!(!s.path("acme-emergency.json").exists());
+    assert!(!s.path("acme-super-admin.json").exists());
 }
 
 /// Refused before a passkey is asked for: a file that is a person's, a name that cannot be, options that are
@@ -406,7 +414,7 @@ async fn a_session_that_is_not_kept_is_ended() {
         assert!(o.stderr.contains(why), "{}", o.stderr);
         let ended = (END.to_owned(), session_token(n), false);
         assert_eq!(s.sent().last(), Some(&ended));
-        for name in ["acme.json", "acme-emergency.json"] {
+        for name in ["acme.json", "acme-super-admin.json"] {
             assert!(!s.path(name).exists());
         }
     };
@@ -418,11 +426,11 @@ async fn a_session_that_is_not_kept_is_ended() {
     s.state().names_no_user = false;
 
     // Where the new file goes first.
-    for name in ["acme.new", "acme-emergency.new"] {
+    for name in ["acme.new", "acme-super-admin.new"] {
         std::fs::create_dir(s.path(name)).unwrap();
     }
     is_refused(&by_passkey("--user"), 2, "acme.new");
-    is_refused(&by_passkey("--super-admin"), 3, "acme-emergency.new");
+    is_refused(&by_passkey("--super-admin"), 3, "acme-super-admin.new");
     let l = s.login(&[]);
     s.signs_in(&l, &json!({}));
     l.succeed();

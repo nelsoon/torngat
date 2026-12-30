@@ -1409,7 +1409,11 @@ async fn a_customer_is_suspended_and_the_suspension_lifted() {
         assert_eq!(shown, made, "{target}");
     }
     let o = e.run(&["suspension", "show", "acme"]).await;
-    assert!(o.stderr.contains("no suspension of its own"), "{}", o.stderr);
+    assert!(
+        o.stderr.contains("no suspension of its own"),
+        "{}",
+        o.stderr
+    );
     e.ok(&[&of_org[..], &["--confirm", "acme"]].concat()).await;
     let o = e.ok(&["suspension", "list", "--org", "acme"]).await;
     let on: Vec<_> = o
@@ -1424,7 +1428,9 @@ async fn a_customer_is_suspended_and_the_suspension_lifted() {
         ("acme/web", "but acme is still suspended"),
         ("acme", "No other is on acme"),
     ] {
-        let o = e.ok(&["suspension", "resume", target, "--reason", "paid"]).await;
+        let o = e
+            .ok(&["suspension", "resume", target, "--reason", "paid"])
+            .await;
         assert_eq!(o.json()["resumed"]["reason"], "paid", "{target}");
         assert!(o.stderr.contains(said), "{}", o.stderr);
         let id = o.json()["uid"].as_str().unwrap().to_owned();
@@ -1432,7 +1438,9 @@ async fn a_customer_is_suspended_and_the_suspension_lifted() {
         assert!(o.stderr.contains(&again), "{}", o.stderr);
     }
     for (target, why) in [("acme", "no suspension of its own"), (uid, "NOT_FOUND")] {
-        let o = e.run(&["suspension", "resume", target, "--reason", "paid"]).await;
+        let o = e
+            .run(&["suspension", "resume", target, "--reason", "paid"])
+            .await;
         assert!(o.stderr.contains(why), "{}", o.stderr);
     }
     // One whose record cannot be read has no id: it is shown and resumed by the names.
@@ -1449,7 +1457,9 @@ async fn a_customer_is_suspended_and_the_suspension_lifted() {
         .await;
     let none = e.ok(&["suspension", "list", "-o", "json"]).await.json();
     assert_eq!(none, json!([]));
-    let resumed = e.ok(&["suspension", "list", "--resumed", "-o", "json"]).await;
+    let resumed = e
+        .ok(&["suspension", "list", "--resumed", "-o", "json"])
+        .await;
     assert_eq!(resumed.json().as_array().unwrap().len(), 2);
     e.store.shutdown().await.unwrap();
 }
@@ -2586,7 +2596,8 @@ async fn deny_rules_are_made_listed_and_deleted() {
         let var = Some(("TORNGAT_PROJECT", "acme/prod"));
         exec_with(&e, &e.api, &split(args), var, b"").await
     };
-    let suspension = "deny-rule create acme/suspension --for users --for service_accounts --changes";
+    let suspension =
+        "deny-rule create acme/suspension --for users --for service_accounts --changes";
     for o in [run(suspension).await, in_prod(suspension).await] {
         assert_eq!(o.code, 1, "{}", o.stdout);
         for named in ["--project ORG/PROJECT", "--whole-org", "nothing was done"] {
@@ -2611,9 +2622,9 @@ async fn deny_rules_are_made_listed_and_deleted() {
         rows,
         [
             "NAME ON FOR EXCEPT DENIES STATE",
-            "suspension orgs/acme users,service_accounts - changes active",
             "no-deletes orgs/acme/projects/prod all group:corp/ops \
              storage.volumes.delete,compute.instances.delete active",
+            "suspension orgs/acme users,service_accounts - changes active",
         ]
     );
 
@@ -2729,30 +2740,35 @@ async fn organizations_let_people_in_and_out() {
     };
     // Neither the spaces between the columns nor those at the end of a line.
     let table = async |org: &str| {
-        let listed = ok(&format!("outside list --org {org}")).await.stdout;
+        let listed = ok(&format!("external-org list --org {org}")).await.stdout;
         let line = |l: &str| l.split_whitespace().collect::<Vec<_>>().join(" ");
         listed.lines().map(line).collect::<Vec<_>>()
     };
     const HEAD: &str = "ORGANIZATION LETS IN LETS OUT";
     ok("org create acme").await;
     ok("org create partner").await;
-    ok("outside set acme/partner --inbound").await;
+    ok("external-org set acme/partner --inbound").await;
     assert_eq!(table("acme").await, [HEAD, "partner waiting no"]);
-    ok("outside set partner/acme --inbound --outbound").await;
+    ok("external-org set partner/acme --inbound --outbound").await;
     assert_eq!(table("acme").await, [HEAD, "partner agreed no"]);
     assert_eq!(table("partner").await, [HEAD, "acme waiting agreed"]);
-    let one = ok("outside show partner/acme").await.json();
+    let one = ok("external-org show partner/acme").await.json();
     assert_eq!(one["inbound_state"], "waiting");
     // What is not given is not allowed any more.
-    ok("outside set partner/acme --inbound").await;
+    ok("external-org set partner/acme --inbound").await;
     assert_eq!(table("acme").await, [HEAD, "partner waiting no"]);
-    ok("outside delete partner/acme").await;
-    refused("outside get partner/acme", 1, "NOT_FOUND").await;
-    refused("outside set acme/partner", 2, "--inbound").await;
-    refused("outside set partner --inbound", 2, "ORG/OTHER").await;
-    refused("outside set acme/acme --inbound", 1, "not its own").await;
-    refused("outside list", 2, "--org").await;
-    refused("outside list --org acme --project acme/x", 1, "--project").await;
+    ok("external-org delete partner/acme").await;
+    refused("external-org get partner/acme", 1, "NOT_FOUND").await;
+    refused("external-org set acme/partner", 2, "--inbound").await;
+    refused("external-org set partner --inbound", 2, "ORG/OTHER").await;
+    refused("external-org set acme/acme --inbound", 1, "not its own").await;
+    refused("external-org list", 2, "--org").await;
+    refused(
+        "external-org list --org acme --project acme/x",
+        1,
+        "--project",
+    )
+    .await;
     e.store.shutdown().await.unwrap();
 }
 
@@ -3004,8 +3020,16 @@ async fn custom_constraints_are_made_changed_and_deleted() {
     let mut other = vm.clone();
     other[4] = "vm2";
     for args in [other, limit(&["list", "--org", "acme"])] {
-        let said = refused(&args, 1, "the custom constraints of orgs/acme cannot be read").await;
-        assert!(said.contains("torngat custom-constraint delete-all"), "{said}");
+        let said = refused(
+            &args,
+            1,
+            "the custom constraints of orgs/acme cannot be read",
+        )
+        .await;
+        assert!(
+            said.contains("torngat custom-constraint delete-all"),
+            "{said}"
+        );
         assert!(said.contains("operator"), "{said}");
         assert!(!said.contains("may have been made"), "{said}");
     }
@@ -3579,7 +3603,12 @@ async fn the_defaults_are_the_controllers_own_listener_and_ca() {
     // `trust` writes it there and says that no option is needed.
     let fp = std::fs::read_to_string(e.dir.path().join("ca-fingerprint")).unwrap();
     let o = e
-        .exec_ca(&["ca", "download", "--ca-fingerprint", &fp], "missing", &e.api, None)
+        .exec_ca(
+            &["ca", "download", "--ca-fingerprint", &fp],
+            "missing",
+            &e.api,
+            None,
+        )
         .await;
     assert_eq!(o.code, 0, "{}", o.stderr);
     assert!(
@@ -3934,7 +3963,9 @@ async fn the_new_nodes_setting_is_shown_and_set_through_the_api() {
     let roles = |o: &Out| o.json()["roles"].clone();
     let o = e.ok(&["default-node-roles", "show"]).await;
     assert_eq!(roles(&o), json!([]));
-    let o = e.ok(&["default-node-roles", "set", "storage,compute"]).await;
+    let o = e
+        .ok(&["default-node-roles", "set", "storage,compute"])
+        .await;
     assert_eq!(roles(&o), json!(["compute", "storage"]));
     let o = e.ok(&["default-node-roles", "show"]).await;
     assert_eq!(roles(&o), json!(["compute", "storage"]));
@@ -6085,7 +6116,12 @@ async fn pasted_key_text_is_never_printed() {
     // element `TORNGAT_…=@` for the rest with the text in that variable.
     let reads: [(&[&str], &str); 9] = [
         (
-            &["custom-constraint", "update", "acme/x", "--expression-file=@"],
+            &[
+                "custom-constraint",
+                "update",
+                "acme/x",
+                "--expression-file=@",
+            ],
             "--expression-file",
         ),
         (&["--key-file=@", "node", "list"], "--key-file"),
@@ -6115,7 +6151,10 @@ async fn pasted_key_text_is_never_printed() {
     ];
     let writes: [(&[&str], &str); 4] = [
         (&["backup", "save", "@"], "backup save"),
-        (&["ca", "download", "--ca-fingerprint", &ca, "--out=@"], "--out"),
+        (
+            &["ca", "download", "--ca-fingerprint", &ca, "--out=@"],
+            "--out",
+        ),
         (&["node", "renewal-token", "n1", "--out=@"], "--out"),
         (&["admin-key", "new", "--key-file=@"], "--key-file"),
     ];
@@ -6297,7 +6336,9 @@ async fn key_armour_is_refused_in_every_free_text_input() {
         vec!["project", "update", "acme/web", "--description=@"],
         vec!["project", "delete", "acme/web", "--uid=@"],
         vec!["org", "suspend", "acme", "--reason=@"],
-        vec!["project", "suspend", "acme/web", "--reason", "x", "--note=@"],
+        vec![
+            "project", "suspend", "acme/web", "--reason", "x", "--note=@",
+        ],
         vec![
             "suspension",
             "change",
@@ -6354,7 +6395,12 @@ async fn key_armour_is_refused_in_every_free_text_input() {
         ],
         vec!["custom-constraint", "update", "acme/x", "--expression=@"],
         vec!["custom-constraint", "update", "acme/x", "--message=@"],
-        vec!["custom-constraint", "update", "acme/x", "--expression-file=@"],
+        vec![
+            "custom-constraint",
+            "update",
+            "acme/x",
+            "--expression-file=@",
+        ],
         vec!["custom-constraint", "delete", "@"],
         vec!["tag", "key", "create", "acme/env", "--description=@"],
         vec!["tag", "value", "create", "acme/env", "@"],
@@ -6380,7 +6426,7 @@ async fn key_armour_is_refused_in_every_free_text_input() {
             "add",
             "acme/app",
             "@",
-            "--reference=00",
+            "--external-id=00",
         ],
         vec![
             "service-account",
@@ -6388,7 +6434,7 @@ async fn key_armour_is_refused_in_every_free_text_input() {
             "add",
             "acme/app",
             "partner/prog",
-            "--reference=@",
+            "--external-id=@",
         ],
         vec!["service-account", "trust", "delete", "acme/app", "@"],
         vec!["boot", "remove-signer", "db", "--sha256=@"],
