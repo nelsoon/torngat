@@ -682,6 +682,7 @@ code for their first passkey, and disables, resets or deletes them: see [Local u
 | List | `GET` on the same |
 | Read, take back | `GET`, `DELETE .../roleBindings/{id}` |
 | What was given there and above it, with whether it counts | `GET /v1/orgs/{org}/policy`, `GET /v1/orgs/{org}/projects/{project}/policy` |
+| Why somebody has a permission in a place, or not | `POST /v1/orgs/{org}/policy:troubleshoot` |
 | Local users | [see there](users.md#in-the-api) |
 | The roles of the organization | `GET /v1/orgs/{org}/roles`, `GET /v1/orgs/{org}/roles/{role}` |
 | Make, change, delete one of its own | `POST /v1/orgs/{org}/roles?role_id=NAME`, `PATCH`, `DELETE /v1/orgs/{org}/roles/{role}` |

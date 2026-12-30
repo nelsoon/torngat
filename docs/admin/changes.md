@@ -42,7 +42,8 @@ node; without them no update can be made.
 - The passkeys of a user who has `admin` on the organization, or whom an eligibility there lets ask for it or approve it, are reset by the organization's emergency account alone, or by themself:
   anybody else gets `403` with the reason `EMERGENCY_ACCOUNT_ONLY`.
 - What names a local user of the organization by the `uid` shows the name too: a role binding and an eligibility in `user_name`, a deny rule
-  and a request for access in `local_users`, with whether they are active, disabled or gone.
+  and a request for access in `local_users`, with whether they are active, disabled or gone. `whoami` and the answer to a sign-in tell a local user their own, in
+  `user_name`.
 - Commands that name a local user take `user:local/NAME` too, look the user up and send the `uid`: `torngat access grant`, `torngat access
   eligible add`, `torngat access troubleshoot` and `torngat deny-rule create`. The lists show the name beside it.
 - An organization with a local user is not empty: it gets no first code of its emergency account.
