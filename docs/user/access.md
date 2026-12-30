@@ -700,8 +700,9 @@ POST /v1/orgs/acme/users?user_id=marie
   name is another person, with none of her roles.
 - What names her keeps her `uid`, and shows the name that she has now: a role binding in `status.user_name`, an eligibility in the
   `user_name` of `status.principal` and of each of `status.approvers`, and a deny rule in `status.local_users`, which also says whether she is
-  `active`, `disabled` or `gone`. A request for a role for a time says the same in `local_users`, of who asked, approved and ended it. Whoever
-  can read one of these sees the names in it. `GET /v1/orgs/acme/whoami` tells Marie her own, in `user_name`.
+  `active`, `disabled` or `gone`. A request for a role for a time says the same in `local_users`, of who asked, approved and ended it. The answer to
+  [why somebody has access](#why-somebody-may-do-something-or-may-not) shows it in the role bindings. Whoever can read one of these sees the names in it.
+  `GET /v1/orgs/acme/whoami` tells Marie her own, in `user_name`.
 - `status.state` is `invited` (no passkey yet), `active`, `disabled`, `reset` (no passkey signs in until a new code is used) or `unreadable`
   (what is stored is damaged: she cannot sign in, and all that can be done is to delete her and create her again).
 - An `admin` and an `auditor` see them all. An organization can have 256, disabled ones included. Service

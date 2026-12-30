@@ -4,10 +4,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use torngat_accounts::User as LocalUser;
+use torngat_api::access::Actor;
+use torngat_api::iam::Identity;
 
 use super::super::super::local::{gives, local, named as user_of};
 use super::super::super::users::UsersUnread;
 use super::*;
+use crate::access_requests::own_users;
 
 const NEW_ANN: &str = "/v1/orgs/acme/users?user_id=ann";
 const ANN: &str = "/v1/orgs/acme/users/ann";
@@ -83,7 +86,7 @@ async fn local_users_ask_and_approve() {
     let made = s.approved_at(ON_WEB).await;
     assert_eq!(made[0]["spec"]["principal"], recorded(s, &ann));
     // It has a condition, its end: that it applies is not said.
-    assert_eq!(made[0]["status"], json!({}));
+    assert_eq!(made[0]["status"], json!({"user_name": "ann"}));
     assert_eq!(s.get(NETWORKS, &as_ann).await.0, 200);
     for other in [&as_ben, &as_carl] {
         assert_eq!(s.get(NETWORKS, other).await.0, 403);
@@ -173,68 +176,72 @@ async fn nothing_is_approved_for_a_user_who_is_disabled_or_gone() {
     t.s.end().await;
 }
 
-/// An approver who is disabled while they approve gives nothing: the approval is decided again, and they have no
-/// session by then.
+/// Each answer about a request says of the local users who asked, approved and ended it what they are called and
+/// whether they are disabled or gone, as it is then. One who cannot be read is left out, and holds up nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_approver_who_is_disabled_meanwhile_approves_nothing() {
-    let mut t = Timed::new().await;
-    let s = &mut t.s;
-    let (ann, ben) = (s.local_user("ann").await, s.local_user("ben").await);
-    let by = s.eligible_local(&web(), "viewer", &ann, &ben).await;
-    let (as_ann, as_ben) = (s.session_of(&ann).await, s.session_of(&ben).await);
-    let id = s.wanted(&as_ann, &by).await;
-    let seam = s.e.st.seam.clone();
-    // The one who asked is read once the approver was let in.
-    let key = format!("iam/orgs/acme/local/users/{}", ann.uid());
-    let held = s.held_after_reading_of(key.leak());
-    s.app = customers(&s.e.st, &s.keys);
-    let disable = async {
-        held.until_entered(1).await;
-        s.stores(&ben.disabled().unwrap()).await;
-        held.go.add_permits(9);
-    };
-    let _ = tokio::join!(s.answers(&as_ben, &id, "approve", 401), disable);
-    s.e.st.seam = seam;
-    s.app = customers(&s.e.st, &s.keys);
-    assert_eq!(s.approved_at(ON_WEB).await.len(), 0);
-    s.stores(&ben).await;
-    s.answers(&as_ben, &id, "approve", 200).await;
-    t.s.end().await;
-}
-
-/// Nothing is approved for a user whose record cannot be read, and the log says whose it is. It says too when an
-/// eligibility that cannot be read is passed over at a delete.
-#[tokio::test]
-async fn what_names_a_user_and_cannot_be_read_is_logged() {
+async fn a_request_says_who_its_local_users_are() {
     let t = Timed::new().await;
     let s = &t.s;
     let (ann, ben) = (s.local_user("ann").await, s.local_user("ben").await);
     let by = s.eligible_local(&web(), "viewer", &ann, &ben).await;
     let (as_ann, as_ben) = (s.session_of(&ann).await, s.session_of(&ben).await);
-    let id = s.wanted(&as_ann, &by).await;
-    let key = format!("iam/orgs/acme/local/users/{}", ann.uid());
-    s.e.put(&key, json!({"name": "ann-of-old"})).await;
-    let (_set, lines) = crate::places::tests::logged("cannot be read");
-    s.answers(&as_ben, &id, "approve", 503).await;
-    assert_eq!(s.approved_at(ON_WEB).await.len(), 0);
-    let said = lines();
-    assert!(!said.is_empty());
-    for line in &said {
-        let whose = line.contains("acme") && line.contains(&ann.uid().to_string());
-        assert!(whose && !line.contains("ann-of-old"), "{line}");
-    }
+    let says = |v: &Value, want: &[(&LocalUser, Option<&str>, &str)]| {
+        let named = want.iter().map(|(user, name, state)| {
+            let one = json!({"id": user.uid(), "state": state});
+            let named = json!({"id": user.uid(), "name": name, "state": state});
+            if name.is_some() { named } else { one }
+        });
+        let mut want: Vec<_> = named.collect();
+        want.sort_by_key(|one| text(one, "/id").to_owned());
+        let said = v.get("local_users").cloned().unwrap_or(json!([]));
+        assert_eq!(said, json!(want), "{v}");
+    };
+    let (hers, his) = ((&ann, Some("ann"), "active"), (&ben, Some("ben"), "active"));
 
-    s.e.done("POST", "/v1/orgs/acme/users?user_id=bob", json!({}))
-        .await;
-    let bob = "/v1/orgs/acme/users/bob";
-    s.e.done("POST", &format!("{bob}:disable"), json!({})).await;
-    s.e.put("iam/orgs/acme/eligible/damaged", json!({"v": 99}))
-        .await;
-    s.e.done("DELETE", bob, json!(null)).await;
-    let passed_over = |l: &String| l.contains("eligibilities that cannot be read");
-    let said: Vec<_> = lines().into_iter().filter(passed_over).collect();
-    assert_eq!(said.len(), 1, "{said:?}");
-    assert!(said[0].contains("damaged=1"), "{said:?}");
+    let made = s.wants(&as_ann, asked(&by), 200).await;
+    says(&made, &[hers]);
+    let id = text(&made, "/uid");
+    says(&s.looks(&as_ben, &of(id), 200).await, &[hers]);
+    says(&s.answers(&as_ben, id, "approve", 200).await, &[hers, his]);
+    says(&s.answers(&as_ann, id, "revoke", 200).await, &[hers, his]);
+    // Another, by one of the organization's identity provider: it names no local user.
+    let hers = eligibility("viewer", named("user", "zoe"), named("user", "carl"));
+    let theirs = s.e.done("POST", ELIGIBLE, hers).await;
+    let zoe = s.signed("zoe").await;
+    let by = asked(text(&theirs, "/metadata/uid"));
+    let made = s.wants(&zoe, by, 200).await;
+    says(&made, &[]);
+    let of_zoe = text(&made, "/uid");
+
+    let renamed = ann.renamed("anna", "Anna").unwrap().unwrap();
+    let key = at(&format!("iam/orgs/acme/local/users/{}", ann.uid()));
+    let put = |value: Vec<u8>| Operation::Put {
+        key: key.clone(),
+        value,
+    };
+    let gone = Operation::Delete { key: key.clone() };
+    let is_now = |name, state| vec![(&ann, name, state), his];
+    for (write, want) in [
+        (
+            put(renamed.encode().unwrap()),
+            is_now(Some("anna"), "active"),
+        ),
+        (
+            put(renamed.disabled().unwrap().encode().unwrap()),
+            is_now(Some("anna"), "disabled"),
+        ),
+        (put(b"x".to_vec()), vec![his]),
+        (gone, is_now(None, "gone")),
+    ] {
+        s.e.moves(&org(), vec![write]).await;
+        let one = s.e.done("GET", &of(id), json!(null)).await;
+        says(&one, &want);
+        let all = s.e.done("GET", ALL, json!(null)).await;
+        let all = all["items"].as_array().unwrap();
+        assert!(all.contains(&one), "{one}");
+        let other = all.iter().find(|one| one["uid"] == of_zoe);
+        says(other.unwrap(), &[]);
+    }
     t.s.end().await;
 }
 
@@ -256,6 +263,7 @@ async fn a_name_that_cannot_be_read_holds_up_no_answer() {
     let (reads, failed) = (AtomicUsize::new(most), AtomicUsize::new(0));
     let source = Arc::new(UsersUnread(t.s.e.store.clone(), reads, failed));
     t.s.e.st.seam = t.s.e.st.seam.clone().with_read_index(source.clone());
+    t.s.app = customers(&t.s.e.st, &t.s.keys);
     let s = &t.s;
     let given = s.answers(&as_ben, &first, "approve", 200).await;
     assert_eq!(given["local_users"].as_array().unwrap().len(), 2);
@@ -347,6 +355,71 @@ fn a_request_says_nothing_of_another_organization_s_users() {
     }
 }
 
+/// An approver who is disabled while they approve gives nothing: the approval is decided again, and they have no
+/// session by then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_approver_who_is_disabled_meanwhile_approves_nothing() {
+    let mut t = Timed::new().await;
+    let s = &mut t.s;
+    let (ann, ben) = (s.local_user("ann").await, s.local_user("ben").await);
+    let by = s.eligible_local(&web(), "viewer", &ann, &ben).await;
+    let (as_ann, as_ben) = (s.session_of(&ann).await, s.session_of(&ben).await);
+    let id = s.wanted(&as_ann, &by).await;
+    let seam = s.e.st.seam.clone();
+    // The one who asked is read once the approver was let in.
+    let key = format!("iam/orgs/acme/local/users/{}", ann.uid());
+    let held = s.held_after_reading_of(key.leak());
+    s.app = customers(&s.e.st, &s.keys);
+    let disable = async {
+        held.until_entered(1).await;
+        s.stores(&ben.disabled().unwrap()).await;
+        held.go.add_permits(9);
+    };
+    let _ = tokio::join!(s.answers(&as_ben, &id, "approve", 401), disable);
+    s.e.st.seam = seam;
+    s.app = customers(&s.e.st, &s.keys);
+    assert_eq!(s.approved_at(ON_WEB).await.len(), 0);
+    s.stores(&ben).await;
+    s.answers(&as_ben, &id, "approve", 200).await;
+    t.s.end().await;
+}
+
+/// Nothing is approved for a user whose record cannot be read, and the log says whose it is. It says too when an
+/// eligibility that cannot be read is passed over at a delete.
+#[tokio::test]
+async fn what_names_a_user_and_cannot_be_read_is_logged() {
+    let t = Timed::new().await;
+    let s = &t.s;
+    let (ann, ben) = (s.local_user("ann").await, s.local_user("ben").await);
+    let by = s.eligible_local(&web(), "viewer", &ann, &ben).await;
+    let (as_ann, as_ben) = (s.session_of(&ann).await, s.session_of(&ben).await);
+    let id = s.wanted(&as_ann, &by).await;
+    let key = format!("iam/orgs/acme/local/users/{}", ann.uid());
+    s.e.put(&key, json!({"name": "ann-of-old"})).await;
+    let (_set, lines) = crate::places::tests::logged("cannot be read");
+    s.answers(&as_ben, &id, "approve", 503).await;
+    assert_eq!(s.approved_at(ON_WEB).await.len(), 0);
+    let said = lines();
+    assert!(!said.is_empty());
+    for line in &said {
+        let whose = line.contains("acme") && line.contains(&ann.uid().to_string());
+        assert!(whose && !line.contains("ann-of-old"), "{line}");
+    }
+
+    s.e.done("POST", "/v1/orgs/acme/users?user_id=bob", json!({}))
+        .await;
+    let bob = "/v1/orgs/acme/users/bob";
+    s.e.done("POST", &format!("{bob}:disable"), json!({})).await;
+    s.e.put("iam/orgs/acme/eligible/damaged", json!({"v": 99}))
+        .await;
+    s.e.done("DELETE", bob, json!(null)).await;
+    let passed_over = |l: &String| l.contains("eligibilities that cannot be read");
+    let said: Vec<_> = lines().into_iter().filter(passed_over).collect();
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].contains("damaged=1"), "{said:?}");
+    t.s.end().await;
+}
+
 /// A role that was approved ends with its user: nothing is left of it at the next request once they are
 /// disabled. They are not deleted while its role binding or an eligibility names them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -364,7 +437,7 @@ async fn an_approved_role_ends_with_its_user() {
     s.e.done("POST", &format!("{ANN}:disable"), json!({})).await;
     assert_eq!(s.get(NETWORKS, &as_ann).await.0, 401);
     let given = s.approved_at(ON_WEB).await;
-    let is_off = json!({"applies": false, "reason": "user_disabled"});
+    let is_off = json!({"applies": false, "reason": "user_disabled", "user_name": "ann"});
     assert_eq!(given[0]["status"], is_off);
 
     let kept = async |by_what: &str| {

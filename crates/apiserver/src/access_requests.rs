@@ -49,12 +49,12 @@ use crate::load::{NodeRead, Stamp};
 use crate::merge::Tagged;
 use crate::pages;
 use crate::revision::etag;
-use crate::role_bindings::{binding_key, of_request, role_as, still_there, write_on};
+use crate::role_bindings::{binding_key, is_own_local, of_request, role_as, still_there, write_on};
 use crate::routes::{Side, Target};
 use crate::tenancy::delete::state_as;
 use crate::tenancy::empty::refuse_frozen;
 use crate::tenancy::{Body, changed, log_change, path, resolved, state_key, state_now};
-use crate::{ApiError, AppState, tag_bindings};
+use crate::{ApiError, AppState, local_users, tag_bindings};
 
 /// The custom method that takes one back: `{request}:cancel`.
 pub(crate) const CANCEL: &str = ":cancel";
@@ -198,6 +198,7 @@ fn shown(
         answer_by: None,
         approved: None,
         ended: None,
+        local_users: Vec::new(),
     };
     let Some(record) = record else {
         return empty;
@@ -336,7 +337,9 @@ pub(crate) async fn list_access_requests(
     let of = |kind| picked_of(&st, &org, kind, q.page_token.as_deref(), page, is_shown);
     let member = of(AccessRequestKind::Member).await?;
     let support = of(AccessRequestKind::Support).await?;
-    let (found, next) = pages::merged(member, support);
+    let (mut found, next) = pages::merged(member, support);
+    let these = found.iter_mut().map(|(_, one)| one).collect();
+    name_users(&st, authorized.node()?, these).await;
     let items = found.into_iter().map(|(id, one)| (id, one.into()));
     Ok(Show(pages::of(q.page_size, items, next)))
 }
@@ -393,7 +396,7 @@ pub(crate) async fn get_access_request(
     }
     let stored = (found.stored).ok_or_else(|| ApiError::NotFound(request_path(&org, &id)))?;
     let one = shown(&st, (&id, stored.revision), found.record, now());
-    Ok(Show(one.into()))
+    Ok(view(&st, authorized.node()?, one).await)
 }
 
 /// Asks for the role of an eligibility that names the caller, in its place or in a folder or a project in it. It gives
@@ -410,7 +413,11 @@ pub(crate) async fn create_access_request(
     asked.validate()?;
     let on = authorized.node()?.clone();
     let within = authorized.within()?;
-    in_own_task(async move { ask_in(&st, &by, &within.by, &on, &org, asked).await }).await
+    in_own_task(async move {
+        let one = ask_in(&st, &by, &within.by, &on, &org, asked).await?;
+        Ok(view(&st, &on, one).await)
+    })
+    .await
 }
 
 /// The rest of [`create_access_request`].
@@ -421,7 +428,7 @@ async fn ask_in(
     on: &NodeRead,
     org: &Name,
     asked: CreateAccessRequest,
-) -> Result<Show<AccessRequestView>, ApiError> {
+) -> Result<AccessRequest, ApiError> {
     let who = authorized.who();
     let uid = Uuid::now_v7();
     let id = uid.to_string();
@@ -486,8 +493,7 @@ async fn ask_in(
         let made = asked_for(&record);
         let log = |done: &_| log_change(by, KIND, &what, uid, &made, done);
         if let Some(revision) = write_on(authorized, &on.of, at, was, changes, log).await? {
-            let one = shown(st, (&id, revision), Some(record), now);
-            return Ok(Show(one.into()));
+            return Ok(shown(st, (&id, revision), Some(record), now));
         }
     }
     Err(changed(&on.of))
@@ -849,7 +855,8 @@ async fn end(
     let within = authorized.within()?;
     in_own_task(async move {
         let one = end_in(&st, &by, &within.by, Some(&on), (&org, &id), how);
-        Ok(Show(one.await?.into()))
+        let one = one.await?;
+        Ok(view(&st, &on, one).await)
     })
     .await
 }

@@ -32,9 +32,9 @@ async function look(org: string, waits: Pick<Waits, 'signal' | 'onWait'>) {
 }
 
 /** Who it is, and what they cannot do here. */
-function shown({ provider, subject }: Who) {
+function shown({ provider, subject, user_name }: Who) {
   if (provider === 'emergency') return { as: text.emergencyAccount, cannot: text.emergencyCannot }
-  if (provider === 'local') return { as: text.localUser, cannot: text.localCannot }
+  if (provider === 'local') return { as: user_name ?? text.localUser, cannot: text.localCannot }
   return { as: text.person(subject, provider), cannot: text.nothingHere }
 }
 
@@ -104,11 +104,7 @@ export function Organization({ org }: { org: string }) {
       <Title key="in">{org}</Title>
       <dl className="grid grid-cols-[auto_1fr] gap-x-6 gap-y-2">
         <dt>{text.as}</dt>
-        <dd className="break-words">
-          {isEmergency
-            ? text.emergencyAccount
-            : (who.user_name ?? text.person(who.subject, who.provider))}
-        </dd>
+        <dd className="break-words">{as}</dd>
         <dt>{text.until}</dt>
         <dd>{new Date(ends).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })}</dd>
       </dl>

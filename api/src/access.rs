@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+use crate::deny::NamedUser;
 use crate::iam::{
     AccountRef, Identity, Node, NodeKind, Principal, RoleBindingError, RoleBindingStatus, RoleName,
     RoleOwner, present, valid_principal_id,
@@ -493,6 +494,11 @@ pub struct AccessRequest {
     pub approved: Option<ApprovedAccess>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended: Option<EndedAccess>,
+    /// The organization's own local users among who asked, who approved and who ended it, as they are now.
+    /// Of one of another organization nothing is said, and one whose record cannot be read is left out.
+    /// Absent: there is none, or it could not be told.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub local_users: Vec<NamedUser>,
 }
 
 /// Body of a `POST` on an organization's `accessRequests`: somebody asks for the role of an eligibility
@@ -717,6 +723,7 @@ impl From<AccessRequest> for SupportRequest {
             answer_by,
             approved,
             ended,
+            local_users: _,
         } = r;
         Self {
             uid,

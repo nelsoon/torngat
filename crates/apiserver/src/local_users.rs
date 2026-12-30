@@ -16,6 +16,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use tokio::time::Instant;
 use torngat_accounts::User;
 use torngat_api::Name;
+use torngat_api::deny::{NamedUser, NamedUserState};
 use torngat_api::iam::Identity;
 use torngat_iam::{LOCAL_PROVIDER, Provider, Who, local_uid, local_user_path};
 use torngat_store::{Key, MAX_SET_KEYS, ReadSet, StoreError, Versioned};
@@ -145,6 +146,31 @@ pub(crate) async fn find(
         }
     }
     Ok(found)
+}
+
+/// What is shown of the users `ids` of the organization `org`, which has the `uid`, beside what names them:
+/// those of whom something is known. `None`: they cannot be read, which is in the log. Nothing is decided on
+/// it, so that holds up no answer.
+pub(crate) async fn named(
+    st: &AppState,
+    (org, uid): (&Name, Uuid),
+    ids: BTreeSet<&str>,
+) -> Option<Vec<NamedUser>> {
+    let found = find(st, (org, uid), ids, st.loads.by()).await;
+    let found = found.inspect_err(|why| {
+        tracing::warn!(%org, %why, "the local users that something names were not read: it is shown without them");
+    });
+    let known = found.ok()?.into_iter().filter_map(|(id, read)| {
+        let state = match read.found {
+            Found::Active(_) => NamedUserState::Active,
+            Found::Disabled => NamedUserState::Disabled,
+            Found::NotThere => NamedUserState::Gone,
+            Found::Unreadable => return None,
+        };
+        let name = read.name;
+        Some(NamedUser { id, name, state })
+    });
+    Some(known.collect())
 }
 
 /// The name that the local user `who` has now in their own organization `org`; `None`: `who` is none, or it

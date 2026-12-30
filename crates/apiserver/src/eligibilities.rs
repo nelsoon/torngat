@@ -37,7 +37,7 @@ use crate::load::NodeRead;
 use crate::merge::Tagged;
 use crate::pages;
 use crate::role_bindings::{
-    Given, role_as, shown_as, shown_author, status_of, still_there, write_on,
+    Given, named_to, role_as, shown_as, shown_author, status_of, still_there, write_on,
 };
 use crate::tenancy::{Body, changed, log_change, path, resolved, state_key, state_now};
 use crate::{ApiError, AppState};

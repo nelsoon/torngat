@@ -281,9 +281,9 @@ impl Given {
 
     /// What there is of the local user that `who` is; the outer `None`: it is none of the organization
     /// itself.
-    fn user(&self, to: &Grantee) -> Option<Option<&UserRead>> {
-        let who = own_local(to).filter(|who| who.provider_uid == self.org_uid)?;
-        Some(self.users.get(&who.id))
+    fn user(&self, who: &Identity) -> Option<Option<&UserRead>> {
+        let is_own = is_own_local(who) && who.provider_uid == self.org_uid;
+        is_own.then(|| self.users.get(&who.id))
     }
 
     /// The account that `to` is, where it is one of the organization's own that was asked for.
@@ -344,12 +344,11 @@ impl Given {
                 Some(_) => reason = Some(NotApplied::AccountGone),
             }
         }
-        if let (None, Some(found)) = (reason, to.and_then(|to| self.user(to))) {
-            match found.map(|named| named.found) {
-                None | Some(Found::Unreadable) => return RoleBindingStatus::default(),
-                Some(Found::Active(_)) => {}
-                Some(Found::Disabled) => reason = Some(NotApplied::UserDisabled),
-                Some(Found::NotThere) => reason = Some(NotApplied::UserGone),
+        let user = to.and_then(own_local).and_then(|who| self.user(who));
+        if let (None, Some(found)) = (reason, user) {
+            match why_not(found) {
+                None => return RoleBindingStatus::default(),
+                Some(why) => reason = why,
             }
         }
         let unread = || match to.and_then(home_of) {
@@ -362,7 +361,20 @@ impl Given {
         if reason == Some(NotApplied::ProviderGone) && unread() {
             return RoleBindingStatus::default();
         }
-        status_of(reason)
+        let status = status_of(reason);
+        match to.and_then(own_local) {
+            Some(who) => self.with_name(who, status),
+            None => status,
+        }
+    }
+
+    /// `status`, of `who`, with the name that they have now where they are a local user of the organization
+    /// itself who was asked for.
+    fn with_name(&self, who: &Identity, status: RoleBindingStatus) -> RoleBindingStatus {
+        RoleBindingStatus {
+            user_name: self.user(who).flatten().and_then(|read| read.name.clone()),
+            ..status
+        }
     }
 
     /// Whether `who`, somebody of the organization itself, counts, as [`Given::status`] and of no role: by
@@ -376,7 +388,9 @@ impl Given {
             Some(true) => Some(Some(NotApplied::ProviderDisabled)),
             Some(false) => Some(None),
         };
-        status_of(reason)
+        let reason = self.user(who).map_or_else(by_provider, why_not);
+        let status = reason.map_or_else(RoleBindingStatus::default, status_of);
+        self.with_name(who, status)
     }
 
     /// Why `stored` gives nothing, as [`standing`] says it by what was read here.
@@ -437,13 +451,7 @@ impl Given {
     /// is said, also when something in it could be. Of one with a condition it is not said that it
     /// applies: that is for the condition to say, at each request.
     fn shown(&self, stored: &StoredBinding) -> RoleBinding {
-        let to = stored.binding.as_ref().map(|b| &b.principal);
-        let user = to.and_then(|to| self.user(to)).flatten();
-        let status = RoleBindingStatus {
-            user_name: user.and_then(|named| named.name.clone()),
-            ..self.status(stored)
-        };
-        shown_with(stored, &self.on.node, status)
+        shown_with(stored, &self.on.node, self.status(stored))
     }
 
     /// The uid of the role that a request gives, and the condition that its record is still the
@@ -782,7 +790,7 @@ fn home_of(to: &Grantee) -> Option<&Name> {
 }
 
 /// Whether `who` is in the place of a local user of the organization itself.
-fn is_own_local(who: &Identity) -> bool {
+pub(crate) fn is_own_local(who: &Identity) -> bool {
     who.organization.is_none() && is_local(&who.provider)
 }
 
@@ -796,8 +804,8 @@ fn own_local(to: &Grantee) -> Option<&Identity> {
 
 /// Why a local user of whom there is `found` has nothing; the inner `None`: they do. The outer one: it is not
 /// known, as they were not asked for or their record cannot be read.
-fn why_not(found: Option<Found>) -> Option<Option<NotApplied>> {
-    match found? {
+fn why_not(found: Option<&UserRead>) -> Option<Option<NotApplied>> {
+    match found?.found {
         Found::Unreadable => None,
         Found::Active(_) => Some(None),
         Found::Disabled => Some(Some(NotApplied::UserDisabled)),

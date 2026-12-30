@@ -636,10 +636,6 @@ test.describe('the application', () => {
     await page.keyboard.press('Enter')
     await expect(page).toHaveURL(`${consolePage}/orgs/acme`)
     await expect(page.getByText('00u1, of okta')).toBeVisible()
-    const local = { kind: 'user', provider: 'local', subject: '0193b2a4', user_name: 'marie' }
-    api.answers['GET whoami'] = { body: local }
-    await page.reload()
-    await expect(page.getByText('marie', { exact: true })).toBeVisible()
     await expect(page.getByText('use the torngat command.')).toBeVisible()
   })
 
@@ -649,6 +645,10 @@ test.describe('the application', () => {
     await open(page)
     await expect(page.getByText('a local user')).toBeVisible()
     await expect(page.getByText('Nothing can be changed here yet.', { exact: true })).toBeVisible()
+    await expect(page.getByText(/0193b2a4|torngat command/)).toHaveCount(0)
+    api.answers['GET whoami'] = { body: { ...user, user_name: 'marie' } }
+    await page.reload()
+    await expect(page.getByText('marie', { exact: true })).toBeVisible()
     await expect(page.getByText(/0193b2a4|torngat command/)).toHaveCount(0)
   })
 

@@ -381,6 +381,9 @@ pub const ACCESS_REQUEST_SHOWN: &[&str] = &[
     "ended.who.kind",
     "etag",
     "kind",
+    "local_users[].id",
+    "local_users[].name",
+    "local_users[].state",
     "reason",
     "reference",
     "request_time",
@@ -1521,6 +1524,16 @@ pub fn access_request() -> AccessRequest {
             }),
             time: time(4),
         }),
+        local_users: vec![disabled_user()],
+    }
+}
+
+/// A local user as what names them shows them.
+fn disabled_user() -> NamedUser {
+    NamedUser {
+        id: Uuid::from_u128(21).to_string(),
+        name: Some("marie".to_owned()),
+        state: NamedUserState::Disabled,
     }
 }
 
@@ -1561,11 +1574,7 @@ pub fn deny_rule() -> DenyRule {
         }),
         status: DenyRuleStatus {
             state: Some(DenyRuleState::Active),
-            local_users: vec![NamedUser {
-                id: Uuid::from_u128(21).to_string(),
-                name: Some("marie".to_owned()),
-                state: NamedUserState::Disabled,
-            }],
+            local_users: vec![disabled_user()],
         },
     }
 }

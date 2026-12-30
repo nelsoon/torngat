@@ -13,13 +13,16 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use torngat_accounts::testing as passkeys;
 use torngat_accounts::{CodeKind, CodeRecord, EnrolmentCode, Found, User as LocalUser};
+use torngat_api::access::{Actor, Member};
 use torngat_api::compute::{Instance, PowerState};
 use torngat_api::condition::{Condition, ConditionTag, ConditionTagValue};
 use torngat_api::constraints::{Constraints, ConstraintsRecord, ConstraintsSpec};
 use torngat_api::custom_limit::views::VIEW;
 use torngat_api::custom_limit::{CustomLimit, CustomLimitsRecord, LANGUAGE, StoredCustomLimit};
 use torngat_api::deny::{DenyPrincipal, NewDenyRuleSpec};
-use torngat_api::iam::{AccountOwner, Node, Origin, RoleBinding, RoleName, ServiceAccount};
+use torngat_api::iam::{
+    AccountOwner, Identity, Node, Origin, RoleBinding, RoleName, ServiceAccount,
+};
 use torngat_api::identity::IdentityProvider;
 use torngat_api::image::{Checksum, Image, ImagePhase};
 use torngat_api::network::{Network, ProviderNetwork};
@@ -556,7 +559,8 @@ impl Stored {
         put("iam", &["orgs", "acme", "roles", "viewer"], role);
         // Of its people who may be named, only in an exception: the provider can be deleted.
         let rule = samples::deny_rule();
-        let shown = rule.spec.unwrap();
+        let mut shown = rule.spec.unwrap();
+        shown.except.push(DenyPrincipal::User(named.clone()));
         let spec = NewDenyRuleSpec {
             principals: vec![DenyPrincipal::Users {}],
             except: shown.except,
@@ -578,12 +582,15 @@ impl Stored {
         let rule = rule.encode().unwrap();
         put("iam", &["orgs", "acme", "denyrules", "freeze"], rule);
         let one = samples::eligibility();
+        let mut spec = one.spec.unwrap();
+        spec.principal = Member::User(named.clone());
+        spec.approvers.push(Member::User(named.clone()));
         let record = EligibilityRecord {
             v: Format,
             uid: one.metadata.uid.parse().unwrap(),
             node: one.metadata.node.unwrap(),
             node_uid: self.project.metadata.uid,
-            spec: one.spec.unwrap(),
+            spec,
             create_time: time,
             created_by: MARKERS[0].to_owned(),
         };
@@ -597,7 +604,7 @@ impl Stored {
             org_uid: self.organization.metadata.uid,
             request_time: one.request_time.unwrap(),
             kind: one.kind.unwrap(),
-            asker: one.asker.unwrap(),
+            asker: Actor::User(named.clone()),
             eligibility: one.eligibility,
             reason: one.reason.unwrap(),
             reference: one.reference,
@@ -757,6 +764,9 @@ impl Stored {
             }
             (stored.role_owner, stored.role_uid) = (None, None);
             stored.condition = None;
+            put_stored(&stored);
+            stored.uid = Uuid::from_u128(14);
+            stored.principal = torngat_api::iam::Principal::User(named.clone());
             put_stored(&stored);
         }
         let ServiceAccount {
@@ -1118,8 +1128,6 @@ fn row(route: &Route) -> Option<Row> {
                 let mut all = set(samples::DENY_RULE_SHOWN);
                 let about = |p: &String| p.starts_with("spec.principals[].");
                 all.retain(|p| !about(p) || p.ends_with("[].kind"));
-                // It names nobody: `a_deny_rule_says_who_is_gone_or_disabled`.
-                all.retain(|p| !p.starts_with("status.local_users[]."));
                 Row {
                     all: Some(all),
                     ..row(ask(live(), "", ""))
@@ -1297,6 +1305,7 @@ fn row(route: &Route) -> Option<Row> {
             let who = json!({"kind": "user", "provider": provider, "id": "ann"});
             json!({"principal": who, "permission": "network.networks.create", "node": on})
         };
+        // Of nobody with a `user_name`: `what_is_told_of_a_local_user_is_what_their_own_request_gets`.
         let mut row = Row::new(&[TROUBLESHOT], ask(live(), "", asked("corp")));
         let of_binding = samples::ROLE_BINDING_SHOWN.iter();
         let of_binding = of_binding.map(|p| format!("role_bindings[].role_binding.{p}"));
@@ -1424,6 +1433,10 @@ fn row(route: &Route) -> Option<Row> {
                 let mut all = set(&shown.concat());
                 // `an_approval_s_role_binding_names_its_request`.
                 all.remove("metadata.request");
+                // The one read by its id is of somebody of another organization, who has no name here.
+                if route.path.ends_with("/{binding}") {
+                    all.remove("status.user_name");
+                }
                 if !route.path.starts_with(PROJECT) {
                     all.remove("metadata.node.project");
                 }

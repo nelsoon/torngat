@@ -11,9 +11,7 @@
 use axum::extract::{Extension, Path, State};
 use torngat_api::Name;
 use torngat_api::access::SupportRole;
-use torngat_api::iam::{
-    AccountOwner, Node, NodeKind, NotApplied, Principal as Grantee, RoleBindingStatus, RoleName,
-};
+use torngat_api::iam::{AccountOwner, Node, NodeKind, NotApplied, Principal as Grantee, RoleName};
 use torngat_api::identity::Groups;
 use torngat_api::troubleshoot::{
     DenyRuleEffect, NotChecked, RoleBindingEffect, TroubleshootAccess, TroubleshootError,
@@ -38,7 +36,7 @@ use crate::handlers::{body, name, now};
 use crate::identity_providers::{no_such_provider, provider_key, uid_to_name, whole_record};
 use crate::load::visitor::CheckedBy;
 use crate::local_users::{self, Found, is_local};
-use crate::role_bindings::{shown_as, shown_with};
+use crate::role_bindings::{shown_as, shown_with, status_of};
 use crate::routes::{asked_below_too, asked_on};
 use crate::service_accounts::{account_key, no_such_account, unreadable_account};
 use crate::tenancy::{Body, resolved};
@@ -114,6 +112,8 @@ struct About {
     who: Who,
     /// The account, the local user, or the provider of another.
     is_disabled: bool,
+    /// The name that the local user has now, to be shown: nothing is decided on it.
+    user_name: Option<String>,
     /// The user's provider says nobody's groups: that is what every request of theirs is decided on, and no
     /// want of the question.
     says_no_groups: bool,
@@ -129,6 +129,7 @@ impl About {
         groups: Option<Vec<String>>,
     ) -> Result<Self, ApiError> {
         let mut says_no_groups = false;
+        let mut user_name = None;
         let (who, is_disabled) = match &asked {
             Grantee::User(user) if is_local(&user.provider) => {
                 local_users::check_named(org, user, false)?;
@@ -136,9 +137,11 @@ impl About {
                     return Err(invalid("groups: local users have no groups yet"));
                 }
                 let ids = BTreeSet::from([user.id.as_str()]);
-                let found = local_users::find(st, (org, org_uid), ids, st.loads.by()).await?;
-                let found = found.get(&user.id);
-                local_users::check_there(&user.id, found)?;
+                let mut found = local_users::find(st, (org, org_uid), ids, st.loads.by()).await?;
+                let read = found.remove(&user.id);
+                local_users::check_there(&user.id, read.as_ref())?;
+                let is_disabled = read.as_ref().is_some_and(|r| r.found == Found::Disabled);
+                user_name = read.and_then(|r| r.name);
                 // As their session says it: they are in none.
                 let who = Who::User(User {
                     owner: Owner::Organization(org_uid),
@@ -147,7 +150,7 @@ impl About {
                     groups: Groups::Stated(Vec::new()),
                     emergency: false,
                 });
-                (who, found == Some(&Found::Disabled))
+                (who, is_disabled)
             }
             Grantee::User(user) => {
                 let provider = &user.provider;
@@ -198,6 +201,7 @@ impl About {
             asked,
             who,
             is_disabled,
+            user_name,
             says_no_groups,
         })
     }
@@ -331,13 +335,22 @@ impl About {
     }
 
     /// [`binding`], but that a local user is disabled, for which a decision finds nothing that vouches for them,
-    /// is told in the word that the list of the role bindings has for it.
+    /// is told in the word that the list of the role bindings has for it, and with the name that it shows.
     fn binding(&self, found: &ExplainedBinding<'_>) -> TroubleshotRoleBinding {
         let mut told = binding(found);
-        let is_local = matches!(&self.who, Who::User(user) if user.local_uid().is_some());
-        let status = &mut told.role_binding.status;
-        if is_local && self.is_disabled && status.reason == Some(NotApplied::ProviderGone) {
-            status.reason = Some(NotApplied::UserDisabled);
+        let to = found.stored.binding.as_ref().map(|b| &b.principal);
+        // This very user, and nobody whom an earlier organization of the name had.
+        let is_them = |user: &User| {
+            user.local_uid().is_some()
+                && matches!(to, Some(Grantee::User(to))
+                    if to.id == user.id && to.provider_uid == Some(user.provider_uid))
+        };
+        if matches!(&self.who, Who::User(user) if is_them(user)) {
+            let status = &mut told.role_binding.status;
+            status.user_name.clone_from(&self.user_name);
+            if self.is_disabled && status.reason == Some(NotApplied::ProviderGone) {
+                status.reason = Some(NotApplied::UserDisabled);
+            }
         }
         told
     }
@@ -418,14 +431,10 @@ fn binding(found: &ExplainedBinding<'_>) -> TroubleshotRoleBinding {
         }
         BindingEffect::RoleLacksPermission => (E::RoleLacksPermission, Vec::new(), None),
     };
-    let status = RoleBindingStatus {
-        applies: Some(reason.is_none()),
-        reason,
-    };
     TroubleshotRoleBinding {
         effect,
         missing_tags,
-        role_binding: shown_with(found.stored, found.on, status),
+        role_binding: shown_with(found.stored, found.on, status_of(reason)),
     }
 }
 

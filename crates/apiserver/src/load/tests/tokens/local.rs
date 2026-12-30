@@ -309,6 +309,8 @@ async fn a_role_names_only_a_user_who_is_there() {
     }
     assert_eq!(count().await, before);
 
+    let applies = json!({"applies": true, "user_name": "ann"});
+    let is_off = json!({"applies": false, "reason": "user_disabled", "user_name": "bob"});
     for uri in [ACME, WEB] {
         let made = s.gives(uri, "viewer", local(None, ann.uid())).await;
         assert_eq!(made["spec"]["principal"]["provider_uid"], json!(s.e.acme));
@@ -317,14 +319,11 @@ async fn a_role_names_only_a_user_who_is_there() {
         let one = s.e.done("GET", &one, json!(null)).await;
         assert_eq!(one["status"], applies, "{one}");
         let made = s.gives(uri, "viewer", local(None, off.uid())).await;
-        let is_off = json!({"applies": false, "reason": "user_disabled", "user_name": "bob"});
         assert_eq!(made["status"], is_off, "{made}");
         // It is already given, as one to anybody else.
         let twice = gives("viewer", local(None, ann.uid()));
         assert_eq!(s.e.by_key("POST", uri, twice).await.0, 409);
     }
-    let applies = json!({"applies": true});
-    let is_off = json!({"applies": false, "reason": "user_disabled"});
     let mut eligible = Vec::new();
     for on in [all_of("acme"), json!(node(&web()))] {
         for (asks, approves) in [(&ann, &off), (&off, &ann)] {
@@ -648,6 +647,8 @@ async fn what_is_told_of_a_local_user_is_what_their_own_request_gets() {
     assert_eq!(both().await, ["allowed", "denied"]);
     let told = as_own("POST").await;
     assert_eq!(effects(&told), [("viewer", "role_lacks_permission")]);
+    let status = json!({"applies": true, "user_name": "ann"});
+    assert_eq!(told["role_bindings"][0]["role_binding"]["status"], status);
     assert_eq!(told["roles"], json!(["editor", "admin"]));
     s.gives(WEB, "editor", who()).await;
     assert_eq!(both().await, ["allowed", "allowed"]);
@@ -667,7 +668,7 @@ async fn what_is_told_of_a_local_user_is_what_their_own_request_gets() {
     assert_eq!(told["roles"], json!([]));
     assert_eq!(told["role_bindings"].as_array().unwrap().len(), 2, "{told}");
     for given in told["role_bindings"].as_array().unwrap() {
-        let status = json!({"applies": false, "reason": "user_disabled"});
+        let status = json!({"applies": false, "reason": "user_disabled", "user_name": "ann"});
         assert_eq!(given["role_binding"]["status"], status);
         assert_eq!(given["effect"], "not_applied");
     }
