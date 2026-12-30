@@ -71,7 +71,7 @@ export const strings = {
     goTo: (host: string, name: string | false) => `Go to ${host}${name ? ` (${name})` : ''}`,
     noCompany: (org: string) => `Nobody signs in to ${org} here with a company account`,
     noCompanyText:
-      "Check the organization's name. If it is right, ask your organization's administrator.",
+      "Check the organization's name. If it is right, sign in with the torngat command, or ask your organization's administrator.",
     user: 'Sign in with a passkey',
     emergency: 'Use the emergency account',
     code: 'I have a code for the emergency account',
