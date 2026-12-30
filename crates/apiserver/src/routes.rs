@@ -3851,7 +3851,7 @@ mod tests {
         // passes. A change that comes here is decided as one of `KNOWN`: those that are here make a
         // session, as a suspended customer's people still sign in and read, its super admin too, also
         // at another organization that agreed, where they change nothing either, and end one's own.
-        const NO_PERMISSION: [&str; 24] = [
+        const NO_PERMISSION: [&str; 25] = [
             "GET /v1/version",
             "GET /v1/roles",
             "GET /v1/roles/{role}",
