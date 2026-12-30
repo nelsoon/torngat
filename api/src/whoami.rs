@@ -34,8 +34,9 @@ pub enum WhoAmI {
         /// The person's identifier at the provider, exactly as it gives it: what a grant to them
         /// has as its `id`.
         subject: String,
-        /// The name that a local user has now, whose `subject` is a uid. Left out for anybody else, and
-        /// when it could not be told.
+        /// The name that a local user has now, whose `subject` is a uid. Left out for anybody else, when
+        /// it could not be told, and in the answer that makes a session at another organization: `whoami`
+        /// there says it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         user_name: Option<String>,
         groups: Groups,

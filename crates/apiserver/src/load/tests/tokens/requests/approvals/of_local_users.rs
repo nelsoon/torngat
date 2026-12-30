@@ -1,8 +1,12 @@
 //! Local users of the organization (#557) as who asks for a role for a time and who approves it.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use torngat_accounts::User as LocalUser;
 
 use super::super::super::local::{gives, local, named as user_of};
+use super::super::super::users::UsersUnread;
 use super::*;
 
 const NEW_ANN: &str = "/v1/orgs/acme/users?user_id=ann";
@@ -231,6 +235,46 @@ async fn what_names_a_user_and_cannot_be_read_is_logged() {
     let said: Vec<_> = lines().into_iter().filter(passed_over).collect();
     assert_eq!(said.len(), 1, "{said:?}");
     assert!(said[0].contains("damaged=1"), "{said:?}");
+    t.s.end().await;
+}
+
+/// When the users' records are not read for their names, an approval that was written is answered as one, and who
+/// asks who they are is told the rest.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_name_that_cannot_be_read_holds_up_no_answer() {
+    let mut t = Timed::new().await;
+    let (ann, ben) = (t.s.local_user("ann").await, t.s.local_user("ben").await);
+    let by = t.s.eligible_local(&web(), "viewer", &ann, &ben).await;
+    let and = t.s.eligible_local(&web(), "editor", &ann, &ben).await;
+    let as_ann = t.s.session_of(&ann).await;
+    let as_ben = t.s.session_of(&ben).await;
+    let (first, second) = (
+        t.s.wanted(&as_ann, &by).await,
+        t.s.wanted(&as_ann, &and).await,
+    );
+    let most = 1000;
+    let (reads, failed) = (AtomicUsize::new(most), AtomicUsize::new(0));
+    let source = Arc::new(UsersUnread(t.s.e.store.clone(), reads, failed));
+    t.s.e.st.seam = t.s.e.st.seam.clone().with_read_index(source.clone());
+    let s = &t.s;
+    let given = s.answers(&as_ben, &first, "approve", 200).await;
+    assert_eq!(given["local_users"].as_array().unwrap().len(), 2);
+    // The last read of an approval is the one for the names.
+    let reads = most - source.1.load(Ordering::SeqCst);
+    source.1.store(reads - 1, Ordering::SeqCst);
+    let given = s.answers(&as_ben, &second, "approve", 200).await;
+    assert_eq!(source.2.load(Ordering::SeqCst), 1);
+    assert_eq!(given["state"], "active");
+    assert!(given.get("local_users").is_none(), "{given}");
+    assert_eq!(s.approved_at(ON_WEB).await.len(), 2);
+
+    let whoami = "/v1/orgs/acme/whoami";
+    let who = s.looks(&as_ann, whoami, 200).await;
+    assert_eq!(who["subject"], json!(ann.uid()));
+    assert!(who.get("user_name").is_none(), "{who}");
+    source.1.store(most, Ordering::SeqCst);
+    let who = s.looks(&as_ann, whoami, 200).await;
+    assert_eq!(who["user_name"], "ann");
     t.s.end().await;
 }
 

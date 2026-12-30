@@ -732,9 +732,9 @@ pub struct RoleBindingStatus {
     /// Why not, when it does not.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<NotApplied>,
-    /// The name that the local user has now to whom the role is given: a binding has their uid, as a name
-    /// can change and be somebody else's later. Of the organization's own users alone; absent also when it
-    /// could not be told.
+    /// The name that this local user has now: whoever is given the role, may ask for it or approves it. What
+    /// names them has their uid, as a name can change and be somebody else's later. Of the organization's own
+    /// users alone; absent also when it could not be told.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user_name: Option<String>,
 }

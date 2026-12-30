@@ -962,7 +962,11 @@ async fn a_deny_rule_says_who_is_gone_or_disabled() {
 
 /// Reads as the store does, but for local users' records alone, which it reads so many times and no more. It
 /// counts in how many reads it did not.
-struct UsersUnread(Store, AtomicUsize, AtomicUsize);
+pub(super) struct UsersUnread(
+    pub(super) Store,
+    pub(super) AtomicUsize,
+    pub(super) AtomicUsize,
+);
 
 impl ReadIndexed for UsersUnread {
     fn apply_read_index(&self, _: Instant) -> Answer<'_, u64> {

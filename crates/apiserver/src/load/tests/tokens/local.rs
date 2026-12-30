@@ -312,8 +312,10 @@ async fn a_role_names_only_a_user_who_is_there() {
     for uri in [ACME, WEB] {
         let made = s.gives(uri, "viewer", local(None, ann.uid())).await;
         assert_eq!(made["spec"]["principal"]["provider_uid"], json!(s.e.acme));
-        let is_on = json!({"applies": true, "user_name": "ann"});
-        assert_eq!(made["status"], is_on, "{made}");
+        assert_eq!(made["status"], applies, "{made}");
+        let one = format!("{uri}/{}", made["metadata"]["uid"].as_str().unwrap());
+        let one = s.e.done("GET", &one, json!(null)).await;
+        assert_eq!(one["status"], applies, "{one}");
         let made = s.gives(uri, "viewer", local(None, off.uid())).await;
         let is_off = json!({"applies": false, "reason": "user_disabled", "user_name": "bob"});
         assert_eq!(made["status"], is_off, "{made}");

@@ -48,6 +48,7 @@ use torngat_accounts::browser::Offer;
 use torngat_api::Name;
 use torngat_api::session::{CreateSessionRequest, CreateSessionResponse, SessionInfo, WEB_CLIENT};
 use torngat_api::tenancy::{Organization, StateKey, Unreadable};
+use torngat_api::whoami::WhoAmI;
 use torngat_iam::{
     NewSessionError, NotRenewed, Owner, Person, PersonOwner, SessionCount, SignIn, StoredSession,
     session_count_path, session_path, visit_count_path, visit_path,
@@ -1158,6 +1159,16 @@ pub(crate) struct NewSession {
     cookie: Option<HeaderValue>,
     /// To a browser, to bind the session ([`browser`]).
     offer: Option<HeaderValue>,
+}
+
+impl NewSession {
+    /// With the `name` that the local user whose it is has now, beside their uid.
+    pub(super) fn named(mut self, name: &str) -> Self {
+        if let WhoAmI::User { user_name, .. } = &mut self.told.who {
+            *user_name = Some(name.to_owned());
+        }
+        self
+    }
 }
 
 impl Drop for NewSession {

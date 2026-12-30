@@ -40,7 +40,9 @@ node; without them no update can be made.
   `.resetPasskeys`, `.removePasskey` and `.delete` in `admin` alone. A role of an organization's own can have the first two and `.delete`.
 - The passkeys of a user who has `admin` on the organization, or whom an eligibility there lets ask for it or approve it, are reset by the organization's emergency account alone, or by themself:
   anybody else gets `403` with the reason `EMERGENCY_ACCOUNT_ONLY`.
-- A deny rule says in `status.local_users` which of the organization's local users that it names are disabled or gone.
+- What names a local user of the organization by the `uid` shows the name too: a role binding and an eligibility in `user_name`, a deny rule
+  and a request for access in `local_users`, with whether they are active, disabled or gone. `whoami` and the answer to a sign-in tell a local user their own, in
+  `user_name`.
 - An organization with a local user is not empty: it gets no first code of its emergency account.
 
 ## Folders

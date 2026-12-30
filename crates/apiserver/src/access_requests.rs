@@ -13,7 +13,7 @@
 //! No permission is needed to ask, nor for whoever a request concerns to read it or cancel it
 //! ([`crate::routes::Access::Named`]): a record names them, by the uid of their provider.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use axum::extract::{Extension, Path, State};
 use time::{Duration, OffsetDateTime};
@@ -222,6 +222,46 @@ fn shown(
         ended,
         ..empty
     }
+}
+
+/// The uids of the local users of the organization `org` who asked for `one`, approved it or ended it.
+pub(crate) fn own_users(one: &AccessRequest, org: Uuid) -> BTreeSet<&str> {
+    let approved = one.approved.as_ref().map(|a| &a.who);
+    let ended = one.ended.as_ref().and_then(|e| e.who.as_ref());
+    let all = [one.asker.as_ref(), approved, ended].into_iter().flatten();
+    let own = all.filter_map(|who| match who {
+        Actor::User(who) if is_own_local(who) && who.provider_uid == Some(org) => Some(&*who.id),
+        _ => None,
+    });
+    own.collect()
+}
+
+/// Says in `these` what there is now of the local users of the organization `on` whom each names. They are
+/// read after the requests, and nothing is decided on it.
+async fn name_users(st: &AppState, on: &NodeRead, these: Vec<&mut AccessRequest>) {
+    let (Some(org), Some(state)) = (on.of.org(), on.state) else {
+        return;
+    };
+    let all: BTreeSet<_> = these
+        .iter()
+        .flat_map(|one| own_users(one, state.uid))
+        .collect();
+    if all.is_empty() {
+        return;
+    }
+    let known = local_users::named(st, (org, state.uid), all).await;
+    let known = known.unwrap_or_default().into_iter();
+    let known: BTreeMap<_, _> = known.map(|user| (user.id.clone(), user)).collect();
+    for one in these {
+        let its = own_users(one, state.uid).into_iter();
+        one.local_users = its.filter_map(|id| known.get(id).cloned()).collect();
+    }
+}
+
+/// `one`, a request of the organization `on`, as the customers' API answers it.
+async fn view(st: &AppState, on: &NodeRead, mut one: AccessRequest) -> Show<AccessRequestView> {
+    name_users(st, on, vec![&mut one]).await;
+    Show(one.into())
 }
 
 /// The eligibility `id` of `org`, if there is one that can be read.
