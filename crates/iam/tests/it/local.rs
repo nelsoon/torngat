@@ -2,15 +2,18 @@
 //! organization's own.
 
 use time::{Duration, OffsetDateTime};
-use torngat_api::iam::Principal as Grantee;
+use torngat_api::iam::{Identity, Origin, Principal as Grantee};
 use torngat_api::identity::Groups;
 use torngat_iam::{
-    Catalogue, LOCAL_PROVIDER, NewSessionError, Owner, Permission, Person, PersonOwner, Provider,
-    SessionDamage, SignIn, StoredSession, Subject, User, Who, is_last_administrator, local_uid,
+    Answer, Catalogue, Give, Gives, LOCAL_PROVIDER, NewSessionError, Owner, Permission, Person,
+    PersonOwner, Principal, Provider, Reach, SessionDamage, SignIn, StoredSession, Subject, User,
+    Who, is_last_administrator, local_uid, may_give_this,
 };
 use uuid::Uuid;
 
-use crate::world::{World, active, name, of_org, org, principal, project, uid};
+use crate::world::{
+    World, active, condition, name, of_org, org, principal, project, role, scope, uid,
+};
 
 const READ: Permission = Permission::ComputeInstancesGet;
 const ACME: u128 = 1;
@@ -89,6 +92,53 @@ fn a_role_gives_a_local_user_what_it_says() {
     let mut of_corp = local(ANN);
     of_corp.provider_uid = uid(CORP);
     assert!(!allows(of_corp));
+}
+
+/// A local user who has `admin` by an approval gives it to others, not to themself: a request names them by
+/// their uid, under the name that stands for their provider. Somebody of a provider with that identifier is
+/// somebody else.
+#[test]
+fn a_local_user_with_an_approval_gives_themself_nothing() {
+    let (mut w, acme) = (world(), org("acme"));
+    w.grant(1000, &acme, "admin", granted(ANN));
+    let given = w.bindings.last_mut().unwrap();
+    (given.origin, given.request) = (Origin::Approval, Some(uid(1000)));
+    given.condition = Some(condition("until"));
+    let mut facts = w.facts(&acme);
+    let until = condition("until").formula;
+    facts.answers.insert(until, Answer::True);
+    let ann = Person {
+        owner: of_org("acme", ACME),
+        provider: name(LOCAL_PROVIDER),
+        provider_uid: uid(ACME),
+        subject: Subject::new(&uid(ANN).to_string()).unwrap(),
+        groups: Groups::Stated(Vec::new()),
+        groups_are_names: false,
+        until: OffsetDateTime::UNIX_EPOCH,
+        emergency: false,
+    };
+    let ann = Principal::User(ann);
+    let gives = |provider: &str, id: u128| {
+        let to = Grantee::User(Identity {
+            organization: None,
+            organization_uid: None,
+            provider: name(provider),
+            provider_uid: None,
+            id: uid(id).to_string(),
+        });
+        let reach = Reach::of(&ann, &name("acme"), [&to]);
+        let gives = Gives::Role(role("admin"), None, reach);
+        let make = Permission::IamRoleBindingsCreate;
+        let (catalogue, who) = (Catalogue::predefined(), (&ann).into());
+        may_give_this(&catalogue, &facts, &who, make, &gives, scope(&acme)).unwrap()
+    };
+    let to_themself = gives(LOCAL_PROVIDER, ANN);
+    assert!(
+        matches!(to_themself, Give::OnlyForATime(_, Reach::Giver)),
+        "{to_themself:?}"
+    );
+    assert_eq!(gives(LOCAL_PROVIDER, BOB), Give::Yes);
+    assert_eq!(gives("corp", ANN), Give::Yes);
 }
 
 /// The last administrator can be a local user, who counts while they are there and not disabled. A group of

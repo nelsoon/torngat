@@ -72,7 +72,7 @@ impl SignedIn {
         user
     }
 
-    async fn stores(&self, user: &LocalUser) {
+    pub(super) async fn stores(&self, user: &LocalUser) {
         self.becomes(user.uid(), Some(user.encode().unwrap())).await;
     }
 
@@ -373,7 +373,14 @@ async fn a_delete_and_a_naming_do_not_both_pass() {
     let ada = s.signed("ada").await;
     let seam = s.e.st.seam.clone();
     let new_rule = format!("{RULES}?deny_rule_id=r");
-    for uri in [ACME, WEB, &new_rule] {
+    let new_folder = "/v1/orgs/acme/folders?folder_id=eng";
+    s.e.done("POST", new_folder, json!({"spec": {}})).await;
+    for uri in [
+        ACME,
+        "/v1/orgs/acme/folders/eng/roleBindings",
+        WEB,
+        &new_rule,
+    ] {
         let ann = s.local_user("ann").await;
         s.e.st.seam = seam.clone();
         let held = s.held_after_reading_of(at_user(ann.uid()).leak());

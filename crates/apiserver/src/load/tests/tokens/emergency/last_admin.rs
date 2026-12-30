@@ -1,5 +1,6 @@
 //! The last `admin` of an organization is taken away only while its emergency account opens.
 
+use super::super::local::local;
 use super::*;
 
 const ON_ORG: &str = "/v1/orgs/acme/roleBindings";
@@ -57,6 +58,33 @@ async fn the_last_admin_goes_while_the_emergency_account_opens() {
     let (status, _, v) = m.s.send(take).await;
     assert_eq!(status, 200, "{v}");
     assert_eq!(m.s.get(ON_ORG, &ann).await.0, 403);
+
+    // A local user who is the last one goes as well, and so does one beside whom a local user is disabled.
+    // That one counts for nobody: while the account does not open, the other's role stays.
+    let lea = m.s.local_user("lea").await;
+    let hers = m.s.session_of(&lea).await;
+    let gives_lea = async || {
+        let made = m.s.gives(ON_ORG, "admin", local(None, lea.uid())).await;
+        format!("{ON_ORG}/{}", made["metadata"]["uid"].as_str().unwrap())
+    };
+    let of_lea = gives_lea().await;
+    assert_eq!(m.s.removes(&hers, &of_lea).await.0, 200);
+    assert_eq!(m.s.get(ON_ORG, &hers).await.0, 403);
+    let of_lea = gives_lea().await;
+    let binding = m.s.an_admin("ann").await;
+    m.s.stores(&lea.disabled().unwrap()).await;
+    m.recover(Vec::new()).await;
+    refused(m.s.removes(&ann, &binding).await);
+    m.put_back().await;
+    assert_eq!(m.s.removes(&ann, &binding).await.0, 200);
+    let (status, v) = m.s.e.by_key("DELETE", &of_lea, json!(null)).await;
+    assert_eq!(status, 200, "{v}");
+    // Active, she is who is left: no account is asked for.
+    m.s.stores(&lea).await;
+    gives_lea().await;
+    let binding = m.s.an_admin("ann").await;
+    m.recover(Vec::new()).await;
+    assert_eq!(m.s.removes(&ann, &binding).await.0, 200);
     m.s.end().await;
 }
 
