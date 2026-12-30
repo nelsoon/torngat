@@ -9098,38 +9098,38 @@ async fn a_tenancy_delete_is_logged_with_its_uid() {
     assert_eq!(tenancy_lines(&logs), want);
 }
 
-/// A freeze and its lift are logged with what they are on, the freeze's id and the administrator
+/// A suspension and its resume are logged with what they are on, the suspension's id and the administrator
 /// key's name, and never with the reason or the note. A refused one, and the same one asked for
 /// again, log nothing. On one thread, so that the capture sees the task the write runs in.
 #[tokio::test]
-async fn a_freeze_and_its_lift_are_logged() {
-    const FREEZES: &str = "/v1/platform/freezes";
+async fn a_suspension_and_its_resume_are_logged() {
+    const SUSPENSIONS: &str = "/v1/platform/suspensions";
     let e = env().await;
     let logs = LogCapture::start();
     let body = json!({"organization": "acme", "level": "stopped", "reason": "secret one",
                       "note": "secret two"});
-    let (s, made) = call(&e.app, "POST", FREEZES, Some(body.clone()), true).await;
+    let (s, made) = call(&e.app, "POST", SUSPENSIONS, Some(body.clone()), true).await;
     assert_eq!(s, StatusCode::OK, "{made}");
-    let (s, v) = call(&e.app, "POST", FREEZES, Some(body.clone()), true).await;
+    let (s, v) = call(&e.app, "POST", SUSPENSIONS, Some(body.clone()), true).await;
     assert_eq!((s, &v), (StatusCode::OK, &made));
     let mut other = body;
     other["reason"] = json!("secret three");
-    let (s, v) = call(&e.app, "POST", FREEZES, Some(other), true).await;
+    let (s, v) = call(&e.app, "POST", SUSPENSIONS, Some(other), true).await;
     assert_eq!(s, StatusCode::CONFLICT, "{v}");
     let uid = made["uid"].as_str().unwrap();
-    let lift = format!("{FREEZES}/{uid}:lift");
+    let resume = format!("{SUSPENSIONS}/{uid}:resume");
     for want in [StatusCode::OK, StatusCode::NOT_FOUND] {
         let why = json!({"reason": "secret four"});
-        let (s, v) = call(&e.app, "POST", &lift, Some(why), true).await;
+        let (s, v) = call(&e.app, "POST", &resume, Some(why), true).await;
         assert_eq!(s, want, "{v}");
     }
     let text = logs.text();
     let lines: Vec<_> = text
         .lines()
-        .filter(|l| l.contains("operator_freeze"))
+        .filter(|l| l.contains("operator_suspension"))
         .collect();
     assert_eq!(lines.len(), 2, "{text}");
-    for (line, said) in lines.iter().zip(["freeze made", "freeze lifted"]) {
+    for (line, said) in lines.iter().zip(["suspension made", "suspension resumed"]) {
         for part in [said, "WARN", "orgs/acme", uid, "by_name=test"] {
             assert!(line.contains(part), "{part}: {line}");
         }
@@ -9138,19 +9138,19 @@ async fn a_freeze_and_its_lift_are_logged() {
     e.store.shutdown().await.unwrap();
 }
 
-/// A change of a freeze is logged as the freeze is, with what it changed and never the reason; one
+/// A change of a suspension is logged as the suspension is, with what it changed and never the reason; one
 /// that changes nothing is not. On one thread, so that the capture sees the task the write runs in.
 #[tokio::test]
-async fn a_change_of_a_freeze_is_logged() {
-    const FREEZES: &str = "/v1/platform/freezes";
+async fn a_change_of_a_suspension_is_logged() {
+    const SUSPENSIONS: &str = "/v1/platform/suspensions";
     let e = env().await;
     let logs = LogCapture::start();
     let body = json!({"organization": "acme", "level": "stopped", "deletes": "allowed",
                       "reason": "secret one"});
-    let (s, made) = call(&e.app, "POST", FREEZES, Some(body), true).await;
+    let (s, made) = call(&e.app, "POST", SUSPENSIONS, Some(body), true).await;
     assert_eq!(s, StatusCode::OK, "{made}");
     let uid = made["uid"].as_str().unwrap();
-    let one = format!("{FREEZES}/{uid}");
+    let one = format!("{SUSPENSIONS}/{uid}");
     let say = async |deletes| {
         let to = json!({"deletes": deletes, "reason": "secret two"});
         let (s, v) = call(&e.app, "PATCH", &one, Some(to), true).await;
@@ -9167,7 +9167,7 @@ async fn a_change_of_a_freeze_is_logged() {
     let text = logs.text();
     let lines: Vec<_> = text
         .lines()
-        .filter(|l| l.contains("operator_freeze"))
+        .filter(|l| l.contains("operator_suspension"))
         .collect();
     let terms = [
         ("stopped", "allowed"),
@@ -9180,9 +9180,9 @@ async fn a_change_of_a_freeze_is_logged() {
     for (i, (line, (level, deletes))) in lines.iter().zip(terms).enumerate() {
         let now = format!(" level=\"{level}\" deletes=\"{deletes}\"");
         let (said, from) = match i.checked_sub(1).map(|before| terms[before]) {
-            None => ("freeze made, with deletes allowed", String::new()),
+            None => ("suspension made, with deletes allowed", String::new()),
             Some((level, deletes)) => (
-                "freeze changed",
+                "suspension changed",
                 format!(" from_level=\"{level}\" from_deletes=\"{deletes}\""),
             ),
         };
@@ -9206,17 +9206,17 @@ async fn a_change_of_a_freeze_is_logged() {
     e.store.shutdown().await.unwrap();
 }
 
-/// A freeze whose record can be read but has no room left for its end is lifted all the same, without
-/// history, as one that cannot be read: nothing stays frozen for good. The log says so, with nothing
+/// A suspension whose record can be read but has no room left for its end is resumed all the same, without
+/// history, as one that cannot be read: nothing stays suspended for good. The log says so, with nothing
 /// of the record. On one thread, so that the capture sees the task the write runs in.
 #[tokio::test]
-async fn a_freeze_with_no_room_for_its_end_is_lifted_without_history() {
+async fn a_suspension_with_no_room_for_its_end_is_lifted_without_history() {
     use torngat_seam::holds::{Hold, MAX_HOLD_BYTES, note_key, org_key};
-    const FREEZES: &str = "/v1/platform/freezes";
+    const SUSPENSIONS: &str = "/v1/platform/suspensions";
     let e = env().await;
     let body = json!({"organization": "acme", "level": "stopped", "reason": "secret one",
                       "note": "secret two"});
-    let (s, made) = call(&e.app, "POST", FREEZES, Some(body.clone()), true).await;
+    let (s, made) = call(&e.app, "POST", SUSPENSIONS, Some(body.clone()), true).await;
     assert_eq!(s, StatusCode::OK, "{made}");
     let uid = made["uid"].as_str().unwrap();
     let key = org_key(&"acme".try_into().unwrap()).unwrap();
@@ -9230,12 +9230,12 @@ async fn a_freeze_with_no_room_for_its_end_is_lifted_without_history() {
     put.await.unwrap();
 
     let logs = LogCapture::start();
-    let lift = format!("{FREEZES}/{uid}:lift");
+    let resume = format!("{SUSPENSIONS}/{uid}:resume");
     let why = json!({"reason": "secret three"});
-    let (s, v) = call(&e.app, "POST", &lift, Some(why), true).await;
+    let (s, v) = call(&e.app, "POST", &resume, Some(why), true).await;
     assert_eq!((s, &v["uid"]), (StatusCode::OK, &made["uid"]), "{v}");
-    for state in ["in_force", "lifted"] {
-        let list = format!("{FREEZES}?state={state}");
+    for state in ["in_force", "resumed"] {
+        let list = format!("{SUSPENSIONS}?state={state}");
         let (s, v) = call(&e.app, "GET", &list, None, true).await;
         assert_eq!((s, &v["items"]), (StatusCode::OK, &json!([])), "{state}");
     }
@@ -9245,10 +9245,10 @@ async fn a_freeze_with_no_room_for_its_end_is_lifted_without_history() {
     let line = text.lines().find(|l| l.contains("keeps no history"));
     let line = line.unwrap();
     assert!(line.contains("orgs/acme") && line.contains(uid), "{line}");
-    assert!(text.contains("freeze lifted"), "{text}");
+    assert!(text.contains("suspension resumed"), "{text}");
     assert!(!text.contains("secret") && !text.contains("sss"), "{text}");
-    let (s, v) = call(&e.app, "POST", FREEZES, Some(body), true).await;
-    assert_eq!(s, StatusCode::OK, "it can be frozen again: {v}");
+    let (s, v) = call(&e.app, "POST", SUSPENSIONS, Some(body), true).await;
+    assert_eq!(s, StatusCode::OK, "it can be suspended again: {v}");
     e.store.shutdown().await.unwrap();
 }
 

@@ -1,6 +1,6 @@
 //! Errors, answered as an [`ErrorBody`] (the AIP-193 shape), with `details` where a client may want
 //! the reason apart from the text ([`ApiError::PrincipalInFlight`],
-//! [`ApiError::ApiBusy`], [`ApiError::PermissionDenied`], [`ApiError::Frozen`],
+//! [`ApiError::ApiBusy`], [`ApiError::PermissionDenied`], [`ApiError::Suspended`],
 //! [`ApiError::ConstraintViolated`], [`ApiError::LimitsUnreadable`], [`ApiError::QuotaExceeded`]).
 
 use std::collections::BTreeMap;
@@ -396,14 +396,14 @@ pub enum ApiError {
         resource: String,
         roles: Box<WouldDo>,
     },
-    /// The operator froze what the request would change, or what it is in (#552). Only for a caller
+    /// The operator suspended what the request would change, or what it is in (#552). Only for a caller
     /// who may make the change otherwise: anyone else gets [`ApiError::PermissionDenied`], which does
-    /// not tell of the freeze. Who made it, and the operator's note, are not told.
-    #[error("{of} is frozen by the platform's operator{}", why(.reason.as_deref()))]
-    Frozen {
+    /// not tell of the suspension. Who made it, and the operator's note, are not told.
+    #[error("{of} is suspended by the platform's operator{}", why(.reason.as_deref()))]
+    Suspended {
         of: String,
         /// These three `None`: its record cannot be read.
-        freeze: Option<uuid::Uuid>,
+        suspension: Option<uuid::Uuid>,
         level: Option<torngat_seam::holds::Level>,
         reason: Option<String>,
     },
@@ -532,7 +532,7 @@ pub enum ApiError {
     Internal(String),
 }
 
-/// The reason of a freeze, after what it is on.
+/// The reason of a suspension, after what it is on.
 fn why(reason: Option<&str>) -> String {
     reason.map_or_else(String::new, |r| format!(": {r}"))
 }
@@ -643,7 +643,7 @@ kinds! {
     SignInRefusedForNow: SERVICE_UNAVAILABLE Unavailable true,
     SignInNotFinished: SERVICE_UNAVAILABLE Unavailable false,
     PermissionDenied: FORBIDDEN PermissionDenied false,
-    Frozen: FORBIDDEN PermissionDenied false,
+    Suspended: FORBIDDEN PermissionDenied false,
     DeniedAfter: FORBIDDEN PermissionDenied false,
     NotOf: FORBIDDEN PermissionDenied false,
     NotNamed: FORBIDDEN PermissionDenied false,
@@ -668,16 +668,16 @@ kinds! {
 }
 
 impl ApiError {
-    /// The refusal of a change by the freeze of `of`, whose record is `hold` if it can be read.
-    pub(crate) fn frozen(of: &Scope, hold: Option<Hold>) -> Self {
-        let (freeze, level, reason) = match hold {
+    /// The refusal of a change by the suspension of `of`, whose record is `hold` if it can be read.
+    pub(crate) fn suspended(of: &Scope, hold: Option<Hold>) -> Self {
+        let (suspension, level, reason) = match hold {
             Some(h) => (Some(h.uid), Some(h.level), Some(h.reason)),
             None => (None, None, None),
         };
         let of = crate::tenancy::path(of);
-        ApiError::Frozen {
+        ApiError::Suspended {
             of,
-            freeze,
+            suspension,
             level,
             reason,
         }
@@ -761,8 +761,8 @@ impl ApiError {
     /// ([`crate::places`]) refused the request, or why the caller's token was, as the `reason` of an
     /// `ErrorInfo`, or which role binding gives the same, which key of the account it is already,
     /// or that the limits cannot be read, that a condition has no answer, or that the key is an
-    /// administrator's; or `FROZEN`
-    /// as that, with what is frozen, the freeze's id, its level and the operator's reason; or the
+    /// administrator's; or `SUSPENDED`
+    /// as that, with what is suspended, the suspension's id, its level and the operator's reason; or the
     /// permission it lacks and the roles that would do ([`torngat_api::iam::PermissionDenied`]); or the
     /// limits it goes over ([`torngat_api::constraints::ConstraintViolated`]), or those without an answer.
     fn detail(&self) -> Option<ErrorDetail> {
@@ -827,22 +827,22 @@ impl ApiError {
                     roles: roles.predefined.clone(),
                 }));
             }
-            ApiError::Frozen {
+            ApiError::Suspended {
                 of,
-                freeze,
+                suspension,
                 level,
                 reason,
             } => {
                 let mut about = vec![("resource", of.clone())];
-                if let (Some(freeze), Some(level), Some(reason)) = (freeze, level, reason) {
+                if let (Some(suspension), Some(level), Some(reason)) = (suspension, level, reason) {
                     about.extend([
-                        ("freeze", freeze.to_string()),
+                        ("suspension", suspension.to_string()),
                         ("level", level.name().to_owned()),
-                        ("freeze_reason", reason.clone()),
+                        ("suspension_reason", reason.clone()),
                     ]);
                 }
                 let about = about.into_iter().map(|(k, v)| (k.to_owned(), v));
-                ("FROZEN", about.collect())
+                ("SUSPENDED", about.collect())
             }
             ApiError::ConstraintViolated(over) => {
                 let violations = over.iter().map(|(_, v)| v.clone()).collect();
@@ -1260,13 +1260,13 @@ mod tests {
                 r#"{"error":{"code":403,"details":[{"@type":"api.torngat/PermissionDenied","decided_by":[],"permission":"compute.instances.get","resource":"orgs/acme","roles":["viewer"]}],"message":"compute.instances.get is not granted on orgs/acme","status":"PERMISSION_DENIED"}}"#,
             ),
             (
-                ApiError::Frozen {
+                ApiError::Suspended {
                     of: s("orgs/acme"),
-                    freeze: Some(uuid::Uuid::nil()),
+                    suspension: Some(uuid::Uuid::nil()),
                     level: Some(torngat_seam::holds::Level::Stopped),
                     reason: Some(s("unpaid")),
                 },
-                r#"{"error":{"code":403,"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","domain":"api.torngat","metadata":{"freeze":"00000000-0000-0000-0000-000000000000","freeze_reason":"unpaid","level":"stopped","resource":"orgs/acme"},"reason":"FROZEN"}],"message":"orgs/acme is frozen by the platform's operator: unpaid","status":"PERMISSION_DENIED"}}"#,
+                r#"{"error":{"code":403,"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","domain":"api.torngat","metadata":{"suspension":"00000000-0000-0000-0000-000000000000","suspension_reason":"unpaid","level":"stopped","resource":"orgs/acme"},"reason":"SUSPENDED"}],"message":"orgs/acme is suspended by the platform's operator: unpaid","status":"PERMISSION_DENIED"}}"#,
             ),
             (
                 denied.having_saved(s("the labels were saved")),
@@ -1420,15 +1420,15 @@ mod tests {
                 },
                 r#"{"error":{"code":503,"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","domain":"api.torngat","metadata":{},"reason":"QUOTA_UNREADABLE"}],"message":"the limits of the project's quota cannot be read, so nothing was made or changed: an administrator of the organization sets them again","status":"UNAVAILABLE"}}"#,
             ),
-            // A freeze whose record cannot be read.
+            // A suspension whose record cannot be read.
             (
-                ApiError::Frozen {
+                ApiError::Suspended {
                     of: s("orgs/acme"),
-                    freeze: None,
+                    suspension: None,
                     level: None,
                     reason: None,
                 },
-                r#"{"error":{"code":403,"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","domain":"api.torngat","metadata":{"resource":"orgs/acme"},"reason":"FROZEN"}],"message":"orgs/acme is frozen by the platform's operator","status":"PERMISSION_DENIED"}}"#,
+                r#"{"error":{"code":403,"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","domain":"api.torngat","metadata":{"resource":"orgs/acme"},"reason":"SUSPENDED"}],"message":"orgs/acme is suspended by the platform's operator","status":"PERMISSION_DENIED"}}"#,
             ),
             (
                 ApiError::AlreadyGiven {

@@ -710,9 +710,9 @@ const KEYLESS: &[(&str, &str, &str)] = &[
          of one organization or project",
     ),
     (
-        "crates/apiserver/src/freezes.rs",
+        "crates/apiserver/src/suspensions.rs",
         "page",
-        "the prefix of its caller: the freezes in force or those lifted, all or those of an organization or project",
+        "the prefix of its caller: the suspensions in force or those resumed, all or those of an organization or project",
     ),
     (
         "crates/apiserver/src/identity_providers.rs",
@@ -720,9 +720,9 @@ const KEYLESS: &[(&str, &str, &str)] = &[
         "the providers of the `Owner` it is given, as `has_room`",
     ),
     (
-        "crates/apiserver/src/freezes.rs",
+        "crates/apiserver/src/suspensions.rs",
         "find_row",
-        "the prefix of its caller: the freezes in force (`holds::prefix`), or the instances of an organization or project (`instances_of`)",
+        "the prefix of its caller: the suspensions in force (`holds::prefix`), or the instances of an organization or project (`instances_of`)",
     ),
     (
         "crates/apiserver/src/crud.rs",
@@ -772,7 +772,7 @@ const KEYLESS: &[(&str, &str, &str)] = &[
     (
         "crates/apiserver/src/platform/node_records.rs",
         "read_together",
-        "the keys and the prefix of its caller, `read`: the removals', the boot checks', the identities'; and of `list_freezes`: the notes' (`holds::notes_prefix`)",
+        "the keys and the prefix of its caller, `read`: the removals', the boot checks', the identities'; and of `list_suspensions`: the notes' (`holds::notes_prefix`)",
     ),
     (
         "crates/apiserver/src/identity_providers.rs",
@@ -923,7 +923,7 @@ const KEYLESS: &[(&str, &str, &str)] = &[
 /// pins, never the whole prefix (no recovery record).
 const SERVING_READS: &[&str] = &[
     "compute",
-    // The freezes that were lifted, and those in force (#552): the API's, and what each node is told
+    // The suspensions that were resumed, and those in force (#552): the API's, and what each node is told
     // of them.
     "holds/ended",
     "holds/orgs",
@@ -942,7 +942,7 @@ const SERVING_READS: &[&str] = &[
     "network",
     "ops",
     "platform/bootchecks",
-    // The operator's notes on freezes (#552).
+    // The operator's notes on suspensions (#552).
     "platform/holdnotes",
     "platform/hostnetworks",
     "platform/jointokens",
@@ -976,7 +976,7 @@ const SERVING_READS: &[&str] = &[
 /// `keys/` and no identity (`Volume.DestroyKey`, `Node.RenewalToken`, `Node.Remove`).
 const SERVING_WRITES: &[&str] = &[
     "compute",
-    // The operator's freezes (#552): lifted, in force, the notes on them.
+    // The operator's suspensions (#552): resumed, in force, the notes on them.
     "holds/ended",
     "holds/orgs",
     "iam/gone/orgs",
@@ -2010,7 +2010,7 @@ const PAGE_READS: &[(&str, &str)] = &[
     ("crates/apiserver/src/pages.rs", "picked"),
     ("crates/apiserver/src/handlers.rs", "page"),
     ("crates/apiserver/src/handlers.rs", "list"),
-    ("crates/apiserver/src/freezes.rs", "page"),
+    ("crates/apiserver/src/suspensions.rs", "page"),
 ];
 const FOUND_READ: [&str; 2] = ["Found", "read"];
 
@@ -3482,7 +3482,7 @@ const OPERATORS_TOO: [(&str, &str); 22] = [
     ("custom_roles.rs", OF_SYSTEM),
     ("deny_rules.rs", OF_SYSTEM),
     ("eligibilities.rs", OF_SYSTEM),
-    ("freezes.rs", SHARED),
+    ("suspensions.rs", SHARED),
     ("handlers.rs", SHARED),
     ("identity_providers.rs", SHARED),
     ("images.rs", SHARED),
@@ -3662,14 +3662,14 @@ const API_OFF_LIST: &[(&str, &str, &str, &str, &str)] = &[
         "clear",
         "Tenant",
         "holds/ended",
-        "of the delete of an organization, the operators': a project's clears no freeze",
+        "of the delete of an organization, the operators': a project's clears no suspension",
     ),
     (
         "crates/apiserver/src/tenancy/delete.rs",
         "clear",
         "Tenant",
         "platform/holdnotes",
-        "of the delete of an organization, the operators': a project's clears no freeze",
+        "of the delete of an organization, the operators': a project's clears no suspension",
     ),
     (
         "crates/apiserver/src/platform/pools.rs",

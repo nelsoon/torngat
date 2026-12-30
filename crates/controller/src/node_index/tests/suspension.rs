@@ -1,5 +1,5 @@
-//! What the index makes of the operator's freezes (#552 R3-12): what each node is told of them,
-//! and which nodes a freeze wakes.
+//! What the index makes of the operator's suspensions (#552 R3-12): what each node is told of them,
+//! and which nodes a suspension wakes.
 
 use torngat_api::node::{HeldOrg, HeldProject, HoldLevel, NodeHolds};
 
@@ -31,7 +31,7 @@ fn told(index: &NodeIndex, node: &str) -> NodeHolds {
     serde_json::from_slice(&index.set_for(&n(node)).unwrap().holds.unwrap()).unwrap()
 }
 
-/// A freeze and its lift wake the nodes that have an instance under it, and no other; a freeze
+/// A suspension and its resume wake the nodes that have an instance under it, and no other; a suspension
 /// written again wakes none, nor one that refuses changes alone, but when it began or ends to stop.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn only_the_nodes_of_a_scope_are_woken() {
@@ -55,39 +55,39 @@ async fn only_the_nodes_of_a_scope_are_woken() {
         }
     };
     let other = Scope::Organization { org: n("acme-2") };
-    freeze(&store, &other).await;
+    suspension(&store, &other).await;
     expect([false; 3], "an organization with no instance").await;
-    freeze(&store, &projects()[1]).await;
+    suspension(&store, &projects()[1]).await;
     expect([false, true, false], "acme/db").await;
-    freeze(&store, &projects()[1]).await;
-    expect([false; 3], "acme/db, frozen already").await;
-    freeze(&store, &acme()).await;
+    suspension(&store, &projects()[1]).await;
+    expect([false; 3], "acme/db, suspended already").await;
+    suspension(&store, &acme()).await;
     expect([true, true, false], "acme").await;
-    lift(&store, &projects()[1]).await;
-    expect([false, true, false], "acme/db lifted, acme not").await;
-    lift(&store, &acme()).await;
-    expect([true, true, false], "acme lifted").await;
+    resume(&store, &projects()[1]).await;
+    expect([false, true, false], "acme/db resumed, acme not").await;
+    resume(&store, &acme()).await;
+    expect([true, true, false], "acme resumed").await;
     // One that refuses changes alone is told to no node.
-    freeze_at(&store, &acme(), "changes").await;
+    suspension_at(&store, &acme(), "changes").await;
     expect([false; 3], "acme, its changes alone").await;
     assert_eq!(told(&index, "n1"), NodeHolds::default());
-    freeze(&store, &projects()[1]).await;
+    suspension(&store, &projects()[1]).await;
     expect([false, true, false], "acme/db stopped under it").await;
-    freeze(&store, &acme()).await;
+    suspension(&store, &acme()).await;
     expect([true, true, false], "acme made to stop").await;
-    freeze_at(&store, &acme(), "changes").await;
+    suspension_at(&store, &acme(), "changes").await;
     expect([true, true, false], "acme, its changes alone again").await;
     assert_eq!(told(&index, "n1"), NodeHolds::default());
     assert!(told(&index, "n2").covers(&projects()[1]), "by its own");
     store.shutdown().await.unwrap();
 }
 
-/// A record that does not decode freezes the scope its key names, read at the build or seen
+/// A record that does not decode suspends the scope its key names, read at the build or seen
 /// later. A node is told only of what is on it, of its organization and of its project alike.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_freeze_record_that_does_not_decode_freezes_its_scope() {
+async fn a_suspension_record_that_does_not_decode_suspensions_its_scope() {
     let (_dir, store) = store().await;
-    freeze_with(&store, &acme(), b"not a record".to_vec()).await;
+    suspension_with(&store, &acme(), b"not a record".to_vec()).await;
     let index = three_nodes(&store).await;
     let level = HoldLevel::Stopped;
     let org = HeldOrg {
@@ -101,7 +101,7 @@ async fn a_freeze_record_that_does_not_decode_freezes_its_scope() {
     assert_eq!(told(&index, "n1"), by_org);
     assert_eq!(told(&index, "n2"), by_org);
     assert_eq!(told(&index, "n3"), NodeHolds::default());
-    freeze_with(&store, &projects()[0], b"{\"v\":9}".to_vec()).await;
+    suspension_with(&store, &projects()[0], b"{\"v\":9}".to_vec()).await;
     assert!(index.sync().await);
     let web = HeldProject {
         org: n("acme"),
@@ -114,12 +114,12 @@ async fn a_freeze_record_that_does_not_decode_freezes_its_scope() {
 }
 
 /// An instance that does not decode may be on the node it names: that node is told of its
-/// project's freeze, so that an older copy it holds is stopped.
+/// project's suspension, so that an older copy it holds is stopped.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_node_is_told_of_the_freeze_of_an_instance_that_does_not_decode() {
+async fn a_node_is_told_of_the_suspension_of_an_instance_that_does_not_decode() {
     let (_dir, store) = store().await;
     let index = three_nodes(&store).await;
-    freeze(&store, &projects()[0]).await;
+    suspension(&store, &projects()[0]).await;
     let key = keys::instance(&projects()[0], &n("bad")).unwrap();
     let bad = br#"{"metadata": 7, "status": {"node": "n3"}}"#.to_vec();
     store.put(key, bad, Precondition::None).await.unwrap();
@@ -129,14 +129,14 @@ async fn a_node_is_told_of_the_freeze_of_an_instance_that_does_not_decode() {
     store.shutdown().await.unwrap();
 }
 
-/// What node `n1` is told of `freezes` freezes with the longest names, all of what is on it.
-fn longest(freezes: usize) -> Vec<u8> {
+/// What node `n1` is told of `suspensions` suspensions with the longest names, all of what is on it.
+fn longest(suspensions: usize) -> Vec<u8> {
     let layout = Layout::new().unwrap();
     let mut rows = vec![(
         keys::node(&n("n1")).unwrap(),
         node_record("n1", node_uid("n1")),
     )];
-    for i in 0..freezes {
+    for i in 0..suspensions {
         let name = n(&format!("{}{i:05}", "a".repeat(58)));
         assert_eq!(name.as_str().len(), 63, "the longest name");
         let scope = Scope::Project {
@@ -145,7 +145,7 @@ fn longest(freezes: usize) -> Vec<u8> {
         };
         let vm = keys::instance(&scope, &n("vm")).unwrap();
         rows.push((vm, in_project(&scope, instance("vm", Some("n1"), &[]))));
-        rows.push((freeze_key(&scope), b"any".to_vec()));
+        rows.push((suspension_key(&scope), b"any".to_vec()));
     }
     let rows = rows
         .into_iter()
@@ -155,14 +155,14 @@ fn longest(freezes: usize) -> Vec<u8> {
     world.holds_of(&n("n1")).unwrap()
 }
 
-/// The bound on freezes (owner's decision, #552): that many of the longest entries, all on one
+/// The bound on suspensions (owner's decision, #552): that many of the longest entries, all on one
 /// node, are one object a node takes, and its message is within what one message may be.
 #[test]
-fn the_most_freezes_fit_one_put() {
+fn the_most_suspensions_fit_one_put() {
     use prost::Message as _;
-    let json = longest(torngat_seam::holds::MAX_FREEZES);
+    let json = longest(torngat_seam::holds::MAX_SUSPENSIONS);
     let told: NodeHolds = serde_json::from_slice(&json).unwrap();
-    assert_eq!(told.projects.len(), torngat_seam::holds::MAX_FREEZES);
+    assert_eq!(told.projects.len(), torngat_seam::holds::MAX_SUSPENSIONS);
     let put = torngat_proto::v1::Put {
         kind: torngat_proto::v1::Kind::Holds as i32,
         id: String::new(),
@@ -183,10 +183,10 @@ fn the_most_freezes_fit_one_put() {
 /// Past the bound (records no route wrote), what cannot be sent is an error in the log that names
 /// the node and the kind; the rest of the comparison goes.
 #[test]
-fn freezes_too_large_to_send_are_an_error_that_names_the_node() {
+fn suspensions_too_large_to_send_are_an_error_that_names_the_node() {
     use crate::sync_plan::{Change, Declared, Wanted, plan};
     use torngat_proto::v1::Kind as PKind;
-    let json = longest(torngat_seam::holds::MAX_FREEZES + 500);
+    let json = longest(torngat_seam::holds::MAX_SUSPENSIONS + 500);
     assert!(json.len() > torngat_proto::sync::MAX_OBJECT_BYTES);
     let revision = 5;
     let wanted = BTreeMap::from([

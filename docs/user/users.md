@@ -45,7 +45,7 @@ allowed to read users. With `user:local/UID` nobody is looked for: a program tha
 torngat user disable acme/marie
 ```
 
-She is out from the next request on, and her sessions end. A code that was not used yet is gone. It works while the operator has frozen the
+She is out from the next request on, and her sessions end. A code that was not used yet is gone. It works while the operator has suspended the
 organization.
 
 - If it is yourself, or the only one left who is `admin` of the organization, it is refused (`WOULD_LOCK_OUT`) unless you add
@@ -55,7 +55,7 @@ organization.
 - `torngat user enable acme/marie` lets her in again, **with all the passkeys that she had**, a stolen one too: remove that
   one, or reset, before you enable. No session comes back: she signs in again. If she had no passkey yet, make a new code.
 - `torngat user revoke-sessions acme/marie` ends her sessions and nothing else: for a lost laptop, for example. While your
-  organization is frozen, use `disable`.
+  organization is suspended, use `disable`.
 
 ## A passkey is lost or stolen
 
@@ -65,7 +65,7 @@ organization.
 torngat user remove-passkey acme/marie phone
 ```
 
-It works while your organization is frozen. The last one is never taken away: use `reset-passkeys` or `disable`.
+It works while your organization is suspended. The last one is never taken away: use `reset-passkeys` or `disable`.
 **If somebody uses the stolen passkey now, disable her first**, then take it away, then enable: who signs in again and
 again can make `remove-passkey` fail, but not `disable`.
 
@@ -139,7 +139,7 @@ torngat access grant viewer group:local/network-team --project acme/web
 - An organization can have 64 groups, and a user can be in 32. An `admin` and an `auditor` see them all.
 - An `admin` whose role ends (it was [asked for](access.md#say-who-may-get-a-role-for-a-time)) adds others and not themself. One whose role has a
   condition adds nobody.
-- While the operator has frozen your organization no group changes. To keep somebody out then, use `torngat user disable`.
+- While the operator has suspended your organization no group changes. To keep somebody out then, use `torngat user disable`.
 
 ## What the list shows
 

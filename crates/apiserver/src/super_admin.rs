@@ -85,7 +85,7 @@ pub(crate) async fn comes_first(st: &AppState, org: &Name) -> Result<Condition, 
 pub(crate) const REMOVE: &str = "/v1/orgs/{org}/superAdmin:removePasskey";
 
 /// Takes the passkey of that name from the account, and ends the account's session. Not the last, so an
-/// organization does not lose the account by it. A freeze does not keep it: a stolen passkey is taken away
+/// organization does not lose the account by it. A suspension does not keep it: a stolen passkey is taken away
 /// then too.
 pub(crate) async fn remove_super_admin_passkey(
     State(st): State<AppState>,

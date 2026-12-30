@@ -10,7 +10,7 @@ mod compute;
 mod custom_limit;
 mod deny_rule;
 mod eligible;
-mod freeze;
+mod suspension;
 mod group;
 mod http;
 mod input;
@@ -62,7 +62,7 @@ use common::{
 use compute::{ImageArgs, ImageCmd, InstanceCmd, image_body, instance_body, parse_ssh_keys};
 use custom_limit::CustomLimitCmd;
 use deny_rule::DenyRuleCmd;
-use freeze::FreezeCmd;
+use suspension::SuspensionCmd;
 use http::{Client, ClusterCa};
 use input::{
     ARMOUR_REFUSED, PRIVATE_KEY_REFUSED, api_body, armoured, holds_private_key, path_arg,
@@ -198,10 +198,10 @@ enum Command {
     /// Projects of an organization
     #[command(subcommand)]
     Project(ProjectCmd),
-    /// Freezes of an organization or a project: its changes are refused, and its instances are stopped
-    /// unless the freeze lets them run
+    /// Suspensions of an organization or a project: its changes are refused, and its instances are stopped
+    /// unless the suspension lets them run
     #[command(subcommand)]
-    Freeze(FreezeCmd),
+    Suspension(SuspensionCmd),
     /// Access to a customer's organization for the platform's support, when the customer approves it. For
     /// the operator
     #[command(subcommand)]
@@ -519,7 +519,7 @@ async fn run_plain(cli: &Cli, body: Option<zeroize::Zeroizing<Vec<u8>>>) -> Resu
         Command::Org(cmd) => tenancy::org(c, cli, cmd).await,
         Command::Folder(cmd) => tenancy::folder(c, cli, cmd).await,
         Command::Project(cmd) => tenancy::project(c, cli, cmd).await,
-        Command::Freeze(cmd) => freeze::freeze(c, cli, cmd).await,
+        Command::Suspension(cmd) => suspension::suspension(c, cli, cmd).await,
         Command::Support(cmd) => support::run(c, cli, cmd).await,
         Command::Quota(cmd) => quota::quota(c, cli, cmd).await,
         Command::Provider(cmd) => provider::run(c, cli, cmd).await,

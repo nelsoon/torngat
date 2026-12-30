@@ -26,7 +26,7 @@ const kinds: Record<string, Kind> = {
 }
 
 const reasons: Record<string, Kind> = {
-  FROZEN: 'frozen',
+  SUSPENDED: 'suspended',
   PERSON_SESSIONS_FULL: 'personFull',
   ORGANIZATION_SESSIONS_FULL: 'organizationFull',
   SIGN_IN_NOT_FINISHED: 'provider',

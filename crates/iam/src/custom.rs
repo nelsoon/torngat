@@ -333,7 +333,7 @@ mod tests {
                 uid: corp,
                 disabled: false,
             }],
-            frozen: crate::Frozen::No,
+            suspended: crate::Suspended::No,
             rules: Some(Vec::new()),
             now: None,
             answers: Default::default(),

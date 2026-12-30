@@ -1,7 +1,7 @@
 //! A formula tried on one object, given or existing ([`TestCustomLimitRequest`]): nothing is stored,
 //! made or changed, and no limit that is stored is looked at.
 //!
-//! It is for whoever may make a limit, and refused under a freeze as that is. The formula is checked
+//! It is for whoever may make a limit, and refused under a suspension as that is. The formula is checked
 //! as at a save, then run, in one turn with the program.
 //!
 //! **An answer says something of the object that it is about**: of one that exists, and of its

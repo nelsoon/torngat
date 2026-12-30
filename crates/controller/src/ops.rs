@@ -48,38 +48,38 @@ pub(crate) const COMPLETE_WINDOW: usize = torngat_seam::bounds::COMPLETE_WINDOW;
 /// at once, takes the rest.
 pub(crate) const COMPLETE_CAP: usize = 4 * COMPLETE_WINDOW;
 
-/// What a start ends with that a freeze keeps from running.
-pub(crate) fn frozen() -> OperationError {
+/// What a start ends with that a suspension keeps from running.
+pub(crate) fn suspended() -> OperationError {
     OperationError {
         code: "FAILED_PRECONDITION".into(),
-        reason: Some("FROZEN".into()),
-        message: "the project or its organization is frozen".into(),
+        reason: Some("SUSPENDED".into()),
+        message: "the project or its organization is suspended".into(),
     }
 }
 
 /// The error the pending operation `op` of `i` ends with, once it is finished ([`is_due`]).
 fn failure(i: &Instance, op: Option<&Operation>) -> Option<OperationError> {
     torngat_seam::failure(i).or_else(|| {
-        // Finished without running: only a freeze does that to one that is wanted running.
+        // Finished without running: only a suspension does that to one that is wanted running.
         let kept = i.spec.power_state == PowerState::Running
             && i.status.phase != InstancePhase::Running
             && op.is_some_and(|op| op.verb == Some(OperationVerb::Start));
-        kept.then(frozen)
+        kept.then(suspended)
     })
 }
 
 /// Whether `i`'s pending operation is due: it has one, it is not being deleted (its operation is
 /// the delete's, finished by [`crate::deletes`]), and it is finished: the instance failed or is as
-/// wanted. One that is `frozen` (#552) is as wanted once stopped, whatever its customer asked for:
-/// a create under a freeze would otherwise wait without end for an instance nothing starts. A start says
-/// then that it was frozen ([`failure`]).
+/// wanted. One that is `suspended` (#552) is as wanted once stopped, whatever its customer asked for:
+/// a create under a suspension would otherwise wait without end for an instance nothing starts. A start says
+/// then that it was suspended ([`failure`]).
 ///
 /// Not while a start is asked: the scheduler answers it first. And what a node said of an earlier
 /// generation says nothing of the stop or the start that came since: it may have been "failed" before,
 /// or "stopped" of a stop before this one.
-pub(crate) fn is_due(i: &Instance, frozen: bool) -> bool {
+pub(crate) fn is_due(i: &Instance, suspended: bool) -> bool {
     let s = &i.status;
-    let running = i.spec.power_state == PowerState::Running && !frozen;
+    let running = i.spec.power_state == PowerState::Running && !suspended;
     let seen = torngat_seam::is_said_of_now(i);
     let as_wanted = if running {
         s.phase == InstancePhase::Running && s.node.is_some()
@@ -101,8 +101,8 @@ pub(crate) fn to_park(i: &Instance) -> bool {
 }
 
 /// Whether a pass has something to write of `i`: its operation is due, or it is to be parked.
-pub(crate) fn is_to_write(i: &Instance, frozen: bool) -> bool {
-    is_due(i, frozen) || to_park(i)
+pub(crate) fn is_to_write(i: &Instance, suspended: bool) -> bool {
+    is_due(i, suspended) || to_park(i)
 }
 
 /// Whether `i` has a pending operation that is not its delete's.
@@ -181,17 +181,17 @@ fn decoded(v: &Versioned) -> Option<Operation> {
     serde_json::from_slice(&v.value).ok()
 }
 
-/// The instances among `rows` (as read) whose operation is due under the freezes `frozen`, at
+/// The instances among `rows` (as read) whose operation is due under the suspensions `suspended`, at
 /// their revision. Tests only: what the scheduler's view must hold as due.
 #[cfg(test)]
 pub(crate) fn scan_due(
     rows: Vec<(Key, torngat_store::Versioned)>,
-    frozen: &torngat_seam::holds::Frozen,
+    suspended: &torngat_seam::holds::Suspended,
 ) -> Vec<(Key, u64, Arc<Instance>)> {
     rows.into_iter()
         .filter_map(|(key, v)| {
             let inst = <Instance as torngat_seam::record::Record>::decode(&key, &v.value).ok()?;
-            is_to_write(&inst, frozen.covers(&key)).then(|| (key, v.revision, Arc::new(inst)))
+            is_to_write(&inst, suspended.covers(&key)).then(|| (key, v.revision, Arc::new(inst)))
         })
         .collect()
 }
@@ -1119,12 +1119,12 @@ mod tests {
 
     /// The scheduling round looks at a page each minute, the first an hour after its lead began, so that
     /// a clock set wrong at the start is not gone by. A page goes on where the one before ended, here after
-    /// 1,000 that stay. A confirmation that failed in between does not begin the hour again. A freeze of the
+    /// 1,000 that stay. A confirmation that failed in between does not begin the hour again. A suspension of the
     /// project keeps none: it is about what the project has, not what was once done.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn old_operations_are_removed_each_minute_of_a_lead() {
         let (_dir, store) = store().await;
-        crate::node_index::tests::freeze(&store, &projects()[0]).await;
+        crate::node_index::tests::suspension(&store, &projects()[0]).await;
         let ctl = controller(&store);
         let stays = |n| (okey(Uuid::from_u128(n)), pending(Uuid::from_u128(n)));
         let stay: Vec<_> = (1..=MAX_LIST as u128).map(stays).collect();

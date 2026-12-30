@@ -2,7 +2,7 @@
 //! as it is, what is refused, and what comes between its decision and its write.
 
 use super::super::conditions::saved::knows_tags;
-use super::super::freeze::LEVELS;
+use super::super::suspension::LEVELS;
 use super::super::grants::{WEB, give};
 use super::super::tags::{KEYS, env_key};
 use super::*;
@@ -12,7 +12,7 @@ const FOLDERS: &str = "/v1/orgs/acme/folders";
 const PROJECTS: &str = "/v1/orgs/acme/projects";
 const MOVE_WEB: &str = "/v1/orgs/acme/projects/web:move";
 const WEB_PLACE: &str = "/v1/orgs/acme/projects/web";
-/// The status of what a freeze or the lack of a permission refuses, of what is being deleted or does not
+/// The status of what a suspension or the lack of a permission refuses, of what is being deleted or does not
 /// fit, and of what changed meanwhile.
 const DENIED: u16 = 403;
 const UNFIT: u16 = 400;
@@ -471,7 +471,7 @@ async fn a_folder_is_not_moved_under_itself() {
 }
 
 /// Nothing is moved into a folder that is being deleted, also when that began after the decision; and what is
-/// being deleted or frozen itself is not moved.
+/// being deleted or suspended itself is not moved.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_move_into_a_folder_being_deleted_is_refused() {
     let e = Env::new().await;
@@ -493,16 +493,16 @@ async fn a_move_into_a_folder_being_deleted_is_refused() {
     e.put_raw(&ops, was).await;
 
     for level in LEVELS {
-        let freeze = e.freeze_to(&web(), level).await;
+        let suspension = e.suspension_to(&web(), level).await;
         let (status, why) = e.tries_to_move("root", MOVE_WEB, Some("ops")).await;
-        assert!(status == DENIED && why.contains("is frozen"), "{why}");
-        e.lift(&freeze).await;
-        let freeze = e.freeze_to(&org(), level).await;
+        assert!(status == DENIED && why.contains("is suspended"), "{why}");
+        e.resume(&suspension).await;
+        let suspension = e.suspension_to(&org(), level).await;
         for uri in [MOVE_WEB, &move_of("eng")] {
             let (status, why) = e.tries_to_move("root", uri, Some("ops")).await;
-            assert!(status == DENIED && why.contains("is frozen"), "{why}");
+            assert!(status == DENIED && why.contains("is suspended"), "{why}");
         }
-        e.lift(&freeze).await;
+        e.resume(&suspension).await;
     }
     assert_eq!(e.tries_to_move("root", MOVE_WEB, Some("ops")).await.0, 200);
     e.store.shutdown().await.unwrap();

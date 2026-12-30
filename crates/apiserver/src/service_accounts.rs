@@ -761,10 +761,10 @@ pub async fn update_service_account(
     b: Body<Update<ServiceAccountSpec>>,
 ) -> Result<Show<ServiceAccount>, ApiError> {
     let sent = body(b);
-    // The gate lets the route through under a freeze, for this one change (Q754).
+    // The gate lets the route through under a suspension, for this one change (Q754).
     let turns_off = |sent: &Update<_>| sent.only_asks(&json!({"disabled": true}));
     if !sent.as_ref().is_ok_and(turns_off) {
-        by.unless_frozen().await?;
+        by.unless_suspended().await?;
     }
     let a = AccountName::parse(&org, &account)?;
     let sent = sent?;

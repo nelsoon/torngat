@@ -27,7 +27,7 @@ use torngat_api::outside::{
 use torngat_api::tenancy::State as Life;
 use torngat_api::view::Empty;
 use torngat_api::{Etag, Name, Scope};
-use torngat_iam::{Format, Frozen, Outside, Principal, Provider, StoredAgreement};
+use torngat_iam::{Format, Suspended, Outside, Principal, Provider, StoredAgreement};
 use torngat_store::{
     Condition, Key, MAX_SET_KEYS, Operation, Prefix, ReadSet, StoreError, Versioned,
 };
@@ -152,7 +152,7 @@ impl Agreed {
         uid_to_name(&what, found.as_ref())
     }
 
-    /// For what is said of a role binding. Whether the operator froze it is not read: a role binding
+    /// For what is said of a role binding. Whether the operator suspended it is not read: a role binding
     /// gives its role then too.
     pub(crate) fn outside(&self) -> Outside {
         let read = self.providers.values().flatten();
@@ -164,7 +164,7 @@ impl Agreed {
             name: self.name.clone(),
             uid: self.uid,
             providers: providers.chain([local_users::provider(self.uid)]).collect(),
-            frozen: Frozen::No,
+            suspended: Suspended::No,
         }
     }
 }

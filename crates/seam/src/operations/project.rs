@@ -26,15 +26,15 @@ pub(crate) const PROJECT_END_BUSY: &str =
 /// is. On its own reads:
 ///
 /// 1. the state key is at `marked`, of `uid` and `deleting`. None is [`OpError::NotFound`], any
-///    other [`OpError::Conflict`]. And no freeze of its own is on `scope`: one that ends frozen would
-///    lose its key for good, and leave the freeze to the next project of the name;
+///    other [`OpError::Conflict`]. And no suspension of its own is on `scope`: one that ends suspended would
+///    lose its key for good, and leave the suspension to the next project of the name;
 /// 2. no volume's object is under `scope`. The serving program writes those, so this helps the
 ///    message; what keeps a key that is needed is 3;
 /// 3. no volume key record (`keys/volumes/`, which the serving program cannot write) that still
 ///    holds a key names `scope` or the project's key. All are read; one that does not decode
 ///    refuses too, unless it is damaged in today's form and names neither ([`is_another_s`]);
 /// 4. the write, on the condition that the state key is still at `marked`, that there is still no
-///    freeze and that the project's key record is as read: a tombstone in the key record's place,
+///    suspension and that the project's key record is as read: a tombstone in the key record's place,
 ///    also where there was none, and the project's record, its state key and its entry in the list of
 ///    its folder deleted ([`entries_of`], with the record as it was read). The name is then free.
 ///
@@ -80,7 +80,7 @@ pub(crate) async fn end_between(
     let state_at = crate::tenancy_state_key(scope)?;
     let record_at = Key::new("tenancy", scope.segments())?;
     let key_at = project_key::key(uid)?;
-    let freeze_at = holds::project_key(org, project)?;
+    let suspension_at = holds::project_key(org, project)?;
     let volumes = Prefix::new("storage", [scope.segments(), vec!["volumes"]].concat())?;
     for _ in 0..TRIES {
         let Some(state) = store.get(&state_at).await? else {
@@ -102,8 +102,8 @@ pub(crate) async fn end_between(
             tracing::warn!(project_uid = %uid, why, "Project.End refused");
             Err(OpError::Refused(why))
         };
-        if store.get(&freeze_at).await?.is_some() {
-            return refused(format!("{path} is frozen by the platform's operator"));
+        if store.get(&suspension_at).await?.is_some() {
+            return refused(format!("{path} is suspended by the platform's operator"));
         }
         if let Some((at, _)) = store.list(&volumes, None, 1).await?.first() {
             return refused(format!(
@@ -150,8 +150,8 @@ pub(crate) async fn end_between(
             key: state_at.clone(),
             revision: marked,
         };
-        let unfrozen = Condition::Absent {
-            key: freeze_at.clone(),
+        let unsuspended = Condition::Absent {
+            key: suspension_at.clone(),
         };
         let key_as_read = match &found {
             None => Condition::Absent {
@@ -187,7 +187,7 @@ pub(crate) async fn end_between(
             });
         }
         between().await;
-        let conditions = vec![still_marked, unfrozen, key_as_read, record_as_read];
+        let conditions = vec![still_marked, unsuspended, key_as_read, record_as_read];
         let txn = Transaction::new(conditions, writes);
         match store.transact(txn).await {
             Ok(_) => {
@@ -206,7 +206,7 @@ pub(crate) async fn end_between(
         }
     }
     Err(OpError::Conflict(format!(
-        "the record, the key record or the freeze of {path} kept changing; retry"
+        "the record, the key record or the suspension of {path} kept changing; retry"
     )))
 }
 

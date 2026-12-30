@@ -1572,7 +1572,7 @@ async fn a_read_without_a_quorum_is_unavailable_before_the_read_bound() {
         s.shutdown().await.unwrap();
     }
 }
-/// With its state machine stalled (as a frozen disk would), a write is committed but not
+/// With its state machine stalled (as a suspended disk would), a write is committed but not
 /// applied: it answers `Unavailable` at its bound and not before, a read cannot wait for it
 /// either, and once the disk is back the write is there: `Unavailable` was not a refusal.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2436,12 +2436,12 @@ fn wait_applied_is_called_only_where_allowed() {
 /// condition that the project's state key is as read), and `Project.End`
 /// (`crates/seam/src/operations/project.rs`, #555: a project's record and state key deleted and its
 /// key's tombstone put, on the condition that the state key and the key record are as read and that
-/// no freeze is on it), and the writes of the API's requests
+/// no suspension is on it), and the writes of the API's requests
 /// (`crates/apiserver/src/auth/proof.rs`, #556: each on what its request was decided from), and the
 /// sessions of people who sign in (`crates/apiserver/src/auth/exchange.rs`, #558: with the count of
 /// their organization, on the condition that it is as read; `crates/apiserver/src/auth/passkey.rs`,
-/// #557: a super admin's, on its records as read), with the tests of these, the freeze's
-/// tests (`crates/controller/tests/freeze.rs`, #552: an instance placed in the change that freezes
+/// #557: a super admin's, on its records as read), with the tests of these, the suspension's
+/// tests (`crates/controller/tests/suspension.rs`, #552: an instance placed in the change that suspends
 /// it), and the writes of the controller program's operations that rest on a request's decision
 /// (`crates/members/src/proved.rs`, #556: one key, as read, and what the request was decided from).
 /// A change that adds a caller adds its file here by name.
@@ -2509,7 +2509,7 @@ fn transact_is_called_only_where_allowed() {
         "crates/apiserver/src/platform/organizations.rs",
         "crates/apiserver/src/platform/state.rs",
         "crates/controller/src/volume_keys.rs",
-        "crates/controller/tests/freeze.rs",
+        "crates/controller/tests/suspension.rs",
     ];
     let found = files_using("transact");
     assert!(
@@ -2570,7 +2570,7 @@ fn transact_is_called_only_where_allowed() {
 /// proof of their request (`crates/apiserver/src/auth/proof.rs`, #556, likewise), the sessions of
 /// people who sign in (`crates/apiserver/src/auth/exchange.rs`, #558, likewise) and that of a super
 /// admin (`crates/apiserver/src/auth/passkey.rs`, #557, likewise), with their tests,
-/// the freeze's tests (`crates/controller/tests/freeze.rs`, #552) and the operations' writes on a
+/// the suspension's tests (`crates/controller/tests/suspension.rs`, #552) and the operations' writes on a
 /// request's decision (`crates/members/src/proved.rs`, #556, likewise), and the removals of a deleted
 /// volume (`crates/controller/src/storage.rs`, #555, likewise) and of a deleted image
 /// (`crates/controller/src/images.rs`, #555, likewise). (A struct literal or a decoded
@@ -2627,7 +2627,7 @@ fn a_transaction_entry_is_made_only_where_allowed() {
             || f == "crates/apiserver/src/load/tests/tokens/exchange.rs"
             || f == "crates/apiserver/src/auth/passkey.rs"
             || f == "crates/apiserver/src/load/tests/tokens/emergency.rs"
-            || f == "crates/controller/tests/freeze.rs"
+            || f == "crates/controller/tests/suspension.rs"
             || f == "crates/members/src/proved.rs"
             || f == "crates/apiserver/src/power.rs"
             || f == "crates/controller/src/scheduler/starts.rs"

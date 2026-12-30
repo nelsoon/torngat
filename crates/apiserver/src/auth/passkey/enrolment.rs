@@ -12,18 +12,18 @@
 //!   the account and of the organization's state as they were read. With a code it puts that state again,
 //!   and takes the account's session away, always.
 //! - A first code makes somebody administrator with no word of anybody in the organization, so that the
-//!   organization is empty and not frozen is asked again each time. A recovery's is not held by either.
+//!   organization is empty and not suspended is asked again each time. A recovery's is not held by either.
 //!
 //! Without a code the first request brings the answer of a passkey that the account has, to a challenge that
 //! was given for this and signs nobody in. The session's cookie is not looked at: a passkey can be made on
 //! the sign-in's pages alone, and that cookie is of the application's. What is sealed for the other two is
 //! for the account, the code it is open by and how often its passkeys had changed, so a recovery or any
-//! other change of them ends it; and nothing is told by them to whoever was not given it. A frozen
+//! other change of them ends it; and nothing is told by them to whoever was not given it. A suspended
 //! organization's account gets no passkey so.
 //!
 //! A local user's code is one that an administrator made ([`crate::users`]). It comes with the user's name,
 //! which finds whose it is, and no request without a code names anybody: the passkey does, or what is sealed. Nothing of a
-//! user's is enrolled in a frozen organization, with a code neither, as it lets somebody in. What is sealed
+//! user's is enrolled in a suspended organization, with a code neither, as it lets somebody in. What is sealed
 //! ends too when the user is signed out or disabled ([`torngat_accounts::User::generation`]).
 
 use torngat_accounts::{CodeKind, Enrolling, EnrolmentAnswer, EnrolmentCode};
@@ -161,12 +161,12 @@ struct Taken {
 impl Taken {
     fn needs(&self) -> Needs {
         if self.found.user.is_some() {
-            return Needs::NotFrozen;
+            return Needs::NotSuspended;
         }
         match self.code.as_ref().map(|(_, record)| record.kind()) {
             Some(CodeKind::First) => Needs::Empty,
             Some(CodeKind::Recovery) => Needs::Nothing,
-            None => Needs::NotFrozen,
+            None => Needs::NotSuspended,
         }
     }
 }
@@ -196,7 +196,7 @@ impl Stranger {
     }
 
     /// To ask once what is sealed held for `taken`. Without a code nothing before that says that whoever
-    /// asks is of this organization, and nobody else is told that it is frozen; with one, it was asked.
+    /// asks is of this organization, and nobody else is told that it is suspended; with one, it was asked.
     async fn is_still_fit(&self, org: &Name, taken: &Taken) -> Result<(), ApiError> {
         match taken.code {
             Some(_) => Ok(()),
@@ -242,7 +242,7 @@ impl Stranger {
             .and_then(|who| Ok((who, after.passkeys(code)?)));
         let (who, has) = who.map_err(|_| ApiError::Unauthenticated)?;
         let (org, shown_as) = (&of.org, found.shown_as(&of.org));
-        self.is_fit(org, &found, Needs::NotFrozen).await?;
+        self.is_fit(org, &found, Needs::NotSuspended).await?;
         let writes = found.recording(org, &after, &used)?;
         let whose = found.whose();
         self.write(of, found, writes, None).await?;

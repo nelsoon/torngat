@@ -115,11 +115,11 @@ async fn who_may_not_read_a_quota_is_told_none_of_it_after_a_change() {
     e.store.shutdown().await.unwrap();
 }
 
-/// A freeze or a deny rule that is made after the request was let in and before its write refuses it too,
+/// A suspension or a deny rule that is made after the request was let in and before its write refuses it too,
 /// on the organization and on the project, which the route itself does not ask about: the limits stay as
 /// they were. A change there that takes nothing from who asks does not refuse it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_freeze_or_a_rule_made_meanwhile_keeps_the_limits_of_a_project() {
+async fn a_suspension_or_a_rule_made_meanwhile_keeps_the_limits_of_a_project() {
     let e = Env::new().await;
     e.grant(&org(), "admin", "ann").await;
     let first = e.limits().await;
@@ -135,16 +135,16 @@ async fn a_freeze_or_a_rule_made_meanwhile_keeps_the_limits_of_a_project() {
         };
         let sets = Permission::TenancyProjectQuotasUpdate;
         let by = let_in_as(&e.st, e.user("ann"), sets, &org()).await.unwrap();
-        // The freeze's uid.
+        // The suspension's uid.
         let made = std::cell::RefCell::new(Vec::new());
         let between = async || {
-            let mut freeze = String::new();
+            let mut suspension = String::new();
             match what {
                 "rule" => e.rule(on, "kept").await,
                 "nothing" => e.moves(on, Vec::new()).await,
-                level => freeze = e.freeze_to(on, level).await,
+                level => suspension = e.suspension_to(on, level).await,
             }
-            made.borrow_mut().push(freeze);
+            made.borrow_mut().push(suspension);
         };
         let of = ("acme".to_owned(), "web".to_owned());
         let answer = crate::quotas::change(e.st.clone(), by, of, asked, between).await;
@@ -153,15 +153,15 @@ async fn a_freeze_or_a_rule_made_meanwhile_keeps_the_limits_of_a_project() {
     };
     for on in [web(), org()] {
         for method in ["PUT", "DELETE"] {
-            for what in super::freeze::LEVELS.into_iter().chain(["rule"]) {
+            for what in super::suspension::LEVELS.into_iter().chain(["rule"]) {
                 let case = format!("{method} {what} on {on:?}");
                 let (said, made) = changed(method, what, &on).await;
                 assert!(said.is_err(), "{case}");
                 let said = said.unwrap_err();
-                let frozen = matches!(said, ApiError::Frozen { .. });
-                assert_eq!(frozen, what != "rule", "{case}: {said:?}");
-                match frozen {
-                    true => e.lift(&made).await,
+                let suspended = matches!(said, ApiError::Suspended { .. });
+                assert_eq!(suspended, what != "rule", "{case}: {said:?}");
+                match suspended {
+                    true => e.resume(&made).await,
                     false => e.no_rule("kept").await,
                 }
                 let status = axum::response::IntoResponse::into_response(said).status();
@@ -179,19 +179,19 @@ async fn a_freeze_or_a_rule_made_meanwhile_keeps_the_limits_of_a_project() {
     e.store.shutdown().await.unwrap();
 }
 
-/// A freeze and a deny rule hold for them wherever they are: on the organization, and on the project,
+/// A suspension and a deny rule hold for them wherever they are: on the organization, and on the project,
 /// where the route itself does not ask.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_freeze_or_a_rule_on_either_keeps_the_limits_of_a_project() {
+async fn a_suspension_or_a_rule_on_either_keeps_the_limits_of_a_project() {
     let e = Env::new().await;
     e.grant(&org(), "admin", "ann").await;
     for on in [web(), org()] {
-        for level in super::freeze::LEVELS {
-            let freeze = e.freeze_to(&on, level).await;
+        for level in super::suspension::LEVELS {
+            let suspension = e.suspension_to(&on, level).await;
             let (status, said) = e.sets("ann").await;
             assert_eq!(status, 403, "{on:?} {level}: {said}");
-            assert!(said.contains("FROZEN"), "{on:?} {level}: {said}");
-            e.lift(&freeze).await;
+            assert!(said.contains("SUSPENDED"), "{on:?} {level}: {said}");
+            e.resume(&suspension).await;
         }
         assert_eq!(e.sets("ann").await.0, 200, "{on:?}");
 

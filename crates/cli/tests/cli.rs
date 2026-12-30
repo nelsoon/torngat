@@ -1365,16 +1365,16 @@ async fn an_organization_sets_the_limits_of_a_project() {
     e.store.shutdown().await.unwrap();
 }
 
-/// The freezes of the operator: made only once the name is typed, shown and lifted by the id or by
+/// The suspensions of the operator: made only once the name is typed, shown and resumed by the id or by
 /// what they are on. What is printed says that the customer reads the reason, what it can still do,
 /// and what the nodes reported.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_customer_is_frozen_and_the_freeze_lifted() {
+async fn a_customer_is_suspended_and_the_suspension_lifted() {
     let e = Env::new().await;
     e.ok(&["org", "create", "acme"]).await;
     e.ok(&["project", "create", "acme/web"]).await;
-    let web = ["freeze", "project", "acme/web", "--reason", "unpaid"];
-    let of_org = ["freeze", "org", "acme", "--reason", "abuse"];
+    let web = ["suspension", "project", "acme/web", "--reason", "unpaid"];
+    let of_org = ["suspension", "org", "acme", "--reason", "abuse"];
     for (args, what) in [(web, "project web"), (of_org, "organization acme")] {
         let name = what.split(' ').next_back().unwrap();
         for (confirm, why) in [
@@ -1390,7 +1390,7 @@ async fn a_customer_is_frozen_and_the_freeze_lifted() {
             }
         }
     }
-    let none = e.ok(&["freeze", "list", "-o", "json"]).await.json();
+    let none = e.ok(&["suspension", "list", "-o", "json"]).await.json();
     assert_eq!(none, json!([]));
 
     let o = e
@@ -1401,17 +1401,17 @@ async fn a_customer_is_frozen_and_the_freeze_lifted() {
         (&made["reason"], &made["note"]),
         (&json!("unpaid"), &json!("t1"))
     );
-    let said = "acme/web is frozen. There is no instance in it.";
+    let said = "acme/web is suspended. There is no instance in it.";
     assert!(o.stderr.contains(said), "{}", o.stderr);
     let uid = made["uid"].as_str().unwrap();
     for target in [uid, "acme/web"] {
-        let shown = e.ok(&["freeze", "show", target]).await.json();
+        let shown = e.ok(&["suspension", "show", target]).await.json();
         assert_eq!(shown, made, "{target}");
     }
-    let o = e.run(&["freeze", "show", "acme"]).await;
-    assert!(o.stderr.contains("no freeze of its own"), "{}", o.stderr);
+    let o = e.run(&["suspension", "show", "acme"]).await;
+    assert!(o.stderr.contains("no suspension of its own"), "{}", o.stderr);
     e.ok(&[&of_org[..], &["--confirm", "acme"]].concat()).await;
-    let o = e.ok(&["freeze", "list", "--org", "acme"]).await;
+    let o = e.ok(&["suspension", "list", "--org", "acme"]).await;
     let on: Vec<_> = o
         .stdout
         .lines()
@@ -1421,21 +1421,21 @@ async fn a_customer_is_frozen_and_the_freeze_lifted() {
     assert!(o.stdout.contains(uid), "{}", o.stdout);
 
     for (target, said) in [
-        ("acme/web", "but acme is still frozen"),
+        ("acme/web", "but acme is still suspended"),
         ("acme", "No other is on acme"),
     ] {
-        let o = e.ok(&["freeze", "lift", target, "--reason", "paid"]).await;
-        assert_eq!(o.json()["lifted"]["reason"], "paid", "{target}");
+        let o = e.ok(&["suspension", "resume", target, "--reason", "paid"]).await;
+        assert_eq!(o.json()["resumed"]["reason"], "paid", "{target}");
         assert!(o.stderr.contains(said), "{}", o.stderr);
         let id = o.json()["uid"].as_str().unwrap().to_owned();
-        let again = format!("torngat freeze lift {id} --reason");
+        let again = format!("torngat suspension resume {id} --reason");
         assert!(o.stderr.contains(&again), "{}", o.stderr);
     }
-    for (target, why) in [("acme", "no freeze of its own"), (uid, "NOT_FOUND")] {
-        let o = e.run(&["freeze", "lift", target, "--reason", "paid"]).await;
+    for (target, why) in [("acme", "no suspension of its own"), (uid, "NOT_FOUND")] {
+        let o = e.run(&["suspension", "resume", target, "--reason", "paid"]).await;
         assert!(o.stderr.contains(why), "{}", o.stderr);
     }
-    // One whose record cannot be read has no id: it is shown and lifted by the names.
+    // One whose record cannot be read has no id: it is shown and resumed by the names.
     let web = torngat_store::Key::new("holds", ["orgs", "acme", "projects", "web"]).unwrap();
     let put = e.store.put(
         web,
@@ -1443,25 +1443,25 @@ async fn a_customer_is_frozen_and_the_freeze_lifted() {
         torngat_store::Precondition::Absent,
     );
     put.await.unwrap();
-    let o = e.ok(&["freeze", "show", "acme/web"]).await;
+    let o = e.ok(&["suspension", "show", "acme/web"]).await;
     assert!(o.stderr.contains("cannot be read"), "{}", o.stderr);
-    e.ok(&["freeze", "lift", "acme/web", "--reason", "damaged"])
+    e.ok(&["suspension", "resume", "acme/web", "--reason", "damaged"])
         .await;
-    let none = e.ok(&["freeze", "list", "-o", "json"]).await.json();
+    let none = e.ok(&["suspension", "list", "-o", "json"]).await.json();
     assert_eq!(none, json!([]));
-    let lifted = e.ok(&["freeze", "list", "--lifted", "-o", "json"]).await;
-    assert_eq!(lifted.json().as_array().unwrap().len(), 2);
+    let resumed = e.ok(&["suspension", "list", "--resumed", "-o", "json"]).await;
+    assert_eq!(resumed.json().as_array().unwrap().len(), 2);
     e.store.shutdown().await.unwrap();
 }
 
-/// Deletes are allowed when a freeze is made or later, by its id or by what it is on, and the command
+/// Deletes are allowed when a suspension is made or later, by its id or by what it is on, and the command
 /// says each time that a deleted disk is erased; one whose record cannot be read is not changed.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_freeze_is_changed() {
+async fn a_suspension_is_changed() {
     let e = Env::new().await;
     e.ok(&["org", "create", "acme"]).await;
     e.ok(&["project", "create", "acme/web"]).await;
-    let web = ["freeze", "project", "acme/web", "--reason", "abuse"];
+    let web = ["suspension", "project", "acme/web", "--reason", "abuse"];
     let made = e.ok(&[&web[..], &["--confirm", "web"]].concat()).await;
     assert_eq!(made.json()["deletes"], "refused");
     let uid = made.json()["uid"].as_str().unwrap().to_owned();
@@ -1469,7 +1469,7 @@ async fn a_freeze_is_changed() {
     assert!(!made.stderr.contains(erased), "{}", made.stderr);
     for (target, deletes) in [("acme/web", "allowed"), (&uid, "refused")] {
         let args = [
-            "freeze",
+            "suspension",
             "change",
             target,
             "--deletes",
@@ -1490,11 +1490,11 @@ async fn a_freeze_is_changed() {
             "{}",
             o.stderr
         );
-        let list = e.ok(&["freeze", "list"]).await.stdout;
+        let list = e.ok(&["suspension", "list"]).await.stdout;
         assert!(list.contains(deletes), "{list}");
     }
     let org = [
-        "freeze",
+        "suspension",
         "org",
         "acme",
         "--reason",
@@ -1511,7 +1511,7 @@ async fn a_freeze_is_changed() {
         .put(key, b"damaged".to_vec(), torngat_store::Precondition::None);
     put.await.unwrap();
     let args = [
-        "freeze",
+        "suspension",
         "change",
         "acme",
         "--deletes",
@@ -1528,15 +1528,15 @@ async fn a_freeze_is_changed() {
     e.store.shutdown().await.unwrap();
 }
 
-/// A freeze of changes alone is made and changed: the command says that the instances run and that
-/// this keeps no evidence, that they start at once when a freeze no longer stops them, and asks for
-/// the name before it stops them, also of a freeze named by its id.
+/// A suspension of changes alone is made and changed: the command says that the instances run and that
+/// this keeps no evidence, that they start at once when a suspension no longer stops them, and asks for
+/// the name before it stops them, also of a suspension named by its id.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_freeze_s_level_is_changed() {
+async fn a_suspension_s_level_is_changed() {
     let e = Env::new().await;
     e.ok(&["org", "create", "acme"]).await;
     e.ok(&["project", "create", "acme/web"]).await;
-    let web = ["freeze", "project", "acme/web", "--reason", "abuse"];
+    let web = ["suspension", "project", "acme/web", "--reason", "abuse"];
     let changes = ["--level", "changes", "--confirm", "web"];
     let made = e.ok(&[&web[..], &changes].concat()).await;
     let uid = made.json()["uid"].as_str().unwrap().to_owned();
@@ -1545,13 +1545,13 @@ async fn a_freeze_s_level_is_changed() {
     for said in [
         "refuses every change in it",
         runs,
-        "This freeze stops no instance.",
+        "This suspension stops no instance.",
     ] {
         assert!(made.stderr.contains(said), "{said}: {}", made.stderr);
     }
 
     let change = |target, rest: &[&'static str]| {
-        [&["freeze", "change", target, "--reason", "x"], rest].concat()
+        [&["suspension", "change", target, "--reason", "x"], rest].concat()
     };
     let o = e.run(&change("acme/web", &[])).await;
     assert!(o.code == 2 && o.stderr.contains("--level"), "{}", o.stderr);
@@ -1563,10 +1563,10 @@ async fn a_freeze_s_level_is_changed() {
             let stop = [&["--level", "stopped"], confirm].concat();
             let o = e.run(&change(target, &stop)).await;
             assert_eq!(o.code, 1, "{}", o.stderr);
-            for said in ["Freezing project acme/web stops its instances", why] {
+            for said in ["Suspending project acme/web stops its instances", why] {
                 assert!(o.stderr.contains(said), "{said}: {}", o.stderr);
             }
-            let now = e.ok(&["freeze", "show", target]).await.json();
+            let now = e.ok(&["suspension", "show", target]).await.json();
             assert_eq!(now["level"], "changes");
         }
         let stop = ["--level", "stopped", "--confirm", "web"];
@@ -1579,8 +1579,8 @@ async fn a_freeze_s_level_is_changed() {
             assert!(o.stderr.contains(said), "{said}: {}", o.stderr);
         }
     }
-    let o = e.ok(&["freeze", "lift", &uid, "--reason", "x"]).await;
-    let said = "No other is on acme/web: this freeze was not stopping any instance.";
+    let o = e.ok(&["suspension", "resume", &uid, "--reason", "x"]).await;
+    let said = "No other is on acme/web: this suspension was not stopping any instance.";
     assert!(o.stderr.contains(said), "{}", o.stderr);
     e.store.shutdown().await.unwrap();
 }
@@ -2586,19 +2586,19 @@ async fn deny_rules_are_made_listed_and_deleted() {
         let var = Some(("TORNGAT_PROJECT", "acme/prod"));
         exec_with(&e, &e.api, &split(args), var, b"").await
     };
-    let freeze = "deny-rule create acme/freeze --for users --for service_accounts --changes";
-    for o in [run(freeze).await, in_prod(freeze).await] {
+    let suspension = "deny-rule create acme/suspension --for users --for service_accounts --changes";
+    for o in [run(suspension).await, in_prod(suspension).await] {
         assert_eq!(o.code, 1, "{}", o.stdout);
         for named in ["--project ORG/PROJECT", "--whole-org", "nothing was done"] {
             assert!(o.stderr.contains(named), "{named}: {}", o.stderr);
         }
     }
-    let both = format!("{freeze} --whole-org --project acme/prod");
+    let both = format!("{suspension} --whole-org --project acme/prod");
     refused(&both, 1, "not both").await;
     let rules = ok("deny-rule list --org acme -o json").await.json();
     assert_eq!(rules.as_array().unwrap().len(), 1);
-    let o = in_prod(&format!("{freeze} --whole-org")).await;
-    assert_eq!(o.stderr, take_back("freeze"));
+    let o = in_prod(&format!("{suspension} --whole-org")).await;
+    assert_eq!(o.stderr, take_back("suspension"));
     assert_eq!(o.json()["metadata"]["node"]["kind"], "organization");
 
     let listed = ok("deny-rule list --org acme").await;
@@ -2611,7 +2611,7 @@ async fn deny_rules_are_made_listed_and_deleted() {
         rows,
         [
             "NAME ON FOR EXCEPT DENIES STATE",
-            "freeze orgs/acme users,service_accounts - changes active",
+            "suspension orgs/acme users,service_accounts - changes active",
             "no-deletes orgs/acme/projects/prod all group:corp/ops \
              storage.volumes.delete,compute.instances.delete active",
         ]
@@ -2643,7 +2643,7 @@ async fn deny_rules_are_made_listed_and_deleted() {
             2,
             "a permission, such as",
         ),
-        ("deny-rule delete freeze".into(), 2, "ORG/RULE"),
+        ("deny-rule delete suspension".into(), 2, "ORG/RULE"),
         ("deny-rule list".into(), 2, "--org"),
         (
             "deny-rule list --org acme --project acme/prod".into(),
@@ -2651,7 +2651,7 @@ async fn deny_rules_are_made_listed_and_deleted() {
             "for create only",
         ),
         (
-            "deny-rule delete acme/freeze --project acme/prod".into(),
+            "deny-rule delete acme/suspension --project acme/prod".into(),
             1,
             "for create only",
         ),
@@ -2659,7 +2659,7 @@ async fn deny_rules_are_made_listed_and_deleted() {
         refused(&args, code, why).await;
     }
     // The variable gives a delete no organization either.
-    let o = in_prod("deny-rule delete freeze").await;
+    let o = in_prod("deny-rule delete suspension").await;
     assert_eq!(o.code, 2, "{}", o.stdout);
     let rules = ok("deny-rule list --org acme -o json").await.json();
     assert_eq!(rules.as_array().unwrap().len(), 2);
@@ -2673,11 +2673,11 @@ async fn deny_rules_are_made_listed_and_deleted() {
     assert!(row.ends_with("unreadable"), "{row}");
     let how = "torngat deny-rule delete acme/bad_one\n";
     assert!(o.stderr.contains(how), "{}", o.stderr);
-    for rule in ["bad_one", "freeze", "no-deletes"] {
+    for rule in ["bad_one", "suspension", "no-deletes"] {
         let gone = ok(&format!("deny-rule delete acme/{rule}")).await;
         assert_eq!(gone.json(), json!({}));
     }
-    refused("deny-rule show acme/freeze", 1, "NOT_FOUND").await;
+    refused("deny-rule show acme/suspension", 1, "NOT_FOUND").await;
 
     // A group known by its name alone, as an exception: said, and the rule is made.
     ok("provider update acme/corp --groups-are-names=true").await;
@@ -2707,7 +2707,7 @@ async fn deny_rules_are_made_listed_and_deleted() {
     let listed = ok("deny-rule list --org acme").await.stdout;
     let who = "\"user:corp/a, b\",user:corp/c ";
     assert!(listed.contains(who), "{listed}");
-    refused("deny-rule delete acme/freeze", 1, "NOT_FOUND").await;
+    refused("deny-rule delete acme/suspension", 1, "NOT_FOUND").await;
     e.store.shutdown().await.unwrap();
 }
 
@@ -6296,17 +6296,17 @@ async fn key_armour_is_refused_in_every_free_text_input() {
         vec!["org", "create", "acme", "--request-id=@"],
         vec!["project", "update", "acme/web", "--description=@"],
         vec!["project", "delete", "acme/web", "--uid=@"],
-        vec!["freeze", "org", "acme", "--reason=@"],
-        vec!["freeze", "project", "acme/web", "--reason", "x", "--note=@"],
+        vec!["suspension", "org", "acme", "--reason=@"],
+        vec!["suspension", "project", "acme/web", "--reason", "x", "--note=@"],
         vec![
-            "freeze",
+            "suspension",
             "change",
             "acme",
             "--deletes",
             "allowed",
             "--reason=@",
         ],
-        vec!["freeze", "lift", "acme", "--reason=@"],
+        vec!["suspension", "resume", "acme", "--reason=@"],
         vec!["provider", "get", "--platform=@"],
         vec!["provider", "update", "acme/corp", "--client-id=@"],
         vec!["provider", "update", "acme/corp", "--groups-claim=@"],

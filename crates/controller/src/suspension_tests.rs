@@ -1,4 +1,4 @@
-//! The operator's freeze (#552 R3-12) beside the rest of the controller: a role's removal, and
+//! The operator's suspension (#552 R3-12) beside the rest of the controller: a role's removal, and
 //! the customer's wish.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -11,15 +11,15 @@ use torngat_members::removal::{self, Removal};
 use torngat_store::Precondition;
 
 use crate::keys;
-use crate::node_index::tests::{freeze, ikey, instance, lift, n, node_uid, projects, store};
+use crate::node_index::tests::{suspension, ikey, instance, resume, n, node_uid, projects, store};
 use crate::removals::compute_once;
 
-/// A freeze and a lift move no generation, so a `stopped` report at the instance's generation
-/// proves nothing of an instance that is wanted running: after a freeze, a lift, the freeze's
-/// report come late, and another freeze, a removal of `compute` takes nothing off the node. It
-/// reads the customer's wish, which no freeze writes.
+/// A suspension and a resume move no generation, so a `stopped` report at the instance's generation
+/// proves nothing of an instance that is wanted running: after a suspension, a resume, the suspension's
+/// report come late, and another suspension, a removal of `compute` takes nothing off the node. It
+/// reads the customer's wish, which no suspension writes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_removal_waits_for_a_frozen_instance_whatever_was_reported() {
+async fn a_removal_waits_for_a_suspended_instance_whatever_was_reported() {
     let (_dir, s) = store().await;
     let at = |t| OffsetDateTime::from_unix_timestamp(t).unwrap();
     let node = json!({
@@ -54,19 +54,19 @@ async fn a_removal_waits_for_a_frozen_instance_whatever_was_reported() {
         assert_eq!(vm.spec.power_state, PowerState::Running, "{what}");
     };
     report("running").await;
-    freeze(&s, project).await;
-    nothing_taken(1, "frozen").await;
-    lift(&s, project).await;
+    suspension(&s, project).await;
+    nothing_taken(1, "suspended").await;
+    resume(&s, project).await;
     report("stopped").await;
-    nothing_taken(2, "lifted, the freeze's report late").await;
-    freeze(&s, project).await;
-    nothing_taken(3, "frozen again").await;
+    nothing_taken(2, "resumed, the suspension's report late").await;
+    suspension(&s, project).await;
+    nothing_taken(3, "suspended again").await;
     s.shutdown().await.unwrap();
 }
 
 /// Nothing in the controller, its store handle or the agent writes a customer's wish, but the one line
-/// that grants a start its customer asked ([`GRANT`], #145): what a freeze stops is wanted as before once
-/// it is lifted. A scan of text: it sees an assignment to the
+/// that grants a start its customer asked ([`GRANT`], #145): what a suspension stops is wanted as before once
+/// it is resumed. A scan of text: it sees an assignment to the
 /// field (`x.spec.power_state` before a `=`), not a struct written with the field (`InstanceSpec {
 /// power_state: .. }`), a JSON value's (`v["power_state"] = ..`), a value moved in whole
 /// (`x.spec = ..`), nor a write through a reference or in another crate.

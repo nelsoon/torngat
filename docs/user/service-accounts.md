@@ -123,8 +123,8 @@ torngat service-account enable acme/deploy
 
 - **Delete the stolen key before `enable`, or both keys when you are not sure which one it is**: `enable` makes every key that is
   still there work again. Then make new keys.
-- While your organization is [frozen](projects.md), you can disable the account and delete its keys. `enable`, new keys and a change of
-  its addresses are refused until the freeze is lifted.
+- While your organization is [suspended](projects.md), you can disable the account and delete its keys. `enable`, new keys and a change of
+  its addresses are refused until the suspension ends.
 
 ## Let it act in another organization
 
@@ -147,7 +147,7 @@ torngat service-account outside delete acme/deploy partner
 - `allow` for an organization that has a reference keeps it. `new-reference` makes another one: the old one is over, and the
   administrator there needs the new one.
 - **You are not told whether there is an organization of that name.** Check it with the people you know there.
-- `allow`, `new-reference` and `delete` take an `admin` of your organization. While it is frozen, `allow` and `new-reference` are
+- `allow`, `new-reference` and `delete` take an `admin` of your organization. While it is suspended, `allow` and `new-reference` are
   refused; `delete` and reading still work.
 - All your service accounts together can have 1,024 of them. An account that you delete takes its own with it.
 
@@ -187,7 +187,7 @@ POST /v1/orgs/acme/visits
   refused.
 - **When a customer leaves, take the entry away**: `torngat service-account outside delete acme/deploy partner`. A new reference alone
   leaves the entry there.
-- Your organization's freeze stops what your program changes at all your customers, a customer's freeze what it changes there.
+- Your organization's suspension stops what your program changes at all your customers, a customer's suspension what it changes there.
 
 To try it, or in a script, `torngat` does all of this. `visit` needs the address and the CA certificate, as options or in the variables
 of [Use it](#use-it); the session keeps both:
@@ -249,7 +249,7 @@ torngat service-account trust delete acme/backups vendor/agent
 - A service account can trust four. An account that you delete ends its trusts.
 - `trust add` takes a person with `admin` of your organization: a service account cannot, whatever its role. `trust delete` takes
   `admin` too, also of a service account, or a role of your own with `iam.serviceAccounts.deleteTrust`. While your organization is
-  frozen, `add` is refused; `delete` still works.
+  suspended, `add` is refused; `delete` still works.
 - `trust add` reads the account first: when somebody changes it meanwhile, it is refused with a conflict, and you run it again.
 
 In the API it is `PUT` (with the body `{"reference": "...", "etag": "..."}`) and `DELETE` of

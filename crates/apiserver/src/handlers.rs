@@ -396,19 +396,19 @@ pub async fn get_instance(
 /// An instance of the project `of` as a `GET` answers it, which is what an update compares with.
 async fn read_as(st: &AppState, of: &Scope, i: Instance) -> Result<InstanceView, ApiError> {
     let mut i = [shown(i)];
-    say_frozen(st, of, &mut i).await?;
+    say_suspended(st, of, &mut i).await?;
     let [i] = i;
     Ok(i.into())
 }
 
-/// What an instance that is on no node says while a freeze keeps it from starting. One on a node
+/// What an instance that is on no node says while a suspension keeps it from starting. One on a node
 /// says it by its node's report.
 const NOT_STARTED: &str =
-    "not started: the project or organization is frozen by the platform's operator";
+    "not started: the project or organization is suspended by the platform's operator";
 
-/// Gives those of `instances`, of the project `of`, that a freeze keeps on no node, the message
-/// that says why. The freezes are read only when there is such an instance.
-async fn say_frozen(st: &AppState, of: &Scope, instances: &mut [Instance]) -> Result<(), ApiError> {
+/// Gives those of `instances`, of the project `of`, that a suspension keeps on no node, the message
+/// that says why. The suspensions are read only when there is such an instance.
+async fn say_suspended(st: &AppState, of: &Scope, instances: &mut [Instance]) -> Result<(), ApiError> {
     let waits = |i: &&mut Instance| {
         i.status.node.is_none()
             && i.metadata.delete_time.is_none()
@@ -466,7 +466,7 @@ pub async fn list_instances(
     let key = |n: &Name| instance_key(scope, n);
     let found = list(&st, q, &instances_prefix(scope)?, key).await?;
     let mut found = found.map(|i| Ok(shown(i)))?;
-    say_frozen(&st, scope, found.items_mut()).await?;
+    say_suspended(&st, scope, found.items_mut()).await?;
     Ok(Json(found.page()).into())
 }
 
@@ -536,10 +536,10 @@ pub async fn update_instance(
     let n = name("instance", &instance)?;
     let Json(changed) = update_then(&st, &by, &scope, &n, body(b)?, async || {}).await?;
     let mut changed = [shown(changed)];
-    // The change is made: a freeze that cannot be read now is no error of it. Then nothing is said of
-    // why the instance waits, as what is stored may be older than the freeze.
-    if let Err(e) = say_frozen(&st, &scope, &mut changed).await {
-        tracing::warn!(error = %e, "whether a changed instance waits under a freeze is not known");
+    // The change is made: a suspension that cannot be read now is no error of it. Then nothing is said of
+    // why the instance waits, as what is stored may be older than the suspension.
+    if let Err(e) = say_suspended(&st, &scope, &mut changed).await {
+        tracing::warn!(error = %e, "whether a changed instance waits under a suspension is not known");
         changed[0].status.message = None;
     }
     let [changed] = changed;

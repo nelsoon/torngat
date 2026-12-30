@@ -1721,11 +1721,11 @@ mod tests {
                       editor, ops, and more";
         assert!(said.ends_with(of_own), "{said}");
         // No role would do against a deny rule: it is the message that names it.
-        let why = "x is denied on orgs/acme by orgs/acme/denyRules/freeze";
+        let why = "x is denied on orgs/acme by orgs/acme/denyRules/suspension";
         given["error"]["message"] = why.into();
         let detail = &mut given["error"]["details"][0];
         detail["roles"] = serde_json::json!([]);
-        detail["decided_by"] = serde_json::json!(["orgs/acme/denyRules/freeze"]);
+        detail["decided_by"] = serde_json::json!(["orgs/acme/denyRules/suspension"]);
         let told = error_text(403, given.to_string().as_bytes());
         assert_eq!(told, format!("PERMISSION_DENIED: {why}"));
     }
@@ -1741,9 +1741,9 @@ mod tests {
         assert!(told.contains("torngat access troubleshoot"), "{told}");
         assert_eq!(told.lines().count(), 2, "a line of its own");
         assert_eq!(how_to_see_why(refused("platform").as_bytes()), "");
-        let frozen =
-            br#"{"error":{"details":[{"metadata":{"resource":"orgs/acme"},"reason":"FROZEN"}]}}"#;
-        assert_eq!(how_to_see_why(frozen), "");
+        let suspended =
+            br#"{"error":{"details":[{"metadata":{"resource":"orgs/acme"},"reason":"SUSPENDED"}]}}"#;
+        assert_eq!(how_to_see_why(suspended), "");
         assert_eq!(how_to_see_why(b"<html>"), "");
     }
 

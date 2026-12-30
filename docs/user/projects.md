@@ -180,7 +180,7 @@ torngat custom-limit test --org acme --kind instance --object-file vm.json --in-
   `project`. With `object` kept, it is a change to that object.
 - Only this formula is tried: other limits can still refuse the object, and a change that does not touch what a limit
   reads is not checked by it.
-- A formula that could not be saved is refused as when it is saved (below). While the operator has frozen the organization, none can
+- A formula that could not be saved is refused as when it is saved (below). While the operator has suspended the organization, none can
   be tried.
 
 #### When a limit refuses
@@ -269,56 +269,56 @@ torngat project quota reset acme/web
   `get`, the answer to a change has the limits alone, and not `usage`, `over` or `organization_limits`.
 - They limit a project, not a person. Who may create projects can make another one, which has no limits of its own until you set
   some, and use what the organization may have. So can an `admin` of the project who may create projects: they delete it and make it again.
-- While the project or the organization is frozen, they cannot be changed. They go with the project when it is deleted.
+- While the project or the organization is suspended, they cannot be changed. They go with the project when it is deleted.
 
-## When the operator froze it
+## When the operator suspended it
 
-The platform's operator can **freeze** a project, or your whole organization: nothing in it can be changed until the operator
-lifts the freeze, and, at the level `stopped`, the instances in it are stopped and none starts. The freeze deletes nothing.
+The platform's operator can **suspension** a project, or your whole organization: nothing in it can be changed until the operator
+resumes the suspension, and, at the level `stopped`, the instances in it are stopped and none starts. The suspension deletes nothing.
 Your settings stay: the instances that should run start again by themselves then.
 
-- `GET /v1/orgs/{org}/freezes` lists the freezes on your organization and its projects: what is frozen (`project`; without
-  it, the whole organization), since when (`time`), and the operator's `reason`. A freeze whose record is damaged has no
-  `reason` and no `time`; it freezes all the same. The list is asked on the organization: with a role on one project alone
-  you see in the `status.message` of its instances that it is frozen, and not why. Ask an administrator of your organization.
+- `GET /v1/orgs/{org}/suspensions` lists the suspensions on your organization and its projects: what is suspended (`project`; without
+  it, the whole organization), since when (`time`), and the operator's `reason`. A suspension whose record is damaged has no
+  `reason` and no `time`; it suspends all the same. The list is asked on the organization: with a role on one project alone
+  you see in the `status.message` of its instances that it is suspended, and not why. Ask an administrator of your organization.
 - `level` says how far it goes. `stopped`: the instances are off. `changes`: they run, and one that should run is started, but
-  you cannot change, start or stop any. When both a project and its organization are frozen, the stricter one counts. The
+  you cannot change, start or stop any. When both a project and its organization are suspended, the stricter one counts. The
   operator can change the level.
 - `deletes` says whether you can delete what is in it: `refused`, or `allowed` when the operator lets you. With `allowed`,
-  your people who may delete instances, volumes, images, networks and, in a frozen organization, projects can do so. **A
-  deleted volume is erased for good.** Only what is frozen itself, the project or the organization, cannot be deleted. When
-  both a project and its organization are frozen, both freezes must say `allowed`.
-- At `stopped`, a frozen instance does not run, and its `status.message` says that the operator froze it. One that was running becomes
+  your people who may delete instances, volumes, images, networks and, in a suspended organization, projects can do so. **A
+  deleted volume is erased for good.** Only what is suspended itself, the project or the organization, cannot be deleted. When
+  both a project and its organization are suspended, both suspensions must say `allowed`.
+- At `stopped`, a suspended instance does not run, and its `status.message` says that the operator suspended it. One that was running becomes
   `stopped`; one that no node had yet waits in `pending`.
-- Every create, change and, unless `deletes` is `allowed`, delete in what is frozen is refused with
+- Every create, change and, unless `deletes` is `allowed`, delete in what is suspended is refused with
   `403 PERMISSION_DENIED`, a start of an instance, the parts of an image's upload, giving or taking away a role, and changing
   your own roles, your tags, your deny rules and your organization's limits too. What is also over a limit gets the
-  freeze's refusal, and that of the limit after the lift. Someone who must lose access meanwhile is removed at your
+  suspension's refusal, and that of the limit after the suspension ends. Someone who must lose access meanwhile is removed at your
   identity provider: they cannot sign in again, but the session they have goes on to its end (1 hour after they signed in
   unless you chose another time, 24 hours at most). To stop them at once, disable the identity provider: that signs out
-  everybody of it, until the lift. If you signed in with that provider yourself, add `--acknowledge-lock-out`: you are signed out
-  too. A service account can still be turned off (`disabled`), and not on again before the lift, and a key of
-  it removed; a request that turns it off and changes anything else is refused. The message says what is frozen and the operator's reason. In `details`, `reason` is `FROZEN`, and
-  `metadata` has the frozen `resource`, the id of the `freeze`, its `level` and the operator's reason as
-  `freeze_reason`; only `resource` when the freeze's record is damaged. Someone who may not make the change anyway gets
-  the usual refusal, which does not speak of the freeze.
-- You can still sign in, read everything, and open the console of an instance. An administrator of a frozen organization can
+  everybody of it, until the suspension ends. If you signed in with that provider yourself, add `--acknowledge-lock-out`: you are signed out
+  too. A service account can still be turned off (`disabled`), and not on again before the suspension ends, and a key of
+  it removed; a request that turns it off and changes anything else is refused. The message says what is suspended and the operator's reason. In `details`, `reason` is `SUSPENDED`, and
+  `metadata` has the suspended `resource`, the id of the `suspension`, its `level` and the operator's reason as
+  `suspension_reason`; only `resource` when the suspension's record is damaged. Someone who may not make the change anyway gets
+  the usual refusal, which does not speak of the suspension.
+- You can still sign in, read everything, and open the console of an instance. An administrator of a suspended organization can
   still **disable** an identity provider, for example when its signing key was stolen, but not enable it again before the
-  lift. For the one they signed in with, that needs `--acknowledge-lock-out`, and nobody of it signs in before the lift.
-  They can also take away the secret of its web client (`torngat provider web-secret remove`), and give none before the lift.
+  resume. For the one they signed in with, that needs `--acknowledge-lock-out`, and nobody of it signs in before the suspension ends.
+  They can also take away the secret of its web client (`torngat provider web-secret remove`), and give none before the suspension ends.
   They can also end an agreement with [another organization](other-organizations.md) (`torngat outside delete`), in both
-  directions at once, and not agree again before the lift, and take back that a service account may act in another organization
+  directions at once, and not agree again before the suspension ends, and take back that a service account may act in another organization
   (`torngat service-account outside delete`), or that one of yours trusts another organization's (`torngat service-account trust delete`).
   Who may ask for a role for a time can be removed too (`torngat access eligible remove`), and a request for one cancelled
-  (`torngat access request cancel`, `deny`), or the role that it gave (`revoke`); nobody asks or approves before the lift.
-- An instance that was being deleted when the freeze came is stopped, at both levels, and stays until the lift, or until the operator allows deletes, then
+  (`torngat access request cancel`, `deny`), or the role that it gave (`revoke`); nobody asks or approves before the suspension ends.
+- An instance that was being deleted when the suspension came is stopped, at both levels, and stays until the suspension ends, or until the operator allows deletes, then
   goes by itself; its
   operation still says "waiting for the instance's node to stop it". A volume or an image
   that was being deleted is deleted.
-- An upload that was not finished can go on after the lift. The parts that you sent are kept, and you have a day again
-  before an unfinished upload is removed. A part that you were sending when the freeze came may have arrived or not: read
+- An upload that was not finished can go on after the suspension ends. The parts that you sent are kept, and you have a day again
+  before an unfinished upload is removed. A part that you were sending when the suspension came may have arrived or not: read
   the upload to see.
-- Only the operator can lift a freeze. Ask them, and name what is frozen.
+- Only the operator can End a suspension. Ask them, and name what is suspended.
 
 ## Delete a project
 

@@ -3,8 +3,8 @@
 //!
 //! That key says which organization or project has the name and whether it is active. The customers'
 //! API puts an organization's again beside a write of who may do what there, the operators' a
-//! project's beside a freeze of it (#552): its revision moves, so a write that was allowed before, or
-//! a delete's mark, is refused. A folder's (#559) the operators' API never puts, as it freezes none.
+//! project's beside a suspension of it (#552): its revision moves, so a write that was allowed before, or
+//! a delete's mark, is refused. A folder's (#559) the operators' API never puts, as it suspends none.
 //! Neither changes the key, so the controller program takes nothing else from them: one key in a
 //! transaction, on the condition of its revision, with the bytes held at that revision, and only while
 //! they say active. A put or a delete by itself is refused where the lists are checked ([`Seam::put`]).

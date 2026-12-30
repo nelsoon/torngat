@@ -268,7 +268,7 @@ async fn the_operator_sees_whether_an_super_admin_opens() {
 }
 
 /// F13: a first code is made, and used, only while there is nothing in the organization and it is not
-/// frozen, up to the last step.
+/// suspended, up to the last step.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn empty_is_asked_again_when_a_first_code_is_used() {
     let m = SuperAdmin::new().await;
@@ -276,14 +276,14 @@ async fn empty_is_asked_again_when_a_first_code_is_used() {
     let mut device = Device::es256();
     let code = m.code("fresh", FIRST).await;
     let last = m.until_confirmed("fresh", &code, &mut device).await;
-    let freeze = m.s.e.freeze_to(&fresh(), "changes").await;
+    let suspension = m.s.e.suspension_to(&fresh(), "changes").await;
     let begin = json!({"code": code});
     for (step, body) in [("beginEnrolment", &begin), ("confirmEnrolment", &last)] {
         let (status, v) = m.step("fresh", step, body.clone()).await;
         assert_eq!(status, 403, "{step}: {v}");
     }
     assert_eq!(m.new_code("fresh", FIRST).await.0, 403);
-    m.s.e.lift(&freeze).await;
+    m.s.e.resume(&suspension).await;
 
     let last = m.until_confirmed("fresh", &code, &mut device).await;
     let uri = "/v1/orgs/fresh/projects?project_id=web";
@@ -300,7 +300,7 @@ async fn empty_is_asked_again_when_a_first_code_is_used() {
     m.s.end().await;
 }
 
-/// An organization in use that never had the account gets it by the administrator's key, frozen or not: a
+/// An organization in use that never had the account gets it by the administrator's key, suspended or not: a
 /// first code that waited is over then, and the new one lets one passkey in, which signs in.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_organization_in_use_gets_an_account_by_the_administrator_s_key() {
@@ -310,7 +310,7 @@ async fn an_organization_in_use_gets_an_account_by_the_administrator_s_key() {
     let uri = "/v1/orgs/fresh/projects?project_id=web";
     let (status, v) = m.operator("POST", uri, json!({"spec": {}})).await;
     assert_eq!(status, 200, "{v}");
-    let freeze = m.s.e.freeze_to(&fresh(), "stopped").await;
+    let suspension = m.s.e.suspension_to(&fresh(), "stopped").await;
     let code = m.code("fresh", RECOVERY).await;
     let v = m.seen("fresh").await;
     assert!(
@@ -324,7 +324,7 @@ async fn an_organization_in_use_gets_an_account_by_the_administrator_s_key() {
     let (status, v) = m.enrol("fresh", &code, &mut device).await;
     assert_eq!(status, 200, "{v}");
     assert_eq!(m.seen("fresh").await["state"], "open");
-    m.s.e.lift(&freeze).await;
+    m.s.e.resume(&suspension).await;
     let told = m.signs_in("fresh", &device).await;
     assert_eq!(told.0, 201, "{}", told.2);
     m.s.end().await;
@@ -413,7 +413,7 @@ async fn a_recovery_blocks_what_was_enrolled_while_it_ran() {
 }
 
 /// Something that comes into the organization and the use of a first code never both win: the account is
-/// not made when a service account came after it saw an empty organization that is not frozen.
+/// not made when a service account came after it saw an empty organization that is not suspended.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_first_code_loses_to_what_came_into_the_organization_first() {
     let m = SuperAdmin::new().await;
@@ -421,8 +421,8 @@ async fn a_first_code_loses_to_what_came_into_the_organization_first() {
     let mut device = Device::es256();
     let code = m.code("fresh", FIRST).await;
     let last = m.until_confirmed("fresh", &code, &mut device).await;
-    let freeze = crate::tenancy::delete::freeze_key(&fresh()).unwrap();
-    let (read, go) = m.s.e.store.pause_after_next_get(freeze);
+    let suspension = crate::tenancy::delete::suspension_key(&fresh()).unwrap();
+    let (read, go) = m.s.e.store.pause_after_next_get(suspension);
     let meanwhile = async {
         read.await.unwrap();
         let uri = "/v1/orgs/fresh/serviceAccounts?service_account_id=app";
@@ -444,12 +444,12 @@ async fn a_first_code_loses_to_what_came_into_the_organization_first() {
 }
 
 /// F15, F16: from the answer to a recovery on no passkey signs in and the session is over, whoever has
-/// them, in a frozen organization too; its code lets one passkey in, and those before stay out.
+/// them, in a suspended organization too; its code lets one passkey in, and those before stay out.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_recovery_ends_every_passkey_at_once_and_lets_one_in() {
     let m = SuperAdmin::new().await;
     let cookie = m.cookie().await;
-    m.s.e.freeze_to(&org(), "stopped").await;
+    m.s.e.suspension_to(&org(), "stopped").await;
     let code = m.code("acme", RECOVERY).await;
     assert_eq!(m.get(WHOAMI, &cookie).await.0, 401);
     assert_eq!(m.signs_in("acme", &m.device).await.0, 401);
@@ -679,7 +679,7 @@ async fn sign_ins_do_not_keep_a_code_out() {
     m.s.end().await;
 }
 
-/// #556: under a freeze, somebody who stops a provider that is disabled already, at each try of the making
+/// #556: under a suspension, somebody who stops a provider that is disabled already, at each try of the making
 /// of a code and of its use, holds back neither.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stop_sent_again_holds_back_no_code() {
@@ -689,7 +689,7 @@ async fn a_stop_sent_again_holds_back_no_code() {
     corp["spec"]["disabled"] = json!(true);
     m.s.e.put(CORP_KEY, corp).await;
     m.s.e.grant(&org(), "admin", "ann").await;
-    m.s.e.freeze_to(&org(), "stopped").await;
+    m.s.e.suspension_to(&org(), "stopped").await;
     let ann = m.s.e.user("ann");
     let stop = async |e: &Env| {
         let uri = "/v1/orgs/acme/identityProviders/corp:disable";
@@ -762,19 +762,19 @@ async fn a_deleted_organization_leaves_no_code() {
 /// Q839: how the operator deletes the organization of a customer who left (docs/admin/organizations.md), with
 /// the key on the operators' API alone and the account's session on the customers': a recovery, whose code
 /// the operator uses, ends the customer's passkeys; the session deletes what is in the organization; and
-/// then the key deletes it. Under a freeze, which holds neither the recovery nor the code's use, the
-/// deletes are refused until the freeze allows them, and the organization's own until it is lifted.
+/// then the key deletes it. Under a suspension, which holds neither the recovery nor the code's use, the
+/// deletes are refused until the suspension allows them, and the organization's own until it is resumed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_operator_deletes_the_organization_of_a_customer_who_left() {
     const PROJECT: &str = "/v1/orgs/acme/projects/web";
     const ACME_S: &str = "/v1/platform/organizations/acme";
-    for freeze in [None, Some("changes"), Some("stopped")] {
+    for suspension in [None, Some("changes"), Some("stopped")] {
         let m = SuperAdmin::new().await;
         m.s.e.done("POST", NEW_NETWORK, network()).await;
         let of = uid(&m.s.e.store, &web()).await;
         let project = format!("{PROJECT}?uid={of}");
-        let freeze = match freeze {
-            Some(level) => Some(m.s.e.freeze_to(&org(), level).await),
+        let suspension = match suspension {
+            Some(level) => Some(m.s.e.suspension_to(&org(), level).await),
             None => None,
         };
         // The key empties nothing itself, and an organization with a project in it stays.
@@ -795,18 +795,18 @@ async fn the_operator_deletes_the_organization_of_a_customer_who_left() {
             let (status, _, v) = m.s.send(cooked("DELETE", uri, &cookie, json!(null))).await;
             (status.as_u16(), v)
         };
-        if let Some(freeze) = &freeze {
+        if let Some(suspension) = &suspension {
             let (status, v) = delete(NETWORK).await;
-            assert_eq!((status, reason(&v)), (403, &json!("FROZEN")));
-            m.s.e.say(freeze, "allowed").await;
+            assert_eq!((status, reason(&v)), (403, &json!("SUSPENDED")));
+            m.s.e.say(suspension, "allowed").await;
         }
         for uri in [NETWORK, &project] {
             let (status, v) = delete(uri).await;
             assert_eq!(status, 200, "{uri}: {v}");
         }
-        if let Some(freeze) = &freeze {
+        if let Some(suspension) = &suspension {
             assert_ne!(m.operator("DELETE", ACME_S, json!({})).await.0, 200);
-            m.s.e.lift(freeze).await;
+            m.s.e.resume(suspension).await;
         }
         let (status, v) = m.operator("DELETE", ACME_S, json!({})).await;
         assert_eq!(status, 200, "{v}");

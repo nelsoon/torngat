@@ -20,16 +20,16 @@ use torngat_seam::holds::Hold;
 use torngat_store::{Key, Versioned};
 use uuid::Uuid;
 
-use super::{Stamp, frozen_by};
+use super::{Stamp, suspended_by};
 use crate::ApiError;
 use crate::auth::{due, is_from};
-use crate::freezes;
+use crate::suspensions;
 use crate::handlers::{now, store_key};
 use crate::identity_providers::whole_record;
 use crate::local_users::{self, Found};
 use crate::outside::{agreed_since, both};
 use crate::service_accounts::fingerprint_key;
-use crate::tenancy::delete::freeze_key;
+use crate::tenancy::delete::suspension_key;
 use crate::tenancy::{read_state, state_key};
 use crate::trusts::{says_so, says_so_at};
 
@@ -89,17 +89,17 @@ pub(crate) struct AtHome {
     /// Whether all that the visit rests on is as it must be.
     pub(crate) holds: bool,
     /// What a write by the guest needs unchanged: the state key of their organization, and a person's
-    /// session there. Whoever changes a provider, an agreement, a freeze, an account, a key or where an
+    /// session there. Whoever changes a provider, an agreement, a suspension, an account, a key or where an
     /// account may act puts that state key again. The account that a service acts as is of the
     /// organization it visits, whose state key is in the proof as for anybody.
     pub(crate) stamps: Vec<Stamp>,
-    /// The freeze of their organization, with its record if that can be read.
-    pub(crate) freeze: Option<(Scope, Option<Hold>)>,
+    /// The suspension of their organization, with its record if that can be read.
+    pub(crate) suspension: Option<(Scope, Option<Hold>)>,
     /// For the facts of the decision, which take it. `None` where `holds` is false.
     pub(super) outside: Option<Outside>,
 }
 
-/// The keys of what is read for a guest, in this order: their organization's state and freeze, what each
+/// The keys of what is read for a guest, in this order: their organization's state and suspension, what each
 /// organization says of the other, the visited one first, and those of [`By::keys`].
 pub(super) struct Keys {
     of: Arc<Visitor>,
@@ -110,7 +110,7 @@ impl Keys {
     pub(super) fn new(of: &Arc<Visitor>) -> Result<Self, ApiError> {
         let home = of.scope();
         let [lets_in, lets_out] = both(&of.at, &of.home)?;
-        let mut keys = vec![state_key(&home)?, freeze_key(&home)?, lets_in, lets_out];
+        let mut keys = vec![state_key(&home)?, suspension_key(&home)?, lets_in, lets_out];
         keys.extend(of.by.keys(&of.home)?);
         let of = of.clone();
         Ok(Self { of, keys })
@@ -138,7 +138,7 @@ impl Keys {
         let stamps = stamps.collect();
         let mut read = read.into_iter();
         let mut next = || read.next().flatten();
-        let (state, freeze, lets_in, lets_out) = (next(), next(), next(), next());
+        let (state, suspension, lets_in, lets_out) = (next(), next(), next(), next());
 
         let home = of.scope();
         let state = state.map(|v| read_state(&home, &v)).transpose();
@@ -161,18 +161,18 @@ impl Keys {
             }
         };
 
-        let freeze = freeze.map(|v| (home, freezes::read(&v)));
+        let suspension = suspension.map(|v| (home, suspensions::read(&v)));
         let providers = providers.filter(|_| is_there && is_agreed);
         let outside = providers.map(|providers| Outside {
             name: of.home.clone(),
             uid: of.home_uid,
             providers,
-            frozen: frozen_by(freeze.as_slice()),
+            suspended: suspended_by(suspension.as_slice()),
         });
         Ok(AtHome {
             holds: outside.is_some(),
             stamps,
-            freeze,
+            suspension,
             outside,
         })
     }

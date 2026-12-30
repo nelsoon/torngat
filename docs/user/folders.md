@@ -135,8 +135,8 @@ condition.
 - A deny rule on what is moved, or on the organization, can stop a move: with the permissions `tenancy.projects.move` and
   `tenancy.folders.move`. A move of a folder asks nothing of the projects in it, so a rule on one of them, or one with a condition on a
   tag of theirs, does not stop it; the rule holds in the project after it as before.
-- A project that is [frozen](projects.md#when-the-operator-froze-it) is not moved, and nothing is while the organization is frozen. A folder with a
-  frozen project in it can be moved; the project stays frozen.
+- A project that is [suspended](projects.md#when-the-operator-suspended-it) is not moved, and nothing is while the organization is suspended. A folder with a
+  suspended project in it can be moved; the project stays suspended.
 
 ## Delete a folder
 

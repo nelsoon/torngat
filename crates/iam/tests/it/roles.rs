@@ -78,7 +78,7 @@ tenancy.projectQuotas.get: viewer, editor, admin, auditor
 tenancy.projectQuotas.update: admin
 tenancy.constraints.get: viewer, editor, admin, auditor
 tenancy.constraints.update: admin
-tenancy.freezes.list: viewer, editor, admin, auditor
+tenancy.suspensions.list: viewer, editor, admin, auditor
 iam.identityProviders.list: admin, auditor
 iam.identityProviders.create: admin
 iam.identityProviders.get: admin, auditor
@@ -159,11 +159,11 @@ platform.identityProviders.create: platform.admin
 platform.identityProviders.get: platform.viewer, platform.admin
 platform.identityProviders.update: platform.admin
 platform.identityProviders.delete: platform.admin
-platform.freezes.list: platform.viewer, platform.admin
-platform.freezes.create: platform.admin
-platform.freezes.get: platform.viewer, platform.admin
-platform.freezes.update: platform.admin
-platform.freezes.lift: platform.admin
+platform.suspensions.list: platform.viewer, platform.admin
+platform.suspensions.create: platform.admin
+platform.suspensions.get: platform.viewer, platform.admin
+platform.suspensions.update: platform.admin
+platform.suspensions.resume: platform.admin
 platform.quotas.list: platform.viewer, platform.admin
 platform.quotas.get: platform.viewer, platform.admin
 platform.quotas.update: platform.admin

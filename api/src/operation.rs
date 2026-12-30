@@ -65,7 +65,7 @@ pub struct Operation {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct OperationError {
     pub code: String,
-    /// Why, in one word for a program, such as `FROZEN` of a start that the platform refused; others can
+    /// Why, in one word for a program, such as `SUSPENDED` of a start that the platform refused; others can
     /// come. Absent when the code says all there is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
@@ -160,7 +160,7 @@ impl Operation {
             done: true,
             error: Some(OperationError {
                 code: "CANCELLED".to_owned(),
-                reason: Some("FROZEN".to_owned()),
+                reason: Some("SUSPENDED".to_owned()),
                 message: "the instance was deleted".to_owned(),
             }),
             message: Some("waiting".to_owned()),

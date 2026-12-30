@@ -283,7 +283,7 @@ torngat instance start vm-1 --project acme/web --wait
   |---|---|---|
   | `UNAVAILABLE` | `NO_CAPACITY` | the machine that holds your instance and its disks has not the memory free now. Start it again later, or [change it](#changing-the-size-of-an-instance) to less memory first; if it lasts, ask your operator |
   | `UNAVAILABLE` | `NODE_UNAVAILABLE` | the machine that holds your instance cannot start it now: it is down, or its software is not ready. Start it again later; if it lasts, ask your operator |
-  | `FAILED_PRECONDITION` | `FROZEN` | the operator [froze](projects.md#when-the-operator-froze-it) your project or organization just then. Start it after the lift |
+  | `FAILED_PRECONDITION` | `SUSPENDED` | the operator [suspended](projects.md#when-the-operator-suspended-it) your project or organization just then. Start it after the suspension ends |
 
 - A limit of your organization can refuse a start, at the request itself (`400`). Until the start is granted, a change of the
   instance is held to the limits as if it ran.
@@ -331,8 +331,8 @@ The command wants the project typed; the one of `TORNGAT_PROJECT` is not taken f
 
 - An instance that runs on a node is not removed at once. It stays, with `status.phase` `deleting`, until its node has
   stopped it. Then it disappears and its operation is done. Until then the operation is not done and its `message`
-  says "waiting for the instance's node to stop it". If the operator [froze](projects.md#when-the-operator-froze-it) your
-  project or organization meanwhile, the message is the same, and the instance goes once the freeze is lifted.
+  says "waiting for the instance's node to stop it". If the operator [suspended](projects.md#when-the-operator-suspended-it) your
+  project or organization meanwhile, the message is the same, and the instance goes once the suspension ends.
 - While it is `deleting` nothing can change it: a `PATCH`, a start and a stop are refused with
   `FAILED_PRECONDITION` ("being deleted").
 - A second delete of an instance that is `deleting` changes nothing and answers the same operation.
@@ -516,8 +516,8 @@ POST /v1/orgs/acme/projects/web/images?image_id=debian-13
 - `DELETE` answers with an operation too, done once the image and its storage are gone; an image that was not begun with is
   gone at once. If the image was still being imported, the operation of its create ends `CANCELLED`. A second `DELETE`
   meanwhile answers the same operation.
-- If the operator [froze](projects.md#when-the-operator-froze-it) your project or organization after you deleted an image, the
-  image still goes. An instance is different: it waits until the freeze is lifted.
+- If the operator [suspended](projects.md#when-the-operator-suspended-it) your project or organization after you deleted an image, the
+  image still goes. An instance is different: it waits until the suspension ends.
 - `status.phase`: `pending`, `importing`, `ready`, `failed` (`status.message` says why) or `deleting`. `status.size_bytes` is
   the size of the disk it holds (for a raw image, its length rounded up to 512 bytes), and `status.format` what was found.
 - The image's volumes are listed with the project's volumes, with `status.owner.image`. They cannot be changed, deleted or

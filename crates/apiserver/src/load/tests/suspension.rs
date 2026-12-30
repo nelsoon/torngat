@@ -1,27 +1,27 @@
-//! What the operator froze (#552) as the gate decides on it: who is refused what, what they are
-//! told, and what a request decided before the freeze still writes.
+//! What the operator suspended (#552) as the gate decides on it: who is refused what, what they are
+//! told, and what a request decided before the suspension still writes.
 
 use super::proof::{Asked, CORP_KEY, INSTANCE, NETWORK, UPLOAD_KEY, in_project, labels};
 use super::*;
 use torngat_api::tenancy::State as Life;
 use torngat_seam::project_key::ProjectKeyRecord;
 
-const FREEZES: &str = "/v1/platform/freezes";
+const SUSPENSIONS: &str = "/v1/platform/suspensions";
 const PART: &str = "/v1/orgs/acme/projects/web/images/up/upload/parts/2";
 const UPLOAD: &str = "/v1/orgs/acme/projects/web/images/up/upload";
 const CORP: &str = "/v1/orgs/acme/identityProviders/corp";
 
-/// How far a freeze goes.
+/// How far a suspension goes.
 pub(super) const LEVELS: [&str; 2] = ["changes", "stopped"];
 
 impl Env {
-    /// Freezes `on` as the operator does: the freeze's id.
-    async fn freeze(&self, on: &Scope) -> String {
-        self.freeze_to(on, "stopped").await
+    /// Suspends `on` as the operator does: the suspension's id.
+    async fn suspension(&self, on: &Scope) -> String {
+        self.suspension_to(on, "stopped").await
     }
 
     /// The same, as far as `level`.
-    pub(super) async fn freeze_to(&self, on: &Scope, level: &str) -> String {
+    pub(super) async fn suspension_to(&self, on: &Scope, level: &str) -> String {
         let names = on.segments();
         let mut body = json!({
             "organization": names[1], "level": level, "reason": "unpaid", "note": "ticket 4711",
@@ -30,27 +30,27 @@ impl Env {
             body["project"] = json!(project);
         }
         let key = Roles::default();
-        let (status, _, made) = self.call(key, "POST", FREEZES, body).await;
+        let (status, _, made) = self.call(key, "POST", SUSPENSIONS, body).await;
         assert_eq!(status, StatusCode::OK, "{made}");
         let made: Value = serde_json::from_str(&made).unwrap();
         made["uid"].as_str().unwrap().to_owned()
     }
 
-    pub(super) async fn lift(&self, freeze: &str) {
-        let uri = format!("{FREEZES}/{freeze}:lift");
+    pub(super) async fn resume(&self, suspension: &str) {
+        let uri = format!("{SUSPENSIONS}/{suspension}:resume");
         let why = json!({"reason": "paid"});
         let (status, _, body) = self.call(Roles::default(), "POST", &uri, why).await;
         assert_eq!(status, StatusCode::OK, "{body}");
     }
 
-    /// Makes the freeze `freeze` say `deletes`, as the operator does.
-    pub(super) async fn say(&self, freeze: &str, deletes: &str) {
-        self.change(freeze, json!({"deletes": deletes})).await;
+    /// Makes the suspension `suspension` say `deletes`, as the operator does.
+    pub(super) async fn say(&self, suspension: &str, deletes: &str) {
+        self.change(suspension, json!({"deletes": deletes})).await;
     }
 
-    /// Makes the freeze `freeze` say what is in `body`.
-    async fn change(&self, freeze: &str, mut body: Value) {
-        let uri = format!("{FREEZES}/{freeze}");
+    /// Makes the suspension `suspension` say what is in `body`.
+    async fn change(&self, suspension: &str, mut body: Value) {
+        let uri = format!("{SUSPENSIONS}/{suspension}");
         body["reason"] = json!("cleaning up");
         let (status, _, body) = self.call(Roles::default(), "PATCH", &uri, body).await;
         assert_eq!(status, StatusCode::OK, "{body}");
@@ -61,35 +61,35 @@ impl Env {
     }
 }
 
-/// F8: a create, a change or a delete that was let in, then the freeze of its project or its
+/// F8: a create, a change or a delete that was let in, then the suspension of its project or its
 /// organization, then its write: it is refused, writes nothing, and says why.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_create_racing_a_freeze_is_refused() {
+async fn a_create_racing_a_suspension_is_refused() {
     for on in [web(), org()] {
         for asked in in_project() {
             let what = format!("{} {} on {on:?}", asked.0, asked.1);
             let e = Env::filled().await;
             e.grant(&on, "editor", "eddy").await;
             let before = e.values().await;
-            let freeze = async || drop(e.freeze(&on).await);
-            let (status, body) = e.call_then(e.user("eddy"), asked, freeze).await;
+            let suspension = async || drop(e.suspension(&on).await);
+            let (status, body) = e.call_then(e.user("eddy"), asked, suspension).await;
             assert_eq!(status, StatusCode::FORBIDDEN, "{what}: {body}");
-            assert!(body.contains("FROZEN"), "{what}: {body}");
+            assert!(body.contains("SUSPENDED"), "{what}: {body}");
             assert_eq!(e.values().await, before, "{what}");
             e.store.shutdown().await.unwrap();
         }
     }
 }
 
-/// F10, F11: whoever may change something in what is frozen, the administrator's key too, is refused
-/// and told by which freeze and why, never who made it nor the operator's note. Everything can
-/// still be read. After the lift it goes through.
+/// F10, F11: whoever may change something in what is suspended, the administrator's key too, is refused
+/// and told by which suspension and why, never who made it nor the operator's note. Everything can
+/// still be read. After the suspension ends it goes through.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_frozen_customer_reads_and_is_told_why() {
+async fn a_suspended_customer_reads_and_is_told_why() {
     for on in [web(), org()] {
         let e = Env::filled().await;
         e.grant(&org(), "admin", "ann").await;
-        let freeze = e.freeze(&on).await;
+        let suspension = e.suspension(&on).await;
         let before = e.everything().await;
         let resource = crate::tenancy::path(&on);
         for (method, uri, body, _) in in_project() {
@@ -98,18 +98,18 @@ async fn a_frozen_customer_reads_and_is_told_why() {
             assert_eq!(by_ann.0, StatusCode::FORBIDDEN, "{uri}: {}", by_ann.2);
             assert_eq!((by_ann.0, &by_ann.2), (by_key.0, &by_key.2), "{uri}");
             let told: Value = serde_json::from_str(&by_ann.2).unwrap();
-            let message = format!("{resource} is frozen by the platform's operator: unpaid");
+            let message = format!("{resource} is suspended by the platform's operator: unpaid");
             assert_eq!(
                 told["error"],
                 json!({
                     "code": 403, "status": "PERMISSION_DENIED", "message": message,
                     "details": [{
                         "@type": "type.googleapis.com/google.rpc.ErrorInfo",
-                        "reason": "FROZEN",
+                        "reason": "SUSPENDED",
                         "domain": "api.torngat",
                         "metadata": {
-                            "resource": resource, "freeze": freeze, "level": "stopped",
-                            "freeze_reason": "unpaid",
+                            "resource": resource, "suspension": suspension, "level": "stopped",
+                            "suspension_reason": "unpaid",
                         },
                     }],
                 })
@@ -118,7 +118,7 @@ async fn a_frozen_customer_reads_and_is_told_why() {
         assert_eq!(e.everything().await, before, "{resource}");
         for uri in [
             "/v1/orgs/acme",
-            "/v1/orgs/acme/freezes",
+            "/v1/orgs/acme/suspensions",
             "/v1/orgs/acme/projects/web",
             PROVIDERS,
             NETWORKS,
@@ -133,19 +133,19 @@ async fn a_frozen_customer_reads_and_is_told_why() {
             let uri = format!("{INSTANCE}/{stream}");
             let (status, _, body) = e.call(e.user("ann"), "GET", &uri, json!({})).await;
             assert_ne!(status, StatusCode::FORBIDDEN, "{uri}: {body}");
-            assert!(!body.contains("FROZEN"), "{uri}: {body}");
+            assert!(!body.contains("SUSPENDED"), "{uri}: {body}");
         }
-        e.lift(&freeze).await;
+        e.resume(&suspension).await;
         let (status, _, body) = e.call(e.user("ann"), "PATCH", NETWORK, labels()).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         e.store.shutdown().await.unwrap();
     }
 }
 
-/// Whoever may not change it anyway is not told that it is frozen: a reader, someone with no role,
+/// Whoever may not change it anyway is not told that it is suspended: a reader, someone with no role,
 /// someone of another organization get the answer they got before, byte for byte.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_freeze_is_not_told_to_whom_it_does_not_stop() {
+async fn a_suspension_is_not_told_to_whom_it_does_not_stop() {
     let e = Env::filled().await;
     e.grant(&org(), "viewer", "vera").await;
     e.grant(&org(), "admin", "ann").await;
@@ -162,16 +162,16 @@ async fn a_freeze_is_not_told_to_whom_it_does_not_stop() {
         told
     };
     let before = ask().await;
-    e.freeze(&org()).await;
-    e.freeze(&web()).await;
+    e.suspension(&org()).await;
+    e.suspension(&web()).await;
     assert_eq!(ask().await, before);
     e.store.shutdown().await.unwrap();
 }
 
-/// F17: a freeze whose record cannot be read refuses the same, without a reason to tell, and the
-/// operator lifts it.
+/// F17: a suspension whose record cannot be read refuses the same, without a reason to tell, and the
+/// operator resumes it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_damaged_freeze_refuses() {
+async fn a_damaged_suspension_refuses() {
     for (key, on) in [
         ("holds/orgs/acme", org()),
         ("holds/orgs/acme/projects/web", web()),
@@ -192,32 +192,32 @@ async fn a_damaged_freeze_refuses() {
         if on != org() {
             of["project"] = json!("web");
         }
-        let lift = format!("{FREEZES}:lift");
-        let (status, _, body) = e.call(Roles::default(), "POST", &lift, of).await;
+        let resume = format!("{SUSPENSIONS}:resume");
+        let (status, _, body) = e.call(Roles::default(), "POST", &resume, of).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(ask().await.0, StatusCode::OK);
         e.store.shutdown().await.unwrap();
     }
 }
 
-/// An administrator of a frozen organization can stop an identity provider, which only takes access
+/// An administrator of a suspended organization can stop an identity provider, which only takes access
 /// away, and nothing else of it: not start it, change it, delete it or make another.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_frozen_customer_can_still_stop_a_provider() {
+async fn a_suspended_customer_can_still_stop_a_provider() {
     let e = Env::new().await;
     let mut corp = provider(&org(), Uuid::from_u128(9));
     corp["metadata"]["name"] = json!("corp");
     e.put(CORP_KEY, corp).await;
     e.grant(&org(), "admin", "ann").await;
-    // Let in before the freeze and written after it: decided again, and it still goes through.
+    // Let in before the suspension and written after it: decided again, and it still goes through.
     let stop: Asked = (
         "POST",
         "/v1/orgs/acme/identityProviders/corp:disable",
         json!({}),
         CORP_KEY,
     );
-    let freeze = async || drop(e.freeze(&org()).await);
-    let (status, body) = e.call_then(e.user("ann"), stop.clone(), freeze).await;
+    let suspension = async || drop(e.suspension(&org()).await);
+    let (status, body) = e.call_then(e.user("ann"), stop.clone(), suspension).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let disabled = async || {
         let read = e.store.get(&at(CORP_KEY)).await.unwrap().unwrap();
@@ -243,20 +243,20 @@ async fn a_frozen_customer_can_still_stop_a_provider() {
     ] {
         let (status, _, body) = e.call(e.user("ann"), method, uri, body).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{method} {uri}: {body}");
-        assert!(body.contains("FROZEN"), "{method} {uri}: {body}");
+        assert!(body.contains("SUSPENDED"), "{method} {uri}: {body}");
     }
     assert_eq!(e.everything().await, before);
     e.store.shutdown().await.unwrap();
 }
 
-/// No role is given or taken away on what is frozen, itself or by its organization's freeze, also by
+/// No role is given or taken away on what is suspended, itself or by its organization's suspension, also by
 /// a request that was let in before; the administrator's key is refused the same, and who has which
-/// role is still read. After the lift it goes through.
+/// role is still read. After the suspension ends it goes through.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_frozen_customer_gives_and_takes_no_role() {
+async fn a_suspended_customer_gives_and_takes_no_role() {
     const ON_ORG: &str = "/v1/orgs/acme/roleBindings";
     const ON_WEB: &str = "/v1/orgs/acme/projects/web/roleBindings";
-    for (frozen, on, all) in [
+    for (suspended, on, all) in [
         (org(), org(), ON_ORG),
         (org(), web(), ON_WEB),
         (web(), web(), ON_WEB),
@@ -276,20 +276,20 @@ async fn a_frozen_customer_gives_and_takes_no_role() {
             ("POST", all, new.clone()),
             ("DELETE", one.as_str(), json!({})),
         ] {
-            let what = format!("{method} on {on:?}, frozen: {frozen:?}");
+            let what = format!("{method} on {on:?}, suspended: {suspended:?}");
             let (reached, go) = e.store.pause_next_get(state_key(&on).unwrap());
-            let freeze = async {
+            let suspension = async {
                 reached.await.unwrap();
-                let freeze = e.freeze(&frozen).await;
+                let suspension = e.suspension(&suspended).await;
                 drop(go);
-                freeze
+                suspension
             };
             let let_in = e.call(e.user("ann"), method, uri, body.clone());
-            let both = async { tokio::join!(let_in, freeze) };
+            let both = async { tokio::join!(let_in, suspension) };
             let both = tokio::time::timeout(Duration::from_secs(60), both).await;
-            let ((status, _, told), freeze) = both.unwrap();
+            let ((status, _, told), suspension) = both.unwrap();
             assert_eq!(status, StatusCode::FORBIDDEN, "{what}: {told}");
-            assert!(told.contains("FROZEN"), "{what}: {told}");
+            assert!(told.contains("SUSPENDED"), "{what}: {told}");
             for later in [
                 e.call(e.user("ann"), method, uri, body.clone()).await,
                 e.call(Roles::default(), method, uri, body).await,
@@ -301,7 +301,7 @@ async fn a_frozen_customer_gives_and_takes_no_role() {
                 let read = e.status(e.user("ann"), "GET", uri).await;
                 assert_eq!(read, StatusCode::OK, "{uri}, {what}");
             }
-            e.lift(&freeze).await;
+            e.resume(&suspension).await;
         }
         let (status, _, body) = e.call(e.user("ann"), "DELETE", &one, json!({})).await;
         assert_eq!(status, StatusCode::OK, "{body}");
@@ -310,10 +310,10 @@ async fn a_frozen_customer_gives_and_takes_no_role() {
     }
 }
 
-/// A frozen customer is told of the freeze, not of a limit that the request goes over too (#561), and
-/// reads the limits and does not change them. After the lift the limit is told.
+/// A suspended customer is told of the suspension, not of a limit that the request goes over too (#561), and
+/// reads the limits and does not change them. After the suspension ends the limit is told.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_freeze_is_told_before_a_limit() {
+async fn a_suspension_is_told_before_a_limit() {
     const LIMITS: &str = "/v1/orgs/acme/constraints";
     const VOLUME: &str = "/v1/orgs/acme/projects/web/volumes?volume_id=big";
     let e = Env::filled().await;
@@ -333,17 +333,17 @@ async fn a_freeze_is_told_before_a_limit() {
     let looser = json!({"spec": looser["spec"], "etag": set["etag"]});
 
     for on in [web(), org()] {
-        let freeze = e.freeze(&on).await;
+        let suspension = e.suspension(&on).await;
         let (status, told) = ask("POST", VOLUME, &volume).await;
         let reason = &told["error"]["details"][0]["reason"];
-        assert_eq!((status, reason), (403, &json!("FROZEN")), "{on:?}: {told}");
+        assert_eq!((status, reason), (403, &json!("SUSPENDED")), "{on:?}: {told}");
         assert_eq!(ask("GET", LIMITS, &json!(null)).await, (200, set.clone()));
         if on == org() {
             let (status, told) = ask("PUT", LIMITS, &looser).await;
             let reason = &told["error"]["details"][0]["reason"];
-            assert_eq!((status, reason), (403, &json!("FROZEN")), "{told}");
+            assert_eq!((status, reason), (403, &json!("SUSPENDED")), "{told}");
         }
-        e.lift(&freeze).await;
+        e.resume(&suspension).await;
         let (status, told) = ask("POST", VOLUME, &volume).await;
         let said = &told["error"]["status"];
         assert_eq!(
@@ -357,11 +357,11 @@ async fn a_freeze_is_told_before_a_limit() {
     e.store.shutdown().await.unwrap();
 }
 
-/// An empty project marked for deletion before its organization is frozen is ended all the same, and
-/// its key destroyed: a freeze of the organization does not put it back. One that has a volume by then
+/// An empty project marked for deletion before its organization is suspended is ended all the same, and
+/// its key destroyed: a suspension of the organization does not put it back. One that has a volume by then
 /// is refused and put back, and its key stays.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_project_marked_before_its_organization_s_freeze_is_ended() {
+async fn a_project_marked_before_its_organization_s_suspension_is_ended() {
     for volume in [false, true] {
         let e = Env::new().await;
         e.grant(&org(), "admin", "ann").await;
@@ -370,7 +370,7 @@ async fn a_project_marked_before_its_organization_s_freeze_is_ended() {
         let (marked, go) = e.store.pause_after_next_put(state_key(&web()).unwrap());
         let meanwhile = async {
             marked.await.unwrap();
-            e.freeze(&org()).await;
+            e.suspension(&org()).await;
             if volume {
                 let left = json!({"metadata": {"name": "left"}});
                 e.put("storage/orgs/acme/projects/web/volumes/left", left)
@@ -401,10 +401,10 @@ async fn a_project_marked_before_its_organization_s_freeze_is_ended() {
 }
 
 /// An organization's own roles, tags and deny rules are not made, changed, attached or deleted while it is
-/// frozen, also by a request that was let in before, and are still read. A freeze of one of its
+/// suspended, also by a request that was let in before, and are still read. A suspension of one of its
 /// projects leaves them to it, that project's tags too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_frozen_organization_changes_no_role_tag_or_deny_rule_of_its_own() {
+async fn a_suspended_organization_changes_no_role_tag_or_deny_rule_of_its_own() {
     const ROLES: &str = "/v1/orgs/acme/roles";
     const NEW: &str = "/v1/orgs/acme/roles?role_id=new";
     const OPS: &str = "/v1/orgs/acme/roles/ops";
@@ -423,7 +423,7 @@ async fn a_frozen_organization_changes_no_role_tag_or_deny_rule_of_its_own() {
     let e = Env::new().await;
     e.grant(&org(), "admin", "ann").await;
     let role = json!({"permissions": ["network.networks.get"]});
-    let on_web = e.freeze(&web()).await;
+    let on_web = e.suspension(&web()).await;
     let make = "/v1/orgs/acme/roles?role_id=ops";
     let env = json!({"name": "env", "values": [{"name": "prod"}]});
     let tag = json!({"key": "env", "value": "prod"});
@@ -440,7 +440,7 @@ async fn a_frozen_organization_changes_no_role_tag_or_deny_rule_of_its_own() {
         let (status, _, body) = e.call(e.user("ann"), "POST", uri, body).await;
         assert_eq!(status, StatusCode::OK, "{uri}: {body}");
     }
-    e.lift(&on_web).await;
+    e.resume(&on_web).await;
 
     let own = ["roles", "tag-keys", "tags", "denyrules"].map(|of| given_on(&org(), of).unwrap());
     let own: Vec<_> = own.into_iter().chain(given_on(&web(), "tags")).collect();
@@ -468,18 +468,18 @@ async fn a_frozen_organization_changes_no_role_tag_or_deny_rule_of_its_own() {
         ("DELETE", RULE, json!({})),
     ] {
         let (reached, go) = e.store.pause_next_get(state_key(&org()).unwrap());
-        let freeze = async {
+        let suspension = async {
             reached.await.unwrap();
-            let freeze = e.freeze(&org()).await;
+            let suspension = e.suspension(&org()).await;
             drop(go);
-            freeze
+            suspension
         };
         let let_in = e.call(e.user("ann"), method, uri, body.clone());
-        let both = async { tokio::join!(let_in, freeze) };
+        let both = async { tokio::join!(let_in, suspension) };
         let both = tokio::time::timeout(Duration::from_secs(60), both).await;
-        let ((status, _, told), freeze) = both.unwrap();
+        let ((status, _, told), suspension) = both.unwrap();
         assert_eq!(status, StatusCode::FORBIDDEN, "{method} {uri}: {told}");
-        assert!(told.contains("FROZEN"), "{method} {uri}: {told}");
+        assert!(told.contains("SUSPENDED"), "{method} {uri}: {told}");
         let later = e.call(e.user("ann"), method, uri, body).await;
         assert_eq!((later.0, later.2), (status, told), "{method} {uri}");
         assert_eq!(stored().await, before, "{method} {uri}");
@@ -487,7 +487,7 @@ async fn a_frozen_organization_changes_no_role_tag_or_deny_rule_of_its_own() {
             let status = e.status(e.user("ann"), "GET", read).await;
             assert_eq!(status, StatusCode::OK, "{read}, {method} {uri}");
         }
-        e.lift(&freeze).await;
+        e.resume(&suspension).await;
     }
     for uri in [OPS, WEB_TAG, ENV, RULE] {
         let (status, _, body) = e.call(e.user("ann"), "DELETE", uri, json!({})).await;
@@ -497,10 +497,10 @@ async fn a_frozen_organization_changes_no_role_tag_or_deny_rule_of_its_own() {
     e.store.shutdown().await.unwrap();
 }
 
-/// F25: an upload's parts and its finish are refused under a freeze; what was sent stays and can be
-/// read, and the upload goes on after the lift.
+/// F25: an upload's parts and its finish are refused under a suspension; what was sent stays and can be
+/// read, and the upload goes on after the suspension ends.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_upload_waits_out_a_freeze() {
+async fn an_upload_waits_out_a_suspension() {
     let e = Env::new().await;
     e.upload().await;
     e.grant(&web(), "editor", "eddy").await;
@@ -510,50 +510,50 @@ async fn an_upload_waits_out_a_freeze() {
     };
     let sent = ask("GET", UPLOAD).await;
     assert_eq!(sent.0, StatusCode::OK, "{}", sent.1);
-    let freeze = e.freeze(&org()).await;
+    let suspension = e.suspension(&org()).await;
     let image = e.value(UPLOAD_KEY).await;
     let finish = format!("{UPLOAD}:finish");
     for (method, uri) in [("PUT", PART), ("POST", finish.as_str())] {
         let (status, body) = ask(method, uri).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{uri}: {body}");
-        assert!(body.contains("FROZEN"), "{uri}: {body}");
+        assert!(body.contains("SUSPENDED"), "{uri}: {body}");
     }
     assert_eq!(ask("GET", UPLOAD).await, sent);
     assert_eq!(e.value(UPLOAD_KEY).await, image);
-    e.lift(&freeze).await;
+    e.resume(&suspension).await;
     let (status, body) = ask("PUT", PART).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     e.store.shutdown().await.unwrap();
 }
 
-/// F15, and a freeze goes by the name: what is under one is not deleted, by its own freeze or by its
+/// F15, and a suspension goes by the name: what is under one is not deleted, by its own suspension or by its
 /// organization's, so no later project of the name comes under it, nor escapes it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_frozen_thing_is_not_deleted() {
+async fn a_suspended_thing_is_not_deleted() {
     for on in [web(), org()] {
         let e = Env::new().await;
         e.grant(&org(), "admin", "ann").await;
         let of = uid(&e.store, &web()).await;
         let uri = format!("/v1/orgs/acme/projects/web?uid={of}");
-        let freeze = e.freeze(&on).await;
+        let suspension = e.suspension(&on).await;
         let before = e.everything().await;
         let (status, _, body) = e.call(e.user("ann"), "DELETE", &uri, json!({})).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
-        assert!(body.contains("FROZEN"), "{body}");
+        assert!(body.contains("SUSPENDED"), "{body}");
         assert_eq!(e.everything().await, before);
-        e.lift(&freeze).await;
+        e.resume(&suspension).await;
         let (status, _, body) = e.call(e.user("ann"), "DELETE", &uri, json!({})).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         e.store.shutdown().await.unwrap();
     }
 }
 
-/// The platform's own organization (#553) is frozen as any other: the administrator's key, the only
-/// way in, is refused its changes there, and still freezes and lifts, on the platform's routes. Its
-/// delete is no freeze's to refuse: it never passes, frozen or not. Asked of the operators' side, which
+/// The platform's own organization (#553) is suspended as any other: the administrator's key, the only
+/// way in, is refused its changes there, and still suspends and resumes, on the platform's routes. Its
+/// delete is no suspension's to refuse: it never passes, suspended or not. Asked of the operators' side, which
 /// alone serves it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_platform_organization_is_frozen_as_any_other() {
+async fn the_platform_organization_is_suspended_as_any_other() {
     const SYSTEM: &str = "/v1/platform/organizations/system";
     const NEW: &str = "/v1/orgs/system/projects?project_id=tools";
     let e = Env::new().await;
@@ -577,7 +577,7 @@ async fn the_platform_organization_is_frozen_as_any_other() {
     };
     undeleted().await;
 
-    let freeze = e.freeze(&system).await;
+    let suspension = e.suspension(&system).await;
     let before = e.everything().await;
     for (method, uri, body) in [
         ("POST", "/v1/orgs/system/projects?project_id=more", new),
@@ -595,25 +595,25 @@ async fn the_platform_organization_is_frozen_as_any_other() {
     ] {
         let (status, _, told) = call(method, uri, body).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{uri}: {told}");
-        assert!(told.contains("FROZEN"), "{uri}: {told}");
+        assert!(told.contains("SUSPENDED"), "{uri}: {told}");
     }
     undeleted().await;
     assert_eq!(e.everything().await, before);
     let (status, _, body) = call("GET", "/v1/orgs/system/projects/tools", json!({})).await;
     assert_eq!(status, StatusCode::OK, "{body}");
 
-    e.lift(&freeze).await;
+    e.resume(&suspension).await;
     let (status, _, body) = call("PATCH", "/v1/orgs/system", labels()).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     e.store.shutdown().await.unwrap();
 }
 
-/// #553: which side serves an organization is said before its freeze. On the customers' side a freeze
-/// of the platform's own organization changes no answer, also on the one change that passes a freeze;
-/// on the operators' side a freeze of a customer's changes none. Nobody is told of it there, not the
+/// #553: which side serves an organization is said before its suspension. On the customers' side a suspension
+/// of the platform's own organization changes no answer, also on the one change that passes a suspension;
+/// on the operators' side a suspension of a customer's changes none. Nobody is told of it there, not the
 /// administrator's key either, which on the customers' side is told where the organization is.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_side_tells_of_no_freeze_of_an_organization_it_does_not_serve() {
+async fn a_side_tells_of_no_suspension_of_an_organization_it_does_not_serve() {
     const STOP: &str = "/v1/orgs/{org}/identityProviders/corp:disable";
     let e = Env::filled().await;
     crate::ensure_platform_organization(&e.store).await.unwrap();
@@ -662,17 +662,17 @@ async fn a_side_tells_of_no_freeze_of_an_organization_it_does_not_serve() {
     };
     let before = ask().await;
     let system = Name::new("system").unwrap();
-    e.freeze(&Scope::Organization { org: system }).await;
-    e.freeze(&org()).await;
+    e.suspension(&Scope::Organization { org: system }).await;
+    e.suspension(&org()).await;
     assert_eq!(ask().await, before);
     e.store.shutdown().await.unwrap();
 }
 
-/// A freeze that allows deletes lets those through, of whoever may make them, and nothing else. With
+/// A suspension that allows deletes lets those through, of whoever may make them, and nothing else. With
 /// another over the same thing that refuses them, or that cannot be read, they are refused, and the
 /// refusal names that one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_freeze_that_allows_deletes_lets_only_those_through() {
+async fn a_suspension_that_allows_deletes_lets_only_those_through() {
     for (on, other, other_key) in [
         (web(), org(), "holds/orgs/acme"),
         (org(), web(), "holds/orgs/acme/projects/web"),
@@ -680,8 +680,8 @@ async fn a_freeze_that_allows_deletes_lets_only_those_through() {
         let e = Env::filled().await;
         e.grant(&org(), "admin", "ann").await;
         e.grant(&org(), "viewer", "vera").await;
-        let freeze = e.freeze(&on).await;
-        e.say(&freeze, "allowed").await;
+        let suspension = e.suspension(&on).await;
+        e.say(&suspension, "allowed").await;
         let before = e.values().await;
         let refused = async |deletes: Option<(&Scope, Option<&str>)>| {
             for (method, uri, body, _) in in_project() {
@@ -694,17 +694,17 @@ async fn a_freeze_that_allows_deletes_lets_only_those_through() {
                 assert_eq!(status, StatusCode::FORBIDDEN, "{method} {uri}: {body}");
                 let told: Value = serde_json::from_str(&body).unwrap();
                 let about = &told["error"]["details"][0];
-                assert_eq!(about["reason"], "FROZEN", "{method} {uri}: {body}");
+                assert_eq!(about["reason"], "SUSPENDED", "{method} {uri}: {body}");
                 if let Some((by, id)) = deletes {
                     let about = &about["metadata"];
                     assert_eq!(about["resource"], crate::tenancy::path(by), "{body}");
-                    assert_eq!(about["freeze"].as_str(), id, "{body}");
+                    assert_eq!(about["suspension"].as_str(), id, "{body}");
                 }
             }
             assert_eq!(e.values().await, before, "{on:?}");
         };
         refused(None).await;
-        let second = e.freeze(&other).await;
+        let second = e.suspension(&other).await;
         refused(Some((&other, Some(&second)))).await;
         e.put(other_key, json!({"v": 2})).await;
         refused(Some((&other, None))).await;
@@ -712,7 +712,7 @@ async fn a_freeze_that_allows_deletes_lets_only_those_through() {
             .delete(at(other_key), torngat_store::Precondition::None)
             .await
             .unwrap();
-        let second = e.freeze(&other).await;
+        let second = e.suspension(&other).await;
         e.say(&second, "allowed").await;
         for (method, uri, body, _) in in_project().into_iter().filter(|a| a.0 == "DELETE") {
             let (status, _, body) = e.call(e.user("ann"), method, uri, body).await;
@@ -723,7 +723,7 @@ async fn a_freeze_that_allows_deletes_lets_only_those_through() {
 }
 
 /// A delete let in while deletes were allowed, then the operator refuses them, then its write: it is
-/// refused and writes nothing, under the freeze of its project or of its organization. So is the
+/// refused and writes nothing, under the suspension of its project or of its organization. So is the
 /// mark of a project's delete, under its organization's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_delete_racing_the_end_of_deletes_is_refused() {
@@ -732,13 +732,13 @@ async fn a_delete_racing_the_end_of_deletes_is_refused() {
             let what = format!("{} on {on:?}", asked.1);
             let e = Env::filled().await;
             e.grant(&on, "editor", "eddy").await;
-            let freeze = e.freeze(&on).await;
-            e.say(&freeze, "allowed").await;
+            let suspension = e.suspension(&on).await;
+            e.say(&suspension, "allowed").await;
             let before = e.values().await;
-            let refuse = async || e.say(&freeze, "refused").await;
+            let refuse = async || e.say(&suspension, "refused").await;
             let (status, body) = e.call_then(e.user("eddy"), asked, refuse).await;
             assert_eq!(status, StatusCode::FORBIDDEN, "{what}: {body}");
-            assert!(body.contains("FROZEN"), "{what}: {body}");
+            assert!(body.contains("SUSPENDED"), "{what}: {body}");
             assert_eq!(e.values().await, before, "{what}");
             e.store.shutdown().await.unwrap();
         }
@@ -746,40 +746,40 @@ async fn a_delete_racing_the_end_of_deletes_is_refused() {
     const WEB_STATE: &str = "tenancy/state/orgs/acme/projects/web";
     let e = Env::new().await;
     e.grant(&org(), "admin", "ann").await;
-    let freeze = e.freeze(&org()).await;
-    e.say(&freeze, "allowed").await;
+    let suspension = e.suspension(&org()).await;
+    e.say(&suspension, "allowed").await;
     let before = e.value(WEB_STATE).await;
     let uri = format!(
         "/v1/orgs/acme/projects/web?uid={}",
         uid(&e.store, &web()).await
     );
     let asked = ("DELETE", &*uri.leak(), json!({}), WEB_STATE);
-    let refuse = async || e.say(&freeze, "refused").await;
+    let refuse = async || e.say(&suspension, "refused").await;
     let (status, body) = e.call_then(e.user("ann"), asked, refuse).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
-    assert!(body.contains("FROZEN"), "{body}");
+    assert!(body.contains("SUSPENDED"), "{body}");
     assert_eq!(e.value(WEB_STATE).await, before);
     e.store.shutdown().await.unwrap();
 }
 
-/// What is frozen itself is never deleted, whatever its freeze allows, so the freeze is never left
-/// for another object of the name. A project that only its organization's freeze is over can be, and
-/// none is made of its name before the lift.
+/// What is suspended itself is never deleted, whatever its suspension allows, so the suspension is never left
+/// for another object of the name. A project that only its organization's suspension is over can be, and
+/// none is made of its name before the suspension ends.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_freeze_that_allows_deletes_keeps_what_it_is_on() {
+async fn a_suspension_that_allows_deletes_keeps_what_it_is_on() {
     const PROJECTS: &str = "/v1/orgs/acme/projects?project_id=web";
     let e = Env::new().await;
     e.grant(&org(), "admin", "ann").await;
     let of = uid(&e.store, &web()).await;
     let project = format!("/v1/orgs/acme/projects/web?uid={of}");
-    let on_web = e.freeze(&web()).await;
+    let on_web = e.suspension(&web()).await;
     e.say(&on_web, "allowed").await;
-    let on_org = e.freeze(&org()).await;
+    let on_org = e.suspension(&org()).await;
     e.say(&on_org, "allowed").await;
     let before = e.everything().await;
     let refused = |(status, _, body): (StatusCode, axum::http::HeaderMap, String)| {
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-        assert!(body.contains("is frozen by"), "{body}");
+        assert!(body.contains("is suspended by"), "{body}");
     };
     refused(e.call(e.user("ann"), "DELETE", &project, json!({})).await);
     for uri in [project.as_str(), "/v1/platform/organizations/acme"] {
@@ -787,7 +787,7 @@ async fn a_freeze_that_allows_deletes_keeps_what_it_is_on() {
     }
     assert_eq!(e.everything().await, before);
 
-    e.lift(&on_web).await;
+    e.resume(&on_web).await;
     let (status, _, body) = e.call(e.user("ann"), "DELETE", &project, json!({})).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let make = async || {
@@ -797,21 +797,21 @@ async fn a_freeze_that_allows_deletes_keeps_what_it_is_on() {
     };
     let (status, body) = make().await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
-    assert!(body.contains("FROZEN"), "{body}");
-    e.lift(&on_org).await;
+    assert!(body.contains("SUSPENDED"), "{body}");
+    e.resume(&on_org).await;
     let (status, body) = make().await;
     assert_eq!(status, StatusCode::OK, "{body}");
     e.store.shutdown().await.unwrap();
 }
 
-/// A freeze of changes alone refuses the same as one that stops, and says its level.
+/// A suspension of changes alone refuses the same as one that stops, and says its level.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_freeze_of_changes_refuses_as_one_that_stops() {
+async fn a_suspension_of_changes_refuses_as_one_that_stops() {
     for on in [web(), org()] {
         let e = Env::filled().await;
         e.grant(&org(), "admin", "ann").await;
-        let freeze = e.freeze(&on).await;
-        e.change(&freeze, json!({"level": "changes"})).await;
+        let suspension = e.suspension(&on).await;
+        e.change(&suspension, json!({"level": "changes"})).await;
         let before = e.values().await;
         let refused = async |level: &str, id: &str, deletes: bool| {
             for (method, uri, body, _) in in_project() {
@@ -823,25 +823,25 @@ async fn a_freeze_of_changes_refuses_as_one_that_stops() {
                 let told: Value = serde_json::from_str(&body).unwrap();
                 let about = &told["error"]["details"][0]["metadata"];
                 assert_eq!(about["level"], level, "{method} {uri}: {body}");
-                assert_eq!(about["freeze"], id, "{method} {uri}: {body}");
+                assert_eq!(about["suspension"], id, "{method} {uri}: {body}");
             }
             assert_eq!(e.values().await, before, "{on:?}");
         };
-        refused("changes", &freeze, true).await;
-        // Of a delete the refusal names the freeze that refuses deletes, of another change the one
+        refused("changes", &suspension, true).await;
+        // Of a delete the refusal names the suspension that refuses deletes, of another change the one
         // that goes furthest, whichever is on the organization.
         let other = if on == web() { org() } else { web() };
-        let second = e.freeze(&other).await;
+        let second = e.suspension(&other).await;
         refused("stopped", &second, true).await;
         e.change(&second, json!({"deletes": "allowed"})).await;
         refused("stopped", &second, false).await;
         for (method, uri, body, _) in in_project() {
             if method == "DELETE" {
                 let (_, _, body) = e.call(e.user("ann"), method, uri, body).await;
-                assert!(body.contains(&freeze), "{uri}: {body}");
+                assert!(body.contains(&suspension), "{uri}: {body}");
             }
         }
-        e.change(&freeze, json!({"deletes": "allowed"})).await;
+        e.change(&suspension, json!({"deletes": "allowed"})).await;
         for (method, uri, body, _) in in_project() {
             if method == "DELETE" {
                 let (status, _, body) = e.call(e.user("ann"), method, uri, body).await;

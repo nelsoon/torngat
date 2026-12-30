@@ -733,7 +733,7 @@ fn the_second_read_s_worst_case_fits_its_bound() {
         at_home: Some(AtHome {
             holds: true,
             stamps: ["iam/home", "iam/session"].map(|key| stamp(at(key))).into(),
-            freeze: None,
+            suspension: None,
             outside: None,
         }),
         ..Loaded::default()

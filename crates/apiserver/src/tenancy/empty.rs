@@ -1,22 +1,22 @@
 //! What an organization must be for somebody to be let into it with no word of anybody in it: empty, and
-//! not frozen (#556, #557). Asked when a first code for its super admin is made, and again when
+//! not suspended (#556, #557). Asked when a first code for its super admin is made, and again when
 //! that code is used.
 //!
 //! Whoever writes on this answer does it on the revision of the organization's state key that was read
 //! before: a provider, a role binding, a local user, a group of them, a service account, what the organization says of another
-//! ([`crate::outside`]), a freeze and a super admin each move that key. A project and a folder do
+//! ([`crate::outside`]), a suspension and a super admin each move that key. A project and a folder do
 //! not; one that appears meanwhile was made with an administrator's key, as nobody has a role there.
 
 use torngat_api::{Name, Scope};
 use torngat_store::{Key, KeyError, Prefix};
 
-use super::delete::freeze_key;
+use super::delete::suspension_key;
 use super::path;
 use crate::groups::groups;
 use crate::load::given_on;
 use crate::pages::DEFAULT_PAGE;
 use crate::users::users;
-use crate::{ApiError, AppState, freezes};
+use crate::{ApiError, AppState, suspensions};
 
 /// Refuses what only an empty organization gets once `org` has something. Asked of the keys: what cannot
 /// be read is there too. A local user, a service account and what the organization says of another count:
@@ -81,10 +81,10 @@ pub(super) async fn an_object_of(st: &AppState, org: &Name) -> Result<Option<Key
     }
 }
 
-/// Refuses while `of` is frozen, whether the freeze can be read or not.
-pub(crate) async fn refuse_frozen(st: &AppState, of: &Scope) -> Result<(), ApiError> {
-    match st.seam.get(&freeze_key(of)?).await? {
-        Some(v) => Err(ApiError::frozen(of, freezes::read(&v))),
+/// Refuses while `of` is suspended, whether the suspension can be read or not.
+pub(crate) async fn refuse_suspended(st: &AppState, of: &Scope) -> Result<(), ApiError> {
+    match st.seam.get(&suspension_key(of)?).await? {
+        Some(v) => Err(ApiError::suspended(of, suspensions::read(&v))),
         None => Ok(()),
     }
 }

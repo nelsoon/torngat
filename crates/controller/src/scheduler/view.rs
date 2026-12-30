@@ -8,7 +8,7 @@
 //! [`super::Placing`]), a barrier answered ([`Seam::barrier`], with the view's fence: the run and
 //! the view's number, so that the handle lets in no placement of an older view from then on and
 //! waits for those it let in, #144 S2-4b, owner's decision Q402 a), then one linearizable read of
-//! the nodes, the instances and the freezes; the lead token is compared after the read. A
+//! the nodes, the instances and the suspensions; the lead token is compared after the read. A
 //! barrier's success does not prove the lead: the read (a read index) and the token comparison do.
 //! Every call goes through the scheduling caller's handle.
 //!
@@ -16,9 +16,9 @@
 //! a pass was dropped with writes in flight, or when it did not reach a pass's confirmation in
 //! time; and it is dropped when the lead it was built in is over. Its feed makes no store call.
 //!
-//! It also keeps the operator's freezes ([`torngat_seam::holds`], #552), read and watched with the
-//! rest: a frozen instance is kept as any other and left out where a pass takes its copy
-//! ([`Views::snapshot`]), so that a lift, which writes no instance, has it placed at the next pass.
+//! It also keeps the operator's suspensions ([`torngat_seam::holds`], #552), read and watched with the
+//! rest: a suspended instance is kept as any other and left out where a pass takes its copy
+//! ([`Views::snapshot`]), so that a resume, which writes no instance, has it placed at the next pass.
 //!
 //! It also keeps the instances with a pending operation (#157 PR B2, owner's decision Q357 b): the
 //! scheduler's pass completes the finished ones from it, beside its placements. And what the
@@ -35,7 +35,7 @@ use std::time::{Duration, Instant};
 use torngat_api::Name;
 use torngat_api::compute::{Instance, PowerState};
 use torngat_api::node::{Node, NodePhase, SchedulerRunState, SchedulerStatus};
-use torngat_seam::holds::{self, Frozen};
+use torngat_seam::holds::{self, Suspended};
 use torngat_seam::record::Record;
 use torngat_seam::{Fence, Watch};
 use torngat_store::{Event, Key, LeadToken, Prefix, StoreError};
@@ -168,10 +168,10 @@ struct View {
     nodes: BTreeMap<Key, (Node, u64)>,
     instances: BTreeMap<Key, Slot>,
     /// The instances to complete ([`Op`]), each gone at its completion's change. Whether one is due is
-    /// asked when a pass takes them ([`Views::due`]): it depends on the freezes.
+    /// asked when a pass takes them ([`Views::due`]): it depends on the suspensions.
     ops: BTreeMap<Key, Op>,
-    /// The organizations and projects frozen (#552), by their records' keys.
-    frozen: Frozen,
+    /// The organizations and projects suspended (#552), by their records' keys.
+    suspended: Suspended,
     nodes_prefix: Prefix,
     holds_prefix: Prefix,
     /// What a pass asks its feed to hold: every change up to this index, by this instant.
@@ -202,7 +202,7 @@ impl View {
                     None => self.nodes.remove(&e.key),
                 };
             } else if e.key.has_prefix(&self.holds_prefix) {
-                self.frozen.apply(&e.key, value);
+                self.suspended.apply(&e.key, value);
             } else {
                 self.put_instance(&e.key, e.revision, value);
             }
@@ -709,7 +709,7 @@ impl Views {
     }
 
     /// From the view `number`, if it is still settled, as one copy: the nodes (`given`, or the
-    /// view's) and the tally, nothing frozen among what is to be placed (#552). The nodes are
+    /// view's) and the tally, nothing suspended among what is to be placed (#552). The nodes are
     /// copied only if something is to be placed.
     pub(super) fn snapshot(
         &self,
@@ -724,7 +724,7 @@ impl Views {
             Some(g) => uids(g.iter().map(|(n, _)| n)),
             None => v.uids(),
         };
-        let tally = tally_slots(&uids, v.instances.iter(), &v.frozen);
+        let tally = tally_slots(&uids, v.instances.iter(), &v.suspended);
         let nodes = match given {
             Some(g) => g,
             None if tally.pending.is_empty() => Vec::new(),
@@ -749,7 +749,7 @@ impl Views {
         Some(
             v.ops
                 .iter()
-                .filter(|(k, (_, inst))| crate::ops::is_to_write(inst, v.frozen.covers(k)))
+                .filter(|(k, (_, inst))| crate::ops::is_to_write(inst, v.suspended.covers(k)))
                 .take(cap)
                 .map(|(k, (rev, inst))| (k.clone(), *rev, inst.clone()))
                 .collect(),
@@ -777,14 +777,14 @@ impl Views {
                 key: key.clone(),
                 revision: *revision,
                 inst: inst.clone(),
-                frozen: v.frozen.covers(key),
+                suspended: v.suspended.covers(key),
                 node: node_of(inst),
             })
             .collect();
         if asked.is_empty() {
             return None;
         }
-        let used = tally_slots(&v.uids(), v.instances.iter(), &v.frozen).used;
+        let used = tally_slots(&v.uids(), v.instances.iter(), &v.suspended).used;
         Some(Starts { asked, used })
     }
 
@@ -892,7 +892,7 @@ pub(super) async fn build(s: &Sched, lead: &LeadToken) -> Result<u64, ScheduleEr
         nodes: BTreeMap::new(),
         instances: BTreeMap::new(),
         ops: BTreeMap::new(),
-        frozen: Frozen::default(),
+        suspended: Suspended::default(),
         nodes_prefix: nodes,
         holds_prefix: holds,
         sync,
@@ -904,7 +904,7 @@ pub(super) async fn build(s: &Sched, lead: &LeadToken) -> Result<u64, ScheduleEr
                 view.nodes.insert(k, n);
             }
         } else if k.has_prefix(&view.holds_prefix) {
-            view.frozen.apply(&k, Some(&v.value));
+            view.suspended.apply(&k, Some(&v.value));
         } else {
             view.put_instance(&k, v.revision, Some(&v.value));
         }

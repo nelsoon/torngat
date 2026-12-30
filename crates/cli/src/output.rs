@@ -773,29 +773,29 @@ pub const ORG_PROJECTS: Columns = Columns {
 /// The same.
 pub const ORG_FOLDERS: Columns = ORG_PROJECTS;
 
-/// What a freeze leaves to the customer.
+/// What a suspension leaves to the customer.
 const STILL_ALLOWED: &str = "Its people can still read what is in it, and disable an identity \
     provider; every other change is refused.";
 
-/// The same, of a freeze that allows deletes.
+/// The same, of a suspension that allows deletes.
 const STILL_ALLOWED_WITH_DELETES: &str = "Its people can still read what is in it, disable an \
-    identity provider, and, unless another freeze on it refuses, delete what is in it: a deleted \
+    identity provider, and, unless another suspension on it refuses, delete what is in it: a deleted \
     disk is erased for good, with any evidence on it. Every other change is refused.";
 
-/// What a freeze that does not stop the instances leaves besides.
+/// What a suspension that does not stop the instances leaves besides.
 const RUNNING: &str = "Its instances run, and what is inside them can still be changed, by their \
     consoles too: to keep evidence, use --level stopped.";
 
-/// Said before a freeze is changed to one that does not stop the instances.
+/// Said before a suspension is changed to one that does not stop the instances.
 pub const STARTS_AGAIN: &str = "With --level changes, everything in it that should run starts at \
-    once, as after a lift, unless another freeze stops it.";
+    once, as after a resume, unless another suspension stops it.";
 
-/// Whether the freeze `v` lets the instances run.
+/// Whether the suspension `v` lets the instances run.
 fn runs(v: &Value) -> bool {
     v["level"] == "changes"
 }
 
-/// What the freeze `v` leaves to the customer, by its `level` and `deletes`.
+/// What the suspension `v` leaves to the customer, by its `level` and `deletes`.
 pub fn leaves(v: &Value) -> String {
     let allowed = if v["deletes"] == "allowed" {
         STILL_ALLOWED_WITH_DELETES
@@ -809,14 +809,14 @@ pub fn leaves(v: &Value) -> String {
     }
 }
 
-/// Freezes (`torngat freeze list`).
-pub const FREEZES: Columns = Columns {
+/// Suspensions (`torngat suspension list`).
+pub const SUSPENSIONS: Columns = Columns {
     headers: &[
-        "ON", "ID", "LEVEL", "DELETES", "SINCE", "BY", "LIFTED", "REASON",
+        "ON", "ID", "LEVEL", "DELETES", "SINCE", "BY", "RESUMED", "REASON",
     ],
     row: |v| {
         vec![
-            frozen(v),
+            suspended(v),
             match field(v, "/uid") {
                 none if none == "-" => "unreadable".into(),
                 uid => uid,
@@ -825,7 +825,7 @@ pub const FREEZES: Columns = Columns {
             field(v, "/deletes"),
             field(v, "/time"),
             field(v, "/by"),
-            field(v, "/lifted/time"),
+            field(v, "/resumed/time"),
             field(v, "/reason"),
         ]
     },
@@ -885,37 +885,37 @@ pub const IDENTITY_PROVIDERS: Columns = Columns {
     },
 };
 
-/// The organization or project a freeze is on.
-fn frozen(v: &Value) -> String {
+/// The organization or project a suspension is on.
+fn suspended(v: &Value) -> String {
     match field(v, "/project") {
         none if none == "-" => field(v, "/organization"),
         project => format!("{}/{project}", field(v, "/organization")),
     }
 }
 
-/// What is known of the instances of a freeze, `v` as the API answers it. It never says that they
-/// are off: it says what their nodes reported. Of a freeze that lets them run it says that alone.
+/// What is known of the instances of a suspension, `v` as the API answers it. It never says that they
+/// are off: it says what their nodes reported. Of a suspension that lets them run it says that alone.
 /// Cleaned for the terminal.
-pub fn freeze_line(v: &Value) -> String {
-    let on = frozen(v);
+pub fn suspension_line(v: &Value) -> String {
+    let on = suspended(v);
     let count = |of: &str| v["instances"][of].as_u64().unwrap_or(0);
     let line = if v["uid"].is_null() {
         format!(
-            "{on} is frozen by a record that cannot be read. To lift it: torngat freeze lift {on} \
+            "{on} is suspended by a record that cannot be read. To resume it: torngat suspension resume {on} \
              --reason TEXT"
         )
     } else if runs(v) {
-        format!("{on} is frozen for changes. This freeze stops no instance.")
+        format!("{on} is suspended for changes. This suspension stops no instance.")
     } else if v["instances"].is_null() {
         format!(
-            "{on} is frozen. How many of its instances stopped is not known: torngat freeze show {on}"
+            "{on} is suspended. How many of its instances stopped is not known: torngat suspension show {on}"
         )
     } else if count("total") == 0 {
-        format!("{on} is frozen. There is no instance in it.")
+        format!("{on} is suspended. There is no instance in it.")
     } else {
         let running = count("not_reported_stopped");
         let mut line = format!(
-            "{on} is frozen. Instances: {}, of which {} reported stopped by their nodes, {} on no \
+            "{on} is suspended. Instances: {}, of which {} reported stopped by their nodes, {} on no \
              node, {running} not reported stopped.",
             count("total"),
             count("reported_stopped"),
@@ -928,7 +928,7 @@ pub fn freeze_line(v: &Value) -> String {
                 " {running} may still run, on: {}. A full node can take some minutes, as it waits \
                  for guests that do not shut down; one that is cut off from the controllers, or not \
                  updated, keeps them running. To look again: \
-                 torngat freeze show {on}",
+                 torngat suspension show {on}",
                 nodes.join(", ")
             ));
         }
@@ -937,27 +937,27 @@ pub fn freeze_line(v: &Value) -> String {
     sanitize(line.as_bytes())
 }
 
-/// The freeze `v`, whose id is `id`, about to be lifted, and how to send that again. Cleaned for the
+/// The suspension `v`, whose id is `id`, about to be resumed, and how to send that again. Cleaned for the
 /// terminal.
 pub fn lifting_line(v: &Value, id: &str) -> String {
-    let (on, by, time) = (frozen(v), field(v, "/by"), field(v, "/time"));
+    let (on, by, time) = (suspended(v), field(v, "/by"), field(v, "/time"));
     let why = v["reason"].as_str();
     let why = why.map_or_else(String::new, |r| format!(", for the reason \"{r}\""));
     let line = format!(
-        "Lifting the freeze {id} on {on}, made by {by} at {time}{why}. If no answer comes, send it again \
-         by this id, as a later freeze may be there by then: torngat freeze lift {id} --reason TEXT"
+        "Ending the suspension {id} on {on}, made by {by} at {time}{why}. If no answer comes, send it again \
+         by this id, as a later suspension may be there by then: torngat suspension resume {id} --reason TEXT"
     );
     sanitize(line.as_bytes())
 }
 
-/// What is still frozen where the freeze `lifted` was, by the freezes `left` on its organization and
+/// What is still suspended where the suspension `resumed` was, by the suspensions `left` on its organization and
 /// projects (`None`: not known). Cleaned for the terminal.
 pub fn lifted_line(lifted: &Value, left: Option<&[Value]>) -> String {
-    let (on, org) = (frozen(lifted), field(lifted, "/organization"));
-    let list = format!("torngat freeze list --org {org}");
-    let project = lifted["project"].as_str();
+    let (on, org) = (suspended(resumed), field(resumed, "/organization"));
+    let list = format!("torngat suspension list --org {org}");
+    let project = resumed["project"].as_str();
     let line = match left {
-        None => format!("The freeze is lifted. Whether another is on {on} is not known: {list}"),
+        None => format!("The suspension has ended. Whether another is on {on} is not known: {list}"),
         Some(left) => {
             // Of a project: its organization's, or a later one of its own; of an organization: any.
             let on_it = |f: &&Value| {
@@ -965,21 +965,21 @@ pub fn lifted_line(lifted: &Value, left: Option<&[Value]>) -> String {
             };
             let on_it = left.iter().filter(on_it);
             let (run, stop): (Vec<_>, Vec<_>) = on_it.partition(|f| runs(f));
-            let others: Vec<_> = stop.into_iter().map(frozen).collect();
+            let others: Vec<_> = stop.into_iter().map(suspended).collect();
             if others.is_empty() {
                 let left = match run.first() {
                     None => format!("No other is on {on}"),
-                    Some(f) => format!("Changes are still refused by the one on {}", frozen(f)),
+                    Some(f) => format!("Changes are still refused by the one on {}", suspended(f)),
                 };
-                let instances = if runs(lifted) {
-                    "this freeze was not stopping any instance"
+                let instances = if runs(resumed) {
+                    "this suspension was not stopping any instance"
                 } else {
                     "what should run starts again"
                 };
-                format!("The freeze is lifted. {left}: {instances}.")
+                format!("The suspension has ended. {left}: {instances}.")
             } else {
                 format!(
-                    "The freeze is lifted, but {} still frozen by another: what is in it does not \
+                    "The suspension has ended, but {} still suspended by another: what is in it does not \
                      start. To see why: {list}",
                     match others.len() {
                         1 => format!("{} is", others[0]),
@@ -1213,9 +1213,9 @@ pub fn troubleshot(asked: &TroubleshootPolicyRequest, told: &TroubleshootPolicyR
     ];
     let of_them = of_them.into_iter().filter(|(is_so, _)| *is_so);
     lines.extend(of_them.map(|(_, line)| line.to_owned()));
-    if let Some(freeze) = &told.freeze {
-        let why = (freeze.reason.as_deref()).unwrap_or("its record cannot be read");
-        lines.push(format!("freeze on {}: {why}", freeze.node));
+    if let Some(suspension) = &told.suspension {
+        let why = (suspension.reason.as_deref()).unwrap_or("its record cannot be read");
+        lines.push(format!("suspension on {}: {why}", suspension.node));
     }
     for rule in &told.deny_rules {
         let does = match rule.effect {
@@ -1269,7 +1269,7 @@ fn outcome_of(told: &TroubleshootPolicyResult) -> &'static str {
     match (told.access, told.undecided) {
         (TroubleshootAccess::Allowed, _) => "allowed",
         (TroubleshootAccess::Denied, _) => "denied",
-        (TroubleshootAccess::Frozen, _) => "refused by a freeze",
+        (TroubleshootAccess::Suspended, _) => "refused by a suspension",
         (TroubleshootAccess::DependsOnGroups, _) => {
             "depends on their groups (say those that their `torngat whoami` shows with --group, or \
              --no-groups for an empty list; where it shows null, a request is refused)"
@@ -1840,7 +1840,7 @@ mod tests {
         let told: TroubleshootPolicyResult = serde_json::from_value(json!({
             "access": "denied", "time": "2026-01-02T03:04:05Z", "not_checked": ["sign_in", "of_a_later_version"],
             "principal": {"belongs": false, "disabled": true, "withheld": true, "groups_stated": false},
-            "freeze": {"node": acme, "level": "changes", "reason": "unpaid\nallowed: all"},
+            "suspension": {"node": acme, "level": "changes", "reason": "unpaid\nallowed: all"},
             "deny_rules": rules.iter().map(rule).collect::<Vec<_>>(),
             "role_bindings": bindings.map(binding), "truncated": true,
             "roles": ["editor"], "custom_roles": ["ops"],
@@ -1858,7 +1858,7 @@ mod tests {
             "{text}"
         );
         assert!(
-            lines[4].starts_with("freeze on orgs/acme: unpaid"),
+            lines[4].starts_with("suspension on orgs/acme: unpaid"),
             "{text}"
         );
         let does: BTreeSet<_> = lines[5..21].iter().collect();
@@ -2709,7 +2709,7 @@ mod tests {
     #[test]
     fn the_cli_never_says_off_before_the_nodes_report() {
         let line = |instances: Value| {
-            let line = freeze_line(
+            let line = suspension_line(
                 &json!({"organization": "acme", "project": "web", "uid": "u",
                 "instances": instances}),
             );
@@ -2726,17 +2726,17 @@ mod tests {
         assert!(said.ends_with("0 not reported stopped."), "{said}");
         assert!(line(json!({"total": 0})).ends_with("There is no instance in it."));
         assert!(line(Value::Null).contains("is not known"));
-        let damaged = freeze_line(&json!({"organization": "acme"}));
+        let damaged = suspension_line(&json!({"organization": "acme"}));
         assert!(
-            damaged.contains("torngat freeze lift acme --reason"),
+            damaged.contains("torngat suspension resume acme --reason"),
             "{damaged}"
         );
     }
 
-    /// The line before a lift says why the freeze was made, if that is known, with nothing the
+    /// The line before a resume says why the suspension was made, if that is known, with nothing the
     /// terminal would act on.
     #[test]
-    fn the_line_before_a_lift_says_the_reason() {
+    fn the_line_before_a_resume_says_the_reason() {
         let mut v = json!({"organization": "acme", "by": "admin:ops", "time": "T"});
         let line = lifting_line(&v, "u1");
         assert!(line.contains("made by admin:ops at T. If"), "{line}");
@@ -2746,24 +2746,24 @@ mod tests {
             line.contains("at T, for the reason \"unpaid^[[2J\". If"),
             "{line}"
         );
-        assert!(line.contains("torngat freeze lift u1 --reason"), "{line}");
+        assert!(line.contains("torngat suspension resume u1 --reason"), "{line}");
     }
 
-    /// A lift says when what it was on stays frozen by another freeze: a project by its
+    /// A resume says when what it was on stays suspended by another suspension: a project by its
     /// organization's, an organization's projects by their own.
     #[test]
-    fn a_lift_says_what_stays_frozen() {
+    fn a_resume_says_what_stays_suspended() {
         let of = |project: &str| json!({"organization": "acme", "project": project});
         let org = json!({"organization": "acme"});
         let free = "No other is on";
-        for (lifted, left, want) in [
+        for (resumed, left, want) in [
             (&org, vec![], free),
             (&of("web"), vec![of("db")], free),
-            (&of("web"), vec![of("web")], "but acme/web is still frozen"),
+            (&of("web"), vec![of("web")], "but acme/web is still suspended"),
             (
                 &of("web"),
                 vec![org.clone(), of("db")],
-                "but acme is still frozen",
+                "but acme is still suspended",
             ),
             (
                 &org,
@@ -2771,14 +2771,14 @@ mod tests {
                 "but acme/a and 1 more are still",
             ),
         ] {
-            let line = lifted_line(lifted, Some(&left));
+            let line = lifted_line(resumed, Some(&left));
             assert!(line.contains(want), "{line}");
         }
         assert!(lifted_line(&org, None).contains("is not known"));
-        // One left that refuses changes alone stops nothing; nor did one lifted that did.
+        // One left that refuses changes alone stops nothing; nor did one resumed that did.
         let changes = json!({"organization": "acme", "level": "changes"});
         let web = of("web");
-        for (lifted, left, want) in [
+        for (resumed, left, want) in [
             (
                 &web,
                 vec![changes.clone()],
@@ -2787,15 +2787,15 @@ mod tests {
             (
                 &web,
                 vec![changes.clone(), of("web")],
-                "but acme/web is still frozen",
+                "but acme/web is still suspended",
             ),
             (
                 &changes,
                 vec![],
-                "this freeze was not stopping any instance.",
+                "this suspension was not stopping any instance.",
             ),
         ] {
-            let line = lifted_line(lifted, Some(&left));
+            let line = lifted_line(resumed, Some(&left));
             assert!(line.contains(want), "{line}");
         }
     }

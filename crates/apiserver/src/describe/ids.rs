@@ -271,12 +271,12 @@ pub(super) const SHARED: [(&str, &str); 115] = [
     ("PUT /v1/platform/quotas/{org}", "platform.quotas.update"),
     ("DELETE /v1/platform/quotas/{org}", "platform.quotas.delete"),
     (
-        "POST /v1/platform/freezes:lift",
-        "platform.freezes.liftUnreadable",
+        "POST /v1/platform/suspensions:resume",
+        "platform.suspensions.resumeUnreadable",
     ),
     (
-        "POST /v1/platform/freezes/{id}:lift",
-        "platform.freezes.lift",
+        "POST /v1/platform/suspensions/{id}:resume",
+        "platform.suspensions.resume",
     ),
     ("GET /v1/orgs/{org}/whoami", "iam.whoami.get"),
     ("GET /v1/orgs/{org}/tagKeys", "iam.tagKeys.list"),

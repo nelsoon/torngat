@@ -131,7 +131,7 @@ impl DenyRuleRecord {
 impl Permission {
     /// Whether a deny rule can take it away. None of the platform's is asked in an organization.
     /// What repairs the rules never is denied, whatever is stored of them, or an organization could
-    /// lock itself out for good. Nor is the list of its freezes: that the operator stopped it, and
+    /// lock itself out for good. Nor is the list of its suspensions: that the operator stopped it, and
     /// why, stays to be read, whatever the rules. Who may read it only by a role under a condition
     /// needs an answer to that one, as for anything else.
     pub fn deniable(self) -> bool {
@@ -140,7 +140,7 @@ impl Permission {
             Self::IamDenyRulesList
                 | Self::IamDenyRulesGet
                 | Self::IamDenyRulesDelete
-                | Self::TenancyFreezesList
+                | Self::TenancySuspensionsList
         );
         !self.is_platform() && !never
     }
@@ -346,7 +346,7 @@ tenancy.projectQuotas.get: deniable
 tenancy.projectQuotas.update: changes
 tenancy.constraints.get: deniable
 tenancy.constraints.update: changes
-tenancy.freezes.list: never denied
+tenancy.suspensions.list: never denied
 iam.identityProviders.list: deniable
 iam.identityProviders.create: changes
 iam.identityProviders.get: deniable

@@ -624,20 +624,20 @@ fn upload_and_deleted_shown_fields() {
     assert!(deleted.iter().eq(samples::DELETED_SHOWN), "{deleted:?}");
 }
 
-/// The customer reads that something is frozen and why; who froze it, the note, how it ended and the
+/// The customer reads that something is suspended and why; who suspended it, the note, how it ended and the
 /// nodes are the operator's.
 #[test]
-fn freeze_view_shown_fields() {
+fn suspension_view_shown_fields() {
     fn is_shown(_: &impl Shown) {}
-    let freeze = samples::freeze();
-    let view = FreezeView::from(freeze.clone());
+    let suspension = samples::suspension();
+    let view = SuspensionView::from(suspension.clone());
     is_shown(&view);
     let shown = to_json(&view);
     let seen = paths(&shown);
-    assert!(seen.iter().eq(samples::FREEZE_SHOWN), "{seen:?}");
-    let whole = paths(&to_json(&freeze));
+    assert!(seen.iter().eq(samples::SUSPENSION_SHOWN), "{seen:?}");
+    let whole = paths(&to_json(&suspension));
     let hidden: Vec<_> = whole.difference(&seen).collect();
-    assert!(hidden.into_iter().eq(samples::FREEZE_HIDDEN));
+    assert!(hidden.into_iter().eq(samples::SUSPENSION_HIDDEN));
     let text = shown.to_string();
     for marker in MARKERS {
         assert!(!text.contains(marker), "{marker}: {text}");

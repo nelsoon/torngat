@@ -4,7 +4,7 @@ use torngat_api::iam::{ACCOUNT_KEY_ROLE, MAX_ROLE_BINDINGS_PER_NODE, Node, NodeK
 use torngat_api::identity::Groups;
 use torngat_api::tenancy::{State, StateKey};
 use torngat_iam::{
-    By, Catalogue, Evaluator, Facts, Frozen, Give, Outcome, Owner, Permission, PersonOwner,
+    By, Catalogue, Evaluator, Facts, Suspended, Give, Outcome, Owner, Permission, PersonOwner,
     Principal, Provider, Roles, Scope, Undecided, User, Who, belongs, damaged, decide,
     formulas_asked, may_give, standing,
 };
@@ -671,7 +671,7 @@ fn a_read_over_its_bound_refuses() {
 }
 
 /// What can lock everybody else out: more role bindings than are read, rules that were not read, no
-/// provider at all. A freeze holds it as it holds everybody, and a broken chain is an error.
+/// provider at all. A suspension holds it as it holds everybody, and a broken chain is an error.
 #[test]
 fn nothing_locks_the_super_admin_out() {
     let who = |emergency| {
@@ -698,8 +698,8 @@ fn nothing_locks_the_super_admin_out() {
     assert!(ask(&facts, &who(false), WRITE).is_err());
     assert_eq!(belongs(&facts, &who(false), scope(&web)), Ok(false));
 
-    facts.frozen = Frozen::Whole;
-    assert_eq!(ask(&facts, &who(true), WRITE), Ok(Outcome::Frozen));
+    facts.suspended = Suspended::Whole;
+    assert_eq!(ask(&facts, &who(true), WRITE), Ok(Outcome::Suspended));
     assert_eq!(ask(&facts, &who(true), READ), allowed);
     facts.chain.remove(0);
     let broken = Err(Undecided::BrokenChain);

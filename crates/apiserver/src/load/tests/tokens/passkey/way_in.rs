@@ -3,7 +3,7 @@
 
 use torngat_api::identity::MAX_PROVIDERS_PER_ORGANIZATION;
 
-use super::super::super::freeze::LEVELS;
+use super::super::super::suspension::LEVELS;
 use super::enrolment::{FRESH_ACCOUNT, FRESH_CODE, RECOVERY, fresh, why};
 use super::*;
 
@@ -37,7 +37,7 @@ enum Was {
     UnreadableRule,
     TooManyRules,
     TooManyRoles,
-    Frozen(&'static str),
+    Suspended(&'static str),
 }
 
 const EVERY: [Was; 19] = [
@@ -58,8 +58,8 @@ const EVERY: [Was; 19] = [
     Was::UnreadableRule,
     Was::TooManyRules,
     Was::TooManyRoles,
-    Was::Frozen(LEVELS[0]),
-    Was::Frozen(LEVELS[1]),
+    Was::Suspended(LEVELS[0]),
+    Was::Suspended(LEVELS[1]),
 ];
 
 fn new_provider(name: &str) -> (String, Value) {
@@ -150,7 +150,7 @@ impl SuperAdmin {
                     self.damage(&format!("iam/orgs/fresh/roles/r{i}")).await;
                 }
             }
-            Was::Frozen(level) => drop(self.s.e.freeze_to(&fresh(), level).await),
+            Was::Suspended(level) => drop(self.s.e.suspension_to(&fresh(), level).await),
         }
     }
 
@@ -164,7 +164,7 @@ impl SuperAdmin {
 
 /// Whatever an organization is like, the operator recovers its super admin, somebody of the customer
 /// uses the code, and with that account names a person who administers the organization then: if with a
-/// repair before that, by the account itself, but for the lift of a freeze. This is
+/// repair before that, by the account itself, but for the resume of a suspension. This is
 /// the last way in: a state added to an organization that can keep everybody out gets a line here.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn every_state_of_an_organization_has_a_way_in() {
@@ -236,10 +236,10 @@ async fn every_state_of_an_organization_has_a_way_in() {
                 refused(ann_is_admin("corp"), 503, "cannot be checked now").await;
                 delete_damaged("/v1/orgs/fresh/roles/r0", "iam/orgs/fresh/roles/r0").await;
             }
-            Was::Frozen(_) => {
-                refused(new_provider("corp"), 403, "frozen").await;
-                let (_, v) = m.operator("GET", "/v1/platform/freezes", json!({})).await;
-                m.s.e.lift(v["items"][0]["uid"].as_str().unwrap()).await;
+            Was::Suspended(_) => {
+                refused(new_provider("corp"), 403, "suspended").await;
+                let (_, v) = m.operator("GET", "/v1/platform/suspensions", json!({})).await;
+                m.s.e.resume(v["items"][0]["uid"].as_str().unwrap()).await;
             }
             _ => {}
         }

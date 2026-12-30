@@ -49,7 +49,7 @@ use crate::answer::Show;
 use crate::crud::{Params, invalid, retry_wait};
 use crate::handlers::{body, now, query, store_key};
 use crate::load::LOAD_WITHIN;
-use crate::tenancy::empty::{refuse_frozen, refuse_in_use};
+use crate::tenancy::empty::{refuse_suspended, refuse_in_use};
 use crate::tenancy::{Body, read_state, resolved, state_key};
 use crate::tokens::{SignIn, StrangerAsks};
 
@@ -463,7 +463,7 @@ type After = fn(&Account, Passkey, time::OffsetDateTime) -> Result<(Account, Use
 #[derive(Clone, Copy)]
 enum Needs {
     Nothing,
-    NotFrozen,
+    NotSuspended,
     Empty,
 }
 
@@ -623,7 +623,7 @@ impl Stranger {
             refuse_in_use(&self.gate.state, org).await?;
         }
         if !matches!(needs, Needs::Nothing) {
-            refuse_frozen(&self.gate.state, &of).await?;
+            refuse_suspended(&self.gate.state, &of).await?;
         }
         Ok(())
     }

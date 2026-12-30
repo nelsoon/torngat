@@ -1,14 +1,14 @@
-//! The operator's freezes (#552) as they are stored ([`torngat_seam::holds`]) and read: what both
-//! sides of the API use, and the customers' list. The operators' routes: [`crate::platform::freezes`].
+//! The operator's suspensions (#552) as they are stored ([`torngat_seam::holds`]) and read: what both
+//! sides of the API use, and the customers' list. The operators' routes: [`crate::platform::suspensions`].
 
 use axum::extract::{Extension, State};
 use serde::Deserialize;
 use torngat_api::Scope;
-use torngat_api::freeze::{
-    Freeze, FreezeChange, FreezeDeletes, FreezeLevel, FreezeTerms, Lifted, NOT_ENFORCED_YET,
+use torngat_api::suspension::{
+    Suspension, SuspensionChange, SuspensionDeletes, SuspensionLevel, SuspensionTerms, Resumed, NOT_ENFORCED_YET,
 };
-use torngat_api::view::FreezeView;
-use torngat_seam::holds::{Change, Deletes, Hold, Level, Terms, frozen_at};
+use torngat_api::view::SuspensionView;
+use torngat_seam::holds::{Change, Deletes, Hold, Level, Terms, suspended_at};
 use torngat_store::{Key, Prefix, Versioned};
 
 use crate::answer::Show;
@@ -17,29 +17,29 @@ use crate::crud::Params;
 use crate::handlers::{ListQuery, ListResponse, key_of_token, query, token_of};
 use crate::pages::{self, Found, MAX_PAGE};
 use crate::revision::etag;
-use crate::tenancy::delete::freeze_key;
+use crate::tenancy::delete::suspension_key;
 use crate::{ApiError, AppState};
 
-pub(crate) fn terms(t: Terms) -> FreezeTerms {
-    FreezeTerms {
+pub(crate) fn terms(t: Terms) -> SuspensionTerms {
+    SuspensionTerms {
         level: match t.level {
-            Level::Changes => FreezeLevel::Changes,
-            Level::Stopped => FreezeLevel::Stopped,
+            Level::Changes => SuspensionLevel::Changes,
+            Level::Stopped => SuspensionLevel::Stopped,
         },
         deletes: match t.deletes {
-            Deletes::Refused => FreezeDeletes::Refused,
-            Deletes::Allowed => FreezeDeletes::Allowed,
+            Deletes::Refused => SuspensionDeletes::Refused,
+            Deletes::Allowed => SuspensionDeletes::Allowed,
         },
     }
 }
 
-/// The changes in the record of a freeze. One that cannot be read is in the log and left out.
-fn changes(of: &Hold) -> Vec<FreezeChange> {
+/// The changes in the record of a suspension. One that cannot be read is in the log and left out.
+fn changes(of: &Hold) -> Vec<SuspensionChange> {
     let one = |v: &serde_json::Value| {
         let c = Change::deserialize(v).inspect_err(
-            |_| tracing::error!(uid = %of.uid, "a change of a freeze cannot be read: not shown"),
+            |_| tracing::error!(uid = %of.uid, "a change of a suspension cannot be read: not shown"),
         );
-        c.ok().map(|c| FreezeChange {
+        c.ok().map(|c| SuspensionChange {
             by: c.by,
             time: c.time,
             reason: c.reason,
@@ -50,21 +50,21 @@ fn changes(of: &Hold) -> Vec<FreezeChange> {
     of.changes.iter().filter_map(one).collect()
 }
 
-/// The freeze on `of` whose record is `hold`, at the revision `at`; `None` when it cannot be read:
-/// it freezes all the same.
+/// The suspension on `of` whose record is `hold`, at the revision `at`; `None` when it cannot be read:
+/// it suspends all the same.
 pub(crate) fn shown(
     st: &AppState,
     of: Scope,
     hold: Option<Hold>,
     at: u64,
-) -> Result<Freeze, ApiError> {
+) -> Result<Suspension, ApiError> {
     let (organization, project) = match of {
         Scope::Organization { org } => (org, None),
         Scope::Project { org, project } => (org, Some(project)),
-        Scope::Platform => return Err(ApiError::Internal("the platform has no freeze".into())),
+        Scope::Platform => return Err(ApiError::Internal("the platform has no suspension".into())),
     };
     let now = terms(hold.as_ref().map_or(Terms::UNREADABLE, Hold::terms));
-    let mut freeze = Freeze {
+    let mut suspension = Suspension {
         organization,
         project,
         uid: None,
@@ -83,38 +83,38 @@ pub(crate) fn shown(
         instances: None,
     };
     if let Some(h) = hold {
-        freeze.uid = Some(h.uid);
-        freeze.object_uid = Some(h.node_uid);
-        freeze.changes = changes(&h);
-        freeze.etag = h.lifted.is_none().then(|| etag(st.cluster, at));
-        freeze.reason = Some(h.reason);
-        freeze.by = Some(h.by);
-        freeze.time = Some(h.time);
-        freeze.lifted = h.lifted.map(|l| Lifted {
+        suspension.uid = Some(h.uid);
+        suspension.object_uid = Some(h.node_uid);
+        suspension.changes = changes(&h);
+        suspension.etag = h.lifted.is_none().then(|| etag(st.cluster, at));
+        suspension.reason = Some(h.reason);
+        suspension.by = Some(h.by);
+        suspension.time = Some(h.time);
+        suspension.lifted = h.lifted.map(|l| Resumed {
             by: l.by,
             time: l.time,
             reason: l.reason,
         });
     }
-    Ok(freeze)
+    Ok(suspension)
 }
 
 pub(crate) fn read(v: &Versioned) -> Option<Hold> {
     Hold::decode(&v.value).ok()
 }
 
-/// The freezes of one page of those whose records are under `prefix`. A key that names no
-/// organization or project freezes nothing and is left out.
+/// The suspensions of one page of those whose records are under `prefix`. A key that names no
+/// organization or project suspends nothing and is left out.
 pub(crate) async fn page(
     st: &AppState,
     prefix: &Prefix,
     size: Option<usize>,
     token: Option<&str>,
-) -> Result<Found<Freeze>, ApiError> {
+) -> Result<Found<Suspension>, ApiError> {
     let after = token.map(|t| key_of_token(prefix, t)).transpose()?;
     let found = Found::read(st, prefix, after.as_ref(), size, token_of).await?;
     found.filter_map(|(key, v)| {
-        let of = frozen_at(&key);
+        let of = suspended_at(&key);
         of.map(|of| shown(st, of, read(&v), v.revision)).transpose()
     })
 }
@@ -141,16 +141,16 @@ pub(crate) async fn find_row<T>(
     }
 }
 
-/// The freezes in force on the organization and on its projects: for its own people, who read why,
+/// The suspensions in force on the organization and on its projects: for its own people, who read why,
 /// and neither who made them nor the operator's notes.
-pub async fn list_freezes(
+pub async fn list_suspensions(
     State(st): State<AppState>,
     Extension(authorized): Extension<Authorized>,
     q: Params<ListQuery>,
-) -> Result<Show<ListResponse<FreezeView>>, ApiError> {
+) -> Result<Show<ListResponse<SuspensionView>>, ApiError> {
     let q = query(q)?;
-    // A key is the prefix of itself, and of what is below it: the projects' freezes.
-    let of_org = Prefix::from(&freeze_key(&authorized.scope_there()?)?);
+    // A key is the prefix of itself, and of what is below it: the projects' suspensions.
+    let of_org = Prefix::from(&suspension_key(&authorized.scope_there()?)?);
     let found = page(&st, &of_org, q.page_size, q.page_token.as_deref()).await?;
     Ok(Show(pages::shown(found.page())))
 }

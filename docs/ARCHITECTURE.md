@@ -166,7 +166,7 @@ tree in one transaction, on the state of the folder it is made in and on the tre
 the second reads the tree again, ten times at most, then answers `409`. The tree refuses more than 256 folders and a
 fifth one down. A change of a folder's texts writes its record alone, as no decision reads it. A delete has the steps of
 a project's: refused while a folder or a project is directly in it, then the mark, another look, and an *end* that
-takes the record, the state key and the place in the tree in one write; it has no key and no freeze of its own. The role
+takes the record, the state key and the place in the tree in one write; it has no key and no suspension of its own. The role
 bindings on it go after the end, in pages, however many there are, and a create of the name clears first what a cut
 delete left. With a tree that cannot be read none is made or deleted (`503`); the administrator's key still reads and
 changes one, and the answer then has no `ancestors`. A list with `parent` reads on until its page is full, so its token
@@ -258,7 +258,7 @@ asks for before it writes it.
   etag. A limit below what is held is taken, and the answer says so (`over`): nothing is deleted or stopped. The delete of an
   organization takes its record along.
 - `PUT` and `DELETE /v1/orgs/{org}/projects/{project}/quota` (`quotas.rs`) do the same for a project. The permission is asked on the
-  organization by the route and on the project by the handler, whose freeze and deny rules so hold too. The write is also on the
+  organization by the route and on the project by the handler, whose suspension and deny rules so hold too. The write is also on the
   condition of the project's record: one that is deleted meanwhile is left no limits.
 
 **One object for a uid** (`used` in `crates/seam/src/record.rs`, `crates/controller/src/one_uid.rs`; #571). Of the
@@ -522,24 +522,24 @@ Only the API writes a type's record; the controller's passes read it, whether it
   (`node_offline`) with its health under `last` and `last_seen` as `last_time`, except a role being removed, which
   stays `removing` with the node's last report under `last`. `Node::health_of` and `Node::takes_instances` do not read
   it, and a source check pins its readers (`reachability_decides_nothing`). `node list` shows it as `REACHABLE`.
-- A freeze of an organization or a project (#552 R3-12) is one record under `holds/orgs/`
-  (`crates/seam/src/holds.rs`), written by the operator's routes under `/v1/platform/freezes`
-  (`crates/apiserver/src/platform/freezes.rs`); lifted, it moves to `holds/ended/` with its id, and
+- A suspension of an organization or a project (#552 R3-12) is one record under `holds/orgs/`
+  (`crates/seam/src/holds.rs`), written by the operator's routes under `/v1/platform/suspensions`
+  (`crates/apiserver/src/platform/suspensions.rs`); resumed, it moves to `holds/ended/` with its id, and
   the operator's note on it is apart, `platform/holdnotes/<uid>`. The scheduler's view
-  and the node index each keep the frozen scopes from their watch: the scheduler places and
-  starts nothing under one, and each node is told the frozen scopes of what is on it (`Sync` kind
+  and the node index each keep the suspended scopes from their watch: the scheduler places and
+  starts nothing under one, and each node is told the suspended scopes of what is on it (`Sync` kind
   `HOLDS`, `torngat_api::node::NodeHolds`, `World::holds_of`), always, also when there is none,
   and before any instance that comes with them. The agent (`crates/agent/src/holds.rs`) asks at
-  each start: it stops what is frozen, reports it `stopped` with a fixed message, and starts
-  nothing before it was told. The instance's record is not touched, so a lift alone gives back
-  what the customer wants. The gate reads the freezes of the request's organization and project with
+  each start: it stops what is suspended, reports it `stopped` with a fixed message, and starts
+  nothing before it was told. The instance's record is not touched, so a resume alone gives back
+  what the customer wants. The gate reads the suspensions of the request's organization and project with
   the grants (`crates/apiserver/src/load.rs`), and refuses under one what
-  `Permission::under_a_freeze` (`crates/iam/src/freeze.rs`) says, to a caller who may do it
-  otherwise; a route's exception is in the route table (`Needs::past_a_freeze`). The scheduling code
-  removes no instance under a freeze (`crates/controller/src/deletes.rs`). A freeze can allow
+  `Permission::under_a_suspension` (`crates/iam/src/suspension.rs`) says, to a caller who may do it
+  otherwise; a route's exception is in the route table (`Needs::past_a_suspension`). The scheduling code
+  removes no instance under a suspension (`crates/controller/src/deletes.rs`). A suspension can allow
   deletes (`deletes` in the record, changed in place by `PATCH`, which writes the state key again as
-  the freeze did): the gate and the delete pass then let deletes through where every freeze over the
-  object says so. At the level `changes` a freeze is not among the frozen scopes of the view and the
+  the suspension did): the gate and the delete pass then let deletes through where every suspension over the
+  object says so. At the level `changes` a suspension is not among the suspended scopes of the view and the
   index, so the instances are placed and run and no node is told of it; the gate, the delete pass and
   the clean-up of uploads read the record and treat it as one at `stopped`. A record that cannot be
   read is `stopped`, with deletes refused (`Terms::UNREADABLE`).
@@ -616,7 +616,7 @@ Only the API writes a type's record; the controller's passes read it, whether it
   that did not end, a fault or a disk that stalls its writes), then up to `CLOSE_TIMEOUT` (30 s)
   for their close, the last handle's sync of pending writes ("did not finish closing": a slow or
   stalled disk). The store's own handle is dropped on a blocking thread, so the close is timed
-  even when that handle is the last. Raft's stop itself is not bounded: a disk frozen in the
+  even when that handle is the last. Raft's stop itself is not bounded: a disk suspended in the
   middle of one of Raft's storage calls holds it (#160), and the log's close may run at its end
   (when Raft's task holds the last handle), before the close wait; in `torngatd run`,
   `STOP_LIMIT` bounds the stop as a whole. A close past `CLOSE_TIMEOUT` goes on on its thread:
@@ -985,7 +985,7 @@ Only the API writes a type's record; the controller's passes read it, whether it
   give, `may_give_this` also whether what they hold only for a time can come back to them, and `standing` why a stored grant gives nothing.
 
   A **guest** is a person of one organization in another that lets them in, once both organizations' administrators agree
-  (#559). `decide` is given those organizations as facts (`Facts::outside`: the uid, the providers, the freeze) and takes a
+  (#559). `decide` is given those organizations as facts (`Facts::outside`: the uid, the providers, the suspension) and takes a
   person of one as somebody, for whom only a role binding counts that says their organization, with its uid, beside the
   provider. The role gives them what it gives anybody; docs/SECURITY-NOTES.md says what else holds. A role binding or a deny
   rule names people of another organization only while both agree. The API reads that, the other's state and its provider in one view
@@ -995,20 +995,20 @@ Only the API writes a type's record; the controller's passes read it, whether it
   (`POST /v1/orgs/{org}/visits`, `crates/apiserver/src/auth/visit.rs`), without the provider's token. It is stored by the code
   of the exchange, in places of its own, `iam/orgs/<at>/visits/<home>/sessions/<2>/<62>/<id>` with `.../visits/<home>/count`
   beside them, and names the session at home. Its token begins with `torngatv1.<home>.`, which tells the gate where to look.
-  A decision about a guest reads six keys more, in the same view (`load/visitor.rs`): their organization's state and freeze,
+  A decision about a guest reads six keys more, in the same view (`load/visitor.rs`): their organization's state and suspension,
   the session at home, their provider, and what each organization says of the other. Any of them that is not as it was ends the
   visit. The first two of a write's conditions for it are the state and the session at home, as whoever changes the others
   puts the state again. With the tree of the folders it is 15 of the 16 keys that one read can have, and with two
   left free the largest create has 16 of 16 conditions. When what one says of the other changes, the visits from before go (`visit::clear`, after the write).
 
   A **service** of another organization comes as a service account of this one: `Account::acting_for` says which service acts as
-  it. Its roles are the account's; it is somebody only while the other organization is in `Facts::outside`, whose freeze holds
+  it. Its roles are the account's; it is somebody only while the other organization is in `Facts::outside`, whose suspension holds
   it too, and `belongs` never takes it for the organization's own. It comes by the same route as a guest, with its key instead of
   a session, and names the account there and the reference that its own organization has for that one. Its session is a visit
   without a session at home (`StoredSession::make_service`, `ServiceVisit`), an hour long, bound to the key: every request there
   is on a connection with that key and has the session as its bearer. `credential` in `auth.rs` takes the two together only for a
   bearer with a visit's form; an administrator's key is still judged first and alone. A decision about it reads seven keys more:
-  its organization's state and freeze, what each organization says of the other, the record of its key, what its own organization
+  its organization's state and suspension, what each organization says of the other, the record of its key, what its own organization
   says of it there (`outsideaccounts`), and the account there, whose `trusts` must have it (`says_so` in `trusts.rs`). With the tree of
   the folders that is all of the 16 keys that one read can have: one more needs a larger bound in the store, or a read of its
   own in one view with the first, as for the folders above. A write has one condition more than one of the organization's own,
@@ -1039,7 +1039,7 @@ Only the API writes a type's record; the controller's passes read it, whether it
   A **deny rule** (`api/src/deny.rs`, `crates/iam/src/deny.rs`; #560) says what an organization's callers may not do in it, whatever their roles give. It is on the organization or
   on one of its projects and reaches all that is below; it names up to 4 principals (all, every user, every service
   account, or one user, group or account), up to 4 it lets through, and up to 16 permissions, or the set `changes` (each
-  that is not a `get` or a `list`, but for `iam.denyRules.delete`, as no rule denies what repairs the rules, nor the list of the freezes). An
+  that is not a `get` or a `list`, but for `iam.denyRules.delete`, as no rule denies what repairs the rules, nor the list of the suspensions). An
   organization has 32 at most. As stored (`DenyRuleRecord`, version 1, at most 8 KiB)
   it is read whole or not at all. `decide` is given every rule of the organization (`Facts::rules`): it keeps those on
   the nodes of the chain that are about the caller, once for all the permissions of a request. One that cannot be read is
@@ -1096,7 +1096,7 @@ Only the API writes a type's record; the controller's passes read it, whether it
 
   Requests are at `/v1/orgs/{org}/accessRequests` (`crates/apiserver/src/access_requests.rs`): asked for, listed, read, and answered
   or ended with `:approve`, `:deny`, `:cancel` and `:revoke`. The gate asks no permission for those that write (`Access::Named`, in `routes.rs`: whom a record names), and refuses
-  the methods that their route does not list as past a freeze while the organization is frozen; the handler finds the caller in the
+  the methods that their route does not list as past a suspension while the organization is suspended; the handler finds the caller in the
   eligibility, or asks for `iam.accessRequests.cancel` or `.revoke`. The state of a request is computed when it is read
   (`AccessRequestRecord::over`): nothing writes that its time is over. The lists of both read on with `pages::picked`. What the
   customer is answered is `AccessRequestView`, which leaves out which administrator's key did something.
@@ -1359,7 +1359,7 @@ Only the API writes a type's record; the controller's passes read it, whether it
   **What is asked on** (`On` in `crates/apiserver/src/auth.rs`), and each node of the path that a decision reads, is a
   `Node`: the platform, an organization, a folder or a project. A resource is in a `Scope`, which a folder is not: what
   serves a resource takes its scope from the node (`Resolved::scope`, `Authorized::scope_there`), and so do what
-  reads a freeze and the delete of an organization or a project. A route is about what its path names, with one exception: where
+  reads a suspension and the delete of an organization or a project. A route is about what its path names, with one exception: where
   its query takes a `parent` (`Route::takes_a_parent`: the create and the list of folders and of projects), the permission is asked on
   the folder that this names, so the gate reads that one parameter, strictly, before the decision
   (`the_routes_that_take_a_parent_known_answer`).
@@ -1615,7 +1615,7 @@ A start is asked, and granted by the same passes (#145, `scheduler/starts.rs`): 
 placements, and only when the hold below does not hold it, a pass answers what was asked, up to 256: it
 writes the wish, a new generation and the phase `scheduled`, in one transaction on the node's record and the
 instance as the view holds them, pinned to the lead; or, where the instance's node is gone, silent or cannot run
-instances, or the project is frozen, it ends the operation with why and writes nothing else but the message. An
+instances, or the project is suspended, it ends the operation with why and writes nothing else but the message. An
 instance on no node is wanted running from then on and placed as any other. The agent never reads
 `start_asked`: it goes by the wish. A `:stop` writes the wish itself. Both operations end as a create's does
 (below), but only on what the node reports of the generation that the stop or the grant made.
@@ -1630,7 +1630,7 @@ pass, which leave their room alone (it is counted beside the view), and an answe
 a grant in flight, unsettles the view as a placement does. A start that found its room taken by another of the same
 pass waits for the next: the other may not have landed. One that was asked before the instance was parked kept its memory
 all along and is granted without asking. Only a start that a person asks can fail so: an instance that is wanted
-running holds its memory, whatever its guest, its node or a freeze does. Its size (`vcpus`, `memory_mib`) changes only
+running holds its memory, whatever its guest, its node or a suspension does. Its size (`vcpus`, `memory_mib`) changes only
 on the same proof, or on no node, and with no start asked (`Instance::may_resize`): the API checks it on the record that
 its write is conditioned on, and the controller program checks it again of the customers' caller, so what is counted for
 a machine is what it was started with.
@@ -1691,9 +1691,9 @@ instance's link cleared (one transaction).
 - Image uploads (`crates/uploads`) are kept on the disk of the controller that led when each part came, until
   shared storage (R4). Each controller that runs the controller's services removes its own, leader or not, every
   minute and at its start (`crates/controller/src/uploads.rs`, #443): it lists its uploads, then reads every image
-  and every freeze linearizably (on the leader through the store, elsewhere behind a read index of the leader), and removes the listed
+  and every suspension linearizably (on the leader through the store, elsewhere behind a read index of the leader), and removes the listed
   uploads of images gone, being deleted, ready, failed or from a URL; a failed read removes nothing. It removes an
-  unfinished one after 24 hours without a change, which a freeze makes begin again. The scheduler's
+  unfinished one after 24 hours without a change, which a suspension makes begin again. The scheduler's
   image pass touches no upload.
 - Uploads leave the store room (`crates/uploads/src/space.rs`, #571): the program that writes them refuses a byte that
   would leave less than a fifth of the disk free (at least 5 GiB, at most 50), or give an organization more than is then
@@ -2370,7 +2370,7 @@ the customers' (`Caller::Tenant`) and the operators' (`Caller::Platform`), each 
 of keys to read, to write and to delete only, its own calls (`TENANT_CALLS`, `PLATFORM_CALLS`), its
 own bounds and the one server certificate it may ask for. The customers' puts an organization's
 state key again as it is and changes it in no other way, and the operators' a project's, beside a
-freeze of it (`organization_state.rs`). What the customers' writes of an
+suspension of it (`organization_state.rs`). What the customers' writes of an
 instance, a volume, an image or a network is checked too (`customers_write.rs`): each write says the
 exact state of its key, a record written again keeps its uid and, but for a short list, its status, one
 of which something may be on a node is not removed, and a new one has a uid that the
@@ -2717,12 +2717,12 @@ S2-3c's operations are: plain functions in `crates/seam`) and Q399 (what the rem
   them first; what it cannot do is write a key record or an identity itself.
 - **The end of a project** (#555 R3-3c; built, `crates/seam/src/operations/project.rs`):
   `Project.End` takes a project, its uid and the revision its state key got when it was marked
-  `deleting`, and on its own reads checks the state key, that no freeze is on the project, that no
+  `deleting`, and on its own reads checks the state key, that no suspension is on the project, that no
   volume object is in it,
   and that no volume key record that still holds a key names the project's key or its path (all
   of `keys/volumes/` is read, in pages; a record that does not decode refuses the end, unless it
   is damaged in today's form and says that it is of another project and under another key). Then one
-  transaction, on the state key and the project's key record as read and still no freeze, puts a tombstone in the key
+  transaction, on the state key and the project's key record as read and still no suspension, puts a tombstone in the key
   record's place and deletes the project's record and its state key. A volume's key record is made
   only on the revision of an *active* state key, so none can appear while the end reads. A key
   record made for another path stays, and only the asked path ends (Q665 b); so it is when there is
@@ -2983,8 +2983,8 @@ the planned seam are the step 2 spec's; the scan shows where the code differs fr
 | `compute/`, `storage/`, `images/`, `network/`, `ops/` | read, write | read, write | read, write | read, write |
 | `platform/nodes/`, `platform/storagepools/`, `platform/roleremovals/` | read, write | read, write | read, write | read, write |
 | `tenancy/` | read, write | read, write (#555) | no | no |
-| `holds/orgs/` (the operator's freezes, #552) | read, write | read, write | read | read |
-| `holds/ended/`, `platform/holdnotes/` (freezes lifted, the operator's notes) | read, write | read, write | no | no |
+| `holds/orgs/` (the operator's suspensions, #552) | read, write | read, write | read | read |
+| `holds/ended/`, `platform/holdnotes/` (suspensions resumed, the operator's notes) | read, write | read, write | no | no |
 | `iam/orgs/`, `iam/gone/orgs/` | read, write | read, write (#557) | no | no |
 | `iam/emergency/orgs/` (the codes of emergency accounts, #557; the customers' API reads it and never writes it) | read, write | read; write by the operators' API alone | no | no |
 | `iam/platform/`, `iam/gone/platform/` | read, write | read, for the gate's decisions (#556); write of its `providers`, `providerchange` and `state`, for the platform's identity providers (#557) | no | no |

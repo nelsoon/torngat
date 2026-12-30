@@ -84,14 +84,14 @@ async fn the_stored_deny_rules_decide() {
     e.role("networkers", 1, &["network.networks.create"]).await;
     let post = async |body| e.asked(e.user("ada"), "POST", NEW_NETWORK, body).await;
     let on = "orgs/acme/projects/web";
-    e.rule(&web(), "web-freeze").await;
+    e.rule(&web(), "web-suspension").await;
     let (status, v) = post(network()).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{v}");
-    let details = denied_by("network.networks.create", on, &["web-freeze"]);
+    let details = denied_by("network.networks.create", on, &["web-suspension"]);
     assert_eq!(v["error"]["details"], details);
     assert_eq!(
         v["error"]["message"],
-        "network.networks.create is denied on orgs/acme/projects/web by orgs/acme/denyRules/web-freeze"
+        "network.networks.create is denied on orgs/acme/projects/web by orgs/acme/denyRules/web-suspension"
     );
     let get = async |uri| e.status(e.user("ada"), "GET", uri).await;
     assert_eq!(get(NETWORKS).await, StatusCode::OK);
@@ -99,23 +99,23 @@ async fn the_stored_deny_rules_decide() {
     let (status, v) = e.asked(e.user("ada"), "PATCH", ORG, labels()).await;
     assert_eq!(status, StatusCode::OK, "{v}");
 
-    e.rule(&org(), "all-freeze").await;
+    e.rule(&org(), "all-suspension").await;
     let (status, v) = e.asked(e.user("ada"), "PATCH", ORG, labels()).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{v}");
-    let details = denied_by("tenancy.organizations.update", "orgs/acme", &["all-freeze"]);
+    let details = denied_by("tenancy.organizations.update", "orgs/acme", &["all-suspension"]);
     assert_eq!(v["error"]["details"], details);
     // At most four are named, in their order.
     for name in ["d", "c", "e", "b"] {
         e.rule(&web(), name).await;
     }
     let (_, v) = post(network()).await;
-    let first = ["all-freeze", "b", "c", "d"];
+    let first = ["all-suspension", "b", "c", "d"];
     let details = denied_by("network.networks.create", on, &first);
     assert_eq!(v["error"]["details"], details);
 
     let made = e.status(Roles::default(), "POST", NEW_NETWORK).await;
     assert_eq!(made, StatusCode::OK);
-    for name in ["all-freeze", "web-freeze", "b", "c", "d", "e"] {
+    for name in ["all-suspension", "web-suspension", "b", "c", "d", "e"] {
         e.no_rule(name).await;
     }
     let (status, v) = post(network()).await;
@@ -145,7 +145,7 @@ async fn a_deny_rule_is_not_told_to_who_it_changes_nothing_for() {
         told
     };
     let without = ask().await;
-    e.rule(&org(), "freeze").await;
+    e.rule(&org(), "suspension").await;
     assert_eq!(ask().await, without);
     e.store.shutdown().await.unwrap();
 }
@@ -281,15 +281,15 @@ async fn a_change_of_who_may_what_is_refused_by_a_rule_made_meanwhile() {
             but_rules.collect::<Vec<_>>()
         };
         let before = stored().await;
-        let frozen = async || e.rule(&org(), "freeze").await;
-        let (status, body) = e.call_then(e.user("ada"), asked.clone(), frozen).await;
+        let suspended = async || e.rule(&org(), "suspension").await;
+        let (status, body) = e.call_then(e.user("ada"), asked.clone(), suspended).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{what}: {body}");
         assert!(
-            body.contains("orgs/acme/denyRules/freeze"),
+            body.contains("orgs/acme/denyRules/suspension"),
             "{what}: {body}"
         );
         assert_eq!(stored().await, before, "{what}");
-        e.no_rule("freeze").await;
+        e.no_rule("suspension").await;
         let (status, _, body) = e.call(e.user("ada"), asked.0, asked.1, asked.2).await;
         assert_eq!(status, StatusCode::OK, "{what}: {body}");
         assert_ne!(stored().await, before, "{what}");
@@ -388,14 +388,14 @@ async fn deny_rules_past_the_bound_of_a_read_stop_everybody_but_the_key() {
                 .await;
         read.map(|read| read.facts.rules)
     };
-    // None can be denied on the platform; nor can those that repair the rules, or list the freezes.
+    // None can be denied on the platform; nor can those that repair the rules, or list the suspensions.
     let left_out = read(Some(Permission::PlatformNodesGet)).await.unwrap();
     assert_eq!(left_out, None);
     for never in [
         Permission::IamDenyRulesList,
         Permission::IamDenyRulesGet,
         Permission::IamDenyRulesDelete,
-        Permission::TenancyFreezesList,
+        Permission::TenancySuspensionsList,
     ] {
         assert_eq!(read(Some(never)).await.unwrap(), None, "{never}");
     }
@@ -421,12 +421,12 @@ async fn a_write_decided_before_a_rule_was_made_is_refused() {
         ("PATCH", NETWORK, labels, NETWORK_KEY)
     };
     let before = e.store.get(&at(NETWORK_KEY)).await.unwrap();
-    let frozen = async || e.rule(&org(), "freeze").await;
-    let (status, body) = e.call_then(e.user("eddy"), asked(), frozen).await;
+    let suspended = async || e.rule(&org(), "suspension").await;
+    let (status, body) = e.call_then(e.user("eddy"), asked(), suspended).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
-    assert!(body.contains("orgs/acme/denyRules/freeze"), "{body}");
+    assert!(body.contains("orgs/acme/denyRules/suspension"), "{body}");
     assert_eq!(e.store.get(&at(NETWORK_KEY)).await.unwrap(), before);
-    e.no_rule("freeze").await;
+    e.no_rule("suspension").await;
     let mut other = e.rule_on(&org(), "other").await;
     other["spec"]["principals"] = json!([{"kind": "service_accounts"}]);
     let other = other.to_string().into_bytes();
@@ -440,14 +440,14 @@ async fn a_write_decided_before_a_rule_was_made_is_refused() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_deleted_organization_leaves_no_deny_rule() {
     let e = Env::new().await;
-    e.rule(&org(), "freeze").await;
+    e.rule(&org(), "suspension").await;
     let web = uid(&e.store, &web()).await;
     let project = format!("/v1/orgs/acme/projects/web?uid={web}");
     for uri in [&project[..], "/v1/platform/organizations/acme"] {
         let gone = e.status(Roles::default(), "DELETE", uri).await;
         assert_eq!(gone, StatusCode::OK, "{uri}");
     }
-    let left = e.store.get(&at(&rule_key("freeze"))).await.unwrap();
+    let left = e.store.get(&at(&rule_key("suspension"))).await.unwrap();
     assert!(left.is_none());
     e.store.shutdown().await.unwrap();
 }

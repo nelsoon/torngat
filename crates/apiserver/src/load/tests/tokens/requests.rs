@@ -378,10 +378,10 @@ async fn a_request_is_cancelled_by_whom_it_concerns() {
     s.end().await;
 }
 
-/// While the organization is frozen nobody asks, whoever is named, and a request is still ended, by who
-/// asked and by who has the permission. A freeze of a project alone refuses what is asked for on it.
+/// While the organization is suspended nobody asks, whoever is named, and a request is still ended, by who
+/// asked and by who has the permission. A suspension of a project alone refuses what is asked for on it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_request_is_cancelled_past_a_freeze_and_none_is_made() {
+async fn a_request_is_cancelled_past_a_suspension_and_none_is_made() {
     let s = SignedIn::new().await;
     s.e.grant(&org(), "admin", "ada").await;
     let on_org = s.eligible(&org(), "viewer", named("user", "ann")).await;
@@ -391,51 +391,51 @@ async fn a_request_is_cancelled_past_a_freeze_and_none_is_made() {
         s.wants(&ann, asked(&on_org), 200).await,
         s.wants(&ann, asked(&on_org), 200).await,
     ];
-    let freeze = s.e.freeze_to(&org(), "changes").await;
+    let suspension = s.e.suspension_to(&org(), "changes").await;
     for by in [&ann, &ada] {
         let refused = s.wants(by, asked(&on_org), 403).await;
-        assert_eq!(*reason(&refused), "FROZEN");
+        assert_eq!(*reason(&refused), "SUSPENDED");
     }
     // By the gate, before the body is read.
     let refused = s.wants(&ann, json!({}), 403).await;
-    assert_eq!(*reason(&refused), "FROZEN");
+    assert_eq!(*reason(&refused), "SUSPENDED");
     for (by, made) in [&ann, &ada].into_iter().zip(&ids) {
         s.looks(by, &of(text(made, "/uid")), 200).await;
         s.cancels(by, text(made, "/uid"), 200).await;
     }
-    s.e.lift(&freeze).await;
+    s.e.resume(&suspension).await;
 
-    s.e.freeze_to(&web(), "changes").await;
+    s.e.suspension_to(&web(), "changes").await;
     let mut there = asked(&on_org);
     there["node"] = json!(node(&web()));
     for body in [asked(&on_web), there] {
         let refused = s.wants(&ann, body, 403).await;
-        assert_eq!(*reason(&refused), "FROZEN");
+        assert_eq!(*reason(&refused), "SUSPENDED");
     }
     s.wants(&ann, asked(&on_org), 200).await;
     s.end().await;
 }
 
-/// A freeze made after the gate let the request in, of the organization or of the project that it is for,
+/// A suspension made after the gate let the request in, of the organization or of the project that it is for,
 /// refuses it all the same; so does the delete of the eligibility. Nothing is written.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_request_racing_a_freeze_is_not_made() {
-    for frozen in [Some(org()), Some(web()), None] {
+async fn a_request_racing_a_suspension_is_not_made() {
+    for suspended in [Some(org()), Some(web()), None] {
         let s = SignedIn::new().await;
         let by = s.eligible(&web(), "viewer", named("user", "ann")).await;
         let ann = s.signed("ann").await;
         let one = format!("{ELIGIBLE}/{by}");
-        // What the request asks for last before it is overtaken: whether it is frozen, or the eligibility.
-        let asks_for = match &frozen {
-            Some(of) => crate::tenancy::delete::freeze_key(of).unwrap(),
+        // What the request asks for last before it is overtaken: whether it is suspended, or the eligibility.
+        let asks_for = match &suspended {
+            Some(of) => crate::tenancy::delete::suspension_key(of).unwrap(),
             None => at(&eligible_at(&by)),
         };
         let (reached, go) = s.e.store.pause_after_next_get(asks_for);
         let overtaken = async {
             reached.await.unwrap();
-            match &frozen {
+            match &suspended {
                 Some(of) => {
-                    s.e.freeze_to(of, "changes").await;
+                    s.e.suspension_to(of, "changes").await;
                 }
                 None => {
                     s.e.done("DELETE", &one, json!({})).await;
@@ -445,9 +445,9 @@ async fn a_request_racing_a_freeze_is_not_made() {
         };
         let req = request("POST", ALL, &ann, asked(&by));
         let ((status, _, v), ()) = tokio::join!(s.send(req), overtaken);
-        assert_eq!(status, 403, "{frozen:?}: {v}");
-        if frozen.is_some() {
-            assert_eq!(*reason(&v), "FROZEN", "{v}");
+        assert_eq!(status, 403, "{suspended:?}: {v}");
+        if suspended.is_some() {
+            assert_eq!(*reason(&v), "SUSPENDED", "{v}");
         }
         assert_eq!(s.stored_requests().await.len(), 0);
         s.end().await;

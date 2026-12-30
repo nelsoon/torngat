@@ -8,7 +8,7 @@ use torngat_api::iam::{Node, NotApplied, Principal as Grantee};
 use torngat_api::identity::Groups;
 use torngat_api::tenancy::State;
 use torngat_iam::{
-    Account, Answer, Catalogue, DenyRuleRecord, Format, Frozen, Give, Outcome, Owner, Permission,
+    Account, Answer, Catalogue, DenyRuleRecord, Format, Suspended, Give, Outcome, Owner, Permission,
     Provider, StoredDenyRule, Undecided, User, Who, belongs, damaged, decide, is_guest,
     is_last_administrator, may_give, standing,
 };
@@ -279,7 +279,7 @@ fn a_guest_is_told_of_the_tag_that_a_condition_needs() {
 
 /// A condition counts for a guest as for anybody, on their role and on a rule about everybody of their
 /// organization: nothing is decided without its answer. One on a rule about another organization is not
-/// asked for them, and the freeze of their own holds them though the condition of their role is true.
+/// asked for them, and the suspension of their own holds them though the condition of their role is true.
 #[test]
 fn a_condition_counts_for_a_guest() {
     let web = project("acme", "web");
@@ -297,9 +297,9 @@ fn a_condition_counts_for_a_guest() {
         w.rules = vec![StoredDenyRule::decode("r", &record.encode().unwrap())];
         w
     };
-    let asks = |w: &World, answer: Option<bool>, theirs: Frozen| {
+    let asks = |w: &World, answer: Option<bool>, theirs: Suspended| {
         let mut facts = w.facts(&web);
-        facts.outside[0].frozen = theirs;
+        facts.outside[0].suspended = theirs;
         let answer = answer.map(|a| (condition("asked").formula, Answer::from(a)));
         facts.answers.extend(answer);
         decide(&catalogue, &facts, &guest(), WRITE, scope(&web))
@@ -308,16 +308,16 @@ fn a_condition_counts_for_a_guest() {
 
     let (role, of_theirs) = (given(Some("asked")), ruled(outside("partner", 2)));
     for (w, lets_in) in [(&role, true), (&of_theirs, false)] {
-        assert!(allowed(asks(w, Some(lets_in), Frozen::No)));
-        let refused = asks(w, Some(!lets_in), Frozen::No);
+        assert!(allowed(asks(w, Some(lets_in), Suspended::No)));
+        let refused = asks(w, Some(!lets_in), Suspended::No);
         assert!(matches!(refused, Ok(Outcome::Deny { .. })), "{refused:?}");
-        assert_eq!(asks(w, None, Frozen::No), Err(Undecided::NoAnswer));
-        let frozen = asks(w, Some(lets_in), Frozen::Whole);
-        assert_eq!(frozen, Ok(Outcome::Frozen));
+        assert_eq!(asks(w, None, Suspended::No), Err(Undecided::NoAnswer));
+        let suspended = asks(w, Some(lets_in), Suspended::Whole);
+        assert_eq!(suspended, Ok(Outcome::Suspended));
     }
     let of_others = ruled(outside("other", 3));
     for answer in [Some(true), Some(false), None] {
-        assert!(allowed(asks(&of_others, answer, Frozen::No)), "{answer:?}");
+        assert!(allowed(asks(&of_others, answer, Suspended::No)), "{answer:?}");
     }
 }
 
@@ -383,11 +383,11 @@ fn the_platform_and_its_organization_have_no_guest_and_are_none() {
     }
 }
 
-/// A guest is held to the freezes of where they are and of where they are from, whichever refuses more,
+/// A guest is held to the suspensions of where they are and of where they are from, whichever refuses more,
 /// and still reads. Nobody else is held to those of another organization.
 #[test]
-fn a_freeze_of_either_organization_holds_a_guest() {
-    use Frozen::{ExceptDeletes, No, Whole};
+fn a_suspension_of_either_organization_holds_a_guest() {
+    use Suspended::{ExceptDeletes, No, Whole};
     let web = project("acme", "web");
     let mut w = world();
     w.grant(100, &org("acme"), "admin", outsider(PARTNER, THEIRS, "ann"));
@@ -404,15 +404,15 @@ fn a_freeze_of_either_organization_holds_a_guest() {
         (Whole, ExceptDeletes, false, false),
     ] {
         let mut facts = w.facts(&web);
-        facts.frozen = here;
-        facts.outside[0].frozen = theirs;
+        facts.suspended = here;
+        facts.outside[0].suspended = theirs;
         let ask = |who: &Who, p| decide(&catalogue, &facts, who, p, scope(&web)).unwrap();
         for (p, goes_on) in [(READ, true), (WRITE, create), (DELETE, delete)] {
             let got = ask(&guest(), p);
             let told = format!("{p}, {here:?} here and {theirs:?} there: {got:?}");
             match goes_on {
                 true => assert!(matches!(got, Outcome::Allow { .. }), "{told}"),
-                false => assert_eq!(got, Outcome::Frozen, "{told}"),
+                false => assert_eq!(got, Outcome::Suspended, "{told}"),
             }
         }
         let mut without = facts.clone();
@@ -614,7 +614,7 @@ fn rules_that_cannot_be_read_stop_a_guest() {
 }
 
 /// What the gate read of one organization in two parts counts as one: a provider that is disabled in one
-/// of them is disabled, and the freeze that refuses more counts.
+/// of them is disabled, and the suspension that refuses more counts.
 #[test]
 fn an_organization_that_is_read_twice_counts_as_one() {
     let web = project("acme", "web");
@@ -627,8 +627,8 @@ fn an_organization_that_is_read_twice_counts_as_one() {
     let mut facts = w.facts(&web);
     facts.outside.push(facts.outside[0].clone());
     assert!(matches!(ask(&facts), Outcome::Allow { .. }));
-    facts.outside[1].frozen = Frozen::Whole;
-    assert_eq!(ask(&facts), Outcome::Frozen);
+    facts.outside[1].suspended = Suspended::Whole;
+    assert_eq!(ask(&facts), Outcome::Suspended);
     facts.outside[1].providers[0].disabled = true;
     assert!(matches!(ask(&facts), Outcome::Deny { .. }));
     let on = &facts.chain[1];

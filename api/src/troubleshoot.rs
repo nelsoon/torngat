@@ -8,7 +8,7 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::Name;
-use crate::freeze::FreezeLevel;
+use crate::suspension::SuspensionLevel;
 use crate::iam::{
     AccountOwner, Node, Principal, RoleBinding, RoleName, present, valid_principal_id,
 };
@@ -157,9 +157,9 @@ pub struct TroubleshootPolicyResult {
     /// The deny rules about the principal and the permission, by name. While one of them denies, a new role
     /// does not help.
     pub deny_rules: Vec<TroubleshotDenyRule>,
-    /// The freeze that refuses the permission there, also when something else does.
+    /// The suspension that refuses the permission there, also when something else does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub freeze: Option<TroubleshotFreeze>,
+    pub suspension: Option<TroubleshotSuspension>,
     /// The predefined roles that would give the permission, when none does and no deny rule refuses it. The list
     /// is empty while the principal does not belong to the organization.
     pub roles: Vec<RoleName>,
@@ -177,8 +177,8 @@ pub struct TroubleshootPolicyResult {
 pub enum TroubleshootAccess {
     Allowed,
     Denied,
-    /// Only a freeze refuses it. A request that only takes access away may still go through.
-    Frozen,
+    /// Only a suspension refuses it. A request that only takes access away may still go through.
+    Suspended,
     /// Nothing can be decided now, and a request is refused: `undecided` says why.
     Undecided,
     /// It is refused, and could be allowed to somebody in some group: ask again with `groups`.
@@ -302,17 +302,17 @@ pub enum DenyRuleEffect {
     Other,
 }
 
-/// The freeze that refuses the permission, as a refusal names it.
+/// The suspension that refuses the permission, as a refusal names it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-pub struct TroubleshotFreeze {
-    /// The organization or the project that is frozen.
+pub struct TroubleshotSuspension {
+    /// The organization or the project that is suspended.
     pub node: Node,
     /// Absent, as are the other two, when its record cannot be read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uid: Option<Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub level: Option<FreezeLevel>,
+    pub level: Option<SuspensionLevel>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }

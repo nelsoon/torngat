@@ -1384,7 +1384,7 @@ pub async fn serve_pointing(
 #[cfg(test)]
 mod control_limits_tests;
 #[cfg(test)]
-mod freeze_tests;
+mod suspension_tests;
 #[cfg(test)]
 mod lose_answer;
 #[cfg(test)]

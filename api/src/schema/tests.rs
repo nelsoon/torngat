@@ -73,8 +73,8 @@ described! {
         DenyRuleMeta, DenyRuleSpec, DenyRuleState, DenyRuleStatus, DenyRule, OutsideOrganization,
         NamedUserState, NamedUser;
     crate::error: ErrorBody, ErrorInfo, Status, ErrorDetail;
-    crate::freeze: FreezeLevel, FreezeDeletes, NewFreeze, ChangeFreeze, LiftFreeze, LiftFreezeOf,
-        Freeze, FreezeChange, FreezeTerms, Lifted, FrozenInstances;
+    crate::suspension: SuspensionLevel, SuspensionDeletes, NewSuspension, ChangeSuspension, ResumeRequest, ResumeSuspensionOf,
+        Suspension, SuspensionChange, SuspensionTerms, Resumed, SuspendedInstances;
     crate::group: GroupSpec, CreateGroupRequest, RenameGroupRequest, AddGroupMemberRequest,
         RemoveGroupMemberRequest, GroupMeta, GroupStatus, Group, GroupMember;
     crate::iam: Node, NodeKind, Principal, Identity, AccountRef, AccountOwner, RoleBindingSpec,
@@ -138,7 +138,7 @@ described! {
         FolderStatus, ProjectStatus, Organization, Folder, Project, MoveRequest;
     crate::troubleshoot: TroubleshootPolicyRequest, TroubleshootPolicyResult, TroubleshootAccess,
         UndecidedReason, TroubleshotPrincipal, TroubleshotRoleBinding, RoleBindingEffect,
-        TroubleshotDenyRule, DenyRuleEffect, TroubleshotFreeze, NotChecked;
+        TroubleshotDenyRule, DenyRuleEffect, TroubleshotSuspension, NotChecked;
     crate::user: UserSpec, CreateUserRequest, CreateUserResponse, DisableUserRequest, EnableUserRequest,
         RevokeUserSessionsRequest, RenameUserRequest, ResetUserPasskeysRequest,
         ResetUserPasskeysResponse, RemoveUserPasskeyRequest, UserMeta, UserState, UserPasskey, UserStatus, User;
@@ -146,7 +146,7 @@ described! {
     crate::view: List<InstanceView>, Upload, UploadPart, Deleted, Empty, ViewMeta,
         InstanceStatusView, InterfaceStatusView, VolumeStatusView, VolumeOwnerView, FillView,
         ImageStatusView, NetworkStatusView, OrganizationStatusView, FolderStatusView,
-        ProjectStatusView, IdentityProviderStatusView, FreezeView,
+        ProjectStatusView, IdentityProviderStatusView, SuspensionView,
         ActorView, ApprovedAccessView, EndedAccessView, AccessRequestView,
         View<compute::InstanceSpec, InstanceStatusView>, InstanceView, VolumeView, ImageView,
         NetworkView, OrganizationView, FolderView, ProjectView, IdentityProviderView,
@@ -762,7 +762,7 @@ const OPEN: [(&str, &[&str]); 21] = [
         &[
             "allowed",
             "denied",
-            "frozen",
+            "suspended",
             "undecided",
             "depends_on_groups",
         ],

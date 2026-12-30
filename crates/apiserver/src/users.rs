@@ -568,7 +568,7 @@ pub(crate) async fn reset_user_passkeys(
     }))
 }
 
-/// `POST /v1/orgs/{org}/users/{user}:removePasskey`. A freeze does not keep it, as a stolen passkey is taken
+/// `POST /v1/orgs/{org}/users/{user}:removePasskey`. A suspension does not keep it, as a stolen passkey is taken
 /// away then too. The last one stays, so it writes three times at most for a user.
 pub(crate) async fn remove_user_passkey(
     State(st): State<AppState>,

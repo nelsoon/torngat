@@ -509,7 +509,7 @@ async fn a_guest_reads_who_may_ask_for_a_role_by_a_role_alone() {
 
 /// A guest asks for no role for a time, whatever role they have there and though an eligibility names
 /// somebody of their identifier: it is somebody of that organization. With a role they read the requests
-/// of others, and end one, also under a freeze.
+/// of others, and end one, also under a suspension.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_guest_asks_for_no_role() {
     let s = SignedIn::agreed().await;
@@ -553,7 +553,7 @@ async fn a_guest_asks_for_no_role() {
     let read = asks("GET", all, json!(null), 200).await;
     assert_eq!(read["items"][0]["uid"], json!(id));
     asks("GET", &one, json!(null), 200).await;
-    s.e.freeze_to(&partner(), "changes").await;
+    s.e.suspension_to(&partner(), "changes").await;
     let ended = asks("POST", &end, json!({}), 200).await;
     // Who they are, with where they are from.
     assert_eq!(ended["ended"]["who"]["organization"], "acme");

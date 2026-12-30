@@ -172,7 +172,7 @@ pub(crate) enum TrustCmd {
         #[arg(long, value_parser = parse_reference)]
         reference: AccountReference,
     },
-    /// Trust it no longer. Works while ORG is frozen too
+    /// Trust it no longer. Works while ORG is suspended too
     Delete(Trusted),
 }
 
@@ -203,7 +203,7 @@ pub(crate) enum OutsideCmd {
     Allow(In),
     /// Make a new reference: the one before is over, and the administrator there needs the new one
     NewReference(In),
-    /// Take it back. Works while ORG is frozen too
+    /// Take it back. Works while ORG is suspended too
     Delete(In),
 }
 

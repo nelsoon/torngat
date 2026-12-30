@@ -4,7 +4,7 @@
 //! Both reads are one view. Whoever changes something that the first finds puts again, in the same
 //! transaction, the state key of its organization or node, or the record that the caller was checked
 //! against (`every_writer_of_what_a_decision_reads_moves_a_state_key`), but for a stop of a provider sent
-//! again, which changes nothing that is read. Only a freeze that is lifted does not either: who read it is
+//! again, which changes nothing that is read. Only a suspension that is resumed does not either: who read it is
 //! refused by it. The second reads all of these again: with each at the revision that
 //! the first found it at, all that the first found was still so when the second was made. If one moved,
 //! both are made again.

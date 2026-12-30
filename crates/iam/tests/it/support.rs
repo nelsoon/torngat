@@ -5,7 +5,7 @@ use torngat_api::deny::DenyPrincipal;
 use torngat_api::iam::{Node, NotApplied, Origin, Principal as Grantee};
 use torngat_api::identity::Groups;
 use torngat_iam::{
-    Answer, Catalogue, Frozen, Give, Gives, Outcome, Owner, Permission, Principal as Caller,
+    Answer, Catalogue, Suspended, Give, Gives, Outcome, Owner, Permission, Principal as Caller,
     Provider, Reach, StoredDenyRule, Undecided, User, Who, belongs, decide, first_lacking,
     is_guest, may_give, may_give_this, standing,
 };
@@ -217,26 +217,26 @@ fn support_ends_with_its_condition() {
     assert_eq!(unanswered, Err(Undecided::NoAnswer));
 }
 
-/// A freeze holds it as everybody there.
+/// A suspension holds it as everybody there.
 #[test]
-fn a_freeze_holds_support() {
+fn a_suspension_holds_support() {
     let catalogue = Catalogue::predefined();
     let web = project("acme", "web");
     let mut w = world();
     w.grant(100, &web, "editor", support());
-    for (frozen, held) in [
-        (Frozen::No, [false, false, false]),
-        (Frozen::ExceptDeletes, [false, true, false]),
-        (Frozen::Whole, [false, true, true]),
+    for (suspended, held) in [
+        (Suspended::No, [false, false, false]),
+        (Suspended::ExceptDeletes, [false, true, false]),
+        (Suspended::Whole, [false, true, true]),
     ] {
         let mut facts = w.facts(&web);
-        facts.frozen = frozen;
+        facts.suspended = suspended;
         for (p, held) in [READ, WRITE, DELETE].into_iter().zip(held) {
             let got = decide(&catalogue, &facts, &Who::Support, p, scope(&web)).unwrap();
             assert_eq!(
                 !matches!(got, Outcome::Allow { .. }),
                 held,
-                "{frozen:?}: {p}"
+                "{suspended:?}: {p}"
             );
         }
     }

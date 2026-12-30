@@ -1,7 +1,7 @@
-//! The operator's freeze of an organization or a project, end to end (#552 R3-12): the real
-//! agent's session against the real controller, with the fake runtime. A freeze stops what runs, a
-//! lift starts it again, and nothing under a freeze starts, whatever comes with it or while a pass
-//! is in flight. One that refuses changes alone lets everything run. The freezes are records that
+//! The operator's suspension of an organization or a project, end to end (#552 R3-12): the real
+//! agent's session against the real controller, with the fake runtime. A suspension stops what runs, a
+//! resume starts it again, and nothing under a suspension starts, whatever comes with it or while a pass
+//! is in flight. One that refuses changes alone lets everything run. The suspensions are records that
 //! the test writes itself.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use common::{Env, env_with, n, node_cfg};
 use serde_json::{Value, json};
-use torngat_agent::holds::{FROZEN, NOT_TOLD, Standing};
+use torngat_agent::holds::{SUSPENDED, NOT_TOLD, Standing};
 use torngat_agent::runtime::{INTERFACES_TAKEN, PROCESS_ENDED};
 use torngat_agent::{AgentConfig, FakeRuntime, Runtime};
 use torngat_api::Scope;
@@ -79,7 +79,7 @@ async fn put(e: &Env, key: &Key, value: Vec<u8>) {
     put.await.unwrap();
 }
 
-fn freeze_key(scope: &Scope) -> Key {
+fn suspension_key(scope: &Scope) -> Key {
     Key::new("holds", scope.segments()).unwrap()
 }
 
@@ -96,11 +96,11 @@ async fn stored(e: &Env, key: &Key) -> Value {
     serde_json::from_slice(&e.store.get(key).await.unwrap().unwrap().value).unwrap()
 }
 
-/// A freeze of the organization stops its running instance, which its node reports stopped with
-/// the fixed message; the record is otherwise as it was: the wish, the generation. The lift
+/// A suspension of the organization stops its running instance, which its node reports stopped with
+/// the fixed message; the record is otherwise as it was: the wish, the generation. The resume
 /// starts it again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_freeze_stops_an_instance_and_its_lift_starts_it_again() {
+async fn a_suspension_stops_an_instance_and_its_resume_starts_it_again() {
     let e = env_with(Vec::new(), false, false).await;
     let cfg = node_cfg(&e, "n1", "active").await;
     let runtime = FakeRuntime::default();
@@ -112,18 +112,18 @@ async fn a_freeze_stops_an_instance_and_its_lift_starts_it_again() {
     })
     .await;
     let spec = stored(&e, &key).await["spec"].clone();
-    let acme = freeze_key(&Scope::Organization { org: n("acme") });
+    let acme = suspension_key(&Scope::Organization { org: n("acme") });
     put(&e, &acme, b"any".to_vec()).await;
     until("reported stopped", || async {
         stored(&e, &key).await["status"]["phase"] == "stopped"
     })
     .await;
     assert!(!runtime.running().await.contains(&uid));
-    let frozen = stored(&e, &key).await;
-    assert_eq!(frozen["status"]["message"], FROZEN);
-    assert_eq!(frozen["status"]["observed_generation"], 1);
-    assert_eq!(frozen["metadata"]["generation"], 1);
-    assert_eq!(frozen["spec"], spec, "the wish is the customer's");
+    let suspended = stored(&e, &key).await;
+    assert_eq!(suspended["status"]["message"], SUSPENDED);
+    assert_eq!(suspended["status"]["observed_generation"], 1);
+    assert_eq!(suspended["metadata"]["generation"], 1);
+    assert_eq!(suspended["spec"], spec, "the wish is the customer's");
     e.store.delete(acme, Precondition::None).await.unwrap();
     until("running again", || async {
         stored(&e, &key).await["status"]["phase"] == "running"
@@ -135,10 +135,10 @@ async fn a_freeze_stops_an_instance_and_its_lift_starts_it_again() {
     e.store.shutdown().await.unwrap();
 }
 
-/// An instance placed as the freeze lands (the scheduler had not seen it) never starts: its node
-/// is told of the freeze before the instance. Reported stopped, on the node it was given.
+/// An instance placed as the suspension lands (the scheduler had not seen it) never starts: its node
+/// is told of the suspension before the instance. Reported stopped, on the node it was given.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_instance_placed_as_the_freeze_lands_never_starts() {
+async fn an_instance_placed_as_the_suspension_lands_never_starts() {
     let e = env_with(Vec::new(), false, false).await;
     let cfg = node_cfg(&e, "n1", "active").await;
     let runtime = FakeRuntime::default();
@@ -157,7 +157,7 @@ async fn an_instance_placed_as_the_freeze_lands_never_starts() {
             value,
         }];
         if i == 0 {
-            let key = freeze_key(&project("web"));
+            let key = suspension_key(&project("web"));
             let value = b"any".to_vec();
             writes.push(Operation::Put { key, value });
         }
@@ -172,16 +172,16 @@ async fn an_instance_placed_as_the_freeze_lands_never_starts() {
         .await;
         assert_eq!(runtime.starts(*uid), 0);
     }
-    assert!(runtime.running().await.contains(&other_uid), "not frozen");
+    assert!(runtime.running().await.contains(&other_uid), "not suspended");
     assert!(!s.is_finished());
     s.abort();
     e.store.shutdown().await.unwrap();
 }
 
-/// A freeze that comes while a pass is in flight, on a view from before it, holds the starts that
-/// pass has still to make: the freezes are asked for at each start.
+/// A suspension that comes while a pass is in flight, on a view from before it, holds the starts that
+/// pass has still to make: the suspensions are asked for at each start.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_freeze_holds_the_next_start_of_a_pass_in_flight() {
+async fn a_suspension_holds_the_next_start_of_a_pass_in_flight() {
     let e = env_with(Vec::new(), false, false).await;
     let cfg = node_cfg(&e, "n1", "active").await;
     let runtime = FakeRuntime::default();
@@ -194,7 +194,7 @@ async fn a_freeze_holds_the_next_start_of_a_pass_in_flight() {
     put(&e, &key, value).await;
     let s = session(cfg, &runtime);
     until("the first start held", || async { runtime.holding() == 1 }).await;
-    put(&e, &freeze_key(&project("web")), b"any".to_vec()).await;
+    put(&e, &suspension_key(&project("web")), b"any".to_vec()).await;
     // Time for the node's reader to take it in while the start is held.
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(runtime.holding(), 1, "the pass is still in flight");
@@ -210,10 +210,10 @@ async fn a_freeze_holds_the_next_start_of_a_pass_in_flight() {
     e.store.shutdown().await.unwrap();
 }
 
-/// A frozen instance does not keep the names of its interfaces from another whose uid ends alike
-/// (#571), though it has run on the node and the other has not. Lifted, it is the one refused.
+/// A suspended instance does not keep the names of its interfaces from another whose uid ends alike
+/// (#571), though it has run on the node and the other has not. Resumed, it is the one refused.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_frozen_instance_does_not_keep_its_interfaces_from_another() {
+async fn a_suspended_instance_does_not_keep_its_interfaces_from_another() {
     let e = env_with(Vec::new(), false, false).await;
     let cfg = node_cfg(&e, "n1", "active").await;
     let runtime = FakeRuntime::default();
@@ -237,9 +237,9 @@ async fn a_frozen_instance_does_not_keep_its_interfaces_from_another() {
     };
     shows(&twin_key, "failed", Some(INTERFACES_TAKEN)).await;
 
-    let web = freeze_key(&project("web"));
+    let web = suspension_key(&project("web"));
     put(&e, &web, b"any".to_vec()).await;
-    shows(&key, "stopped", Some(FROZEN)).await;
+    shows(&key, "stopped", Some(SUSPENDED)).await;
     shows(&twin_key, "running", None).await;
     assert_eq!(runtime.running().await, [twin]);
     e.store.delete(web, Precondition::None).await.unwrap();
@@ -250,11 +250,11 @@ async fn a_frozen_instance_does_not_keep_its_interfaces_from_another() {
     e.store.shutdown().await.unwrap();
 }
 
-/// A frozen instance is not taken for one whose process ended (#701), also when its guest had
-/// ended by itself just before the freeze: it stays stopped over the ticks at which the agent looks
-/// for those. The lift starts it once, and it says nothing of its process.
+/// A suspended instance is not taken for one whose process ended (#701), also when its guest had
+/// ended by itself just before the suspension: it stays stopped over the ticks at which the agent looks
+/// for those. The resume starts it once, and it says nothing of its process.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_frozen_instance_is_not_started_again() {
+async fn a_suspended_instance_is_not_started_again() {
     let e = env_with(Vec::new(), false, false).await;
     let cfg = node_cfg(&e, "n1", "active").await;
     let runtime = FakeRuntime::default();
@@ -267,7 +267,7 @@ async fn a_frozen_instance_is_not_started_again() {
     }
     let kept = torngat_agent::Kept::default();
     let held = kept.held_revisions().unwrap();
-    let freezes = || held(torngat_proto::v1::Kind::Holds, "");
+    let suspensions = || held(torngat_proto::v1::Kind::Holds, "");
     let s = session_keeping(cfg, &runtime, kept);
     let all = async |phase: &str, why: Option<&str>| {
         for (key, ..) in &vms {
@@ -280,22 +280,22 @@ async fn a_frozen_instance_is_not_started_again() {
         }
     };
     all("running", None).await;
-    let web = freeze_key(&project("web"));
-    // The guest ends just before the freeze: no pass of the agent looks between the two, as it would
+    let web = suspension_key(&project("web"));
+    // The guest ends just before the suspension: no pass of the agent looks between the two, as it would
     // start it again, and say so. The one in flight is past both, at the start of a third.
     let hold = Arc::new(tokio::sync::Semaphore::new(0));
     runtime.hold_starts(hold.clone());
     let (other, _, value) = placed(&project("db"), "other");
     put(&e, &other, value).await;
     until("a start held", || async { runtime.holding() == 1 }).await;
-    let told = freezes();
+    let told = suspensions();
     runtime.ends(vms[1].1);
     put(&e, &web, b"any".to_vec()).await;
-    until("the node told", || async { freezes() != told }).await;
+    until("the node told", || async { suspensions() != told }).await;
     hold.add_permits(100);
-    all("stopped", Some(FROZEN)).await;
+    all("stopped", Some(SUSPENDED)).await;
     tokio::time::sleep(2 * torngat_agent::STORAGE_RETRY + Duration::from_secs(1)).await;
-    all("stopped", Some(FROZEN)).await;
+    all("stopped", Some(SUSPENDED)).await;
     assert_eq!(
         vms.each_ref().map(|(_, uid, _)| runtime.starts(*uid)),
         [1, 1]
@@ -374,11 +374,11 @@ impl Passes {
     }
 }
 
-/// A node that does not know the freezes starts no instance whose process ended (#701): it waits
+/// A node that does not know the suspensions starts no instance whose process ended (#701): it waits
 /// for the controllers, and says so; told them, it says that the process ended. One told more since
 /// the instance's view leaves its hold as it is.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_instance_that_ended_waits_for_the_freezes() {
+async fn an_instance_that_ended_waits_for_the_suspensions() {
     let mut p = Passes::new().await;
     // It runs; then its process ended, soon after its start.
     for (standing, phase, why) in [
@@ -397,25 +397,25 @@ async fn an_instance_that_ended_waits_for_the_freezes() {
     p.e.store.shutdown().await.unwrap();
 }
 
-/// An instance stopped for a freeze that is lifted at that moment is not taken for one whose
+/// An instance stopped for a suspension that is resumed at that moment is not taken for one whose
 /// process ended (#701).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_instance_stopped_as_its_freeze_is_lifted_did_not_end() {
+async fn an_instance_stopped_as_its_suspension_is_lifted_did_not_end() {
     let mut p = Passes::new().await;
     assert_eq!(p.pass(|| Standing::Free).await.0, "running");
-    // Asked at the pass's start, at the instance's turn (frozen), and just before the stop.
+    // Asked at the pass's start, at the instance's turn (suspended), and just before the stop.
     let asked = std::cell::Cell::new(0);
-    let lifted = || {
+    let resumed = || {
         asked.set(asked.get() + 1);
         match asked.get() {
-            2 => Standing::Frozen,
+            2 => Standing::Suspended,
             _ => Standing::Free,
         }
     };
-    let now = p.pass(lifted).await;
+    let now = p.pass(resumed).await;
     assert_eq!(
         (now.0.as_str(), now.1.as_deref()),
-        ("stopped", Some(FROZEN))
+        ("stopped", Some(SUSPENDED))
     );
     assert_eq!(asked.get(), 3);
     // To be started, at once: only the test's own refusal of a start holds it.
@@ -449,7 +449,7 @@ async fn a_start_that_is_only_asked_starts_nothing_on_the_node() {
     p.e.store.shutdown().await.unwrap();
 }
 
-/// The record of a freeze at `level`, as the API writes it.
+/// The record of a suspension at `level`, as the API writes it.
 fn record(level: &str) -> Vec<u8> {
     let record = json!({
         "v": 1, "uid": Uuid::now_v7(), "node_uid": Uuid::now_v7(), "level": level,
@@ -459,17 +459,17 @@ fn record(level: &str) -> Vec<u8> {
     serde_json::to_vec(&record).unwrap()
 }
 
-/// Under a freeze of changes alone an instance runs on, and a node started again, which has none
-/// running and is told nothing of that freeze, starts it. Made to stop, the freeze stops it; made
-/// to refuse changes alone again, it starts, as after a lift; damaged, it stops it again.
+/// Under a suspension of changes alone an instance runs on, and a node started again, which has none
+/// running and is told nothing of that suspension, starts it. Made to stop, the suspension stops it; made
+/// to refuse changes alone again, it starts, as after a resume; damaged, it stops it again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_freeze_of_changes_lets_an_instance_run() {
+async fn a_suspension_of_changes_lets_an_instance_run() {
     let e = env_with(Vec::new(), false, false).await;
     let cfg = node_cfg(&e, "n1", "active").await;
     let runtime = FakeRuntime::default();
     let (key, uid, value) = placed(&project("web"), "vm");
     put(&e, &key, value).await;
-    let web = freeze_key(&project("web"));
+    let web = suspension_key(&project("web"));
     put(&e, &web, record("changes")).await;
     let phase = async |want: &str| {
         until(want, || async {
@@ -496,7 +496,7 @@ async fn a_freeze_of_changes_lets_an_instance_run() {
         phase(if runs { "running" } else { "stopped" }).await;
         assert_eq!(runtime.running().await.contains(&uid), runs);
         let message = &stored(&e, &key).await["status"]["message"];
-        assert_eq!(*message == FROZEN, !runs, "{message}");
+        assert_eq!(*message == SUSPENDED, !runs, "{message}");
     }
     assert_eq!(runtime.starts(uid), 2);
     assert!(!s.is_finished());

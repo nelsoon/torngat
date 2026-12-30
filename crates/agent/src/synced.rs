@@ -237,7 +237,7 @@ impl Synced {
         Some(lists)
     }
 
-    /// The operator's freezes as the node holds them (JSON of `torngat_api::node::NodeHolds`),
+    /// The operator's suspensions as the node holds them (JSON of `torngat_api::node::NodeHolds`),
     /// also during a comparison; `None`: none sent ([`crate::holds`]).
     pub fn holds(&self) -> Option<&[u8]> {
         self.state.get(Kind::Holds, "").map(|o| o.json.as_slice())

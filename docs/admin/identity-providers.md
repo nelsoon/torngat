@@ -244,7 +244,7 @@ torngat provider disable --platform ops
    `disable` stops that one only. **An `admin` who signed in with that same provider adds `--acknowledge-lock-out`**: without it they are
    refused, and the provider is NOT stopped. The super admin does not need it, and no deny rule holds it back. An `admin` can be
    refused by a [deny rule](../user/access.md#deny-rules-what-nobody-may-do-whatever-their-roles): they delete the rule first, or use
-   that account. When nobody of the organization can do it now, you can [freeze it](organizations.md#freeze-a-customer) and
+   that account. When nobody of the organization can do it now, you can [suspension it](organizations.md#suspend-a-customer) and
    [recover its super admin](organizations.md#when-every-passkey-is-lost).
    If the platform uses the provider too (`torngat provider list --platform`), disable it there, with your administrator's key:
    `torngat provider disable --platform ops`.
@@ -325,7 +325,7 @@ again, and a change of `ca` or of the client ids (`audiences`, `web_client_id`).
 | Stop it now | `POST /v1/orgs/{org}/identityProviders/{name}:disable`, no body, or `{"acknowledge_lock_out": true}`, which a person who signed in with it must send |
 | Accept it again | `POST /v1/orgs/{org}/identityProviders/{name}:enable`, body `{"etag": "..."}`: the `metadata.etag` you read |
 | Give the secret of its web client | `POST /v1/orgs/{org}/identityProviders/{name}:setWebClientSecret`, body `{"client_secret": "..."}`, and the `etag` that you read if nobody may have changed the provider since. `503` with `Retry-After` while the provider's description is not there yet |
-| Take it away | `POST /v1/orgs/{org}/identityProviders/{name}:removeWebClientSecret`, no body: also in a frozen organization |
+| Take it away | `POST /v1/orgs/{org}/identityProviders/{name}:removeWebClientSecret`, no body: also in a suspended organization |
 | Where people sign in, for the sign-in's pages alone | `GET /v1/orgs/{org}/signIn`, no credential |
 
 The platform's own are at `/v1/platform/identityProviders`, with the same requests but the last three.

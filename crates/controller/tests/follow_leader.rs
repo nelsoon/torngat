@@ -47,7 +47,7 @@ enum Mode {
     Open,
     /// Holds every connection and passes nothing: a controller that lost power, as its peers
     /// see it until TCP gives up.
-    Frozen,
+    Suspended,
     /// Holds what the node sends (a call in flight that never arrives) and passes what the
     /// controller sends.
     Deaf,
@@ -58,7 +58,7 @@ enum Mode {
 impl Mode {
     /// Whether bytes going `up` (to the controller), or down, are held in this mode.
     fn holds(self, up: bool) -> bool {
-        self == Mode::Frozen || (up && self == Mode::Deaf)
+        self == Mode::Suspended || (up && self == Mode::Deaf)
     }
 }
 
@@ -1221,14 +1221,14 @@ async fn a_silent_leader_is_left_within_ten_seconds() {
         kept_list(dir.path()).len() == 3
     })
     .await;
-    let frozen = Instant::now();
-    three.cut(first, Mode::Frozen);
+    let suspended = Instant::now();
+    three.cut(first, Mode::Suspended);
     // Within the keepalive (10 s), an election (about 1 s), the connect timeout to the silent
     // one again (5 s) and the rest of a round.
     three
         .served_by_leader("n1", &[first], Duration::from_secs(25))
         .await;
-    assert!(frozen.elapsed() < Duration::from_secs(25));
+    assert!(suspended.elapsed() < Duration::from_secs(25));
 }
 
 /// Case 6: the old leader comes back as a follower: it refuses with a hint, and the node stays
@@ -2266,7 +2266,7 @@ async fn a_comparison_cut_by_a_leader_change_stops_nothing() {
     // labels (64, at the longest key and value), which the node gets: user data is not sent to
     // nodes (`for_node`), so 200 instances of 60 KiB of it made 200 small messages, all held by
     // the transport, `Compared` included, before the leader changed (#139). Measured with the
-    // gate frozen after 3 s: 98 of the 400 had passed it.
+    // gate suspended after 3 s: 98 of the 400 had passed it.
     const MANY: usize = 400;
     let labels: serde_json::Map<String, serde_json::Value> = (0..64)
         .map(|i| {
@@ -3046,19 +3046,19 @@ async fn a_cut_off_controller_removes_nothing_then_cleans_up() {
     .await;
 }
 
-/// A controller that does not lead reads the freezes behind the leader too (#552): an unfinished
-/// upload that it holds, long untouched, stays while its image's organization is frozen, and goes
-/// once it is untouched for as long after the lift.
+/// A controller that does not lead reads the suspensions behind the leader too (#552): an unfinished
+/// upload that it holds, long untouched, stays while its image's organization is suspended, and goes
+/// once it is untouched for as long after the suspension ends.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_upload_on_a_controller_that_does_not_lead_outlasts_a_freeze() {
+async fn an_upload_on_a_controller_that_does_not_lead_outlasts_a_suspension() {
     let three = Three::form().await;
     let _recorders = recorders(&three);
     let web = torngat_api::Scope::Project {
         org: n("acme"),
         project: n("web"),
     };
-    let freeze = torngat_store::Key::new("holds", ["orgs", "acme"]).unwrap();
-    three.write(&freeze, b"no record".to_vec()).await;
+    let suspension = torngat_store::Key::new("holds", ["orgs", "acme"]).unwrap();
+    three.write(&suspension, b"no record".to_vec()).await;
     let mut up = image_of("up", None, b"some parts");
     up.metadata.scope = web.clone();
     let uid = up.metadata.uid;
@@ -3081,10 +3081,10 @@ async fn an_upload_on_a_controller_that_does_not_lead_outlasts_a_freeze() {
     };
     days_pass();
     a_control_goes(&three, a, "control").await;
-    assert!(holds(&three, a, uid).await, "removed while frozen");
+    assert!(holds(&three, a, uid).await, "removed while suspended");
     let leader = three.leader().await;
-    leader.delete(freeze, Precondition::None).await.unwrap();
-    until("removed after the lift", Duration::from_secs(20), || {
+    leader.delete(suspension, Precondition::None).await.unwrap();
+    until("removed after the suspension ends", Duration::from_secs(20), || {
         days_pass();
         holds_nothing(&three, a, uid)
     })
@@ -3861,7 +3861,7 @@ async fn a_followers_stream_that_ends_is_taken_from_the_leader() {
         let session = three.session_of(v.leader, &name);
         match row {
             "cut" => three.member(v.follower).gate.cut(),
-            _ => three.member(v.follower).gate.set(Mode::Frozen),
+            _ => three.member(v.follower).gate.set(Mode::Suspended),
         }
         streamed_by(&three, v.leader, &name, Duration::from_secs(20)).await;
         assert_eq!(

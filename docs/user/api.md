@@ -232,8 +232,8 @@ is one, `details[0]`: it has an `@type`, and often a `reason`.
 | 500 | `INTERNAL` | the platform failed | as `503` without `Retry-After` |
 | 503 | `UNAVAILABLE` | the platform cannot answer now | see below |
 
-The reason `FROZEN` with a `403` means that the platform's operator
-[froze](projects.md#when-the-operator-froze-it) the project or organization.
+The reason `SUSPENDED` with a `403` means that the platform's operator
+[suspended](projects.md#when-the-operator-suspended-it) the project or organization.
 
 ### What to send again
 

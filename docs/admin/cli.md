@@ -572,36 +572,36 @@ torngat project delete acme/web [--uid UID]
 
 See [organizations and projects](organizations.md).
 
-## Freezes
+## Suspensions
 
 ```sh
-torngat freeze org acme --reason TEXT [--note TEXT] [--level changes] [--deletes allowed] [--confirm acme]
-torngat freeze project acme/web --reason TEXT [--note TEXT] [--level changes] [--deletes allowed] [--confirm web]
-torngat freeze list [--org acme] [--lifted]
-torngat freeze show ID|ORG|ORG/PROJECT
-torngat freeze change ID|ORG|ORG/PROJECT [--level stopped|changes] [--deletes allowed|refused] --reason TEXT [--confirm NAME]
-torngat freeze lift ID|ORG|ORG/PROJECT --reason TEXT
+torngat suspension org acme --reason TEXT [--note TEXT] [--level changes] [--deletes allowed] [--confirm acme]
+torngat suspension project acme/web --reason TEXT [--note TEXT] [--level changes] [--deletes allowed] [--confirm web]
+torngat suspension list [--org acme] [--resumed]
+torngat suspension show ID|ORG|ORG/PROJECT
+torngat suspension change ID|ORG|ORG/PROJECT [--level stopped|changes] [--deletes allowed|refused] --reason TEXT [--confirm NAME]
+torngat suspension resume ID|ORG|ORG/PROJECT --reason TEXT
 ```
 
-- A freeze refuses the customer's changes until it is lifted. It deletes nothing. At its usual level, `stopped`, it also stops
+- A suspension refuses the customer's changes until it is resumed. It deletes nothing. At its usual level, `stopped`, it also stops
   the instances of the organization or the project, and none starts.
 - With `--level changes` the instances run. That keeps no evidence: what is inside them
   can still change.
-- `freeze change` takes `--level`, `--deletes` or both. `--level stopped` asks for the name again; `--level changes` starts
+- `suspension change` takes `--level`, `--deletes` or both. `--level stopped` asks for the name again; `--level changes` starts
   everything that should run, at once.
-- With `--deletes allowed`, what is in the organization or project can be deleted while it is frozen, by its people too,
-  unless another freeze on it refuses. A deleted disk is erased for good, with any evidence on it.
-- The customer reads the `--reason` of a freeze. It never reads the `--note`, nor the reason of a change or a lift.
-- `freeze org` and `freeze project` ask you to type the name again before they send anything; `--confirm` gives it, and
+- With `--deletes allowed`, what is in the organization or project can be deleted while it is suspended, by its people too,
+  unless another suspension on it refuses. A deleted disk is erased for good, with any evidence on it.
+- The customer reads the `--reason` of a suspension. It never reads the `--note`, nor the reason of a change or a resume.
+- `suspension org` and `suspension project` ask you to type the name again before they send anything; `--confirm` gives it, and
   is needed without a terminal.
-- After a freeze, and with `show`, the last line counts the instances that their nodes have not reported stopped, and
+- After a suspension, and with `show`, the last line counts the instances that their nodes have not reported stopped, and
   names the nodes. Those may still run.
-- `lift` with a name finds the freeze's id and prints it. If no answer comes, send the lift again with that id: by the
-  name, it would lift a later freeze.
-- `lift` says when what was frozen stays frozen by another freeze, of the organization or of a project.
+- `resume` with a name finds the suspension's id and prints it. If no answer comes, send the resume again with that id: by the
+  name, it would resume a later suspension.
+- `resume` says when what was suspended stays suspended by another suspension, of the organization or of a project.
 - Every change by the customer's people is refused; they can still read, and disable an identity provider.
 
-See [Freeze a customer](organizations.md#freeze-a-customer).
+See [Suspend a customer](organizations.md#suspend-a-customer).
 
 ## Access for support
 

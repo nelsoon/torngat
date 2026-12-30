@@ -28,8 +28,8 @@ torngat outside delete acme/partner
 - `set` replaces what you said before. To allow both ways, give `--lets-in` and `--lets-out` together.
 - `unreadable` means that what is stored is damaged. It lets nobody in or out: `set` it again, or delete it.
 - `set` with what you say already changes nothing.
-- `delete` takes back both ways at once, whatever the other organization says. It works while your organization is frozen
-  too. `set` does not: while you are frozen you cannot end one direction alone, nor agree again.
+- `delete` takes back both ways at once, whatever the other organization says. It works while your organization is suspended
+  too. `set` does not: while you are suspended you cannot end one direction alone, nor agree again.
 
 An organization can let in the people of 32 others, and let its own out to 1,024.
 
@@ -120,7 +120,7 @@ torngat --session acme logout                # leaves acme, and not your own org
   allows.
 - **Letting your people out lets them go only where you say**: to that organization, and to no other.
 - **You cannot keep them in, nor see who is there.** They are out when their own organization puts them out: when they sign
-  out there, or it changes its identity provider. While the platform's operator has frozen their organization, they read and
+  out there, or it changes its identity provider. While the platform's operator has suspended their organization, they read and
   change nothing in yours. You put them out by taking back what you said.
 
 ## The API

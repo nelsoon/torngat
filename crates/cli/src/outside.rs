@@ -57,7 +57,7 @@ pub(crate) enum OutsideCmd {
     Get(One),
     /// Say it, in place of what was said before: what is not given here is not allowed any more. It
     /// counts once the administrator of the other organization says the other half: whoever gets that
-    /// name, if nobody has it yet. While ORG is frozen nothing is set, only deleted
+    /// name, if nobody has it yet. While ORG is suspended nothing is set, only deleted
     #[command(group = ArgGroup::new("ways").required(true).multiple(true))]
     Set {
         #[command(flatten)]
@@ -70,7 +70,7 @@ pub(crate) enum OutsideCmd {
         #[arg(long, group = "ways")]
         lets_out: bool,
     },
-    /// Take back all that ORG says of OTHER, both ways. Works while ORG is frozen too
+    /// Take back all that ORG says of OTHER, both ways. Works while ORG is suspended too
     Delete(One),
 }
 

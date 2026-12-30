@@ -3172,10 +3172,10 @@ fn stop_result<E: Into<Box<dyn std::error::Error + Send + Sync>>>(
 /// for the scheduling program (its unit's `TimeoutStopSec=`, 10 s, #144 S2-8c), then for the
 /// serving program (8 s, #144 S2-6e): 109 s; measured with systemd killing the first two at their
 /// limits, 109.3 s. The rest is the room for that and for what has no bound of its own: the peer
-/// listener's graceful close, Raft's stop (a disk frozen in one of its storage calls holds it) and
+/// listener's graceful close, Raft's stop (a disk suspended in one of its storage calls holds it) and
 /// running volume formats (seconds). So the store
 /// reports a slow close itself rather than being cut short by this limit (issue 397). Within the
-/// units' `TimeoutStopSec` (120 s): a frozen disk (issue 160) that holds the stop longer still ends
+/// units' `TimeoutStopSec` (120 s): a suspended disk (issue 160) that holds the stop longer still ends
 /// here, before systemd's SIGKILL. The store survives an abrupt end by design (as after a power
 /// loss). 90 s before S2-6d, 100 s before S2-8c.
 const STOP_LIMIT: Duration = Duration::from_secs(112);

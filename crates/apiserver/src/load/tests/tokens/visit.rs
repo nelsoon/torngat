@@ -485,45 +485,45 @@ async fn a_visit_from_before_an_agreement_stays_over() {
     s.end().await;
 }
 
-/// The freeze of either organization keeps a guest from changing anything, says whose it is, and lets
+/// The suspension of either organization keeps a guest from changing anything, says whose it is, and lets
 /// them read; also when it comes between the decision and the write.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_freeze_of_either_organization_holds_a_guest_s_visit() {
-    for frozen in ["acme", "partner"] {
+async fn a_suspension_of_either_organization_holds_a_guest_s_visit() {
+    for suspended in ["acme", "partner"] {
         let s = SignedIn::agreed().await;
         s.grant_guest(&site(), "editor", "ann").await;
         let ann = s.signed("ann").await;
         let visit = s.visits(&ann).await;
         let was = s.e.raw(SITE_KEY).await;
-        let freeze = async || {
-            let freeze = json!({"organization": frozen, "level": "stopped", "reason": "unpaid"});
-            s.e.done("POST", "/v1/platform/freezes", freeze).await;
+        let suspension = async || {
+            let suspension = json!({"organization": suspended, "level": "stopped", "reason": "unpaid"});
+            s.e.done("POST", "/v1/platform/suspensions", suspension).await;
         };
-        let raced = s.changes(&visit, freeze).await;
+        let raced = s.changes(&visit, suspension).await;
         let body = json!({"labels": {"a": "b"}});
         let after = s.send(request("PATCH", SITE, &visit, body)).await;
         for (status, v) in [raced, (after.0.as_u16(), after.2)] {
             assert_eq!(
                 (status, reason(&v)),
-                (403, &json!("FROZEN")),
-                "{frozen}: {v}"
+                (403, &json!("SUSPENDED")),
+                "{suspended}: {v}"
             );
             let said = v["error"]["message"].as_str().unwrap();
             assert!(
-                said.starts_with(&format!("orgs/{frozen} is frozen")),
+                said.starts_with(&format!("orgs/{suspended} is suspended")),
                 "{said}"
             );
         }
-        assert_eq!(s.e.raw(SITE_KEY).await, was, "{frozen}");
-        assert_eq!(s.get(SITE, &visit).await.0, 200, "{frozen}");
-        // A session gives nothing that the freeze holds, so another is made.
+        assert_eq!(s.e.raw(SITE_KEY).await, was, "{suspended}");
+        assert_eq!(s.get(SITE, &visit).await.0, 200, "{suspended}");
+        // A session gives nothing that the suspension holds, so another is made.
         s.visits(&ann).await;
         s.end().await;
     }
 }
 
 /// A condition counts for a guest as for anybody: on their role, and on a rule about everybody of their
-/// organization. A freeze at home holds them though the condition of their role is true.
+/// organization. A suspension at home holds them though the condition of their role is true.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_condition_holds_a_guest_as_anybody() {
     let mut s = SignedIn::agreed().await;
@@ -596,10 +596,10 @@ async fn a_condition_holds_a_guest_as_anybody() {
         assert_eq!(status, 200, "{text}, about another one: {v}");
     }
 
-    let freeze = json!({"organization": "acme", "level": "stopped", "reason": "unpaid"});
-    s.e.done("POST", "/v1/platform/freezes", freeze).await;
+    let suspension = json!({"organization": "acme", "level": "stopped", "reason": "unpaid"});
+    s.e.done("POST", "/v1/platform/suspensions", suspension).await;
     let (status, v) = change().await;
-    assert_eq!((status, reason(&v)), (403, &json!("FROZEN")), "{v}");
+    assert_eq!((status, reason(&v)), (403, &json!("SUSPENDED")), "{v}");
     assert_eq!(s.get(SITE, &visit).await.0, 200);
     s.end().await;
 }
@@ -988,9 +988,9 @@ async fn a_visit_has_one_door() {
 /// Q762 a for a guest: none of the providers of the organization they visit vouches for them, so the record
 /// of one that cannot be read, which refuses all its own people, holds a guest back from nothing. They stop
 /// another one, by their role there, and are not asked whether they know that it locks them out, though it
-/// has the name of their own. Of their own, that cannot be read, they stop none. A freeze of the organization
+/// has the name of their own. Of their own, that cannot be read, they stop none. A suspension of the organization
 /// they visit lets it pass, as from its own people. One of their own organization does not, nor anything else
-/// that passes a freeze, and is the one that is named; they still end their own visit.
+/// that passes a suspension, and is the one that is named; they still end their own visit.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_guest_stops_a_provider_beside_a_damaged_one() {
     const THEIRS: &str = "iam/orgs/partner/providers/idp";
@@ -1032,15 +1032,15 @@ async fn a_guest_stops_a_provider_beside_a_damaged_one() {
 
     let ends_agreement = || request("DELETE", LETS_IN, &visit, json!(null));
     let refused = |status: u16, v: &Value, by: &str| {
-        assert_eq!((status, reason(v)), (403, &json!("FROZEN")), "{v}");
+        assert_eq!((status, reason(v)), (403, &json!("SUSPENDED")), "{v}");
         let names = &v["error"]["details"][0]["metadata"]["resource"];
         assert_eq!(names, &json!(by), "{v}");
     };
-    let home = s.e.freeze_to(&org(), "changes").await;
+    let home = s.e.suspension_to(&org(), "changes").await;
     // Alone, and beside one of the other organization that is stricter and lets it pass.
     for both in [false, true] {
         if both {
-            s.e.freeze_to(&partner, "stopped").await;
+            s.e.suspension_to(&partner, "stopped").await;
         }
         let (status, v) = s.stop(STOP, &visit, json!({})).await;
         refused(status, &v, "orgs/acme");
@@ -1052,7 +1052,7 @@ async fn a_guest_stops_a_provider_beside_a_damaged_one() {
     assert_eq!(s.send(out).await.0, 200);
     assert_eq!(s.get(WHO, &of_bob).await.0, 401);
 
-    s.e.lift(&home).await;
+    s.e.resume(&home).await;
     let (status, v) = s.stop(STOP, &visit, json!({})).await;
     assert_eq!(status, 200, "{v}");
     assert!(s.is_stopped(THEIRS).await);
@@ -1088,19 +1088,19 @@ async fn a_guest_s_write_does_not_rest_on_an_old_answer() {
     }
     condition.now(Some(true));
     let was = s.e.raw(SITE_KEY).await;
-    let freeze = async || {
-        let freeze = json!({"organization": "acme", "level": "stopped", "reason": "unpaid"});
-        s.e.done("POST", "/v1/platform/freezes", freeze).await;
+    let suspension = async || {
+        let suspension = json!({"organization": "acme", "level": "stopped", "reason": "unpaid"});
+        s.e.done("POST", "/v1/platform/suspensions", suspension).await;
         passes().await;
     };
-    let (status, v) = s.changes(&visit, freeze).await;
-    assert_eq!((status, reason(&v)), (403, &json!("FROZEN")), "{v}");
+    let (status, v) = s.changes(&visit, suspension).await;
+    assert_eq!((status, reason(&v)), (403, &json!("SUSPENDED")), "{v}");
     assert_eq!(s.e.raw(SITE_KEY).await, was);
     s.end().await;
 }
 
 /// The operations of a project are read by a guest as by anybody (#555): with a role there alone, one whose
-/// condition is true, and by no rule that takes it from who comes from their organization; under a freeze
+/// condition is true, and by no rule that takes it from who comes from their organization; under a suspension
 /// of either organization too. Without one, an operation that is there is told as one that is not. A create
 /// of theirs is followed at the name that it answers.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1159,10 +1159,10 @@ async fn a_guest_follows_the_operations_of_a_project() {
     drop(unread);
     assert_eq!(s.e.st.places.in_flight(), 0);
 
-    for frozen in ["partner", "acme"] {
-        let freeze = json!({"organization": frozen, "level": "stopped", "reason": "unpaid"});
-        s.e.done("POST", "/v1/platform/freezes", freeze).await;
-        assert_eq!(read(&ann).await, [200, 200, 404], "{frozen} is frozen");
+    for suspended in ["partner", "acme"] {
+        let suspension = json!({"organization": suspended, "level": "stopped", "reason": "unpaid"});
+        s.e.done("POST", "/v1/platform/suspensions", suspension).await;
+        assert_eq!(read(&ann).await, [200, 200, 404], "{suspended} is suspended");
     }
 
     let mut rule = s.e.rule_on(&site(), "quiet").await;

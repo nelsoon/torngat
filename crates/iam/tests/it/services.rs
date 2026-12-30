@@ -5,7 +5,7 @@
 use torngat_api::deny::{DenyPrincipal, NewDenyRuleSpec, OutsideOrganization, PermissionSet};
 use torngat_api::iam::{AccountOwner, AccountRef, Node, Principal as Grantee};
 use torngat_iam::{
-    Account, ActingFor, Catalogue, DenyRuleRecord, Format, Frozen, Give, Outcome, Permission,
+    Account, ActingFor, Catalogue, DenyRuleRecord, Format, Suspended, Give, Outcome, Permission,
     Provider, StoredDenyRule, WITHHELD_FROM_ACCOUNTS, Who, belongs, decide, is_guest,
     is_last_administrator, may_give,
 };
@@ -315,11 +315,11 @@ fn a_deny_rule_knows_a_service_by_where_it_is_from() {
     }
 }
 
-/// A freeze of either organization holds it, whichever refuses more; the other customer's does not, and the
+/// A suspension of either organization holds it, whichever refuses more; the other customer's does not, and the
 /// account itself is held by its own organization's alone.
 #[test]
-fn a_freeze_of_either_organization_holds_a_service() {
-    use Frozen::{ExceptDeletes, No, Whole};
+fn a_suspension_of_either_organization_holds_a_service() {
+    use Suspended::{ExceptDeletes, No, Whole};
     let web = project("acme", "web");
     let mut w = world();
     w.grant(100, &org("acme"), "admin", to(&app()));
@@ -333,15 +333,15 @@ fn a_freeze_of_either_organization_holds_a_service() {
         (Whole, No, false, false),
     ] {
         let mut facts = w.facts(&web);
-        facts.frozen = here;
-        facts.outside[0].frozen = theirs;
+        facts.suspended = here;
+        facts.outside[0].suspended = theirs;
         let ask = |who: &Who, p| decide(&catalogue, &facts, who, p, scope(&web)).unwrap();
         for (p, goes_on) in [(READ, true), (WRITE, create), (DELETE, delete)] {
             let got = ask(&prog_as(app()), p);
             let told = format!("{p}, {here:?} here and {theirs:?} there: {got:?}");
             match goes_on {
                 true => assert!(matches!(got, Outcome::Allow { .. }), "{told}"),
-                false => assert_eq!(got, Outcome::Frozen, "{told}"),
+                false => assert_eq!(got, Outcome::Suspended, "{told}"),
             }
         }
         let own = ask(&Who::Account(app()), WRITE);

@@ -70,8 +70,8 @@ Other causes of tests that failed only on a loaded machine (#139), and what the 
 - A case that is only there when two things happen within a time measures that time, and is made again
   when the machine took longer (`a_session_its_node_closed_just_before_the_change_is_closed_with_1012`).
 - Two things that a program must find together, with none of its passes between them, are made while a
-  pass is held, not one quickly after the other (`a_frozen_instance_is_not_started_again` in
-  `crates/controller/tests/freeze.rs`).
+  pass is held, not one quickly after the other (`a_suspended_instance_is_not_started_again` in
+  `crates/controller/tests/suspension.rs`).
 - A write that answered `Unavailable` may not be committed yet, and a read made then may answer the
   old value: a test that needs it committed and not applied waits until a read index is past it,
   with a deadline (`callers_of_a_cached_value_share_a_failed_read`).
@@ -526,7 +526,7 @@ time by a view, on a node that is not a voter: a learner, a node removed from th
 a spare not added. The store's own bounds are 1 s for a read and 1.5 s for a write, within the
 clients' 2 s, so that clients meet the store's `Unavailable`. A nemesis meanwhile isolates nodes
 (often the leader), partitions the cluster, heals, stops and restarts nodes from their
-directories, stalls a replica's state machine for 0.2-2.5 s (as a frozen disk: entries commit,
+directories, stalls a replica's state machine for 0.2-2.5 s (as a suspended disk: entries commit,
 nothing is applied, writes answer `Unavailable` and commit later), and changes message loss
 (0-5% of requests and responses) and delay (0-50 ms). Its draws aim at the voters of the moment
 exactly as they did at a fixed membership (for a given seed, the same number of isolates,

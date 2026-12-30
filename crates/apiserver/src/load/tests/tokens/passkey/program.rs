@@ -163,7 +163,7 @@ async fn a_code_redeemed_twice_at_once_gives_one_session() {
 }
 
 /// What happens to the account between the passkey and the program's request ends the code: a recovery, a
-/// passkey that is removed, another sign-in. A freeze does not, as it lets the account sign in.
+/// passkey that is removed, another sign-in. A suspension does not, as it lets the account sign in.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_recovery_between_passkey_and_redeem_refuses() {
     let m = SuperAdmin::new().await;
@@ -192,7 +192,7 @@ async fn a_recovery_between_passkey_and_redeem_refuses() {
     m.put_back().await;
 
     let code = m.given().await;
-    m.s.e.freeze_to(&org(), "stopped").await;
+    m.s.e.suspension_to(&org(), "stopped").await;
     assert_eq!(m.redeem(&code).await.0, 201);
     m.s.end().await;
 }

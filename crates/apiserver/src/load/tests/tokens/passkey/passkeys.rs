@@ -208,10 +208,10 @@ async fn any_change_of_the_passkeys_ends_an_enrolment_without_a_code() {
     m.s.end().await;
 }
 
-/// While the operator froze the organization its account gets no passkey, up to the last step, and one can
+/// While the operator suspended the organization its account gets no passkey, up to the last step, and one can
 /// be taken away.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_frozen_organization_s_account_gets_no_passkey() {
+async fn a_suspended_organization_s_account_gets_no_passkey() {
     let m = SuperAdmin::new().await;
     let mut second = device(2);
     assert_eq!(m.adds(&m.device, &mut second, "safe").await.0, 200);
@@ -219,7 +219,7 @@ async fn a_frozen_organization_s_account_gets_no_passkey() {
     let (status, begun) = m.begins(&m.device).await;
     assert_eq!(status, 200, "{begun}");
     let enrol = without_a_code(made(&mut device(4), "", &begun));
-    m.s.e.freeze_to(&org(), "changes").await;
+    m.s.e.suspension_to(&org(), "changes").await;
     let (status, v) = m.step("acme", "enrol", enrol).await;
     assert_eq!(status, 403, "{v}");
     let (status, v) = m.step("acme", "confirmEnrolment", last).await;
@@ -232,10 +232,10 @@ async fn a_frozen_organization_s_account_gets_no_passkey() {
     m.s.end().await;
 }
 
-/// Whoever has another organization's super admin is not told here that this one is frozen, or why:
+/// Whoever has another organization's super admin is not told here that this one is suspended, or why:
 /// what they enrol there is answered the same as when it is not.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_freeze_is_not_told_to_another_organization_s_account() {
+async fn a_suspension_is_not_told_to_another_organization_s_account() {
     let m = SuperAdmin::new().await;
     m.make_fresh().await;
     let code = m.code("fresh", "newSetupCode").await;
@@ -258,7 +258,7 @@ async fn a_freeze_is_not_told_to_another_organization_s_account() {
     let fresh = Scope::Organization {
         org: Name::new("fresh").unwrap(),
     };
-    m.s.e.freeze_to(&fresh, "changes").await;
+    m.s.e.suspension_to(&fresh, "changes").await;
     assert_eq!(told().await, before);
     m.s.end().await;
 }

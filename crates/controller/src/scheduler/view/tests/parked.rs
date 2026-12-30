@@ -4,7 +4,7 @@ use torngat_api::compute::{InstancePhase, PowerState};
 
 use super::starts::{asked, ended};
 use super::*;
-use crate::node_index::tests::{freeze, projects};
+use crate::node_index::tests::{suspension, projects};
 
 /// Puts [`instance`] `name` on n1, changed by `change`.
 async fn put(ctl: &Controller, name: &str, change: impl FnOnce(&mut Value)) {
@@ -64,7 +64,7 @@ async fn an_instance_is_parked_once_its_node_says_it_is_stopped() {
             false,
         ),
         (
-            "frozen",
+            "suspended",
             |v| {
                 stopped(v, "stopped", 2);
                 v["spec"]["power_state"] = json!("running");
@@ -84,8 +84,8 @@ async fn an_instance_is_parked_once_its_node_says_it_is_stopped() {
     for (what, change, parks) in rows {
         let (_dir, ctl) = controller().await;
         put_node(&ctl, "n1", 64, true).await;
-        if what == "frozen" {
-            freeze(&ctl.store, &projects()[0]).await;
+        if what == "suspended" {
+            suspension(&ctl.store, &projects()[0]).await;
         }
         put(&ctl, "a", change).await;
         let before = get(&ctl, "a").await;

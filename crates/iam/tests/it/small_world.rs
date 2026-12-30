@@ -692,7 +692,7 @@ impl Case {
             name: name("umbrella"),
             uid: uid(Umbrella as u128),
             providers: providers(Umbrella),
-            frozen: torngat_iam::Frozen::No,
+            suspended: torngat_iam::Suspended::No,
         };
         let is_acme_s = self.agreed && self.asked.home() == Acme;
         let mut facts = Facts {
@@ -700,7 +700,7 @@ impl Case {
             providers: providers(self.asked.home()),
             outside: is_acme_s.then(umbrella).into_iter().collect(),
             rules: Some((0..).zip(&self.rules).map(|(n, r)| r.stored(n)).collect()),
-            frozen: torngat_iam::Frozen::No,
+            suspended: torngat_iam::Suspended::No,
             now: None,
             answers: Default::default(),
         };
@@ -1315,8 +1315,8 @@ impl Case {
                         rules.is_empty() && told.eq(known)
                     }
             }
-            // Nothing is frozen here.
-            Ok(Outcome::Frozen) => false,
+            // Nothing is suspended here.
+            Ok(Outcome::Suspended) => false,
             Err(Undecided::UnreadableDenyRule) => self.stops(),
             Err(e) => !self.stops() && self.is_open() && *e == Undecided::NoAnswer,
         }
@@ -2384,7 +2384,7 @@ fn every_chain_is_whole_or_an_error() {
                 disabled: false,
             }],
             rules: Some(Vec::new()),
-            frozen: torngat_iam::Frozen::No,
+            suspended: torngat_iam::Suspended::No,
             outside: Vec::new(),
             now: None,
             answers: Default::default(),
@@ -2399,8 +2399,8 @@ fn every_chain_is_whole_or_an_error() {
             let agrees = match &got {
                 Ok(Outcome::Allow { .. }) => whole && in_acme,
                 Ok(Outcome::Deny { .. }) => whole && !in_acme,
-                // Nothing is frozen here.
-                Ok(Outcome::Frozen) => false,
+                // Nothing is suspended here.
+                Ok(Outcome::Suspended) => false,
                 Err(e) => !whole && *e == Undecided::BrokenChain,
             };
             compared.one(facts.chain.len(), agrees, whole, || {

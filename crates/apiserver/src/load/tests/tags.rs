@@ -403,7 +403,7 @@ async fn a_key_or_value_that_a_node_has_is_not_deleted() {
     e.delete(&tags_of(&org())).await;
     e.does("DELETE", PROD, json!({})).await;
 
-    testing::lift_quotas(&e.store).await;
+    testing::resume_quotas(&e.store).await;
     for i in 0..11 {
         testing::write_project(&e.store, "acme", &format!("p{i}")).await;
         let project = Name::new(format!("p{i}")).unwrap();
@@ -925,7 +925,7 @@ async fn a_decision_is_handed_the_tags() {
     e.does("POST", WEB_TAGS, tag("env", "dev")).await;
     assert_eq!(read(ada(), &web()).await, [Some(of(0)), Some(of(1))]);
     assert_eq!(read(ada(), &org()).await, [Some(of(0))]);
-    e.rule(&web(), "freeze").await;
+    e.rule(&web(), "suspension").await;
     let asked = Some(Permission::NetworkNetworksCreate);
     let both = facts(ada(), &web(), asked).await;
     assert_eq!(tags(&both), [Some(of(0)), Some(of(1))]);

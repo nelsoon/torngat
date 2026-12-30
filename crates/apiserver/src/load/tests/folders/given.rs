@@ -6,7 +6,7 @@ use super::super::conditions::open;
 use super::super::conditions::saved::knows_tags;
 use super::super::custom::{READS, give_own};
 use super::super::custom_routes::{NEW_OPS, OPS, refused};
-use super::super::freeze::LEVELS;
+use super::super::suspension::LEVELS;
 use super::super::grants::give;
 use super::super::tags::{ENV, KEYS, PROD, env_key};
 use super::*;
@@ -416,10 +416,10 @@ async fn a_condition_on_a_tag_is_kept_on_a_folder() {
     e.store.shutdown().await.unwrap();
 }
 
-/// A deny rule and a freeze hold who has their role on a folder as anybody else, for what is in the
+/// A deny rule and a suspension hold who has their role on a folder as anybody else, for what is in the
 /// folder and for the roles on it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_deny_rule_and_a_freeze_hold_a_role_on_a_folder() {
+async fn a_deny_rule_and_a_suspension_hold_a_role_on_a_folder() {
     let e = Env::new().await;
     e.in_folders(&["eng", "team"]).await;
     let of_ada = e.given_in("eng", give("admin", "user", "ada")).await;
@@ -435,20 +435,20 @@ async fn a_deny_rule_and_a_freeze_hold_a_role_on_a_folder() {
         (made.as_u16(), given.as_u16())
     };
     assert_eq!(changes().await, (200, 200));
-    // Below the folder a rule or a freeze is on the project alone: the folder's roles go on.
+    // Below the folder a rule or a suspension is on the project alone: the folder's roles go on.
     for (of, held) in [(org(), (403, 403)), (web(), (403, 200))] {
         e.rule(&of, "r").await;
         assert_eq!(changes().await, held, "a rule on {of:?}");
         e.no_rule("r").await;
         assert_eq!(changes().await, (200, 200));
         for level in LEVELS {
-            let freeze = e.freeze_to(&of, level).await;
+            let suspension = e.suspension_to(&of, level).await;
             assert_eq!(changes().await, held, "{level} on {of:?}");
             if of == org() {
                 let took = e.status(e.user("ada"), "DELETE", &of_ada).await;
                 assert_eq!(took, 403, "{level}");
             }
-            e.lift(&freeze).await;
+            e.resume(&suspension).await;
             assert_eq!(changes().await, (200, 200));
         }
     }

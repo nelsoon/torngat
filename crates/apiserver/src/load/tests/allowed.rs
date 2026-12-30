@@ -7,7 +7,7 @@ use torngat_iam::StoredAllowed;
 use torngat_store::{MAX_OPERATIONS, Operation};
 
 use super::custom_routes::refused;
-use super::freeze::LEVELS;
+use super::suspension::LEVELS;
 use super::*;
 use crate::tenancy::race_tests::{Meanwhile, change_state};
 
@@ -607,26 +607,26 @@ async fn an_allowed_organization_is_written_on_what_was_read() {
     e.store.shutdown().await.unwrap();
 }
 
-/// Q754: while the organization is frozen no account is allowed anywhere, nor given a new reference, and
+/// Q754: while the organization is suspended no account is allowed anywhere, nor given a new reference, and
 /// what was allowed can be taken back.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_allowed_organization_is_taken_back_past_a_freeze_and_not_made() {
+async fn an_allowed_organization_is_taken_back_past_a_suspension_and_not_made() {
     for level in LEVELS {
         let (e, _) = Env::with_accounts().await;
         e.grant(&org(), "admin", "ada").await;
         e.done("PUT", ONE, json!({})).await;
-        let freeze = e.freeze_to(&org(), level).await;
+        let suspension = e.suspension_to(&org(), level).await;
         for (method, uri) in [("PUT", ONE), ("POST", ANEW)] {
             refused(
                 e.says(e.user("ada"), (method, uri, json!({}))).await,
                 403,
-                "is frozen by the platform's operator",
+                "is suspended by the platform's operator",
             );
         }
         let (status, v) = e.says(e.user("ada"), ("DELETE", ONE, json!({}))).await;
         assert_eq!(status, 200, "{level}: {v}");
         assert_eq!(e.allowed("app").await, 0);
-        e.lift(&freeze).await;
+        e.resume(&suspension).await;
         e.done("PUT", ONE, json!({})).await;
         e.store.shutdown().await.unwrap();
     }

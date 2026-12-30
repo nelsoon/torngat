@@ -546,9 +546,9 @@ async fn a_formula_is_not_put_on_a_kind_it_was_not_checked_for() {
     e.store.shutdown().await.unwrap();
 }
 
-/// A frozen organization's custom limits are read, and not changed; they go with the organization.
+/// A suspended organization's custom limits are read, and not changed; they go with the organization.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn custom_limits_are_frozen_and_deleted_with_the_organization() {
+async fn custom_limits_are_suspended_and_deleted_with_the_organization() {
     let e = env(measured).await;
     e.grant(&org(), "admin", "ann").await;
     assert_eq!(
@@ -558,7 +558,7 @@ async fn custom_limits_are_frozen_and_deleted_with_the_organization() {
         200
     );
     let before = e.stored_custom().await;
-    let freeze = e.freeze_to(&org(), "stopped").await;
+    let suspension = e.suspension_to(&org(), "stopped").await;
     for (method, uri, body) in [
         ("POST", new("more"), limit("image", "true")),
         ("PATCH", one("size"), json!({"message": "x"})),
@@ -567,11 +567,11 @@ async fn custom_limits_are_frozen_and_deleted_with_the_organization() {
     ] {
         let (status, _, said) = e.call(e.user("ann"), method, &uri, body).await;
         assert_eq!(status, 403, "{method} {uri}: {said}");
-        assert!(said.contains("FROZEN"), "{said}");
+        assert!(said.contains("SUSPENDED"), "{said}");
     }
     assert_eq!(e.status(e.user("ann"), "GET", &one("size")).await, 200);
     assert_eq!(e.stored_custom().await, before);
-    e.lift(&freeze).await;
+    e.resume(&suspension).await;
 
     let project = format!(
         "/v1/orgs/acme/projects/web?uid={}",

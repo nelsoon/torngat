@@ -33,9 +33,9 @@ use crate::deny::{
     DenyPrincipal, DenyRule, DenyRuleMeta, DenyRuleSpec, DenyRuleState, DenyRuleStatus, NamedUser,
     NamedUserState, PermissionSet,
 };
-use crate::freeze::{
-    ENFORCED, Freeze, FreezeChange, FreezeDeletes, FreezeLevel, FreezeTerms, FrozenInstances,
-    Lifted,
+use crate::suspension::{
+    ENFORCED, Suspension, SuspensionChange, SuspensionDeletes, SuspensionLevel, SuspensionTerms, SuspendedInstances,
+    Resumed,
 };
 use crate::group::{Group, GroupMeta, GroupSpec, GroupStatus};
 use crate::iam::{
@@ -779,8 +779,8 @@ pub const UPLOAD_PART_SHOWN: &[&str] = &["bytes", "part"];
 /// The fields of a [`Deleted`].
 pub const DELETED_SHOWN: &[&str] = &["cleanup"];
 
-/// Of a [`Freeze`]: what the customer reads, and what is the operator's.
-pub const FREEZE_SHOWN: &[&str] = &[
+/// Of a [`Suspension`]: what the customer reads, and what is the operator's.
+pub const SUSPENSION_SHOWN: &[&str] = &[
     "deletes",
     "enforced[]",
     "level",
@@ -793,7 +793,7 @@ pub const FREEZE_SHOWN: &[&str] = &[
     "uid",
 ];
 
-pub const FREEZE_HIDDEN: &[&str] = &[
+pub const SUSPENSION_HIDDEN: &[&str] = &[
     "by",
     "changes[].by",
     "changes[].from.deletes",
@@ -808,9 +808,9 @@ pub const FREEZE_HIDDEN: &[&str] = &[
     "instances.not_reported_stopped",
     "instances.reported_stopped",
     "instances.total",
-    "lifted.by",
-    "lifted.reason",
-    "lifted.time",
+    "resumed.by",
+    "resumed.reason",
+    "resumed.time",
     "note",
 ];
 
@@ -1170,41 +1170,41 @@ pub fn deleted() -> Deleted {
     }
 }
 
-/// A freeze of the project, every field set.
-pub fn freeze() -> Freeze {
-    Freeze {
+/// A suspension of the project, every field set.
+pub fn suspension() -> Suspension {
+    Suspension {
         organization: name("acme"),
         project: Some(name("web")),
         uid: Some(Uuid::from_u128(11)),
         object_uid: Some(Uuid::from_u128(12)),
-        level: FreezeLevel::Stopped,
-        deletes: FreezeDeletes::Refused,
+        level: SuspensionLevel::Stopped,
+        deletes: SuspensionDeletes::Refused,
         reason: Some("unpaid".to_owned()),
         note: Some("marker-message".to_owned()),
         by: Some("marker-node".to_owned()),
         time: Some(time(4)),
-        changes: vec![FreezeChange {
+        changes: vec![SuspensionChange {
             by: "marker-node".to_owned(),
             time: time(5),
             reason: "marker-message".to_owned(),
-            from: FreezeTerms {
-                level: FreezeLevel::Stopped,
-                deletes: FreezeDeletes::Allowed,
+            from: SuspensionTerms {
+                level: SuspensionLevel::Stopped,
+                deletes: SuspensionDeletes::Allowed,
             },
-            to: FreezeTerms {
-                level: FreezeLevel::Stopped,
-                deletes: FreezeDeletes::Refused,
+            to: SuspensionTerms {
+                level: SuspensionLevel::Stopped,
+                deletes: SuspensionDeletes::Refused,
             },
         }],
         etag: serde_json::from_str(r#""opaque""#).ok(),
-        lifted: Some(Lifted {
+        lifted: Some(Resumed {
             by: "marker-node".to_owned(),
             time: time(5),
             reason: "marker-message".to_owned(),
         }),
         enforced: vec![ENFORCED[0].to_owned()],
         not_enforced_yet: vec!["changes".to_owned()],
-        instances: Some(FrozenInstances {
+        instances: Some(SuspendedInstances {
             total: MARKER_BYTES,
             not_placed: MARKER_BYTES,
             reported_stopped: MARKER_BYTES,
@@ -1573,7 +1573,7 @@ pub fn deny_rule() -> DenyRule {
     });
     DenyRule {
         metadata: DenyRuleMeta {
-            name: "freeze".to_owned(),
+            name: "suspension".to_owned(),
             uid: Some(Uuid::from_u128(15)),
             etag: serde_json::from_str(r#""opaque""#).ok(),
             node: Some(Node::Project { org, project }),

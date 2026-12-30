@@ -4,7 +4,7 @@ use torngat_api::outside::{MAX_LET_IN, MAX_LET_OUT};
 use torngat_store::{MAX_OPERATIONS, Operation};
 
 use super::custom_routes::refused;
-use super::freeze::LEVELS;
+use super::suspension::LEVELS;
 use super::*;
 use crate::tenancy::race_tests::{Meanwhile, change_state};
 
@@ -438,15 +438,15 @@ async fn an_agreement_is_written_on_what_was_read() {
     let (reached, go) = e.store.pause_after_next_get(at(ACME_STATE));
     let meanwhile = async {
         reached.await.unwrap();
-        let freeze = e.freeze_to(&org(), "changes").await;
+        let suspension = e.suspension_to(&org(), "changes").await;
         drop(go);
-        freeze
+        suspension
     };
     let asked = e.by_key("PUT", OURS, says(true, false));
-    let ((status, v), freeze) = tokio::join!(asked, meanwhile);
+    let ((status, v), suspension) = tokio::join!(asked, meanwhile);
     assert_eq!(status, 403, "{v}");
-    assert_eq!(v["error"]["details"][0]["reason"], "FROZEN", "{v}");
-    e.lift(&freeze).await;
+    assert_eq!(v["error"]["details"][0]["reason"], "SUSPENDED", "{v}");
+    e.resume(&suspension).await;
 
     let (reached, go) = e.store.pause_after_next_get(at(ACME_STATE));
     let meanwhile = async {
@@ -461,27 +461,27 @@ async fn an_agreement_is_written_on_what_was_read() {
     e.store.shutdown().await.unwrap();
 }
 
-/// Q754: while the organization is frozen nothing is agreed or changed, and what was can be ended.
+/// Q754: while the organization is suspended nothing is agreed or changed, and what was can be ended.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_agreement_is_ended_past_a_freeze_and_not_made() {
+async fn an_agreement_is_ended_past_a_suspension_and_not_made() {
     for level in LEVELS {
         let e = Env::with_partner().await;
         e.grant(&org(), "admin", "ada").await;
         e.done("PUT", OURS, says(true, true)).await;
-        let freeze = e.freeze_to(&org(), level).await;
+        let suspension = e.suspension_to(&org(), level).await;
         for body in [says(true, false), says(true, true)] {
             refused(
                 e.says(e.user("ada"), ("PUT", OURS, body)).await,
                 403,
-                "is frozen by the platform's operator",
+                "is suspended by the platform's operator",
             );
         }
-        // The other side is not frozen.
+        // The other side is not suspended.
         e.done("PUT", THEIRS, says(true, true)).await;
         let (status, v) = e.says(e.user("ada"), ("DELETE", OURS, json!({}))).await;
         assert_eq!(status, 200, "{level}: {v}");
         assert!(e.store.get(&at(OURS_KEY)).await.unwrap().is_none());
-        e.lift(&freeze).await;
+        e.resume(&suspension).await;
         e.done("PUT", OURS, says(true, false)).await;
         e.store.shutdown().await.unwrap();
     }

@@ -25,7 +25,7 @@ use torngat_api::settings::{BootSettings, ImageSettings};
 use torngat_api::tag::{CreateTagKeyRequest, NewTagValue};
 use torngat_api::troubleshoot::TroubleshootPolicyRequest;
 use torngat_api::user::CreateUserRequest;
-use torngat_api::{Name, compute, freeze, identity, image, network, node, storage, tenancy};
+use torngat_api::{Name, compute, suspension, identity, image, network, node, storage, tenancy};
 use torngat_apiserver::{routes, testing};
 use torngat_iam::Permission;
 use torngat_store::{Key, Precondition, Store};
@@ -669,7 +669,7 @@ fn flat() -> [Top; 3] {
     let role = json!({
         "title": "Ops", "description": "Nights", "permissions": ["compute.instances.list"],
     });
-    let freeze = json!({"organization": "beta", "level": "stopped", "reason": "unpaid"});
+    let suspension = json!({"organization": "beta", "level": "stopped", "reason": "unpaid"});
     [
         Top {
             made: ("/v1/orgs/acme/roles?role_id=ops", role),
@@ -689,8 +689,8 @@ fn flat() -> [Top; 3] {
             of_the_change: &[],
         },
         Top {
-            made: ("/v1/platform/freezes", freeze),
-            one: "/v1/platform/freezes/{uid}",
+            made: ("/v1/platform/suspensions", suspension),
+            one: "/v1/platform/suspensions/{uid}",
             with: json!({"deletes": "refused", "reason": "x"}),
             read_only: &[
                 "organization",
@@ -711,7 +711,7 @@ fn flat() -> [Top; 3] {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn every_update_takes_the_object_as_it_was_read() {
     let (e, kinds) = filled().await;
-    // Of its own, so that the freeze is on nothing else here.
+    // Of its own, so that the suspension is on nothing else here.
     let beta = "/v1/platform/organizations?organization_id=beta";
     let (s, v) = call(&e.app, Method::POST, beta, Some(&json!({"spec": {}}))).await;
     assert_eq!(s, StatusCode::OK, "{v}");
@@ -841,7 +841,7 @@ fn creates() -> Vec<(String, Value)> {
         "principals": [ann, {"kind": "users"}], "except": [{"kind": "service_accounts"}],
         "permissions": ["storage.volumes.delete"], "sets": ["changes"],
     }});
-    let freeze = json!({
+    let suspension = json!({
         "organization": "acme", "project": "web", "level": "stopped", "deletes": "refused",
         "reason": "unpaid", "note": "ticket 1",
     });
@@ -889,7 +889,7 @@ fn creates() -> Vec<(String, Value)> {
             "/v1/orgs/acme/groups?group_id=ops".into(),
             json!({"spec": {"display_name": "Operations"}}),
         ),
-        ("/v1/platform/freezes".into(), freeze),
+        ("/v1/platform/suspensions".into(), suspension),
     ];
     let without_a_spec = without_a_spec.map(|(uri, body)| (uri.to_owned(), body));
     let others = without_a_spec.into_iter().chain(with_a_spec);
@@ -1357,27 +1357,27 @@ async fn every_validate_runs_on_the_other_requests() {
         ),
         (
             Method::POST,
-            "/v1/platform/freezes",
+            "/v1/platform/suspensions",
             json!({"organization": "acme", "level": "stopped", "reason": " "}),
-            refusal!(freeze::NewFreeze),
+            refusal!(suspension::NewSuspension),
         ),
         (
             Method::PATCH,
-            "/v1/platform/freezes/x",
+            "/v1/platform/suspensions/x",
             json!({"deletes": "allowed", "reason": " "}),
-            refusal!(freeze::ChangeFreeze),
+            refusal!(suspension::ChangeSuspension),
         ),
         (
             Method::POST,
-            "/v1/platform/freezes/x:lift",
+            "/v1/platform/suspensions/x:resume",
             json!({"reason": ""}),
-            refusal!(freeze::LiftFreeze),
+            refusal!(suspension::ResumeRequest),
         ),
         (
             Method::POST,
-            "/v1/platform/freezes:lift",
+            "/v1/platform/suspensions:resume",
             json!({"organization": "acme", "reason": ""}),
-            refusal!(freeze::LiftFreezeOf),
+            refusal!(suspension::ResumeSuspensionOf),
         ),
         (
             Method::PUT,
@@ -1406,13 +1406,13 @@ async fn every_validate_runs_on_the_other_requests() {
     e.store.shutdown().await.unwrap();
 }
 
-/// The change of a freeze: the one `PATCH` of no object with metadata, a spec and a status.
-const FREEZE: &str = "/v1/platform/freezes/{id}";
+/// The change of a suspension: the one `PATCH` of no object with metadata, a spec and a status.
+const SUSPENSION: &str = "/v1/platform/suspensions/{id}";
 
 /// The kinds above are all of them: every route that changes an object (`PATCH`), and every
 /// collection a client creates one in. Not among them, as they take no object with metadata, a spec
 /// and a status: node registrations, administrator keys, join tokens, role bindings, custom roles, deny
-/// rules, custom limits, tag keys, tags, freezes, service accounts (`load/tests/accounts.rs`), the settings (`PUT`) and the exchange of a token for a session, whose
+/// rules, custom limits, tag keys, tags, suspensions, service accounts (`load/tests/accounts.rs`), the settings (`PUT`) and the exchange of a token for a session, whose
 /// body is a client's name; those with a `validate()` are in
 /// [`every_validate_runs_on_the_other_requests`].
 #[test]
@@ -1437,7 +1437,7 @@ fn the_kinds_checked_are_every_kind_a_client_writes() {
                 || (r.verb == routes::Verb::Post && r.group == routes::Group::Writes)
         })
         .map(|r| r.path)
-        .filter(|path| *path != FREEZE)
+        .filter(|path| *path != SUSPENSION)
         .collect();
     assert!(written.len() > 15, "{written:?}");
     for path in written {

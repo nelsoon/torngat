@@ -135,7 +135,7 @@ pub async fn write_admin_key(store: &Store) {
 }
 
 /// Lifts every limit of the quotas, for a test that makes more than an organization may from the start.
-pub async fn lift_quotas(store: &Store) {
+pub async fn resume_quotas(store: &Store) {
     use torngat_api::quota::{QuotaLimit, QuotaLimits};
     use torngat_seam::quotas::{Limits, VERSION, defaults_key};
 

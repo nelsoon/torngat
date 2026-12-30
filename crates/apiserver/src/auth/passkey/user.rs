@@ -9,7 +9,7 @@
 //!   not there, by the same answer after the same reads. What a stranger does counts against their address and
 //!   never against the user, so nobody is kept out by the attempts of another.
 //! - The session is one as anybody's of the organization: counted, so many of each person, as long as the
-//!   organization says, and over when the user's generation is another. Signing in passes a freeze, as it
+//!   organization says, and over when the user's generation is another. Signing in passes a suspension, as it
 //!   does for everybody else, and gives there what the gate lets through.
 
 use torngat_accounts::{Enrolling, User};

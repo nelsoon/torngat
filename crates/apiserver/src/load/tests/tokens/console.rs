@@ -547,12 +547,12 @@ async fn an_open_console_of_a_service_ends_with_what_lets_it_act() {
     }
 }
 
-/// A freeze, however far it goes and whether of the project or of its organization, leaves open the
+/// A suspension, however far it goes and whether of the project or of its organization, leaves open the
 /// consoles there are, a person's and an administrator's key's, as it lets them open one: a check under
 /// it lets them on, and still ends the console of who lost it otherwise. What it stops, it stops on the
 /// node.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_open_console_stays_under_a_freeze() {
+async fn an_open_console_stays_under_a_suspension() {
     let a = Served::new(SOON, LONG).await;
     let s = &a.s;
     s.e.grant(&web(), "editor", "ann").await;
@@ -560,18 +560,18 @@ async fn an_open_console_stays_under_a_freeze() {
     let mut open = [a.console(Some(&ann)).await, a.console(None).await];
     for level in LEVELS {
         for on in [org(), web()] {
-            let freeze = s.e.freeze_to(&on, level).await;
+            let suspension = s.e.suspension_to(&on, level).await;
             let vm = CONSOLE.trim_end_matches("/console");
             let change = request("PATCH", vm, &ann, json!({"labels": {"a": "b"}}));
             let (status, _, v) = s.send(change).await;
-            assert_eq!((status.as_u16(), reason(&v)), (403, &json!("FROZEN")));
+            assert_eq!((status.as_u16(), reason(&v)), (403, &json!("SUSPENDED")));
             for console in &mut open {
                 console.stays_open(SOON * 4).await;
             }
-            s.e.lift(&freeze).await;
+            s.e.resume(&suspension).await;
         }
     }
-    s.e.freeze_to(&org(), "stopped").await;
+    s.e.suspension_to(&org(), "stopped").await;
     s.e.delete(&key_of(&ann)).await;
     a.key_replaced().await;
     for mut console in open {
@@ -580,9 +580,9 @@ async fn an_open_console_stays_under_a_freeze() {
     a.s.end().await;
 }
 
-/// A freeze that is lifted before the next check leaves nothing: the console goes on.
+/// A suspension that is resumed before the next check leaves nothing: the console goes on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_open_console_does_not_notice_a_freeze_lifted_before_its_check() {
+async fn an_open_console_does_not_notice_a_suspension_lifted_before_its_check() {
     let check = Duration::from_secs(4);
     let a = Served::new(check, LONG).await;
     a.s.e.grant(&web(), "editor", "ann").await;
@@ -590,8 +590,8 @@ async fn an_open_console_does_not_notice_a_freeze_lifted_before_its_check() {
     let mut open = [a.console(Some(&ann)).await, a.console(None).await];
     for level in LEVELS {
         for on in [org(), web()] {
-            let freeze = a.s.e.freeze_to(&on, level).await;
-            a.s.e.lift(&freeze).await;
+            let suspension = a.s.e.suspension_to(&on, level).await;
+            a.s.e.resume(&suspension).await;
         }
     }
     for console in &mut open {
@@ -601,7 +601,7 @@ async fn an_open_console_does_not_notice_a_freeze_lifted_before_its_check() {
 }
 
 /// #571: over the local channel too the gate comes first: nobody without credentials, without the
-/// permission or under a deny rule has the node-facing program asked. A freeze refuses no console.
+/// permission or under a deny rule has the node-facing program asked. A suspension refuses no console.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_console_by_the_channel_is_asked_for_only_past_the_gate() {
     let a = Served::by_channel(LONG).await;
@@ -621,7 +621,7 @@ async fn a_console_by_the_channel_is_asked_for_only_past_the_gate() {
     s.rule_about("quiet", json!([{"kind": "users"}])).await;
     refused(&ann, 403).await;
     s.e.no_rule("quiet").await;
-    s.e.freeze_to(&org(), "stopped").await;
+    s.e.suspension_to(&org(), "stopped").await;
     a.console(Some(&ann)).await.stays_open(SOON).await;
     // Past the gate: what the played side says of an output.
     assert_eq!(s.get(&output, &ann).await.0, 503);

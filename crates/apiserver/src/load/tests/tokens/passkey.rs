@@ -18,7 +18,7 @@ use torngat_pki::SessionToken;
 use torngat_store::Transaction;
 
 use super::super::custom::{READS, give_own};
-use super::super::freeze::LEVELS;
+use super::super::suspension::LEVELS;
 use super::super::grants::parsed;
 use super::bound::REGISTRATION;
 use super::exchange::{COUNT_KEY, endless};
@@ -216,7 +216,7 @@ async fn the_super_admin_signs_in_with_its_passkey() {
 }
 
 /// Tags that cannot be read keep out everybody of the organization but its super admin, which takes
-/// them all off: nobody of the platform is needed. Not while the organization is frozen.
+/// them all off: nobody of the platform is needed. Not while the organization is suspended.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_super_admin_takes_off_tags_that_cannot_be_read() {
     let m = SuperAdmin::new().await;
@@ -247,9 +247,9 @@ async fn the_super_admin_takes_off_tags_that_cannot_be_read() {
         let who = "super admin (in `system`, an administrator's key)";
         assert!(status == 400 && says.contains(who), "{v}");
 
-        let freeze = e.freeze_to(&org(), "changes").await;
+        let suspension = e.suspension_to(&org(), "changes").await;
         assert_eq!(take_off(&all).await.0, 403);
-        e.lift(&freeze).await;
+        e.resume(&suspension).await;
         assert_eq!(take_off(&all).await, (200, json!({})));
         assert!(e.store.get(&at(key)).await.unwrap().is_none());
         assert_eq!(m.s.get(NETWORKS, &ada).await.0, 200, "{key}");
@@ -557,18 +557,18 @@ async fn a_counter_that_went_back_is_recorded_beside_another_change() {
     }
 }
 
-/// A full or frozen organization, or one without its provider, does not keep the account out.
+/// A full or suspended organization, or one without its provider, does not keep the account out.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn neither_a_freeze_nor_a_full_organization_keeps_the_account_out() {
+async fn neither_a_suspension_nor_a_full_organization_keeps_the_account_out() {
     let m = SuperAdmin::new().await;
     let full = json!({"v": 1, "sessions": MAX_SESSIONS});
     m.s.e.put(COUNT_KEY, full).await;
     m.s.e.delete(IDP_KEY).await;
-    m.s.e.freeze_to(&org(), "stopped").await;
+    m.s.e.suspension_to(&org(), "stopped").await;
     let cookie = m.cookie().await;
     assert_eq!(m.get(NETWORKS, &cookie).await.0, 200);
     let new = cooked("POST", NEW_NETWORK, &cookie, network());
-    assert_eq!(m.s.send(new).await.0, 403, "a freeze holds for it");
+    assert_eq!(m.s.send(new).await.0, 403, "a suspension holds for it");
     m.s.end().await;
 }
 
@@ -679,10 +679,10 @@ async fn the_super_admin_repairs_a_role_before_it_gives_it() {
     m.s.end().await;
 }
 
-/// #556: under a freeze of either level the account stops each way in that it does not trust: it disables a
+/// #556: under a suspension of either level the account stops each way in that it does not trust: it disables a
 /// provider and a service account, and deletes the agreement by which guests come. It gives nobody a role.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_super_admin_stops_every_way_in_under_a_freeze() {
+async fn the_super_admin_stops_every_way_in_under_a_suspension() {
     const ACCOUNT: &str = "/v1/orgs/acme/serviceAccounts/app";
     const AGREED: &str = "/v1/orgs/acme/outsideOrganizations";
     for level in LEVELS {
@@ -693,7 +693,7 @@ async fn the_super_admin_stops_every_way_in_under_a_freeze() {
         m.s.e.done("POST", new, json!({})).await;
         let says = json!({"lets_in": true, "lets_out": false});
         m.s.e.done("PUT", &partner, says).await;
-        m.s.e.freeze_to(&org(), level).await;
+        m.s.e.suspension_to(&org(), level).await;
 
         let cookie = m.cookie().await;
         let ask = async |method: &str, uri: &str, body: Value| {

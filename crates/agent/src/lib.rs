@@ -1429,7 +1429,7 @@ struct KeptState {
     controllers: std::sync::Mutex<Followed>,
     /// What the node keeps of its roles ([`roles`]).
     roles: std::sync::Mutex<KeptRoles>,
-    /// The operator's freezes, as the node was last told them ([`holds`]).
+    /// The operator's suspensions, as the node was last told them ([`holds`]).
     holds: std::sync::Mutex<holds::Holds>,
     /// Whose ports the switch may hold ([`Ports`]).
     ports: std::sync::Mutex<Ports>,
@@ -1602,7 +1602,7 @@ impl Kept {
             + 1
     }
 
-    /// The operator's freezes, as the node was last told them.
+    /// The operator's suspensions, as the node was last told them.
     fn holds(&self) -> std::sync::MutexGuard<'_, holds::Holds> {
         self.0
             .holds
@@ -2418,7 +2418,7 @@ struct View {
     /// new one has its reports sent again.
     stream: u64,
     instances: Vec<Instance>,
-    /// The operator's freezes as the node was told them when it was published ([`holds`]).
+    /// The operator's suspensions as the node was told them when it was published ([`holds`]).
     holds: holds::Holds,
     /// `None`: storage is left alone. Shared with the storage steps that take this view
     /// ([`storage_view`]).
@@ -2739,7 +2739,7 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
                             }
                         };
                         let applied = synced.apply(down).map(|actions| {
-                            // The freezes at once, also during a comparison: a pass in flight
+                            // The suspensions at once, also during a comparison: a pass in flight
                             // asks for them before each start ([`holds`]).
                             use sync::Action::{Apply, Removed};
                             use torngat_proto::v1::Kind::Holds;
@@ -3364,9 +3364,9 @@ fn locked(ports: &std::sync::Mutex<Ports>) -> std::sync::MutexGuard<'_, Ports> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// Stops the frozen ones of `instances` together, at most [`holds::STOPS_AT_ONCE`] at a time: how
+/// Stops the suspended ones of `instances` together, at most [`holds::STOPS_AT_ONCE`] at a time: how
 /// each stop ended. `standing` is asked again just before each stop.
-async fn stop_frozen<R: Runtime>(
+async fn stop_suspended<R: Runtime>(
     runtime: &R,
     instances: &[&Instance],
     standing: impl Fn(&Scope) -> holds::Standing,
@@ -3376,7 +3376,7 @@ async fn stop_frozen<R: Runtime>(
     let stops: Vec<_> = instances
         .iter()
         .map(|i| async move {
-            if standing(&i.metadata.scope) != holds::Standing::Frozen {
+            if standing(&i.metadata.scope) != holds::Standing::Suspended {
                 return None;
             }
             Some((i.metadata.uid, stop(runtime, i.metadata.uid).await))
@@ -3395,16 +3395,16 @@ async fn stop_frozen<R: Runtime>(
 /// node's `compute` is being removed: [`Kept::holds_starts`]), asked right before each start, none
 /// is started, each reported failed with [`crate::runtime::COMPUTE_BEING_REMOVED`], while running
 /// ones are still managed, stopped and reported. `standing` says whether an instance's project may
-/// run by the operator's freezes ([`holds`]), asked at each instance's turn, never once for the
-/// pass: a frozen one is stopped as one wanted stopped is, reported with [`holds::FROZEN`]
-/// (at the first one's turn all are stopped together, [`stop_frozen`]), and none is started unless
+/// run by the operator's suspensions ([`holds`]), asked at each instance's turn, never once for the
+/// pass: a suspended one is stopped as one wanted stopped is, reported with [`holds::SUSPENDED`]
+/// (at the first one's turn all are stopped together, [`stop_suspended`]), and none is started unless
 /// it is [`holds::Standing::Free`]. Each start begins only through `begin`, which holds it in the
 /// same way or counts it in flight ([`Kept::begin_start`]) until it ends.
 ///
 /// Two instances whose uids end alike have the same names for their interfaces
 /// ([`net::same_ports`]): one that runs keeps them, assigned or not, and the other is not started
 /// ([`crate::runtime::INTERFACES_TAKEN`]). While neither runs, the one that has run here goes
-/// first, unless it is frozen. The names of one that ended or was stopped stay taken until the
+/// first, unless it is suspended. The names of one that ended or was stopped stay taken until the
 /// datapath's next pass has removed its ports (`ports`, [`Ports`]). `taken` is left with the
 /// assigned instances whose interfaces are another's that runs: they stay out of the datapath,
 /// which would put that one's port on their network. It is left `None` when the runtime could not
@@ -3469,14 +3469,14 @@ pub async fn reconcile<'s, R: Runtime>(
 
     // What an instance is to do. Being deleted, it must not run: stopped (never started), and
     // reported stopped at the generation that carries the delete, which is what lets the
-    // controller remove it. Frozen, likewise.
-    let power = |i: &Instance, frozen: bool| match i.metadata.delete_time.is_some() || frozen {
+    // controller remove it. Suspended, likewise.
+    let power = |i: &Instance, suspended: bool| match i.metadata.delete_time.is_some() || suspended {
         true => PowerState::Stopped,
         false => i.spec.power_state,
     };
     let to_start = |i: &Instance| {
-        let frozen = standing(&i.metadata.scope) == holds::Standing::Frozen;
-        power(i, frozen) == PowerState::Running
+        let suspended = standing(&i.metadata.scope) == holds::Standing::Suspended;
+        power(i, suspended) == PowerState::Running
     };
     // The instance that has the names of `uid`'s interfaces: one that runs or whose ports may be
     // there, or one to be started that has run here, when `uid` has not.
@@ -3497,24 +3497,24 @@ pub async fn reconcile<'s, R: Runtime>(
     let to_run: BTreeSet<Uuid> = to_run.map(|i| i.metadata.uid).collect();
     runs.retain(|u, _| to_run.contains(u));
     let ended = || ("starting", crate::runtime::PROCESS_ENDED.to_owned());
-    // The frozen instances stopped ahead of their turn ([`stop_frozen`]).
+    // The suspended instances stopped ahead of their turn ([`stop_suspended`]).
     let mut stopped = BTreeMap::new();
     for (at, inst) in assigned.iter().enumerate() {
         let uid = inst.metadata.uid;
         let mut gen_ = inst.metadata.generation;
         let deleting = inst.metadata.delete_time.is_some();
-        // Nothing is awaited between this and the start below: no freeze can come in between.
+        // Nothing is awaited between this and the start below: no suspension can come in between.
         let stands = standing(&inst.metadata.scope);
-        let frozen = stands == holds::Standing::Frozen;
-        if frozen && !stopped.contains_key(&uid) {
+        let suspended = stands == holds::Standing::Suspended;
+        if suspended && !stopped.contains_key(&uid) {
             // With it, those after it.
             let more = assigned[at..].iter();
             let more: Vec<_> = more
                 .filter(|i| !stopped.contains_key(&i.metadata.uid))
                 .collect();
-            for (uid, result) in stop_frozen(runtime, &more, &standing).await {
+            for (uid, result) in stop_suspended(runtime, &more, &standing).await {
                 if result.is_ok() {
-                    // Lifted before its turn, it is not reported as running: the next pass
+                    // Resumed before its turn, it is not reported as running: the next pass
                     // starts it.
                     running.remove(&uid);
                     up.remove(&uid);
@@ -3529,7 +3529,7 @@ pub async fn reconcile<'s, R: Runtime>(
             true => None,
             false => runs.remove(&uid),
         };
-        let (phase, message) = match power(inst, frozen) {
+        let (phase, message) = match power(inst, suspended) {
             // Disks added or grown while it runs.
             PowerState::Running if running.contains(&uid) => {
                 let d = disks(inst);
@@ -3621,7 +3621,7 @@ pub async fn reconcile<'s, R: Runtime>(
                 },
             },
             PowerState::Stopped => {
-                // Also of a freeze lifted while it was being stopped.
+                // Also of a suspension resumed while it was being stopped.
                 runs.remove(&uid);
                 let result = match stopped.remove(&uid) {
                     Some(result) => result,
@@ -3630,8 +3630,8 @@ pub async fn reconcile<'s, R: Runtime>(
                 match result {
                     Ok(()) => {
                         up.remove(&uid);
-                        let why = if frozen && !deleting {
-                            holds::FROZEN
+                        let why = if suspended && !deleting {
+                            holds::SUSPENDED
                         } else {
                             ""
                         };

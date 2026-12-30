@@ -170,7 +170,7 @@ fn every_place_that_a_handler_asks_on_is_known() {
             ".asking(",
             ".moving(",
             ".lacks(",
-            ".lacks_past_a_freeze(",
+            ".lacks_past_a_suspension(",
             ".giving_in(",
             "Sees::of(",
             " named_to(",
@@ -186,10 +186,10 @@ fn every_place_that_a_handler_asks_on_is_known() {
         }
     });
     let known = [
-        ("access_requests.rs end_in: .lacks_past_a_freeze(", 2),
+        ("access_requests.rs end_in: .lacks_past_a_suspension(", 2),
         ("access_requests.rs get_access_request: Sees::of(", 1),
         ("access_requests.rs is_to_answer: .lacks(", 1),
-        ("access_requests.rs is_to_answer: .lacks_past_a_freeze(", 1),
+        ("access_requests.rs is_to_answer: .lacks_past_a_suspension(", 1),
         ("access_requests.rs list_access_requests: Sees::of(", 1),
         ("access_requests/approve.rs approve_in: .giving_in(", 1),
         ("custom_limits/trial.rs test_custom_limit: .also_now(", 1),
@@ -556,12 +556,12 @@ fn every_create_and_resize_is_checked() {
         "allowed.rs end_some: write_on",
         // The platform's own organization, which no request makes: an organization is under no limit.
         "tenancy/platform.rs ensure_platform_organization: .transact",
-        // The operator's freezes: a record of its own, which makes nothing in a project.
-        "platform/freezes.rs change: write_at",
-        "platform/freezes.rs create: write_at",
-        "platform/freezes.rs lift: write_at",
+        // The operator's suspensions: a record of its own, which makes nothing in a project.
+        "platform/suspensions.rs change: write_at",
+        "platform/suspensions.rs create: write_at",
+        "platform/suspensions.rs resume: write_at",
         // The limits of the quotas, which the operator sets, and those of a project, which its
-        // organization does: records of their own, as the freezes.
+        // organization does: records of their own, as the suspensions.
         "platform/quotas.rs made: .transact",
         // The platform's own.
         "crud.rs create_on_node_from: .transact",

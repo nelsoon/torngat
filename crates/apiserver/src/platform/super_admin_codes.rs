@@ -9,8 +9,8 @@
 //! be writing.
 //!
 //! A first code is a role's (`platform.admin`), so it is only for an organization in which there is
-//! nothing, not frozen, both asked again when it is used. A recovery is the administrator's key's alone,
-//! and goes through a freeze. It is also how an organization that is in use and has no account gets one:
+//! nothing, not suspended, both asked again when it is used. A recovery is the administrator's key's alone,
+//! and goes through a suspension. It is also how an organization that is in use and has no account gets one:
 //! its code does not ask for an empty organization.
 
 use axum::Extension;
@@ -31,7 +31,7 @@ use crate::handlers::{body, in_own_task, name, now, store_key};
 use crate::merge::Only;
 use crate::routes::Target;
 use crate::tenancy::delete::state_as;
-use crate::tenancy::empty::{refuse_frozen, refuse_in_use};
+use crate::tenancy::empty::{refuse_suspended, refuse_in_use};
 use crate::tenancy::{
     Body, changed, changed_nothing, log_change, path, refuse_for_the_platform_s, resolved,
     state_now, write_at,
@@ -106,7 +106,7 @@ async fn make(
         let made = match kind {
             CodeKind::First => {
                 refuse_in_use(st, &org).await?;
-                refuse_frozen(st, &of).await?;
+                refuse_suspended(st, &of).await?;
                 CodeRecord::first(uid, lasts, now())
             }
             CodeKind::Recovery => {

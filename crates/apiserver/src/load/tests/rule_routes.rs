@@ -88,10 +88,10 @@ async fn a_deny_rule_is_made_read_and_deleted() {
     e.grant(&web(), "admin", "pat").await;
     let mut asked = body(&web(), json!([{"kind": "users"}, group("idp")]));
     asked["spec"]["except"] = json!([{"kind": "user", "provider": "idp", "id": "eddy"}]);
-    let made = ("POST", &new("freeze")[..], asked);
+    let made = ("POST", &new("suspension")[..], asked);
     let made = e.gets(e.user("ada"), made, 200).await;
     let (meta, spec) = (&made["metadata"], &made["spec"]);
-    assert_eq!(meta["name"], "freeze");
+    assert_eq!(meta["name"], "suspension");
     assert_eq!(meta["node"], json!(node(&web())));
     assert_eq!(meta["node_uid"], json!(uid(&e.store, &web()).await));
     // The test signs every change with an administrator's key, which is not named.
@@ -102,11 +102,11 @@ async fn a_deny_rule_is_made_read_and_deleted() {
 
     let post = ("POST", NEW_NETWORK, network());
     let v = e.gets(e.user("pat"), post.clone(), 403).await;
-    let details = denied_by(NETWORK_NEW, "orgs/acme/projects/web", &["freeze"]);
+    let details = denied_by(NETWORK_NEW, "orgs/acme/projects/web", &["suspension"]);
     assert_eq!(v["error"]["details"], details);
     e.gets(e.user("eddy"), post.clone(), 200).await;
 
-    let one = of("freeze");
+    let one = of("suspension");
     for who in ["ada", "ann"] {
         assert_eq!(e.gets(e.user(who), get(&one), 200).await, made);
         let all = e.gets(e.user(who), get(RULES), 200).await;
@@ -348,7 +348,7 @@ async fn an_administrator_repairs_the_rules_whatever_is_stored() {
 /// I13: a rule that takes every change from everyone takes the making of rules too, and not its own
 /// delete: whoever made it takes it back.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_change_freeze_is_removable_by_its_author() {
+async fn a_change_suspension_is_removable_by_its_author() {
     let e = Env::new().await;
     e.grant(&org(), "admin", "ada").await;
     let make = |name: &str| {
@@ -359,29 +359,29 @@ async fn a_change_freeze_is_removable_by_its_author() {
             asked.await
         }
     };
-    assert_eq!(make("freeze").await.0, StatusCode::OK);
+    assert_eq!(make("suspension").await.0, StatusCode::OK);
     let (status, v) = make("second").await;
     assert_eq!(status, StatusCode::FORBIDDEN);
-    let details = denied_by("iam.denyRules.create", "orgs/acme", &["freeze"]);
+    let details = denied_by("iam.denyRules.create", "orgs/acme", &["suspension"]);
     assert_eq!(v["error"]["details"], details);
-    e.gets(e.user("ada"), ("DELETE", &of("freeze"), json!({})), 200)
+    e.gets(e.user("ada"), ("DELETE", &of("suspension"), json!({})), 200)
         .await;
     assert_eq!(make("second").await.0, StatusCode::OK);
     e.store.shutdown().await.unwrap();
 }
 
-/// An organization's rules neither stop the operator's freeze and lift, by the administrator's key or
-/// by a person with a role on the platform, nor hide a freeze from who may read it, also when they
+/// An organization's rules neither stop the operator's suspension and resume, by the administrator's key or
+/// by a person with a role on the platform, nor hide a suspension from who may read it, also when they
 /// cannot be read. Of the organization itself they refuse what they did.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_deny_rule_neither_stops_nor_hides_a_freeze() {
-    const ALL: &str = "/v1/platform/freezes";
-    const THEIRS: &str = "/v1/orgs/acme/freezes";
+async fn a_deny_rule_neither_stops_nor_hides_a_suspension() {
+    const ALL: &str = "/v1/platform/suspensions";
+    const THEIRS: &str = "/v1/orgs/acme/suspensions";
     let e = Env::new().await;
     e.grant(&org(), "admin", "ada").await;
     e.grant(&Scope::Platform, "platform.admin", "olga").await;
     let mut hides = everyone(&org());
-    hides["spec"]["permissions"] = json!(["tenancy.freezes.list"]);
+    hides["spec"]["permissions"] = json!(["tenancy.suspensions.list"]);
     let refused = e
         .gets(e.user("ada"), ("POST", &new("hides"), hides), 400)
         .await;
@@ -402,14 +402,14 @@ async fn a_deny_rule_neither_stops_nor_hides_a_freeze() {
                     e.gets(As::operator("olga"), asked, 200).await
                 }
             };
-            let freeze = json!({
+            let suspension = json!({
                 "organization": "acme", "project": "web", "level": "stopped", "reason": "unpaid",
             });
-            let made = operator(("POST", ALL, freeze)).await;
+            let made = operator(("POST", ALL, suspension)).await;
             let read = e.gets(e.user("ada"), get(THEIRS), 200).await;
             assert_eq!(read["items"][0]["reason"], "unpaid", "{read}");
-            let lift = format!("{ALL}/{}:lift", made["uid"].as_str().unwrap());
-            operator(("POST", &lift, json!({"reason": "paid"}))).await;
+            let resume = format!("{ALL}/{}:resume", made["uid"].as_str().unwrap());
+            operator(("POST", &resume, json!({"reason": "paid"}))).await;
             let read = e.gets(e.user("ada"), get(THEIRS), 200).await;
             assert_eq!(read["items"], json!([]));
         }
@@ -582,18 +582,18 @@ async fn a_deny_rule_holds_back_the_stop_of_a_provider() {
     let stop = "/v1/orgs/acme/identityProviders/idp:disable";
     let stop = ("POST", stop, json!({}));
 
-    e.key_gets(("POST", &new("freeze"), everyone(&org())), 200)
+    e.key_gets(("POST", &new("suspension"), everyone(&org())), 200)
         .await;
     let v = e.gets(e.user("ada"), stop.clone(), 403).await;
-    let denied = denied_by("iam.identityProviders.update", "orgs/acme", &["freeze"]);
+    let denied = denied_by("iam.identityProviders.update", "orgs/acme", &["suspension"]);
     assert_eq!(v["error"]["details"], denied);
-    e.put_rule("freeze", b"x".to_vec()).await;
+    e.put_rule("suspension", b"x".to_vec()).await;
     e.gets(e.user("ada"), stop.clone(), 503).await;
     e.key_gets(stop.clone(), 200).await;
 
     // Enabled again; without the rule the organization's own administrator stops it.
     e.put(IDP_KEY, provider(&org(), IDP)).await;
-    e.gets(e.user("ada"), ("DELETE", &of("freeze"), json!({})), 200)
+    e.gets(e.user("ada"), ("DELETE", &of("suspension"), json!({})), 200)
         .await;
     e.gets(e.user("ada"), stop, 200).await;
     e.store.shutdown().await.unwrap();
@@ -605,7 +605,7 @@ async fn a_deny_rule_holds_back_the_stop_of_a_provider() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_deny_rule_is_made_on_what_is_there_when_it_is_written() {
     let e = Env::new().await;
-    let new = new("freeze");
+    let new = new("suspension");
     let was = uid(&e.store, &web()).await;
     let state = state_key(&web()).unwrap();
     let (reached, go) = e.store.pause_after_next_get(state);
@@ -623,7 +623,7 @@ async fn a_deny_rule_is_made_on_what_is_there_when_it_is_written() {
     let is = uid(&e.store, &web()).await;
     assert_ne!(is, was);
     assert_eq!(parsed(&said)["metadata"]["node_uid"], json!(is));
-    e.key_gets(("DELETE", &of("freeze"), json!({})), 200).await;
+    e.key_gets(("DELETE", &of("suspension"), json!({})), 200).await;
 
     let (reached, go) = e.store.pause_after_next_get(at(IDP_KEY));
     let disabled = async {
@@ -814,13 +814,13 @@ async fn a_deny_rule_names_no_account_deleted_meanwhile() {
 async fn a_deny_rule_does_not_pass_to_the_next_project_of_the_name() {
     let e = Env::new().await;
     e.grant(&org(), "admin", "ada").await;
-    e.key_gets(("POST", &new("freeze"), everyone(&web())), 200)
+    e.key_gets(("POST", &new("suspension"), everyone(&web())), 200)
         .await;
     let web_uid = uid(&e.store, &web()).await;
     let gone = format!("/v1/orgs/acme/projects/web?uid={web_uid}");
     e.key_gets(("DELETE", &gone, json!({})), 200).await;
     let state = async || {
-        let asked = ("GET", &of("freeze")[..], json!({}));
+        let asked = ("GET", &of("suspension")[..], json!({}));
         e.key_gets(asked, 200).await["status"]["state"].clone()
     };
     assert_eq!(state().await, "node_gone");
@@ -841,8 +841,8 @@ async fn every_rule_write_rewrites_the_state_key() {
     e.grant(&web(), "editor", "eddy").await;
     let mut before = e.state(&org()).await;
     for asked in [
-        ("POST", &new("freeze")[..], everyone(&org())),
-        ("DELETE", &of("freeze"), json!({})),
+        ("POST", &new("suspension")[..], everyone(&org())),
+        ("DELETE", &of("suspension"), json!({})),
     ] {
         e.key_gets(asked, 200).await;
         let now = e.state(&org()).await;
@@ -855,12 +855,12 @@ async fn every_rule_write_rewrites_the_state_key() {
     let uri = "/v1/orgs/acme/projects/web/networks/n1";
     let asked = ("PATCH", uri, json!({"labels": {"env": "dev"}}), one);
     let made = async || {
-        let asked = ("POST", &new("freeze")[..], everyone(&org()));
+        let asked = ("POST", &new("suspension")[..], everyone(&org()));
         e.key_gets(asked, 200).await;
     };
     let (status, said) = e.call_then(e.user("eddy"), asked, made).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{said}");
-    assert!(said.contains("orgs/acme/denyRules/freeze"), "{said}");
+    assert!(said.contains("orgs/acme/denyRules/suspension"), "{said}");
     e.store.shutdown().await.unwrap();
 
     let source = include_str!("../../deny_rules.rs");

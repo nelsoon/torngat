@@ -1,27 +1,27 @@
-//! What the operator's freeze of an organization or a project leaves to its people (#552 R3-12).
+//! What the operator's suspension of an organization or a project leaves to its people (#552 R3-12).
 
 use crate::Permission;
 
-/// What becomes of a permission on what is frozen.
+/// What becomes of a permission on what is suspended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum UnderFreeze {
-    /// It stays: it changes nothing. So everybody there still reads, also why it is frozen, and uses
+pub enum UnderSuspension {
+    /// It stays: it changes nothing. So everybody there still reads, also why it is suspended, and uses
     /// the console of what runs.
     Stays,
     /// Refused to every caller, the administrator's key included.
     Refused,
-    /// Refused to every caller too, unless every freeze on it allows deletes: it removes what is in
+    /// Refused to every caller too, unless every suspension on it allows deletes: it removes what is in
     /// an organization or project.
     RefusedUnlessDeletes,
-    /// It is asked on the platform alone, where there is no freeze: what the operator does, the lift
-    /// of a freeze too. On an organization or a project it would be refused.
+    /// It is asked on the platform alone, where there is no suspension: what the operator does, the resume
+    /// of a suspension too. On an organization or a project it would be refused.
     Platform,
 }
 
 impl Permission {
     /// Every permission is named here, so that a new one does not build until someone has decided
-    /// (`the_freeze_of_a_permission_has_no_catch_all`).
-    pub const fn under_a_freeze(self) -> UnderFreeze {
+    /// (`the_suspension_of_a_permission_has_no_catch_all`).
+    pub const fn under_a_suspension(self) -> UnderSuspension {
         match self {
             Self::ComputeInstancesList
             | Self::ComputeInstancesGet
@@ -43,7 +43,7 @@ impl Permission {
             | Self::TenancyProjectsList
             | Self::TenancyProjectsGet
             | Self::TenancyProjectQuotasGet
-            | Self::TenancyFreezesList
+            | Self::TenancySuspensionsList
             | Self::IamIdentityProvidersList
             | Self::IamIdentityProvidersGet
             | Self::IamRoleBindingsList
@@ -65,7 +65,7 @@ impl Permission {
             | Self::IamEligibilitiesList
             | Self::IamEligibilitiesGet
             | Self::IamAccessRequestsList
-            | Self::IamAccessRequestsGet => UnderFreeze::Stays,
+            | Self::IamAccessRequestsGet => UnderSuspension::Stays,
             Self::ComputeInstancesCreate
             | Self::ComputeInstancesUpdate
             | Self::ComputeImagesCreate
@@ -124,13 +124,13 @@ impl Permission {
             | Self::IamEligibilitiesDelete
             | Self::IamAccessRequestsCancel
             | Self::IamAccessRequestsRevoke
-            | Self::IamAccessRequestsApproveSupport => UnderFreeze::Refused,
+            | Self::IamAccessRequestsApproveSupport => UnderSuspension::Refused,
             Self::ComputeInstancesDelete
             | Self::ComputeImagesDelete
             | Self::StorageVolumesDelete
             | Self::NetworkNetworksDelete
             | Self::TenancyFoldersDelete
-            | Self::TenancyProjectsDelete => UnderFreeze::RefusedUnlessDeletes,
+            | Self::TenancyProjectsDelete => UnderSuspension::RefusedUnlessDeletes,
             Self::PlatformOrganizationsList
             | Self::PlatformOrganizationsCreate
             | Self::PlatformOrganizationsGet
@@ -148,11 +148,11 @@ impl Permission {
             | Self::PlatformIdentityProvidersGet
             | Self::PlatformIdentityProvidersUpdate
             | Self::PlatformIdentityProvidersDelete
-            | Self::PlatformFreezesList
-            | Self::PlatformFreezesCreate
-            | Self::PlatformFreezesGet
-            | Self::PlatformFreezesUpdate
-            | Self::PlatformFreezesLift
+            | Self::PlatformSuspensionsList
+            | Self::PlatformSuspensionsCreate
+            | Self::PlatformSuspensionsGet
+            | Self::PlatformSuspensionsUpdate
+            | Self::PlatformSuspensionsResume
             | Self::PlatformQuotasList
             | Self::PlatformQuotasGet
             | Self::PlatformQuotasUpdate
@@ -223,7 +223,7 @@ impl Permission {
             | Self::PlatformImagesUpdate
             | Self::PlatformImagesDelete
             | Self::PlatformImagesUpload
-            | Self::PlatformPlacementList => UnderFreeze::Platform,
+            | Self::PlatformPlacementList => UnderSuspension::Platform,
         }
     }
 }
@@ -232,11 +232,11 @@ impl Permission {
 mod tests {
     use super::*;
 
-    /// F7: what a freeze does with each permission that a customer can hold, written out. Lines are
-    /// only ever added: one that moves to `Stays` is something that a frozen customer can do from
-    /// then on. A permission on the platform is of no freeze, and no other is.
+    /// F7: what a suspension does with each permission that a customer can hold, written out. Lines are
+    /// only ever added: one that moves to `Stays` is something that a suspended customer can do from
+    /// then on. A permission on the platform is of no suspension, and no other is.
     #[test]
-    fn every_permission_is_classed_for_a_freeze() {
+    fn every_permission_is_classed_for_a_suspension() {
         const KNOWN: &str = "\
 compute.instances.list: Stays
 compute.instances.create: Refused
@@ -282,7 +282,7 @@ tenancy.projectQuotas.get: Stays
 tenancy.projectQuotas.update: Refused
 tenancy.constraints.get: Stays
 tenancy.constraints.update: Refused
-tenancy.freezes.list: Stays
+tenancy.suspensions.list: Stays
 iam.identityProviders.list: Stays
 iam.identityProviders.create: Refused
 iam.identityProviders.get: Stays
@@ -349,9 +349,9 @@ iam.accessRequests.approveSupport: Refused
 ";
         let (mut found, mut platform) = (Vec::new(), 0);
         for p in Permission::ALL {
-            let under = p.under_a_freeze();
+            let under = p.under_a_suspension();
             let on_platform = p.name().starts_with("platform.");
-            assert_eq!(under == UnderFreeze::Platform, on_platform, "{p}");
+            assert_eq!(under == UnderSuspension::Platform, on_platform, "{p}");
             if on_platform {
                 platform += 1;
             } else {
@@ -363,8 +363,8 @@ iam.accessRequests.approveSupport: Refused
     }
 
     #[test]
-    fn the_freeze_of_a_permission_has_no_catch_all() {
-        let source = include_str!("freeze.rs");
+    fn the_suspension_of_a_permission_has_no_catch_all() {
+        let source = include_str!("suspension.rs");
         let decided = source.split("#[cfg(test)]").next().unwrap_or_default();
         assert!(decided.contains("match self") && !decided.contains("_ =>"));
     }

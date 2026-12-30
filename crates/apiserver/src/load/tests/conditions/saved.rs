@@ -339,8 +339,8 @@ async fn a_rule_saved_while_its_project_is_deleted_keeps_it_or_is_refused() {
     let uid = uid(&e.store, &web()).await;
     let delete = format!("/v1/orgs/acme/projects/web?uid={uid}");
     // Read after the tags and the rules.
-    let freeze = crate::tenancy::delete::freeze_key(&web()).unwrap();
-    let (reached, go) = e.store.pause_after_next_get(freeze);
+    let suspension = crate::tenancy::delete::suspension_key(&web()).unwrap();
+    let (reached, go) = e.store.pause_after_next_get(suspension);
     let saved = async {
         reached.await.unwrap();
         e.saves(new_under(&org(), true, formula(IS_PROD))).await;

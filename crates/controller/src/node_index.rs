@@ -77,7 +77,7 @@ use torngat_api::settings::{NodeStreams, NodeWrites, StreamsFrom};
 use torngat_members::leader::{Current, Follow, Lead, Wants};
 use torngat_seam::Seam;
 use torngat_seam::allocations::Allocations;
-use torngat_seam::holds::{self, Frozen};
+use torngat_seam::holds::{self, Suspended};
 use torngat_seam::record::{self, Scoped};
 #[cfg(test)]
 use torngat_store::Store;
@@ -114,7 +114,7 @@ pub(crate) struct NodeSet {
     pub storage: Option<NodeStorage>,
     /// `None` likewise, for the networks.
     pub networks: Option<Vec<u8>>,
-    /// What it is told of the freezes; `None` while its own record does not decode.
+    /// What it is told of the suspensions; `None` while its own record does not decode.
     pub holds: Option<Vec<u8>>,
 }
 
@@ -235,8 +235,8 @@ enum Kind {
     /// A removal record of `compute` (`torngat_members::removal`, #240 RR-6): what a node is
     /// told of the removal of its role.
     Removal,
-    /// The operator's freeze of an organization or a project (`torngat_seam::holds`, #552).
-    Freeze,
+    /// The operator's suspension of an organization or a project (`torngat_seam::holds`, #552).
+    Suspension,
 }
 
 /// Where each kind is stored.
@@ -277,7 +277,7 @@ impl Layout {
                 (Kind::Streams, Prefix::from(&streams)),
                 (Kind::Writes, Prefix::from(&writes)),
                 (Kind::Removal, torngat_members::removal::removals_prefix()?),
-                (Kind::Freeze, holds::prefix()?),
+                (Kind::Suspension, holds::prefix()?),
             ],
             settings,
             history: keys::sync_history()?,
@@ -555,7 +555,7 @@ pub(crate) struct World {
     removals: Table<RemovalRow>,
     /// The organizations and projects stopped by the operator, by their records' keys: also by a
     /// record that does not decode.
-    frozen: Frozen,
+    suspended: Suspended,
     /// The keys whose value does not decode, or says another scope or name than its key, logged at
     /// that revision (see [`World::noted`] and [`World::told`]).
     logged: HashMap<Key, u64>,
@@ -1017,8 +1017,8 @@ impl World {
                 self.removals.replace(key, row);
                 t.node(Some(&node));
             }
-            Kind::Freeze => {
-                if let Some(scope) = self.frozen.apply(key, value) {
+            Kind::Suspension => {
+                if let Some(scope) = self.suspended.apply(key, value) {
                     self.touch_placed_under(&scope, &mut t);
                 }
             }
@@ -1056,8 +1056,8 @@ impl World {
         t
     }
 
-    /// The nodes an instance under `scope` is placed on: what they are told of its freeze changed.
-    /// One pass over the instances: a freeze is rare.
+    /// The nodes an instance under `scope` is placed on: what they are told of its suspension changed.
+    /// One pass over the instances: a suspension is rare.
     fn touch_placed_under(&self, scope: &Scope, t: &mut Touched) {
         let Ok(under) = Prefix::new("compute", scope.segments()) else {
             t.all = true;
@@ -1448,12 +1448,12 @@ impl World {
         Ok(serde_json::to_vec(&roles).ok())
     }
 
-    /// What `node` is told of the operator's freezes (JSON of
+    /// What `node` is told of the operator's suspensions (JSON of
     /// [`torngat_api::node::NodeHolds`]): those of the organizations and projects that have an
     /// instance on it, or one that does not decode and may be on it. An object always, also when
-    /// it names nothing: that is how a lift arrives, and a node without one starts nothing. Its
+    /// it names nothing: that is how a resume arrives, and a node without one starts nothing. Its
     /// revision is its own, kept by the sync side. `Err` while the node's record does not decode:
-    /// what is on it is unknown then, and naming nothing would lift every freeze there.
+    /// what is on it is unknown then, and naming nothing would resume every suspension there.
     pub(crate) fn holds_of(&self, node: &Name) -> Result<Vec<u8>, ()> {
         use torngat_api::node::{HeldOrg, HeldProject, HoldLevel, NodeHolds};
         if self.own_record_unreadable(node) {
@@ -1461,7 +1461,7 @@ impl World {
         }
         let level = HoldLevel::Stopped;
         let mut told = NodeHolds::default();
-        if !self.frozen.is_empty() {
+        if !self.suspended.is_empty() {
             let scopes: BTreeSet<Scope> = self
                 .instances_on
                 .on(node, self.node_uid(node))
@@ -1475,12 +1475,12 @@ impl World {
                 };
                 // In name order: each organization once, before its next.
                 if told.orgs.last().is_none_or(|h| h.org != *org)
-                    && self.frozen.holds(&Scope::Organization { org: org.clone() })
+                    && self.suspended.holds(&Scope::Organization { org: org.clone() })
                 {
                     let org = org.clone();
                     told.orgs.push(HeldOrg { org, level });
                 }
-                if self.frozen.holds(&scope) {
+                if self.suspended.holds(&scope) {
                     let (org, project) = (org.clone(), project.clone());
                     told.projects.push(HeldProject {
                         org,
@@ -3449,16 +3449,16 @@ pub(crate) mod oracle {
         })
     }
 
-    /// What `node` is told of the freezes, from every instance record and every freeze.
+    /// What `node` is told of the suspensions, from every instance record and every suspension.
     async fn holds_of(store: &Store, node: &Name) -> Result<Vec<u8>, StoreError> {
         let bad = |e: &dyn std::fmt::Display| StoreError::Raft(e.to_string());
         let uid = crate::node_refs::node_uid(store, node).await;
         let uid = uid.map_err(|e| bad(&e))?;
         let every = keys::all_instances().map_err(|e| bad(&e))?;
-        let freezes = Prefix::new("holds", ["orgs"]).map_err(|e| bad(&e))?;
-        let (rows, _) = store.read_prefixes(&[every, freezes]).await?;
+        let suspensions = Prefix::new("holds", ["orgs"]).map_err(|e| bad(&e))?;
+        let (rows, _) = store.read_prefixes(&[every, suspensions]).await?;
         // Read here on its own, not by what the index reads it with.
-        let frozen = |under: &str| {
+        let suspended = |under: &str| {
             let of = rows.iter().find(|(k, _)| k.as_str() == under);
             of.is_some_and(|(_, v)| match torngat_seam::holds::Hold::decode(&v.value) {
                 Ok(h) => h.level != torngat_seam::holds::Level::Changes,
@@ -3482,11 +3482,11 @@ pub(crate) mod oracle {
                     _ => false,
                 },
             };
-            if here && frozen(&format!("holds/orgs/{org}")) {
+            if here && suspended(&format!("holds/orgs/{org}")) {
                 let told = serde_json::json!({"org": org, "level": "stopped"});
                 orgs.insert(org, told);
             }
-            if here && frozen(&format!("holds/orgs/{org}/projects/{project}")) {
+            if here && suspended(&format!("holds/orgs/{org}/projects/{project}")) {
                 let told = serde_json::json!({"org": org, "project": project, "level": "stopped"});
                 projects.insert((org, project), told);
             }

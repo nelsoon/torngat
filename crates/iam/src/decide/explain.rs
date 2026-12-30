@@ -19,8 +19,8 @@ pub struct Explained<'a> {
     pub belongs: bool,
     /// Whether they are a service account, and it is what none has ([`WITHHELD_FROM_ACCOUNTS`]).
     pub withheld: bool,
-    /// What the freezes refuse there, whether or not they refuse this.
-    pub frozen: Frozen,
+    /// What the suspensions refuse there, whether or not they refuse this.
+    pub suspended: Suspended,
     /// The predefined roles that would do, as the refusal names them ([`Outcome::Deny`]): none where no role
     /// would help, or nothing is refused.
     pub held_by: Vec<RoleName>,
@@ -40,8 +40,8 @@ pub struct Explained<'a> {
 pub enum Access {
     Allowed,
     Denied,
-    /// A freeze refuses, and nothing else.
-    Frozen,
+    /// A suspension refuses, and nothing else.
+    Suspended,
     /// Nothing was decided: the outcome says why.
     Undecided,
     /// It is refused, and might not be if the groups of the person were stated. The one word that is not the
@@ -190,7 +190,7 @@ pub fn explain<'a>(
         access: Access::Undecided,
         belongs: has_a_place,
         withheld: question.is_withheld(),
-        frozen: question.frozen().unwrap_or(facts.frozen),
+        suspended: question.suspended().unwrap_or(facts.suspended),
         held_by: match outcome {
             Ok(Outcome::Deny { held_by, .. }) => held_by.clone(),
             _ => Vec::new(),
@@ -205,7 +205,7 @@ pub fn explain<'a>(
     found.access = match outcome {
         Err(_) => Access::Undecided,
         Ok(Outcome::Allow { .. }) => Access::Allowed,
-        Ok(Outcome::Frozen) => Access::Frozen,
+        Ok(Outcome::Suspended) => Access::Suspended,
         Ok(Outcome::Deny { .. }) if is_somebody && found.depends_on_groups(who) => {
             Access::DependsOnGroups
         }
@@ -234,7 +234,7 @@ impl Explained<'_> {
             return true;
         };
         let is_given = is_above || self.is_given();
-        // Nothing stands before what a role binding gives but a freeze.
+        // Nothing stands before what a role binding gives but a suspension.
         let is_free = is_above
             || is_somebody && !self.withheld && !self.deny_rules.iter().any(|r| r.said.refuses());
         match outcome {
@@ -260,7 +260,7 @@ impl Explained<'_> {
             }
             // By no role binding, which one alone does not tell of who has no place there.
             Outcome::Deny { .. } => self.withheld || !is_somebody || !is_given,
-            Outcome::Frozen => is_free && is_given && self.frozen != Frozen::No,
+            Outcome::Suspended => is_free && is_given && self.suspended != Suspended::No,
         }
     }
 

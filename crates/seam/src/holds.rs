@@ -1,9 +1,9 @@
-//! The operator's freeze of an organization or a project (#552 R3-12): a record of its own,
+//! The operator's suspension of an organization or a project (#552 R3-12): a record of its own,
 //! `holds/orgs/<org>` or `holds/orgs/<org>/projects/<project>`, never a change of what the
 //! customer asked for. While the record is there, the API refuses the customer's changes, and an
 //! instance being deleted is not removed, unless the record allows deletes. At the level `stopped`
 //! no instance under its scope is placed or started, and its node stops those that run; at
-//! `changes` they are placed, started and kept running as if there were no freeze, and no node is
+//! `changes` they are placed, started and kept running as if there were no suspension, and no node is
 //! told of it. Here, because the controller and the API server both name it; it is no part of the
 //! public API (`api/`).
 //!
@@ -11,26 +11,26 @@
 //! `{"v":1,"uid":"<uuid>","node_uid":"<uuid>","level":"changes|stopped",
 //! "deletes":"refused|allowed","reason":"<1..500 bytes>","by":"<1..1024 bytes>",
 //! "time":"<RFC 3339>","changes":[..]}`, no other field, at most [`MAX_HOLD_BYTES`]. `node_uid` is
-//! the id of the organization or project frozen. `changes` has one entry for each later change
+//! the id of the organization or project suspended. `changes` has one entry for each later change
 //! ([`Change`]) that there was room for, the first one first; what the record itself says is what
 //! the last change made of it.
 //!
-//! **What freezes is the record's key** ([`Frozen`]): a record of another version, one that does
-//! not decode or one over a bound freezes the scope its key names all the same, at `stopped` and
+//! **What suspends is the record's key** ([`Suspended`]): a record of another version, one that does
+//! not decode or one over a bound suspends the scope its key names all the same, at `stopped` and
 //! with deletes refused, whatever it said before. Only a record that can be read is less. Its
 //! reason is never logged and sent to no node; the customer reads it.
 //!
-//! A freeze that is lifted moves to `holds/ended/` and the same path, with its id ([`ended_key`]):
+//! A suspension that is resumed moves to `holds/ended/` and the same path, with its id ([`ended_key`]):
 //! the same record with one field more, `"lifted":{"by":"..","time":"..","reason":".."}`, of the
-//! same bounds. It freezes nothing. The operator's own note is apart, `platform/holdnotes/<uid>`
+//! same bounds. It suspends nothing. The operator's own note is apart, `platform/holdnotes/<uid>`
 //! ([`Note`]), and never the customer's to read.
 //!
-//! **A key is a name**, and a project's name can be another project's later. So what is frozen is
+//! **A key is a name**, and a project's name can be another project's later. So what is suspended is
 //! not deleted (`crates/apiserver/src/tenancy/delete.rs`): a project's delete ends on the condition
-//! that no freeze is on it, and an organization's name is never used again. A freeze is written on
-//! the condition that the state key is that of the object it means, and active, and lifted on the
+//! that no suspension is on it, and an organization's name is never used again. A suspension is written on
+//! the condition that the state key is that of the object it means, and active, and resumed on the
 //! condition that neither the record nor the state key changed since they were read
-//! (`crates/apiserver/src/platform/freezes.rs`).
+//! (`crates/apiserver/src/platform/suspensions.rs`).
 
 use std::collections::BTreeSet;
 
@@ -47,44 +47,44 @@ pub const VERSION: u32 = 1;
 pub const MAX_HOLD_BYTES: usize = 16 << 10;
 
 /// Longest reason, in bytes.
-pub const MAX_REASON_BYTES: usize = torngat_api::freeze::MAX_REASON_BYTES;
+pub const MAX_REASON_BYTES: usize = torngat_api::suspension::MAX_REASON_BYTES;
 
-/// Most changes of one freeze.
-pub const MAX_CHANGES: usize = torngat_api::freeze::MAX_CHANGES;
+/// Most changes of one suspension.
+pub const MAX_CHANGES: usize = torngat_api::suspension::MAX_CHANGES;
 
-/// Longest name of who froze it, or lifted it, in bytes.
+/// Longest name of who suspended it, or resumed it, in bytes.
 pub const MAX_BY_BYTES: usize = 1 << 10;
 
-/// Most freezes in the platform (owner's decision, #552): what a node is told of them
+/// Most suspensions in the platform (owner's decision, #552): what a node is told of them
 /// (`torngat_api::node::NodeHolds`) is one object of the `Sync` stream, and this many of the
-/// longest entries, all on one node, fit in it. What writes a freeze refuses one more: that many
-/// projects are frozen by their organization.
-pub const MAX_FREEZES: usize = 6_000;
+/// longest entries, all on one node, fit in it. What writes a suspension refuses one more: that many
+/// projects are suspended by their organization.
+pub const MAX_SUSPENSIONS: usize = 6_000;
 
-/// One freeze.
+/// One suspension.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Hold {
     /// [`VERSION`].
     pub v: u32,
-    /// The freeze's own id.
+    /// The suspension's own id.
     pub uid: Uuid,
-    /// The id of the organization or project it freezes.
+    /// The id of the organization or project it suspends.
     pub node_uid: Uuid,
     pub level: Level,
     pub deletes: Deletes,
     /// Why, in the operator's words.
     pub reason: String,
-    /// Who froze it.
+    /// Who suspended it.
     pub by: String,
     #[serde(with = "time::serde::rfc3339")]
     pub time: OffsetDateTime,
-    /// Its later changes ([`Change`]), kept as read: one that does not decode leaves the freeze
-    /// readable, so that it can be lifted by its id.
+    /// Its later changes ([`Change`]), kept as read: one that does not decode leaves the suspension
+    /// readable, so that it can be resumed by its id.
     pub changes: Vec<serde_json::Value>,
     /// Its end; only in a record under [`ended_prefix`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub lifted: Option<Lifted>,
+    pub lifted: Option<Resumed>,
 }
 
 /// One entry of [`Hold::changes`].
@@ -100,7 +100,7 @@ pub struct Change {
     pub to: Terms,
 }
 
-/// What a freeze says.
+/// What a suspension says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Terms {
@@ -115,7 +115,7 @@ impl Terms {
         deletes: Deletes::Refused,
     };
 
-    /// Whether a freeze that says this leaves its customer something that it did not when it said
+    /// Whether a suspension that says this leaves its customer something that it did not when it said
     /// `before`, also when it is stricter in the rest.
     pub fn loosens(self, before: Self) -> bool {
         // Taken apart by name: a field added later does not build until it is decided here.
@@ -137,18 +137,18 @@ impl Terms {
     }
 }
 
-/// The end of a freeze.
+/// The end of a suspension.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Lifted {
-    /// Who lifted it.
+pub struct Resumed {
+    /// Who resumed it.
     pub by: String,
     #[serde(with = "time::serde::rfc3339")]
     pub time: OffsetDateTime,
     pub reason: String,
 }
 
-/// The operator's note on a freeze.
+/// The operator's note on a suspension.
 ///
 /// At-rest format, version 1: JSON `{"v":1,"note":"<1..500 bytes>"}`, no other field.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -167,7 +167,7 @@ impl Note {
     }
 }
 
-/// How far a freeze goes, the strictest last.
+/// How far a suspension goes, the strictest last.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Level {
@@ -187,22 +187,22 @@ impl Level {
     }
 }
 
-/// Whether the customer may delete what is frozen, the strictest last.
+/// Whether the customer may delete what is suspended, the strictest last.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Deletes {
-    /// What is in it, not the organization or project frozen itself.
+    /// What is in it, not the organization or project suspended itself.
     Allowed,
     Refused,
 }
 
 /// A record of another version, one that does not decode, or one out of its bounds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("a freeze record of another version, or that does not decode")]
+#[error("a suspension record of another version, or that does not decode")]
 pub struct Unreadable;
 
 impl Hold {
-    /// A stored record, if it is of this version and shape. One that is not still freezes the
+    /// A stored record, if it is of this version and shape. One that is not still suspends the
     /// scope its key names.
     pub fn decode(bytes: &[u8]) -> Result<Self, Unreadable> {
         if bytes.len() > MAX_HOLD_BYTES {
@@ -217,7 +217,7 @@ impl Hold {
         let bytes = serde_json::to_vec(self)?;
         if !self.in_bounds() || bytes.len() > MAX_HOLD_BYTES {
             return Err(serde::ser::Error::custom(
-                "a freeze record out of its bounds",
+                "a suspension record out of its bounds",
             ));
         }
         Ok(bytes)
@@ -231,17 +231,17 @@ impl Hold {
         }
     }
 
-    /// Whether what is in what it freezes may be deleted.
+    /// Whether what is in what it suspends may be deleted.
     pub fn allows_deletes(&self) -> bool {
         self.terms().allows_deletes()
     }
 
-    /// Whether it has no more changes than it may, and room left for the longest end that a lift
+    /// Whether it has no more changes than it may, and room left for the longest end that a resume
     /// can write.
     pub fn can_still_end(&self) -> bool {
         let mut ended = self.clone();
         // The characters that JSON writes longest: a reason has no control character.
-        ended.lifted = Some(Lifted {
+        ended.lifted = Some(Resumed {
             by: "\u{1}".repeat(MAX_BY_BYTES),
             time: self.time,
             reason: "\"".repeat(MAX_REASON_BYTES),
@@ -253,19 +253,19 @@ impl Hold {
         let said = |by: &str, reason: &str| {
             (1..=MAX_BY_BYTES).contains(&by.len()) && (1..=MAX_REASON_BYTES).contains(&reason.len())
         };
-        let lifted = self.lifted.as_ref();
+        let resumed = self.lifted.as_ref();
         self.v == VERSION
             && said(&self.by, &self.reason)
-            && lifted.is_none_or(|l| said(&l.by, &l.reason))
+            && resumed.is_none_or(|l| said(&l.by, &l.reason))
     }
 }
 
-/// The freeze of the organization `org`.
+/// The suspension of the organization `org`.
 pub fn org_key(org: &Name) -> Result<Key, KeyError> {
     Key::new("holds", ["orgs", org.as_str()])
 }
 
-/// The freeze of the project `project` of `org`.
+/// The suspension of the project `project` of `org`.
 pub fn project_key(org: &Name, project: &Name) -> Result<Key, KeyError> {
     Key::new(
         "holds",
@@ -273,7 +273,7 @@ pub fn project_key(org: &Name, project: &Name) -> Result<Key, KeyError> {
     )
 }
 
-/// The freeze of the organization or project `of` by a record of its own (not of a project by its
+/// The suspension of the organization or project `of` by a record of its own (not of a project by its
 /// organization's); `None` for the platform, which has none.
 pub fn key_of(of: &Scope) -> Option<Result<Key, KeyError>> {
     match of {
@@ -283,7 +283,7 @@ pub fn key_of(of: &Scope) -> Option<Result<Key, KeyError>> {
     }
 }
 
-/// The keys of the freezes that `of` is under: its organization's, and a project's own.
+/// The keys of the suspensions that `of` is under: its organization's, and a project's own.
 pub fn keys_over(of: &Scope) -> Result<Vec<Key>, KeyError> {
     let org = match of {
         Scope::Project { org, .. } => Some(org_key(org)),
@@ -292,12 +292,12 @@ pub fn keys_over(of: &Scope) -> Result<Vec<Key>, KeyError> {
     org.into_iter().chain(key_of(of)).collect()
 }
 
-/// Every freeze in force.
+/// Every suspension in force.
 pub fn prefix() -> Result<Prefix, KeyError> {
     Prefix::new("holds", ["orgs"])
 }
 
-/// The lifted freeze `uid` of the organization `org`, or of its project `project`.
+/// The resumed suspension `uid` of the organization `org`, or of its project `project`.
 pub fn ended_key(org: &Name, project: Option<&Name>, uid: Uuid) -> Result<Key, KeyError> {
     let (org, uid) = (org.as_str(), uid.to_string());
     match project {
@@ -309,12 +309,12 @@ pub fn ended_key(org: &Name, project: Option<&Name>, uid: Uuid) -> Result<Key, K
     }
 }
 
-/// Every freeze that was lifted.
+/// Every suspension that was resumed.
 pub fn ended_prefix() -> Result<Prefix, KeyError> {
     Prefix::new("holds", ["ended", "orgs"])
 }
 
-/// Every lifted freeze of the organization `org` and its projects, or of its project `project`.
+/// Every resumed suspension of the organization `org` and its projects, or of its project `project`.
 pub fn ended_of(org: &Name, project: Option<&Name>) -> Result<Prefix, KeyError> {
     let org = org.as_str();
     match project {
@@ -323,19 +323,19 @@ pub fn ended_of(org: &Name, project: Option<&Name>) -> Result<Prefix, KeyError> 
     }
 }
 
-/// The operator's note on the freeze `uid`.
+/// The operator's note on the suspension `uid`.
 pub fn note_key(uid: &str) -> Result<Key, KeyError> {
     Key::new("platform", ["holdnotes", uid])
 }
 
-/// Every note on a freeze.
+/// Every note on a suspension.
 pub fn notes_prefix() -> Result<Prefix, KeyError> {
     Prefix::new("platform", ["holdnotes"])
 }
 
-/// What the freeze recorded at `key` is on, one in force or one lifted. `None`: a key of another
+/// What the suspension recorded at `key` is on, one in force or one resumed. `None`: a key of another
 /// shape.
-pub fn frozen_at(key: &Key) -> Option<Scope> {
+pub fn suspended_at(key: &Key) -> Option<Scope> {
     let segs: Vec<&str> = key.as_str().split('/').collect();
     let (org, project) = match segs[..] {
         ["holds", "orgs", org] | ["holds", "ended", "orgs", org, _] => (org, None),
@@ -375,34 +375,34 @@ pub fn scope_of(key: &Key) -> Option<Scope> {
     scope_at(key).map(|(scope, _)| scope)
 }
 
-/// What the freeze recorded as `value` says; one that cannot be read, the strictest.
+/// What the suspension recorded as `value` says; one that cannot be read, the strictest.
 pub fn terms_in(value: &[u8]) -> Terms {
     Hold::decode(value).map_or(Terms::UNREADABLE, |h| h.terms())
 }
 
 /// The scopes whose instances are stopped, as the records under [`prefix`] name them: kept by the
-/// scheduler's view and by the node index, each from its own watch. A freeze that refuses changes
+/// scheduler's view and by the node index, each from its own watch. A suspension that refuses changes
 /// alone is not in it: the instances under it are placed and run as any other.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Frozen(BTreeSet<Scope>);
+pub struct Suspended(BTreeSet<Scope>);
 
-impl Frozen {
-    /// Applies the freeze record at `key` (`None`: deleted): any value stops the scope the key
+impl Suspended {
+    /// Applies the suspension record at `key` (`None`: deleted): any value stops the scope the key
     /// names, also one that does not decode (logged, never its content), but one that says that it
     /// does not. The scope, if this stopped it or ended that. A key of another shape names no scope:
-    /// logged, nothing is frozen.
+    /// logged, nothing is suspended.
     pub fn apply(&mut self, key: &Key, value: Option<&[u8]>) -> Option<Scope> {
         let Some((scope, true)) = scope_at(key) else {
             tracing::error!(
                 key = key.as_str(),
-                "a freeze under a key that names no organization or project: it freezes nothing"
+                "a suspension under a key that names no organization or project: it suspends nothing"
             );
             return None;
         };
         if value.is_some_and(|v| Hold::decode(v).is_err()) {
             tracing::error!(
                 key = key.as_str(),
-                "a freeze record does not decode: what its key names is frozen all the same"
+                "a suspension record does not decode: what its key names is suspended all the same"
             );
         }
         let changed = if value.is_some_and(|v| terms_in(v).stops()) {
@@ -418,7 +418,7 @@ impl Frozen {
         self.0.contains(scope)
     }
 
-    /// Whether the resource at `key` is stopped: by its project's freeze or its organization's.
+    /// Whether the resource at `key` is stopped: by its project's suspension or its organization's.
     pub fn covers(&self, key: &Key) -> bool {
         if self.0.is_empty() {
             return false;
@@ -464,7 +464,7 @@ mod tests {
     /// Version 1, byte for byte. Added, never edited: a record stored by this release must read
     /// the same in every later one.
     #[test]
-    fn the_freeze_record_known_answer() {
+    fn the_suspension_record_known_answer() {
         let hold = Hold {
             v: 1,
             uid: "0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b".parse().unwrap(),
@@ -486,7 +486,7 @@ mod tests {
 
     /// The keys, as stored. Added, never edited.
     #[test]
-    fn the_freeze_keys_known_answer() {
+    fn the_suspension_keys_known_answer() {
         let (o, p) = (
             org_key(&n("acme")).unwrap(),
             project_key(&n("acme"), &n("web")).unwrap(),
@@ -502,14 +502,14 @@ mod tests {
         assert_eq!(scope_of(&p), Some(project("acme", "web")));
     }
 
-    /// A lifted freeze and a note, version 1, byte for byte. Added, never edited.
+    /// A resumed suspension and a note, version 1, byte for byte. Added, never edited.
     #[test]
-    fn the_lifted_freeze_and_the_note_known_answer() {
+    fn the_lifted_suspension_and_the_note_known_answer() {
         let end = r#","lifted":{"by":"admin:ops","time":"2026-12-23T10:00:00Z","reason":"paid"}}"#;
         let v1 = String::from_utf8(V1.to_vec()).unwrap();
         let bytes = format!("{}{end}", v1.strip_suffix('}').unwrap());
         let hold = Hold {
-            lifted: Some(Lifted {
+            lifted: Some(Resumed {
                 by: "admin:ops".into(),
                 time: OffsetDateTime::from_unix_timestamp(1_798_020_000).unwrap(),
                 reason: "paid".into(),
@@ -536,10 +536,10 @@ mod tests {
         }
     }
 
-    /// The keys of a lifted freeze and of a note, as stored; what a freeze's key says it is on.
+    /// The keys of a resumed suspension and of a note, as stored; what a suspension's key says it is on.
     /// Added, never edited.
     #[test]
-    fn the_lifted_freeze_s_keys_known_answer() {
+    fn the_lifted_suspension_s_keys_known_answer() {
         let id = "0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b";
         let (acme, web, uid) = (n("acme"), n("web"), id.parse().unwrap());
         let of_org = ended_key(&acme, None, uid).unwrap();
@@ -556,18 +556,18 @@ mod tests {
             (project_key(&acme, &web).unwrap(), project("acme", "web")),
             (of_web, project("acme", "web")),
         ] {
-            assert_eq!(frozen_at(&key), Some(of), "{key}");
+            assert_eq!(suspended_at(&key), Some(of), "{key}");
             let ended = key.has_prefix(&ended_prefix().unwrap());
             assert_eq!(key.has_prefix(&prefix().unwrap()), !ended, "{key}");
         }
-        assert_eq!(frozen_at(&note), None);
+        assert_eq!(suspended_at(&note), None);
         let below = Key::new("holds", ["orgs", "acme", "projects"]).unwrap();
-        assert_eq!(frozen_at(&below), None);
+        assert_eq!(suspended_at(&below), None);
     }
 
     /// Another version, level or shape, a field more, a text empty or too long, or too large.
     #[test]
-    fn a_freeze_record_out_of_its_form_is_unreadable() {
+    fn a_suspension_record_out_of_its_form_is_unreadable() {
         let v1 = String::from_utf8(V1.to_vec()).unwrap();
         let with = |from: &str, to: &str| {
             let s = v1.replace(from, to);
@@ -593,9 +593,9 @@ mod tests {
         assert!(Hold::decode(longest.as_bytes()).is_ok());
     }
 
-    /// A changed freeze, version 1, byte for byte. Added, never edited.
+    /// A changed suspension, version 1, byte for byte. Added, never edited.
     #[test]
-    fn the_changed_freeze_known_answer() {
+    fn the_changed_suspension_known_answer() {
         let entry = r#"{"by":"admin:ops","time":"2026-12-23T10:00:00Z","reason":"cleaning up","from":{"level":"stopped","deletes":"refused"},"to":{"level":"stopped","deletes":"allowed"}}"#;
         let v1 = String::from_utf8(V1.to_vec()).unwrap();
         let bytes = v1
@@ -619,9 +619,9 @@ mod tests {
         assert!(hold.allows_deletes() && !before.allows_deletes());
     }
 
-    /// A freeze has no more changes than the most, and none that leaves its lift no room.
+    /// A suspension has no more changes than the most, and none that leaves its resume no room.
     #[test]
-    fn a_changed_freeze_keeps_room_for_its_end() {
+    fn a_changed_suspension_keeps_room_for_its_end() {
         for (by, reason, all) in [(9, 100, true), (700, MAX_REASON_BYTES, false)] {
             let mut hold = Hold::decode(V1).unwrap();
             let change = Change {
@@ -639,7 +639,7 @@ mod tests {
             let taken = hold.changes.len();
             assert!(taken > 0 && taken <= MAX_CHANGES, "{taken}");
             assert_eq!(taken == MAX_CHANGES, all, "{taken}");
-            hold.lifted = Some(Lifted {
+            hold.lifted = Some(Resumed {
                 by: "\u{1}".repeat(MAX_BY_BYTES),
                 time: hold.time,
                 reason: "\"".repeat(MAX_REASON_BYTES),
@@ -648,14 +648,14 @@ mod tests {
         }
     }
 
-    /// What cannot be read again is not written: a record that no lift by its id finds would stay.
+    /// What cannot be read again is not written: a record that no resume by its id finds would stay.
     /// The longest name of who asked, a signed-in person's, is under 700 bytes and fits.
     #[test]
     fn a_record_out_of_its_bounds_is_not_encoded() {
         let made = |by: usize, lifted_by: usize| {
             let mut hold = Hold::decode(V1).unwrap();
             hold.by = "x".repeat(by);
-            hold.lifted = Some(Lifted {
+            hold.lifted = Some(Resumed {
                 by: "y".repeat(lifted_by),
                 time: hold.time,
                 reason: "paid".into(),
@@ -679,19 +679,19 @@ mod tests {
         assert!(long.encode().is_err());
     }
 
-    /// A record freezes the scope its key names whatever it says, and only that scope; a project
-    /// is frozen by its own record or its organization's.
+    /// A record suspends the scope its key names whatever it says, and only that scope; a project
+    /// is suspended by its own record or its organization's.
     #[test]
-    fn a_freeze_is_of_the_scope_its_key_names() {
+    fn a_suspension_is_of_the_scope_its_key_names() {
         let vm = |o: &str, p: &str| {
             Key::new("compute", ["orgs", o, "projects", p, "instances", "vm"]).unwrap()
         };
         let acme = org_key(&n("acme")).unwrap();
         let web = project_key(&n("acme"), &n("web")).unwrap();
-        let mut f = Frozen::default();
+        let mut f = Suspended::default();
         assert!(!f.covers(&vm("acme", "web")));
         assert_eq!(f.apply(&web, Some(V1)), Some(project("acme", "web")));
-        assert_eq!(f.apply(&web, Some(b"{}")), None, "frozen already");
+        assert_eq!(f.apply(&web, Some(b"{}")), None, "suspended already");
         assert!(f.covers(&vm("acme", "web")));
         assert!(!f.covers(&vm("acme", "db")) && !f.covers(&vm("acme-2", "web")));
         assert_eq!(f.apply(&acme, Some(b"no record")), Some(org("acme")));
@@ -712,9 +712,9 @@ mod tests {
         assert!(!f.covers(&Key::new("platform", ["nodes", "n1"]).unwrap()));
     }
 
-    /// A freeze that refuses changes alone, version 1, byte for byte. Added, never edited.
+    /// A suspension that refuses changes alone, version 1, byte for byte. Added, never edited.
     #[test]
-    fn the_freeze_of_changes_known_answer() {
+    fn the_suspension_of_changes_known_answer() {
         let v1 = String::from_utf8(V1.to_vec()).unwrap();
         let bytes = v1.replace(r#""level":"stopped""#, r#""level":"changes""#);
         assert_ne!(bytes, v1);
@@ -726,10 +726,10 @@ mod tests {
         assert_eq!(Hold::decode(bytes.as_bytes()), Ok(hold));
     }
 
-    /// Every change of what a freeze says, by whether it loosens: one that loosens in one thing and
+    /// Every change of what a suspension says, by whether it loosens: one that loosens in one thing and
     /// is stricter in the other does.
     #[test]
-    fn what_loosens_a_freeze() {
+    fn what_loosens_a_suspension() {
         let said = |level, deletes| Terms { level, deletes };
         let free = said(Level::Changes, Deletes::Allowed);
         let runs = said(Level::Changes, Deletes::Refused);
@@ -758,15 +758,15 @@ mod tests {
         assert_eq!(terms_in(b"no record"), strict);
     }
 
-    /// A freeze that refuses changes alone stops nothing. Made to stop, or damaged, it does; made
-    /// to refuse changes alone again, it ends that as a lift does.
+    /// A suspension that refuses changes alone stops nothing. Made to stop, or damaged, it does; made
+    /// to refuse changes alone again, it ends that as a resume does.
     #[test]
-    fn a_freeze_of_changes_stops_nothing() {
+    fn a_suspension_of_changes_stops_nothing() {
         let v1 = String::from_utf8(V1.to_vec()).unwrap();
         let changes = v1.replace("stopped", "changes").into_bytes();
         let key = project_key(&n("acme"), &n("web")).unwrap();
         let web = Some(project("acme", "web"));
-        let mut f = Frozen::default();
+        let mut f = Suspended::default();
         for (value, told, stopped) in [
             (Some(&changes[..]), None, false),
             (Some(V1), web.clone(), true),

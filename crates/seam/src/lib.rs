@@ -308,7 +308,7 @@ impl List {
 /// platform's, here and in [`SERVING_WRITES`]. The API's gate decides with them, with the role
 /// bindings beside them and with the platform's state key (`iam/platform/state`, #556).
 ///
-/// Of `holds`, the operator's freezes, in force and lifted, and `platform/holdnotes`, the operator's
+/// Of `holds`, the operator's suspensions, in force and resumed, and `platform/holdnotes`, the operator's
 /// notes on them (#552), here and in [`SERVING_WRITES`].
 pub const SERVING_READS: List = List {
     allowed: &[
@@ -436,7 +436,7 @@ pub const SCHEDULING_WRITES: List = List {
 /// keys while its listener takes one. Of the quotas the limits of projects (`quotas/projects`, #145),
 /// which an organization sets itself, and not its own. No node, no pool, no member, no join token, no
 /// other setting, and not what the creates of organizations asked (`tenancy/requests`). A platform image it reads cut
-/// to what the catalog shows, by a get and a list alone ([`platform_images`]). The operator's freezes
+/// to what the catalog shows, by a get and a list alone ([`platform_images`]). The operator's suspensions
 /// (`holds/orgs`, #552) too: the gate decides with them, and no project is deleted while one is on it.
 /// A read off it is refused, so a customers' route that needs more is seen in its test, and the list
 /// is not widened for it without the owner.
@@ -552,8 +552,8 @@ pub const PLATFORM_READS: List = List {
 /// What the operators' API may write (#571): the platform's records but those the controller
 /// program's operations write, the platform's identity providers with its state key (not its role
 /// bindings, as [`SERVING_WRITES`] says), its images with their operations, organizations' own records, states and
-/// creates' request ids, and the freezes with their notes (#552). No customer's resource, and of a
-/// project its state key alone, for a freeze: the rest it reads only. Of who may do what in an
+/// creates' request ids, and the suspensions with their notes (#552). No customer's resource, and of a
+/// project its state key alone, for a suspension: the rest it reads only. Of who may do what in an
 /// organization, the codes of the super admin accounts (#557), not the accounts, and what support asks for
 /// (#552), which gives nothing: no identity provider, no role binding, no deny rule.
 /// All of the platform's own organization (#553), which it alone serves.
@@ -596,7 +596,7 @@ pub const PLATFORM_WRITES: List = List {
         "tenancy/orgs/system",
         "tenancy/requests",
         "tenancy/state/organizations",
-        // A project's, only to put it again as it is, beside a freeze of it (#552): the list says where,
+        // A project's, only to put it again as it is, beside a suspension of it (#552): the list says where,
         // [`organization_state`] that nothing else is taken. Not a folder's.
         "tenancy/state/orgs/*/projects",
         "tenancy/state/orgs/system",

@@ -9,7 +9,7 @@ pub enum Class {
     KeyOnly,
     /// In predefined roles, and in no custom one: who holds it can become somebody else, let
     /// somebody else in with more than they hold themselves, change how what comes in is checked, or
-    /// lift the limits that hold for everybody in the organization, themselves included. Who writes
+    /// resume the limits that hold for everybody in the organization, themselves included. Who writes
     /// an identity provider signs in as any of its users, and who sets an organization up names its
     /// administrator. Who adds a key to a service account is that
     /// account, and who changes an account makes a disabled one's keys good again. Who creates a local
@@ -19,7 +19,7 @@ pub enum Class {
     /// Who renames one can give its name to another, to which an administrator then adds by mistake.
     /// Who adds a platform image, or changes
     /// where images may come from, gets into the instances that customers start from platform
-    /// images. Who deletes a deny rule lifts it, and who makes one takes away what others hold.
+    /// images. Who deletes a deny rule resumes it, and who makes one takes away what others hold.
     /// Who removes a passkey of the super admin can leave it only one that is lost.
     /// Who allows a service account into another organization lets it out, as an agreement lets people,
     /// and who has an account trust one of another organization lets that one be it.
@@ -128,7 +128,7 @@ impl Permission {
             | Self::TenancyProjectsUpdate
             | Self::TenancyProjectsDelete
             | Self::TenancyConstraintsGet
-            | Self::TenancyFreezesList
+            | Self::TenancySuspensionsList
             | Self::IamIdentityProvidersList
             | Self::IamIdentityProvidersGet
             | Self::IamRoleBindingsList
@@ -177,11 +177,11 @@ impl Permission {
             | Self::PlatformIdentityProvidersList
             | Self::PlatformIdentityProvidersGet
             | Self::PlatformOrganizationsDelete
-            | Self::PlatformFreezesList
-            | Self::PlatformFreezesCreate
-            | Self::PlatformFreezesGet
-            | Self::PlatformFreezesUpdate
-            | Self::PlatformFreezesLift
+            | Self::PlatformSuspensionsList
+            | Self::PlatformSuspensionsCreate
+            | Self::PlatformSuspensionsGet
+            | Self::PlatformSuspensionsUpdate
+            | Self::PlatformSuspensionsResume
             | Self::PlatformQuotasList
             | Self::PlatformQuotasGet
             | Self::PlatformQuotasUpdate
@@ -297,7 +297,7 @@ tenancy.projectQuotas.get: Open
 tenancy.projectQuotas.update: Open
 tenancy.constraints.get: Open
 tenancy.constraints.update: PredefinedOnly
-tenancy.freezes.list: Open
+tenancy.suspensions.list: Open
 iam.identityProviders.list: Open
 iam.identityProviders.create: PredefinedOnly
 iam.identityProviders.get: Open
@@ -378,11 +378,11 @@ platform.identityProviders.create: PredefinedOnly
 platform.identityProviders.get: Open
 platform.identityProviders.update: PredefinedOnly
 platform.identityProviders.delete: PredefinedOnly
-platform.freezes.list: Open
-platform.freezes.create: Open
-platform.freezes.get: Open
-platform.freezes.update: Open
-platform.freezes.lift: Open
+platform.suspensions.list: Open
+platform.suspensions.create: Open
+platform.suspensions.get: Open
+platform.suspensions.update: Open
+platform.suspensions.resume: Open
 platform.quotas.list: Open
 platform.quotas.get: Open
 platform.quotas.update: Open

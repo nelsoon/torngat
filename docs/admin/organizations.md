@@ -62,7 +62,7 @@ torngat project update acme/web --description "public site"
 ## What you cannot do in a customer's organization
 
 An administrator's key does nothing on the customers' API: each request there is refused with `403` and the reason
-`ADMIN_KEY_REFUSED`. You keep what is the platform's: make and delete organizations, their recovery, freezes, on which node an
+`ADMIN_KEY_REFUSED`. You keep what is the platform's: make and delete organizations, their recovery, suspensions, on which node an
 instance runs, the nodes' logs, and [your own organization](#your-own-workloads).
 
 | You can no longer | Who does it now |
@@ -106,7 +106,7 @@ torngat support revoke acme 0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b
 - An organization can have 8 that are pending or active. 512 that are over are kept.
 - You see that the customer approved, denied or ended it, not who did.
 - What you were not given is refused with `403` and `ADMIN_KEY_REFUSED`, as without an access. You cannot give anybody a role.
-- A frozen organization or project is not asked for: lift the freeze first, or change nothing. An access that runs while you freeze it goes on
+- A suspended organization or project is not asked for: End the suspension first, or change nothing. An access that runs while you suspend it goes on
   reading, and changes nothing.
 
 ## Its first administrator
@@ -161,16 +161,16 @@ Two things that this costs:
 
 - **It needs the sign-in's page and a passkey.** While [the pages](install.md#browsers) do not work, or the name in `SIGN_IN` is not
   right, nobody uses the code, and you have no other way to let somebody in: repair the pages first.
-- **While the organization is frozen nobody is made `admin`.** The account signs in, reads, and disables providers and service
-  accounts. Everything else waits until you lift the freeze.
+- **While the organization is suspended nobody is made `admin`.** The account signs in, reads, and disables providers and service
+  accounts. Everything else waits until you End the suspension.
 
 If somebody hostile is in the organization, keep them out before you let anybody in:
 
-1. [Freeze the organization](#freeze-a-customer). From then on nobody there makes or gives anything. Whoever is hostile can still
+1. [Suspend the organization](#suspend-a-customer). From then on nobody there makes or gives anything. Whoever is hostile can still
    read, and open consoles, until step 3.
-2. Recover the super admin, as in step 1 above, and hand the code to somebody of the customer whom you are sure of. A freeze
+2. Recover the super admin, as in step 1 above, and hand the code to somebody of the customer whom you are sure of. A suspension
    stops neither the recovery nor the use of the code.
-3. With that account they stop every way in that they do not trust, which a freeze allows. People and service accounts of other
+3. With that account they stop every way in that they do not trust, which a suspension allows. People and service accounts of other
    organizations can be `admin` here too, so they look at the agreements as well:
 
    ```sh
@@ -184,13 +184,13 @@ If somebody hostile is in the organization, keep them out before you let anybody
    torngat --session acme-emergency outside delete acme/partner
    ```
 
-   A freeze lets everybody disable, and delete keys and agreements, whoever is hostile too. Each of these can refuse the command of step 2
+   A suspension lets everybody disable, and delete keys and agreements, whoever is hostile too. Each of these can refuse the command of step 2
    ("changed: read it again") or the use of the code (`503`) that comes at the same moment: send it again, the same code can be used
-   again. That ends by itself: while the organization is frozen, each thing that is there can be disabled or deleted only once. It
+   again. That ends by itself: while the organization is suspended, each thing that is there can be disabled or deleted only once. It
    stops at once when the account disables the provider or the service account that they sign in with, or deletes the agreement that
    lets them in. A `503` can also mean that the pages serve as many requests as they can at the moment: try again a little later.
    If it cannot wait for the customer, use the code yourself, and recover once more for the customer afterwards.
-4. Lift the freeze. Then the account removes the rest: the roles that they do not know (`torngat --session acme-emergency access list --org acme`), those on
+4. End the suspension. Then the account removes the rest: the roles that they do not know (`torngat --session acme-emergency access list --org acme`), those on
    projects too, the service accounts and the providers; and it gives `admin` to who shall have it.
 
 | The account is told | It does |
@@ -231,7 +231,7 @@ torngat org super-admin-status acme
 - **Whoever has the code becomes administrator.** Hand it over in person, or by a way that only they read, then delete the file.
 - Tell them the address too, by another way: the one in `SIGN_IN` with the organization's name, such as `https://signin.example.com/#acme`. There
   they choose "I have a code for the super admin": [what they do](../user/sign-in.md#the-super-admin).
-- The organization must be **empty** and not frozen when the code is made and when it is used: without an identity provider, a role
+- The organization must be **empty** and not suspended when the code is made and when it is used: without an identity provider, a role
   given on it, a folder, a project, a service account, or an agreement with [another organization](../user/other-organizations.md), damaged
   ones too. So have it used before you make anything else there. For an organization that is in use and has no super admin, or
   lost it, an administrator's key makes a code with `--recover` ([below](#when-every-passkey-is-lost)).
@@ -245,7 +245,7 @@ torngat org super-admin-status acme
 
   `open` means that each passkey worked on the day it was made. It does not know of a key that was lost since, nor that the name
   in `SIGN_IN` was changed, after which none signs in. **Before you rely on it, ask the organization to sign in with it once.**
-  While an organization is frozen its account still opens, but can change nothing.
+  While an organization is suspended its account still opens, but can change nothing.
 - **While the state is `open`, the organization can take away its last `admin`**, and give the role only for a time
   ([how](../user/access.md#without-an-admin-for-good)). A recovery then leaves nobody who administers it until its code is used: have the person
   ready who uses it. A hostile `admin` of it can leave an account that opens for nobody, and no `admin`: your recovery is then the only way
@@ -303,8 +303,8 @@ They do the rest without you, from the code to the first `admin`:
 ### More passkeys
 
 It can have up to four. Whoever has one of them adds another on the sign-in's page, where they use the one they have first; it
-needs nothing of you, and is refused while the organization is frozen. An `admin` of the organization, or the account itself, takes one
-away, in a frozen organization too. You cannot:
+needs nothing of you, and is refused while the organization is suspended. An `admin` of the organization, or the account itself, takes one
+away, in a suspended organization too. You cannot:
 
 ```sh
 torngat org remove-super-admin-passkey acme "safe, head office"
@@ -321,15 +321,15 @@ Or somebody hostile has one, or an organization in use never had the account: ma
 torngat org super-admin-code acme --recover --out acme-code
 ```
 
-1. If somebody hostile is in the organization, first [freeze it](#freeze-a-customer), and go on as [there](#when-nobody-administers-it-any-more).
-   A recovery goes through a freeze, and so does the use of its code. Freeze it also when the command says "changed: read it
+1. If somebody hostile is in the organization, first [suspension it](#suspend-a-customer), and go on as [there](#when-nobody-administers-it-any-more).
+   A recovery goes through a suspension, and so does the use of its code. Suspension it also when the command says "changed: read it
    again", or the code's use is answered `503`: something in the organization changes all the time. Then send it again.
 2. **Be sure who asks you for it**: the platform cannot tell whether that person speaks for the customer.
 3. From the moment the command answers, no passkey of the account signs in and its session is over. It stays so until the code
    is used; if it is not, make another. Until then no new identity provider can be recorded there; those that are there go on
    working. The last `admin` of the organization cannot be taken away until then either.
-4. What the account did before stays: look for roles, service accounts and identity providers that nobody knows, then lift the
-   freeze.
+4. What the account did before stays: look for roles, service accounts and identity providers that nobody knows, then resume the
+   suspension.
 
 If the command ends without an answer (a lost connection), **the recovery may have taken effect**, and its code is lost:
 `torngat org super-admin-status acme` then says `blocked`, or `none` where there never was an account, with a `code_expire_time`. Send it again, for a code that you have.
@@ -467,8 +467,8 @@ torngat project create system/tools
 - **It cannot be deleted**, and **no identity provider can be recorded in it**: the people in it are the platform's own.
   Today that is an administrator's key, the only way in: `torngat login` refuses `system`, before it contacts anything.
 - `torngat org list` shows it, and `GET /v1/platform/organizations` too: leave it out of what you bill.
-- A [freeze](#freeze-a-customer) works on it as on a customer: its machines stop, and changes in it are refused to your
-  key too, until you lift it.
+- A [suspension](#suspend-a-customer) works on it as on a customer: its machines stop, and changes in it are refused to your
+  key too, until you resume it.
 - Customers' machines and yours share the same nodes. Nothing keeps room for yours: when the nodes are full, yours do not
   start either.
 - Do not run there what you need to repair the platform, such as the only copy of its [backups](backup.md): it is not
@@ -493,12 +493,12 @@ torngat org delete acme             # you
 - **Only what is empty is deleted.** The delete of a project in which there is an instance, a volume, an image or a
   network is refused, and says which of them are there; so is the delete of an organization with a project. Delete them
   first, from the inside out. A project's delete never deletes a volume.
-- What is [frozen](#freeze-a-customer) is not deleted while a freeze is on it. While an organization is frozen, neither
+- What is [suspended](#suspend-a-customer) is not deleted while a suspension is on it. While an organization is suspended, neither
   are its projects.
 - A refused delete changes nothing, and does not disturb what runs in the project.
 - With a project go the records of the creates made in it (the request ids, with the names, `spec`s, SSH keys and labels
   that were sent), its operations and the roles given on it. With an organization go the record of its own request id,
-  its identity providers, the roles given on it, and the freezes that were on it and its projects and are lifted, with
+  its identity providers, the roles given on it, and the suspensions that were on it and its projects and are resumed, with
   their notes. None of these hold a delete back. Backups made before still hold them.
 - With a project goes its key, which protects the keys of its disks: the platform no longer gives it out, and never makes
   another for that project. It is not erased from everything the cluster ever wrote: a backup made before, and for a time
@@ -564,21 +564,21 @@ super admin**, and only with the right to it: read the contract first, since wha
 
    The super admin goes with the organization, and its name is never given again.
 
-**If the organization is frozen**, steps 1 and 2 work as they are. For step 3, allow deletes and leave the freeze:
-`torngat freeze change acme --deletes allowed --reason "the customer left"`. Projects with a freeze of their own need the same. A
-volume with `delete_protection` waits for the lift: nothing is changed under a freeze. Before step 4, lift the freeze (`torngat freeze lift acme --reason "the customer left"`): a frozen organization is not deleted. With no
-project left, the lift starts nothing.
+**If the organization is suspended**, steps 1 and 2 work as they are. For step 3, allow deletes and leave the suspension:
+`torngat suspension change acme --deletes allowed --reason "the customer left"`. Projects with a suspension of their own need the same. A
+volume with `delete_protection` waits for the resume: nothing is changed under a suspension. Before step 4, End the suspension (`torngat suspension resume acme --reason "the customer left"`): a suspended organization is not deleted. With no
+project left, the resume starts nothing.
 
 What stays in the logs of the controllers: a warning with `event=operator_recovery` for step 1, the use of the code and each sign-in
-of the super admin, `project key destroyed` for each project, and the freeze's changes. Save them if you must show later who
+of the super admin, `project key destroyed` for each project, and the suspension's changes. Save them if you must show later who
 deleted what.
 
-## Freeze a customer
+## Suspend a customer
 
-A **freeze** of a project, or of an organization with all its projects, refuses every change that the customer asks for,
-until you lift it. At its usual level it also stops the instances and lets none start. For a customer that does not pay, or
-an abuse report, for example. A freeze deletes nothing: disks, addresses and settings stay, and a lift gives back what was.
-You can let the customer delete under a freeze.
+A **suspension** of a project, or of an organization with all its projects, refuses every change that the customer asks for,
+until you resume it. At its usual level it also stops the instances and lets none start. For a customer that does not pay, or
+an abuse report, for example. A suspension deletes nothing: disks, addresses and settings stay, and a resume gives back what was.
+You can let the customer delete under a suspension.
 
 | Level | The customer's changes | The instances | For |
 |---|---|---|---|
@@ -589,142 +589,142 @@ You can let the customer delete under a freeze.
 can change or erase what is on their disks. If something must stay as it is, use `stopped`.
 
 ```sh
-torngat freeze project acme/web --reason "unpaid since May" --note "ticket 4711"
-torngat freeze org acme --reason "unpaid since May"
-torngat freeze project acme/web --level changes --reason "payment is late"
+torngat suspension project acme/web --reason "unpaid since May" --note "ticket 4711"
+torngat suspension org acme --reason "unpaid since May"
+torngat suspension project acme/web --level changes --reason "payment is late"
 
-torngat freeze list [--org acme] [--lifted]
-torngat freeze show acme/web
-torngat freeze change acme/web --deletes allowed --reason "ticket 4712"
-torngat freeze change acme/web --level stopped --reason "ticket 4713"
+torngat suspension list [--org acme] [--resumed]
+torngat suspension show acme/web
+torngat suspension change acme/web --deletes allowed --reason "ticket 4712"
+torngat suspension change acme/web --level stopped --reason "ticket 4713"
 
-torngat freeze lift acme/web --reason "paid"
+torngat suspension resume acme/web --reason "paid"
 ```
 
-- **The customer reads the reason.** The note is for you: the customer never reads it, nor who froze it. Both have at
+- **The customer reads the reason.** The note is for you: the customer never reads it, nor who suspended it. Both have at
   most 500 bytes. Put no secret in either.
-- Freezing asks you to type the name of the organization or project again. In a script, give it with `--confirm NAME` (a
+- Suspending asks you to type the name of the organization or project again. In a script, give it with `--confirm NAME` (a
   project's without its organization).
 - At `stopped`, an instance is stopped as if its owner had stopped it: it is asked to shut down, and turned off if it does not. Its
-  `power_state` stays as the customer set it. When the freeze is lifted, those that should run start again, without
+  `power_state` stays as the customer set it. When the suspension ends, those that should run start again, without
   anybody asking.
-- **A freeze is made at once; the instances stop a little later.** The answer counts the instances that their nodes have
-  not reported stopped, and names those nodes. Look again with `torngat freeze show` until none is left. A full node can
+- **A suspension is made at once; the instances stop a little later.** The answer counts the instances that their nodes have
+  not reported stopped, and names those nodes. Look again with `torngat suspension show` until none is left. A full node can
   take some minutes: a guest that does not shut down when asked is waited for, about 30 seconds. A node that is
   cut off from the controllers keeps its instances running until it is back; so does a node that is not updated
   ([Updates and changes](changes.md)). If it must stop now, turn that node off.
-- A freeze of an organization is on all its projects, also on those made later. A project can have a freeze of its own at
-  the same time: it then stays frozen until both are lifted, and the stricter level counts: with one at `changes` and one at
-  `stopped`, the instances are off. A lift says so when another freeze is left.
-- A [restore](backup.md#restore) brings back the freezes of the backup's day, at their level and `deletes` of then, and
-  loses later ones. Compare them after it, the level and `deletes` too, and set those right with `torngat freeze change`: a
-  freeze that you raised to `stopped` after the backup is at `changes` again, and its instances run.
-- An organization or a project that is being deleted cannot be frozen. One that is frozen is not deleted: lift the freeze
+- A suspension of an organization is on all its projects, also on those made later. A project can have a suspension of its own at
+  the same time: it then stays suspended until both are resumed, and the stricter level counts: with one at `changes` and one at
+  `stopped`, the instances are off. A resume says so when another suspension is left.
+- A [restore](backup.md#restore) brings back the suspensions of the backup's day, at their level and `deletes` of then, and
+  loses later ones. Compare them after it, the level and `deletes` too, and set those right with `torngat suspension change`: a
+  suspension that you raised to `stopped` after the backup is at `changes` again, and its instances run.
+- An organization or a project that is being deleted cannot be suspended. One that is suspended is not deleted: End the suspension
   first.
-- Removing a node, or its `compute` role, waits for the frozen instances on it, at both levels, and the customer cannot stop
-  or delete them. Force the removal; or lift the freeze; or allow deletes, so that they can be deleted. The level `stopped`
-  alone does not help: the removal waits for instances that their owner wants running, also when a freeze stopped them.
-- There can be 6,000 freezes at a time. Freeze an organization rather than each of its projects.
-- Each freeze, each change of one and each lift is a line in the API server's log, with `operator_freeze`, what it is on, the freeze's id, its
+- Removing a node, or its `compute` role, waits for the suspended instances on it, at both levels, and the customer cannot stop
+  or delete them. Force the removal; or End the suspension; or allow deletes, so that they can be deleted. The level `stopped`
+  alone does not help: the removal waits for instances that their owner wants running, also when a suspension stopped them.
+- There can be 6,000 suspensions at a time. Suspend an organization rather than each of its projects.
+- Each suspension, each change of one and each resume is a line in the API server's log, with `operator_suspension`, what it is on, the suspension's id, its
   `level` and `deletes` (of a change also what they were, `from_level` and `from_deletes`) and
-  the name of the administrator key. `torngat freeze list --lifted` shows those that were lifted, until the organization
+  the name of the administrator key. `torngat suspension list --resumed` shows those that were resumed, until the organization
   is deleted: they go with it, and so do your notes. A later version has an activity log that keeps this history.
 
-**What a freeze refuses.** Every create, change and delete in what is frozen, with `403 PERMISSION_DENIED` and your reason.
+**What a suspension refuses.** Every create, change and delete in what is suspended, with `403 PERMISSION_DENIED` and your reason.
 That holds for everyone, and for your key in `system`. No role is
 given or taken away there either, and the
-limits of a frozen organization are not changed. **Someone who must lose access at once** is stopped by disabling the
-identity provider they signed in with: that signs out everybody of it, and it cannot be enabled again before the lift.
+limits of a suspended organization are not changed. **Someone who must lose access at once** is stopped by disabling the
+identity provider they signed in with: that signs out everybody of it, and it cannot be enabled again before the suspension ends.
 Removing them at the provider stops only their next sign-in: their session goes on to its end, 1 hour after they signed in
 unless the organization chose another time, 24 hours at most, and until then they can read and open consoles. A service
 account of the organization can still be turned off, and a key of it removed.
 
-**The level `changes`.** The instances run as without a freeze: one whose process ended is started again, within about 10
-seconds, less often while it keeps ending; one that waits for a node is placed; one that was asked for just before the freeze
+**The level `changes`.** The instances run as without a suspension: one whose process ended is started again, within about 10
+seconds, less often while it keeps ending; one that waits for a node is placed; one that was asked for just before the suspension
 is started. After a restart of a node, its instances start again. Only the customer's own changes are refused, and a stop or a
 start of an instance is one.
 
-- Change the level with `torngat freeze change ... --level stopped` or `--level changes`, with `--deletes` too if you want.
+- Change the level with `torngat suspension change ... --level stopped` or `--level changes`, with `--deletes` too if you want.
   `stopped` asks you to type the name again, as it stops the customer's service; `--confirm NAME` gives it in a script.
-- **From `stopped` to `changes`, everything that should run starts at once**, as after a lift, unless another freeze stops it.
-- An instance that was being deleted when the freeze came is stopped, also at `changes`, and stays so until the lift or until
+- **From `stopped` to `changes`, everything that should run starts at once**, as after a resume, unless another suspension stops it.
+- An instance that was being deleted when the suspension came is stopped, also at `changes`, and stays so until the suspension ends or until
   you allow deletes.
 - **A record that is damaged counts as `stopped`, with deletes refused, whatever it said before**: the instances under a
-  freeze at `changes` then go off. `torngat freeze list` shows it as `unreadable`. Lift it by the name of what it is on, then
-  freeze again with `--level changes`. The instances are off until the lift, and the customer can change things between the
+  suspension at `changes` then go off. `torngat suspension list` shows it as `unreadable`. Resume it by the name of what it is on, then
+  suspension again with `--level changes`. The instances are off until the suspension ends, and the customer can change things between the
   two.
-- **Use `changes` only once every controller is updated.** One of an earlier version cannot read such a freeze and stops the
-  instances. Before you go back to an earlier version, lift these freezes or set them to `stopped`.
+- **Use `changes` only once every controller is updated.** One of an earlier version cannot read such a suspension and stops the
+  instances. Before you go back to an earlier version, resume these suspensions or set them to `stopped`.
 
-**To delete under a freeze, allow deletes; do not lift it.** A lift starts everything that should run, at once: an abusive
-instance would run again until your delete stops it. With `torngat freeze change ... --deletes allowed`, or `--deletes
-allowed` when you freeze, the freeze stays as it is and these can be deleted: instances, disks, images, networks and, when
-an organization is frozen, its projects. Everything else stays refused.
+**To delete under a suspension, allow deletes; do not resume it.** A resume starts everything that should run, at once: an abusive
+instance would run again until your delete stops it. With `torngat suspension change ... --deletes allowed`, or `--deletes
+allowed` when you suspend, the suspension stays as it is and these can be deleted: instances, disks, images, networks and, when
+an organization is suspended, its projects. Everything else stays refused.
 
 - **A delete erases disks for good, and the evidence on them goes with it: that is why deletes are refused unless you
   allow them.** It is the customer's people who can delete, and [you with a recovery](#a-customer-who-left). Copy off what you must keep first.
-- The organization or project that is frozen is never deleted itself: lift its freeze first. A project deleted under its
-  organization's freeze is gone; none of its name can be made before the lift.
-- Where an organization and its project are both frozen, both freezes must allow deletes.
+- The organization or project that is suspended is never deleted itself: resume its suspension first. A project deleted under its
+  organization's suspension is gone; none of its name can be made before the suspension ends.
+- Where an organization and its project are both suspended, both suspensions must allow deletes.
 - `--deletes refused` refuses them again. An instance that was being deleted and is not removed yet then stays until the
-  lift, or until you allow deletes again; what was removed is gone. The delete of a disk, an image or a project
-  that had begun goes on, also when you refuse deletes by the freeze of the project's organization.
+  resume, or until you allow deletes again; what was removed is gone. The delete of a disk, an image or a project
+  that had begun goes on, also when you refuse deletes by the suspension of the project's organization.
 - **A deleted instance gives its addresses back, and another customer can get them.** Note them first if the case needs them.
-- A freeze does not keep old operations: each is removed 30 days after it ended, at the earliest, as anywhere else. If they
+- A suspension does not keep old operations: each is removed 30 days after it ended, at the earliest, as anywhere else. If they
   are needed as evidence, somebody of the organization saves them first: `torngat operation list --project ORG/PROJECT -o json`.
-- A freeze keeps its changes, with who, when and why, in `changes` (`torngat freeze show`). The customer reads whether
-  deletes are allowed and the level, not the reason of the change. A freeze takes 16 changes, fewer with long reasons. After
+- A suspension keeps its changes, with who, when and why, in `changes` (`torngat suspension show`). The customer reads whether
+  deletes are allowed and the level, not the reason of the change. A suspension takes 16 changes, fewer with long reasons. After
   that you can still make it stricter (refuse deletes, or set `stopped`), but not loosen it, also not in one thing while the
-  other gets stricter: for that, lift the freeze and freeze again, and the instances start in between. That last change is in the API server's log, with who and when, and not in `changes`; its reason is not kept. So
-  if the last of `changes` does not match what the freeze says, a later change is only in the log.
-- **Allow deletes only once every controller is updated.** One of an earlier version cannot read such a freeze: it still
-  freezes, and refuses deletes and changes of the freeze.
+  other gets stricter: for that, End the suspension and suspend again, and the instances start in between. That last change is in the API server's log, with who and when, and not in `changes`; its reason is not kept. So
+  if the last of `changes` does not match what the suspension says, a later change is only in the log.
+- **Allow deletes only once every controller is updated.** One of an earlier version cannot read such a suspension: it still
+  suspensions, and refuses deletes and changes of the suspension.
 
-**What a freeze leaves.**
+**What a suspension leaves.**
 
-- The customer's people still sign in, read everything, list the freezes, and open the consoles of instances.
+- The customer's people still sign in, read everything, list the suspensions, and open the consoles of instances.
 - They can disable an identity provider of their organization, as that only takes access away. They cannot enable it again
-  before the lift.
+  before the suspension ends.
 - They can take away the [secret of an identity provider's web client](identity-providers.md#the-secret-of-a-web-client), and give
-  none before the lift.
+  none before the suspension ends.
 - They can turn off a [service account](changes.md#service-accounts-can-be-recorded) and remove a key of it, for the same
   reason. They cannot add a key, nor make, turn on or delete an account.
 - They can delete what their organization says of [another one](../user/other-organizations.md) (`torngat outside delete`),
-  which ends an agreement in both directions. They cannot end one direction alone, nor agree again before the lift. They can also take
+  which ends an agreement in both directions. They cannot end one direction alone, nor agree again before the suspension ends. They can also take
   back that a [service account](../user/service-accounts.md#let-it-act-in-another-organization) may act in another organization, and
   that one of theirs [trusts another organization's](../user/service-accounts.md#trust-another-organizations-service-account).
 - They can take back who may ask for [a role for a time](../user/access.md#say-who-may-get-a-role-for-a-time), and cancel a request for one.
-  They cannot say it of somebody, nor ask, before the lift.
-- What was asked for before the freeze goes on: a disk or an image that was being deleted is deleted, an image that was
-  being fetched arrives, and so does the delete of a project that had begun when you froze its organization.
-- **An instance that was being deleted is not removed until the lift**, or until you allow deletes, though it is stopped.
-  Then it goes by itself. Its delete's operation still says "waiting for the instance's node to stop it": it is the lift that it waits for.
-- An image's upload that was not finished is kept. After the lift, the customer has a day again to go on with it.
+  They cannot say it of somebody, nor ask, before the suspension ends.
+- What was asked for before the suspension goes on: a disk or an image that was being deleted is deleted, an image that was
+  being fetched arrives, and so does the delete of a project that had begun when you suspended its organization.
+- **An instance that was being deleted is not removed until the suspension ends**, or until you allow deletes, though it is stopped.
+  Then it goes by itself. Its delete's operation still says "waiting for the instance's node to stop it": it is the resume that it waits for.
+- An image's upload that was not finished is kept. After the suspension ends, the customer has a day again to go on with it.
 - A backup of the cluster does not hold the content of disks. If a disk's data must be kept, copy it off yourself.
 
 | Operation | Request |
 |---|---|
-| Freeze | `POST /v1/platform/freezes` with `{"organization": "acme", "project": "web", "level": "stopped", "deletes": "refused", "reason": "...", "note": "..."}`; without `project`, the whole organization; `level` is `stopped` or `changes`; `deletes` is `refused` if you leave it out, or `allowed` |
-| List | `GET /v1/platform/freezes`, with `org`, `project` and `state` (`in_force`, `lifted`) if you want |
-| Read one in force | `GET /v1/platform/freezes/{id}` |
-| Change | `PATCH /v1/platform/freezes/{id}` with `{"level": "changes", "deletes": "allowed", "reason": "..."}`, `level` or `deletes` alone if the other stays, and the `etag` that you read if nobody may have changed it since. The freeze can be sent back as you read it, with only that changed: the rest must be as it is now, or the answer is `400`, which names the field. That can be `instances`, as nodes report: read again, or leave it out. `reason` is why you change it, and does not change the freeze's own. The permission is `platform.freezes.update` |
-| Lift | `POST /v1/platform/freezes/{id}:lift` with `{"reason": "..."}` |
-| Lift one whose record cannot be read, which has no id | `POST /v1/platform/freezes:lift` with `{"organization": "acme", "project": "web", "reason": "..."}` |
-| What the customer reads | `GET /v1/orgs/{org}/freezes` |
+| Suspension | `POST /v1/platform/suspensions` with `{"organization": "acme", "project": "web", "level": "stopped", "deletes": "refused", "reason": "...", "note": "..."}`; without `project`, the whole organization; `level` is `stopped` or `changes`; `deletes` is `refused` if you leave it out, or `allowed` |
+| List | `GET /v1/platform/suspensions`, with `org`, `project` and `state` (`in_force`, `resumed`) if you want |
+| Read one in force | `GET /v1/platform/suspensions/{id}` |
+| Change | `PATCH /v1/platform/suspensions/{id}` with `{"level": "changes", "deletes": "allowed", "reason": "..."}`, `level` or `deletes` alone if the other stays, and the `etag` that you read if nobody may have changed it since. The suspension can be sent back as you read it, with only that changed: the rest must be as it is now, or the answer is `400`, which names the field. That can be `instances`, as nodes report: read again, or leave it out. `reason` is why you change it, and does not change the suspension's own. The permission is `platform.suspensions.update` |
+| Resume | `POST /v1/platform/suspensions/{id}:resume` with `{"reason": "..."}` |
+| Resume one whose record cannot be read, which has no id | `POST /v1/platform/suspensions:resume` with `{"organization": "acme", "project": "web", "reason": "..."}` |
+| What the customer reads | `GET /v1/orgs/{org}/suspensions` |
 
 | Answer | Meaning |
 |---|---|
-| `200` to a freeze sent again | it was there already, with the same reason and note: nothing was made |
-| `409 ABORTED`, "changed: read it again" | nothing is frozen. If it came at once, the name is another project's now: look at that project before you send the freeze again, as it would go on it. If it came after about 30 seconds, the roles, the identity providers, the tag keys, the tags, the deny rules or the project were changed faster than the freeze could be written, which the people you freeze can do: send it again. Freezing the organization instead helps only against people whose roles are on the project alone, and stops all its projects |
-| no answer | the freeze can still be made, up to 30 seconds after you sent it: look at the list |
-| `409 ALREADY_EXISTS`, "is frozen already, by the freeze ..." | another freeze is on it, with another reason, note, level or `deletes`: change or lift that one |
-| `409 ALREADY_EXISTS`, "by a record that cannot be read" | the stored record is damaged. It still freezes. `torngat freeze list` shows it as `unreadable`; lift it by the name of what it is on |
-| `409 ABORTED` to a change | the freeze changed since the `etag` that you sent: read it again. After about 30 seconds, "changed: read it again": the change was not made, for the reason above; send it again |
-| `400 FAILED_PRECONDITION`, "can only be made stricter now" | it has no room for more changes: it can be made stricter, not looser. Lift it and freeze again; the instances start in between |
-| `400 FAILED_PRECONDITION`, "made for another object" | the freeze is of an earlier project of the name: lift it |
-| `400 FAILED_PRECONDITION`, "is being deleted" | it cannot be frozen any more |
-| `400 FAILED_PRECONDITION`, "is frozen by the freeze ...: lift it by that id" | `freezes:lift` is only for a record that cannot be read. This one can, and may be a later freeze than you mean: read it, then lift it by its id |
-| `404 NOT_FOUND` | there is no such organization, project or freeze; a lift sent again by its id answers this |
+| `200` to a suspension sent again | it was there already, with the same reason and note: nothing was made |
+| `409 ABORTED`, "changed: read it again" | nothing is suspended. If it came at once, the name is another project's now: look at that project before you send the suspension again, as it would go on it. If it came after about 30 seconds, the roles, the identity providers, the tag keys, the tags, the deny rules or the project were changed faster than the suspension could be written, which the people you suspend can do: send it again. Suspending the organization instead helps only against people whose roles are on the project alone, and stops all its projects |
+| no answer | the suspension can still be made, up to 30 seconds after you sent it: look at the list |
+| `409 ALREADY_EXISTS`, "is suspended already, by the suspension ..." | another suspension is on it, with another reason, note, level or `deletes`: change or resume that one |
+| `409 ALREADY_EXISTS`, "by a record that cannot be read" | the stored record is damaged. It still suspends. `torngat suspension list` shows it as `unreadable`; resume it by the name of what it is on |
+| `409 ABORTED` to a change | the suspension changed since the `etag` that you sent: read it again. After about 30 seconds, "changed: read it again": the change was not made, for the reason above; send it again |
+| `400 FAILED_PRECONDITION`, "can only be made stricter now" | it has no room for more changes: it can be made stricter, not looser. Resume it and suspend again; the instances start in between |
+| `400 FAILED_PRECONDITION`, "made for another object" | the suspension is of an earlier project of the name: resume it |
+| `400 FAILED_PRECONDITION`, "is being deleted" | it cannot be suspended any more |
+| `400 FAILED_PRECONDITION`, "is suspended by the suspension ...: resume it by that id" | `suspensions:resume` is only for a record that cannot be read. This one can, and may be a later suspension than you mean: read it, then resume it by its id |
+| `404 NOT_FOUND` | there is no such organization, project or suspension; a resume sent again by its id answers this |
 
 ## From a program
 

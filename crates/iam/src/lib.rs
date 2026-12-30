@@ -20,7 +20,7 @@ mod custom;
 mod decide;
 mod deny;
 mod super_admin;
-mod freeze;
+mod suspension;
 mod grant;
 mod local;
 mod permission;
@@ -61,7 +61,7 @@ pub use custom::{
     Custom, CustomOwner, DamagedRole, Format, RoleDamage, StoredRole, StoredRoles, decode_roles,
 };
 pub use decide::{
-    Access, BindingEffect, By, Explained, ExplainedBinding, ExplainedRule, Facts, Frozen, Give,
+    Access, BindingEffect, By, Explained, ExplainedBinding, ExplainedRule, Facts, Suspended, Give,
     MAX_EXPLAINED_BINDINGS, NodeFacts, Outcome, Outside, Owner, Provider, Said, Undecided,
     Unexplained, User, WITHHELD_FROM_ACCOUNTS, Who, belongs, custom_roles_for, damaged, decide,
     decide_for_giving, explain, first_lacking, formulas_asked, gives_admin, has_administrator,
@@ -75,7 +75,7 @@ pub use super_admin::{
     SUPER_ADMIN_PROVIDER, super_admin_path, super_admin_code_path, super_admin_session_path,
     super_admin_use_path,
 };
-pub use freeze::UnderFreeze;
+pub use suspension::UnderSuspension;
 pub use grant::{BindingRecord, StoredBinding};
 pub use local::{
     LOCAL_PROVIDER, local_account_path, local_code_path, local_group_name_path, local_group_path,
@@ -136,7 +136,7 @@ pub struct Account {
     pub name: Name,
     pub uid: Uuid,
     /// The service of another organization that acts as this account. It has the account's roles; to a deny
-    /// rule, a freeze and a record of who made something it is not the organization's own program.
+    /// rule, a suspension and a record of who made something it is not the organization's own program.
     pub acting_for: Option<ActingFor>,
 }
 

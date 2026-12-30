@@ -3,7 +3,7 @@
 //! identity providers and custom roles of their organization (or of the platform), and the
 //! organization's deny rules, all in one view of the store ([`torngat_store::ReadSet`]).
 //! For the administrator's key, whose rule needs no fact, the state keys alone, and nothing on the
-//! platform. For everyone the freezes of these nodes (#552), of which only that there is one
+//! platform. For everyone the suspensions of these nodes (#552), of which only that there is one
 //! decides. With them, what the check of the caller rested on (for the administrator's key the
 //! list of the keys), so that the caller and the facts are of one moment.
 //!
@@ -17,7 +17,7 @@
 //! for a permission that none can deny: what repairs them must not need them.
 //!
 //! For an organization's super admin (#557), which is there for when the rest is wrong: the states,
-//! the freezes, the account and its newest code, and nothing that others of the organization write.
+//! the suspensions, the account and its newest code, and nothing that others of the organization write.
 //! For a local user of one ([`crate::local_users`]) also their own record: it says of their session what
 //! a provider's record says of anybody else's.
 //!
@@ -44,7 +44,7 @@ use torngat_api::identity::IdentityProvider;
 use torngat_api::tenancy::{Project, StateKey};
 use torngat_api::{Name, Scope};
 use torngat_iam::{
-    CustomOwner, Facts, Formula, Frozen, NodeFacts, Owner, Permission, Provider, StoredBinding,
+    CustomOwner, Facts, Formula, Suspended, NodeFacts, Owner, Permission, Provider, StoredBinding,
     StoredDenyRule, StoredRoles, Tags, Undecided, Who, decode_node_tags, decode_roles,
     super_admin_path, super_admin_code_path, folder_tree_path, unusable_rules,
 };
@@ -59,9 +59,9 @@ use crate::identity_providers::whole_record;
 use crate::local_users::{self, Found};
 use crate::platform::state;
 use crate::tags::tags_at;
-use crate::tenancy::delete::freeze_key;
+use crate::tenancy::delete::suspension_key;
 use crate::tenancy::{read_state, record_key, state_key};
-use crate::{ApiError, freezes};
+use crate::{ApiError, suspensions};
 
 pub(crate) mod folders;
 pub(crate) mod visitor;
@@ -163,8 +163,8 @@ pub(crate) struct Loaded {
     damaged_providers: Vec<Key>,
     /// What the caller was checked against, as it is now; `None` when it was not looked at.
     pub(crate) checked: Option<Stamp>,
-    /// The nodes of the chain that are frozen, each with its freeze's record if that can be read.
-    pub(crate) freezes: Vec<(Scope, Option<Hold>)>,
+    /// The nodes of the chain that are suspended, each with its suspension's record if that can be read.
+    pub(crate) suspensions: Vec<(Scope, Option<Hold>)>,
     /// The generation that the caller's session must be of: that of the record of their provider, or of a
     /// local user's own. `None`: there is no such record, or it lets the user in no more.
     pub(crate) provider_generation: Option<u64>,
@@ -180,49 +180,49 @@ pub(crate) struct Loaded {
     pub(crate) places: Vec<OwnedSemaphorePermit>,
 }
 
-/// What a freeze says whose record is `hold` if it can be read.
+/// What a suspension says whose record is `hold` if it can be read.
 fn terms_of(hold: Option<&Hold>) -> Terms {
     hold.map_or(Terms::UNREADABLE, Hold::terms)
 }
 
-/// What `freezes` refuse together.
-fn frozen_by(freezes: &[(Scope, Option<Hold>)]) -> Frozen {
-    let mut says = freezes.iter().map(|(_, h)| terms_of(h.as_ref()));
-    if freezes.is_empty() {
-        Frozen::No
+/// What `suspensions` refuse together.
+fn suspended_by(suspensions: &[(Scope, Option<Hold>)]) -> Suspended {
+    let mut says = suspensions.iter().map(|(_, h)| terms_of(h.as_ref()));
+    if suspensions.is_empty() {
+        Suspended::No
     } else if says.all(Terms::allows_deletes) {
-        Frozen::ExceptDeletes
+        Suspended::ExceptDeletes
     } else {
-        Frozen::Whole
+        Suspended::Whole
     }
 }
 
 impl Loaded {
-    /// The freeze that a refusal names, of a `delete` or of another change: the strictest, and the
+    /// The suspension that a refusal names, of a `delete` or of another change: the strictest, and the
     /// first of the chain among equals. Of a delete it is one that refuses deletes, if there is one,
-    /// so that it is a freeze that makes the refusal.
+    /// so that it is a suspension that makes the refusal.
     /// A guest is held by their own organization's too.
-    pub(crate) fn named_freeze(self, delete: bool) -> Option<(Scope, Option<Hold>)> {
+    pub(crate) fn named_suspension(self, delete: bool) -> Option<(Scope, Option<Hold>)> {
         let strictness = |(_, hold): &(Scope, Option<Hold>)| {
             let Terms { level, deletes } = terms_of(hold.as_ref());
             (delete.then_some(deletes), level, deletes)
         };
-        let theirs = self.at_home.and_then(|home| home.freeze);
+        let theirs = self.at_home.and_then(|home| home.suspension);
         // The last of equals is taken: from the end, that is the first.
-        let all = self.freezes.into_iter().chain(theirs);
+        let all = self.suspensions.into_iter().chain(theirs);
         all.rev().max_by_key(strictness)
     }
 
-    /// Whether a freeze is on where it is asked or above.
-    pub(crate) fn is_frozen(&self) -> bool {
-        !self.freezes.is_empty()
+    /// Whether a suspension is on where it is asked or above.
+    pub(crate) fn is_suspended(&self) -> bool {
+        !self.suspensions.is_empty()
     }
 
-    /// No freeze of where it is asked refuses it ([`crate::routes::Needs::past_a_freeze`]), and none is
+    /// No suspension of where it is asked refuses it ([`crate::routes::Needs::past_a_suspension`]), and none is
     /// named. That of a guest's own organization still does: it holds them in all they change elsewhere.
-    pub(crate) fn pass_freezes(&mut self) {
-        self.facts.frozen = Frozen::No;
-        self.freezes.clear();
+    pub(crate) fn pass_suspensions(&mut self) {
+        self.facts.suspended = Suspended::No;
+        self.suspensions.clear();
     }
 
     /// Of a guest, what a write by them needs unchanged in their own organization.
@@ -578,7 +578,7 @@ struct Plan {
     tags: Vec<Key>,
     /// What the caller was checked against.
     checked: Option<Key>,
-    /// The key of the freeze of each organization and project, in their order.
+    /// The key of the suspension of each organization and project, in their order.
     holds: Vec<(Scope, Key)>,
     /// Whether that is one of the providers that are read. It is then not read by itself too: twice,
     /// the longest record would not fit [`torngat_store::MAX_SET_BYTES`] beside all the rest.
@@ -684,8 +684,8 @@ impl Plan {
             }
         }
         let scopes = plan.nodes.iter().filter_map(|(of, _)| of.scope());
-        let frozen = scopes.filter(|of| *of != Scope::Platform);
-        let holds = frozen.map(|of| freeze_key(&of).map(|key| (of, key)));
+        let suspended = scopes.filter(|of| *of != Scope::Platform);
+        let holds = suspended.map(|of| suspension_key(&of).map(|key| (of, key)));
         plan.holds = holds.collect::<Result<_, _>>()?;
         if by_binding && on.org().is_some() {
             let with_tags = plan.nodes.iter().filter(|(of, _)| of.scope().is_some());
@@ -800,17 +800,17 @@ impl Plan {
                 let mut providers = providers.into_iter().flatten();
                 providers.find(|(k, _)| *k == key).map(|(_, v)| v.revision)
             } else {
-                // Taken: the freezes come after it.
+                // Taken: the suspensions come after it.
                 values.next().flatten().map(|v| v.revision)
             };
             found.checked = Some(Stamp { key, revision });
         }
         // A stranger is refused without it.
         let holds: Vec<_> = self.holds.into_iter().zip(values.by_ref()).collect();
-        let frozen = holds.into_iter().filter(|_| !stranger);
-        let frozen = frozen.filter_map(|((of, _), v)| Some((of, freezes::read(&v?))));
-        found.freezes = frozen.collect();
-        found.facts.frozen = frozen_by(&found.freezes);
+        let suspended = holds.into_iter().filter(|_| !stranger);
+        let suspended = suspended.filter_map(|((of, _), v)| Some((of, suspensions::read(&v?))));
+        found.suspensions = suspended.collect();
+        found.facts.suspended = suspended_by(&found.suspensions);
         if stranger {
             rows = Vec::new().into_iter();
         }

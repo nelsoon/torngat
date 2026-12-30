@@ -976,11 +976,11 @@ fn known_roles<'de, D: serde::Deserializer<'de>>(d: D) -> Result<BTreeSet<Role>,
     Ok(names.iter().filter_map(|n| role_named(n)).collect())
 }
 
-/// What a node is told of the operator's freezes, which the controller sends it in its `Sync`
-/// stream (kind `HOLDS`, one object per node, also when it names nothing): the frozen
+/// What a node is told of the operator's suspensions, which the controller sends it in its `Sync`
+/// stream (kind `HOLDS`, one object per node, also when it names nothing): the suspended
 /// organizations and projects that have an instance on the node, in name order. The node runs no
 /// instance under one of them, whatever its instance object says. Control protocol only; never a
-/// freeze's reason, nor who made it.
+/// suspension's reason, nor who made it.
 ///
 /// A small JSON value with a format version. Fields this release does not know are ignored, and
 /// a level it does not know is `stopped`, the strictest.
@@ -992,14 +992,14 @@ pub struct NodeHolds {
     pub projects: Vec<HeldProject>,
 }
 
-/// A frozen organization, as a node is told it ([`NodeHolds::orgs`]).
+/// A suspended organization, as a node is told it ([`NodeHolds::orgs`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HeldOrg {
     pub org: crate::Name,
     pub level: HoldLevel,
 }
 
-/// A frozen project, as a node is told it ([`NodeHolds::projects`]).
+/// A suspended project, as a node is told it ([`NodeHolds::projects`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HeldProject {
     pub org: crate::Name,
@@ -1007,7 +1007,7 @@ pub struct HeldProject {
     pub level: HoldLevel,
 }
 
-/// How far a freeze goes, as a node is told it.
+/// How far a suspension goes, as a node is told it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[cfg_attr(feature = "schema", schemars(transform = crate::schema::open))]
@@ -1020,7 +1020,7 @@ pub enum HoldLevel {
 }
 
 impl Default for NodeHolds {
-    /// Nothing frozen.
+    /// Nothing suspended.
     fn default() -> Self {
         Self {
             v: Self::VERSION,
@@ -1043,7 +1043,7 @@ impl NodeHolds {
         }
     }
 
-    /// Whether what is in `scope` is frozen: by its project's freeze or its organization's.
+    /// Whether what is in `scope` is suspended: by its project's suspension or its organization's.
     pub fn covers(&self, scope: &crate::Scope) -> bool {
         use crate::Scope;
         let org_held = |org: &crate::Name| self.orgs.iter().any(|h| h.org == *org);
@@ -2393,7 +2393,7 @@ pub enum InventoryError {
     BadControllerList,
     #[error("a node's roles not of their form")]
     BadNodeRoles,
-    #[error("a node's freezes not of their form")]
+    #[error("a node's suspensions not of their form")]
     BadNodeHolds,
     #[error("maintenance is not in this release: a placement is eligible or ineligible")]
     MaintenanceNotInRelease,
@@ -4732,7 +4732,7 @@ mod tests {
         Ok(())
     }
 
-    /// What a node is told of the freezes, on the wire (the control protocol's `HOLDS` object):
+    /// What a node is told of the suspensions, on the wire (the control protocol's `HOLDS` object):
     /// pinned (known answer, only ever added to); fields this release does not know are ignored,
     /// another version is refused.
     #[test]
@@ -4763,7 +4763,7 @@ mod tests {
         assert!(later.covers(&project("acme", "any")?));
         let v2: NodeHolds = serde_json::from_str(r#"{"v":2,"orgs":[],"projects":[]}"#)?;
         assert_eq!(v2.validate(), Err(InventoryError::BadNodeHolds));
-        // Never "nothing is frozen" from a value that lacks a list.
+        // Never "nothing is suspended" from a value that lacks a list.
         assert!(serde_json::from_str::<NodeHolds>(r#"{"v":1,"orgs":[]}"#).is_err());
         assert!(serde_json::from_str::<NodeHolds>("{}").is_err());
         Ok(())

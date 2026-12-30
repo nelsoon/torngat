@@ -35,7 +35,7 @@ use torngat_api::tenancy::State as Life;
 use torngat_api::{Name, Scope};
 use torngat_iam::{
     Account, By, CatalogueError, Evaluator, Facts, Give, Gives, Outcome, Permission, Principal,
-    StoredRoles, Undecided, UnderFreeze, Who,
+    StoredRoles, Undecided, UnderSuspension, Who,
 };
 use torngat_members::leader::{Follow, Leading};
 use torngat_pki::admin::AdminFingerprint;
@@ -1165,16 +1165,16 @@ async fn authenticate(
 #[derive(Debug, Clone, PartialEq)]
 enum On {
     Node(Node),
-    /// The same, by a method that a freeze does not refuse though it does refuse its permission
-    /// ([`routes::Needs::past_a_freeze`]).
-    PastAFreeze(Node),
+    /// The same, by a method that a suspension does not refuse though it does refuse its permission
+    /// ([`routes::Needs::past_a_suspension`]).
+    PastASuspension(Node),
     /// The same, by the stop of an identity provider of the organization: nor does another one's record
     /// that cannot be read refuse it ([`routes::Needs::stops_a_provider`]).
     Stop(Node),
     /// The same, on a route for whoever belongs there that is for guests too ([`is_for_guests`]).
     WithGuests(Node),
-    /// The same, by a method of [`Access::Named`] that a freeze refuses.
-    UnlessFrozen(Node),
+    /// The same, by a method of [`Access::Named`] that a suspension refuses.
+    UnlessSuspended(Node),
     /// A node that the operators' side serves, asked of the customers' (#553): answered as one that
     /// is not there, and nothing of it is read. An administrator's key alone is told where it is.
     Elsewhere(Node),
@@ -1205,10 +1205,10 @@ impl On {
         };
         match self {
             Self::Node(of)
-            | Self::PastAFreeze(of)
+            | Self::PastASuspension(of)
             | Self::Stop(of)
             | Self::WithGuests(of)
-            | Self::UnlessFrozen(of)
+            | Self::UnlessSuspended(of)
                 if elsewhere(&of) =>
             {
                 Self::Elsewhere(of)
@@ -1219,10 +1219,10 @@ impl On {
 
     fn scope(&self) -> torngat_iam::Scope<'_> {
         let (Self::Node(of)
-        | Self::PastAFreeze(of)
+        | Self::PastASuspension(of)
         | Self::Stop(of)
         | Self::WithGuests(of)
-        | Self::UnlessFrozen(of)
+        | Self::UnlessSuspended(of)
         | Self::Elsewhere(of)) = self;
         of.into()
     }
@@ -1282,10 +1282,10 @@ async fn needs_of(route: Option<&routes::Route>, req: &mut Request) -> Result<As
     };
     let on = match (On::new(scope)?, access) {
         (On::Node(on), Access::Needs(needs)) if needs.stops_a_provider(&params) => On::Stop(on),
-        (On::Node(on), Access::Needs(needs)) if needs.passes_a_freeze(&params) => {
-            On::PastAFreeze(on)
+        (On::Node(on), Access::Needs(needs)) if needs.passes_a_suspension(&params) => {
+            On::PastASuspension(on)
         }
-        (On::Node(on), Access::Named(by)) if !by.passes_a_freeze(&params) => On::UnlessFrozen(on),
+        (On::Node(on), Access::Named(by)) if !by.passes_a_suspension(&params) => On::UnlessSuspended(on),
         (On::Node(on), _) if route.is_some_and(is_for_guests) => On::WithGuests(on),
         (on, _) => on,
     };
@@ -1455,10 +1455,10 @@ async fn belongs(
     };
     let node = match on {
         On::Node(node)
-        | On::PastAFreeze(node)
+        | On::PastASuspension(node)
         | On::Stop(node)
         | On::WithGuests(node)
-        | On::UnlessFrozen(node) => node,
+        | On::UnlessSuspended(node) => node,
         On::Elsewhere(_) if who == Who::Key => return Err(ApiError::OnOperatorsSide),
         On::Elsewhere(_) => return Err(refused()),
     };
@@ -1480,11 +1480,11 @@ async fn belongs(
         _ => torngat_iam::belongs,
     };
     match is_let_in(&read.facts, &who, on.scope()) {
-        Ok(true) if matches!(on, On::UnlessFrozen(_)) && read.is_frozen() => {
-            let (of, hold) = read.named_freeze(false).ok_or_else(|| {
-                ApiError::Internal("a refusal by a freeze that was not read".into())
+        Ok(true) if matches!(on, On::UnlessSuspended(_)) && read.is_suspended() => {
+            let (of, hold) = read.named_suspension(false).ok_or_else(|| {
+                ApiError::Internal("a refusal by a suspension that was not read".into())
             })?;
-            Err(ApiError::frozen(&of, hold))
+            Err(ApiError::suspended(&of, hold))
         }
         Ok(true) => Ok(Some(Decided {
             caller: caller.clone(),
@@ -1549,10 +1549,10 @@ async fn decide(
     let checked = caller.checked.as_ref();
     let mut read = match on {
         On::Node(of)
-        | On::PastAFreeze(of)
+        | On::PastASuspension(of)
         | On::Stop(of)
         | On::WithGuests(of)
-        | On::UnlessFrozen(of) => {
+        | On::UnlessSuspended(of) => {
             let loads = &state.loads;
             let asked = AskedFor {
                 permission: Some(permission),
@@ -1579,8 +1579,8 @@ async fn decide(
         return Ok(None);
     }
     session::still_vouched(caller, &read)?;
-    if let On::PastAFreeze(_) | On::Stop(_) = on {
-        read.pass_freezes();
+    if let On::PastASuspension(_) | On::Stop(_) = on {
+        read.pass_suspensions();
     }
     let scope = on.scope();
     let unchecked = |e: &dyn std::fmt::Display| {
@@ -1722,12 +1722,12 @@ async fn decide(
             }))
         }
         Ok(refused @ Outcome::Deny { .. }) => Err(denied(would_do(permission, refused)?)),
-        Ok(Outcome::Frozen) => {
-            let delete = permission.under_a_freeze() == UnderFreeze::RefusedUnlessDeletes;
-            let (of, hold) = read.named_freeze(delete).ok_or_else(|| {
-                ApiError::Internal("a refusal by a freeze that was not read".into())
+        Ok(Outcome::Suspended) => {
+            let delete = permission.under_a_suspension() == UnderSuspension::RefusedUnlessDeletes;
+            let (of, hold) = read.named_suspension(delete).ok_or_else(|| {
+                ApiError::Internal("a refusal by a suspension that was not read".into())
             })?;
-            Err(ApiError::frozen(&of, hold))
+            Err(ApiError::suspended(&of, hold))
         }
         Err(e) => Err(undecided(e)),
     }

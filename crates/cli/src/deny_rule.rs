@@ -349,7 +349,7 @@ mod tests {
         assert!(of(&format!("acme/{long}")).is_ok());
         assert!(of(&format!("acme/{long}a")).is_err());
         for bad in [
-            "freeze", "acme/", "/x", "acme/a/b", "acme/..", "acme/a?b", "acme/A",
+            "suspension", "acme/", "/x", "acme/a/b", "acme/..", "acme/a?b", "acme/A",
         ] {
             assert!(of(bad).is_err(), "{bad}");
         }

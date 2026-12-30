@@ -43,8 +43,8 @@ async fn anybody_learns_where_an_organization_signs_in() {
     assert_eq!(head[header::ACCESS_CONTROL_ALLOW_ORIGIN], PAGES);
     assert!(!head.contains_key(header::SET_COOKIE));
 
-    // A frozen customer's people still sign in.
-    s.e.freeze_to(&org(), LEVELS[0]).await;
+    // A suspended customer's people still sign in.
+    s.e.suspension_to(&org(), LEVELS[0]).await;
     later().await;
     assert_eq!(s.send(ask("acme")).await.2, v);
     s.end().await;

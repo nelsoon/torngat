@@ -4,8 +4,8 @@
 //! The order never changes: what refuses everyone, the organization's deny rules, the credential's
 //! own ceiling, the built-in rule of the administrator's key, role bindings; whatever none of them
 //! allows is refused. The first is empty in this version, and there is one ceiling: what no service
-//! account has ([`WITHHELD_FROM_ACCOUNTS`]). Last, the operator's freeze refuses what they allowed, to
-//! every caller ([`Outcome::Frozen`]): it is asked after them because only someone whom it alone
+//! account has ([`WITHHELD_FROM_ACCOUNTS`]). Last, the operator's suspension refuses what they allowed, to
+//! every caller ([`Outcome::Suspended`]): it is asked after them because only someone whom it alone
 //! refuses is told of it. Anyone else gets the refusal they would get without it.
 //!
 //! A fact that is missing where it must be or contradicts another is an error ([`Undecided`]),
@@ -23,14 +23,14 @@
 //! A person is of the organization of their provider. In another one they are nobody, unless the gate
 //! read that the two agree ([`Facts::outside`]): then they are a *guest*, and have there what the role
 //! bindings give that name them with their organization, as anybody has (owner's decision Q818). The
-//! deny rules and the freeze hold a guest too, and so does a freeze of their own organization.
+//! deny rules and the suspension hold a guest too, and so does a suspension of their own organization.
 //!
 //! A service account of another organization comes only as one of this one's ([`Account::acting_for`]):
 //! it has what that one has, while the two organizations agree, and no role names it. The deny rules know
-//! that it is from outside, and a freeze of its own organization holds it too.
+//! that it is from outside, and a suspension of its own organization holds it too.
 //!
 //! The platform's support ([`Who::Support`]) has in an organization what a role binding gives that names it,
-//! which only an approval there makes, and nothing else. The freeze holds it as everybody; the organization's
+//! which only an approval there makes, and nothing else. The suspension holds it as everybody; the organization's
 //! deny rules are not about it.
 
 mod explain;
@@ -58,7 +58,7 @@ use crate::local::local_uid;
 use crate::{
     Account, Answer, BindingRecord, Catalogue, DenyRule, Formula, FormulaOf, Gives,
     MAX_FORMULAS_ASKED, Permission, PersonOwner, Principal, Reach, Scope, StoredBinding,
-    StoredDenyRule, Tags, UnderFreeze,
+    StoredDenyRule, Tags, UnderSuspension,
 };
 
 /// Who asks, as a decision sees it.
@@ -136,8 +136,8 @@ pub struct Facts {
     pub chain: Vec<NodeFacts>,
     /// The identity providers of the first node of the chain, the organization or the platform.
     pub providers: Vec<Provider>,
-    /// What the operator froze of the chain.
-    pub frozen: Frozen,
+    /// What the operator suspended of the chain.
+    pub suspended: Suspended,
     /// The other organizations whose people and services may come to that one: each is there, and the
     /// administrators of both agree. Those of one that is not here are nobody, so to leave one out allows
     /// nothing.
@@ -162,13 +162,13 @@ pub struct Outside {
     pub uid: Uuid,
     /// Its identity providers, as far as they were read: one that is not here vouches for nobody.
     pub providers: Vec<Provider>,
-    /// What the operator froze of it: its people are held to that wherever they are.
-    pub frozen: Frozen,
+    /// What the operator suspended of it: its people are held to that wherever they are.
+    pub suspended: Suspended,
 }
 
-/// What the freezes on a chain refuse, by records that can be read or not: a later one refuses more.
+/// What the suspensions on a chain refuse, by records that can be read or not: a later one refuses more.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Frozen {
+pub enum Suspended {
     /// None is on it.
     #[default]
     No,
@@ -178,14 +178,14 @@ pub enum Frozen {
     Whole,
 }
 
-impl Frozen {
+impl Suspended {
     /// Whether it refuses `permission` to who has it otherwise.
     #[must_use]
     pub fn refuses(self, permission: Permission) -> bool {
-        match (self, permission.under_a_freeze()) {
+        match (self, permission.under_a_suspension()) {
             (Self::No, _)
-            | (_, UnderFreeze::Stays)
-            | (Self::ExceptDeletes, UnderFreeze::RefusedUnlessDeletes) => false,
+            | (_, UnderSuspension::Stays)
+            | (Self::ExceptDeletes, UnderSuspension::RefusedUnlessDeletes) => false,
             (Self::ExceptDeletes | Self::Whole, _) => true,
         }
     }
@@ -235,9 +235,9 @@ pub enum Outcome {
         /// have allowed it, or, when a rule refuses, of a rule that does ([`Answer::NoTag`]).
         missing_tags: BTreeSet<Name>,
     },
-    /// Refused by a freeze ([`Facts::frozen`]), and by nothing else: the caller may do it again once
-    /// the freeze is lifted.
-    Frozen,
+    /// Refused by a suspension ([`Facts::suspended`]), and by nothing else: the caller may do it again once
+    /// the suspension ends.
+    Suspended,
 }
 
 /// What allowed a request. For the server's log, and for the troubleshooter, whose caller holds its
@@ -278,7 +278,7 @@ pub enum Undecided {
     NoAnswer,
 }
 
-/// Whether `who` has `permission` on `scope`. Of `facts`, only whether it is frozen is looked at for
+/// Whether `who` has `permission` on `scope`. Of `facts`, only whether it is suspended is looked at for
 /// an administrator's key. The formulas are asked before, by [`formulas_asked`] alone, which bounds
 /// them.
 pub fn decide(
@@ -591,7 +591,7 @@ pub(crate) fn lacking_by(
         };
         match STEPS.decide(&question) {
             Ok(Outcome::Allow { .. }) => {}
-            Ok(Outcome::Deny { .. } | Outcome::Frozen) => return Ok(Some(permission)),
+            Ok(Outcome::Deny { .. } | Outcome::Suspended) => return Ok(Some(permission)),
             // One of the others may be lacking whatever the answer is.
             Err(Undecided::NoAnswer) => is_open = true,
             Err(e) => return Err(e),
@@ -1084,21 +1084,21 @@ impl Steps {
         if let Some(refused) = q.refused_by(&rules)? {
             return Ok(refused);
         }
-        let is_refused = q.frozen()?.refuses(q.permission);
-        Ok(if is_refused { Outcome::Frozen } else { outcome })
+        let is_refused = q.suspended()?.refuses(q.permission);
+        Ok(if is_refused { Outcome::Suspended } else { outcome })
     }
 }
 
 impl Question<'_> {
-    /// What the freezes refuse the caller: those here and, of a guest or a service, those of the
+    /// What the suspensions refuse the caller: those here and, of a guest or a service, those of the
     /// organization that they come from.
-    fn frozen(&self) -> Result<Frozen, Undecided> {
-        let here = self.facts.frozen;
+    fn suspended(&self) -> Result<Suspended, Undecided> {
+        let here = self.facts.suspended;
         if self.facts.outside.is_empty() {
             return Ok(here);
         }
         let theirs = guest_of(self.who, root(self.facts, self.scope)?, self.facts);
-        Ok(theirs.map(|o| o.frozen).fold(here, Frozen::max))
+        Ok(theirs.map(|o| o.suspended).fold(here, Suspended::max))
     }
 
     /// Whether the caller is a service account and this is what none has.
@@ -1393,7 +1393,7 @@ mod tests {
                 uid: provider_uid,
                 disabled: false,
             }],
-            frozen: Frozen::No,
+            suspended: Suspended::No,
             outside: Vec::new(),
             rules: Some(Vec::new()),
             now: None,
@@ -1500,10 +1500,10 @@ mod tests {
         let grant = format!(r#"{{{made},"origin":"direct","role":"admin","principal":{to}}}"#);
         let grant: BindingRecord = serde_json::from_str(&grant).unwrap();
         let rule = format!(
-            r#"{{{made},"name":"freeze","spec":{{"principals":[{to}],"sets":["changes"]}}}}"#
+            r#"{{{made},"name":"suspension","spec":{{"principals":[{to}],"sets":["changes"]}}}}"#
         );
         let rule: crate::DenyRuleRecord = serde_json::from_str(&rule).unwrap();
-        let rule = StoredDenyRule::decode("freeze", &rule.encode().unwrap());
+        let rule = StoredDenyRule::decode("suspension", &rule.encode().unwrap());
         let facts = Facts {
             chain: vec![NodeFacts {
                 node: grant.node.clone(),
@@ -1523,7 +1523,7 @@ mod tests {
                 disabled: false,
             }],
             rules: None,
-            frozen: Frozen::No,
+            suspended: Suspended::No,
             outside: Vec::new(),
             now: None,
             answers: BTreeMap::new(),
@@ -1548,17 +1548,17 @@ mod tests {
             Ok(match outcome {
                 Outcome::Allow { .. } => None,
                 Outcome::Deny { rules, .. } => Some(rules.len()),
-                // Nothing is frozen here, so no check below expects it.
-                Outcome::Frozen => Some(usize::MAX),
+                // Nothing is suspended here, so no check below expects it.
+                Outcome::Suspended => Some(usize::MAX),
             })
         };
-        let (none, freeze) = (Ok(Vec::new()), Ok(vec![rule.rule.as_ref().unwrap()]));
+        let (none, suspension) = (Ok(Vec::new()), Ok(vec![rule.rule.as_ref().unwrap()]));
         let unread = Err(Undecided::DenyRulesNotRead);
         let refused_by_none = Ok(Some(0));
         assert_eq!(ask(&[], &[], &none), Ok(None));
-        assert_eq!(ask(&[], &[], &freeze), Ok(Some(1)));
-        assert_eq!(ask(&[], &[ALWAYS], &freeze), refused_by_none);
-        assert_eq!(ask(&[ALWAYS], &[], &freeze), refused_by_none);
+        assert_eq!(ask(&[], &[], &suspension), Ok(Some(1)));
+        assert_eq!(ask(&[], &[ALWAYS], &suspension), refused_by_none);
+        assert_eq!(ask(&[ALWAYS], &[], &suspension), refused_by_none);
         assert_eq!(ask(&[ALWAYS], &[], &unread), refused_by_none);
         let not_read = Err(Undecided::DenyRulesNotRead);
         assert_eq!(ask(&[], &[ALWAYS], &unread), not_read);

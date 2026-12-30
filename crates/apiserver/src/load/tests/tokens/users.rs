@@ -1120,18 +1120,18 @@ async fn another_user_of_the_name_is_not_meant() {
     s.end().await;
 }
 
-/// While the organization is frozen a user can still be disabled, and read. They cannot be created or let in
+/// While the organization is suspended a user can still be disabled, and read. They cannot be created or let in
 /// again, and their sessions are not ended by themselves: that writes each time it is asked for. So does a
 /// reset; a passkey that was stolen is taken away.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn sessions_are_not_revoked_under_a_freeze() {
+async fn sessions_are_not_revoked_under_a_suspension() {
     for level in LEVELS {
         let (s, ada) = with_ada().await;
         let made = s.does(&ada, "POST", NEW_ANN, json!({})).await;
         s.e.enrols(&made, &["laptop", "stolen"]).await;
         let uid = uid_of(&made["user"]);
         let session = s.session_of(&s.user_at(uid).await).await;
-        s.e.freeze_to(&org(), level).await;
+        s.e.suspension_to(&org(), level).await;
         let named = json!({"etag": made["user"]["metadata"]["etag"]});
         for (method, uri, body) in [
             ("POST", format!("{USERS}?user_id=bob"), json!({})),
@@ -1144,7 +1144,7 @@ async fn sessions_are_not_revoked_under_a_freeze() {
         ] {
             let (status, v) = s.by(&ada, method, &uri, body).await;
             assert_eq!(status, 403, "{level}, {method} {uri}: {v}");
-            assert_eq!(reason(&v), "FROZEN", "{level}, {method} {uri}: {v}");
+            assert_eq!(reason(&v), "SUSPENDED", "{level}, {method} {uri}: {v}");
         }
         assert_eq!(s.get(WHOAMI, &session).await.0, 200, "{level}");
         let remove = format!("{ANN}:removePasskey");

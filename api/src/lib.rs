@@ -22,7 +22,7 @@ pub mod deny;
 pub mod describe;
 pub mod passkey;
 pub mod error;
-pub mod freeze;
+pub mod suspension;
 pub mod group;
 pub mod guest;
 pub mod iam;

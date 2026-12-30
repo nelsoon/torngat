@@ -6,7 +6,7 @@ const problems: Record<Kind, (org: string) => string> = {
     `This passkey did not open the super admin of ${org}. Try once more. If it stays so, check the organization's name, or ask who runs the platform.`,
   invalid: () => 'The platform did not take what was sent. Check what you typed, then try again.',
   over: () => 'That took too long, or the platform was just restarted. Try again.',
-  frozen: (org) => `${org} is frozen by the platform. No passkey can be added now.`,
+  suspended: (org) => `${org} is suspended by the platform. No passkey can be added now.`,
   inUse: (org) =>
     `${org} is in use already, so this code can no longer be used. Ask who runs the platform.`,
   tooMany: () => 'Too many tries were refused from your network. Wait a minute, then try again.',

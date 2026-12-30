@@ -1105,9 +1105,9 @@ fn the_load_s_worst_case_fits_its_bound() {
     assert!(stored > 2 * (MAX_CA_LEN - 100), "{stored}");
     let provider = format!("iam/orgs/{long}/providers/{long}").len() + stored;
     let providers = MAX_PROVIDERS_PER_ORGANIZATION * provider;
-    // The largest record of a freeze.
+    // The largest record of a suspension.
     let at = plan.holds.iter().map(|(_, key)| key.as_str().len()).max();
-    let freeze = torngat_seam::holds::MAX_HOLD_BYTES + at.unwrap();
+    let suspension = torngat_seam::holds::MAX_HOLD_BYTES + at.unwrap();
     // The custom roles of the organization (#559).
     let role = format!("iam/orgs/{long}/roles/{long}").len() + MAX_ROLE_RECORD_LEN;
     let roles = MAX_CUSTOM_ROLES_PER_OWNER * role;
@@ -1117,7 +1117,7 @@ fn the_load_s_worst_case_fits_its_bound() {
     let tags = MAX_NODE_TAGS_RECORD_LEN;
     assert_eq!(plan.tags.len(), nodes);
     // The conditions of its role bindings, beside the rest of each (#559).
-    let of_node = STATE + freeze + rows * row + MAX_CONDITION_BYTES_PER_NODE + tags;
+    let of_node = STATE + suspension + rows * row + MAX_CONDITION_BYTES_PER_NODE + tags;
     let worst = nodes * of_node + RECORD + providers + roles + rules;
     // The tree of the organization's folders (#559), of which it is one key.
     let tree = plan.tree.as_ref().unwrap().as_str().len() + torngat_iam::MAX_FOLDER_TREE_LEN;
@@ -1178,7 +1178,7 @@ fn the_load_s_worst_case_fits_its_bound() {
     let (its, a_person_s) = (by_account.set().unwrap(), by_session.set().unwrap());
     assert!(its.keys().contains(&its_key.key));
     assert_eq!(its.keys().len(), a_person_s.keys().len());
-    // A guest (#559): of their own organization its state, its freeze, their session there and one
+    // A guest (#559): of their own organization its state, its suspension, their session there and one
     // provider, and what the two say of each other; not the providers of the organization they are at.
     let theirs = As::of(Uuid::from_u128(1), "u").0;
     let provider_uid = theirs.provider_uid;
@@ -1207,7 +1207,7 @@ fn the_load_s_worst_case_fits_its_bound() {
     let kept_free = torngat_store::MAX_SET_KEYS - set.keys().len();
     assert_eq!((kept_free, by_guest.prefixes.len()), (1, 4));
     let said = 2 * (torngat_iam::MAX_AGREEMENT_RECORD_LEN + 4 * long.len());
-    let of_home = STATE + freeze + session + provider + said;
+    let of_home = STATE + suspension + session + provider + said;
     assert!(
         of_home <= providers,
         "less than the providers not read: {of_home}"
@@ -1241,7 +1241,7 @@ fn the_load_s_worst_case_fits_its_bound() {
     assert_eq!((its.keys().len(), set.keys().len()), (15, 15));
     assert!(its.keys().contains(&user_key));
     assert!(user_key.as_str().len() + torngat_accounts::MAX_RECORD_LEN <= provider);
-    // A service of another organization: of its own one the state and the freeze, its key and that it may
+    // A service of another organization: of its own one the state and the suspension, its key and that it may
     // act there; what the two say of each other; and the account that it acts as.
     let account = torngat_iam::Account {
         owner: AccountOwner::Organization { org: named() },
@@ -1283,7 +1283,7 @@ fn the_load_s_worst_case_fits_its_bound() {
     let author = testing::person(1, &"\"".repeat(MAX_PRINCIPAL_ID_LEN)).author();
     let account = 7 * (serde_json::to_string(&author).unwrap().len() + 1024) + 2048;
     let allowed = torngat_iam::MAX_ALLOWED_RECORD_LEN;
-    let of_home = STATE + freeze + session + allowed + account + said;
+    let of_home = STATE + suspension + session + allowed + account + said;
     assert!(
         of_home <= providers,
         "less than the providers not read: {of_home}"
@@ -1783,7 +1783,7 @@ mod custom_routes;
 mod eligibilities;
 mod passkey;
 mod folders;
-mod freeze;
+mod suspension;
 mod grants;
 mod operations;
 mod outside;

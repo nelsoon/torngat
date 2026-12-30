@@ -1,18 +1,18 @@
-//! The operator freezes an organization or a project, changes the freeze and lifts it (#552 R3-12):
-//! `/v1/platform/freezes`. What a freeze is, and its records: [`torngat_seam::holds`].
+//! The operator suspends an organization or a project, changes the suspension and resumes it (#552 R3-12):
+//! `/v1/platform/suspensions`. What a suspension is, and its records: [`torngat_seam::holds`].
 //!
-//! A freeze is written on the condition that the organization or project is the one that was read and
+//! A suspension is written on the condition that the organization or project is the one that was read and
 //! is active, and writes its state key again, as it is: a delete that read it
-//! before does not get its mark. What is being deleted is not frozen: it is empty but for a race,
-//! and the delete that meets a freeze puts it back ([`crate::tenancy::delete`]).
+//! before does not get its mark. What is being deleted is not suspended: it is empty but for a race,
+//! and the delete that meets a suspension puts it back ([`crate::tenancy::delete`]).
 //!
-//! A change of what a freeze says is written the same way, on the condition that its record is the one
+//! A change of what a suspension says is written the same way, on the condition that its record is the one
 //! that was read. So a delete let in while deletes were allowed is decided again when they are not
-//! any more, and is not written. A change of the level reaches the scheduler and the nodes as a freeze
-//! and a lift do, by the record itself.
+//! any more, and is not written. A change of the level reaches the scheduler and the nodes as a suspension
+//! and a resume do, by the record itself.
 //!
-//! A lift removes the record that was read, whatever it holds and whatever became of what it froze:
-//! nothing may stay frozen for ever because a record is damaged, or names an object that is gone.
+//! A resume removes the record that was read, whatever it holds and whatever became of what it suspended:
+//! nothing may stay suspended for ever because a record is damaged, or names an object that is gone.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
@@ -21,35 +21,35 @@ use axum::extract::{Path, State};
 use axum::{Extension, Json};
 use serde::Deserialize;
 use torngat_api::compute::{Instance, InstancePhase};
-use torngat_api::freeze::{
-    self as api, ChangeFreeze, Freeze, FreezeDeletes, FreezeError, FreezeLevel, FrozenInstances,
-    LiftFreeze, LiftFreezeOf, MAX_CHANGES, NewFreeze,
+use torngat_api::suspension::{
+    self as api, ChangeSuspension, Suspension, SuspensionDeletes, SuspensionError, SuspensionLevel, SuspendedInstances,
+    ResumeRequest, ResumeSuspensionOf, MAX_CHANGES, NewSuspension,
 };
 use torngat_api::tenancy::State as Life;
 use torngat_api::{Name, Scope};
 use torngat_iam::Principal;
 use torngat_seam::holds::{
-    self, Change, Deletes, Hold, Level, Lifted, MAX_FREEZES, Note, Terms, VERSION,
+    self, Change, Deletes, Hold, Level, Resumed, MAX_SUSPENSIONS, Note, Terms, VERSION,
 };
 use torngat_store::{Condition, Key, KeyError, Operation, Prefix, StoreError, Versioned};
 use uuid::Uuid;
 
 use crate::auth::Authorized;
 use crate::crud::{CAS_RETRIES, Params, invalid, retry_wait};
-use crate::freezes::{find_row, page, read, shown};
+use crate::suspensions::{find_row, page, read, shown};
 use crate::handlers::{ListResponse, body, in_own_task, name, now, query};
 use crate::merge::{Flat, Only};
 use crate::platform::node_records::read_together;
 use crate::revision::check_etag;
 use crate::routes::Target;
-use crate::tenancy::delete::{freeze_key, state_as};
+use crate::tenancy::delete::{suspension_key, state_as};
 use crate::tenancy::{
     Body, changed, changed_nothing, path, resolved, state_key, state_now, write_at,
 };
 use crate::{ApiError, AppState};
 
-impl From<FreezeError> for ApiError {
-    fn from(e: FreezeError) -> Self {
+impl From<SuspensionError> for ApiError {
+    fn from(e: SuspensionError) -> Self {
         invalid(e)
     }
 }
@@ -65,7 +65,7 @@ fn scope(org: Name, project: Option<Name>) -> Scope {
     }
 }
 
-/// Who a record says made or lifted the freeze.
+/// Who a record says made or resumed the suspension.
 fn who(by: &Principal) -> String {
     match by {
         Principal::AdminKey { name, .. } => format!("admin:{name}"),
@@ -77,8 +77,8 @@ fn who(by: &Principal) -> String {
 
 // ---------- the log ----------
 
-/// The field `event` of every line of a freeze, of a change of it and of a lift, for an alert on it.
-const EVENT: &str = "operator_freeze";
+/// The field `event` of every line of a suspension, of a change of it and of a resume, for an alert on it.
+const EVENT: &str = "operator_suspension";
 
 /// The level and the deletes that `t` says, for the log.
 fn words(t: Terms) -> (&'static str, &'static str) {
@@ -89,7 +89,7 @@ fn words(t: Terms) -> (&'static str, &'static str) {
     (t.level.name(), deletes)
 }
 
-/// Logs a freeze of `of`, its change or its lift (`change`), as [`crate::tenancy::log_change`] does
+/// Logs a suspension of `of`, its change or its resume (`change`), as [`crate::tenancy::log_change`] does
 /// a write, but always as a warning: each is rare, and somebody should look. `hold`: its record,
 /// with what it says now, if it can be read; `from`: what it said before a change. Never a reason or
 /// a note.
@@ -111,7 +111,7 @@ fn log(
         Err(_) => "not known to be ",
     };
     tracing::warn!(event = EVENT, %object, %uid, level, deletes, from_level, from_deletes, %by_name,
-        "freeze {known}{change}");
+        "suspension {known}{change}");
 }
 
 // ---------- the reads ----------
@@ -123,12 +123,12 @@ fn log(
 enum Which {
     #[default]
     InForce,
-    Lifted,
+    Resumed,
 }
 
 #[derive(Debug, Deserialize)]
 #[cfg_attr(feature = "describe", derive(schemars::JsonSchema))]
-pub struct FreezesQuery {
+pub struct SuspensionsQuery {
     page_size: Option<usize>,
     page_token: Option<String>,
     org: Option<String>,
@@ -138,12 +138,12 @@ pub struct FreezesQuery {
     state: Which,
 }
 
-/// The freezes in force, or those that were lifted: all, those of an organization and its projects,
+/// The suspensions in force, or those that were lifted: all, those of an organization and its projects,
 /// or a project's.
-pub async fn list_freezes(
+pub async fn list_suspensions(
     State(st): State<AppState>,
-    q: Params<FreezesQuery>,
-) -> Result<Json<ListResponse<Freeze>>, ApiError> {
+    q: Params<SuspensionsQuery>,
+) -> Result<Json<ListResponse<Suspension>>, ApiError> {
     let q = query(q)?;
     let named = |kind, n: &Option<String>| n.as_deref().map(|n| name(kind, n)).transpose();
     let org = named("organization", &q.org)?;
@@ -153,9 +153,9 @@ pub async fn list_freezes(
     }
     let prefix = match (q.state, org) {
         (Which::InForce, None) => holds::prefix(),
-        (Which::InForce, Some(org)) => Ok(Prefix::from(&freeze_key(&scope(org, project))?)),
-        (Which::Lifted, None) => holds::ended_prefix(),
-        (Which::Lifted, Some(org)) => holds::ended_of(&org, project.as_ref()),
+        (Which::InForce, Some(org)) => Ok(Prefix::from(&suspension_key(&scope(org, project))?)),
+        (Which::Resumed, None) => holds::ended_prefix(),
+        (Which::Resumed, Some(org)) => holds::ended_of(&org, project.as_ref()),
     }
     .map_err(internal)?;
     let mut found = page(&st, &prefix, q.page_size, q.page_token.as_deref()).await?;
@@ -176,13 +176,13 @@ pub async fn list_freezes(
     Ok(Json(found.page()))
 }
 
-/// The key of the note on the freeze `uid`; one whose record cannot be read has none.
+/// The key of the note on the suspension `uid`; one whose record cannot be read has none.
 fn note_key(uid: Option<Uuid>) -> Result<Option<Key>, ApiError> {
     let key = uid.map(|u| holds::note_key(&u.to_string()));
     key.transpose().map_err(internal)
 }
 
-/// The operator's note on the freeze `uid`, if there is one.
+/// The operator's note on the suspension `uid`, if there is one.
 async fn note_of(st: &AppState, uid: Option<Uuid>) -> Result<Option<String>, ApiError> {
     let Some(key) = note_key(uid)? else {
         return Ok(None);
@@ -195,45 +195,45 @@ async fn note_of(st: &AppState, uid: Option<Uuid>) -> Result<Option<String>, Api
 /// back.
 fn note_in(key: &Key, v: &Versioned) -> Option<String> {
     let note = Note::decode(&v.value).inspect_err(|e| {
-        tracing::error!(key = key.as_str(), error = %e, "the note of a freeze cannot be read");
+        tracing::error!(key = key.as_str(), error = %e, "the note of a suspension cannot be read");
     });
     note.ok().map(|n| n.note)
 }
 
-/// The freeze in force whose id is `id`, what it is on and the revision of its record.
+/// The suspension in force whose id is `id`, what it is on and the revision of its record.
 async fn by_id(st: &AppState, id: &str) -> Result<(Scope, Hold, u64), ApiError> {
-    let missing = || ApiError::NotFound(format!("platform/freezes/{id}"));
+    let missing = || ApiError::NotFound(format!("platform/suspensions/{id}"));
     let uid: Uuid = id.parse().map_err(|_| missing())?;
     let in_force = holds::prefix().map_err(internal)?;
     let found = find_row(st, &in_force, |key, v| {
         let hold = read(&v).filter(|h| h.uid == uid)?;
-        Some((holds::frozen_at(&key)?, hold, v.revision))
+        Some((holds::suspended_at(&key)?, hold, v.revision))
     });
     found.await?.ok_or_else(missing)
 }
 
-/// A freeze in force, with where its instances are. One that was lifted is in the list only.
-pub async fn get_freeze(
+/// A suspension in force, with where its instances are. One that was resumed is in the list only.
+pub async fn get_suspension(
     State(st): State<AppState>,
     Path(id): Path<String>,
-) -> Result<Json<Freeze>, ApiError> {
+) -> Result<Json<Suspension>, ApiError> {
     let (of, hold, at) = by_id(&st, &id).await?;
     as_read(&st, of, hold, at).await.map(Json)
 }
 
-/// `hold`, on `of` and at the revision `at`, as [`get_freeze`] answers it.
-async fn as_read(st: &AppState, of: Scope, hold: Hold, at: u64) -> Result<Freeze, ApiError> {
+/// `hold`, on `of` and at the revision `at`, as [`get_suspension`] answers it.
+async fn as_read(st: &AppState, of: Scope, hold: Hold, at: u64) -> Result<Suspension, ApiError> {
     let instances = instances_of(st, &of).await?;
-    let mut freeze = shown(st, of, Some(hold), at)?;
-    freeze.note = note_of(st, freeze.uid).await?;
-    freeze.instances = Some(instances);
-    Ok(freeze)
+    let mut suspension = shown(st, of, Some(hold), at)?;
+    suspension.note = note_of(st, suspension.uid).await?;
+    suspension.instances = Some(instances);
+    Ok(suspension)
 }
 
 /// Where the instances under `of` are. One whose record cannot be read is not reported stopped.
-async fn instances_of(st: &AppState, of: &Scope) -> Result<FrozenInstances, ApiError> {
+async fn instances_of(st: &AppState, of: &Scope) -> Result<SuspendedInstances, ApiError> {
     let prefix = Prefix::new("compute", of.segments()).map_err(internal)?;
-    let (mut found, mut nodes) = (FrozenInstances::default(), BTreeSet::new());
+    let (mut found, mut nodes) = (SuspendedInstances::default(), BTreeSet::new());
     find_row(st, &prefix, |_, v| -> Option<()> {
         found.total += 1;
         let status = serde_json::from_slice::<Instance>(&v.value).map(|i| i.status);
@@ -252,13 +252,13 @@ async fn instances_of(st: &AppState, of: &Scope) -> Result<FrozenInstances, ApiE
     Ok(found)
 }
 
-// ---------- the freeze ----------
+// ---------- the suspension ----------
 
-pub async fn create_freeze(
+pub async fn create_suspension(
     State(st): State<AppState>,
     Extension(by): Extension<Authorized>,
-    b: Body<Only<NewFreeze>>,
-) -> Result<Json<Freeze>, ApiError> {
+    b: Body<Only<NewSuspension>>,
+) -> Result<Json<Suspension>, ApiError> {
     let Only(asked) = body(b)?;
     asked.validate()?;
     in_own_task(async move { create(&st, &by, asked, LAND_WITHIN).await })
@@ -266,33 +266,33 @@ pub async fn create_freeze(
         .map(Json)
 }
 
-fn deletes(asked: FreezeDeletes) -> Deletes {
+fn deletes(asked: SuspensionDeletes) -> Deletes {
     match asked {
-        FreezeDeletes::Refused => Deletes::Refused,
-        FreezeDeletes::Allowed => Deletes::Allowed,
+        SuspensionDeletes::Refused => Deletes::Refused,
+        SuspensionDeletes::Allowed => Deletes::Allowed,
     }
 }
 
-fn level(asked: FreezeLevel) -> Level {
+fn level(asked: SuspensionLevel) -> Level {
     match asked {
-        FreezeLevel::Changes => Level::Changes,
-        FreezeLevel::Stopped => Level::Stopped,
+        SuspensionLevel::Changes => Level::Changes,
+        SuspensionLevel::Stopped => Level::Stopped,
     }
 }
 
-/// How long a freeze, or a change of one, is tried while others move the state key that it is written
+/// How long a suspension, or a change of one, is tried while others move the state key that it is written
 /// on. Whoever may change a role, a provider, a tag key, a tag, a deny rule or the project does, and
-/// that can be whom the freeze is for.
+/// that can be whom the suspension is for.
 const LAND_WITHIN: Duration = Duration::from_secs(30);
 
-/// The rest of [`create_freeze`], tried for `within`. The same freeze asked for again answers the
+/// The rest of [`create_suspension`], tried for `within`. The same suspension asked for again answers the
 /// one there is.
 pub(crate) async fn create(
     st: &AppState,
     by: &Authorized,
-    asked: NewFreeze,
+    asked: NewSuspension,
     within: Duration,
-) -> Result<Freeze, ApiError> {
+) -> Result<Suspension, ApiError> {
     let of = scope(asked.organization, asked.project);
     let uid = resolved(&of, state_now(st, &of).await?.map(|(s, _)| s))?;
     let hold = Hold {
@@ -307,7 +307,7 @@ pub(crate) async fn create(
         changes: Vec::new(),
         lifted: None,
     };
-    let key = freeze_key(&of)?;
+    let key = suspension_key(&of)?;
     let mut writes = vec![
         Operation::Put {
             key: key.clone(),
@@ -333,9 +333,9 @@ pub(crate) async fn create(
         if resolved(&of, state.map(|(s, _)| s))? != uid {
             return Err(changed(&of));
         }
-        let unfrozen = Condition::Absent { key: key.clone() };
+        let unsuspended = Condition::Absent { key: key.clone() };
         let at = state.map(|(_, at)| at);
-        let done = write_at(by, &of, at, Some(unfrozen), writes.clone()).await?;
+        let done = write_at(by, &of, at, Some(unsuspended), writes.clone()).await?;
         let made = match hold.deletes {
             Deletes::Refused => "made",
             Deletes::Allowed => "made, with deletes allowed",
@@ -357,7 +357,7 @@ pub(crate) async fn create(
 }
 
 /// `hold`, at the revision `at`, as the answer to the request that made it or changed it, or asked
-/// for it again. The freeze is there whatever comes of the count of its instances, which is then
+/// for it again. The suspension is there whatever comes of the count of its instances, which is then
 /// left out.
 async fn answer(
     st: &AppState,
@@ -365,30 +365,30 @@ async fn answer(
     hold: Hold,
     at: u64,
     note: Option<String>,
-) -> Result<Freeze, ApiError> {
+) -> Result<Suspension, ApiError> {
     let instances = instances_of(st, &of).await;
-    let mut freeze = shown(st, of, Some(hold), at)?;
-    freeze.note = note;
-    freeze.instances = instances
-        .inspect_err(|e| tracing::warn!(error = %e, "the instances of a freeze were not counted"))
+    let mut suspension = shown(st, of, Some(hold), at)?;
+    suspension.note = note;
+    suspension.instances = instances
+        .inspect_err(|e| tracing::warn!(error = %e, "the instances of a suspension were not counted"))
         .ok();
-    Ok(freeze)
+    Ok(suspension)
 }
 
-/// The freeze there is on `of`, if it is the one `asked` for with `note`; another is refused.
+/// The suspension there is on `of`, if it is the one `asked` for with `note`; another is refused.
 /// `None`: there is none.
 async fn already(
     st: &AppState,
     of: &Scope,
     asked: &Hold,
     note: Option<&String>,
-) -> Result<Option<Freeze>, ApiError> {
-    let Some(v) = st.seam.get(&freeze_key(of)?).await? else {
+) -> Result<Option<Suspension>, ApiError> {
+    let Some(v) = st.seam.get(&suspension_key(of)?).await? else {
         return Ok(None);
     };
     let what = path(of);
     let Some(there) = read(&v) else {
-        let why = format!("{what} is frozen already, by a record that cannot be read: lift it");
+        let why = format!("{what} is suspended already, by a record that cannot be read: resume it");
         return Err(ApiError::NameTaken(why));
     };
     let noted = note_of(st, Some(there.uid)).await?;
@@ -398,18 +398,18 @@ async fn already(
         && noted.as_ref() == note;
     if !same {
         let id = there.uid;
-        let why = format!("{what} is frozen already, by the freeze {id}: change or lift that one");
+        let why = format!("{what} is suspended already, by the suspension {id}: change or resume that one");
         return Err(ApiError::NameTaken(why));
     }
     let at = v.revision;
     answer(st, of.clone(), there, at, noted).await.map(Some)
 }
 
-/// Refuses one freeze more than [`MAX_FREEZES`]. It is counted, not a condition of the write: what
+/// Refuses one suspension more than [`MAX_SUSPENSIONS`]. It is counted, not a condition of the write: what
 /// a node is told has room for the few more that requests at the same time could make.
 async fn has_room(st: &AppState) -> Result<(), ApiError> {
     let all = holds::prefix().map_err(internal)?;
-    let mut left = MAX_FREEZES;
+    let mut left = MAX_SUSPENSIONS;
     let full = find_row(st, &all, |_, _| {
         left -= 1;
         (left == 0).then_some(())
@@ -417,20 +417,20 @@ async fn has_room(st: &AppState) -> Result<(), ApiError> {
     match full.await? {
         None => Ok(()),
         Some(()) => Err(ApiError::FailedPrecondition(format!(
-            "there are {MAX_FREEZES} freezes, the most there can be: freeze an organization \
-             rather than each of its projects, or lift some"
+            "there are {MAX_SUSPENSIONS} suspensions, the most there can be: suspend an organization \
+             rather than each of its projects, or resume some"
         ))),
     }
 }
 
 // ---------- the change ----------
 
-pub async fn change_freeze(
+pub async fn change_suspension(
     State(st): State<AppState>,
     Extension(by): Extension<Authorized>,
     Path(id): Path<String>,
-    b: Body<Flat<ChangeFreeze, Freeze>>,
-) -> Result<Json<Freeze>, ApiError> {
+    b: Body<Flat<ChangeSuspension, Suspension>>,
+) -> Result<Json<Suspension>, ApiError> {
     let sent = body(b)?;
     sent.change.validate()?;
     let (of, hold, _) = by_id(&st, &id).await?;
@@ -439,26 +439,26 @@ pub async fn change_freeze(
         .map(Json)
 }
 
-/// Makes the freeze `uid` on `of` say what is `asked`, with an entry in its history. One that says so
+/// Makes the suspension `uid` on `of` say what is `asked`, with an entry in its history. One that says so
 /// already is answered as it is. One without room for the entry is not loosened; it is made stricter
 /// all the same, without the entry: who, when and what are then in the log alone, and the reason is
 /// not kept. What only the platform sets may be sent as it was read, the counts of the instances
-/// too; the `reason` is the change's own. It writes the state key again, as the freeze did: a delete
+/// too; the `reason` is the change's own. It writes the state key again, as the suspension did: a delete
 /// that was let in before deletes are refused does not land after.
 async fn change(
     st: &AppState,
     by: &Authorized,
     of: Scope,
     uid: Uuid,
-    sent: Flat<ChangeFreeze, Freeze>,
-) -> Result<Freeze, ApiError> {
+    sent: Flat<ChangeSuspension, Suspension>,
+) -> Result<Suspension, ApiError> {
     let compares = sent.compares(by).await?;
     let asked = &sent.change;
-    let key = freeze_key(&of)?;
+    let key = suspension_key(&of)?;
     let what = path(&of);
     let give_up = Instant::now() + LAND_WITHIN;
     loop {
-        let missing = || ApiError::NotFound(format!("platform/freezes/{uid}"));
+        let missing = || ApiError::NotFound(format!("platform/suspensions/{uid}"));
         let v = st.seam.get(&key).await?.ok_or_else(missing)?;
         let there = read(&v).filter(|h| h.uid == uid);
         let mut hold = there.ok_or_else(missing)?;
@@ -484,8 +484,8 @@ async fn change(
         let recorded = hold.can_still_end();
         if !recorded && hold.terms().loosens(from) {
             return Err(ApiError::FailedPrecondition(format!(
-                "{what}: its freeze can only be made stricter now: it has had {MAX_CHANGES} changes, \
-                 or fewer with long reasons. To go on, lift it and freeze {what} again: its \
+                "{what}: its suspension can only be made stricter now: it has had {MAX_CHANGES} changes, \
+                 or fewer with long reasons. To go on, resume it and suspend {what} again: its \
                  instances start in between"
             )));
         }
@@ -495,7 +495,7 @@ async fn change(
         let state = state_now(st, &of).await?;
         if resolved(&of, state.map(|(s, _)| s))? != hold.node_uid {
             return Err(ApiError::FailedPrecondition(format!(
-                "the freeze was made for another object that had the name {what}: lift it"
+                "the suspension was made for another object that had the name {what}: resume it"
             )));
         }
         let writes = vec![
@@ -523,91 +523,91 @@ async fn change(
         let at = done?;
         if !recorded {
             tracing::error!(object = %what, %uid,
-                "the record of a freeze cannot take its change: its history lacks it");
+                "the record of a suspension cannot take its change: its history lacks it");
         }
         let note = note_of(st, Some(uid)).await.unwrap_or_default();
         return answer(st, of, hold, at, note).await;
     }
 }
 
-// ---------- the lift ----------
+// ---------- the resume ----------
 
-/// Of a freeze by its id.
-pub(crate) const LIFT: &str = ":lift";
+/// Of a suspension by its id.
+pub(crate) const LIFT: &str = ":resume";
 
-/// `POST /v1/platform/freezes/{id}:lift`.
-pub(crate) async fn lift_freeze(
+/// `POST /v1/platform/suspensions/{id}:resume`.
+pub(crate) async fn resume_suspension(
     State(st): State<AppState>,
     Extension(by): Extension<Authorized>,
     Extension(Target(id)): Extension<Target>,
-    b: Body<Only<LiftFreeze>>,
-) -> Result<Json<Freeze>, ApiError> {
+    b: Body<Only<ResumeRequest>>,
+) -> Result<Json<Suspension>, ApiError> {
     let Only(asked) = body(b)?;
     asked.validate()?;
     let (of, hold, _) = by_id(&st, &id).await?;
-    in_own_task(async move { lift(&st, &by, of, Some(hold.uid), asked.reason).await })
+    in_own_task(async move { resume(&st, &by, of, Some(hold.uid), asked.reason).await })
         .await
         .map(Json)
 }
 
-pub async fn lift_freeze_of(
+pub async fn resume_suspension_of(
     State(st): State<AppState>,
     Extension(by): Extension<Authorized>,
-    b: Body<Only<LiftFreezeOf>>,
-) -> Result<Json<Freeze>, ApiError> {
+    b: Body<Only<ResumeSuspensionOf>>,
+) -> Result<Json<Suspension>, ApiError> {
     let Only(asked) = body(b)?;
     asked.validate()?;
     let of = scope(asked.organization, asked.project);
-    in_own_task(async move { lift(&st, &by, of, None, asked.reason).await })
+    in_own_task(async move { resume(&st, &by, of, None, asked.reason).await })
         .await
         .map(Json)
 }
 
-/// Lifts the freeze `uid` on `of`, or, without `uid`, the one there whose record cannot be read: a
-/// record that can moves to those that were lifted, the other goes, and so does one that has no room
+/// Lifts the suspension `uid` on `of`, or, without `uid`, the one there whose record cannot be read: a
+/// record that can moves to those that were resumed, the other goes, and so does one that has no room
 /// left for its end, with its note. On the condition that it is as it was read, and that the state
-/// key of what it froze is. Without `uid`, one that can be read is refused: it can be a later one
+/// key of what it suspended is. Without `uid`, one that can be read is refused: it can be a later one
 /// than the caller means, whose first try was made and its answer lost.
-async fn lift(
+async fn resume(
     st: &AppState,
     by: &Authorized,
     of: Scope,
     uid: Option<Uuid>,
     reason: String,
-) -> Result<Freeze, ApiError> {
-    let lifted = Lifted {
+) -> Result<Suspension, ApiError> {
+    let resumed = Resumed {
         by: who(by.principal()),
         time: now(),
         reason,
     };
-    let key = freeze_key(&of)?;
+    let key = suspension_key(&of)?;
     for failed in 0..CAS_RETRIES {
         if failed > 0 {
             retry_wait(failed).await;
         }
-        let missing = || ApiError::NotFound(format!("a freeze of {}", path(&of)));
+        let missing = || ApiError::NotFound(format!("a suspension of {}", path(&of)));
         let v = st.seam.get(&key).await?.ok_or_else(missing)?;
         let mut hold = read(&v);
         match (uid, hold.as_ref().map(|h| h.uid)) {
             (None, Some(id)) => {
                 let of = path(&of);
-                let why = format!("{of} is frozen by the freeze {id}: lift it by that id");
+                let why = format!("{of} is suspended by the suspension {id}: resume it by that id");
                 return Err(ApiError::FailedPrecondition(why));
             }
             (asked, there) if asked != there => return Err(missing()),
             _ => {}
         }
-        // Not decoded: the lift is made whatever it says.
+        // Not decoded: the resume is made whatever it says.
         let state = st.seam.get(&state_key(&of)?).await?;
         let mut writes = vec![Operation::Delete { key: key.clone() }];
         if let Some(h) = &mut hold {
-            h.lifted = Some(lifted.clone());
+            h.lifted = Some(resumed.clone());
             writes.push(if let Ok(value) = h.encode() {
                 let key = ended_key(&of, h.uid)?;
                 Operation::Put { key, value }
             } else {
                 tracing::error!(object = %path(&of), uid = %h.uid,
-                    "the record of a freeze cannot take its end: its lift keeps no history");
+                    "the record of a suspension cannot take its end: its resume keeps no history");
                 let key = holds::note_key(&h.uid.to_string()).map_err(internal)?;
                 Operation::Delete { key }
             });
@@ -619,22 +619,22 @@ async fn lift(
         let at = state.map(|s| s.revision);
         let done = write_at(by, &of, at, Some(as_read), writes).await?;
         let id = hold.as_ref().map(|h| h.uid);
-        log(by.principal(), &of, hold.as_ref(), None, "lifted", &done);
+        log(by.principal(), &of, hold.as_ref(), None, "resumed", &done);
         if matches!(done, Err(StoreError::ConditionFailed { .. })) {
             continue;
         }
-        let mut freeze = shown(st, of, hold, done?)?;
+        let mut suspension = shown(st, of, hold, done?)?;
         // Also of a record that could not be read, which has none.
-        freeze.lifted = Some(api::Lifted {
-            by: lifted.by,
-            time: lifted.time,
-            reason: lifted.reason,
+        suspension.lifted = Some(api::Resumed {
+            by: resumed.by,
+            time: resumed.time,
+            reason: resumed.reason,
         });
-        freeze.note = note_of(st, id).await.unwrap_or_default();
-        return Ok(freeze);
+        suspension.note = note_of(st, id).await.unwrap_or_default();
+        return Ok(suspension);
     }
     Err(ApiError::Aborted(format!(
-        "{} changed: lift its freeze again",
+        "{} changed: resume its suspension again",
         path(&of)
     )))
 }
@@ -643,7 +643,7 @@ fn ended_key(of: &Scope, uid: Uuid) -> Result<Key, ApiError> {
     match of {
         Scope::Organization { org } => holds::ended_key(org, None, uid),
         Scope::Project { org, project } => holds::ended_key(org, Some(project), uid),
-        Scope::Platform => return Err(ApiError::Internal("the platform has no freeze".into())),
+        Scope::Platform => return Err(ApiError::Internal("the platform has no suspension".into())),
     }
     .map_err(internal)
 }
@@ -657,7 +657,7 @@ mod tests {
     use torngat_iam::PersonOwner;
 
     /// What a record says of each kind of caller. The longest, a person's, is one that a record can
-    /// hold: a freeze that they ask for is not an internal error.
+    /// hold: a suspension that they ask for is not an internal error.
     #[test]
     fn a_record_can_name_every_caller() {
         let long = Name::new("a".repeat(63)).unwrap();

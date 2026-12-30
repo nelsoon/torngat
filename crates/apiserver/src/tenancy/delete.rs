@@ -3,14 +3,14 @@
 //! What is not empty is refused before anything is written, so a refused delete does not disturb a
 //! project in use. Then it ends the object first and cleans up after, each step one write
 //! conditioned on the state key:
-//! 0. **refused while a freeze is on it** (#552): a freeze goes by the name, and must not be left for
+//! 0. **refused while a suspension is on it** (#552): a suspension goes by the name, and must not be left for
 //!    a later project of the name. A project's is refused too while a deny rule reads a tag of its
 //!    own ([`kept_by_a_rule`]);
 //! 1. **mark**: the state key says `deleting`, so nothing is made in the object any more;
 //! 2. **empty**: what is in it is read. While the state key stays at the mark's revision, there can
 //!    only be less of it, so this look is the proof, not the one before the mark;
 //! 3. **put back** when something came between: the object is active again, and the answer names
-//!    what remains, or the freeze; or **end**, on the mark's revision and while no freeze is on it:
+//!    what remains, or the suspension; or **end**, on the mark's revision and while no suspension is on it:
 //!    the object is gone, and a project's name free. An organization's state key says `gone` for
 //!    ever, so its name never is. A project is ended by the controller program, with its key
 //!    ([`end`]); its refusal puts the project back too, and an answer that was lost does not: the
@@ -81,7 +81,7 @@ const LEFT: [(&str, &str); 4] = [
     ("ops", OPERATIONS),
 ];
 const OPERATIONS: &str = "operations";
-const LIFTED: &str = "ended";
+const RESUMED: &str = "ended";
 
 /// What `iam` holds of `of`, and the entries of folders' lists that are of no project any more
 /// ([`in_folder`]), each with what is there before the object's path. Of a project the role bindings on it
@@ -125,7 +125,7 @@ fn access_of(of: &Node) -> Result<Vec<(Prefix, &'static str)>, ApiError> {
     Ok(all)
 }
 
-/// The freezes on `org` and on its projects that were lifted. They go with the organization, as the
+/// The suspensions on `org` and on its projects that were resumed. They go with the organization, as the
 /// operator's notes are in them.
 fn lifted_of(org: &Name) -> Result<Prefix, ApiError> {
     torngat_seam::holds::ended_of(org, None).map_err(|e| ApiError::Internal(e.to_string()))
@@ -239,10 +239,10 @@ pub(crate) async fn delete(
         };
         let (org_as_read, kept) = kept_by_a_rule(st, of, uid).await?;
         let (mark, marked) = if state.state == Life::Active {
-            if is_frozen(st, of).await? {
-                // Unless the freeze is of another object, which got the name since.
+            if is_suspended(st, of).await? {
+                // Unless the suspension is of another object, which got the name since.
                 to_delete(st, of, Some(uid)).await?;
-                return Err(frozen(of));
+                return Err(suspended(of));
             }
             let left = what_is_in(st, of, Look::First).await?;
             if !left.is_empty() {
@@ -307,12 +307,12 @@ pub(crate) async fn delete(
                     // Another delete ended it, or found something in it and put it back.
                     return Err(ApiError::Aborted(why));
                 }
-                if is_frozen(st, of).await?
-                    && put_back(st, &by, of, (uid, mark), marked, FROZEN).await?
+                if is_suspended(st, of).await?
+                    && put_back(st, &by, of, (uid, mark), marked, SUSPENDED).await?
                 {
-                    return Err(frozen(of));
+                    return Err(suspended(of));
                 }
-                // The freeze that refused the write is lifted since, a role binding was removed, or
+                // The suspension that refused the write is resumed since, a role binding was removed, or
                 // another end runs.
                 last = ApiError::Aborted(why);
                 continue;
@@ -391,36 +391,36 @@ async fn its_tag_is_read(
     }))
 }
 
-/// The key of the freeze on `of` itself.
-pub(crate) fn freeze_key(of: &Scope) -> Result<Key, ApiError> {
+/// The key of the suspension on `of` itself.
+pub(crate) fn suspension_key(of: &Scope) -> Result<Key, ApiError> {
     let key = torngat_seam::holds::key_of(of)
-        .ok_or_else(|| ApiError::Internal("the platform has no freeze".into()))?;
+        .ok_or_else(|| ApiError::Internal("the platform has no suspension".into()))?;
     key.map_err(|e| ApiError::Internal(e.to_string()))
 }
 
-/// Whether a freeze is on `of` itself, whatever its record holds. Its organization's does not hold
+/// Whether a suspension is on `of` itself, whatever its record holds. Its organization's does not hold
 /// a project's delete back: it is of the organization, and no later project gets it from this one.
-async fn is_frozen(st: &AppState, of: &Node) -> Result<bool, ApiError> {
+async fn is_suspended(st: &AppState, of: &Node) -> Result<bool, ApiError> {
     let Some(of) = of.scope() else {
         return Ok(false);
     };
-    Ok(st.seam.get(&freeze_key(&of)?).await?.is_some())
+    Ok(st.seam.get(&suspension_key(&of)?).await?.is_some())
 }
 
-/// Whether a freeze keeps the instances in `of` stopped: its own, or a project's organization's.
+/// Whether a suspension keeps the instances in `of` stopped: its own, or a project's organization's.
 pub(crate) async fn is_stopped(st: &AppState, of: &Scope) -> Result<bool, ApiError> {
     let over = torngat_seam::holds::keys_over(of);
     for key in over.map_err(|e| ApiError::Internal(e.to_string()))? {
-        let freeze = st.seam.get(&key).await?;
-        if freeze.is_some_and(|v| torngat_seam::holds::terms_in(&v.value).stops()) {
+        let suspension = st.seam.get(&key).await?;
+        if suspension.is_some_and(|v| torngat_seam::holds::terms_in(&v.value).stops()) {
             return Ok(true);
         }
     }
     Ok(false)
 }
 
-fn frozen(of: &Node) -> ApiError {
-    let why = format!("{} is frozen by the platform's operator", path(of));
+fn suspended(of: &Node) -> ApiError {
+    let why = format!("{} is suspended by the platform's operator", path(of));
     ApiError::FailedPrecondition(why)
 }
 
@@ -439,12 +439,12 @@ pub(crate) fn state_as(of: impl Into<Node>, uid: Uuid, state: Life) -> Result<Op
 
 /// What [`put_back`] is logged with, by its reason.
 const NOT_EMPTY: &str = "active again, as it is not empty";
-const FROZEN: &str = "active again, as it is frozen";
+const SUSPENDED: &str = "active again, as it is suspended";
 const REFUSED: &str = "active again, as its end was refused";
 const RULED: &str = "active again, as a deny rule reads a tag of it, or could";
 
 /// Makes `of` active again, on the condition that its state key is still at `marked`: it was not
-/// empty after its mark, a freeze is on it, a deny rule reads a tag of it, or its end was refused.
+/// empty after its mark, a suspension is on it, a deny rule reads a tag of it, or its end was refused.
 /// Done also when another delete put it back or marked it again since; one that ended it, or that the
 /// name has another object, is [`to_delete`]'s error. Not done (`false`) when it still has this very
 /// `mark`, at another revision: a role binding on it was removed.
@@ -524,13 +524,13 @@ fn under(keyspace: &str, segs: Vec<&str>) -> Result<Prefix, ApiError> {
 }
 
 /// The last write of a delete: `of`, whose object has `uid`, is gone, on the condition that its
-/// state key is still at `marked` and that no freeze is on it. An organization's is the revision of
+/// state key is still at `marked` and that no suspension is on it. An organization's is the revision of
 /// its `gone` state key.
 ///
 /// A project's is the controller program's `Project.End`, which destroys the project's key in the
 /// same write, on its own checks. It is refused ([`OpError::Refused`]: nothing was written) while a
-/// disk of the project still has its key, or a freeze is on the project. A folder's is
-/// [`folders::end`]: it has no key, and no freeze is on one.
+/// disk of the project still has its key, or a suspension is on the project. A folder's is
+/// [`folders::end`]: it has no key, and no suspension is on one.
 pub(super) async fn end(
     st: &AppState,
     by: &Authorized,
@@ -549,10 +549,10 @@ pub(super) async fn end(
     let record = record_key(of)?;
     let gone = state_as(of, uid, Life::Gone(now()))?;
     let writes = vec![Operation::Delete { key: record }, gone];
-    let unfrozen = Condition::Absent {
-        key: freeze_key(&scope)?,
+    let unsuspended = Condition::Absent {
+        key: suspension_key(&scope)?,
     };
-    let done = write_at(by, of, Some(marked), Some(unfrozen), writes).await?;
+    let done = write_at(by, of, Some(marked), Some(unsuspended), writes).await?;
     Ok(done.map(Some).map_err(|e| match e {
         StoreError::ConditionFailed { .. } => OpError::Conflict(changed_text(of)),
         e => e.into(),
@@ -593,7 +593,7 @@ pub(super) async fn clear_before_create(st: &AppState, of: &Node) -> Result<(), 
 
 /// Removes what `of` left, now that it is gone: `gone` is an organization's uid and the revision of
 /// its `gone` state key, `None` for a project or a folder. The record with an organization's texts goes
-/// first, then what `iam` holds ([`access_of`]), an organization's lifted freezes ([`lifted_of`]), then the
+/// first, then what `iam` holds ([`access_of`]), an organization's resumed suspensions ([`lifted_of`]), then the
 /// rows of [`LEFT`]: by key, whether it decodes or not, in pages of one transaction, before each of
 /// which `more` is asked. Each page is of one object ([`owner_of`]), on the condition that it is
 /// gone: a project or a folder, that there is none of the name (once there is one, the page removes
@@ -609,7 +609,7 @@ async fn clear(
     }
     let mut left = access_of(of)?;
     if let Node::Organization { org } = of {
-        left.push((lifted_of(org)?, LIFTED));
+        left.push((lifted_of(org)?, RESUMED));
     }
     // Nothing is made in a folder that has an operation.
     let rows = LEFT.iter().filter(|_| !matches!(of, Node::Folder { .. }));
@@ -619,8 +619,8 @@ async fn clear(
     }
     for (prefix, family) in left {
         let mut after = None;
-        // With a lifted freeze goes its note.
-        let most = MAX_OPERATIONS / if family == LIFTED { 2 } else { 1 };
+        // With a resumed suspension goes its note.
+        let most = MAX_OPERATIONS / if family == RESUMED { 2 } else { 1 };
         loop {
             let rows = st.seam.list(&prefix, after.as_ref(), most).await?;
             let Some((first, _)) = rows.first() else {
@@ -633,7 +633,7 @@ async fn clear(
                     break;
                 }
                 after = Some(key.clone());
-                if family == LIFTED {
+                if family == RESUMED {
                     let note = torngat_seam::holds::note_key(last_segment(&key));
                     let key = note.map_err(|e| ApiError::Internal(e.to_string()))?;
                     page.push(Operation::Delete { key });
@@ -731,8 +731,8 @@ mod tests {
     /// delete does with it: what is there keeps the project from being deleted, or goes with it
     /// (`ops`: [`LEFT`], and the role bindings in `iam/orgs` and the limits in `quotas/projects`:
     /// [`access_of`]), or is the project itself (`tenancy`), or is of organizations alone
-    /// (`iam/gone/orgs`, `quotas/orgs`). In `holds`, a freeze keeps a project from being deleted, and
-    /// those lifted go with the organization ([`lifted_of`]). A new one fails here.
+    /// (`iam/gone/orgs`, `quotas/orgs`). In `holds`, a suspension keeps a project from being deleted, and
+    /// those resumed go with the organization ([`lifted_of`]). A new one fails here.
     #[test]
     fn every_serving_keyspace_says_whether_it_holds_project_content() {
         let written = torngat_seam::SERVING_WRITES.allowed.iter().copied();

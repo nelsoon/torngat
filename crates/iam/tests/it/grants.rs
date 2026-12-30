@@ -90,7 +90,7 @@ fn a_role_binding_names_another_organization_whole_or_gives_nothing() {
             name: name("partner"),
             uid: Uuid::parse_str("0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6f").unwrap(),
             providers: vec![provider],
-            frozen: torngat_iam::Frozen::No,
+            suspended: torngat_iam::Suspended::No,
         };
         // The provider is there under the same uid here too, so that only the names tell them apart.
         let catalogue = Catalogue::predefined();

@@ -482,10 +482,10 @@ for (const [title, act, answer, words] of [
   ['a change beside it', 'beginEnrolment', over, 'Something changed meanwhile. Begin again.'],
   ['an organization in use', 'beginEnrolment', failure(409, 'ALREADY_EXISTS'), 'is in use already'],
   [
-    'a frozen organization',
+    'a suspended organization',
     'beginEnrolment',
-    failure(403, 'PERMISSION_DENIED', { details: [{ reason: 'FROZEN' }] }),
-    'acme is frozen by the platform.',
+    failure(403, 'PERMISSION_DENIED', { details: [{ reason: 'SUSPENDED' }] }),
+    'acme is suspended by the platform.',
   ],
   ['a device that is not accepted', 'enrol', over, 'the device was not accepted'],
   ['no place for it now', 'enrol', busy, 'The platform is busy.'],

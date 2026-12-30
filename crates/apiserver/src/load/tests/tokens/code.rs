@@ -775,8 +775,8 @@ async fn the_sign_in_s_pages_alone_hand_a_code_over() {
         assert!(!v.to_string().contains(CODE));
     }
     assert_eq!(w.asked(), 1);
-    // A frozen customer's people still sign in.
-    w.s.e.freeze_to(&org(), LEVELS[0]).await;
+    // A suspended customer's people still sign in.
+    w.s.e.suspension_to(&org(), LEVELS[0]).await;
     assert_eq!(w.code().await.0, 201);
     w.s.end().await;
 }

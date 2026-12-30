@@ -2,7 +2,7 @@
 //! no identity provider is recorded before that account opens, through the gate and decided by the roles in
 //! the store. How it comes to another one is in `tokens/emergency/way_in.rs`.
 
-use super::freeze::LEVELS;
+use super::suspension::LEVELS;
 use super::grants::parsed;
 use super::*;
 
@@ -138,10 +138,10 @@ async fn a_first_code_asks_for_an_empty_organization() {
 }
 
 /// What comes between the reads of a request for a first code and its write is not overwritten: the
-/// organization is not empty any more, or it is frozen. A write that leaves it empty does not stop it.
+/// organization is not empty any more, or it is suspended. A write that leaves it empty does not stop it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_first_code_is_written_on_what_it_read() {
-    let freeze = json!({"organization": "fresh", "level": "changes", "reason": "unpaid"});
+    let suspension = json!({"organization": "fresh", "level": "changes", "reason": "unpaid"});
     let role = json!({"permissions": ["network.networks.list"]});
     let account = "/v1/orgs/fresh/serviceAccounts?service_account_id=app";
     let partner = "/v1/orgs/fresh/outsideOrganizations/partner";
@@ -149,7 +149,7 @@ async fn a_first_code_is_written_on_what_it_read() {
     for (method, uri, body, want) in [
         ("POST", account, json!({}), 409),
         ("PUT", partner, agreement, 409),
-        ("POST", "/v1/platform/freezes", freeze, 403),
+        ("POST", "/v1/platform/suspensions", suspension, 403),
         ("POST", "/v1/orgs/fresh/roles?role_id=ops", role, 200),
     ] {
         let f = Fresh::empty().await;
@@ -170,16 +170,16 @@ async fn a_first_code_is_written_on_what_it_read() {
     }
 }
 
-/// A freeze holds a first code back, whatever its level, and not a recovery
+/// A suspension holds a first code back, whatever its level, and not a recovery
 /// (`every_state_of_an_organization_has_a_way_in`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_frozen_organization_gets_no_first_code() {
+async fn a_suspended_organization_gets_no_first_code() {
     for level in LEVELS {
         let f = Fresh::empty().await;
-        f.e.freeze_to(&fresh(), level).await;
+        f.e.suspension_to(&fresh(), level).await;
         let (status, v) = f.refused(FIRST_CODE, json!({})).await;
         assert_eq!(status, 403, "{v}");
-        assert_eq!(v["error"]["details"][0]["reason"], "FROZEN", "{v}");
+        assert_eq!(v["error"]["details"][0]["reason"], "SUSPENDED", "{v}");
         f.end().await;
     }
 }

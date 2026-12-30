@@ -75,12 +75,12 @@ const TROUBLESHOT: &[&str] = &[
     "deny_rules[].effect",
     "deny_rules[].missing_tags[]",
     "deny_rules[].name",
-    "freeze.level",
-    "freeze.node.kind",
-    "freeze.node.org",
-    "freeze.node.project",
-    "freeze.reason",
-    "freeze.uid",
+    "suspension.level",
+    "suspension.node.kind",
+    "suspension.node.org",
+    "suspension.node.project",
+    "suspension.reason",
+    "suspension.uid",
     "not_checked[]",
     "principal.belongs",
     "principal.disabled",
@@ -115,7 +115,7 @@ const NAMES: [(&str, &str); 24] = [
     ("{binding}", BINDING),
     ("{role}", "viewer"),
     ("{account}", "app"),
-    ("{rule}", "freeze"),
+    ("{rule}", "suspension"),
     // Its uid ([`samples::eligibility`]).
     ("{eligibility}", "00000000-0000-0000-0000-000000000013"),
     // Its uid ([`samples::access_request`]).
@@ -171,7 +171,7 @@ struct Stored {
     volume_types: Vec<VolumeType>,
     provider_networks: Vec<ProviderNetwork>,
     /// On the project.
-    freeze: Option<Hold>,
+    suspension: Option<Hold>,
     /// Whether there are role bindings, which name the provider, and tags, which name the tag key.
     bindings: bool,
     /// The limits of the organization, if some are set.
@@ -222,9 +222,9 @@ fn stored_condition(shown: Condition) -> torngat_iam::Condition {
     }
 }
 
-/// The freeze that [`samples::freeze`] shows whole.
+/// The suspension that [`samples::suspension`] shows whole.
 fn hold() -> Hold {
-    let f = samples::freeze();
+    let f = samples::suspension();
     Hold {
         v: holds::VERSION,
         uid: f.uid.unwrap(),
@@ -292,7 +292,7 @@ impl Stored {
             provider_networks: catalog(samples::provider_network(), "net", |n| {
                 n.spec.tenants = false;
             }),
-            freeze: None,
+            suspension: None,
             bindings: true,
             limits: None,
             custom_limits_read: true,
@@ -554,7 +554,7 @@ impl Stored {
             let at = ["orgs", "acme", "providersecrets", &uid];
             put("iam", &at, json_of(&secret));
         }
-        if let Some(hold) = &self.freeze {
+        if let Some(hold) = &self.suspension {
             put("holds", &[&["orgs"], &WEB[1..]].concat(), json_of(hold));
         }
         // An own role under a predefined one's name, with a permission that is set aside.
@@ -589,7 +589,7 @@ impl Stored {
         let rule = DenyRuleRecord {
             v: Format,
             uid: rule.metadata.uid.unwrap(),
-            name: Name::new("freeze").unwrap(),
+            name: Name::new("suspension").unwrap(),
             node: rule.metadata.node.unwrap(),
             node_uid: self.project.metadata.uid,
             spec,
@@ -598,7 +598,7 @@ impl Stored {
             condition: shown.condition.map(stored_condition),
         };
         let rule = rule.encode().unwrap();
-        put("iam", &["orgs", "acme", "denyrules", "freeze"], rule);
+        put("iam", &["orgs", "acme", "denyrules", "suspension"], rule);
         let one = samples::eligibility();
         let mut spec = one.spec.unwrap();
         spec.principal = Member::User(named.clone());
@@ -1153,7 +1153,7 @@ fn row(route: &Route) -> Option<Row> {
             }
             Verb::Post => row(ask(live(), "deny_rule_id=new", &asked))
                 .refuses(400, ask(live(), "deny_rule_id=new", "{"))
-                .refuses(409, ask(live(), "deny_rule_id=freeze", &asked)),
+                .refuses(409, ask(live(), "deny_rule_id=suspension", &asked)),
             Verb::Delete => nothing(ask(live(), "", "")).refuses(409, ask(live(), &stale, "")),
             _ => return None,
         });
@@ -1685,10 +1685,10 @@ fn row(route: &Route) -> Option<Row> {
                 .refuses(409, ask(empty(), &other, ""))
                 .refuses(409, ask(empty(), &format!("{uid}&{stale}"), ""))
         }
-        (Verb::Get, "/v1/orgs/{org}/freezes") => {
-            let frozen = with(|s| s.freeze = Some(hold()));
-            let mut row = Row::new(&[samples::FREEZE_SHOWN], ask(frozen, "", ""));
-            // Nothing is left that a freeze does not do: that list is there, and empty.
+        (Verb::Get, "/v1/orgs/{org}/suspensions") => {
+            let suspended = with(|s| s.suspension = Some(hold()));
+            let mut row = Row::new(&[samples::SUSPENSION_SHOWN], ask(suspended, "", ""));
+            // Nothing is left that a suspension does not do: that list is there, and empty.
             let empty = |f: &String| match f.as_str() {
                 "not_enforced_yet[]" => "not_enforced_yet".to_owned(),
                 f => f.to_owned(),

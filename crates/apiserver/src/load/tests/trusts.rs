@@ -3,7 +3,7 @@
 use torngat_iam::{AccountRecord, StoredTrust};
 
 use super::custom_routes::refused;
-use super::freeze::LEVELS;
+use super::suspension::LEVELS;
 use super::*;
 use crate::tenancy::race_tests::{Meanwhile, change_state};
 
@@ -432,21 +432,21 @@ async fn a_trust_is_written_on_what_was_checked() {
     }
 }
 
-/// Q754: while the organization is frozen an account comes to trust nobody, and what it trusts can be
-/// taken back. The other organization's freeze is not looked at: nobody comes by this alone.
+/// Q754: while the organization is suspended an account comes to trust nobody, and what it trusts can be
+/// taken back. The other organization's suspension is not looked at: nobody comes by this alone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_trust_is_taken_back_past_a_freeze_and_not_made() {
+async fn a_trust_is_taken_back_past_a_suspension_and_not_made() {
     for level in LEVELS {
         let (e, reference) = Env::with_vendor().await;
         e.grant(&org(), "admin", "ada").await;
         e.done("PUT", TRUST, with(&reference)).await;
-        let freeze = e.freeze_to(&org(), level).await;
+        let suspension = e.suspension_to(&org(), level).await;
         let put = e.says(e.user("ada"), ("PUT", TRUST, with(&reference)));
-        refused(put.await, 403, "is frozen by the platform's operator");
+        refused(put.await, 403, "is suspended by the platform's operator");
         let (status, v) = e.says(e.user("ada"), ("DELETE", TRUST, json!({}))).await;
         assert_eq!(status, 200, "{level}: {v}");
         assert!(e.stored_app().await.trusts.is_empty());
-        e.lift(&freeze).await;
+        e.resume(&suspension).await;
         e.done("PUT", TRUST, with(&reference)).await;
         e.store.shutdown().await.unwrap();
     }

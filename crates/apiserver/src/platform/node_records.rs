@@ -57,7 +57,7 @@ impl NodeRecords {
 /// (nodes that are gone, or of another page: a removal's key sorts after that of `<node>-x`) and
 /// is full before the last key: each key past its end is read alone. So at most one read for each
 /// key and one more, and no more rows held than keys, whatever is stored. The notes of a page of
-/// freezes are read by it too.
+/// suspensions are read by it too.
 pub(crate) async fn read_together(
     st: &AppState,
     prefix: &Prefix,

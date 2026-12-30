@@ -11,7 +11,7 @@ use super::enrolment::{made, new_answer, why};
 use super::passkeys::device;
 use super::*;
 use crate::auth::exchange::KEPT_FOR_ROLES;
-use crate::tenancy::delete::freeze_key;
+use crate::tenancy::delete::suspension_key;
 
 const SESSIONS: &str = "iam/orgs/acme/sessions";
 const ON_WEB: &str = super::super::super::grants::WEB;
@@ -485,16 +485,16 @@ async fn each_kind_of_account_has_its_own_entry() {
     m.s.end().await;
 }
 
-/// Frozen, an organization's users enrol nothing, by a code or a passkey, up to the last write; they sign in, as
-/// its other people do, and the freeze holds for what they then ask.
+/// Suspended, an organization's users enrol nothing, by a code or a passkey, up to the last write; they sign in, as
+/// its other people do, and the suspension holds for what they then ask.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_user_s_code_gives_no_access_under_a_freeze() {
+async fn a_user_s_code_gives_no_access_under_a_suspension() {
     let (m, ada) = SuperAdmin::with_ada().await;
     let ann = m.ann(&ada, 2).await;
     let (_, code) = m.created(&ada, &format!("{USERS}?user_id=bob")).await;
     let by_code = m.user_until_confirmed("bob", &code, &mut device(4)).await;
     let added = m.user_until_added(&ann.device, &mut device(3)).await;
-    let freeze = m.s.e.freeze_to(&org(), "stopped").await;
+    let suspension = m.s.e.suspension_to(&org(), "stopped").await;
     let answer = m.user_answers("acme", &ann.device, "&purpose=enrolment");
     let answer = answer.await;
     let begin = with_code(json!({}), "bob", &code);
@@ -515,28 +515,28 @@ async fn a_user_s_code_gives_no_access_under_a_freeze() {
     assert_eq!(m.s.send(new).await.0, 403);
     let given = m.user_given(&ann.device).await;
     assert_eq!(m.s.send(redeems(&given)).await.0, 201);
-    m.s.e.lift(&freeze).await;
+    m.s.e.resume(&suspension).await;
 
     // One that comes between the last look and the write.
-    let frozen = freeze_key(&org()).unwrap();
+    let suspended = suspension_key(&org()).unwrap();
     for by_a_code in [true, false] {
         let body = match by_a_code {
             true => m.user_until_confirmed("bob", &code, &mut device(4)).await,
             false => m.user_until_added(&ann.device, &mut device(3)).await,
         };
         let before = m.of_users().await;
-        let (looked, go) = m.s.e.store.pause_after_next_get(frozen.clone());
-        let freezes = async {
+        let (looked, go) = m.s.e.store.pause_after_next_get(suspended.clone());
+        let suspensions = async {
             looked.await.unwrap();
-            let freeze = m.s.e.freeze_to(&org(), "changes").await;
+            let suspension = m.s.e.suspension_to(&org(), "changes").await;
             drop(go);
-            freeze
+            suspension
         };
         let last = m.user_step("confirmEnrolment", body);
-        let ((status, v), freeze) = tokio::join!(last, freezes);
+        let ((status, v), suspension) = tokio::join!(last, suspensions);
         assert_eq!(status, 403, "{by_a_code}: {v}");
         assert_eq!(m.of_users().await, before);
-        m.s.e.lift(&freeze).await;
+        m.s.e.resume(&suspension).await;
     }
     m.s.end().await;
 }

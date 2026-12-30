@@ -124,7 +124,7 @@ fn the_customers_caller_writes_nothing_in_the_platform_organization() {
     }
     assert_eq!(left_out, tenant.writes().but.iter().collect());
     // Of any other organization the operators' caller writes these alone, wherever the customers' does
-    // and in its freezes (#552), and deletes only what a deleted one left. In `iam/orgs` it writes nothing
+    // and in its suspensions (#552), and deletes only what a deleted one left. In `iam/orgs` it writes nothing
     // (`the_operators_caller_names_nobody_in_an_organization`).
     let places = || std::iter::once(&"holds/orgs").chain(tenant.writes().allowed);
     let of_acme = |list: &List| -> Vec<_> {
@@ -140,7 +140,7 @@ fn the_customers_caller_writes_nothing_in_the_platform_organization() {
             "tenancy/state/organizations/acme",
         ]
     );
-    // Of the state keys in it, its projects' alone, never a folder's (#559): the operators freeze no
+    // Of the state keys in it, its projects' alone, never a folder's (#559): the operators suspend no
     // folder.
     for (k, held) in [
         ("tenancy/state/orgs/acme/projects/web", true),

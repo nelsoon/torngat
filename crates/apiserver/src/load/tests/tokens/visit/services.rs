@@ -752,33 +752,33 @@ async fn a_service_s_visit_that_is_gone_counts_once() {
     s.end().await;
 }
 
-/// The freeze of either organization keeps a service from changing anything, says whose it is, and lets it
+/// The suspension of either organization keeps a service from changing anything, says whose it is, and lets it
 /// read; also when it comes between the decision and the write.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_freeze_of_either_organization_holds_a_service_s_visit() {
-    for frozen in ["acme", "partner"] {
+async fn a_suspension_of_either_organization_holds_a_service_s_visit() {
+    for suspended in ["acme", "partner"] {
         let (s, reference) = SignedIn::with_services().await;
         let token = s.acts(&reference).await;
         let was = s.e.raw(SITE_KEY).await;
-        let freeze = async || {
-            let freeze = json!({"organization": frozen, "level": "stopped", "reason": "unpaid"});
-            s.e.done("POST", "/v1/platform/freezes", freeze).await;
+        let suspension = async || {
+            let suspension = json!({"organization": suspended, "level": "stopped", "reason": "unpaid"});
+            s.e.done("POST", "/v1/platform/suspensions", suspension).await;
         };
         let write = || beside(CI, &token, "PATCH", SITE, labels());
-        let raced = s.write(write(), SITE_KEY, freeze).await;
+        let raced = s.write(write(), SITE_KEY, suspension).await;
         let after = s.send(write()).await;
         for (status, v) in [raced, (after.0.as_u16(), after.2)] {
             assert_eq!(
                 (status, reason(&v)),
-                (403, &json!("FROZEN")),
-                "{frozen}: {v}"
+                (403, &json!("SUSPENDED")),
+                "{suspended}: {v}"
             );
             let said = v["error"]["message"].as_str().unwrap();
-            let named = format!("orgs/{frozen} is frozen");
+            let named = format!("orgs/{suspended} is suspended");
             assert!(said.starts_with(&named), "{said}");
         }
-        assert_eq!(s.e.raw(SITE_KEY).await, was, "{frozen}");
-        assert_eq!(s.with_both((CI, &token), SITE).await.0, 200, "{frozen}");
+        assert_eq!(s.e.raw(SITE_KEY).await, was, "{suspended}");
+        assert_eq!(s.with_both((CI, &token), SITE).await.0, 200, "{suspended}");
         s.end().await;
     }
 }

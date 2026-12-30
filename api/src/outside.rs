@@ -31,7 +31,7 @@ pub enum OutsideError {
 
 /// The body of the `PUT`. It replaces what was said before, or is the first that is said; the same again
 /// changes nothing. What is said of a name that no organization has yet waits for the one that gets it.
-/// While the organization is frozen it is refused, also to end one direction alone: only the `DELETE`,
+/// While the organization is suspended it is refused, also to end one direction alone: only the `DELETE`,
 /// which ends both, is not.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]

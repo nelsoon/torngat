@@ -15,12 +15,12 @@ use torngat_api::iam::{AccountOwner, Node, NodeKind, NotApplied, Principal as Gr
 use torngat_api::identity::Groups;
 use torngat_api::troubleshoot::{
     DenyRuleEffect, NotChecked, RoleBindingEffect, TroubleshootAccess, TroubleshootError,
-    TroubleshootPolicyRequest, TroubleshootPolicyResult, TroubleshotDenyRule, TroubleshotFreeze,
+    TroubleshootPolicyRequest, TroubleshootPolicyResult, TroubleshotDenyRule, TroubleshotSuspension,
     TroubleshotPrincipal, TroubleshotRoleBinding, UndecidedReason,
 };
 use torngat_iam::{
     Access, Account, AccountRecord, BindingEffect, Evaluator, Explained, ExplainedBinding,
-    ExplainedRule, Outcome, Owner, Permission, Said, Undecided, UnderFreeze, User, Who,
+    ExplainedRule, Outcome, Owner, Permission, Said, Undecided, UnderSuspension, User, Who,
 };
 use uuid::Uuid;
 
@@ -31,7 +31,7 @@ use crate::answer::Show;
 use crate::auth::{Authorized, with_bound_roles, with_custom};
 use crate::conditions::{Question, judge};
 use crate::crud::invalid;
-use crate::freezes::terms;
+use crate::suspensions::terms;
 use crate::handlers::{body, name, now};
 use crate::identity_providers::{no_such_provider, provider_key, uid_to_name, whole_record};
 use crate::load::visitor::CheckedBy;
@@ -290,12 +290,12 @@ impl About {
             }
             _ => Vec::new(),
         };
-        let delete = permission.under_a_freeze() == UnderFreeze::RefusedUnlessDeletes;
-        let freeze = found
-            .frozen
+        let delete = permission.under_a_suspension() == UnderSuspension::RefusedUnlessDeletes;
+        let suspension = found
+            .suspended
             .refuses(permission)
-            .then(|| read.named_freeze(delete));
-        let freeze = freeze.flatten().map(|(on, hold)| TroubleshotFreeze {
+            .then(|| read.named_suspension(delete));
+        let suspension = suspension.flatten().map(|(on, hold)| TroubleshotSuspension {
             node: (&on).into(),
             uid: hold.as_ref().map(|h| h.uid),
             level: hold.as_ref().map(|h| terms(h.terms()).level),
@@ -305,7 +305,7 @@ impl About {
             undecided,
             time: facts.now.unwrap_or_else(now),
             custom_roles,
-            freeze,
+            suspension,
             ..self.told(found)
         })
     }
@@ -315,7 +315,7 @@ impl About {
             access: match found.access {
                 Access::Allowed => TroubleshootAccess::Allowed,
                 Access::Denied => TroubleshootAccess::Denied,
-                Access::Frozen => TroubleshootAccess::Frozen,
+                Access::Suspended => TroubleshootAccess::Suspended,
                 Access::Undecided => TroubleshootAccess::Undecided,
                 Access::DependsOnGroups if self.says_no_groups => TroubleshootAccess::Denied,
                 Access::DependsOnGroups => TroubleshootAccess::DependsOnGroups,
@@ -378,7 +378,7 @@ impl About {
             role_bindings: Vec::new(),
             truncated: false,
             deny_rules: Vec::new(),
-            freeze: None,
+            suspension: None,
             roles: Vec::new(),
             custom_roles: Vec::new(),
             not_checked: NotChecked::ALL.to_vec(),

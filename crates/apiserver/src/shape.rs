@@ -44,7 +44,7 @@ use axum::extract::{Extension, Path, Query, State};
 use serde::de::DeserializeOwned;
 use torngat_api::view::{Deleted, Empty, List, Upload, UploadPart};
 use torngat_api::{
-    access, admin, compute, constraints, custom_limit, deny, freeze, iam, identity, image, join,
+    access, admin, compute, constraints, custom_limit, deny, suspension, iam, identity, image, join,
     network, node, placement, registration, session, settings, storage, tag, tenancy, version,
 };
 
@@ -287,7 +287,7 @@ wire!(
     images::CreateImageQuery,
     images::CreatePlatformImageQuery,
     networks::CreateNetworkQuery,
-    platform::freezes::FreezesQuery,
+    platform::suspensions::SuspensionsQuery,
     platform::host_networks::CreateHostNetworkQuery,
     platform::organizations::CreateOrganizationQuery,
     platform::placement::PlacementQuery,
@@ -322,10 +322,10 @@ wire!(
     access::CreateEligibilityRequest,
     access::CreateSupportRequest,
     deny::CreateDenyRuleRequest,
-    freeze::ChangeFreeze,
-    freeze::LiftFreeze,
-    freeze::LiftFreezeOf,
-    freeze::NewFreeze,
+    suspension::ChangeSuspension,
+    suspension::ResumeRequest,
+    suspension::ResumeSuspensionOf,
+    suspension::NewSuspension,
     iam::CreateRoleBindingRequest,
     iam::CreateRoleRequest,
     iam::UpdateRoleRequest,
@@ -405,7 +405,7 @@ wire!(
     torngat_api::passkey::SuperAdminCode,
     Deleted,
     Empty,
-    freeze::Freeze,
+    suspension::Suspension,
     image::Image,
     join::JoinTokenInfo,
     join::RenewalTokenInfo,

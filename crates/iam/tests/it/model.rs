@@ -474,7 +474,7 @@ fn the_evaluator_agrees_with_an_independent_model() {
                 to_operators += usize::from(spot == Spot::Platform);
             }
             Outcome::Allow { by } => panic!("a user allowed by {by:?}"),
-            Outcome::Frozen => panic!("nothing is frozen"),
+            Outcome::Suspended => panic!("nothing is suspended"),
             Outcome::Deny {
                 held_by,
                 rules,

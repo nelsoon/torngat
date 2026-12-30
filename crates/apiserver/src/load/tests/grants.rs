@@ -518,7 +518,7 @@ async fn a_removed_binding_is_refused_at_once() {
 
 /// While a project is being deleted a role on it can be taken away and none is given. The delete
 /// that is under way then looks again, and ends the project, or puts it back when something is in it
-/// or a freeze is on it (#552).
+/// or a suspension is on it (#552).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_revoke_works_in_a_deleting_project() {
     for (meanwhile_put, refused) in [
@@ -527,7 +527,7 @@ async fn a_revoke_works_in_a_deleting_project() {
             Some("network/orgs/acme/projects/web/networks/n1"),
             "is not empty",
         ),
-        (Some("holds/orgs/acme/projects/web"), "is frozen"),
+        (Some("holds/orgs/acme/projects/web"), "is suspended"),
     ] {
         let e = Env::new().await;
         let web_uid = uid(&e.store, &web()).await;
@@ -566,13 +566,13 @@ async fn a_revoke_works_in_a_deleting_project() {
     }
 }
 
-/// The same while `Project.End` runs (#555): a role taken away once it looked for a freeze makes its
-/// write fail, and the delete asks for the end again. Where the freeze refuses the end, the way back
+/// The same while `Project.End` runs (#555): a role taken away once it looked for a suspension makes its
+/// write fail, and the delete asks for the end again. Where the suspension refuses the end, the way back
 /// is not at the old revision either, and is made at the new one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_role_is_taken_away_while_a_project_ends() {
-    const FREEZE: &str = "holds/orgs/acme/projects/web";
-    for frozen in [false, true] {
+    const SUSPENSION: &str = "holds/orgs/acme/projects/web";
+    for suspended in [false, true] {
         let e = Env::new().await;
         let web_uid = uid(&e.store, &web()).await;
         let binding = e.grant(&web(), "viewer", "vera").await;
@@ -580,16 +580,16 @@ async fn a_role_is_taken_away_while_a_project_ends() {
         let (marks, mark) = e.store.pause_after_next_put(at(WEB_STATE));
         let meanwhile = async {
             marks.await.unwrap();
-            if frozen {
-                e.put(FREEZE, json!({})).await;
+            if suspended {
+                e.put(SUSPENSION, json!({})).await;
             }
-            let (reached, go) = e.store.pause_after_next_get(at(FREEZE));
+            let (reached, go) = e.store.pause_after_next_get(at(SUSPENSION));
             drop(mark);
             reached.await.unwrap();
             let marked = e.state(&web()).await;
             let (status, v) = e.takes(Roles::default(), &web(), viewer).await;
-            if frozen {
-                // Refused since the freeze (#552): this one is as if written just before it.
+            if suspended {
+                // Refused since the suspension (#552): this one is as if written just before it.
                 assert_eq!(status, StatusCode::FORBIDDEN, "{v}");
                 e.revoke(&web(), &binding).await;
             } else {
@@ -606,9 +606,9 @@ async fn a_role_is_taken_away_while_a_project_ends() {
         let state = e.store.get(&at(WEB_STATE)).await.unwrap();
         let key = at(&format!("keys/projects/{web_uid}"));
         let key = e.store.get(&key).await.unwrap();
-        if frozen {
+        if suspended {
             assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-            assert!(body.contains("is frozen"), "{body}");
+            assert!(body.contains("is suspended"), "{body}");
             let state = read_state(&web(), &state.unwrap()).unwrap().state;
             assert_eq!(state, torngat_api::tenancy::State::Active);
             assert_eq!(key, None);
@@ -635,7 +635,7 @@ async fn a_delete_beaten_at_every_way_back_says_why_its_end_was_refused() {
     let (marks, mark) = e.store.pause_after_next_put(at(WEB_STATE));
     let meanwhile = async {
         marks.await.unwrap();
-        // Each end reads the freeze once, after the state key.
+        // Each end reads the suspension once, after the state key.
         let pause = || {
             e.store
                 .pause_after_next_get(at("holds/orgs/acme/projects/web"))

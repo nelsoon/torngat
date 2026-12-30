@@ -53,7 +53,7 @@ mod eligibilities;
 mod super_admin;
 mod error;
 mod formulas;
-mod freezes;
+mod suspensions;
 mod groups;
 mod handlers;
 mod identity_providers;

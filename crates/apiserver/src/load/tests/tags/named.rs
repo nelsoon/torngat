@@ -330,8 +330,8 @@ async fn a_tag_or_a_rule_made_before_the_mark_keeps_the_project() {
         }
         let uid = uid(&e.store, &web()).await;
         // Read after the tags and the rules.
-        let freeze = crate::tenancy::delete::freeze_key(&web()).unwrap();
-        let (reached, go) = e.store.pause_after_next_get(freeze);
+        let suspension = crate::tenancy::delete::suspension_key(&web()).unwrap();
+        let (reached, go) = e.store.pause_after_next_get(suspension);
         let made = async {
             reached.await.unwrap();
             if is_rule {

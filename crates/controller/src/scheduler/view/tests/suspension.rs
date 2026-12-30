@@ -1,31 +1,31 @@
-//! The operator's freezes in the scheduler (#552 R3-12): nothing frozen is placed, a lift places
-//! it again, and a create under a freeze ends.
+//! The operator's suspensions in the scheduler (#552 R3-12): nothing suspended is placed, a resume places
+//! it again, and a create under a suspension ends.
 
 use torngat_api::Scope;
 use torngat_store::Key;
 
 use super::*;
 use crate::node_index::tests::{
-    freeze, freeze_at, freeze_key, freeze_with, in_project, lift, projects,
+    suspension, suspension_at, suspension_key, suspension_with, in_project, resume, projects,
 };
 
 fn acme() -> Scope {
     Scope::Organization { org: n("acme") }
 }
 
-/// A lift writes no instance: the one that waited for no other reason is placed at the next pass,
+/// A resume writes no instance: the one that waited for no other reason is placed at the next pass,
 /// from the view it was kept in. Its record, its wish included, is not written meanwhile.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_lifted_instance_on_no_node_is_placed() {
     let (_dir, ctl) = controller().await;
     put_node(&ctl, "n1", 1024, true).await;
     for scope in [acme(), projects()[0].clone()] {
-        freeze(&ctl.store, &scope).await;
+        suspension(&ctl.store, &scope).await;
         let rev = put_instance(&ctl, "a", instance("a", None, &[])).await;
         assert_eq!(schedule_once(ctl.sched(), None).await.unwrap(), 0);
         let stored = ctl.store.get(&ikey("a")).await.unwrap().unwrap();
         assert_eq!(stored.revision, rev, "{scope:?}: not written");
-        lift(&ctl.store, &scope).await;
+        resume(&ctl.store, &scope).await;
         ctl.live.touch(&caller("n1"));
         assert_eq!(schedule_once(ctl.sched(), None).await.unwrap(), 1);
         assert_eq!(on(&ctl, "a").await, Some(n("n1")));
@@ -38,10 +38,10 @@ async fn a_lifted_instance_on_no_node_is_placed() {
     ctl.store.shutdown().await.unwrap();
 }
 
-/// A freeze whose record does not decode, or is of another version, freezes what its key names:
+/// A suspension whose record does not decode, or is of another version, suspends what its key names:
 /// read at the view's build, and seen by its feed. Another project's instances are placed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_freeze_record_that_does_not_decode_freezes_its_scope() {
+async fn a_suspension_record_that_does_not_decode_suspensions_its_scope() {
     for built_before in [false, true] {
         let (_dir, ctl) = controller().await;
         put_node(&ctl, "n1", 1024, true).await;
@@ -49,7 +49,7 @@ async fn a_freeze_record_that_does_not_decode_freezes_its_scope() {
             assert_eq!(schedule_once(ctl.sched(), None).await.unwrap(), 0);
         }
         let web = &projects()[0];
-        freeze_with(&ctl.store, web, b"{\"v\": 7".to_vec()).await;
+        suspension_with(&ctl.store, web, b"{\"v\": 7".to_vec()).await;
         put_instance(&ctl, "a", instance("a", None, &[])).await;
         let other = keys::instance(&projects()[1], &n("b")).unwrap();
         let b = in_project(&projects()[1], instance("b", None, &[]));
@@ -66,11 +66,11 @@ async fn a_freeze_record_that_does_not_decode_freezes_its_scope() {
     }
 }
 
-/// A create under a freeze ends `done` though its instance never starts: its operation would
-/// otherwise wait without end. The same for one placed as the freeze landed, once its node
+/// A create under a suspension ends `done` though its instance never starts: its operation would
+/// otherwise wait without end. The same for one placed as the suspension landed, once its node
 /// reports it stopped, and not before.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_create_under_a_freeze_ends_done_and_never_starts() {
+async fn a_create_under_a_suspension_ends_done_and_never_starts() {
     let (_dir, ctl) = controller().await;
     put_node(&ctl, "n1", 1024, true).await;
     let pending = |name: &str, node: Option<&str>, phase: &str, op: Uuid| {
@@ -82,8 +82,8 @@ async fn a_create_under_a_freeze_ends_done_and_never_starts() {
     let (a, b) = (Uuid::now_v7(), Uuid::now_v7());
     put_instance(&ctl, "b", pending("b", Some("n1"), "scheduled", b)).await;
     assert_eq!(loop_pass(&ctl, Instant::now()).await.unwrap(), 0);
-    // The view holds both before the freeze or after it: what is due is asked at each pass.
-    freeze(&ctl.store, &acme()).await;
+    // The view holds both before the suspension or after it: what is due is asked at each pass.
+    suspension(&ctl.store, &acme()).await;
     put_instance(&ctl, "a", pending("a", None, "pending", a)).await;
     assert_eq!(loop_pass(&ctl, Instant::now()).await.unwrap(), 0);
     assert!(completed(&ctl, "a", a).await);
@@ -101,16 +101,16 @@ async fn a_create_under_a_freeze_ends_done_and_never_starts() {
     ctl.store.shutdown().await.unwrap();
 }
 
-/// A controller that leads after the freeze reads it with the instances, in its first view:
-/// nothing frozen is placed by it, and a lift it sees places it.
+/// A controller that leads after the suspension reads it with the instances, in its first view:
+/// nothing suspended is placed by it, and a resume it sees places it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_new_leader_starts_nothing_frozen() {
+async fn a_new_leader_starts_nothing_suspended() {
     let (_dirs, stores) = three().await;
     let first = ready(&stores).await;
     let a = controller_of(first.clone());
     put_node(&a, "n1", 1024, true).await;
     put_instance(&a, "a", instance("a", None, &[])).await;
-    freeze(&first, &acme()).await;
+    suspension(&first, &acme()).await;
     assert_eq!(schedule_once(a.sched(), None).await.unwrap(), 0);
     let other = stores.iter().find(|s| s.id() != first.id()).unwrap();
     hand(&stores, &first, other.id()).await;
@@ -118,7 +118,7 @@ async fn a_new_leader_starts_nothing_frozen() {
     b.live.touch(&caller("n1"));
     assert_eq!(schedule_once(b.sched(), None).await.unwrap(), 0);
     assert_eq!(on(&b, "a").await, None);
-    lift(other, &acme()).await;
+    resume(other, &acme()).await;
     b.live.touch(&caller("n1"));
     assert_eq!(schedule_once(b.sched(), None).await.unwrap(), 1);
     for s in &stores {
@@ -127,13 +127,13 @@ async fn a_new_leader_starts_nothing_frozen() {
 }
 
 /// After every step of generated histories (those of [`the_view_equals_a_full_read`], in two
-/// projects) with freezes and lifts of an organization and of each project between them, some of
+/// projects) with suspensions and resumes of an organization and of each project between them, some of
 /// changes alone, some of records that do not decode, the view gives what a full read gives: what is to be placed (the
-/// tally without the instances under a freeze) and the operations due.
+/// tally without the instances under a suspension) and the operations due.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_view_under_freezes_equals_a_full_read() {
+async fn the_view_under_suspensions_equals_a_full_read() {
     let scopes = [acme(), projects()[0].clone(), projects()[1].clone()];
-    let (mut some_frozen, mut some_left, mut some_to_park) = (0, 0, 0);
+    let (mut some_suspended, mut some_left, mut some_to_park) = (0, 0, 0);
     for seed in 0..4 {
         let mut r = torngat_store::testnet::SplitMix64::new(seed);
         let (_dir, ctl) = controller().await;
@@ -153,32 +153,32 @@ async fn the_view_under_freezes_equals_a_full_read() {
             let value = in_project(&projects()[1], any_instance(&mut r, &name, &m));
             let mut rev = ctl.store.put(key, value, Precondition::None).await.unwrap();
             let scope = &scopes[r.below(3) as usize];
-            let there = ctl.store.get(&freeze_key(scope)).await.unwrap().is_some();
+            let there = ctl.store.get(&suspension_key(scope)).await.unwrap().is_some();
             match r.below(6) {
-                0 => rev = freeze(&ctl.store, scope).await,
-                1 => rev = freeze_with(&ctl.store, scope, b"no record".to_vec()).await,
-                4 => rev = freeze_at(&ctl.store, scope, "changes").await,
+                0 => rev = suspension(&ctl.store, scope).await,
+                1 => rev = suspension_with(&ctl.store, scope, b"no record".to_vec()).await,
+                4 => rev = suspension_at(&ctl.store, scope, "changes").await,
                 // A delete of nothing is no change, which no feed tells.
-                2 | 3 if there => rev = lift(&ctl.store, scope).await,
+                2 | 3 if there => rev = resume(&ctl.store, scope).await,
                 _ => {}
             }
             let by = tokio::time::Instant::now() + Duration::from_secs(10);
             assert!(ctl.sched.views.caught_up(number, rev, by).await);
             let at = format!("seed {seed} step {step}");
-            // The full read: a freeze's record is there, whatever it says, but that it does not stop.
-            let mut frozen = Vec::new();
+            // The full read: a suspension's record is there, whatever it says, but that it does not stop.
+            let mut suspended = Vec::new();
             for (s, below) in scopes.iter().zip([
                 "compute/orgs/acme/",
                 "compute/orgs/acme/projects/web/",
                 "compute/orgs/acme/projects/db/",
             ]) {
-                let there = ctl.store.get(&freeze_key(s)).await.unwrap();
+                let there = ctl.store.get(&suspension_key(s)).await.unwrap();
                 let runs = |v: &torngat_store::Versioned| {
                     serde_json::from_slice::<Value>(&v.value).is_ok_and(|v| v["level"] == "changes")
                 };
-                frozen.extend(there.filter(|v| !runs(v)).map(|_| below));
+                suspended.extend(there.filter(|v| !runs(v)).map(|_| below));
             }
-            let is_frozen = |k: &Key| frozen.iter().any(|f| k.as_str().starts_with(f));
+            let is_suspended = |k: &Key| suspended.iter().any(|f| k.as_str().starts_with(f));
             let rows = list_all(&ctl.store, &keys::all_instances().unwrap())
                 .await
                 .unwrap();
@@ -187,7 +187,7 @@ async fn the_view_under_freezes_equals_a_full_read() {
             let want: Vec<(Key, u64)> = all
                 .pending
                 .iter()
-                .filter(|(k, ..)| !is_frozen(k))
+                .filter(|(k, ..)| !is_suspended(k))
                 .map(|(k, rev, _)| (k.clone(), *rev))
                 .collect();
             let (_, got) = ctl.sched.views.snapshot(number, Some(nodes)).unwrap();
@@ -202,17 +202,17 @@ async fn the_view_under_freezes_equals_a_full_read() {
                 (all.used, all.count),
                 "{at}: counted"
             );
-            some_frozen += usize::from(want.len() < all.pending.len());
-            some_left += usize::from(!frozen.is_empty() && !want.is_empty());
-            // The operations due: under a freeze, those of the instances stopped or on no node. And what is
-            // to be parked, which a freeze does not change: it goes by the customer's own wish.
+            some_suspended += usize::from(want.len() < all.pending.len());
+            some_left += usize::from(!suspended.is_empty() && !want.is_empty());
+            // The operations due: under a suspension, those of the instances stopped or on no node. And what is
+            // to be parked, which a suspension does not change: it goes by the customer's own wish.
             let due_now: Vec<Key> = rows
                 .iter()
                 .filter_map(|(k, v)| {
                     let i: Instance = serde_json::from_slice(&v.value).ok()?;
                     let mut i = i;
                     let parks = crate::ops::to_park(&i);
-                    if is_frozen(k) {
+                    if is_suspended(k) {
                         i.spec.power_state = torngat_api::compute::PowerState::Stopped;
                         some_to_park += usize::from(parks);
                     }
@@ -223,22 +223,22 @@ async fn the_view_under_freezes_equals_a_full_read() {
         }
         ctl.store.shutdown().await.unwrap();
     }
-    assert!(some_frozen >= 20, "{some_frozen} steps with some left out");
+    assert!(some_suspended >= 20, "{some_suspended} steps with some left out");
     assert!(
         some_left >= 10,
-        "{some_left} steps with a freeze and some left in"
+        "{some_left} steps with a suspension and some left in"
     );
     assert!(
         some_to_park >= 20,
-        "{some_to_park} steps with one to park under a freeze"
+        "{some_to_park} steps with one to park under a suspension"
     );
 }
 
-/// Under a freeze of changes alone an instance is placed, and its create ends once it runs, not
-/// before. Another freeze over it that stops, of its project or its organization, holds it; so does
+/// Under a suspension of changes alone an instance is placed, and its create ends once it runs, not
+/// before. Another suspension over it that stops, of its project or its organization, holds it; so does
 /// one made to stop, until it refuses changes alone again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_freeze_of_changes_places_what_should_run() {
+async fn a_suspension_of_changes_places_what_should_run() {
     let web = projects()[0].clone();
     for (runs, stops) in [(acme(), web.clone()), (web, acme())] {
         let (_dir, ctl) = controller().await;
@@ -254,14 +254,14 @@ async fn a_freeze_of_changes_places_what_should_run() {
             ctl.live.touch(&caller("n1"));
             assert_eq!(schedule_once(ctl.sched(), None).await.unwrap(), many);
         };
-        freeze_at(&ctl.store, &runs, "changes").await;
-        freeze(&ctl.store, &stops).await;
+        suspension_at(&ctl.store, &runs, "changes").await;
+        suspension(&ctl.store, &stops).await;
         put_instance(&ctl, "a", instance("a", None, &[])).await;
         placed(0).await;
-        lift(&ctl.store, &stops).await;
-        freeze(&ctl.store, &runs).await;
+        resume(&ctl.store, &stops).await;
+        suspension(&ctl.store, &runs).await;
         placed(0).await;
-        freeze_at(&ctl.store, &runs, "changes").await;
+        suspension_at(&ctl.store, &runs, "changes").await;
         placed(1).await;
         assert_eq!(on(&ctl, "a").await, Some(n("n1")));
 

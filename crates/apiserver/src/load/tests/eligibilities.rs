@@ -544,30 +544,30 @@ async fn an_eligibility_says_who_does_not_count() {
     e.store.shutdown().await.unwrap();
 }
 
-/// Under a freeze an eligibility is read and deleted, which only takes access away, and none is made; under
+/// Under a suspension an eligibility is read and deleted, which only takes access away, and none is made; under
 /// one of a project alone, or while that is being deleted, none on it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_eligibility_is_deleted_past_a_freeze_and_not_made() {
+async fn an_eligibility_is_deleted_past_a_suspension_and_not_made() {
     let e = Env::new().await;
     e.grant(&org(), "admin", "ada").await;
     let made = e.gets(e.user("ada"), post(body(&org(), "viewer")), 200);
     let made = made.await;
-    e.freeze_to(&org(), "changes").await;
+    e.suspension_to(&org(), "changes").await;
     let one = of(&id_of(&made));
     let refused = e.gets(e.user("ada"), post(body(&org(), "viewer")), 403);
-    assert_eq!(refused.await["error"]["details"][0]["reason"], "FROZEN");
+    assert_eq!(refused.await["error"]["details"][0]["reason"], "SUSPENDED");
     assert_eq!(e.gets(e.user("ann"), get(&one), 200).await, made);
     e.gets(e.user("ada"), delete(&one), 200).await;
     e.store.shutdown().await.unwrap();
 
     let e = Env::new().await;
     e.grant(&org(), "admin", "ada").await;
-    let freeze = e.freeze_to(&web(), "changes").await;
+    let suspension = e.suspension_to(&web(), "changes").await;
     let refused = e.gets(e.user("ada"), post(body(&web(), "viewer")), 403);
-    assert_eq!(refused.await["error"]["details"][0]["reason"], "FROZEN");
+    assert_eq!(refused.await["error"]["details"][0]["reason"], "SUSPENDED");
     e.gets(e.user("ada"), post(body(&org(), "viewer")), 200)
         .await;
-    e.lift(&freeze).await;
+    e.resume(&suspension).await;
     let deleting = torngat_api::tenancy::StateKey {
         uid: uid(&e.store, &web()).await,
         state: torngat_api::tenancy::State::Deleting(time::OffsetDateTime::UNIX_EPOCH),

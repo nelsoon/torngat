@@ -209,8 +209,8 @@ fn the_customers_description_holds_no_operator_route_or_type() {
 }
 
 /// Values without a place of their own (`Burst`, `Cidr`, `Name`, `Time`, ...); specs and phases that
-/// a tenant's own object of the kind shows too (`ImageSpec`, `VolumePhase`, ...); of a freeze, what
-/// the customer is told of it (`FreezeLevel`, `FreezeDeletes`); and the identity providers, which an
+/// a tenant's own object of the kind shows too (`ImageSpec`, `VolumePhase`, ...); of a suspension, what
+/// the customer is told of it (`SuspensionLevel`, `SuspensionDeletes`); and the identity providers, which an
 /// organization has of its own and the platform has too, shown alike (`IdentityProviderView` and
 /// what is in it); and an operation, of which a tenant reads all that is recorded (`Operation`). Whether
 /// a super admin opens (`SuperAdminState`) both are told; and so are they the limits of an
@@ -229,8 +229,8 @@ const SHARED_TYPES: [&str; 50] = [
     "Empty",
     "EndCause",
     "Etag",
-    "FreezeDeletes",
-    "FreezeLevel",
+    "SuspensionDeletes",
+    "SuspensionLevel",
     "GrantNode",
     "GrantNodeKind",
     "IamRole",
@@ -270,27 +270,27 @@ const SHARED_TYPES: [&str; 50] = [
     "WebClientSecret",
 ];
 
-/// A customer is told that and why there is a freeze: not who made it, what changed or what the
+/// A customer is told that and why there is a suspension: not who made it, what changed or what the
 /// operator noted.
 #[test]
-fn a_customer_is_not_told_who_made_a_freeze() {
+fn a_customer_is_not_told_who_made_a_suspension() {
     let [customer, operator] = both();
     let fields = |document: &Value, of: &str| -> BTreeSet<String> {
         let schema = &document["components"]["schemas"][of]["properties"];
         schema.as_object().unwrap().keys().cloned().collect()
     };
-    let shown = fields(&customer, "FreezeView");
-    let kept = fields(&operator, "Freeze");
+    let shown = fields(&customer, "SuspensionView");
+    let kept = fields(&operator, "Suspension");
     let kept: Vec<_> = kept.difference(&shown).collect();
     assert_eq!(
         kept,
-        ["by", "changes", "etag", "instances", "lifted", "note"]
+        ["by", "changes", "etag", "instances", "resumed", "note"]
     );
-    let freezes = operation(&customer, "GET /v1/orgs/{org}/freezes");
-    let reached = reached(&customer, &freezes["responses"]["200"]);
-    assert!(reached.contains("FreezeView") && !reached.contains("Freeze"));
+    let suspensions = operation(&customer, "GET /v1/orgs/{org}/suspensions");
+    let reached = reached(&customer, &suspensions["responses"]["200"]);
+    assert!(reached.contains("SuspensionView") && !reached.contains("Suspension"));
     let named = customer["components"]["schemas"].as_object().unwrap();
-    for theirs in ["Freeze", "FreezeChange", "FrozenInstances", "Lifted"] {
+    for theirs in ["Suspension", "SuspensionChange", "SuspendedInstances", "Resumed"] {
         assert!(!named.contains_key(theirs), "{theirs}");
     }
 }
@@ -971,7 +971,7 @@ POST /v1/orgs/{org}/users/{user}:enable iam.users.enable
 POST /v1/orgs/{org}/users/{user}:rename iam.users.rename
 POST /v1/orgs/{org}/users/{user}:revokeSessions iam.users.revokeSessions
 POST /v1/orgs/{org}/visits iam.visits.create
-POST /v1/platform/freezes:lift platform.freezes.liftUnreadable
+POST /v1/platform/suspensions:resume platform.suspensions.resumeUnreadable
 POST /v1/platform/identityProviders/{provider}:disable platform.identityProviders.disable
 POST /v1/platform/identityProviders/{provider}:enable platform.identityProviders.enable
 POST /v1/platform/images/{image}/upload:finish platform.images.finishUpload

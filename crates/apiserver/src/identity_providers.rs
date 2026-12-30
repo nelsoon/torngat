@@ -882,7 +882,7 @@ pub(crate) fn to_enable(
 /// there is of its client's secret, if that can be read ([`shown_changed`]). A stop always writes, also
 /// on a provider that is disabled already: the new version refuses an enable whose etag was read before
 /// it. That write leaves the organization's state key as it is, as nothing that a decision reads changes: a
-/// freeze lets a stop through, and one sent again and again would else hold back whatever is written on that
+/// suspension lets a stop through, and one sent again and again would else hold back whatever is written on that
 /// key, the code of a recovery too (#556). It rests on the record as read, disabled: an enable in between
 /// has it decided again, as a stop like any other.
 pub(crate) async fn set_disabled(
@@ -1061,7 +1061,7 @@ async fn takes_a_secret(
     asked.await.ok_or(ApiError::ProviderUnread)
 }
 
-/// `POST /v1/orgs/{org}/identityProviders/{provider}:removeWebClientSecret`. A freeze does not keep it:
+/// `POST /v1/orgs/{org}/identityProviders/{provider}:removeWebClientSecret`. A suspension does not keep it:
 /// it takes away and gives nothing.
 pub(crate) async fn remove_web_client_secret(
     State(st): State<AppState>,

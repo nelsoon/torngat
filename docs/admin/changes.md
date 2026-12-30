@@ -158,7 +158,7 @@ What changes, for all organizations at once:
   created stopped with `power_state` `stopped`.
 - The permission is the one of the change, `compute.instances.update`: no role changes.
 - A start can now be refused after it was asked: its operation then ends with an error, whose new field `reason` is
-  `NODE_UNAVAILABLE` (the instance's node is down, or its `compute` is not ready) or `FROZEN`, and the instance stays stopped. Before, it
+  `NODE_UNAVAILABLE` (the instance's node is down, or its `compute` is not ready) or `SUSPENDED`, and the instance stays stopped. Before, it
   waited for its node.
 - `torngat instance start` and `instance stop` print the operation, not the instance, and take `--wait`.
 - **A stopped instance gives its node's memory back** once the node says that it is stopped, and the scheduler places
@@ -343,8 +343,8 @@ What else changes:
   `platform.organizations.recover`. To let somebody in, recover the super admin, `torngat org super-admin-code ORG --recover`: the customer uses the code and names the `admin`.
   An administrator's key gives nobody a role in a customer's organization any more. See
   [when nobody administers it](organizations.md#when-nobody-administers-it-any-more).
-- **That needs the [web interface's sign-in page](install.md#browsers) and a passkey**, and under a freeze no `admin` is named before
-  the lift. Change a runbook that has the old command.
+- **That needs the [web interface's sign-in page](install.md#browsers) and a passkey**, and under a suspension no `admin` is named before
+  the resume. Change a runbook that has the old command.
 - A role that was given by it stays, with `metadata.origin` `recovery`.
 - `torngat provider disable` warns when the organization has no administrator left, or one.
 
@@ -361,7 +361,7 @@ What else changes:
   like one of its own.
 - `GET /v1/orgs/{org}/whoami` says `"guest": true` to such a person, with their own organization in `organization`. For
   everybody else the answer is as before.
-- A freeze of an organization also stops what its people change in others.
+- A suspension of an organization also stops what its people change in others.
 - `admin` has the permissions `iam.outsideOrganizations.list`, `.get`, `.set` and `.delete`, and `auditor` the first two.
 
 ## A service account can act in other organizations
@@ -682,29 +682,29 @@ a project made later under the same name never gets the key of an earlier one. K
   close one, or try again later. Before, only the 8 sessions of one instance were counted, and enough of them on several
   instances made the node look offline.
 
-## Nodes wait to be told what is frozen before they start instances
+## Nodes wait to be told what is suspended before they start instances
 
-- You can now freeze an organization or a project, with `torngat freeze`: its instances stop on every node, and
-  start again when the freeze is lifted, and its people can read but not change
-  ([Freeze a customer](organizations.md#freeze-a-customer)). Freeze nothing before every controller and node is updated: an
-  older node keeps running what is frozen, and an older controller lets it be changed.
-- A freeze can allow deletes (`--deletes allowed`, `torngat freeze change`). Use that only once every controller is updated:
-  an older one cannot read such a freeze, and refuses deletes under it.
-- A freeze can refuse the changes alone and let the instances run (`--level changes`). Use that only once every controller is
-  updated: an older one cannot read such a freeze, and stops the instances. Before you go back to an older version, lift
-  these freezes or set them to `stopped`.
-- **Update the controllers first, then the nodes.** The controller now tells each node what is frozen, also when
+- You can now suspend an organization or a project, with `torngat suspension`: its instances stop on every node, and
+  start again when the suspension ends, and its people can read but not change
+  ([Suspend a customer](organizations.md#suspend-a-customer)). Suspend nothing before every controller and node is updated: an
+  older node keeps running what is suspended, and an older controller lets it be changed.
+- A suspension can allow deletes (`--deletes allowed`, `torngat suspension change`). Use that only once every controller is updated:
+  an older one cannot read such a suspension, and refuses deletes under it.
+- A suspension can refuse the changes alone and let the instances run (`--level changes`). Use that only once every controller is
+  updated: an older one cannot read such a suspension, and stops the instances. Before you go back to an older version, resume
+  these suspensions or set them to `stopped`.
+- **Update the controllers first, then the nodes.** The controller now tells each node what is suspended, also when
   nothing is. A node of this version starts no instance until it was told once since its agent started. Under a
   controller of the previous version it is told nothing: what runs keeps running, but an instance that stops, or is new
   there, waits with `waiting for the platform's controllers`, and the node's log says `this controller does not say what
-  is frozen: update the controllers`. It starts within seconds once an updated controller leads.
+  is suspended: update the controllers`. It starts within seconds once an updated controller leads.
 - **A node that is a controller and also has `compute`** gets both at once, so it waits in the same way until an updated
   controller leads. Update one such node; when it is back, restart `torngat-controller` on the one that leads
   (`torngat member list` shows it), and again as long as one that is not updated leads. Then update the others.
 - Leave `torngat streams` at `leader` until every controller is updated.
 - **Going back to the previous version: the nodes first, then the controllers.** Where a node is both, the controller
-  that leads goes back last. A node left at this version under controllers of the previous one keeps the last freezes it
-  was told, and hears no lift, until its agent starts again; then it starts nothing.
+  that leads goes back last. A node left at this version under controllers of the previous one keeps the last suspensions it
+  was told, and hears no resume, until its agent starts again; then it starts nothing.
 
 ## Projects no longer show the node (breaking)
 
@@ -1022,8 +1022,8 @@ of its reads, lists, creates and changes:
   says otherwise, and after 366 at most.
 - An organization can have 256 accounts and 2,048 keys, an account 2 keys, ended ones among them: enough to put a
   new one in the old one's place, then remove the old one.
-- Under a [freeze](organizations.md#freeze-a-customer), an account can still be turned off and a key removed. Nothing else of
-  an account is changed, and none is turned on, before the lift.
+- Under a [suspension](organizations.md#suspend-a-customer), an account can still be turned off and a key removed. Nothing else of
+  an account is changed, and none is turned on, before the suspension ends.
 - An account can have the addresses that its keys work from (`usable_from`): see
   [service accounts](../user/service-accounts.md#let-its-keys-work-from-your-addresses-only). **The API compares the address of the
   connection.** With a balancer, a proxy or address translation before port 8443 that puts its own address in place of the
@@ -1633,7 +1633,7 @@ they talk in the highest number both speak. This release is number 1, and it als
 which has no number: a node of this release works with a controller of the previous one, and a node of the previous
 release with a controller of this one. So from this release on, controllers and nodes do not need to be updated
 together, and there is no order between them, unless the notes of a release say so ([these
-do](#nodes-wait-to-be-told-what-is-frozen-before-they-start-instances)). Update one release at
+do](#nodes-wait-to-be-told-what-is-suspended-before-they-start-instances)). Update one release at
 a time, as for [the cluster level](#the-cluster-level): a node and a controller two releases apart share no number.
 
 `torngat node get NAME` shows the number the node's agent spoke at its last accepted registration

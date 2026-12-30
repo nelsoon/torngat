@@ -363,20 +363,20 @@ async fn what_support_asks_for() {
         (org(), json!({"reason": "a look"})),
         (web(), on_web("viewer")),
     ] {
-        let freeze = s.e.freeze_to(&of, "changes").await;
+        let suspension = s.e.suspension_to(&of, "changes").await;
         let v = s.operators(("POST", ASKS), asks.clone(), 403).await;
-        assert_eq!(*reason(&v), "FROZEN");
-        s.e.lift(&freeze).await;
+        assert_eq!(*reason(&v), "SUSPENDED");
+        s.e.resume(&suspension).await;
         s.operators(("POST", ASKS), asks, 200).await;
     }
     assert_eq!(s.all_of_support().await, 2);
     s.end().await;
 }
 
-/// While the organization is frozen nothing is approved, and a request is denied and an access ended by its
+/// While the organization is suspended nothing is approved, and a request is denied and an access ended by its
 /// people as by the operators.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_frozen_organization_ends_the_access_of_support_and_approves_none() {
+async fn a_suspended_organization_ends_the_access_of_support_and_approves_none() {
     let t = Timed::new().await;
     let s = &t.s;
     s.e.grant(&org(), "admin", "ada").await;
@@ -387,9 +387,9 @@ async fn a_frozen_organization_ends_the_access_of_support_and_approves_none() {
     for id in &ids[..2] {
         s.says("ada", (id, "approve"), json!({}), 200).await;
     }
-    s.e.freeze_to(&org(), "changes").await;
+    s.e.suspension_to(&org(), "changes").await;
     let v = s.says("ada", (&ids[2], "approve"), json!({}), 403).await;
-    assert_eq!(*reason(&v), "FROZEN");
+    assert_eq!(*reason(&v), "SUSPENDED");
     s.says("ada", (&ids[2], "deny"), json!({}), 200).await;
     s.says("ada", (&ids[3], "cancel"), json!({}), 200).await;
     s.says("ada", (&ids[0], "revoke"), json!({}), 200).await;
@@ -543,10 +543,10 @@ async fn an_approval_of_support_and_a_cancel_at_once_make_one() {
     t.s.end().await;
 }
 
-/// A freeze made after the gate let the approval in refuses it all the same: nothing is given.
+/// A suspension made after the gate let the approval in refuses it all the same: nothing is given.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_approval_of_support_racing_a_freeze_gives_nothing() {
-    for frozen in [org(), web()] {
+async fn an_approval_of_support_racing_a_suspension_gives_nothing() {
+    for suspended in [org(), web()] {
         let t = Timed::new().await;
         let s = &t.s;
         s.e.grant(&org(), "admin", "ada").await;
@@ -555,13 +555,13 @@ async fn an_approval_of_support_racing_a_freeze_gives_nothing() {
         let (reached, go) = s.e.store.pause_after_next_get(at(&asks_at(&id)));
         let overtaken = async {
             reached.await.unwrap();
-            s.e.freeze_to(&frozen, "changes").await;
+            s.e.suspension_to(&suspended, "changes").await;
             drop(go);
         };
         let req = request("POST", &format!("{ALL}/{id}:approve"), &ada, json!({}));
         let ((status, _, v), ()) = tokio::join!(s.send(req), overtaken);
-        assert_eq!(status, 403, "{frozen:?}: {v}");
-        assert_eq!(*reason(&v), "FROZEN", "{v}");
+        assert_eq!(status, 403, "{suspended:?}: {v}");
+        assert_eq!(*reason(&v), "SUSPENDED", "{v}");
         assert_eq!(s.approved_at(ON_WEB).await.len(), 0);
         assert_eq!(s.stored_support(&id).await["approved"], json!(null));
         t.s.end().await;

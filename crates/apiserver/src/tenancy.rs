@@ -265,7 +265,7 @@ pub(crate) async fn transact_within(
 /// Writes `operations` on the condition that the state key of `of` is at the revision `at`
 /// (`None`: that there is none), and on `more`. The store's own answer. For a delete, which writes
 /// the state key, or writes when there is none any more; for a role binding, which is made and
-/// removed on what was read of its node at that revision; and for a freeze and its lift, which the
+/// removed on what was read of its node at that revision; and for a suspension and its resume, which the
 /// operator makes of an organization or project that their request's path does not name. Every other
 /// write goes through [`transact_within`]. `kv`: the request's [`Authorized`], or the store's handle
 /// for what an object that is gone left, which is nobody's.

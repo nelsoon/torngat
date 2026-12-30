@@ -119,7 +119,7 @@ use crate::deny::{DenyRule, NamedUser};
 use crate::passkey::{
     SuperAdminAccount, PasskeyChallenge, PasskeyEnrolment, ProgramCode,
 };
-use crate::freeze::{Freeze, FreezeDeletes, FreezeLevel};
+use crate::suspension::{Suspension, SuspensionDeletes, SuspensionLevel};
 use crate::group::{Group, GroupMember};
 use crate::iam::{
     AccountRef, Identity, Node, Policy, Role, RoleBinding, RoleName, ServiceAccount,
@@ -180,7 +180,7 @@ shown!(
     CustomLimitView,
     TestCustomLimitResult,
     IdentityProviderView,
-    FreezeView,
+    SuspensionView,
     RoleBinding,
     Policy,
     TroubleshootPolicyResult,
@@ -259,24 +259,24 @@ pub struct Deleted {
     pub cleanup: Option<String>,
 }
 
-/// A freeze on an organization or a project, with its reason.
+/// A suspension on an organization or a project, with its reason.
 ///
 /// As the customer reads it: without who made it nor the operator's note.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-pub struct FreezeView {
+pub struct SuspensionView {
     pub organization: Name,
-    /// Absent when the whole organization is frozen.
+    /// Absent when the whole organization is suspended.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<Name>,
-    /// Absent when the freeze's record cannot be read, as `object_uid`, `reason` and `time`: it
-    /// freezes all the same.
+    /// Absent when the suspension's record cannot be read, as `object_uid`, `reason` and `time`: it
+    /// suspends all the same.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uid: Option<Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub object_uid: Option<Uuid>,
-    pub level: FreezeLevel,
-    pub deletes: FreezeDeletes,
+    pub level: SuspensionLevel,
+    pub deletes: SuspensionDeletes,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     #[cfg_attr(feature = "schema", schemars(with = "Option<crate::schema::Time>"))]
@@ -290,9 +290,9 @@ pub struct FreezeView {
     pub not_enforced_yet: Vec<String>,
 }
 
-impl From<Freeze> for FreezeView {
-    fn from(f: Freeze) -> Self {
-        let Freeze {
+impl From<Suspension> for SuspensionView {
+    fn from(f: Suspension) -> Self {
+        let Suspension {
             organization,
             project,
             uid,

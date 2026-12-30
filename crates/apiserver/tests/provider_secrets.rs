@@ -574,15 +574,15 @@ async fn deleting_a_provider_deletes_its_secret() {
     }
 }
 
-/// A frozen organization is given no secret, and can still take one away.
+/// A suspended organization is given no secret, and can still take one away.
 #[tokio::test]
-async fn a_frozen_organization_sets_no_secret() {
+async fn a_suspended_organization_sets_no_secret() {
     let e = Env::new().await;
     e.give(SECRET).await;
-    let freeze = json!({"organization": "acme", "level": "stopped", "reason": "unpaid"});
-    e.ok("POST", "/v1/platform/freezes", freeze).await;
+    let suspension = json!({"organization": "acme", "level": "stopped", "reason": "unpaid"});
+    e.ok("POST", "/v1/platform/suspensions", suspension).await;
     let (status, text) = e.set("another").await;
-    assert!(status == 403 && text.contains("FROZEN"), "{text}");
+    assert!(status == 403 && text.contains("SUSPENDED"), "{text}");
     assert_eq!(e.open().await.unwrap(), SECRET);
     assert_eq!(e.remove().await.0, 200);
     assert_eq!(e.records().await, []);
