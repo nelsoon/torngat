@@ -199,14 +199,14 @@ async fn still_agreed(
     let set = ReadSet::new(keys.to_vec(), Vec::new())?;
     let read = state.seam.read_set(set, state.loads.by()).await;
     let mut values = read.map_err(|e| unwritten(&e))?.keys.into_iter();
-    let (lets_in, lets_out) = (values.next().flatten(), values.next().flatten());
-    match agreed_since((at, lets_in.as_ref()), (home, lets_out.as_ref())) {
+    let (inbound_access, outbound_access) = (values.next().flatten(), values.next().flatten());
+    match agreed_since((at, inbound_access.as_ref()), (home, outbound_access.as_ref())) {
         Some(since) if since < revision => {}
         _ => return Err(ApiError::SessionEnded),
     }
     let [says_in, says_out] = keys;
     let was = |key, v: Option<Versioned>| as_it_was(key, v.map(|v| v.revision));
-    Ok([was(says_in, lets_in), was(says_out, lets_out)])
+    Ok([was(says_in, inbound_access), was(says_out, outbound_access)])
 }
 
 /// Logged at most once every few seconds.

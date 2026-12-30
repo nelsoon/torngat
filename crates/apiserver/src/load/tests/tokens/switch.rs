@@ -43,8 +43,8 @@ fn site() -> Scope {
     }
 }
 
-fn says(lets_in: bool, lets_out: bool) -> Value {
-    json!({"lets_in": lets_in, "lets_out": lets_out})
+fn says(inbound_access: bool, outbound_access: bool) -> Value {
+    json!({"inbound_access": inbound_access, "outbound_access": outbound_access})
 }
 
 fn ended((status, _, v): &Answered) -> bool {
@@ -713,10 +713,10 @@ async fn full_switches_keep_nobody_else_out() {
     testing::write_project(&s.e.store, "third", "web").await;
     s.provider_at("third").await;
     let said = says(false, true);
-    let lets_out = "/v1/orgs/third/externalOrganizations/partner";
-    s.e.done("PUT", lets_out, said).await;
-    let lets_in = "/v1/orgs/partner/externalOrganizations/third";
-    s.e.done("PUT", lets_in, says(true, false)).await;
+    let outbound_access = "/v1/orgs/third/externalOrganizations/partner";
+    s.e.done("PUT", outbound_access, said).await;
+    let inbound_access = "/v1/orgs/partner/externalOrganizations/third";
+    s.e.done("PUT", inbound_access, says(true, false)).await;
 
     let full = SessionCount(MAX_SWITCHES).encode().unwrap();
     s.e.put_raw(COUNT, full.clone()).await;

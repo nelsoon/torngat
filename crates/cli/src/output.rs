@@ -1400,8 +1400,8 @@ pub const EXTERNAL: Columns = Columns {
         };
         vec![
             field(v, "/name"),
-            way("lets_in", "in_state"),
-            way("lets_out", "out_state"),
+            way("inbound_access", "inbound_state"),
+            way("outbound_access", "outbound_state"),
         ]
     },
 };

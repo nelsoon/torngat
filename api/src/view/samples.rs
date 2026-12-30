@@ -667,11 +667,11 @@ pub const TAG_BINDING_SHOWN: &[&str] = &[
 /// The fields of what an organization says of another ([`external_agreement`]), all shown.
 pub const EXTERNAL_AGREEMENT_SHOWN: &[&str] = &[
     "etag",
-    "in_state",
-    "lets_in",
-    "lets_out",
+    "inbound_state",
+    "inbound_access",
+    "outbound_access",
     "name",
-    "out_state",
+    "outbound_state",
     "unreadable",
     "update_time",
 ];
@@ -1669,10 +1669,10 @@ pub fn tag_binding() -> TagBinding {
 pub fn external_agreement() -> ExternalAgreement {
     ExternalAgreement {
         name: name("partner"),
-        lets_in: Some(true),
-        lets_out: Some(true),
-        in_state: Some(AgreementState::Agreed),
-        out_state: Some(AgreementState::Waiting),
+        inbound_access: Some(true),
+        outbound_access: Some(true),
+        inbound_state: Some(AgreementState::Agreed),
+        outbound_state: Some(AgreementState::Waiting),
         etag: serde_json::from_str(r#""opaque""#).unwrap_or_else(|e| unreachable!("{e}")),
         update_time: Some(time(1)),
         unreadable: true,

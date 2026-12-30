@@ -583,7 +583,7 @@ async fn the_super_admin_switches_nobody() {
         ("partner", "acme", (true, false)),
     ] {
         let uri = format!("/v1/orgs/{one}/externalOrganizations/{other}");
-        let says = json!({"lets_in": says.0, "lets_out": says.1});
+        let says = json!({"inbound_access": says.0, "outbound_access": says.1});
         m.s.e.done("PUT", &uri, says).await;
     }
     let cookie = m.cookie().await;
@@ -691,7 +691,7 @@ async fn the_super_admin_stops_every_way_in_under_a_suspension() {
         let partner = format!("{AGREED}/partner");
         let new = "/v1/orgs/acme/serviceAccounts?service_account_id=app";
         m.s.e.done("POST", new, json!({})).await;
-        let says = json!({"lets_in": true, "lets_out": false});
+        let says = json!({"inbound_access": true, "outbound_access": false});
         m.s.e.done("PUT", &partner, says).await;
         m.s.e.suspension_to(&org(), level).await;
 

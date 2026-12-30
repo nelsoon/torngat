@@ -21,7 +21,7 @@ use axum::extract::{Extension, Path, State};
 use tokio::time::Instant;
 use torngat_api::identity::IdentityProvider;
 use torngat_api::external::{
-    AgreementState, MAX_LET_IN, MAX_LET_OUT, ExternalAgreement, ExternalError,
+    AgreementState, MAX_INBOUND, MAX_OUTBOUND, ExternalAgreement, ExternalError,
     PutExternalAgreementRequest,
 };
 use torngat_api::tenancy::State as Life;
@@ -100,13 +100,13 @@ pub(crate) fn both(at: &Name, home: &Name) -> Result<[Key; 2], ApiError> {
 /// A switch made before that is over, though they agree again: nothing else says that the agreement had
 /// ended in between.
 pub(crate) fn agreed_since(
-    (at, lets_in): (&Name, Option<&Versioned>),
-    (home, lets_out): (&Name, Option<&Versioned>),
+    (at, inbound_access): (&Name, Option<&Versioned>),
+    (home, outbound_access): (&Name, Option<&Versioned>),
 ) -> Option<u64> {
     let says = |of: &Name, v: &Versioned| StoredAgreement::decode(of.as_str(), &v.value).ok();
-    let (lets_in, lets_out) = (lets_in?, lets_out?);
-    let agreed = says(home, lets_in)?.lets_in && says(at, lets_out)?.lets_out;
-    agreed.then_some(lets_in.revision.max(lets_out.revision))
+    let (inbound_access, outbound_access) = (inbound_access?, outbound_access?);
+    let agreed = says(home, inbound_access)?.inbound_access && says(at, outbound_access)?.outbound_access;
+    agreed.then_some(inbound_access.revision.max(outbound_access.revision))
 }
 
 /// Another organization whose people may come to the one that names some of them, in a role binding or a
@@ -217,10 +217,10 @@ pub(crate) async fn agreed_with(
         for (home, providers) in these {
             let its = EACH + providers.len().min(MOST);
             let its: Vec<_> = read.by_ref().take(its).collect();
-            let [(key, state), (_, lets_in), (_, lets_out), records @ ..] = its.as_slice() else {
+            let [(key, state), (_, inbound_access), (_, outbound_access), records @ ..] = its.as_slice() else {
                 return Err(ApiError::Internal("a read without its keys".into()));
             };
-            let since = agreed_since((at, lets_in.as_ref()), (home, lets_out.as_ref()));
+            let since = agreed_since((at, inbound_access.as_ref()), (home, outbound_access.as_ref()));
             let (Some(state), Some(_)) = (state, since) else {
                 continue;
             };
@@ -310,14 +310,14 @@ fn shown(
             _ => AgreementState::Waiting,
         })
     };
-    let lets_in = read.as_ref().map(|r| r.lets_in);
-    let lets_out = read.as_ref().map(|r| r.lets_out);
+    let inbound_access = read.as_ref().map(|r| r.inbound_access);
+    let outbound_access = read.as_ref().map(|r| r.outbound_access);
     ExternalAgreement {
         name,
-        lets_in,
-        lets_out,
-        in_state: state(lets_in, theirs.map(|t| t.lets_out)),
-        out_state: state(lets_out, theirs.map(|t| t.lets_in)),
+        inbound_access,
+        outbound_access,
+        inbound_state: state(inbound_access, theirs.map(|t| t.outbound_access)),
+        outbound_state: state(outbound_access, theirs.map(|t| t.inbound_access)),
         etag: etag(st.cluster, v.revision),
         update_time: read.as_ref().map(|r| r.update_time),
         unreadable: read.is_none(),
@@ -459,7 +459,7 @@ async fn change(
                         }
                         let says = StoredAgreement::decode(named.other.as_str(), &old.value);
                         let as_asked = |r: StoredAgreement| {
-                            r.lets_in == new.lets_in && r.lets_out == new.lets_out
+                            r.inbound_access == new.inbound_access && r.outbound_access == new.outbound_access
                         };
                         if says.is_ok_and(as_asked) {
                             return Ok(Some(old.clone()));
@@ -475,12 +475,12 @@ async fn change(
                 let record = StoredAgreement {
                     v: Format,
                     organization: named.other.clone(),
-                    lets_in: new.lets_in,
-                    lets_out: new.lets_out,
+                    inbound_access: new.inbound_access,
+                    outbound_access: new.outbound_access,
                     update_time: now(),
                     updated_by: by.author(),
                 };
-                let how = format!("set: lets_in {}, lets_out {}", new.lets_in, new.lets_out);
+                let how = format!("set: inbound_access {}, outbound_access {}", new.inbound_access, new.outbound_access);
                 let value = record.encode();
                 (
                     Some(value.map_err(|e| ApiError::Internal(e.to_string()))?),
@@ -519,14 +519,14 @@ async fn has_room(
     new: &PutExternalAgreementRequest,
 ) -> Result<(), ApiError> {
     let (all, own) = (all_of(&named.org)?, named.stored_at()?);
-    let (mut lets_in, mut lets_out, mut after) = (0, 0, None);
+    let (mut inbound_access, mut outbound_access, mut after) = (0, 0, None);
     loop {
         let rows = st.seam.list(&all, after.as_ref(), MAX_PAGE).await?;
         for (key, v) in rows.iter().filter(|(key, _)| *key != own) {
             let read = StoredAgreement::decode(last_segment(key), &v.value);
-            let says = read.map_or((true, true), |r| (r.lets_in, r.lets_out));
-            lets_in += usize::from(says.0);
-            lets_out += usize::from(says.1);
+            let says = read.map_or((true, true), |r| (r.inbound_access, r.outbound_access));
+            inbound_access += usize::from(says.0);
+            outbound_access += usize::from(says.1);
         }
         if rows.len() < MAX_PAGE {
             break;
@@ -540,11 +540,11 @@ async fn has_room(
         let said = format!("{org} {does} {most} others, the most there can be: delete one first");
         ApiError::FailedPrecondition(said)
     };
-    if new.lets_in && lets_in >= MAX_LET_IN {
-        return Err(full("lets in the people of", MAX_LET_IN));
+    if new.inbound_access && inbound_access >= MAX_INBOUND {
+        return Err(full("lets in the people of", MAX_INBOUND));
     }
-    if new.lets_out && lets_out >= MAX_LET_OUT {
-        return Err(full("lets its people out to", MAX_LET_OUT));
+    if new.outbound_access && outbound_access >= MAX_OUTBOUND {
+        return Err(full("lets its people out to", MAX_OUTBOUND));
     }
     Ok(())
 }

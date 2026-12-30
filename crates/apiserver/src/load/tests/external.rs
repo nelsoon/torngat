@@ -1,6 +1,6 @@
 //! The routes of what an organization says of others ([`crate::external`]).
 
-use torngat_api::external::{MAX_LET_IN, MAX_LET_OUT};
+use torngat_api::external::{MAX_INBOUND, MAX_OUTBOUND};
 use torngat_store::{MAX_OPERATIONS, Operation};
 
 use super::custom_routes::refused;
@@ -16,8 +16,8 @@ const OURS_KEY: &str = "iam/orgs/acme/outside/partner";
 const THEIRS_KEY: &str = "iam/orgs/partner/outside/acme";
 const ACME_STATE: &str = "tenancy/state/organizations/acme";
 
-fn says(lets_in: bool, lets_out: bool) -> Value {
-    json!({"lets_in": lets_in, "lets_out": lets_out})
+fn says(inbound_access: bool, outbound_access: bool) -> Value {
+    json!({"inbound_access": inbound_access, "outbound_access": outbound_access})
 }
 
 fn partner() -> Scope {
@@ -27,9 +27,9 @@ fn partner() -> Scope {
 }
 
 /// A record as it is stored under the name `other`.
-fn record(other: &str, lets_in: bool, lets_out: bool) -> Value {
+fn record(other: &str, inbound_access: bool, outbound_access: bool) -> Value {
     json!({
-        "v": 1, "organization": other, "lets_in": lets_in, "lets_out": lets_out,
+        "v": 1, "organization": other, "inbound_access": inbound_access, "outbound_access": outbound_access,
         "update_time": "2026-12-26T00:00:00Z", "updated_by": "key:a",
     })
 }
@@ -45,7 +45,7 @@ impl Env {
     /// The states that `uri` answers, in and out.
     async fn states(&self, uri: &str) -> (Value, Value) {
         let v = self.done("GET", uri, json!({})).await;
-        (v["in_state"].clone(), v["out_state"].clone())
+        (v["inbound_state"].clone(), v["outbound_state"].clone())
     }
 }
 
@@ -64,15 +64,15 @@ async fn two_organizations_agree() {
     let fields: Vec<_> = made.as_object().unwrap().keys().collect();
     let shown = [
         "etag",
-        "in_state",
-        "lets_in",
-        "lets_out",
+        "inbound_state",
+        "inbound_access",
+        "outbound_access",
         "name",
         "update_time",
     ];
     assert_eq!(fields, shown);
     assert_eq!(made["name"], "partner");
-    assert_eq!(made["in_state"], "waiting");
+    assert_eq!(made["inbound_state"], "waiting");
     let stored = String::from_utf8(e.raw(OURS_KEY).await.value).unwrap();
     assert!(stored.contains("\"updated_by\""), "{stored}");
     assert_eq!(ada("GET", OURS, json!({})).await, made);
@@ -80,11 +80,11 @@ async fn two_organizations_agree() {
 
     // The other way round is another agreement.
     let theirs = e.done("PUT", THEIRS, says(true, false)).await;
-    assert_eq!(theirs["in_state"], "waiting");
+    assert_eq!(theirs["inbound_state"], "waiting");
     assert_eq!(e.states(OURS).await, (json!("waiting"), Value::Null));
     let theirs = e.done("PUT", THEIRS, says(true, true)).await;
     assert_eq!(
-        (&theirs["in_state"], &theirs["out_state"]),
+        (&theirs["inbound_state"], &theirs["outbound_state"]),
         (&json!("waiting"), &json!("agreed"))
     );
     assert_eq!(e.states(OURS).await, (json!("agreed"), Value::Null));
@@ -126,8 +126,8 @@ async fn an_agreement_does_not_tell_whether_the_other_is_there() {
             }
             said.push(v);
         }
-        assert_eq!(said[0]["in_state"], waits, "{uri}");
-        assert_eq!(said[0]["out_state"], waits, "{uri}");
+        assert_eq!(said[0]["inbound_state"], waits, "{uri}");
+        assert_eq!(said[0]["outbound_state"], waits, "{uri}");
         said
     };
     let silent = said(OURS).await;
@@ -171,8 +171,8 @@ async fn agreements_are_listed_in_pages() {
     let all = e.done("GET", ALL, json!({})).await;
     let items = all["items"].as_array().unwrap();
     assert_eq!(items.len(), 22);
-    assert!(items[..20].iter().all(|v| v["out_state"] == "waiting"));
-    assert_eq!(items[20]["in_state"], "agreed");
+    assert!(items[..20].iter().all(|v| v["outbound_state"] == "waiting"));
+    assert_eq!(items[20]["inbound_state"], "agreed");
     let broken = items[21].as_object().unwrap();
     assert_eq!(broken["unreadable"], json!(true));
     assert_eq!(
@@ -249,10 +249,10 @@ async fn an_agreement_is_with_another_organization() {
         (of("acme"), both.clone(), "not its own"),
         (of("system"), both.clone(), "platform's own organization"),
         (of("Partner"), both.clone(), "other organization"),
-        (of("partner"), json!({"lets_in": true}), "not the JSON"),
+        (of("partner"), json!({"inbound_access": true}), "not the JSON"),
         (
             of("partner"),
-            json!({"lets_in": true, "lets_out": true, "why": "x"}),
+            json!({"inbound_access": true, "outbound_access": true, "why": "x"}),
             "not the JSON",
         ),
     ] {
@@ -272,14 +272,14 @@ async fn an_agreement_is_changed_as_it_was_read() {
     let e = Env::with_partner().await;
     let first = e.done("PUT", OURS, says(true, false)).await;
     let mut back = first.clone();
-    back["lets_out"] = json!(true);
+    back["outbound_access"] = json!(true);
     let second = e.done("PUT", OURS, back.clone()).await;
-    assert_eq!(second["lets_out"], json!(true));
+    assert_eq!(second["outbound_access"], json!(true));
     let stored = e.raw(OURS_KEY).await;
     refused(e.by_key("PUT", OURS, back).await, 409, "");
     let mut agreed = second.clone();
-    agreed["in_state"] = json!("agreed");
-    refused(e.by_key("PUT", OURS, agreed).await, 400, "in_state");
+    agreed["inbound_state"] = json!("agreed");
+    refused(e.by_key("PUT", OURS, agreed).await, 400, "inbound_state");
     let with_etag = |read: &Value| {
         let etag = read["etag"].as_str().unwrap();
         format!("{OURS}?etag={}", etag.replace('"', "%22"))
@@ -297,7 +297,7 @@ async fn an_agreement_is_changed_as_it_was_read() {
     let mut asked = says(true, false);
     asked["etag"] = read["etag"].clone();
     let made = e.done("PUT", OURS, asked).await;
-    assert_eq!(made["lets_in"], json!(true));
+    assert_eq!(made["inbound_access"], json!(true));
     e.put(OURS_KEY, json!({"v": 9})).await;
     e.done("DELETE", OURS, json!({})).await;
     e.store.shutdown().await.unwrap();
@@ -312,7 +312,7 @@ async fn the_agreements_of_an_organization_are_bounded() {
         e.put(&format!("iam/orgs/acme/outside/{other}"), v).await;
     };
     put("broken", json!({"v": 9})).await;
-    for i in 2..MAX_LET_IN {
+    for i in 2..MAX_INBOUND {
         let other = format!("in{i}");
         put(&other, record(&other, true, false)).await;
     }
@@ -325,7 +325,7 @@ async fn the_agreements_of_an_organization_are_bounded() {
     refused(e.by_key("PUT", OURS, says(true, true)).await, 400, full);
 
     // More than one read of the list has.
-    let others = (3..MAX_LET_OUT).map(|i| format!("out{i}"));
+    let others = (3..MAX_OUTBOUND).map(|i| format!("out{i}"));
     let puts: Vec<_> = others
         .map(|other| Operation::Put {
             key: at(&format!("iam/orgs/acme/outside/{other}")),
@@ -386,7 +386,7 @@ async fn a_deleted_organization_s_agreements_go_with_it() {
     let waits = (json!("waiting"), json!("waiting"));
     assert_eq!(e.states(OURS).await, waits);
     let listed = e.done("GET", ALL, json!({})).await;
-    assert_eq!(listed["items"][0]["in_state"], "waiting");
+    assert_eq!(listed["items"][0]["inbound_state"], "waiting");
     let (status, v) = e.by_key("POST", new, json!({"spec": {}})).await;
     assert!(status.is_client_error(), "{v}");
     e.store.shutdown().await.unwrap();
@@ -397,7 +397,7 @@ async fn a_deleted_organization_s_agreements_go_with_it() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_agreement_is_written_on_what_was_read() {
     let e = Env::with_partner().await;
-    for i in 1..MAX_LET_IN {
+    for i in 1..MAX_INBOUND {
         let other = format!("in{i}");
         let key = format!("iam/orgs/acme/outside/{other}");
         e.put(&key, record(&other, true, false)).await;

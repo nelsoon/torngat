@@ -26,8 +26,8 @@ fn partner() -> Scope {
     Scope::Organization { org }
 }
 
-fn both(lets_in: bool, lets_out: bool) -> Value {
-    json!({"lets_in": lets_in, "lets_out": lets_out})
+fn both(inbound_access: bool, outbound_access: bool) -> Value {
+    json!({"inbound_access": inbound_access, "outbound_access": outbound_access})
 }
 
 fn with(reference: &Value) -> Value {

@@ -496,8 +496,8 @@ async fn a_guest_who_is_admin_creates_and_disables_a_user() {
         .does(&guest, "POST", &format!("{max}:disable"), json!({}))
         .await;
     assert_eq!(off["status"]["state"], "disabled");
-    let lets_out = "/v1/orgs/acme/externalOrganizations/partner";
-    s.e.done("DELETE", lets_out, json!({})).await;
+    let outbound_access = "/v1/orgs/acme/externalOrganizations/partner";
+    s.e.done("DELETE", outbound_access, json!({})).await;
     assert_eq!(s.get(max, &guest).await.0, 401);
     let read = s.e.done("GET", max, json!(null)).await;
     assert_eq!(read, off);

@@ -17,7 +17,7 @@
 use axum::extract::{Extension, Path, State};
 use torngat_api::iam::Node;
 use torngat_api::external::{
-    ExternalId, AllowExternalRequest, AllowedExternal, MAX_ACCOUNTS_LET_OUT,
+    ExternalId, AllowExternalRequest, AllowedExternal, MAX_ACCOUNTS_OUTBOUND,
     NewExternalIdRequest,
 };
 use torngat_api::tenancy::StateKey;
@@ -356,9 +356,9 @@ async fn has_room(st: &AppState, org: &Name) -> Result<(), ApiError> {
     loop {
         let rows = st.seam.list(&all, after.as_ref(), MAX_PAGE).await?;
         there += rows.len();
-        if there >= MAX_ACCOUNTS_LET_OUT {
+        if there >= MAX_ACCOUNTS_OUTBOUND {
             return Err(ApiError::FailedPrecondition(format!(
-                "the service accounts of orgs/{org} are allowed into {MAX_ACCOUNTS_LET_OUT} \
+                "the service accounts of orgs/{org} are allowed into {MAX_ACCOUNTS_OUTBOUND} \
                  organizations in all, the most there can be: take one back first"
             )));
         }

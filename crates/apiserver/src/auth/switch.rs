@@ -54,7 +54,7 @@ use crate::trusts::{says_so, says_so_at};
 const SERVICE_CLIENT: &str = "service-account";
 
 /// Switches of the people and the service accounts of one organization at another, those that ended and are
-/// not yet removed too. There are at most [`torngat_api::external::MAX_LET_IN`] times as many at one
+/// not yet removed too. There are at most [`torngat_api::external::MAX_INBOUND`] times as many at one
 /// organization.
 pub const MAX_SWITCHES: u32 = 256;
 
@@ -302,8 +302,8 @@ impl Switch {
             return Ok(None);
         }
 
-        let [lets_in, lets_out] = agreed.each_ref().map(|key| found.at(key));
-        let Some(since) = agreed_since((to, lets_in), (&self.org, lets_out)) else {
+        let [inbound_access, outbound_access] = agreed.each_ref().map(|key| found.at(key));
+        let Some(since) = agreed_since((to, inbound_access), (&self.org, outbound_access)) else {
             return Err(self.refused(to));
         };
         let there = found.state_of(to).map_err(|_| {

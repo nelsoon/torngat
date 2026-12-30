@@ -430,7 +430,7 @@ impl Writers {
         self.post(&format!("{app}/keys"), key("ci", 1)).await;
         self.delete(&format!("{app}/keys/ci")).await;
 
-        let both = json!({"lets_in": true, "lets_out": true});
+        let both = json!({"inbound_access": true, "outbound_access": true});
         let ours = &format!("{ACME}/externalOrganizations/partner");
         self.done("PUT", ours, both.clone()).await;
         let theirs = format!("{PARTNER}/externalOrganizations/acme");

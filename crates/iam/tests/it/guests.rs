@@ -307,12 +307,12 @@ fn a_condition_counts_for_a_guest() {
     let allowed = |got| matches!(got, Ok(Outcome::Allow { .. }));
 
     let (role, of_theirs) = (given(Some("asked")), ruled(outside("partner", 2)));
-    for (w, lets_in) in [(&role, true), (&of_theirs, false)] {
-        assert!(allowed(asks(w, Some(lets_in), Suspended::No)));
-        let refused = asks(w, Some(!lets_in), Suspended::No);
+    for (w, inbound_access) in [(&role, true), (&of_theirs, false)] {
+        assert!(allowed(asks(w, Some(inbound_access), Suspended::No)));
+        let refused = asks(w, Some(!inbound_access), Suspended::No);
         assert!(matches!(refused, Ok(Outcome::Deny { .. })), "{refused:?}");
         assert_eq!(asks(w, None, Suspended::No), Err(Undecided::NoAnswer));
-        let suspended = asks(w, Some(lets_in), Suspended::Whole);
+        let suspended = asks(w, Some(inbound_access), Suspended::Whole);
         assert_eq!(suspended, Ok(Outcome::Suspended));
     }
     let of_others = ruled(outside("other", 3));

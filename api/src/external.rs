@@ -12,14 +12,14 @@ use crate::tenancy::SYSTEM_ORGANIZATION;
 use crate::{Etag, Name};
 
 /// Most organizations whose people one organization lets in.
-pub const MAX_LET_IN: usize = 32;
+pub const MAX_INBOUND: usize = 32;
 /// Most organizations that one organization lets its people out to.
-pub const MAX_LET_OUT: usize = 1024;
+pub const MAX_OUTBOUND: usize = 1024;
 
 /// Why an organization cannot say this of another.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum ExternalError {
-    #[error("lets_in and lets_out are both false: delete it instead")]
+    #[error("inbound_access and outbound_access are both false: delete it instead")]
     Neither,
     #[error("an organization lets in and out people of others, not its own")]
     Itself,
@@ -39,9 +39,9 @@ pub enum ExternalError {
 pub struct PutExternalAgreementRequest {
     /// Whether the other organization's people may come into this one, and later its service accounts
     /// that are trusted here one by one.
-    pub lets_in: bool,
+    pub inbound_access: bool,
     /// Whether this organization's people may go to the other one, and later its service accounts.
-    pub lets_out: bool,
+    pub outbound_access: bool,
     /// Of what is there now, as it was read: refused if it has changed since. Absent: whatever is
     /// there, if anything is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -51,7 +51,7 @@ pub struct PutExternalAgreementRequest {
 impl PutExternalAgreementRequest {
     /// Checks what `org` would say of `other`. Whether there is such an organization is not told.
     pub fn validate_between(&self, org: &Name, other: &Name) -> Result<(), ExternalError> {
-        if !self.lets_in && !self.lets_out {
+        if !self.inbound_access && !self.outbound_access {
             return Err(ExternalError::Neither);
         }
         two_customers(org, other)
@@ -96,19 +96,19 @@ pub enum AgreementState {
 pub struct ExternalAgreement {
     /// The other organization's name.
     pub name: Name,
-    /// Whether its people may come into this one. Absent, as `lets_out` is, when what is stored cannot
+    /// Whether its people may come into this one. Absent, as `outbound_access` is, when what is stored cannot
     /// be read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub lets_in: Option<bool>,
+    pub inbound_access: Option<bool>,
     /// Whether this organization's people may go there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub lets_out: Option<bool>,
-    /// Whether the other one lets its people out to this one. Only with `lets_in`.
+    pub outbound_access: Option<bool>,
+    /// Whether the other one lets its people out to this one. Only with `inbound_access`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub in_state: Option<AgreementState>,
-    /// Whether the other one lets this one's people in. Only with `lets_out`.
+    pub inbound_state: Option<AgreementState>,
+    /// Whether the other one lets this one's people in. Only with `outbound_access`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub out_state: Option<AgreementState>,
+    pub outbound_state: Option<AgreementState>,
     pub etag: Etag,
     #[cfg_attr(feature = "schema", schemars(with = "Option<crate::schema::Time>"))]
     #[serde(
@@ -124,7 +124,7 @@ pub struct ExternalAgreement {
 
 /// Most organizations that the service accounts of one organization may be allowed into, all of its
 /// accounts together: one that two of them are is counted twice.
-pub const MAX_ACCOUNTS_LET_OUT: usize = 1024;
+pub const MAX_ACCOUNTS_OUTBOUND: usize = 1024;
 
 /// What says for which organization a service account acts, beside the account's name: the platform makes
 /// it, another one for each organization, and it is no secret.
@@ -289,12 +289,12 @@ mod tests {
     #[test]
     fn what_an_organization_can_say_of_another() {
         let name = |n: &str| Name::new(n).unwrap();
-        let says = |lets_in, lets_out, org: &str, other: &str| {
-            let asked = read(json!({"lets_in": lets_in, "lets_out": lets_out})).unwrap();
+        let says = |inbound_access, outbound_access, org: &str, other: &str| {
+            let asked = read(json!({"inbound_access": inbound_access, "outbound_access": outbound_access})).unwrap();
             asked.validate_between(&name(org), &name(other))
         };
-        for (lets_in, lets_out) in [(true, false), (false, true), (true, true)] {
-            let says = |org, other| says(lets_in, lets_out, org, other);
+        for (inbound_access, outbound_access) in [(true, false), (false, true), (true, true)] {
+            let says = |org, other| says(inbound_access, outbound_access, org, other);
             assert_eq!(says("acme", "partner"), Ok(()));
             assert_eq!(says("acme", "acme"), Err(ExternalError::Itself));
             assert_eq!(says("acme", "system"), Err(ExternalError::System));
@@ -310,10 +310,10 @@ mod tests {
     fn an_agreement_is_said_whole() {
         for bad in [
             json!({}),
-            json!({"lets_in": true}),
-            json!({"lets_out": true}),
-            json!({"lets_in": true, "lets_out": null}),
-            json!({"lets_in": true, "lets_out": false, "organization": "partner"}),
+            json!({"inbound_access": true}),
+            json!({"outbound_access": true}),
+            json!({"inbound_access": true, "outbound_access": null}),
+            json!({"inbound_access": true, "outbound_access": false, "organization": "partner"}),
         ] {
             assert!(read(bad.clone()).is_err(), "{bad}");
         }

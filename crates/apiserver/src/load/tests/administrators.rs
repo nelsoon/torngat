@@ -145,7 +145,7 @@ async fn a_first_code_is_written_on_what_it_read() {
     let role = json!({"permissions": ["network.networks.list"]});
     let account = "/v1/orgs/fresh/serviceAccounts?service_account_id=app";
     let partner = "/v1/orgs/fresh/externalOrganizations/partner";
-    let agreement = json!({"lets_in": false, "lets_out": true});
+    let agreement = json!({"inbound_access": false, "outbound_access": true});
     for (method, uri, body, want) in [
         ("POST", account, json!({}), 409),
         ("PUT", partner, agreement, 409),

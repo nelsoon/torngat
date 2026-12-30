@@ -109,8 +109,8 @@ pub(super) struct Keys {
 impl Keys {
     pub(super) fn new(of: &Arc<Guest>) -> Result<Self, ApiError> {
         let home = of.scope();
-        let [lets_in, lets_out] = both(&of.at, &of.home)?;
-        let mut keys = vec![state_key(&home)?, suspension_key(&home)?, lets_in, lets_out];
+        let [inbound_access, outbound_access] = both(&of.at, &of.home)?;
+        let mut keys = vec![state_key(&home)?, suspension_key(&home)?, inbound_access, outbound_access];
         keys.extend(of.by.keys(&of.home)?);
         let of = of.clone();
         Ok(Self { of, keys })
@@ -138,13 +138,13 @@ impl Keys {
         let stamps = stamps.collect();
         let mut read = read.into_iter();
         let mut next = || read.next().flatten();
-        let (state, suspension, lets_in, lets_out) = (next(), next(), next(), next());
+        let (state, suspension, inbound_access, outbound_access) = (next(), next(), next(), next());
 
         let home = of.scope();
         let state = state.map(|v| read_state(&home, &v)).transpose();
         let state = state.map_err(|_| keys[0].clone())?;
         let is_there = state.is_some_and(|s| s.uid == of.home_uid && s.state == Life::Active);
-        let since = agreed_since((&of.at, lets_in.as_ref()), (&of.home, lets_out.as_ref()));
+        let since = agreed_since((&of.at, inbound_access.as_ref()), (&of.home, outbound_access.as_ref()));
         let is_agreed = since.is_some_and(|since| since < of.revision);
         let providers = match &of.by {
             By::Person { .. } => {

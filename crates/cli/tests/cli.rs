@@ -2736,21 +2736,21 @@ async fn organizations_let_people_in_and_out() {
     const HEAD: &str = "ORGANIZATION LETS IN LETS OUT";
     ok("org create acme").await;
     ok("org create partner").await;
-    ok("outside set acme/partner --lets-in").await;
+    ok("outside set acme/partner --inbound").await;
     assert_eq!(table("acme").await, [HEAD, "partner waiting no"]);
-    ok("outside set partner/acme --lets-in --lets-out").await;
+    ok("outside set partner/acme --inbound --outbound").await;
     assert_eq!(table("acme").await, [HEAD, "partner agreed no"]);
     assert_eq!(table("partner").await, [HEAD, "acme waiting agreed"]);
     let one = ok("outside show partner/acme").await.json();
-    assert_eq!(one["in_state"], "waiting");
+    assert_eq!(one["inbound_state"], "waiting");
     // What is not given is not allowed any more.
-    ok("outside set partner/acme --lets-in").await;
+    ok("outside set partner/acme --inbound").await;
     assert_eq!(table("acme").await, [HEAD, "partner waiting no"]);
     ok("outside delete partner/acme").await;
     refused("outside get partner/acme", 1, "NOT_FOUND").await;
-    refused("outside set acme/partner", 2, "--lets-in").await;
-    refused("outside set partner --lets-in", 2, "ORG/OTHER").await;
-    refused("outside set acme/acme --lets-in", 1, "not its own").await;
+    refused("outside set acme/partner", 2, "--inbound").await;
+    refused("outside set partner --inbound", 2, "ORG/OTHER").await;
+    refused("outside set acme/acme --inbound", 1, "not its own").await;
     refused("outside list", 2, "--org").await;
     refused("outside list --org acme --project acme/x", 1, "--project").await;
     e.store.shutdown().await.unwrap();
@@ -6342,7 +6342,7 @@ async fn key_armour_is_refused_in_every_free_text_input() {
         vec!["access", "list", "--org=acme", "--role=@"],
         vec!["outside", "list", "--org=@"],
         vec!["outside", "get", "@"],
-        vec!["outside", "set", "@", "--lets-in"],
+        vec!["outside", "set", "@", "--inbound"],
         vec!["deny-rule", "delete", "@"],
         vec!["deny-rule", "create", "acme/x", "--for=@", "--changes"],
         vec![

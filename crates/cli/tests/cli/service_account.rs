@@ -379,8 +379,8 @@ async fn a_service_account_trusts_another_organization_s() {
     let a = Accounts::new().await;
     a.e.ok(&["org", "create", "partner"]).await;
     for half in [
-        ["acme/partner", "--lets-in"],
-        ["partner/acme", "--lets-out"],
+        ["acme/partner", "--inbound"],
+        ["partner/acme", "--outbound"],
     ] {
         a.e.ok(&[&["outside", "set"], &half[..]].concat()).await;
     }

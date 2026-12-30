@@ -65,10 +65,10 @@ pub(crate) enum ExternalCmd {
         /// The people of OTHER may come into ORG, and its service accounts that you trust one
         /// by one: a role in ORG is what lets them do something
         #[arg(long, group = "ways")]
-        lets_in: bool,
+        inbound_access: bool,
         /// The people of ORG may go to OTHER, and its service accounts
         #[arg(long, group = "ways")]
-        lets_out: bool,
+        outbound_access: bool,
     },
     /// Take back all that ORG says of OTHER, both ways. Works while ORG is suspended too
     Delete(One),
@@ -88,12 +88,12 @@ pub(crate) async fn run(c: &Client, cli: &Cli, cmd: &ExternalCmd) -> Result<(), 
         }
         ExternalCmd::Set {
             one,
-            lets_in,
-            lets_out,
+            inbound_access,
+            outbound_access,
         } => {
             let asked = PutExternalAgreementRequest {
-                lets_in: *lets_in,
-                lets_out: *lets_out,
+                inbound_access: *inbound_access,
+                outbound_access: *outbound_access,
                 etag: None,
             };
             let Between { org, other } = &one.name;

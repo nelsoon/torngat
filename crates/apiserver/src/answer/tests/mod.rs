@@ -367,8 +367,8 @@ impl Stored {
         let agreement = StoredAgreement {
             v: Format,
             organization: acme.clone(),
-            lets_in: false,
-            lets_out: true,
+            inbound_access: false,
+            outbound_access: true,
             update_time: trust.create_time,
             updated_by: MARKERS[0].to_owned(),
         };
@@ -704,8 +704,8 @@ impl Stored {
         let agreement = StoredAgreement {
             v: Format,
             organization: outside.name,
-            lets_in: outside.lets_in.unwrap(),
-            lets_out: outside.lets_out.unwrap(),
+            inbound_access: outside.inbound_access.unwrap(),
+            outbound_access: outside.outbound_access.unwrap(),
             update_time: time,
             updated_by: MARKERS[0].to_owned(),
         };
@@ -1270,7 +1270,7 @@ fn row(route: &Route) -> Option<Row> {
             all: Some(all.clone()),
             ..row(ok)
         };
-        let asked = json!({"lets_in": true, "lets_out": true});
+        let asked = json!({"inbound_access": true, "outbound_access": true});
         let mut stale_too = asked.clone();
         stale_too["etag"] = json!(crate::revision::etag(testing::cluster(), 1));
         return Some(match route.verb {

@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use torngat_api::external::MAX_ACCOUNTS_LET_OUT;
+use torngat_api::external::MAX_ACCOUNTS_OUTBOUND;
 use torngat_iam::StoredAllowed;
 use torngat_store::{MAX_OPERATIONS, Operation};
 
@@ -324,7 +324,7 @@ async fn the_allowed_organizations_of_an_organization_are_bounded() {
     );
     // More than one read of the list has.
     e.allow_many("app", app, 1000).await;
-    e.allow_many("web", web, MAX_ACCOUNTS_LET_OUT - 1002).await;
+    e.allow_many("web", web, MAX_ACCOUNTS_OUTBOUND - 1002).await;
     let broken = "iam/orgs/acme/outsideaccounts/web/broken";
     e.put(broken, json!({"v": 9})).await;
     let last = e.done("PUT", ONE, json!({})).await;
@@ -359,7 +359,7 @@ async fn the_allowed_organizations_of_an_organization_are_bounded() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_deleted_account_takes_its_allowed_organizations_with_it() {
     // None, as many as fit beside it, one more, and all that there can be.
-    for n in [0, 7, 8, MAX_ACCOUNTS_LET_OUT - 2] {
+    for n in [0, 7, 8, MAX_ACCOUNTS_OUTBOUND - 2] {
         let (e, app) = Env::with_accounts().await;
         let web = uid_of(
             &e.done("GET", "/v1/orgs/acme/serviceAccounts/web", json!({}))
@@ -555,7 +555,7 @@ async fn an_allowed_organization_is_written_on_what_was_read() {
         last = now;
     }
 
-    e.allow_many("app", app, MAX_ACCOUNTS_LET_OUT - 1).await;
+    e.allow_many("app", app, MAX_ACCOUNTS_OUTBOUND - 1).await;
     let (reached, go) = e.store.pause_after_next_get(at(ONE_KEY));
     let meanwhile = async {
         reached.await.unwrap();

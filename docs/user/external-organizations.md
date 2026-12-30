@@ -10,10 +10,10 @@ Then the people of the one can go to the other, where they may do what a role al
 
 ```sh
 # At acme, whose machines the people of partner are to run:
-torngat external-org set acme/partner --lets-in
+torngat external-org set acme/partner --inbound
 
 # At partner:
-torngat external-org set partner/acme --lets-out
+torngat external-org set partner/acme --outbound
 
 torngat external-org list --org acme
 torngat external-org show acme/partner
@@ -25,7 +25,7 @@ torngat external-org delete acme/partner
   half. **You are not told why**: maybe not yet, maybe not any more, maybe there is no organization of that name. Check the
   name with the people you know there: **what you say of a name that nobody has yet waits for whoever gets that name**. That
   alone gives them nothing: they need a role in your organization too.
-- `set` replaces what you said before. To allow both ways, give `--lets-in` and `--lets-out` together.
+- `set` replaces what you said before. To allow both ways, give `--inbound` and `--outbound` together.
 - `unreadable` means that what is stored is damaged. It lets nobody in or out: `set` it again, or delete it.
 - `set` with what you say already changes nothing.
 - `delete` takes back both ways at once, whatever the other organization says. It works while your organization is suspended
@@ -136,9 +136,9 @@ A person's session at another organization is made with the one at their own: `P
 | Take it back | `DELETE /v1/orgs/{org}/externalOrganizations/{other}` |
 
 ```json
-{"lets_in": true, "lets_out": false}
+{"inbound_access": true, "outbound_access": false}
 ```
 
 Both fields are needed. With the `etag` that you read beside them, the request is refused with `409 ABORTED` when somebody
-changed it since. `in_state` and `out_state` in the answer are `agreed` or `waiting`, each only when you allow that way;
+changed it since. `inbound_state` and `outbound_state` in the answer are `agreed` or `waiting`, each only when you allow that way;
 take a word that you do not know for `waiting`.
