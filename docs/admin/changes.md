@@ -44,7 +44,8 @@ node; without them no update can be made.
 - A deny rule says in `status.local_users` which of the organization's local users that it names are disabled or gone.
 - Local users can be in groups, up to 64 in an organization: `/v1/orgs/{org}/groups` ([how](../user/access.md#groups-of-local-users)). Whoever is added
   to one or removed is signed out. The permissions are new: `iam.groups.list` and `.get` in `admin` and `auditor`, `.create`, `.update`, `.delete`,
-  `.addMember` and `.removeMember` in `admin` alone. A role of an organization's own can have all but the last two.
+  `.addMember` and `.removeMember` in `admin` alone. A role of an organization's own can have none of
+  `.update`, `.addMember` and `.removeMember`. No role, deny rule or eligibility can name such a group yet.
 - An organization with a local user, or a group of them, is not empty: it gets no first code of its emergency account.
 
 ## Folders

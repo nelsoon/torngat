@@ -4,7 +4,10 @@
 use torngat_accounts::{Group as LocalGroup, MAX_GROUPS};
 use torngat_api::group::MAX_GROUPS_PER_ORGANIZATION;
 
+use torngat_iam::LOCAL_PROVIDER;
+
 use super::super::conditions::{Says, cond};
+use super::super::troubleshoot::{LIST, question};
 use super::users::{ANN, NEW_ANN, USERS, key_of, uid_of, with_ada};
 use super::*;
 
@@ -314,6 +317,76 @@ async fn a_group_is_deleted_once_nobody_is_in_it() {
         assert_eq!(counted(&left), 0, "{key}: {left}");
         s.does(&ada, "DELETE", OPS, json!({})).await;
         assert_eq!(s.everything().await.len(), was - 3, "{key}");
+    }
+
+    // Nothing says of a user whose record cannot be read in which groups they are: they are in none, and are
+    // neither put into one nor taken out.
+    let cat = s.new_user(&ada, "cat").await;
+    s.does(&ada, "POST", NEW_OPS, json!({})).await;
+    let with_cat = s.does(&ada, "POST", ADD, user("cat")).await;
+    assert_eq!(counted(&with_cat), 1);
+    s.e.put_raw(&key_of("users", cat), b"x".to_vec()).await;
+    for uri in [ADD, REMOVE] {
+        s.is_refused(&ada, ("POST", uri), user("cat"), (503, "unavailable"))
+            .await;
+    }
+    let seen = s.does(&ada, "GET", OPS, json!(null)).await;
+    assert_eq!(counted(&seen), 0);
+    s.does(&ada, "DELETE", OPS, json!({})).await;
+    s.end().await;
+}
+
+/// Of somebody put into a group and a delete of it at once, one is refused: no user has the uid of a group that
+/// is gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_and_a_delete_do_not_both_pass() {
+    let (s, ada) = with_ada().await;
+    let ann = s.new_user(&ada, "ann").await;
+    for round in 0..12 {
+        let group = uid_of(&s.does(&ada, "POST", NEW_OPS, json!({})).await);
+        let (added, deleted) = tokio::join!(
+            s.by(&ada, "POST", ADD, user("ann")),
+            s.by(&ada, "DELETE", OPS, json!({}))
+        );
+        let groups = s.user_at(ann).await.groups().to_vec();
+        if added.0 == 200 {
+            assert_eq!(deleted.0, 400, "{round}: {}", deleted.1);
+            assert_eq!(groups, [group], "{round}");
+            s.does(&ada, "POST", REMOVE, user("ann")).await;
+            s.does(&ada, "DELETE", OPS, json!({})).await;
+        } else {
+            assert_eq!((added.0, deleted.0), (404, 200), "{round}: {}", added.1);
+            assert!(groups.is_empty(), "{round}: {groups:?}");
+        }
+    }
+    s.end().await;
+}
+
+/// Why a local user may do something is told by the groups that their record has.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn why_is_told_by_the_groups_of_the_record() {
+    let (s, ada) = with_ada().await;
+    let ops = uid_of(&s.does(&ada, "POST", NEW_OPS, json!({})).await);
+    let ann = s.new_user(&ada, "ann").await;
+    // As nothing names a group yet, it is stored.
+    let binding = Uuid::now_v7();
+    let mut given = grant(binding, &org(), Some(s.e.acme), "viewer", "ops");
+    given["principal"] = json!({
+        "kind": "group", "provider": LOCAL_PROVIDER, "provider_uid": s.e.acme, "id": ops,
+    });
+    s.e.put(&format!("iam/orgs/acme/bindings/{binding}"), given)
+        .await;
+    for (uri, access) in [
+        (None, "denied"),
+        (Some(ADD), "allowed"),
+        (Some(REMOVE), "denied"),
+    ] {
+        if let Some(uri) = uri {
+            s.does(&ada, "POST", uri, user("ann")).await;
+        }
+        let who = json!({"kind": "user", "provider": LOCAL_PROVIDER, "id": ann});
+        let told = s.e.why(question(who, LIST, &web())).await;
+        assert_eq!(told["access"], access, "{uri:?}: {told}");
     }
     s.end().await;
 }

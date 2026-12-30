@@ -103,6 +103,30 @@ sessions end. The passkey that she makes with it replaces them all. For yourself
   eligibilities that name her, as who may ask or as an approver. The refusal says which they are. An exception of a deny rule does not count: a
   deleted user is let through no more. Somebody created later under the name is another person, with none of her roles.
 
+## Groups
+
+Local users can be in **groups**, which an `admin` makes in the API. A group of your identity provider is another thing: that one is
+managed there. No role, deny rule or eligibility can name a group of local users yet.
+
+```
+POST /v1/orgs/acme/groups?group_id=network-team
+{"spec": {"display_name": "Network team"}}
+
+POST /v1/orgs/acme/groups/network-team:addMember
+{"user": "marie"}
+```
+
+- **Whoever is added or removed is signed out**, and has the groups of now once they sign in again. To add somebody who is in the group
+  already changes nothing, and so does to remove somebody who is not.
+- `:removeMember`, with the same body, takes somebody out. `GET .../groups/network-team/members` says who is in it, and
+  `status.groups` of a user which groups they are in, by the groups' `uid`.
+- `PATCH` changes the display name, and `:rename` with `{"name": "net"}` the name. It is the same group, with the same members.
+- `DELETE` deletes a group that has no members: remove them first. A group that is made later under the name is another.
+- An organization can have 64 groups, and a user can be in 32. An `admin` and an `auditor` see them all.
+- An `admin` whose role ends (it was [asked for](access.md#say-who-may-get-a-role-for-a-time)) adds others and not themself. One whose role has a
+  condition adds nobody.
+- While the operator has frozen your organization no group changes. To keep somebody out then, use `torngat user disable`.
+
 ## What the list shows
 
 `torngat user list --org acme` has the name, the `uid`, the state, the passkeys and until when a code can be used.

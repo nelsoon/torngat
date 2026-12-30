@@ -285,7 +285,7 @@ async fn a_role_names_only_a_user_who_is_there() {
         (local(None, damaged), "cannot be read".into()),
         (local(None, "ann"), "named by their uid".into()),
         (local(None, &upper), "named by their uid".into()),
-        (group(None, ann.uid()), "no groups yet".into()),
+        (group(None, ann.uid()), "cannot be named yet".into()),
     ];
     let rules = |id: &str| format!("{RULES}?deny_rule_id={id}");
     let count = async || {

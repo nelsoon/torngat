@@ -44,7 +44,7 @@ use crate::role_bindings::{shown_author, still_there};
 use crate::routes::Target;
 use crate::tenancy::delete::state_as;
 use crate::tenancy::{Body, changed, log_change, resolved, unreadable, write_at};
-use crate::users::{is_caller, put, uid_there, users};
+use crate::users::{is_caller, names as user_names, put, uid_there, users};
 use crate::{ApiError, AppState, pages};
 
 /// The custom method that gives a group another name: `{group}:rename`.
@@ -114,12 +114,19 @@ struct View {
     groups: BTreeMap<Uuid, (u64, Option<Stored>)>,
     /// By their name. One whose record cannot be read is in no group, as nothing says in which.
     users: BTreeMap<String, User>,
+    /// The names that a user has, those of whom no record can be read too.
+    user_names: BTreeSet<String>,
 }
 
 impl View {
     /// Of the organization `org`, which has the `uid`.
     async fn read(st: &AppState, org: &Name, uid: Uuid) -> Result<Self, ApiError> {
-        let of = vec![below(org, "groupnames")?, groups(org)?, users(org)?];
+        let of = vec![
+            below(org, "groupnames")?,
+            groups(org)?,
+            users(org)?,
+            user_names(org)?,
+        ];
         let set = ReadSet::new(Vec::new(), of)?;
         let read = match st.seam.read_set(set, st.loads.by()).await {
             // As only records that this server did not write are.
@@ -130,7 +137,7 @@ impl View {
         };
         let mut rows = read.prefixes.into_iter();
         let mut next = || rows.next().unwrap_or_default().into_iter();
-        let (names, groups, users) = (next(), next(), next());
+        let (names, groups, users, user_names) = (next(), next(), next(), next());
         let by_uid = |(key, v): (Key, Versioned)| Some((last_segment(&key).parse().ok()?, v));
         Ok(Self {
             names: names
@@ -144,6 +151,9 @@ impl View {
                 .filter_map(by_uid)
                 .filter_map(|(id, v)| User::decode(uid, id, &v.value))
                 .map(|user| (user.name().to_owned(), user))
+                .collect(),
+            user_names: user_names
+                .map(|(key, _)| last_segment(&key).to_owned())
                 .collect(),
         })
     }
@@ -431,6 +441,8 @@ async fn act_in(
     let (of, by) = (&within.of, &within.by);
     // Another group that has the name by now is not the one that was asked for.
     let mut first = None;
+    // Who was asked about when they were to be added: the decision on it holds for each round.
+    let mut asked = None;
     for failed in 0..CAS_RETRIES {
         if failed > 0 {
             retry_wait(failed).await;
@@ -452,7 +464,7 @@ async fn act_in(
             if let (Act::Update(sent), true) = (act, compares) {
                 sent.compare(&read.shown(st, a.name.clone()))?;
             }
-            match decide(st, by, &a, &view, &read, act).await? {
+            match decide(st, (by, &mut asked), &a, &view, &read, act).await? {
                 Some(decided) => decided,
                 None => return Ok(Some(read.shown(st, a.name))),
             }
@@ -528,7 +540,7 @@ fn create(
 /// What `act` does to the group of which `read` was read; `None`: nothing.
 async fn decide(
     st: &AppState,
-    by: &Authorized,
+    by: (&Authorized, &mut Option<Uuid>),
     a: &GroupName,
     view: &View,
     read: &Read,
@@ -608,15 +620,20 @@ async fn decide(
 
 /// Puts the user into the group `uid`, of which `read` was read, or takes them out.
 async fn change_member(
-    by: &Authorized,
+    (by, asked): (&Authorized, &mut Option<Uuid>),
     a: &GroupName,
     view: &View,
     (read, uid): (&Read, Uuid),
     (user, is_added): (&Name, bool),
 ) -> Result<Option<Decided>, ApiError> {
     let who = format!("orgs/{}/users/{user}", a.org);
-    let user = view.users.get(user.as_str());
-    let user = user.ok_or_else(|| invalid(format!("there is no local user {who}")))?;
+    let user = match view.users.get(user.as_str()) {
+        Some(user) => user,
+        None if view.user_names.contains(user.as_str()) => {
+            return Err(unreadable(&who, "it is not a record this version writes"));
+        }
+        None => return Err(invalid(format!("there is no local user {who}"))),
+    };
     let after = if is_added {
         user.added_to(uid).map_err(|why| match why {
             Refused::Full => ApiError::FailedPrecondition(format!(
@@ -631,7 +648,10 @@ async fn change_member(
         return Ok(None);
     };
     let (members, how) = if is_added {
-        may_add(by, is_caller(by, user.uid())).await?;
+        if *asked != Some(user.uid()) {
+            may_add(by, is_caller(by, user.uid())).await?;
+            *asked = Some(user.uid());
+        }
         (read.members + 1, "added to")
     } else {
         (read.members - 1, "removed from")

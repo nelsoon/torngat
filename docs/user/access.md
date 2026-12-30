@@ -181,6 +181,8 @@ the last lines name those that would do. It changes nothing.
   who is disabled is told as the people of a disabled identity provider are: `denied`, on a line of its own, with no role named.
 - `allowed` for `iam.users.resetPasskeys` does not cover the passkeys of another `admin`, or of one whom an
   eligibility names for it: only the [emergency account](#the-emergency-account) resets those.
+- `iam.groups.addMember` is `allowed` for an `admin` whose role has a condition, who can add nobody to a [group](users.md#groups), and for one
+  who has the role [for a time](#say-who-may-get-a-role-for-a-time), who cannot add themself.
 - **The [platform's support](#let-the-platforms-support-in)** is asked about as `platform_support`. The roles named for it are those that you can approve.
 - For a service account no role of the organization's own is named among those that would do.
 - **A service account that is disabled** is said on a line of its own. The first line is then what it would get once it is enabled: until then every

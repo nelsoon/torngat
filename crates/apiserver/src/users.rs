@@ -109,7 +109,8 @@ pub(crate) fn users(org: &Name) -> Result<Prefix, ApiError> {
         .map_err(|e| ApiError::Internal(e.to_string()))
 }
 
-fn names(org: &Name) -> Result<Prefix, ApiError> {
+/// Where the names of those users are.
+pub(crate) fn names(org: &Name) -> Result<Prefix, ApiError> {
     Prefix::new("iam", ["orgs", org.as_str(), "local", "usernames"])
         .map_err(|e| ApiError::Internal(e.to_string()))
 }

@@ -16,6 +16,7 @@ pub enum Class {
     /// user has the code that signs them in, who changes one lets a disabled one in again, and who
     /// disables them can take every administrator away. Who adds a member to a group of local users gives
     /// them all that the group has, and who removes one takes it, and what a deny rule says of the group.
+    /// Who renames one can give its name to another, to which an administrator then adds by mistake.
     /// Who adds a platform image, or changes
     /// where images may come from, gets into the instances that customers start from platform
     /// images. Who deletes a deny rule lifts it, and who makes one takes away what others hold.
@@ -68,6 +69,7 @@ impl Permission {
             | Self::IamUsersDisable
             | Self::IamUsersResetPasskeys
             | Self::IamUsersRemovePasskey
+            | Self::IamGroupsUpdate
             | Self::IamGroupsAddMember
             | Self::IamGroupsRemoveMember
             | Self::IamServiceAccountsUpdate
@@ -148,7 +150,6 @@ impl Permission {
             | Self::IamGroupsList
             | Self::IamGroupsGet
             | Self::IamGroupsCreate
-            | Self::IamGroupsUpdate
             | Self::IamGroupsDelete
             | Self::IamServiceAccountsList
             | Self::IamServiceAccountsCreate
@@ -333,7 +334,7 @@ iam.users.removePasskey: PredefinedOnly
 iam.groups.list: Open
 iam.groups.create: Open
 iam.groups.get: Open
-iam.groups.update: Open
+iam.groups.update: PredefinedOnly
 iam.groups.delete: Open
 iam.groups.addMember: PredefinedOnly
 iam.groups.removeMember: PredefinedOnly
