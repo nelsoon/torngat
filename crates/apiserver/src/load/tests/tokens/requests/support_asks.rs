@@ -27,6 +27,41 @@ fn id_of(v: &Value) -> &str {
     text(v, "/uid")
 }
 
+/// Whether `v` has `name` anywhere, in a key or in a part of a value too, but for the values that are random and
+/// can have its letters by chance: an etag, and what is wholly a uid or a key's fingerprint.
+fn has_name(v: &Value, name: &str) -> bool {
+    let is_fingerprint = |s: &str| {
+        let hex = s.strip_prefix("torngatk1-sha256:");
+        hex.is_some_and(|hex| hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+    };
+    match v {
+        Value::String(s) => s.contains(name) && Uuid::parse_str(s).is_err() && !is_fingerprint(s),
+        Value::Array(all) => all.iter().any(|v| has_name(v, name)),
+        Value::Object(all) => all
+            .iter()
+            .any(|(key, v)| key.contains(name) || (key != "etag" && has_name(v, name))),
+        Value::Null | Value::Bool(_) | Value::Number(_) => false,
+    }
+}
+
+/// [`has_name`] is not misled by a random value, and finds a name wherever else it is.
+#[test]
+fn a_name_is_looked_for_past_what_is_random() {
+    let id = "01a2c4fc-3ada-7029-9806-df558f4a17bd";
+    let key = format!("torngatk1-sha256:{}", "ada0".repeat(16));
+    let random = json!({"uid": id, "etag": "\"xadaw\"", "key": {"fingerprint": key}});
+    assert!(!has_name(&random, "ada"), "{random}");
+    for v in [
+        json!("ada"),
+        json!({"by": format!("user:orgs/acme/idp/\"ada\" of {id}")}),
+        json!({"by": [{"id": "xadax"}]}),
+        json!({"key": {"fingerprint": "torngatk1-sha256:ada"}}),
+        json!({"ada": 1}),
+    ] {
+        assert!(has_name(&v, "ada"), "{v}");
+    }
+}
+
 impl SignedIn {
     /// The operators' answer to `method uri body` of the administrator's key, which has this status.
     async fn operators(&self, (method, uri): (&str, &str), body: Value, status: u16) -> Value {
@@ -118,7 +153,7 @@ async fn the_organization_lets_support_in() {
     let read = s.operators(("GET", &theirs), json!(null), 200).await;
     assert_eq!(read["approved"]["role"], "editor");
     assert_eq!(read["approved"]["until"], given["approved"]["until"]);
-    assert!(!read.to_string().contains("ada"), "{read}");
+    assert!(!has_name(&read, "ada"), "{read}");
 
     // Either side ends it: support itself first.
     let end = format!("{theirs}:revoke");
@@ -142,7 +177,7 @@ async fn the_organization_lets_support_in() {
     let read = s.operators(("GET", &one), json!(null), 200).await;
     assert_eq!(read["ended"]["cause"], "ended");
     assert!(read["ended"].get("key").is_none(), "{read}");
-    assert!(!read.to_string().contains("ada"), "{read}");
+    assert!(!has_name(&read, "ada"), "{read}");
 
     // Its role binding is removed as any other, which its request says.
     let id = s.supports(on_web("viewer")).await;
@@ -192,7 +227,7 @@ async fn who_answers_support() {
     let one = format!("{ASKS}/{id}");
     let read = s.operators(("GET", &one), json!(null), 200).await;
     assert_eq!(read["ended"]["cause"], "denied");
-    assert!(!read.to_string().contains("cid"), "{read}");
+    assert!(!has_name(&read, "cid"), "{read}");
     s.end().await;
 }
 
