@@ -11,6 +11,8 @@ use crate::testing::FormulaProgram;
 
 const ON_ORG: &str = "/v1/orgs/acme/roleBindings";
 pub(super) const ON_WEB: &str = "/v1/orgs/acme/projects/web/roleBindings";
+const MOVE_WEB: &str = "/v1/orgs/acme/projects/web:move";
+const MOVE_A: &str = "/v1/orgs/acme/folders/a:move";
 
 /// [`SignedIn`] with a formula program that knows `yes` and the one form of an approval's condition, by the time of
 /// the request and as much later as `later` says, in seconds.

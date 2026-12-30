@@ -746,7 +746,7 @@ pub fn gives_admin(b: &BindingRecord) -> bool {
     b.role.as_str() == "admin"
         && b.role_owner.is_none()
         && b.condition.is_none()
-        && !matches!(b.principal, Grantee::ServiceAccount(_))
+        && matches!(b.principal, Grantee::User(_) | Grantee::Group(_))
 }
 
 fn administrators<'a>(
@@ -759,7 +759,7 @@ fn administrators<'a>(
     let counts = move |to: &Grantee| match to {
         Grantee::User(who) => !is_local(who) || signs_in(&who.id),
         Grantee::Group(who) => !is_local(who),
-        Grantee::ServiceAccount(_) => false,
+        Grantee::ServiceAccount(_) | Grantee::PlatformSupport {} => false,
     };
     // With no other organization to come from, a guest's role gives nothing.
     on.bindings.iter().filter(move |stored| {

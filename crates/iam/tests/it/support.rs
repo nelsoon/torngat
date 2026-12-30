@@ -2,12 +2,12 @@
 //! approved gives it, and nothing by the administrator's key that it comes with.
 
 use torngat_api::deny::DenyPrincipal;
-use torngat_api::iam::{Node, NotApplied, Principal as Grantee};
+use torngat_api::iam::{Node, NotApplied, Origin, Principal as Grantee};
 use torngat_api::identity::Groups;
 use torngat_iam::{
-    Answer, Catalogue, Frozen, Give, Outcome, Owner, Permission, Principal as Caller, Provider,
-    StoredDenyRule, Undecided, User, Who, belongs, decide, first_lacking, is_guest, may_give,
-    standing,
+    Answer, Catalogue, Frozen, Give, Gives, Outcome, Owner, Permission, Principal as Caller,
+    Provider, Reach, StoredDenyRule, Undecided, User, Who, belongs, decide, first_lacking,
+    is_guest, may_give, may_give_this, standing,
 };
 use torngat_pki::admin::AdminFingerprint;
 
@@ -159,6 +159,42 @@ fn support_gives_no_role() {
     let facts = w.facts(&acme);
     let asked = may_give(&catalogue, &facts, &ann(), &role("viewer"), scope(&acme));
     assert_eq!(asked, Ok(Give::Yes));
+}
+
+/// Its role binding is an approval's, and what an approval gives is given to others until its end: not by it,
+/// as a role, as permissions of a new one, or by a move.
+#[test]
+fn support_gives_nothing_by_its_approval() {
+    let catalogue = Catalogue::predefined();
+    let acme = org("acme");
+    let until = condition("until noon");
+    let gives = |who: &Who, to: Grantee, gives: &Gives| {
+        let mut w = world();
+        w.grant(100, &acme, "editor", to);
+        let given = &mut w.bindings[0];
+        (given.origin, given.request) = (Origin::Approval, Some(uid(100)));
+        given.condition = Some(until.clone());
+        let mut facts = w.facts(&acme);
+        facts.answers.insert(until.formula.clone(), Answer::True);
+        may_give_this(&catalogue, &facts, who, READ, gives, scope(&acme)).unwrap()
+    };
+    for reach in [Reach::Others, Reach::Giver, Reach::StoredRole] {
+        for given in [
+            Gives::Role(role("viewer"), None, reach),
+            Gives::Permissions([READ].into(), reach),
+        ] {
+            let by_support = gives(&Who::Support, support(), &given);
+            assert!(
+                matches!(by_support, Give::NotHeld(Some(_))),
+                "{given:?}: {by_support:?}"
+            );
+            // A person who has the same by an approval gives it to others.
+            let by_ann = gives(&ann(), principal(CORP, "ann"), &given);
+            assert_eq!(by_ann == Give::Yes, reach == Reach::Others, "{given:?}");
+        }
+    }
+    let moves = gives(&Who::Support, support(), &Gives::Place);
+    assert_eq!(moves, Give::OnlyForATime(READ, Reach::Place));
 }
 
 /// It ends when the condition of its role binding does, and has nothing where that cannot be said.
