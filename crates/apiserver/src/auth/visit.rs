@@ -401,7 +401,9 @@ fn no_visit(gate: &Gate, by: &Principal) -> ApiError {
     gate.state.places.denied(by);
     match by {
         Principal::ServiceAccount { .. } => ApiError::NoServiceVisit,
-        Principal::User(_) | Principal::AdminKey { .. } => ApiError::NoVisit,
+        Principal::User(_) | Principal::AdminKey { .. } | Principal::Support { .. } => {
+            ApiError::NoVisit
+        }
     }
 }
 

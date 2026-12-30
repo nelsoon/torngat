@@ -378,7 +378,7 @@ impl Sent {
                 };
                 (acts.organization, acts.organization_uid, by)
             }
-            Principal::AdminKey { .. } => return None,
+            Principal::AdminKey { .. } | Principal::Support { .. } => return None,
         };
         Some(Visitor {
             home,

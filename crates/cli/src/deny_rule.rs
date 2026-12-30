@@ -78,6 +78,7 @@ fn parse_who(s: &str) -> Result<DenyPrincipal, &'static str> {
             Principal::User(who) => DenyPrincipal::User(who),
             Principal::Group(who) => DenyPrincipal::Group(who),
             Principal::ServiceAccount(account) => DenyPrincipal::ServiceAccount(account),
+            Principal::PlatformSupport {} => return Err(FORM),
         },
     })
 }

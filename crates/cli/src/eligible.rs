@@ -62,7 +62,9 @@ fn parse_member(s: &str) -> Result<Member, &'static str> {
     let member = match parse_principal(s) {
         Ok(Principal::User(who)) => Member::User(who),
         Ok(Principal::Group(who)) => Member::Group(who),
-        Ok(Principal::ServiceAccount(_)) | Err(_) => return Err(FORM),
+        Ok(Principal::ServiceAccount(_) | Principal::PlatformSupport {}) | Err(_) => {
+            return Err(FORM);
+        }
     };
     if member.identity().organization.is_some() {
         return Err(FORM);

@@ -716,7 +716,10 @@ pub(crate) async fn whoami(
 /// What a caller is told of itself, at the organization `at`.
 pub(crate) fn who(by: Principal, at: &Name) -> WhoAmI {
     match by {
-        Principal::AdminKey { name, .. } => WhoAmI::AdminKey { name },
+        // Support is refused before: it belongs to no organization.
+        Principal::AdminKey { name, .. } | Principal::Support { name, .. } => {
+            WhoAmI::AdminKey { name }
+        }
         Principal::ServiceAccount { account, .. } => WhoAmI::ServiceAccount {
             name: account.owner.full_name(&account.name),
             uid: account.uid,

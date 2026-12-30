@@ -998,6 +998,7 @@ fn given_to(who: Principal) -> String {
         Principal::User(who) => format!("user:{}", of(who)),
         Principal::Group(who) => format!("group:{}", of(who)),
         Principal::ServiceAccount(a) => a.owner.full_name(&a.account),
+        Principal::PlatformSupport {} => "the platform's support".into(),
     }
 }
 

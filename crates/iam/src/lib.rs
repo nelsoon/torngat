@@ -108,6 +108,12 @@ pub enum Principal {
         /// The key the connection proved.
         fingerprint: AdminFingerprint,
     },
+    /// The holder of an administrator key on the customers' API: the platform's support, who has in an
+    /// organization what a support access that it approved gives, and nothing by the key.
+    Support {
+        name: Name,
+        fingerprint: AdminFingerprint,
+    },
     /// A program that proved a key of a service account.
     ServiceAccount {
         account: Account,
@@ -161,7 +167,7 @@ impl Principal {
     /// acts, that one too, with its uid.
     pub fn author(&self) -> String {
         match self {
-            Self::AdminKey { .. } => self.name().to_string(),
+            Self::AdminKey { .. } | Self::Support { .. } => self.name().to_string(),
             Self::ServiceAccount { account, .. } => {
                 let its = account.owner.full_name(&account.name);
                 let own = format!("serviceAccount:{its} ({})", account.uid);
@@ -175,11 +181,12 @@ impl Principal {
     }
 
     /// The administrator key this caller proved, its name and itself. `None` for anyone else: a
-    /// service account's key is no administrator's, and a person proved none.
+    /// service account's key is no administrator's, and a person proved none; and for support, whom the
+    /// key gives nothing.
     pub fn admin_key(&self) -> Option<(&Name, AdminFingerprint)> {
         match self {
             Self::AdminKey { name, fingerprint } => Some((name, *fingerprint)),
-            Self::ServiceAccount { .. } | Self::User(_) => None,
+            Self::Support { .. } | Self::ServiceAccount { .. } | Self::User(_) => None,
         }
     }
 
@@ -190,9 +197,9 @@ impl Principal {
     }
 }
 
-/// A caller's name for people: an administrator key's name, or `serviceAccount:` and the account's
-/// full name, its owner in it, with ` for ` and that of the service of another organization that acts as it,
-/// or what a [`Person`] is shown as. No key's name has a `:`, so none passes for an account or a person.
+/// A caller's name for people: an administrator key's name, with `support ` before it where the caller is
+/// support, or `serviceAccount:` and the account's full name, its owner in it, with ` for ` and that of the
+/// service of another organization that acts as it, or what a [`Person`] is shown as. No key's name has a `:` or a space, so none passes for another.
 #[derive(Debug)]
 pub struct Label<'a>(&'a Principal);
 
@@ -200,6 +207,7 @@ impl fmt::Display for Label<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.0 {
             Principal::AdminKey { name, .. } => name.fmt(f),
+            Principal::Support { name, .. } => write!(f, "support {name}"),
             Principal::ServiceAccount { account, .. } => {
                 let full_name = account.owner.full_name(&account.name);
                 write!(f, "serviceAccount:{full_name}")?;
@@ -226,6 +234,9 @@ impl fmt::Debug for Principal {
         match self {
             Self::AdminKey { fingerprint, .. } => {
                 f.debug_tuple("AdminKey").field(fingerprint).finish()
+            }
+            Self::Support { fingerprint, .. } => {
+                f.debug_tuple("Support").field(fingerprint).finish()
             }
             Self::ServiceAccount { account, key } => f
                 .debug_struct("ServiceAccount")

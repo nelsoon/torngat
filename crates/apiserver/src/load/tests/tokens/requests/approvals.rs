@@ -10,15 +10,15 @@ use super::*;
 use crate::testing::FormulaProgram;
 
 const ON_ORG: &str = "/v1/orgs/acme/roleBindings";
-const ON_WEB: &str = "/v1/orgs/acme/projects/web/roleBindings";
+pub(super) const ON_WEB: &str = "/v1/orgs/acme/projects/web/roleBindings";
 const MOVE_WEB: &str = "/v1/orgs/acme/projects/web:move";
 const MOVE_A: &str = "/v1/orgs/acme/folders/a:move";
 
 /// [`SignedIn`] with a formula program that knows `yes` and the one form of an approval's condition, by the time of
 /// the request and as much later as `later` says, in seconds.
-struct Timed {
-    s: SignedIn,
-    later: Arc<AtomicI64>,
+pub(super) struct Timed {
+    pub(super) s: SignedIn,
+    pub(super) later: Arc<AtomicI64>,
     _program: FormulaProgram,
 }
 
@@ -27,7 +27,7 @@ fn time_of(text: &str) -> OffsetDateTime {
 }
 
 impl Timed {
-    async fn new() -> Self {
+    pub(super) async fn new() -> Self {
         let mut s = SignedIn::new().await;
         let later = Arc::<AtomicI64>::default();
         let socket = s.e._dir.path().join("formulas");
@@ -83,7 +83,7 @@ impl SignedIn {
     }
 
     /// What `who` is answered who asks for the networks of the project `web`.
-    async fn networks(&self, who: &str) -> u16 {
+    pub(super) async fn networks(&self, who: &str) -> u16 {
         let by = self.signed(who).await;
         self.get(NETWORKS, &by).await.0.as_u16()
     }

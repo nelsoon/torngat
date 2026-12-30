@@ -492,6 +492,10 @@ impl Given {
     fn grantee(&self, asked: &Grantee) -> Result<(Grantee, Option<Condition>), ApiError> {
         let who = match asked {
             Grantee::User(who) | Grantee::Group(who) => who,
+            // Refused before ([`RoleBindingError::PlatformSupport`]).
+            Grantee::PlatformSupport {} => {
+                return Err(RoleBindingError::PlatformSupport.into());
+            }
             Grantee::ServiceAccount(a) => {
                 let (at, uid) = match self.account(asked) {
                     Some(AccountRead::There { at, uid }) => (at.clone(), *uid),
@@ -736,7 +740,7 @@ pub(crate) async fn is_only_administrator(
 fn home_of(to: &Grantee) -> Option<&Name> {
     match to {
         Grantee::User(who) | Grantee::Group(who) => who.organization.as_ref(),
-        Grantee::ServiceAccount(_) => None,
+        Grantee::ServiceAccount(_) | Grantee::PlatformSupport {} => None,
     }
 }
 
@@ -947,7 +951,7 @@ pub(crate) async fn none_names(
 ) -> Result<(), ApiError> {
     let found = searched(st, root, |b| match &b.principal {
         Grantee::User(who) | Grantee::Group(who) => who.provider_uid == Some(uid),
-        Grantee::ServiceAccount(_) => false,
+        Grantee::ServiceAccount(_) | Grantee::PlatformSupport {} => false,
     });
     let found = found.await?;
     if found.is_empty() {
@@ -1069,6 +1073,7 @@ pub(crate) fn shown_as(who: &Grantee) -> String {
         Grantee::User(who) => format!("user {}", of(who)),
         Grantee::Group(who) => format!("group {}", of(who)),
         Grantee::ServiceAccount(a) => a.owner.full_name(&a.account),
+        Grantee::PlatformSupport {} => "the platform's support".to_owned(),
     }
 }
 
