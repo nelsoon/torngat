@@ -33,18 +33,19 @@ const LEAVE: &str = "DELETE /v1/orgs/partner/sessions/current";
 const THERE: &str = "/v1/orgs/partner/projects";
 /// The reference that `acme` has for `partner`, and a service account's switch there.
 const REFERENCE: &str = "00112233445566778899aabbccddeeff";
-const BY_KEY: [&str; 10] = [
+const BY_KEY: [&str; 9] = [
     "--key-file",
     "deploy.pem",
-    "org", "switch",
-    "partner",
+    "service-account",
+    "impersonate",
+    "partner/backups",
     "--from",
     "acme",
-    "--account",
-    "backups",
-    "--reference",
+    "--external-id",
     REFERENCE,
 ];
+/// Where a service account's session at another organization is asked for.
+const IMPERSONATE: &str = "POST /v1/orgs/acme/sessions:impersonate";
 /// Where a code for a passkey of the super admin is handed in for a session.
 const REDEEM: &str = "POST /v1/orgs/acme/passkeys:redeem";
 /// The same for a passkey of a local user.
@@ -365,7 +366,7 @@ fn api_double(state: Arc<Mutex<State>>) -> axum::Router {
             s.sessions.clear();
         }
         if proved && key == s.administrator {
-            let status = match asked == SWITCH {
+            let status = match asked == SWITCH || asked == IMPERSONATE {
                 true => StatusCode::BAD_REQUEST,
                 false => StatusCode::OK,
             };
@@ -384,7 +385,7 @@ fn api_double(state: Arc<Mutex<State>>) -> axum::Router {
                 s.sessions.remove(&token);
             }
         }
-        if [EXCHANGE, SWITCH].contains(&asked.as_str())
+        if [EXCHANGE, SWITCH, IMPERSONATE].contains(&asked.as_str())
             && let Some((status, after)) = s.not_yet.pop_front()
         {
             let code = StatusCode::from_u16(status).unwrap_or_default();
@@ -467,15 +468,16 @@ fn api_double(state: Arc<Mutex<State>>) -> axum::Router {
             return refused();
         };
         let who = json!({"kind": "user", "subject": "ada", "until": at(until)});
-        if [EXCHANGE, SWITCH].contains(&asked.as_str()) {
+        if [EXCHANGE, SWITCH, IMPERSONATE].contains(&asked.as_str()) {
             let body: Value = serde_json::from_slice(body).unwrap();
             let renewal = body["grant"] == "renewal";
-            let (made, ends) = if asked == SWITCH {
-                let asked = if token.is_empty() {
-                    assert!(proved);
-                    let act_as = json!({"account": "backups", "reference": REFERENCE});
-                    json!({"organization": "partner", "act_as": act_as})
+            let (made, ends) = if asked == SWITCH || asked == IMPERSONATE {
+                let asked = if asked == IMPERSONATE {
+                    assert!(token.is_empty() && proved);
+                    json!({"organization": "partner", "service_account": "backups",
+                        "external_id": REFERENCE})
                 } else {
+                    assert!(!token.is_empty());
                     json!({"organization": "partner"})
                 };
                 assert_eq!(body, asked);
@@ -1551,7 +1553,9 @@ async fn a_person_goes_to_another_organization() {
     assert_eq!(s.sent(), []);
 
     // Again, in its place: the one before is ended.
-    let o = s.run(&["--session", "acme", "org", "switch", "partner"]).await;
+    let o = s
+        .run(&["--session", "acme", "org", "switch", "partner"])
+        .await;
     assert_eq!((o.code, o.stderr.as_str()), (0, ""));
     let again = [sent(SWITCH, session_token(0)), sent(LEAVE, switch_token(1))];
     assert_eq!(s.sent(), again);
@@ -1690,7 +1694,11 @@ async fn a_switch_is_made_of_one_s_own_session_alone() {
     assert!(!s.path("partner.json").exists());
     assert_eq!(s.run(&args).await.code, 0);
     s.sent();
-    refused(&["--session", "partner", "org", "switch", "third"], "--session").await;
+    refused(
+        &["--session", "partner", "org", "switch", "third"],
+        "--session",
+    )
+    .await;
     let mut other = s.session(&session_token(0), ahead(3600));
     other["whose"]["subject"] = json!("bob");
     s.keep(&other);
@@ -1714,7 +1722,7 @@ async fn a_service_account_goes_to_another_organization_with_its_key() {
     assert_eq!((o.code, o.stderr.as_str()), (0, ""));
     assert!(o.stdout.contains("session partner"), "{}", o.stdout);
     let sent = |what: &str, token| (what.to_owned(), token, true);
-    let switch = sent(SWITCH, String::new());
+    let switch = sent(IMPERSONATE, String::new());
     assert_eq!(s.sent(), std::slice::from_ref(&switch));
     let kept = s.switch_kept();
     let key_file = s.e.dir.path().join("deploy.pem");
@@ -1780,11 +1788,11 @@ async fn a_switch_by_a_key_says_why_there_is_none() {
         assert!(!o.stderr.contains("sign in"), "{}", o.stderr);
     };
     // A key that says not whom it acts as, half of it, and a session that does.
-    refused(&BY_KEY[..4], 1, "--account").await;
-    refused(&BY_KEY[..8], 2, "--reference").await;
+    refused(&BY_KEY[..4], 2, "<ORG/ACCOUNT>").await;
+    refused(&BY_KEY[..7], 2, "--external-id").await;
     let mut by_session = BY_KEY;
     by_session[..2].copy_from_slice(&["--session", "acme"]);
-    refused(&by_session, 1, "not for a session").await;
+    refused(&by_session, 1, "not a session").await;
     // The name of a person's session is not taken, nor is that of a switch as another account.
     let own = [&BY_KEY[..], &["--as", "acme"]].concat();
     refused(&own, 1, "--as").await;
@@ -1795,7 +1803,7 @@ async fn a_switch_by_a_key_says_why_there_is_none() {
     assert_eq!(s.run(&BY_KEY).await.code, 0);
     s.sent();
     let mut other = BY_KEY;
-    other[7] = "others";
+    other[4] = "partner/others";
     refused(&other, 1, "--as").await;
     assert_eq!(s.sent(), []);
 
@@ -1804,7 +1812,7 @@ async fn a_switch_by_a_key_says_why_there_is_none() {
     let there = ["--session", "partner", "api", "GET", THERE];
     refused(&there, 1, "too old").await;
     let sent: Vec<_> = s.sent().into_iter().map(|(what, ..)| what).collect();
-    assert_eq!(sent, [format!("GET {THERE}"), SWITCH.to_owned()]);
+    assert_eq!(sent, [format!("GET {THERE}"), IMPERSONATE.to_owned()]);
 
     // And its file here: nothing is sent, and a sign-out says that the API was not told.
     std::fs::remove_file(s.e.dir.path().join("deploy.pem")).unwrap();
@@ -1832,7 +1840,7 @@ async fn a_switch_is_never_used_with_another_key_than_made_it() {
     assert_eq!(s.run(&BY_KEY).await.code, 0);
     let there = ["--session", "partner", "api", "GET", THERE];
     let get = |n| (format!("GET {THERE}"), switch_token(n), true);
-    let switch = (SWITCH.to_owned(), String::new(), true);
+    let switch = (IMPERSONATE.to_owned(), String::new(), true);
     s.sent();
 
     s.takes_the_key(3600);
