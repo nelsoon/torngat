@@ -564,7 +564,7 @@ torngat project delete acme/web [--uid UID]
 - `--request-id` takes a UUID that you make: the same command sent again with it makes nothing twice, and prints the
   organization the first one made. With another name or other texts, the same id is refused.
 - `update` changes the texts given and keeps the other. An empty text (`--description ""`) clears it.
-- `org constraints` shows and changes the [limits](../user/projects.md#limits-of-the-organization) on what may be made in an
+- `org constraints` shows and changes the [constraints](../user/projects.md#constraints-of-the-organization) on what may be made in an
   organization. `set` changes the limits given and keeps the others; with `--replace` those not given are taken away.
   `none` in the place of a number is no limit.
 - The customer can read and change the description and labels of its organization and its projects, once there are

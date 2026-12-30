@@ -931,20 +931,20 @@ of its reads, lists, creates and changes:
 - Nothing changes for the administrator's key: where there is a key file, it is used unless a session is
   named. Of `--key-file` and `TORNGAT_SESSION`, the option is used.
 
-## An organization can limit what is made in it
+## Constraints
 
-- `torngat org constraints set` and `PUT /v1/orgs/{org}/constraints` limit the size of instances and volumes, where images of
-  projects come from, and networks with external addresses ([Limits](organizations.md#limits)). There are none until
+- `torngat org constraints set` and `PUT /v1/orgs/{org}/constraints` constrain the size of instances and volumes, where images of
+  projects come from, and networks with external addresses ([Constraints](organizations.md#constraints)). There are none until
   somebody sets them, and what exists then stays as it is.
-- A create or a change over a limit answers `400` with the new status `CONSTRAINT_VIOLATED`. The limits hold for the
+- A create or a change over a constraint answers `400` with the new status `CONSTRAINT_VIOLATED`. The constraints hold for the
   administrator's key too.
-- An organization's `admin` can add limits with a formula of its own, with `torngat custom-constraint` or at
+- An organization's `admin` can add constraints with a formula of its own, with `torngat custom-constraint` or at
   `/v1/orgs/{org}/constraints/custom` ([Custom constraints](../user/projects.md#custom-constraints)). **Those that were saved with an earlier build held nothing
   back; from this one on they refuse**: list them after the update (`torngat custom-constraint list --org ORG`) and delete those that were a trial. A formula that cannot be
   answered for a request refuses it with the new status `CONSTRAINT_FAILED`.
-- After an update with another version of the formula program, each create and change that such a limit is on asks the program
-  twice, as the limits were checked by the version before. Nothing is refused for that, but the program is full sooner. It
-  ends for an organization once the formula of each of its limits is written anew: an `admin` changes it in any way that
+- After an update with another version of the formula program, each create and change that such a constraint is on asks the program
+  twice, as the constraints were checked by the version before. Nothing is refused for that, but the program is full sooner. It
+  ends for an organization once the formula of each of its constraints is written anew: an `admin` changes it in any way that
   means the same, a space inside the formula say (one at the end of
   a formula file is not sent).
 

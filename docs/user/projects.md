@@ -61,13 +61,13 @@ torngat project delete acme/web
 - A list has 100 projects a page, or `page_size` (at most 1000). While the answer has a `next_page_token`, ask again with
   `page_token` set to it. A page can have fewer than you asked for and not be the last.
 
-## Limits of the organization
+## Constraints of the organization
 
-An `admin` of the organization can limit what is made in all its projects. Everybody with a role on the organization can read the
-limits. With a role on a project only, you cannot (`403`): a refusal then tells you the limit you met. There are none until
+An `admin` of the organization can constraint what is made in all its projects. Everybody with a role on the organization can read the
+constraints. With a role on a project only, you cannot (`403`): a refusal then tells you the constraint you met. There are none until
 somebody sets them.
 
-| Limit | What it is for |
+| Constraint | What it is for |
 |---|---|
 | `compute.max_instance` | the most `vcpus` and `memory_mib` of an instance |
 | `storage.max_volume_gib` | the largest volume, the boot disk of an instance too |
@@ -80,25 +80,25 @@ torngat org constraints set acme --max-vcpus 8 --max-volume-gib 500
 torngat org constraints set acme --max-vcpus none
 ```
 
-- They hold for everybody, those who set them too. A request over a limit answers `400 CONSTRAINT_VIOLATED`;
-  `error.details` lists every limit it goes over, with the field and what is allowed. Make it smaller, or ask an `admin`
-  of the organization to change the limit.
-- **What exists stays as it is** when a limit is set: it runs on, can be changed and made smaller. Only making it larger is
+- They hold for everybody, those who set them too. A request over a constraint answers `400 CONSTRAINT_VIOLATED`;
+  `error.details` lists every constraint it goes over, with the field and what is allowed. Make it smaller, or ask an `admin`
+  of the organization to change the constraint.
+- **What exists stays as it is** when a constraint is set: it runs on, can be changed and made smaller. Only making it larger is
   checked. A new instance can still use an external network that a project has already, and an image that was made
   before can still be uploaded.
 - They are no quota: none counts what there is in all. That is [below](#quota).
-- In the API: `GET` and `PUT /v1/orgs/{org}/constraints`. The `PUT` replaces all the limits, and one that you leave out is no
-  limit any more: read them, change `spec`, and send `{"spec": ..., "etag": ...}` with the etag you read. What else you read may stay in,
+- In the API: `GET` and `PUT /v1/orgs/{org}/constraints`. The `PUT` replaces all the constraints, and one that you leave out is no
+  constraint any more: read them, change `spec`, and send `{"spec": ..., "etag": ...}` with the etag you read. What else you read may stay in,
   as it was: another `update_time` or `unreadable` is refused with `400`. `409 ABORTED`
   means that they changed since: read them again.
 - `503` "the constraints of orgs/acme cannot be read" (reason `CONSTRAINTS_UNREADABLE`): what is stored is damaged. Nothing was made or
   changed, and sending the request again does not help. An
-  `admin` of the organization sets all the limits again, with `--replace`.
+  `admin` of the organization sets all the constraints again, with `--replace`.
 
 ### Custom constraints
 
-An `admin` of the organization can add limits of its own, each with a formula in [CEL](https://cel.dev). They hold for
-everybody in all its projects, beside the limits above.
+An `admin` of the organization can add constraints of its own, each with a formula in [CEL](https://cel.dev). They hold for
+everybody in all its projects, beside the constraints above.
 
 With the command-line client:
 
@@ -112,11 +112,11 @@ torngat custom-constraint update acme/prod-size --message 'At most 8 vCPUs.'
 torngat custom-constraint delete acme/prod-size
 ```
 
-A limit is written `ORG/LIMIT`. Put a formula in single quotes, or in a file: `--expression-file size.cel`. `--on create` or
-`--on update` makes the limit count for one of the two only. To see a limit
+A constraint is written `ORG/LIMIT`. Put a formula in single quotes, or in a file: `--expression-file size.cel`. `--on create` or
+`--on update` makes the constraint count for one of the two only. To see a constraint
 (`list`, `show`) you need a role on the organization: with one on a project alone, ask an `admin`.
 
-The same limit in the API:
+The same constraint in the API:
 
 ```
 POST /v1/orgs/acme/constraints/custom?custom_constraint_id=prod-size
@@ -128,34 +128,34 @@ POST /v1/orgs/acme/constraints/custom?custom_constraint_id=prod-size
 }
 ```
 
-- `kind` is `instance`, `volume`, `image` or `network`, and `on` says when the limit counts: `create`, `update` or both. The
+- `kind` is `instance`, `volume`, `image` or `network`, and `on` says when the constraint counts: `create`, `update` or both. The
   request passes when the formula is true; else whoever sent it reads `message`.
-- **What exists stays as it is** when a limit is made. A change of it is checked by the limits on `update` that read a field
-  it changes: with the limit above, an instance of 16 vCPUs can get another label or less memory. A limit that reads nothing of the
-  object, only the project, is checked at every change. To make smaller what is over a limit, compare with `old`, as above.
+- **What exists stays as it is** when a constraint is made. A change of it is checked by the constraints on `update` that read a field
+  it changes: with the constraint above, an instance of 16 vCPUs can get another label or less memory. A constraint that reads nothing of the
+  object, only the project, is checked at every change. To make smaller what is over a constraint, compare with `old`, as above.
 - A stop, a delete and a read are never checked. A start is an update: `resource` is the instance as it is once it runs, with
-  `resource.spec.power_state` `running`, so a limit that reads that field, or none, can refuse to start a stopped instance; and one can refuse to turn a volume's `delete_protection` off. An `admin` of the organization can always
-  delete the limit, and then it can be done.
+  `resource.spec.power_state` `running`, so a constraint that reads that field, or none, can refuse to start a stopped instance; and one can refuse to turn a volume's `delete_protection` off. An `admin` of the organization can always
+  delete the constraint, and then it can be done.
 - A formula reads `resource`, the object as it would be stored (`name`, `labels`, `spec`), `old`, the same before an update,
   `project` (`name`, `tags`) and `request.method`. The fields in `spec` have the names they have in the API, and are always there:
   `0`, `false`, empty text or an empty list when they are not set, so `old.spec.vcpus` is `0` at a create. An image has
   `source.fetched` and `source.host`, the host of its address, in place of the address, and a network has `kind`, `cidr` and
   `provider_network`. User data and SSH keys cannot be read.
 - Look whether a label or a tag is there before you read it: `'env' in resource.labels && resource.labels['env'] == 'prod'`.
-- A limit on volumes does not see boot disks: those are `resource.spec.boot_disk` of an instance. `source.host` is the first
+- A constraint on volumes does not see boot disks: those are `resource.spec.boot_disk` of an instance. `source.host` is the first
   host only: an address can send on to another.
 - The language is a part of CEL: comparisons, `&&`, `||`, `!`, `? :`, `in`, `+ - * / %`, `size`, `contains`, `startsWith`,
   `endsWith`, `has`, `all` and `exists`. Numbers are whole. There are no regular expressions, no conversions and no times.
-- At most 8 limits on one kind, 1,024 bytes for a formula and 256 characters for a message.
+- At most 8 constraints on one kind, 1,024 bytes for a formula and 256 characters for a message.
 - `GET /v1/orgs/{org}/constraints/custom` lists them, and `GET`, `PATCH` and `DELETE .../custom/{name}` are for one. A
-  `PATCH` with any of `on`, `expression` and `message` replaces the limit in one step: there is no moment without it. Its kind
+  `PATCH` with any of `on`, `expression` and `message` replaces the constraint in one step: there is no moment without it. Its kind
   stays. `torngat custom-constraint update` does the same.
 - There is one `etag` for all the constraints of the organization: a change of one makes the `etag` of the others old, and a request
   with an old one is refused (`409`). Leave it out when you change several at once.
 
 #### Try a formula
 
-An `admin` can try a formula on one object before making a limit of it. Nothing is stored, made or changed:
+An `admin` can try a formula on one object before making a constraint of it. Nothing is stored, made or changed:
 
 ```sh
 echo '{"name": "vm1", "spec": {"vcpus": 12, "memory_mib": 4096}}' > vm.json
@@ -178,31 +178,31 @@ torngat custom-constraint test --org acme --kind instance --object-file vm.json 
   `{"expression": "...", "object": {"instance": {"name": "vm1", "spec": {...}}}, "project": {"name": "web", "tags": {"env": "prod"}}}`,
   or with `"existing": {"kind": "instance", "project": "web", "name": "vm1"}` in place of `object` and
   `project`. With `object` kept, it is a change to that object.
-- Only this formula is tried: other limits can still refuse the object, and a change that does not touch what a limit
+- Only this formula is tried: other constraints can still refuse the object, and a change that does not touch what a constraint
   reads is not checked by it.
 - A formula that could not be saved is refused as when it is saved (below). While the operator has suspended the organization, none can
   be tried.
 
-#### When a limit refuses
+#### When a constraint refuses
 
-A create or a change of what a limit is on can be refused with:
+A create or a change of what a constraint is on can be refused with:
 
 | Refused with | Why, and what to do |
 |---|---|
-| `400 CONSTRAINT_VIOLATED` | a formula is false. `error.details` lists every limit that the request is over, those above too; one of these is `custom/` and its name, with its `message`. Ask for something else, or ask an `admin` to change the limit |
-| `400 CONSTRAINT_FAILED` | a formula has no answer for this request: it reads a label or a tag that is not there, divides by zero, or has too much to go through. Sending it again does not help. `error.details` lists these limits: an `admin` corrects or deletes them |
+| `400 CONSTRAINT_VIOLATED` | a formula is false. `error.details` lists every constraint that the request is over, those above too; one of these is `custom/` and its name, with its `message`. Ask for something else, or ask an `admin` to change the constraint |
+| `400 CONSTRAINT_FAILED` | a formula has no answer for this request: it reads a label or a tag that is not there, divides by zero, or has too much to go through. Sending it again does not help. `error.details` lists these constraints: an `admin` corrects or deletes them |
 | `503` "a formula cannot be checked now" | nothing was made or changed. Send the request again. If it stays so while other requests get through, an `admin` makes the formula simpler |
 | `503` "the custom constraints of orgs/acme cannot be read" | see the table below: nothing of these four kinds is made or changed until an `admin` deals with it |
 
-And saving a limit with:
+And saving a constraint with:
 
 | Refused with | Why, and what to do |
 |---|---|
 | `400 INVALID_ARGUMENT` | the formula, the message or a field is not allowed: the text says what, and where in the formula |
-| `400 FAILED_PRECONDITION` | there are 8 limits on that kind already |
-| `409 ALREADY_EXISTS` | the organization has a limit of that name: change that one, or take another name |
+| `400 FAILED_PRECONDITION` | there are 8 constraints on that kind already |
+| `409 ALREADY_EXISTS` | the organization has a constraint of that name: change that one, or take another name |
 | `503` "a formula cannot be checked now" | nothing was stored. Send the request again. If the same formula stays without an answer while others get one, make it simpler |
-| `503` "the custom constraints of orgs/acme cannot be read" (reason `CUSTOM_CONSTRAINTS_UNREADABLE`) | what is stored is damaged, or of another version. If the platform was just updated, or put back to the version before, ask its operator first: the limits may be read again later. Else an `admin` deletes all of them, with `torngat custom-constraint delete-all ORG` or `DELETE /v1/orgs/{org}/constraints/custom`, and makes them again. That is refused while they can be read |
+| `503` "the custom constraints of orgs/acme cannot be read" (reason `CUSTOM_CONSTRAINTS_UNREADABLE`) | what is stored is damaged, or of another version. If the platform was just updated, or put back to the version before, ask its operator first: the constraints may be read again later. Else an `admin` deletes all of them, with `torngat custom-constraint delete-all ORG` or `DELETE /v1/orgs/{org}/constraints/custom`, and makes them again. That is refused while they can be read |
 
 <a id="quota"></a>
 

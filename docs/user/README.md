@@ -34,11 +34,11 @@ then repeat only what is missing (a create repeated after it was made answers `4
 NOT_FOUND`; a change sent with the old `etag` is refused if the first one was made). So a `409` or `404` right after
 you sent a create or delete again may mean that the first one was done. A `503` without the header can be an exception: with
 the reason `CONSTRAINTS_UNREADABLE` in `error.details` nothing was made or changed, and sending it again does not help. An `admin` of
-the organization [sets its limits again](projects.md#limits-of-the-organization). So it is with `QUOTA_UNREADABLE`, but
+the organization [sets its constraints again](projects.md#constraints-of-the-organization). So it is with `QUOTA_UNREADABLE`, but
 the platform's operator sets those, unless the message says that they are the project's.
 
 `400 CONSTRAINT_VIOLATED` means that the request goes over a [limit of the
-organization](projects.md#limits-of-the-organization). Nothing was done: ask for less, or ask an `admin` of the organization
+organization](projects.md#constraints-of-the-organization). Nothing was done: ask for less, or ask an `admin` of the organization
 to change the limit. `400 CONSTRAINT_FAILED` means that a [limit with a formula](projects.md#custom-constraints) could not be
 checked for this request. Nothing was done, and sending it again does not help: an `admin` of the organization corrects that limit.
 

@@ -370,18 +370,18 @@ torngat org update acme --cli-session unset     # 8 hours again
 People cannot sign in to the web interface with their provider yet: this sets what they will get. The [super
 admin](#its-super-admin)'s session is always 1 hour.
 
-## Limits
+## Constraints
 
-An organization can have [limits](../user/projects.md#limits-of-the-organization) on what is made in it. They are the
+An organization can have [constraints](../user/projects.md#constraints-of-the-organization) on what is made in it. They are the
 customer's: an `admin` of the organization sets them. You cannot, with an administrator's key.
 
 - They are no quota: each is about one instance, volume, image or network, and none counts what there is in all: that is a
   [quota](#quotas).
 - What the platform makes by itself is not held back: a boot disk of an instance that was accepted, the volumes of an image.
-- `503` "the constraints of orgs/ORG cannot be read" for the creates in one organization: the stored limits are damaged, and it stays
+- `503` "the constraints of orgs/ORG cannot be read" for the creates in one organization: the stored constraints are damaged, and it stays
   so until they are set again. `torngat org constraints show ORG` says `"unreadable": true`. The customer
   sets them again, with the super admin if need be: `torngat org constraints set ORG ... --replace`.
-- An `admin` can add [limits with a formula](../user/projects.md#custom-constraints), with
+- An `admin` can add [constraints with a formula](../user/projects.md#custom-constraints), with
   `torngat custom-constraint`. `503` "the custom constraints of orgs/ORG cannot be read" is about those. If the platform was just updated
   or put back, the other version may read them: decide that first. Else
   `torngat custom-constraint delete-all ORG` deletes them all, by an `admin` or the super admin, who then makes them again.

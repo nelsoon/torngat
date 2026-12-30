@@ -161,7 +161,7 @@ impl Limits {
             _ if self.replace => json!({}),
             Value::Null => {
                 return Err(
-                    "the limits that are stored cannot be read: give all that you want with \
+                    "the constraints that are stored cannot be read: give all that you want with \
                      --replace"
                         .into(),
                 );
@@ -178,10 +178,10 @@ impl Limits {
 
 #[derive(Subcommand, Debug)]
 pub(crate) enum ConstraintsCmd {
-    /// Show the limits
+    /// Show the constraints
     #[command(visible_alias = "get")]
     Show(NameArg),
-    /// Change the limits given and keep the others. What exists already stays as it is
+    /// Change the constraints given and keep the others. What exists already stays as it is
     Set {
         #[arg(value_parser = parse_name)]
         name: Name,
@@ -325,7 +325,7 @@ pub(crate) enum OrgCmd {
         /// The passkey's name, as `org super-admin` shows it
         passkey: String,
     },
-    /// Limits on what may be made in all the projects of an organization
+    /// Constraints on what may be made in all the projects of an organization
     #[command(subcommand)]
     Constraints(ConstraintsCmd),
     /// Delete an organization in which there is no project any more. Its name is never given to
