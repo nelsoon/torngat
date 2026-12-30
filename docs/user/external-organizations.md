@@ -106,7 +106,6 @@ torngat org switch partner    # back at your own organization
   If it was the current one, commands fail until you say where to go on: `torngat org switch partner`.
 - What happens when the session is over, and how to have no current session at all, is in
   [The current session](../admin/cli.md#the-current-session).
-
 - You do not sign in again: the session there is made of the one you have at your own organization, and **ends with it**. When
   you sign out at your own, you are out everywhere. A switch lasts until your own session is to be renewed; the client then makes
   another one by itself, until your own ends.

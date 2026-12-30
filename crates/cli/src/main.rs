@@ -1092,6 +1092,116 @@ mod tests {
         }
     }
 
+    /// The first word of a command line of `torngat` that names no command or option of it.
+    fn unknown_word<'a>(torngat: &clap::Command, line: &'a str) -> Option<&'a str> {
+        let mut at = torngat;
+        // What a shell puts in is not read.
+        let line = line.split_once("$(").map_or(line, |(before, _)| before);
+        let mut words = line.split_whitespace().skip(1);
+        while let Some(word) = words.next() {
+            if word.starts_with(['#', '|', '>', '&', ';']) {
+                break;
+            }
+            let word = word.trim_matches(['[', ']', '(', ')', ',']);
+            if let Some(option) = word.strip_prefix('-') {
+                let name = option.trim_start_matches('-').split(['=', '|']).next()?;
+                let arg = at.get_arguments().find(|a| {
+                    a.get_long() == Some(name)
+                        || a.get_all_aliases().is_some_and(|all| all.contains(&name))
+                        || a.get_short().is_some_and(|c| name == c.to_string())
+                });
+                match arg {
+                    Some(arg) if arg.get_action().takes_values() && !option.contains('=') => {
+                        words.next();
+                    }
+                    Some(_) => {}
+                    None => return Some(word),
+                }
+            } else if at.has_subcommands() {
+                let mut named = word.split('|').map(|w| at.find_subcommand(w));
+                match named.next().flatten() {
+                    Some(sub) if named.all(|s| s.is_some()) => at = sub,
+                    // A placeholder or an ellipsis, not a word of a command.
+                    _ if !word.starts_with(|c: char| c.is_ascii_lowercase()) => break,
+                    _ => return Some(word),
+                }
+            }
+        }
+        None
+    }
+
+    fn markdown(dir: &std::path::Path, found: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                markdown(&path, found);
+            } else if path.extension().is_some_and(|e| e == "md") {
+                found.push(path);
+            }
+        }
+    }
+
+    /// Every `torngat` command that a guide or a README shows, in a block or in a line of text, names
+    /// commands and options that there are. The map of old names to new ones is not read.
+    #[test]
+    fn the_guides_commands_are_commands() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut files: Vec<_> = [
+            "README.md",
+            "web/README.md",
+            "image/README.md",
+            "docs/README.md",
+        ]
+        .map(|f| root.join(f))
+        .into();
+        markdown(&root.join("docs/user"), &mut files);
+        markdown(&root.join("docs/admin"), &mut files);
+        let mut torngat = Cli::command();
+        torngat.build();
+        let (mut read, mut wrong) = (0, Vec::new());
+        for file in files {
+            let page = std::fs::read_to_string(&file).unwrap();
+            let (mut lines, mut text) = (Vec::new(), String::new());
+            let (mut block, mut map) = (false, false);
+            for line in page.lines() {
+                if line.starts_with("## ") && !block {
+                    map = line == "## Names changed to standard terms (breaking)";
+                }
+                if map {
+                    continue;
+                }
+                if line.trim_start().starts_with("```") {
+                    block = !block;
+                } else if block {
+                    let at = line.find("torngat ");
+                    let at = at.filter(|i| *i == 0 || line[..*i].ends_with([' ', '(']));
+                    lines.extend(at.map(|i| line[i..].to_owned()));
+                } else {
+                    text.push_str(line);
+                    text.push(' ');
+                }
+            }
+            let spans = text.split('`').skip(1).step_by(2);
+            lines.extend(
+                spans
+                    .filter(|s| s.starts_with("torngat "))
+                    .map(str::to_owned),
+            );
+            for line in lines {
+                // The change notes name it as a command that is gone.
+                if line == "torngat org recover" {
+                    continue;
+                }
+                read += 1;
+                if let Some(word) = unknown_word(&torngat, &line) {
+                    wrong.push(format!("{}: `{word}` in {line}", file.display()));
+                }
+            }
+        }
+        assert!(read > 300, "{read}");
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
     #[test]
     fn version_command() {
         assert!(matches!(parsed(&["version"]), Command::Version));

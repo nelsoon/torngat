@@ -164,7 +164,7 @@ torngat login --user --organization acme --sign-in https://signin.example.com
   another cluster's certificate (`--ca-file`, `TORNGAT_CA_FILE`), the client stops and sends nothing. For a new CA
   certificate of your cluster, see [Sign in](#sign-in).
 - To switch to another organization that agreed with yours, run `torngat org switch ORG`
-  ([People of other organizations](external-organizations.md#switch-to-another-organization)).
+  ([External organizations](external-organizations.md#switch-to-another-organization)).
 - A session is of one organization, and works only for what is in it. For anything else the client stops and sends
   nothing. Only when your current session is of another organization than the command names does it look for a second one, made of the
   same sign-in.

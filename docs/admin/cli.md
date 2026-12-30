@@ -95,14 +95,14 @@ no option to skip the check.
   that you name is used on both, and an administrator's key is refused by the customers' API (`403`,
   [what you cannot do there](organizations.md#what-you-cannot-do-in-a-customers-organization)). The key is never taken on the command line, never printed, and never sent: the
   client proves it in the TLS handshake. See [Administrator keys](#administrator-keys).
-- `--session NAME` (`TORNGAT_SESSION`): act with a [session](../user/sign-in.md), a person's sign-in or a service account's switch to another
+- `--session NAME` (`TORNGAT_SESSION`): act with a [session](../user/sign-in.md), a person's sign-in or a service account's impersonation in another
   organization, not with a key file alone. Without it, the key file that you name is used; else the [current session](#the-current-session), if there is one;
   else, for the operators' API, the key file at its default place, if it is there; else the one session there is. Of a session and a key file both given, an option goes before a variable; both as options, or both as
   variables, are refused. `torngat login` makes one, `torngat login --user` one of a [local user](../user/sign-in.md#sign-in-with-a-passkey), and `torngat login --super-admin` one of the organization's [super admin](../user/sign-in.md#the-super-admin), which is used
   without `--session` only when there is no other. A session keeps the API's addresses and the CA certificate it was made with: they are used when neither
   `--api` nor `TORNGAT_API`, or neither `--ca-file` nor `TORNGAT_CA_FILE`, is given. `torngat whoami` says who the API takes you for (with a key, give
   `--organization`), and `torngat logout` ends a session and removes it. `torngat org switch ORG` makes one at another organization
-  of the session you have ([people of other organizations](../user/external-organizations.md#switch-to-another-organization)), and the current one.
+  of the session you have ([external organizations](../user/external-organizations.md#switch-to-another-organization)), and the current one.
   `torngat service-account impersonate` makes one of a service account's key ([service accounts](../user/service-accounts.md#use-it-in-your-program)): that session is used
   beside the key, whose file it names, and only with the key it was made with: another key in the file makes a new one.
 - `--project ORG/PROJECT` (`TORNGAT_PROJECT`): for volumes, instances, and the images and networks of a project. A delete
@@ -138,7 +138,7 @@ every terminal of this user, until the next switch. If you never switch, there i
 | Have no current session again | `torngat org switch --none` |
 
 - Where you have a session of your own at ORG, that one is current, and nothing is asked of the API. Else one is made of your session at your own
-  organization ([people of other organizations](../user/external-organizations.md#switch-to-another-organization)).
+  organization ([external organizations](../user/external-organizations.md#switch-to-another-organization)).
 - **Nothing takes its place by itself.** When the current session is over, or signed out, or another one has its name, commands fail and
   say what to run: no other session and no key file is used.
 - From a current session that cannot be used, `org switch ORG` goes only to a session that is there, of the same person at the same

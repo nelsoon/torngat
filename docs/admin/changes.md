@@ -89,11 +89,19 @@ Old permission names, each renamed as its route above: `tenancy.freezes.list`; `
 `platform.members.forget`; `platform.nodes.withdrawForce`; `platform.newNodesSettings.get`, `.update`; `iam.emergency.get`,
 `.removePasskey`; `platform.organizations.getEmergencyAccount`, `.recoverEmergencyAccount`.
 
+What does not change:
+
+- An operation that ended before the update keeps its reason `FROZEN`.
+- `?account` left out on the `passkeys:` routes means the super admin, as the requests that they replace did.
+
+**Before you update:** delete an identity provider that is named `super-admin`. The web interface would show its people as the super
+admin. No right follows from the name.
+
 ## `torngat org switch` switches
 
 - `torngat org switch ORG` makes the session there the current one: later commands act with it, without `--session`
-  ([how](cli.md#the-current-session)). Before, it only kept the session. `torngat org switch --none` ends that. A session kept by the
-  former `torngat visit` is not the current one until you switch.
+  ([how](cli.md#the-current-session)). Before, it only kept the session. `torngat org switch --none` ends that. A session that is
+  kept there already is not the current one until you switch.
 - If you run `org switch` in a script, its later commands act in that organization, and so do those of your terminals: name the session with
   `--session` or `TORNGAT_SESSION`, and run `torngat org switch --none` after it.
 - **Every change in a customer's organization now prints a line on standard error**, also for who never switches and with a key file:
