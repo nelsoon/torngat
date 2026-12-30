@@ -84,7 +84,7 @@ impl SignedIn {
             groups: torngat_api::identity::Groups::NotStated,
             groups_are_names: true,
             until: from + lasts,
-            emergency: false,
+            super_admin: false,
         };
         let sign_in = torngat_iam::SignIn {
             person: &person,
@@ -1210,9 +1210,9 @@ async fn a_session_secret_never_reaches_the_log_or_an_error() {
 /// over the session that it read. What a deleted organization left goes all at once, its count too
 /// (`tenancy/delete.rs`), on the condition that it is gone.
 ///
-/// The one exception is the session of an organization's emergency account (`auth/emergency.rs`,
-/// `emergency_session_path`). It is at one key, whose path is of the organization alone, so there is never
-/// more than one, whatever the number of sign-ins (`there_is_never_more_than_one_emergency_session`): there is
+/// The one exception is the session of an organization's super admin (`auth/passkey.rs`,
+/// `super_admin_session_path`). It is at one key, whose path is of the organization alone, so there is never
+/// more than one, whatever the number of sign-ins (`there_is_never_more_than_one_super_admin_session`): there is
 /// nothing to count, and in the count it would take a place from the people, or be refused in a full
 /// organization, which it must not be. That file names no other session.
 ///
@@ -1256,26 +1256,26 @@ fn every_writer_of_a_session_writes_the_count() {
     assert!(read > 100, "{read} files");
     named.sort();
     let known = [
-        "apiserver/src/auth/emergency.rs",
+        "apiserver/src/auth/passkey.rs",
         "apiserver/src/auth/exchange.rs",
         "apiserver/src/auth/session.rs",
         "apiserver/src/load/visitor.rs",
-        "iam/src/emergency.rs",
+        "iam/src/super_admin.rs",
         "torngatd/src/backup.rs",
     ];
     assert_eq!(named.len(), known.len(), "{named:?}");
     for (path, known) in named.iter().zip(known) {
         assert!(path.ends_with(known), "{path:?}");
     }
-    let emergency = include_str!("../../../auth/emergency.rs");
-    let where_it_is = include_str!("../../../../../iam/src/emergency.rs");
+    let emergency = include_str!("../../../auth/passkey.rs");
+    let where_it_is = include_str!("../../../../../iam/src/super_admin.rs");
     for text in [emergency, where_it_is] {
-        let others = text.replace("emergency_session_path(", "");
+        let others = text.replace("super_admin_session_path(", "");
         for name in NAMES {
             assert!(!others.contains(name), "{name}");
         }
     }
-    assert!(where_it_is.contains("fn emergency_session_path(org: &Name) ->"));
+    assert!(where_it_is.contains("fn super_admin_session_path(org: &Name) ->"));
     let session = include_str!("../../../auth/session.rs");
     assert!(!session.contains("Transaction::new(") && !session.contains(".transact("));
     // It reads the session at home of a guest.

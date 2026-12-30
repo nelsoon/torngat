@@ -86,8 +86,8 @@ const LIFTED: &str = "ended";
 /// What `iam` holds of `of`, and the entries of folders' lists that are of no project any more
 /// ([`in_folder`]), each with what is there before the object's path. Of a project the role bindings on it
 /// and its tags; of a folder the role bindings on it; of an organization everything: its identity
-/// providers, the role bindings on it and in it, the names of its deleted providers, and its emergency
-/// account with the code. And of a project and an organization, of a keyspace of their own, the limits of
+/// providers, the role bindings on it and in it, the names of its deleted providers, and its super
+/// admin with the code. And of a project and an organization, of a keyspace of their own, the limits of
 /// the quota. It keeps no object from being deleted, and goes after it, before the rows of [`LEFT`].
 /// Written out for the scan of what the serving program touches (`crates/torngatd/tests/store_sides.rs`).
 fn access_of(of: &Node) -> Result<Vec<(Prefix, &'static str)>, ApiError> {
@@ -385,7 +385,7 @@ async fn its_tag_is_read(
         Some(_) => format!("{what} has tags that deny rules read, take them off first: {read}"),
         None => format!(
             "{what} has tags that cannot be read, and deny rules read tags: the organization's \
-             emergency account (in `system`, an administrator's key) can take all of them off, with \
+             super admin (in `system`, an administrator's key) can take all of them off, with \
              DELETE {what}/tagBindings?all=true"
         ),
     }))

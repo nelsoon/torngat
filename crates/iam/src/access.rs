@@ -353,12 +353,12 @@ impl AccessRequestRecord {
             }
     }
 
-    /// Whether `who` can answer the request: a person of the organization, and support's its emergency
-    /// account too, which repairs and hands out no role to a member.
+    /// Whether `who` can answer the request: a person of the organization, and support's its super
+    /// admin too, which repairs and hands out no role to a member.
     pub fn can_answer(&self, who: &Actor) -> bool {
         match who {
             Actor::User(person) => person.organization.is_none() && self.is_somebody(who),
-            Actor::EmergencyAccount {} => self.kind == AccessRequestKind::Support,
+            Actor::SuperAdmin {} => self.kind == AccessRequestKind::Support,
             Actor::ServiceAccount(_) | Actor::AdminKey { .. } => false,
         }
     }
@@ -382,7 +382,7 @@ impl AccessRequestRecord {
                     && valid_principal_id(&who.id)
                     && is_there(who.provider_uid)
             }
-            Actor::EmergencyAccount {} => true,
+            Actor::SuperAdmin {} => true,
             Actor::ServiceAccount(account) => {
                 is_there(account.account_uid) && account.owner.node().org() == self.asked.node.org()
             }
@@ -398,8 +398,8 @@ fn is_author(text: &str) -> bool {
 }
 
 /// Who `by` is, for a record of the organization that has the uid `org`: a person or a service account by
-/// their uids, a guest with their own organization, an administrator's key by its fingerprint. The emergency
-/// account, which is a person to the rest of the code, never as one. `None`: a person of the platform, of
+/// their uids, a guest with their own organization, an administrator's key by its fingerprint. The super
+/// admin, which is a person to the rest of the code, never as one. `None`: a person of the platform, of
 /// whom no record says anything yet, and support, which on the customers' API neither asks nor answers.
 pub fn actor(by: &Principal, org: Uuid) -> Option<Actor> {
     match by {
@@ -413,7 +413,7 @@ pub fn actor(by: &Principal, org: Uuid) -> Option<Actor> {
             account_uid: Some(account.uid),
         })),
         Principal::Support { .. } => None,
-        Principal::User(person) if person.emergency => Some(Actor::EmergencyAccount {}),
+        Principal::User(person) if person.super_admin => Some(Actor::SuperAdmin {}),
         Principal::User(person) => match &person.owner {
             PersonOwner::Platform => None,
             PersonOwner::Organization { name, uid } => {
@@ -431,14 +431,14 @@ pub fn actor(by: &Principal, org: Uuid) -> Option<Actor> {
     }
 }
 
-/// Whether `who` is the person, the account or the emergency account that `actor` says, by uid. No key
+/// Whether `who` is the person, the account or the super admin that `actor` says, by uid. No key
 /// is, as whoever has one reads all there is.
 fn is_actor(actor: &Actor, who: &Who) -> bool {
     match (actor, who) {
         (Actor::User(one), Who::User(user)) => {
-            !user.emergency && one.provider_uid == Some(user.provider_uid) && one.id == user.id
+            !user.super_admin && one.provider_uid == Some(user.provider_uid) && one.id == user.id
         }
-        (Actor::EmergencyAccount {}, Who::User(user)) => user.emergency,
+        (Actor::SuperAdmin {}, Who::User(user)) => user.super_admin,
         (Actor::ServiceAccount(one), Who::Account(account)) => one.account_uid == Some(account.uid),
         _ => false,
     }
@@ -455,7 +455,7 @@ fn is_member(member: &Member, who: &Who) -> bool {
         (Member::Group(to), Groups::Stated(groups)) => groups.contains(&to.id),
         (Member::Group(_), _) => false,
     };
-    named && !user.emergency && member.identity().provider_uid == Some(user.provider_uid)
+    named && !user.super_admin && member.identity().provider_uid == Some(user.provider_uid)
 }
 
 fn is_there(uid: Option<Uuid>) -> bool {

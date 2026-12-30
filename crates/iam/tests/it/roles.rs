@@ -90,8 +90,8 @@ iam.roleBindings.get: admin, auditor
 iam.roleBindings.delete: admin
 iam.policy.get: admin, auditor
 iam.policyTroubleshooter.get: admin, auditor
-iam.emergency.get: admin, auditor
-iam.emergency.removePasskey: admin
+iam.superAdmin.get: admin, auditor
+iam.superAdmin.removePasskey: admin
 iam.roles.create: admin
 iam.roles.update: admin
 iam.roles.delete: admin
@@ -147,8 +147,8 @@ platform.organizations.create: platform.admin
 platform.organizations.get: platform.viewer, platform.admin
 platform.organizations.delete: platform.admin
 platform.organizations.newSetupCode: platform.admin
-platform.organizations.recoverEmergencyAccount: the administrator's key only
-platform.organizations.getEmergencyAccount: platform.admin
+platform.organizations.recoverSuperAdmin: the administrator's key only
+platform.organizations.getSuperAdmin: platform.admin
 platform.accessRequests.list: platform.viewer, platform.admin
 platform.accessRequests.get: platform.viewer, platform.admin
 platform.accessRequests.create: the administrator's key only

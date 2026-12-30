@@ -239,10 +239,10 @@ impl Sent {
     async fn look(&self, state: &AppState) -> Result<Option<Caller>, NotIn> {
         let sent = self.token.as_deref().ok_or(ApiError::Unauthenticated)?;
         let token = sent.session();
-        let of_emergency =
-            matches!(sent, SentToken::Own(_)) && emergency::is_its(token.id(), &self.org);
+        let of_super_admin =
+            matches!(sent, SentToken::Own(_)) && passkey::is_its(token.id(), &self.org);
         let key = match sent {
-            SentToken::Own(_) if of_emergency => emergency::session_key(&self.org)?,
+            SentToken::Own(_) if of_super_admin => passkey::session_key(&self.org)?,
             SentToken::Own(_) => {
                 let (keyspace, path) = session_path(&self.org, token.id());
                 store_key(keyspace, &path)?
@@ -271,8 +271,8 @@ impl Sent {
             };
             match read {
                 Ok(session) => Some(session),
-                // In the one place of the emergency account's session, another is a newer sign-in's.
-                Err(SessionDamage::AnotherHolder) if of_emergency => None,
+                // In the one place of the super admin's session, another is a newer sign-in's.
+                Err(SessionDamage::AnotherHolder) if of_super_admin => None,
                 Err(e) => {
                     self.damaged(&e);
                     None
@@ -422,7 +422,7 @@ pub(super) fn is_web(session: &StoredSession) -> bool {
 }
 
 /// Refuses who came by a provider that has other settings now than they signed in under: stopped,
-/// everybody signed out, or gone; and the emergency account unless it is open by the code that it had
+/// everybody signed out, or gone; and the super admin unless it is open by the code that it had
 /// answered then ([`Loaded::opened_by`]); and a guest unless all that their visit rests on in their own
 /// organization, and between the two, is as it was ([`Loaded::at_home`]). In the view of the decision that
 /// `read` is for; nothing to say where that read neither.
@@ -476,10 +476,10 @@ impl Current {
 
     /// Removes it, with the organization's count, also when it was renewed since it was checked. One that is
     /// gone already is ended too, and so is each one of an organization that is: what is left of those
-    /// goes with it, and no count is written. The emergency account's is in no count, and a newer sign-in's
+    /// goes with it, and no count is written. The super admin's is in no count, and a newer sign-in's
     /// has its key: that one stays. The log says that it was ended `by`.
     pub(super) async fn end(&self, by: &str) -> Result<(), ApiError> {
-        let of_emergency = self.open.stored.answered_code().is_some();
+        let of_super_admin = self.open.stored.answered_code().is_some();
         let visitor = self.open.visitor.as_deref();
         let at = At {
             org: &self.org,
@@ -500,10 +500,10 @@ impl Current {
             let Some(there) = there else {
                 return Ok(());
             };
-            let is_ended = if of_emergency {
+            let is_ended = if of_super_admin {
                 let owner = Owner::Organization(self.org_uid);
                 match StoredSession::decode(owner, &self.open.id, &there.value) {
-                    Ok(_) => emergency::end(&self.state, &self.record.key, there.revision).await?,
+                    Ok(_) => passkey::end(&self.state, &self.record.key, there.revision).await?,
                     Err(SessionDamage::AnotherHolder) => return Ok(()),
                     Err(e) => {
                         tracing::error!(org = %self.org, error = %e, "a session was not ended");

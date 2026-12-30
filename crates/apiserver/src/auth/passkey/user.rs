@@ -159,7 +159,7 @@ impl Stranger {
             groups: Groups::Stated(user.groups().iter().map(Uuid::to_string).collect()),
             groups_are_names: false,
             until: at + MAX_SESSION_LIFE,
-            emergency: false,
+            super_admin: false,
             subject,
         };
         let holder = Holder::person(uid, person.subject.as_str());

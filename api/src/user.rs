@@ -11,13 +11,13 @@ use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use crate::emergency::{MAX_CODE_TTL_SECONDS, MIN_CODE_TTL_SECONDS, NewEmergencyCode};
+use crate::passkey::{MAX_CODE_TTL_SECONDS, MIN_CODE_TTL_SECONDS, NewSuperAdminCode};
 use crate::{Etag, Name};
 
 /// Local users of one organization, those that are disabled too.
 pub const MAX_USERS_PER_ORGANIZATION: usize = 256;
-/// The reason in the refusal of a change that the organization's emergency account alone makes.
-pub const EMERGENCY_ACCOUNT_ONLY: &str = "EMERGENCY_ACCOUNT_ONLY";
+/// The reason in the refusal of a change that the organization's super admin alone makes.
+pub const SUPER_ADMIN_ONLY: &str = "SUPER_ADMIN_ONLY";
 /// Longest `display_name` of a user, in bytes.
 pub const MAX_USER_DISPLAY_NAME_LEN: usize = 64;
 
@@ -78,8 +78,8 @@ impl CreateUserRequest {
 }
 
 /// The bounds of a code are the same for every account.
-fn code(ttl_seconds: Option<u64>) -> NewEmergencyCode {
-    NewEmergencyCode { ttl_seconds }
+fn code(ttl_seconds: Option<u64>) -> NewSuperAdminCode {
+    NewSuperAdminCode { ttl_seconds }
 }
 
 fn check_ttl(seconds: Option<u64>) -> Result<(), UserError> {
@@ -154,7 +154,7 @@ pub struct RenameUserRequest {
 /// that the user has do not sign in from then on, also if the code is never used; with it the user enrols a
 /// new one, which replaces them all. A code that was made before is good for nothing. All sessions of the user are
 /// over. A user who is disabled stays so. For somebody else who has the role `admin` on the organization, also
-/// under a condition or for a time that is over, only the organization's emergency account can do it.
+/// under a condition or for a time that is over, only the organization's super admin can do it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]

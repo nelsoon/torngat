@@ -1,5 +1,5 @@
-//! How the emergency account gets a passkey, in three requests of the sign-in's pages. With a code that the
-//! platform's operator made ([`crate::platform::emergency_codes`]), which each of them brings, the passkey
+//! How the super admin gets a passkey, in three requests of the sign-in's pages. With a code that the
+//! platform's operator made ([`crate::platform::super_admin_codes`]), which each of them brings, the passkey
 //! becomes the only one of the account; without, one more. The rules of [`super`] hold for them too.
 //!
 //! - A code that is not the newest, is over or was used is told as a sign-in that did not hold is:
@@ -27,28 +27,28 @@
 //! ends too when the user is signed out or disabled ([`torngat_accounts::User::generation`]).
 
 use torngat_accounts::{CodeKind, Enrolling, EnrolmentAnswer, EnrolmentCode};
-use torngat_api::emergency::{
-    BeginEmergencyEnrolment, ConfirmEmergencyEnrolment, EmergencyEnrolment, EmergencyError,
-    EnrolEmergencyPasskey,
+use torngat_api::passkey::{
+    BeginPasskeyEnrolment, ConfirmPasskeyEnrolment, PasskeyEnrolment, SuperAdminError,
+    EnrolPasskey,
 };
 use torngat_api::view::Empty;
 
 use super::*;
 use crate::tenancy::delete::state_as;
 
-pub(crate) const BEGIN: &str = "/v1/orgs/{org}/emergency:beginEnrolment";
-pub(crate) const ENROL: &str = "/v1/orgs/{org}/emergency:enrol";
-pub(crate) const CONFIRM: &str = "/v1/orgs/{org}/emergency:confirmEnrolment";
+pub(crate) const BEGIN: &str = "/v1/orgs/{org}/passkeys:beginEnrolment";
+pub(crate) const ENROL: &str = "/v1/orgs/{org}/passkeys:enrol";
+pub(crate) const CONFIRM: &str = "/v1/orgs/{org}/passkeys:confirmEnrolment";
 /// The three routes. They have places of their own.
 pub(super) const PATHS: [&str; 3] = [BEGIN, ENROL, CONFIRM];
 
-/// `POST /v1/orgs/{org}/emergency:beginEnrolment`: the challenge for a new passkey.
+/// `POST /v1/orgs/{org}/passkeys:beginEnrolment`: the challenge for a new passkey.
 pub(crate) async fn begin(
     Extension(by): Extension<Stranger>,
     Path(org): Path<Name>,
     q: Params<AccountQuery>,
-    asked: Body<BeginEmergencyEnrolment>,
-) -> Result<Show<EmergencyEnrolment>, ApiError> {
+    asked: Body<BeginPasskeyEnrolment>,
+) -> Result<Show<PasskeyEnrolment>, ApiError> {
     let of = AccountQuery::of(q, org)?;
     let asked = body(asked)?;
     asked.validate().map_err(invalid)?;
@@ -74,7 +74,7 @@ pub(crate) async fn begin(
         .into_iter()
         .flatten()
         .filter_map(|k| k["alg"].as_i64());
-    Ok(Show(EmergencyEnrolment {
+    Ok(Show(PasskeyEnrolment {
         challenge: part(&asked, "/challenge")?,
         rp_id: part(&asked, "/rp/id")?,
         user_id: part(&asked, "/user/id")?,
@@ -86,14 +86,14 @@ pub(crate) async fn begin(
     }))
 }
 
-/// `POST /v1/orgs/{org}/emergency:enrol`: the challenge for one sign-in with the new passkey, which is
+/// `POST /v1/orgs/{org}/passkeys:enrol`: the challenge for one sign-in with the new passkey, which is
 /// inside it and nowhere else.
 pub(crate) async fn enrol(
     Extension(by): Extension<Stranger>,
     Path(org): Path<Name>,
     q: Params<AccountQuery>,
-    asked: Body<EnrolEmergencyPasskey>,
-) -> Result<Show<EmergencyChallenge>, ApiError> {
+    asked: Body<EnrolPasskey>,
+) -> Result<Show<PasskeyChallenge>, ApiError> {
     let of = AccountQuery::of(q, org)?;
     let asked = body(asked)?;
     let code = of.with(asked.user, asked.code)?;
@@ -110,12 +110,12 @@ pub(crate) async fn enrol(
     to_sign(next)
 }
 
-/// `POST /v1/orgs/{org}/emergency:confirmEnrolment`: the passkey is the account's from here on.
+/// `POST /v1/orgs/{org}/passkeys:confirmEnrolment`: the passkey is the account's from here on.
 pub(crate) async fn confirm(
     Extension(by): Extension<Stranger>,
     Path(org): Path<Name>,
     q: Params<AccountQuery>,
-    asked: Body<ConfirmEmergencyEnrolment>,
+    asked: Body<ConfirmPasskeyEnrolment>,
 ) -> Result<Show<Empty>, ApiError> {
     let of = AccountQuery::of(q, org)?;
     let mut asked = body(asked)?;
@@ -144,7 +144,7 @@ impl Of {
         &self,
         user: Option<Name>,
         code: Option<String>,
-    ) -> Result<Option<SentCode>, EmergencyError> {
+    ) -> Result<Option<SentCode>, SuperAdminError> {
         self.kind.check_user(user.as_ref(), code.is_some())?;
         Ok(code.map(|code| SentCode { user, code }))
     }
@@ -228,7 +228,7 @@ impl Stranger {
     async fn by_passkey(
         &self,
         of: &Of,
-        asked: &EmergencySignInRequest,
+        asked: &PasskeySignInRequest,
     ) -> Result<(Enrolling, Vec<Passkey>, String), ApiError> {
         let (sealed, answer) = (&asked.sealed, answered(asked)?);
         let how: (Check, After) = (Passkeys::finish_proof, Account::proved);
@@ -256,7 +256,7 @@ impl Stranger {
         &self,
         of: &Of,
         code: Option<&SentCode>,
-        asked: &ConfirmEmergencyEnrolment,
+        asked: &ConfirmPasskeyEnrolment,
     ) -> Result<(), ApiError> {
         let answer = answered(&asked.answer)?;
         let (sealed, name) = (&asked.answer.sealed, &asked.name);

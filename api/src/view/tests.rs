@@ -381,7 +381,7 @@ fn a_request_of_support_shown_on_each_side() {
     }
     // Ended by somebody of the organization: the operators read no key, and no name.
     let mut by_them = whole;
-    by_them.ended.as_mut().unwrap().who = Some(Actor::EmergencyAccount {});
+    by_them.ended.as_mut().unwrap().who = Some(Actor::SuperAdmin {});
     let ended = to_json(&SupportRequest::from(by_them).ended);
     assert!(ended.get("key").is_none(), "{ended}");
 }
@@ -439,7 +439,7 @@ fn who_did_something_with_a_request_is_shown() {
     for (who, shown) in [
         (Actor::User(of(None)), None),
         (Actor::User(of(Some("partner"))), None),
-        (Actor::EmergencyAccount {}, None),
+        (Actor::SuperAdmin {}, None),
         (Actor::ServiceAccount(account), None),
         (key, Some(platform)),
     ] {
@@ -487,12 +487,12 @@ fn custom_limit_shown_fields() {
 }
 
 #[test]
-fn emergency_account_shown_fields() {
+fn super_admin_shown_fields() {
     fn is_shown(_: &impl Shown) {}
-    let account = samples::emergency_account();
+    let account = samples::super_admin();
     is_shown(&account);
     let seen = paths(&to_json(&account));
-    assert!(seen.iter().eq(samples::EMERGENCY_ACCOUNT_SHOWN), "{seen:?}");
+    assert!(seen.iter().eq(samples::SUPER_ADMIN_ACCOUNT_SHOWN), "{seen:?}");
 }
 
 /// A project's says nothing of what its organization holds.

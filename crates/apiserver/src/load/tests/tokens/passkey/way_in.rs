@@ -1,4 +1,4 @@
-//! The recovery of the emergency account is how the operator lets somebody into an organization
+//! The recovery of the super admin is how the operator lets somebody into an organization
 //! (#556, owner's decision Q863 a): what an organization can be like, and that it is one for each.
 
 use torngat_api::identity::MAX_PROVIDERS_PER_ORGANIZATION;
@@ -19,7 +19,7 @@ const TOO_MANY_ROLES: usize = 65;
 /// What an organization can be like when nobody administers it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Was {
-    /// But for its emergency account, whose passkeys are lost, as they are in each that has one.
+    /// But for its super admin, whose passkeys are lost, as they are in each that has one.
     Empty,
     NoAccount,
     CodeWaits,
@@ -74,7 +74,7 @@ fn gives(role: &str, provider: &str, id: &str) -> Value {
     json!({"spec": {"role": role, "principal": who}})
 }
 
-impl Emergency {
+impl SuperAdmin {
     async fn damage(&self, key: &str) {
         self.s.e.put_raw(key, b"{".to_vec()).await;
     }
@@ -162,16 +162,16 @@ impl Emergency {
     }
 }
 
-/// Whatever an organization is like, the operator recovers its emergency account, somebody of the customer
+/// Whatever an organization is like, the operator recovers its super admin, somebody of the customer
 /// uses the code, and with that account names a person who administers the organization then: if with a
 /// repair before that, by the account itself, but for the lift of a freeze. This is
 /// the last way in: a state added to an organization that can keep everybody out gets a line here.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn every_state_of_an_organization_has_a_way_in() {
     for was in EVERY {
-        let m = Emergency::new().await;
+        let m = SuperAdmin::new().await;
         m.make_fresh().await;
-        testing::open_emergency_account(&m.s.e.store, "fresh").await;
+        testing::open_super_admin(&m.s.e.store, "fresh").await;
         m.make(was).await;
 
         let code = m.code("fresh", RECOVERY).await;

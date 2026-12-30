@@ -1,5 +1,5 @@
-//! `torngat login --user` and `--emergency`: this command is let in with a passkey of a local user of an
-//! organization, or of its emergency account, for when nobody can sign in at an identity provider, or there is
+//! `torngat login --user` and `--super-admin`: this command is let in with a passkey of a local user of an
+//! organization, or of its super admin, for when nobody can sign in at an identity provider, or there is
 //! none yet.
 //!
 //! The passkey is shown on the platform's sign-in page, which gets a code for it and posts that to this
@@ -37,7 +37,7 @@ pub(super) async fn login(
     let hash = URL_SAFE_NO_PAD.encode(Sha256::digest(secret.expose()));
     let (_, port) = listener.authority.rsplit_once(':').unwrap_or_default();
     let (of, whose) = match account {
-        Account::Emergency => ("", "a passkey of its emergency account"),
+        Account::SuperAdmin => ("", "a passkey of its super admin"),
         Account::User => ("/user", "your passkey"),
     };
     let url = format!("{page}/#{organization}/program/{port}/{hash}{of}");
@@ -69,7 +69,7 @@ pub(super) async fn login(
     };
     let (name, user) = (place.name(), one_line(&subject));
     let who = match account {
-        Account::Emergency => "its emergency account",
+        Account::SuperAdmin => "its super admin",
         Account::User => &user,
     };
     print(&format!(

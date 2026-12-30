@@ -5,8 +5,8 @@
 pub(crate) mod access_requests;
 pub(crate) mod admin_keys;
 pub(crate) mod backup;
-pub(crate) mod emergency_codes;
-pub(crate) mod emergency_status;
+pub(crate) mod super_admin_codes;
+pub(crate) mod super_admin_status;
 pub(crate) mod freezes;
 pub(crate) mod host_networks;
 pub(crate) mod identity_providers;

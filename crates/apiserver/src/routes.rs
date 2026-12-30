@@ -219,8 +219,8 @@ pub enum Access {
     /// No permission: a person of the organization in the path, about the session they came with. An
     /// administrator's key has none, and is told so.
     Session,
-    /// Nobody known: the sign-in of an organization's emergency account, in a browser and of a program,
-    /// and which providers its people sign in with ([`crate::auth::emergency`]). It looks at no credential. No other route takes a caller that is
+    /// Nobody known: the sign-in of an organization's super admin, in a browser and of a program,
+    /// and which providers its people sign in with ([`crate::auth::passkey`]). It looks at no credential. No other route takes a caller that is
     /// not authenticated but the exchange, of a code. And what a browser asks by itself for a session that
     /// it binds, which has a way of its own to say who asks ([`crate::auth::browser`]).
     Stranger,
@@ -966,7 +966,7 @@ pub(crate) const SESSIONS: &str = "/v1/orgs/{org}/sessions";
 pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
     use crate::handlers::*;
     use crate::platform::{
-        self, access_requests as support, admin_keys, backup, emergency_codes, emergency_status,
+        self, access_requests as support, admin_keys, backup, super_admin_codes, super_admin_status,
         freezes as platform_freezes, host_networks, identity_providers as operators, join_tokens,
         members, nodes, operations, organizations, placement, pools, provider_networks, quotas,
         registrations, removals, renewal_tokens, roles, settings, version::get_version,
@@ -975,9 +975,9 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
     use crate::{
         access_requests, allowed,
         auth::browser,
-        auth::emergency::{enrolment, program, providers},
+        auth::passkey::{enrolment, program, providers},
         catalog, console, constraints, custom_limits, custom_roles, deny_rules, eligibilities,
-        emergency_account, freezes, groups, identity_providers, images, networks, outside, power,
+        super_admin, freezes, groups, identity_providers, images, networks, outside, power,
         quotas as customers_quotas, role_bindings, service_accounts, storage, tag_bindings, tags,
         tenancy, tokens, troubleshoot, trusts, users,
     };
@@ -1034,10 +1034,10 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
     const PLATFORM_PROVIDER: &str = "/v1/platform/identityProviders/{provider}";
     const OWN_SESSION: &str = "/v1/orgs/{org}/sessions/current";
     const VISITS: &str = "/v1/orgs/{org}/visits";
-    const EMERGENCY_CHALLENGE: &str = "/v1/orgs/{org}/emergency:challenge";
-    const EMERGENCY_SIGN_IN: &str = "/v1/orgs/{org}/emergency:signIn";
-    const EMERGENCY_ACCOUNT: &str = "/v1/orgs/{org}/emergency";
-    const EMERGENCY_STATUS: &str = "/v1/platform/organizations/{org}/emergency";
+    const PASSKEYS_CHALLENGE: &str = "/v1/orgs/{org}/passkeys:challenge";
+    const PASSKEYS_SIGN_IN: &str = "/v1/orgs/{org}/passkeys:signIn";
+    const SUPER_ADMIN_ACCOUNT: &str = "/v1/orgs/{org}/superAdmin";
+    const SUPER_ADMIN_STATUS: &str = "/v1/platform/organizations/{org}/superAdmin";
     const SUPPORT_REQUESTS: &str = "/v1/platform/organizations/{org}/accessRequests";
     const SUPPORT_REQUEST: &str = "/v1/platform/organizations/{org}/accessRequests/{request}";
     const IDENTITY_PROVIDERS: &str = "/v1/orgs/{org}/identityProviders";
@@ -1801,24 +1801,24 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
         PLATFORM_ORGANIZATION,
         Security,
         platform(PlatformOrganizationsNewSetupCode).with_methods(&[
-            (emergency_codes::FIRST, PlatformOrganizationsNewSetupCode),
+            (super_admin_codes::FIRST, PlatformOrganizationsNewSetupCode),
             (
-                emergency_codes::RECOVERY,
-                PlatformOrganizationsRecoverEmergencyAccount,
+                super_admin_codes::RECOVERY,
+                PlatformOrganizationsRecoverSuperAdmin,
             ),
         ]),
-        custom(emergency_codes::FIRST, emergency_codes::new_setup_code),
+        custom(super_admin_codes::FIRST, super_admin_codes::new_setup_code),
         vec![custom(
-            emergency_codes::RECOVERY,
-            emergency_codes::recover_emergency_account,
+            super_admin_codes::RECOVERY,
+            super_admin_codes::recover_super_admin,
         )],
     )
     .add(
         Get,
-        EMERGENCY_STATUS,
+        SUPER_ADMIN_STATUS,
         Reads,
-        platform(PlatformOrganizationsGetEmergencyAccount),
-        emergency_status::get_emergency_account_status,
+        platform(PlatformOrganizationsGetSuperAdmin),
+        super_admin_status::get_super_admin_status,
     )
     // What support asks an organization for: it is approved on the customers' side.
     .add(
@@ -2064,17 +2064,17 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
     )
     .add(
         Post,
-        EMERGENCY_CHALLENGE,
+        PASSKEYS_CHALLENGE,
         Writes,
         Access::Stranger,
-        crate::auth::emergency::challenge,
+        crate::auth::passkey::challenge,
     )
     .add(
         Post,
-        EMERGENCY_SIGN_IN,
+        PASSKEYS_SIGN_IN,
         Writes,
         Access::Stranger,
-        crate::auth::emergency::login,
+        crate::auth::passkey::login,
     )
     .add(
         Post,
@@ -2113,17 +2113,17 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
     )
     .add(
         Get,
-        EMERGENCY_ACCOUNT,
+        SUPER_ADMIN_ACCOUNT,
         Reads,
-        organization(IamEmergencyGet),
-        emergency_account::get_emergency_account,
+        organization(IamSuperAdminGet),
+        super_admin::get_super_admin,
     )
     .add(
         Post,
-        emergency_account::REMOVE,
+        super_admin::REMOVE,
         Writes,
-        organization(IamEmergencyRemovePasskey).with_past_a_freeze(&[""]),
-        emergency_account::remove_emergency_passkey,
+        organization(IamSuperAdminRemovePasskey).with_past_a_freeze(&[""]),
+        super_admin::remove_super_admin_passkey,
     )
     .add(
         Get,
@@ -2629,7 +2629,7 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
                 (users::DISABLE, IamUsersDisable),
                 (users::ENABLE, IamUsersUpdate),
                 // Not under a freeze: each call moves the organization's state key, on which the recovery of
-                // its emergency account is written.
+                // its super admin is written.
                 (users::REVOKE_SESSIONS, IamUsersDisable),
                 (users::RENAME, IamUsersUpdate),
                 (users::RESET_PASSKEYS, IamUsersResetPasskeys),
@@ -3347,8 +3347,8 @@ mod tests {
                 || r.path == "/v1/orgs/{org}/identityProviders/{provider}"
                 || r.path == "/v1/orgs/{org}/constraints"
                 || r.path.starts_with("/v1/orgs/{org}/constraints/custom")
-                || r.path == "/v1/orgs/{org}/emergency"
-                || r.path == "/v1/orgs/{org}/emergency:removePasskey"
+                || r.path == "/v1/orgs/{org}/superAdmin"
+                || r.path == "/v1/orgs/{org}/superAdmin:removePasskey"
                 || r.path == "/v1/orgs/{org}/policy"
                 || r.path == "/v1/orgs/{org}/policy:troubleshoot"
                 || r.path == "/v1/orgs/{org}/quota"
@@ -3374,7 +3374,7 @@ mod tests {
                 || r.path == "/v1/orgs/{org}/projects/{project}/quota" && r.verb != Verb::Get
             {
                 // The organization itself, the collections of its folders and its projects, the freezes in it, its
-                // identity providers, its limits, its emergency account, its own roles, its deny rules and tag keys, the role
+                // identity providers, its limits, its super admin, its own roles, its deny rules and tag keys, the role
                 // bindings on it, its local users and their groups, its service accounts, what it says of other organizations, the catalog
                 // as it is read in it.
                 Scope::Organization { org: "a-org" }
@@ -3450,15 +3450,15 @@ mod tests {
             (Verb::Post, "/v1/orgs/{org}/sessions/current:refresh"),
             // Where a page can send somebody to sign in.
             (Verb::Get, "/v1/orgs/{org}/signIn"),
-            (Verb::Post, "/v1/orgs/{org}/emergency:challenge"),
-            (Verb::Post, "/v1/orgs/{org}/emergency:signIn"),
+            (Verb::Post, "/v1/orgs/{org}/passkeys:challenge"),
+            (Verb::Post, "/v1/orgs/{org}/passkeys:signIn"),
             // A program's: the code by a page, the session by the program.
-            (Verb::Post, "/v1/orgs/{org}/emergency:signInProgram"),
-            (Verb::Post, "/v1/orgs/{org}/emergency:redeem"),
+            (Verb::Post, "/v1/orgs/{org}/passkeys:signInProgram"),
+            (Verb::Post, "/v1/orgs/{org}/passkeys:redeem"),
             // With a code of the platform's operator, or a passkey of the account.
-            (Verb::Post, "/v1/orgs/{org}/emergency:beginEnrolment"),
-            (Verb::Post, "/v1/orgs/{org}/emergency:enrol"),
-            (Verb::Post, "/v1/orgs/{org}/emergency:confirmEnrolment"),
+            (Verb::Post, "/v1/orgs/{org}/passkeys:beginEnrolment"),
+            (Verb::Post, "/v1/orgs/{org}/passkeys:enrol"),
+            (Verb::Post, "/v1/orgs/{org}/passkeys:confirmEnrolment"),
         ];
         assert_eq!(stranger, of_nobody_known);
         // Asked by a handler once it has read the body (`Authorized::also`), each with a test of
@@ -3687,15 +3687,15 @@ mod tests {
 /v1/orgs/{org}/accessRequests
 /v1/orgs/{org}/accessRequests/{request}
 /v1/orgs/{org}/signIn
-/v1/orgs/{org}/emergency:challenge
-/v1/orgs/{org}/emergency:signIn
-/v1/orgs/{org}/emergency:signInProgram
-/v1/orgs/{org}/emergency:redeem
-/v1/orgs/{org}/emergency:beginEnrolment
-/v1/orgs/{org}/emergency:enrol
-/v1/orgs/{org}/emergency:confirmEnrolment
-/v1/orgs/{org}/emergency
-/v1/orgs/{org}/emergency:removePasskey
+/v1/orgs/{org}/passkeys:challenge
+/v1/orgs/{org}/passkeys:signIn
+/v1/orgs/{org}/passkeys:signInProgram
+/v1/orgs/{org}/passkeys:redeem
+/v1/orgs/{org}/passkeys:beginEnrolment
+/v1/orgs/{org}/passkeys:enrol
+/v1/orgs/{org}/passkeys:confirmEnrolment
+/v1/orgs/{org}/superAdmin
+/v1/orgs/{org}/superAdmin:removePasskey
 /v1/orgs/{org}/tagKeys
 /v1/orgs/{org}/tagKeys/{key}
 /v1/orgs/{org}/tagKeys/{key}/values
@@ -3751,7 +3751,7 @@ mod tests {
 /v1/platform/organizations/{org}
 /v1/platform/organizations/{org}/accessRequests
 /v1/platform/organizations/{org}/accessRequests/{request}
-/v1/platform/organizations/{org}/emergency
+/v1/platform/organizations/{org}/superAdmin
 /v1/platform/placement/images
 /v1/platform/placement/instances
 /v1/platform/placement/volumes
@@ -3811,7 +3811,7 @@ mod tests {
     fn what_passes_a_freeze_known_answer() {
         const KNOWN: [&str; 16] = [
             "GET /v1/orgs/{org}/projects/{project}/images/{image}/upload",
-            "POST /v1/orgs/{org}/emergency:removePasskey",
+            "POST /v1/orgs/{org}/superAdmin:removePasskey",
             "POST /v1/orgs/{org}/identityProviders/{provider}:disable",
             "POST /v1/orgs/{org}/identityProviders/{provider}:removeWebClientSecret",
             "DELETE /v1/orgs/{org}/eligibilities/{eligibility}",
@@ -3833,7 +3833,7 @@ mod tests {
         ];
         // Of no permission, so no class says it: the gate looks for no freeze there, and each of them
         // passes. A change that comes here is decided as one of `KNOWN`: those that are here make a
-        // session, as a frozen customer's people still sign in and read, its emergency account too, also
+        // session, as a frozen customer's people still sign in and read, its super admin too, also
         // at another organization that agreed, where they change nothing either, and end one's own.
         const NO_PERMISSION: [&str; 24] = [
             "GET /v1/version",
@@ -3848,17 +3848,17 @@ mod tests {
             "POST /v1/orgs/{org}/sessions/current:refresh",
             "GET /v1/orgs/{org}/signIn",
             "POST /v1/orgs/{org}/visits",
-            "POST /v1/orgs/{org}/emergency:challenge",
-            "POST /v1/orgs/{org}/emergency:signIn",
-            "POST /v1/orgs/{org}/emergency:signInProgram",
-            "POST /v1/orgs/{org}/emergency:redeem",
+            "POST /v1/orgs/{org}/passkeys:challenge",
+            "POST /v1/orgs/{org}/passkeys:signIn",
+            "POST /v1/orgs/{org}/passkeys:signInProgram",
+            "POST /v1/orgs/{org}/passkeys:redeem",
             // The use of a code of the operator. Its handler refuses a first one while the organization is
             // frozen (`empty_is_asked_again_when_a_first_code_is_used`) and lets a recovery's through, as
             // it resets an account that was there. Without a code, by the account itself, it is refused too
             // (`a_frozen_organization_s_account_gets_no_passkey`).
-            "POST /v1/orgs/{org}/emergency:beginEnrolment",
-            "POST /v1/orgs/{org}/emergency:enrol",
-            "POST /v1/orgs/{org}/emergency:confirmEnrolment",
+            "POST /v1/orgs/{org}/passkeys:beginEnrolment",
+            "POST /v1/orgs/{org}/passkeys:enrol",
+            "POST /v1/orgs/{org}/passkeys:confirmEnrolment",
             "GET /v1/orgs/{org}/roles",
             "GET /v1/orgs/{org}/roles/{role}",
             "GET /v1/orgs/{org}/eligibilities",
@@ -4069,7 +4069,7 @@ mod tests {
                 "POST /v1/orgs/{org}/accessRequests/{request}:cancel\n\
                  POST /v1/orgs/{org}/accessRequests/{request}:deny\n\
                  POST /v1/orgs/{org}/accessRequests/{request}:revoke\n\
-                 POST /v1/orgs/{org}/emergency:challenge\n\
+                 POST /v1/orgs/{org}/passkeys:challenge\n\
                  POST /v1/orgs/{org}/identityProviders/{provider}:removeWebClientSecret\n\
                  POST /v1/orgs/{org}/projects/{project}/images/{image}/upload:finish\n\
                  POST /v1/orgs/{org}/projects/{project}/instances/{instance}:start\n\
@@ -4128,14 +4128,14 @@ mod tests {
             (
                 ":newSetupCode",
                 "new_setup_code",
-                "NewEmergencyCode",
-                "EmergencyCode",
+                "NewSuperAdminCode",
+                "SuperAdminCode",
             ),
             (
-                ":recoverEmergencyAccount",
-                "recover_emergency_account",
-                "NewEmergencyCode",
-                "EmergencyCode",
+                ":recoverSuperAdmin",
+                "recover_super_admin",
+                "NewSuperAdminCode",
+                "SuperAdminCode",
             ),
             (":cancel", "cancel_support_request", "-", "SupportRequest"),
             (":revoke", "revoke_support_request", "-", "SupportRequest"),
@@ -4283,8 +4283,8 @@ mod tests {
     /// case of one, that the description must tell of: by the mark ([`Call::key_alone`]) or in a text.
     #[test]
     fn the_refusal_for_the_key_alone_is_made_in_three_places() {
-        // In two parts, or this line would be found. The second lets the emergency account in beside it.
-        let refusals = ["AdminKey", "KeyOrEmergency"].map(|who| format!("{who}Only"));
+        // In two parts, or this line would be found. The second lets the super admin in beside it.
+        let refusals = ["AdminKey", "KeyOrSuperAdmin"].map(|who| format!("{who}Only"));
         let mut found = Vec::new();
         // `error` defines it.
         for (module, code) in sources().iter().filter(|(module, _)| module != "error") {
@@ -4298,7 +4298,7 @@ mod tests {
         found.sort();
         // The gate, of a role that holds nothing yet and is given by someone else; and `author`,
         // which the calls with the mark ask; and the removal of all the tags of a node, whose
-        // parameter `all` says it, and which is the emergency account's too.
+        // parameter `all` says it, and which is the super admin's too.
         assert_eq!(found, ["auth", "platform::admin_keys", "tag_bindings"]);
     }
 
@@ -4611,8 +4611,8 @@ GET /v1/platform/organizations/{org} platform.organizations.get
 DELETE /v1/platform/organizations/{org} platform.organizations.delete
 POST /v1/platform/organizations/{org} platform.organizations.newSetupCode
 POST /v1/platform/organizations/{org}:newSetupCode platform.organizations.newSetupCode
-POST /v1/platform/organizations/{org}:recoverEmergencyAccount platform.organizations.recoverEmergencyAccount
-GET /v1/platform/organizations/{org}/emergency platform.organizations.getEmergencyAccount
+POST /v1/platform/organizations/{org}:recoverSuperAdmin platform.organizations.recoverSuperAdmin
+GET /v1/platform/organizations/{org}/superAdmin platform.organizations.getSuperAdmin
 GET /v1/platform/organizations/{org}/accessRequests platform.accessRequests.list
 POST /v1/platform/organizations/{org}/accessRequests platform.accessRequests.create
 GET /v1/platform/organizations/{org}/accessRequests/{request} platform.accessRequests.get
@@ -4778,15 +4778,15 @@ POST /v1/orgs/{org}/sessions/current:register nobody-known
 POST /v1/orgs/{org}/sessions/current:refresh nobody-known
 GET /v1/orgs/{org}/signIn nobody-known
 POST /v1/orgs/{org}/visits own-session
-POST /v1/orgs/{org}/emergency:challenge nobody-known
-POST /v1/orgs/{org}/emergency:signIn nobody-known
-POST /v1/orgs/{org}/emergency:signInProgram nobody-known
-POST /v1/orgs/{org}/emergency:redeem nobody-known
-POST /v1/orgs/{org}/emergency:beginEnrolment nobody-known
-POST /v1/orgs/{org}/emergency:enrol nobody-known
-POST /v1/orgs/{org}/emergency:confirmEnrolment nobody-known
-GET /v1/orgs/{org}/emergency iam.emergency.get
-POST /v1/orgs/{org}/emergency:removePasskey iam.emergency.removePasskey
+POST /v1/orgs/{org}/passkeys:challenge nobody-known
+POST /v1/orgs/{org}/passkeys:signIn nobody-known
+POST /v1/orgs/{org}/passkeys:signInProgram nobody-known
+POST /v1/orgs/{org}/passkeys:redeem nobody-known
+POST /v1/orgs/{org}/passkeys:beginEnrolment nobody-known
+POST /v1/orgs/{org}/passkeys:enrol nobody-known
+POST /v1/orgs/{org}/passkeys:confirmEnrolment nobody-known
+GET /v1/orgs/{org}/superAdmin iam.superAdmin.get
+POST /v1/orgs/{org}/superAdmin:removePasskey iam.superAdmin.removePasskey
 GET /v1/roles signed-in
 GET /v1/roles/{role} signed-in
 GET /v1/orgs/{org}/projects/{project}/operations ops.operations.list
@@ -4988,7 +4988,7 @@ GET /v1/orgs/{org}/catalog/networks/{network} tenancy.organizations.get
             provider_uid: own,
             id: "ann".to_owned(),
             groups: torngat_api::identity::Groups::NotStated,
-            emergency: false,
+            super_admin: false,
         });
         let catalogue = Catalogue::predefined();
         let mut may = Vec::new();
@@ -5018,7 +5018,7 @@ GET /v1/platform/organizations/{org}: platform.viewer, platform.admin
 DELETE /v1/platform/organizations/{org}: platform.admin
 POST /v1/platform/organizations/{org}: platform.admin
 POST /v1/platform/organizations/{org}:newSetupCode: platform.admin
-POST /v1/platform/organizations/{org}:recoverEmergencyAccount: the administrator's key only
+POST /v1/platform/organizations/{org}:recoverSuperAdmin: the administrator's key only
 GET /v1/platform/organizations/{org}/emergency: platform.admin
 GET /v1/platform/organizations/{org}/accessRequests: platform.viewer, platform.admin
 POST /v1/platform/organizations/{org}/accessRequests: the administrator's key only
@@ -5060,7 +5060,7 @@ POST /v1/orgs/{org}/identityProviders/{provider}:setWebClientSecret: admin
 POST /v1/orgs/{org}/identityProviders/{provider}:removeWebClientSecret: admin
 DELETE /v1/orgs/{org}/identityProviders/{provider}: admin
 GET /v1/orgs/{org}/emergency: admin, auditor
-POST /v1/orgs/{org}/emergency:removePasskey: admin
+POST /v1/orgs/{org}/superAdmin:removePasskey: admin
 GET /v1/orgs/{org}/constraints: viewer, editor, admin, auditor
 PUT /v1/orgs/{org}/constraints: admin
 GET /v1/orgs/{org}/constraints/custom: viewer, editor, admin, auditor
@@ -5215,13 +5215,13 @@ POST /v1/orgs/{org}/sessions/current:register: nobody known
 POST /v1/orgs/{org}/sessions/current:refresh: nobody known
 GET /v1/orgs/{org}/signIn: nobody known
 POST /v1/orgs/{org}/visits: whose session it is
-POST /v1/orgs/{org}/emergency:challenge: nobody known
-POST /v1/orgs/{org}/emergency:signIn: nobody known
-POST /v1/orgs/{org}/emergency:signInProgram: nobody known
-POST /v1/orgs/{org}/emergency:redeem: nobody known
-POST /v1/orgs/{org}/emergency:beginEnrolment: nobody known
-POST /v1/orgs/{org}/emergency:enrol: nobody known
-POST /v1/orgs/{org}/emergency:confirmEnrolment: nobody known
+POST /v1/orgs/{org}/passkeys:challenge: nobody known
+POST /v1/orgs/{org}/passkeys:signIn: nobody known
+POST /v1/orgs/{org}/passkeys:signInProgram: nobody known
+POST /v1/orgs/{org}/passkeys:redeem: nobody known
+POST /v1/orgs/{org}/passkeys:beginEnrolment: nobody known
+POST /v1/orgs/{org}/passkeys:enrol: nobody known
+POST /v1/orgs/{org}/passkeys:confirmEnrolment: nobody known
 GET /v1/roles: who signed in
 GET /v1/roles/{role}: who signed in
 GET /v1/orgs/{org}/projects/{project}/operations: viewer, editor, admin

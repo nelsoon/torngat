@@ -54,7 +54,7 @@ fn ann() -> Who {
         provider_uid: uid(CORP),
         id: "ann".to_owned(),
         groups: Groups::Stated(vec!["ops".to_owned()]),
-        emergency: false,
+        super_admin: false,
     })
 }
 

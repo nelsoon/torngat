@@ -20,7 +20,7 @@ use torngat_api::session::{
     ORGANIZATION_SESSIONS_FULL, PERSON_SESSIONS_FULL, SERVICE_SESSIONS_FULL, SESSION_ENDED,
     SIGN_IN_NOT_FINISHED,
 };
-use torngat_api::user::EMERGENCY_ACCOUNT_ONLY;
+use torngat_api::user::SUPER_ADMIN_ONLY;
 use torngat_api::{Name, Scope};
 use torngat_seam::OpError;
 use torngat_seam::holds::Hold;
@@ -354,7 +354,7 @@ pub enum ApiError {
     ServiceSessionsFull,
     /// A visit that is not made, whatever the reason: the other organization is not there, is being
     /// deleted or does not let the caller's in, the caller's own does not let them out, or they came by a
-    /// visit themselves or by the emergency account ([`crate::auth::visit`]). Which it is is not told.
+    /// visit themselves or by the super admin ([`crate::auth::visit`]). Which it is is not told.
     #[error(
         "you cannot go to that organization: both must allow it, and you go there from a sign-in of \
          your own at yours"
@@ -482,18 +482,18 @@ pub enum ApiError {
         "an administrator's key does nothing on the customers' API but what an organization approved \
          for the platform's support, until it ends: no such access allows this now. What is the \
          platform's, and the organization system, is on the operators' API (port 8444). In a customer's \
-         organization, its people, its service accounts and its emergency account do what is to be done"
+         organization, its people, its service accounts and its super admin do what is to be done"
     )]
     AdminKeyRefused,
-    /// As [`ApiError::AdminKeyOnly`], in an organization that can repair it itself: its emergency account may too.
+    /// As [`ApiError::AdminKeyOnly`], in an organization that can repair it itself: its super admin may too.
     #[error(
-        "only the organization's emergency account (in `system`, an administrator's key) can make this change"
+        "only the organization's super admin (in `system`, an administrator's key) can make this change"
     )]
-    KeyOrEmergencyOnly,
-    /// The change is the organization's emergency account's alone: the message says why, and that one signs in
+    KeyOrSuperAdminOnly,
+    /// The change is the organization's super admin's alone: the message says why, and that one signs in
     /// with it.
     #[error("{0}")]
-    EmergencyOnly(String),
+    SuperAdminOnly(String),
     /// Whether the caller has the permission could not be decided (logged): nothing was done,
     /// `503` with `Retry-After`. Never an allow.
     #[error("the permission this request needs cannot be checked now: retry")]
@@ -656,8 +656,8 @@ kinds! {
     AdminKeyOnly: FORBIDDEN PermissionDenied false,
     AdminKeyOnlyEmptyRole: FORBIDDEN PermissionDenied false,
     AdminKeyRefused: FORBIDDEN PermissionDenied false,
-    KeyOrEmergencyOnly: FORBIDDEN PermissionDenied false,
-    EmergencyOnly: FORBIDDEN PermissionDenied false,
+    KeyOrSuperAdminOnly: FORBIDDEN PermissionDenied false,
+    SuperAdminOnly: FORBIDDEN PermissionDenied false,
     PermissionUnchecked: SERVICE_UNAVAILABLE Unavailable true,
     PermissionUnread: SERVICE_UNAVAILABLE Unavailable true,
     DenyRulesUnreadable: SERVICE_UNAVAILABLE Unavailable true,
@@ -789,7 +789,7 @@ impl ApiError {
             }
             ApiError::DeniedAfter(e) => return e.denied.detail(),
             ApiError::AdminKeyRefused => ("ADMIN_KEY_REFUSED", none),
-            ApiError::EmergencyOnly(_) => (EMERGENCY_ACCOUNT_ONLY, none),
+            ApiError::SuperAdminOnly(_) => (SUPER_ADMIN_ONLY, none),
             ApiError::DenyRulesUnreadable => ("DENY_RULES_UNREADABLE", none),
             ApiError::ConditionUnanswered => ("CONDITION_UNANSWERED", none),
             ApiError::LimitsUnreadable(_) => ("LIMITS_UNREADABLE", none),
@@ -1330,15 +1330,15 @@ mod tests {
             ),
             (
                 ApiError::AdminKeyRefused,
-                r#"{"error":{"code":403,"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","domain":"api.torngat","metadata":{},"reason":"ADMIN_KEY_REFUSED"}],"message":"an administrator's key does nothing on the customers' API but what an organization approved for the platform's support, until it ends: no such access allows this now. What is the platform's, and the organization system, is on the operators' API (port 8444). In a customer's organization, its people, its service accounts and its emergency account do what is to be done","status":"PERMISSION_DENIED"}}"#,
+                r#"{"error":{"code":403,"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","domain":"api.torngat","metadata":{},"reason":"ADMIN_KEY_REFUSED"}],"message":"an administrator's key does nothing on the customers' API but what an organization approved for the platform's support, until it ends: no such access allows this now. What is the platform's, and the organization system, is on the operators' API (port 8444). In a customer's organization, its people, its service accounts and its super admin do what is to be done","status":"PERMISSION_DENIED"}}"#,
             ),
             (
-                ApiError::KeyOrEmergencyOnly,
-                r#"{"error":{"code":403,"message":"only the organization's emergency account (in `system`, an administrator's key) can make this change","status":"PERMISSION_DENIED"}}"#,
+                ApiError::KeyOrSuperAdminOnly,
+                r#"{"error":{"code":403,"message":"only the organization's super admin (in `system`, an administrator's key) can make this change","status":"PERMISSION_DENIED"}}"#,
             ),
             (
-                ApiError::EmergencyOnly(s("x")),
-                r#"{"error":{"code":403,"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","domain":"api.torngat","metadata":{},"reason":"EMERGENCY_ACCOUNT_ONLY"}],"message":"x","status":"PERMISSION_DENIED"}}"#,
+                ApiError::SuperAdminOnly(s("x")),
+                r#"{"error":{"code":403,"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","domain":"api.torngat","metadata":{},"reason":"SUPER_ADMIN_ONLY"}],"message":"x","status":"PERMISSION_DENIED"}}"#,
             ),
             (
                 ApiError::PermissionUnchecked,

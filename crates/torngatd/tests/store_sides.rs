@@ -621,9 +621,9 @@ const KEYLESS: &[(&str, &str, &str)] = &[
          read, and for a visit on what its two organizations say of each other (`outside::both`)",
     ),
     (
-        "crates/apiserver/src/auth/emergency.rs",
+        "crates/apiserver/src/auth/passkey.rs",
         "commit",
-        "its callers': the emergency account's session, its record with a passkey's counter, and that record \
+        "its callers': the super admin's session, its record with a passkey's counter, and that record \
          as a code's use makes it, with the organization's state",
     ),
     (
@@ -639,9 +639,9 @@ const KEYLESS: &[(&str, &str, &str)] = &[
          provider's record and its organization's state",
     ),
     (
-        "crates/apiserver/src/platform/emergency_codes.rs",
+        "crates/apiserver/src/platform/super_admin_codes.rs",
         "make",
-        "`torngat_iam`'s paths of the emergency account and of its code, of the organization in the path",
+        "`torngat_iam`'s paths of the super admin and of its code, of the organization in the path",
     ),
     (
         "crates/apiserver/src/auth/proof.rs",
@@ -927,7 +927,7 @@ const SERVING_READS: &[&str] = &[
     // of them.
     "holds/ended",
     "holds/orgs",
-    // The codes of the organizations' emergency accounts (#557): of the operators' API to write.
+    // The codes of the organizations' super admin accounts (#557): of the operators' API to write.
     "iam/emergency/orgs",
     "iam/gone/orgs",
     "iam/gone/platform",
@@ -1435,7 +1435,7 @@ fn functions(t: &[Tok]) -> Vec<Func> {
 /// The family of a key: its keyspace, and in `platform`, `keys` and `holds` its first segment (and its
 /// second in `platform/settings` and `platform/raft`); a prefix of fewer segments ends in `/`.
 /// `iam` is split by whose it is (an organization's or the platform's, and what is left of one
-/// deleted, under `gone`; the operator's codes for emergency accounts, under `emergency`), and the platform's by its next segment, or whole when that is not read: a
+/// deleted, under `gone`; the operator's codes for super admin accounts, under `emergency`), and the platform's by its next segment, or whole when that is not read: a
 /// key of it whose first segments are not read, or are others, is the whole keyspace, which is on no
 /// list.
 fn family(ks: &str, segs: &[&str]) -> String {
@@ -4527,7 +4527,7 @@ const READS_THE_SYSTEM_ORGANIZATION_S_NAME: &[(&str, &str)] = &[
     ("crates/apiserver/src/auth.rs", "asked_of"),
     ("crates/apiserver/src/auth.rs", "credential"),
     ("crates/apiserver/src/auth.rs", "is_a_customer_s"),
-    ("crates/apiserver/src/auth/emergency.rs", "let_in"),
+    ("crates/apiserver/src/auth/passkey.rs", "let_in"),
     ("crates/apiserver/src/identity_providers.rs", "new_provider"),
     // It has no local users: none is made or named in it, and no session is one's (below, of
     // `torngat-iam`).
@@ -4537,7 +4537,7 @@ const READS_THE_SYSTEM_ORGANIZATION_S_NAME: &[(&str, &str)] = &[
         "crates/apiserver/src/platform/access_requests.rs",
         "asked_of",
     ),
-    ("crates/apiserver/src/platform/emergency_codes.rs", "make"),
+    ("crates/apiserver/src/platform/super_admin_codes.rs", "make"),
     ("crates/apiserver/src/routes.rs", "of_organization"),
     ("crates/apiserver/src/tenancy/delete.rs", "delete"),
     (
@@ -4704,7 +4704,7 @@ fn only_these_places_read_the_platform_organization_s_name() {
             ("crates/apiserver/src/identity_providers.rs", 1),
             ("crates/apiserver/src/local_users.rs", 1),
             ("crates/apiserver/src/platform/access_requests.rs", 1),
-            ("crates/apiserver/src/platform/emergency_codes.rs", 1),
+            ("crates/apiserver/src/platform/super_admin_codes.rs", 1),
             ("crates/apiserver/src/tenancy.rs", 1),
             ("crates/apiserver/src/tenancy/delete.rs", 1),
             ("crates/apiserver/src/tenancy/platform.rs", 1),

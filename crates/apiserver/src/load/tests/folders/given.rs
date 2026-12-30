@@ -219,13 +219,13 @@ async fn a_role_on_a_folder_is_not_given_on_an_old_decision() {
 }
 
 /// The policy of a folder has what is on it and on each node above it, also for the administrator's key
-/// and the emergency account, whose decisions read no folder; what is below it or beside it is not there.
+/// and the super admin, whose decisions read no folder; what is below it or beside it is not there.
 /// Who may not list above is told only that something can be there.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_policy_of_a_folder_has_what_counts_on_it() {
     let e = Env::new().await;
-    let (_, account) = e.emergency().await;
-    let account = || As::emergency(e.acme, account.uid());
+    let (_, account) = e.super_admin().await;
+    let account = || As::super_admin(e.acme, account.uid());
     e.in_folders(&["eng", "team", "core"]).await;
     e.new_folder("ops", None).await;
     e.grant(&org(), "viewer", "olga").await;

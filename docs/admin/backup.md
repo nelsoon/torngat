@@ -224,8 +224,8 @@ The cluster is then as it was at the backup:
   a passkey that was taken away or reset since signs in again, and a code that was used since can be used again until its
   time is over. Their [groups](../user/users.md#groups) and who is in them are those of then too: whoever was taken out of one since is in it
   again. Tell each
-  organization to look through its users, their passkeys, its groups and who is in them. An organization's [emergency
-  account](organizations.md#its-emergency-account) comes back as it was, too: ask for another recovery if one was made since.
+  organization to look through its users, their passkeys, its groups and who is in them. An organization's [super
+  admin](organizations.md#its-super-admin) comes back as it was, too: ask for another recovery if one was made since.
 - Join tokens do not come back: make new ones. Nodes' renewal tokens do not come back either: a node whose
   certificate has expired joins again.
 - Settings are those of then, such as whether nodes need a TPM, and which TPM makers' certificates are trusted.

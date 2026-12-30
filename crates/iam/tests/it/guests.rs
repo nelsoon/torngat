@@ -62,7 +62,7 @@ fn ann_of(home: u128, provider: u128) -> User {
         provider_uid: uid(provider),
         id: "ann".to_owned(),
         groups: Groups::Stated(vec!["ops".to_owned()]),
-        emergency: false,
+        super_admin: false,
     }
 }
 
@@ -322,7 +322,7 @@ fn a_condition_counts_for_a_guest() {
 }
 
 /// Nobody comes to the platform or to its own organization, and nobody of those is a guest: whatever the
-/// gate says was agreed. Nor is an organization's emergency account, or a service account.
+/// gate says was agreed. Nor is an organization's super admin, or a service account.
 #[test]
 fn the_platform_and_its_organization_have_no_guest_and_are_none() {
     let system = ("system", 6);
@@ -360,7 +360,7 @@ fn the_platform_and_its_organization_have_no_guest_and_are_none() {
         ..ann_of(0, THEIRS)
     });
     let emergency = Who::User(User {
-        emergency: true,
+        super_admin: true,
         ..ann_of(2, THEIRS)
     });
     let account = Who::Account(Account {
@@ -474,7 +474,7 @@ fn who_is_a_guest() {
         assert_eq!(is_guest_at(&w, &guest(), node), Ok(true), "{node:?}");
     }
     let mut emergency = ann_of(2, THEIRS);
-    emergency.emergency = true;
+    emergency.super_admin = true;
     for who in [
         Who::User(ann_of(1, CORP)),
         Who::User(ann_of(2, CORP)),

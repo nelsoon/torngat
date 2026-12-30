@@ -40,7 +40,7 @@ impl Reach {
         let (Grantee::User(who) | Grantee::Group(who)) = to else {
             return Self::Others;
         };
-        if person.emergency
+        if person.super_admin
             || who.organization.as_ref().unwrap_or(org) != home
             || who.provider != person.provider
         {

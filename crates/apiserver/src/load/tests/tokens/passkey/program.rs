@@ -1,4 +1,4 @@
-//! The sign-in of a program on the person's computer (`crate::auth::emergency::program`): the code by a
+//! The sign-in of a program on the person's computer (`crate::auth::passkey::program`): the code by a
 //! page, and the session by the program.
 
 use sha2::{Digest as _, Sha256};
@@ -7,9 +7,9 @@ use super::enrolment::new_answer;
 use super::*;
 use crate::tokens::StrangerAsks;
 
-const LET_IN: &str = "/v1/orgs/acme/emergency:signInProgram";
-const REDEEM: &str = "/v1/orgs/acme/emergency:redeem";
-const REMOVE: &str = "/v1/orgs/acme/emergency:removePasskey";
+const LET_IN: &str = "/v1/orgs/acme/passkeys:signInProgram";
+const REDEEM: &str = "/v1/orgs/acme/passkeys:redeem";
+const REMOVE: &str = "/v1/orgs/acme/superAdmin:removePasskey";
 
 /// What the page has a challenge asked for with, of a program that has `secret`.
 fn for_a_program(secret: &str) -> String {
@@ -31,7 +31,7 @@ fn redeems(code: &str, secret: &str) -> Request<Body> {
     req
 }
 
-impl Emergency {
+impl SuperAdmin {
     /// What the account's device answers for the program that has [`SECRET`].
     async fn answers_for_it(&self) -> Value {
         let (status, _, v) = self.s.send(page(&for_a_program(SECRET), json!(null))).await;
@@ -73,7 +73,7 @@ impl Emergency {
 /// bearer, for the hour that the account has always, whatever the organization says of its people's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_code_redeems_once_with_its_secret_alone() {
-    let m = Emergency::new().await;
+    let m = SuperAdmin::new().await;
     let short = json!({"spec": {"cli_session_seconds": 900}});
     assert_eq!(m.s.e.by_key("PATCH", "/v1/orgs/acme", short).await.0, 200);
     let code = m.given().await;
@@ -97,7 +97,7 @@ async fn a_code_redeems_once_with_its_secret_alone() {
     assert_eq!(status, 201, "{v}");
     assert_eq!(head[header::CACHE_CONTROL], "no-store");
     let left = v["session"]["expires_in"].as_i64().unwrap();
-    assert!((3590..=EMERGENCY_SESSION_LIFE.whole_seconds()).contains(&left));
+    assert!((3590..=SUPER_ADMIN_SESSION_LIFE.whole_seconds()).contains(&left));
     let session = &v["session"];
     let kind = (&session["client"], session.get("renewable_until"));
     assert_eq!(kind, (&json!("cli"), None));
@@ -122,11 +122,11 @@ async fn a_code_redeems_once_with_its_secret_alone() {
     m.s.end().await;
 }
 
-/// What `torngat login --emergency` asks before it opens a browser, with no code: `400` where a program can
+/// What `torngat login --super-admin` asks before it opens a browser, with no code: `400` where a program can
 /// be let in, `401` where none is.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_request_with_no_code_tells_where_a_program_is_let_in() {
-    let m = Emergency::new().await;
+    let m = SuperAdmin::new().await;
     let no_code = || {
         let mut req = request("POST", REDEEM, "", json!({}));
         req.headers_mut().remove(header::AUTHORIZATION);
@@ -141,7 +141,7 @@ async fn a_request_with_no_code_tells_where_a_program_is_let_in() {
 /// Of two requests with one code that both read the account before either wrote, one gives a session.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_code_redeemed_twice_at_once_gives_one_session() {
-    let mut m = Emergency::new().await;
+    let mut m = SuperAdmin::new().await;
     let held = m.s.held_after_reading_of(CODE_KEY);
     m.s.app = web_app_at(&m.s.e.st, &m.s.keys, ORIGIN);
     held.go.add_permits(1);
@@ -166,7 +166,7 @@ async fn a_code_redeemed_twice_at_once_gives_one_session() {
 /// passkey that is removed, another sign-in. A freeze does not, as it lets the account sign in.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_recovery_between_passkey_and_redeem_refuses() {
-    let m = Emergency::new().await;
+    let m = SuperAdmin::new().await;
     let code = m.given().await;
     m.recover(Vec::new()).await;
     m.is_refused(&code, "a recovery").await;
@@ -201,7 +201,7 @@ async fn a_recovery_between_passkey_and_redeem_refuses() {
 /// there is one of the account at most, whichever way it signed in last.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_program_s_session_is_no_cookie() {
-    let m = Emergency::new().await;
+    let m = SuperAdmin::new().await;
     let browser = m.cookie().await;
     let token = m.program().await;
     assert_eq!(m.get(WHOAMI, &browser).await.0, 401, "its place is taken");
@@ -225,7 +225,7 @@ async fn a_program_s_session_is_no_cookie() {
 /// enrolment; and a challenge for a program needs that program's hash, which is for no other.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_answer_for_the_browser_is_no_good_for_a_program() {
-    let m = Emergency::new().await;
+    let m = SuperAdmin::new().await;
     let before = m.s.e.store.export().await.unwrap();
     let answer = m.answered_at("acme", &m.device).await;
     assert_eq!(m.s.send(page(LET_IN, answer)).await.0, 401);
@@ -255,8 +255,8 @@ async fn an_answer_for_the_browser_is_no_good_for_a_program() {
 
 /// #559: a program's session of the account goes to no other organization either, though both agree.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_program_s_emergency_session_visits_nobody() {
-    let m = Emergency::new().await;
+async fn a_program_s_super_admin_session_visits_nobody() {
+    let m = SuperAdmin::new().await;
     testing::write_project(&m.s.e.store, "partner", "web").await;
     for (one, other, says) in [
         ("acme", "partner", (false, true)),
@@ -277,7 +277,7 @@ async fn a_program_s_emergency_session_visits_nobody() {
 /// of those who sign in.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn codes_that_do_not_hold_are_bounded_for_each_address() {
-    let m = Emergency::new().await;
+    let m = SuperAdmin::new().await;
     let one = an_address();
     let ask = async |req| m.s.send(sent_from(&one, req)).await.0.as_u16();
     for _ in 0..MAX_REFUSALS {
@@ -303,7 +303,7 @@ async fn codes_that_do_not_hold_are_bounded_for_each_address() {
 /// token.
 #[tokio::test]
 async fn a_program_s_sign_in_is_logged_without_its_secrets() {
-    let m = Emergency::new().await;
+    let m = SuperAdmin::new().await;
     let (_set, lines) = crate::places::tests::logged("");
     let code = m.given().await;
     let (status, _, v) = m.redeem(&code).await;

@@ -146,8 +146,8 @@ pub struct Session {
 enum Whose {
     /// A person, at an identity provider.
     Provider(AtProvider),
-    /// The organization's emergency account.
-    Emergency {},
+    /// The organization's super admin.
+    #[serde(rename = "emergency")] SuperAdmin {},
     /// A local user of the organization, by their uid.
     LocalUser { uid: String },
     /// A service account of another organization, on a visit.
@@ -164,7 +164,7 @@ impl Whose {
             (Self::Provider(a), Self::Provider(b)) => {
                 a.issuer == b.issuer && a.subject == b.subject
             }
-            (Self::Emergency {}, Self::Emergency {}) => true,
+            (Self::SuperAdmin {}, Self::SuperAdmin {}) => true,
             (Self::LocalUser { uid: a }, Self::LocalUser { uid: b }) => a == b,
             (Self::ServiceAccount(a), Self::ServiceAccount(b)) => {
                 a.organization == b.organization && a.act_as.account == b.act_as.account
@@ -254,8 +254,8 @@ pub struct SignedIn {
 /// Whose passkey lets this command in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Account {
-    /// The organization's emergency account.
-    Emergency,
+    /// The organization's super admin.
+    SuperAdmin,
     /// A local user of the organization: who, their passkey says.
     User,
 }
@@ -421,14 +421,14 @@ impl Session {
     pub fn at_provider(&self) -> Option<&AtProvider> {
         match &self.whose {
             Whose::Provider(at) => Some(at),
-            Whose::Emergency {} | Whose::LocalUser { .. } | Whose::ServiceAccount(_) => None,
+            Whose::SuperAdmin {} | Whose::LocalUser { .. } | Whose::ServiceAccount(_) => None,
         }
     }
 
     fn by_key(&self) -> Option<&ByKey> {
         match &self.whose {
             Whose::ServiceAccount(by) => Some(by),
-            Whose::Provider(_) | Whose::Emergency {} | Whose::LocalUser { .. } => None,
+            Whose::Provider(_) | Whose::SuperAdmin {} | Whose::LocalUser { .. } => None,
         }
     }
 
@@ -691,10 +691,10 @@ const MADE: u16 = 201;
 /// Where a code for a passkey of the `account` is handed in.
 fn redeem_path(organization: &Name, account: Account) -> String {
     let of = match account {
-        Account::Emergency => "",
+        Account::SuperAdmin => "",
         Account::User => "?account=user",
     };
-    format!("/v1/orgs/{organization}/emergency:redeem{of}")
+    format!("/v1/orgs/{organization}/passkeys:redeem{of}")
 }
 
 /// Refuses where the API takes no such code, and where nothing answers. Asked with no code: where one is
@@ -1255,7 +1255,7 @@ impl Place {
         self.is_free(c, organization, replaced, None)?;
         match self.read().map(|s| s.whose) {
             Ok(Whose::LocalUser { .. }) => Err(self.taken("of a local user")),
-            Ok(Whose::Emergency {}) => Err(self.taken("of the emergency account")),
+            Ok(Whose::SuperAdmin {}) => Err(self.taken("of the super admin")),
             _ => Ok(()),
         }
     }
@@ -1280,7 +1280,7 @@ impl Place {
             }
             Ok(s) if s.by_key().is_some() => "of a service account".into(),
             Ok(s) if new.is_some_and(|new| !s.whose.is(new)) => match new {
-                Some(Whose::Emergency {}) => "that is not the emergency account's".into(),
+                Some(Whose::SuperAdmin {}) => "that is not the super admin's".into(),
                 _ => "of another person than the one who signed in now".into(),
             },
             _ => return Ok(()),
@@ -1368,7 +1368,7 @@ impl Place {
     ) -> Result<(), String> {
         self.has_folder()?;
         match account {
-            Account::Emergency => self.is_free(c, organization, None, Some(&Whose::Emergency {})),
+            Account::SuperAdmin => self.is_free(c, organization, None, Some(&Whose::SuperAdmin {})),
             Account::User => {
                 self.is_free(c, organization, None, None)?;
                 match self.read() {
@@ -1418,7 +1418,7 @@ impl Place {
             }
         })?;
         let whose = match account {
-            Account::Emergency => Whose::Emergency {},
+            Account::SuperAdmin => Whose::SuperAdmin {},
             Account::User => Whose::LocalUser {
                 uid: made.answer.who["subject"].as_str().unwrap_or("").into(),
             },
@@ -1442,19 +1442,19 @@ impl Place {
         &self.name
     }
 
-    /// Whether the session kept is an emergency account's.
-    fn is_the_emergency_account_s(&self) -> bool {
+    /// Whether the session kept is a super admin's.
+    fn is_the_super_admin_s(&self) -> bool {
         self.read()
-            .is_ok_and(|s| matches!(s.whose, Whose::Emergency {}))
+            .is_ok_and(|s| matches!(s.whose, Whose::SuperAdmin {}))
     }
 
-    /// Says so where the session is an emergency account's: it can do everything, and is no person's.
-    pub fn say_if_emergency(&self) -> Result<(), String> {
+    /// Says so where the session is a super admin's: it can do everything, and is no person's.
+    pub fn say_if_super_admin(&self) -> Result<(), String> {
         let s = self.read()?;
-        if matches!(s.whose, Whose::Emergency {}) {
+        if matches!(s.whose, Whose::SuperAdmin {}) {
             let until = s.until.to_offset(time::UtcOffset::UTC);
             eprintln!(
-                "as the emergency account of {}, until {:02}:{:02} UTC",
+                "as the super admin of {}, until {:02}:{:02} UTC",
                 s.organization,
                 until.hour(),
                 until.minute()
@@ -1650,7 +1650,7 @@ fn private(file: &FileArg, m: &std::fs::Metadata, mode: &str) -> Result<(), Stri
     Ok(())
 }
 
-/// The one session of `dir`; `None` if there is none. An emergency account's counts only where there is no other:
+/// The one session of `dir`; `None` if there is none. A super admin's counts only where there is no other:
 /// a person's commands go on as that person.
 fn only(dir: PathBuf) -> Result<Option<Place>, String> {
     let entries = match std::fs::read_dir(&dir) {
@@ -1667,7 +1667,7 @@ fn only(dir: PathBuf) -> Result<Option<Place>, String> {
     places.sort_by(|a, b| a.name.cmp(&b.name));
     let names: Vec<_> = places.iter().map(|p| p.name.to_string()).collect();
     if places.len() > 1 {
-        let of_people = |p: &Place| !p.is_the_emergency_account_s();
+        let of_people = |p: &Place| !p.is_the_super_admin_s();
         if places.iter().any(of_people) {
             places.retain(of_people);
         }
@@ -1682,7 +1682,7 @@ fn only(dir: PathBuf) -> Result<Option<Place>, String> {
 }
 
 /// Where the session of the `account` of `organization` is kept: by the name given, or the organization's as
-/// that of any person, and the emergency account's by one that no person's session has.
+/// that of any person, and the super admin's by one that no person's session has.
 pub(crate) fn of_account(
     cli: &Cli,
     organization: &Name,
@@ -1691,7 +1691,7 @@ pub(crate) fn of_account(
     let name = match (&cli.session, account) {
         (Some(name), _) => name.clone(),
         (None, Account::User) => organization.clone(),
-        (None, Account::Emergency) => Name::new(format!("{organization}-emergency")).map_err(|_| {
+        (None, Account::SuperAdmin) => Name::new(format!("{organization}-super-admin")).map_err(|_| {
             format!("the name of {organization} is too long to name the session after: give --session NAME")
         })?,
     };

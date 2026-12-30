@@ -128,7 +128,7 @@ impl Env {
         let store = testing::open_store(dir.path()).await;
         testing::write_project(&store, "acme", "web").await;
         testing::write_project(&store, "other", "web").await;
-        testing::open_emergency_account(&store, "acme").await;
+        testing::open_super_admin(&store, "acme").await;
         let idp = Double::start().await;
         let takes = json!({
             "token_endpoint": "https://idp.test/token",
@@ -556,7 +556,7 @@ async fn deleting_a_provider_deletes_its_secret() {
         let mut uri = format!("{CORP}?etag={}", etag.as_str().unwrap().replace('"', "%22"));
         if damaged {
             e.forge("/spec/issuer", json!("not an address")).await;
-            // Nobody of the organization passes meanwhile but its emergency account, which no
+            // Nobody of the organization passes meanwhile but its super admin, which no
             // provider holds back; here a test's router, which takes the administrator's key.
             let shut = e.refused("DELETE", CORP, Value::Null, 503).await;
             assert!(shut.contains("cannot be checked now"), "{shut}");

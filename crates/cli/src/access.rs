@@ -520,7 +520,7 @@ async fn ask_of_own_last(
     }
     eprintln!(
         "This role is yours, and no other makes anybody admin of {org} for good: you may not be able to \
-         give it back to yourself. The organization's emergency account can, if somebody has a passkey \
+         give it back to yourself. The organization's super admin can, if somebody has a passkey \
          of it."
     );
     confirm(("organization", org), confirmed)
@@ -540,13 +540,13 @@ pub(crate) async fn warn_of_few(c: &Client, org: &Name) {
         ),
         _ => return,
     };
-    let path = format!("/v1/orgs/{org}/emergency");
+    let path = format!("/v1/orgs/{org}/superAdmin");
     let account = c.request("GET", &path, None).await;
     let account = account.ok().and_then(|a| parse(&a).ok());
     let by = match account.as_ref().and_then(|a| a["state"].as_str()) {
-        Some("open") => "its emergency account",
+        Some("open") => "its super admin",
         Some(_) => "only the platform's operator",
-        None => "its emergency account, if it opens, or the platform's operator",
+        None => "its super admin, if it opens, or the platform's operator",
     };
     eprintln!("warning: this organization has {has} {by} can {can}");
 }

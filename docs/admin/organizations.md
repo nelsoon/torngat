@@ -10,7 +10,7 @@ from a program such as a billing system.
   is made or deleted and no project is made in one, and so an organization with folders cannot be deleted either: see [Troubleshooting](troubleshooting.md).
 - An organization's people sign in with its own [identity provider](identity-providers.md), or as its [local users](../user/users.md)
   with a passkey, and need a [role](cli.md#roles-and-access). [How the first of them gets both](#its-first-administrator). Each organization also
-  has its [emergency account](#its-emergency-account).
+  has its [super admin](#its-super-admin).
 
 ## Names
 
@@ -47,7 +47,7 @@ torngat org show acme
 ```
 
 What is in it is the customer's to make, and so are its texts from then on. An `admin` of the organization, or its
-[emergency account](#its-emergency-account), does this:
+[super admin](#its-super-admin), does this:
 
 ```sh
 torngat org update acme --display-name "Acme Group" --description "web shop and its tests"
@@ -68,13 +68,13 @@ instance runs, the nodes' logs, and [your own organization](#your-own-workloads)
 | You can no longer | Who does it now |
 |---|---|
 | See what is in the organization: its projects' settings, why an instance or an operation failed, a console | its people. Ask them for the text of the error, or the operation's name. Of instances, volumes and images you still see names, projects, phases and places, with [`torngat placement`](cli.md#where-instances-volumes-and-images-are) |
-| Take one stolen passkey away from its emergency account | an `admin` of it, or the account itself. Yours is the [recovery](#when-every-passkey-is-lost), which ends all of them |
-| Repair its limits, custom limits, roles, deny rules, tags or an identity provider's record | its emergency account, which no deny rule and none of these holds back |
-| Prepare a project, a first service account or a limit; change its display name or how long a session lasts | its emergency account, which is there first |
+| Take one stolen passkey away from its super admin | an `admin` of it, or the account itself. Yours is the [recovery](#when-every-passkey-is-lost), which ends all of them |
+| Repair its limits, custom limits, roles, deny rules, tags or an identity provider's record | its super admin, which no deny rule and none of these holds back |
+| Prepare a project, a first service account or a limit; change its display name or how long a session lasts | its super admin, which is there first |
 | Delete what is in the organization of a customer who left, to delete it or to free a node, a pool or a volume type | you, [with a recovery](#a-customer-who-left) |
 
 To help a customer in their organization, [ask them for access](#access-for-support). **Without them there is no other way in for you than a
-recovery of the emergency account.** It ends every passkey that the customer has, and it is logged.
+recovery of the super admin.** It ends every passkey that the customer has, and it is logged.
 
 ## Access for support
 
@@ -90,7 +90,7 @@ torngat support revoke acme 0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b
 1. **Ask.** You need the name of the organization, and of the project: you cannot look them up in it. Ask for the least that does:
    one project, `viewer`, a short time. `viewer` reads. `editor` also changes and deletes, and opens consoles. You cannot ask for
    `admin`.
-2. **Tell the customer.** Nothing tells them. An `admin` of the organization, or its emergency account, approves it
+2. **Tell the customer.** Nothing tells them. An `admin` of the organization, or its super admin, approves it
    ([their guide](../user/access.md#let-the-platforms-support-in)) and can give less than you asked for. They read the reason and
    the reference.
 3. **Look with `list`** until it says `active`, for whom ON says and until UNTIL. Then work on the customers' API with your administrator's key:
@@ -111,10 +111,10 @@ torngat support revoke acme 0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b
 
 ## Its first administrator
 
-A new organization has nobody in it, and its **emergency account comes first**: no identity provider is recorded in an
+A new organization has nobody in it, and its **super admin comes first**: no identity provider is recorded in an
 organization until that account opens, so there is always a way in that needs no provider. The order is:
 
-1. [The emergency account](#its-emergency-account): you make a code, and the customer makes a passkey with it. That is done on the
+1. [The super admin](#its-super-admin): you make a code, and the customer makes a passkey with it. That is done on the
    pages of the web interface and nowhere else, so [write its names](install.md#browsers) before your first customer.
 2. The identity provider of its people, which the customer records with that account.
 3. The first person with `admin`, from the same account.
@@ -125,8 +125,8 @@ person too.
 ## When nobody administers it any more
 
 The only administrator left, or the provider was shut down. The customer puts it right with the organization's
-[emergency account](#its-emergency-account), which is administrator there whatever is in the organization. While it opens
-(`torngat org emergency-status acme` says `open`), they need nothing of you. Else recover it: **that is your only way to let
+[super admin](#its-super-admin), which is administrator there whatever is in the organization. While it opens
+(`torngat org super-admin-status acme` says `open`), they need nothing of you. Else recover it: **that is your only way to let
 somebody in.**
 
 1. **Be sure who asks you for it**: the platform cannot tell whether that person speaks for the customer, and whoever has the code can
@@ -134,13 +134,13 @@ somebody in.**
    signs in any more:
 
    ```sh
-   torngat org emergency-code acme --recover --out acme-code
+   torngat org super-admin-code acme --recover --out acme-code
    ```
 
-2. The customer [uses the code](../user/sign-in.md#the-emergency-account), which makes them a new passkey, and signs in:
+2. The customer [uses the code](../user/sign-in.md#the-super-admin), which makes them a new passkey, and signs in:
 
    ```sh
-   torngat login --emergency --organization acme --sign-in https://signin.example.com
+   torngat login --super-admin --organization acme --sign-in https://signin.example.com
    ```
 
 3. With that session, which is named `acme-emergency`, they disable what they do not trust, and give one of their people `admin`. **Every
@@ -168,7 +168,7 @@ If somebody hostile is in the organization, keep them out before you let anybody
 
 1. [Freeze the organization](#freeze-a-customer). From then on nobody there makes or gives anything. Whoever is hostile can still
    read, and open consoles, until step 3.
-2. Recover the emergency account, as in step 1 above, and hand the code to somebody of the customer whom you are sure of. A freeze
+2. Recover the super admin, as in step 1 above, and hand the code to somebody of the customer whom you are sure of. A freeze
    stops neither the recovery nor the use of the code.
 3. With that account they stop every way in that they do not trust, which a freeze allows. People and service accounts of other
    organizations can be `admin` here too, so they look at the agreements as well:
@@ -195,9 +195,9 @@ If somebody hostile is in the organization, keep them out before you let anybody
 
 | The account is told | It does |
 |---|---|
-| "no emergency account yet", or "an emergency account that does not open" | you made a newer code since: a new provider is recorded only once that code is used |
+| "no super admin yet", or "a super admin that does not open" | you made a newer code since: a new provider is recorded only once that code is used |
 | "has at most 4 identity providers" | use one of them, or disable one, take back its roles and delete it |
-| "the record of ... cannot be read: delete it first" | a damaged provider keeps every person out but the emergency account. `torngat provider delete acme/corp` says how; its name cannot be used again |
+| "the record of ... cannot be read: delete it first" | a damaged provider keeps every person out but the super admin. `torngat provider delete acme/corp` says how; its name cannot be used again |
 | "has 256 role bindings" | `torngat access revoke` one that is not needed |
 | "retry in 60 s" | a provider is recorded a minute after the last was recorded or deleted, and enabled a minute after its keys were last thrown away, as a stop does |
 | "has this issuer already" | another provider of the organization has the same issuer: give `admin` to the person by that one, or delete it first |
@@ -205,35 +205,35 @@ If somebody hostile is in the organization, keep them out before you let anybody
 If a provider is disabled, somebody stopped it, maybe as its keys were stolen. If it is safe to use, `torngat provider enable` starts it
 again, and every role that its people have counts again.
 
-**A deny rule holds the new administrator, and not the emergency account.** One about everybody can leave the administrator only the list
+**A deny rule holds the new administrator, and not the super admin.** One about everybody can leave the administrator only the list
 and the delete of the deny rules: `torngat deny-rule list --org acme`.
 
-## Its emergency account
+## Its super admin
 
 The first account of an organization needs no identity provider, and comes before one is recorded: it signs in with a passkey (a security key, or the one
 of a phone or a computer), is administrator of the organization, and no deny rule and no provider that is down keeps it out.
 You make a code, and somebody of the organization uses it, once, to make their passkey the account's.
 
 It gets its passkeys on the pages of the [web interface](install.md#browsers), and does its work with the command-line client
-([`torngat login --emergency`](../user/sign-in.md#the-emergency-account)), for an hour at a time. In Chrome its session can be tied to
+([`torngat login --super-admin`](../user/sign-in.md#the-super-admin)), for an hour at a time. In Chrome its session can be tied to
 the browser that signed in ([Browsers](install.md#browsers)).
 
 **Before the first code, be sure of the name in [`SIGN_IN`](install.md#browsers), and open that address in a browser.** Every passkey is bound to it for ever: under
 another name none signs in, and each organization needs a recovery.
 
 ```sh
-torngat org emergency-code acme --out acme-code
-torngat org emergency-status acme
+torngat org super-admin-code acme --out acme-code
+torngat org super-admin-status acme
 ```
 
 - The first writes the code to a new file that you alone can read. It can be used for a day, or as long as `--ttl-seconds` says,
   from a minute to 7 days. A new code ends the one before.
 - **Whoever has the code becomes administrator.** Hand it over in person, or by a way that only they read, then delete the file.
 - Tell them the address too, by another way: the one in `SIGN_IN` with the organization's name, such as `https://signin.example.com/#acme`. There
-  they choose "I have a code for the emergency account": [what they do](../user/sign-in.md#the-emergency-account).
+  they choose "I have a code for the super admin": [what they do](../user/sign-in.md#the-super-admin).
 - The organization must be **empty** and not frozen when the code is made and when it is used: without an identity provider, a role
   given on it, a folder, a project, a service account, or an agreement with [another organization](../user/other-organizations.md), damaged
-  ones too. So have it used before you make anything else there. For an organization that is in use and has no emergency account, or
+  ones too. So have it used before you make anything else there. For an organization that is in use and has no super admin, or
   lost it, an administrator's key makes a code with `--recover` ([below](#when-every-passkey-is-lost)).
 - The second shows whether the account opens, and nothing else of the organization:
 
@@ -254,7 +254,7 @@ torngat org emergency-status acme
 - Both take the role `platform.admin` or an administrator's key. The role `platform.viewer` does not see the status: it says which
   organizations have no way in of their own, and when a code is about.
 - What the passkeys are called, when they were used and how often is the organization's own: an `admin` and an `auditor` of it read that
-  with `torngat org emergency acme`, or at `/v1/orgs/acme/emergency`. You cannot: ask them when you need it.
+  with `torngat org super-admin acme`, or at `/v1/orgs/acme/superAdmin`. You cannot: ask them when you need it.
 
 ### A new customer
 
@@ -265,7 +265,7 @@ They do the rest without you, from the code to the first `admin`:
 
    ```sh
    export TORNGAT_API=https://<controller>:8443
-   torngat login --emergency --organization acme --sign-in https://signin.example.com
+   torngat login --super-admin --organization acme --sign-in https://signin.example.com
    ```
 
 3. They record their [identity provider](identity-providers.md#record-it) and give one of their people `admin`, each command with the
@@ -283,9 +283,9 @@ They do the rest without you, from the code to the first `admin`:
 ### A customer without an identity provider
 
 1. You make the organization and the code (above). They make their passkey, sign in with it once, and add a second one that they keep
-   elsewhere. `torngat org emergency-status acme` then says `open`, with a `passkey_count` of 2. Do this first.
+   elsewhere. `torngat org super-admin-status acme` then says `open`, with a `passkey_count` of 2. Do this first.
 2. Until people can have accounts of the platform's own, what works in that organization day by day is a program, or a person with
-   a program's key. With the emergency account ([`torngat login --emergency`](../user/sign-in.md#the-emergency-account)) they make a project
+   a program's key. With the super admin ([`torngat login --super-admin`](../user/sign-in.md#the-super-admin)) they make a project
    and a [service account](../user/service-accounts.md), give it a role **on that project**, and record the fingerprint of a key that they
    made on their own machine:
 
@@ -297,7 +297,7 @@ They do the rest without you, from the code to the first `admin`:
    ```
 
    Advise them not to give it `admin` on the organization: whoever gets the key would then have everything.
-3. What needs `admin`, more projects, roles, more service accounts, they do with the emergency account. When they get an identity
+3. What needs `admin`, more projects, roles, more service accounts, they do with the super admin. When they get an identity
    provider, they go on as a new customer does (above).
 
 ### More passkeys
@@ -307,7 +307,7 @@ needs nothing of you, and is refused while the organization is frozen. An `admin
 away, in a frozen organization too. You cannot:
 
 ```sh
-torngat org remove-emergency-passkey acme "safe, head office"
+torngat org remove-super-admin-passkey acme "safe, head office"
 ```
 
 The account's session ends with it. The last passkey is not taken away. **A thief who has one passkey can add another**: when one
@@ -318,7 +318,7 @@ is stolen, look at the whole list, or recover the account, which ends them all.
 Or somebody hostile has one, or an organization in use never had the account: make a code with an **administrator's key**:
 
 ```sh
-torngat org emergency-code acme --recover --out acme-code
+torngat org super-admin-code acme --recover --out acme-code
 ```
 
 1. If somebody hostile is in the organization, first [freeze it](#freeze-a-customer), and go on as [there](#when-nobody-administers-it-any-more).
@@ -332,7 +332,7 @@ torngat org emergency-code acme --recover --out acme-code
    freeze.
 
 If the command ends without an answer (a lost connection), **the recovery may have taken effect**, and its code is lost:
-`torngat org emergency-status acme` then says `blocked`, or `none` where there never was an account, with a `code_expire_time`. Send it again, for a code that you have.
+`torngat org super-admin-status acme` then says `blocked`, or `none` where there never was an account, with a `code_expire_time`. Send it again, for a code that you have.
 
 **After a restore from a backup that is older than a recovery, recover again.** The restore brings back the account as it was
 then, with the passkeys that the recovery ended.
@@ -343,8 +343,8 @@ answer to the last step of the code's use, they should try to sign in first: the
 ### After a break-in to a controller
 
 Whoever had the program of the customers' API could add passkeys, and those sign in after everybody was signed out too. Have
-each organization look through the passkeys of its emergency account and of all its [local users](../user/users.md). Begin with
-the emergency account: only it can reset an administrator. If it has a passkey that nobody knows, it gets a recovery; a user who has one
+each organization look through the passkeys of its super admin and of all its [local users](../user/users.md). Begin with
+the super admin: only it can reset an administrator. If it has a passkey that nobody knows, it gets a recovery; a user who has one
 gets a reset.
 
 ## How long a session lasts
@@ -367,8 +367,8 @@ torngat org update acme --cli-session unset     # 8 hours again
   last token. Where the provider gives no refresh token, the session ends with the first one.
 - A script that must run longer uses a [service account](../user/service-accounts.md), which has no such end.
 
-People cannot sign in to the web interface with their provider yet: this sets what they will get. The [emergency
-account](#its-emergency-account)'s session is always 1 hour.
+People cannot sign in to the web interface with their provider yet: this sets what they will get. The [super
+admin](#its-super-admin)'s session is always 1 hour.
 
 ## Limits
 
@@ -380,11 +380,11 @@ customer's: an `admin` of the organization sets them. You cannot, with an admini
 - What the platform makes by itself is not held back: a boot disk of an instance that was accepted, the volumes of an image.
 - `503` "the limits of orgs/ORG cannot be read" for the creates in one organization: the stored limits are damaged, and it stays
   so until they are set again. `torngat org constraints show ORG` says `"unreadable": true`. The customer
-  sets them again, with the emergency account if need be: `torngat org constraints set ORG ... --replace`.
+  sets them again, with the super admin if need be: `torngat org constraints set ORG ... --replace`.
 - An `admin` can add [limits with a formula](../user/projects.md#limits-with-a-formula), with
   `torngat custom-limit`. `503` "the custom limits of orgs/ORG cannot be read" is about those. If the platform was just updated
   or put back, the other version may read them: decide that first. Else
-  `torngat custom-limit delete-all ORG` deletes them all, by an `admin` or the emergency account, who then makes them again.
+  `torngat custom-limit delete-all ORG` deletes them all, by an `admin` or the super admin, who then makes them again.
 
 <a id="what-an-organization-holds"></a>
 
@@ -531,16 +531,16 @@ succeeded and that the caller's role went with the project: an `admin` of the or
 ### A customer who left
 
 They should delete what is in their organization themselves. If nobody of theirs does it, you do, **with the organization's
-emergency account**, and only with the right to it: read the contract first, since what is on the disks is gone for good.
+super admin**, and only with the right to it: read the contract first, since what is on the disks is gone for good.
 
 1. Take the way in. **From this command on, no passkey that the customer has signs in any more**, and it cannot be undone:
 
    ```sh
-   torngat org emergency-code acme --recover --out acme-code
+   torngat org super-admin-code acme --recover --out acme-code
    ```
 
 2. Use the code yourself, on the page in [`SIGN_IN`](install.md#browsers) (`https://signin.example.com/#acme`), with a passkey of
-   your own, and sign in: `torngat login --emergency --organization acme --sign-in https://signin.example.com`.
+   your own, and sign in: `torngat login --super-admin --organization acme --sign-in https://signin.example.com`.
 3. With that session, which is named `acme-emergency`, delete from the inside out. It lasts an hour: sign in again to go on.
 
    ```sh
@@ -562,7 +562,7 @@ emergency account**, and only with the right to it: read the contract first, sin
    torngat --key-file ~/.config/torngat/admin.pem org delete acme
    ```
 
-   The emergency account goes with the organization, and its name is never given again.
+   The super admin goes with the organization, and its name is never given again.
 
 **If the organization is frozen**, steps 1 and 2 work as they are. For step 3, allow deletes and leave the freeze:
 `torngat freeze change acme --deletes allowed --reason "the customer left"`. Projects with a freeze of their own need the same. A
@@ -570,7 +570,7 @@ volume with `delete_protection` waits for the lift: nothing is changed under a f
 project left, the lift starts nothing.
 
 What stays in the logs of the controllers: a warning with `event=operator_recovery` for step 1, the use of the code and each sign-in
-of the emergency account, `project key destroyed` for each project, and the freeze's changes. Save them if you must show later who
+of the super admin, `project key destroyed` for each project, and the freeze's changes. Save them if you must show later who
 deleted what.
 
 ## Freeze a customer
@@ -747,7 +747,7 @@ organization: it answers the one the first request made, as it is now.
 | `404 NOT_FOUND` | the organization this request id made was deleted a moment ago |
 | `503 UNAVAILABLE` | not known: send the same request again |
 
-Then make the code for its [emergency account](#its-emergency-account), with which its first person begins:
+Then make the code for its [super admin](#its-super-admin), with which its first person begins:
 
 ```
 POST /v1/platform/organizations/acme:newSetupCode

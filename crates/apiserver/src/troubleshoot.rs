@@ -151,7 +151,7 @@ impl About {
                     provider_uid: org_uid,
                     id: user.id.clone(),
                     groups: Groups::Stated(of.iter().map(Uuid::to_string).collect()),
-                    emergency: false,
+                    super_admin: false,
                 });
                 (who, is_disabled)
             }
@@ -178,7 +178,7 @@ impl About {
                     provider_uid,
                     id: user.id.clone(),
                     groups: groups.map_or(Groups::NotStated, Groups::Stated),
-                    emergency: false,
+                    super_admin: false,
                 });
                 (who, is_disabled)
             }

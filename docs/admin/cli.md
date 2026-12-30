@@ -98,7 +98,7 @@ no option to skip the check.
 - `--session NAME` (`TORNGAT_SESSION`): act with a [session](../user/sign-in.md), a person's sign-in or a service account's visit to another
   organization, not with a key file alone. Without it, the key file that you name is used; else, for the operators' API, the one at its default place, if it is there; else
   the one session there is. Of a session and a key file both given, an option goes before a variable; both as options, or both as
-  variables, are refused. `torngat login` makes one, `torngat login --user` one of a [local user](../user/sign-in.md#sign-in-with-a-passkey), and `torngat login --emergency` one of the organization's [emergency account](../user/sign-in.md#the-emergency-account), which is used
+  variables, are refused. `torngat login` makes one, `torngat login --user` one of a [local user](../user/sign-in.md#sign-in-with-a-passkey), and `torngat login --super-admin` one of the organization's [super admin](../user/sign-in.md#the-super-admin), which is used
   without `--session` only when there is no other. A session keeps the API's addresses and the CA certificate it was made with: they are used when neither
   `--api` nor `TORNGAT_API`, or neither `--ca-file` nor `TORNGAT_CA_FILE`, is given. `torngat whoami` says who the API takes you for (with a key, give
   `--organization`), and `torngat logout` ends a session and removes it. `torngat visit ORG` makes one at another organization
@@ -512,10 +512,10 @@ torngat org list
 torngat org show acme
 torngat org update acme --display-name "Acme Group" [--description TEXT] [--web-session SECONDS|unset] [--cli-session SECONDS|unset]
 torngat org quota get acme
-torngat org emergency-status acme
-torngat org emergency acme
-torngat org emergency-code acme --out FILE [--ttl-seconds N] [--recover [--confirm acme]]
-torngat org remove-emergency-passkey acme "safe, head office"
+torngat org super-admin-status acme
+torngat org super-admin acme
+torngat org super-admin-code acme --out FILE [--ttl-seconds N] [--recover [--confirm acme]]
+torngat org remove-super-admin-passkey acme "safe, head office"
 torngat org delete acme [--confirm acme]
 torngat org constraints show acme
 torngat org constraints set acme [--max-vcpus N] [--max-memory-mib N] [--max-volume-gib N]
@@ -554,13 +554,13 @@ torngat project delete acme/web [--uid UID]
   name now; give it in a script that may send the delete again.
 - `org delete` asks you to type the organization's name before it sends anything, because that name can never be used
   again. `--confirm <name>` gives the same name; without a terminal it is needed. With another name nothing is sent.
-- `org emergency-code` writes a code for the [emergency account](organizations.md#its-emergency-account) of an organization to a new
+- `org super-admin-code` writes a code for the [super admin](organizations.md#its-super-admin) of an organization to a new
   file, with mode `0600`, and never to the terminal. This comes first in a new organization. With `--recover` it works in one that
   is in use too, and every passkey the account has stops at once: it asks for the organization's name, or takes it from `--confirm`,
   and needs an administrator's key. That is the way in to an organization
-  [that nobody administers any more](organizations.md#when-nobody-administers-it-any-more). `org emergency-status` says whether the account opens, by how many passkeys, and whether a code
-  waits; it is for the platform's operators. `org emergency` shows the account to the organization's own `admin` and `auditor`, with
-  the passkeys' names, and `org remove-emergency-passkey` takes one of them away, by name, but not the last.
+  [that nobody administers any more](organizations.md#when-nobody-administers-it-any-more). `org super-admin-status` says whether the account opens, by how many passkeys, and whether a code
+  waits; it is for the platform's operators. `org super-admin` shows the account to the organization's own `admin` and `auditor`, with
+  the passkeys' names, and `org remove-super-admin-passkey` takes one of them away, by name, but not the last.
 - `--request-id` takes a UUID that you make: the same command sent again with it makes nothing twice, and prints the
   organization the first one made. With another name or other texts, the same id is refused.
 - `update` changes the texts given and keeps the other. An empty text (`--description ""`) clears it.
@@ -661,11 +661,11 @@ torngat provider delete acme/corp
 - `torngat provider web-secret set ORG/PROVIDER [--secret-file PATH] [--etag ETAG]` gives that client's secret, on standard input or in a file, and
   `web-secret remove ORG/PROVIDER` takes it away ([the secret of a web client](identity-providers.md#the-secret-of-a-web-client)).
 - `--provider-ca FILE` is the certificate of the provider; `--ca-file` is always that of the cluster.
-- `disable` never has to wait; a [deny rule](identity-providers.md#when-something-is-wrong) can refuse it to an `admin` of the organization, never to its [emergency account](organizations.md#its-emergency-account). `enable`, `create`, `delete`, and `update` with `--new-keys`, `--provider-ca` or
+- `disable` never has to wait; a [deny rule](identity-providers.md#when-something-is-wrong) can refuse it to an `admin` of the organization, never to its [super admin](organizations.md#its-super-admin). `enable`, `create`, `delete`, and `update` with `--new-keys`, `--provider-ca` or
   `--no-provider-ca`, can answer that it is too soon, with the seconds to wait (after about 2 seconds: the
   client tries once more first, as for any `429` with `Retry-After`).
 - `disable --acknowledge-lock-out` disables the provider that you signed in with, which locks you out. Without it you are refused that;
-  the emergency account is not asked.
+  the super admin is not asked.
 - When `disable` fails, its message says whether the provider **is NOT stopped** or is not known to be. See
   [when something is wrong](identity-providers.md#when-something-is-wrong).
 - `enable` is refused when someone else changed the provider at the same moment: look at it, then run it again.
@@ -704,7 +704,7 @@ torngat access revoke 0f8c2f0e-6c1d-4a55-8a53-0d8f0c7f9b11 --org acme
   without a terminal.
 - After a `grant` or a `revoke` with `--org`, a warning says when fewer than two users or groups have `admin` there. A group
   counts as one, also when nobody is in it. Nothing is said when it is not known which count. The warning says who can help:
-  the organization's [emergency account](organizations.md#its-emergency-account) while it opens, or else the platform's operator alone. It names
+  the organization's [super admin](organizations.md#its-super-admin) while it opens, or else the platform's operator alone. It names
   both when you may not see the account.
 - `revoke` of the last `admin` of an organization asks for the organization's name when the role is your own, or of a group that you
   are or may be in; `--confirm` gives it without a terminal.
@@ -751,7 +751,7 @@ torngat deny-rule delete acme/no-changes
   the rule back.
 - `create` warns when an exception is a group of a provider marked with `--groups-are-names true`.
 - `list` warns when a rule is `unreadable`, with the commands that delete the first five, and when there are more than 32.
-- No rule holds the organization's [emergency account](organizations.md#its-emergency-account) back.
+- No rule holds the organization's [super admin](organizations.md#its-super-admin) back.
 
 See [deny rules](../user/access.md#deny-rules-what-nobody-may-do-whatever-their-roles).
 
@@ -780,7 +780,7 @@ torngat custom-limit delete-all acme [--confirm acme]
   [troubleshooting](troubleshooting.md).
 - `delete-all` works only when the limits cannot be read, and asks you to type the organization's name. After an update of the
   platform, or a return to the version before, look first whether the other version reads them.
-- The limits hold for the organization's emergency account too.
+- The limits hold for the organization's super admin too.
 
 See [limits with a formula](../user/projects.md#limits-with-a-formula).
 
@@ -804,8 +804,8 @@ torngat tag detach --all --project acme/web
 - A key that cannot be read is not deleted while something has its tag, or may have it. In this order: `tag list` in the
   places that the refusal names, `tag detach --key-uid UID` there, `tag key delete`.
 - `detach --all` takes all the tags of the organization or the project off, also when they cannot be read. With `--org` it
-  takes the organization's own, not those of its projects. It needs the organization's emergency
-  account (in `system`, an administrator's key), and asks for the name of the
+  takes the organization's own, not those of its projects. It needs the organization's super
+  admin (in `system`, an administrator's key), and asks for the name of the
   organization or the project; `--confirm` gives it without a terminal. Give `--org` or `--project` on the command line: the
   project of `TORNGAT_PROJECT` is not taken for it. Attach the tags again after.
 

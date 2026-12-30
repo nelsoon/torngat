@@ -1,7 +1,7 @@
 //! A session of the web interface that its browser binds to a key of its own ("Device Bound Session
 //! Credentials", a W3C draft that Chrome has; #558), so that a copy of its cookie is worth nothing elsewhere.
 //! A person's at their own organization, a visit, which is another session and gets another key, and the
-//! emergency account's.
+//! super admin's.
 //!
 //! - The answer to a sign-in has an offer ([`registration`]). A browser that knows how answers it by itself,
 //!   seconds later, with a new key ([`register`]), and gets a pass: a second cookie, good for

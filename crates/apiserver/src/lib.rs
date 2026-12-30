@@ -50,7 +50,7 @@ mod deny_rules;
 #[cfg(feature = "describe")]
 pub mod describe;
 mod eligibilities;
-mod emergency_account;
+mod super_admin;
 mod error;
 mod formulas;
 mod freezes;

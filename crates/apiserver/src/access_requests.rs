@@ -83,7 +83,7 @@ const NOT_NAMED: &str = "you can ask only by an eligibility of this organization
 /// Of support's too: whether a request is of support is not said to who may not answer it.
 const NOT_AN_APPROVER: &str = "you can answer only a request whose eligibility names you as an approver, yourself or by \
      a group that your sign-in states, and one of the platform's support only as a person of the organization, or its \
-     emergency account, with the permission iam.accessRequests.approveSupport";
+     super admin, with the permission iam.accessRequests.approveSupport";
 const OWN_REQUEST: &str = "nobody approves or denies what they asked for themself: another approver can, and you can \
      cancel it";
 
@@ -1037,7 +1037,7 @@ fn is_open(
 
 /// Refuses whoever is no approver of `record` now, with one answer whether there is one or not; and who asked
 /// for it, also when they are one of its approvers. The eligibility by which they answer; `None`: it is a
-/// request of support, which the organization's people and its emergency account answer by their permission.
+/// request of support, which the organization's people and its super admin answer by their permission.
 async fn is_to_answer(
     st: &AppState,
     by: &Principal,
@@ -1188,7 +1188,7 @@ mod tests {
         let end = EndedAccess {
             cause: EndCause::Cancelled,
             by: Some("ada".into()),
-            who: Some(Actor::EmergencyAccount {}),
+            who: Some(Actor::SuperAdmin {}),
             time,
         };
         let key = request_key(&org, AccessRequestKind::Support, "a").unwrap();

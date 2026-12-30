@@ -321,17 +321,17 @@ async fn a_role_on_a_folder_is_told_in_its_projects() {
 }
 
 /// What a decision needs and cannot read is told as such, and is no error of the question: a deny rule,
-/// which stops everyone's question but the emergency account's, and another record.
+/// which stops everyone's question but the super admin's, and another record.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn what_cannot_be_read_is_told_as_undecided() {
     let e = Env::new().await;
-    let (_, account) = e.emergency().await;
+    let (_, account) = e.super_admin().await;
     e.grant(&org(), "admin", "ada").await;
     let asks = async |who| {
         let body = question(person("ada"), LIST, &web());
         e.asked(who, "POST", WHY, body).await
     };
-    let emergency = || As::emergency(e.acme, account.uid());
+    let emergency = || As::super_admin(e.acme, account.uid());
     e.put_rule("broken", b"x".to_vec()).await;
     let (status, v) = asks(e.user("ada")).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{v}");

@@ -252,9 +252,9 @@ pub(crate) enum OrgCmd {
         #[arg(long, value_name = "SECONDS", value_parser = parse_session_length)]
         cli_session: Option<Value>,
     },
-    /// Whether the emergency account of an organization opens, how many passkeys do it, and whether a code
+    /// Whether the super admin of an organization opens, how many passkeys do it, and whether a code
     /// waits to be used: for the platform's operators
-    EmergencyStatus {
+    SuperAdminStatus {
         #[arg(value_parser = parse_name)]
         name: Name,
     },
@@ -262,16 +262,16 @@ pub(crate) enum OrgCmd {
     /// people. The platform's operators set the limits, with `torngat quota`
     #[command(subcommand)]
     Quota(OrgQuotaCmd),
-    /// The emergency account of an organization, for its own administrators: whether it opens, its
+    /// The super admin of an organization, for its own administrators: whether it opens, its
     /// passkeys, and how often it was used
-    Emergency {
+    SuperAdmin {
         #[arg(value_parser = parse_name)]
         name: Name,
     },
-    /// Make the code with which somebody of an organization enrols the first passkey of its emergency
-    /// account, on the sign-in's page. This comes before the first identity provider. Without --recover
+    /// Make the code with which somebody of an organization enrols the first passkey of its super
+    /// admin, on the sign-in's page. This comes before the first identity provider. Without --recover
     /// the organization must be empty. The newest code alone can be used
-    EmergencyCode {
+    SuperAdminCode {
         #[arg(value_parser = parse_name)]
         name: Name,
         /// The new file to write the code to
@@ -289,12 +289,12 @@ pub(crate) enum OrgCmd {
         #[arg(long, value_parser = parse_name, requires = "recover")]
         confirm: Option<Name>,
     },
-    /// Take a passkey away from the emergency account of an organization, and end the account's session. The
+    /// Take a passkey away from the super admin of an organization, and end the account's session. The
     /// last one stays
-    RemoveEmergencyPasskey {
+    RemoveSuperAdminPasskey {
         #[arg(value_parser = parse_name)]
         name: Name,
-        /// The passkey's name, as `org emergency` shows it
+        /// The passkey's name, as `org super-admin` shows it
         passkey: String,
     },
     /// Limits on what may be made in all the projects of an organization
@@ -514,17 +514,17 @@ pub(crate) async fn org(c: &Client, cli: &Cli, cmd: &OrgCmd) -> Result<(), Strin
             }
             patch_spec(c, &path, spec).await.map(drop)
         }
-        OrgCmd::EmergencyStatus { name } => show(c, &format!("{ORGS_PATH}/{name}/emergency")).await,
+        OrgCmd::SuperAdminStatus { name } => show(c, &format!("{ORGS_PATH}/{name}/superAdmin")).await,
         OrgCmd::Quota(OrgQuotaCmd::Get(a)) => show(c, &format!("/v1/orgs/{}/quota", a.name)).await,
-        OrgCmd::Emergency { name } => show(c, &format!("/v1/orgs/{name}/emergency")).await,
-        OrgCmd::RemoveEmergencyPasskey { name, passkey } => {
-            let path = format!("/v1/orgs/{name}/emergency:removePasskey");
+        OrgCmd::SuperAdmin { name } => show(c, &format!("/v1/orgs/{name}/superAdmin")).await,
+        OrgCmd::RemoveSuperAdminPasskey { name, passkey } => {
+            let path = format!("/v1/orgs/{name}/superAdmin:removePasskey");
             let body = json!({"name": passkey}).to_string().into_bytes();
             c.request("POST", &path, Some(body)).await?;
             println!("The passkey is removed, and the account's session is over.");
             Ok(())
         }
-        OrgCmd::EmergencyCode {
+        OrgCmd::SuperAdminCode {
             name,
             out,
             ttl_seconds,
@@ -533,11 +533,11 @@ pub(crate) async fn org(c: &Client, cli: &Cli, cmd: &OrgCmd) -> Result<(), Strin
         } => {
             let act = if *recover {
                 eprintln!(
-                    "Every passkey of the emergency account of {name} stops at once, and its session \
+                    "Every passkey of the super admin of {name} stops at once, and its session \
                      ends. The account opens again when the new code is used."
                 );
                 confirm(("organization", name), confirmed.as_ref())?;
-                "recoverEmergencyAccount"
+                "recoverSuperAdmin"
             } else {
                 "newSetupCode"
             };
@@ -547,12 +547,12 @@ pub(crate) async fn org(c: &Client, cli: &Cli, cmd: &OrgCmd) -> Result<(), Strin
                 if *recover && e.may_be_made() {
                     eprintln!(
                         "The account may be blocked already, by a code that is lost. Look at it with \
-                         `torngat org emergency-status {name}`, then run this again for another code."
+                         `torngat org super-admin-status {name}`, then run this again for another code."
                     );
                 }
             })?;
             println!(
-                "Code for the emergency account of {name} written to the file given to --out (used \
+                "Code for the super admin of {name} written to the file given to --out (used \
                  once, expires {until})."
             );
             println!(

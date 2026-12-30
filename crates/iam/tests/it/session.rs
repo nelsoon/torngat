@@ -6,7 +6,7 @@ use torngat_api::iam::AccountOwner;
 use torngat_api::identity::Groups;
 use torngat_api::outside::AccountReference;
 use torngat_iam::{
-    Account, ActingFor, EMERGENCY_SESSION_LIFE, MAX_SESSION_LIFE, MAX_SESSION_RECORD_LEN,
+    Account, ActingFor, SUPER_ADMIN_SESSION_LIFE, MAX_SESSION_LIFE, MAX_SESSION_RECORD_LEN,
     NewSessionError, NotRenewed, Owner, Person, PersonOwner, SERVICE_SESSION_LIFE, ServiceVisit,
     SessionCount, SessionDamage, SignIn, StoredSession, Subject,
 };
@@ -82,7 +82,7 @@ fn ann(groups: Groups) -> Person {
         groups,
         groups_are_names: true,
         until: at(3600),
-        emergency: false,
+        super_admin: false,
     }
 }
 
@@ -367,7 +367,7 @@ fn a_session_is_renewed_by_its_own_person_alone() {
     let (acme, cli) = (Name::new("acme").unwrap(), Name::new("cli").unwrap());
     let [uid, account] = [1, 7].map(Uuid::from_u128);
     let emergency =
-        StoredSession::make_emergency(&acme, uid, account, "0011223344556677", cli, at(5));
+        StoredSession::make_super_admin(&acme, uid, account, "0011223344556677", cli, at(5));
     let (token, emergency) = emergency.unwrap();
     for (other, id) in [(web, &id()), (visit, &id()), (emergency, token.id())] {
         let refused = other.renewed(id, &renewable(&person, 0), at(10));
@@ -503,7 +503,7 @@ fn the_visit_record_known_answer() {
 }
 
 /// Nobody goes on from a visit to a third organization, nor visits their own; and neither an operator
-/// nor the emergency account visits.
+/// nor the super admin visits.
 #[test]
 fn a_visit_is_made_of_a_person_s_session_at_home_alone() {
     let visit = visit_at(2, "acme", VISIT).unwrap();
@@ -512,7 +512,7 @@ fn a_visit_is_made_of_a_person_s_session_at_home_alone() {
     let (acme, web) = (Name::new("acme").unwrap(), Name::new("web").unwrap());
     let [uid, account] = [1, 7].map(Uuid::from_u128);
     let emergency =
-        StoredSession::make_emergency(&acme, uid, account, "0011223344556677", web, at(5));
+        StoredSession::make_super_admin(&acme, uid, account, "0011223344556677", web, at(5));
     let (token, emergency) = emergency.unwrap();
     for (session, id, to) in [
         (&visit, &id(), 3),
@@ -838,8 +838,8 @@ fn a_damaged_session_is_nobody_s_and_is_told_without_its_content() {
     }
 }
 
-/// The emergency account's, as stored: a format, so what it has here never changes.
-const EMERGENCY: &str = concat!(
+/// The super admin's, as stored: a format, so what it has here never changes.
+const SUPER_ADMIN: &str = concat!(
     r#"{"v":1,"secret_sha256":"8c0cc17a04942cc4f8e0fe0b302606d3108860c126428ba2ceeb5f9ed41c2b05","#,
     r#""owner_uid":"00000000-0000-0000-0000-000000000001","principal":{"kind":"emergency","#,
     r#""org":"acme","uid":"00000000-0000-0000-0000-000000000001","#,
@@ -850,8 +850,8 @@ const EMERGENCY: &str = concat!(
 );
 
 /// What `value` is under its key.
-fn emergency_at(value: &str) -> Result<StoredSession, SessionDamage> {
-    let holder = Holder::emergency(&Name::new("acme").unwrap());
+fn super_admin_at(value: &str) -> Result<StoredSession, SessionDamage> {
+    let holder = Holder::super_admin(&Name::new("acme").unwrap());
     let id = holder.session(&"05".repeat(16)).unwrap();
     StoredSession::decode(HOME, &id, value.as_bytes())
 }
@@ -859,35 +859,35 @@ fn emergency_at(value: &str) -> Result<StoredSession, SessionDamage> {
 /// It is the organization's own by the holder in its key, lasts an hour, and gives a person with the
 /// mark, whom no provider vouches for.
 #[test]
-fn the_emergency_session_known_answer() {
+fn the_super_admin_session_known_answer() {
     let acme = Name::new("acme").unwrap();
     let [home, account] = [1, 7].map(Uuid::from_u128);
     let make = |account, code| {
         let client = Name::new("web").unwrap();
-        StoredSession::make_emergency(&acme, home, account, code, client, at(5))
+        StoredSession::make_super_admin(&acme, home, account, code, client, at(5))
     };
     let code = "0011223344556677";
     let (token, made) = make(account, code).unwrap();
     let decode = |v: &str| StoredSession::decode(HOME, token.id(), v.as_bytes());
     let value = String::from_utf8(made.encode().unwrap().unwrap()).unwrap();
     let value = value.replace(&token.secret_sha256(), SECRET_SHA256);
-    assert_eq!(value.replace(token.id().id(), &"05".repeat(16)), EMERGENCY);
+    assert_eq!(value.replace(token.id().id(), &"05".repeat(16)), SUPER_ADMIN);
     // Another session of the account has the same place, so the id is checked: it is what the log says.
-    assert_eq!(decode(EMERGENCY).err(), Some(SessionDamage::AnotherHolder));
+    assert_eq!(decode(SUPER_ADMIN).err(), Some(SessionDamage::AnotherHolder));
     let known = token
         .encode()
         .replacen(token.id().id(), &"05".repeat(16), 1);
     let token = SessionToken::parse(&known).unwrap();
     let decode = |v: &str| StoredSession::decode(HOME, token.id(), v.as_bytes());
-    let read = decode(EMERGENCY).unwrap();
-    assert_eq!(read.encode().unwrap().unwrap(), EMERGENCY.as_bytes());
+    let read = decode(SUPER_ADMIN).unwrap();
+    assert_eq!(read.encode().unwrap().unwrap(), SUPER_ADMIN.as_bytes());
 
-    assert_eq!(read.expire_time() - at(5), EMERGENCY_SESSION_LIFE);
+    assert_eq!(read.expire_time() - at(5), SUPER_ADMIN_SESSION_LIFE);
     assert_eq!(read.answered_code(), Some(code));
     // What would let it in as somebody whom a provider vouches for.
     assert_eq!(read.provider_generation(), 0);
     let who = read.person().unwrap();
-    assert!(who.emergency);
+    assert!(who.super_admin);
     assert_eq!((who.provider_uid, who.until), (account, read.expire_time()));
     let owner = PersonOwner::Organization {
         name: acme.clone(),
@@ -895,12 +895,12 @@ fn the_emergency_session_known_answer() {
     };
     assert_eq!(who.owner, owner);
     let ann = decode_at(HOME, STORED).unwrap();
-    assert!(!ann.person().unwrap().emergency && ann.answered_code().is_none());
+    assert!(!ann.person().unwrap().super_admin && ann.answered_code().is_none());
 
     use SessionDamage::{AnotherHolder, AnotherOwner, BadIdentity, BadTimes, Unreadable};
     let with = |from: &str, to: &str| {
-        assert!(EMERGENCY.contains(from), "{from}");
-        decode(&EMERGENCY.replace(from, to)).err()
+        assert!(SUPER_ADMIN.contains(from), "{from}");
+        decode(&SUPER_ADMIN.replace(from, to)).err()
     };
     let nil = Uuid::nil().to_string();
     assert_eq!(with(CORP, &nil), Some(BadIdentity));
@@ -913,7 +913,7 @@ fn the_emergency_session_known_answer() {
     assert_eq!(with("T11:00:05Z", "T11:00:06Z"), Some(BadTimes));
     assert_eq!(with(r#""code""#, r#""x":1,"code""#), Some(Unreadable));
     // Under a person's key, or a person's under its key.
-    assert_eq!(decode_at(HOME, EMERGENCY), Err(AnotherHolder));
+    assert_eq!(decode_at(HOME, SUPER_ADMIN), Err(AnotherHolder));
     assert_eq!(decode(STORED), Err(AnotherHolder));
     assert!(make(Uuid::nil(), code).is_err() && make(account, "").is_err());
 }
@@ -1065,14 +1065,14 @@ fn of_a_browser(text: &str) -> String {
     text.replace(r#""client":"cli""#, r#""client":"web""#)
 }
 
-/// In the web interface a person's session at an organization is, a guest's, and the emergency account's.
+/// In the web interface a person's session at an organization is, a guest's, and the super admin's.
 /// None of the command line is, nor an operator's or a service's.
 #[test]
 fn no_other_session_is_bound_to_a_browser() {
     let why = Some(SessionDamage::NotEnforced("bound_key"));
     assert!(decode(&bind(&web("null"))).is_ok());
     assert_eq!(decode(&bind(STORED)).err(), why, "of the command line");
-    let program = EMERGENCY.replace(r#""client":"web""#, r#""client":"cli""#);
+    let program = SUPER_ADMIN.replace(r#""client":"web""#, r#""client":"cli""#);
     for (what, there) in [
         (
             "a visit of the command line",
@@ -1080,7 +1080,7 @@ fn no_other_session_is_bound_to_a_browser() {
         ),
         (
             "the account's of the command line",
-            emergency_at(&bind(&program)),
+            super_admin_at(&bind(&program)),
         ),
     ] {
         assert_eq!(there.err(), why, "{what}");
@@ -1097,11 +1097,11 @@ fn no_other_session_is_bound_to_a_browser() {
     }
 }
 
-/// The binding of a guest's session and of the emergency account's, as a person's at home.
+/// The binding of a guest's session and of the super admin's, as a person's at home.
 #[test]
-fn a_visit_and_the_emergency_session_are_bound_as_any() {
+fn a_visit_and_the_super_admin_session_are_bound_as_any() {
     let visit = visit_at(2, "acme", &bind(&of_a_browser(VISIT))).unwrap();
-    let account = emergency_at(&bind(EMERGENCY)).unwrap();
+    let account = super_admin_at(&bind(SUPER_ADMIN)).unwrap();
     for bound in [visit, account] {
         let browser = bound.browser().unwrap();
         assert_eq!(browser.key(), Some([7; 64]));

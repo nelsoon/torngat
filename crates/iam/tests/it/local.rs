@@ -35,7 +35,7 @@ fn local(id: u128) -> User {
         provider_uid: uid(ACME),
         id: uid(id).to_string(),
         groups: Groups::Stated(Vec::new()),
-        emergency: false,
+        super_admin: false,
     }
 }
 
@@ -58,7 +58,7 @@ fn world() -> World {
 
 /// A local user is whoever has the organization's uid in the provider's place and, as identifier, a uid in
 /// the form that their record is under. Nobody else is: not somebody of a provider, nobody of the
-/// platform's, and not the emergency account.
+/// platform's, and not the super admin.
 #[test]
 fn who_is_a_local_user() {
     assert_eq!(local(ANN).local_uid(), Some(uid(ANN)));
@@ -66,7 +66,7 @@ fn who_is_a_local_user() {
         |u| u.provider_uid = uid(CORP),
         |u| u.owner = Owner::Organization(uid(2)),
         |u| u.owner = Owner::Platform,
-        |u| u.emergency = true,
+        |u| u.super_admin = true,
         |u| u.id = "ann".into(),
         |u| u.id = Uuid::from_u128(0xabc).to_string().to_uppercase(),
     ];
@@ -116,7 +116,7 @@ fn a_local_user_with_an_approval_gives_themself_nothing() {
         groups: Groups::Stated(Vec::new()),
         groups_are_names: false,
         until: OffsetDateTime::UNIX_EPOCH,
-        emergency: false,
+        super_admin: false,
     };
     let ann = Principal::User(ann);
     let gives = |provider: &str, id: u128| {
@@ -230,7 +230,7 @@ fn a_session_is_wholly_a_local_user_s_or_not_at_all() {
             groups: Groups::Stated(Vec::new()),
             groups_are_names: false,
             until: now + Duration::hours(1),
-            emergency: false,
+            super_admin: false,
         };
         let from = SignIn {
             person: &person,

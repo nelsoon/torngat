@@ -1,7 +1,7 @@
-//! The codes with which an organization's emergency account gets a passkey (#557), made by the
+//! The codes with which an organization's super admin gets a passkey (#557), made by the
 //! platform's operator: `POST /v1/platform/organizations/{org}:newSetupCode` for the first one, and
-//! `:recoverEmergencyAccount` for one that takes the place of all it has. Whoever has the code uses it
-//! on the sign-in's pages ([`crate::auth::emergency`]).
+//! `:recoverSuperAdmin` for one that takes the place of all it has. Whoever has the code uses it
+//! on the sign-in's pages ([`crate::auth::passkey`]).
 //!
 //! There is one code for an organization, the newest, and its record says whether the account is open
 //! ([`torngat_accounts::Account::opened_by`]). So the write of a recovery's code is what ends every
@@ -16,15 +16,15 @@
 use axum::Extension;
 use axum::extract::State;
 use torngat_accounts::{CodeKind, CodeRecord, Found, Refused};
-use torngat_api::emergency::{EmergencyCode, EmergencyError, NewEmergencyCode};
+use torngat_api::passkey::{SuperAdminCode, SuperAdminError, NewSuperAdminCode};
 use torngat_api::tenancy::State as Life;
 use torngat_api::{Name, Scope};
-use torngat_iam::{emergency_account_path, emergency_code_path};
+use torngat_iam::{super_admin_path, super_admin_code_path};
 use torngat_store::{Operation, StoreError};
 
 use crate::answer::Once;
 use crate::auth::Authorized;
-use crate::auth::emergency::session_key;
+use crate::auth::passkey::session_key;
 use crate::auth::exchange::as_it_was;
 use crate::crud::{CAS_RETRIES, invalid, retry_wait};
 use crate::handlers::{body, in_own_task, name, now, store_key};
@@ -38,8 +38,8 @@ use crate::tenancy::{
 };
 use crate::{ApiError, AppState};
 
-impl From<EmergencyError> for ApiError {
-    fn from(e: EmergencyError) -> Self {
+impl From<SuperAdminError> for ApiError {
+    fn from(e: SuperAdminError) -> Self {
         invalid(e)
     }
 }
@@ -47,7 +47,7 @@ impl From<EmergencyError> for ApiError {
 /// The custom method that makes the first code: `{org}:newSetupCode`.
 pub(crate) const FIRST: &str = ":newSetupCode";
 /// The custom method that makes a recovery's.
-pub(crate) const RECOVERY: &str = ":recoverEmergencyAccount";
+pub(crate) const RECOVERY: &str = ":recoverSuperAdmin";
 
 /// The field `event` of the line in the log of a recovery, for an alert on it.
 const EVENT: &str = "operator_recovery";
@@ -57,20 +57,20 @@ pub(crate) async fn new_setup_code(
     State(st): State<AppState>,
     Extension(by): Extension<Authorized>,
     Extension(Target(org)): Extension<Target>,
-    b: Body<Only<NewEmergencyCode>>,
-) -> Result<Once<EmergencyCode>, ApiError> {
+    b: Body<Only<NewSuperAdminCode>>,
+) -> Result<Once<SuperAdminCode>, ApiError> {
     let (org, Only(b)) = (name("organization", &org)?, body(b)?);
     b.validate()?;
     in_own_task(async move { make(&st, &by, org, CodeKind::First, b.ttl()).await }).await
 }
 
-/// `POST /v1/platform/organizations/{org}:recoverEmergencyAccount`.
-pub(crate) async fn recover_emergency_account(
+/// `POST /v1/platform/organizations/{org}:recoverSuperAdmin`.
+pub(crate) async fn recover_super_admin(
     State(st): State<AppState>,
     Extension(by): Extension<Authorized>,
     Extension(Target(org)): Extension<Target>,
-    b: Body<Only<NewEmergencyCode>>,
-) -> Result<Once<EmergencyCode>, ApiError> {
+    b: Body<Only<NewSuperAdminCode>>,
+) -> Result<Once<SuperAdminCode>, ApiError> {
     let (org, Only(b)) = (name("organization", &org)?, body(b)?);
     b.validate()?;
     in_own_task(async move { make(&st, &by, org, CodeKind::Recovery, b.ttl()).await }).await
@@ -83,11 +83,11 @@ async fn make(
     org: Name,
     kind: CodeKind,
     lasts: time::Duration,
-) -> Result<Once<EmergencyCode>, ApiError> {
+) -> Result<Once<SuperAdminCode>, ApiError> {
     refuse_for_the_platform_s(&org, "its people are the platform's operators")?;
     let of = Scope::Organization { org: org.clone() };
-    let (code_in, code_at) = emergency_code_path(&org);
-    let (account_in, account_at) = emergency_account_path(&org);
+    let (code_in, code_at) = super_admin_code_path(&org);
+    let (account_in, account_at) = super_admin_path(&org);
     let code_key = store_key(code_in, &code_at)?;
     let account_key = store_key(account_in, &account_at)?;
     for failed in 0..CAS_RETRIES {
@@ -128,14 +128,14 @@ async fn make(
         let as_read = as_it_was(code_key.clone(), stored.map(|v| v.revision));
         let done = write_at(by, &of, Some(at), [as_read], writes).await?;
         let who = by.principal();
-        log_change(who, "emergency account", &path(&of), uid, said(kind), &done);
+        log_change(who, "super admin", &path(&of), uid, said(kind), &done);
         if kind == CodeKind::Recovery && !done.as_ref().is_err_and(changed_nothing) {
             tracing::warn!(event = EVENT, object = %path(&of), %uid, by_name = %who.name(),
-                known = done.is_ok(), "a recovery of the emergency account of an organization");
+                known = done.is_ok(), "a recovery of the super admin of an organization");
         }
         match done {
             Ok(_) => {
-                return Ok(Once(EmergencyCode {
+                return Ok(Once(SuperAdminCode {
                     code: code.encode().to_string(),
                     expire_time: record.expire_time(),
                 }));

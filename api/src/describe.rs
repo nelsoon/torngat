@@ -68,12 +68,12 @@ pub const APPROVE_ACCESS_REQUEST: &str = "For the approvers whom the eligibility
     roles, and never for the person who asked: no permission lets anyone else approve, and an \
     administrator's key cannot. It gives what was asked, or the less that the body says, as a role binding \
     that ends at its time. A request of the platform's support is approved with the permission \
-    `iam.accessRequests.approveSupport` on the organization, by one of its people or its emergency account, \
+    `iam.accessRequests.approveSupport` on the organization, by one of its people or its super admin, \
     who hold all of what they approve. Refused while the organization, or the project, is frozen.";
 /// Of the denial.
 pub const DENY_ACCESS_REQUEST: &str = "For the approvers whom the eligibility names, and never for the \
     person who asked; of a request of the platform's support, for one of the organization's people or its \
-    emergency account with the permission `iam.accessRequests.approveSupport`. It gives nothing, so it is \
+    super admin with the permission `iam.accessRequests.approveSupport`. It gives nothing, so it is \
     answered while the organization is frozen too.";
 /// Of the end of what was approved.
 pub const REVOKE_ACCESS_REQUEST: &str = "For whoever asked, for the approvers whom the eligibility names \
@@ -118,7 +118,7 @@ pub const PARAMETERS: &[(&str, &str)] = &[
     (
         "all",
         "`true`: all the tags are taken off, also those that cannot be read. In place of `key_uid`, \
-         and only for the organization's emergency account, or in `system` an administrator's key.",
+         and only for the organization's super admin, or in `system` an administrator's key.",
     ),
     ("binding", "The role binding's id: its `metadata.uid`."),
     (

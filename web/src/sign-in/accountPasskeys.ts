@@ -3,10 +3,10 @@ import { request, type Waits } from '../shared/request'
 import { make, show, type Challenge, type Enrolment, type Shown, type Until } from './passkey'
 import type { Program } from './program'
 
-/** The account that a step is about: the emergency account of `org`, or one of its local users'. */
+/** The account that a step is about: the super admin of `org`, or one of its local users'. */
 export interface Account {
   org: string
-  kind: 'emergency' | 'user'
+  kind: 'super_admin' | 'user'
 }
 
 /** What begins an enrolment without a passkey. A local user's code comes with their name. */
@@ -29,7 +29,7 @@ async function challenge<Asked extends Challenge>(
 /** `act` can have a query. */
 function at({ org, kind }: Account, act: string) {
   const user = kind === 'user' ? `${act.includes('?') ? '&' : '?'}account=user` : ''
-  return `/v1/orgs/${org}/emergency:${act}${user}`
+  return `/v1/orgs/${org}/passkeys:${act}${user}`
 }
 
 /** Signs the account in: from then on the browser has the session's cookie. */

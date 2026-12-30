@@ -124,10 +124,10 @@ impl Env {
         o
     }
 
-    /// Makes the organization `org`, whose emergency account opens: it can record an identity provider.
+    /// Makes the organization `org`, whose super admin opens: it can record an identity provider.
     async fn org_with_account(&self, org: &str) {
         self.ok(&["org", "create", org]).await;
-        testing::open_emergency_account(&self.store, org).await;
+        testing::open_super_admin(&self.store, org).await;
     }
 }
 
@@ -1931,13 +1931,13 @@ async fn a_new_provider_has_a_client_for_the_web_interface() {
 
 /// The code goes to a new file of its owner alone and nowhere else, and a recovery is confirmed.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_code_for_the_emergency_account_goes_to_a_file() {
+async fn a_code_for_the_super_admin_goes_to_a_file() {
     let e = Env::new().await;
     e.ok(&["org", "create", "acme"]).await;
     let state = async || e.ok(&["org", "emergency", "acme"]).await.json()["state"].clone();
     assert_eq!(state().await, "none");
     let status = async || {
-        let shown = e.ok(&["org", "emergency-status", "acme"]).await;
+        let shown = e.ok(&["org", "super-admin-status", "acme"]).await;
         shown.json()
     };
     let nothing = serde_json::json!({"state": "none", "passkey_count": 0});
@@ -1945,7 +1945,7 @@ async fn a_code_for_the_emergency_account_goes_to_a_file() {
     let dir = tempfile::TempDir::new().unwrap();
     let out = dir.path().join("code");
     let file = out.to_str().unwrap();
-    let new = ["org", "emergency-code", "acme", "--out", file];
+    let new = ["org", "super-admin-code", "acme", "--out", file];
     let o = e.ok(&new).await;
     let code = std::fs::read_to_string(&out).unwrap();
     assert!(code.starts_with("torngate1."), "{code}");
@@ -1959,7 +1959,7 @@ async fn a_code_for_the_emergency_account_goes_to_a_file() {
     assert_eq!(std::fs::read_to_string(&out).unwrap(), code);
 
     let out = dir.path().join("recovery");
-    let recover = ["org", "emergency-code", "acme", "--recover", "--out"];
+    let recover = ["org", "super-admin-code", "acme", "--recover", "--out"];
     let recover = [&recover[..], &[out.to_str().unwrap()]].concat();
     let o = e.run(&recover).await;
     assert_eq!(o.code, 1, "{}", o.stderr);
@@ -1995,12 +1995,12 @@ async fn a_code_for_the_emergency_account_goes_to_a_file() {
     e.store.shutdown().await.unwrap();
 }
 
-/// A passkey of the emergency account is removed by its name, in any words.
+/// A passkey of the super admin is removed by its name, in any words.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_passkey_of_the_emergency_account_is_removed_by_its_name() {
+async fn a_passkey_of_the_super_admin_is_removed_by_its_name() {
     let e = Env::new().await;
     e.ok(&["org", "create", "acme"]).await;
-    let remove = ["org", "remove-emergency-passkey", "acme", "safe, office"];
+    let remove = ["org", "remove-super-admin-passkey", "acme", "safe, office"];
     let o = e.run(&remove).await;
     assert_eq!(o.code, 1);
     assert!(o.stderr.contains("the passkey"), "{}", o.stderr);
@@ -3149,7 +3149,7 @@ async fn tags_are_defined_attached_and_taken_off() {
 /// `disable` sends no etag, so that a change made meanwhile never holds the stop back; `enable` and
 /// `update` send the one they read. `delete --etag` names the record, with or without its quotes.
 #[tokio::test(flavor = "multi_thread")]
-async fn only_the_emergency_stop_of_a_provider_sends_no_etag() {
+async fn only_the_super_admin_stop_of_a_provider_sends_no_etag() {
     let e = Env::new().await;
     let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let seen = sent.clone();
@@ -3236,7 +3236,7 @@ async fn changing_provider(
     (serve_app(app, Listener::Loopback, chain, key).await, sent)
 }
 
-/// Who can help when the last administrator cannot sign in, or there is none for good: the emergency account
+/// Who can help when the last administrator cannot sign in, or there is none for good: the super admin
 /// while it opens, else the platform's operator alone. Who may not read of the account is told of both.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_warning_of_few_administrators_says_who_can_help() {
@@ -3244,9 +3244,9 @@ async fn a_warning_of_few_administrators_says_who_can_help() {
     let e = Env::new().await;
     let none = "warning: this organization has no administrator for good: ";
     let one = "warning: this organization has one administrator; if that sign-in is lost, ";
-    let account = "its emergency account can ";
+    let account = "its super admin can ";
     let operator = "only the platform's operator can ";
-    let either = "its emergency account, if it opens, or the platform's operator can ";
+    let either = "its super admin, if it opens, or the platform's operator can ";
     let admin = json!({"spec": {"role": "admin", "principal": {"kind": "user"}},
                        "status": {"applies": true}});
     for (admins, state, said) in [
@@ -3269,8 +3269,8 @@ async fn a_warning_of_few_administrators_says_who_can_help() {
         let items = vec![admin.clone(); admins];
         let app = axum::Router::new().fallback(move |req: axum::extract::Request| {
             let (status, told) = match (req.method().as_str(), req.uri().path(), state) {
-                ("GET", "/v1/orgs/acme/emergency", None) => (StatusCode::FORBIDDEN, json!({})),
-                ("GET", "/v1/orgs/acme/emergency", _) => (StatusCode::OK, json!({"state": state})),
+                ("GET", "/v1/orgs/acme/superAdmin", None) => (StatusCode::FORBIDDEN, json!({})),
+                ("GET", "/v1/orgs/acme/superAdmin", _) => (StatusCode::OK, json!({"state": state})),
                 ("GET", "/v1/orgs/acme/roleBindings", _) => {
                     (StatusCode::OK, json!({"items": items}))
                 }
@@ -3464,7 +3464,7 @@ async fn a_sign_out_taken_back_is_said() {
 /// API tries again itself). A refusal says that the provider is not stopped, or, when the answer does
 /// not tell, that it is not known to be.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_failed_emergency_stop_says_whether_the_provider_is_stopped() {
+async fn a_failed_super_admin_stop_says_whether_the_provider_is_stopped() {
     let e = Env::new().await;
     for (status, said) in [
         (200, None),

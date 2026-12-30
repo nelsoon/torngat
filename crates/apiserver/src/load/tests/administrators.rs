@@ -1,4 +1,4 @@
-//! How an organization comes to its first administrator: the first code of its emergency account, and that
+//! How an organization comes to its first administrator: the first code of its super admin, and that
 //! no identity provider is recorded before that account opens, through the gate and decided by the roles in
 //! the store. How it comes to another one is in `tokens/emergency/way_in.rs`.
 
@@ -7,7 +7,7 @@ use super::grants::parsed;
 use super::*;
 
 const FIRST_CODE: &str = "/v1/platform/organizations/fresh:newSetupCode";
-const ANOTHER_CODE: &str = "/v1/platform/organizations/fresh:recoverEmergencyAccount";
+const ANOTHER_CODE: &str = "/v1/platform/organizations/fresh:recoverSuperAdmin";
 const CODE_KEY: &str = "iam/emergency/orgs/fresh";
 const ACCOUNT_KEY: &str = "iam/orgs/fresh/local/emergency/account";
 const PROVIDERS: &str = "/v1/orgs/fresh/identityProviders";
@@ -39,7 +39,7 @@ struct Fresh {
 }
 
 impl Fresh {
-    /// With an emergency account that opens, and nothing else.
+    /// With a super admin that opens, and nothing else.
     async fn new() -> Self {
         let f = Self::empty().await;
         f.open_account().await;
@@ -47,7 +47,7 @@ impl Fresh {
     }
 
     async fn open_account(&self) {
-        testing::open_emergency_account(&self.e.store, "fresh").await;
+        testing::open_super_admin(&self.e.store, "fresh").await;
     }
 
     async fn no_account(&self) {
@@ -106,7 +106,7 @@ async fn a_first_code_asks_for_an_empty_organization() {
         ("iam/orgs/fresh/bindings/b1", "a role binding"),
         ("tenancy/orgs/fresh/projects/web", "a project"),
         ("tenancy/orgs/fresh/folders/dev", "a folder"),
-        (ACCOUNT_KEY, "an emergency account"),
+        (ACCOUNT_KEY, "a super admin"),
         ("iam/orgs/fresh/local/users/u1", "a local user"),
         ("iam/orgs/fresh/local/groups/g1", "a group of local users"),
         ("iam/orgs/fresh/serviceaccounts/app", "a service account"),
@@ -119,7 +119,7 @@ async fn a_first_code_asks_for_an_empty_organization() {
         let (status, v) = f.refused(FIRST_CODE, json!({})).await;
         assert_eq!(status, 409, "{key}: {v}");
         assert!(why(&v).contains(&format!("it has {what}:")), "{key}: {v}");
-        let how = "`torngat org emergency-code fresh --recover --out FILE`";
+        let how = "`torngat org super-admin-code fresh --recover --out FILE`";
         assert!(why(&v).contains(how), "{key}: {v}");
         f.e.delete(key).await;
     }
@@ -185,9 +185,9 @@ async fn a_frozen_organization_gets_no_first_code() {
 }
 
 /// The rule of #557: an organization records an identity provider, the first and each later one, only while
-/// its emergency account opens. What is refused writes nothing and says what to do.
+/// its super admin opens. What is refused writes nothing and says what to do.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_provider_waits_for_the_emergency_account() {
+async fn a_provider_waits_for_the_super_admin() {
     #[derive(Debug, Clone, Copy)]
     enum Its {
         Nothing,
@@ -197,8 +197,8 @@ async fn a_provider_waits_for_the_emergency_account() {
         CodeDamaged,
         CodeLost,
     }
-    const NONE: &str = "no emergency account yet";
-    const SHUT: &str = "an emergency account that does not open";
+    const NONE: &str = "no super admin yet";
+    const SHUT: &str = "a super admin that does not open";
     for (its, says) in [
         (Its::Nothing, NONE),
         (Its::FirstCodeWaits, NONE),
@@ -223,7 +223,7 @@ async fn a_provider_waits_for_the_emergency_account() {
         let (uri, body) = new_provider("corp");
         let (status, v) = f.refused(&uri, body).await;
         assert_eq!(status, 400, "{its:?}: {v}");
-        let how = "the platform's operator makes a code for a passkey, `torngat org emergency-code \
+        let how = "the platform's operator makes a code for a passkey, `torngat org super-admin-code \
                    fresh --out FILE`, with --recover";
         for said in [says, how] {
             assert!(why(&v).contains(said), "{its:?}: {v}");
@@ -266,7 +266,7 @@ async fn a_recovery_between_refuses_a_provider() {
     f.end().await;
 }
 
-/// A sign-in with the emergency account, which writes its record, keeps no provider from being recorded.
+/// A sign-in with the super admin, which writes its record, keeps no provider from being recorded.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_sign_in_between_does_not() {
     let f = Fresh::new().await;

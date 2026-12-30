@@ -119,10 +119,10 @@ described! {
     crate::registration: CreateNodeRegistrationRequest, NodeRegistrationInfo;
     crate::scheduling: ResourceClaimSpec, DeviceRequest, Constraint, ResourceClaimStatus,
         Allocation, ResourceClaim;
-    crate::emergency: AccountKind, ChallengePurpose, EmergencyChallenge, EmergencySignInRequest, NewEmergencyCode, EmergencyCode,
-        EmergencyProgramCode, RedeemEmergencyProgramCode, BeginEmergencyEnrolment, EmergencyEnrolment, EnrolEmergencyPasskey,
-        ConfirmEmergencyEnrolment, RemoveEmergencyPasskey, EmergencyAccount, EmergencyAccountStatus,
-        EmergencyState, EmergencyPasskey;
+    crate::passkey: AccountKind, ChallengePurpose, PasskeyChallenge, PasskeySignInRequest, NewSuperAdminCode, SuperAdminCode,
+        ProgramCode, RedeemProgramCode, BeginPasskeyEnrolment, PasskeyEnrolment, EnrolPasskey,
+        ConfirmPasskeyEnrolment, RemoveSuperAdminPasskey, SuperAdminAccount, SuperAdminAccountStatus,
+        SuperAdminState, SuperAdminPasskey;
     crate::session: CreateSessionRequest, CreateVisitRequest, ActAs, SessionInfo, CreateSessionResponse,
         BrowserSession, BrowserInstructions, BrowserScope, BrowserScopeRule, BrowserCredential;
     crate::settings: TpmSettings, LevelSettings, LevelHold, BootSettings, NodeStreams,

@@ -506,8 +506,8 @@ test('an organization where nobody signs in so', async ({ page, api }) => {
   await press(page, 'Back')
   await expect(page.getByLabel('Organization')).toHaveValue('acme')
   // Another way in is still there.
-  await press(page, 'Use the emergency account')
-  await expect(heading(page)).toHaveText('Emergency account of acme')
+  await press(page, 'Use the super admin')
+  await expect(heading(page)).toHaveText('Super admin of acme')
 })
 
 test('the providers cannot be told', async ({ page, api }) => {

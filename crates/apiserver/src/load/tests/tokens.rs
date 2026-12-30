@@ -11,7 +11,7 @@ mod bound;
 mod bounds;
 mod code;
 mod console;
-mod emergency;
+mod passkey;
 mod exchange;
 mod groups;
 mod judged;
@@ -786,13 +786,13 @@ async fn an_administrator_s_key_does_nothing_on_the_customers_api() {
     }
     assert!(asked.len() > 100, "{}", asked.len());
     let nobody_known = [
-        "/v1/orgs/{org}/emergency:beginEnrolment",
-        "/v1/orgs/{org}/emergency:challenge",
-        "/v1/orgs/{org}/emergency:confirmEnrolment",
-        "/v1/orgs/{org}/emergency:enrol",
-        "/v1/orgs/{org}/emergency:redeem",
-        "/v1/orgs/{org}/emergency:signIn",
-        "/v1/orgs/{org}/emergency:signInProgram",
+        "/v1/orgs/{org}/passkeys:beginEnrolment",
+        "/v1/orgs/{org}/passkeys:challenge",
+        "/v1/orgs/{org}/passkeys:confirmEnrolment",
+        "/v1/orgs/{org}/passkeys:enrol",
+        "/v1/orgs/{org}/passkeys:redeem",
+        "/v1/orgs/{org}/passkeys:signIn",
+        "/v1/orgs/{org}/passkeys:signInProgram",
         "/v1/orgs/{org}/sessions/current:refresh",
         "/v1/orgs/{org}/sessions/current:register",
         "/v1/orgs/{org}/signIn",
@@ -1335,7 +1335,7 @@ async fn who_stops_their_own_provider_is_asked_first() {
     s.e.grant(&org(), "admin", "ada").await;
     let make = json!({"spec": {"issuer": "https://corp.example", "audiences": ["torngat"]}});
     let new = format!("{ALL}?identity_provider_id=corp");
-    testing::open_emergency_account(&s.e.store, "acme").await;
+    testing::open_super_admin(&s.e.store, "acme").await;
     s.e.done("POST", &new, make).await;
     let ada = s.signed("ada").await;
     let stop = async |provider: &str, body: Value| {

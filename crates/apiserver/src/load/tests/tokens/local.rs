@@ -116,7 +116,7 @@ impl SignedIn {
             groups: Groups::Stated(user.groups().iter().map(Uuid::to_string).collect()),
             groups_are_names: false,
             until: now() + Duration::from_secs(3600),
-            emergency: false,
+            super_admin: false,
         };
         let sign_in = torngat_iam::SignIn {
             person: &person,

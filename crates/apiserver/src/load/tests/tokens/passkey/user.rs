@@ -1,4 +1,4 @@
-//! The sign-in, the enrolment and a program's session of a local user (`crate::auth::emergency::user`), and
+//! The sign-in, the enrolment and a program's session of a local user (`crate::auth::passkey::user`), and
 //! what comes between a read of the user and the write that rests on it.
 
 use sha2::{Digest as _, Sha256};
@@ -43,7 +43,7 @@ fn without_code(mut body: Value) -> Value {
 }
 
 fn redeems(code: &str) -> Request<Body> {
-    let uri = "/v1/orgs/acme/emergency:redeem?account=user";
+    let uri = "/v1/orgs/acme/passkeys:redeem?account=user";
     let mut req = request("POST", uri, "", json!({"code": code, "secret": SECRET}));
     req.headers_mut().remove(header::AUTHORIZATION);
     req
@@ -56,7 +56,7 @@ fn device_of(id: u8, uid: Uuid) -> Device {
     device
 }
 
-impl Emergency {
+impl SuperAdmin {
     /// With a session of `ada`, who is `admin`.
     async fn with_ada() -> (Self, String) {
         let m = Self::new().await;
@@ -72,7 +72,7 @@ impl Emergency {
 
     /// What `device` answers to a new challenge for a user of `org`, asked for with `more`.
     async fn user_answers(&self, org: &str, device: &Device, more: &str) -> Value {
-        let uri = format!("/v1/orgs/{org}/emergency:challenge?account=user{more}");
+        let uri = format!("/v1/orgs/{org}/passkeys:challenge?account=user{more}");
         let (status, _, v) = self.s.send(page(&uri, json!(null))).await;
         assert_eq!(status, 200, "{v}");
         new_answer(device, &v)
@@ -242,7 +242,7 @@ impl Emergency {
 /// the organization's as anybody's, for as long as the organization says, with the user's roles.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_user_enrols_with_a_code_and_signs_in() {
-    let (m, ada) = Emergency::with_ada().await;
+    let (m, ada) = SuperAdmin::with_ada().await;
     let (uid, code) = m.created(&ada, NEW_ANN).await;
     let mut device = device(2);
     let before = m.s.everything().await;
@@ -289,7 +289,7 @@ async fn a_user_enrols_with_a_code_and_signs_in() {
 /// What an administrator is told of a user is what the session of the user's own passkey gets.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn what_is_told_of_a_user_is_what_their_own_sign_in_gets() {
-    let (m, ada) = Emergency::with_ada().await;
+    let (m, ada) = SuperAdmin::with_ada().await;
     let Ann { uid, device } = m.ann(&ada, 2).await;
     let cookie = cookie_of(&m.user_signs_in(&device).await);
     let as_own = async || {
@@ -317,7 +317,7 @@ async fn what_is_told_of_a_user_is_what_their_own_sign_in_gets() {
 /// The newest code alone, and with the name of the user whose it is.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_user_s_code_is_the_newest_and_the_user_s_own() {
-    let (m, ada) = Emergency::with_ada().await;
+    let (m, ada) = SuperAdmin::with_ada().await;
     let (_, old) = m.created(&ada, NEW_ANN).await;
     let (_, bobs) = m.created(&ada, &format!("{USERS}?user_id=bob")).await;
     let reset = m.acts(&ada, "resetPasskeys").await;
@@ -355,7 +355,7 @@ async fn a_user_s_code_is_the_newest_and_the_user_s_own() {
 /// anybody is told. Once enabled the passkey does again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_disabled_user_does_not_sign_in() {
-    let (m, ada) = Emergency::with_ada().await;
+    let (m, ada) = SuperAdmin::with_ada().await;
     let ann = m.ann(&ada, 2).await;
     let given = m.user_given(&ann.device).await;
     let (_, _, unknown) = m.user_signs_in(&device(9)).await;
@@ -394,7 +394,7 @@ async fn a_disabled_user_does_not_sign_in() {
 /// after the user was signed out, or disabled and enabled, since the passkey was shown.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_user_s_program_signs_in_once_and_in_one_generation() {
-    let (m, ada) = Emergency::with_ada().await;
+    let (m, ada) = SuperAdmin::with_ada().await;
     let ann = m.ann(&ada, 2).await;
     let short = json!({"spec": {"cli_session_seconds": 900}});
     assert_eq!(m.s.e.by_key("PATCH", "/v1/orgs/acme", short).await.0, 200);
@@ -429,7 +429,7 @@ async fn a_user_s_program_signs_in_once_and_in_one_generation() {
 /// A user adds a passkey with one that they have, and not once they were signed out since they showed it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_user_adds_a_passkey() {
-    let (m, ada) = Emergency::with_ada().await;
+    let (m, ada) = SuperAdmin::with_ada().await;
     let ann = m.ann(&ada, 2).await;
     let mut more = device(3);
     let body = m.user_until_added(&ann.device, &mut more).await;
@@ -454,7 +454,7 @@ async fn a_user_adds_a_passkey() {
 /// Neither kind of account is opened by a passkey, a code or a challenge of the other.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn each_kind_of_account_has_its_own_entry() {
-    let (m, ada) = Emergency::with_ada().await;
+    let (m, ada) = SuperAdmin::with_ada().await;
     let ann = m.ann(&ada, 2).await;
     let before = m.s.everything().await;
     assert_eq!(m.user_signs_in(&m.device).await.0, 401);
@@ -468,19 +468,19 @@ async fn each_kind_of_account_has_its_own_entry() {
     assert_eq!(m.s.everything().await, before);
     let given = m.user_given(&ann.device).await;
     let mut other = redeems(&given);
-    *other.uri_mut() = "/v1/orgs/acme/emergency:redeem".parse().unwrap();
+    *other.uri_mut() = "/v1/orgs/acme/passkeys:redeem".parse().unwrap();
     assert_eq!(m.s.send(other).await.0, 401);
     assert_eq!(m.s.send(redeems(&given)).await.0, 201);
     // The account's own code, handed in by a program that waits for a user.
     let given = m.given().await;
     assert_eq!(m.s.send(redeems(&given)).await.0, 401);
     let mut own = redeems(&given);
-    *own.uri_mut() = "/v1/orgs/acme/emergency:redeem".parse().unwrap();
+    *own.uri_mut() = "/v1/orgs/acme/passkeys:redeem".parse().unwrap();
     assert_eq!(m.s.send(own).await.0, 201);
     let reset = m.acts(&ada, "resetPasskeys").await;
     let of_account = json!({"code": reset["code"]});
     assert_eq!(m.step("acme", "beginEnrolment", of_account).await.0, 401);
-    let kind = "/v1/orgs/acme/emergency:signIn?account=other";
+    let kind = "/v1/orgs/acme/passkeys:signIn?account=other";
     assert_eq!(m.s.send(page(kind, json!({}))).await.0, 400);
     m.s.end().await;
 }
@@ -489,7 +489,7 @@ async fn each_kind_of_account_has_its_own_entry() {
 /// its other people do, and the freeze holds for what they then ask.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_user_s_code_gives_no_access_under_a_freeze() {
-    let (m, ada) = Emergency::with_ada().await;
+    let (m, ada) = SuperAdmin::with_ada().await;
     let ann = m.ann(&ada, 2).await;
     let (_, code) = m.created(&ada, &format!("{USERS}?user_id=bob")).await;
     let by_code = m.user_until_confirmed("bob", &code, &mut device(4)).await;
@@ -564,7 +564,7 @@ async fn what_an_administrator_does_meanwhile_wins() {
         "revokeSessions",
         "rename",
     ] {
-        let (mut m, ada) = Emergency::with_ada().await;
+        let (mut m, ada) = SuperAdmin::with_ada().await;
         // An API that does not wait, for the administrator.
         let calm = m.s.app.clone();
         let done = async |method: &str, uri: &str, body: Value| {
@@ -608,7 +608,7 @@ async fn what_an_administrator_does_meanwhile_wins() {
 /// alone was written since it was read, nothing is written.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_user_s_write_rests_on_each_of_their_records() {
-    let (mut m, ada) = Emergency::with_ada().await;
+    let (mut m, ada) = SuperAdmin::with_ada().await;
     for (step, reads) in WRITES {
         for record in ["users", "accounts", "codes"] {
             // With a code there is no account yet: another enrolment makes one.
@@ -654,7 +654,7 @@ async fn a_user_s_write_rests_on_each_of_their_records() {
 /// Of two enrolments with one code at once, one is made.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_code_that_two_use_at_once_enrols_one() {
-    let (mut m, ada) = Emergency::with_ada().await;
+    let (mut m, ada) = SuperAdmin::with_ada().await;
     let made = m.s.does(&ada, "POST", NEW_ANN, json!({})).await;
     let (mut one, mut other) = (device(2), device(3));
     // Each at an API of its own, which knows its own challenges alone.
@@ -674,7 +674,7 @@ async fn a_code_that_two_use_at_once_enrols_one() {
 /// looks again and leaves it, as the account is open by it: once enabled, the passkey signs in.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_disable_leaves_the_code_that_was_used_meanwhile() {
-    let (mut m, ada) = Emergency::with_ada().await;
+    let (mut m, ada) = SuperAdmin::with_ada().await;
     let made = m.s.does(&ada, "POST", NEW_ANN, json!({})).await;
     let mut device = device(2);
     let last = m.last_of("enrol with a code", &made, &mut device).await;
@@ -699,7 +699,7 @@ async fn a_disable_leaves_the_code_that_was_used_meanwhile() {
 /// written at its first try, whatever sign-in came since it looked.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_disable_is_not_held_back_by_sign_ins() {
-    let (mut m, ada) = Emergency::with_ada().await;
+    let (mut m, ada) = SuperAdmin::with_ada().await;
     let ann = m.ann(&ada, 2).await;
     let answer = m.user_answers("acme", &ann.device, "").await;
     let calm = m.s.app.clone();
@@ -736,11 +736,11 @@ impl ReadIndexed for Reads {
 
 /// N1 for users: a stranger is told the same, after as many reads, of a name that nobody has, of one that
 /// somebody has with a code that is not theirs, of somebody disabled, of one that cannot be read, and in an
-/// organization that is not there. The emergency account's requests read nothing of any user, and it signs in
+/// organization that is not there. The super admin's requests read nothing of any user, and it signs in
 /// beside a user that cannot be read.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stranger_learns_nothing_of_users() {
-    let (mut m, ada) = Emergency::with_ada().await;
+    let (mut m, ada) = SuperAdmin::with_ada().await;
     let ann = m.ann(&ada, 2).await;
     let (_, _) = m.created(&ada, &format!("{USERS}?user_id=off")).await;
     let off = format!("{USERS}/off:disable");
@@ -793,7 +793,7 @@ async fn a_stranger_learns_nothing_of_users() {
     m.s.e.put_raw(&record_of(ann.uid), unreadable).await;
     assert_eq!(signs("acme", &ann.device).await, unknown, "unreadable");
     read();
-    assert_eq!(m.sign_in().await.0, 201, "the emergency account");
+    assert_eq!(m.sign_in().await.0, 201, "the super admin");
     let keys = read();
     let of_user = |k: &String| k.contains("/local/") && !k.contains("/local/emergency/");
     assert!(!keys.is_empty() && !keys.iter().any(of_user), "{keys:?}");
@@ -806,7 +806,7 @@ async fn a_stranger_learns_nothing_of_users() {
 /// and uses their code.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn no_stranger_locks_a_user_out() {
-    let (m, ada) = Emergency::with_ada().await;
+    let (m, ada) = SuperAdmin::with_ada().await;
     let ann = m.ann(&ada, 2).await;
     let (_, code) = m.created(&ada, &format!("{USERS}?user_id=bob")).await;
     let begin = || with_code(json!({}), "bob", &m.a_code_of_nobody());
@@ -830,7 +830,7 @@ async fn no_stranger_locks_a_user_out() {
 /// A user has eight sessions, the oldest going first, and in a full organization one with a role on it alone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_user_s_sessions_are_bounded_as_anybody_s() {
-    let (m, ada) = Emergency::with_ada().await;
+    let (m, ada) = SuperAdmin::with_ada().await;
     let ann = m.ann(&ada, 2).await;
     for _ in 0..=8 {
         assert_eq!(m.user_signs_in(&ann.device).await.0, 201);
@@ -870,7 +870,7 @@ async fn a_user_s_sessions_are_bounded_as_anybody_s() {
 /// A counter that went back is kept with the account, once, and lets nobody in.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_user_s_counter_that_went_back_is_kept() {
-    let (m, ada) = Emergency::with_ada().await;
+    let (m, ada) = SuperAdmin::with_ada().await;
     let mut ann = m.ann(&ada, 2).await;
     ann.device.counter = 5;
     assert_eq!(m.user_signs_in(&ann.device).await.0, 201);
@@ -888,7 +888,7 @@ async fn a_user_s_counter_that_went_back_is_kept() {
 /// The log says which user by the uid, what was done and from where; never the name, a code or a token.
 #[tokio::test]
 async fn a_user_s_sign_in_is_logged_without_its_secrets() {
-    let (m, ada) = Emergency::with_ada().await;
+    let (m, ada) = SuperAdmin::with_ada().await;
     let (uid, code) = m.created(&ada, &format!("{USERS}?user_id=marie-t")).await;
     let (_set, lines) = crate::places::tests::logged("");
     let mut device = device(2);
@@ -927,7 +927,7 @@ async fn a_user_s_sign_in_is_logged_without_its_secrets() {
 /// the code is for.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_code_goes_with_the_name_that_its_user_has_now() {
-    let (m, ada) = Emergency::with_ada().await;
+    let (m, ada) = SuperAdmin::with_ada().await;
     let (uid, code) = m.created(&ada, NEW_ANN).await;
     let key = at_user("users", uid);
     let stored = m.s.e.raw(&key).await.value;

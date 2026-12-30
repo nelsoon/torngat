@@ -343,7 +343,7 @@ mod tests {
             provider_uid: corp,
             id: "ann".into(),
             groups: torngat_api::identity::Groups::NotStated,
-            emergency: false,
+            super_admin: false,
         });
         (who, facts)
     }

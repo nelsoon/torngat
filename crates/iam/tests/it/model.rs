@@ -408,7 +408,7 @@ pub fn means(role: &str, permission: &str, on: NodeKind) -> bool {
                     "backup.",
                     "members.forget",
                     "nodes.makeController",
-                    "organizations.recoverEmergencyAccount",
+                    "organizations.recoverSuperAdmin",
                     "accessRequests.create",
                     "accessRequests.cancel",
                     "accessRequests.revoke",

@@ -170,8 +170,8 @@ fn the_customers_caller_writes_nothing_in_the_platform_organization() {
     );
 }
 
-/// Of who may do what in an organization, the operators' caller writes the code of its emergency
-/// account (#557) and what support asks it for (#552), which gives nothing, and nothing beside them: no
+/// Of who may do what in an organization, the operators' caller writes the code of its super
+/// admin (#557) and what support asks it for (#552), which gives nothing, and nothing beside them: no
 /// administrator, no request of a member, and no provider that one signs in with.
 #[test]
 fn the_operators_caller_names_nobody_in_an_organization() {

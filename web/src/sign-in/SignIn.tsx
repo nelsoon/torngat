@@ -6,7 +6,7 @@ import type { Provider } from '../shared/journey'
 import { useTask } from '../shared/useTask'
 import { problemOf, strings } from '../strings'
 import { Company, providersOf } from './Company'
-import { signIn, signInProgram, type Account } from './emergency'
+import { signIn, signInProgram, type Account } from './accountPasskeys'
 import { NewPasskey } from './NewPasskey'
 import { handOver, programIn, type Program } from './program'
 
@@ -36,7 +36,7 @@ export function SignIn() {
 function WaysIn() {
   const [at, setAt] = useState<At>('start')
   const [org, setOrg] = useState(named)
-  const [kind, setKind] = useState<Account['kind']>('emergency')
+  const [kind, setKind] = useState<Account['kind']>('super_admin')
   const [providers, setProviders] = useState<Provider[]>([])
   // Whether a step was left for this one, whose heading then gets the focus.
   const [moved, setMoved] = useState(false)
@@ -61,7 +61,7 @@ function WaysIn() {
           key={org}
           org={org}
           first={!moved}
-          onGo={(next, name, kind = 'emergency') => {
+          onGo={(next, name, kind = 'super_admin') => {
             setOrg(name)
             setKind(kind)
             go(next)
@@ -122,7 +122,7 @@ function Start({
         {text.user}
       </Press>
       <Press look="other" onPress={() => withName((name) => onGo('account', name))}>
-        {text.emergency}
+        {text.super_admin}
       </Press>
       <Press look="other" onPress={() => withName((name) => onGo('code', name))}>
         {text.code}

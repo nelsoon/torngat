@@ -62,7 +62,7 @@ fn user(owner: Owner, provider: u128) -> Who {
         provider_uid: uid(provider),
         id: "ann".to_owned(),
         groups: Groups::Stated(vec!["staff".to_owned(), "ops".to_owned()]),
-        emergency: false,
+        super_admin: false,
     })
 }
 
@@ -673,12 +673,12 @@ fn a_read_over_its_bound_refuses() {
 /// What can lock everybody else out: more role bindings than are read, rules that were not read, no
 /// provider at all. A freeze holds it as it holds everybody, and a broken chain is an error.
 #[test]
-fn nothing_locks_the_emergency_account_out() {
+fn nothing_locks_the_super_admin_out() {
     let who = |emergency| {
         let Who::User(user) = user(Owner::Organization(uid(1)), 50) else {
             unreachable!()
         };
-        Who::User(User { emergency, ..user })
+        Who::User(User { super_admin, ..user })
     };
     let mut w = world();
     let (acme, web) = (org("acme"), project("acme", "web"));
@@ -690,7 +690,7 @@ fn nothing_locks_the_emergency_account_out() {
     facts.rules = None;
     let catalogue = Catalogue::predefined();
     let ask = |facts: &Facts, who: &Who, p| decide(&catalogue, facts, who, p, scope(&web));
-    let allowed = Ok(Outcome::Allow { by: By::Emergency });
+    let allowed = Ok(Outcome::Allow { by: By::SuperAdmin });
     assert_eq!(ask(&facts, &who(true), WRITE), allowed);
     assert_eq!(belongs(&facts, &who(true), scope(&web)), Ok(true));
     let asked = formulas_asked(&catalogue, &facts, &who(true), WRITE, None, scope(&web));

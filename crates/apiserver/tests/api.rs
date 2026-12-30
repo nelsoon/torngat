@@ -9258,7 +9258,7 @@ async fn a_freeze_with_no_room_for_its_end_is_lifted_without_history() {
 #[tokio::test]
 async fn a_change_of_an_identity_provider_is_logged() {
     let e = env().await;
-    testing::open_emergency_account(&e.store, "acme").await;
+    testing::open_super_admin(&e.store, "acme").await;
     let logs = LogCapture::start();
     let corp = "/v1/orgs/acme/identityProviders/corp";
     let disable = "/v1/orgs/acme/identityProviders/corp:disable";
@@ -9337,7 +9337,7 @@ async fn a_change_of_an_identity_provider_is_logged() {
 #[tokio::test]
 async fn a_role_given_and_taken_away_is_logged() {
     let e = env().await;
-    testing::open_emergency_account(&e.store, "acme").await;
+    testing::open_super_admin(&e.store, "acme").await;
     let logs = LogCapture::start();
     let provider = json!({"spec": {"issuer": "https://idp.example", "audiences": ["a"]}});
     let new = "/v1/orgs/acme/identityProviders?identity_provider_id=corp";

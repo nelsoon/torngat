@@ -20,7 +20,7 @@ pub enum Class {
     /// Who adds a platform image, or changes
     /// where images may come from, gets into the instances that customers start from platform
     /// images. Who deletes a deny rule lifts it, and who makes one takes away what others hold.
-    /// Who removes a passkey of the emergency account can leave it only one that is lost.
+    /// Who removes a passkey of the super admin can leave it only one that is lost.
     /// Who allows a service account into another organization lets it out, as an agreement lets people,
     /// and who has an account trust one of another organization lets that one be it.
     /// Who moves a project or a folder into another one lets in everybody who has a role there, with more than
@@ -39,7 +39,7 @@ impl Permission {
     pub const fn class(self) -> Class {
         match self {
             Self::PlatformMembersForget
-            | Self::PlatformOrganizationsRecoverEmergencyAccount
+            | Self::PlatformOrganizationsRecoverSuperAdmin
             | Self::PlatformAccessRequestsCreate
             | Self::PlatformAccessRequestsCancel
             | Self::PlatformAccessRequestsRevoke
@@ -74,7 +74,7 @@ impl Permission {
             | Self::IamGroupsRemoveMember
             | Self::IamServiceAccountsUpdate
             | Self::IamServiceAccountKeysCreate
-            | Self::IamEmergencyRemovePasskey
+            | Self::IamSuperAdminRemovePasskey
             | Self::IamServiceAccountsAllowOutside
             | Self::IamServiceAccountsTrust
             | Self::IamOutsideOrganizationsSet
@@ -137,7 +137,7 @@ impl Permission {
             | Self::IamRoleBindingsDelete
             | Self::IamPolicyGet
             | Self::IamPolicyTroubleshooterGet
-            | Self::IamEmergencyGet
+            | Self::IamSuperAdminGet
             | Self::IamRolesCreate
             | Self::IamRolesUpdate
             | Self::IamRolesDelete
@@ -173,7 +173,7 @@ impl Permission {
             | Self::PlatformOrganizationsList
             | Self::PlatformOrganizationsCreate
             | Self::PlatformOrganizationsGet
-            | Self::PlatformOrganizationsGetEmergencyAccount
+            | Self::PlatformOrganizationsGetSuperAdmin
             | Self::PlatformIdentityProvidersList
             | Self::PlatformIdentityProvidersGet
             | Self::PlatformOrganizationsDelete
@@ -309,8 +309,8 @@ iam.roleBindings.get: Open
 iam.roleBindings.delete: Open
 iam.policy.get: Open
 iam.policyTroubleshooter.get: Open
-iam.emergency.get: Open
-iam.emergency.removePasskey: PredefinedOnly
+iam.superAdmin.get: Open
+iam.superAdmin.removePasskey: PredefinedOnly
 iam.roles.create: Open
 iam.roles.update: Open
 iam.roles.delete: Open
@@ -366,8 +366,8 @@ platform.organizations.create: Open
 platform.organizations.get: Open
 platform.organizations.delete: Open
 platform.organizations.newSetupCode: PredefinedOnly
-platform.organizations.recoverEmergencyAccount: KeyOnly
-platform.organizations.getEmergencyAccount: Open
+platform.organizations.recoverSuperAdmin: KeyOnly
+platform.organizations.getSuperAdmin: Open
 platform.accessRequests.list: Open
 platform.accessRequests.get: Open
 platform.accessRequests.create: KeyOnly

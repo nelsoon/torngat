@@ -29,7 +29,7 @@ use torngat_api::identity::{
 };
 use torngat_api::view::{Empty, IdentityProviderView};
 use torngat_api::{Etag, Name, Scope};
-use torngat_iam::{EMERGENCY_PROVIDER, LOCAL_PROVIDER, Principal};
+use torngat_iam::{SUPER_ADMIN_PROVIDER, LOCAL_PROVIDER, Principal};
 use torngat_seam::provider_secret::{self, ProviderSecretRecord, Text};
 use torngat_seam::{OpError, ProviderAt};
 use torngat_store::{Condition, Key, Operation, Prefix, StoreError, Versioned};
@@ -44,7 +44,7 @@ use crate::crud::{
     update_object,
 };
 use crate::custom_roles::as_read;
-use crate::emergency_account;
+use crate::super_admin;
 use crate::handlers::{
     DeleteQuery, ListQuery, ListResponse, OrEmpty, body, in_own_task, last_segment, name, now,
     page, query, resource_path, store_key,
@@ -605,7 +605,7 @@ async fn new_provider(
             "it has no identity provider of its own, the people in it are the platform's",
         )?;
         for (name, stands_for) in [
-            (EMERGENCY_PROVIDER, "emergency account"),
+            (SUPER_ADMIN_PROVIDER, "super admin"),
             (LOCAL_PROVIDER, "local users"),
         ] {
             if p.name.as_str() == name {
@@ -640,7 +640,7 @@ async fn new_provider(
     Ok((record, conditions, operations))
 }
 
-/// Refuses a new provider of an organization whose emergency account does not open. The condition that no
+/// Refuses a new provider of an organization whose super admin does not open. The condition that no
 /// code blocked it since; for the platform's there is none.
 async fn way_in(
     st: &AppState,
@@ -650,7 +650,7 @@ async fn way_in(
     let Scope::Organization { org } = &owner.scope else {
         return Ok(None);
     };
-    match emergency_account::comes_first(st, org).await {
+    match super_admin::comes_first(st, org).await {
         Ok(as_read) => Ok(Some(as_read)),
         Err(refused) => {
             // An organization that is gone, or made again, since the request was let in is told as that.
@@ -1141,7 +1141,7 @@ struct Found {
 /// One whose record cannot be read is deleted when the request names that very record by its etag,
 /// which the refusal of one without gives: nothing else shows it. Role bindings do not hold that
 /// back, as such a record keeps every user of its owner out; they give nothing after it. A
-/// deny rule does: after the delete it would be about nobody. As only the emergency account of an
+/// deny rule does: after the delete it would be about nobody. As only the super admin of an
 /// organization acts there then, it deletes the rule first, which is made again for the next provider.
 async fn to_delete(
     st: &AppState,
@@ -1359,7 +1359,7 @@ mod race_tests {
             for call in ["create", "update", "delete"] {
                 let org = format!("{call}{i}");
                 crate::testing::write_project(&store, &org, "web").await;
-                crate::testing::open_emergency_account(&store, &org).await;
+                crate::testing::open_super_admin(&store, &org).await;
                 let of = idp(&org).owner.scope;
                 let uid = resolve(&st, &of).await.unwrap().uid;
                 let within = within(&st, &of).await;
@@ -1422,7 +1422,7 @@ mod race_tests {
         let dir = tempfile::TempDir::new().unwrap();
         let store = testing::open_store(dir.path()).await;
         testing::write_project(&store, "acme", "web").await;
-        testing::open_emergency_account(&store, "acme").await;
+        testing::open_super_admin(&store, "acme").await;
         let of_platform = crate::platform::identity_providers::keys().unwrap();
         let of_platform = Owner::new(Scope::Platform, of_platform).provider("idp");
         for (side, p) in [
@@ -1476,7 +1476,7 @@ mod race_tests {
         let st = crate::testing::state_of(crate::routes::Side::Tenant, &store, dir.path());
         let by = crate::testing::principal();
         crate::testing::write_project(&store, "acme", "web").await;
-        crate::testing::open_emergency_account(&store, "acme").await;
+        crate::testing::open_super_admin(&store, "acme").await;
         let p = idp("acme");
         let within = async || within(&st, &p.owner.scope).await;
         let input = json!({"spec": {"issuer": "https://idp.example", "audiences": ["torngat"],

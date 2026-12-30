@@ -222,7 +222,7 @@ pub(crate) async fn placed(loads: &Loads, seam: &Seam, on: &Node) -> Result<Plac
 }
 
 /// The folders above `node`, a project or a folder, for who is answered what is on them and whose decision
-/// reads none: the administrator's key and the emergency account. Nothing is decided on it.
+/// reads none: the administrator's key and the super admin. Nothing is decided on it.
 pub(crate) async fn above(
     loads: &Loads,
     seam: &Seam,

@@ -884,8 +884,8 @@ pub(crate) fn is_caller(by: &Authorized, uid: Uuid) -> bool {
 }
 
 /// Refuses `by` a new code for somebody else who has the role `admin` on the organization, or whom an
-/// eligibility lets ask for it or approve it, also by a group that they are in, unless it is the emergency
-/// account: whoever has the code is that administrator (owner's decision Q864). Read after the organization's state key, on which the write is
+/// eligibility lets ask for it or approve it, also by a group that they are in, unless it is the super
+/// admin: whoever has the code is that administrator (owner's decision Q864). Read after the organization's state key, on which the write is
 /// conditioned and which whoever gives a role, makes an eligibility or adds to a group puts again.
 async fn may_reset(
     st: &AppState,
@@ -895,7 +895,7 @@ async fn may_reset(
     user: &Stored,
 ) -> Result<(), ApiError> {
     let uid = user.uid();
-    if by.principal().is_emergency() || is_caller(by, uid) {
+    if by.principal().is_super_admin() || is_caller(by, uid) {
         return Ok(());
     }
     let these = These::new(organization, [&uid], user.groups());
@@ -915,8 +915,8 @@ async fn may_reset(
             None => return Ok(()),
         }
     };
-    Err(ApiError::EmergencyOnly(format!(
-        "{} {why}: only the organization's emergency account resets the passkeys of another \
+    Err(ApiError::SuperAdminOnly(format!(
+        "{} {why}: only the organization's super admin resets the passkeys of another \
          administrator. Sign in with it",
         a.path()
     )))
@@ -934,7 +934,7 @@ async fn locks_nobody_out(
     let why = if is_caller(by, uid) {
         "this is you, and it would lock you out"
     } else if is_only_administrator(st, by.node()?, uid, None).await? {
-        "nobody else has the role admin on the organization, so nobody but its emergency account could \
+        "nobody else has the role admin on the organization, so nobody but its super admin could \
          administer it"
     } else {
         return Ok(());

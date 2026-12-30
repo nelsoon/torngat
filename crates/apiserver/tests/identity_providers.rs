@@ -24,7 +24,7 @@ const LAST: &str = "orgs/acme/providerchange";
 struct Env {
     app: Router,
     store: Store,
-    /// The emergency accounts of the organizations and their codes, two records for each.
+    /// The super admin accounts of the organizations and their codes, two records for each.
     accounts: torngat_store::Rows,
     _dir: TempDir,
 }
@@ -49,13 +49,13 @@ fn ago(seconds: i64) -> String {
 }
 
 impl Env {
-    /// With the organizations `acme` and `other`, whose emergency accounts open.
+    /// With the organizations `acme` and `other`, whose super admin accounts open.
     async fn new() -> Self {
         let dir = TempDir::new().unwrap();
         let store = testing::open_store(dir.path()).await;
         for org in ["acme", "other"] {
             testing::write_project(&store, org, "web").await;
-            testing::open_emergency_account(&store, org).await;
+            testing::open_super_admin(&store, org).await;
         }
         // Nothing else is in the keyspace yet.
         let all = Prefix::new("iam", []).unwrap();
@@ -145,7 +145,7 @@ impl Env {
         v["status"]["keys_generation"].as_u64().unwrap()
     }
 
-    /// Every key of the keyspace with its value, but the emergency accounts and their codes: those two of
+    /// Every key of the keyspace with its value, but the super admin accounts and their codes: those two of
     /// each organization are there, and nothing that is done here changes them.
     async fn stored(&self) -> Vec<(String, Value)> {
         let all = Prefix::new("iam", []).unwrap();
@@ -634,7 +634,7 @@ async fn a_damaged_time_of_the_last_change_is_now() {
 /// a sign-out, or put an older certificate or client id on a provider that was stopped since, for the
 /// next enable to take. The stop itself needs none.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_older_copy_never_undoes_the_emergency_stop() {
+async fn an_older_copy_never_undoes_the_super_admin_stop() {
     let e = Env::with_corp().await;
     let blind = async |spec: &Value| e.call("PATCH", CORP, Some(json!({"spec": spec}))).await;
     let older = e.ok("GET", CORP, None).await["spec"].take();

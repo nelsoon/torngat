@@ -51,16 +51,16 @@ impl As {
                 provider_uid: IDP,
                 id: id.into(),
                 groups: torngat_api::identity::Groups::NotStated,
-                emergency: false,
+                super_admin: false,
             },
             Roles::default(),
         )
     }
 
-    /// The emergency account `account` of the organization `org`.
-    fn emergency(org: Uuid, account: Uuid) -> Self {
+    /// The super admin `account` of the organization `org`.
+    fn super_admin(org: Uuid, account: Uuid) -> Self {
         let mut one = Self::of(org, "account");
-        (one.0.provider_uid, one.0.emergency) = (account, true);
+        (one.0.provider_uid, one.0.super_admin) = (account, true);
         one.0.groups = torngat_api::identity::Groups::Stated(Vec::new());
         one
     }
@@ -73,7 +73,7 @@ impl As {
                 provider_uid: PLATFORM_IDP,
                 id: id.into(),
                 groups: torngat_api::identity::Groups::NotStated,
-                emergency: false,
+                super_admin: false,
             },
             Roles::default(),
         )
@@ -1135,11 +1135,11 @@ fn the_load_s_worst_case_fits_its_bound() {
     assert_eq!((of_anybody, keys.len()), (9, 10));
     let of_local = user_key.as_str().len() + torngat_accounts::MAX_RECORD_LEN;
     assert!(worst + of_local <= MAX_SET_BYTES, "{worst} and {of_local}");
-    // The emergency account reads none, whatever its identifier.
+    // The super admin reads none, whatever its identifier.
     let mut emergency = local.clone();
-    emergency.emergency = true;
-    let by_emergency = Plan::new(&Who::User(emergency), &on, Some(&signed_in), asked).unwrap();
-    let keys = by_emergency.set().unwrap().keys().to_vec();
+    emergency.super_admin = true;
+    let by_super_admin = Plan::new(&Who::User(emergency), &on, Some(&signed_in), asked).unwrap();
+    let keys = by_super_admin.set().unwrap().keys().to_vec();
     assert!(!keys.iter().any(|key| key.as_str().contains("/users/")));
     // A service account has the same read for it, with its key's record in the session's place.
     let named = || Name::new(&long).unwrap();
@@ -1781,7 +1781,7 @@ mod custom;
 mod custom_limits;
 mod custom_routes;
 mod eligibilities;
-mod emergency;
+mod passkey;
 mod folders;
 mod freeze;
 mod grants;

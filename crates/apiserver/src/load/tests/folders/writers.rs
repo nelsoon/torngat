@@ -20,7 +20,7 @@ const PLATFORM: &str = "/v1/platform";
 const NOT_BY_STATE: [&str; 3] = ["sessions", "sessioncount", "visits"];
 
 /// The calls that write nothing which a decision on a project of theirs rests on: the resources in a
-/// project, limits, sessions, the emergency account, whose own record no role binding has, and the secret
+/// project, limits, sessions, the super admin, whose own record no role binding has, and the secret
 /// of a provider's client, which has a key of its own. And the question why somebody has a permission, which
 /// writes nothing at all.
 const OF_NOTHING_READ: [&str; 12] = [
@@ -121,7 +121,7 @@ impl Writers {
         let (e, app, [ann, bob]) = signed_in(["ann", "bob"]).await;
         testing::write_project(&e.store, "partner", "site").await;
         // No identity provider is recorded before it opens.
-        testing::open_emergency_account(&e.store, "acme").await;
+        testing::open_super_admin(&e.store, "acme").await;
         let kept = ["iam", "tenancy", "holds"].map(|k| Prefix::new(k, [""; 0]).unwrap());
         Self {
             changes: e.store.watch_any(kept.to_vec()),

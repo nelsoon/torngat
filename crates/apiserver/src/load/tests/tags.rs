@@ -848,7 +848,7 @@ async fn items(e: &Env, tags: &str) -> usize {
 
 /// Tags that cannot be read are never taken for none: a user is refused everything there, and
 /// nothing is attached beside them. The administrator's key takes all of them off, and beside it only the
-/// emergency account (`the_emergency_account_takes_off_tags_that_cannot_be_read`). Those of an earlier
+/// super admin (`the_super_admin_takes_off_tags_that_cannot_be_read`). Those of an earlier
 /// object of the name are none.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tags_that_cannot_be_read_are_the_key_s_to_take_off() {
@@ -893,7 +893,7 @@ async fn tags_that_cannot_be_read_are_the_key_s_to_take_off() {
             Ok(axum::extract::Query::try_from_uri(&all.parse().unwrap()).unwrap()),
         );
         let why = asked.await.err().unwrap();
-        assert!(matches!(why, ApiError::KeyOrEmergencyOnly), "{why:?}");
+        assert!(matches!(why, ApiError::KeyOrSuperAdminOnly), "{why:?}");
         assert_eq!(items(&e, tags).await, 1);
         e.does("DELETE", &all, json!({})).await;
         assert_eq!(items(&e, tags).await, 0);

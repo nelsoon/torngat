@@ -36,11 +36,11 @@ node; without them no update can be made.
   API and `torngat user` ([how](../user/users.md)). They sign in with a passkey, on the sign-in page or with
   `torngat login --user --organization ORG --sign-in URL` ([how](../user/sign-in.md#sign-in-with-a-passkey)), which needs a controller and pages of this
   version.
-- On the sign-in page the button "I have a code" is now "I have a code for the emergency account".
+- On the sign-in page the button "I have a code" is now "I have a code for the super admin".
 - The permissions are new: `iam.users.list` and `.get` in `admin` and `auditor`, `.create`, `.update`, `.disable`,
   `.resetPasskeys`, `.removePasskey` and `.delete` in `admin` alone. A role of an organization's own can have the first two and `.delete`.
-- The passkeys of a user who has `admin` on the organization, or whom an eligibility there lets ask for it or approve it, are reset by the organization's emergency account alone, or by themself:
-  anybody else gets `403` with the reason `EMERGENCY_ACCOUNT_ONLY`.
+- The passkeys of a user who has `admin` on the organization, or whom an eligibility there lets ask for it or approve it, are reset by the organization's super admin alone, or by themself:
+  anybody else gets `403` with the reason `SUPER_ADMIN_ONLY`.
 - What names a local user of the organization by the `uid` shows the name too: a role binding and an eligibility in `user_name`, a deny rule
   and a request for access in `local_users`, with whether they are active, disabled or gone. `whoami` and the answer to a sign-in tell a local user their own, in
   `user_name`.
@@ -52,7 +52,7 @@ node; without them no update can be made.
   `.update`, `.addMember` and `.removeMember`.
 - Role bindings, deny rules and eligibilities name such a group by the provider `local` and its uid. A role binding can say `group_gone`, a new
   reason, when it gives nothing.
-- An organization with a local user, or a group of them, is not empty: it gets no first code of its emergency account.
+- An organization with a local user, or a group of them, is not empty: it gets no first code of its super admin.
 
 ## Folders
 
@@ -69,7 +69,7 @@ node; without them no update can be made.
 - The permissions are new: `tenancy.folders.list` and `.get` in `viewer`, `editor`, `admin` and `auditor`, `.create` and
   `.update` in `editor` and `admin`, `.delete` in `admin`. A role of an organization's own has them only when somebody
   adds them. `tenancy.folders.move` and `tenancy.projects.move` are in `admin` too, and no role of an organization's own can have them.
-- An organization with a folder is not empty: it is not deleted, nor gets a first code of its emergency account, until its folders
+- An organization with a folder is not empty: it is not deleted, nor gets a first code of its super admin, until its folders
   are deleted.
 
 ## An administrator's key does nothing in a customer's organization (breaking)
@@ -78,20 +78,20 @@ node; without them no update can be made.
 
 ```sh
 torngat org list
-torngat org emergency-status acme      # each of them, but `system`
+torngat org super-admin-status acme      # each of them, but `system`
 ```
 
-- Where it does not say `open`, [make a code](organizations.md#its-emergency-account) and have it used (`--recover` for an organization
+- Where it does not say `open`, [make a code](organizations.md#its-super-admin) and have it used (`--recover` for an organization
   in use). That needs the [names of the web interface](install.md#browsers): **a cluster without them has no customer's organization
   that anybody can use after this update.**
-- `open` says only that a passkey worked when it was made. **Ask each organization to sign in with its emergency account once.**
+- `open` says only that a passkey worked when it was made. **Ask each organization to sign in with its super admin once.**
 
 What changes, for all organizations at once:
 
 - The customers' API (port 8443) refuses every request with an administrator's key: `403`, the reason `ADMIN_KEY_REFUSED`. [What you can
   no longer do there, and who does it now](organizations.md#what-you-cannot-do-in-a-customers-organization). Your own organization
   `system` and all that is under `/v1/platform/` work as before, on port 8444 or 8081.
-- **Without the customer there is no way for you into their organization but a recovery of its emergency account**, which ends the customer's
+- **Without the customer there is no way for you into their organization but a recovery of its super admin**, which ends the customer's
   passkeys and is logged. For support, [ask the customer for access](organizations.md#access-for-support).
 - **`127.0.0.1:8080` is gone**, and with it the option `--api` of `torngatd tenant`. Take it out of a drop-in of
   `torngat-controller-tenant.service` before the update: the program does not start with it. A tunnel needs port 8081 alone.
@@ -322,7 +322,7 @@ What else changes:
   `--acknowledge-lock-out`: it locks them out too. A script with an administrator's key is not asked. While a controller of an earlier
   release leads, it disables without asking.
 - While the record of one identity provider is [damaged](identity-providers.md#when-something-is-wrong), nobody of the organization is
-  let in but its emergency account. An `admin` who is signed in with another provider, or a service account that is `admin`, can still
+  let in but its super admin. An `admin` who is signed in with another provider, or a service account that is `admin`, can still
   disable a provider.
 - Update every controller before you tell people: one of an earlier release refuses a sign-in with `401`.
 
@@ -340,7 +340,7 @@ What else changes:
 ## An organization that nobody administers
 
 - **`torngat org recover` and `POST /v1/platform/organizations/{org}:recover` are gone** (breaking), with the permission
-  `platform.organizations.recover`. To let somebody in, recover the emergency account, `torngat org emergency-code ORG --recover`: the customer uses the code and names the `admin`.
+  `platform.organizations.recover`. To let somebody in, recover the super admin, `torngat org super-admin-code ORG --recover`: the customer uses the code and names the `admin`.
   An administrator's key gives nobody a role in a customer's organization any more. See
   [when nobody administers it](organizations.md#when-nobody-administers-it-any-more).
 - **That needs the [web interface's sign-in page](install.md#browsers) and a passkey**, and under a freeze no `admin` is named before
@@ -399,7 +399,7 @@ What else changes:
   approve. Who has a role for a time can give it to others, who keep it, and not to
   themself. See the [guide](../user/access.md#say-who-may-get-a-role-for-a-time).
 - **You can ask an organization for access, for support**: `torngat support request`, `list`, `show`, `cancel` and `revoke`,
-  `/v1/platform/organizations/{org}/accessRequests`. An `admin` there, or the emergency account, approves it with
+  `/v1/platform/organizations/{org}/accessRequests`. An `admin` there, or the super admin, approves it with
   `torngat access request approve`; then an administrator's key has `viewer` or `editor` on the customers' API, for a time.
   See [access for support](organizations.md#access-for-support). `admin` has the new permission
   `iam.accessRequests.approveSupport`.
@@ -412,31 +412,31 @@ What else changes:
 - The answers about role bindings have a new field, `metadata.request`, and `metadata.origin` a new word, `approval`: for those that an
   approval made. They end by themselves, and `torngat access list` says when.
 
-## An organization begins with its emergency account
+## An organization begins with its super admin
 
-- **No identity provider is recorded in an organization before its emergency account opens**: `torngat provider create`
+- **No identity provider is recorded in an organization before its super admin opens**: `torngat provider create`
   is refused (`400`) until then, and says what to do. A program that makes organizations and their
   providers makes the code first, and waits until the customer used it: see [its first administrator](organizations.md#its-first-administrator).
 - **Write the names of the web interface before your first customer** ([Browsers](install.md#browsers)): the passkey of the
   account is made on its pages and nowhere else, so without them no organization can record an identity provider.
-- `torngat org emergency-code` makes the code with which somebody of an empty organization enrols a passkey, and
-  `torngat org emergency` shows the account to the organization's own people. `torngat org emergency-status`, new, tells the
+- `torngat org super-admin-code` makes the code with which somebody of an empty organization enrols a passkey, and
+  `torngat org super-admin` shows the account to the organization's own people. `torngat org super-admin-status`, new, tells the
   platform's operator whether it opens, by how many passkeys and since when, and whether a code waits. It is for `platform.admin`
-  (permission `platform.organizations.getEmergencyAccount`), not `platform.viewer`.
-  See [its emergency account](organizations.md#its-emergency-account). The pages
+  (permission `platform.organizations.getSuperAdmin`), not `platform.viewer`.
+  See [its super admin](organizations.md#its-super-admin). The pages
   where a code is used are in the web interface (next).
 - **The first code is for an empty organization**: one with a provider, a role, a project, a service account or an agreement about
   [people of other organizations](../user/other-organizations.md) is not. A code that you handed out before does not work
   while one of these is there.
 - With `--recover` it ends every passkey of the account at once, takes an administrator's key, and writes a warning with
   `event=operator_recovery` in the log. It also makes the account for an organization that is in use and has none.
-- `torngat login --emergency --organization ORG --sign-in URL` signs the command-line client in with a passkey of the account, for an hour, with
-  everything that `admin` can do ([how](../user/sign-in.md#the-emergency-account)). It needs the web interface, and a controller and pages of
+- `torngat login --super-admin --organization ORG --sign-in URL` signs the command-line client in with a passkey of the account, for an hour, with
+  everything that `admin` can do ([how](../user/sign-in.md#the-super-admin)). It needs the web interface, and a controller and pages of
   this version. The session's file is beside the person's own. Without `--session`, commands use the person's.
 - While the account opens, the last `admin` of the organization can be taken away, and everybody have the role only for a time
   ([how](../user/access.md#without-an-admin-for-good)). Without an account that opens it is refused as before.
   `torngat access revoke` of your own last `admin` asks for the organization's name: give `--confirm` in a script.
-- The account can have up to four passkeys. It adds one itself on those pages; `torngat org remove-emergency-passkey` takes one away.
+- The account can have up to four passkeys. It adds one itself on those pages; `torngat org remove-super-admin-passkey` takes one away.
 - **Before the first code, be sure of the name in `SIGN_IN`** ([Browsers](install.md#browsers)): the passkeys are bound to it for ever.
 
 ## Each organization has a quota
@@ -461,7 +461,7 @@ What else changes:
   changes until you write its [names](install.md#browsers)**: without them the program stays inactive.
 - People sign in there with their company account, once their organization's administrator
   [set it up](identity-providers.md#for-the-web-interface).
-- An organization's emergency account gets its passkeys there and signs in. Whoever is signed in sees who they are and until when, and can
+- An organization's super admin gets its passkeys there and signs in. Whoever is signed in sees who they are and until when, and can
   sign out. Nothing else can be done there yet.
 - `image/build.sh` needs `--pages TAR` for a release too; a `--dev` image is built without the pages when it is not given.
 
@@ -904,7 +904,7 @@ of its reads, lists, creates and changes:
   pages on port 443. It stays inactive until the names are written. Its user comes with the host image of this
   release: with an older one it cannot start (`217/USER`), and nothing else is affected.
 - In a browser that can (Chrome), a session is tied to that browser, and a copy of its cookie is refused elsewhere: a person's, also at
-  another organization, and the emergency account's ([Browsers](install.md#browsers)). Sessions that were begun before the update go on as
+  another organization, and the super admin's ([Browsers](install.md#browsers)). Sessions that were begun before the update go on as
   they are. If you go back to the version before, the people who signed in in a browser since then sign in again.
 - `--web-origin` and `--sign-in-origin` are gone (breaking, if you set them): take them out of your drop-in of
   `torngat-controller-tenant.service`, or it does not start, and write the names in the file.
@@ -986,7 +986,7 @@ of its reads, lists, creates and changes:
   tag with a `key_uid` and no `key`: take it off with `DELETE .../tagBindings?key_uid=<uid>`, then delete the key.
 - A project's tags go with it: one that is deleted and made again under its name has none of its own.
 - When the tags of an organization or a project cannot be read, everyone but the organization's
-  [emergency account](organizations.md#its-emergency-account) and an administrator's key is refused there with `503`. By either
+  [super admin](organizations.md#its-super-admin) and an administrator's key is refused there with `503`. By either
   of the two, `DELETE .../tagBindings?all=true` takes all of them off; then attach them again.
 - A role of your own that is given to someone cannot be deleted: remove its role bindings first. One that is shown as
   `unreadable` gives nothing: remove the role bindings that name it, delete it, make it again and give it again.
@@ -997,7 +997,7 @@ of its reads, lists, creates and changes:
   and `DELETE` on `/v1/orgs/{org}/denyRules/{name}` read and delete one; or `torngat deny-rule`. A rule keeps permissions from people whatever their
   roles give ([the user guide](../user/access.md#deny-rules-what-nobody-may-do-whatever-their-roles)). It never
   stops an administrator's key. An identity provider cannot be deleted while a rule is about one of its users or groups.
-- The last `admin` of an organization cannot be taken away (`409 WOULD_LOCK_OUT`) while its emergency account does not open: give
+- The last `admin` of an organization cannot be taken away (`409 WOULD_LOCK_OUT`) while its super admin does not open: give
   `admin` to someone else first.
   Those of a disabled or deleted provider do not count, and are taken away without a refusal.
 - An organization, a folder or a project can have 256 of them. Give roles to groups when there are many users.

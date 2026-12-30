@@ -118,7 +118,7 @@ pub(crate) enum UserCmd {
     /// Let a disabled user sign in again, with every passkey that they had
     Enable(One),
     /// For who lost every passkey: none of them signs in from now on, their sessions end, and a new code makes
-    /// one new passkey. For another `admin`, with the emergency account only. Asks you to type the user's name
+    /// one new passkey. For another `admin`, with the super admin only. Asks you to type the user's name
     ResetPasskeys {
         #[command(flatten)]
         one: One,
@@ -383,7 +383,7 @@ pub(crate) fn say_of_code((org, name): (&Name, &str), what: &str, gets: &str) {
     eprintln!(
         "warning: a code for a passkey of {name} can still be used: whoever has it {gets} of {org}. If \
          somebody else can have it, take the {what} away first, then run `torngat user reset-passkeys \
-         {org}/{name} --out FILE`: with the {what}, only the emergency account can make their next code"
+         {org}/{name} --out FILE`: with the {what}, only the super admin can make their next code"
     );
 }
 

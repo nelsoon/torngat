@@ -1,10 +1,10 @@
-//! The passkeys that the emergency account enrols by itself, and the one that an administrator removes
-//! (`crate::auth::emergency::enrolment`, `crate::emergency_account`).
+//! The passkeys that the super admin enrols by itself, and the one that an administrator removes
+//! (`crate::auth::passkey::enrolment`, `crate::super_admin`).
 
 use super::enrolment::{made, new_answer, why};
 use super::*;
 
-const REMOVE: &str = "/v1/orgs/acme/emergency:removePasskey";
+const REMOVE: &str = "/v1/orgs/acme/superAdmin:removePasskey";
 /// What the account's first passkey is called.
 const FIRST: &str = "blue key";
 
@@ -19,10 +19,10 @@ fn without_a_code(mut body: Value) -> Value {
     body
 }
 
-impl Emergency {
+impl SuperAdmin {
     /// What `device` answers to a new challenge for an enrolment at `org`.
     async fn proof(&self, org: &str, device: &Device) -> Value {
-        let uri = format!("/v1/orgs/{org}/emergency:challenge?purpose=enrolment");
+        let uri = format!("/v1/orgs/{org}/passkeys:challenge?purpose=enrolment");
         let (status, _, v) = self.s.send(page(&uri, json!(null))).await;
         assert_eq!(status, 200, "{v}");
         new_answer(device, &v)
@@ -71,7 +71,7 @@ impl Emergency {
 /// which ends the account's session, whoever asked; the last never is.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_account_adds_passkeys_and_an_administrator_removes_one() {
-    let m = Emergency::new().await;
+    let m = SuperAdmin::new().await;
     assert_eq!(m.names().await, [FIRST]);
     let (status, v) = m.removes(FIRST).await;
     assert!(status == 409 && why(&v).contains("the last passkey"), "{v}");
@@ -118,10 +118,10 @@ async fn the_account_adds_passkeys_and_an_administrator_removes_one() {
 /// session does not. A stranger is told the same whatever is there.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_sign_in_begins_no_enrolment_and_a_proof_no_session() {
-    let m = Emergency::new().await;
+    let m = SuperAdmin::new().await;
     let before = m.s.e.store.export().await.unwrap();
     let begin = async |org: &str, answer: Value| {
-        let uri = format!("/v1/orgs/{org}/emergency:beginEnrolment");
+        let uri = format!("/v1/orgs/{org}/passkeys:beginEnrolment");
         let (status, head, v) = m.s.send(page(&uri, json!({"answer": answer}))).await;
         assert_eq!(status, 401, "{org}: {v}");
         (head, v)
@@ -152,7 +152,7 @@ async fn a_sign_in_begins_no_enrolment_and_a_proof_no_session() {
         json!({}),
         json!({"code": "x", "answer": m.proof("acme", &m.device).await}),
     ] {
-        let mut req = page("/v1/orgs/acme/emergency:beginEnrolment", body);
+        let mut req = page("/v1/orgs/acme/passkeys:beginEnrolment", body);
         req.headers_mut()
             .insert(header::COOKIE, cookie.parse().unwrap());
         let (status, _, v) = m.s.send(req).await;
@@ -168,7 +168,7 @@ async fn a_sign_in_begins_no_enrolment_and_a_proof_no_session() {
 /// end it, and it goes on at no other organization. A name that is taken is said.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn any_change_of_the_passkeys_ends_an_enrolment_without_a_code() {
-    let m = Emergency::new().await;
+    let m = SuperAdmin::new().await;
     let confirm = async |org: &str, body: &Value| {
         let (status, v) = m.step(org, "confirmEnrolment", body.clone()).await;
         (
@@ -212,7 +212,7 @@ async fn any_change_of_the_passkeys_ends_an_enrolment_without_a_code() {
 /// be taken away.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_frozen_organization_s_account_gets_no_passkey() {
-    let m = Emergency::new().await;
+    let m = SuperAdmin::new().await;
     let mut second = device(2);
     assert_eq!(m.adds(&m.device, &mut second, "safe").await.0, 200);
     let last = m.until_added(&m.device, &mut device(3), "office").await;
@@ -232,11 +232,11 @@ async fn a_frozen_organization_s_account_gets_no_passkey() {
     m.s.end().await;
 }
 
-/// Whoever has another organization's emergency account is not told here that this one is frozen, or why:
+/// Whoever has another organization's super admin is not told here that this one is frozen, or why:
 /// what they enrol there is answered the same as when it is not.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_freeze_is_not_told_to_another_organization_s_account() {
-    let m = Emergency::new().await;
+    let m = SuperAdmin::new().await;
     m.make_fresh().await;
     let code = m.code("fresh", "newSetupCode").await;
     let (status, v) = m.enrol("fresh", &code, &mut device(5)).await;
@@ -267,7 +267,7 @@ async fn a_freeze_is_not_told_to_another_organization_s_account() {
 /// removal reads and its write, with the passkey that goes or with another, leaves no session.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_removal_holds_against_what_comes_between() {
-    let mut m = Emergency::new().await;
+    let mut m = SuperAdmin::new().await;
     let mut second = device(2);
     assert_eq!(m.adds(&m.device, &mut second, "safe").await.0, 200);
     // The operator's requests wait after this read; those of the pages do not.
@@ -312,10 +312,10 @@ async fn a_removal_holds_against_what_comes_between() {
 /// sign-ins, also when no passkey comes of it.
 #[tokio::test]
 async fn an_adding_that_was_begun_is_recorded() {
-    let m = Emergency::new().await;
+    let m = SuperAdmin::new().await;
     let (_set, lines) = crate::places::tests::logged("");
     assert_eq!(m.begins(&m.device).await.0, 200);
-    let said = "a passkey of the emergency account of an organization was used to add another";
+    let said = "a passkey of the super admin of an organization was used to add another";
     let lines = lines();
     let line = lines.iter().find(|l| l.contains(said)).unwrap();
     assert!(line.contains("acme"), "{line}");

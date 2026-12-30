@@ -1,10 +1,10 @@
 //! What an organization must be for somebody to be let into it with no word of anybody in it: empty, and
-//! not frozen (#556, #557). Asked when a first code for its emergency account is made, and again when
+//! not frozen (#556, #557). Asked when a first code for its super admin is made, and again when
 //! that code is used.
 //!
 //! Whoever writes on this answer does it on the revision of the organization's state key that was read
 //! before: a provider, a role binding, a local user, a group of them, a service account, what the organization says of another
-//! ([`crate::outside`]), a freeze and an emergency account each move that key. A project and a folder do
+//! ([`crate::outside`]), a freeze and a super admin each move that key. A project and a folder do
 //! not; one that appears meanwhile was made with an administrator's key, as nobody has a role there.
 
 use torngat_api::{Name, Scope};
@@ -22,7 +22,7 @@ use crate::{ApiError, AppState, freezes};
 /// be read is there too. A local user, a service account and what the organization says of another count:
 /// whoever is let in as its administrator could make the user a code or the account a key, and so be that
 /// user or account where others let them in. Not asked of what lets nobody in by itself: a custom role, a
-/// deny rule, a tag, and a code for its emergency account that was not used. Nor of an entry of a folder's
+/// deny rule, a tag, and a code for its super admin that was not used. Nor of an entry of a folder's
 /// list, which is there without its project only by damage ([`super::in_folder`]).
 pub(crate) async fn refuse_in_use(st: &AppState, org: &Name) -> Result<(), ApiError> {
     let of = Scope::Organization { org: org.clone() };
@@ -41,7 +41,7 @@ pub(crate) async fn refuse_in_use(st: &AppState, org: &Name) -> Result<(), ApiEr
         ),
         ("a local user", users(org)?),
         ("a group of local users", groups(org)?),
-        ("an emergency account", local),
+        ("a super admin", local),
     ] {
         if !st.seam.list(&at, None, 1).await?.is_empty() {
             has = Some(what);
@@ -56,7 +56,7 @@ pub(crate) async fn refuse_in_use(st: &AppState, org: &Name) -> Result<(), ApiEr
     };
     Err(ApiError::NameTaken(format!(
         "{} is not empty, it has {what}: a first code is for an empty organization only. With an \
-         administrator's key, `torngat org emergency-code {org} --recover --out FILE` makes one for any",
+         administrator's key, `torngat org super-admin-code {org} --recover --out FILE` makes one for any",
         path(&of)
     )))
 }

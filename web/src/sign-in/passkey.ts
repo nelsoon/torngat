@@ -2,7 +2,7 @@ import { toBytes, toText } from '../shared/bytes'
 import { Problem } from '../shared/problem'
 import type { Waits } from '../shared/request'
 
-/** `EmergencyChallenge` of the API. */
+/** `PasskeyChallenge` of the API. */
 export interface Challenge {
   challenge: string
   rp_id: string
@@ -13,7 +13,7 @@ export interface Challenge {
 /** One that came: until when it can be answered, by this computer's clock. */
 export type Until<Asked> = Asked & { until: number }
 
-/** `EmergencyEnrolment`. */
+/** `PasskeyEnrolment`. */
 export interface Enrolment extends Challenge {
   user_id: string
   user_name: string
@@ -21,7 +21,7 @@ export interface Enrolment extends Challenge {
   exclude_credentials?: string[]
 }
 
-/** `EmergencySignInRequest`: what a passkey answers. */
+/** `PasskeySignInRequest`: what a passkey answers. */
 export interface Shown {
   sealed: string
   credential_id: string
@@ -31,7 +31,7 @@ export interface Shown {
   user_handle: string
 }
 
-/** `EnrolEmergencyPasskey`, but for the code. */
+/** `EnrolPasskey`, but for the code. */
 interface Made {
   sealed: string
   client_data_json: string

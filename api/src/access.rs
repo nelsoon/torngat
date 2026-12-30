@@ -284,7 +284,7 @@ pub enum AccessRequestKind {
 /// Who asked, approved or ended.
 ///
 /// A kind that is not known is refused, as a role binding's principal is. Of those here a request is asked
-/// by a user or an administrator's key, and answered by a user or the emergency account.
+/// by a user or an administrator's key, and answered by a user or the super admin.
 ///
 /// Stored as it is, whole or not at all: a new field, or a check that takes less, changes what is stored.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -295,7 +295,7 @@ pub enum Actor {
     /// A person of the organization, or of another one that has a role in it.
     User(Identity),
     /// The organization's own, of which there is one.
-    EmergencyAccount {},
+    #[serde(rename = "emergency_account")] SuperAdmin {},
     ServiceAccount(AccountRef),
     /// The platform's operator, with an administrator's key.
     AdminKey {
@@ -630,7 +630,7 @@ impl AdminKeyRef {
                 name: label,
                 fingerprint,
             }),
-            Actor::User(_) | Actor::EmergencyAccount {} | Actor::ServiceAccount(_) => None,
+            Actor::User(_) | Actor::SuperAdmin {} | Actor::ServiceAccount(_) => None,
         }
     }
 }

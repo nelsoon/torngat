@@ -52,7 +52,7 @@ torngat tag detach env --project acme/web
   `torngat tag detach --key-uid IDENTIFIER`.
 
 If the tags of a place cannot be read, requests there are refused with `503`, but those of your organization's
-[emergency account](access.md#the-emergency-account): it takes all of them off (`torngat tag detach --all`), and you attach them again.
+[super admin](access.md#the-super-admin): it takes all of them off (`torngat tag detach --all`), and you attach them again.
 
 ## The API
 

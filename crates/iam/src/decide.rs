@@ -85,17 +85,17 @@ pub struct User {
     /// The user's groups at that provider. Not stated gives what no group gives, nothing, and is
     /// every group that a deny rule is about.
     pub groups: Groups,
-    /// Whether it is the organization's emergency account ([`Person::emergency`]): it has what `admin`
-    /// has, by [`By::Emergency`], and no role binding, deny rule or provider makes a difference. A place
+    /// Whether it is the organization's super admin ([`Person::emergency`]): it has what `admin`
+    /// has, by [`By::SuperAdmin`], and no role binding, deny rule or provider makes a difference. A place
     /// that forgets to ask sees a user of a provider that is not there, who has nothing.
-    pub emergency: bool,
+    pub super_admin: bool,
 }
 
 impl User {
     /// The uid of the local user that they are ([`crate::LOCAL_PROVIDER`]): what stands for their provider
     /// has the uid of their own organization, which no provider has. `None`: a provider vouched for them.
     pub fn local_uid(&self) -> Option<Uuid> {
-        let is_local = !self.emergency && self.owner == Owner::Organization(self.provider_uid);
+        let is_local = !self.super_admin && self.owner == Owner::Organization(self.provider_uid);
         local_uid(&self.id).filter(|_| is_local)
     }
 }
@@ -122,7 +122,7 @@ impl From<&Principal> for Who {
                 provider_uid: person.provider_uid,
                 id: person.subject.as_str().to_owned(),
                 groups: person.groups.clone(),
-                emergency: person.emergency,
+                super_admin: person.super_admin,
             }),
         }
     }
@@ -246,8 +246,8 @@ pub enum Outcome {
 pub enum By {
     /// The rule that an administrator's key may do everything.
     AdminKey,
-    /// The rule that an organization's emergency account has there what `admin` has.
-    Emergency,
+    /// The rule that an organization's super admin has there what `admin` has.
+    SuperAdmin,
     /// The role binding `id`. When several allow, one without a condition; of those, or without any,
     /// the one nearest the organization, and there the one with the lowest id.
     Binding {
@@ -399,7 +399,7 @@ pub fn formulas_asked<'a>(
 
 /// Whether `who` belongs where `scope` is, for what asks them no permission: a user of the
 /// organization (or the platform) that it is or is in, through a provider that is there and is not
-/// disabled, its emergency account, a service account whose owner is there, or an administrator's key.
+/// disabled, its super admin, a service account whose owner is there, or an administrator's key.
 /// It says nothing of whether they have a role there. A guest does not belong there, nor does a service
 /// of another organization, whichever account it acts as: what it has there is that account's roles. Nor
 /// does the platform's support, whatever the organization approved for it.
@@ -411,7 +411,7 @@ pub fn belongs(facts: &Facts, who: &Who, scope: Scope<'_>) -> Result<bool, Undec
     let vouched_for = match who {
         Who::User(user) if !is_at_home(user, root) => false,
         // By the account's own record, which the gate looks at.
-        Who::User(user) if user.emergency => true,
+        Who::User(user) if user.super_admin => true,
         Who::User(user) => is_disabled(&facts.providers, user.provider_uid) == Some(false),
         // By its key, which the gate looked at.
         Who::Account(account) => account.acting_for.is_none(),
@@ -830,8 +830,8 @@ fn scope_of(node: &Node) -> Scope<'_> {
     }
 }
 
-fn is_emergency(who: &Who) -> bool {
-    matches!(who, Who::User(user) if user.emergency)
+fn is_super_admin(who: &Who) -> bool {
+    matches!(who, Who::User(user) if user.super_admin)
 }
 
 /// Whether `user` belongs to the organization, or the platform, that `root` is.
@@ -869,14 +869,14 @@ fn from_outside(who: &Who, root: &NodeFacts) -> Option<Uuid> {
 }
 
 /// What was read of the organization that `who` comes from, if they are a guest where the first node is
-/// `root`, or a service that acts as an account; of anybody else, nothing. An emergency account is never a
+/// `root`, or a service that acts as an account; of anybody else, nothing. A super admin is never a
 /// guest: it is there for its own organization.
 fn guest_of<'a>(
     who: &Who,
     root: &'a NodeFacts,
     facts: &'a Facts,
 ) -> impl Iterator<Item = &'a Outside> {
-    let from = from_outside(who, root).filter(|_| !is_emergency(who));
+    let from = from_outside(who, root).filter(|_| !is_super_admin(who));
     let theirs = move |uid| outside_of(&facts.outside, root.node.org(), uid);
     from.into_iter().flat_map(theirs)
 }
@@ -914,7 +914,7 @@ fn is_somebody(who: &Who, root: &NodeFacts, facts: &Facts) -> bool {
 
 /// The deny rules that are about `who` on `scope`, whatever the permission: on a node of the chain,
 /// the very object it was made on. None for whom no rule of an organization is about: an
-/// administrator's key, support, the emergency account, which is there for when the rules are wrong (owner's
+/// administrator's key, support, the super admin, which is there for when the rules are wrong (owner's
 /// decision Q748), whoever does not belong there (they have nothing, and are not told that a
 /// rule cannot be read), and on the platform.
 ///
@@ -923,7 +923,7 @@ fn is_somebody(who: &Who, root: &NodeFacts, facts: &Facts) -> bool {
 /// again, so there was no such organization. A project's name is, and a rule on the one before holds
 /// nothing.
 fn rules_about<'a>(facts: &'a Facts, who: &Who, scope: Scope<'_>) -> About<'a> {
-    let is_above = matches!(who, Who::Key | Who::Support) || is_emergency(who);
+    let is_above = matches!(who, Who::Key | Who::Support) || is_super_admin(who);
     if is_above || scope == Scope::Platform {
         return Ok(Vec::new());
     }
@@ -1075,7 +1075,7 @@ impl Steps {
         }
         let outcome = match q.who {
             Who::Key => Outcome::Allow { by: By::AdminKey },
-            Who::User(user) if user.emergency => q.by_emergency()?,
+            Who::User(user) if user.super_admin => q.by_super_admin()?,
             Who::User(_) | Who::Account(_) | Who::Support => q.by_binding()?,
         };
         if !matches!(outcome, Outcome::Allow { .. }) {
@@ -1154,15 +1154,15 @@ impl Question<'_> {
         }))
     }
 
-    /// Allows the emergency account what `admin` holds on such a node of its own organization, or
+    /// Allows the super admin what `admin` holds on such a node of its own organization, or
     /// refuses. A role binding that names it gives nothing.
-    fn by_emergency(&self) -> Result<Outcome, Undecided> {
+    fn by_super_admin(&self) -> Result<Outcome, Undecided> {
         let root = root(self.facts, self.scope)?;
         let holding = self.catalogue.holding(self.permission, kind(self.scope));
         let is_admin_s = holding.iter().any(|r| r.as_str() == "admin");
         let is_ours = is_somebody(self.who, root, self.facts);
         Ok(match is_admin_s && is_ours {
-            true => Outcome::Allow { by: By::Emergency },
+            true => Outcome::Allow { by: By::SuperAdmin },
             false => self.deny(),
         })
     }
@@ -1206,7 +1206,7 @@ impl Question<'_> {
 
 /// The role bindings that give the caller the permission, if their conditions are true, from the
 /// organization down and by id on each node. The first without a condition alone, when there is one
-/// on a node: no other makes a difference. None for the emergency account.
+/// on a node: no other makes a difference. None for the super admin.
 fn giving<'a>(
     catalogue: &Catalogue,
     facts: &'a Facts,
@@ -1215,7 +1215,7 @@ fn giving<'a>(
     scope: Scope<'_>,
 ) -> Result<Vec<&'a BindingRecord>, Undecided> {
     let (root, chain) = (root(facts, scope)?, &facts.chain);
-    if !is_somebody(who, root, facts) || is_emergency(who) {
+    if !is_somebody(who, root, facts) || is_super_admin(who) {
         return Ok(Vec::new());
     }
     let over = |on: &&NodeFacts| on.bindings.len() > MAX_ROLE_BINDINGS_PER_NODE;
@@ -1355,7 +1355,7 @@ mod tests {
             provider_uid,
             id: "ann".into(),
             groups: Groups::NotStated,
-            emergency: false,
+            super_admin: false,
         });
         let grant = BindingRecord {
             v: crate::Format,
@@ -1533,7 +1533,7 @@ mod tests {
             provider_uid: corp,
             id: "ann".into(),
             groups: Groups::NotStated,
-            emergency: false,
+            super_admin: false,
         });
         let ask = |deny, ceiling, rules: &About<'_>| {
             let outcome = Steps { deny, ceiling }.decide(&Question {

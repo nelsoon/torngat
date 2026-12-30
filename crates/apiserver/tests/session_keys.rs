@@ -3,7 +3,7 @@
 
 use torngat_api::Name;
 use torngat_iam::{
-    PLATFORM_SESSION_COUNT_PATH, emergency_account_path, emergency_code_path, emergency_use_path,
+    PLATFORM_SESSION_COUNT_PATH, super_admin_path, super_admin_code_path, super_admin_use_path,
     local_account_path, local_code_path, local_group_name_path, local_group_path,
     local_user_name_path, local_user_path, platform_session_path, session_count_path, session_path,
     visit_count_path, visit_path,
@@ -15,11 +15,11 @@ use torngat_store::{Key, Prefix};
 /// A format at rest: what is here never changes. The customers' API may write the account and
 /// its uses, and not the code record, which blocks and opens it (Q799 b).
 #[test]
-fn the_emergency_account_s_keys_known_answer() {
+fn the_super_admin_s_keys_known_answer() {
     let acme = Name::new("acme").unwrap();
-    let (keyspace, account) = emergency_account_path(&acme);
-    let (_, used) = emergency_use_path(&acme, ("signins", "007"));
-    let (_, code) = emergency_code_path(&acme);
+    let (keyspace, account) = super_admin_path(&acme);
+    let (_, used) = super_admin_use_path(&acme, ("signins", "007"));
+    let (_, code) = super_admin_code_path(&acme);
     for (path, stored, is_written) in [
         (&account[..], "iam/orgs/acme/local/emergency/account", true),
         (&used, "iam/orgs/acme/local/emergency/signins/007", true),

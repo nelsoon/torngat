@@ -1070,7 +1070,7 @@ Only the API writes a type's record; the controller's passes read it, whether it
   role bindings. An account is the organization's own (a project's cannot be recorded yet), and can be disabled; the role binding of one that was deleted stays, with the reason
   `account_gone`, until it is removed. So the bound of 256, the refusal of a second one that gives the
   same, and that of removing the last `admin` of an organization hold when requests come at once. The last `admin` goes only while
-  the organization's emergency account opens (`emergency_account::opens`): the account and its code, as read, are then among the
+  the organization's super admin opens (`super_admin::opens`): the account and its code, as read, are then among the
   conditions of the write. One is removed while its project is `deleting`
   too, and the delete goes on after it.
 
@@ -1128,10 +1128,10 @@ Only the API writes a type's record; the controller's passes read it, whether it
   the approval find its role binding by the request's id (`of_request`), and `:revoke` ends that also when the request says otherwise or is
   gone.
 
-  The **first administrator of an organization** is named by its emergency account, which comes before its first identity
-  provider: a provider is recorded only while that account opens (`emergency_account::comes_first`, #557), on the condition that
+  The **first administrator of an organization** is named by its super admin, which comes before its first identity
+  provider: a provider is recorded only while that account opens (`super_admin::comes_first`, #557), on the condition that
   no code was made since. **One more administrator, for an organization that lost its own**, is named by that account too, once the
-  operator recovered it (`:recoverEmergencyAccount`, `crates/apiserver/src/platform/emergency_codes.rs`): the operators' API names nobody
+  operator recovered it (`:recoverSuperAdmin`, `crates/apiserver/src/platform/super_admin_codes.rs`): the operators' API names nobody
   in an organization, and its caller may write no provider and no role binding there (`PLATFORM_WRITES`).
 
   `GET .../policy` answers all that counts on an organization, a folder or a project in one list: its own role
@@ -1319,7 +1319,7 @@ Only the API writes a type's record; the controller's passes read it, whether it
   count on the node, inherited ones too, each with the node it is on. `POST {key, value}` takes the place of another
   value of the key. `iam.tagBindings.create` and `delete` are asked on the organization, for a project's tags too.
   `DELETE .../tagBindings/{key}` takes off one, `?key_uid=<uid>` one whose key is gone or cannot be read, and
-  `?all=true` all of them, for the organization's emergency account alone (in `system`, the administrator's key); any other
+  `?all=true` all of them, for the organization's super admin alone (in `system`, the administrator's key); any other
   query is refused. Each write is made on the
   revisions of the organization's state key, which it puts again, of the project's and of the node's tags. The key's
   record needs no condition: its writers put the organization's state key, which is read first.
@@ -1390,7 +1390,7 @@ Only the API writes a type's record; the controller's passes read it, whether it
   refuse with `503` too. The folders go into the chain between the organization and the project, so their state keys
   are conditions of the request's write; the tree is none, as a move puts the state key of what it moves again. The
   second read has places of its own, 16 in one program, asked for while the first's is held. The administrator's key
-  and the emergency account need no role binding: one read, without the tree. The policy of a project or a folder reads
+  and the super admin need no role binding: one read, without the tree. The policy of a project or a folder reads
   the folders above it for them, and is refused with `503` where it cannot.
   The handler gets an `Authorized`: the caller, and the nodes of the path with their state and the
   revision (or absence) of each state key. A create takes the project it writes in from there
@@ -1728,21 +1728,21 @@ instance's link cleared (one transaction).
   a form of our own. The library that does the check (`webauthn-rs`) is named in `src/passkey.rs` alone.
   An account is two records (`src/account.rs`): the newest code that lets somebody enrol, which the
   operators' side writes, and the account with its passkeys, which the customers' API writes and which is
-  open only while it has answered that code. The one there will be first is an organization's emergency
-  account: `crates/iam/src/emergency.rs` says where both are stored (`iam/emergency/orgs/<org>` and
+  open only while it has answered that code. The one there will be first is an organization's super
+  admin: `crates/iam/src/emergency.rs` says where both are stored (`iam/emergency/orgs/<org>` and
   `iam/orgs/<org>/local/emergency/...`), and `decide` gives a `Person` with the mark `emergency` what
-  `admin` has in its organization. It signs in at `/v1/orgs/{org}/emergency:challenge` and `:signIn`
-  (`crates/apiserver/src/auth/emergency.rs`), for one session at a fixed key. The operators' API makes the
-  codes (`:newSetupCode` for an organization with nothing in it, `:recoverEmergencyAccount`;
-  `crates/apiserver/src/platform/emergency_codes.rs`), and a code is used at `emergency:beginEnrolment`,
+  `admin` has in its organization. It signs in at `/v1/orgs/{org}/passkeys:challenge` and `:signIn`
+  (`crates/apiserver/src/auth/passkey.rs`), for one session at a fixed key. The operators' API makes the
+  codes (`:newSetupCode` for an organization with nothing in it, `:recoverSuperAdmin`;
+  `crates/apiserver/src/platform/super_admin_codes.rs`), and a code is used at `passkeys:beginEnrolment`,
   `:enrol` and `:confirmEnrolment` (`crates/apiserver/src/auth/emergency/enrolment.rs`). A program is signed in
-  with a passkey too (`torngat login --emergency`; `crates/apiserver/src/auth/emergency/program.rs`): it opens the sign-in's page with the
-  hash of a secret and the port that it listens on, the page gets a code for the passkey at `emergency:signInProgram` and posts it there, and the
-  program hands code and secret in at `emergency:redeem`, on the listener for programs. These seven,
+  with a passkey too (`torngat login --super-admin`; `crates/apiserver/src/auth/emergency/program.rs`): it opens the sign-in's page with the
+  hash of a secret and the port that it listens on, the page gets a code for the passkey at `passkeys:signInProgram` and posts it there, and the
+  program hands code and secret in at `passkeys:redeem`, on the listener for programs. These seven,
   `GET /v1/orgs/{org}/signIn` and the exchange of a provider's code (below) are all that takes a request of nobody known. The same three enrol another passkey, up to four, for
   the account itself, which brings no code but the answer of a passkey that it has. An `admin` removes one at
-  `emergency:removePasskey` (`crates/apiserver/src/emergency_account.rs`), never the last. The platform's
-  administrator reads at `GET /v1/platform/organizations/{org}/emergency` whether the account opens, since when, by how
+  `emergency:removePasskey` (`crates/apiserver/src/super_admin.rs`), never the last. The platform's
+  administrator reads at `GET /v1/platform/organizations/{org}/superAdmin` whether the account opens, since when, by how
   many passkeys, and until when a code waits; no more.
   An organization's local users have the same two records each, under their uid. Who such a user is, whether
   they are disabled and the number that ends their sessions is a third one (`crates/accounts/src/user.rs`), and a
@@ -1750,12 +1750,12 @@ instance's link cleared (one transaction).
   `accounts/<uid>` and `codes/<uid>`, under `iam/orgs/<org>/local/`. An `admin` makes one at `/v1/orgs/{org}/users` (`api/src/user.rs`,
   `crates/apiserver/src/users.rs`), at most 256, and is answered the code for their first passkey, once; `:disable`, `:enable`
   and `:revokeSessions` on one stop them, let them in again and end their sessions, `:resetPasskeys` answers a new code and shuts the
-  account until it is used (of another administrator, or of one whom an eligibility names for `admin`, by the emergency account alone), `:removePasskey` takes one passkey away, never the last, and `:rename` moves the name. A user is
+  account until it is used (of another administrator, or of one whom an eligibility names for `admin`, by the super admin alone), `:removePasskey` takes one passkey away, never the last, and `:rename` moves the name. A user is
   deleted once they are disabled and no role binding, no deny rule and no eligibility names them. Local users can be in groups
   (`/v1/orgs/{org}/groups`, `api/src/group.rs`, `crates/apiserver/src/groups.rs`), at most 64: a group is a record at `groups/<uid>`
   (`crates/accounts/src/group.rs`) and its uid at `groupnames/<name>`, beside the users, and who is in it is in the users' own records, by the
   group's uid. `:addMember` and `:removeMember` write the user, whose sessions end by it, and a group is deleted once nobody is in it and no role binding, no deny rule and no eligibility names it. These name it by `local` and its uid. A user signs in, enrols
-  a passkey and signs a program in (`torngat login --user`, whose page has `/user` at the end of its address) by the emergency account's requests with `?account=user` (`crates/apiserver/src/auth/emergency/user.rs`):
+  a passkey and signs a program in (`torngat login --user`, whose page has `/user` at the end of its address) by the super admin's requests with `?account=user` (`crates/apiserver/src/auth/emergency/user.rs`):
   the device says the uid, an administrator's code comes with the user's name, and what is written rests on the user's
   record, the account and the code as they were read. The session is one as anybody's (`exchange::Stored::add_one`). What names a user
   shows the name that their record has then (`local_users::named`), and keeps the uid alone. No identity
@@ -3088,9 +3088,9 @@ no socket to another program, no call outward, nothing of a person. A browser ta
 
 `web/` (#558), two builds of one source, as each name has pages of its own and shares no file with the other.
 
-- *Sign-in* (`src/sign-in/`): where a person's organization signs in, the emergency account's sign-in, its first passkey with a code, one more with one that it has. One page,
+- *Sign-in* (`src/sign-in/`): where a person's organization signs in, the super admin's sign-in, its first passkey with a code, one more with one that it has. One page,
   whose steps are not in the address: `/#acme` fills in the organization. `/#acme/program/<port>/<hash>` is for a program that waits for a passkey of
-  the emergency account (`src/sign-in/program.ts`): the page then does that alone. Nothing else is taken from there. It asks the API by
+  the super admin (`src/sign-in/program.ts`): the page then does that alone. Nothing else is taken from there. It asks the API by
   `emergency:*`, gets the session's cookie from it and goes to the application's page of that organization.
 - *The way to an identity provider and back* (`src/sso/`, at `/sso/<org>/<provider>`): a page of its own, as it alone may ask other
   sites (`connect-src https:`) and it may use no passkeys: a mistake in one page then does little in the other. It is no boundary, as
@@ -3105,7 +3105,7 @@ no socket to another program, no call outward, nothing of a person. A browser ta
   counted from the seconds that were left, not from the computer's clock.
 - *A session tied to its browser* ("Device Bound Session Credentials", a W3C draft that Chrome has): the pages do nothing for
   it. The answer that has a session's cookie has an offer (`Secure-Session-Registration`): of a person's sign-in, of a visit, and of
-  the emergency account's passkey (`browser::offered`, for each). A browser that
+  the super admin's passkey (`browser::offered`, for each). A browser that
   knows it makes a key and asks `POST …/sessions/current:register` by itself, of the API's own origin; the answer
   (`BrowserSession` in `api/src/session.rs`) names the second cookie that it is to have, the *pass*, good for ten minutes, and which
   requests need it. Before one of those goes out without a pass that is good, the browser signs a challenge at
@@ -3124,8 +3124,8 @@ no socket to another program, no call outward, nothing of a person. A browser ta
   page's own. Sent again by itself only with `Retry-After`, which says that nothing was done, and never with a passkey's answer in it: its
   challenge can be spent before the API says that it is busy. A browser itself can repeat a `POST` that was cut, so after the last step
   the page says that the passkey may be ready all the same. A request is given up after 15 s, a device once its challenge is over.
-- *The limit of today*: the emergency account can sign in, see that it is, and add a passkey. It can change nothing here: these pages
-  have no action. With `torngat login --emergency` it does everything.
+- *The limit of today*: the super admin can sign in, see that it is, and add a passkey. It can change nothing here: these pages
+  have no action. With `torngat login --super-admin` it does everything.
 - *Tests*: the built files as `torngatd web` serves them, an API that the test plays and holds to `api/openapi/customer.json`, and
   Chromium's made-up security key. `scripts/sign-in-check.sh` (workflow `sign-in`) does the whole way with the real programs: a code, two
   passkeys, in and out, with the sign-in and the last step sent twice, one after the other. And a service

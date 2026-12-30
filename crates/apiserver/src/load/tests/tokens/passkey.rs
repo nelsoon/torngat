@@ -1,4 +1,4 @@
-//! The sign-in of the emergency account (`crate::auth::emergency`) and its session.
+//! The sign-in of the super admin (`crate::auth::passkey`) and its session.
 
 mod enrolment;
 mod last_admin;
@@ -13,7 +13,7 @@ use futures_util::future::join_all;
 use torngat_accounts::testing::{Device, ORIGIN, opened, site};
 use torngat_accounts::{Account, Asked, CodeRecord, EnrolmentCode, Found, SignInAnswer};
 use torngat_api::session::SESSION_ENDED;
-use torngat_iam::EMERGENCY_SESSION_LIFE;
+use torngat_iam::SUPER_ADMIN_SESSION_LIFE;
 use torngat_pki::SessionToken;
 use torngat_store::Transaction;
 
@@ -26,19 +26,19 @@ use super::session::key_of;
 use super::web::{APP, cooked, from, sent_from, web_app_at};
 use super::*;
 use crate::auth::MAX_REFUSALS;
-use crate::auth::emergency::{AT_ONCE, AT_ONCE_EACH};
+use crate::auth::passkey::{AT_ONCE, AT_ONCE_EACH};
 use crate::auth::exchange::MAX_SESSIONS;
 use crate::body_time::{BODY_TIME, SIGN_IN_BODY_TIME};
 
-const CHALLENGE: &str = "/v1/orgs/acme/emergency:challenge";
-const SIGN_IN: &str = "/v1/orgs/acme/emergency:signIn";
+const CHALLENGE: &str = "/v1/orgs/acme/passkeys:challenge";
+const SIGN_IN: &str = "/v1/orgs/acme/passkeys:signIn";
 const ACCOUNT_KEY: &str = "iam/orgs/acme/local/emergency/account";
 const CODE_KEY: &str = "iam/emergency/orgs/acme";
 pub(super) const SESSION_KEY: &str = "iam/orgs/acme/local/emergency/session";
 const USES: &str = "iam/orgs/acme/local/emergency/signins";
 
-/// `acme` with an emergency account that `device` opened.
-pub(super) struct Emergency {
+/// `acme` with a super admin that `device` opened.
+pub(super) struct SuperAdmin {
     pub(super) s: SignedIn,
     device: Device,
     code: CodeRecord,
@@ -75,8 +75,8 @@ fn cookie_of(told: &Answered) -> String {
 }
 
 impl SignedIn {
-    /// Gives the organization `name` an emergency account, which opens.
-    pub(super) async fn an_emergency_account(&self, name: &str) {
+    /// Gives the organization `name` a super admin, which opens.
+    pub(super) async fn an_super_admin(&self, name: &str) {
         let org = Name::new(name).unwrap();
         let of = uid(&self.e.store, &Scope::Organization { org }).await;
         let (code, account) = opened(&site(), &mut Device::es256(), of, now());
@@ -89,7 +89,7 @@ impl SignedIn {
     }
 }
 
-impl Emergency {
+impl SuperAdmin {
     pub(super) async fn new() -> Self {
         let mut s = SignedIn::new().await;
         s.app = web_app_at(&s.e.st, &s.keys, ORIGIN);
@@ -177,8 +177,8 @@ impl Emergency {
 /// A passkey of the account signs it in: the session's text is in its cookie alone, it lasts an hour, it
 /// may do what the organization's administrator may, and it is recorded that the passkey was used.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_emergency_account_signs_in_with_its_passkey() {
-    let m = Emergency::new().await;
+async fn the_super_admin_signs_in_with_its_passkey() {
+    let m = SuperAdmin::new().await;
     let told = m.sign_in().await;
     let (status, head, v) = &told;
     assert_eq!(*status, 201, "{v}");
@@ -189,7 +189,7 @@ async fn the_emergency_account_signs_in_with_its_passkey() {
     assert!(set.contains("; HttpOnly"));
     assert_eq!(head[header::CACHE_CONTROL], "no-store");
     let left = v["session"]["expires_in"].as_i64().unwrap();
-    assert!((3590..=EMERGENCY_SESSION_LIFE.whole_seconds()).contains(&left));
+    assert!((3590..=SUPER_ADMIN_SESSION_LIFE.whole_seconds()).contains(&left));
     let who = |v: &Value| (v["provider"].clone(), v["subject"].clone());
     let itself = (json!("emergency"), json!("account"));
     assert_eq!(who(&v["who"]), itself, "{v}");
@@ -215,11 +215,11 @@ async fn the_emergency_account_signs_in_with_its_passkey() {
     m.s.end().await;
 }
 
-/// Tags that cannot be read keep out everybody of the organization but its emergency account, which takes
+/// Tags that cannot be read keep out everybody of the organization but its super admin, which takes
 /// them all off: nobody of the platform is needed. Not while the organization is frozen.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_emergency_account_takes_off_tags_that_cannot_be_read() {
-    let m = Emergency::new().await;
+async fn the_super_admin_takes_off_tags_that_cannot_be_read() {
+    let m = SuperAdmin::new().await;
     let e = &m.s.e;
     e.grant(&org(), "admin", "ada").await;
     let ada = m.s.signed("ada").await;
@@ -244,7 +244,7 @@ async fn the_emergency_account_takes_off_tags_that_cannot_be_read() {
         assert!([403, 503].contains(&status.as_u16()), "{status}: {v}");
         let (status, v) = take_off(&format!("{tags}/env")).await;
         let says = v["error"]["message"].as_str().unwrap();
-        let who = "emergency account (in `system`, an administrator's key)";
+        let who = "super admin (in `system`, an administrator's key)";
         assert!(status == 400 && says.contains(who), "{v}");
 
         let freeze = e.freeze_to(&org(), "changes").await;
@@ -261,7 +261,7 @@ async fn the_emergency_account_takes_off_tags_that_cannot_be_read() {
 /// such an account, one whose account waits for a recovery's code, and another passkey or signature.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stranger_is_told_the_same_whatever_is_there() {
-    let m = Emergency::new().await;
+    let m = SuperAdmin::new().await;
     let mut other = Device::es256();
     other.account = m.device.account.clone();
     let told = async |org: &str, device: &Device| {
@@ -299,7 +299,7 @@ async fn a_stranger_is_told_the_same_whatever_is_there() {
 /// they cost no read, and must be had when many ask.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn what_strangers_ask_is_bounded_for_each_address() {
-    let m = Emergency::new().await;
+    let m = SuperAdmin::new().await;
     let cookie = m.cookie().await;
     let one = an_address();
     let mut two = one.clone();
@@ -327,7 +327,7 @@ async fn what_strangers_ask_is_bounded_for_each_address() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_address_has_a_share_of_the_strangers_places() {
     assert_eq!((AT_ONCE, AT_ONCE_EACH), (32, 4));
-    let mut m = Emergency::new().await;
+    let mut m = SuperAdmin::new().await;
     let held = m.s.held_after_reading_of(CODE_KEY);
     m.s.app = web_app_at(&m.s.e.st, &m.s.keys, ORIGIN);
     let one = an_address();
@@ -362,8 +362,8 @@ async fn an_address_has_a_share_of_the_strangers_places() {
 /// this side; and what else a request brings is not looked at.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_sign_in_s_pages_alone_ask() {
-    let m = Emergency::new().await;
-    let program = "/v1/orgs/acme/emergency:signInProgram";
+    let m = SuperAdmin::new().await;
+    let program = "/v1/orgs/acme/passkeys:signInProgram";
     for uri in [CHALLENGE, SIGN_IN, program] {
         for origin in [None, Some(APP), Some("https://blog.example")] {
             let (status, _, v) = m.s.send(from(origin, page(uri, json!(null)))).await;
@@ -396,7 +396,7 @@ async fn the_sign_in_s_pages_alone_ask() {
 /// said that another is needed, which does not count as a refusal.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_challenge_signs_in_once_and_at_its_organization() {
-    let m = Emergency::new().await;
+    let m = SuperAdmin::new().await;
     let answer = m.answered_at("acme", &m.device).await;
     let hand_in = async |v: &Value| m.s.send(page(SIGN_IN, v.clone())).await.0.as_u16();
     assert_eq!(hand_in(&answer).await, 201);
@@ -423,8 +423,8 @@ async fn a_challenge_signs_in_once_and_at_its_organization() {
 /// N1: a recovery ends the session at once: its code's record alone for every request from then on, and,
 /// as it takes the session's record away too, for a write that was decided before.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_recovery_ends_the_emergency_session() {
-    let m = Emergency::new().await;
+async fn a_recovery_ends_the_super_admin_session() {
+    let m = SuperAdmin::new().await;
     let cookie = m.cookie().await;
     let new = cooked("POST", NEW_NETWORK, &cookie, network());
     assert_eq!(m.s.send(new).await.0, 200);
@@ -450,8 +450,8 @@ async fn a_recovery_ends_the_emergency_session() {
 /// N7: there is one record of a session of the account at most: a new sign-in takes the last one's place,
 /// whose cookie is over, and no count of sessions has it. It ends itself as any session does.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn there_is_never_more_than_one_emergency_session() {
-    let m = Emergency::new().await;
+async fn there_is_never_more_than_one_super_admin_session() {
+    let m = SuperAdmin::new().await;
     let (first, second) = (m.cookie().await, m.cookie().await);
     assert_eq!(m.get(WHOAMI, &first).await.0, 401);
     // The first one's end is not the second's.
@@ -478,7 +478,7 @@ async fn there_is_never_more_than_one_emergency_session() {
 /// challenge is used up; a change of the account or of its code does, and nothing is written.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_sign_in_is_written_only_over_the_records_it_was_checked_against() {
-    let mut m = Emergency::new().await;
+    let mut m = SuperAdmin::new().await;
     let held = m.s.held_after_reading_of(CODE_KEY);
     m.s.app = web_app_at(&m.s.e.st, &m.s.keys, ORIGIN);
     // The answer to a sign-in with a write of `key`, as it is, between its first read and its write.
@@ -519,7 +519,7 @@ async fn a_sign_in_is_written_only_over_the_records_it_was_checked_against() {
 /// A counter that went back is recorded once, and signs nobody in; the passkey stays.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_counter_that_went_back_is_recorded() {
-    let mut m = Emergency::new().await;
+    let mut m = SuperAdmin::new().await;
     m.device.counter = 5;
     assert_eq!(m.sign_in().await.0, 201);
     m.device.counter = 3;
@@ -538,7 +538,7 @@ async fn a_counter_that_went_back_is_recorded() {
 async fn a_counter_that_went_back_is_recorded_beside_another_change() {
     let state = state_key(&org()).unwrap();
     for (changed, uses) in [(state.as_str(), 2), (ACCOUNT_KEY, 1)] {
-        let mut m = Emergency::new().await;
+        let mut m = SuperAdmin::new().await;
         m.device.counter = 5;
         assert_eq!(m.sign_in().await.0, 201);
         m.device.counter = 3;
@@ -560,7 +560,7 @@ async fn a_counter_that_went_back_is_recorded_beside_another_change() {
 /// A full or frozen organization, or one without its provider, does not keep the account out.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn neither_a_freeze_nor_a_full_organization_keeps_the_account_out() {
-    let m = Emergency::new().await;
+    let m = SuperAdmin::new().await;
     let full = json!({"v": 1, "sessions": MAX_SESSIONS});
     m.s.e.put(COUNT_KEY, full).await;
     m.s.e.delete(IDP_KEY).await;
@@ -575,8 +575,8 @@ async fn neither_a_freeze_nor_a_full_organization_keeps_the_account_out() {
 /// #559: it is for its own organization alone: it goes to no other, though both agree, and is told what
 /// anybody is who may not.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_emergency_account_visits_nobody() {
-    let m = Emergency::new().await;
+async fn the_super_admin_visits_nobody() {
+    let m = SuperAdmin::new().await;
     testing::write_project(&m.s.e.store, "partner", "web").await;
     for (one, other, says) in [
         ("acme", "partner", (false, true)),
@@ -602,8 +602,8 @@ async fn the_emergency_account_visits_nobody() {
 /// #557: it signed in with no provider, so it stops one and is not asked first, stays signed in, and
 /// starts it again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_emergency_account_stops_and_starts_a_provider_unasked() {
-    let m = Emergency::new().await;
+async fn the_super_admin_stops_and_starts_a_provider_unasked() {
+    let m = SuperAdmin::new().await;
     let cookie = m.cookie().await;
     let send = async |verb: &str, body: Value| {
         let uri = format!("/v1/orgs/acme/identityProviders/idp:{verb}");
@@ -625,11 +625,11 @@ async fn the_emergency_account_stops_and_starts_a_provider_unasked() {
 }
 
 /// A provider whose record cannot be read keeps everybody else of the organization out, and an
-/// administrator's key does nothing there (Q839): the emergency account deletes it, by the etag that the
+/// administrator's key does nothing there (Q839): the super admin deletes it, by the etag that the
 /// refusal gives.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_emergency_account_deletes_a_provider_that_cannot_be_read() {
-    let m = Emergency::new().await;
+async fn the_super_admin_deletes_a_provider_that_cannot_be_read() {
+    let m = SuperAdmin::new().await;
     m.s.e.grant(&org(), "admin", "ada").await;
     let ada = m.s.signed("ada").await;
     let cookie = m.cookie().await;
@@ -652,11 +652,11 @@ async fn the_emergency_account_deletes_a_provider_that_cannot_be_read() {
     m.s.end().await;
 }
 
-/// A role with a permission that is not known here is given by nobody of an organization, its emergency
-/// account neither, which can take that permission out and give it then.
+/// A role with a permission that is not known here is given by nobody of an organization, its super
+/// admin neither, which can take that permission out and give it then.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_emergency_account_repairs_a_role_before_it_gives_it() {
-    let m = Emergency::new().await;
+async fn the_super_admin_repairs_a_role_before_it_gives_it() {
+    let m = SuperAdmin::new().await;
     let with_more = [READS, &["network.networks.dance"]].concat();
     m.s.e.role("ops", 1, &with_more).await;
     let cookie = m.cookie().await;
@@ -682,11 +682,11 @@ async fn the_emergency_account_repairs_a_role_before_it_gives_it() {
 /// #556: under a freeze of either level the account stops each way in that it does not trust: it disables a
 /// provider and a service account, and deletes the agreement by which guests come. It gives nobody a role.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_emergency_account_stops_every_way_in_under_a_freeze() {
+async fn the_super_admin_stops_every_way_in_under_a_freeze() {
     const ACCOUNT: &str = "/v1/orgs/acme/serviceAccounts/app";
     const AGREED: &str = "/v1/orgs/acme/outsideOrganizations";
     for level in LEVELS {
-        let m = Emergency::new().await;
+        let m = SuperAdmin::new().await;
         testing::write_project(&m.s.e.store, "partner", "web").await;
         let partner = format!("{AGREED}/partner");
         let new = "/v1/orgs/acme/serviceAccounts?service_account_id=app";
@@ -727,8 +727,8 @@ async fn the_emergency_account_stops_every_way_in_under_a_freeze() {
 /// N2: the log says which organization, session and address, and nothing of the secret, the challenge or
 /// the answer; nor of a refused one.
 #[tokio::test]
-async fn an_emergency_sign_in_is_logged_without_its_secrets() {
-    let m = Emergency::new().await;
+async fn an_super_admin_sign_in_is_logged_without_its_secrets() {
+    let m = SuperAdmin::new().await;
     let (_set, lines) = crate::places::tests::logged("");
     let answer = m.answered_at("acme", &m.device).await;
     let told = m.s.send(page(SIGN_IN, answer.clone())).await;
@@ -738,7 +738,7 @@ async fn an_emergency_sign_in_is_logged_without_its_secrets() {
     let lines = lines();
     let line = |what: &str| lines.iter().find(|l| l.contains(what)).cloned().unwrap();
     let id = told.2["session"]["id"].as_str().unwrap();
-    let signed_in = line("the emergency account of an organization signed in");
+    let signed_in = line("the super admin of an organization signed in");
     assert!(signed_in.contains(id) && signed_in.contains("acme"));
     assert!(line("was refused").contains("Challenge"));
     let cookie = cookie_of(&told);
@@ -755,12 +755,12 @@ async fn an_emergency_sign_in_is_logged_without_its_secrets() {
     m.s.end().await;
 }
 
-/// The emergency account asks for no role, as no eligibility names it and it has all; as an administrator it
+/// The super admin asks for no role, as no eligibility names it and it has all; as an administrator it
 /// cancels a request, which says that it was the account and not a person.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_emergency_account_asks_for_no_role_and_cancels() {
+async fn the_super_admin_asks_for_no_role_and_cancels() {
     const REQUESTS: &str = "/v1/orgs/acme/accessRequests";
-    let m = Emergency::new().await;
+    let m = SuperAdmin::new().await;
     let named = |id: &str| json!({"kind": "user", "provider": "idp", "id": id});
     let body = json!({"node": {"kind": "organization", "org": "acme"}, "spec": {
         "role": "viewer", "principal": named("ann"), "max_seconds": 3600, "approvers": [named("bob")],
@@ -783,12 +783,12 @@ async fn the_emergency_account_asks_for_no_role_and_cancels() {
     m.s.end().await;
 }
 
-/// The emergency account answers the platform's support, as when nobody else can sign in: it denies one
+/// The super admin answers the platform's support, as when nobody else can sign in: it denies one
 /// request and approves another.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_emergency_account_answers_support() {
+async fn the_super_admin_answers_support() {
     const ASKS: &str = "/v1/platform/organizations/acme/accessRequests";
-    let m = Emergency::new().await;
+    let m = SuperAdmin::new().await;
     let cookie = m.cookie().await;
     for (how, says) in [("deny", "/ended/who"), ("approve", "/approved/who")] {
         let body = json!({"role": "editor", "reason": "nobody can sign in"});
@@ -805,11 +805,11 @@ async fn the_emergency_account_answers_support() {
     m.s.end().await;
 }
 
-/// The emergency account ends a role that an approval gave, as an administrator does.
+/// The super admin ends a role that an approval gave, as an administrator does.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_emergency_account_revokes_a_role_for_a_time() {
+async fn the_super_admin_revokes_a_role_for_a_time() {
     const REQUESTS: &str = "/v1/orgs/acme/accessRequests";
-    let m = Emergency::new().await;
+    let m = SuperAdmin::new().await;
     let named = |id: &str| json!({"kind": "user", "provider": "idp", "id": id});
     let body = json!({"node": {"kind": "organization", "org": "acme"}, "spec": {
         "role": "viewer", "principal": named("ann"), "max_seconds": 3600, "approvers": [named("bob")],

@@ -40,10 +40,10 @@ impl Holder {
         ))
     }
 
-    /// The emergency account of the organization `org`: SHA-256 over `torngat/emergency/v1`, a zero byte
+    /// The super admin of the organization `org`: SHA-256 over `torngat/emergency/v1`, a zero byte
     /// and the organization's name. Of the name, as whoever looks the session up knows no uid yet; the
     /// session's record has it.
-    pub fn emergency(org: &torngat_api::Name) -> Self {
+    pub fn super_admin(org: &torngat_api::Name) -> Self {
         Self(hex_sha256(
             format!("torngat/emergency/v1\0{org}").as_bytes(),
         ))
@@ -244,8 +244,8 @@ mod tests {
 
     /// A format, so it never changes: SHA-256 as `sha256sum` gives it.
     #[test]
-    fn the_emergency_holder_known_answer() {
-        let of = |org| Holder::emergency(&torngat_api::Name::new(org).unwrap());
+    fn the_super_admin_holder_known_answer() {
+        let of = |org| Holder::super_admin(&torngat_api::Name::new(org).unwrap());
         assert_eq!(
             of("acme").0,
             "78f1414fc1cdc233d990a1bcd08d1a924f0cc2661d345effab7714f690c222a3"

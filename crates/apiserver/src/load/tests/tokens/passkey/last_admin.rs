@@ -1,4 +1,4 @@
-//! The last `admin` of an organization is taken away only while its emergency account opens.
+//! The last `admin` of an organization is taken away only while its super admin opens.
 
 use super::super::local::local;
 use super::*;
@@ -33,14 +33,14 @@ fn refused((status, v): (u16, Value)) {
         (409, &json!("WOULD_LOCK_OUT"))
     );
     let said = v["error"]["message"].as_str().unwrap();
-    assert!(said.contains("emergency account does not open"), "{said}");
+    assert!(said.contains("super admin does not open"), "{said}");
 }
 
-/// Q837, Q851: the last `admin` takes their own role away, and the emergency account gives `admin` again. It
+/// Q837, Q851: the last `admin` takes their own role away, and the super admin gives `admin` again. It
 /// takes the last one away too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_last_admin_goes_while_the_emergency_account_opens() {
-    let m = Emergency::new().await;
+async fn the_last_admin_goes_while_the_super_admin_opens() {
+    let m = SuperAdmin::new().await;
     let binding = m.s.an_admin("ann").await;
     let ann = m.s.signed("ann").await;
     let (status, v) = m.s.removes(&ann, &binding).await;
@@ -92,7 +92,7 @@ async fn the_last_admin_goes_while_the_emergency_account_opens() {
 /// of its records is gone or cannot be read, or it is another organization's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_last_admin_stays_while_the_account_does_not_open() {
-    let m = Emergency::new().await;
+    let m = SuperAdmin::new().await;
     let s = &m.s;
     let binding = s.an_admin("ann").await;
     let ann = s.signed("ann").await;
@@ -116,7 +116,7 @@ async fn the_last_admin_stays_while_the_account_does_not_open() {
     s.e.delete(ACCOUNT_KEY).await;
     s.e.delete(CODE_KEY).await;
     refused(s.removes(&ann, &binding).await);
-    s.an_emergency_account("acme").await;
+    s.an_super_admin("acme").await;
     assert_eq!(s.removes(&ann, &binding).await.0, 200);
     m.s.end().await;
 }
@@ -125,7 +125,7 @@ async fn the_last_admin_stays_while_the_account_does_not_open() {
 /// the account's record as on its code's: a change of either has it read again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_recovery_during_the_removal_of_the_last_admin_wins() {
-    let mut m = Emergency::new().await;
+    let mut m = SuperAdmin::new().await;
     let binding = m.s.an_admin("ann").await;
     let ann = m.s.signed("ann").await;
     let held = m.s.held_after_reading_of(CODE_KEY);
@@ -164,7 +164,7 @@ async fn two_admins_removed_at_once_leave_the_account_or_one() {
         for _ in 0..4 {
             let (ann, bea) = (s.an_admin("ann").await, s.an_admin("bea").await);
             if has_account {
-                s.an_emergency_account("acme").await;
+                s.an_super_admin("acme").await;
             }
             let (one, other) = tokio::join!(s.removes(&cid, &ann), s.removes(&cid, &bea));
             let mut told = [one.0, other.0];

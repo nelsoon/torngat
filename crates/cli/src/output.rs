@@ -1073,7 +1073,7 @@ fn actor_of(who: &Value) -> String {
     match serde_json::from_value(who.clone()) {
         Ok(ActorView::User(who)) => quoted(given_to(Principal::User(who))),
         Ok(ActorView::ServiceAccount(a)) => quoted(given_to(Principal::ServiceAccount(a))),
-        Ok(ActorView::EmergencyAccount {}) => "the emergency account".into(),
+        Ok(ActorView::SuperAdmin {}) => "the super admin".into(),
         Ok(ActorView::Platform {}) => "the platform".into(),
         Err(_) => "-".into(),
     }

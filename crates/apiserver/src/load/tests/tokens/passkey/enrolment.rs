@@ -1,13 +1,13 @@
-//! The codes of the emergency account: how the platform's operator makes one
-//! (`crate::platform::emergency_codes`), and how it is used (`crate::auth::emergency::enrolment`).
+//! The codes of the super admin: how the platform's operator makes one
+//! (`crate::platform::super_admin_codes`), and how it is used (`crate::auth::passkey::enrolment`).
 
-use torngat_api::emergency::EmergencyState;
+use torngat_api::passkey::SuperAdminState;
 
 use super::*;
 use crate::tenancy::race_tests::{Meanwhile, change_state};
 
 const FIRST: &str = "newSetupCode";
-pub(super) const RECOVERY: &str = "recoverEmergencyAccount";
+pub(super) const RECOVERY: &str = "recoverSuperAdmin";
 const NAME: &str = "safe, head office";
 pub(super) const FRESH_ACCOUNT: &str = "iam/orgs/fresh/local/emergency/account";
 pub(super) const FRESH_CODE: &str = "iam/emergency/orgs/fresh";
@@ -55,7 +55,7 @@ fn asked(v: &Value) -> Asked {
     }
 }
 
-impl Emergency {
+impl SuperAdmin {
     /// The answer to a request of the administrator's key to the operators' API.
     pub(super) async fn operator(&self, method: &str, uri: &str, body: Value) -> (u16, Value) {
         let told = self.s.e.call(Roles::default(), method, uri, body).await;
@@ -112,7 +112,7 @@ impl Emergency {
     }
 
     async fn seen(&self, org: &str) -> Value {
-        let uri = format!("/v1/orgs/{org}/emergency");
+        let uri = format!("/v1/orgs/{org}/superAdmin");
         let (status, v) = self.operator("GET", &uri, json!({})).await;
         assert_eq!(status, 200, "{v}");
         v
@@ -123,14 +123,14 @@ impl Emergency {
     }
 }
 
-/// A first code makes the emergency account of an organization in which there is nothing, once: with one
+/// A first code makes the super admin of an organization in which there is nothing, once: with one
 /// passkey, which has just signed in. From then on the organization is in use.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_empty_organization_gets_its_emergency_account() {
-    let m = Emergency::new().await;
+async fn an_empty_organization_gets_its_super_admin() {
+    let m = SuperAdmin::new().await;
     m.make_fresh().await;
     let mut device = Device::es256();
-    let none = json!({"state": EmergencyState::None, "passkeys": [], "uses": 0, "changes": 0});
+    let none = json!({"state": SuperAdminState::None, "passkeys": [], "uses": 0, "changes": 0});
     assert_eq!(m.seen("fresh").await, none);
     let old = m.code("fresh", FIRST).await;
     let code = m.code("fresh", FIRST).await;
@@ -177,25 +177,25 @@ async fn an_empty_organization_gets_its_emergency_account() {
     assert_eq!(status, 401, "used");
     let (status, v) = m.new_code("fresh", FIRST).await;
     assert!(
-        status == 409 && why(&v).contains("an emergency account"),
+        status == 409 && why(&v).contains("a super admin"),
         "{v}"
     );
     assert_eq!(m.all().await, before);
     m.s.end().await;
 }
 
-/// What the platform sees of an organization's emergency account, whatever there is of it: whether it opens
+/// What the platform sees of an organization's super admin, whatever there is of it: whether it opens
 /// and since when, by how many passkeys, and whether a code waits. No name of a passkey and no use. It is
 /// for the platform's administrator and not its viewer, and of an organization that there is.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_operator_sees_whether_an_emergency_account_opens() {
-    let m = Emergency::new().await;
+async fn the_operator_sees_whether_an_super_admin_opens() {
+    let m = SuperAdmin::new().await;
     let e = &m.s.e;
     m.make_fresh().await;
     e.grant(&Scope::Platform, "platform.admin", "olga").await;
     e.grant(&Scope::Platform, "platform.viewer", "vera").await;
     let status = async |who: &str, org: &str| {
-        let uri = format!("/v1/platform/organizations/{org}/emergency");
+        let uri = format!("/v1/platform/organizations/{org}/superAdmin");
         let told = e.call(As::operator(who), "GET", &uri, json!({})).await;
         (told.0.as_u16(), parsed(&told.2))
     };
@@ -271,7 +271,7 @@ async fn the_operator_sees_whether_an_emergency_account_opens() {
 /// frozen, up to the last step.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn empty_is_asked_again_when_a_first_code_is_used() {
-    let m = Emergency::new().await;
+    let m = SuperAdmin::new().await;
     m.make_fresh().await;
     let mut device = Device::es256();
     let code = m.code("fresh", FIRST).await;
@@ -304,7 +304,7 @@ async fn empty_is_asked_again_when_a_first_code_is_used() {
 /// first code that waited is over then, and the new one lets one passkey in, which signs in.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_organization_in_use_gets_an_account_by_the_administrator_s_key() {
-    let m = Emergency::new().await;
+    let m = SuperAdmin::new().await;
     m.make_fresh().await;
     let first = m.code("fresh", FIRST).await;
     let uri = "/v1/orgs/fresh/projects?project_id=web";
@@ -341,7 +341,7 @@ async fn a_first_code_is_refused_where_others_could_have_let_somebody_in() {
         ("POST", account, json!({}), "a service account"),
         ("PUT", agreement, says, "an agreement with another"),
     ] {
-        let m = Emergency::new().await;
+        let m = SuperAdmin::new().await;
         m.make_fresh().await;
         let mut device = Device::es256();
         let code = m.code("fresh", FIRST).await;
@@ -364,7 +364,7 @@ async fn a_first_code_is_refused_where_others_could_have_let_somebody_in() {
 /// Of two codes made at once both are answered, and only the one that was written last is one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn of_two_codes_made_at_once_one_is_good() {
-    let m = Emergency::new().await;
+    let m = SuperAdmin::new().await;
     m.make_fresh().await;
     for (org, of, act) in [("fresh", fresh(), FIRST), ("acme", self::org(), RECOVERY)] {
         let state = state_key(&of).unwrap();
@@ -388,7 +388,7 @@ async fn of_two_codes_made_at_once_one_is_good() {
 /// meanwhile.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_recovery_blocks_what_was_enrolled_while_it_ran() {
-    let m = Emergency::new().await;
+    let m = SuperAdmin::new().await;
     let mut device = Device::es256();
     device.id = vec![9; 32];
     let old = m.code("acme", RECOVERY).await;
@@ -416,7 +416,7 @@ async fn a_recovery_blocks_what_was_enrolled_while_it_ran() {
 /// not made when a service account came after it saw an empty organization that is not frozen.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_first_code_loses_to_what_came_into_the_organization_first() {
-    let m = Emergency::new().await;
+    let m = SuperAdmin::new().await;
     m.make_fresh().await;
     let mut device = Device::es256();
     let code = m.code("fresh", FIRST).await;
@@ -447,7 +447,7 @@ async fn a_first_code_loses_to_what_came_into_the_organization_first() {
 /// them, in a frozen organization too; its code lets one passkey in, and those before stay out.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_recovery_ends_every_passkey_at_once_and_lets_one_in() {
-    let m = Emergency::new().await;
+    let m = SuperAdmin::new().await;
     let cookie = m.cookie().await;
     m.s.e.freeze_to(&org(), "stopped").await;
     let code = m.code("acme", RECOVERY).await;
@@ -495,7 +495,7 @@ async fn a_recovery_ends_every_passkey_at_once_and_lets_one_in() {
 /// being deleted, and none by a role that does not have the permission.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_code_is_for_an_organization_that_can_have_the_account() {
-    let m = Emergency::new().await;
+    let m = SuperAdmin::new().await;
     m.make_fresh().await;
     let e = &m.s.e;
     let of = uid(&e.store, &fresh()).await;
@@ -528,7 +528,7 @@ async fn a_code_is_for_an_organization_that_can_have_the_account() {
 /// The use of a code takes the account's session away, also one that was written after the recovery.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_use_of_a_code_leaves_no_session() {
-    let m = Emergency::new().await;
+    let m = SuperAdmin::new().await;
     m.cookie().await;
     let session = m.s.e.store.get(&at(SESSION_KEY)).await.unwrap().unwrap();
     let code = m.code("acme", RECOVERY).await;
@@ -543,7 +543,7 @@ async fn the_use_of_a_code_leaves_no_session() {
 /// hold, in every organization, one that is not there too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_code_that_does_not_hold_tells_nothing() {
-    let m = Emergency::new().await;
+    let m = SuperAdmin::new().await;
     m.make_fresh().await;
     let first = m.signs_in("nobody", &m.device).await;
     assert_eq!(first.0, 401);
@@ -554,7 +554,7 @@ async fn a_code_that_does_not_hold_tells_nothing() {
     let changed = format!("{head}.{turned}");
     let codes = [&old, &changed, "torngate1", ""].map(str::to_owned);
     let told = async |org: &str, code: &str| {
-        let uri = format!("/v1/orgs/{org}/emergency:beginEnrolment");
+        let uri = format!("/v1/orgs/{org}/passkeys:beginEnrolment");
         let told = m.s.send(page(&uri, json!({"code": code}))).await;
         assert_eq!(told, first, "{org} {code}");
     };
@@ -576,7 +576,7 @@ async fn a_code_that_does_not_hold_tells_nothing() {
 /// origin, or to a challenge that was given for another code, enrols nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_enrolment_is_bound_to_its_code_and_its_page() {
-    let m = Emergency::new().await;
+    let m = SuperAdmin::new().await;
     let begin = async |code: &str| {
         let (status, v) = m
             .step("acme", "beginEnrolment", json!({"code": code}))
@@ -624,7 +624,7 @@ async fn an_enrolment_is_bound_to_its_code_and_its_page() {
 /// organization meanwhile does not stop it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_newer_code_stops_an_enrolment_under_way() {
-    let mut m = Emergency::new().await;
+    let mut m = SuperAdmin::new().await;
     let code = m.code("acme", RECOVERY).await;
     let mut device = Device::es256();
     // One program all along: it takes no challenge of another.
@@ -661,7 +661,7 @@ async fn a_newer_code_stops_an_enrolment_under_way() {
 /// Sign-ins that take all the places of an address keep the use of a code by the same address in.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sign_ins_do_not_keep_a_code_out() {
-    let mut m = Emergency::new().await;
+    let mut m = SuperAdmin::new().await;
     let held = m.s.held_after_reading_of(ACCOUNT_KEY);
     m.s.app = web_app_at(&m.s.e.st, &m.s.keys, ORIGIN);
     let one = an_address();
@@ -671,7 +671,7 @@ async fn sign_ins_do_not_keep_a_code_out() {
     held.until_entered(AT_ONCE_EACH).await;
     let ask = async |uri, body| m.s.send(sent_from(&one, page(uri, body))).await.0;
     assert_eq!(ask(CHALLENGE, json!(null)).await, 503);
-    let begin = "/v1/orgs/acme/emergency:beginEnrolment";
+    let begin = "/v1/orgs/acme/passkeys:beginEnrolment";
     // No code, so it is refused with no read.
     assert_eq!(ask(begin, json!({"code": "torngate1"})).await, 401);
     held.go.add_permits(1000);
@@ -683,7 +683,7 @@ async fn sign_ins_do_not_keep_a_code_out() {
 /// of a code and of its use, holds back neither.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stop_sent_again_holds_back_no_code() {
-    let mut m = Emergency::new().await;
+    let mut m = SuperAdmin::new().await;
     let mut corp = provider(&org(), Uuid::from_u128(9));
     corp["metadata"]["name"] = json!("corp");
     corp["spec"]["disabled"] = json!(true);
@@ -741,7 +741,7 @@ async fn a_stop_sent_again_holds_back_no_code() {
 /// What a deleted organization leaves has its code too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_deleted_organization_leaves_no_code() {
-    let m = Emergency::new().await;
+    let m = SuperAdmin::new().await;
     m.make_fresh().await;
     let code = m.code("fresh", FIRST).await;
     let (status, v) = m.enrol("fresh", &code, &mut Device::es256()).await;
@@ -749,7 +749,7 @@ async fn a_deleted_organization_leaves_no_code() {
     let uri = "/v1/platform/organizations/fresh";
     let (status, v) = m.operator("DELETE", uri, json!({})).await;
     assert_eq!(status, 200, "{v}");
-    let status = format!("{uri}/emergency");
+    let status = format!("{uri}/superAdmin");
     assert_eq!(m.operator("GET", &status, json!({})).await.0, 404);
     let left = m.all().await.into_iter().map(|(k, _)| k.to_string());
     let left: Vec<_> = left
@@ -769,7 +769,7 @@ async fn the_operator_deletes_the_organization_of_a_customer_who_left() {
     const PROJECT: &str = "/v1/orgs/acme/projects/web";
     const ACME_S: &str = "/v1/platform/organizations/acme";
     for freeze in [None, Some("changes"), Some("stopped")] {
-        let m = Emergency::new().await;
+        let m = SuperAdmin::new().await;
         m.s.e.done("POST", NEW_NETWORK, network()).await;
         let of = uid(&m.s.e.store, &web()).await;
         let project = format!("{PROJECT}?uid={of}");
@@ -820,7 +820,7 @@ async fn the_operator_deletes_the_organization_of_a_customer_who_left() {
 /// warning, with the word for an alert.
 #[tokio::test]
 async fn a_code_is_not_in_the_log() {
-    let m = Emergency::new().await;
+    let m = SuperAdmin::new().await;
     m.make_fresh().await;
     let (_set, lines) = crate::places::tests::logged("");
     let mut codes = Vec::new();

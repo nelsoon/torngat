@@ -705,7 +705,7 @@ async fn leaves_an_administrator(
         return Ok(());
     }
     Err(ApiError::WouldLockOut(format!(
-        "{who}: nobody would have the role admin on the organization then, so nobody but its emergency account \
+        "{who}: nobody would have the role admin on the organization then, so nobody but its super admin \
          could administer it. To take them out all the same, send acknowledge_lock_out"
     )))
 }

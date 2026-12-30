@@ -478,7 +478,7 @@ async fn an_approver_whose_provider_is_off_does_not_count() {
     let make = json!({"spec": {"issuer": "https://corp.example", "audiences": ["torngat"]}});
     let new = format!("{providers}?identity_provider_id=corp");
     // No identity provider is recorded before it opens.
-    testing::open_emergency_account(&s.e.store, "acme").await;
+    testing::open_super_admin(&s.e.store, "acme").await;
     let corp = s.e.done("POST", &new, make).await;
     let who = json!({"kind": "user", "provider": "corp", "id": "ann"});
     let by = s.eligible(&org(), "viewer", who).await;
@@ -815,7 +815,7 @@ async fn what_an_approval_gave_is_given_until_its_end() {
 }
 
 /// Q837, Q851: whoever is `admin` for a time takes away every other `admin`, the last too once the
-/// organization's emergency account opens. When their time is over, that account alone is left.
+/// organization's super admin opens. When their time is over, that account alone is left.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_temporary_admin_removes_the_last_admin() {
     let t = Timed::new().await;
@@ -827,7 +827,7 @@ async fn a_temporary_admin_removes_the_last_admin() {
     // The one that an approval gave does not count as another.
     let v = s.has(&ann, ("DELETE", &ada), json!(null), 409).await;
     assert_eq!(text(&v, "/error/status"), "WOULD_LOCK_OUT");
-    s.an_emergency_account("acme").await;
+    s.an_super_admin("acme").await;
     s.has(&ann, ("DELETE", &ada), json!(null), 200).await;
     s.has(&ann, ("GET", ON_ORG), json!(null), 200).await;
     t.later.store(3600, Ordering::SeqCst);

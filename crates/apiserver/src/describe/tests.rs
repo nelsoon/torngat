@@ -213,7 +213,7 @@ fn the_customers_description_holds_no_operator_route_or_type() {
 /// the customer is told of it (`FreezeLevel`, `FreezeDeletes`); and the identity providers, which an
 /// organization has of its own and the platform has too, shown alike (`IdentityProviderView` and
 /// what is in it); and an operation, of which a tenant reads all that is recorded (`Operation`). Whether
-/// an emergency account opens (`EmergencyState`) both are told; and so are they the limits of an
+/// a super admin opens (`SuperAdminState`) both are told; and so are they the limits of an
 /// organization's quota and what it holds (`QuotaLimits`, `QuotaUsage` and what is in them). The roles that
 /// every platform has are the operators' to read, and an organization's list of its own has them too
 /// (`IamRole` and what is in it).
@@ -225,7 +225,7 @@ const SHARED_TYPES: [&str; 50] = [
     "Cidr",
     "Deleted",
     "DiskLimits",
-    "EmergencyState",
+    "SuperAdminState",
     "Empty",
     "EndCause",
     "Etag",
@@ -742,8 +742,8 @@ fn an_operation_says_what_it_is_called_with() {
             "POST /v1/orgs/{org}/sessions/current:refresh",
             json!([session]),
         ),
-        ("POST /v1/orgs/{org}/emergency:signIn", json!([])),
-        ("POST /v1/orgs/{org}/emergency:redeem", json!([])),
+        ("POST /v1/orgs/{org}/passkeys:signIn", json!([])),
+        ("POST /v1/orgs/{org}/passkeys:redeem", json!([])),
     ] {
         assert_eq!(told(call), want, "{call}");
     }
@@ -804,8 +804,8 @@ fn a_new_session_is_told_as_201() {
     });
     let other: Vec<_> = good.filter(|told| !told.ends_with(" 200")).collect();
     let made = [
-        "POST /v1/orgs/{org}/emergency:redeem 201",
-        "POST /v1/orgs/{org}/emergency:signIn 201",
+        "POST /v1/orgs/{org}/passkeys:redeem 201",
+        "POST /v1/orgs/{org}/passkeys:signIn 201",
         "POST /v1/orgs/{org}/sessions 201",
         "POST /v1/orgs/{org}/visits 201",
     ];
@@ -942,13 +942,13 @@ POST /v1/orgs/{org}/accessRequests/{request}:deny iam.accessRequests.deny
 POST /v1/orgs/{org}/accessRequests/{request}:revoke iam.accessRequests.revoke
 POST /v1/orgs/{org}/constraints/custom tenancy.customLimits.create
 POST /v1/orgs/{org}/constraints/custom:test tenancy.customLimits.test
-POST /v1/orgs/{org}/emergency:beginEnrolment iam.emergency.beginEnrolment
-POST /v1/orgs/{org}/emergency:challenge iam.emergency.challenge
-POST /v1/orgs/{org}/emergency:confirmEnrolment iam.emergency.confirmEnrolment
-POST /v1/orgs/{org}/emergency:enrol iam.emergency.enrol
-POST /v1/orgs/{org}/emergency:redeem iam.emergency.redeem
-POST /v1/orgs/{org}/emergency:signIn iam.emergency.signIn
-POST /v1/orgs/{org}/emergency:signInProgram iam.emergency.signInProgram
+POST /v1/orgs/{org}/passkeys:beginEnrolment iam.passkeys.beginEnrolment
+POST /v1/orgs/{org}/passkeys:challenge iam.passkeys.challenge
+POST /v1/orgs/{org}/passkeys:confirmEnrolment iam.passkeys.confirmEnrolment
+POST /v1/orgs/{org}/passkeys:enrol iam.passkeys.enrol
+POST /v1/orgs/{org}/passkeys:redeem iam.passkeys.redeem
+POST /v1/orgs/{org}/passkeys:signIn iam.passkeys.signIn
+POST /v1/orgs/{org}/passkeys:signInProgram iam.passkeys.signInProgram
 POST /v1/orgs/{org}/folders/{folder}/roleBindings iam.folderRoleBindings.create
 POST /v1/orgs/{org}/groups/{group}:rename iam.groups.rename
 POST /v1/orgs/{org}/identityProviders/{provider}:disable iam.identityProviders.disable
@@ -1289,7 +1289,7 @@ fn a_call_that_no_role_can_hold_is_told_as_the_keys_alone() {
         [
             "GET /v1/platform/backup",
             "GET /v1/platform/adminKeys",
-            "POST /v1/platform/organizations/{org}:recoverEmergencyAccount",
+            "POST /v1/platform/organizations/{org}:recoverSuperAdmin",
             "POST /v1/platform/organizations/{org}/accessRequests",
             "POST /v1/platform/organizations/{org}/accessRequests/{request}:cancel",
             "POST /v1/platform/organizations/{org}/accessRequests/{request}:revoke",

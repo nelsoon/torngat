@@ -61,7 +61,7 @@ use torngat_store::{
 use zeroize::{Zeroize, Zeroizing};
 
 use super::browser::REGISTRATION;
-use super::emergency::Stranger;
+use super::passkey::Stranger;
 use super::proof::Again;
 use super::session::is_web;
 use super::*;

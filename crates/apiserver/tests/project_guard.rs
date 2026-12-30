@@ -1683,7 +1683,7 @@ async fn a_deleted_organization_leaves_nothing_in_iam() {
     let others = others.map(|k| format!("iam/{k}"));
     let new_in = |org: &str| format!("/v1/orgs/{org}/identityProviders?identity_provider_id=corp");
     let corp = json!({"spec": {"issuer": "https://idp.example", "audiences": ["torngat"]}});
-    testing::open_emergency_account(&e.store, "acme").await;
+    testing::open_super_admin(&e.store, "acme").await;
     let (s, v) = e.call("POST", &new_in("acme"), Some(corp.clone())).await;
     assert_eq!(s, 200, "{v}");
     put("orgs/acme/bindings/x").await;
@@ -1706,7 +1706,7 @@ async fn a_deleted_organization_leaves_nothing_in_iam() {
         put(&format!("gone/orgs/acme/providers/old-{i}")).await;
     }
     let before = in_iam().await;
-    // The others', the emergency account and its code, the provider and when it was made, the role
+    // The others', the super admin and its code, the provider and when it was made, the role
     // bindings, the role, the tag key, the account with its key and the count, the local user, their
     // group, the names.
     assert_eq!(
@@ -1736,7 +1736,7 @@ async fn a_deleted_organization_leaves_nothing_in_iam() {
     e.ok("POST", &NEW_ORG.replace("=acme", "=next")).await;
     let list = e.call("GET", "/v1/orgs/next/identityProviders", None);
     assert_eq!(list.await, (200, json!({"items": []})));
-    testing::open_emergency_account(&e.store, "next").await;
+    testing::open_super_admin(&e.store, "next").await;
     let (s, v) = e.call("POST", &new_in("next"), Some(corp)).await;
     assert_eq!(s, 200, "{v}");
     e.store.shutdown().await.unwrap();

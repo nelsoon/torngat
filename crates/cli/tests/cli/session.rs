@@ -45,10 +45,10 @@ const BY_KEY: [&str; 10] = [
     "--reference",
     REFERENCE,
 ];
-/// Where a code for a passkey of the emergency account is handed in for a session.
-const REDEEM: &str = "POST /v1/orgs/acme/emergency:redeem";
+/// Where a code for a passkey of the super admin is handed in for a session.
+const REDEEM: &str = "POST /v1/orgs/acme/passkeys:redeem";
 /// The same for a passkey of a local user.
-const REDEEM_USER: &str = "POST /v1/orgs/acme/emergency:redeem?account=user";
+const REDEEM_USER: &str = "POST /v1/orgs/acme/passkeys:redeem?account=user";
 /// What the API answers to anything but `whoami`.
 const OBJECT: &str = r#"{"metadata": {"etag": "1"}, "spec": {}}"#;
 /// A command of two requests: it reads the object, then changes it on the etag read.
@@ -85,7 +85,7 @@ struct State {
     made: usize,
     /// The secrets of the sign-ins that it got.
     secrets: Vec<String>,
-    /// The codes for a passkey of the emergency account that it takes once, each with the hash of the secret
+    /// The codes for a passkey of the super admin that it takes once, each with the hash of the secret
     /// that it is good with.
     codes: HashMap<String, String>,
     /// The local user whose passkey a code is for; none: `marie`.

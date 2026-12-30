@@ -1,4 +1,4 @@
-//! The sign-in of a program on the person's computer (`torngat login --emergency`), in two requests. The
+//! The sign-in of a program on the person's computer (`torngat login --super-admin`), in two requests. The
 //! program makes a secret and opens the sign-in's page with that secret's hash. The page has a passkey answer
 //! a challenge that was given for this program ([`give_code`]) and gets a code, no session, which it hands to
 //! the program; that sends it with its secret for the session ([`redeem`]). The rules of [`super`] hold here
@@ -16,44 +16,44 @@
 //! - [`redeem`] is of the listener for programs, as the session is: a bearer, never a cookie. One answer to
 //!   all that does not hold: `401`.
 
-use torngat_api::emergency::{EmergencyProgramCode, RedeemEmergencyProgramCode};
+use torngat_api::passkey::{ProgramCode, RedeemProgramCode};
 use zeroize::Zeroizing;
 
 use super::*;
 
-pub(crate) const SIGN_IN: &str = "/v1/orgs/{org}/emergency:signInProgram";
-pub(crate) const REDEEM: &str = "/v1/orgs/{org}/emergency:redeem";
+pub(crate) const SIGN_IN: &str = "/v1/orgs/{org}/passkeys:signInProgram";
+pub(crate) const REDEEM: &str = "/v1/orgs/{org}/passkeys:redeem";
 /// What such a session is called.
 const CLIENT: &str = "cli";
 
-/// `POST /v1/orgs/{org}/emergency:signInProgram`: a code for the program that the challenge was given for.
+/// `POST /v1/orgs/{org}/passkeys:signInProgram`: a code for the program that the challenge was given for.
 pub(crate) async fn give_code(
     Extension(by): Extension<Stranger>,
     Path(org): Path<Name>,
     q: Params<AccountQuery>,
-    asked: Body<EmergencySignInRequest>,
-) -> Result<Show<EmergencyProgramCode>, ApiError> {
+    asked: Body<PasskeySignInRequest>,
+) -> Result<Show<ProgramCode>, ApiError> {
     let of = AccountQuery::of(q, org)?;
     let asked = body(asked)?;
     let answer = answered(&asked)?;
     // In a task of its own, as a browser's is.
     let made = tokio::spawn(async move { by.code_for(&of, &asked.sealed, &answer).await });
     let code = made.await.map_err(|e| stopped(&e))??;
-    Ok(Show(EmergencyProgramCode {
+    Ok(Show(ProgramCode {
         code,
         expires_in: expires_in(),
     }))
 }
 
-/// `POST /v1/orgs/{org}/emergency:redeem`: the session, for whoever has the code and its secret.
+/// `POST /v1/orgs/{org}/passkeys:redeem`: the session, for whoever has the code and its secret.
 pub(crate) async fn redeem(
     Extension(by): Extension<Stranger>,
     Path(org): Path<Name>,
     q: Params<AccountQuery>,
-    asked: Body<RedeemEmergencyProgramCode>,
+    asked: Body<RedeemProgramCode>,
 ) -> Result<NewSession, ApiError> {
     let of = AccountQuery::of(q, org)?;
-    let RedeemEmergencyProgramCode { code, secret } = body(asked)?;
+    let RedeemProgramCode { code, secret } = body(asked)?;
     let secret = Zeroizing::new(secret);
     let made = tokio::spawn(async move { by.redeem(&of, &code, &secret).await });
     made.await.map_err(|e| stopped(&e))?

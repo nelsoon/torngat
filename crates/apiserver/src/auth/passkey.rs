@@ -1,4 +1,4 @@
-//! The sign-in of an organization's emergency account (#557), with a passkey, and the account's session.
+//! The sign-in of an organization's super admin (#557), with a passkey, and the account's session.
 //! The use of a code, with which it gets that passkey, is in [`enrolment`]; the sign-in of a program
 //! on the person's computer is in [`program`]. Their routes, the one that says which providers a page can
 //! send somebody to ([`providers`]), and the exchange when it is handed a provider's code
@@ -6,8 +6,8 @@
 //! checks of the passkey and what is stored of the account are `torngat-accounts`'; this reads, asks it, and writes.
 //!
 //! The organization's local users sign in and enrol by the same routes, each with `?account=user` ([`Of`]):
-//! what differs for them, which account it is and their session above all, is in [`user`]. The emergency
-//! account's requests read nothing of them.
+//! what differs for them, which account it is and their session above all, is in [`user`]. The super
+//! admin's requests read nothing of them.
 //!
 //! - What a stranger learns is one answer, whether there is no such organization, no account in it, one
 //!   that waits for its recovery's code, or another passkey: `401`. A challenge is given for any name
@@ -29,14 +29,14 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use sha2::{Digest, Sha256};
 use torngat_accounts::{Account, Asked, CodeRecord, Passkey, Passkeys, Refused, SignInAnswer, Use};
 use torngat_api::Name;
-use torngat_api::emergency::{
-    AccountKind, ChallengePurpose, EmergencyChallenge, EmergencySignInRequest,
+use torngat_api::passkey::{
+    AccountKind, ChallengePurpose, PasskeyChallenge, PasskeySignInRequest,
 };
 use torngat_api::session::WEB_CLIENT;
 use torngat_api::tenancy::StateKey;
 use torngat_iam::{
-    StoredSession, emergency_account_path, emergency_code_path, emergency_session_path,
-    emergency_use_path,
+    StoredSession, super_admin_path, super_admin_code_path, super_admin_session_path,
+    super_admin_use_path,
 };
 use torngat_pki::Holder;
 use torngat_store::{Condition, Key, Operation, ReadSet, StoreError, Transaction};
@@ -150,7 +150,7 @@ pub(super) async fn let_in(
     Ok(answer)
 }
 
-/// Whose account a request is for: the emergency account's, or a local user's of that organization.
+/// Whose account a request is for: the super admin's, or a local user's of that organization.
 #[derive(Debug, Clone)]
 struct Of {
     org: Name,
@@ -163,7 +163,7 @@ impl Of {
     /// in it, and which one that is not there has not.
     fn bound(&self) -> Uuid {
         let of = match self.kind {
-            AccountKind::Emergency => "torngat/challenge/v1",
+            AccountKind::SuperAdmin => "torngat/challenge/v1",
             AccountKind::User => "torngat/challenge/user/v1",
         };
         let digest: [u8; 32] = Sha256::digest(format!("{of}\0{}", self.org)).into();
@@ -174,7 +174,7 @@ impl Of {
     /// The account, for the log.
     fn whose(&self) -> &'static str {
         match self.kind {
-            AccountKind::Emergency => "the emergency account of an organization",
+            AccountKind::SuperAdmin => "the super admin of an organization",
             AccountKind::User => "a local user",
         }
     }
@@ -205,13 +205,13 @@ pub struct ChallengeQuery {
     program: Option<String>,
 }
 
-/// `POST /v1/orgs/{org}/emergency:challenge`: a challenge for a passkey of the account. Nothing is read,
+/// `POST /v1/orgs/{org}/passkeys:challenge`: a challenge for a passkey of the account. Nothing is read,
 /// and nothing is kept of it.
 pub(crate) async fn challenge(
     Extension(by): Extension<Stranger>,
     Path(org): Path<Name>,
     q: Params<ChallengeQuery>,
-) -> Result<Show<EmergencyChallenge>, ApiError> {
+) -> Result<Show<PasskeyChallenge>, ApiError> {
     let ChallengeQuery {
         account: kind,
         purpose,
@@ -252,8 +252,8 @@ fn expires_in() -> u64 {
 }
 
 /// What a page is told of a challenge for a sign-in.
-fn to_sign(asked: Asked) -> Result<Show<EmergencyChallenge>, ApiError> {
-    Ok(Show(EmergencyChallenge {
+fn to_sign(asked: Asked) -> Result<Show<PasskeyChallenge>, ApiError> {
+    Ok(Show(PasskeyChallenge {
         challenge: part(&asked, "/challenge")?,
         rp_id: part(&asked, "/rpId")?,
         sealed: asked.sealed,
@@ -272,7 +272,7 @@ fn bytes(text: &str) -> Result<Vec<u8>, ApiError> {
 }
 
 /// The answer to a sign-in's challenge.
-fn answered(asked: &EmergencySignInRequest) -> Result<SignInAnswer, ApiError> {
+fn answered(asked: &PasskeySignInRequest) -> Result<SignInAnswer, ApiError> {
     Ok(SignInAnswer {
         credential_id: bytes(&asked.credential_id)?,
         client_data_json: bytes(&asked.client_data_json)?,
@@ -282,13 +282,13 @@ fn answered(asked: &EmergencySignInRequest) -> Result<SignInAnswer, ApiError> {
     })
 }
 
-/// `POST /v1/orgs/{org}/emergency:signIn`: a session for whoever answered with a passkey of the
+/// `POST /v1/orgs/{org}/passkeys:signIn`: a session for whoever answered with a passkey of the
 /// account, in the browser's cookie.
 pub(crate) async fn login(
     Extension(by): Extension<Stranger>,
     Path(org): Path<Name>,
     q: Params<AccountQuery>,
-    asked: Body<EmergencySignInRequest>,
+    asked: Body<PasskeySignInRequest>,
 ) -> Result<NewSession, ApiError> {
     let of = AccountQuery::of(q, org)?;
     let asked = body(asked)?;
@@ -309,7 +309,7 @@ pub(crate) struct Found {
     pub(crate) account: torngat_accounts::Found,
     /// If it is that organization's and can be read.
     pub(crate) code: Option<CodeRecord>,
-    /// Of a local user's account, whose it is. `None`: it is the emergency account.
+    /// Of a local user's account, whose it is. `None`: it is the super admin.
     user: Option<user::Record>,
 }
 
@@ -373,10 +373,10 @@ impl Found {
     }
 }
 
-/// Reads the emergency account of `org`.
+/// Reads the super admin of `org`.
 pub(crate) async fn read(state: &AppState, org: &Name) -> Result<Found, ApiError> {
     let ((account_in, account), (code_in, code)) =
-        (emergency_account_path(org), emergency_code_path(org));
+        (super_admin_path(org), super_admin_code_path(org));
     let at = [store_key(account_in, &account)?, store_key(code_in, &code)?];
     read_at(state, org, at, None).await
 }
@@ -488,7 +488,7 @@ impl Stranger {
     /// What is stored of the account that a request is for; of a user's, the one with the uid `whose`.
     async fn found(&self, of: &Of, whose: Uuid) -> Result<Found, ApiError> {
         match of.kind {
-            AccountKind::Emergency => read(&self.gate.state, &of.org).await,
+            AccountKind::SuperAdmin => read(&self.gate.state, &of.org).await,
             AccountKind::User => user::read(&self.gate.state, &of.org, whose).await,
         }
     }
@@ -544,7 +544,7 @@ impl Stranger {
         self.session(of, shown, WEB_CLIENT).await
     }
 
-    /// The account's session for `client`, in one write with what is `shown`: the emergency account's in the
+    /// The account's session for `client`, in one write with what is `shown`: the super admin's in the
     /// place of the one before.
     async fn session(&self, of: &Of, shown: Shown, client: &str) -> Result<NewSession, ApiError> {
         if shown.found.user.is_some() {
@@ -561,7 +561,7 @@ impl Stranger {
         let code = after.opened_by(found.code.as_ref());
         let code = code.map_err(|_| ApiError::Unauthenticated)?;
         let named = Name::new(client).map_err(|e| ApiError::Internal(e.to_string()))?;
-        let made = StoredSession::make_emergency(org, owner, after.uid(), code, named, at);
+        let made = StoredSession::make_super_admin(org, owner, after.uid(), code, named, at);
         let (token, session) = made.map_err(|e| ApiError::Internal(e.to_string()))?;
         let (session, offer) = browser::offered(session, token.id())?;
         let value = encoded(&session)?;
@@ -571,7 +571,7 @@ impl Stranger {
         self.write(of, found, writes, None).await?;
         let id = token.id().id();
         tracing::warn!(%org, session = id, client, source = ?self.source,
-            "the emergency account of an organization signed in");
+            "the super admin of an organization signed in");
         let person = session.person().ok_or(ApiError::Unauthenticated)?;
         let told = (token.id().id(), token.encode());
         told_once(Principal::User(person), org, told, &session, offer)
@@ -644,7 +644,7 @@ impl Stranger {
         ApiError::Unauthenticated
     }
 
-    /// Logs `what` was done with the emergency account, which stands out, or with that of the user `whose`.
+    /// Logs `what` was done with the super admin, which stands out, or with that of the user `whose`.
     fn log(&self, org: &Name, whose: Option<Uuid>, what: &str) {
         let source = self.source;
         match whose {
@@ -679,7 +679,7 @@ pub(crate) fn removal(
     let account = found.account().ok_or_else(none)?;
     let (after, used) = account.removed(name, now()).map_err(|why| match why {
         Refused::Last => ApiError::WouldLockOut(
-            "it is the last passkey of the emergency account, which would open for nobody: enrol \
+            "it is the last passkey of the super admin, which would open for nobody: enrol \
              another first"
                 .into(),
         ),
@@ -692,12 +692,12 @@ pub(crate) fn removal(
     Ok((found.all_as_read(), writes, after.labels().count()))
 }
 
-/// The writes of the emergency account as it is `after` it was `used`.
+/// The writes of the super admin as it is `after` it was `used`.
 fn recording(org: &Name, after: &Account, used: &Use) -> Result<Vec<Operation>, ApiError> {
     let long = |e: Refused| ApiError::Internal(format!("an account is not written: {e:?}"));
     let (of, place) = used.place();
-    let (use_in, use_at) = emergency_use_path(org, (of, &place));
-    let (account_in, account_at) = emergency_account_path(org);
+    let (use_in, use_at) = super_admin_use_path(org, (of, &place));
+    let (account_in, account_at) = super_admin_path(org);
     Ok(vec![
         Operation::Put {
             key: store_key(account_in, &account_at)?,
@@ -724,15 +724,15 @@ fn unread(org: &Name, why: &dyn std::fmt::Display) -> ApiError {
     ApiError::SignInUnchecked
 }
 
-/// Where the session of the emergency account of `org` is, whatever its id.
+/// Where the session of the super admin of `org` is, whatever its id.
 pub(crate) fn session_key(org: &Name) -> Result<Key, ApiError> {
-    let (keyspace, path) = emergency_session_path(org);
+    let (keyspace, path) = super_admin_session_path(org);
     store_key(keyspace, &path)
 }
 
-/// Whether the session `id` is that of the emergency account of `org`.
+/// Whether the session `id` is that of the super admin of `org`.
 pub(super) fn is_its(id: &torngat_pki::SessionId, org: &Name) -> bool {
-    *id.holder() == Holder::emergency(org)
+    *id.holder() == Holder::super_admin(org)
 }
 
 /// Removes the session at `key`, while it is of the `revision`. `false`: it is not, and nothing is written.

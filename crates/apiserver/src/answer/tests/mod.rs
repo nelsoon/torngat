@@ -178,8 +178,8 @@ struct Stored {
     limits: Option<ConstraintsSpec>,
     /// Whether its custom limit, which is always there, can be read.
     custom_limits_read: bool,
-    /// Whether the organization has an emergency account, with two passkeys.
-    emergency: bool,
+    /// Whether the organization has a super admin, with two passkeys.
+    super_admin: bool,
     /// Whether the request for a role for a time has no answer yet.
     request_waits: bool,
     /// Whether the local user is disabled.
@@ -296,7 +296,7 @@ impl Stored {
             bindings: true,
             limits: None,
             custom_limits_read: true,
-            emergency: false,
+            super_admin: false,
             request_waits: false,
             user_disabled: false,
             group_empty: false,
@@ -326,7 +326,7 @@ impl Stored {
             images: first(s.images),
             networks: first(s.networks),
             // As a new provider asks for.
-            emergency: true,
+            super_admin: true,
             ..s
         }
     }
@@ -452,7 +452,7 @@ impl Stored {
         let above = above.as_ref().unwrap().as_str();
         let at = ["state", "orgs", "acme", "folders", above];
         put("tenancy", &at, state.encode().unwrap());
-        if self.emergency {
+        if self.super_admin {
             let (site, mut first) = (passkeys::site(), passkeys::Device::es256());
             let (at, uid) = (crate::handlers::now(), self.organization.metadata.uid);
             let (code, account) = passkeys::opened(&site, &mut first, uid, at);
@@ -461,9 +461,9 @@ impl Stored {
             let second = passkeys::passkey(&site, &second);
             let (account, _) = account.added(second, "safe", at).unwrap();
             let acme = Name::new("acme").unwrap();
-            let (keyspace, path) = torngat_iam::emergency_code_path(&acme);
+            let (keyspace, path) = torngat_iam::super_admin_code_path(&acme);
             put(keyspace, &path, code.encode().unwrap());
-            let (keyspace, path) = torngat_iam::emergency_account_path(&acme);
+            let (keyspace, path) = torngat_iam::super_admin_path(&acme);
             put(keyspace, &path, account.encode().unwrap());
         }
         // A local user with a passkey, and a new code that they did not use.
@@ -1370,11 +1370,11 @@ fn row(route: &Route) -> Option<Row> {
         });
     }
 
-    if route.path == "/v1/orgs/{org}/emergency" {
-        // There is none. What is told of one: `an_empty_organization_gets_its_emergency_account`.
+    if route.path == "/v1/orgs/{org}/superAdmin" {
+        // There is none. What is told of one: `an_empty_organization_gets_its_super_admin`.
         let none = ["passkeys"];
-        let shown = [samples::EMERGENCY_ACCOUNT_SHOWN, &none];
-        let mut row = Row::new(&shown, ask(with(|s| s.emergency = false), "", ""));
+        let shown = [samples::SUPER_ADMIN_ACCOUNT_SHOWN, &none];
+        let mut row = Row::new(&shown, ask(with(|s| s.super_admin = false), "", ""));
         row.all = Some(set(&["changes", "passkeys", "state", "uses"]));
         return (route.verb == Verb::Get).then_some(row);
     }
@@ -1408,7 +1408,7 @@ fn row(route: &Route) -> Option<Row> {
         };
     }
 
-    if route.path == crate::emergency_account::REMOVE {
+    if route.path == crate::super_admin::REMOVE {
         let of = |name: &str| ask(live(), "", json!({"name": name}));
         let row = nothing(of("safe")).refuses(404, of("cellar"));
         return Some(row.refuses(400, ask(live(), "", "{}")));
@@ -1930,7 +1930,7 @@ async fn no_tenant_route_shows_an_operator_field() {
             continue;
         }
         if route.access == Access::Stranger {
-            // What they answer: `the_emergency_account_signs_in_with_its_passkey`,
+            // What they answer: `the_super_admin_signs_in_with_its_passkey`,
             // `anybody_learns_where_an_organization_signs_in`.
             let at = uri(route.path, &names);
             let ask = ask(Stored::live(), "", "");

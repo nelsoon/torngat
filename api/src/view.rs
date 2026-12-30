@@ -116,8 +116,8 @@ use crate::compute::{InstancePhase, InstanceSpec, InstanceStatus};
 use crate::constraints::Constraints;
 use crate::custom_limit::{CustomLimitView, TestCustomLimitResult};
 use crate::deny::{DenyRule, NamedUser};
-use crate::emergency::{
-    EmergencyAccount, EmergencyChallenge, EmergencyEnrolment, EmergencyProgramCode,
+use crate::passkey::{
+    SuperAdminAccount, PasskeyChallenge, PasskeyEnrolment, ProgramCode,
 };
 use crate::freeze::{Freeze, FreezeDeletes, FreezeLevel};
 use crate::group::{Group, GroupMember};
@@ -203,11 +203,11 @@ shown!(
     Operation,
     WhoAmI,
     CreateSessionResponse,
-    EmergencyChallenge,
-    EmergencyProgramCode,
+    PasskeyChallenge,
+    ProgramCode,
     SignInProviders,
-    EmergencyEnrolment,
-    EmergencyAccount,
+    PasskeyEnrolment,
+    SuperAdminAccount,
     OrganizationQuotaView,
     ProjectQuotaView,
     SessionInfo,
@@ -335,7 +335,7 @@ pub enum ActorView {
     /// A person of the organization, or of another one that has a role in it.
     User(Identity),
     /// The organization's own, of which there is one.
-    EmergencyAccount {},
+    SuperAdmin {},
     ServiceAccount(AccountRef),
     /// The platform itself.
     Platform {},
@@ -345,7 +345,7 @@ impl From<Actor> for ActorView {
     fn from(who: Actor) -> Self {
         match who {
             Actor::User(who) => Self::User(who),
-            Actor::EmergencyAccount {} => Self::EmergencyAccount {},
+            Actor::SuperAdmin {} => Self::SuperAdmin {},
             Actor::ServiceAccount(account) => Self::ServiceAccount(account),
             Actor::AdminKey {
                 label: _,
@@ -359,7 +359,7 @@ impl From<Actor> for ActorView {
 fn shown_by(by: String, who: &ActorView) -> String {
     match who {
         ActorView::Platform {} => "platform".to_owned(),
-        ActorView::User(_) | ActorView::EmergencyAccount {} | ActorView::ServiceAccount(_) => by,
+        ActorView::User(_) | ActorView::SuperAdmin {} | ActorView::ServiceAccount(_) => by,
     }
 }
 

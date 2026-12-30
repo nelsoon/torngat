@@ -19,7 +19,7 @@ mod condition;
 mod custom;
 mod decide;
 mod deny;
-mod emergency;
+mod super_admin;
 mod freeze;
 mod grant;
 mod local;
@@ -71,9 +71,9 @@ pub use decide::{
 pub use deny::{
     DenyRule, DenyRuleDamage, DenyRuleRecord, MAX_DENY_RULE_RECORD_LEN, StoredDenyRule,
 };
-pub use emergency::{
-    EMERGENCY_PROVIDER, emergency_account_path, emergency_code_path, emergency_session_path,
-    emergency_use_path,
+pub use super_admin::{
+    SUPER_ADMIN_PROVIDER, super_admin_path, super_admin_code_path, super_admin_session_path,
+    super_admin_use_path,
 };
 pub use freeze::UnderFreeze;
 pub use grant::{BindingRecord, StoredBinding};
@@ -87,7 +87,7 @@ pub use reach::Reach;
 pub use record::Misread;
 pub use role::{Catalogue, CatalogueError, KEY_ONLY, Role};
 pub use session::{
-    EMERGENCY_SESSION_LIFE, MAX_SESSION_LIFE, MAX_SESSION_RECORD_LEN, NewSessionError, NotRenewed,
+    SUPER_ADMIN_SESSION_LIFE, MAX_SESSION_LIFE, MAX_SESSION_RECORD_LEN, NewSessionError, NotRenewed,
     PLATFORM_SESSION_COUNT_PATH, SERVICE_SESSION_LIFE, ServiceVisit, SessionCount, SessionDamage,
     SignIn, StoredSession, platform_session_path, session_count_path, session_path,
     visit_count_path, visit_path,
@@ -192,10 +192,10 @@ impl Principal {
         }
     }
 
-    /// Whether it is the emergency account of an organization. Which one's is not said: a request that
+    /// Whether it is the super admin of an organization. Which one's is not said: a request that
     /// was let in is on its own, as it has nothing elsewhere.
-    pub fn is_emergency(&self) -> bool {
-        matches!(self, Self::User(person) if person.emergency)
+    pub fn is_super_admin(&self) -> bool {
+        matches!(self, Self::User(person) if person.super_admin)
     }
 }
 
@@ -666,7 +666,7 @@ mod tests {
             groups: Groups::Stated(vec!["secret-group".into()]),
             groups_are_names: false,
             until: time::OffsetDateTime::UNIX_EPOCH,
-            emergency: false,
+            super_admin: false,
         })
     }
 

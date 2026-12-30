@@ -47,7 +47,7 @@ fn ann(groups: Groups) -> Who {
         provider_uid: uid(CORP),
         id: "ann".to_owned(),
         groups,
-        emergency: false,
+        super_admin: false,
     })
 }
 
@@ -536,7 +536,7 @@ fn nothing_is_told_of_a_principal_of_another_organization() {
         provider_uid: uid(20),
         id: "ann".to_owned(),
         groups: in_groups(&[]),
-        emergency: false,
+        super_admin: false,
     });
     let service = Who::Account(Account {
         acting_for: Some(ActingFor {
@@ -610,7 +610,7 @@ fn an_outcome_that_the_list_does_not_account_for_is_an_error() {
         // A rule refuses.
         (refused.clone(), allow(100)),
         (has.clone(), Outcome::Allow { by: By::AdminKey }),
-        (has, Outcome::Allow { by: By::Emergency }),
+        (has, Outcome::Allow { by: By::SuperAdmin }),
     ];
     let (catalogue, web) = (Catalogue::predefined(), web());
     for (world, outcome) in wrong {

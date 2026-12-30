@@ -263,12 +263,12 @@ async fn policy(e: &Env, who: impl Evaluator + 'static) -> (Vec<(String, String)
 }
 
 /// The policy of a project has what is on each folder above it, also for the administrator's key and the
-/// emergency account, whose decisions read no folder.
+/// super admin, whose decisions read no folder.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_policy_has_what_is_on_the_folders_above() {
     let e = Env::new().await;
-    let (_, account) = e.emergency().await;
-    let account = || As::emergency(e.acme, account.uid());
+    let (_, account) = e.super_admin().await;
+    let account = || As::super_admin(e.acme, account.uid());
     e.grant(&org(), "viewer", "olga").await;
     e.grant(&web(), "viewer", "vic").await;
     let of = |on: Node, id: &str| (on.to_string(), id.to_owned());
@@ -352,15 +352,15 @@ async fn a_role_on_a_folder_reaches_the_project_below_it() {
 
 /// Nothing is decided about a user without the whole chain: a tree that cannot be read or does not have
 /// the project's folder, a folder's state that is not there, cannot be read or is another folder's. The
-/// administrator's key and the emergency account need none of it, and a stranger is told nothing.
+/// administrator's key and the super admin need none of it, and a stranger is told nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_broken_chain_is_an_error() {
     let e = Env::new().await;
     e.in_folders(&["eng", "team"]).await;
     e.grant(&org(), "viewer", "olga").await;
     e.grant_in("eng", "viewer", "vera", None).await;
-    let (_, account) = e.emergency().await;
-    let account = As::emergency(e.acme, account.uid());
+    let (_, account) = e.super_admin().await;
+    let account = As::super_admin(e.acme, account.uid());
     let stranger = As::of(Uuid::now_v7(), "vera");
     let told = e.call(stranger.clone(), "GET", NETWORKS, json!({})).await.2;
     let (eng, team) = (state_at("eng"), state_at("team"));
@@ -517,12 +517,12 @@ impl Env {
 }
 
 /// A project that is in no folder takes one read, whatever its organization's tree is, and so do the
-/// administrator's key, the emergency account and a stranger wherever it is. One in a folder takes two.
+/// administrator's key, the super admin and a stranger wherever it is. One in a folder takes two.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_second_read_is_made_only_below_a_folder() {
     let e = Env::new().await;
-    let (_, account) = e.emergency().await;
-    let emergency = Who::User(As::emergency(e.acme, account.uid()).0);
+    let (_, account) = e.super_admin().await;
+    let emergency = Who::User(As::super_admin(e.acme, account.uid()).0);
     let vera = Who::User(e.user("vera").0);
     let stranger = Who::User(As::of(Uuid::now_v7(), "vera").0);
     let reads = async |who| {

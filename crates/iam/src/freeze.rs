@@ -50,7 +50,7 @@ impl Permission {
             | Self::IamRoleBindingsGet
             | Self::IamPolicyGet
             | Self::IamPolicyTroubleshooterGet
-            | Self::IamEmergencyGet
+            | Self::IamSuperAdminGet
             | Self::IamTagKeysList
             | Self::IamDenyRulesList
             | Self::IamDenyRulesGet
@@ -114,7 +114,7 @@ impl Permission {
             | Self::IamServiceAccountsDelete
             | Self::IamServiceAccountKeysCreate
             | Self::IamServiceAccountKeysDelete
-            | Self::IamEmergencyRemovePasskey
+            | Self::IamSuperAdminRemovePasskey
             | Self::IamServiceAccountsAllowOutside
             | Self::IamServiceAccountsTrust
             | Self::IamServiceAccountsDeleteTrust
@@ -136,8 +136,8 @@ impl Permission {
             | Self::PlatformOrganizationsGet
             | Self::PlatformOrganizationsDelete
             | Self::PlatformOrganizationsNewSetupCode
-            | Self::PlatformOrganizationsRecoverEmergencyAccount
-            | Self::PlatformOrganizationsGetEmergencyAccount
+            | Self::PlatformOrganizationsRecoverSuperAdmin
+            | Self::PlatformOrganizationsGetSuperAdmin
             | Self::PlatformAccessRequestsList
             | Self::PlatformAccessRequestsGet
             | Self::PlatformAccessRequestsCreate
@@ -294,8 +294,8 @@ iam.roleBindings.get: Stays
 iam.roleBindings.delete: Refused
 iam.policy.get: Stays
 iam.policyTroubleshooter.get: Stays
-iam.emergency.get: Stays
-iam.emergency.removePasskey: Refused
+iam.superAdmin.get: Stays
+iam.superAdmin.removePasskey: Refused
 iam.roles.create: Refused
 iam.roles.update: Refused
 iam.roles.delete: Refused

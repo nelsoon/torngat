@@ -673,7 +673,7 @@ async fn a_rule_is_made_about_people_of_another_organization() {
     s.end().await;
 }
 
-/// The removal of the last `admin` rests on the emergency account too, and is taken with the most conditions
+/// The removal of the last `admin` rests on the super admin too, and is taken with the most conditions
 /// that let a request write: those of a guest.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_guest_removes_the_last_admin() {
@@ -691,7 +691,7 @@ async fn a_guest_removes_the_last_admin() {
         assert_eq!(got, status, "{v}");
     };
     removes(409).await;
-    s.an_emergency_account("partner").await;
+    s.an_super_admin("partner").await;
     removes(200).await;
     removes(404).await;
     s.end().await;

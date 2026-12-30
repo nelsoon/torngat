@@ -51,7 +51,7 @@ torngat access revoke 5b1d7c34-2f0a-4c0e-9c59-7a4a0b8d2e61 --project acme/web
 - `FAILED_PRECONDITION`, `have not both agreed`, is one answer for every reason, as `waiting` is.
 - **Give a role on one project, not on the organization, and `editor` or less.** A role gives a person of another
   organization all that it gives your own. An `admin` of your organization can let in others, change your identity providers and take
-  away the roles of your people, the last `admin` too while your [emergency account](access.md#the-emergency-account) opens. Give it
+  away the roles of your people, the last `admin` too while your [super admin](access.md#the-super-admin) opens. Give it
   only to who is meant to run your organization.
 - **What they made stays when they go**: service accounts and their keys, roles they gave, identity providers, deny rules,
   [local users](users.md). After you end
@@ -60,7 +60,7 @@ torngat access revoke 5b1d7c34-2f0a-4c0e-9c59-7a4a0b8d2e61 --project acme/web
   it can put any of its [local users](users.md#groups) into a group of them, which is named `group:partner:local/UID`.
 - **A deny rule about a group holds only those whom they leave in it**, for the same reason. For a rule that must hold, name
   `outside:partner`, or the user.
-- They never count as your last `admin`: you need one of your own, or an emergency account that opens.
+- They never count as your last `admin`: you need one of your own, or a super admin that opens.
 - COUNTS in `access list` says `no` once their people may not come any more (`outside_not_allowed`), or the provider there is disabled
   or gone. The role stays, and counts again when they may come again or the provider is enabled: take it back if you do not want that.
   A provider that is gone does not come back, also when one is made again under its name: give the role again.

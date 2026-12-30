@@ -497,8 +497,8 @@ pub const CUSTOM_LIMIT_SHOWN: &[&str] = &[
     "update_time",
 ];
 
-/// The fields of what an organization is shown of its emergency account ([`emergency_account`]).
-pub const EMERGENCY_ACCOUNT_SHOWN: &[&str] = &[
+/// The fields of what an organization is shown of its super admin ([`super_admin`]).
+pub const SUPER_ADMIN_ACCOUNT_SHOWN: &[&str] = &[
     "changes",
     "code_expire_time",
     "counter_back_time",
@@ -509,12 +509,12 @@ pub const EMERGENCY_ACCOUNT_SHOWN: &[&str] = &[
     "uses",
 ];
 
-pub fn emergency_account() -> crate::emergency::EmergencyAccount {
+pub fn super_admin() -> crate::passkey::SuperAdminAccount {
     let at = time::OffsetDateTime::UNIX_EPOCH;
-    crate::emergency::EmergencyAccount {
-        state: crate::emergency::EmergencyState::Blocked,
+    crate::passkey::SuperAdminAccount {
+        state: crate::passkey::SuperAdminState::Blocked,
         code_expire_time: Some(at),
-        passkeys: vec![crate::emergency::EmergencyPasskey {
+        passkeys: vec![crate::passkey::SuperAdminPasskey {
             name: "safe".to_owned(),
             create_time: at,
             last_use_time: Some(at),

@@ -29,7 +29,7 @@ use self::ids::SHARED;
 use crate::ApiError;
 use crate::access_requests::{APPROVE, CANCEL, DENY, REVOKE};
 use crate::auth::browser::{REFRESH, REGISTER};
-use crate::auth::emergency::program::REDEEM;
+use crate::auth::passkey::program::REDEEM;
 use crate::merge::{Flat, Input, Only, Tagged, Update};
 use crate::routes::{
     ACCESS_REQUEST, ACCESS_REQUESTS, Access, Call, Credential, ELIGIBILITIES, ELIGIBILITY,

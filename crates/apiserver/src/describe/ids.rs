@@ -343,29 +343,29 @@ pub(super) const SHARED: [(&str, &str); 115] = [
     ("GET /v1/orgs/{org}/signIn", "iam.signIn.listProviders"),
     ("POST /v1/orgs/{org}/visits", "iam.visits.create"),
     (
-        "POST /v1/orgs/{org}/emergency:challenge",
-        "iam.emergency.challenge",
+        "POST /v1/orgs/{org}/passkeys:challenge",
+        "iam.passkeys.challenge",
     ),
     (
-        "POST /v1/orgs/{org}/emergency:signIn",
-        "iam.emergency.signIn",
+        "POST /v1/orgs/{org}/passkeys:signIn",
+        "iam.passkeys.signIn",
     ),
     (
-        "POST /v1/orgs/{org}/emergency:signInProgram",
-        "iam.emergency.signInProgram",
+        "POST /v1/orgs/{org}/passkeys:signInProgram",
+        "iam.passkeys.signInProgram",
     ),
     (
-        "POST /v1/orgs/{org}/emergency:redeem",
-        "iam.emergency.redeem",
+        "POST /v1/orgs/{org}/passkeys:redeem",
+        "iam.passkeys.redeem",
     ),
     (
-        "POST /v1/orgs/{org}/emergency:beginEnrolment",
-        "iam.emergency.beginEnrolment",
+        "POST /v1/orgs/{org}/passkeys:beginEnrolment",
+        "iam.passkeys.beginEnrolment",
     ),
-    ("POST /v1/orgs/{org}/emergency:enrol", "iam.emergency.enrol"),
+    ("POST /v1/orgs/{org}/passkeys:enrol", "iam.passkeys.enrol"),
     (
-        "POST /v1/orgs/{org}/emergency:confirmEnrolment",
-        "iam.emergency.confirmEnrolment",
+        "POST /v1/orgs/{org}/passkeys:confirmEnrolment",
+        "iam.passkeys.confirmEnrolment",
     ),
     (
         "GET /v1/orgs/{org}/serviceAccounts/{account}",

@@ -3,7 +3,7 @@ import type { Kind } from './shared/problem'
 /** What a person reads when a step did not go on, unless the step has its own words for it. */
 const problems: Record<Kind, (org: string) => string> = {
   refused: (org) =>
-    `This passkey did not open the emergency account of ${org}. Try once more. If it stays so, check the organization's name, or ask who runs the platform.`,
+    `This passkey did not open the super admin of ${org}. Try once more. If it stays so, check the organization's name, or ask who runs the platform.`,
   invalid: () => 'The platform did not take what was sent. Check what you typed, then try again.',
   over: () => 'That took too long, or the platform was just restarted. Try again.',
   frozen: (org) => `${org} is frozen by the platform. No passkey can be added now.`,
@@ -38,7 +38,7 @@ const userProblems: Partial<typeof problems> = {
 }
 
 /** What went wrong with an account's passkey. */
-export const problemOf = (of: { org: string; kind: 'emergency' | 'user' }, kind: Kind) =>
+export const problemOf = (of: { org: string; kind: 'super_admin' | 'user' }, kind: Kind) =>
   ((of.kind === 'user' && userProblems[kind]) || problems[kind])(of.org)
 
 /** The same where no passkey is asked for. */
@@ -73,24 +73,24 @@ export const strings = {
     noCompanyText:
       "Check the organization's name. If it is right, sign in with the torngat command, or ask your organization's administrator.",
     user: 'Sign in with a passkey',
-    emergency: 'Use the emergency account',
-    code: 'I have a code for the emergency account',
+    super_admin: 'Use the super admin',
+    code: 'I have a code for the super admin',
     userCode: 'I have a code',
     waiting: 'Follow your browser: it asks for the passkey.',
 
     accounts: {
-      emergency: {
-        title: (org: string) => `Emergency account of ${org}`,
+      super_admin: {
+        title: (org: string) => `Super admin of ${org}`,
         text: 'For when nobody can sign in the usual way. Have the security key, phone or computer that keeps its passkey ready.',
         codeText:
-          'It opens the emergency account, and earlier ones stop working. Whoever has it can do everything in the organization.',
+          'It opens the super admin, and earlier ones stop working. Whoever has it can do everything in the organization.',
         codeRefused:
           'This code does not work, or no longer. Check the organization, then ask for a new code.',
         doneText: (name: string, org: string) =>
-          `"${name}" now opens the emergency account of ${org}.`,
+          `"${name}" now opens the super admin of ${org}.`,
         programText: (org: string) =>
-          `The torngat command on this computer gets full control of ${org} for one hour. It signs in as the emergency account.`,
-        programClose: 'Close this page if you did not just type torngat login --emergency.',
+          `The torngat command on this computer gets full control of ${org} for one hour. It signs in as the super admin.`,
+        programClose: 'Close this page if you did not just type torngat login --super-admin.',
       },
       user: {
         title: (org: string) => `Sign in to ${org} with a passkey`,
@@ -163,15 +163,15 @@ export const strings = {
     open: 'Open',
     signedInTo: 'Signed in to',
     as: 'As',
-    emergencyAccount: 'the emergency account',
+    superAdmin: 'the super admin',
     localUser: 'a local user',
     person: (name: string, provider: string) => `${name}, of ${provider}`,
     until: 'Until',
     ending: (minutes: number) =>
       `Your session ends in ${minutes === 1 ? 'a minute' : `${minutes} minutes`}. Finish what you do, then sign in again.`,
     nothingHere: 'Nothing can be changed here yet: use the torngat command.',
-    emergencyCannot:
-      'So far this account can only sign in and add a passkey here. To change something, use the torngat command: torngat login --emergency.',
+    superAdminCannot:
+      'So far this account can only sign in and add a passkey here. To change something, use the torngat command: torngat login --super-admin.',
     signOut: 'Sign out',
     notSignedOut: 'You may still be signed in.',
     looking: 'Looking who is signed in…',

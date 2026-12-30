@@ -60,7 +60,7 @@ use crate::{ApiError, AppState, Gate, Listener, body_time, places, query};
 pub(crate) mod account;
 pub(crate) mod bounds;
 pub(crate) mod browser;
-pub(crate) mod emergency;
+pub(crate) mod passkey;
 pub mod exchange;
 pub(crate) mod proof;
 pub(crate) mod session;
@@ -132,7 +132,7 @@ fn bucket_of(sources: &HashMap<Source, Window>, source: Source) -> Bucket {
 }
 
 /// Refused requests and key checks in flight counted per source, for one listener (see the
-/// module's documentation), or for one route ([`emergency::providers`]).
+/// module's documentation), or for one route ([`passkey::providers`]).
 #[derive(Debug, Clone)]
 pub struct RefusalLimit(Arc<Mutex<Counts>>);
 
@@ -448,7 +448,7 @@ pub async fn gate(
         && !(operators && is_a_customer_s(&mut req).await)
     {
         req.extensions_mut().remove::<ClientKey>();
-        return emergency::let_in(&gate, admitted, req, next).await;
+        return passkey::let_in(&gate, admitted, req, next).await;
     }
     // The raw key goes no further than this, nor does a token: a handler reads the principal.
     let presented = credential(&gate, &admitted, &mut req);

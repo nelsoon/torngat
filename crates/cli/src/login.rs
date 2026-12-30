@@ -49,7 +49,7 @@ use crate::output::sanitize;
 use crate::provider::read_ca;
 use crate::session::{Account, AtProvider, Place, Refresh, Secret, SignedIn, Told};
 
-mod emergency;
+mod passkey;
 
 /// How long the person has to sign in.
 const WAIT: Duration = Duration::from_secs(300);
@@ -87,13 +87,13 @@ pub(crate) struct LoginArgs {
     /// The organization to sign in to
     #[arg(long, value_parser = parse_name, required_unless_present = "file")]
     pub organization: Option<Name>,
-    /// Sign in as the organization's emergency account, with one of its passkeys, on the platform's sign-in
+    /// Sign in as the organization's super admin, with one of its passkeys, on the platform's sign-in
     /// page: for when nobody can sign in at an identity provider, or there is none yet
     #[arg(long, group = "passkey", requires_all = ["organization", "sign_in"], conflicts_with_all = [
         "file", "issuer", "client_id", "scopes", "no_refresh", "redirect_host", "issuer_ca_file",
         "client_secret_file",
     ])]
-    emergency: bool,
+    super_admin: bool,
     /// Sign in as a local user of the organization, with your passkey, on the platform's sign-in page: for who
     /// has an account in the organization itself, and not at an identity provider
     #[arg(long, group = "passkey", requires_all = ["organization", "sign_in"], conflicts_with_all = [
@@ -102,7 +102,7 @@ pub(crate) struct LoginArgs {
     ])]
     user: bool,
     /// The address of the platform's sign-in page, as your operator told you
-    #[arg(long, value_name = "URL", requires = "passkey", value_parser = emergency::page_at)]
+    #[arg(long, value_name = "URL", requires = "passkey", value_parser = passkey::page_at)]
     sign_in: Option<String>,
     /// The identity provider's address, exactly as the organization recorded it
     #[arg(long, required_unless_present_any = ["file", "emergency", "user"])]
@@ -144,9 +144,9 @@ pub(crate) async fn login(cli: &Cli, a: &LoginArgs) -> Result<(), String> {
         if let Some(sign_in) = &a.sign_in {
             let account = match a.user {
                 true => Account::User,
-                false => Account::Emergency,
+                false => Account::SuperAdmin,
             };
-            return emergency::login(cli, a, (organization, account), sign_in).await;
+            return passkey::login(cli, a, (organization, account), sign_in).await;
         }
     }
     let (file, cluster_ca, replaced) = match &a.file {

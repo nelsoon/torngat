@@ -1,7 +1,7 @@
-//! The binding of the sessions that are not of a person at home: a guest's, a visit, and the emergency
-//! account's.
+//! The binding of the sessions that are not of a person at home: a guest's, a visit, and the super
+//! admin's.
 
-use super::super::emergency::{Emergency, SESSION_KEY};
+use super::super::passkey::{SuperAdmin, SESSION_KEY};
 use super::super::visit::{HERE, LETS_IN_KEY, LETS_OUT_KEY, VISITS, WHO};
 use super::*;
 
@@ -193,12 +193,12 @@ async fn an_agreement_that_ends_while_a_visit_is_bound_wins() {
     }
 }
 
-/// The emergency account's is bound by the answer to its passkey, and its cookie alone opens the
+/// The super admin's is bound by the answer to its passkey, and its cookie alone opens the
 /// organization no more. Its next sign-in is another session with another key, and a recovery ends it for its
 /// browser too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_emergency_account_s_session_is_bound_too() {
-    let m = Emergency::new().await;
+async fn the_super_admin_s_session_is_bound_too() {
+    let m = SuperAdmin::new().await;
     let (s, browser) = (&m.s, Browser::new());
     let signs_in = async || {
         let told = m.sign_in().await;
@@ -232,12 +232,12 @@ async fn the_emergency_account_s_session_is_bound_too() {
     m.s.end().await;
 }
 
-/// The binding writes the record of the emergency account's session too, so what ends that session looks
+/// The binding writes the record of the super admin's session too, so what ends that session looks
 /// again when it changed: none is left that a sign-out, or a second key, was told of as ended. A sign-in that
 /// takes its place meanwhile is another, and stays.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_end_of_the_emergency_account_s_session_wins_over_its_binding() {
-    let mut m = Emergency::new().await;
+async fn an_end_of_the_super_admin_s_session_wins_over_its_binding() {
+    let mut m = SuperAdmin::new().await;
     // The last read of the gate, which looks twice before a sign-out, and the first of the end.
     for (by_two_keys, read) in [(false, 2), (false, 3), (true, 1), (true, 2)] {
         let made = made_at("acme", &m.sign_in().await);
@@ -278,8 +278,8 @@ async fn an_end_of_the_emergency_account_s_session_wins_over_its_binding() {
 
 /// A session that is written again at each look is not said to be ended.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_end_of_the_emergency_account_s_session_that_is_not_made_says_so() {
-    let mut m = Emergency::new().await;
+async fn an_end_of_the_super_admin_s_session_that_is_not_made_says_so() {
+    let mut m = SuperAdmin::new().await;
     let made = made_at("acme", &m.sign_in().await);
     let out = cooked("DELETE", CURRENT, &made.cookie, json!({}));
     let (held, app) = m.s.held_app(SESSION_KEY);

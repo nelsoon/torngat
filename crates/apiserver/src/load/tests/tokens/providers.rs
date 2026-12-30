@@ -1,10 +1,10 @@
 //! Which providers an organization's people sign in with in a browser
-//! (`crate::auth::emergency::providers`), and the client that they do it with.
+//! (`crate::auth::passkey::providers`), and the client that they do it with.
 
 use super::web::{APP, from, sent_from};
 use super::*;
-use crate::auth::emergency::AT_ONCE_EACH;
-use crate::auth::emergency::providers::MAX_EMPTY;
+use crate::auth::passkey::AT_ONCE_EACH;
+use crate::auth::passkey::providers::MAX_EMPTY;
 use crate::tokens::StrangerAsks;
 
 const WAYS: &str = "/v1/orgs/acme/signIn";
@@ -99,7 +99,7 @@ async fn names_are_not_tried_one_after_another() {
     assert_eq!(told(&two, "acme").await, 200);
     let mut challenge = ask("acme");
     *challenge.method_mut() = axum::http::Method::POST;
-    *challenge.uri_mut() = "/v1/orgs/acme/emergency:challenge".parse().unwrap();
+    *challenge.uri_mut() = "/v1/orgs/acme/passkeys:challenge".parse().unwrap();
     assert_eq!(s.send(sent_from(&one, challenge)).await.0, 200);
     s.end().await;
 }

@@ -197,7 +197,7 @@ pub enum TroubleshootAccess {
 pub enum UndecidedReason {
     /// A condition that makes the difference has no answer now: try again.
     ConditionUnanswered,
-    /// A deny rule of the organization cannot be read. Everybody there but the emergency account is refused
+    /// A deny rule of the organization cannot be read. Everybody there but the super admin is refused
     /// until it is deleted.
     DenyRulesUnreadable,
     /// A record that the decision needs cannot be read.

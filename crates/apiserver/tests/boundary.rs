@@ -77,7 +77,7 @@ async fn env() -> Env {
 /// of a create that was answered.
 async fn after_the_create(e: &Env, made: &str) {
     if let Some(org) = made.strip_prefix("/v1/platform/organizations?organization_id=") {
-        testing::open_emergency_account(&e.store, org).await;
+        testing::open_super_admin(&e.store, org).await;
     }
 }
 
@@ -1431,7 +1431,7 @@ fn the_kinds_checked_are_every_kind_a_client_writes() {
         .filter(|r| r.access != routes::Access::Exchange)
         // Nothing with metadata either: a passkey's answer, and the name of one to remove.
         .filter(|r| r.access != routes::Access::Stranger)
-        .filter(|r| r.path != "/v1/orgs/{org}/emergency:removePasskey")
+        .filter(|r| r.path != "/v1/orgs/{org}/superAdmin:removePasskey")
         .filter(|r| {
             r.verb == routes::Verb::Patch
                 || (r.verb == routes::Verb::Post && r.group == routes::Group::Writes)

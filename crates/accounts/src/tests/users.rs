@@ -197,7 +197,7 @@ fn a_user_s_code_is_for_the_user_s_uid() {
 }
 
 /// At a user's place an account and a code count as that user's alone: neither another user's nor the
-/// emergency account's, all of one organization, lets anybody in there.
+/// super admin's, all of one organization, lets anybody in there.
 #[test]
 fn an_account_and_a_code_at_a_user_s_place_are_that_user_s_or_none() {
     let key = passkey(&site(), &Device::es256());
@@ -209,7 +209,7 @@ fn an_account_and_a_code_at_a_user_s_place_are_that_user_s_or_none() {
     for (whose, (code, record), is_theirs) in [
         ("their own", for_user(UID), true),
         ("another user's", for_user(Uuid::from_u128(9)), false),
-        ("the emergency account's", emergency, false),
+        ("the super admin's", emergency, false),
     ] {
         let enrolled = record.enrolled(&code, &Found::Nothing, key.clone(), "blue key", now());
         let (account, code) = (

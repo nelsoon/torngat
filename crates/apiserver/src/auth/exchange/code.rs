@@ -1,7 +1,7 @@
 //! The grant `provider_code` of the exchange (#558, Q823 b): the pages of the sign-in hand over the code
 //! that an identity provider gave the browser, where the organization's client there has a secret.
 //!
-//! Nobody is known yet, so [`super::super::emergency::let_in`] lets the request in, with its bounds, and a
+//! Nobody is known yet, so [`super::super::passkey::let_in`] lets the request in, with its bounds, and a
 //! body of [`MAX_BODY`] at most. [`crate::tokens::code`] finds out who they are; from there on it is the
 //! exchange of a token of the web interface, by the same code.
 //!
@@ -11,7 +11,7 @@
 //! task of its own, with its place: a browser that leaves does not cut it after the code was used, and a
 //! refusal counts against its address all the same.
 
-use super::super::emergency::Stranger;
+use super::super::passkey::Stranger;
 use super::*;
 use crate::tokens::Known;
 use crate::tokens::code::SentCode;

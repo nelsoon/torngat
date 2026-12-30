@@ -132,7 +132,7 @@ pub enum Unexplained {
 /// asking its formulas. `asked` is `who` by the names they have now, which finds the role bindings of an
 /// earlier one of the same name.
 ///
-/// For the administrator's key and an emergency account the list is empty: no role binding and no rule makes
+/// For the administrator's key and a super admin the list is empty: no role binding and no rule makes
 /// a difference to them. So it is when the chain is broken.
 pub fn explain<'a>(
     catalogue: &Catalogue,
@@ -178,7 +178,7 @@ pub fn explain<'a>(
         },
         unanswered,
     };
-    let is_above = *who == Who::Key || is_emergency(who);
+    let is_above = *who == Who::Key || is_super_admin(who);
     let root = root.filter(|_| !is_above);
     let is_somebody = root.is_some_and(|root| is_somebody(who, root, facts));
     // Support belongs to no organization and comes to each, where a role binding then gives.
@@ -239,7 +239,7 @@ impl Explained<'_> {
             || is_somebody && !self.withheld && !self.deny_rules.iter().any(|r| r.said.refuses());
         match outcome {
             Outcome::Allow {
-                by: By::AdminKey | By::Emergency,
+                by: By::AdminKey | By::SuperAdmin,
             } => is_above,
             Outcome::Allow {
                 by: By::Binding { id, .. },

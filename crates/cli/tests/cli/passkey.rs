@@ -1,4 +1,4 @@
-//! `torngat login --emergency` and `--user`: the real binary, with the test as the platform's sign-in page.
+//! `torngat login --super-admin` and `--user`: the real binary, with the test as the platform's sign-in page.
 
 use super::*;
 
@@ -14,19 +14,19 @@ struct Waits {
 }
 
 impl Signed {
-    fn emergency_command(&self, more: &[&str]) -> Command {
-        self.passkey_command("--emergency", more)
+    fn super_admin_command(&self, more: &[&str]) -> Command {
+        self.passkey_command("--super-admin", more)
     }
 
-    /// The sign-in as the `account`, `--emergency` or `--user`.
+    /// The sign-in as the `account`, `--super-admin` or `--user`.
     fn passkey_command(&self, account: &str, more: &[&str]) -> Command {
         let args = ["login", "--organization", "acme", account, "--no-browser"];
         let args = [&args[..], &["--sign-in", PAGE], more].concat();
         self.command(&self.api, &args)
     }
 
-    fn emergency(&self, more: &[&str]) -> Waits {
-        self.waits("--emergency", more)
+    fn super_admin(&self, more: &[&str]) -> Waits {
+        self.waits("--super-admin", more)
     }
 
     fn waits(&self, account: &str, more: &[&str]) -> Waits {
@@ -55,9 +55,9 @@ impl Signed {
         self.state().codes.insert(code.to_owned(), hash);
     }
 
-    /// Signs in as the emergency account, whole.
-    fn signs_in_as_emergency(&self, more: &[&str]) -> Out {
-        self.signs_in_by_passkey("--emergency", more)
+    /// Signs in as the super admin, whole.
+    fn signs_in_as_super_admin(&self, more: &[&str]) -> Out {
+        self.signs_in_by_passkey("--super-admin", more)
     }
 
     fn signs_in_by_passkey(&self, account: &str, more: &[&str]) -> Out {
@@ -111,10 +111,10 @@ impl Waits {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn the_emergency_sign_in_leaves_the_person_s_file() {
+async fn the_super_admin_sign_in_leaves_the_person_s_file() {
     let s = Signed::new(3600).await;
     let before = s.kept();
-    let w = s.emergency(&[]);
+    let w = s.super_admin(&[]);
     s.shown(&w, GOOD);
     // Nothing is asked of the API before the page is done.
     assert_eq!(s.sent(), []);
@@ -131,7 +131,7 @@ async fn the_emergency_sign_in_leaves_the_person_s_file() {
     }
     let o = w.end();
     assert_eq!(o.code, 0, "{}", o.stderr);
-    let said = "signed in to acme as its emergency account, session acme-emergency, until ";
+    let said = "signed in to acme as its super admin, session acme-emergency, until ";
     assert!(o.stdout.contains(said), "{}", o.stdout);
 
     assert_eq!(s.kept(), before);
@@ -143,29 +143,29 @@ async fn the_emergency_sign_in_leaves_the_person_s_file() {
     assert_eq!(s.sent(), [(REDEEM.to_owned(), String::new(), false)]);
 }
 
-/// A person's session goes before the emergency account's, which is used only when it is alone or named.
+/// A person's session goes before the super admin's, which is used only when it is alone or named.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_emergency_session_is_chosen_by_its_name_beside_another() {
+async fn an_super_admin_session_is_chosen_by_its_name_beside_another() {
     let s = Signed::new(3600).await;
     let person = s.kept()["token"].as_str().unwrap().to_owned();
-    s.signs_in_as_emergency(&[]);
+    s.signs_in_as_super_admin(&[]);
     s.sent();
     let get = ["api", "GET", PROJECTS];
     let asked = |token: &str| [(format!("GET {PROJECTS}"), token.to_owned(), false)];
-    let as_emergency = "as the emergency account of acme, until ";
+    let as_super_admin = "as the super admin of acme, until ";
 
     let o = s.run(&get).await;
     assert_eq!(o.code, 0, "{}", o.stderr);
-    assert!(!o.stderr.contains(as_emergency), "{}", o.stderr);
+    assert!(!o.stderr.contains(as_super_admin), "{}", o.stderr);
     assert_eq!(s.sent(), asked(&person));
     let o = s
         .run(&[&["--session", "acme-emergency"], &get[..]].concat())
         .await;
     assert_eq!(o.code, 0, "{}", o.stderr);
-    assert!(o.stderr.contains(as_emergency), "{}", o.stderr);
+    assert!(o.stderr.contains(as_super_admin), "{}", o.stderr);
     assert_eq!(s.sent(), asked(&session_token(1)));
 
-    // Two of people are still for the person to choose from, and so are two of emergency accounts.
+    // Two of people are still for the person to choose from, and so are two of super admin accounts.
     std::fs::copy(s.path("acme.json"), s.path("work.json")).unwrap();
     let o = s.run(&get).await;
     assert!(
@@ -181,7 +181,7 @@ async fn an_emergency_session_is_chosen_by_its_name_beside_another() {
     s.sent();
     let o = s.run(&get).await;
     assert_eq!(o.code, 0, "{}", o.stderr);
-    assert!(o.stderr.contains(as_emergency), "{}", o.stderr);
+    assert!(o.stderr.contains(as_super_admin), "{}", o.stderr);
     assert_eq!(s.sent(), asked(&session_token(1)));
     std::fs::copy(s.path("acme-emergency.json"), s.path("other.json")).unwrap();
     let o = s.run(&get).await;
@@ -198,7 +198,7 @@ async fn an_emergency_session_is_chosen_by_its_name_beside_another() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_code_that_does_not_hold_is_waited_past() {
     let s = Signed::new(3600).await;
-    let w = s.emergency(&[]);
+    let w = s.super_admin(&[]);
     let host = format!("127.0.0.1:{}", w.port);
     let long = format!("code={}", "a".repeat(9 << 10));
     for (host, body) in [
@@ -242,7 +242,7 @@ async fn a_code_that_does_not_hold_is_waited_past() {
 async fn no_passkey_is_asked_for_where_none_lets_a_command_in() {
     let s = Signed::new(3600).await;
     s.state().to_no_code = Some(401);
-    let mut cmd = s.emergency_command(&[]);
+    let mut cmd = s.super_admin_command(&[]);
     let o = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).output();
     let o = o.unwrap();
     let said = String::from_utf8(o.stderr).unwrap();
@@ -253,7 +253,7 @@ async fn no_passkey_is_asked_for_where_none_lets_a_command_in() {
     assert_eq!(s.sent(), [(REDEEM.to_owned(), String::new(), false)]);
     for busy in [429, 503] {
         s.state().to_no_code = Some(busy);
-        s.signs_in_as_emergency(&[]);
+        s.signs_in_as_super_admin(&[]);
         s.sent();
     }
 }
@@ -263,7 +263,7 @@ async fn no_passkey_is_asked_for_where_none_lets_a_command_in() {
 async fn a_refusal_that_no_passkey_changes_is_not_waited_past() {
     let s = Signed::new(3600).await;
     s.state().to_a_code = Some(403);
-    let w = s.emergency(&[]);
+    let w = s.super_admin(&[]);
     s.shown(&w, GOOD);
     w.post(GOOD);
     let o = w.end();
@@ -276,7 +276,7 @@ async fn a_refusal_that_no_passkey_changes_is_not_waited_past() {
 /// Refused before a passkey is asked for: a file that is a person's, a name that cannot be, options that are
 /// for a provider.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_emergency_sign_in_takes_no_other_session_s_name() {
+async fn an_super_admin_sign_in_takes_no_other_session_s_name() {
     let s = Signed::new(3600).await;
     let before = s.kept();
     let refused = async |mut cmd: Command, why: &str| {
@@ -287,12 +287,12 @@ async fn an_emergency_sign_in_takes_no_other_session_s_name() {
         assert!(said.contains(why), "{said}");
         assert!(!said.contains("/program/"), "{said}");
     };
-    let taken = "that is not the emergency account's: give this one another name with --session";
-    refused(s.emergency_command(&["--session", "acme"]), taken).await;
+    let taken = "that is not the super admin's: give this one another name with --session";
+    refused(s.super_admin_command(&["--session", "acme"]), taken).await;
     let long = "a".repeat(60);
     let args = [
         "login",
-        "--emergency",
+        "--super-admin",
         "--no-browser",
         "--sign-in",
         PAGE,
@@ -307,26 +307,26 @@ async fn an_emergency_sign_in_takes_no_other_session_s_name() {
         ["--scope", "profile"],
         ["--redirect-host", "localhost"],
     ] {
-        refused(s.emergency_command(&more), "cannot be used with").await;
+        refused(s.super_admin_command(&more), "cannot be used with").await;
     }
-    let args = ["login", "--organization", "acme", "--emergency"];
+    let args = ["login", "--organization", "acme", "--super-admin"];
     refused(s.command(&s.api, &args), "--sign-in").await;
-    let args = "login --organization system --emergency --sign-in https://signin.example.com";
+    let args = "login --organization system --super-admin --sign-in https://signin.example.com";
     let args: Vec<&str> = args.split(' ').collect();
     refused(s.command(&s.api, &args), "Nothing was contacted").await;
     assert_eq!(s.kept(), before);
     assert_eq!(s.sent(), []);
 
     // Its own is replaced, and the one before is ended; under another name it is kept beside.
-    s.signs_in_as_emergency(&[]);
+    s.signs_in_as_super_admin(&[]);
     s.sent();
-    s.signs_in_as_emergency(&[]);
+    s.signs_in_as_super_admin(&[]);
     let redeem = (REDEEM.to_owned(), String::new(), false);
     assert_eq!(
         s.sent(),
         [redeem, (END.to_owned(), session_token(1), false)]
     );
-    s.signs_in_as_emergency(&["--session", "safe"]);
+    s.signs_in_as_super_admin(&["--session", "safe"]);
     assert_eq!(s.kept_as("safe")["token"], session_token(3));
     assert_eq!(s.kept(), before);
 }
@@ -422,7 +422,7 @@ async fn a_session_that_is_not_kept_is_ended() {
         std::fs::create_dir(s.path(name)).unwrap();
     }
     is_refused(&by_passkey("--user"), 2, "acme.new");
-    is_refused(&by_passkey("--emergency"), 3, "acme-emergency.new");
+    is_refused(&by_passkey("--super-admin"), 3, "acme-emergency.new");
     let l = s.login(&[]);
     s.signs_in(&l, &json!({}));
     l.succeed();
@@ -448,7 +448,7 @@ async fn a_provider_s_sign_in_takes_no_passkey_s_session() {
             json!({"kind": "local_user", "uid": "uid-of-marie"}),
             "of a local user",
         ),
-        (json!({"kind": "emergency"}), "of the emergency account"),
+        (json!({"kind": "emergency"}), "of the super admin"),
     ] {
         let mut session = s.session(&session_token(0), ahead(3600));
         session["whose"] = whose;
@@ -469,7 +469,7 @@ async fn a_provider_s_sign_in_takes_no_passkey_s_session() {
 async fn a_user_s_sign_in_takes_no_other_way_in() {
     let s = Signed::new(3600).await;
     for more in [
-        &["--emergency"][..],
+        &["--super-admin"][..],
         &["--issuer", "https://idp.test"],
         &["--client-id", "torngat-cli"],
         &["--file", FILE],

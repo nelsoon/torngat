@@ -27,7 +27,7 @@ use uuid::Uuid;
 
 use crate::bound::{BoundBrowser, BoundKey};
 use crate::{
-    Account, ActingFor, EMERGENCY_PROVIDER, Format, LOCAL_PROVIDER, Owner, Person, PersonOwner,
+    Account, ActingFor, SUPER_ADMIN_PROVIDER, Format, LOCAL_PROVIDER, Owner, Person, PersonOwner,
     Subject, local_uid,
 };
 
@@ -37,8 +37,8 @@ pub const MAX_SESSION_RECORD_LEN: usize = 20 << 10;
 /// Longest a person's session can last from when their provider's token was issued: the greatest age
 /// that a provider's record can allow its tokens.
 pub const MAX_SESSION_LIFE: Duration = Duration::seconds(*TOKEN_AGE_SECONDS.end() as i64);
-/// How long a session of an organization's emergency account lasts (#557).
-pub const EMERGENCY_SESSION_LIFE: Duration = Duration::hours(1);
+/// How long a session of an organization's super admin lasts (#557).
+pub const SUPER_ADMIN_SESSION_LIFE: Duration = Duration::hours(1);
 /// Longest a service of another organization acts as an account by one session.
 pub const SERVICE_SESSION_LIFE: Duration = Duration::hours(1);
 /// How far a provider's clock can be ahead: as much as when its token was checked.
@@ -166,7 +166,7 @@ impl Record {
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum SessionPrincipal {
     User(SessionUser),
-    Emergency(SessionEmergency),
+    #[serde(rename = "emergency")] SuperAdmin(SessionSuperAdmin),
     ServiceAccount(SessionAccount),
 }
 
@@ -207,10 +207,10 @@ pub struct ServiceVisit {
     pub key_name: Name,
 }
 
-/// The organization's emergency account, which no provider vouches for.
+/// The organization's super admin, which no provider vouches for.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct SessionEmergency {
+struct SessionSuperAdmin {
     org: Name,
     uid: Uuid,
     account: Uuid,
@@ -470,9 +470,9 @@ impl StoredSession {
         }
     }
 
-    /// A new session of the emergency account `account` of the organization `org`, whose uid is `uid`,
+    /// A new session of the super admin `account` of the organization `org`, whose uid is `uid`,
     /// and its token. `code` is the id of the code that the account has answered.
-    pub fn make_emergency(
+    pub fn make_super_admin(
         org: &Name,
         uid: Uuid,
         account: Uuid,
@@ -480,22 +480,22 @@ impl StoredSession {
         client: Name,
         now: OffsetDateTime,
     ) -> Result<(SessionToken, Self), NewSessionError> {
-        let token = SessionToken::generate(Holder::emergency(org))?;
-        let principal = SessionPrincipal::Emergency(SessionEmergency {
+        let token = SessionToken::generate(Holder::super_admin(org))?;
+        let principal = SessionPrincipal::SuperAdmin(SessionSuperAdmin {
             org: org.clone(),
             uid,
             account,
             code: code.to_owned(),
             id: token.id().id().to_owned(),
         });
-        let times = (now, now.saturating_add(EMERGENCY_SESSION_LIFE), None);
+        let times = (now, now.saturating_add(SUPER_ADMIN_SESSION_LIFE), None);
         Self::new(token, Owner::Organization(uid), principal, times, client)
     }
 
     /// A visit: a session of this one's person at another organization, whose uid is `at`, and its token.
     /// `id` is this session's own. It never outlasts this one as it is now ([`Self::until`]), nor `lasts`:
     /// a renewal of this one does not move its end, and its groups are those of now. A visit makes none,
-    /// nor does the emergency account's session or an operator's.
+    /// nor does the super admin's session or an operator's.
     pub fn visit(
         &self,
         id: &SessionId,
@@ -641,7 +641,7 @@ impl StoredSession {
                 let by = visit.service().and_then(|s| s.account.acting_for);
                 by.is_some_and(|by| by.organization == *home)
             }
-            SessionPrincipal::Emergency(_) => false,
+            SessionPrincipal::SuperAdmin(_) => false,
         };
         is_theirs
             .then_some(visit)
@@ -677,8 +677,8 @@ impl StoredSession {
                 };
                 (home, Holder::person(user.provider_uid, &user.subject))
             }
-            SessionPrincipal::Emergency(of) => {
-                (Owner::Organization(of.uid), Holder::emergency(&of.org))
+            SessionPrincipal::SuperAdmin(of) => {
+                (Owner::Organization(of.uid), Holder::super_admin(&of.org))
             }
             SessionPrincipal::ServiceAccount(of) => {
                 let by = record.service().and_then(|s| s.account.acting_for);
@@ -710,7 +710,7 @@ impl StoredSession {
                     && Subject::new(&user.subject).is_ok()
                     && user.is_local_whole_or_not()
             }
-            SessionPrincipal::Emergency(of) => {
+            SessionPrincipal::SuperAdmin(of) => {
                 !of.account.is_nil() && torngat_pki::unhex::<8>(&of.code).is_some()
             }
             // [`Record::service`] looked.
@@ -723,7 +723,7 @@ impl StoredSession {
             return Err(SessionDamage::BadIdentity);
         }
         let is_another =
-            matches!(&record.principal, SessionPrincipal::Emergency(of) if of.id != id.id());
+            matches!(&record.principal, SessionPrincipal::SuperAdmin(of) if of.id != id.id());
         if holder != *id.holder() || is_another {
             return Err(SessionDamage::AnotherHolder);
         }
@@ -741,8 +741,8 @@ impl StoredSession {
                     || !(user.token_iat < vouched
                         && vouched <= user.token_iat.saturating_add(MAX_SESSION_LIFE))
             }
-            (SessionPrincipal::Emergency(_), vouched) => {
-                vouched.is_some() || expire > create.saturating_add(EMERGENCY_SESSION_LIFE)
+            (SessionPrincipal::SuperAdmin(_), vouched) => {
+                vouched.is_some() || expire > create.saturating_add(SUPER_ADMIN_SESSION_LIFE)
             }
             // Not renewed: its service makes another with its key.
             (SessionPrincipal::ServiceAccount(_), vouched) => {
@@ -802,19 +802,19 @@ impl StoredSession {
         let user = match &self.0.principal {
             SessionPrincipal::User(user) => user,
             SessionPrincipal::ServiceAccount(_) => return None,
-            SessionPrincipal::Emergency(of) => {
+            SessionPrincipal::SuperAdmin(of) => {
                 return Some(Person {
                     owner: PersonOwner::Organization {
                         name: of.org.clone(),
                         uid: of.uid,
                     },
-                    provider: Name::new(EMERGENCY_PROVIDER).ok()?,
+                    provider: Name::new(SUPER_ADMIN_PROVIDER).ok()?,
                     provider_uid: of.account,
                     subject: Subject::new("account").ok()?,
                     groups: Groups::Stated(Vec::new()),
                     groups_are_names: false,
                     until: self.0.expire_time,
-                    emergency: true,
+                    super_admin: true,
                 });
             }
         };
@@ -832,27 +832,27 @@ impl StoredSession {
             groups: user.groups.clone(),
             groups_are_names: user.groups_are_names,
             until: self.until(),
-            emergency: false,
+            super_admin: false,
         })
     }
 
     /// The generation that the provider's record had. With another one the provider's settings are
-    /// no longer those that the person signed in under. 0, which no record has, for the emergency
-    /// account and for a service: who does not ask for [`Self::answered_code`] or [`Self::service`] finds that
+    /// no longer those that the person signed in under. 0, which no record has, for the super
+    /// admin and for a service: who does not ask for [`Self::answered_code`] or [`Self::service`] finds that
     /// nothing vouches for it.
     pub fn provider_generation(&self) -> u64 {
         match &self.0.principal {
             SessionPrincipal::User(user) => user.provider_generation,
-            SessionPrincipal::Emergency(_) | SessionPrincipal::ServiceAccount(_) => 0,
+            SessionPrincipal::SuperAdmin(_) | SessionPrincipal::ServiceAccount(_) => 0,
         }
     }
 
-    /// Of the emergency account's session, the id of the code that the account had answered at the
+    /// Of the super admin's session, the id of the code that the account had answered at the
     /// sign-in: the session holds only while that is the one it has answered.
     pub fn answered_code(&self) -> Option<&str> {
         match &self.0.principal {
             SessionPrincipal::User(_) | SessionPrincipal::ServiceAccount(_) => None,
-            SessionPrincipal::Emergency(of) => Some(&of.code),
+            SessionPrincipal::SuperAdmin(of) => Some(&of.code),
         }
     }
 
@@ -860,7 +860,7 @@ impl StoredSession {
     pub fn token_iat(&self) -> OffsetDateTime {
         match &self.0.principal {
             SessionPrincipal::User(user) => user.token_iat,
-            SessionPrincipal::Emergency(_) | SessionPrincipal::ServiceAccount(_) => {
+            SessionPrincipal::SuperAdmin(_) | SessionPrincipal::ServiceAccount(_) => {
                 self.0.create_time
             }
         }
@@ -885,7 +885,7 @@ impl Record {
     }
 
     /// Not of a service: a browser's session at an organization may be bound to it, a person's, a guest's or
-    /// the emergency account's, any other to nothing.
+    /// the super admin's, any other to nothing.
     fn is_bound_as_it_may(&self) -> bool {
         let may_be = self.owner_uid.is_some()
             && self.vouched_until.is_none()

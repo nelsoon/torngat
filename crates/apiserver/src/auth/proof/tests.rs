@@ -263,10 +263,10 @@ const KNOWN: &[&str] = &[
     // what the two organizations say of each other (`passes_that_come_together_bind_once`,
     // `a_session_that_goes_is_not_written_back`, `an_agreement_that_ends_while_a_visit_is_bound_wins`).
     "auth/browser.rs replace: transact",
-    // The session of an organization's emergency account, by whoever holds its passkey or has that session,
+    // The session of an organization's super admin, by whoever holds its passkey or has that session,
     // with what is recorded of the passkey: on the records that the passkey was checked against, or on the
     // session's (`a_sign_in_is_written_only_over_the_records_it_was_checked_against`).
-    "auth/emergency.rs commit: transact",
+    "auth/passkey.rs commit: transact",
     // The uid of what a create makes (#571): asking for one writes nothing.
     "creates.rs with_new_uid: fresh_uid",
     "creates.rs with_new_uid: new_uid",
@@ -511,10 +511,10 @@ fn every_create_and_resize_is_checked() {
         "identity_providers.rs write_in: state::write",
         "identity_providers.rs write_in: transact_within",
         "outside.rs change: write_on",
-        // The code for an organization's emergency account, made by the operator.
-        "platform/emergency_codes.rs make: write_at",
-        "platform/emergency_codes.rs new_setup_code: make",
-        "platform/emergency_codes.rs recover_emergency_account: make",
+        // The code for an organization's super admin, made by the operator.
+        "platform/super_admin_codes.rs make: write_at",
+        "platform/super_admin_codes.rs new_setup_code: make",
+        "platform/super_admin_codes.rs recover_super_admin: make",
         "platform/organizations.rs create_organization_as: .transact",
         "role_bindings.rs write: write_on",
         "role_bindings.rs write_on: write_at",
@@ -537,10 +537,10 @@ fn every_create_and_resize_is_checked() {
         "auth/exchange.rs commit: .transact",
         "auth/exchange.rs replace: .transact",
         "auth/browser.rs replace: .transact",
-        // The emergency account's one session, which is no resource either, and its own record.
-        "auth/emergency.rs commit: .transact",
+        // The super admin's one session, which is no resource either, and its own record.
+        "auth/passkey.rs commit: .transact",
         // It takes a passkey away from that account.
-        "emergency_account.rs remove_emergency_passkey: transact_within",
+        "super_admin.rs remove_super_admin_passkey: transact_within",
         // An organization's service accounts and their keys: their numbers are bounded where they are
         // made, and none of the organization's limits is on them.
         "service_accounts.rs write: write_in",

@@ -24,7 +24,7 @@
 //! there, is being deleted or does not agree is not said, nor what is wrong with what is stored of it,
 //! unless their own agrees. All is in one read of the same keys, so no answer is faster than another; of a
 //! service that read names the holder of its sessions, so the account that it asks for is read before,
-//! whatever comes of it. A guest and the emergency account, who visit nobody from here, are told so before
+//! whatever comes of it. A guest and the super admin, who visit nobody from here, are told so before
 //! their body is read or any place is taken: the places are those of the sign-ins of the organization that
 //! is called.
 
@@ -96,7 +96,7 @@ struct ByKey {
 }
 
 impl AtHome {
-    /// `None`: they are a guest here, or the emergency account.
+    /// `None`: they are a guest here, or the super admin.
     fn of(caller: &Caller) -> Option<Self> {
         let record = caller.checked.clone()?;
         match (&caller.principal, &caller.session) {
