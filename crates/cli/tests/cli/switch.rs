@@ -85,6 +85,15 @@ fn provider(issuer: &str, subject: &str) -> Value {
     json!({"kind": "provider", "issuer": issuer, "client_id": "torngat-cli", "subject": subject})
 }
 
+/// It names the session, and not the person: who that is comes from the provider.
+fn of_another_person(session: &str, org: &str) -> String {
+    format!(
+        "error: the session {session} at {org} is of another person than the current one: to switch to it, \
+         `torngat --session {session} org switch {org}`; to have one of your own made there, \
+         `torngat org switch {org} --as NAME`. Nothing was changed\n"
+    )
+}
+
 /// With a current session that is gone, or whose sign-in is, `org switch` takes a session that is there of the
 /// same person at the same cluster, and no other. A new one is made only of a session that is named.
 #[tokio::test(flavor = "multi_thread")]
@@ -111,11 +120,8 @@ async fn a_switch_from_a_session_that_is_gone_takes_no_other_person_s() {
         put(&|_| {});
         s.sends_nothing(&third, &[from]).await;
         put(&|s| s["whose"] = provider("https://idp.test", "bob"));
-        let says = [
-            "another person (bob)",
-            "`torngat --session work org switch acme`",
-        ];
-        s.sends_nothing(&here, &says).await;
+        let o = s.sends_nothing(&here, &[]).await;
+        assert_eq!(o.stderr, of_another_person("work", "acme"));
         put(&|s| {
             s["ca"] = json!(ca);
             s["apis"] = json!(["https://192.0.2.7:6443"]);
@@ -147,11 +153,8 @@ async fn a_switch_finds_the_person_s_own_session_and_writes_over_no_other() {
         s["whose"] = provider("https://idp.test", "bob");
     });
     let named = [&["--session", "theirs"], &SWITCH_THERE[..]].concat();
-    let says = [
-        "another person (bob)",
-        "`torngat --session theirs org switch partner`",
-    ];
-    s.sends_nothing(&SWITCH_THERE, &says).await;
+    let o = s.sends_nothing(&SWITCH_THERE, &[]).await;
+    assert_eq!(o.stderr, of_another_person("theirs", "partner"));
     assert_eq!(s.current(), acme);
     s.also("mine", |s| s["organization"] = json!("partner"));
     let o = s.does(&SWITCH_THERE).await;

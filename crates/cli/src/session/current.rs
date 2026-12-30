@@ -299,12 +299,11 @@ fn found(cli: &Cli, to: &Name, kept: &Name, make: bool) -> Result<Found, String>
         return Ok(Found::There(place));
     }
     let name_it = |name: &str| format!("`torngat --session {name} org switch {to}`");
-    if let Some((place, session)) = others.first() {
+    if let Some((place, _)) = others.first() {
         return Err(format!(
-            "the session {} at {to} is of another person ({}) than the current one: to switch to it, {}. \
-             Nothing was changed",
+            "the session {} at {to} is of another person than the current one: to switch to it, {}; to have \
+             one of your own made there, `torngat org switch {to} --as NAME`. Nothing was changed",
             place.name,
-            session.called(),
             name_it(place.name.as_str())
         ));
     }
