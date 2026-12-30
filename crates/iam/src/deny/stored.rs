@@ -2,8 +2,9 @@
 //! API calls `external`: the two forms differ in that word alone, and the fields are in the same order.
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use torngat_api::condition::NewCondition;
 use torngat_api::deny::{DenyPrincipal, ExternalOrganization, NewDenyRuleSpec, PermissionSet};
-use torngat_api::iam::{AccountRef, Identity, NewCondition, present};
+use torngat_api::iam::{AccountRef, Identity, present};
 
 /// [`NewDenyRuleSpec`], as stored.
 #[derive(Serialize, Deserialize)]

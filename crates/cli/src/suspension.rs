@@ -8,7 +8,7 @@ use torngat_api::Name;
 use crate::common::{list_all, org_and_project, parse, parse_name, print_json, show_items};
 use crate::http::Client;
 use crate::members::confirm;
-use crate::tenancy::{ProjectName, parse_project, parse_uuid};
+use crate::tenancy::parse_uuid;
 use crate::{Cli, output};
 
 const SUSPENSIONS: &str = "/v1/platform/suspensions";
@@ -335,7 +335,10 @@ pub(crate) async fn suspension(c: &Client, cli: &Cli, cmd: &SuspensionCmd) -> Re
                 }
             };
             show(&match id {
-                Some(id) => parse(&c.request("GET", &format!("{SUSPENSIONS}/{id}"), None).await?)?,
+                Some(id) => parse(
+                    &c.request("GET", &format!("{SUSPENSIONS}/{id}"), None)
+                        .await?,
+                )?,
                 None => found,
             });
             Ok(())
