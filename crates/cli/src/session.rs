@@ -157,7 +157,12 @@ enum Whose {
     #[serde(rename = "emergency")]
     SuperAdmin {},
     /// A local user of the organization, by their uid.
-    LocalUser { uid: String },
+    LocalUser {
+        uid: String,
+        /// The user's name at the sign-in, for the person.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        user_name: Option<String>,
+    },
     /// A service account of another organization, on a switch.
     ServiceAccount(ByKey),
 }
@@ -173,7 +178,7 @@ impl Whose {
                 a.issuer == b.issuer && a.subject == b.subject
             }
             (Self::SuperAdmin {}, Self::SuperAdmin {}) => true,
-            (Self::LocalUser { uid: a }, Self::LocalUser { uid: b }) => a == b,
+            (Self::LocalUser { uid: a, .. }, Self::LocalUser { uid: b, .. }) => a == b,
             (Self::ServiceAccount(a), Self::ServiceAccount(b)) => {
                 a.organization == b.organization && a.act_as.account == b.act_as.account
             }
@@ -188,7 +193,7 @@ impl Whose {
 pub struct AtProvider {
     pub issuer: String,
     pub client_id: String,
-    /// The `sub` of the provider's token. A person's identifier: in no message.
+    /// The `sub` of the provider's token. A person's identifier: in no error.
     pub subject: String,
 }
 
@@ -842,6 +847,15 @@ impl Place {
         self.parse(&self.bytes_if(|file, about| private(file, about, "0600"))?)
     }
 
+    /// The session, if there is a file of it: one that cannot be read is an error, so that it is not taken for
+    /// a name that is free.
+    fn read_if_there(&self) -> Result<Option<Session>, String> {
+        match std::fs::symlink_metadata(self.file("json").path()) {
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            _ => self.read().map(Some),
+        }
+    }
+
     /// Whether it is one at another organization than whose it is. Not where it cannot be read.
     pub(crate) fn is_switch(&self) -> bool {
         self.read().is_ok_and(|session| session.is_switch())
@@ -1163,7 +1177,11 @@ impl Place {
                 .clone()
         };
         let of = place.read()?;
-        if of.home.is_some() || of.organization != home.organization || !of.whose.is(&s.whose) {
+        if of.home.is_some()
+            || of.organization != home.organization
+            || of.cluster != s.cluster
+            || !of.whose.is(&s.whose)
+        {
             return Err(format!(
                 "the session {} was made of the session {}, which is another one now: remove it \
                  (`torngat --session {} logout`) and go there again",
@@ -1437,12 +1455,13 @@ impl Place {
             Account::SuperAdmin => Whose::SuperAdmin {},
             Account::User => Whose::LocalUser {
                 uid: made.answer.who["subject"].as_str().unwrap_or("").into(),
+                user_name: made.answer.who["user_name"].as_str().map(Into::into),
             },
         };
         let s = Session::of(c, organization.clone(), whose, None, &made);
         // Another local user than the one whose session is here. Theirs, just made, is not left behind.
         let is_free = match &s.whose {
-            Whose::LocalUser { uid } if uid.is_empty() => {
+            Whose::LocalUser { uid, .. } if uid.is_empty() => {
                 Err("the API's answer does not say which user signed in".into())
             }
             whose => self.is_free(c, organization, None, Some(whose)),
@@ -1499,12 +1518,13 @@ impl Place {
             session: home.name.clone(),
             organization: of.organization.clone(),
         };
-        if let Ok(there) = self.read()
-            && (there.organization != *to
-                || there.home.as_ref() != Some(&from)
-                || there.cluster != of.cluster)
-        {
-            return Err(self.taken_by("that is not one of these", "--as"));
+        if let Some(there) = self.read_if_there()? {
+            if there.cluster != of.cluster {
+                return Err(self.taken_by(&there.of_another_cluster(), "--as"));
+            }
+            if there.organization != *to || there.home.as_ref() != Some(&from) {
+                return Err(self.taken_by("that is not one of these", "--as"));
+            }
         }
         let made = home.switched_to(c, to, true).await;
         let made = made.map_err(|e| format!("no session at {to}: {e}"))?;
@@ -1529,7 +1549,7 @@ impl Place {
         let lock = self.lock(LOCK_WAIT).await?.ok_or_else(|| self.in_use())?;
         let cluster = c.ca().cluster().to_string();
         let whose = Whose::ServiceAccount(by.clone());
-        if let Ok(there) = self.read()
+        if let Some(there) = self.read_if_there()?
             && (there.organization != *to || !there.whose.is(&whose) || there.cluster != cluster)
         {
             return Err(self.taken_by("that is not one of these", "--as"));
@@ -1817,14 +1837,19 @@ fn named_or_only(cli: &Cli) -> Result<Option<Place>, String> {
 /// Removes the session's file, whatever the API says, and ends the session there. Of the current session
 /// what says that it is stays, so that no other one takes its place by itself.
 pub(crate) async fn logout(cli: &Cli) -> Result<(), String> {
-    let current = cli.current.as_ref().filter(|_| cli.session.is_none());
-    let current = current.cloned().transpose()?;
-    let place = match &current {
-        Some(current) => current.place_to_remove()?,
-        None => named_or_only(cli)?.ok_or("there is no session")?,
+    let (current, place) = match (&cli.session, &cli.current) {
+        (None, Some(current)) => {
+            let current = current.as_ref().map_err(Clone::clone)?;
+            (Some(current), current.place_to_remove()?)
+        }
+        (_, current) => {
+            let place = named_or_only(cli)?.ok_or("there is no session")?;
+            let current = current.as_ref().and_then(|c| c.as_ref().ok());
+            (current.filter(|c| c.is_kept_in(&place)), place)
+        }
     };
     let removed = place.remove(LOCK_WAIT).await;
-    if let Some(current) = &current
+    if let Some(current) = current
         && !place.file("json").path().exists()
     {
         current.say_removed();

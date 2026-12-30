@@ -23,8 +23,12 @@ impl Signed {
         let cluster = whole["cluster"].as_str().unwrap();
         assert!(cluster.starts_with("sha256:"), "{cluster}");
         let named = json!({"version": 1, "session": whole["session"],
-            "organization": whole["organization"], "cluster": cluster});
+            "organization": whole["organization"], "cluster": cluster, "user": whole["user"]});
         assert_eq!(whole, named);
+        // A uid or a hash: not whom the provider names.
+        let user = whole["user"].as_str().unwrap();
+        let is_it = |kind| user.strip_prefix(kind).is_some_and(|it| !it.is_empty());
+        assert!(is_it("uid:") || is_it("sha256:"), "{user}");
         Some(json!([whole["session"], whole["organization"]]))
     }
 
@@ -77,6 +81,143 @@ impl Signed {
     }
 }
 
+fn provider(issuer: &str, subject: &str) -> Value {
+    json!({"kind": "provider", "issuer": issuer, "client_id": "torngat-cli", "subject": subject})
+}
+
+/// With a current session that is gone, or whose sign-in is, `org switch` takes a session that is there of the
+/// same person at the same cluster, and no other. A new one is made only of a session that is named.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_switch_from_a_session_that_is_gone_takes_no_other_person_s() {
+    let s = Signed::new(3600).await;
+    s.does(&SWITCH_THERE).await;
+    let partner = s.current();
+    let own = s.kept();
+    s.also("work", |_| {});
+    std::fs::remove_file(s.path("acme.json")).unwrap();
+    let third = ["org", "switch", "third"];
+    let here = ["org", "switch", "acme"];
+    let from = "`torngat --session NAME org switch third`";
+    let put = |change: &dyn Fn(&mut Value)| {
+        let mut session = own.clone();
+        change(&mut session);
+        write_private(&s.path("work.json"), session.to_string().as_bytes());
+    };
+    let ca = kept_ca(&torngat_pki::Ca::generate().unwrap());
+    for current_is_there in [true, false] {
+        if !current_is_there {
+            std::fs::remove_file(s.path("partner.json")).unwrap();
+        }
+        put(&|_| {});
+        s.sends_nothing(&third, &[from]).await;
+        put(&|s| s["whose"] = provider("https://idp.test", "bob"));
+        let says = [
+            "another person (bob)",
+            "`torngat --session work org switch acme`",
+        ];
+        s.sends_nothing(&here, &says).await;
+        put(&|s| {
+            s["ca"] = json!(ca);
+            s["apis"] = json!(["https://192.0.2.7:6443"]);
+        });
+        let says = ["work at acme is of another cluster (https://192.0.2.7:6443)"];
+        s.sends_nothing(&here, &says).await;
+        assert_eq!(s.current(), partner);
+    }
+    put(&|_| {});
+    let o = s.does(&here).await;
+    assert!(o.stdout.contains("as ada (session work)"), "{}", o.stdout);
+    assert_eq!(s.sent(), []);
+    std::fs::rename(s.path("work.json"), s.path("mine.json")).unwrap();
+    s.sends_nothing(&third, &[from]).await;
+    s.does(&[&["--session", "mine"], &third[..]].concat()).await;
+    assert_eq!(s.asked(), [step(SWITCH, session_token(0))]);
+    assert_eq!(s.current(), Some(json!(["third", "third"])));
+}
+
+/// A session of one's own at the other organization is gone to with no request, and one of another person is
+/// to be named. A new one takes the name of none that is another, or that cannot be read.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_switch_finds_the_person_s_own_session_and_writes_over_no_other() {
+    let s = Signed::new(3600).await;
+    s.does(&["org", "switch", "acme"]).await;
+    let acme = s.current();
+    s.also("theirs", |s| {
+        s["organization"] = json!("partner");
+        s["whose"] = provider("https://idp.test", "bob");
+    });
+    let named = [&["--session", "theirs"], &SWITCH_THERE[..]].concat();
+    let says = [
+        "another person (bob)",
+        "`torngat --session theirs org switch partner`",
+    ];
+    s.sends_nothing(&SWITCH_THERE, &says).await;
+    assert_eq!(s.current(), acme);
+    s.also("mine", |s| s["organization"] = json!("partner"));
+    let o = s.does(&SWITCH_THERE).await;
+    assert!(
+        o.stdout.contains("in partner as ada (session mine)"),
+        "{}",
+        o.stdout
+    );
+    assert_eq!(s.current(), Some(json!(["mine", "partner"])));
+    let o = s.does(&named).await;
+    assert!(
+        o.stdout.contains("in partner as bob (session theirs)"),
+        "{}",
+        o.stdout
+    );
+    assert_eq!(s.current(), Some(json!(["theirs", "partner"])));
+    assert_eq!(s.sent(), []);
+
+    s.does(&["--session", "acme", "org", "switch", "acme"])
+        .await;
+    let theirs = s.kept_as("theirs");
+    for (name, says) in [
+        ("theirs", "that is not one of these"),
+        ("acme", "that you go from"),
+    ] {
+        let anew = [&SWITCH_THERE[..], &["--as", name]].concat();
+        s.sends_nothing(&anew, &[says, "another name with --as"])
+            .await;
+    }
+    assert_eq!(s.kept_as("theirs"), theirs);
+    s.also("theirs", |s| {
+        s["ca"] = json!(kept_ca(&torngat_pki::Ca::generate().unwrap()));
+    });
+    let anew = [&SWITCH_THERE[..], &["--as", "theirs"]].concat();
+    s.sends_nothing(&anew, &["theirs of another cluster (https://"])
+        .await;
+    for name in ["theirs", "mine"] {
+        std::fs::remove_file(s.path(&format!("{name}.json"))).unwrap();
+    }
+
+    // Of a later torngat, perhaps.
+    let later = br#"{"version": 9}"#;
+    write_private(&s.path("partner.json"), later);
+    let there = ["project", "list", "--org", "partner"];
+    for args in [
+        &SWITCH_THERE[..],
+        &[&SWITCH_THERE[..], &["--as", "partner"]].concat(),
+        &[&["--session", "acme"], &SWITCH_THERE[..]].concat(),
+        &there,
+    ] {
+        s.sends_nothing(args, &["partner.json", "has format 9"])
+            .await;
+        assert_eq!(std::fs::read(s.path("partner.json")).unwrap(), later);
+    }
+    assert_eq!(s.current(), acme);
+    // Under another name it is in nobody's way, and that one is made again there.
+    let anew = [&SWITCH_THERE[..], &["--as", "work"]].concat();
+    for _ in 0..2 {
+        s.does(&["--session", "acme", "org", "switch", "acme"])
+            .await;
+        s.does(&anew).await;
+        assert_eq!(s.asked()[0], step(SWITCH, session_token(0)));
+        assert_eq!(s.current(), Some(json!(["work", "partner"])));
+    }
+}
+
 fn step(what: &str, token: String) -> (String, String) {
     (what.to_owned(), token)
 }
@@ -119,7 +260,7 @@ async fn a_switch_is_where_the_next_commands_act() {
 
     let o = s.does(&["org", "switch", "acme"]).await;
     assert!(
-        o.stdout.contains("now in acme (session acme)"),
+        o.stdout.contains("now in acme as ada (session acme)"),
         "{}",
         o.stdout
     );
@@ -226,11 +367,14 @@ async fn nothing_takes_the_place_of_the_current_session() {
 
     // Of a local user, and under another name.
     s.also("work", |s| {
-        s["whose"] = json!({"kind": "local_user", "uid": "uid-of-marie"});
+        s["whose"] = json!({"kind": "local_user", "uid": "uid-of-marie", "user_name": "marie"});
         s["until"] = json!(ahead(-5).format(&Rfc3339).unwrap());
     });
-    s.does(&["--session", "work", "org", "switch", "acme"])
+    let o = s
+        .does(&["--session", "work", "org", "switch", "acme"])
         .await;
+    let says = "now in acme as marie (session work)";
+    assert!(o.stdout.contains(says), "{}", o.stdout);
     let says = "`torngat --session work login --organization acme --user`";
     s.sends_nothing(&HERE, &[says]).await;
     std::fs::remove_file(s.path("work.json")).unwrap();
@@ -240,7 +384,8 @@ async fn nothing_takes_the_place_of_the_current_session() {
     // Another one that has the name since.
     s.keep(&whole);
     s.state().sessions.insert(session_token(0), held);
-    s.does(&["org", "switch", "acme"]).await;
+    s.does(&["--session", "acme", "org", "switch", "acme"])
+        .await;
     assert_eq!(s.current(), pointer);
     let gone = [
         "the current session acme is gone",
@@ -252,12 +397,24 @@ async fn nothing_takes_the_place_of_the_current_session() {
         ("organization", json!("partner")),
         ("ca", json!(kept_ca(&ca))),
         ("whose", json!({"kind": "emergency"})),
+        // Another person, of the same provider, of another one, and a local user.
+        ("whose", provider("https://idp.test", "bob")),
+        ("whose", provider("https://other.test", "ada")),
+        ("whose", json!({"kind": "local_user", "uid": "ada"})),
     ] {
         s.also("acme", |s| s[field] = other);
         s.sends_nothing(&HERE, &gone).await;
         s.sends_nothing(&["logout"], &gone).await;
         s.keep(&whole);
     }
+    // The same person's next sign-in is the current one still.
+    s.also("acme", |s| {
+        s["whose"]["client_id"] = json!("torngat-cli-2");
+        s["refresh"] = Value::Null;
+    });
+    s.does(&HERE).await;
+    s.sent();
+    s.keep(&whole);
     // A file that others can open is not taken for one that is gone.
     let open = |mode| std::fs::set_permissions(s.path("acme.json"), Permissions::from_mode(mode));
     open(0o644).unwrap();
@@ -277,7 +434,19 @@ async fn nothing_takes_the_place_of_the_current_session() {
         s.sends_nothing(&["logout"], &says).await;
         assert!(s.path("acme.json").exists());
     }
-    std::fs::write(s.pointer(), right).unwrap();
+    // Nor is a link to nothing taken for no file.
+    std::fs::remove_file(s.pointer()).unwrap();
+    std::os::unix::fs::symlink("nowhere", s.pointer()).unwrap();
+    for args in [&HERE, &NODES] {
+        s.sends_nothing(args, &["torngat/current does not say"])
+            .await;
+    }
+    // Whose it was is not known: a switch goes on with the session that is named, and no other.
+    let here = ["org", "switch", "acme"];
+    s.sends_nothing(&here, &["does not say", "`torngat --session NAME org"])
+        .await;
+    s.does(&[&["--session", "acme"], &here[..]].concat()).await;
+    assert_eq!(std::fs::read(s.pointer()).unwrap(), right);
     s.does(&HERE).await;
 }
 
@@ -536,6 +705,14 @@ async fn after_a_sign_out_of_the_current_session_nothing_is_used() {
     // The person goes on where they say.
     s.does(&["org", "switch", "acme"]).await;
     s.does(&HERE).await;
+    // By its name too, it is said that it was the current one; and not of another one.
+    s.does(&SWITCH_THERE).await;
+    s.also("work", |_| {});
+    let o = s.does(&["--session", "work", "logout"]).await;
+    assert_eq!(o.stderr, "");
+    let o = s.does(&["--session", "partner", "logout"]).await;
+    let says = "note: partner was the current session, and no other takes its place";
+    assert!(o.stderr.contains(says), "{}", o.stderr);
 }
 
 /// A switch that is refused, or that fails, changes nothing of where commands act.

@@ -122,7 +122,7 @@ exits with 2. Hidden characters in what the server says (control, bidi and zero-
 
 A change in a customer's organization says first, on standard error, where it is made and with what:
 `organization: acme (session acme)`, or `organization: acme (key in the file given to --key-file or TORNGAT_KEY_FILE)`. It is said once in
-a command, before anything is sent, also by `torngat api`. A read, a sign-in and what is of the platform say nothing. Standard output stays
+a command, before the first change is sent, also by `torngat api`. A read, a sign-in and what is of the platform say nothing. Standard output stays
 as it is.
 
 ### The current session
@@ -141,6 +141,9 @@ every terminal of this user, until the next switch. If you never switch, there i
   organization ([people of other organizations](../user/external-organizations.md#switch-to-another-organization)).
 - **Nothing takes its place by itself.** When the current session is over, or signed out, or another one has its name, commands fail and
   say what to run: no other session and no key file is used.
+- From a current session that cannot be used, `org switch ORG` goes only to a session that is there, of the same person at the same
+  cluster. To go to another one, or to have one made, name it: `torngat --session NAME org switch ORG`.
+- A session of another person at ORG is never taken unasked either: name it. The command says as whom you act.
 - The administrator's key at `~/.config/torngat/admin.pem` is not used by itself while a session is current: a command of the platform fails,
   sends nothing, and says to give `--key-file ~/.config/torngat/admin.pem`.
 - `--org` can be left out of `list` commands, of `catalog` and of `custom-constraint test`: they ask in the organization of the current session.
@@ -153,7 +156,8 @@ every terminal of this user, until the next switch. If you never switch, there i
 - `torngat logout` signs out of the current session. Switch, or run `torngat org switch --none`, before the next command.
 - `org switch` is refused while `TORNGAT_SESSION` or `TORNGAT_KEY_FILE` is set, as later commands there would not follow it.
 
-Which session is current is in `~/.config/torngat/current`, with its organization and its cluster. It holds no secret.
+Which session is current is in `~/.config/torngat/current`, with its organization, its cluster and who signed in
+(a local user's uid, or a hash). It holds no secret.
 
 ## Nodes
 

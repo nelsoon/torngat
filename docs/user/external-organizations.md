@@ -92,7 +92,7 @@ The rule above is `POST /v1/orgs/acme/denyRules?deny_rule_id=partner-reads-prod`
 Once both have agreed, sign in at your own organization as always ([Signing in](sign-in.md)), then:
 
 ```sh
-torngat org switch acme       # makes a session at acme, and later commands act there
+torngat org switch acme       # makes a session at acme, says as whom, and later commands act there
 torngat whoami                # you, with "guest": true
 torngat org switch partner    # back at your own organization
 ```
@@ -103,6 +103,7 @@ torngat org switch partner    # back at your own organization
 - A command that names another organization (`--org`, `ORG/NAME`, `--project ORG/PROJECT`) acts in that one, for that command alone:
   with your own session, or with another switch from it that you made before. If there is none, it stops and sends nothing.
 - To leave acme for good, end its session: `torngat --session acme logout`. That does not end the one at your own organization.
+  If it was the current one, commands fail until you say where to go on: `torngat org switch partner`.
 - What happens when the session is over, and how to have no current session at all, is in
   [The current session](../admin/cli.md#the-current-session).
 

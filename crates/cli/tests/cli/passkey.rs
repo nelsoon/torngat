@@ -390,7 +390,7 @@ async fn a_local_user_signs_in_with_a_passkey() {
     let said = "signed in to acme as marie, session acme, until ";
     assert!(o.stdout.contains(said), "{}", o.stdout);
     let kept = s.kept();
-    let whose = json!({"kind": "local_user", "uid": "uid-of-marie"});
+    let whose = json!({"kind": "local_user", "uid": "uid-of-marie", "user_name": "marie"});
     assert_eq!((&kept["whose"], &kept["refresh"]), (&whose, &json!(null)));
     assert_eq!(kept["token"], session_token(1));
     assert_eq!(s.sent(), [redeem()]);

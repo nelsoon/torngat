@@ -3,9 +3,13 @@
 //! `torngat org switch` makes the file, and `--none` removes it. A sign-in changes it where it is there.
 //! Without it, and so for whoever never switches, the session is found as it always was ([`super::chosen`]).
 //!
-//! The file names the session, and which organization and cluster it was of: another session that has the
-//! name since is not used. Where the current session is over, gone or another one, the command fails: no
+//! The file names the session, and of which organization, cluster and person it was: another session that has
+//! the name since is not used. Where the current session is over, gone or another one, the command fails: no
 //! other session and no key file takes its place by itself.
+
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use sha2::{Digest as _, Sha256};
 
 use super::*;
 
@@ -22,6 +26,8 @@ pub(crate) struct Current {
     pub(crate) organization: Name,
     /// The fingerprint of its CA.
     cluster: String,
+    /// Who signed in ([`Session::user`]).
+    user: String,
 }
 
 fn pointer() -> Result<FileArg, String> {
@@ -32,40 +38,46 @@ fn pointer() -> Result<FileArg, String> {
 pub(crate) fn current() -> Option<Result<Current, String>> {
     // Without a HOME there is no file of this person.
     let file = pointer().ok()?;
-    let open = match File::open(file.path()) {
-        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
-            return None;
-        }
-        open => open,
-    };
-    let read = open.map_err(|e| e.to_string()).and_then(|open| {
-        let about = open.metadata().map_err(|e| e.to_string())?;
-        if about.uid() != rustix::process::geteuid().as_raw() || about.mode() & 0o022 != 0 {
-            return Err("other users can change it".into());
-        }
-        let mut bytes = Vec::new();
-        open.take(MAX_FILE as u64)
-            .read_to_end(&mut bytes)
-            .map_err(|e| e.to_string())?;
-        match serde_json::from_slice::<Current>(&bytes) {
-            Ok(current) if current.version == POINTER_VERSION => Ok(current),
-            _ => Err("it is not of this torngat's format".into()),
-        }
-    });
+    // A link to nothing is no file that is not there.
+    if let Err(e) = std::fs::symlink_metadata(file.path())
+        && matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
+    {
+        return None;
+    }
+    let read = File::open(file.path())
+        .map_err(|e| e.to_string())
+        .and_then(|open| {
+            let about = open.metadata().map_err(|e| e.to_string())?;
+            if about.uid() != rustix::process::geteuid().as_raw() || about.mode() & 0o022 != 0 {
+                return Err("other users can change it".into());
+            }
+            let mut bytes = Vec::new();
+            open.take(MAX_FILE as u64)
+                .read_to_end(&mut bytes)
+                .map_err(|e| e.to_string())?;
+            match serde_json::from_slice::<Current>(&bytes) {
+                Ok(current) if current.version == POINTER_VERSION => Ok(current),
+                _ => Err("it is not of this torngat's format".into()),
+            }
+        });
     Some(read.map_err(|why| {
-        format!("{file} does not say which session is the current one ({why}): {CHOOSE}")
+        format!(
+            "{file} does not say which session is the current one ({why}): `torngat --session NAME org \
+             switch ORG`, or `torngat org switch --none`"
+        )
     }))
 }
 
 impl Current {
     /// `session`, kept in `place`, as the current one.
-    fn of(place: &Place, session: &Session) -> Self {
-        Self {
+    fn of(place: &Place, session: &Session) -> Result<Self, String> {
+        Ok(Self {
             version: POINTER_VERSION,
             session: place.name.clone(),
             organization: session.organization.clone(),
             cluster: session.cluster.clone(),
-        }
+            user: session.user()?,
+        })
     }
 
     /// Where the session is kept, if it is still the one that was made the current one.
@@ -80,7 +92,7 @@ impl Current {
         let mut place = Place::new(config_file("sessions")?, self.session.clone());
         place.is_current = true;
         let is_it = match place.read() {
-            Ok(s) => Self::of(&place, &s) == *self && s.may_be_current().is_ok(),
+            Ok(s) => Self::of(&place, &s).as_ref() == Ok(self),
             Err(_) => place.file("json").path().exists(),
         };
         if !is_it {
@@ -90,6 +102,24 @@ impl Current {
             ));
         }
         Ok(place)
+    }
+
+    /// Whether `place` has it.
+    pub(super) fn is_kept_in(&self, place: &Place) -> bool {
+        self.session == place.name && self.place_to_remove().is_ok()
+    }
+
+    /// The session of the person at their own organization that it is, or is made of.
+    fn home(&self) -> Result<(Place, Session), String> {
+        let place = self.place()?;
+        let session = place.read()?;
+        let Some(home) = &session.home else {
+            return Ok((place, session));
+        };
+        place.home_of(&session, home)?;
+        let home = Place::new(place.dir.clone(), home.session.clone());
+        let session = home.read()?;
+        Ok((home, session))
     }
 
     /// Said when its file is removed.
@@ -102,11 +132,18 @@ impl Current {
 }
 
 impl Session {
-    /// Refuses one that is used by its name alone, so that a script, or a sign-in for an emergency, does not
-    /// move a person's commands.
-    fn may_be_current(&self) -> Result<(), String> {
-        let whose = match self.whose {
-            Whose::Provider(_) | Whose::LocalUser { .. } => return Ok(()),
+    /// Who signed in, for the file that says which session is current: a local user's uid, and of a person of a
+    /// provider a hash, as nothing reads who it is. Refused for one that is used by its name alone, so that a
+    /// script, or a sign-in for an emergency, does not move a person's commands.
+    fn user(&self) -> Result<String, String> {
+        let whose = match &self.whose {
+            Whose::LocalUser { uid, .. } => return Ok(format!("uid:{uid}")),
+            Whose::Provider(at) => {
+                // As a list, no two pairs are the same text.
+                let both = serde_json::to_vec(&(&at.issuer, &at.subject));
+                let hash = Sha256::digest(both.map_err(|e| e.to_string())?);
+                return Ok(format!("sha256:{}", URL_SAFE_NO_PAD.encode(hash)));
+            }
             Whose::SuperAdmin {} => "the super admin",
             Whose::ServiceAccount(_) => "a service account",
         };
@@ -114,11 +151,30 @@ impl Session {
             "a session of {whose} never is the current one: give --session with each command that needs it"
         ))
     }
+
+    /// Who signed in, as the person knows it.
+    fn called(&self) -> &str {
+        match &self.whose {
+            Whose::Provider(at) => &at.subject,
+            Whose::LocalUser { uid, user_name } => user_name.as_deref().unwrap_or(uid),
+            Whose::SuperAdmin {} => "the super admin",
+            Whose::ServiceAccount(by) => by.act_as.account.as_str(),
+        }
+    }
+
+    /// Why it is not taken for one of the cluster that is meant.
+    pub(super) fn of_another_cluster(&self) -> String {
+        let api = self.apis.first().map_or("?", String::as_str);
+        format!("of another cluster ({api})")
+    }
 }
 
 /// Makes `new` the current session, or none. With `follows`, only where one is current already. Whether that
 /// changed something.
 async fn set(new: Option<&Current>, follows: bool) -> Result<bool, String> {
+    if follows && current().is_none() {
+        return Ok(false);
+    }
     let file = pointer()?;
     make_folder_of(&file)?;
     let beside = |kind| -> Result<FileArg, String> {
@@ -126,6 +182,7 @@ async fn set(new: Option<&Current>, follows: bool) -> Result<bool, String> {
     };
     let lock = lock_file(&beside("lock")?, LOCK_WAIT).await?;
     let _lock = lock.ok_or("another torngat command is switching: try again")?;
+    // Another command may have removed it meanwhile.
     let there = current();
     if follows && there.is_none() {
         return Ok(false);
@@ -150,7 +207,7 @@ pub(crate) async fn follow(cli: &Cli, place: &Place) {
     }
     let moved = async {
         let session = place.read()?;
-        set(Some(&Current::of(place, &session)), true).await
+        set(Some(&Current::of(place, &session)?), true).await
     };
     match moved.await {
         Ok(false) => {}
@@ -162,12 +219,18 @@ pub(crate) async fn follow(cli: &Cli, place: &Place) {
     }
 }
 
-/// The sessions of people at their own organizations.
-fn own_sessions() -> Result<Vec<(Place, Session)>, String> {
-    let places = places(&config_file("sessions")?)?.into_iter();
-    let own = |s: &Session| !s.is_switch() && s.may_be_current().is_ok();
-    let read = places.filter_map(|p| p.read().ok().filter(own).map(|s| (p, s)));
-    Ok(read.collect())
+/// The sessions of `dir`. One that cannot be read is left out, but not where it has the `name` that another is
+/// to have.
+fn readable(dir: &std::path::Path, name: &Name) -> Result<Vec<(Place, Session)>, String> {
+    let mut found = Vec::new();
+    for place in places(dir)? {
+        match place.read() {
+            Ok(session) => found.push((place, session)),
+            Err(e) if place.name == *name => return Err(e),
+            Err(_) => {}
+        }
+    }
+    Ok(found)
 }
 
 /// The one of `found`; `None` without one. Of several the person says which.
@@ -182,19 +245,6 @@ fn one_of(found: Vec<(Place, Session)>) -> Result<Option<(Place, Session)>, Stri
     Ok(found.into_iter().next())
 }
 
-/// The session of a person at their own organization that the current one is, or is made of.
-fn home_of_current(cli: &Cli) -> Option<(Place, Session)> {
-    let place = cli.current.as_ref()?.as_ref().ok()?.place().ok()?;
-    let session = place.read().ok()?;
-    let Some(home) = &session.home else {
-        return Some((place, session));
-    };
-    place.home_of(&session, home).ok()?;
-    let home = Place::new(place.dir.clone(), home.session.clone());
-    let session = home.read().ok()?;
-    Some((home, session))
-}
-
 /// Which session `org switch` goes on with.
 enum Found {
     /// It is at the organization already.
@@ -203,50 +253,83 @@ enum Found {
     From(Place),
 }
 
-/// The session at `to` that there is, or the one that another is made of.
-fn found(cli: &Cli, to: &Name, make: bool) -> Result<Found, String> {
+/// The session at `to` that there is, or the one that another is made of, to have the name `kept`. `make`:
+/// another one is made whatever there is.
+fn found(cli: &Cli, to: &Name, kept: &Name, make: bool) -> Result<Found, String> {
+    let dir = config_file("sessions")?;
     if let Some(name) = &cli.session {
-        let place = Place::new(config_file("sessions")?, name.clone());
+        let place = Place::new(dir, name.clone());
         let session = place.read()?;
-        session.may_be_current()?;
+        session.user()?;
         return Ok(if session.organization == *to && !make {
             Found::There(place)
         } else {
             Found::From(place)
         });
     }
-    let home = home_of_current(cli);
-    let own = own_sessions()?;
-    if !make {
-        if let Some((place, session)) = home {
-            if session.organization == *to {
-                return Ok(Found::There(place));
-            }
-            let there =
-                |(_, s): &(Place, Session)| s.organization == *to && s.cluster == session.cluster;
-            return Ok(match one_of(own.into_iter().filter(there).collect())? {
-                Some((place, _)) => Found::There(place),
-                None => Found::From(place),
-            });
-        }
-        let (there, elsewhere) = own.into_iter().partition(|(_, s)| s.organization == *to);
-        if let Some((place, _)) = one_of(there)? {
-            return Ok(Found::There(place));
-        }
-        return from(elsewhere);
+    let mut own = readable(&dir, kept)?;
+    own.retain(|(_, s)| !s.is_switch() && s.user().is_ok());
+    let is_there = |(_, s): &(Place, Session)| !make && s.organization == *to;
+    let Some(current) = &cli.current else {
+        let (there, elsewhere) = own.into_iter().partition(is_there);
+        return Ok(match one_of(there)? {
+            Some((place, _)) => Found::There(place),
+            None => Found::From(match one_of(elsewhere)? {
+                Some((place, _)) => place,
+                None => the_only_to_go_from(&dir)?,
+            }),
+        });
+    };
+    let current = current.as_ref().map_err(Clone::clone)?;
+    // Where it cannot be used, no other sign-in takes its place: what is there of the same person can, and a
+    // session is made only of one that is named.
+    let home = current.home();
+    let home = match home {
+        Ok(home) if is_there(&home) => return Ok(Found::There(home.0)),
+        home => home,
+    };
+    let (there, elsewhere): (Vec<_>, Vec<_>) = own
+        .into_iter()
+        .filter(is_there)
+        .partition(|(_, s)| s.cluster == current.cluster);
+    let (same, others): (Vec<_>, Vec<_>) = there
+        .into_iter()
+        .partition(|(_, s)| s.user().as_ref() == Ok(&current.user));
+    if let Some((place, _)) = one_of(same)? {
+        return Ok(Found::There(place));
     }
-    match home {
-        Some((home, _)) => Ok(Found::From(home)),
-        None => from(own),
+    let name_it = |name: &str| format!("`torngat --session {name} org switch {to}`");
+    if let Some((place, session)) = others.first() {
+        return Err(format!(
+            "the session {} at {to} is of another person ({}) than the current one: to switch to it, {}. \
+             Nothing was changed",
+            place.name,
+            session.called(),
+            name_it(place.name.as_str())
+        ));
     }
+    home.map(|(place, _)| Found::From(place)).map_err(|e| {
+        let other = elsewhere.first().map(|(place, session)| {
+            format!(
+                ". The session {} at {to} is {}",
+                place.name,
+                session.of_another_cluster()
+            )
+        });
+        format!(
+            "{e}{}. No other session is used by itself: say which one to go from, or to, with {}. Nothing was \
+             changed",
+            other.unwrap_or_default(),
+            name_it("NAME")
+        )
+    })
 }
 
-/// Of the one session of `own`.
-fn from(own: Vec<(Place, Session)>) -> Result<Found, String> {
-    Ok(Found::From(match one_of(own)? {
-        Some((place, _)) => place,
-        None => the_only()?,
-    }))
+/// The one session of `dir`, where no person has one at their own organization.
+fn the_only_to_go_from(dir: &std::path::Path) -> Result<Place, String> {
+    let place = only(dir)?.ok_or("there is no session: sign in first, with `torngat login`")?;
+    place.read()?.user()?;
+    Ok(place)
 }
 
 /// `torngat org switch`: later commands act in another organization, with the session that is kept there: the
@@ -271,27 +354,28 @@ pub(crate) async fn switch(cli: &Cli, a: &SwitchArgs) -> Result<(), String> {
     if cli.key_file.is_some() {
         return Err("this needs your session (--session), not a key file".into());
     }
-    let (place, how) = match found(cli, to, a.name.is_some())? {
+    let kept = kept_at(to, a.name.as_ref())?;
+    let (place, how) = match found(cli, to, &kept.name, a.name.is_some())? {
         Found::There(place) => (place, String::new()),
         Found::From(home) => {
-            let place = kept_at(to, a.name.as_ref())?;
             let c = crate::with_session(cli)(home)?;
             let home = c.session().ok_or("this needs your session (--session)")?;
-            let told = place.keep_switch(&c, home, to).await?;
+            let told = kept.keep_switch(&c, home, to).await?;
             let how = format!(
-                " as {}, until {}, then renewed with the session {}",
-                told.subject, told.until, home.name
+                ", until {}, then renewed with the session {}",
+                told.until, home.name
             );
-            (place, how)
+            (kept, how)
         }
     };
     let name = &place.name;
     let session = place.read()?;
-    let made = set(Some(&Current::of(&place, &session)), false).await;
+    let made = set(Some(&Current::of(&place, &session)?), false).await;
     made.map_err(|e| format!("the session {name} is kept, and is not the current one: {e}"))?;
     let mut text = format!(
-        "now in {to}{how} (session {name}), in every terminal of this user. To keep one terminal elsewhere: \
-         TORNGAT_SESSION=NAME\n"
+        "now in {to} as {}{how} (session {name}), in every terminal of this user. To keep one terminal \
+         elsewhere: TORNGAT_SESSION=NAME\n",
+        session.called()
     );
     if let Some(key) = administrator_key() {
         text.push_str(&format!(
@@ -375,22 +459,19 @@ impl Place {
             organization: current.organization.clone(),
         };
         let home = current.home.as_ref().unwrap_or(&own);
-        let is_linked = |place: &Self| {
-            place.read().is_ok_and(|s| {
-                let same_sign_in = match &s.home {
-                    None => place.name == home.session,
-                    Some(of) => of == home,
-                };
-                same_sign_in
-                    && s.organization == *to
-                    && s.cluster == current.cluster
-                    && s.whose.is(&current.whose)
-            })
-        };
-        let mut found = places(&self.dir)?;
-        found.retain(is_linked);
+        let mut found = readable(&self.dir, to)?;
+        found.retain(|(place, s)| {
+            let same_sign_in = match &s.home {
+                None => place.name == home.session,
+                Some(of) => of == home,
+            };
+            same_sign_in
+                && s.organization == *to
+                && s.cluster == current.cluster
+                && s.whose.is(&current.whose)
+        });
         match found.len() {
-            1 => Ok(found.remove(0)),
+            1 => Ok(found.remove(0).0),
             0 => Err(format!(
                 "the current session {} is of the organization {}, and no session at {to} goes with it: \
                  `torngat org switch {to}`, or give the name of another one with --session. Nothing was sent",

@@ -627,14 +627,19 @@ async fn a_session_sends_its_token_without_a_certificate_and_to_its_organization
     for (_, file) in &kept {
         std::fs::remove_file(file).unwrap();
     }
-    for args in [
-        &["whoami"][..],
-        &["api", "GET", "/v1/orgs/acme/projects"],
-        &["org", "switch", "partner"],
+    const NO_KEY: &str = "does nothing in a customer's organization";
+    for (args, why) in [
+        (&["whoami"][..], NO_KEY),
+        (&["api", "GET", "/v1/orgs/acme/projects"], NO_KEY),
+        // It takes no key at all.
+        (
+            &["org", "switch", "partner"],
+            "there is no session: sign in first",
+        ),
     ] {
         let o = s.run(args).await;
         assert_eq!(o.code, 1, "{args:?}");
-        for says in ["does nothing in a customer's organization", "torngat login"] {
+        for says in [why, "torngat login"] {
             assert!(o.stderr.contains(says), "{args:?}: {}", o.stderr);
         }
     }
@@ -1571,7 +1576,9 @@ async fn a_person_goes_to_another_organization() {
     let again = [sent(SWITCH, session_token(0)), sent(LEAVE, switch_token(1))];
     assert_eq!(s.sent(), again);
     let o = s.run(&["--session", "partner", "logout"]).await;
-    assert_eq!((o.code, o.stderr.as_str()), (0, ""));
+    let said = "note: partner was the current session, and no other takes its place: \
+                `torngat org switch ORG`, or `torngat org switch --none`\n";
+    assert_eq!((o.code, o.stderr.as_str()), (0, said));
     assert_eq!(s.sent(), [sent(LEAVE, switch_token(2))]);
     assert!(!s.path("partner.json").exists() && s.path("acme.json").exists());
     assert!(s.state().sessions.contains_key(&session_token(0)));

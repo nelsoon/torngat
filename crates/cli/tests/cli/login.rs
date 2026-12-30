@@ -531,9 +531,17 @@ async fn a_sign_in_is_the_current_session_only_where_there_is_one() {
         l.succeed();
         let o = l.end();
         assert_eq!(o.code, 0, "{}", o.stderr);
+        assert!(!o.stderr.contains("not the current"), "{}", o.stderr);
         o.stderr.contains("is the current session now")
     };
+    // Without one, not even the lock is asked for.
+    let lock = s.path("../current.lock");
+    let held = std::fs::File::create(&lock).unwrap();
+    held.lock().unwrap();
     assert!(!signs_in("acme", false));
+    std::fs::remove_file(&lock).unwrap();
+    assert!(!signs_in("acme", false));
+    assert!(!lock.exists());
     assert_eq!(s.current(), None);
     assert_eq!(s.run(&["org", "switch", "acme"]).await.code, 0);
     let first = Some(json!(["acme", "acme"]));
