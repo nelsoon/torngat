@@ -4,14 +4,14 @@ use clap::Subcommand;
 use serde_json::json;
 use torngat_api::Name;
 use torngat_api::access::{CreateEligibilityRequest, EligibilitySpec, Member, check_seconds};
-use torngat_api::iam::{Identity, Node, Principal, RoleName, RoleOwner};
+use torngat_api::iam::{Node, Principal, RoleName, RoleOwner};
 
 use crate::Cli;
 use crate::access::{ADMIN, On, Where, parse_principal, parse_role};
 use crate::common::{answer, encode, list_all, show_items};
 use crate::http::Client;
 use crate::output;
-use crate::user::{by_uid, warn_of_codes};
+use crate::user::{Gets, by_uid, warn_of_codes};
 
 #[derive(Subcommand, Debug)]
 pub(crate) enum EligibleCmd {
@@ -148,22 +148,23 @@ pub(crate) async fn run(c: &Client, cli: &Cli, cmd: &EligibleCmd) -> Result<(), 
                 },
             };
             asked.validate().map_err(|e| e.to_string())?;
+            if let (ADMIN, None, Node::Organization { org }) =
+                (role.as_str(), role_owner, &asked.node)
+            {
+                let asks = (&asked.spec.principal, "can become administrator");
+                let approve = asked.spec.approvers.iter();
+                let approve = approve.map(|m| (m, "can make somebody administrator"));
+                let users: Vec<Gets<'_>> = std::iter::once(asks)
+                    .chain(approve)
+                    .filter(|(m, _)| matches!(m, Member::User(_)))
+                    .map(|(m, gets)| (m.identity(), gets))
+                    .collect();
+                warn_of_codes(c, org, "eligibility", &users).await;
+            }
             let body = json!(asked).to_string().into_bytes();
             answer(&c.request("POST", &path, Some(body)).await?);
             if let Some(note) = note_of_one(&asked.spec.approvers) {
                 eprintln!("{note}");
-            }
-            // Who approves can make an administrator too.
-            if let (ADMIN, None, Node::Organization { org }) =
-                (role.as_str(), role_owner, &asked.node)
-            {
-                let spec = &asked.spec;
-                let members = std::iter::once(&spec.principal).chain(&spec.approvers);
-                let users: Vec<&Identity> = members
-                    .filter(|m| matches!(m, Member::User(_)))
-                    .map(Member::identity)
-                    .collect();
-                warn_of_codes(c, org, &users).await;
             }
         }
         EligibleCmd::List { on } => {

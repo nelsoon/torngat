@@ -8,21 +8,23 @@ the first one.
 ## Add a user
 
 ```sh
-torngat user create marie --org acme --display-name "Marie Tremblay" --out marie-code
+torngat user create acme/marie --display-name "Marie Tremblay" --out marie-code
 ```
 
 The answer has the user, with a `metadata.uid`. The file has a **code**, which is shown nowhere else. With it Marie makes her first passkey.
 
 1. Give her four things: the address of the [sign-in page](sign-in.md#sign-in-with-a-passkey), your organization's name, her user name and the
    code, the code in a way that nobody else can read. **Whoever uses it is Marie.** Then delete the file.
-2. She makes her passkey. The code can be used once, for a day, or for `--ttl-seconds`, a minute to a week. `torngat user get marie --org acme` then
+2. She makes her passkey. The code can be used once, for a day, or for `--ttl-seconds`, a minute to a week. `torngat user get acme/marie` then
    says `active`.
 3. A new user has no role. Give her one: `torngat access grant viewer user:local/marie --org acme`.
 
 - **Give the role `admin`, or an [eligibility](access.md#say-who-may-get-a-role-for-a-time) for it, once she has made her passkey.** A code that was
-  made before is still good after it, and whoever has it is then an `admin`. The client warns you when you do it earlier.
+  made before is still good after either, and whoever has it is then an `admin`, or can become one. The client
+  warns you, before it asks for the role, when a code of hers can still be used. If somebody else can have the code, take the role or the
+  eligibility away first, then run `torngat user reset-passkeys acme/marie`: once she has `admin`, only the emergency account can make her next code.
 - **If the file is lost, or the client says that the code may be lost**, the user can be there all the same: they keep the name, and one of the 256 places.
-  Make a new code with `torngat user reset`, or delete the user.
+  Make a new code with `torngat user reset-passkeys acme/marie`, or delete the user.
 - An organization can have 256 local users, disabled ones included. Service accounts are not among them.
 
 ## Name a user
@@ -40,7 +42,7 @@ allowed to read users. With `user:local/UID` nobody is looked for: a program tha
 ## Keep somebody out
 
 ```sh
-torngat user disable marie --org acme
+torngat user disable acme/marie
 ```
 
 She is out from the next request on, and her sessions end. A code that was not used yet is gone. It works while the operator has frozen the
@@ -50,9 +52,9 @@ organization.
   `--acknowledge-lock-out`. Look first whether your [emergency account](access.md#the-emergency-account) opens: when it does
   not, only the operator can let somebody in again, by a recovery of it.
 - Sent again for a user who is disabled already, it ends a code that a reset made since then.
-- `torngat user enable marie --org acme` lets her in again, **with all the passkeys that she had**, a stolen one too: remove that
+- `torngat user enable acme/marie` lets her in again, **with all the passkeys that she had**, a stolen one too: remove that
   one, or reset, before you enable. No session comes back: she signs in again. If she had no passkey yet, make a new code.
-- `torngat user revoke-sessions marie --org acme` ends her sessions and nothing else: for a lost laptop, for example. While your
+- `torngat user revoke-sessions acme/marie` ends her sessions and nothing else: for a lost laptop, for example. While your
   organization is frozen, use `disable`.
 
 ## A passkey is lost or stolen
@@ -60,22 +62,24 @@ organization.
 **She has another one**: take the lost one away. Her sessions end too.
 
 ```sh
-torngat user remove-passkey marie phone --org acme
+torngat user remove-passkey acme/marie phone
 ```
 
-It works while your organization is frozen. The last one is never taken away: use `reset` or `disable`.
+It works while your organization is frozen. The last one is never taken away: use `reset-passkeys` or `disable`.
 **If somebody uses the stolen passkey now, disable her first**, then take it away, then enable: who signs in again and
 again can make `remove-passkey` fail, but not `disable`.
 
 **She lost every passkey**: reset her.
 
 ```sh
-torngat user reset marie --org acme --out marie-code
+torngat user reset-passkeys acme/marie --out marie-code
 ```
 
-The file has a new code, for as long as when she was created. **None of her passkeys signs in from then on**, also if the code is never used, and her
+The file has a new code; `--ttl-seconds` says how long it can be used, as at `create`. **None of her passkeys signs in from then on**, also if the code is never used, and her
 sessions end. The passkey that she makes with it replaces them all. For yourself, or the last `admin`, it asks for `--acknowledge-lock-out` too.
 
+- The client shows her `uid` and her display name, and asks for her name again (`--confirm marie` without a terminal). If the name went to
+  somebody else meanwhile, it is their passkeys that stop: the client says whose, and deletes the file with their code. Tell them, and reset them for a code of their own.
 - **Be sure that it is Marie who asks.** Whoever has the code is Marie, with all her roles, and every `admin` can make one for every user
   who is no `admin` and cannot become or approve one. Nobody in your organization is told: until the code is used she shows as `reset`, and
   afterwards only the `create_time` of her passkey says that it is new. She finds that her own passkey no longer works.
@@ -92,10 +96,10 @@ sessions end. The passkey that she makes with it replaces them all. For yourself
 
 ## Rename and delete
 
-- `torngat user update marie --org acme --display-name "Marie T."` changes the name for people to read.
-- `torngat user rename marie marie-t --org acme` gives her another name to sign in with. She is the same
+- `torngat user update acme/marie --display-name "Marie T."` changes the name for people to read.
+- `torngat user rename acme/marie marie-t` gives her another name to sign in with. She is the same
   user: her roles, passkeys and sessions stay. The earlier name is free, and somebody else can get it.
-- `torngat user delete marie --org acme` deletes her, for good: disable her first, and remove the role bindings, the deny rules and the
+- `torngat user delete acme/marie` deletes her, for good: disable her first, and remove the role bindings, the deny rules and the
   eligibilities that name her, as who may ask or as an approver. The refusal says which they are. An exception of a deny rule does not count: a
   deleted user is let through no more. Somebody created later under the name is another person, with none of her roles.
 

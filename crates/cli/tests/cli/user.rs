@@ -4,7 +4,12 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use time::format_description::well_known::Rfc3339;
+
 use super::*;
+
+/// What is said of a code that can still be used.
+const STILL_USED: &str = "can still be used";
 
 struct Users {
     e: Env,
@@ -48,13 +53,13 @@ impl Users {
     }
 
     async fn create(&self, name: &str) -> String {
-        let line = format!("user create {name} --org acme");
+        let line = format!("user create acme/{name} --display-name of-{name}");
         let (user, _) = self.coded(&line, name).await;
         user["metadata"]["uid"].as_str().unwrap().to_owned()
     }
 
     async fn state(&self, name: &str) -> Value {
-        let user = self.ok(&format!("user get {name} --org acme")).await.json();
+        let user = self.ok(&format!("user get acme/{name}")).await.json();
         user["status"]["state"].clone()
     }
 
@@ -67,8 +72,15 @@ impl Users {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_user_is_managed_by_the_commands() {
     let u = Users::new().await;
-    let line = "user create marie --org acme --display-name Marie --ttl-seconds 3600";
+    // The API's own time for a code is a day.
+    let within_the_hour = |user: &Value| {
+        let until = user["status"]["code_expire_time"].as_str().unwrap();
+        let until = time::OffsetDateTime::parse(until, &Rfc3339).unwrap();
+        until <= time::OffsetDateTime::now_utc() + time::Duration::HOUR
+    };
+    let line = "user create acme/marie --display-name Marie --ttl-seconds 3600";
     let (made, code) = u.coded(line, "code").await;
+    assert!(within_the_hour(&made), "{made}");
     let uid = made["metadata"]["uid"].as_str().unwrap();
     assert_eq!(made["spec"]["display_name"], "Marie");
     assert_eq!(made["status"]["state"], "invited");
@@ -78,48 +90,105 @@ async fn a_user_is_managed_by_the_commands() {
     assert_eq!(row[5], "Marie", "{list}");
 
     // A file that is there costs no code.
-    let again = format!(
-        "user create bob --org acme --out {}",
-        u.file("code").display()
-    );
+    let again = format!("user create acme/bob --out {}", u.file("code").display());
     assert_eq!(u.run(&again).await.code, 1);
     assert_eq!(std::fs::read_to_string(u.file("code")).unwrap(), code);
-    assert_eq!(u.run("user get bob --org acme").await.code, 1);
+    assert_eq!(u.run("user get acme/bob").await.code, 1);
 
-    let o = u.ok("user update marie --org acme --display-name M").await;
+    let o = u.ok("user update acme/marie --display-name M").await;
     assert_eq!(o.json()["spec"]["display_name"], "M");
-    let o = u.ok("user rename marie marie-t --org acme").await;
+    let o = u.ok("user rename acme/marie marie-t").await;
     assert_eq!(o.json()["metadata"]["uid"], uid);
-    u.ok("user revoke-sessions marie-t --org acme").await;
-    let o = u.run("user remove-passkey marie-t phone --org acme").await;
+    u.ok("user revoke-sessions acme/marie-t").await;
+    let o = u.run("user remove-passkey acme/marie-t phone").await;
     assert_eq!(o.code, 1, "she has none: {}", o.stdout);
 
-    u.ok("user disable marie-t --org acme").await;
+    u.ok("user disable acme/marie-t").await;
     assert_eq!(u.state("marie-t").await, "disabled");
-    u.ok("user enable marie-t --org acme").await;
+    u.ok("user enable acme/marie-t").await;
     assert_eq!(u.state("marie-t").await, "invited");
 
     let new = u.file("new");
-    let reset = format!("user reset marie-t --org acme --out {}", new.display());
-    let o = u.run(&reset).await;
+    let reset = "user reset-passkeys acme/marie-t";
+    let o = u.run(&format!("{reset} --out {}", new.display())).await;
     assert_eq!(o.code, 1);
     assert!(o.stderr.contains("--confirm marie-t"), "{}", o.stderr);
+    let who = format!("acme/marie-t, uid {uid} (M), stops");
+    assert!(o.stderr.contains(&who), "{}", o.stderr);
     assert!(!new.exists(), "no code, no file");
-    let (_, other) = u
-        .coded("user reset marie-t --org acme --confirm marie-t", "new")
-        .await;
+    let reset = format!("{reset} --confirm marie-t --ttl-seconds 3600");
+    let (made, other) = u.coded(&reset, "new").await;
+    assert!(within_the_hour(&made), "{made}");
     assert_ne!(other, code);
 
-    let delete = "user delete marie-t --org acme --confirm marie-t";
+    let delete = "user delete acme/marie-t --confirm marie-t";
     let o = u.run(delete).await;
     assert_eq!(o.code, 1);
     assert!(o.stderr.contains("not disabled"), "{}", o.stderr);
-    u.ok("user disable marie-t --org acme").await;
-    let o = u.run("user delete marie-t --org acme").await;
+    u.ok("user disable acme/marie-t").await;
+    let o = u.run("user delete acme/marie-t").await;
     assert!(o.stderr.contains("--confirm marie-t"), "{}", o.stderr);
     assert_eq!(u.state("marie-t").await, "disabled");
     u.ok(delete).await;
-    assert_eq!(u.run("user get marie-t --org acme").await.code, 1);
+    assert_eq!(u.run("user get acme/marie-t").await.code, 1);
+    u.end().await;
+}
+
+/// The only one who has `admin` is kept out only by whoever says that they know it.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_last_admin_is_disabled_only_when_that_is_acknowledged() {
+    let u = Users::new().await;
+    u.create("marie").await;
+    u.ok("access grant admin user:local/marie --org acme").await;
+    let o = u.run("user disable acme/marie").await;
+    assert_eq!(o.code, 1, "{}", o.stdout);
+    assert!(
+        o.stderr.contains("nobody else has the role"),
+        "{}",
+        o.stderr
+    );
+    assert_eq!(u.state("marie").await, "invited");
+    u.ok("user disable acme/marie --acknowledge-lock-out").await;
+    assert_eq!(u.state("marie").await, "disabled");
+    u.end().await;
+}
+
+/// The name goes to another user between the question and the reset: it is said whose passkeys stopped, and
+/// nobody gets the code.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reset_of_another_user_than_was_shown_is_an_error() {
+    let u = Users::new().await;
+    let (marie, bob) = (u.create("marie").await, u.create("bob").await);
+    let (dir, api) = (u.e.dir.path().to_owned(), u.e.api.clone());
+    let renamed = Arc::new(move |_: &str, path: &str, _| {
+        if path.ends_with(":resetPasskeys") {
+            for line in ["acme/marie marie-old", "acme/bob marie"] {
+                let line: Vec<_> = "user rename".split(' ').chain(line.split(' ')).collect();
+                let ca = dir.join(CA);
+                let mut cmd = command(&dir, &line, "key", [&api, &api], Some(&ca));
+                let o = tokio::task::block_in_place(|| cmd.output().unwrap());
+                assert!(o.status.success(), "{o:?}");
+            }
+        }
+        None
+    });
+    let api = u.e.api_failing(renamed).await;
+    let out = u.file("code");
+    let reset = format!(
+        "user reset-passkeys acme/marie --confirm marie --out {}",
+        out.display()
+    );
+    let line: Vec<_> = reset.split(' ').collect();
+    let o = u.e.exec(&line, "key", &api).await;
+    assert_eq!(o.code, 1, "{}", o.stdout);
+    assert_eq!(o.stdout, "");
+    let whose = format!(
+        "the passkeys of uid {bob} (of-bob) were stopped, not those of uid {marie} (of-marie)"
+    );
+    assert!(o.stderr.contains(&whose), "{}", o.stderr);
+    assert!(!o.stderr.contains("hand it over"), "{}", o.stderr);
+    assert!(!o.stderr.contains("torngate1."), "{}", o.stderr);
+    assert!(!out.exists());
     u.end().await;
 }
 
@@ -128,10 +197,11 @@ async fn a_user_is_managed_by_the_commands() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_code_that_may_be_lost_is_said() {
     let u = Users::new().await;
+    u.create("marie").await;
     let out = u.file("code");
-    let create = format!("user create marie --org acme --out {}", out.display());
+    let create = format!("user create acme/bob --out {}", out.display());
     let reset = format!(
-        "user reset marie --org acme --confirm marie --out {}",
+        "user reset-passkeys acme/marie --confirm marie --out {}",
         out.display()
     );
     for (line, says) in [
@@ -159,13 +229,17 @@ async fn a_local_user_is_named_by_their_name() {
     let u = Users::new().await;
     let (marie, bob) = (u.create("marie").await, u.create("bob").await);
     let shown = format!("user:local/{marie} (marie)");
-    let warns = "warning: marie has no passkey that signs in";
+    let warns = |name: &str, gets: &str| {
+        format!(
+            "warning: a code for a passkey of {name} can still be used: whoever has it {gets} of acme."
+        )
+    };
 
     let o = u
         .ok("access grant viewer user:local/marie --org acme")
         .await;
     assert_eq!(o.json()["spec"]["principal"]["id"], *marie);
-    assert!(!o.stderr.contains("passkey that signs in"), "{}", o.stderr);
+    assert!(!o.stderr.contains(STILL_USED), "{}", o.stderr);
     let list = u.ok("access list --org acme").await.stdout;
     assert!(list.contains(&shown), "{list}");
     let why =
@@ -175,7 +249,8 @@ async fn a_local_user_is_named_by_their_name() {
     let o = u
         .ok(&format!("access grant admin user:local/{marie} --org acme"))
         .await;
-    assert!(o.stderr.contains(warns), "{}", o.stderr);
+    let warning = warns("marie", "becomes administrator");
+    assert!(o.stderr.contains(&warning), "{}", o.stderr);
     assert!(!o.stderr.contains("bob"), "{}", o.stderr);
 
     let none = u
@@ -190,19 +265,19 @@ async fn a_local_user_is_named_by_their_name() {
 
     let add = "access eligible add --org acme --user local/marie --approver user:local/bob --role";
     let o = u.ok(&format!("{add} viewer")).await;
-    assert!(!o.stderr.contains("passkey that signs in"), "{}", o.stderr);
+    assert!(!o.stderr.contains(STILL_USED), "{}", o.stderr);
     let spec = &o.json()["spec"];
     assert_eq!(
         (&spec["principal"]["id"], &spec["approvers"][0]["id"]),
         (&json!(marie), &json!(bob))
     );
     let o = u.ok(&format!("{add} admin")).await;
-    assert!(o.stderr.contains(warns), "{}", o.stderr);
-    assert!(
-        o.stderr.contains("warning: bob has no passkey"),
-        "{}",
-        o.stderr
-    );
+    for warning in [
+        warns("marie", "can become administrator"),
+        warns("bob", "can make somebody administrator"),
+    ] {
+        assert!(o.stderr.contains(&warning), "{}", o.stderr);
+    }
     let list = u.ok("access eligible list --org acme").await.stdout;
     assert!(list.contains(&shown), "{list}");
     assert!(list.contains(&format!("user:local/{bob} (bob)")), "{list}");
@@ -216,6 +291,37 @@ async fn a_local_user_is_named_by_their_name() {
             list.contains(&format!("user:local/{uid} ({name})")),
             "{list}"
         );
+    }
+    u.end().await;
+}
+
+/// The warning of a code is there before the role or the eligibility is asked for, so also when the answer is
+/// lost; and when nobody could look, that is said and the role is given.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_warning_of_a_code_does_not_wait_for_the_answer() {
+    let u = Users::new().await;
+    let marie = u.create("marie").await;
+    let bob = u.create("bob").await;
+    let grant = format!("access grant admin user:local/{marie} --org acme");
+    let add = format!(
+        "access eligible add --org acme --role admin --user local/{marie} --approver user:local/{bob}"
+    );
+    let lost =
+        u.e.api_failing(Arc::new(|method, _, _| (method == "POST").then_some(503)));
+    let lost = lost.await;
+    let unseen = u.e.api_failing(Arc::new(|_, path, _| {
+        path.ends_with("/users").then_some(403)
+    }));
+    let unseen = unseen.await;
+    for line in [&grant, &add] {
+        let line: Vec<_> = line.split(' ').collect();
+        let o = u.e.exec(&line, "key", &lost).await;
+        assert_eq!(o.code, 1);
+        assert!(o.stderr.contains(STILL_USED), "{}", o.stderr);
+        let o = u.e.exec(&line, "key", &unseen).await;
+        assert_eq!(o.code, 0, "{}", o.stderr);
+        let said = o.stderr.matches("it could not be checked").count();
+        assert_eq!(said, 1, "{}", o.stderr);
     }
     u.end().await;
 }

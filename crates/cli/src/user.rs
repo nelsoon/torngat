@@ -3,7 +3,7 @@
 //!
 //! The code for a passkey goes to a new file, and is never printed.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use clap::{Args, Subcommand};
 use serde_json::{Value, json};
@@ -12,7 +12,9 @@ use torngat_api::iam::Identity;
 use uuid::Uuid;
 
 use crate::Cli;
-use crate::common::{answer, encode, list_all, parse, parse_name, print_json, show_list};
+use crate::common::{
+    answer, encode, list_all, org_and_project, parse, parse_name, print_json, show_list,
+};
 use crate::http::{ApiError, Client};
 use crate::input::path_arg;
 use crate::members::confirm;
@@ -22,20 +24,35 @@ use crate::output;
 /// What stands in the provider's place for them.
 const LOCAL: &str = "local";
 
-/// `USER --org ORG`.
-#[derive(Args, Debug)]
-pub(crate) struct One {
-    /// The user's name, which they sign in with
-    #[arg(value_parser = parse_name)]
-    name: Name,
-    /// Their organization
-    #[arg(long, value_parser = parse_name)]
+/// `ORG/USER`.
+#[derive(Debug, Clone)]
+pub(crate) struct UserName {
     org: Name,
+    user: Name,
 }
 
-impl One {
+impl std::fmt::Display for UserName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}/{}", self.org, self.user)
+    }
+}
+
+fn parse_user(s: &str) -> Result<UserName, &'static str> {
+    // Two names, as ORG/PROJECT is.
+    let (org, user) = org_and_project(s).ok_or("ORG/USER, with valid names")?;
+    Ok(UserName { org, user })
+}
+
+#[derive(Args, Debug)]
+pub(crate) struct One {
+    /// ORG/USER, with the name that the user signs in with
+    #[arg(value_parser = parse_user)]
+    name: UserName,
+}
+
+impl UserName {
     fn path(&self) -> String {
-        format!("{}/{}", collection(&self.org), self.name)
+        format!("{}/{}", collection(&self.org), self.user)
     }
 
     async fn read(&self, c: &Client) -> Result<Value, String> {
@@ -116,7 +133,7 @@ pub(crate) enum UserCmd {
     Enable(One),
     /// For who lost every passkey: none of them signs in from now on, their sessions end, and a new code makes
     /// one new passkey. For another `admin`, with the emergency account only. Asks you to type the user's name
-    Reset {
+    ResetPasskeys {
         #[command(flatten)]
         one: One,
         #[command(flatten)]
@@ -128,8 +145,8 @@ pub(crate) enum UserCmd {
         #[arg(long, value_parser = parse_name)]
         confirm: Option<Name>,
     },
-    /// Take a passkey away from the user, and end their sessions. The last one stays: disable or reset
-    /// them for that
+    /// Take a passkey away from the user, and end their sessions. The last one stays: `disable` or
+    /// `reset-passkeys` is for that
     RemovePasskey {
         #[command(flatten)]
         one: One,
@@ -156,122 +173,153 @@ fn collection(org: &Name) -> String {
 pub(crate) async fn run(c: &Client, cli: &Cli, cmd: &UserCmd) -> Result<(), String> {
     match cmd {
         UserCmd::List { org } => show_list(c, cli, &collection(org), &output::USERS).await,
-        UserCmd::Get(one) => {
-            print_json(&one.read(c).await?);
+        UserCmd::Get(One { name }) => {
+            print_json(&name.read(c).await?);
             Ok(())
         }
         UserCmd::Create {
-            one,
+            one: One { name },
             display_name,
             code,
         } => {
-            let path = format!("{}?user_id={}", collection(&one.org), one.name);
-            let mut body = json!({"spec": {"display_name": display_name}});
-            let made = with_code(c, one, code, &path, &mut body).await;
-            Ok(made.inspect_err(|e| {
-                if may_be_made(e) {
+            let path = format!("{}?user_id={}", collection(&name.org), name.user);
+            let body = json!({"spec": {"display_name": display_name}});
+            let made = code.made(c, &path, body).await.inspect_err(|e| {
+                if e.may_be_made() {
                     eprintln!(
                         "The user may be there already, with a code that is lost. Look with `torngat user \
-                         get {name} --org {org}`; `torngat user reset {name} --org {org} --out FILE` makes \
-                         another code.",
-                        name = one.name,
-                        org = one.org
+                         get {name}`; `torngat user reset-passkeys {name} --out FILE` makes another code."
                     );
                 }
-            })?)
-        }
-        UserCmd::Update { one, display_name } => {
-            let body = json!({"spec": {"display_name": display_name}});
-            let body = body.to_string().into_bytes();
-            answer(&c.request("PATCH", &one.path(), Some(body)).await?);
+            })?;
+            show_with_code(name, &made);
             Ok(())
         }
-        UserCmd::Rename { one, new_name } => {
-            let body = json!({"name": new_name, "etag": one.etag(c).await?});
-            one.does(c, "rename", &body).await
+        UserCmd::Update {
+            one: One { name },
+            display_name,
+        } => {
+            let body = json!({"spec": {"display_name": display_name}});
+            let body = body.to_string().into_bytes();
+            answer(&c.request("PATCH", &name.path(), Some(body)).await?);
+            Ok(())
+        }
+        UserCmd::Rename {
+            one: One { name },
+            new_name,
+        } => {
+            let body = json!({"name": new_name, "etag": name.etag(c).await?});
+            name.does(c, "rename", &body).await
         }
         UserCmd::Disable {
-            one,
+            one: One { name },
             acknowledge_lock_out,
         } => {
             let body = json!({"acknowledge_lock_out": acknowledge_lock_out});
-            one.does(c, "disable", &body).await
+            name.does(c, "disable", &body).await
         }
-        UserCmd::Enable(one) => {
-            let body = json!({"etag": one.etag(c).await?});
-            one.does(c, "enable", &body).await
+        UserCmd::Enable(One { name }) => {
+            let body = json!({"etag": name.etag(c).await?});
+            name.does(c, "enable", &body).await
         }
-        UserCmd::Reset {
-            one,
+        UserCmd::ResetPasskeys {
+            one: One { name },
             code,
             acknowledge_lock_out,
             confirm: confirmed,
         } => {
+            let user = name.read(c).await?;
+            let who = who_is(&user);
             eprintln!(
-                "Every passkey of {} stops for good, and their sessions end. They sign in again once the new \
-                 code is used.",
-                one.name
+                "Every passkey of {name}, {who}, stops for good, and their sessions end. They sign in again \
+                 once the new code is used."
             );
-            confirm(("user", &one.name), confirmed.as_ref())?;
-            let path = format!("{}:resetPasskeys", one.path());
-            let mut body = json!({"acknowledge_lock_out": acknowledge_lock_out});
-            let made = with_code(c, one, code, &path, &mut body).await;
-            Ok(made.inspect_err(|e| {
-                if may_be_made(e) {
+            confirm(("user", &name.user), confirmed.as_ref())?;
+            let path = format!("{}:resetPasskeys", name.path());
+            let body = json!({"acknowledge_lock_out": acknowledge_lock_out});
+            let made = code.made(c, &path, body).await.inspect_err(|e| {
+                if e.may_be_made() {
                     eprintln!(
                         "The passkeys may be stopped already, by a code that is lost: run this again for \
                          another code."
                     );
                 }
-            })?)
+            })?;
+            // The API resets whoever has the name by then.
+            if made["user"]["metadata"]["uid"] != user["metadata"]["uid"] {
+                return Err(code.is_another_s(name, (&who, &who_is(&made["user"]))));
+            }
+            show_with_code(name, &made);
+            Ok(())
         }
-        UserCmd::RemovePasskey { one, passkey } => {
-            one.does(c, "removePasskey", &json!({"name": passkey}))
-                .await
+        UserCmd::RemovePasskey {
+            one: One { name },
+            passkey,
+        } => {
+            let body = json!({"name": passkey});
+            name.does(c, "removePasskey", &body).await
         }
-        UserCmd::RevokeSessions(one) => one.does(c, "revokeSessions", &json!({})).await,
+        UserCmd::RevokeSessions(One { name }) => name.does(c, "revokeSessions", &json!({})).await,
         UserCmd::Delete {
-            one,
+            one: One { name },
             confirm: confirmed,
         } => {
             // So that another user made under the name meanwhile stays.
-            let etag = encode(&one.etag(c).await?);
-            eprintln!("Deleting the user {} cannot be undone.", one.name);
-            confirm(("user", &one.name), confirmed.as_ref())?;
-            let path = format!("{}?etag={etag}", one.path());
+            let etag = encode(&name.etag(c).await?);
+            eprintln!("Deleting the user {name} cannot be undone.");
+            confirm(("user", &name.user), confirmed.as_ref())?;
+            let path = format!("{}?etag={etag}", name.path());
             answer(&c.request("DELETE", &path, None).await?);
             Ok(())
         }
     }
 }
 
-/// Whether a change that failed so may have been made, with a code that nobody has.
-fn may_be_made(e: &ApiError) -> bool {
-    e.is_unknown() || e.status == 200 || e.status >= 500
+/// Who `user` is beside their name, which can be another's later: the uid, and the name for people to read.
+fn who_is(user: &Value) -> String {
+    let uid = output::one_line(&output::field(user, "/metadata/uid"));
+    match user["spec"]["display_name"].as_str() {
+        None | Some("") => format!("uid {uid}"),
+        Some(display) => format!("uid {uid} ({})", output::one_line(display)),
+    }
 }
 
-/// Sends `body`, whose answer has a user and their code: writes the code to its file, and prints the user.
-async fn with_code(
-    c: &Client,
-    one: &One,
-    Code { out, ttl_seconds }: &Code,
-    path: &str,
-    body: &mut Value,
-) -> Result<(), ApiError> {
-    if let Some(seconds) = ttl_seconds {
-        body["code_ttl_seconds"] = json!(seconds);
+impl Code {
+    /// Sends `body` to `path`, whose answer has a user and their code, and writes the code to its file: the rest
+    /// of the answer.
+    async fn made(&self, c: &Client, path: &str, mut body: Value) -> Result<Value, ApiError> {
+        if let Some(seconds) = self.ttl_seconds {
+            body["code_ttl_seconds"] = json!(seconds);
+        }
+        made_secret(c, path, "code", &self.out, &body).await
     }
-    let made = made_secret(c, path, "code", Path::new(out), body).await?;
+
+    /// The code made is of another user, who got the `name` meanwhile, and not of the one `meant`: nobody gets
+    /// it. What happened, and what to do.
+    fn is_another_s(&self, name: &UserName, (meant, other): (&str, &str)) -> String {
+        let code = match std::fs::remove_file(&self.out) {
+            Ok(()) => "Their new code is deleted",
+            Err(_) => "Their new code is in the file given to --out: delete it",
+        };
+        format!(
+            "{name} is another user since you were asked: the passkeys of {other} were stopped, not those of \
+             {meant}. {code}. Tell them, and make a code for them with `torngat user reset-passkeys {name} \
+             --out FILE`. `torngat user list --org {}` shows the name that the one you meant has now",
+            name.org
+        )
+    }
+}
+
+/// Prints the user whom `made` has, and says that their code is in its file.
+fn show_with_code(name: &UserName, made: &Value) {
     print_json(&made["user"]);
     let until = made.pointer("/user/status/code_expire_time");
     eprintln!(
-        "Code for {name} of {org} written to the file given to --out (used once, expires {until}). Whoever has \
-         it signs in as {name}: hand it over in person or by a way that only they read.",
-        name = one.name,
-        org = one.org,
+        "Code for {name} written to the file given to --out (used once, expires {until}). Whoever has it \
+         signs in as {user}: hand it over in person or by a way that only they read.",
+        user = name.user,
         until = until.and_then(Value::as_str).unwrap_or("?"),
     );
-    Ok(())
 }
 
 /// Whether `who` is a local user of the organization itself.
@@ -290,11 +338,10 @@ pub(crate) async fn by_uid(
     if !is_local(who) || is_uid {
         return Ok(());
     }
-    let name = Name::new(&who.id)
+    let user = Name::new(&who.id)
         .map_err(|_| "local/ takes the name or the uid of a local user of the organization")?;
     let org = org.ok_or("no organization is named")?.clone();
-    let one = One { name, org };
-    let user = one.read(c).await.map_err(|e| {
+    let user = UserName { org, user }.read(c).await.map_err(|e| {
         format!(
             "{e}. The local user was looked for by their name; local/UID names them without that"
         )
@@ -306,34 +353,50 @@ pub(crate) async fn by_uid(
     Ok(())
 }
 
-/// Warns when one of `these`, who can have the role `admin` on `org` now, has no passkey that signs in: whoever
-/// uses the code for theirs is administrator. Never a refusal, and nothing is said to who may not list users.
-pub(crate) async fn warn_of_codes(c: &Client, org: &Name, these: &[&Identity]) {
-    if !these.iter().any(|who| is_local(who)) {
+/// Somebody who is about to get a power over an organization, and what it is: whoever has a code for their
+/// passkey `becomes administrator` of it, for one.
+pub(crate) type Gets<'a> = (&'a Identity, &'static str);
+
+/// Warns when a code of one of `these`, who are to get the role `admin` on `org` or a way to it by `what`, can
+/// still be used: whoever has it gets that. Said before it is given, so that no lost answer keeps it back. Never
+/// a refusal.
+pub(crate) async fn warn_of_codes(c: &Client, org: &Name, what: &str, these: &[Gets<'_>]) {
+    if !these.iter().any(|(who, _)| is_local(who)) {
         return;
     }
-    let Ok(users) = list_all(c, &collection(org)).await else {
-        return;
+    let users = match list_all(c, &collection(org)).await {
+        Ok(users) => users,
+        Err(e) => {
+            eprintln!(
+                "warning: it could not be checked whether a code for a passkey of the local user can still be \
+                 used, by whoever has it: {}",
+                output::one_line(&e)
+            );
+            return;
+        }
     };
-    for name in with_a_code(&users, these) {
+    for (name, gets) in with_a_code(&users, these) {
         eprintln!(
-            "warning: {name} has no passkey that signs in: whoever has the code made for {name} becomes \
-             administrator of {org}. If somebody else can have it, `torngat user disable {name} --org {org}` \
-             ends the code"
+            "warning: a code for a passkey of {name} can still be used: whoever has it {gets} of {org}. If \
+             somebody else can have it, take the {what} away first, then run `torngat user reset-passkeys \
+             {org}/{name} --out FILE`: with the {what}, only the emergency account can make their next code"
         );
     }
 }
 
-/// The names of those of `these` who sign in only once a code of theirs is used.
-fn with_a_code(users: &[Value], these: &[&Identity]) -> Vec<String> {
-    let waits = users.iter().filter(|user| {
+/// The names of those of `these` for whom a code can still be used, each with the first power that they get.
+fn with_a_code(users: &[Value], these: &[Gets<'_>]) -> Vec<(String, &'static str)> {
+    let waits = users.iter().filter_map(|user| {
+        user["status"]["code_expire_time"].as_str()?;
         let is_theirs =
-            |who: &&Identity| is_local(who) && user["metadata"]["uid"] == who.id.as_str();
-        let state = user["status"]["state"].as_str();
-        matches!(state, Some("invited" | "reset")) && these.iter().any(is_theirs)
+            |(who, _): &&Gets<'_>| is_local(who) && user["metadata"]["uid"] == who.id.as_str();
+        let (_, gets) = these.iter().find(is_theirs)?;
+        Some((
+            output::one_line(&output::field(user, "/metadata/name")),
+            *gets,
+        ))
     });
-    let names = waits.map(|user| output::one_line(&output::field(user, "/metadata/name")));
-    names.collect()
+    waits.collect()
 }
 
 #[cfg(test)]
@@ -341,10 +404,18 @@ fn with_a_code(users: &[Value], these: &[&Identity]) -> Vec<String> {
 mod tests {
     use super::*;
 
-    /// Of the users named alone, and those of the organization itself.
+    /// Of the users named alone, and those of the organization itself: whoever has a code that can still be used,
+    /// whatever their state.
     #[test]
-    fn who_has_only_a_code_is_found() {
-        let user = |name: &str, state: &str| json!({"metadata": {"name": name, "uid": format!("uid-{name}")}, "status": {"state": state}});
+    fn who_has_a_code_that_can_be_used_is_found() {
+        let user = |name: &str, state: &str| {
+            let mut user = json!({"metadata": {"name": name, "uid": format!("uid-{name}")},
+                "status": {"state": state}});
+            if !name.ends_with("-late") {
+                user["status"]["code_expire_time"] = json!("2026-12-31T00:00:00Z");
+            }
+            user
+        };
         let who = |provider: &str, name: &str| Identity {
             organization: None,
             organization_uid: None,
@@ -355,18 +426,33 @@ mod tests {
         let users = [
             user("invited", "invited"),
             user("reset", "reset"),
-            user("active", "active"),
             user("disabled", "disabled"),
-            user("damaged", "unreadable"),
+            user("invited-late", "invited"),
+            user("active-late", "active"),
+            user("disabled-late", "disabled"),
             user("other", "invited"),
         ];
-        let these = ["reset", "invited", "active", "disabled", "damaged"].map(|n| who(LOCAL, n));
+        let named = ["disabled", "reset", "invited"].map(|n| who(LOCAL, n));
+        let late = ["invited-late", "active-late", "disabled-late"].map(|n| who(LOCAL, n));
         let elsewhere = who("corp", "other");
         let guest = Identity {
             organization: Some(Name::new("partner").unwrap()),
             ..who(LOCAL, "other")
         };
-        let these: Vec<_> = these.iter().chain([&elsewhere, &guest]).collect();
-        assert_eq!(with_a_code(&users, &these), ["invited", "reset"]);
+        let others = late.iter().chain([&elsewhere, &guest]);
+        let mut these: Vec<Gets<'_>> = named.iter().map(|who| (who, "asks")).collect();
+        these.extend(others.map(|who| (who, "asks")));
+        // Who is named twice is told of once.
+        these.push((&named[0], "approves"));
+        these[1].1 = "approves";
+        let found = [
+            ("invited", "asks"),
+            ("reset", "approves"),
+            ("disabled", "asks"),
+        ];
+        assert_eq!(
+            with_a_code(&users, &these),
+            found.map(|(n, gets)| (n.to_owned(), gets))
+        );
     }
 }

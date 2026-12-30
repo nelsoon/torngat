@@ -177,7 +177,7 @@ If somebody hostile is in the organization, keep them out before you let anybody
    torngat --session acme-emergency provider list --org acme
    torngat --session acme-emergency provider disable acme/corp
    torngat --session acme-emergency user list --org acme
-   torngat --session acme-emergency user disable marie --org acme
+   torngat --session acme-emergency user disable acme/marie
    torngat --session acme-emergency service-account list --org acme
    torngat --session acme-emergency service-account disable acme/deploy
    torngat --session acme-emergency outside list --org acme

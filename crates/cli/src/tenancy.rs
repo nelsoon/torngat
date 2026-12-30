@@ -544,9 +544,7 @@ pub(crate) async fn org(c: &Client, cli: &Cli, cmd: &OrgCmd) -> Result<(), Strin
             let path = format!("{ORGS_PATH}/{name}:{act}");
             let until = made_until(c, &path, "code", out, *ttl_seconds).await;
             let until = until.inspect_err(|e| {
-                // It may have been made, and nobody has the code.
-                let lost = e.is_unknown() || e.status == 200 || e.status >= 500;
-                if *recover && lost {
+                if *recover && e.may_be_made() {
                     eprintln!(
                         "The account may be blocked already, by a code that is lost. Look at it with \
                          `torngat org emergency-status {name}`, then run this again for another code."

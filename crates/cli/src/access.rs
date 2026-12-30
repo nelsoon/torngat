@@ -675,13 +675,15 @@ pub(crate) async fn access(c: &Client, cli: &Cli, cmd: &AccessCmd) -> Result<(),
             if let Some(condition) = condition {
                 body["spec"]["condition"] = json!(condition);
             }
+            if let (ADMIN, None, Principal::User(who), Some(org)) =
+                (role.as_str(), role_owner, &principal, &on.on.org)
+            {
+                let gets = "becomes administrator";
+                user::warn_of_codes(c, org, "role", &[(who, gets)]).await;
+            }
             let body = body.to_string().into_bytes();
             answer(&c.request("POST", &roles, Some(body)).await?);
             if let Some(org) = &on.on.org {
-                if let (ADMIN, None, Principal::User(who)) = (role.as_str(), role_owner, &principal)
-                {
-                    user::warn_of_codes(c, org, &[who]).await;
-                }
                 warn_of_few(c, org).await;
             }
             Ok(())
