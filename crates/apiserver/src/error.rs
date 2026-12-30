@@ -1266,7 +1266,7 @@ mod tests {
                     level: Some(torngat_seam::holds::Level::Stopped),
                     reason: Some(s("unpaid")),
                 },
-                r#"{"error":{"code":403,"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","domain":"api.torngat","metadata":{"suspension":"00000000-0000-0000-0000-000000000000","suspension_reason":"unpaid","level":"stopped","resource":"orgs/acme"},"reason":"SUSPENDED"}],"message":"orgs/acme is suspended by the platform's operator: unpaid","status":"PERMISSION_DENIED"}}"#,
+                r#"{"error":{"code":403,"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","domain":"api.torngat","metadata":{"level":"stopped","resource":"orgs/acme","suspension":"00000000-0000-0000-0000-000000000000","suspension_reason":"unpaid"},"reason":"SUSPENDED"}],"message":"orgs/acme is suspended by the platform's operator: unpaid","status":"PERMISSION_DENIED"}}"#,
             ),
             (
                 denied.having_saved(s("the labels were saved")),
