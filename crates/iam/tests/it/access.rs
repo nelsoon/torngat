@@ -631,7 +631,7 @@ fn the_longest_record_of_access_fits() {
 #[test]
 fn who_somebody_is_in_a_request() {
     let here = Uuid::from_u128(1);
-    let person = |org: (&str, u128), emergency: bool| Person {
+    let person = |org: (&str, u128), super_admin: bool| Person {
         owner: PersonOwner::Organization {
             name: name(org.0),
             uid: Uuid::from_u128(org.1),

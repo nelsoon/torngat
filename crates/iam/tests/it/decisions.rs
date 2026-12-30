@@ -4,8 +4,8 @@ use torngat_api::iam::{ACCOUNT_KEY_ROLE, MAX_ROLE_BINDINGS_PER_NODE, Node, NodeK
 use torngat_api::identity::Groups;
 use torngat_api::tenancy::{State, StateKey};
 use torngat_iam::{
-    By, Catalogue, Evaluator, Facts, Suspended, Give, Outcome, Owner, Permission, PersonOwner,
-    Principal, Provider, Roles, Scope, Undecided, User, Who, belongs, damaged, decide,
+    By, Catalogue, Evaluator, Facts, Give, Outcome, Owner, Permission, PersonOwner, Principal,
+    Provider, Roles, Scope, Suspended, Undecided, User, Who, belongs, damaged, decide,
     formulas_asked, may_give, standing,
 };
 use torngat_pki::admin::AdminFingerprint;
@@ -674,11 +674,14 @@ fn a_read_over_its_bound_refuses() {
 /// provider at all. A suspension holds it as it holds everybody, and a broken chain is an error.
 #[test]
 fn nothing_locks_the_super_admin_out() {
-    let who = |emergency| {
+    let who = |super_admin| {
         let Who::User(user) = user(Owner::Organization(uid(1)), 50) else {
             unreachable!()
         };
-        Who::User(User { super_admin, ..user })
+        Who::User(User {
+            super_admin,
+            ..user
+        })
     };
     let mut w = world();
     let (acme, web) = (org("acme"), project("acme", "web"));

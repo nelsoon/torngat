@@ -276,7 +276,10 @@ pub(crate) async fn streams(c: &Client, cmd: &StreamsCmd) -> Result<(), String> 
 }
 
 /// `default-node-roles show`, `default-node-roles set`: the answer is the setting as stored after.
-pub(crate) async fn default_node_roles(c: &Client, cmd: &DefaultNodeRolesCmd) -> Result<(), String> {
+pub(crate) async fn default_node_roles(
+    c: &Client,
+    cmd: &DefaultNodeRolesCmd,
+) -> Result<(), String> {
     const PATH: &str = "/v1/platform/settings/defaultnoderoles";
     let out = match cmd {
         DefaultNodeRolesCmd::Show => c.request("GET", PATH, None).await?,
@@ -398,15 +401,15 @@ mod tests {
         use torngat_api::node::Role;
         assert!(matches!(
             parsed(&["default-node-roles", "show"]),
-            Command::NewNodes(NewNodesCmd::Show)
+            Command::DefaultNodeRoles(DefaultNodeRolesCmd::Show)
         ));
         for (arg, want) in [
             ("compute", vec![Role::Compute]),
             ("compute,storage", vec![Role::Compute, Role::Storage]),
             ("none", vec![]),
         ] {
-            match parsed(&["default-node-roles", "set-roles", arg]) {
-                Command::NewNodes(NewNodesCmd::SetRoles { roles }) => {
+            match parsed(&["default-node-roles", "set", arg]) {
+                Command::DefaultNodeRoles(DefaultNodeRolesCmd::Set { roles }) => {
                     assert_eq!(roles.0, want, "{arg}")
                 }
                 c => panic!("{arg}: {c:?}"),

@@ -400,7 +400,7 @@ What else changes:
 - An `admin` says whose people may come into their organization, and to which others its own may go: `torngat external-org set`,
   `/v1/orgs/{org}/externalOrganizations`. See [people of other organizations](../user/external-organizations.md).
 - Once both say so, a person of one can go to the other with the session they have: `torngat org switch ORG`,
-  `POST /v1/orgs/{org}/visits`.
+  `POST /v1/orgs/{org}/sessions:switch`.
 - They may do there what a role allows that names them: `torngat access grant editor user:ORG:PROVIDER/ID`, in the API
   `organization` in the principal of a role binding. It gives them what it gives the organization's own people, `admin` too, but
   that they are never the last `admin`. A deny rule can name them too, or everybody who comes from an organization

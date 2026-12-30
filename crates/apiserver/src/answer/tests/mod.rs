@@ -20,15 +20,17 @@ use torngat_api::compute::{Instance, PowerState};
 use torngat_api::condition::{Condition, ConditionTag, ConditionTagValue};
 use torngat_api::constraints::{Constraints, ConstraintsRecord, ConstraintsSpec};
 use torngat_api::custom_constraint::views::VIEW;
-use torngat_api::custom_constraint::{CustomConstraint, CustomConstraintsRecord, LANGUAGE, StoredCustomConstraint};
+use torngat_api::custom_constraint::{
+    CustomConstraint, CustomConstraintsRecord, LANGUAGE, StoredCustomConstraint,
+};
 use torngat_api::deny::{DenyPrincipal, NewDenyRuleSpec};
+use torngat_api::external::AccountTrust;
 use torngat_api::iam::{
     AccountOwner, Identity, Node, Origin, RoleBinding, RoleName, ServiceAccount,
 };
 use torngat_api::identity::IdentityProvider;
 use torngat_api::image::{Checksum, Image, ImagePhase};
 use torngat_api::network::{Network, ProviderNetwork};
-use torngat_api::external::AccountTrust;
 use torngat_api::storage::{Volume, VolumeType};
 use torngat_api::tag::TagValue;
 use torngat_api::tenancy::{Folder, Organization, Project, State, StateKey};
@@ -195,7 +197,7 @@ fn stored_trust(shown: AccountTrust) -> StoredTrust {
         organization_uid: Uuid::from_u128(0x70),
         account: shown.account,
         account_uid: Uuid::from_u128(0x71),
-        reference: shown.reference,
+        reference: shown.external_id,
         create_time: shown.create_time,
         created_by: shown.created_by,
     }
@@ -367,8 +369,8 @@ impl Stored {
         let agreement = StoredAgreement {
             v: Format,
             organization: acme.clone(),
-            inbound_access: false,
-            outbound_access: true,
+            lets_in: false,
+            lets_out: true,
             update_time: trust.create_time,
             updated_by: MARKERS[0].to_owned(),
         };
@@ -704,8 +706,8 @@ impl Stored {
         let agreement = StoredAgreement {
             v: Format,
             organization: outside.name,
-            inbound_access: outside.inbound_access.unwrap(),
-            outbound_access: outside.outbound_access.unwrap(),
+            lets_in: outside.inbound_access.unwrap(),
+            lets_out: outside.outbound_access.unwrap(),
             update_time: time,
             updated_by: MARKERS[0].to_owned(),
         };
@@ -830,7 +832,7 @@ impl Stored {
             account: account.name.clone(),
             organization: allowed.name,
             account_uid: account.uid,
-            reference: allowed.reference.unwrap(),
+            reference: allowed.external_id.unwrap(),
             reference_time: time,
             reference_by: MARKERS[0].to_owned(),
         };
@@ -1498,7 +1500,7 @@ fn row(route: &Route) -> Option<Row> {
         let of_trust = samples::SERVICE_ACCOUNT_SHOWN.iter();
         let of_trust = of_trust.filter_map(|s| s.strip_prefix("status.trusts[]."));
         let of_trust: Vec<_> = of_trust.collect();
-        let asked = json!({"reference": samples::account_trust().reference});
+        let asked = json!({"external_id": samples::account_trust().external_id});
         let mut stale_too = asked.clone();
         stale_too["etag"] = json!(crate::revision::etag(testing::cluster(), 1));
         return Some(match route.verb {
