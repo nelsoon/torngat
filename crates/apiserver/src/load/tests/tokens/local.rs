@@ -49,6 +49,20 @@ pub(super) fn rule(org: &str, about: &[Value], except: &[Value]) -> Value {
     json!({"node": {"kind": "organization", "org": org}, "spec": spec})
 }
 
+pub(super) const ELIGIBLE: &str = "/v1/orgs/acme/eligibilities";
+
+/// The place that is all of the organization `org`.
+pub(super) fn all_of(org: &str) -> Value {
+    json!({"kind": "organization", "org": org})
+}
+
+/// An eligibility for `role` on `on`, for `who`, which `approver` approves.
+pub(super) fn lets_ask(on: Value, role: &str, who: Value, approver: Value) -> Value {
+    json!({"node": on, "spec": {
+        "role": role, "principal": who, "approvers": [approver], "max_seconds": 3600,
+    }})
+}
+
 fn message(v: &Value) -> &str {
     v["error"]["message"].as_str().unwrap()
 }
@@ -236,9 +250,10 @@ async fn a_visit_of_a_local_user_ends_with_their_sessions() {
     s.end().await;
 }
 
-/// A role binding and a deny rule name a local user who is there, by their uid, disabled or not: with the
-/// organization's own uid in the provider's place, whatever provider is stored as `local`. They name nobody
-/// who is not there, and no group. What is said of a role binding follows its user.
+/// A role binding, a deny rule and an eligibility name a local user who is there, by their uid, disabled or not:
+/// with the organization's own uid in the provider's place, whatever provider is stored as `local`. They name
+/// nobody who is not there, and no group. What is said of a role binding and of an eligibility, of who may ask
+/// and of who approves, follows its user.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_role_names_only_a_user_who_is_there() {
     let s = SignedIn::new().await;
@@ -264,7 +279,7 @@ async fn a_role_names_only_a_user_who_is_there() {
     let rules = |id: &str| format!("{RULES}?deny_rule_id={id}");
     let count = async || {
         let kept = |what| Prefix::new("iam", ["orgs", "acme", what]).unwrap();
-        let all = ["bindings", "projects", "denyrules"].map(kept);
+        let all = ["bindings", "projects", "denyrules", "eligible"].map(kept);
         s.e.store.read_prefixes(&all).await.unwrap().0.len()
     };
     let before = count().await;
@@ -272,6 +287,14 @@ async fn a_role_names_only_a_user_who_is_there() {
         for uri in [ACME, WEB] {
             let said = s.refuses(uri, gives("viewer", who.clone())).await;
             assert!(said.contains(&why), "{uri}: {said}");
+        }
+        let carl = json!({"kind": "user", "provider": "idp", "id": "carl"});
+        for (asks, approves) in [(&who, &carl), (&carl, &who)] {
+            for on in [all_of("acme"), json!(node(&web()))] {
+                let eligible = lets_ask(on, "viewer", asks.clone(), approves.clone());
+                let said = s.refuses(ELIGIBLE, eligible).await;
+                assert!(said.contains(&why), "{said}");
+            }
         }
         let one = [who];
         let everyone = [json!({"kind": "all"})];
@@ -292,6 +315,35 @@ async fn a_role_names_only_a_user_who_is_there() {
         // It is already given, as one to anybody else.
         let twice = gives("viewer", local(None, ann.uid()));
         assert_eq!(s.e.by_key("POST", uri, twice).await.0, 409);
+    }
+    let applies = json!({"applies": true});
+    let is_off = json!({"applies": false, "reason": "user_disabled"});
+    let mut eligible = Vec::new();
+    for on in [all_of("acme"), json!(node(&web()))] {
+        for (asks, approves) in [(&ann, &off), (&off, &ann)] {
+            let (asks, approves) = (local(None, asks.uid()), local(None, approves.uid()));
+            let body = lets_ask(on.clone(), "viewer", asks, approves);
+            let made = s.e.done("POST", ELIGIBLE, body).await;
+            let spec = &made["spec"];
+            for who in [&spec["principal"], &spec["approvers"][0]] {
+                assert_eq!(who["provider_uid"], json!(s.e.acme), "{made}");
+            }
+            let status = &made["status"];
+            let said = (&status["principal"], &status["approvers"][0]);
+            let is_hers = spec["principal"]["id"] == json!(ann.uid());
+            let want = match is_hers {
+                true => (&applies, &is_off),
+                false => (&is_off, &applies),
+            };
+            assert_eq!(said, want, "{made}");
+            let one = format!("{ELIGIBLE}/{}", made["metadata"]["uid"].as_str().unwrap());
+            let part = if is_hers {
+                "/principal"
+            } else {
+                "/approvers/0"
+            };
+            eligible.push((one, format!("/status{part}")));
+        }
     }
     let about = rule("acme", &[local(None, ann.uid())], &[local(None, off.uid())]);
     let made = s.e.done("POST", &rules("both"), about).await;
@@ -323,6 +375,13 @@ async fn a_role_names_only_a_user_who_is_there() {
         s.becomes(ann.uid(), value).await;
         for uri in [ACME, WEB] {
             assert_eq!(status_of(uri).await, status, "{uri}");
+        }
+        let all = s.e.done("GET", ELIGIBLE, json!(null)).await;
+        let all = all["items"].as_array().unwrap();
+        for (uri, part) in &eligible {
+            let one = s.e.done("GET", uri, json!(null)).await;
+            assert_eq!(one.pointer(part), Some(&status), "{one}");
+            assert!(all.contains(&one), "{one}");
         }
     }
     s.end().await;
@@ -362,6 +421,10 @@ async fn system_has_no_local_user() {
         let said = s.refuses(&rules, rule(org, &[who], &[])).await;
         assert!(said.contains(why), "{org}: {said}");
     }
+    let zoe = json!({"kind": "user", "provider": "idp", "id": "zoe"});
+    let about = lets_ask(all_of("system"), "viewer", local(None, id), zoe);
+    let said = s.refuses("/v1/orgs/system/eligibilities", about).await;
+    assert!(said.contains(own), "{said}");
     // None is made, so there is none to read or change.
     let users = |of: &str| format!("/v1/orgs/system/users{of}");
     let was = s.everything().await;
@@ -402,20 +465,28 @@ async fn a_delete_and_a_naming_do_not_both_pass() {
     let new_rule = format!("{RULES}?deny_rule_id=r");
     let new_folder = "/v1/orgs/acme/folders?folder_id=eng";
     s.e.done("POST", new_folder, json!({"spec": {}})).await;
-    for uri in [
+    let zoe = || json!({"kind": "user", "provider": "idp", "id": "zoe"});
+    for (n, uri) in [
         ACME,
         "/v1/orgs/acme/folders/eng/roleBindings",
         WEB,
         &new_rule,
-    ] {
+        ELIGIBLE,
+        ELIGIBLE,
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let ann = s.local_user("ann").await;
         s.e.st.seam = seam.clone();
         let held = s.held_after_reading_of(at_user(ann.uid()).leak());
         s.app = customers(&s.e.st, &s.keys);
         let who = local(None, ann.uid());
-        let body = match uri == new_rule {
-            true => rule("acme", &[who], &[]),
-            false => gives("viewer", who),
+        let body = match n {
+            0..=2 => gives("viewer", who),
+            3 => rule("acme", &[who], &[]),
+            4 => lets_ask(all_of("acme"), "viewer", who, zoe()),
+            _ => lets_ask(json!(node(&web())), "viewer", zoe(), who),
         };
         let delete = async {
             held.until_entered(1).await;

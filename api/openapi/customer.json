@@ -8722,7 +8722,7 @@
             "description": "Unique among the organization's local users."
           },
           "uid": {
-            "description": "Who the user is: role bindings and deny rules name them by it. No other user ever gets it. Absent when what is stored cannot be read.",
+            "description": "Who the user is: role bindings, deny rules and eligibilities name them by it. No other user ever gets it. Absent when what is stored cannot be read.",
             "format": "uuid",
             "type": [
               "string",

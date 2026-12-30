@@ -24,14 +24,14 @@ pub(crate) enum EligibleCmd {
         #[arg(long, value_parser = ["organization"])]
         role_owner: Option<String>,
         /// The person who may ask: PROVIDER/ID, with the identifier exactly as the identity provider
-        /// gives it
+        /// gives it; local/UID for a local user of the organization
         #[arg(long, value_name = "PROVIDER/ID", value_parser = parse_user, required_unless_present = "group")]
         user: Option<Box<Member>>,
         /// The group whose people may ask, each for themself: PROVIDER/ID
         #[arg(long, value_name = "PROVIDER/ID", value_parser = parse_group, conflicts_with = "user")]
         group: Option<Box<Member>>,
-        /// Who may approve: user:PROVIDER/ID or group:PROVIDER/ID; repeated, 1 to 8. Any one of them is
-        /// enough, and they need no role
+        /// Who may approve: user:PROVIDER/ID, user:local/UID or group:PROVIDER/ID; repeated, 1 to 8. Any one
+        /// of them is enough, and they need no role
         #[arg(long = "approver", value_name = "WHO", value_parser = parse_member, required = true)]
         approvers: Vec<Member>,
         /// The longest that the role is given for at once, 5m to 24h
@@ -191,6 +191,12 @@ mod tests {
         assert_eq!(
             json!(ann),
             json!({"kind": "user", "provider": "corp", "id": "ann"})
+        );
+        let uid = "0f8c2f0e-6c1d-4a55-8a53-0d8f0c7f9b11";
+        let local = parse_user(&format!("local/{uid}")).unwrap();
+        assert_eq!(
+            json!(local),
+            json!({"kind": "user", "provider": "local", "id": uid})
         );
         assert!(matches!(
             parse_member("group:corp/ops"),

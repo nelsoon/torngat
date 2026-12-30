@@ -208,7 +208,7 @@ pub struct RemoveUserPasskeyRequest {
 pub struct UserMeta {
     /// Unique among the organization's local users.
     pub name: Name,
-    /// Who the user is: role bindings and deny rules name them by it. No other user ever gets it. Absent
+    /// Who the user is: role bindings, deny rules and eligibilities name them by it. No other user ever gets it. Absent
     /// when what is stored cannot be read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uid: Option<Uuid>,

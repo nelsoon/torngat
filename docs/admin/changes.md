@@ -38,7 +38,7 @@ node; without them no update can be made.
 - On the sign-in page the button "I have a code" is now "I have a code for the emergency account".
 - The permissions are new: `iam.users.list` and `.get` in `admin` and `auditor`, `.create`, `.update`, `.disable`,
   `.resetPasskeys`, `.removePasskey` and `.delete` in `admin` alone. A role of an organization's own can have the first two and `.delete`.
-- The passkeys of a user who has `admin` on the organization are reset by the organization's emergency account alone, or by themself:
+- The passkeys of a user who has `admin` on the organization, or whom an eligibility there lets ask for it or approve it, are reset by the organization's emergency account alone, or by themself:
   anybody else gets `403` with the reason `EMERGENCY_ACCOUNT_ONLY`.
 - A deny rule says in `status.local_users` which of the organization's local users that it names are disabled or gone.
 - An organization with a local user is not empty: it gets no first code of its emergency account.

@@ -49,7 +49,7 @@ use crate::load::{NodeRead, Stamp};
 use crate::merge::Tagged;
 use crate::pages;
 use crate::revision::etag;
-use crate::role_bindings::{Given, binding_key, of_request, role_as, still_there, write_on};
+use crate::role_bindings::{binding_key, of_request, role_as, still_there, write_on};
 use crate::routes::{Side, Target};
 use crate::tenancy::delete::state_as;
 use crate::tenancy::empty::refuse_frozen;
@@ -588,14 +588,15 @@ async fn place(
 }
 
 /// Refuses to ask or to approve by `eligibility`, one of the organization `on`, when who may ask by it does
-/// not count: their provider, the role or the place is another than it was made for.
+/// not count: their provider, the role or the place is another than it was made for, or a local user is
+/// disabled.
 async fn still_counts(
     st: &AppState,
     on: &NodeRead,
     eligibility: &EligibilityRecord,
 ) -> Result<(), ApiError> {
-    let given = Given::read(st, on, false).await?;
-    let status = Judge::new(st, given).status(eligibility).await;
+    let mut judge = Judge::of(st, on, [eligibility]).await?;
+    let status = judge.status(eligibility).await;
     counts(&status.principal, "this eligibility")
 }
 

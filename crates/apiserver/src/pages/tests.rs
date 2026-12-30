@@ -238,6 +238,7 @@ fn what_is_read_with_no_bound_of_bytes_is_no_page() {
         "users.rs has_room: list",
         // To search for one, or for what still uses something.
         "crud.rs any_keyed: list",
+        "eligibilities.rs naming: list",
         "freezes.rs find_row: list",
         "role_bindings.rs resting: list",
         "tags.rs attached: list",

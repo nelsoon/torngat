@@ -178,6 +178,9 @@ async fn approve_in(
         };
         let below = place.below.as_ref().map(|b| &b.node);
         let mut given = Given::read(st, below.unwrap_or(on), false).await?;
+        given
+            .ask_users(st, [&made.principal], st.loads.by())
+            .await?;
         counts(&given.status(&stored), "what was asked for")?;
         let ran_out = given.without_run_out(now, REMOVED_AT_ONCE);
         let keys = ran_out.iter().map(|b| given.key_of(&b.id));
@@ -188,7 +191,7 @@ async fn approve_in(
             ApiError::AlreadyGiven { what, .. } => ApiError::AlreadyGiven { what, id: None },
             e => e,
         })?;
-        // It counts, so the role and the provider are those that were asked for.
+        // It counts, so the role, and the provider or the local user, are those that were asked for.
         let (_, role) = given.role(&made.role, asked.role_owner)?;
         let made_at = given.key_of(&stored.id)?;
         let absent = Condition::Absent {
@@ -196,7 +199,7 @@ async fn approve_in(
         };
         let mut was = vec![as_read(key.clone(), old.revision), absent];
         if let Grantee::User(who) = &made.principal {
-            was.push(given.provider(&who.provider)?.1);
+            was.extend(given.named(who, false)?.1);
         }
         was.extend(role);
         was.extend(place.stays());

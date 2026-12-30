@@ -403,11 +403,14 @@ torngat access eligible remove 0f8c2f0e-6c1d-4a55-8a53-0d8f0c7f9b11 --org acme
 - With `--project acme/web` the role is for that project. With `--folder acme/team` it is for that [folder](folders.md), and so for every
   folder and project in it. Only an `admin` of the organization can make one there too: the `admin` of the folder alone cannot. With `--group` in place of `--user`, each person of the group may ask, for
   themselves alone. All of them are people of your own organization: no service account, and nobody of another organization.
+- A [local user](#local-users) of your organization is named by `local` and their `uid`, not their name:
+  `--user local/0f8c2f0e-6c1d-4a55-8a53-0d8f0c7f9b11`, or `--approver user:local/0f8c2f0e-6c1d-4a55-8a53-0d8f0c7f9b11`.
 - The time is 5 minutes (`5m`) to 24 hours (`24h`) at most.
 - An `admin` and an `auditor` see all of them, also one from another organization to whom you gave that role. Everybody else in your
   organization sees those that name them, as who may ask or as an approver, with the others whom they name.
 - `(no: provider_disabled)` or `(no: provider_gone)` beside a name in the list says that the person or the group no longer counts, and why.
-  Whether somebody has left, only your identity provider knows: look at the list now and then.
+  Whether somebody has left, only your identity provider knows: look at the list now and then. Of a local user it says `(no: user_disabled)`:
+  they neither ask nor approve until they are enabled.
 - Beside who may ask, the reason can also be the role or the place: `unknown_role` (the role was deleted), `role_replaced` (deleted, and
   another made with its name) or `another_incarnation` (the folder or the project was deleted, also when another has its name now). Such an eligibility never counts again: remove it, and make
   another if you still want one.
@@ -471,8 +474,8 @@ torngat access request revoke 0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b --org acme
   - an **identity provider** that they add, change or enable again: whoever controls it can later sign in as anybody of it, a permanent `admin`
     or an approver included;
   - a **[local user](#local-users)** that they create, with whatever role they give them, or a disabled one that they let in again: they hold the
-    code, and can be that user later. With a **reset** they get one with which they can sign in as a user who is there and is no `admin`. If they take
-    the role away from an `admin`, reset them and give it back, they hold the account of an `admin` for good. You see only that the role
+    code, and can be that user later. With a **reset** they get one with which they can sign in as a user who is there and is no `admin`, nor may ask for
+    it or approve it. If they take the role away from an `admin`, reset them and give it back, they hold the account of an `admin` for good. You see only that the role
     binding is new, with who made it and when, and that the user is `reset` until the code is used;
   - a **deny rule** that they remove, which held them or somebody else;
   - a **tag** that they change, so that a condition on a role of theirs becomes true;
@@ -506,6 +509,8 @@ torngat access request revoke 0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b --org acme
 - The end is as exact as the clocks of the platform's servers. A role of your own that was changed after the request is given as it is
   when it is approved. When the operator restores a backup, a role that was revoked after it is there again, until its time.
 - When a request that was approved cannot be read any more, `cancel` by an `admin` removes it and ends the role that it gave.
+- A request of a local user who was disabled since cannot be approved, unless they are enabled again. A role that was approved for them gives
+  nothing from the moment they are disabled.
 - A request for a folder or a project that was deleted, or made again, cannot be approved: deny it. Nor can one for what was
   [moved](folders.md#move-a-folder-or-a-project) out of the eligibility's folder since. When a folder or a project is deleted while a role
   on it runs, the role gives nothing, and its request is shown as `active` until its time is over.
@@ -654,7 +659,8 @@ POST /v1/orgs/acme/users?user_id=marie
   to a week.
 - **If the answer is lost, so is the code.** The user was created: they keep the name, and one of the 256 places. Make a new code with
   `:resetPasskeys`, or delete the user.
-- A new user has no role. Give one, or make a deny rule, with the provider `local` and the `uid`, not the name:
+- A new user has no role. Give one, make a deny rule, or say that they
+  [may ask for a role or approve one](#say-who-may-get-a-role-for-a-time), with the provider `local` and the `uid`, not the name:
   `torngat access grant viewer user:local/0f8c2f0e-6c1d-4a55-8a53-0d8f0c7f9b11 --org acme`.
 - `POST .../users/marie:disable` keeps her out from the next request on, and ends her sessions. It works while the operator has frozen
   the organization. If it is yourself, or the only one left who is `admin` of the organization, it is refused (`WOULD_LOCK_OUT`)
@@ -671,12 +677,15 @@ POST /v1/orgs/acme/users?user_id=marie
   that she makes with it replaces them all. For yourself, or the last `admin`, it asks for `acknowledge_lock_out` as `:disable` does.
 - **Another `admin` is reset by the [emergency account](#the-emergency-account) alone.** If Marie has the role `admin` on the organization,
   under a condition too, everybody else is refused with the reason `EMERGENCY_ACCOUNT_ONLY`: sign in with the emergency account and send the
-  same request. She can reset herself. The same refusal for a user who is no `admin` means that a role binding on the organization cannot be
-  read: remove that one, or use the emergency account. A role of your own does not count, whatever it allows.
-- **This can be got around**: another `admin` takes the role away, resets her, and gives it back. And whoever left the emergency account
+  same request. The same holds when an [eligibility](#say-who-may-get-a-role-for-a-time) on the organization lets her ask for `admin` or approve
+  it: whoever were her could become an `admin`, or make one. She can reset herself. The same refusal for any other user means that a role binding
+  on the organization, or an eligibility, cannot be read: remove that one, or use the emergency account. A role of your own does not count,
+  whatever it allows, nor does `admin` on a folder or a project.
+- **This can be got around**: another `admin` takes the role or the eligibility away, resets her, and gives it back. And whoever left the emergency account
   [only a passkey that is lost](#without-an-admin-for-good) keeps every reset of an `admin` from you, until the operator recovers the account.
-- **Whoever has the code is Marie**, with all her roles, and every `admin` can make one for every user who is no `admin`. So **give the role
-  `admin` once she has made her passkey**: a code that was made before is still good after it. If she has the role already and lost her first code, the
+- **Whoever has the code is Marie**, with all her roles, and every `admin` can make one for every user who is no `admin` and
+  cannot become or approve one. So **give the role `admin`, or such an eligibility, once she has made her passkey**: a code that was made before
+  is still good after it. If she has the role already and lost her first code, the
   emergency account makes another, or you take the role away first. Nobody in your
   organization is told: until the code is used she shows as `reset`, and afterwards only the `create_time` of her passkey says that it is
   new. She finds that her own passkey no longer works.
@@ -686,8 +695,8 @@ POST /v1/orgs/acme/users?user_id=marie
   again can make `:removePasskey` fail, but not `:disable`.
 - `PATCH .../users/marie` changes the display name. `:rename` with `{"name": "marie-t"}` gives her another name to sign in with. She is the same
   user: her roles, passkeys and sessions stay. The earlier name is free, and somebody else can get it.
-- `DELETE .../users/marie` deletes her, for good: disable her first, and remove the role bindings and the deny rules that name her. The refusal
-  says which they are. An exception of a deny rule does not count: a deleted user is let through no more. Somebody created later under the
+- `DELETE .../users/marie` deletes her, for good: disable her first, and remove the role bindings, the deny rules and the
+  eligibilities that name her, as who may ask or as an approver. The refusal says which they are. An exception of a deny rule does not count: a deleted user is let through no more. Somebody created later under the
   name is another person, with none of her roles.
 - A deny rule says in `status.local_users` which of your local users that it names are `disabled` or `gone`.
 - `status.state` is `invited` (no passkey yet), `active`, `disabled`, `reset` (no passkey signs in until a new code is used) or `unreadable`

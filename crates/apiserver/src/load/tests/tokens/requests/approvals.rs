@@ -9,6 +9,7 @@ use super::super::super::accounts::key;
 use super::*;
 use crate::testing::FormulaProgram;
 
+mod of_local_users;
 mod on_folders;
 
 pub(super) const ON_ORG: &str = "/v1/orgs/acme/roleBindings";

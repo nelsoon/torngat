@@ -11,7 +11,7 @@ use super::super::conditions::{Says, cond};
 use super::super::grants::WEB;
 use super::account::by as by_account;
 use super::emergency::Emergency;
-use super::local::{gives, local, rule};
+use super::local::{ELIGIBLE, all_of, gives, lets_ask, local, rule};
 use super::web::{cooked, web_app_at};
 use super::*;
 
@@ -34,7 +34,22 @@ fn acknowledged() -> Value {
     json!({"acknowledge_lock_out": true})
 }
 
-pub(super) fn uid_of(user: &Value) -> Uuid {
+/// The folder that [`NEW_TEAM`] makes.
+fn team() -> Value {
+    json!({"kind": "folder", "org": "acme", "folder": "team"})
+}
+
+/// Eligibilities for `role` on `on` that name the local user `uid`: as who may ask, and as who approves.
+fn naming(on: &Value, role: &str, uid: Uuid) -> [Value; 2] {
+    let zoe = || json!({"kind": "user", "provider": "idp", "id": "zoe"});
+    let who = || local(None, uid);
+    [
+        lets_ask(on.clone(), role, who(), zoe()),
+        lets_ask(on.clone(), role, zoe(), who()),
+    ]
+}
+
+fn uid_of(user: &Value) -> Uuid {
     serde_json::from_value(user["metadata"]["uid"].clone()).unwrap()
 }
 
@@ -66,8 +81,14 @@ impl SignedIn {
         v
     }
 
+    /// Makes the eligibility `body`: where it is.
+    async fn lets(&self, body: Value) -> String {
+        let made = self.e.done("POST", ELIGIBLE, body).await;
+        format!("{ELIGIBLE}/{}", made["metadata"]["uid"].as_str().unwrap())
+    }
+
     /// What is stored of the user `uid`.
-    async fn user_at(&self, uid: Uuid) -> LocalUser {
+    pub(super) async fn user_at(&self, uid: Uuid) -> LocalUser {
         let value = self.e.raw(&key_of("users", uid)).await.value;
         LocalUser::decode(self.e.acme, uid, &value).unwrap()
     }
@@ -703,6 +724,25 @@ async fn a_user_is_deleted_once_disabled_and_not_named() {
         .await;
     refused("orgs/acme/denyRules/r").await;
     s.e.done("DELETE", &format!("{RULES}/r"), json!({})).await;
+    for on in [all_of("acme"), json!(node(&web())), team()] {
+        for one in naming(&on, "viewer", uid) {
+            let at = s.lets(one).await;
+            refused(at.strip_prefix("/v1/").unwrap()).await;
+            if on == team() {
+                // Of a folder that is gone too: it is there, and names her.
+                let folder = "/v1/orgs/acme/folders/team";
+                let team = s.e.done("GET", folder, json!(null)).await;
+                let gone = format!("{folder}?uid={}", uid_of(&team));
+                s.e.done("DELETE", &gone, json!(null)).await;
+                refused(at.strip_prefix("/v1/").unwrap()).await;
+                s.e.done("POST", NEW_TEAM, json!({"spec": {}})).await;
+            }
+            s.e.done("DELETE", &at, json!({})).await;
+        }
+    }
+    // One that cannot be read lets nobody ask, and holds nobody back.
+    s.e.put("iam/orgs/acme/eligible/damaged", json!({"v": 99}))
+        .await;
     // An exception for her holds nothing back: it then lets nobody through.
     let caller = json!({"kind": "user", "provider": "idp", "id": "ada"});
     let open = rule("acme", &[json!({"kind": "all"})], &[who(), caller]);
@@ -777,15 +817,16 @@ async fn a_user_named_beside_their_delete_stays() {
         .await;
     s.e.done("POST", NEW_TEAM, json!({"spec": {}})).await;
     let new_rule = format!("{RULES}?deny_rule_id=r");
-    for uri in [ACME, WEB, ON_TEAM, &new_rule] {
-        let who = local(None, uid);
-        let body = match uri == new_rule {
-            true => rule("acme", &[who], &[]),
-            false => gives("viewer", who),
-        };
+    let named = |uri| (uri, gives("viewer", local(None, uid)));
+    let mut writes = [ACME, WEB, ON_TEAM].map(named).to_vec();
+    writes.push((&new_rule, rule("acme", &[local(None, uid)], &[])));
+    for on in [all_of("acme"), json!(node(&web())), team()] {
+        writes.extend(naming(&on, "viewer", uid).map(|one| (ELIGIBLE, one)));
+    }
+    for (uri, body) in writes {
         // What the delete reads last.
-        let rules = Prefix::new("iam", ["orgs", "acme", "denyrules"]).unwrap();
-        let (read, go) = s.e.store.pause_after_next_list(rules);
+        let eligible = Prefix::new("iam", ["orgs", "acme", "eligible"]).unwrap();
+        let (read, go) = s.e.store.pause_after_next_list(eligible);
         let naming = async {
             read.await.unwrap();
             let named = s.e.done("POST", uri, body).await;
@@ -973,6 +1014,28 @@ async fn a_delete_names_a_deny_rule_to_who_may_list_them() {
         let says = message(&v);
         assert!(status == 400 && says.contains("deny rules name"), "{v}");
         assert_eq!(says.contains("secret-name"), is_told, "{v}");
+    }
+    s.end().await;
+}
+
+/// So is who may not list the eligibilities of one that names the user.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_delete_names_an_eligibility_to_who_may_list_them() {
+    let (s, ada) = with_ada().await;
+    let made = s.does(&ada, "POST", NEW_ANN, json!({})).await;
+    s.does(&ada, "POST", &format!("{ANN}:disable"), json!({}))
+        .await;
+    let [asks, _] = naming(&all_of("acme"), "viewer", uid_of(&made["user"]));
+    let at = s.lets(asks).await;
+    s.e.role("remover", 1, &["iam.users.delete"]).await;
+    s.e.give_own(ACME, "remover", "eve").await;
+    let eve = s.signed("eve").await;
+    for (who, is_told) in [(&ada, true), (&eve, false)] {
+        let (status, v) = s.by(who, "DELETE", ANN, json!(null)).await;
+        let says = message(&v);
+        assert!(status == 400 && says.contains("these eligibilities"), "{v}");
+        let is_named = says.contains(at.strip_prefix("/v1/").unwrap());
+        assert_eq!(is_named, is_told, "{v}");
     }
     s.end().await;
 }
@@ -1262,32 +1325,101 @@ async fn a_role_that_does_not_apply_now_still_guards_a_reset() {
     m.s.end().await;
 }
 
-/// Q864: of a reset and a role `admin` for that user, given once the reset has looked for one, the reset is
-/// decided again and refused.
+/// Q864: whom an eligibility lets ask for `admin` on the organization, or approve it, is reset by the emergency
+/// account alone, as one can become an administrator and the other makes them. One that cannot be read could say
+/// so. Another role, another place and a role of the organization's own with the name keep nobody from it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_emergency_account_alone_resets_who_may_become_administrator() {
+    let m = Emergency::new().await;
+    let s = &m.s;
+    s.e.grant(&org(), "admin", "ada").await;
+    let ada = s.signed("ada").await;
+    let made = s.does(&ada, "POST", NEW_ANN, json!({})).await;
+    let uid = uid_of(&made["user"]);
+    s.e.done("POST", NEW_TEAM, json!({"spec": {}})).await;
+    s.e.role("admin", 1, &["network.networks.list"]).await;
+    let reset = format!("{ANN}:resetPasskeys");
+    let all = all_of("acme");
+    for (on, role) in [
+        (&all, "viewer"),
+        (&json!(node(&web())), "admin"),
+        (&team(), "admin"),
+    ] {
+        for one in naming(on, role, uid) {
+            s.lets(one).await;
+        }
+    }
+    let [asks, approves] = naming(&all, "admin", uid);
+    for mut own in [asks.clone(), approves.clone()] {
+        own["spec"]["role_owner"] = json!("organization");
+        s.lets(own).await;
+    }
+    // Nor does one for somebody else.
+    let [bob_s, _] = naming(&all, "admin", Uuid::now_v7());
+    let bob = json!({"kind": "user", "provider": "idp", "id": "bob"});
+    let mut bob_s = bob_s;
+    bob_s["spec"]["principal"] = bob;
+    s.lets(bob_s).await;
+    s.does(&ada, "POST", &reset, json!({})).await;
+
+    let refused_but_to_the_account = async || {
+        let before = s.everything().await;
+        for body in [json!({}), acknowledged()] {
+            refused_for_the_account(&s.by(&ada, "POST", &reset, body.clone()).await);
+            let (status, v) = s.e.by_key("POST", &reset, body).await;
+            refused_for_the_account(&(status.as_u16(), v));
+        }
+        assert_eq!(s.everything().await, before);
+        let cookie = m.cookie().await;
+        let (status, _, v) = s.send(cooked("POST", &reset, &cookie, json!({}))).await;
+        assert_eq!(status, 200, "{v}");
+    };
+    for one in [asks, approves] {
+        let at = s.lets(one).await;
+        refused_but_to_the_account().await;
+        s.e.done("DELETE", &at, json!({})).await;
+        s.does(&ada, "POST", &reset, json!({})).await;
+    }
+    let damaged = "iam/orgs/acme/eligible/damaged";
+    s.e.put(damaged, json!({"v": 99})).await;
+    refused_but_to_the_account().await;
+    s.e.delete(damaged).await;
+    s.does(&ada, "POST", &reset, json!({})).await;
+    m.s.end().await;
+}
+
+/// Q864: of a reset and an eligibility for `admin` that names the user, or a role `admin` for them, given once the
+/// reset has looked for one, the reset is decided again and refused.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_user_made_administrator_beside_a_reset_is_not_reset() {
     let (s, ada) = with_ada().await;
     let made = s.does(&ada, "POST", NEW_ANN, json!({})).await;
     let uid = uid_of(&made["user"]);
-    // The reset reads the state key first of all, and again once it has looked for the role, for the question
-    // who else administers the organization.
-    let state = crate::tenancy::state_key(&org()).unwrap();
-    let (first, go) = s.e.store.pause_next_get(state.clone());
-    let naming = async {
-        first.await.unwrap();
-        let (again, go_on) = s.e.store.pause_next_get(state);
-        drop(go);
-        again.await.unwrap();
-        s.gives(ACME, "admin", local(None, uid)).await;
-        let stored = s.e.raw(&key_of("codes", uid)).await;
-        drop(go_on);
-        stored
-    };
-    let reset = format!("{ANN}:resetPasskeys");
-    let reset = s.by(&ada, "POST", &reset, json!({}));
-    let (told, code) = tokio::join!(reset, naming);
-    refused_for_the_account(&told);
-    assert_eq!(s.e.raw(&key_of("codes", uid)).await, code);
+    let [asks, approves] = naming(&all_of("acme"), "admin", uid);
+    let role = gives("admin", local(None, uid));
+    for (uri, body) in [(ELIGIBLE, asks), (ELIGIBLE, approves), (ACME, role)] {
+        // The reset reads the state key first of all, and again once it has looked for the role, for the
+        // question who else administers the organization.
+        let state = crate::tenancy::state_key(&org()).unwrap();
+        let (first, go) = s.e.store.pause_next_get(state.clone());
+        let naming = async {
+            first.await.unwrap();
+            let (again, go_on) = s.e.store.pause_next_get(state);
+            drop(go);
+            again.await.unwrap();
+            let made = s.e.done("POST", uri, body).await;
+            let stored = s.e.raw(&key_of("codes", uid)).await;
+            drop(go_on);
+            (made, stored)
+        };
+        let reset = format!("{ANN}:resetPasskeys");
+        let reset = s.by(&ada, "POST", &reset, json!({}));
+        let (told, (made, code)) = tokio::join!(reset, naming);
+        refused_for_the_account(&told);
+        assert_eq!(s.e.raw(&key_of("codes", uid)).await, code);
+        let one = format!("{uri}/{}", made["metadata"]["uid"].as_str().unwrap());
+        s.e.done("DELETE", &one, json!({})).await;
+    }
     s.end().await;
 }
 
