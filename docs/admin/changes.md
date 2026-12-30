@@ -30,6 +30,53 @@ it again, under a new name. On a controller, [restore](backup.md) a backup.
 Keep the signing keys safe and backed up. Who has them can make an image that unlocks every
 node; without them no update can be made.
 
+## Names changed to standard terms (breaking)
+
+Commands, routes, permissions, fields and error reasons take the names below. There are no aliases: update `torngat` and the API
+together, and change your scripts. What is stored keeps its form.
+
+**Before you update:** delete every deny rule that names a permission of the old list below, and make it again with the new name
+afterwards. Such a rule cannot be read after the update, and then refuses everything that a rule could deny. A custom role that
+names one loses that permission alone.
+
+| Before | Now |
+|---|---|
+| emergency account | super admin: an account, not a role |
+| `torngat login --emergency` | `torngat login --super-admin` |
+| `torngat org emergency`, `emergency-status`, `emergency-code`, `remove-emergency-passkey` | `torngat org super-admin`, `super-admin-status`, `super-admin-code`, `remove-super-admin-passkey` |
+| session `<organization>-emergency` | `<organization>-super-admin`; a session kept before is used with `--session` |
+| `GET /v1/orgs/{org}/emergency`, `:removePasskey` | `/v1/orgs/{org}/superAdmin`, `:removePasskey` |
+| `emergency:challenge`, `:signIn`, `:signInProgram`, `:redeem`, `:beginEnrolment`, `:enrol`, `:confirmEnrolment` | the same under `passkeys:`, for the super admin and local users, `?account=super_admin` or `user` |
+| `GET /v1/platform/organizations/{org}/emergency`, `:recoverEmergencyAccount` | `.../superAdmin`, `:recoverSuperAdmin` |
+| provider `emergency` in `whoami` and in new records | `super-admin`; older records keep their text |
+| freeze, lift | suspension, resume |
+| `torngat freeze org`, `freeze project` | `torngat org suspend`, `project suspend` |
+| `torngat freeze change`, `lift`, `list`, `show` | `torngat suspension change`, `resume`, `list`, `show` |
+| `/v1/orgs/{org}/freezes`, `/v1/platform/freezes`, `:lift` | `.../suspensions`, `:resume` |
+| reason `FROZEN` | `SUSPENDED` |
+| visit, `torngat visit ORG` | switch, `torngat org switch ORG` |
+| `torngat visit` with `--from --account --reference` | `torngat service-account impersonate ORG/ACCOUNT --from ORG --external-id ID` |
+| `POST /v1/orgs/{org}/visits` | `POST .../sessions:switch` for a person, `.../sessions:impersonate` for a service account |
+| body `act_as: {account, reference}` | `service_account`, `external_id` |
+| outside organizations, `torngat outside`, `service-account outside` | external organizations, `torngat external-org`, `service-account external-org` |
+| `.../outsideOrganizations`, deny principal `outside` | `.../externalOrganizations`, `external` |
+| reference (of a service account), `--reference`, `:newReference` | external ID, `--external-id`, `:newExternalId` |
+| `lets_in`, `lets_out`, `--lets-in`, `--lets-out` | `inbound_access`, `outbound_access`, `--inbound`, `--outbound` |
+| `torngat member forget`, `/v1/platform/members/{node}:forget` | `torngat member remove`, `:remove` |
+| `torngat node withdraw-force`, `:withdrawForce` | `torngat node cancel-force-remove`, `:cancelForceRemoveRole` |
+| custom limit, `torngat custom-limit` | custom constraint, `torngat custom-constraint` |
+| reasons `LIMITS_UNREADABLE`, `CUSTOM_LIMITS_UNREADABLE` | `CONSTRAINTS_UNREADABLE`, `CUSTOM_CONSTRAINTS_UNREADABLE` |
+| boot proof | boot attestation |
+| `torngat trust` | `torngat ca download` |
+| `torngat new-nodes show`, `set-roles` | `torngat default-node-roles show`, `set` |
+| `/v1/platform/settings/newnodes` | `/v1/platform/settings/defaultnoderoles` |
+| reason `EMERGENCY_ACCOUNT_ONLY` | `SUPER_ADMIN_ONLY` |
+
+Old permission names, each renamed as its route above: `tenancy.freezes.list`; `platform.freezes.list`, `.create`, `.get`,
+`.update`, `.lift`; `iam.outsideOrganizations.list`, `.get`, `.set`, `.delete`; `iam.serviceAccounts.allowOutside`;
+`platform.members.forget`; `platform.nodes.withdrawForce`; `platform.newNodesSettings.get`, `.update`; `iam.emergency.get`,
+`.removePasskey`; `platform.organizations.getEmergencyAccount`, `.recoverEmergencyAccount`.
+
 ## Local users
 
 - An organization can have local users, people with an account here and no identity provider, up to 256: `/v1/orgs/{org}/users` in the
