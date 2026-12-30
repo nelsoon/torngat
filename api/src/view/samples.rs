@@ -277,6 +277,7 @@ pub const ROLE_BINDING_SHOWN: &[&str] = &[
     "spec.role_uid",
     "status.applies",
     "status.reason",
+    "status.user_name",
 ];
 
 /// The fields of the role bindings that count on a node ([`policy`]), all shown.
@@ -307,6 +308,7 @@ pub const POLICY_SHOWN: &[&str] = &[
     "bindings[].spec.role_uid",
     "bindings[].status.applies",
     "bindings[].status.reason",
+    "bindings[].status.user_name",
     "etag",
     "inherited_hidden",
     "node.kind",
@@ -337,8 +339,10 @@ pub const ELIGIBILITY_SHOWN: &[&str] = &[
     "spec.role_uid",
     "status.approvers[].applies",
     "status.approvers[].reason",
+    "status.approvers[].user_name",
     "status.principal.applies",
     "status.principal.reason",
+    "status.principal.user_name",
 ];
 
 /// The fields of a request for a role for a time ([`access_request`]) that its view shows.
@@ -460,6 +464,7 @@ pub const DENY_RULE_SHOWN: &[&str] = &[
     "spec.principals[].provider_uid",
     "spec.sets[]",
     "status.local_users[].id",
+    "status.local_users[].name",
     "status.local_users[].state",
     "status.state",
 ];

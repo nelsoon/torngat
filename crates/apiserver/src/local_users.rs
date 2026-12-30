@@ -84,14 +84,14 @@ impl Found {
 
 /// What there is of a user whom something names by their uid.
 #[derive(Debug)]
-pub(crate) struct Named {
+pub(crate) struct UserRead {
     pub(crate) found: Found,
     /// The name that they have now, for who reads the answer; `None`: there is nobody, or their record
     /// cannot be read. Nothing is decided on it.
     pub(crate) name: Option<String>,
 }
 
-impl Named {
+impl UserRead {
     const fn without_name(found: Found) -> Self {
         Self { found, name: None }
     }
@@ -105,7 +105,7 @@ impl Named {
 }
 
 /// Those that were asked for, by the identifier that names them.
-pub(crate) type Users = BTreeMap<String, Named>;
+pub(crate) type Users = BTreeMap<String, UserRead>;
 
 /// What there is of the users `ids` of the organization `org`, which has the `uid`, read by `by`: a few in
 /// one view. Of an identifier that is no uid there is nobody.
@@ -115,7 +115,7 @@ pub(crate) async fn find(
     ids: BTreeSet<&str>,
     by: Instant,
 ) -> Result<Users, ApiError> {
-    let not_there = || Named::without_name(Found::NotThere);
+    let not_there = || UserRead::without_name(Found::NotThere);
     let nobody = ids.iter().map(|id| ((*id).to_owned(), not_there()));
     let mut found: Users = nobody.collect();
     let users: Vec<Uuid> = ids.into_iter().filter_map(local_uid).collect();
@@ -132,10 +132,10 @@ pub(crate) async fn find(
         };
         for (n, user) in some.iter().enumerate() {
             let one = match &read {
-                None => Named::without_name(Found::Unreadable),
+                None => UserRead::without_name(Found::Unreadable),
                 Some(read) => match read.get(n).and_then(Option::as_ref) {
                     None => not_there(),
-                    Some(stored) => Named::of(User::decode(uid, *user, &stored.value).as_ref()),
+                    Some(stored) => UserRead::of(User::decode(uid, *user, &stored.value).as_ref()),
                 },
             };
             if one == Found::Unreadable {
@@ -182,7 +182,7 @@ pub(crate) fn check_named(org: &Name, who: &Identity, is_group: bool) -> Result<
 
 /// Refuses to name the user `id`, of whom `named` is there, for something new. One who is disabled can be
 /// named, as a service account can: they have their roles once they are enabled.
-pub(crate) fn check_there(id: &str, named: Option<&Named>) -> Result<(), ApiError> {
+pub(crate) fn check_there(id: &str, named: Option<&UserRead>) -> Result<(), ApiError> {
     match named.map(|named| named.found) {
         Some(Found::Active(_) | Found::Disabled) => Ok(()),
         Some(Found::Unreadable) => Err(ApiError::FailedPrecondition(format!(

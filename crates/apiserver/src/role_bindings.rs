@@ -48,7 +48,7 @@ use crate::emergency_account::opens;
 use crate::handlers::{ListResponse, body, in_own_task, last_segment, now, query, store_key};
 use crate::identity_providers::{no_such_provider, uid_to_name, whole_record};
 use crate::load::{NodeRead, SearchTurn, custom_roles, decoded, folders, given_on};
-use crate::local_users::{self, Found, Named, Users, is_local};
+use crate::local_users::{self, Found, UserRead, Users, is_local};
 use crate::merge::Tagged;
 use crate::outside::{Agreed, Others, agreed_with, not_agreed};
 use crate::pages;
@@ -281,7 +281,7 @@ impl Given {
 
     /// What there is of the local user that `who` is; the outer `None`: it is none of the organization
     /// itself.
-    fn user(&self, to: &Grantee) -> Option<Option<&Named>> {
+    fn user(&self, to: &Grantee) -> Option<Option<&UserRead>> {
         let who = own_local(to).filter(|who| who.provider_uid == self.org_uid)?;
         Some(self.users.get(&who.id))
     }
