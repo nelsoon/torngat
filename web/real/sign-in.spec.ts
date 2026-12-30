@@ -15,7 +15,7 @@ const trouble = (page: Page) => page.getByRole('alert')
 async function openSuperAdmin(page: Page) {
   await page.goto('about:blank')
   await page.goto(`${signInPage}/#acme`)
-  await press(page, 'Use the super admin')
+  await press(page, 'Sign in as super admin')
 }
 
 /** The next request of this act is sent twice, as a browser may, and the page has the second answer. */

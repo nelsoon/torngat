@@ -506,7 +506,7 @@ test('an organization where nobody signs in so', async ({ page, api }) => {
   await press(page, 'Back')
   await expect(page.getByLabel('Organization')).toHaveValue('acme')
   // Another way in is still there.
-  await press(page, 'Use the super admin')
+  await press(page, 'Sign in as super admin')
   await expect(heading(page)).toHaveText('Super admin of acme')
 })
 

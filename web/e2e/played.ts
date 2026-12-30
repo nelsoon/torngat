@@ -53,7 +53,7 @@ export const usual: Record<string, Answer> = {
   'POST passkeys:enrol': { body: { ...challenge, sealed: 'sealed-3' } },
   'POST passkeys:confirmEnrolment': { body: {} },
   'POST sessions': { status: 201, body: {} },
-  'GET whoami': { body: { kind: 'user', provider: 'super_admin', subject: 'account' } },
+  'GET whoami': { body: { kind: 'user', provider: 'super-admin', subject: 'account' } },
   'GET sessions/current': { body: { expires_in: 3600 } },
   'DELETE sessions/current': { body: {} },
 }

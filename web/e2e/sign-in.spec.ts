@@ -63,7 +63,7 @@ async function openSuperAdmin(page: Page) {
   // Not only another fragment, which would not load the page again.
   await page.goto('about:blank')
   await page.goto(`${signInPage}/#acme`)
-  await press(page, 'Use the super admin')
+  await press(page, 'Sign in as super admin')
   await expect(heading(page)).toHaveText('Super admin of acme')
 }
 async function openCode(page: Page) {
@@ -177,7 +177,7 @@ test('who turns back from the user sign-in is the super admin after all', async 
   await press(page, 'Sign in with a passkey')
   await expect(heading(page)).toHaveText('Sign in to acme with a passkey')
   await press(page, 'Back')
-  await press(page, 'Use the super admin')
+  await press(page, 'Sign in as super admin')
   await expect(heading(page)).toHaveText('Super admin of acme')
   api.asked.length = 0
   await press(page, 'Sign in with the passkey')
@@ -269,7 +269,7 @@ test('a program is let in by a form that this computer alone gets', async ({ pag
     { body: { code: programCode, expires_in: 60 } },
   ]
   await press(page, 'Let it in with the passkey')
-  await expect(trouble(page)).toHaveText(/did not open the super admin of acme/)
+  await expect(trouble(page)).toHaveText(/did not open the super admin account of acme/)
   expect(program.got).toEqual([])
   await press(page, 'Let it in with the passkey')
   await expect(page).toHaveURL(`http://127.0.0.1:${program.port}/`)
@@ -380,7 +380,7 @@ test('nothing is asked of the API or of a device before a press', async ({ page,
 })
 
 for (const [title, answer, words] of [
-  ['refused', refused, 'This passkey did not open the super admin of acme. Try once more.'],
+  ['refused', refused, 'This passkey did not open the super admin account of acme. Try once more.'],
   ['busy, with a time', busy, 'The platform is busy.'],
   ['the challenge is over', over, 'That took too long'],
   ['too many tries', failure(429, 'RESOURCE_EXHAUSTED'), 'Wait a minute'],
@@ -454,7 +454,7 @@ test('who leaves a step ends what it asked for', async ({ page, api }) => {
   await press(page, 'Back')
   await expect(heading(page)).toHaveText('Sign in')
   await expect(heading(page)).toBeFocused()
-  await press(page, 'Use the super admin')
+  await press(page, 'Sign in as super admin')
   await expect(page.getByRole('status')).toHaveText('')
   await expect(trouble(page)).toHaveCount(0)
   expect(api.acts()).toEqual(['challenge'])
@@ -599,7 +599,7 @@ test('another address fills in its organization, but not while a step is under w
   await page.goto(`${signInPage}/#acme`)
   await go('beta')
   await expect(page.getByLabel('Organization')).toHaveValue('beta')
-  await press(page, 'Use the super admin')
+  await press(page, 'Sign in as super admin')
   await go('gamma')
   await expect(heading(page)).toHaveText('Super admin of beta')
 })
@@ -621,7 +621,7 @@ test('what cannot be right is not sent', async ({ page, api }) => {
   await page.getByLabel('Organization').fill('../acme')
   await press(page, 'I have a code for the super admin')
   await expect(page.getByLabel('Organization')).toBeFocused()
-  await press(page, 'Use the super admin')
+  await press(page, 'Sign in as super admin')
   await expect(page.getByText('Small letters, digits and dashes')).toBeVisible()
   await page.getByLabel('Organization').fill(' acme ')
   await press(page, 'I have a code for the super admin')
@@ -653,7 +653,7 @@ test('the whole way by the keyboard alone', async ({ page }) => {
   await expect(page.getByLabel('Organization')).toBeVisible()
   await page.keyboard.press('Tab')
   await page.keyboard.type('acme')
-  await enter('Use the super admin')
+  await enter('Sign in as super admin')
   await expect(heading(page)).toHaveText('Super admin of acme')
   await enter('Back')
   await enter('I have a code for the super admin')

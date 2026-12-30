@@ -215,10 +215,10 @@ security key **with a PIN**, or the passkey of a phone or a computer; and Chrome
 3. "Make the passkey": your browser asks for the security key, its PIN and a touch, or for your phone.
 4. "Show the new passkey": once more. Only then is it the account's, and the code is used up.
 5. Sign in with it, to see that it works.
-6. **Add a second passkey now**, and keep it in another place: "Use the super admin", then "Add another passkey". You show the
+6. **Add a second passkey now**, and keep it in another place: "Sign in as super admin", then "Add another passkey". You show the
    one that you have, then make the new one.
 
-**Later**: "Use the super admin", then "Sign in with the passkey". The session lasts an hour; the page
+**Later**: "Sign in as super admin", then "Sign in with the passkey". The session lasts an hour; the page
 says when it ends. "Sign out" ends it at once, and so does another sign-in of the account. It is tied to your browser where
 [any session](#sign-in-in-a-browser) is.
 
