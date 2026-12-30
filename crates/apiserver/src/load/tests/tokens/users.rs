@@ -912,8 +912,8 @@ async fn a_user_who_went_between_two_reads_is_not_unreadable() {
     s.end().await;
 }
 
-/// A deny rule says which of the organization's own local users that it names are disabled or gone, among its
-/// exceptions too, and says nothing of another organization's.
+/// A deny rule says of the organization's own local users that it names what name they have, and which are
+/// disabled or gone, among its exceptions too, and says nothing of another organization's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_deny_rule_says_who_is_gone_or_disabled() {
     let s = SignedIn::agreed().await;
@@ -929,7 +929,20 @@ async fn a_deny_rule_says_who_is_gone_or_disabled() {
     let made =
         s.e.done("POST", &new, rule("acme", &about, &[of(2), of(3)]))
             .await;
-    assert_eq!(made["status"], json!({"state": "active"}));
+    let shown = |n: usize, name: Option<&str>, state: &str| {
+        let mut one = json!({"id": all[n].uid(), "state": state});
+        if let Some(name) = name {
+            one["name"] = json!(name);
+        }
+        one
+    };
+    let status = |mut said: Vec<Value>| {
+        said.sort_by_key(|one| one["id"].as_str().map(str::to_owned));
+        json!({"state": "active", "local_users": said})
+    };
+    let there = ["on", "off", "gone", "damaged"].into_iter().enumerate();
+    let there = there.map(|(n, name)| shown(n, Some(name), "active"));
+    assert_eq!(made["status"], status(there.collect()));
     let off = all[1].disabled().unwrap().encode().unwrap();
     s.e.put_raw(&key_of("users", all[1].uid()), off).await;
     s.e.delete(&key_of("users", all[2].uid())).await;
@@ -938,15 +951,12 @@ async fn a_deny_rule_says_who_is_gone_or_disabled() {
     let read = s.e.done("GET", &format!("{RULES}/r"), json!(null)).await;
     let list = s.e.done("GET", RULES, json!(null)).await;
     assert_eq!(list["items"], json!([read]));
-    let mut said = vec![
-        json!({"id": all[1].uid(), "state": "disabled"}),
-        json!({"id": all[2].uid(), "state": "gone"}),
+    let said = vec![
+        shown(0, Some("on"), "active"),
+        shown(1, Some("off"), "disabled"),
+        shown(2, None, "gone"),
     ];
-    said.sort_by_key(|one| one["id"].as_str().map(str::to_owned));
-    assert_eq!(
-        read["status"],
-        json!({"state": "active", "local_users": said})
-    );
+    assert_eq!(read["status"], status(said));
     s.end().await;
 }
 

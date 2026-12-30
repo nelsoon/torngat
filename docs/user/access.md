@@ -698,7 +698,8 @@ POST /v1/orgs/acme/users?user_id=marie
 - `DELETE .../users/marie` deletes her, for good: disable her first, and remove the role bindings, the deny rules and the
   eligibilities that name her, as who may ask or as an approver. The refusal says which they are. An exception of a deny rule does not count: a deleted user is let through no more. Somebody created later under the
   name is another person, with none of her roles.
-- A deny rule says in `status.local_users` which of your local users that it names are `disabled` or `gone`.
+- A role binding and a deny rule keep her `uid`, and show the name that she has now: in `status.user_name`, and in `status.local_users`, which
+  also says whether she is `active`, `disabled` or `gone`. Whoever can list them sees these names.
 - `status.state` is `invited` (no passkey yet), `active`, `disabled`, `reset` (no passkey signs in until a new code is used) or `unreadable`
   (what is stored is damaged: she cannot sign in, and all that can be done is to delete her and create her again).
 - An `admin` and an `auditor` see them all. An organization can have 256, disabled ones included. Service

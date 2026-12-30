@@ -19,6 +19,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use axum::Extension;
+use axum::extract::State;
 use axum::http::{HeaderMap, header};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -38,7 +39,6 @@ use torngat_store::{ReadSet, SetRead};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use crate::ApiError;
 use crate::answer::Show;
 use crate::auth::Authorized;
 use crate::auth::bounds::{PROVIDER_READS_EACH, READS_EACH, ReadPlace, ReadPlaces};
@@ -49,8 +49,10 @@ use crate::auth::{Check, Peer, RefusalLimit, Source, account, session};
 use crate::handlers::{last_segment, now};
 use crate::identity_providers::whole_record;
 use crate::load::{LOAD_WITHIN, Stamp, given_on};
+use crate::local_users;
 use crate::tenancy::{read_state, state_key};
 use crate::web::{SignIns, WebInterface};
+use crate::{ApiError, AppState};
 
 pub(crate) mod code;
 
@@ -696,8 +698,10 @@ pub(crate) fn checks(record: &IdentityProvider) -> torngat_oidc::Provider {
 }
 
 /// `GET /v1/orgs/{org}/whoami`: who the request is made as. It needs no role; `404` for an
-/// administrator's key where there is no such organization.
+/// administrator's key where there is no such organization. A local user is told the name that they have,
+/// also at another organization than theirs; when it cannot be read, the rest is told all the same.
 pub(crate) async fn whoami(
+    State(st): State<AppState>,
     Extension(authorized): Extension<Authorized>,
     from: Option<Extension<Peer>>,
 ) -> Result<Show<WhoAmI>, ApiError> {
@@ -707,8 +711,16 @@ pub(crate) async fn whoami(
         ));
     };
     let mut is = who(authorized.principal().clone(), org);
-    if let WhoAmI::ServiceAccount { source, .. } = &mut is {
-        *source = from.map(|Extension(Peer(address))| address);
+    match &mut is {
+        WhoAmI::ServiceAccount { source, .. } => {
+            *source = from.map(|Extension(Peer(address))| address);
+        }
+        WhoAmI::User {
+            organization: Some(home),
+            user_name,
+            ..
+        } => *user_name = local_users::name_of(&st, home, &authorized.who()).await,
+        WhoAmI::User { .. } | WhoAmI::AdminKey { .. } => {}
     }
     Ok(Show(is))
 }
@@ -738,6 +750,7 @@ pub(crate) fn who(by: Principal, at: &Name) -> WhoAmI {
             provider: person.provider,
             provider_uid: person.provider_uid,
             subject: person.subject.as_str().to_owned(),
+            user_name: None,
             groups: person.groups,
             groups_are_names: person.groups_are_names,
             until: person.until,

@@ -722,7 +722,7 @@ pub enum NotApplied {
 /// Whether a role binding gives its role now.
 ///
 /// Computed when it is read, never stored.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct RoleBindingStatus {
     /// Whether the binding gives its role now; absent where it was not computed, as when only its
@@ -732,6 +732,11 @@ pub struct RoleBindingStatus {
     /// Why not, when it does not.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<NotApplied>,
+    /// The name that the local user has now to whom the role is given: a binding has their uid, as a name
+    /// can change and be somebody else's later. Of the organization's own users alone; absent also when it
+    /// could not be told.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_name: Option<String>,
 }
 
 /// One role, given in one place to one user, one group or one service account.

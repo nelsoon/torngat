@@ -1436,6 +1436,7 @@ pub fn eligibility() -> Eligibility {
     let whether = RoleBindingStatus {
         applies: Some(true),
         reason: Some(NotApplied::ProviderDisabled),
+        user_name: Some("marie".to_owned()),
     };
     Eligibility {
         metadata: EligibilityMeta {
@@ -1457,7 +1458,7 @@ pub fn eligibility() -> Eligibility {
             approvers: vec![Member::User(of_corp("ann"))],
         }),
         status: EligibilityStatus {
-            principal: whether,
+            principal: whether.clone(),
             approvers: vec![whether],
         },
     }
@@ -1557,7 +1558,8 @@ pub fn deny_rule() -> DenyRule {
             state: Some(DenyRuleState::Active),
             local_users: vec![NamedUser {
                 id: Uuid::from_u128(21).to_string(),
-                state: NamedUserState::Gone,
+                name: Some("marie".to_owned()),
+                state: NamedUserState::Disabled,
             }],
         },
     }
@@ -1790,6 +1792,7 @@ pub fn role_binding() -> RoleBinding {
         status: RoleBindingStatus {
             applies: Some(true),
             reason: Some(NotApplied::ProviderDisabled),
+            user_name: Some("marie".to_owned()),
         },
     }
 }

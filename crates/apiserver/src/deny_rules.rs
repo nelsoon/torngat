@@ -131,7 +131,7 @@ async fn shown(
             }
         }),
     };
-    let local_users = out_of_it(st, on, &record.spec, are_read).await;
+    let local_users = users_named(st, on, &record.spec).await;
     metadata.uid = Some(record.uid);
     metadata.node = Some(record.node);
     metadata.node_uid = Some(record.node_uid);
@@ -155,15 +155,9 @@ fn own_local(p: &DenyPrincipal) -> Option<&str> {
     }
 }
 
-/// The local users of the organization `on` that `spec` names and who are disabled or gone. None when they
-/// cannot be read, which is in the log: that holds up no list, and no answer to who made the rule. `are_read`
-/// is then false, and they are not asked for again: a read that fails can take long.
-async fn out_of_it(
-    st: &AppState,
-    on: &NodeRead,
-    spec: &NewDenyRuleSpec,
-    are_read: &mut bool,
-) -> Vec<NamedUser> {
+/// The local users of the organization `on` that `spec` names and of whom something is known. None when they
+/// cannot be read, which is in the log: that holds up no list, and no answer to who made the rule.
+async fn users_named(st: &AppState, on: &NodeRead, spec: &NewDenyRuleSpec) -> Vec<NamedUser> {
     let named = spec.principals.iter().chain(&spec.except);
     let named: BTreeSet<_> = named.filter_map(own_local).collect();
     let (Some(org), Some(state), false) = (on.of.org(), on.state, named.is_empty()) else {
@@ -178,15 +172,17 @@ async fn out_of_it(
         *are_read = false;
         BTreeMap::new()
     });
-    let out = found.into_iter().filter_map(|(id, found)| {
-        let state = match found {
+    let known = found.into_iter().filter_map(|(id, named)| {
+        let state = match named.found {
+            Found::Active(_) => NamedUserState::Active,
             Found::Disabled => NamedUserState::Disabled,
             Found::NotThere => NamedUserState::Gone,
-            Found::Active(_) | Found::Unreadable => return None,
+            Found::Unreadable => return None,
         };
-        Some(NamedUser { id, state })
+        let name = named.name;
+        Some(NamedUser { id, name, state })
     });
-    out.collect()
+    known.collect()
 }
 
 // ---------- the routes ----------

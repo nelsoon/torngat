@@ -48,7 +48,7 @@ use crate::emergency_account::opens;
 use crate::handlers::{ListResponse, body, in_own_task, last_segment, now, query, store_key};
 use crate::identity_providers::{no_such_provider, uid_to_name, whole_record};
 use crate::load::{NodeRead, SearchTurn, custom_roles, decoded, folders, given_on};
-use crate::local_users::{self, Found, Users, is_local};
+use crate::local_users::{self, Found, Named, Users, is_local};
 use crate::merge::Tagged;
 use crate::outside::{Agreed, Others, agreed_with, not_agreed};
 use crate::pages;
@@ -281,9 +281,9 @@ impl Given {
 
     /// What there is of the local user that `who` is; the outer `None`: it is none of the organization
     /// itself.
-    fn user(&self, who: &Identity) -> Option<Option<Found>> {
-        let is_own = is_own_local(who) && who.provider_uid == self.org_uid;
-        is_own.then(|| self.users.get(&who.id).copied())
+    fn user(&self, to: &Grantee) -> Option<Option<&Named>> {
+        let who = own_local(to).filter(|who| who.provider_uid == self.org_uid)?;
+        Some(self.users.get(&who.id))
     }
 
     /// The account that `to` is, where it is one of the organization's own that was asked for.
@@ -344,11 +344,12 @@ impl Given {
                 Some(_) => reason = Some(NotApplied::AccountGone),
             }
         }
-        let user = to.and_then(own_local).and_then(|who| self.user(who));
-        if let (None, Some(found)) = (reason, user) {
-            match why_not(found) {
-                None => return RoleBindingStatus::default(),
-                Some(why) => reason = why,
+        if let (None, Some(found)) = (reason, to.and_then(|to| self.user(to))) {
+            match found.map(|named| named.found) {
+                None | Some(Found::Unreadable) => return RoleBindingStatus::default(),
+                Some(Found::Active(_)) => {}
+                Some(Found::Disabled) => reason = Some(NotApplied::UserDisabled),
+                Some(Found::NotThere) => reason = Some(NotApplied::UserGone),
             }
         }
         let unread = || match to.and_then(home_of) {
@@ -361,10 +362,7 @@ impl Given {
         if reason == Some(NotApplied::ProviderGone) && unread() {
             return RoleBindingStatus::default();
         }
-        RoleBindingStatus {
-            applies: Some(reason.is_none()),
-            reason,
-        }
+        status_of(reason)
     }
 
     /// Whether `who`, somebody of the organization itself, counts, as [`Given::status`] and of no role: by
@@ -378,11 +376,7 @@ impl Given {
             Some(true) => Some(Some(NotApplied::ProviderDisabled)),
             Some(false) => Some(None),
         };
-        let reason = self.user(who).map_or_else(by_provider, why_not);
-        reason.map_or_else(RoleBindingStatus::default, |reason| RoleBindingStatus {
-            applies: Some(reason.is_none()),
-            reason,
-        })
+        status_of(reason)
     }
 
     /// Why `stored` gives nothing, as [`standing`] says it by what was read here.
@@ -415,7 +409,7 @@ impl Given {
                 disabled: false,
             }));
         }
-        let signs_in = |id: &str| match self.users.get(id) {
+        let signs_in = |id: &str| match self.users.get(id).map(|named| named.found) {
             Some(Found::Active(_)) => true,
             Some(Found::Disabled | Found::NotThere) => false,
             None | Some(Found::Unreadable) => {
@@ -429,7 +423,10 @@ impl Given {
     /// Another whose own record cannot be read does not count.
     fn is_only_administrator(&self, user: &str) -> bool {
         let providers = self.providers();
-        let is_there = |id: &str| matches!(self.users.get(id), Some(Found::Active(_)));
+        let is_there = |id: &str| {
+            let user = self.users.get(id);
+            user.is_some_and(|named| matches!(named.found, Found::Active(_)))
+        };
         let has = |signs_in: &dyn Fn(&str) -> bool| {
             has_administrator(&self.catalogue, &self.on, &providers, signs_in)
         };
@@ -440,7 +437,13 @@ impl Given {
     /// is said, also when something in it could be. Of one with a condition it is not said that it
     /// applies: that is for the condition to say, at each request.
     fn shown(&self, stored: &StoredBinding) -> RoleBinding {
-        shown_with(stored, &self.on.node, self.status(stored))
+        let to = stored.binding.as_ref().map(|b| &b.principal);
+        let user = to.and_then(|to| self.user(to)).flatten();
+        let status = RoleBindingStatus {
+            user_name: user.and_then(|named| named.name.clone()),
+            ..self.status(stored)
+        };
+        shown_with(stored, &self.on.node, status)
     }
 
     /// The uid of the role that a request gives, and the condition that its record is still the
@@ -636,6 +639,15 @@ async fn root_again(st: &AppState, of: &Node) -> Result<Option<(Condition, Opera
     let key = state_key(&root)?;
     let again = state_as(&root, state.uid, state.state)?;
     Ok(Some((Condition::Revision { key, revision }, again)))
+}
+
+/// The status of what gives nothing for this reason; `None`: it gives its role.
+pub(crate) fn status_of(reason: Option<NotApplied>) -> RoleBindingStatus {
+    RoleBindingStatus {
+        applies: Some(reason.is_none()),
+        reason,
+        user_name: None,
+    }
 }
 
 /// `stored`, on `node`, as it is answered with `status` ([`Given::shown`]).

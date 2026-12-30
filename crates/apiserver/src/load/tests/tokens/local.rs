@@ -173,6 +173,7 @@ async fn no_session_outlives_its_user_s_change() {
     assert_eq!(status, 200, "{v}");
     let who = (&v["provider"], &v["subject"]);
     assert_eq!(who, (&json!("local"), &json!(user.uid())));
+    assert_eq!(v["user_name"], "ann");
     assert_eq!(s.get(NETWORKS, &ann).await.0, 403);
     s.gives(WEB, "editor", local(None, user.uid())).await;
     assert_eq!(s.get(NETWORKS, &ann).await.0, 200);
@@ -181,6 +182,7 @@ async fn no_session_outlives_its_user_s_change() {
     let renamed = user.renamed("anna", "Anna").unwrap();
     s.stores(&renamed.unwrap()).await;
     assert_eq!(s.patch(&ann, async || ()).await.0, 200);
+    assert_eq!(s.get(WHOAMI, &ann).await.2["user_name"], "anna");
 
     for (what, after) in ends(s.e.acme, &user) {
         s.stores(&user).await;
@@ -237,6 +239,8 @@ async fn a_visit_of_a_local_user_ends_with_their_sessions() {
     let visit = s.visits(&s.session_of(&user).await).await;
     let change = || request("PATCH", SITE, &visit, labels());
     assert_eq!(s.write(change(), SITE_KEY, async || ()).await.0, 200);
+    // They are told their own name there, and nobody else is.
+    assert_eq!(s.get(WHO, &visit).await.2["user_name"], "ann");
     for (what, after) in ends(s.e.acme, &user) {
         s.stores(&user).await;
         assert_eq!(s.get(SITE, &visit).await.0, 200, "{what}");
@@ -308,9 +312,10 @@ async fn a_role_names_only_a_user_who_is_there() {
     for uri in [ACME, WEB] {
         let made = s.gives(uri, "viewer", local(None, ann.uid())).await;
         assert_eq!(made["spec"]["principal"]["provider_uid"], json!(s.e.acme));
-        assert_eq!(made["status"], json!({"applies": true}), "{made}");
+        let is_on = json!({"applies": true, "user_name": "ann"});
+        assert_eq!(made["status"], is_on, "{made}");
         let made = s.gives(uri, "viewer", local(None, off.uid())).await;
-        let is_off = json!({"applies": false, "reason": "user_disabled"});
+        let is_off = json!({"applies": false, "reason": "user_disabled", "user_name": "bob"});
         assert_eq!(made["status"], is_off, "{made}");
         // It is already given, as one to anybody else.
         let twice = gives("viewer", local(None, ann.uid()));
@@ -371,7 +376,14 @@ async fn a_role_names_only_a_user_who_is_there() {
         found.unwrap()["status"].clone()
     };
     let gone = json!({"applies": false, "reason": "user_gone"});
-    for (value, status) in [(Some(b"x".to_vec()), json!({})), (None, gone)] {
+    // The name is the one that she has now, and nothing of it is kept in the role binding.
+    let renamed = ann.renamed("anna", "Anna").unwrap().unwrap();
+    let now = json!({"applies": true, "user_name": "anna"});
+    for (value, status) in [
+        (Some(renamed.encode().unwrap()), now),
+        (Some(b"x".to_vec()), json!({})),
+        (None, gone),
+    ] {
         s.becomes(ann.uid(), value).await;
         for uri in [ACME, WEB] {
             assert_eq!(status_of(uri).await, status, "{uri}");
