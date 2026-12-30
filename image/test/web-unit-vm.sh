@@ -90,6 +90,10 @@ systemd-sysusers /work/sysusers.conf
 # The kernel's settings for the network alone.
 while IFS='= ' read -r k v; do case $k in net.*) echo "$v" >"/proc/sys/${k//.//}" ;; esac; done </work/sysctl.conf
 [ "$(cat /proc/sys/net/ipv4/tcp_fastopen)" = 0 ] || echo "vm: FAILED TCP Fast Open is not off, as the image has it"
+# Another program on port 443 of the machine, as on GitHub's runners (their proxy is on 127.0.0.2:443).
+python3 -I -c 'import socket, time; s = socket.create_server(("127.0.0.2", 443)); print("vm: port 443 is taken", flush=True); time.sleep(1e6)' >/work/taken &
+until [ -s /work/taken ]; do sleep 0.1; done
+cat /work/taken
 try() { # NAME SED-EXPRESSION SAYS: web-unit.sh on the unit with that change, and what it is to say
   mkdir -p "/work/$1/image" "/work/$1/web"
   cp /work/web/sites.json "/work/$1/web/"
@@ -105,6 +109,7 @@ try connections 's/~connect @aio/~@aio/' 'a connection outward does not end it'
 try io_uring 's/ @aio//' 'it gets an io_uring'
 try the-other-key 's|-/etc/torngat/tls/api ||' "it reads the key of the API's name"
 try writes 's/^ProtectSystem=.*/ProtectSystem=no/' 'it may write in'
+try no-network 's/^PrivateTmp=.*/&\nPrivateNetwork=yes/' "the unit is not in the machine's network"
 echo "vm: done"
 systemctl poweroff -ff
 EOF
@@ -148,5 +153,5 @@ timeout 2400 qemu-system-x86_64 -enable-kvm -cpu host -m 8G -smp 4 -nographic -n
 tr -d '\r' <"$t/log" | grep -aE '^(vm|web-unit): ' || { tail -30 "$t/log" >&2; fail "the machine did not start"; }
 grep -aq '^vm: done' "$t/log" || fail "the machine did not come to its end"
 ! grep -aq '^vm: FAILED' "$t/log" || { cat "$t/log" >&2; fail "not as it should be"; }
-[ "$(grep -ac '^vm: ok ' "$t/log")" = 7 ] || fail "not all were tried"
+[ "$(grep -ac '^vm: ok ' "$t/log")" = 8 ] || fail "not all were tried"
 echo "web-unit-vm: ok"

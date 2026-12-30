@@ -2066,63 +2066,30 @@ async fn a_client_is_connected_since_its_last_break() {
 /// #144 S2-5d-1 review, M1: a client that finds another store behind its socket (the controller
 /// program came back restored, or joined again) meets a fault its program ends on: it can be
 /// awaited (`Client::faulted`), the view's stream is not made again, and the view's changes end.
+/// The path of the socket is never empty between the two stores: the client, which tries again by
+/// itself, would find nobody listening there, a fault of its own
+/// (`nobody_listening_once_connected_is_a_fault`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_client_that_finds_another_store_stops_following_it() {
-    use crate::client::{Client, Config, Fault};
-    use crate::server::{DIRECTORY_MODE, Server, Socket};
-    use std::os::unix::fs::PermissionsExt;
-    let root = TempDir::new().unwrap();
-    std::fs::create_dir(root.path().join("store")).unwrap();
-    let store = open(&root.path().join("store")).await;
-    let dir = root.path().join("seam");
-    std::fs::create_dir(&dir).unwrap();
-    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(DIRECTORY_MODE)).unwrap();
-    let (uid, gid) = (
-        rustix::process::geteuid().as_raw(),
-        rustix::process::getegid().as_raw(),
-    );
-    // A server of `store`, named as the cluster `[cluster; 16]`: the same run of its controller
-    // program, so that only the store differs.
-    let program = crate::server::Program::new(crate::Mode::Services);
-    let serve = |cluster: u8| {
-        let socket = Socket::bind(&dir, gid, uid).unwrap();
-        let server = Server::new(
-            Seam::serving(store.clone(), None),
-            std::sync::Arc::new(crate::testing::LeaderReads(store.clone())),
-            std::sync::Arc::new(|_| None),
-            torngat_store::ClusterUid::from_bytes([cluster; 16]),
-            "the CA's certificate".into(),
-            program,
-        )
-        .unwrap();
-        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-        let task = tokio::spawn(server.serve(socket, async {
-            let _ = stopped.await;
-        }));
-        (stop, task)
-    };
-    let (stop, task) = serve(7);
-    let client = Client::connect(Config {
-        path: dir.join(crate::server::SOCKET_NAME),
-        server_uid: uid,
-        caller: Caller::Serving,
-    })
-    .await
-    .unwrap();
-    let seam = Seam::connected(client.clone());
-    let mut changes = seam.view().changes();
+    use crate::client::Fault;
+    let dir = TempDir::new().unwrap();
+    let store = open(dir.path()).await;
+    let (_here, mut over) = two_forms(&store).await;
+    let client = over.seam.client().unwrap().clone();
+    let mut changes = over.seam.view().changes();
     let mut faulted = client.faulted();
     assert_eq!(client.fault(), None);
-    stop.send(()).unwrap();
-    let _ = tokio::time::timeout(Duration::from_secs(40), task).await;
-    // Another store behind the same socket.
-    let (_stop, _task) = serve(8);
+    over.stop_server().await;
+    // Another store behind the same socket, the same run of its controller program: only the
+    // store differs.
+    over.start_another_store(torngat_store::ClusterUid::from_bytes([8; 16]));
     let wait = Duration::from_secs(20);
     tokio::time::timeout(wait, faulted.wait_for(Option::is_some))
         .await
         .unwrap()
         .unwrap();
-    assert!(matches!(client.fault(), Some(Fault::OtherStore(_))));
+    let met = client.fault();
+    assert!(matches!(met, Some(Fault::OtherStore(_))), "met: {met:?}");
     // No view any more: its changes end, and its stream is not made again.
     tokio::time::timeout(wait, async { while changes.changed().await {} })
         .await
@@ -2135,7 +2102,8 @@ async fn a_client_that_finds_another_store_stops_following_it() {
     })
     .await
     .unwrap();
-    assert_eq!(seam.view().known_leader(), None);
+    assert_eq!(over.seam.view().known_leader(), None);
+    drop(over);
     store.shutdown().await.unwrap();
 }
 

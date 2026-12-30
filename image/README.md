@@ -76,6 +76,7 @@ fetches the packages of the lock file, none of which is needed on the machine th
 
 `image/test/web-unit-vm.sh RAW TORNGATD` runs the check of the pages' program under its unit (`image/test/web-unit.sh`) as root on the
 systemd and the kernel of an image that was built, in a machine of its own, and shows that the check fails when the unit lacks a line.
+Another program has port 443 of that machine, as can be on CI's: the check runs the unit in a network of its own.
 **Run it when the image gets another systemd or kernel**: a systemd that cannot hold a program to one port (`SocketBindDeny=`) goes
 on without it, and CI runs the check on another systemd than the image's.
 
