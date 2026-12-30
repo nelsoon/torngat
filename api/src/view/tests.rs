@@ -454,7 +454,10 @@ fn who_did_something_with_a_request_is_shown() {
     for (who, shown) in [
         (Actor::User(of(None)), None),
         (Actor::User(of(Some("partner"))), None),
-        (Actor::SuperAdmin {}, None),
+        (
+            Actor::SuperAdmin {},
+            Some((json!({"kind": "super_admin"}), "the text")),
+        ),
         (Actor::ServiceAccount(account), None),
         (key, Some(platform)),
     ] {

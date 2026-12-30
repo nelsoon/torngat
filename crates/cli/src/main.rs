@@ -939,6 +939,8 @@ mod tests {
         assert!(commands.len() > 100, "{}", commands.len());
         let mut found = Vec::new();
         for (path, mut text) in commands {
+            // The ordinary word.
+            text = text.replace("emergency stop", "");
             // A request for access or for support says which of the caller's own it is for.
             if path.contains("request") || path.starts_with("torngat support") {
                 text = text.replace("--reference", "");

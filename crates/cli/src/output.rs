@@ -2104,9 +2104,9 @@ mod tests {
             let of = |cell: String| assert_eq!(cell, shown);
             of(denied(serde_json::from_value(who).unwrap()));
         }
-        let outside = json!({"kind": "outside", "organization": "partner"});
+        let outside = json!({"kind": "external", "organization": "partner"});
         let outside = denied(serde_json::from_value(outside).unwrap());
-        assert_eq!(outside, "outside:partner");
+        assert_eq!(outside, "external:partner");
     }
 
     /// #167 PR 6: one line per role of `status.roles`, from the view the server built: the

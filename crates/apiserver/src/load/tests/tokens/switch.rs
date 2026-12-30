@@ -496,8 +496,10 @@ async fn a_suspension_of_either_organization_holds_a_guest_s_switch() {
         let switch = s.switches(&ann).await;
         let was = s.e.raw(SITE_KEY).await;
         let suspension = async || {
-            let suspension = json!({"organization": suspended, "level": "stopped", "reason": "unpaid"});
-            s.e.done("POST", "/v1/platform/suspensions", suspension).await;
+            let suspension =
+                json!({"organization": suspended, "level": "stopped", "reason": "unpaid"});
+            s.e.done("POST", "/v1/platform/suspensions", suspension)
+                .await;
         };
         let raced = s.changes(&switch, suspension).await;
         let body = json!({"labels": {"a": "b"}});
@@ -597,7 +599,8 @@ async fn a_condition_holds_a_guest_as_anybody() {
     }
 
     let suspension = json!({"organization": "acme", "level": "stopped", "reason": "unpaid"});
-    s.e.done("POST", "/v1/platform/suspensions", suspension).await;
+    s.e.done("POST", "/v1/platform/suspensions", suspension)
+        .await;
     let (status, v) = change().await;
     assert_eq!((status, reason(&v)), (403, &json!("SUSPENDED")), "{v}");
     assert_eq!(s.get(SITE, &switch).await.0, 200);
@@ -741,7 +744,12 @@ async fn full_switches_keep_nobody_else_out() {
 /// `n` requests for a switch from `org` with the session `token`, whose bodies never end.
 fn stuck(s: &SignedIn, (org, token): (&str, &str), read: &Arc<Semaphore>) -> Vec<Waiting> {
     let one = |_| {
-        let mut req = request("POST", &format!("/v1/orgs/{org}/sessions:switch"), token, json!({}));
+        let mut req = request(
+            "POST",
+            &format!("/v1/orgs/{org}/sessions:switch"),
+            token,
+            json!({}),
+        );
         *req.body_mut() = endless(read);
         tokio::spawn(s.app.clone().oneshot(req))
     };
@@ -1090,7 +1098,8 @@ async fn a_guest_s_write_does_not_rest_on_an_old_answer() {
     let was = s.e.raw(SITE_KEY).await;
     let suspension = async || {
         let suspension = json!({"organization": "acme", "level": "stopped", "reason": "unpaid"});
-        s.e.done("POST", "/v1/platform/suspensions", suspension).await;
+        s.e.done("POST", "/v1/platform/suspensions", suspension)
+            .await;
         passes().await;
     };
     let (status, v) = s.changes(&switch, suspension).await;
@@ -1161,8 +1170,13 @@ async fn a_guest_follows_the_operations_of_a_project() {
 
     for suspended in ["partner", "acme"] {
         let suspension = json!({"organization": suspended, "level": "stopped", "reason": "unpaid"});
-        s.e.done("POST", "/v1/platform/suspensions", suspension).await;
-        assert_eq!(read(&ann).await, [200, 200, 404], "{suspended} is suspended");
+        s.e.done("POST", "/v1/platform/suspensions", suspension)
+            .await;
+        assert_eq!(
+            read(&ann).await,
+            [200, 200, 404],
+            "{suspended} is suspended"
+        );
     }
 
     let mut rule = s.e.rule_on(&site(), "quiet").await;

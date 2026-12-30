@@ -1233,11 +1233,11 @@ mod tests {
             ),
             (
                 ApiError::NoSwitch,
-                r#"{"error":{"code":403,"message":"you cannot go to that organization: both must allow it, and you go there from a sign-in of your own at yours","status":"PERMISSION_DENIED"}}"#,
+                r#"{"error":{"code":403,"message":"you cannot switch to that organization: both must allow it, and you switch from a sign-in of your own at yours","status":"PERMISSION_DENIED"}}"#,
             ),
             (
                 ApiError::NoImpersonation,
-                r#"{"error":{"code":403,"message":"this service account cannot act there as that account: the two organizations must have agreed, its own must allow it there, and the account there must trust it with this reference and work from the address that this one calls from","status":"PERMISSION_DENIED"}}"#,
+                r#"{"error":{"code":403,"message":"this service account cannot impersonate that account: the two organizations must have agreed, its own must allow it there, and that account must trust it with this external ID and work from the address that this one calls from","status":"PERMISSION_DENIED"}}"#,
             ),
             (
                 ApiError::OtherOrigin,

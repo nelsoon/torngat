@@ -11,24 +11,24 @@ mod bound;
 mod bounds;
 mod code;
 mod console;
-mod passkey;
 mod exchange;
 mod groups;
 mod judged;
 mod local;
+mod passkey;
 mod providers;
 mod renewal;
 mod requests;
 mod session;
-mod users;
 mod switch;
+mod users;
 mod web;
 
 use super::custom::{READS as ROLE_READS, give_own};
 use super::custom_routes::{NEW_OPS, OPS, OPS_KEY, ROLES};
-use super::suspension::LEVELS;
 use super::grants::ACME;
 use super::rules::{denied_by, rule_key};
+use super::suspension::LEVELS;
 use super::*;
 use crate::Listener;
 use crate::auth::{Limited, RefusalLimit, Source};
@@ -1283,7 +1283,9 @@ async fn a_person_of_a_suspended_organization_signs_in_and_reads() {
     let (status, _, v) = s.get(WHOAMI, &ann).await;
     assert_eq!((status.as_u16(), &v["subject"]), (200, &json!("ann")));
     assert_eq!(s.get(NETWORK, &ann).await.0, 200);
-    let (status, _, v) = s.get("/v1/orgs/acme/suspensions", &s.signed("ada").await).await;
+    let (status, _, v) = s
+        .get("/v1/orgs/acme/suspensions", &s.signed("ada").await)
+        .await;
     assert_eq!(
         (status.as_u16(), &v["items"][0]["reason"]),
         (200, &json!("unpaid"))
@@ -1737,7 +1739,7 @@ async fn a_person_without_a_role_is_denied_on_every_route_of_an_organization() {
             (crate::routes::Access::Named(_), _) => 400,
             _ if route.path.ends_with("/{request}") => 403,
             // Let in, and told that it names no other organization.
-            (crate::routes::Access::Session, _) if route.path.ends_with("/visits") => 400,
+            (crate::routes::Access::Session, _) if route.path.contains("/sessions:") => 400,
             (crate::routes::Access::SignedIn { .. } | crate::routes::Access::Session, _) => 200,
             // It takes a provider's token, and no session.
             (crate::routes::Access::Exchange, _) => 401,

@@ -602,6 +602,7 @@ fn every_create_and_resize_is_checked() {
         // Of its own too, an offer to a browser: it is in that session.
         "auth/browser.rs offered: make",
         // A session too, at another organization (#559), by the same `commit`.
+        "auth/switch.rs create_impersonation: make",
         "auth/switch.rs create_switch: make",
     ];
     let known = [&CHECKED[..], &DIRECT, &OTHER];

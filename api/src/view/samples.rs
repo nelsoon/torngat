@@ -667,10 +667,10 @@ pub const TAG_BINDING_SHOWN: &[&str] = &[
 /// The fields of what an organization says of another ([`external_agreement`]), all shown.
 pub const EXTERNAL_AGREEMENT_SHOWN: &[&str] = &[
     "etag",
-    "inbound_state",
     "inbound_access",
-    "outbound_access",
+    "inbound_state",
     "name",
+    "outbound_access",
     "outbound_state",
     "unreadable",
     "update_time",
@@ -813,10 +813,10 @@ pub const SUSPENSION_HIDDEN: &[&str] = &[
     "instances.not_reported_stopped",
     "instances.reported_stopped",
     "instances.total",
+    "note",
     "resumed.by",
     "resumed.reason",
     "resumed.time",
-    "note",
 ];
 
 // The catalog's items. All of these objects are the operator's, so the hidden lists are the long ones.

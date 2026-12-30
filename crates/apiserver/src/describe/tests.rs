@@ -225,12 +225,9 @@ const SHARED_TYPES: [&str; 50] = [
     "Cidr",
     "Deleted",
     "DiskLimits",
-    "SuperAdminState",
     "Empty",
     "EndCause",
     "Etag",
-    "SuspensionDeletes",
-    "SuspensionLevel",
     "GrantNode",
     "GrantNodeKind",
     "IamRole",
@@ -259,6 +256,9 @@ const SHARED_TYPES: [&str; 50] = [
     "RoleOwner",
     "Scope",
     "SubjectClaim",
+    "SuperAdminState",
+    "SuspensionDeletes",
+    "SuspensionLevel",
     "TenancyPhase",
     "Time",
     "TokenAlgorithm",
@@ -284,13 +284,18 @@ fn a_customer_is_not_told_who_made_a_suspension() {
     let kept: Vec<_> = kept.difference(&shown).collect();
     assert_eq!(
         kept,
-        ["by", "changes", "etag", "instances", "resumed", "note"]
+        ["by", "changes", "etag", "instances", "note", "resumed"]
     );
     let suspensions = operation(&customer, "GET /v1/orgs/{org}/suspensions");
     let reached = reached(&customer, &suspensions["responses"]["200"]);
     assert!(reached.contains("SuspensionView") && !reached.contains("Suspension"));
     let named = customer["components"]["schemas"].as_object().unwrap();
-    for theirs in ["Suspension", "SuspensionChange", "SuspendedInstances", "Resumed"] {
+    for theirs in [
+        "Suspension",
+        "SuspensionChange",
+        "SuspendedInstances",
+        "Resumed",
+    ] {
         assert!(!named.contains_key(theirs), "{theirs}");
     }
 }
@@ -807,6 +812,7 @@ fn a_new_session_is_told_as_201() {
         "POST /v1/orgs/{org}/passkeys:redeem 201",
         "POST /v1/orgs/{org}/passkeys:signIn 201",
         "POST /v1/orgs/{org}/sessions 201",
+        "POST /v1/orgs/{org}/sessions:impersonate 201",
         "POST /v1/orgs/{org}/sessions:switch 201",
     ];
     assert_eq!(other, made);
@@ -942,6 +948,12 @@ POST /v1/orgs/{org}/accessRequests/{request}:deny iam.accessRequests.deny
 POST /v1/orgs/{org}/accessRequests/{request}:revoke iam.accessRequests.revoke
 POST /v1/orgs/{org}/constraints/custom tenancy.customConstraints.create
 POST /v1/orgs/{org}/constraints/custom:test tenancy.customConstraints.test
+POST /v1/orgs/{org}/folders/{folder}/roleBindings iam.folderRoleBindings.create
+POST /v1/orgs/{org}/groups/{group}:rename iam.groups.rename
+POST /v1/orgs/{org}/identityProviders/{provider}:disable iam.identityProviders.disable
+POST /v1/orgs/{org}/identityProviders/{provider}:enable iam.identityProviders.enable
+POST /v1/orgs/{org}/identityProviders/{provider}:removeWebClientSecret iam.identityProviders.removeWebClientSecret
+POST /v1/orgs/{org}/identityProviders/{provider}:setWebClientSecret iam.identityProviders.setWebClientSecret
 POST /v1/orgs/{org}/passkeys:beginEnrolment iam.passkeys.beginEnrolment
 POST /v1/orgs/{org}/passkeys:challenge iam.passkeys.challenge
 POST /v1/orgs/{org}/passkeys:confirmEnrolment iam.passkeys.confirmEnrolment
@@ -949,12 +961,6 @@ POST /v1/orgs/{org}/passkeys:enrol iam.passkeys.enrol
 POST /v1/orgs/{org}/passkeys:redeem iam.passkeys.redeem
 POST /v1/orgs/{org}/passkeys:signIn iam.passkeys.signIn
 POST /v1/orgs/{org}/passkeys:signInProgram iam.passkeys.signInProgram
-POST /v1/orgs/{org}/folders/{folder}/roleBindings iam.folderRoleBindings.create
-POST /v1/orgs/{org}/groups/{group}:rename iam.groups.rename
-POST /v1/orgs/{org}/identityProviders/{provider}:disable iam.identityProviders.disable
-POST /v1/orgs/{org}/identityProviders/{provider}:enable iam.identityProviders.enable
-POST /v1/orgs/{org}/identityProviders/{provider}:removeWebClientSecret iam.identityProviders.removeWebClientSecret
-POST /v1/orgs/{org}/identityProviders/{provider}:setWebClientSecret iam.identityProviders.setWebClientSecret
 POST /v1/orgs/{org}/projects/{project}/images/{image}/upload:finish compute.images.finishUpload
 POST /v1/orgs/{org}/projects/{project}/instances/{instance}:start compute.instances.start
 POST /v1/orgs/{org}/projects/{project}/instances/{instance}:stop compute.instances.stop
@@ -965,16 +971,17 @@ POST /v1/orgs/{org}/serviceAccounts/{account}/externalOrganizations/{other}:newE
 POST /v1/orgs/{org}/sessions iam.sessions.create
 POST /v1/orgs/{org}/sessions/current:refresh iam.sessions.refreshCurrent
 POST /v1/orgs/{org}/sessions/current:register iam.sessions.registerCurrent
+POST /v1/orgs/{org}/sessions:impersonate iam.sessions.impersonate
+POST /v1/orgs/{org}/sessions:switch iam.sessions.switch
 POST /v1/orgs/{org}/tagBindings iam.organizationTagBindings.create
 POST /v1/orgs/{org}/tagKeys/{key}/values iam.tagValues.create
 POST /v1/orgs/{org}/users/{user}:enable iam.users.enable
 POST /v1/orgs/{org}/users/{user}:rename iam.users.rename
 POST /v1/orgs/{org}/users/{user}:revokeSessions iam.users.revokeSessions
-POST /v1/orgs/{org}/visits iam.visits.create
-POST /v1/platform/suspensions:resume platform.suspensions.resumeUnreadable
 POST /v1/platform/identityProviders/{provider}:disable platform.identityProviders.disable
 POST /v1/platform/identityProviders/{provider}:enable platform.identityProviders.enable
 POST /v1/platform/images/{image}/upload:finish platform.images.finishUpload
+POST /v1/platform/suspensions:resume platform.suspensions.resumeUnreadable
 PUT /v1/orgs/{org}/projects/{project}/images/{image}/upload/parts/{part} compute.images.uploadPart
 PUT /v1/platform/images/{image}/upload/parts/{part} platform.images.uploadPart";
     assert_eq!(found, known.lines().collect::<Vec<_>>());
@@ -1039,9 +1046,9 @@ fn a_custom_method_has_its_own_path_and_permission() {
     assert_eq!(
         posts,
         [
+            ":cancelForceRemoveRole platform.nodes.cancelForceRemoveRole",
             ":forceRemoveRole platform.nodes.forceRemoveRole",
             ":renewalToken platform.nodes.createRenewalToken",
-            ":cancelForceRemoveRole platform.nodes.cancelForceRemoveRole",
         ]
     );
     let node = &operator["paths"]["/v1/platform/nodes/{node}"];
@@ -1219,7 +1226,8 @@ fn an_operation_says_how_it_is_called() {
                 }
                 (Some("provider-token"), Some("organization")) => Some(texts::EXCHANGE),
                 (Some("own-session"), Some("organization")) => Some(match &*call {
-                    "POST /v1/orgs/{org}/sessions:switch" => texts::SWITCH,
+                    "POST /v1/orgs/{org}/sessions:switch"
+                    | "POST /v1/orgs/{org}/sessions:impersonate" => texts::SWITCH,
                     "POST /v1/orgs/{org}/sessions/current:register"
                     | "POST /v1/orgs/{org}/sessions/current:refresh" => texts::BROWSER,
                     _ => texts::OWN_SESSION,

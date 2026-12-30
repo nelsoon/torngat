@@ -5042,7 +5042,7 @@ DELETE /v1/platform/organizations/{org}: platform.admin
 POST /v1/platform/organizations/{org}: platform.admin
 POST /v1/platform/organizations/{org}:newSetupCode: platform.admin
 POST /v1/platform/organizations/{org}:recoverSuperAdmin: the administrator's key only
-GET /v1/platform/organizations/{org}/emergency: platform.admin
+GET /v1/platform/organizations/{org}/superAdmin: platform.admin
 GET /v1/platform/organizations/{org}/accessRequests: platform.viewer, platform.admin
 POST /v1/platform/organizations/{org}/accessRequests: the administrator's key only
 GET /v1/platform/organizations/{org}/accessRequests/{request}: platform.viewer, platform.admin
@@ -5082,7 +5082,7 @@ POST /v1/orgs/{org}/identityProviders/{provider}:enable: admin
 POST /v1/orgs/{org}/identityProviders/{provider}:setWebClientSecret: admin
 POST /v1/orgs/{org}/identityProviders/{provider}:removeWebClientSecret: admin
 DELETE /v1/orgs/{org}/identityProviders/{provider}: admin
-GET /v1/orgs/{org}/emergency: admin, auditor
+GET /v1/orgs/{org}/superAdmin: admin, auditor
 POST /v1/orgs/{org}/superAdmin:removePasskey: admin
 GET /v1/orgs/{org}/constraints: viewer, editor, admin, auditor
 PUT /v1/orgs/{org}/constraints: admin

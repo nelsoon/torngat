@@ -205,7 +205,7 @@ fn what_is_read_with_no_bound_of_bytes_is_no_page() {
         // To decide: who calls, what their roles, sessions and tokens say, and whether a switch stands.
         "auth/browser.rs still_agreed: read_set",
         "auth/passkey.rs read_at: read_set",
-        "auth/emergency/user.rs read_named: read_set",
+        "auth/passkey/user.rs read_named: read_set",
         "auth/exchange.rs read: read_set",
         "auth/session.rs read: read_set",
         "load.rs read_in: read_set",
@@ -215,7 +215,7 @@ fn what_is_read_with_no_bound_of_bytes_is_no_page() {
         "load/folders.rs placed: read_set",
         // The records of the local users that role bindings and deny rules name, a few in one view.
         "local_users.rs find: read_set",
-        "outside.rs agreed_with: read_set",
+        "external.rs agreed_with: read_set",
         "role_bindings.rs may_make_admin: read_prefixes",
         "role_bindings.rs read_set: read_set",
         "role_bindings.rs read_with: read_prefixes",
@@ -231,7 +231,7 @@ fn what_is_read_with_no_bound_of_bytes_is_no_page() {
         "access_requests.rs approved_by: list",
         "eligibilities.rs create_in: list",
         "identity_providers.rs has_room: list",
-        "outside.rs has_room: list",
+        "external.rs has_room: list",
         "service_accounts.rs create: list",
         "tags.rs by: list",
         "tags.rs create_in: list",
@@ -259,7 +259,7 @@ fn what_is_read_with_no_bound_of_bytes_is_no_page() {
         "platform/provider_networks.rs get_provider_network: read_prefixes",
         // Beside the items of a page, a few small rows: what other organizations say, the records of
         // its nodes, the names of its keys, the states of its organizations or projects.
-        "outside.rs said_of: read_set",
+        "external.rs said_of: read_set",
         "platform/node_records.rs read_together: list",
         "tag_bindings.rs list_tag_bindings: list",
         "tenancy.rs list_shown: list",

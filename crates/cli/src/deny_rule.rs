@@ -285,16 +285,17 @@ mod tests {
             json!({"kind": "service_account", "owner": owner, "account": "app"})
         );
         assert_eq!(
-            json!(parse_who("outside:partner").unwrap()),
-            json!({"kind": "outside", "organization": "partner"})
+            json!(parse_who("external:partner").unwrap()),
+            json!({"kind": "external", "organization": "partner"})
         );
         let theirs =
             json!({"kind": "group", "organization": "partner", "provider": "corp", "id": "ops"});
         assert_eq!(json!(parse_who("group:partner:corp/ops").unwrap()), theirs);
         for bad in [
-            "outside",
-            "outside:",
-            "outside:partner/x",
+            "external",
+            "external:",
+            "external:partner/x",
+            "outside:partner",
             "",
             "All",
             "all:",

@@ -1,7 +1,7 @@
 //! The binding of the sessions that are not of a person at home: a guest's, a switch, and the super
 //! admin's.
 
-use super::super::passkey::{SuperAdmin, SESSION_KEY};
+use super::super::passkey::{SESSION_KEY, SuperAdmin};
 use super::super::switch::{HERE, LETS_IN_KEY, LETS_OUT_KEY, SWITCHES, WHO};
 use super::*;
 
@@ -56,7 +56,8 @@ impl SignedIn {
     async fn switch_record(&self, made: &Made) -> (String, torngat_store::Versioned) {
         let switch = torngat_pki::SwitchToken::parse(text_of(&made.cookie)).unwrap();
         let partner = Name::new("partner").unwrap();
-        let (keyspace, path) = torngat_iam::switch_path(&partner, &switch.home, switch.session.id());
+        let (keyspace, path) =
+            torngat_iam::switch_path(&partner, &switch.home, switch.session.id());
         let key = format!("{keyspace}/{}", path.join("/"));
         let record = self.e.raw(&key).await;
         (key, record)

@@ -152,7 +152,11 @@ async fn a_reference_is_new_each_time_and_never_one_that_was_sent() {
         assert!(seen.insert(reference(&e.done("PUT", uri, json!({})).await)));
     }
     let first = e.done("GET", ONE, json!({})).await;
-    refused(e.by_key("PUT", ONE, choice.clone()).await, 400, "reference");
+    refused(
+        e.by_key("PUT", ONE, choice.clone()).await,
+        400,
+        "external_id",
+    );
     refused(e.by_key("POST", ANEW, choice).await, 400, "not the JSON");
     assert_eq!(e.done("GET", ONE, json!({})).await, first);
 

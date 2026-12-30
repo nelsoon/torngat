@@ -29,7 +29,7 @@ fn partner() -> Scope {
 /// A record as it is stored under the name `other`.
 fn record(other: &str, inbound_access: bool, outbound_access: bool) -> Value {
     json!({
-        "v": 1, "organization": other, "inbound_access": inbound_access, "outbound_access": outbound_access,
+        "v": 1, "organization": other, "lets_in": inbound_access, "lets_out": outbound_access,
         "update_time": "2026-12-26T00:00:00Z", "updated_by": "key:a",
     })
 }
@@ -64,10 +64,10 @@ async fn two_organizations_agree() {
     let fields: Vec<_> = made.as_object().unwrap().keys().collect();
     let shown = [
         "etag",
-        "inbound_state",
         "inbound_access",
-        "outbound_access",
+        "inbound_state",
         "name",
+        "outbound_access",
         "update_time",
     ];
     assert_eq!(fields, shown);
@@ -249,7 +249,11 @@ async fn an_agreement_is_with_another_organization() {
         (of("acme"), both.clone(), "not its own"),
         (of("system"), both.clone(), "platform's own organization"),
         (of("Partner"), both.clone(), "other organization"),
-        (of("partner"), json!({"inbound_access": true}), "not the JSON"),
+        (
+            of("partner"),
+            json!({"inbound_access": true}),
+            "not the JSON",
+        ),
         (
             of("partner"),
             json!({"inbound_access": true, "outbound_access": true, "why": "x"}),

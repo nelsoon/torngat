@@ -1256,8 +1256,8 @@ fn every_writer_of_a_session_writes_the_count() {
     assert!(read > 100, "{read} files");
     named.sort();
     let known = [
-        "apiserver/src/auth/passkey.rs",
         "apiserver/src/auth/exchange.rs",
+        "apiserver/src/auth/passkey.rs",
         "apiserver/src/auth/session.rs",
         "apiserver/src/load/switched.rs",
         "iam/src/super_admin.rs",

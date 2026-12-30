@@ -23,7 +23,7 @@ const NOT_BY_STATE: [&str; 3] = ["sessions", "sessioncount", "visits"];
 /// project, limits, sessions, the super admin, whose own record no role binding has, and the secret
 /// of a provider's client, which has a key of its own. And the question why somebody has a permission, which
 /// writes nothing at all.
-const OF_NOTHING_READ: [&str; 12] = [
+const OF_NOTHING_READ: [&str; 13] = [
     "/instances",
     "/volumes",
     "/images",
@@ -32,7 +32,8 @@ const OF_NOTHING_READ: [&str; 12] = [
     "/quota",
     "/sessions",
     "/visits",
-    "mergency",
+    "uperAdmin",
+    "/passkeys:",
     ":newSetupCode",
     "WebClientSecret",
     "/policy:troubleshoot",
@@ -437,7 +438,8 @@ impl Writers {
         self.done("PUT", &theirs, both).await;
         let there = &format!("{app}/externalOrganizations/partner");
         self.done("PUT", there, json!({})).await;
-        self.post(&format!("{there}:newExternalId"), json!({})).await;
+        self.post(&format!("{there}:newExternalId"), json!({}))
+            .await;
         self.delete(there).await;
         let new = format!("{PARTNER}/serviceAccounts?service_account_id=prog");
         self.post(&new, json!({})).await;
