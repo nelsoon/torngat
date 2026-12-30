@@ -12,10 +12,6 @@ from a program such as a billing system.
   the [emergency account](#its-emergency-account) of each organization. Their people sign in with the organization's own [identity provider](identity-providers.md) and need a [role](cli.md#roles-and-access). [How the first
   of them gets both](#its-first-administrator).
 
-- **After a break-in to the customers' API of a controller, each organization looks through its passkeys**: those of all its
-  [local users](../user/access.md#local-users) and of its [emergency account](#its-emergency-account). Whoever had that program could add one, and it
-  signs in after everybody was signed out. A user with a passkey that they do not know gets a reset.
-
 ## Names
 
 Each organization and each project has three things that say which one it is:
@@ -340,6 +336,12 @@ then, with the passkeys that the recovery ended.
 
 Each recovery writes a warning with `event=operator_recovery` in the log of the controller that leads. If the person got no
 answer to the last step of the code's use, they should try to sign in first: the passkey may be the account's already.
+
+### After a break-in to a controller
+
+Whoever had the program of the customers' API could add passkeys, and those sign in after everybody was signed out too. Have
+each organization look through the passkeys of its emergency account and of all its [local users](../user/access.md#local-users). A user
+who has one that they do not know gets a reset, an emergency account a recovery.
 
 ## How long a session lasts
 
