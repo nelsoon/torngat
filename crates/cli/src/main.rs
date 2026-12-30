@@ -537,7 +537,7 @@ async fn run_plain(cli: &Cli, body: Option<zeroize::Zeroizing<Vec<u8>>>) -> Resu
         Command::Node(NodeCmd::Removals { node, ended }) => {
             show_removals(c, cli, node.as_ref(), *ended, |_| true).await
         }
-        Command::Member(MemberCmd::Forget {
+        Command::Member(MemberCmd::Remove {
             node,
             confirm,
             drop_report_time,

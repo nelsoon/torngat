@@ -30,7 +30,7 @@ pub(crate) enum MemberCmd {
     /// erased on the node: it may still hold a copy of the store and its member keys, and a
     /// former controller the cluster CA's key and the platform key (not revoked); run `torngatd
     /// member reset` there, or wipe it. Shows what may remain and asks you to type the node's name
-    Forget {
+    Remove {
         #[arg(value_parser = parse_name)]
         node: Name,
         /// Confirm without a terminal: the node's name again
