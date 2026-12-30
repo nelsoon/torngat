@@ -188,6 +188,28 @@ enum Format {
 }
 
 #[derive(Subcommand, Debug)]
+enum CaCmd {
+    /// Fetch the cluster CA certificate from the API at --api, then --platform-api if given (the
+    /// first address that presents it) and keep it (in ~/.config/torngat/ca.pem, or --out) only if
+    /// its fingerprint is the one given: the `CA:` line that `torngatd init` printed. Nothing else
+    /// from that connection is used
+    Download {
+        /// The CA certificate's fingerprint, `sha256:<64 hex>`
+        // A value that starts with `-` (a key file pasted by mistake) is taken as the value, which
+        // the fingerprint check refuses without echoing it.
+        #[arg(long, allow_hyphen_values = true)]
+        ca_fingerprint: String,
+        /// Where to write it (default ~/.config/torngat/ca.pem)
+        #[arg(long, value_parser = path_arg())]
+        out: Option<PathBuf>,
+        /// Replace a file that holds another CA certificate (refused otherwise: a cluster made
+        /// again has another CA)
+        #[arg(long)]
+        force: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
 enum Command {
     /// Organizations
     #[command(subcommand)]
@@ -297,24 +319,9 @@ enum Command {
     /// The cluster's encrypted backup
     #[command(subcommand)]
     Backup(BackupCmd),
-    /// Fetch the cluster CA certificate from the API at --api, then --platform-api if given (the
-    /// first address that presents it) and keep it (in ~/.config/torngat/ca.pem, or --out) only if
-    /// its fingerprint is the one given: the `CA:` line that `torngatd init` printed. Nothing else
-    /// from that connection is used
-    Trust {
-        /// The CA certificate's fingerprint, `sha256:<64 hex>`
-        // A value that starts with `-` (a key file pasted by mistake) is taken as the value, which
-        // the fingerprint check refuses without echoing it.
-        #[arg(long, allow_hyphen_values = true)]
-        ca_fingerprint: String,
-        /// Where to write it (default ~/.config/torngat/ca.pem)
-        #[arg(long, value_parser = path_arg())]
-        out: Option<PathBuf>,
-        /// Replace a file that holds another CA certificate (refused otherwise: a cluster made
-        /// again has another CA)
-        #[arg(long)]
-        force: bool,
-    },
+    /// The cluster CA certificate
+    #[command(subcommand)]
+    Ca(CaCmd),
     /// Sign in to an organization in a browser, at its identity provider, or with a passkey (--user,
     /// --super-admin), and keep the session (named by --session, or by the organization)
     Login(LoginArgs),
@@ -492,11 +499,11 @@ async fn run_plain(cli: &Cli, body: Option<zeroize::Zeroizing<Vec<u8>>>) -> Resu
             let new_key_file = FileArg::given(new_key_file.clone(), "--new-key-file");
             return replace_admin_key(cli, &new_key_file, name).await;
         }
-        Command::Trust {
+        Command::Ca(CaCmd::Download {
             ca_fingerprint,
             out,
             force,
-        } => {
+        }) => {
             let out = match out {
                 Some(p) => FileArg::given(p.clone(), "--out"),
                 None => FileArg::default(config_file("ca.pem")?),
@@ -778,7 +785,7 @@ async fn run_plain(cli: &Cli, body: Option<zeroize::Zeroizing<Vec<u8>>>) -> Resu
         )
         | Command::Login(_)
         | Command::Logout
-        | Command::Trust { .. }
+        | Command::Ca(CaCmd::Download { .. })
         | Command::AdminKey(
             AdminKeyCmd::New { .. } | AdminKeyCmd::Fingerprint | AdminKeyCmd::Replace { .. },
         ) => Ok(()),
