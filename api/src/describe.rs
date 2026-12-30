@@ -130,7 +130,11 @@ pub const PARAMETERS: &[(&str, &str)] = &[
         "`leader`: a read is answered from the newest state, never from a copy that may be some \
          seconds old.",
     ),
-    ("custom_constraint_id", "The name of the new custom constraint."),
+    ("constraint", "The custom constraint's name."),
+    (
+        "custom_constraint_id",
+        "The name of the new custom constraint.",
+    ),
     ("deny_rule_id", "The name of the new deny rule."),
     ("eligibility", "The eligibility's id: its `metadata.uid`."),
     (
@@ -160,7 +164,6 @@ pub const PARAMETERS: &[(&str, &str)] = &[
         "The `key_uid` of the tag to take off, for one whose key has no name any more.",
     ),
     ("keys/{key}", "The name of the service account's key."),
-    ("limit", "The custom constraint's name."),
     (
         "min_revision",
         "A state at least as new as this one is read: an etag that the server gave, without its \
