@@ -120,6 +120,7 @@ use crate::emergency::{
     EmergencyAccount, EmergencyChallenge, EmergencyEnrolment, EmergencyProgramCode,
 };
 use crate::freeze::{Freeze, FreezeDeletes, FreezeLevel};
+use crate::group::{Group, GroupMember};
 use crate::iam::{
     AccountRef, Identity, Node, Policy, Role, RoleBinding, RoleName, ServiceAccount,
     ServiceAccountKey,
@@ -197,6 +198,8 @@ shown!(
     User,
     CreateUserResponse,
     ResetUserPasskeysResponse,
+    Group,
+    GroupMember,
     Operation,
     WhoAmI,
     CreateSessionResponse,

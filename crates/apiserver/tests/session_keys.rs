@@ -4,8 +4,9 @@
 use torngat_api::Name;
 use torngat_iam::{
     PLATFORM_SESSION_COUNT_PATH, emergency_account_path, emergency_code_path, emergency_use_path,
-    local_account_path, local_code_path, local_user_name_path, local_user_path,
-    platform_session_path, session_count_path, session_path, visit_count_path, visit_path,
+    local_account_path, local_code_path, local_group_name_path, local_group_path,
+    local_user_name_path, local_user_path, platform_session_path, session_count_path, session_path,
+    visit_count_path, visit_path,
 };
 use torngat_pki::SessionId;
 use torngat_seam::{PLATFORM_WRITES, TENANT_WRITES};
@@ -46,6 +47,11 @@ fn a_local_user_s_keys_known_answer() {
             ),
             (local_account_path(&of, uid), format!("accounts/{uid}")),
             (local_code_path(&of, uid), format!("codes/{uid}")),
+            (local_group_path(&of, uid), format!("groups/{uid}")),
+            (
+                local_group_name_path(&of, &user),
+                format!("groupnames/{name}"),
+            ),
         ] {
             let key = Key::new(keyspace, path).unwrap();
             assert_eq!(key.as_str(), format!("iam/orgs/{org}/local/{below}"));
@@ -63,7 +69,10 @@ fn a_local_user_s_name_is_a_name_of_the_api() {
     let uid = uuid::Uuid::from_u128(1);
     let made = |name: &str| {
         let now = time::OffsetDateTime::UNIX_EPOCH;
-        torngat_accounts::User::new(uid, uid, name, "", "", now).is_ok()
+        let user = torngat_accounts::User::new(uid, uid, name, "", "", now).is_ok();
+        let group = torngat_accounts::Group::new(uid, uid, name, "", "", now).is_ok();
+        assert_eq!(user, group, "{name:?}");
+        user
     };
     let (longest, longer) = ("a".repeat(63), "a".repeat(64));
     let mut names: Vec<String> = ["", "-", "a-", "a--b", "0a", "a0", &longest, &longer]

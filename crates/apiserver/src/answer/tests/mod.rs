@@ -12,7 +12,9 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use torngat_accounts::testing as passkeys;
-use torngat_accounts::{CodeKind, CodeRecord, EnrolmentCode, Found, User as LocalUser};
+use torngat_accounts::{
+    CodeKind, CodeRecord, EnrolmentCode, Found, Group as LocalGroup, User as LocalUser,
+};
 use torngat_api::access::{Actor, Member};
 use torngat_api::compute::{Instance, PowerState};
 use torngat_api::condition::{Condition, ConditionTag, ConditionTagValue};
@@ -55,6 +57,7 @@ const INSTANCE: &str = "/v1/orgs/{org}/projects/{project}/instances/{instance}";
 const PROVIDERS: &str = "/v1/orgs/{org}/identityProviders";
 const PROVIDER: &str = "/v1/orgs/{org}/identityProviders/{provider}";
 const USER: &str = "/v1/orgs/{org}/users/{user}";
+const GROUP: &str = "/v1/orgs/{org}/groups/{group}";
 const ALLOWED_ORGANIZATION: &str =
     "/v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations/{other}";
 /// The role binding on the organization, and on the project ([`samples::role_binding`]). Beside it is
@@ -93,8 +96,9 @@ const TROUBLESHOT: &[&str] = &[
 ];
 const ACCOUNT_TRUST: &str = "/v1/orgs/{org}/serviceAccounts/{account}/trusts/{other}/{trusted}";
 /// In each parameter of a path: the names of the samples.
-const NAMES: [(&str, &str); 23] = [
+const NAMES: [(&str, &str); 24] = [
     ("{user}", "marie"),
+    ("{group}", "ops"),
     ("{folder}", "sites"),
     ("{other}", "partner"),
     ("{trusted}", "prog"),
@@ -180,6 +184,8 @@ struct Stored {
     request_waits: bool,
     /// Whether the local user is disabled.
     user_disabled: bool,
+    /// The group of local users has no member.
+    group_empty: bool,
 }
 
 /// The record of the trust `shown`, of an organization and an account that have uids.
@@ -293,6 +299,7 @@ impl Stored {
             emergency: false,
             request_waits: false,
             user_disabled: false,
+            group_empty: false,
         }
     }
 
@@ -466,6 +473,12 @@ impl Stored {
         if self.user_disabled {
             user = user.disabled().unwrap();
         }
+        let group = LocalGroup::new(of, Uuid::from_u128(23), "ops", "Ops", MARKERS[0], at);
+        let group = group.unwrap();
+        if !self.group_empty {
+            user = user.added_to(group.uid()).unwrap().unwrap();
+        }
+        let of_it = group.uid().to_string();
         let id = user.uid().to_string();
         let code = |uid, kind| {
             let lasts = EnrolmentCode::DEFAULT_TTL;
@@ -483,6 +496,8 @@ impl Stored {
             ("usernames", user.name(), user.at_name()),
             ("accounts", &id, opened(user.uid())),
             ("codes", &id, waits.encode()),
+            ("groups", &of_it, group.encode()),
+            ("groupnames", group.name(), group.at_name()),
         ] {
             put(
                 "iam",
@@ -492,7 +507,10 @@ impl Stored {
         }
         // Another, disabled, whom what names people names below.
         let mark = LocalUser::new(of, Uuid::from_u128(22), "mark", "Mark", MARKERS[0], at);
-        let mark = mark.unwrap().disabled().unwrap();
+        let mut mark = mark.unwrap().disabled().unwrap();
+        if !self.group_empty {
+            mark = mark.added_to(group.uid()).unwrap().unwrap();
+        }
         let named = Identity::at_home(Name::new("local").unwrap(), of, mark.uid().to_string());
         for (kind, name, value) in [
             ("users", &named.id[..], mark.encode()),
@@ -1530,6 +1548,31 @@ fn row(route: &Route) -> Option<Row> {
         });
     }
 
+    if route.path.starts_with("/v1/orgs/{org}/groups") {
+        let row = |ok| Row::new(&[samples::GROUP_SHOWN], ok);
+        let named = |name: &str| json!({"spec": {"display_name": name}});
+        return Some(match (route.verb, single) {
+            (Verb::Get, _) if route.path.ends_with("/members") => {
+                Row::new(&[samples::GROUP_MEMBER_SHOWN], ask(live(), "", ""))
+            }
+            (Verb::Get, _) => row(ask(live(), "", "")),
+            (Verb::Post, false) => row(ask(live(), "group_id=new", "{}"))
+                .refuses(400, ask(live(), "group_id=new", "{"))
+                .refuses(400, ask(live(), "group_id=new", named("a\nb")))
+                .refuses(409, ask(live(), "group_id=ops", "{}")),
+            (Verb::Post, true) => row(ask(live(), "", json!({"user": "marie"})))
+                .refuses(400, ask(live(), "", "{"))
+                .refuses(400, ask(live(), "", json!({"user": "nobody"}))),
+            (Verb::Patch, _) => row(ask(live(), "", named("Operations")))
+                .refuses(400, ask(live(), "", "{"))
+                .refuses(400, ask(live(), "", named("a\nb"))),
+            (Verb::Delete, _) => nothing(ask(with(|s| s.group_empty = true), "", ""))
+                .refuses(400, ask(live(), "", ""))
+                .refuses(409, ask(live(), &stale, "")),
+            _ => return None,
+        });
+    }
+
     if route.path.contains("/serviceAccounts") {
         let row = |ok| Row::new(&[samples::SERVICE_ACCOUNT_SHOWN], ok);
         let key = |name: &str, byte: &str| {
@@ -1913,6 +1956,7 @@ async fn no_tenant_route_shows_an_operator_field() {
         let method = match (route.verb, route.path) {
             (Verb::Post, INSTANCE) => ":start",
             (Verb::Post, PROVIDER | USER) => ":disable",
+            (Verb::Post, GROUP) => ":removeMember",
             (Verb::Post, ALLOWED_ORGANIZATION) => ":newReference",
             (Verb::Post, crate::routes::ACCESS_REQUEST) => ":cancel",
             (Verb::Post, FOLDER | PROJECT) => ":move",

@@ -266,6 +266,8 @@ fn what_is_read_with_no_bound_of_bytes_is_no_page() {
         "tenancy.rs load: read_prefixes",
         // The records and the states of eight entries of a page of a folder's projects.
         "tenancy/in_folder.rs found: read_set",
+        // An organization's groups of local users and its users, few of both, for a group or a page of them.
+        "groups.rs read: read_set",
         // The records of five of a page's local users, with their accounts and codes.
         "users.rs read: read_set",
         // A page's items, all of them read for each page: the operator makes few.

@@ -97,7 +97,7 @@ async fn local_users_ask_and_approve() {
 }
 
 /// A local user who has `admin` by an approval gives roles and eligibilities to others, and none that names
-/// themself.
+/// themself. So they put others into a group, and not themself.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_local_user_with_admin_for_a_time_gives_themself_nothing() {
     let t = Timed::new().await;
@@ -127,6 +127,16 @@ async fn a_local_user_with_admin_for_a_time_gives_themself_nothing() {
     ] {
         s.has(&as_ann, ("POST", uri), body, 200).await;
     }
+    let new = "/v1/orgs/acme/groups?group_id=ops";
+    s.has(&as_ann, ("POST", new), json!({}), 200).await;
+    let add = "/v1/orgs/acme/groups/ops:addMember";
+    let v = s
+        .has(&as_ann, ("POST", add), json!({"user": "ann"}), 403)
+        .await;
+    assert!(said(&v).contains("only for a time"), "{v}");
+    assert!(s.user_at(ann.uid()).await.groups().is_empty());
+    s.has(&as_ann, ("POST", add), json!({"user": "ben"}), 200)
+        .await;
     t.s.end().await;
 }
 

@@ -380,6 +380,13 @@ iam.users.delete: changes
 iam.users.disable: changes
 iam.users.resetPasskeys: changes
 iam.users.removePasskey: changes
+iam.groups.list: deniable
+iam.groups.create: changes
+iam.groups.get: deniable
+iam.groups.update: changes
+iam.groups.delete: changes
+iam.groups.addMember: changes
+iam.groups.removeMember: changes
 iam.serviceAccounts.list: deniable
 iam.serviceAccounts.create: changes
 iam.serviceAccounts.get: deniable

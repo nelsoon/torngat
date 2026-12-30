@@ -13,6 +13,7 @@ mod code;
 mod console;
 mod emergency;
 mod exchange;
+mod groups;
 mod judged;
 mod local;
 mod providers;

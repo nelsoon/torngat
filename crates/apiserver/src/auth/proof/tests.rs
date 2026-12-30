@@ -468,7 +468,7 @@ fn every_create_and_resize_is_checked() {
         "platform/nodes.rs update_node: update_object",
         "tenancy.rs update: update_object",
     ];
-    const DIRECT: [&str; 88] = [
+    const DIRECT: [&str; 89] = [
         // What the ways above write with.
         "auth/proof.rs transact: .transact",
         "auth/proof.rs write_one: .transact",
@@ -549,6 +549,8 @@ fn every_create_and_resize_is_checked() {
         "users.rs act_in: write_at",
         "users.rs create_in: write_at",
         "users.rs delete_in: write_at",
+        // And its groups of them, bounded in the same way.
+        "groups.rs act_in: write_at",
         // What other organizations they may act in, bounded in the same way.
         "allowed.rs change: write_on",
         "allowed.rs end_some: write_on",

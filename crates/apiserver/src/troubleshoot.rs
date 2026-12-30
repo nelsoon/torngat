@@ -134,20 +134,26 @@ impl About {
             Grantee::User(user) if is_local(&user.provider) => {
                 local_users::check_named(org, user, false)?;
                 if groups.as_ref().is_some_and(|groups| !groups.is_empty()) {
-                    return Err(invalid("groups: local users have no groups yet"));
+                    return Err(invalid(
+                        "groups: the organization knows those of a local user, so leave them out",
+                    ));
                 }
                 let ids = BTreeSet::from([user.id.as_str()]);
                 let mut found = local_users::find(st, (org, org_uid), ids, st.loads.by()).await?;
                 let read = found.remove(&user.id);
                 local_users::check_there(&user.id, read.as_ref())?;
                 let is_disabled = read.as_ref().is_some_and(|r| r.found == Found::Disabled);
-                user_name = read.and_then(|r| r.name);
-                // As their session says it: they are in none.
+                let mut of = Vec::new();
+                if let Some(read) = read {
+                    user_name = read.name;
+                    of = read.groups;
+                }
+                // As their session says them: it ends when they are put into one or taken out.
                 let who = Who::User(User {
                     owner: Owner::Organization(org_uid),
                     provider_uid: org_uid,
                     id: user.id.clone(),
-                    groups: Groups::Stated(Vec::new()),
+                    groups: Groups::Stated(of.iter().map(Uuid::to_string).collect()),
                     emergency: false,
                 });
                 (who, is_disabled)

@@ -591,6 +591,23 @@ fn user_shown_fields() {
     assert_eq!(to_json(&reset), to_json(&made));
 }
 
+/// So is a group of local users, and of a member the name and the uid.
+#[test]
+fn group_shown_fields() {
+    fn is_shown(_: &impl Shown) {}
+    let group = samples::group();
+    is_shown(&group);
+    let seen = paths(&to_json(&group));
+    assert!(seen.iter().eq(samples::GROUP_SHOWN), "{seen:?}");
+    let member = crate::group::GroupMember {
+        name: Name::new("marie").unwrap(),
+        uid: Uuid::from_u128(21),
+    };
+    is_shown(&member);
+    let seen = paths(&to_json(&member));
+    assert!(seen.iter().eq(samples::GROUP_MEMBER_SHOWN), "{seen:?}");
+}
+
 /// The answers of an upload and of a delete are made for their readers, with no stored object
 /// behind them.
 #[test]

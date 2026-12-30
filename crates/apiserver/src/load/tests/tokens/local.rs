@@ -150,7 +150,14 @@ fn ends(org: Uuid, user: &LocalUser) -> Vec<(&'static str, Option<Vec<u8>>)> {
     let record = |user: LocalUser| Some(user.encode().unwrap());
     let another = named(org, Uuid::now_v7(), "ann");
     let elsewhere = named(Uuid::now_v7(), user.uid(), "ann");
+    let group = Uuid::now_v7();
+    let member = user.added_to(group).unwrap().unwrap();
     vec![
+        (
+            "taken out of a group",
+            record(member.removed_from(group).unwrap()),
+        ),
+        ("put into a group", record(member)),
         ("signed out", record(user.signed_out())),
         ("disabled", record(user.disabled().unwrap())),
         ("deleted", None),
@@ -278,7 +285,7 @@ async fn a_role_names_only_a_user_who_is_there() {
         (local(None, damaged), "cannot be read".into()),
         (local(None, "ann"), "named by their uid".into()),
         (local(None, &upper), "named by their uid".into()),
-        (group(None, ann.uid()), "no groups yet".into()),
+        (group(None, ann.uid()), "cannot be named yet".into()),
     ];
     let rules = |id: &str| format!("{RULES}?deny_rule_id={id}");
     let count = async || {
@@ -675,7 +682,11 @@ async fn what_is_told_of_a_local_user_is_what_their_own_request_gets() {
     s.stores(&user).await;
     let mut in_a_group = asks();
     in_a_group["groups"] = json!(["ops"]);
-    assert!(s.refuses(WHY, in_a_group).await.contains("no groups yet"));
+    let said = s.refuses(WHY, in_a_group).await;
+    assert!(
+        said.contains("the organization knows those of a local user"),
+        "{said}"
+    );
     for (body, why) in [
         (local(None, "ann"), "named by their uid"),
         (local(None, Uuid::now_v7()), "there is no local user"),

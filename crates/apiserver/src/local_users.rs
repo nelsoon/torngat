@@ -90,17 +90,24 @@ pub(crate) struct UserRead {
     /// The name that they have now, for who reads the answer; `None`: there is nobody, or their record
     /// cannot be read. Nothing is decided on it.
     pub(crate) name: Option<String>,
+    /// The groups that they are in now.
+    pub(crate) groups: Vec<Uuid>,
 }
 
 impl UserRead {
-    const fn without_name(found: Found) -> Self {
-        Self { found, name: None }
+    const fn nameless(found: Found) -> Self {
+        Self {
+            found,
+            name: None,
+            groups: Vec::new(),
+        }
     }
 
     fn of(record: Option<&User>) -> Self {
         Self {
             found: Found::of(record),
             name: record.map(|user| user.name().to_owned()),
+            groups: record.map_or_else(Vec::new, |user| user.groups().to_vec()),
         }
     }
 }
@@ -116,7 +123,7 @@ pub(crate) async fn find(
     ids: BTreeSet<&str>,
     by: Instant,
 ) -> Result<Users, ApiError> {
-    let not_there = || UserRead::without_name(Found::NotThere);
+    let not_there = || UserRead::nameless(Found::NotThere);
     let nobody = ids.iter().map(|id| ((*id).to_owned(), not_there()));
     let mut found: Users = nobody.collect();
     let users: Vec<Uuid> = ids.into_iter().filter_map(local_uid).collect();
@@ -133,7 +140,7 @@ pub(crate) async fn find(
         };
         for (n, user) in some.iter().enumerate() {
             let one = match &read {
-                None => UserRead::without_name(Found::Unreadable),
+                None => UserRead::nameless(Found::Unreadable),
                 Some(read) => match read.get(n).and_then(Option::as_ref) {
                     None => not_there(),
                     Some(stored) => UserRead::of(User::decode(uid, *user, &stored.value).as_ref()),
@@ -192,13 +199,13 @@ pub(crate) fn refuse_without(org: &Name) -> Result<(), ApiError> {
     refuse_for_the_platform_s(org, "it has no local users")
 }
 
-/// Refuses what no request names in the local users' place, whoever is there: a group, as there is none
-/// yet (#557), anybody of the platform's own organization, and what is no user's uid. As another's, that
+/// Refuses what no request names in the local users' place, whoever is there: a group, as none can be
+/// named yet (#557), anybody of the platform's own organization, and what is no user's uid. As another's, that
 /// organization is refused before, whatever the provider.
 pub(crate) fn check_named(org: &Name, who: &Identity, is_group: bool) -> Result<(), ApiError> {
     refuse_without(org)?;
     if is_group {
-        return Err(invalid("local users have no groups yet"));
+        return Err(invalid("a group of local users cannot be named yet"));
     }
     if local_uid(&who.id).is_none() {
         return Err(invalid("a local user is named by their uid"));

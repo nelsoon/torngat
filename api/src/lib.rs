@@ -23,6 +23,7 @@ pub mod describe;
 pub mod emergency;
 pub mod error;
 pub mod freeze;
+pub mod group;
 pub mod guest;
 pub mod iam;
 pub mod identity;

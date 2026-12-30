@@ -10,6 +10,7 @@ AccountTrust
 ActAs
 ActingService
 ActorView
+AddGroupMemberRequest
 AgreementState
 AllowedOutside
 AllowedOutsideList
@@ -59,6 +60,7 @@ CreateAccessRequest
 CreateCustomLimitRequest
 CreateDenyRuleRequest
 CreateEligibilityRequest
+CreateGroupRequest
 CreateRoleBindingRequest
 CreateRoleRequest
 CreateServiceAccountKeyRequest
@@ -129,6 +131,15 @@ FreezeViewList
 GrantNode
 GrantNodeInput
 GrantNodeKind
+Group
+GroupList
+GroupMember
+GroupMemberList
+GroupMeta
+GroupSpec
+GroupSpecInput
+GroupSpecPatch
+GroupStatus
 Groups
 IamRole
 IamRoleList
@@ -230,7 +241,9 @@ QuotaName
 QuotaUsage
 RedeemEmergencyProgramCode
 RemoveEmergencyPasskey
+RemoveGroupMemberRequest
 RemoveUserPasskeyRequest
+RenameGroupRequest
 RenameUserRequest
 ResetUserPasskeysRequest
 ResetUserPasskeysResponse

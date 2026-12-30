@@ -351,8 +351,26 @@ impl Writers {
         self.e.enrols(&reset, &["key", "phone"]).await;
         let one = json!({"name": "key"});
         self.post(&format!("{anna}:removePasskey"), one).await;
+        self.of_groups(&json!({"user": "anna"})).await;
         self.post(&format!("{anna}:disable"), json!({})).await;
         self.delete(anna).await;
+    }
+
+    /// A group of local users, and each act on it, with `member` as its one member for a while.
+    async fn of_groups(&mut self, member: &Value) {
+        let groups = format!("{ACME}/groups");
+        self.post(&format!("{groups}?group_id=dev"), json!({}))
+            .await;
+        let dev = &format!("{groups}/dev");
+        let named = json!({"spec": {"display_name": "Developers"}});
+        self.done("PATCH", dev, named).await;
+        self.post(&format!("{dev}:rename"), json!({"name": "devs"}))
+            .await;
+        let devs = &format!("{groups}/devs");
+        for how in ["addMember", "removeMember"] {
+            self.post(&format!("{devs}:{how}"), member.clone()).await;
+        }
+        self.delete(devs).await;
     }
 
     /// Two folders, one in the other, and a role binding on that one for its delete to clear.
@@ -544,6 +562,8 @@ async fn every_writer_of_what_a_decision_reads_moves_a_state_key() {
         "iam/orgs/acme/tag-keys/",
         "iam/orgs/acme/serviceaccounts/",
         "iam/orgs/acme/local/users/",
+        "iam/orgs/acme/local/groups/",
+        "iam/orgs/acme/local/groupnames/",
         "iam/orgs/acme/outside/",
         "iam/orgs/partner/outsideaccounts/",
         "holds/orgs/acme",

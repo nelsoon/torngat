@@ -27,8 +27,8 @@ They run the machines that your instances and disks are on: this is about the pl
 |---|---|
 | `viewer` | read the projects and what is in them, and the [folders](folders.md); no console, and no console output |
 | `editor` | all of that, and create projects, also in a [folder](folders.md); create and change folders; create, change and delete what is in projects; use consoles |
-| `admin` | all that an editor can do, and change and delete projects, delete folders, manage the identity providers, the [local users](#local-users) and the [tag](tags.md) keys, attach tags and take them off, set the [limits](projects.md#limits-of-the-organization) of the organization, give and take back roles, and make and delete deny rules. An `admin` of one project alone can neither make tag keys nor attach tags |
-| `auditor` | read the projects' settings, the folders, the identity providers, the [local users](#local-users), who has which role and [why](#why-somebody-may-do-something-or-may-not), who may ask for one, the deny rules, and the organization's emergency account; not what is in the projects |
+| `admin` | all that an editor can do, and change and delete projects, delete folders, manage the identity providers, the [local users](#local-users) and their [groups](users.md#groups), the [tag](tags.md) keys, attach tags and take them off, set the [limits](projects.md#limits-of-the-organization) of the organization, give and take back roles, and make and delete deny rules. An `admin` of one project alone can neither make tag keys nor attach tags |
+| `auditor` | read the projects' settings, the folders, the identity providers, the [local users](#local-users) and their groups, who has which role and [why](#why-somebody-may-do-something-or-may-not), who may ask for one, the deny rules, and the organization's emergency account; not what is in the projects |
 | `service-account-key-admin` | read the [service accounts](service-accounts.md), and make and delete their keys; nothing else |
 
 **Whoever has `service-account-key-admin` can act as any service account of the organization**, one that is `admin` too: they
@@ -177,10 +177,12 @@ the last lines name those that would do. It changes nothing.
   too): ask on the organization. A deny rule on the project can still refuse them, and the refusal names that rule.
 - **It says nothing of people and service accounts of another organization**: ask an administrator of theirs about the account itself, and
   look at the role bindings here with `torngat access list`.
-- **A [local user](#local-users)** is asked about as `user:local/marie`. They are in no group. One
-  who is disabled is told as the people of a disabled identity provider are: `denied`, on a line of its own, with no role named.
+- **A [local user](#local-users)** is asked about as `user:local/marie`. Leave out their
+  groups: your organization knows them. One who is disabled is told as the people of a disabled identity provider are: `denied`, on a line of its own, with no role named.
 - `allowed` for `iam.users.resetPasskeys` does not cover the passkeys of another `admin`, or of one whom an
   eligibility names for it: only the [emergency account](#the-emergency-account) resets those.
+- `iam.groups.addMember` is `allowed` for an `admin` whose role has a condition, who can add nobody to a [group](users.md#groups), and for one
+  who has the role [for a time](#say-who-may-get-a-role-for-a-time), who cannot add themself.
 - **The [platform's support](#let-the-platforms-support-in)** is asked about as `platform_support`. The roles named for it are those that you can approve.
 - For a service account no role of the organization's own is named among those that would do.
 - **A service account that is disabled** is said on a line of its own. The first line is then what it would get once it is enabled: until then every
@@ -645,7 +647,7 @@ the last `admin`:
 ## Local users
 
 A **local user** is a person whose account your organization keeps here, with no identity provider. An `admin` creates them, gives them a
-code for their first passkey, and disables, resets or deletes them: see [Local users](users.md).
+code for their first passkey, disables, resets or deletes them, and puts them into groups: see [Local users](users.md).
 
 ## Keep access small
 

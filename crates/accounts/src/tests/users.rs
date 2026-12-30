@@ -5,7 +5,7 @@ use uuid::Uuid;
 
 use crate::testing::*;
 use crate::{
-    Account, CodeKind, CodeRecord, EnrolmentCode, Found, MAX_DISPLAY_NAME, MAX_GROUPS,
+    Account, CodeKind, CodeRecord, EnrolmentCode, Found, Group, MAX_DISPLAY_NAME, MAX_GROUPS,
     MAX_RECORD_LEN, Refused, User, What,
 };
 
@@ -235,4 +235,89 @@ fn an_account_and_a_code_at_a_user_s_place_are_that_user_s_or_none() {
 #[test]
 fn a_user_shows_nothing_in_debug() {
     assert_eq!(format!("{:?}", marie()), "User { .. }");
+    assert_eq!(format!("{:?}", ops()), "Group { .. }");
+}
+
+fn ops() -> Group {
+    Group::new(ORG, UID, "ops", "Operations", "admin", now()).unwrap()
+}
+
+/// Known answers: only ever added.
+#[test]
+fn a_group_of_local_users_known_answer() {
+    const NEW: &str = r#"{"version":1,"organization":"00000000-0000-0000-0000-00000000000a","uid":"00000000-0000-0000-0000-00000000000c","name":"ops","display_name":"Operations","create_time":"2027-01-15T08:00:00Z","created_by":"admin"}"#;
+    const AT_NAME: &str = r#"{"version":1,"uid":"00000000-0000-0000-0000-00000000000c"}"#;
+    assert_eq!(ops().encode().unwrap(), NEW.as_bytes());
+    assert_eq!(ops().at_name().unwrap(), AT_NAME.as_bytes());
+    assert_eq!(Group::uid_at_name(AT_NAME.as_bytes()), Some(UID));
+    let read = Group::decode(ORG, UID, NEW.as_bytes()).unwrap();
+    assert_eq!((read.uid(), read.name()), (UID, "ops"));
+    let shown = (read.display_name(), read.created_by());
+    assert_eq!(shown, ("Operations", "admin"));
+    assert_eq!(read.create_time(), now());
+}
+
+#[test]
+fn a_group_record_of_another_or_that_does_not_hold_together_is_none() {
+    let stored = serde_json::to_value(ops()).unwrap();
+    let read = |org: Uuid, uid: Uuid, v: &Value| {
+        Group::decode(org, uid, &serde_json::to_vec(v).unwrap()).is_some()
+    };
+    assert!(read(ORG, UID, &stored));
+    let other = Uuid::from_u128(9);
+    assert!(!read(other, UID, &stored) && !read(ORG, other, &stored));
+    for (at, to) in [
+        ("version", json!(2)),
+        ("name", json!("Ops")),
+        ("display_name", json!("a\nb")),
+        ("more", json!(1)),
+    ] {
+        let mut v = stored.clone();
+        v[at] = to;
+        assert!(!read(ORG, UID, &v), "{at}");
+    }
+    for at in stored.as_object().unwrap().keys() {
+        let mut less = stored.clone();
+        less.as_object_mut().unwrap().remove(at);
+        assert!(!read(ORG, UID, &less), "{at}");
+    }
+    let by = "a".repeat(MAX_RECORD_LEN);
+    let long = Group::new(ORG, UID, "ops", "", &by, now()).unwrap();
+    assert_eq!(long.encode().err(), Some(Refused::Unusable));
+    let named = |name: &str, shown: &str| ops().renamed(name, shown);
+    assert!(named("ops", "Operations").unwrap().is_none());
+    assert_eq!(named("Ops", "").err(), Some(Refused::Malformed));
+    let after = named("ops-2", "Operations").unwrap().unwrap();
+    assert_eq!((after.name(), after.uid()), ("ops-2", UID));
+}
+
+/// Who is put into a group, or taken out, is signed out, and who was where the act leaves them is not.
+#[test]
+fn a_change_of_a_user_s_groups_ends_their_sessions() {
+    let group = |n: u128| Uuid::from_u128(n);
+    let user = marie();
+    assert!(user.removed_from(group(5)).is_none());
+    let one = user.added_to(group(5)).unwrap().unwrap();
+    assert_eq!((one.groups(), one.generation()), (&[group(5)][..], 2));
+    assert!(one.added_to(group(5)).unwrap().is_none());
+    // In their order, whichever came first, as the record is read only so.
+    let two = one.added_to(group(3)).unwrap().unwrap();
+    assert_eq!(
+        (two.groups(), two.generation()),
+        (&[3, 5].map(group)[..], 3)
+    );
+    assert!(User::decode(ORG, UID, &two.encode().unwrap()) == Some(two.clone()));
+    let left = two.removed_from(group(5)).unwrap();
+    assert_eq!((left.groups(), left.generation()), (&[group(3)][..], 4));
+    // One who is disabled stays so.
+    let off = left.disabled().unwrap().added_to(group(7)).unwrap();
+    assert!(off.unwrap().is_disabled());
+
+    let mut most = user;
+    for n in 0..MAX_GROUPS as u128 {
+        most = most.added_to(group(2 * n)).unwrap().unwrap();
+    }
+    assert!(most.added_to(group(2)).unwrap().is_none());
+    assert_eq!(most.added_to(group(1)).err(), Some(Refused::Full));
+    assert!(User::decode(ORG, UID, &most.encode().unwrap()).is_some());
 }

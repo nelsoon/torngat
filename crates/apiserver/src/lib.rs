@@ -54,6 +54,7 @@ mod emergency_account;
 mod error;
 mod formulas;
 mod freezes;
+mod groups;
 mod handlers;
 mod identity_providers;
 mod images;
