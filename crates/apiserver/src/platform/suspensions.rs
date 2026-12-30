@@ -639,7 +639,7 @@ async fn resume(
         return Ok(suspension);
     }
     Err(ApiError::Aborted(format!(
-        "{} changed: resume its suspension again",
+        "{} changed: ask again to resume its suspension",
         path(&of)
     )))
 }

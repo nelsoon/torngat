@@ -3169,7 +3169,7 @@ async fn tags_are_defined_attached_and_taken_off() {
 /// `disable` sends no etag, so that a change made meanwhile never holds the stop back; `enable` and
 /// `update` send the one they read. `delete --etag` names the record, with or without its quotes.
 #[tokio::test(flavor = "multi_thread")]
-async fn only_the_super_admin_stop_of_a_provider_sends_no_etag() {
+async fn only_the_emergency_stop_of_a_provider_sends_no_etag() {
     let e = Env::new().await;
     let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let seen = sent.clone();
@@ -3484,7 +3484,7 @@ async fn a_sign_out_taken_back_is_said() {
 /// API tries again itself). A refusal says that the provider is not stopped, or, when the answer does
 /// not tell, that it is not known to be.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_failed_super_admin_stop_says_whether_the_provider_is_stopped() {
+async fn a_failed_emergency_stop_says_whether_the_provider_is_stopped() {
     let e = Env::new().await;
     for (status, said) in [
         (200, None),

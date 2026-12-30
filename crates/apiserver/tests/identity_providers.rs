@@ -634,7 +634,7 @@ async fn a_damaged_time_of_the_last_change_is_now() {
 /// a sign-out, or put an older certificate or client id on a provider that was stopped since, for the
 /// next enable to take. The stop itself needs none.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_older_copy_never_undoes_the_super_admin_stop() {
+async fn an_older_copy_never_undoes_the_emergency_stop() {
     let e = Env::with_corp().await;
     let blind = async |spec: &Value| e.call("PATCH", CORP, Some(json!({"spec": spec}))).await;
     let older = e.ok("GET", CORP, None).await["spec"].take();

@@ -91,6 +91,8 @@ const ALLOWED_DESIGN: &[&str] = &[
     "iam/orgs/<org>/customlimits",
     // English words that only look like old names.
     "revisit",
+    // Whoever's browser opens a page: not the visit that is now a switch.
+    "visitor's",
     "from outside:",
     "could be lifted by the person it binds",
     "a withdrawn `deleting`",
