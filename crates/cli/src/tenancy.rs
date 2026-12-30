@@ -290,7 +290,7 @@ pub(crate) enum OrgCmd {
     /// people. The platform's operators set the limits, with `torngat quota`
     #[command(subcommand)]
     Quota(OrgQuotaCmd),
-    /// The super admin of an organization, for its own administrators: whether it opens, its
+    /// The organization's super admin, an account and not a role, for its own administrators: whether it opens, its
     /// passkeys, and how often it was used
     SuperAdmin {
         #[arg(value_parser = parse_name)]
