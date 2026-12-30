@@ -1063,31 +1063,43 @@ fn actor_of(who: &Value) -> String {
 /// The requests for a role for a time. What was approved is shown in the place of what was asked.
 pub const ACCESS_REQUESTS: Columns = Columns {
     headers: &["ID", "STATE", "WHO", "ROLE", "ON", "FOR", "UNTIL", "REASON"],
-    row: |v| {
-        let given = match &v["approved"] {
-            Value::Null => &v["asked"],
-            approved => approved,
-        };
-        let state = match v["ended"]["cause"].as_str() {
-            Some(cause) => format!("{} ({cause})", field(v, "/state")),
-            None => field(v, "/state"),
-        };
-        let reason = match v["reference"].as_str() {
-            Some(reference) => format!("{} [{reference}]", field(v, "/reason")),
-            None => field(v, "/reason"),
-        };
-        vec![
-            field(v, "/uid"),
-            state,
-            actor_of(&v["asker"]),
-            role_in(&v["asked"]),
-            node_in(given),
-            lasting(&given["seconds"]),
-            field(v, "/approved/until"),
-            reason,
-        ]
-    },
+    row: |v| request_row(v, actor_of(&v["asker"])),
 };
+
+/// Those of the platform's support, as the operators read them: by the name of the key that asked.
+pub const SUPPORT_REQUESTS: Columns = Columns {
+    headers: &["ID", "STATE", "KEY", "ROLE", "ON", "FOR", "UNTIL", "REASON"],
+    row: |v| request_row(v, field(v, "/key/name")),
+};
+
+fn request_row(v: &Value, who: String) -> Vec<String> {
+    let (asked, approved) = (&v["asked"], &v["approved"]);
+    let given = if approved.is_null() { asked } else { approved };
+    // Whose role it is, is said of the one that was asked for alone.
+    let role = if given["role"] == asked["role"] {
+        asked
+    } else {
+        given
+    };
+    let state = match v["ended"]["cause"].as_str() {
+        Some(cause) => format!("{} ({cause})", field(v, "/state")),
+        None => field(v, "/state"),
+    };
+    let reason = match v["reference"].as_str() {
+        Some(reference) => format!("{} [{reference}]", field(v, "/reason")),
+        None => field(v, "/reason"),
+    };
+    vec![
+        field(v, "/uid"),
+        state,
+        who,
+        role_in(role),
+        node_in(given),
+        lasting(&given["seconds"]),
+        field(v, "/approved/until"),
+        reason,
+    ]
+}
 
 /// Who may ask for a role for a time, and who approves it.
 pub const ELIGIBILITIES: Columns = Columns {
@@ -1708,6 +1720,32 @@ mod tests {
         let unreadable = json!({"uid": "r2", "state": "unreadable"});
         assert!(line(&unreadable).contains("  unreadable  -  "));
         assert_eq!(actor_of(&json!({"kind": "platform"})), "the platform");
+    }
+
+    /// Of support the operators see which key asked, and both sides the role that was approved.
+    #[test]
+    fn a_request_of_support_is_shown_with_the_role_that_was_given() {
+        let mut v = json!({
+            "uid": "r1", "state": "active", "kind": "support",
+            "asker": {"kind": "platform"}, "key": {"name": "laptop", "fingerprint": "x"},
+            "asked": {"role": "editor", "seconds": 7200, "node": {"kind": "organization", "org": "acme"}},
+            "approved": {"role": "viewer", "seconds": 1800, "until": "2026-12-28T10:30:00Z",
+                "node": {"kind": "organization", "org": "acme"}},
+            "reason": "the disk is full",
+        });
+        for (columns, who) in [
+            (&ACCESS_REQUESTS, "  the platform  "),
+            (&SUPPORT_REQUESTS, "  laptop  "),
+        ] {
+            let shown = render(columns, std::slice::from_ref(&v));
+            assert!(
+                shown.contains(who) && shown.contains("  viewer  "),
+                "{shown}"
+            );
+            assert!(!shown.contains("editor"), "{shown}");
+        }
+        v["approved"] = Value::Null;
+        assert!(render(&SUPPORT_REQUESTS, &[v]).contains("  editor  "));
     }
 
     /// Who is of another organization is never shown as the organization's own user of that name.

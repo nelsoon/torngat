@@ -30,6 +30,7 @@ mod service_account;
 mod session;
 mod settings;
 mod storage;
+mod support;
 mod tag;
 mod tenancy;
 
@@ -199,6 +200,10 @@ enum Command {
     /// unless the freeze lets them run
     #[command(subcommand)]
     Freeze(FreezeCmd),
+    /// Access to a customer's organization for the platform's support, when the customer approves it. For
+    /// the operator
+    #[command(subcommand)]
+    Support(support::SupportCmd),
     /// How much organizations may have, and what they hold: instances, vCPUs, memory, volumes, storage,
     /// images, networks and projects. For the operator
     #[command(subcommand)]
@@ -506,6 +511,7 @@ async fn run_plain(cli: &Cli, body: Option<zeroize::Zeroizing<Vec<u8>>>) -> Resu
         Command::Folder(cmd) => tenancy::folder(c, cli, cmd).await,
         Command::Project(cmd) => tenancy::project(c, cli, cmd).await,
         Command::Freeze(cmd) => freeze::freeze(c, cli, cmd).await,
+        Command::Support(cmd) => support::run(c, cli, cmd).await,
         Command::Quota(cmd) => quota::quota(c, cli, cmd).await,
         Command::Provider(cmd) => provider::run(c, cli, cmd).await,
         Command::Access(cmd) => access::access(c, cli, cmd).await,

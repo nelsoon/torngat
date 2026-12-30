@@ -217,7 +217,9 @@ fn the_customers_description_holds_no_operator_route_or_type() {
 /// organization's quota and what it holds (`QuotaLimits`, `QuotaUsage` and what is in them). The roles that
 /// every platform has are the operators' to read, and an organization's list of its own has them too
 /// (`IamRole` and what is in it).
-const SHARED_TYPES: [&str; 46] = [
+const SHARED_TYPES: [&str; 50] = [
+    "AccessRequestState",
+    "AskedAccess",
     "Burst",
     "Checksum",
     "Cidr",
@@ -225,9 +227,11 @@ const SHARED_TYPES: [&str; 46] = [
     "DiskLimits",
     "EmergencyState",
     "Empty",
+    "EndCause",
     "Etag",
     "FreezeDeletes",
     "FreezeLevel",
+    "GrantNode",
     "GrantNodeKind",
     "IamRole",
     "IamRoleList",
@@ -1276,6 +1280,9 @@ fn a_call_that_no_role_can_hold_is_told_as_the_keys_alone() {
             "GET /v1/platform/backup",
             "GET /v1/platform/adminKeys",
             "POST /v1/platform/organizations/{org}:recoverEmergencyAccount",
+            "POST /v1/platform/organizations/{org}/accessRequests",
+            "POST /v1/platform/organizations/{org}/accessRequests/{request}:cancel",
+            "POST /v1/platform/organizations/{org}/accessRequests/{request}:revoke",
         ]
     );
     let all = operations(&operator);

@@ -1109,6 +1109,16 @@ Only the API writes a type's record; the controller's passes read it, whether it
   binding too. The plain delete of such a role binding marks its request (`without_its_binding`), and works when the request is gone or cannot
   be read.
 
+  **The platform's support** asks on the operators' API, `/v1/platform/organizations/{org}/accessRequests`
+  (`crates/apiserver/src/platform/access_requests.rs`; #552): asked for, listed, read, and ended with `:cancel` and `:revoke`, by the same
+  functions (`one_more`, `end_in`), whose side says which requests they reach. That side reads its own kind alone, and answers
+  `SupportRequest`: the key that asked, and of the organization's people only that they answered. The customers' list has both kinds, merged
+  by id (`pages::merged`). `:approve` and `:deny` of one ask for `iam.accessRequests.approveSupport` in the place of an eligibility
+  (`is_to_answer`), and the approver has to hold what is given, as whoever makes a role binding does. The role binding is for
+  `platform_support`, whichever key asked. The operators' program writes these requests, so what one says it gave is not used: `end_in` and
+  the approval find its role binding by the request's id (`of_request`), and `:revoke` ends that also when the request says otherwise or is
+  gone.
+
   The **first administrator of an organization** is named by its emergency account, which comes before its first identity
   provider: a provider is recorded only while that account opens (`emergency_account::comes_first`, #557), on the condition that
   no code was made since. **One more administrator, for an organization that lost its own**, is named by that account too, once the
@@ -1406,8 +1416,8 @@ Only the API writes a type's record; the controller's passes read it, whether it
   operators' the platform's own, `system`, and the customers' every other. On the customers' side `system` is a name
   that is not there; on the operators' side any other name is an unknown path. An administrator's key is refused on the customers' side
   (`403`, `ADMIN_KEY_REFUSED`; Q839), so it does nothing in a customer's organization. There its holder is the platform's support
-  (`Principal::Support`; #552), who has what a role binding for `platform_support` gives; only an approval makes one, and no route
-  does yet. The handlers of the operators' routes are in `crates/apiserver/src/platform/`, a file for each kind of
+  (`Principal::Support`; #552), who has what a role binding for `platform_support` gives; only an approval makes one.
+  The handlers of the operators' routes are in `crates/apiserver/src/platform/`, a file for each kind of
   object, and no customers' route has one from there (`an_operators_handler_is_in_platform`). `routes::all` makes the
   router of both sides or of one. Each side's router is served on listeners of its own: the customers' in a program of
   its own ([below](#the-customers-program)), the operators' in the serving program until it gets one too (#571).

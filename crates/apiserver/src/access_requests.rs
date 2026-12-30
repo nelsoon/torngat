@@ -1,7 +1,11 @@
 //! Asking for a role for a time (#557): the routes of the requests that an eligibility lets somebody make,
 //! and their writes.
 //!
-//! In the keyspace `iam`, `orgs/<org>/requests/<uid>` ([`AccessRequestRecord`]). Each write puts the
+//! The platform's support asks on the operators' API ([`crate::platform::access_requests`], #552), and what
+//! it asked for is answered and ended here too.
+//!
+//! In the keyspace `iam`, `orgs/<org>/requests/<uid>` ([`AccessRequestRecord`]), and of support
+//! `orgs/<org>/supportrequests/<uid>`: the operators' program writes those alone. Each write puts the
 //! organization's state key again, as it is, on the condition that it is the one that was read before the
 //! requests were, so their number is exact. A request that ran out is ended by its times alone: nobody
 //! writes that.
@@ -15,10 +19,12 @@ use axum::extract::{Extension, Path, State};
 use time::{Duration, OffsetDateTime};
 use torngat_api::access::{
     AccessRequest, AccessRequestKind, AccessRequestState, Actor, AskedAccess, CreateAccessRequest,
-    EndCause, EndedAccess, MAX_ELIGIBILITIES_PER_ORGANIZATION, MAX_OPEN_ACCESS_REQUESTS,
-    MAX_OPEN_ACCESS_REQUESTS_OF_ONE,
+    CreateSupportRequest, DEFAULT_SUPPORT_SECONDS, EndCause, EndedAccess,
+    MAX_ELIGIBILITIES_PER_ORGANIZATION, MAX_OPEN_ACCESS_REQUESTS, MAX_OPEN_ACCESS_REQUESTS_OF_ONE,
+    MAX_OPEN_SUPPORT_REQUESTS, SupportRequest,
 };
-use torngat_api::iam::{Node, NotApplied, RoleBindingStatus};
+use torngat_api::iam::{Node, NotApplied, Principal as Grantee, RoleBindingStatus, RoleName};
+use torngat_api::tenancy::StateKey;
 use torngat_api::view::AccessRequestView;
 use torngat_api::{Name, Scope};
 use torngat_iam::{
@@ -44,10 +50,10 @@ use crate::merge::Tagged;
 use crate::pages;
 use crate::revision::etag;
 use crate::role_bindings::{Given, binding_key, of_request, role_as, still_there, write_on};
-use crate::routes::Target;
+use crate::routes::{Side, Target};
 use crate::tenancy::delete::state_as;
 use crate::tenancy::empty::refuse_frozen;
-use crate::tenancy::{Body, changed, log_change, resolved, state_key, state_now};
+use crate::tenancy::{Body, changed, log_change, path, resolved, state_key, state_now};
 use crate::{ApiError, AppState};
 
 /// The custom method that takes one back: `{request}:cancel`.
@@ -60,6 +66,8 @@ pub(crate) const REVOKE: &str = ":revoke";
 
 /// How long a request waits for an answer.
 const WAITS: Duration = Duration::hours(24);
+/// How long one of support waits: over a weekend, as nobody of the organization knows that it comes.
+const WAITS_FOR_SUPPORT: Duration = Duration::days(4);
 /// How many requests that are over an organization keeps: those that were approved before others, and of each
 /// the last ones that were made.
 const KEPT: usize = 512;
@@ -72,31 +80,100 @@ const KIND: &str = "access request";
 const NOT_NAMED: &str = "you can ask only by an eligibility of this organization that names you as who may ask, yourself \
      or by a group that your sign-in states";
 
+/// Of support's too: whether a request is of support is not said to who may not answer it.
 const NOT_AN_APPROVER: &str = "you can answer only a request whose eligibility names you as an approver, yourself or by \
-     a group that your sign-in states";
+     a group that your sign-in states, and one of the platform's support only as a person of the organization, or its \
+     emergency account, with the permission iam.accessRequests.approveSupport";
 const OWN_REQUEST: &str = "nobody approves or denies what they asked for themself: another approver can, and you can \
      cancel it";
 
-// Both written out from the keyspace on, for the scan of what a program may touch
+// Written out from the keyspace on, for the scan of what a program may touch
 // (`crates/torngatd/tests/store_sides.rs`).
 
 /// `id` is any that a key can have, not a uid alone: what another program stored is removed too.
-fn request_key(org: &Name, id: &str) -> Result<Key, ApiError> {
-    Key::new("iam", ["orgs", org.as_str(), "requests", id])
-        .map_err(|_| invalid("invalid access request id"))
+fn request_key(org: &Name, kind: AccessRequestKind, id: &str) -> Result<Key, ApiError> {
+    match kind {
+        AccessRequestKind::Member => Key::new("iam", ["orgs", org.as_str(), "requests", id]),
+        AccessRequestKind::Support => {
+            Key::new("iam", ["orgs", org.as_str(), "supportrequests", id])
+        }
+        AccessRequestKind::Other => return Err(no_kind()),
+    }
+    .map_err(|_| invalid("invalid access request id"))
 }
 
-fn requests_of(org: &Name) -> Result<Prefix, ApiError> {
-    Prefix::new("iam", ["orgs", org.as_str(), "requests"])
-        .map_err(|e| ApiError::Internal(e.to_string()))
+/// Of a kind that only a later version knows: it asks for none.
+fn no_kind() -> ApiError {
+    ApiError::Internal("requests of an unknown kind have no place".into())
 }
 
-fn request_path(org: &Name, id: &str) -> String {
+fn requests_of(org: &Name, kind: AccessRequestKind) -> Result<Prefix, ApiError> {
+    match kind {
+        AccessRequestKind::Member => Prefix::new("iam", ["orgs", org.as_str(), "requests"]),
+        AccessRequestKind::Support => Prefix::new("iam", ["orgs", org.as_str(), "supportrequests"]),
+        AccessRequestKind::Other => return Err(no_kind()),
+    }
+    .map_err(|e| ApiError::Internal(e.to_string()))
+}
+
+pub(crate) fn request_path(org: &Name, id: &str) -> String {
     format!("orgs/{org}/accessRequests/{id}")
 }
 
-fn decoded(org: &Name, id: &str, value: &[u8]) -> Option<AccessRequestRecord> {
-    AccessRequestRecord::decode(org.as_str(), AccessRequestKind::Member, id, value).ok()
+fn decoded(
+    org: &Name,
+    kind: AccessRequestKind,
+    id: &str,
+    value: &[u8],
+) -> Option<AccessRequestRecord> {
+    AccessRequestRecord::decode(org.as_str(), kind, id, value).ok()
+}
+
+/// A request as it is stored.
+struct Found {
+    /// Of a request that is not there, that of support.
+    kind: AccessRequestKind,
+    key: Key,
+    /// `None`: there is none.
+    stored: Option<Versioned>,
+    /// `None`: it cannot be read, too.
+    record: Option<AccessRequestRecord>,
+}
+
+/// The request `id` of `org`, as `side` reaches it: the customers' API both kinds, the operators' only what
+/// support asked for.
+async fn found(st: &AppState, org: &Name, id: &str, side: Side) -> Result<Found, ApiError> {
+    let of = async |kind| {
+        let key = request_key(org, kind, id)?;
+        let stored = st.seam.get(&key).await?;
+        let record = stored.as_ref();
+        let record = record.and_then(|v| decoded(org, kind, id, &v.value));
+        Ok::<_, ApiError>(Found {
+            kind,
+            key,
+            stored,
+            record,
+        })
+    };
+    if side == Side::Tenant {
+        let member = of(AccessRequestKind::Member).await?;
+        if member.stored.is_some() {
+            return Ok(member);
+        }
+    }
+    of(AccessRequestKind::Support).await
+}
+
+/// The request `id`, as `side` reads it.
+pub(crate) async fn read_in(
+    st: &AppState,
+    org: &Name,
+    id: &str,
+    side: Side,
+) -> Result<AccessRequest, ApiError> {
+    let Found { stored, record, .. } = found(st, org, id, side).await?;
+    let stored = stored.ok_or_else(|| ApiError::NotFound(request_path(org, id)))?;
+    Ok(shown(st, (id, stored.revision), record, now()))
 }
 
 /// The request `id`, written at `revision`, as it is at `now`. Of one that cannot be read, that alone is
@@ -106,7 +183,7 @@ fn shown(
     (id, revision): (&str, u64),
     record: Option<AccessRequestRecord>,
     now: OffsetDateTime,
-) -> AccessRequestView {
+) -> AccessRequest {
     let empty = AccessRequest {
         uid: id.to_owned(),
         etag: etag(st.cluster, revision),
@@ -123,7 +200,7 @@ fn shown(
         ended: None,
     };
     let Some(record) = record else {
-        return empty.into();
+        return empty;
     };
     let ended = record.over(now);
     let state = match (&ended, &record.approved) {
@@ -145,7 +222,6 @@ fn shown(
         ended,
         ..empty
     }
-    .into()
 }
 
 /// The eligibility `id` of `org`, if there is one that can be read.
@@ -191,7 +267,7 @@ async fn approved_by(st: &AppState, org: &Name, who: &Who) -> Result<BTreeSet<Uu
 
 /// All of them for who may list them. Anyone else who belongs to the organization gets those that concern
 /// them: what they asked for, answered or ended, and what waits or was answered by an eligibility that
-/// names them as an approver.
+/// names them as an approver. Support's are among them.
 pub(crate) async fn list_access_requests(
     State(st): State<AppState>,
     Extension(authorized): Extension<Authorized>,
@@ -201,7 +277,6 @@ pub(crate) async fn list_access_requests(
     let q = query(q)?;
     let org = name("organization", &org)?;
     authorized.there()?;
-    let after = q.page_token.map(|t| request_key(&org, &t)).transpose()?;
     let sees = Sees::of(&authorized, Permission::IamAccessRequestsList, &org).await?;
     let who = authorized.who();
     // Read once for all: who is made an approver meanwhile sees it at the next list.
@@ -209,24 +284,52 @@ pub(crate) async fn list_access_requests(
         Sees::All => None,
         Sees::Theirs(_) => Some(approved_by(&st, &org, &who).await?),
     };
-    let take = |id: &str, v: &Versioned| {
-        let record = decoded(&org, id, &v.value);
+    let is_shown = |record: Option<&AccessRequestRecord>| {
         let is_theirs = |approves: &BTreeSet<Uuid>| {
-            record.as_ref().is_some_and(|r| {
+            record.is_some_and(|r| {
                 r.is_of(&who) || r.eligibility.is_some_and(|e| approves.contains(&e))
             })
         };
-        let is_shown = approves.as_ref().is_none_or(is_theirs);
-        is_shown.then_some((v.revision, record))
+        approves.as_ref().is_none_or(is_theirs)
     };
-    let all = requests_of(&org)?;
-    let all_of_them = approves.is_none();
-    let found = pages::picked(&st, &all, after, (q.page_size, all_of_them), take);
-    let (found, next) = found.await?;
-    let now = now();
-    let items = (found.into_iter())
-        .map(|(id, (at, record))| (id.clone(), shown(&st, (&id, at), record, now)));
+    let page = (q.page_size, approves.is_none());
+    let of = |kind| picked_of(&st, &org, kind, q.page_token.as_deref(), page, is_shown);
+    let member = of(AccessRequestKind::Member).await?;
+    let support = of(AccessRequestKind::Support).await?;
+    let (found, next) = pages::merged(member, support);
+    let items = found.into_iter().map(|(id, one)| (id, one.into()));
     Ok(Show(pages::of(q.page_size, items, next)))
+}
+
+/// [`pages::picked`] of the requests of `kind` that `is_shown`.
+async fn picked_of(
+    st: &AppState,
+    org: &Name,
+    kind: AccessRequestKind,
+    after: Option<&str>,
+    page: (Option<usize>, bool),
+    is_shown: impl Fn(Option<&AccessRequestRecord>) -> bool,
+) -> Result<(Vec<(String, AccessRequest)>, Option<String>), ApiError> {
+    let after = after.map(|t| request_key(org, kind, t)).transpose()?;
+    let now = now();
+    let take = |id: &str, v: &Versioned| {
+        let record = decoded(org, kind, id, &v.value);
+        is_shown(record.as_ref()).then(|| shown(st, (id, v.revision), record, now))
+    };
+    pages::picked(st, &requests_of(org, kind)?, after, page, take).await
+}
+
+/// The page of support's requests, for the operators.
+pub(crate) async fn list_of_support(
+    st: &AppState,
+    org: &Name,
+    q: ListQuery,
+) -> Result<ListResponse<SupportRequest>, ApiError> {
+    let (kind, after) = (AccessRequestKind::Support, q.page_token.as_deref());
+    let all = picked_of(st, org, kind, after, (q.page_size, true), |_| true);
+    let (found, next) = all.await?;
+    let items = found.into_iter().map(|(id, one)| (id, one.into()));
+    Ok(pages::of(q.page_size, items, next))
 }
 
 pub(crate) async fn get_access_request(
@@ -237,10 +340,9 @@ pub(crate) async fn get_access_request(
     let org = name("organization", &org)?;
     authorized.there()?;
     let sees = Sees::of(&authorized, Permission::IamAccessRequestsGet, &org).await?;
-    let found = st.seam.get(&request_key(&org, &id)?).await?;
-    let record = found.as_ref().and_then(|v| decoded(&org, &id, &v.value));
+    let found = found(&st, &org, &id, Side::Tenant).await?;
     if let Sees::Theirs(refused) = sees {
-        let is_theirs = match &record {
+        let is_theirs = match &found.record {
             Some(record) => concerns(&st, &org, record, &authorized.who()).await?,
             None => false,
         };
@@ -249,8 +351,9 @@ pub(crate) async fn get_access_request(
             return Err(authorized.denied(refused));
         }
     }
-    let found = found.ok_or_else(|| ApiError::NotFound(request_path(&org, &id)))?;
-    Ok(Show(shown(&st, (&id, found.revision), record, now())))
+    let stored = (found.stored).ok_or_else(|| ApiError::NotFound(request_path(&org, &id)))?;
+    let one = shown(&st, (&id, stored.revision), found.record, now());
+    Ok(Show(one.into()))
 }
 
 /// Asks for the role of an eligibility that names the caller, in its place or in a project of it. It gives
@@ -282,7 +385,8 @@ async fn ask_in(
     let who = authorized.who();
     let uid = Uuid::now_v7();
     let id = uid.to_string();
-    let (key, what) = (request_key(org, &id)?, request_path(org, &id));
+    let kind = AccessRequestKind::Member;
+    let (key, what) = (request_key(org, kind, &id)?, request_path(org, &id));
     for failed in 0..CAS_RETRIES {
         if failed > 0 {
             retry_wait(failed).await;
@@ -321,7 +425,7 @@ async fn ask_in(
             uid,
             org_uid,
             request_time: now,
-            kind: AccessRequestKind::Member,
+            kind,
             asker,
             eligibility: Some(by_which.uid),
             reason: asked.reason.clone(),
@@ -338,20 +442,85 @@ async fn ask_in(
             approved: None,
             ended: None,
         };
-        let old = room_for_one(st, org, &who, now).await?;
-        let value = record.encode().map_err(invalid)?;
-        let mut changes = vec![Operation::Put {
-            key: key.clone(),
-            value,
-        }];
-        changes.extend(old.into_iter().map(|key| Operation::Delete { key }));
+        let changes = one_more(st, org, &key, &record, Some(&who)).await?;
         let made = asked_for(&record);
         let log = |done: &_| log_change(by, KIND, &what, uid, &made, done);
         if let Some(revision) = write_on(authorized, &on.of, at, was, changes, log).await? {
-            return Ok(Show(shown(st, (&id, revision), Some(record), now)));
+            let one = shown(st, (&id, revision), Some(record), now);
+            return Ok(Show(one.into()));
         }
     }
     Err(changed(&on.of))
+}
+
+/// The rest of the platform's request for access to `org` ([`crate::platform::access_requests`]). It is by
+/// no eligibility and gives nothing: the organization approves it, or does not.
+pub(crate) async fn ask_for_support(
+    st: &AppState,
+    by: &Principal,
+    authorized: &Authorized,
+    org: &Name,
+    asked: CreateSupportRequest,
+) -> Result<AccessRequest, ApiError> {
+    let of = Scope::Organization { org: org.clone() };
+    let uid = Uuid::now_v7();
+    let (id, kind) = (uid.to_string(), AccessRequestKind::Support);
+    let (key, what) = (request_key(org, kind, &id)?, request_path(org, &id));
+    let role = RoleName::new(asked.role.as_str()).map_err(|e| ApiError::Internal(e.to_string()))?;
+    for failed in 0..CAS_RETRIES {
+        if failed > 0 {
+            retry_wait(failed).await;
+        }
+        let at = there_now(st, &of).await?;
+        let org_uid = at.0.uid;
+        refuse_frozen(st, &of).await?;
+        let (node, node_uid, project) =
+            place(st, (&Node::from(&of), org_uid), asked.node.as_ref()).await?;
+        let mut was = vec![Condition::Absent { key: key.clone() }];
+        was.extend(project.as_ref().and_then(stays));
+        let asker = actor(by, org_uid);
+        let asker = asker
+            .ok_or_else(|| ApiError::Internal("somebody who is no key asks for support".into()))?;
+        let now = now();
+        let record = AccessRequestRecord {
+            v: Format,
+            uid,
+            org_uid,
+            request_time: now,
+            kind,
+            asker,
+            eligibility: None,
+            reason: asked.reason.clone(),
+            reference: asked.reference.clone(),
+            asked: AskedAccess {
+                role: role.clone(),
+                role_owner: None,
+                role_uid: None,
+                node,
+                node_uid,
+                seconds: asked.seconds.unwrap_or(DEFAULT_SUPPORT_SECONDS),
+            },
+            answer_by: now + WAITS_FOR_SUPPORT,
+            approved: None,
+            ended: None,
+        };
+        let changes = one_more(st, org, &key, &record, None).await?;
+        let made = asked_for(&record);
+        let log = |done: &_| log_change(by, KIND, &what, uid, &made, done);
+        if let Some(revision) =
+            write_on(authorized, &Node::from(&of), at, was, changes, log).await?
+        {
+            return Ok(shown(st, (&id, revision), Some(record), now));
+        }
+    }
+    Err(changed(&of))
+}
+
+/// The state key of the organization `of` as it is now, which is not being deleted, and its revision.
+async fn there_now(st: &AppState, of: &Scope) -> Result<(StateKey, u64), ApiError> {
+    let now = state_now(st, of).await?;
+    resolved(of, now.map(|(state, _)| state))?;
+    now.ok_or_else(|| ApiError::NotFound(path(of)))
 }
 
 /// The place that is `asked` for in `of`, a node and the uid it had: that itself, which `None` is too, or a
@@ -428,29 +597,48 @@ fn word_of(reason: NotApplied) -> String {
     }
 }
 
-/// Refuses one more request of `who` when the organization, or they, have as many open as there can be. The
-/// keys of those that are over and are not kept any more.
+/// What the write of the new `record` changes: it is there, and those go that are over and are not kept any
+/// more.
+async fn one_more(
+    st: &AppState,
+    org: &Name,
+    key: &Key,
+    record: &AccessRequestRecord,
+    who: Option<&Who>,
+) -> Result<Vec<Operation>, ApiError> {
+    let old = room_for_one(st, org, record.kind, who, record.request_time).await?;
+    let mut changes = vec![Operation::Put {
+        key: key.clone(),
+        value: record.encode().map_err(invalid)?,
+    }];
+    changes.extend(old.into_iter().map(|key| Operation::Delete { key }));
+    Ok(changes)
+}
+
+/// Refuses one more request of `kind` when the organization has as many open as there can be, or `who` has,
+/// a member. The keys of those that are over and are not kept any more.
 ///
 /// Read after the state key that the write is on, so that all of its pages are of one moment.
 async fn room_for_one(
     st: &AppState,
     org: &Name,
-    who: &Who,
+    kind: AccessRequestKind,
+    who: Option<&Who>,
     now: OffsetDateTime,
 ) -> Result<Vec<Key>, ApiError> {
-    let all = requests_of(org)?;
+    let all = requests_of(org, kind)?;
     let (mut open, mut theirs, mut over) = (0_usize, 0_usize, Vec::new());
     let mut after = None;
     loop {
         let read = pages::rows(st, &all, after.as_ref(), pages::MAX_PAGE).await?;
         for (key, v) in &read.rows {
-            match decoded(org, last_segment(key), &v.value) {
+            match decoded(org, kind, last_segment(key), &v.value) {
                 Some(r) if r.over(now).is_some() => over.push((r.approved.is_some(), key.clone())),
                 // One that cannot be read may be open.
                 None => open += 1,
                 Some(r) => {
                     open += 1;
-                    theirs += usize::from(r.is_asked_by(who));
+                    theirs += usize::from(who.is_some_and(|who| r.is_asked_by(who)));
                 }
             }
         }
@@ -471,9 +659,17 @@ async fn room_for_one(
             "cancel or revoke one",
         );
     }
-    if open >= MAX_OPEN_ACCESS_REQUESTS {
-        let end = "cancel or revoke one, or ask who administers the organization";
-        return full(&format!("orgs/{org} has"), MAX_OPEN_ACCESS_REQUESTS, end);
+    let (most, end) = match kind {
+        AccessRequestKind::Member => (
+            MAX_OPEN_ACCESS_REQUESTS,
+            "cancel or revoke one, or ask who administers the organization",
+        ),
+        AccessRequestKind::Support | AccessRequestKind::Other => {
+            (MAX_OPEN_SUPPORT_REQUESTS, "cancel or revoke one")
+        }
+    };
+    if open >= most {
+        return full(&format!("orgs/{org} has"), most, end);
     }
     // Those that gave nothing go first, so nobody drives what somebody had out of the list by asking and
     // cancelling. Of each kind in the order in which they were made.
@@ -488,9 +684,13 @@ async fn room_for_one(
 
 /// What the log says of a new one; its reason is for who approves.
 fn asked_for(record: &AccessRequestRecord) -> String {
-    let (asked, by) = (&record.asked, record.eligibility.unwrap_or_default());
+    let asked = &record.asked;
+    let by = match record.eligibility {
+        Some(by) => format!("by the eligibility {by}"),
+        None => "for the platform's support".to_owned(),
+    };
     format!(
-        "made: for {} on {}, {} seconds, by the eligibility {by}",
+        "made: for {} on {}, {} seconds, {by}",
         role_as(&asked.role, asked.role_owner),
         asked.node_uid,
         asked.seconds,
@@ -499,7 +699,7 @@ fn asked_for(record: &AccessRequestRecord) -> String {
 
 /// How somebody ends a request, each a custom method of its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum How {
+pub(crate) enum How {
     /// An approver denies one that is pending.
     Deny,
     /// One that is pending is taken back.
@@ -522,7 +722,7 @@ impl How {
         match self {
             Self::Deny => "denied",
             Self::Cancel => "cancelled",
-            Self::Revoke => "revoked: its role binding is removed",
+            Self::Revoke => "revoked",
         }
     }
 
@@ -580,112 +780,168 @@ async fn end(
     let org = name("organization", org)?;
     let on = authorized.node()?.clone();
     let within = authorized.within()?;
-    in_own_task(async move { end_in(&st, &by, &within.by, &on, (&org, &id), how).await }).await
+    in_own_task(async move {
+        let one = end_in(&st, &by, &within.by, Some(&on), (&org, &id), how);
+        Ok(Show(one.await?.into()))
+    })
+    .await
 }
 
-/// The rest of [`end`]. One that cannot be read is removed when it is cancelled, and the role that it gave.
-async fn end_in(
+/// The rest of [`end`], of the customers' request that was decided `on` the organization; `None`: of the
+/// operators', which reach support's requests alone, by the permission of their route. One that cannot be
+/// read is removed when it is cancelled, and the role that it gave.
+///
+/// The operators' program writes support's requests, so what one says of the role that it gave is not taken for
+/// true: that role binding is looked for, and while it gives something its `:revoke` ends it, also when the
+/// request says that it is over or waits, cannot be read, or is gone.
+pub(crate) async fn end_in(
     st: &AppState,
     by: &Principal,
     authorized: &Authorized,
-    on: &NodeRead,
+    on: Option<&NodeRead>,
     (org, id): (&Name, &str),
     how: How,
-) -> Result<Show<AccessRequestView>, ApiError> {
-    let (key, what) = (request_key(org, id)?, request_path(org, id));
+) -> Result<AccessRequest, ApiError> {
+    let of = Scope::Organization { org: org.clone() };
+    let node = Node::from(&of);
+    let side = if on.is_some() {
+        Side::Tenant
+    } else {
+        Side::Platform
+    };
+    let what = request_path(org, id);
     let who = authorized.who();
     for failed in 0..CAS_RETRIES {
         if failed > 0 {
             retry_wait(failed).await;
         }
-        let at = still_there(st, on).await?;
-        let org_uid = resolved(&on.of, Some(at.0))?;
-        let old = st.seam.get(&key).await?;
-        let record = old.as_ref().and_then(|v| decoded(org, id, &v.value));
-        match (how.permission(), &record) {
-            (None, record) => {
-                is_to_answer(st, authorized, org, record.as_ref()).await?;
+        let at = match on {
+            Some(on) => still_there(st, on).await?,
+            None => there_now(st, &of).await?,
+        };
+        let org_uid = resolved(&of, Some(at.0))?;
+        let one = found(st, org, id, side).await?;
+        let (kind, key, old, record) = (one.kind, one.key, one.stored, one.record);
+        match (side, how.permission(), &record) {
+            (Side::Platform, ..) => {}
+            (Side::Tenant, None, record) => {
+                is_to_answer(st, by, authorized, org, record.as_ref(), true).await?;
             }
-            (Some(permission), record) => {
+            (Side::Tenant, Some(permission), record) => {
                 let is_theirs = match record {
                     Some(record) => concerns(st, org, record, &who).await?,
                     None => false,
                 };
                 if !is_theirs
-                    && let Some(refused) =
-                        authorized.lacks_past_a_freeze(permission, &on.of).await?
+                    && let Some(refused) = authorized.lacks_past_a_freeze(permission, &node).await?
                 {
                     return Err(authorized.denied(refused));
                 }
             }
         }
-        let old = old.ok_or_else(|| ApiError::NotFound(what.clone()))?;
-        let mut was = vec![as_read(key.clone(), old.revision)];
+        let is_support = kind == AccessRequestKind::Support;
         let now = now();
-        let Some(mut record) = record else {
-            if how != How::Cancel {
+        let (gave, goes_on) = match &record {
+            Some(record) if !is_support => {
+                let approved = record.approved.as_ref();
+                let gave = approved.map(|a| (a.node.clone(), a.node_uid, a.binding));
+                (gave, false)
+            }
+            _ => {
+                let approved = record.as_ref().and_then(|r| r.approved.as_ref());
+                let named = approved.map(|a| (&a.node, a.binding));
+                let made = of_request(st, &of, (id, is_support), named).await?;
+                let goes_on = made.as_ref().is_some_and(|b| !b.ran_out(now));
+                let gave = made.map(|b| (b.node, b.node_uid.unwrap_or_default(), b.uid));
+                (gave, goes_on)
+            }
+        };
+        let is_ending = is_support && how == How::Revoke && goes_on;
+        match (&old, &record) {
+            _ if is_ending => {}
+            (None, _) => return Err(ApiError::NotFound(what)),
+            (Some(_), None) if how == How::Cancel => {}
+            (Some(_), None) => {
                 return Err(ApiError::FailedPrecondition(format!(
                     "{what} cannot be read: cancel it, which removes it and ends the role that it gave"
                 )));
             }
-            let mut gone = vec![Operation::Delete { key: key.clone() }];
-            let mut said = "removed: it cannot be read".to_owned();
-            // It cannot say whether it was approved: the role binding does, which would go on without it.
-            let given = match id.parse() {
-                Ok(id) => of_request(st, &Scope::Organization { org: org.clone() }, id).await?,
-                Err(_) => None,
-            };
-            if let Some((id, given)) = given.and_then(|b| Some((b.id, b.binding?))) {
-                let revoke = Permission::IamAccessRequestsRevoke;
-                if let Some(refused) = authorized.lacks_past_a_freeze(revoke, &on.of).await? {
-                    return Err(authorized.denied(refused));
-                }
-                let node_uid = given.node_uid.unwrap_or_default();
-                let place = (&given.node, node_uid);
-                let (on_it, changes) = without_binding(st, &on.of, place, &id).await?;
-                was.extend(on_it);
-                gone.extend(changes);
-                said += &format!(", with its role binding {id} on {node_uid}");
+            (Some(_), Some(record)) => is_open(&what, record, now, how != How::Revoke)?,
+        }
+        let mut was = vec![match &old {
+            Some(old) => as_read(key.clone(), old.revision),
+            None => Condition::Absent { key: key.clone() },
+        }];
+        let (mut changes, mut said) = (Vec::new(), String::new());
+        if let Some((on_node, node_uid, binding)) = gave {
+            let revoke = Permission::IamAccessRequestsRevoke;
+            // On the operators' side the key alone comes here, which may do all of it.
+            if side == Side::Tenant
+                && how != How::Revoke
+                && let Some(refused) = authorized.lacks_past_a_freeze(revoke, &node).await?
+            {
+                return Err(authorized.denied(refused));
             }
+            let id = binding.to_string();
+            let (on_it, gone) = without_binding(st, &node, (&on_node, node_uid), &id).await?;
+            was.extend(on_it);
+            changes.extend(gone);
+            said = format!(", with its role binding {id} on {node_uid}");
+        }
+        let Some(record) = record else {
+            let said = match &old {
+                Some(_) => format!("removed: it cannot be read{said}"),
+                None => format!("{}: its request is gone{said}", how.said()),
+            };
+            changes.extend(old.is_some().then_some(Operation::Delete { key }));
             let log = |done: &_| log_change(by, KIND, &what, Uuid::nil(), &said, done);
-            if let Some(revision) = write_on(authorized, &on.of, at, was, gone, log).await? {
-                return Ok(Show(shown(st, (id, revision), None, now)));
+            if let Some(revision) = write_on(authorized, &node, at, was, changes, log).await? {
+                return Ok(shown(st, (id, revision), None, now));
             }
             continue;
         };
-        is_open(&what, &record, now, how != How::Revoke)?;
-        let mut changes = Vec::new();
-        if let Some(approved) = &record.approved {
-            let place = (&approved.node, approved.node_uid);
-            let binding = approved.binding.to_string();
-            let (on_it, gone) = without_binding(st, &on.of, place, &binding).await?;
-            was.extend(on_it);
-            changes.extend(gone);
-        }
         let ended_by = actor(by, org_uid);
         let ended_by = ended_by
             .ok_or_else(|| ApiError::Internal("somebody of the platform ends a request".into()))?;
-        record.ended = Some(EndedAccess {
-            cause: how.cause(),
+        let end = EndedAccess {
+            // Of one that says it waits, though it gave a role.
+            cause: match (how, &record.approved) {
+                (How::Revoke, None) => EndCause::Cancelled,
+                _ => how.cause(),
+            },
             by: Some(by.author()),
             who: Some(ended_by),
             time: now,
-        });
-        changes.push(put(&key, &record)?);
-        let log = |done: &_| log_change(by, KIND, &what, record.uid, how.said(), done);
-        if let Some(revision) = write_on(authorized, &on.of, at, was, changes, log).await? {
-            return Ok(Show(shown(st, (id, revision), Some(record), now)));
+        };
+        let uid = record.uid;
+        let (change, record) = over_by(key, record, end);
+        changes.push(change);
+        let removed = match &record {
+            Some(_) => "",
+            None => ", and removed: it cannot be written with its end",
+        };
+        let said = format!("{}{said}{removed}", how.said());
+        let log = |done: &_| log_change(by, KIND, &what, uid, &said, done);
+        if let Some(revision) = write_on(authorized, &node, at, was, changes, log).await? {
+            return Ok(shown(st, (id, revision), record, now));
         }
     }
-    Err(changed(&on.of))
+    Err(changed(&of))
 }
 
-fn put(key: &Key, record: &AccessRequestRecord) -> Result<Operation, ApiError> {
-    let value = record.encode();
-    Ok(Operation::Put {
-        key: key.clone(),
-        value: value.map_err(|e| ApiError::Internal(e.to_string()))?,
-    })
+/// The write that says at `key` that `record` is over by `end`, and the record as it is then. It is removed when
+/// it cannot be written so: what is in it, which is the operators' program's when support asked, never decides
+/// whether an access ends.
+fn over_by(
+    key: Key,
+    mut record: AccessRequestRecord,
+    end: EndedAccess,
+) -> (Operation, Option<AccessRequestRecord>) {
+    record.ended = Some(end);
+    match record.encode() {
+        Ok(value) => (Operation::Put { key, value }, Some(record)),
+        Err(_) => (Operation::Delete { key }, None),
+    }
 }
 
 /// Refuses what is done to a request that is over; and to one that is pending, or that was approved, unless
@@ -706,14 +962,32 @@ fn is_open(
 }
 
 /// Refuses whoever is no approver of `record` now, with one answer whether there is one or not; and who asked
-/// for it, also when they are one of its approvers. The eligibility by which they answer.
+/// for it, also when they are one of its approvers. The eligibility by which they answer; `None`: it is a
+/// request of support, which the organization's people and its emergency account answer by their permission.
 async fn is_to_answer(
     st: &AppState,
+    by: &Principal,
     authorized: &Authorized,
     org: &Name,
     record: Option<&AccessRequestRecord>,
-) -> Result<EligibilityRecord, ApiError> {
+    past_a_freeze: bool,
+) -> Result<Option<EligibilityRecord>, ApiError> {
     let who = authorized.who();
+    if let Some(record) = record.filter(|r| r.kind == AccessRequestKind::Support) {
+        let can = actor(by, record.org_uid).is_some_and(|who| record.can_answer(&who));
+        let permission = Permission::IamAccessRequestsApproveSupport;
+        let on = Node::Organization { org: org.clone() };
+        let may = can
+            && match past_a_freeze {
+                false => authorized.lacks(permission, on).await?,
+                true => authorized.lacks_past_a_freeze(permission, on).await?,
+            }
+            .is_none();
+        return match may {
+            true => Ok(None),
+            false => Err(authorized.denied(ApiError::NotNamed(NOT_AN_APPROVER))),
+        };
+    }
     let approves = match record.and_then(|r| r.eligibility) {
         Some(id) => eligibility(st, org, id).await?,
         None => None,
@@ -724,7 +998,7 @@ async fn is_to_answer(
     if record.is_some_and(|r| r.is_asked_by(&who)) {
         return Err(authorized.denied(ApiError::NotNamed(OWN_REQUEST)));
     }
-    Ok(approves)
+    Ok(Some(approves))
 }
 
 /// The removal of `binding`, which an approval made on `node`, and what it is on. Neither when it is gone, or
@@ -771,7 +1045,11 @@ pub(crate) async fn without_its_binding(
         return Ok(None);
     };
     let id = id.to_string();
-    let key = request_key(org, &id)?;
+    let kind = match binding.principal {
+        Grantee::PlatformSupport {} => AccessRequestKind::Support,
+        _ => AccessRequestKind::Member,
+    };
+    let key = request_key(org, kind, &id)?;
     let Some(old) = st.seam.get(&key).await? else {
         return Ok(None);
     };
@@ -781,18 +1059,73 @@ pub(crate) async fn without_its_binding(
                 .as_ref()
                 .is_some_and(|a| a.binding == binding.uid)
     };
-    let Some(mut record) = decoded(org, &id, &old.value).filter(is_of_it) else {
+    let Some(record) = decoded(org, kind, &id, &old.value).filter(is_of_it) else {
         return Ok(None);
     };
-    let Some(who) = actor(by, record.org_uid) else {
+    // The uid that the organization has, whatever the request says.
+    let now_there = state_now(st, &Node::Organization { org: org.clone() }).await?;
+    let Some(who) = now_there.and_then(|(state, _)| actor(by, state.uid)) else {
         return Ok(None);
     };
-    record.ended = Some(EndedAccess {
+    let end = EndedAccess {
         cause: EndCause::BindingRemoved,
         by: Some(by.author()),
         who: Some(who),
         time: now,
-    });
-    let put = put(&key, &record)?;
-    Ok(Some((as_read(key, old.revision), put)))
+    };
+    let was = as_read(key.clone(), old.revision);
+    Ok(Some((was, over_by(key, record, end).0)))
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use torngat_iam::MAX_ACCESS_REQUEST_RECORD_LEN;
+
+    use super::*;
+
+    /// A request that leaves no room for how it ended is removed, so that its access ends all the same.
+    #[test]
+    fn a_request_that_has_no_room_for_its_end_is_removed() {
+        let (org, time) = (Name::new("acme").unwrap(), now());
+        let record = |reason: String| AccessRequestRecord {
+            v: Format,
+            uid: Uuid::max(),
+            org_uid: Uuid::max(),
+            request_time: time,
+            kind: AccessRequestKind::Support,
+            asker: Actor::AdminKey {
+                label: Name::new("laptop").unwrap(),
+                fingerprint: format!("torngatk1-sha256:{}", "0f".repeat(32)),
+            },
+            eligibility: None,
+            reason,
+            reference: None,
+            asked: AskedAccess {
+                role: RoleName::new("viewer").unwrap(),
+                role_owner: None,
+                role_uid: None,
+                node: Node::Organization { org: org.clone() },
+                node_uid: Uuid::max(),
+                seconds: 3600,
+            },
+            answer_by: time + time::Duration::HOUR,
+            approved: None,
+            ended: None,
+        };
+        let end = EndedAccess {
+            cause: EndCause::Cancelled,
+            by: Some("ada".into()),
+            who: Some(Actor::EmergencyAccount {}),
+            time,
+        };
+        let key = request_key(&org, AccessRequestKind::Support, "a").unwrap();
+        let over = |reason: String| over_by(key.clone(), record(reason), end.clone());
+        let (change, left) = over("a look around".into());
+        assert_eq!(left.unwrap().ended.as_ref(), Some(&end));
+        assert!(matches!(change, Operation::Put { key: k, .. } if k == key));
+        let (change, left) = over("x".repeat(MAX_ACCESS_REQUEST_RECORD_LEN));
+        assert!(left.is_none());
+        assert!(matches!(change, Operation::Delete { key: k } if k == key));
+    }
 }

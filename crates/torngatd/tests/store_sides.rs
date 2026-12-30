@@ -3463,7 +3463,7 @@ const OF_SYSTEM: &str = "the routes in the platform's own organization (#553)";
 
 /// The files outside `platform/` whose functions the operators' side runs too, each with why.
 const OPERATORS_TOO: [(&str, &str); 22] = [
-    ("access_requests.rs", OF_SYSTEM),
+    ("access_requests.rs", SHARED),
     ("admin_keys.rs", SHARED),
     ("auth.rs", SHARED),
     ("creates.rs", SHARED),
@@ -4514,6 +4514,11 @@ const READS_THE_SYSTEM_ORGANIZATION_S_NAME: &[(&str, &str)] = &[
     // It has no local users: none is made or named in it, and no session is one's (below, of
     // `torngat-iam`).
     ("crates/apiserver/src/local_users.rs", "refuse_without"),
+    // Support asks a customer: in this one the administrator's key does everything (#552).
+    (
+        "crates/apiserver/src/platform/access_requests.rs",
+        "asked_of",
+    ),
     ("crates/apiserver/src/platform/emergency_codes.rs", "make"),
     ("crates/apiserver/src/routes.rs", "of_organization"),
     ("crates/apiserver/src/tenancy/delete.rs", "delete"),
@@ -4680,6 +4685,7 @@ fn only_these_places_read_the_platform_organization_s_name() {
             ("api/src/tenancy.rs", 2),
             ("crates/apiserver/src/identity_providers.rs", 1),
             ("crates/apiserver/src/local_users.rs", 1),
+            ("crates/apiserver/src/platform/access_requests.rs", 1),
             ("crates/apiserver/src/platform/emergency_codes.rs", 1),
             ("crates/apiserver/src/tenancy.rs", 1),
             ("crates/apiserver/src/tenancy/delete.rs", 1),

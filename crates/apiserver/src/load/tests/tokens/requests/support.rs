@@ -8,7 +8,7 @@ use crate::load::tests::tokens::judged::passes;
 const DB: &str = "/v1/orgs/acme/projects/db/networks";
 
 /// What the key is answered to `method uri body`, with nothing beside it.
-async fn by_key(s: &SignedIn, (method, uri): (&str, &str), body: Value) -> (u16, Value) {
+pub(super) async fn by_key(s: &SignedIn, (method, uri): (&str, &str), body: Value) -> (u16, Value) {
     let (status, _, v) = s.send_by_key(keyed(method, uri, body)).await;
     (status.as_u16(), v)
 }
@@ -20,12 +20,12 @@ fn keyed(method: &str, uri: &str, body: Value) -> Request<Body> {
     req
 }
 
-async fn reads(s: &SignedIn, uri: &str) -> (u16, Value) {
+pub(super) async fn reads(s: &SignedIn, uri: &str) -> (u16, Value) {
     by_key(s, ("GET", uri), json!(null)).await
 }
 
 /// The refusal of the key, the same whatever is there.
-async fn assert_refused(s: &SignedIn, asked: (&str, &str), body: Value) {
+pub(super) async fn assert_refused(s: &SignedIn, asked: (&str, &str), body: Value) {
     let (status, v) = by_key(s, asked, body).await;
     assert_eq!(status, 403, "{asked:?}: {v}");
     assert_eq!(reason(&v), "ADMIN_KEY_REFUSED", "{asked:?}");
@@ -38,7 +38,7 @@ fn in_text(at: time::OffsetDateTime) -> String {
         .unwrap()
 }
 
-fn labels() -> Value {
+pub(super) fn labels() -> Value {
     json!({"labels": {"at": Uuid::now_v7()}})
 }
 

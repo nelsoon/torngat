@@ -12,7 +12,7 @@ use axum::http::{Method, Request, StatusCode};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use torngat_api::access::CreateEligibilityRequest;
+use torngat_api::access::{CreateEligibilityRequest, CreateSupportRequest};
 use torngat_api::constraints::PutConstraintsRequest;
 use torngat_api::custom_limit::{
     CreateCustomLimitRequest, TestCustomLimitRequest, UpdateCustomLimitRequest,
@@ -843,6 +843,10 @@ fn creates() -> Vec<(String, Value)> {
                 "approvers": [{"kind": "group", "provider": "corp", "id": "ann"}],
             }}),
         ),
+        (
+            "/v1/platform/organizations/acme/accessRequests".into(),
+            json!({"role": "viewer", "node": project, "reason": "ticket 1"}),
+        ),
         ("/v1/orgs/acme/tagKeys".into(), key),
         (
             "/v1/orgs/acme/tagKeys/env/values".into(),
@@ -1200,7 +1204,7 @@ async fn every_validate_runs_on_the_other_requests() {
         let asked: PutConstraintsRequest = serde_json::from_value(body.clone()).unwrap();
         asked.spec.validate().err().map(|e| e.to_string())
     };
-    let cases: [(Method, &str, Value, Refusal); 23] = [
+    let cases: [(Method, &str, Value, Refusal); 24] = [
         (
             Method::POST,
             "/v1/orgs/acme/users?user_id=ann",
@@ -1267,6 +1271,12 @@ async fn every_validate_runs_on_the_other_requests() {
                 "principal": {"kind": "user", "provider": "corp", "id": "ann"},
             }}),
             refusal!(CreateEligibilityRequest),
+        ),
+        (
+            Method::POST,
+            "/v1/platform/organizations/acme/accessRequests",
+            json!({"reason": " "}),
+            refusal!(CreateSupportRequest),
         ),
         (
             Method::POST,
@@ -1402,6 +1412,8 @@ fn the_kinds_checked_are_every_kind_a_client_writes() {
                 | "/v1/orgs/{org}/eligibilities"
                 | "/v1/orgs/{org}/accessRequests"
                 | "/v1/orgs/{org}/accessRequests/{request}"
+                | "/v1/platform/organizations/{org}/accessRequests"
+                | "/v1/platform/organizations/{org}/accessRequests/{request}"
                 | "/v1/orgs/{org}/constraints/custom"
                 | "/v1/orgs/{org}/constraints/custom/{limit}"
                 | "/v1/orgs/{org}/constraints/custom:test"

@@ -8,9 +8,9 @@ use torngat_api::access::{
 use torngat_api::iam::{AccountOwner, Identity, MAX_PRINCIPAL_ID_LEN, Node, RoleName, RoleOwner};
 use torngat_api::identity::Groups;
 use torngat_iam::{
-    AccessDamage, AccessRequestRecord, Account, EligibilityRecord, MAX_ACCESS_REQUEST_RECORD_LEN,
-    MAX_ELIGIBILITY_RECORD_LEN, Misread, Owner, Person, PersonOwner, Principal, Subject, User, Who,
-    actor,
+    AccessDamage, AccessRequestRecord, Account, EligibilityRecord, MAX_ACCESS_AUTHOR_LEN,
+    MAX_ACCESS_REQUEST_RECORD_LEN, MAX_ELIGIBILITY_RECORD_LEN, Misread, Owner, Person, PersonOwner,
+    Principal, Subject, User, Who, actor,
 };
 use uuid::Uuid;
 
@@ -381,6 +381,37 @@ fn a_request_that_nobody_could_make_is_refused() {
             "/approved/role",
             Some(json!("admin")),
             AccessDamage::Approved,
+        ),
+        // Whatever is said of who approved leaves room for how it ends.
+        (
+            support,
+            "/approved/by",
+            Some(json!("x".repeat(MAX_ACCESS_AUTHOR_LEN + 1))),
+            AccessDamage::Approved,
+        ),
+        (
+            support,
+            "/approved/by",
+            Some(json!("bob\u{202E}")),
+            AccessDamage::Approved,
+        ),
+        (
+            support,
+            "/approved/who/id",
+            Some(json!("x".repeat(MAX_PRINCIPAL_ID_LEN + 1))),
+            AccessDamage::Approved,
+        ),
+        (
+            approved,
+            "/ended/by",
+            Some(json!("x".repeat(MAX_ACCESS_AUTHOR_LEN + 1))),
+            AccessDamage::Ended,
+        ),
+        (
+            approved,
+            "/ended/who/id",
+            Some(json!("x".repeat(MAX_PRINCIPAL_ID_LEN + 1))),
+            AccessDamage::Ended,
         ),
         // Who did it is said exactly when somebody did, and what was approved is not refused.
         (approved, "/ended/by", None, AccessDamage::Ended),

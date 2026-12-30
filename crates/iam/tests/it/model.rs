@@ -409,6 +409,9 @@ pub fn means(role: &str, permission: &str, on: NodeKind) -> bool {
                     "members.forget",
                     "nodes.makeController",
                     "organizations.recoverEmergencyAccount",
+                    "accessRequests.create",
+                    "accessRequests.cancel",
+                    "accessRequests.revoke",
                 ])
         }
         _ => false,

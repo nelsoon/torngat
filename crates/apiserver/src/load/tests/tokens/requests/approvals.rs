@@ -9,7 +9,7 @@ use super::super::super::accounts::key;
 use super::*;
 use crate::testing::FormulaProgram;
 
-const ON_ORG: &str = "/v1/orgs/acme/roleBindings";
+pub(super) const ON_ORG: &str = "/v1/orgs/acme/roleBindings";
 pub(super) const ON_WEB: &str = "/v1/orgs/acme/projects/web/roleBindings";
 const MOVE_WEB: &str = "/v1/orgs/acme/projects/web:move";
 const MOVE_A: &str = "/v1/orgs/acme/folders/a:move";
@@ -58,7 +58,13 @@ impl Timed {
 
 impl SignedIn {
     /// The answer of `who`, newly signed in, to the request `id`.
-    async fn says(&self, who: &str, (id, how): (&str, &str), body: Value, status: u16) -> Value {
+    pub(super) async fn says(
+        &self,
+        who: &str,
+        (id, how): (&str, &str),
+        body: Value,
+        status: u16,
+    ) -> Value {
         let uri = format!("{ALL}/{id}:{how}");
         let by = self.signed(who).await;
         self.has(&by, ("POST", &uri), body, status).await
@@ -75,7 +81,7 @@ impl SignedIn {
     }
 
     /// The role bindings at `uri` that approvals made.
-    async fn approved_at(&self, uri: &str) -> Vec<Value> {
+    pub(super) async fn approved_at(&self, uri: &str) -> Vec<Value> {
         let all = self.e.done("GET", uri, json!(null)).await;
         let all = all["items"].as_array().unwrap().iter();
         let of_one = |b: &&Value| b["metadata"]["origin"] == "approval";
@@ -675,7 +681,7 @@ impl SignedIn {
     }
 
     /// Gives `ann` the role `admin` of `acme` for an hour, by an approval.
-    async fn admin_for_an_hour(&self) {
+    pub(super) async fn admin_for_an_hour(&self) {
         let by = self.eligible(&org(), "admin", named("user", "ann")).await;
         let id = self.requested("ann", &by).await;
         self.approves("bob", &id, 200).await;
@@ -1055,7 +1061,7 @@ async fn a_move_rests_on_its_three_lasting_roles_until_its_write() {
 }
 
 /// What somebody has under a condition of the customer's they still give to nobody: only what an approval
-/// gave is different.
+/// gave is different. That is so of a role binding and of an eligibility, and nothing is written.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_role_under_a_customer_s_condition_gives_to_nobody() {
     let t = Timed::new().await;
@@ -1066,12 +1072,23 @@ async fn a_role_under_a_customer_s_condition_gives_to_nobody() {
     s.e.put(&key, given).await;
     let ann = s.signed("ann").await;
     s.has(&ann, ("POST", NEW_NETWORK), network(), 200).await;
+    s.eligible(&org(), "viewer", named("user", "eve")).await;
+    let all = async |uri: &str| s.e.done("GET", uri, json!(null)).await["items"].clone();
+    let stored = async || [all(ON_ORG).await, all(ELIGIBLE).await];
+    let before = stored().await;
+    assert_eq!(before[0].as_array().unwrap().len(), 1);
+    assert_eq!(before[1].as_array().unwrap().len(), 1);
     for who in ["ann", "zoe"] {
         let v = to("viewer", named("user", who));
         let v = s.has(&ann, ("POST", ON_ORG), v, 403).await;
         let said = text(&v, "/error/message");
         assert!(said.contains("given only by who holds all of it"), "{said}");
+        let v = eligibility("viewer", named("user", who), named("user", "bob"));
+        let v = s.has(&ann, ("POST", ELIGIBLE), v, 403).await;
+        let said = text(&v, "/error/message");
+        assert!(said.contains("given only by who holds all of it"), "{said}");
     }
+    assert_eq!(stored().await, before);
     t.s.end().await;
 }
 

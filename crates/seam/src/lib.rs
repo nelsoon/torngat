@@ -554,8 +554,8 @@ pub const PLATFORM_READS: List = List {
 /// bindings, as [`SERVING_WRITES`] says), its images with their operations, organizations' own records, states and
 /// creates' request ids, and the freezes with their notes (#552). No customer's resource, and of a
 /// project its state key alone, for a freeze: the rest it reads only. Of who may do what in an
-/// organization, the codes of the emergency accounts alone (#557), not the accounts: no identity
-/// provider, no role binding, no deny rule.
+/// organization, the codes of the emergency accounts (#557), not the accounts, and what support asks for
+/// (#552), which gives nothing: no identity provider, no role binding, no deny rule.
 /// All of the platform's own organization (#553), which it alone serves.
 pub const PLATFORM_WRITES: List = List {
     allowed: &[
@@ -564,6 +564,9 @@ pub const PLATFORM_WRITES: List = List {
         "holds/orgs",
         "iam/emergency/orgs",
         "iam/gone/platform",
+        // What support asks an organization for (#552): it gives nothing, as only the organization's
+        // approval does.
+        "iam/orgs/*/supportrequests",
         "iam/orgs/system",
         "iam/platform/providerchange",
         "iam/platform/providers",

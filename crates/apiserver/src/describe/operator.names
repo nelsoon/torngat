@@ -12,11 +12,13 @@ ActorView
 AdminKeyEntry
 AdminKeyEntryInput
 AdminKeyList
+AdminKeyRef
 AgreementState
 AllowedOutside
 AllowedOutsideList
 ApproveAccessRequest
 ApprovedAccessView
+ApprovedSupport
 Arch
 AskedAccess
 AttrValue
@@ -88,6 +90,7 @@ CreateServiceAccountKeyRequest
 CreateServiceAccountRequest
 CreateSessionRequest
 CreateSessionResponse
+CreateSupportRequest
 CreateTagBindingRequest
 CreateTagKeyRequest
 CreateTagValueRequest
@@ -135,6 +138,7 @@ EnableIdentityProvider
 EnableUserRequest
 EndCause
 EndedAccessView
+EndedSupport
 EnrolEmergencyPasskey
 ErrorBody
 ErrorDetail
@@ -406,6 +410,9 @@ StreamsFrom
 StreamsFromInput
 SubjectClaim
 SubjectClaimInput
+SupportRequest
+SupportRequestList
+SupportRole
 TagBinding
 TagBindingList
 TagKey

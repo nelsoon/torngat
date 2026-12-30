@@ -384,6 +384,37 @@ pub const ACCESS_REQUEST_SHOWN: &[&str] = &[
     "uid",
 ];
 
+/// The fields of a request of the platform's support as the operators read it.
+pub const SUPPORT_REQUEST_SHOWN: &[&str] = &[
+    "answer_by",
+    "approved.node.kind",
+    "approved.node.org",
+    "approved.node.project",
+    "approved.node_uid",
+    "approved.role",
+    "approved.seconds",
+    "approved.time",
+    "approved.until",
+    "asked.node.kind",
+    "asked.node.org",
+    "asked.node.project",
+    "asked.node_uid",
+    "asked.role",
+    "asked.seconds",
+    "ended.cause",
+    "ended.key.fingerprint",
+    "ended.key.name",
+    "ended.time",
+    "etag",
+    "key.fingerprint",
+    "key.name",
+    "reason",
+    "reference",
+    "request_time",
+    "state",
+    "uid",
+];
+
 /// The administrator's key that ended it.
 pub const ACCESS_REQUEST_HIDDEN: &[&str] = &["ended.who.fingerprint", "ended.who.label"];
 

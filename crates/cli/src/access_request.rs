@@ -1,18 +1,19 @@
 //! `torngat access request`: a role for a time, by an eligibility.
 
 use clap::{Args, Subcommand};
-use serde_json::json;
+use serde_json::{Value, json};
 use torngat_api::Name;
-use torngat_api::access::{ApproveAccessRequest, CreateAccessRequest};
+use torngat_api::access::{ApproveAccessRequest, CreateAccessRequest, SupportRole};
 use torngat_api::iam::Node;
 use uuid::Uuid;
 
 use crate::Cli;
 use crate::access::On;
-use crate::common::{answer, encode, list_all, show_items};
+use crate::common::{answer, encode, list_all, parse, show_items};
 use crate::eligible::parse_time;
 use crate::http::Client;
 use crate::output;
+use crate::support::parse_role;
 
 #[derive(Subcommand, Debug)]
 pub(crate) enum RequestCmd {
@@ -26,7 +27,9 @@ pub(crate) enum RequestCmd {
         on: On,
     },
     /// Give the role that was asked for, until its time is over: for the approvers that the eligibility
-    /// names, and never for who asked. `--for` and `--project` give less.
+    /// names, and never for who asked. A request of the platform's support is approved by an `admin` of
+    /// the organization. `--for`, `--project` and `--role` give less. It shows the request first, and
+    /// approves nothing if that changed meanwhile.
     /// Who gets `admin` can give roles to others meanwhile, and those keep them
     Approve {
         /// The ID that `torngat access request list` shows
@@ -35,11 +38,15 @@ pub(crate) enum RequestCmd {
         /// How long the role is given, 5m to 24h; as long as was asked if left out
         #[arg(long = "for", value_name = "TIME", value_parser = parse_time)]
         seconds: Option<u32>,
+        /// `viewer` where the platform's support asks for `editor`: it reads and changes nothing
+        #[arg(long, value_parser = parse_role)]
+        role: Option<SupportRole>,
         /// `--org` for all that was asked for; `--project` for that project alone
         #[command(flatten)]
         on: On,
     },
-    /// Deny a request that is pending: for the approvers that the eligibility names
+    /// Deny a request that is pending: for the approvers that the eligibility names, and of the platform's
+    /// support for an `admin` of the organization
     Deny {
         /// The ID that `torngat access request list` shows
         #[arg(value_parser = clap::builder::NonEmptyStringValueParser::new())]
@@ -112,12 +119,29 @@ fn one(on: &On, cli: &Cli, id: &str, how: &str) -> Result<String, String> {
     Ok(format!("{}/{}:{how}", collection(on, cli)?, encode(id)))
 }
 
-fn less(seconds: Option<u32>, on: &On, cli: &Cli) -> Result<ApproveAccessRequest, String> {
+/// What to know before a request is approved, on stderr: of support's for `editor`, what that lets them do.
+fn tell(one: &Value) {
+    if let (Some(id), Some(notice)) = (one["uid"].as_str(), one["notice"].as_str()) {
+        eprintln!("{}: {}", output::one_line(id), output::one_line(notice));
+    }
+}
+
+/// What is approved of the request that was `read`: that one, and no other that was written in its place since.
+fn less(
+    read: &Value,
+    (seconds, role): (Option<u32>, Option<SupportRole>),
+    on: &On,
+    cli: &Cli,
+) -> Result<ApproveAccessRequest, String> {
     let on = on.node(cli)?;
     let less = ApproveAccessRequest {
         // Of what was asked for on a project, `--org` says only where it is recorded.
         node: matches!(on, Node::Project { .. }).then_some(on),
         seconds,
+        role,
+        etag: Some(
+            serde_json::from_value(read["etag"].clone()).map_err(|_| "the request has no etag")?,
+        ),
     };
     less.validate().map_err(|e| e.to_string())?;
     Ok(less)
@@ -132,10 +156,24 @@ pub(crate) async fn run(c: &Client, cli: &Cli, cmd: &RequestCmd) -> Result<(), S
         }
         RequestCmd::List { on } => {
             let all = list_all(c, &collection(on, cli)?).await?;
+            all.iter().for_each(tell);
             show_items(cli, all, &output::ACCESS_REQUESTS);
         }
-        RequestCmd::Approve { id, seconds, on } => {
-            let less = json!(less(*seconds, on, cli)?).to_string().into_bytes();
+        RequestCmd::Approve {
+            id,
+            seconds,
+            role,
+            on,
+        } => {
+            let one_read = format!("{}/{}", collection(on, cli)?, encode(id));
+            let read = parse(&c.request("GET", &one_read, None).await?)?;
+            let less = less(&read, (*seconds, *role), on, cli)?;
+            eprint!(
+                "{}",
+                output::render(&output::ACCESS_REQUESTS, std::slice::from_ref(&read))
+            );
+            tell(&read);
+            let less = json!(less).to_string().into_bytes();
             let path = one(on, cli, id, "approve")?;
             answer(&c.request("POST", &path, Some(less)).await?);
         }
@@ -200,7 +238,8 @@ mod tests {
         }
     }
 
-    /// Whoever approves gives all that was asked, or a shorter time or one project of it.
+    /// Whoever approves gives all that was asked, or a shorter time or one project of it, of the request as it
+    /// was read.
     #[test]
     fn what_is_approved_is_typed() {
         let body = |args: &str| {
@@ -211,19 +250,32 @@ mod tests {
             let crate::Command::Access(AccessCmd::Request(cmd)) = &cli.command else {
                 panic!("{:?}", cli.command);
             };
-            let RequestCmd::Approve { id, seconds, on } = cmd else {
+            let RequestCmd::Approve {
+                id,
+                seconds,
+                role,
+                on,
+            } = cmd
+            else {
                 panic!("{cmd:?}");
             };
             let path = one(on, &cli, id, "approve").unwrap();
             assert_eq!(path, "/v1/orgs/acme/accessRequests/r1:approve");
-            less(*seconds, on, &cli).map(|b| json!(b))
+            let read = json!({"uid": "r1", "etag": "7"});
+            assert!(less(&json!({}), (*seconds, *role), on, &cli).is_err());
+            less(&read, (*seconds, *role), on, &cli).map(|b| json!(b))
         };
-        assert_eq!(body("--org acme").unwrap(), json!({}));
+        assert_eq!(body("--org acme").unwrap(), json!({"etag": "7"}));
         let node = json!({"kind": "project", "org": "acme", "project": "web"});
         assert_eq!(
             body("--project acme/web --for 5m").unwrap(),
-            json!({"seconds": 300, "node": node})
+            json!({"seconds": 300, "node": node, "etag": "7"})
+        );
+        assert_eq!(
+            body("--org acme --role viewer").unwrap(),
+            json!({"role": "viewer", "etag": "7"})
         );
         assert!(body("--org acme --for 1m").is_err());
+        assert!(body("--org acme --role admin").is_err());
     }
 }

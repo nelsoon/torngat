@@ -110,7 +110,7 @@ use uuid::Uuid;
 
 use crate::access::{
     AccessRequest, AccessRequestKind, AccessRequestState, Actor, ApprovedAccess, AskedAccess,
-    Eligibility, EndCause, EndedAccess,
+    Eligibility, EndCause, EndedAccess, SupportRole,
 };
 use crate::compute::{InstancePhase, InstanceSpec, InstanceStatus};
 use crate::constraints::Constraints;
@@ -490,7 +490,20 @@ pub struct AccessRequestView {
     pub approved: Option<ApprovedAccessView>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended: Option<EndedAccessView>,
+    /// What to know before approving it, for people. Only of a pending request of the platform's support.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice: Option<String>,
 }
+
+/// What whoever approves `editor` for the platform's support is told before.
+pub const SUPPORT_EDITOR_NOTICE: &str = "editor lets the platform's support delete instances, volumes, \
+     images and networks there, open the consoles of instances and read what they print, and upload \
+     images. It also creates and changes instances, images, volumes, networks, folders and projects, which \
+     stay after the end: look at these afterwards. And it reads all that viewer reads, the user_data of \
+     instances with the secrets in it too. Approve it as viewer if reading is enough";
+/// The same of `viewer`.
+pub const SUPPORT_VIEWER_NOTICE: &str = "viewer lets the platform's support read all that is there, the \
+     user_data of instances with the secrets in it too";
 
 impl From<AccessRequest> for AccessRequestView {
     fn from(r: AccessRequest) -> Self {
@@ -509,7 +522,17 @@ impl From<AccessRequest> for AccessRequestView {
             approved,
             ended,
         } = r;
+        let is_told =
+            state == AccessRequestState::Pending && kind == Some(AccessRequestKind::Support);
+        let notice = asked.as_ref().filter(|_| is_told).map(|a| {
+            if a.role.as_str() == SupportRole::Viewer.as_str() {
+                SUPPORT_VIEWER_NOTICE
+            } else {
+                SUPPORT_EDITOR_NOTICE
+            }
+        });
         Self {
+            notice: notice.map(str::to_owned),
             uid,
             etag,
             state,

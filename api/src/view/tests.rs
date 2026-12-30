@@ -11,6 +11,7 @@ use time::OffsetDateTime;
 use super::catalog::{CatalogImage, CatalogNetwork, CatalogVolumeType};
 use super::samples::{self, MARKERS, paths};
 use super::*;
+use crate::access::SupportRequest;
 use crate::iam::AccountOwner;
 
 fn to_json(v: &impl Serialize) -> Value {
@@ -346,6 +347,70 @@ fn access_request_view_shown_fields() {
     assert_eq!(shown["ended"]["by"], "platform");
     for marker in MARKERS {
         assert!(!shown.to_string().contains(marker), "{marker}: {shown}");
+    }
+}
+
+/// A request of the platform's support, approved by somebody of the organization and ended by the operator.
+fn support_request() -> AccessRequest {
+    let mut one = samples::access_request();
+    one.kind = Some(AccessRequestKind::Support);
+    one.asker = one.ended.as_ref().and_then(|e| e.who.clone());
+    one.eligibility = None;
+    if let Some(asked) = &mut one.asked {
+        (asked.role_owner, asked.role_uid) = (None, None);
+    }
+    one
+}
+
+/// #552: of a request of the platform's support the customer reads that the platform asked, and the
+/// operators which key did, and of the organization's people nothing.
+#[test]
+fn a_request_of_support_shown_on_each_side() {
+    let whole = support_request();
+    let seen = paths(&to_json(&SupportRequest::from(whole.clone())));
+    assert!(seen.iter().eq(samples::SUPPORT_REQUEST_SHOWN), "{seen:?}");
+    let operators = to_json(&SupportRequest::from(whole.clone())).to_string();
+    for of_theirs in ["bob", "corp"] {
+        assert!(!operators.contains(of_theirs), "{operators}");
+    }
+    let customer = to_json(&AccessRequestView::from(whole.clone()));
+    assert_eq!(customer["asker"], json!({"kind": "platform"}));
+    assert_eq!(customer["approved"]["who"]["id"], "bob");
+    for marker in MARKERS {
+        assert!(!customer.to_string().contains(marker), "{customer}");
+    }
+    // Ended by somebody of the organization: the operators read no key, and no name.
+    let mut by_them = whole;
+    by_them.ended.as_mut().unwrap().who = Some(Actor::EmergencyAccount {});
+    let ended = to_json(&SupportRequest::from(by_them).ended);
+    assert!(ended.get("key").is_none(), "{ended}");
+}
+
+/// Whoever approves is told what the role lets support do, while they can still approve less or deny it.
+#[test]
+fn the_notice_is_of_a_pending_request_of_support() {
+    let notice = |state, kind, role: &str| {
+        let mut one = support_request();
+        (one.state, one.kind) = (state, Some(kind));
+        one.asked.as_mut().unwrap().role = RoleName::new(role).unwrap();
+        AccessRequestView::from(one).notice
+    };
+    use AccessRequestKind::{Member, Support};
+    use AccessRequestState::{Active, Ended, Pending};
+    for (role, told) in [
+        ("editor", SUPPORT_EDITOR_NOTICE),
+        ("viewer", SUPPORT_VIEWER_NOTICE),
+    ] {
+        assert!(told.contains("user_data"), "{role}");
+        assert_eq!(notice(Pending, Support, role).as_deref(), Some(told));
+    }
+    for (state, kind, role) in [
+        (Pending, Member, "editor"),
+        (Active, Support, "viewer"),
+        (Active, Support, "editor"),
+        (Ended, Support, "editor"),
+    ] {
+        assert_eq!(notice(state, kind, role), None, "{state:?} {kind:?} {role}");
     }
 }
 

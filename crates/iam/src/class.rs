@@ -37,6 +37,9 @@ impl Permission {
         match self {
             Self::PlatformMembersForget
             | Self::PlatformOrganizationsRecoverEmergencyAccount
+            | Self::PlatformAccessRequestsCreate
+            | Self::PlatformAccessRequestsCancel
+            | Self::PlatformAccessRequestsRevoke
             | Self::PlatformAdminKeysList
             | Self::PlatformAdminKeysCreate
             | Self::PlatformAdminKeysDelete
@@ -150,6 +153,9 @@ impl Permission {
             | Self::IamAccessRequestsGet
             | Self::IamAccessRequestsCancel
             | Self::IamAccessRequestsRevoke
+            | Self::IamAccessRequestsApproveSupport
+            | Self::PlatformAccessRequestsList
+            | Self::PlatformAccessRequestsGet
             | Self::PlatformOrganizationsList
             | Self::PlatformOrganizationsCreate
             | Self::PlatformOrganizationsGet
@@ -329,6 +335,7 @@ iam.accessRequests.list: Open
 iam.accessRequests.get: Open
 iam.accessRequests.cancel: Open
 iam.accessRequests.revoke: Open
+iam.accessRequests.approveSupport: Open
 platform.organizations.list: Open
 platform.organizations.create: Open
 platform.organizations.get: Open
@@ -336,6 +343,11 @@ platform.organizations.delete: Open
 platform.organizations.newSetupCode: PredefinedOnly
 platform.organizations.recoverEmergencyAccount: KeyOnly
 platform.organizations.getEmergencyAccount: Open
+platform.accessRequests.list: Open
+platform.accessRequests.get: Open
+platform.accessRequests.create: KeyOnly
+platform.accessRequests.cancel: KeyOnly
+platform.accessRequests.revoke: KeyOnly
 platform.identityProviders.list: Open
 platform.identityProviders.create: PredefinedOnly
 platform.identityProviders.get: Open
