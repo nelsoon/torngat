@@ -1,10 +1,10 @@
-//! What an organization's own limits ([`crate::custom_limits`]) refuse, beside the fixed ones. The
+//! What an organization's own limits ([`crate::custom_constraints`]) refuse, beside the fixed ones. The
 //! formula program is a stand-in that really runs the few forms of formula used here ([`run`]).
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use torngat_api::custom_limit::{
-    CustomLimit, CustomLimitsRecord, LANGUAGE, StoredCustomLimit, views::VIEW,
+use torngat_api::custom_constraint::{
+    CustomConstraint, CustomConstraintsRecord, LANGUAGE, StoredCustomConstraint, views::VIEW,
 };
 
 use super::*;
@@ -75,13 +75,13 @@ fn runs(request: &Value) -> Option<Value> {
 /// `stand-in 1` left them ([`names`]).
 fn own(limits: &[(&str, &str, &[&str], &str)]) -> Vec<u8> {
     let at = time::OffsetDateTime::from_unix_timestamp(1_797_242_400).unwrap();
-    let mut record = CustomLimitsRecord::default();
+    let mut record = CustomConstraintsRecord::default();
     for (name, kind, on, expression) in limits {
         let message = format!("Not by {name}.");
-        let limit: CustomLimit = from(json!({
+        let limit: CustomConstraint = from(json!({
             "name": name, "kind": kind, "on": on, "expression": expression, "message": message,
         }));
-        record.insert(StoredCustomLimit {
+        record.insert(StoredCustomConstraint {
             limit,
             language: LANGUAGE.to_owned(),
             view: VIEW,
@@ -120,7 +120,7 @@ fn kind_of(plural: &str) -> &str {
     plural.strip_suffix('s').unwrap()
 }
 
-/// The names of the custom limits of `list` in `answer`, a `400` of the status `status`.
+/// The names of the custom constraints of `list` in `answer`, a `400` of the status `status`.
 fn said<'a>(answer: &'a (u16, Value), status: &str, list: &str) -> Vec<&'a str> {
     let error = &answer.1["error"];
     assert_eq!(
@@ -611,7 +611,7 @@ async fn own_limits_that_cannot_be_read_hold_every_create_and_change() {
             let reason = &refused.1["error"]["details"][0]["reason"];
             assert_eq!(
                 (refused.0, reason),
-                (503, &json!("CUSTOM_LIMITS_UNREADABLE")),
+                (503, &json!("CUSTOM_CONSTRAINTS_UNREADABLE")),
                 "{kind}"
             );
         }
@@ -621,7 +621,7 @@ async fn own_limits_that_cannot_be_read_hold_every_create_and_change() {
     assert_eq!(status, 200, "{said}");
     let (status, said) = e.power("one", "start").await;
     let reason = &said["error"]["details"][0]["reason"];
-    assert_eq!((status, reason), (503, &json!("CUSTOM_LIMITS_UNREADABLE")));
+    assert_eq!((status, reason), (503, &json!("CUSTOM_CONSTRAINTS_UNREADABLE")));
     let one = format!("{PROJECT}/instances/one");
     let (status, said) = e.ask("DELETE", &one, json!(null)).await;
     assert_eq!(status, 200, "{said}");

@@ -1,4 +1,4 @@
-//! What the custom limits of an organization say of a create or a change of one of their kinds.
+//! What the custom constraints of an organization say of a create or a change of one of their kinds.
 //!
 //! **Only a clear `true` passes.** A formula that is false is a limit that the request goes over, and
 //! one that gives no answer refuses it too; without the program's own answer, or the time for a
@@ -20,9 +20,9 @@ use std::collections::BTreeMap;
 use serde::Serialize;
 use serde_json::Value;
 use torngat_api::constraints::Violation;
-use torngat_api::custom_limit::views::{Input, ProjectView, Seen};
-use torngat_api::custom_limit::{
-    Failure, LimitedKind, LimitedMethod, MAX_DEPTH, MAX_NODES, StoredCustomLimit,
+use torngat_api::custom_constraint::views::{Input, ProjectView, Seen};
+use torngat_api::custom_constraint::{
+    Failure, ConstrainedKind, ConstrainedMethod, MAX_DEPTH, MAX_NODES, StoredCustomConstraint,
 };
 use torngat_api::{Name, Object, Scope};
 use torngat_formula_client::message::Failed;
@@ -36,7 +36,7 @@ use crate::handlers::in_own_task;
 use crate::tag_bindings::{as_read, tags_by_name};
 use crate::{ApiError, AppState};
 
-/// What the custom limits say of a request.
+/// What the custom constraints say of a request.
 #[derive(Debug, Default)]
 pub(crate) struct Judged {
     /// Those that are false, each with what is said of it.
@@ -57,7 +57,7 @@ pub(crate) async fn judged<S: Asks, So>(
     let mut judged = Judged::default();
     let (org, project) = match scope {
         Scope::Project { org, project } => (org, project),
-        // What custom limits are on is in projects alone.
+        // What custom constraints are on is in projects alone.
         Scope::Platform | Scope::Organization { .. } => return Ok(judged),
     };
     let Some((kind, seen)) = S::seen(new) else {
@@ -92,12 +92,12 @@ pub(crate) async fn judged<S: Asks, So>(
     };
     let results = answers(st, org, kind, limits.clone(), input).await?;
     let mut late = false;
-    for (StoredCustomLimit { limit, .. }, result) in limits.iter().zip(results) {
+    for (StoredCustomConstraint { limit, .. }, result) in limits.iter().zip(results) {
         match result {
             Evaluated::Failed(Failed { reason, .. }) => {
                 let limit = &limit.name;
                 if log_due(org) {
-                    tracing::warn!(%org, %limit, ?reason, "a custom limit gave no answer");
+                    tracing::warn!(%org, %limit, ?reason, "a custom constraint gave no answer");
                 }
                 match reason {
                     Reason::TooSlow => late = true,
@@ -127,14 +127,14 @@ pub(crate) async fn judged<S: Asks, So>(
 async fn answers(
     st: &AppState,
     org: &Name,
-    kind: LimitedKind,
-    limits: Vec<StoredCustomLimit>,
+    kind: ConstrainedKind,
+    limits: Vec<StoredCustomConstraint>,
     input: Input<impl Serialize + Send + Sync + 'static>,
 ) -> Result<Vec<Evaluated>, ApiError> {
     let (st, org) = (st.clone(), org.clone());
     in_own_task(async move {
         let no_answer = |why| unanswered(&org, why);
-        // A side without the program has organizations without custom limits: one that is there all
+        // A side without the program has organizations without custom constraints: one that is there all
         // the same is not passed by.
         let turn = st.formulas.turn(&org).await;
         let turn = turn.map_err(|_| ApiError::FormulasUnanswered)?;
@@ -181,12 +181,12 @@ const OBJECT: [&str; 2] = ["resource", "old"];
 /// Whether `limit` is on this request: a create, or a change of the fields `changed`. One that reads
 /// nothing of the object is on every change: nothing says which it could let pass. Its check alone
 /// says so: by the words, a comment that names the object would put a limit on no change.
-fn counts(limit: &StoredCustomLimit, changed: Option<&[Vec<String>]>) -> bool {
+fn counts(limit: &StoredCustomConstraint, changed: Option<&[Vec<String>]>) -> bool {
     let on = &limit.limit.on;
     let Some(changed) = changed else {
-        return on.contains(&LimitedMethod::Create);
+        return on.contains(&ConstrainedMethod::Create);
     };
-    on.contains(&LimitedMethod::Update)
+    on.contains(&ConstrainedMethod::Update)
         && (!names(limit, &OBJECT, &[]) || changed.iter().any(|field| reads(limit, &OBJECT, field)))
 }
 
@@ -213,7 +213,7 @@ fn changed<S: Serialize>(old: &Seen<S>, new: &Seen<S>) -> Result<Vec<Vec<String>
 
 /// Whether the check of `limit` found that it reads the field `path` of one of `roots`, something of
 /// it or what holds it; with no path, anything of them.
-fn names(limit: &StoredCustomLimit, roots: &[&str], path: &[&str]) -> bool {
+fn names(limit: &StoredCustomConstraint, roots: &[&str], path: &[&str]) -> bool {
     limit.names.iter().any(|name| {
         let mut name = name.split('.');
         name.next().is_some_and(|root| roots.contains(&root))
@@ -225,7 +225,7 @@ fn names(limit: &StoredCustomLimit, roots: &[&str], path: &[&str]) -> bool {
 /// found ([`names`]), or by its text, where the field's own name is written, or something that holds
 /// it is used whole. The text says it too often (in a comment, in a text), and then the limit is
 /// asked where it need not be.
-fn reads<P: AsRef<str>>(limit: &StoredCustomLimit, roots: &[&str], path: &[P]) -> bool {
+fn reads<P: AsRef<str>>(limit: &StoredCustomConstraint, roots: &[&str], path: &[P]) -> bool {
     let path: Vec<&str> = path.iter().map(AsRef::as_ref).collect();
     let written = |(word, goes_on): (&str, bool)| {
         path.last() == Some(&word) || !goes_on && (roots.contains(&word) || path.contains(&word))
@@ -252,7 +252,7 @@ mod tests {
 
     use super::*;
 
-    fn limit(expression: &str, names: &[&str]) -> StoredCustomLimit {
+    fn limit(expression: &str, names: &[&str]) -> StoredCustomConstraint {
         let time = "2026-12-26T10:00:00Z";
         let limit = json!({
             "name": "x", "kind": "instance", "on": ["update"], "expression": expression,

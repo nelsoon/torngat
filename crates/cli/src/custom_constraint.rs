@@ -1,4 +1,4 @@
-//! `torngat custom-limit`: an organization's own limits, each with a formula, on what is made and
+//! `torngat custom-constraint`: an organization's own limits, each with a formula, on what is made and
 //! changed in all its projects.
 //!
 //! A limit is always named with its organization, `ORG/LIMIT`. The API checks the formula; here is
@@ -11,8 +11,8 @@ use clap::{ArgGroup, Args, Subcommand};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use torngat_api::Name;
-use torngat_api::custom_limit::{
-    CreateCustomLimitRequest, LimitedKind, LimitedMethod, UpdateCustomLimitRequest, scan,
+use torngat_api::custom_constraint::{
+    CreateCustomConstraintRequest, ConstrainedKind, ConstrainedMethod, UpdateCustomConstraintRequest, scan,
 };
 
 use crate::Cli;
@@ -58,11 +58,11 @@ fn word<T: DeserializeOwned>(s: &str) -> Option<T> {
     serde_json::from_value(s.into()).ok()
 }
 
-fn parse_kind(s: &str) -> Result<LimitedKind, &'static str> {
+fn parse_kind(s: &str) -> Result<ConstrainedKind, &'static str> {
     word(s).ok_or("instance, volume, image or network")
 }
 
-fn parse_method(s: &str) -> Result<LimitedMethod, &'static str> {
+fn parse_method(s: &str) -> Result<ConstrainedMethod, &'static str> {
     word(s).ok_or("create or update")
 }
 
@@ -106,7 +106,7 @@ fn read(path: &Path, option: &'static str) -> Result<String, String> {
 }
 
 #[derive(Subcommand, Debug)]
-pub(crate) enum CustomLimitCmd {
+pub(crate) enum CustomConstraintCmd {
     /// The limits with a formula of an organization
     List {
         #[arg(long, value_parser = parse_name)]
@@ -122,10 +122,10 @@ pub(crate) enum CustomLimitCmd {
         one: One,
         /// What it is on: instance, volume, image or network
         #[arg(long, value_parser = parse_kind)]
-        kind: LimitedKind,
+        kind: ConstrainedKind,
         /// When it counts: create, update or both, with a comma
         #[arg(long, value_delimiter = ',', value_parser = parse_method, default_value = "create,update")]
-        on: Vec<LimitedMethod>,
+        on: Vec<ConstrainedMethod>,
         #[command(flatten)]
         formula: Formula,
         /// What the person whose request is refused reads
@@ -141,7 +141,7 @@ pub(crate) enum CustomLimitCmd {
         one: One,
         /// When it counts from now on: create, update or both, with a comma
         #[arg(long, value_delimiter = ',', value_parser = parse_method)]
-        on: Option<Vec<LimitedMethod>>,
+        on: Option<Vec<ConstrainedMethod>>,
         #[command(flatten)]
         formula: Formula,
         /// What the person whose request is refused reads
@@ -158,7 +158,7 @@ pub(crate) enum CustomLimitCmd {
         formula: Formula,
         /// What the object is: instance, volume, image or network
         #[arg(long, value_parser = parse_kind)]
-        kind: LimitedKind,
+        kind: ConstrainedKind,
         /// An object that exists. You must be allowed to read it, and its project's tags
         #[arg(long, value_name = "PROJECT/NAME", value_parser = parse_existing)]
         existing: Option<(Name, Name)>,
@@ -189,7 +189,7 @@ pub(crate) enum CustomLimitCmd {
     },
 }
 
-pub(crate) async fn run(c: &Client, cli: &Cli, cmd: &CustomLimitCmd) -> Result<(), String> {
+pub(crate) async fn run(c: &Client, cli: &Cli, cmd: &CustomConstraintCmd) -> Result<(), String> {
     if cli.project_typed {
         return Err(
             "a limit with a formula is for all the projects of its organization: --project is not \
@@ -198,13 +198,13 @@ pub(crate) async fn run(c: &Client, cli: &Cli, cmd: &CustomLimitCmd) -> Result<(
         );
     }
     match cmd {
-        CustomLimitCmd::List { org } => {
-            return show_list(c, cli, &collection(org), &output::CUSTOM_LIMITS).await;
+        CustomConstraintCmd::List { org } => {
+            return show_list(c, cli, &collection(org), &output::CUSTOM_CONSTRAINTS).await;
         }
-        CustomLimitCmd::Get(one) => {
+        CustomConstraintCmd::Get(one) => {
             print_json(&parse(&c.request("GET", &one.path(), None).await?)?);
         }
-        CustomLimitCmd::Create {
+        CustomConstraintCmd::Create {
             one,
             kind,
             on,
@@ -212,7 +212,7 @@ pub(crate) async fn run(c: &Client, cli: &Cli, cmd: &CustomLimitCmd) -> Result<(
             message,
         } => {
             let LimitName { org, limit } = &one.name;
-            let asked = CreateCustomLimitRequest {
+            let asked = CreateCustomConstraintRequest {
                 kind: *kind,
                 on: on.iter().copied().collect(),
                 expression: formula.text()?.unwrap_or_default(),
@@ -221,17 +221,17 @@ pub(crate) async fn run(c: &Client, cli: &Cli, cmd: &CustomLimitCmd) -> Result<(
             let body = json!(asked).to_string().into_bytes();
             let checked = asked.named(limit.clone()).validate();
             checked.map_err(|e| e.to_string())?;
-            let path = format!("{}?custom_limit_id={limit}", collection(org));
+            let path = format!("{}?custom_constraint_id={limit}", collection(org));
             answer(&c.request("POST", &path, Some(body)).await?);
-            eprintln!("to take it back: torngat custom-limit delete {org}/{limit}");
+            eprintln!("to take it back: torngat custom-constraint delete {org}/{limit}");
         }
-        CustomLimitCmd::Update {
+        CustomConstraintCmd::Update {
             one,
             on,
             formula,
             message,
         } => {
-            let asked = UpdateCustomLimitRequest {
+            let asked = UpdateCustomConstraintRequest {
                 on: on.as_ref().map(|on| on.iter().copied().collect()),
                 expression: formula.text()?,
                 message: message.clone(),
@@ -240,7 +240,7 @@ pub(crate) async fn run(c: &Client, cli: &Cli, cmd: &CustomLimitCmd) -> Result<(
             asked.validate().map_err(|e| e.to_string())?;
             patch(c, &one.path(), &json!(asked)).await?;
         }
-        CustomLimitCmd::Test {
+        CustomConstraintCmd::Test {
             org,
             formula,
             kind,
@@ -277,10 +277,10 @@ pub(crate) async fn run(c: &Client, cli: &Cli, cmd: &CustomLimitCmd) -> Result<(
             let body = body.to_string().into_bytes();
             answer(&c.request("POST", &path, Some(body)).await?);
         }
-        CustomLimitCmd::Delete(one) => {
+        CustomConstraintCmd::Delete(one) => {
             answer(&c.request("DELETE", &one.path(), None).await?);
         }
-        CustomLimitCmd::DeleteAll {
+        CustomConstraintCmd::DeleteAll {
             org,
             confirm: confirmed,
         } => {

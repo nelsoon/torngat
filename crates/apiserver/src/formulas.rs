@@ -1,5 +1,5 @@
 //! The program that checks and runs customers' formulas (`formulas/`), as this API asks it: one of its
-//! units for custom limits (#561), another for the conditions of role bindings and deny rules (#559).
+//! units for custom constraints (#561), another for the conditions of role bindings and deny rules (#559).
 //!
 //! Each takes few requests at once, of all organizations together ([`CONNECTIONS`]). So one
 //! organization has at most [`PER_ORGANIZATION`] with it ([`Formulas::turn`],

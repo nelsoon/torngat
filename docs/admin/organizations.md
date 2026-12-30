@@ -69,7 +69,7 @@ instance runs, the nodes' logs, and [your own organization](#your-own-workloads)
 |---|---|
 | See what is in the organization: its projects' settings, why an instance or an operation failed, a console | its people. Ask them for the text of the error, or the operation's name. Of instances, volumes and images you still see names, projects, phases and places, with [`torngat placement`](cli.md#where-instances-volumes-and-images-are) |
 | Take one stolen passkey away from its super admin | an `admin` of it, or the account itself. Yours is the [recovery](#when-every-passkey-is-lost), which ends all of them |
-| Repair its limits, custom limits, roles, deny rules, tags or an identity provider's record | its super admin, which no deny rule and none of these holds back |
+| Repair its limits, custom constraints, roles, deny rules, tags or an identity provider's record | its super admin, which no deny rule and none of these holds back |
 | Prepare a project, a first service account or a limit; change its display name or how long a session lasts | its super admin, which is there first |
 | Delete what is in the organization of a customer who left, to delete it or to free a node, a pool or a volume type | you, [with a recovery](#a-customer-who-left) |
 
@@ -381,10 +381,10 @@ customer's: an `admin` of the organization sets them. You cannot, with an admini
 - `503` "the limits of orgs/ORG cannot be read" for the creates in one organization: the stored limits are damaged, and it stays
   so until they are set again. `torngat org constraints show ORG` says `"unreadable": true`. The customer
   sets them again, with the super admin if need be: `torngat org constraints set ORG ... --replace`.
-- An `admin` can add [limits with a formula](../user/projects.md#limits-with-a-formula), with
-  `torngat custom-limit`. `503` "the custom limits of orgs/ORG cannot be read" is about those. If the platform was just updated
+- An `admin` can add [limits with a formula](../user/projects.md#custom-constraints), with
+  `torngat custom-constraint`. `503` "the custom constraints of orgs/ORG cannot be read" is about those. If the platform was just updated
   or put back, the other version may read them: decide that first. Else
-  `torngat custom-limit delete-all ORG` deletes them all, by an `admin` or the super admin, who then makes them again.
+  `torngat custom-constraint delete-all ORG` deletes them all, by an `admin` or the super admin, who then makes them again.
 
 <a id="what-an-organization-holds"></a>
 

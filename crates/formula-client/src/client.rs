@@ -20,7 +20,7 @@ use tokio::net::UnixStream;
 use tokio::sync::Semaphore;
 use tokio::time::{Instant, timeout};
 use torngat_api::Name;
-use torngat_api::custom_limit::{LimitedKind, scan};
+use torngat_api::custom_constraint::{ConstrainedKind, scan};
 
 use crate::condition::Input;
 use crate::frame::{MAX_FRAME, read_frame, write_frame};
@@ -116,9 +116,9 @@ pub struct Formulas {
 }
 
 impl Formulas {
-    /// The program that serves `socket`, for custom limits. Nothing is asked yet.
+    /// The program that serves `socket`, for custom constraints. Nothing is asked yet.
     pub fn new(socket: PathBuf) -> Self {
-        Self::on(socket, LimitedKind::ALL.map(View::Limit).into())
+        Self::on(socket, ConstrainedKind::ALL.map(View::Limit).into())
     }
 
     /// The program that serves `socket`, for conditions.
@@ -146,7 +146,7 @@ impl Formulas {
     /// Whether each formula can be kept for a limit on `kind`, and what it is like. Runs none.
     pub async fn check(
         &self,
-        kind: LimitedKind,
+        kind: ConstrainedKind,
         formulas: &[&str],
     ) -> Result<Answered<Checked>, CallError> {
         self.call(Op::Check, View::Limit(kind), formulas, None, None)
@@ -156,7 +156,7 @@ impl Formulas {
     /// Runs each formula on `input`, which has the fields of the view of `kind`.
     pub async fn evaluate(
         &self,
-        kind: LimitedKind,
+        kind: ConstrainedKind,
         formulas: &[&str],
         input: &impl Serialize,
     ) -> Result<Answered<Evaluated>, CallError> {
@@ -168,7 +168,7 @@ impl Formulas {
     /// whoever tries many puts none out that a limit is made of.
     pub async fn try_out(
         &self,
-        kind: LimitedKind,
+        kind: ConstrainedKind,
         formula: &str,
         input: &impl Serialize,
     ) -> Result<Answered<Evaluated>, CallError> {

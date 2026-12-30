@@ -6,7 +6,7 @@
 #   sysext/build.sh --torngatd PATH --formulas PATH [--pages TAR] --version V --key KEY --cert CERT [--out DIR]
 #
 # Refused without the formula program: a controller with this extension would refuse every create and
-# change that a customer's custom limit is about. TAR is what scripts/release/build-pages.sh makes; without
+# change that a customer's custom constraint is about. TAR is what scripts/release/build-pages.sh makes; without
 # it the web program stays inactive (a development build: image/build.sh asks for it for a release).
 #
 # Output: DIR/torngat-platform_V.raw, an erofs image with dm-verity whose root hash is signed with

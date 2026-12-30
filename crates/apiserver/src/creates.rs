@@ -332,7 +332,7 @@ pub(crate) mod tests {
     /// What `parts` makes of the largest create, with an operation, a request id, a volume type and
     /// limits (an instance's; their conditions are the third, #623, and the fourth and the fifth,
     /// #561), leaves two conditions and two writes of a transaction free, the seven at most of the
-    /// proof of its request counted (`crate::auth::proof` adds them): room for a quota. A custom limit
+    /// proof of its request counted (`crate::auth::proof` adds them): room for a quota. A custom constraint
     /// that reads the project's tags goes by the organization's state key, which is one of the seven. A
     /// guest's proof has two more, of their own organization (#559): then none is left.
     #[test]

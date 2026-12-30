@@ -219,7 +219,7 @@ is one, `details[0]`: it has an `@type`, and often a `reason`.
 | 400 | `INVALID_ARGUMENT` | the request is wrong | no, correct it |
 | 400 | `FAILED_PRECONDITION` | the object is not in a state for this | after that changes |
 | 400 | `CONSTRAINT_VIOLATED` | over a [limit of the organization](projects.md#limits-of-the-organization) | ask for less |
-| 400 | `CONSTRAINT_FAILED` | a [limit with a formula](projects.md#limits-with-a-formula) could not be checked | no, an admin corrects it |
+| 400 | `CONSTRAINT_FAILED` | a [limit with a formula](projects.md#custom-constraints) could not be checked | no, an admin corrects it |
 | 401 | `UNAUTHENTICATED` | no valid key or session, or no such call | after you correct it |
 | 403 | `PERMISSION_DENIED` | you may not; `details` can name what is missing | no |
 | 403 | `RESOURCE_EXHAUSTED` | over the [quota](projects.md#quota) of the organization or the project | after you delete something, or are given more |
@@ -247,7 +247,7 @@ The reason `SUSPENDED` with a `403` means that the platform's operator
   can mean that the first one was done.
 - **A create with a `request_id`**: send it again with the same id, no need to read first. A `409 ALREADY_EXISTS` then
   means that another create took the name, and yours made nothing.
-- **`503` with the reason `LIMITS_UNREADABLE` or `CUSTOM_LIMITS_UNREADABLE`**: nothing was done, and sending again does
+- **`503` with the reason `LIMITS_UNREADABLE` or `CUSTOM_CONSTRAINTS_UNREADABLE`**: nothing was done, and sending again does
   not help. An admin of the organization sets the limits again. The same with `QUOTA_UNREADABLE`, but the platform's operator
   sets them, unless the message says that they are the project's.
 

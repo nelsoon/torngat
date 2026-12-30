@@ -1,4 +1,4 @@
-//! A formula tried on one object ([`crate::custom_limits`], `POST .../constraints/custom:test`): it
+//! A formula tried on one object ([`crate::custom_constraints`], `POST .../constraints/custom:test`): it
 //! says what a limit with it would say, and does nothing else.
 
 use super::*;

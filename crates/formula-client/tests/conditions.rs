@@ -13,7 +13,7 @@ use time::format_description::well_known::Rfc3339;
 use tokio::net::UnixListener;
 use tokio::time::Instant;
 use torngat_api::Name;
-use torngat_api::custom_limit::{LimitedKind, MAX_EXPRESSION_LEN};
+use torngat_api::custom_constraint::{ConstrainedKind, MAX_EXPRESSION_LEN};
 use torngat_api::deny::MAX_DENY_RULES_PER_ORGANIZATION;
 use torngat_formula_client::frame::{MAX_FRAME, read_frame, write_frame};
 use torngat_formula_client::message::{Failed, Truth};
@@ -322,7 +322,7 @@ async fn limits_and_conditions_are_asked_of_their_own_program() {
     let now = OffsetDateTime::now_utc();
     let none = BTreeMap::new();
     let p = StandIn::new(HELLO, truth);
-    let asked = p.client().check(LimitedKind::Instance, &["true"]).await;
+    let asked = p.client().check(ConstrainedKind::Instance, &["true"]).await;
     assert_eq!(asked, Err(CallError::Unasked));
     let limits = p.client_for_limits();
     let asked = limits.evaluate_conditions(&["true"], &none, now, later());
@@ -332,7 +332,7 @@ async fn limits_and_conditions_are_asked_of_their_own_program() {
     // On the socket of the other.
     let other = Err(CallError::Down(Down::OtherVersion));
     let ran = limits
-        .evaluate(LimitedKind::Instance, &["true"], &json!({}))
+        .evaluate(ConstrainedKind::Instance, &["true"], &json!({}))
         .await;
     assert_eq!(ran, other);
     let q = StandIn::new(LIMITS, truth);

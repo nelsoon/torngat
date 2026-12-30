@@ -60,7 +60,7 @@ pub(crate) const DATA: &str = "/var/lib/torngat-controller-tenant";
 pub(crate) const BUSY: &str = "a customers' program is running on this state directory (stop it \
                     first: `systemctl stop torngat-controller-tenant`)";
 
-/// The sockets of the formula program's two units on a node, for custom limits
+/// The sockets of the formula program's two units on a node, for custom constraints
 /// (`torngat-formulas.service`) and for conditions (`torngat-formulas-conditions.service`), each in a
 /// directory that only this program's user can enter.
 const FORMULAS: [&str; 2] = [

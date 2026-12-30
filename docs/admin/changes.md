@@ -279,7 +279,7 @@ What else changes:
 - When a node's membership ends, and at `torngatd member reset`, its directory is emptied too.
 - The platform extension of a release also has the formula program, `torngat-formulas.service`, as the user
   `torngat-formulas`, which this host image makes too. It checks and runs the formulas that customers write in custom
-  limits: without it none can be made or given another formula, and nothing that an organization has such a limit on (instances,
+  constraints: without it none can be made or given another formula, and nothing that an organization has such a limit on (instances,
   volumes, images or networks) can be made or changed there (`503`). Deletes, stops, organizations without such limits and all else go on. The same program runs a
   second time as `torngat-formulas-conditions.service`, with a user of that name, for the conditions of roles and deny
   rules; while that one is away, who gets in or is held back by a role or a deny rule with a condition is answered
@@ -938,9 +938,9 @@ of its reads, lists, creates and changes:
   somebody sets them, and what exists then stays as it is.
 - A create or a change over a limit answers `400` with the new status `CONSTRAINT_VIOLATED`. The limits hold for the
   administrator's key too.
-- An organization's `admin` can add limits with a formula of its own, with `torngat custom-limit` or at
-  `/v1/orgs/{org}/constraints/custom` ([Limits with a formula](../user/projects.md#limits-with-a-formula)). **Those that were saved with an earlier build held nothing
-  back; from this one on they refuse**: list them after the update (`torngat custom-limit list --org ORG`) and delete those that were a trial. A formula that cannot be
+- An organization's `admin` can add limits with a formula of its own, with `torngat custom-constraint` or at
+  `/v1/orgs/{org}/constraints/custom` ([Custom constraints](../user/projects.md#custom-constraints)). **Those that were saved with an earlier build held nothing
+  back; from this one on they refuse**: list them after the update (`torngat custom-constraint list --org ORG`) and delete those that were a trial. A formula that cannot be
   answered for a request refuses it with the new status `CONSTRAINT_FAILED`.
 - After an update with another version of the formula program, each create and change that such a limit is on asks the program
   twice, as the limits were checked by the version before. Nothing is refused for that, but the program is full sooner. It

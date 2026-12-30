@@ -65,10 +65,10 @@ described! {
     crate::constraints: ConstraintsSpec, ComputeConstraints, ProjectImages, MaxInstance,
         StorageConstraints, NetworkConstraints, Constraints, PutConstraintsRequest,
         ConstraintViolated, Violation;
-    crate::custom_limit: LimitedKind, LimitedMethod, CustomLimit, CreateCustomLimitRequest,
-        UpdateCustomLimitRequest, CustomLimitView, ConstraintFailed, Failure,
-        TestCustomLimitRequest, SampleObject, Sample<S>, SampleProject, ExistingObject,
-        TestCustomLimitResult, FormulaResult;
+    crate::custom_constraint: ConstrainedKind, ConstrainedMethod, CustomConstraint, CreateCustomConstraintRequest,
+        UpdateCustomConstraintRequest, CustomConstraintView, ConstraintFailed, Failure,
+        TestCustomConstraintRequest, SampleObject, Sample<S>, SampleProject, ExistingObject,
+        TestCustomConstraintResult, FormulaResult;
     crate::deny: DenyPrincipal, PermissionSet, NewDenyRuleSpec, CreateDenyRuleRequest,
         DenyRuleMeta, DenyRuleSpec, DenyRuleState, DenyRuleStatus, DenyRule, ExternalOrganization,
         NamedUserState, NamedUser;
@@ -158,10 +158,10 @@ described! {
 /// The types that no client sends or reads, and where they are instead.
 const NOT_DESCRIBED: [(&str, &str); 14] = [
     ("constraints::ConstraintsRecord", "the store"),
-    ("custom_limit::CustomLimitsRecord", "the store"),
-    ("custom_limit::Input", "the program that reads formulas"),
-    ("custom_limit::RequestView", "in Input"),
-    ("custom_limit::StoredCustomLimit", "the store"),
+    ("custom_constraint::CustomConstraintsRecord", "the store"),
+    ("custom_constraint::Input", "the program that reads formulas"),
+    ("custom_constraint::RequestView", "in Input"),
+    ("custom_constraint::StoredCustomConstraint", "the store"),
     ("node::HeldOrg", "in NodeHolds"),
     ("node::HeldProject", "in NodeHolds"),
     ("node::NodeHolds", "the control stream, to a node"),

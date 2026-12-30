@@ -9,7 +9,7 @@ use axum::Json;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use torngat_api::constraints::{ConstraintViolated, Violation};
-use torngat_api::custom_limit::{ConstraintFailed, Failure};
+use torngat_api::custom_constraint::{ConstraintFailed, Failure};
 use torngat_api::error::{ErrorBody, ErrorDetail, ErrorInfo, Status};
 use torngat_api::iam::{
     ACCOUNT_DISABLED, DENIED_BY_RULE, KEY_EXPIRED, MAX_CUSTOM_ROLES_NAMED, MAX_DENY_RULES_NAMED,
@@ -224,7 +224,7 @@ pub enum ApiError {
     /// The request goes over limits of its organization (#561): all of them, with a text for each.
     #[error("{}", .0.iter().map(|(text, _)| text.as_str()).collect::<Vec<_>>().join("; "))]
     ConstraintViolated(Vec<(String, Violation)>),
-    /// Custom limits of its organization have no answer for the request, and none that has one refuses
+    /// Custom constraints of its organization have no answer for the request, and none that has one refuses
     /// it (#561). To come again does not help.
     #[error(
         "{} of {} could not be checked for this request, so nothing was made or changed: ask an \
@@ -241,12 +241,12 @@ pub enum ApiError {
          sets them again"
     )]
     LimitsUnreadable(torngat_api::Name),
-    /// The same of its custom limits, which are one record of their own.
+    /// The same of its custom constraints, which are one record of their own.
     #[error(
-        "the custom limits of orgs/{0} cannot be read, so nothing was made or changed: its \
+        "the custom constraints of orgs/{0} cannot be read, so nothing was made or changed: its \
          administrator deletes them all and makes them again"
     )]
-    CustomLimitsUnreadable(torngat_api::Name),
+    CustomConstraintsUnreadable(torngat_api::Name),
     /// The record of this project cannot be read, so it may be in the folder that was to be deleted:
     /// `503` without `Retry-After`, as it stays so until the record is repaired.
     #[error(
@@ -618,7 +618,7 @@ kinds! {
     QuotaUnreadable: SERVICE_UNAVAILABLE Unavailable false,
     QuotaBusy: SERVICE_UNAVAILABLE Unavailable true,
     LimitsUnreadable: SERVICE_UNAVAILABLE Unavailable false,
-    CustomLimitsUnreadable: SERVICE_UNAVAILABLE Unavailable false,
+    CustomConstraintsUnreadable: SERVICE_UNAVAILABLE Unavailable false,
     ProjectUnreadable: SERVICE_UNAVAILABLE Unavailable false,
     FormulasUnanswered: SERVICE_UNAVAILABLE Unavailable true,
     ProviderUnread: SERVICE_UNAVAILABLE Unavailable true,
@@ -793,7 +793,7 @@ impl ApiError {
             ApiError::DenyRulesUnreadable => ("DENY_RULES_UNREADABLE", none),
             ApiError::ConditionUnanswered => ("CONDITION_UNANSWERED", none),
             ApiError::LimitsUnreadable(_) => ("LIMITS_UNREADABLE", none),
-            ApiError::CustomLimitsUnreadable(_) => ("CUSTOM_LIMITS_UNREADABLE", none),
+            ApiError::CustomConstraintsUnreadable(_) => ("CUSTOM_CONSTRAINTS_UNREADABLE", none),
             ApiError::QuotaUnreadable { .. } => (QUOTA_UNREADABLE, none),
             ApiError::KeyRecorded(name) => {
                 let key = BTreeMap::from([("key".to_owned(), name.to_string())]);
@@ -1156,8 +1156,8 @@ mod tests {
                 r#"{"error":{"code":503,"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","domain":"api.torngat","metadata":{},"reason":"LIMITS_UNREADABLE"}],"message":"the limits of orgs/acme cannot be read, so nothing was made or changed: its administrator sets them again","status":"UNAVAILABLE"}}"#,
             ),
             (
-                ApiError::CustomLimitsUnreadable(acme.clone()),
-                r#"{"error":{"code":503,"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","domain":"api.torngat","metadata":{},"reason":"CUSTOM_LIMITS_UNREADABLE"}],"message":"the custom limits of orgs/acme cannot be read, so nothing was made or changed: its administrator deletes them all and makes them again","status":"UNAVAILABLE"}}"#,
+                ApiError::CustomConstraintsUnreadable(acme.clone()),
+                r#"{"error":{"code":503,"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","domain":"api.torngat","metadata":{},"reason":"CUSTOM_CONSTRAINTS_UNREADABLE"}],"message":"the custom constraints of orgs/acme cannot be read, so nothing was made or changed: its administrator deletes them all and makes them again","status":"UNAVAILABLE"}}"#,
             ),
             (
                 ApiError::ProjectUnreadable(s("orgs/acme/projects/web")),

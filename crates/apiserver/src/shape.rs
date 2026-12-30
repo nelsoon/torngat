@@ -44,7 +44,7 @@ use axum::extract::{Extension, Path, Query, State};
 use serde::de::DeserializeOwned;
 use torngat_api::view::{Deleted, Empty, List, Upload, UploadPart};
 use torngat_api::{
-    access, admin, compute, constraints, custom_limit, deny, suspension, iam, identity, image, join,
+    access, admin, compute, constraints, custom_constraint, deny, suspension, iam, identity, image, join,
     network, node, placement, registration, session, settings, storage, tag, tenancy, version,
 };
 
@@ -53,7 +53,7 @@ use crate::handlers::OrEmpty;
 use crate::merge::{Flat, Input, Only, Tagged, Update};
 use crate::query::Takes;
 use crate::{
-    console, custom_limits, custom_roles, handlers, identity_providers, images, networks, platform,
+    console, custom_constraints, custom_roles, handlers, identity_providers, images, networks, platform,
     role_bindings, service_accounts,
 };
 
@@ -274,7 +274,7 @@ wire!(
     admin::RemoveAdminKey,
     console::OutputQuery,
     console::SessionQuery,
-    custom_limits::CreateCustomLimitQuery,
+    custom_constraints::CreateCustomConstraintQuery,
     crate::auth::passkey::AccountQuery,
     crate::auth::passkey::ChallengeQuery,
     custom_roles::CreateRoleQuery,
@@ -314,9 +314,9 @@ wire!(
     admin::AdminKeyEntry,
     compute::InstanceSpec,
     constraints::PutConstraintsRequest,
-    custom_limit::CreateCustomLimitRequest,
-    custom_limit::TestCustomLimitRequest,
-    custom_limit::UpdateCustomLimitRequest,
+    custom_constraint::CreateCustomConstraintRequest,
+    custom_constraint::TestCustomConstraintRequest,
+    custom_constraint::UpdateCustomConstraintRequest,
     access::ApproveAccessRequest,
     access::CreateAccessRequest,
     access::CreateEligibilityRequest,

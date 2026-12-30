@@ -1,11 +1,11 @@
-//! The custom limits of an organization as they are stored: all in one record, so that a request is
+//! The custom constraints of an organization as they are stored: all in one record, so that a request is
 //! checked against all of them as they were at one moment.
 
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
 use super::views::VIEW;
-use super::{CustomLimit, MAX_DEPTH, MAX_NODES, validate_all};
+use super::{CustomConstraint, MAX_DEPTH, MAX_NODES, validate_all};
 use crate::constraints::Unreadable;
 
 /// Longest record as stored, in bytes: 32 limits at their longest, with room. The store takes four
@@ -15,11 +15,11 @@ pub const MAX_RECORD_LEN: usize = 256 * 1024;
 /// The language of every formula of this release.
 pub const LANGUAGE: &str = "cel";
 
-/// A custom limit with what its check found. The text is what counts, never a parsed form of it.
+/// A custom constraint with what its check found. The text is what counts, never a parsed form of it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StoredCustomLimit {
+pub struct StoredCustomConstraint {
     #[serde(flatten)]
-    pub limit: CustomLimit,
+    pub limit: CustomConstraint,
     /// [`LANGUAGE`].
     pub language: String,
     /// The number of the view that the formula was written for ([`VIEW`]).
@@ -39,7 +39,7 @@ pub struct StoredCustomLimit {
     pub updated_by: String,
 }
 
-/// All the custom limits of an organization, by name.
+/// All the custom constraints of an organization, by name.
 ///
 /// At-rest format, version 1, JSON with every field and no other: `{"v":1,"limits":[{"name":..,
 /// "kind":..,"on":[..],"expression":..,"message":..,"language":"cel","view":1,"names":[..],
@@ -48,12 +48,12 @@ pub struct StoredCustomLimit {
 /// whole ([`Unreadable`]): it is never read as no limit.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct CustomLimitsRecord {
+pub struct CustomConstraintsRecord {
     v: u32,
-    limits: Vec<StoredCustomLimit>,
+    limits: Vec<StoredCustomConstraint>,
 }
 
-impl Default for CustomLimitsRecord {
+impl Default for CustomConstraintsRecord {
     fn default() -> Self {
         Self {
             v: Self::VERSION,
@@ -64,24 +64,24 @@ impl Default for CustomLimitsRecord {
 
 /// A record that this version would not read back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("custom limits that could not be read again")]
+#[error("custom constraints that could not be read again")]
 pub struct Unwritable;
 
-impl CustomLimitsRecord {
+impl CustomConstraintsRecord {
     /// The format's version.
     pub const VERSION: u32 = 1;
 
     /// Every limit, by name.
-    pub fn limits(&self) -> &[StoredCustomLimit] {
+    pub fn limits(&self) -> &[StoredCustomConstraint] {
         &self.limits
     }
 
-    pub fn get(&self, name: &str) -> Option<&StoredCustomLimit> {
+    pub fn get(&self, name: &str) -> Option<&StoredCustomConstraint> {
         self.limits.iter().find(|l| l.limit.name.as_str() == name)
     }
 
     /// With `limit`, in the place of the one of its name if there is one.
-    pub fn insert(&mut self, limit: StoredCustomLimit) {
+    pub fn insert(&mut self, limit: StoredCustomConstraint) {
         let name = &limit.limit.name;
         match self.limits.binary_search_by(|l| l.limit.name.cmp(name)) {
             Ok(at) => self.limits[at] = limit,
@@ -100,7 +100,7 @@ impl CustomLimitsRecord {
     /// refused after an update. So a release with another view takes the older numbers too, and one
     /// whose scan or bounds refuse more reads what is stored by those it was stored with.
     fn is_right(&self) -> bool {
-        let by_name = |two: &[StoredCustomLimit]| two[0].limit.name < two[1].limit.name;
+        let by_name = |two: &[StoredCustomConstraint]| two[0].limit.name < two[1].limit.name;
         self.v == Self::VERSION
             && self.limits.windows(2).all(by_name)
             && validate_all(self.limits.iter().map(|l| &l.limit)).is_ok()
@@ -127,7 +127,7 @@ impl CustomLimitsRecord {
         Ok(read)
     }
 
-    /// As stored. Refused when [`CustomLimitsRecord::decode`] would refuse it.
+    /// As stored. Refused when [`CustomConstraintsRecord::decode`] would refuse it.
     pub fn encode(&self) -> Result<Vec<u8>, Unwritable> {
         let value = serde_json::to_vec(self).map_err(|_| Unwritable)?;
         if value.len() > MAX_RECORD_LEN || !self.is_right() {
@@ -145,19 +145,19 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::super::{
-        LimitedKind, LimitedMethod, MAX_EXPRESSION_LEN, MAX_MESSAGE_CHARS, MAX_PER_KIND,
+        ConstrainedKind, ConstrainedMethod, MAX_EXPRESSION_LEN, MAX_MESSAGE_CHARS, MAX_PER_KIND,
         MAX_PER_ORGANIZATION,
     };
     use super::*;
     use crate::Name;
 
-    fn stored(name: &str, kind: LimitedKind) -> StoredCustomLimit {
+    fn stored(name: &str, kind: ConstrainedKind) -> StoredCustomConstraint {
         let at = OffsetDateTime::from_unix_timestamp(1_797_242_400).unwrap();
-        StoredCustomLimit {
-            limit: CustomLimit {
+        StoredCustomConstraint {
+            limit: CustomConstraint {
                 name: Name::new(name).unwrap(),
                 kind,
-                on: BTreeSet::from([LimitedMethod::Create, LimitedMethod::Update]),
+                on: BTreeSet::from([ConstrainedMethod::Create, ConstrainedMethod::Update]),
                 expression: "resource.spec.vcpus <= 8".into(),
                 message: "At most 8 vCPUs.".into(),
             },
@@ -174,8 +174,8 @@ mod tests {
         }
     }
 
-    fn of(limits: impl IntoIterator<Item = StoredCustomLimit>) -> CustomLimitsRecord {
-        let mut record = CustomLimitsRecord::default();
+    fn of(limits: impl IntoIterator<Item = StoredCustomConstraint>) -> CustomConstraintsRecord {
+        let mut record = CustomConstraintsRecord::default();
         limits.into_iter().for_each(|l| record.insert(l));
         record
     }
@@ -183,15 +183,15 @@ mod tests {
     /// Version 1, byte for byte. Added, never edited: a record stored by this release reads the same
     /// in every later one, or is refused.
     #[test]
-    fn the_custom_limits_record_known_answer() {
+    fn the_custom_constraints_record_known_answer() {
         for (record, bytes) in [
-            (CustomLimitsRecord::default(), r#"{"v":1,"limits":[]}"#),
+            (CustomConstraintsRecord::default(), r#"{"v":1,"limits":[]}"#),
             (
                 of([
-                    stored("size", LimitedKind::Instance),
-                    StoredCustomLimit {
+                    stored("size", ConstrainedKind::Instance),
+                    StoredCustomConstraint {
                         names: Vec::new(),
-                        ..stored("none", LimitedKind::Volume)
+                        ..stored("none", ConstrainedKind::Volume)
                     },
                 ]),
                 concat!(
@@ -212,20 +212,20 @@ mod tests {
         ] {
             let written = String::from_utf8(record.encode().unwrap()).unwrap();
             assert_eq!(written, bytes);
-            assert_eq!(CustomLimitsRecord::decode(bytes.as_bytes()), Ok(record));
+            assert_eq!(CustomConstraintsRecord::decode(bytes.as_bytes()), Ok(record));
         }
     }
 
     /// A record that says anything this version does not is refused whole: a limit it may hold is
     /// never read as none.
     #[test]
-    fn a_custom_limits_record_of_another_version_or_shape_is_refused() {
+    fn a_custom_constraints_record_of_another_version_or_shape_is_refused() {
         let record = of([
-            stored("a", LimitedKind::Instance),
-            stored("b", LimitedKind::Volume),
+            stored("a", ConstrainedKind::Instance),
+            stored("b", ConstrainedKind::Volume),
         ]);
         let good = serde_json::to_value(&record).unwrap();
-        let read = |v: &Value| CustomLimitsRecord::decode(v.to_string().as_bytes());
+        let read = |v: &Value| CustomConstraintsRecord::decode(v.to_string().as_bytes());
         assert_eq!(read(&good), Ok(record));
         for (at, bad) in [
             ("/v", json!(2)),
@@ -265,15 +265,15 @@ mod tests {
             less["limits"][0].as_object_mut().unwrap().remove(field);
             assert_eq!(read(&less), Err(Unreadable), "{field}");
         }
-        assert_eq!(CustomLimitsRecord::decode(b""), Err(Unreadable));
+        assert_eq!(CustomConstraintsRecord::decode(b""), Err(Unreadable));
     }
 
     /// The most limits there can be, each with its texts at their longest once written, are stored;
     /// what would not be read again is not.
     #[test]
-    fn the_largest_custom_limits_are_stored() {
-        let mut record = CustomLimitsRecord::default();
-        for kind in LimitedKind::ALL {
+    fn the_largest_custom_constraints_are_stored() {
+        let mut record = CustomConstraintsRecord::default();
+        for kind in ConstrainedKind::ALL {
             for i in 0..MAX_PER_KIND {
                 let name = format!("{kind:?}{i}{}", "a".repeat(50)).to_lowercase();
                 let mut limit = stored(&name, kind);
@@ -290,23 +290,23 @@ mod tests {
         assert_eq!(record.limits().len(), MAX_PER_ORGANIZATION);
         let written = record.encode().unwrap();
         assert!(written.len() > MAX_RECORD_LEN / 2, "{}", written.len());
-        assert_eq!(CustomLimitsRecord::decode(&written), Ok(record.clone()));
+        assert_eq!(CustomConstraintsRecord::decode(&written), Ok(record.clone()));
 
         let mut one_more = record.clone();
-        one_more.insert(stored("z", LimitedKind::Image));
+        one_more.insert(stored("z", ConstrainedKind::Image));
         assert_eq!(one_more.encode(), Err(Unwritable));
-        let mut longer = stored("a", LimitedKind::Image);
+        let mut longer = stored("a", ConstrainedKind::Image);
         longer.created_by = "a".repeat(MAX_RECORD_LEN);
         assert_eq!(of([longer]).encode(), Err(Unwritable));
     }
 
     #[test]
-    fn a_custom_limit_is_put_in_the_place_of_the_one_of_its_name() {
-        let mut record = of(["b", "a", "c"].map(|n| stored(n, LimitedKind::Image)));
-        let mut other = stored("b", LimitedKind::Image);
+    fn a_custom_constraint_is_put_in_the_place_of_the_one_of_its_name() {
+        let mut record = of(["b", "a", "c"].map(|n| stored(n, ConstrainedKind::Image)));
+        let mut other = stored("b", ConstrainedKind::Image);
         other.limit.message = "Other.".into();
         record.insert(other.clone());
-        let names = |r: &CustomLimitsRecord| {
+        let names = |r: &CustomConstraintsRecord| {
             let names = r.limits().iter().map(|l| l.limit.name.to_string());
             names.collect::<Vec<_>>()
         };
@@ -319,7 +319,7 @@ mod tests {
 
     #[test]
     fn a_stored_view_s_number_is_the_one_that_is_asked_for() {
-        for kind in LimitedKind::ALL {
+        for kind in ConstrainedKind::ALL {
             assert!(kind.view().ends_with(&format!("/{VIEW}")), "{kind:?}");
         }
     }

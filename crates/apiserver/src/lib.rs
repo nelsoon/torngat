@@ -44,7 +44,7 @@ mod console;
 mod constraints;
 mod creates;
 mod crud;
-mod custom_limits;
+mod custom_constraints;
 mod custom_roles;
 mod deny_rules;
 #[cfg(feature = "describe")]

@@ -1160,21 +1160,21 @@ Only the API writes a type's record; the controller's passes read it, whether it
   absent: when only that fails they read and check again. The gate does not read the record, and a change of
   it leaves the organization's state key as it is. What the controllers write is not asked.
 
-  **Custom limits** (#561): formulas in CEL that an organization's administrator writes, each true for
-  an object of one kind to be made or changed. `api/src/custom_limit.rs` has the limit, its bounds and the plain scan
-  of a formula before any parser, and `api/src/custom_limit/views.rs` the fields that a formula reads, a numbered view
+  **Custom constraints** (#561): formulas in CEL that an organization's administrator writes, each true for
+  an object of one kind to be made or changed. `api/src/custom_constraint.rs` has the limit, its bounds and the plain scan
+  of a formula before any parser, and `api/src/custom_constraint/views.rs` the fields that a formula reads, a numbered view
   for each kind (`limit/instance/1`). The program that runs the formulas knows the fields and their types from
   `formulas/views/*.json`, which a test of `api/` makes from the types and compares.
-  An organization's are one record, `iam/orgs/<org>/customlimits` (`api/src/custom_limit/record.rs`, version 1): the
+  An organization's are one record, `iam/orgs/<org>/customlimits` (`api/src/custom_constraint/record.rs`, version 1): the
   text of each formula, and what its check found. `/v1/orgs/{org}/constraints/custom` makes, changes and deletes them one
-  by one (`crates/apiserver/src/custom_limits.rs`), each write on the condition that the record is as read. A new or
+  by one (`crates/apiserver/src/custom_constraints.rs`), each write on the condition that the record is as read. A new or
   changed formula is checked by the program first, outside the write's retries: without its answer nothing is stored
   (`503`). A change replaces the limit in one write. Deleting asks nothing of the program. A record that cannot be read
   answers `503` to all of it, and is deleted whole at the collection's own `DELETE`.
   `POST /v1/orgs/{org}/constraints/custom:test` tries a formula on one object, given or existing, and stores nothing
-  (`crates/apiserver/src/custom_limits/trial.rs`).
+  (`crates/apiserver/src/custom_constraints/trial.rs`).
   Each create and change of an instance, a volume, an image or a network asks them where it asks the fixed limits
-  (`constraints::held`), of the object as it would be stored (`crates/apiserver/src/custom_limits/judge.rs`). Only a
+  (`constraints::held`), of the object as it would be stored (`crates/apiserver/src/custom_constraints/judge.rs`). Only a
   clear `true` passes: a formula that is false is `400 CONSTRAINT_VIOLATED`, told with the fixed limits that the request
   is over; one without an answer is `400 CONSTRAINT_FAILED`; no program, or no time left for the formula, is `503`. A change is asked about by the limits
   that read a field it changes, by the fields that the check found or by the formula's own words, and by those that
@@ -1186,7 +1186,7 @@ Only the API writes a type's record; the controller's passes read it, whether it
   transaction's 16 conditions with that, two of them left free.
   `crates/apiserver/src/formulas.rs` is what the API holds of the program: one organization has at most two requests
   with it at once. The customers' program alone can reach it, so the platform's own organization, the only one that
-  the operators' side makes anything in, has no custom limits; if its record had one, what that is on would be refused.
+  the operators' side makes anything in, has no custom constraints; if its record had one, what that is on would be refused.
   `crates/formula-client` is how the API asks that program: over a local socket, version 1 of a protocol of ours
   (four bytes of length, a JSON body of at most 192 KiB), at most four requests at once and 250 ms for each. One that
   was sent is followed to its end also when its caller is gone. Whatever is not an answer in the protocol fails every
@@ -1197,7 +1197,7 @@ Only the API writes a type's record; the controller's passes read it, whether it
   own bounds, a walk that refuses what is not in our part of the language (`internal/formula/language.go`), the check
   of types against the view, a look at the types it gave, and the making of the program to run, which it keeps by view
   and text (2,048 of them) when the request says so: not for a formula that is only tried. A run has a cost limit and 50 ms, a request 200 ms, and four requests run at once. It
-  runs on a controller and a standby controller ([the formula program](#the-formula-program)); the check of a custom limit asks it, and each create or change that one is on.
+  runs on a controller and a standby controller ([the formula program](#the-formula-program)); the check of a custom constraint asks it, and each create or change that one is on.
   `formulas/README.md` has the rules for its tests and for another version of the library.
 
   The same program judges the **conditions** of role bindings and deny rules (below) when it is started with the word
@@ -3024,10 +3024,10 @@ by passes only, so it is the scheduling program's alone (the spec had it shared)
 
 `torngat-formulas` (`formulas/`, #561), unit `torngat-formulas.service`, user `torngat-formulas`, no directory but its
 socket's. It parses what customers write, so it has nothing: no key, no store, no network, no file of the node.
-This unit serves the custom limits. A second one, `torngat-formulas-conditions.service`, serves the conditions of access
+This unit serves the custom constraints. A second one, `torngat-formulas-conditions.service`, serves the conditions of access
 (#559) with the same program.
 
-- *Two units*, so that formulas in custom limits neither hold up nor end the answers that access rests on. Beside a
+- *Two units*, so that formulas in custom constraints neither hold up nor end the answers that access rests on. Beside a
   program of limits that was kept busy, a condition took 13 ms in the same process and 0.3 ms in one of its own. Each has
   its own user, socket, memory, four requests at once with their turns, and 2,048 kept formulas, and each refuses the
   other's view. The second unit is the first line by line, but for its name, user and directory

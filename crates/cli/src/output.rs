@@ -1416,7 +1416,7 @@ pub const ALLOWED_EXTERNAL: Columns = Columns {
 };
 
 /// The limits with a formula of an organization: flat records, no metadata.
-pub const CUSTOM_LIMITS: Columns = Columns {
+pub const CUSTOM_CONSTRAINTS: Columns = Columns {
     headers: &["NAME", "KIND", "ON", "FORMULA", "MESSAGE"],
     row: |v| {
         vec![

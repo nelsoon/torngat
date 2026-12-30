@@ -1,4 +1,4 @@
-//! Custom limits (#561): limits that an organization's administrator writes, each a formula in CEL
+//! Custom constraints (#561): limits that an organization's administrator writes, each a formula in CEL
 //! that must be true for an object of one kind to be made or changed.
 //!
 //! They stand beside the fixed limits of [`crate::constraints`] and are refused in the same way
@@ -8,7 +8,7 @@
 //! the text before any parser gets it.
 //!
 //! They are written at `/v1/orgs/{org}/constraints/custom`, and stored together, in one record
-//! ([`CustomLimitsRecord`]). A create or a change that one is on passes when it is clearly true:
+//! ([`CustomConstraintsRecord`]). A create or a change that one is on passes when it is clearly true:
 //! refused with [`Violation`]s when one is false, and with [`ConstraintFailed`] when none is and one
 //! has no answer.
 
@@ -25,10 +25,10 @@ mod record;
 mod trial;
 pub mod views;
 
-pub use record::{CustomLimitsRecord, LANGUAGE, MAX_RECORD_LEN, StoredCustomLimit, Unwritable};
+pub use record::{CustomConstraintsRecord, LANGUAGE, MAX_RECORD_LEN, StoredCustomConstraint, Unwritable};
 pub use trial::{
-    ExistingObject, FormulaResult, Sample, SampleObject, SampleProject, TestCustomLimitRequest,
-    TestCustomLimitResult, TrialError,
+    ExistingObject, FormulaResult, Sample, SampleObject, SampleProject, TestCustomConstraintRequest,
+    TestCustomConstraintResult, TrialError,
 };
 
 /// Longest formula, in bytes.
@@ -43,16 +43,16 @@ pub const MAX_OPERATORS: usize = 128;
 /// (`formulas/internal/formula/language.go`).
 pub const MAX_DEPTH: u32 = 32;
 pub const MAX_NODES: u32 = 256;
-/// Most custom limits of an organization on one kind: all of them are looked at for one request.
+/// Most custom constraints of an organization on one kind: all of them are looked at for one request.
 pub const MAX_PER_KIND: usize = 8;
-/// Most custom limits of an organization.
+/// Most custom constraints of an organization.
 pub const MAX_PER_ORGANIZATION: usize = 32;
 
-/// What a custom limit is on.
+/// What a custom constraint is on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
-pub enum LimitedKind {
+pub enum ConstrainedKind {
     Instance,
     Volume,
     /// An image of a project. The platform's are not concerned.
@@ -60,52 +60,52 @@ pub enum LimitedKind {
     Network,
 }
 
-impl LimitedKind {
+impl ConstrainedKind {
     pub const ALL: [Self; 4] = [Self::Instance, Self::Volume, Self::Image, Self::Network];
 }
 
-/// When a custom limit is looked at.
+/// When a custom constraint is looked at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
-pub enum LimitedMethod {
+pub enum ConstrainedMethod {
     Create,
     Update,
 }
 
-/// A custom limit, as it is written. It is changed in one step ([`UpdateCustomLimitRequest`]), so
+/// A custom constraint, as it is written. It is changed in one step ([`UpdateCustomConstraintRequest`]), so
 /// that there is no moment without it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
-pub struct CustomLimit {
+pub struct CustomConstraint {
     pub name: Name,
-    pub kind: LimitedKind,
-    pub on: BTreeSet<LimitedMethod>,
+    pub kind: ConstrainedKind,
+    pub on: BTreeSet<ConstrainedMethod>,
     /// The formula. The request passes when it is true.
     pub expression: String,
     /// What the person whose request is refused reads.
     pub message: String,
 }
 
-/// The body that makes a custom limit. Its name is in the address. It is on what is made or changed
+/// The body that makes a custom constraint. Its name is in the address. It is on what is made or changed
 /// from then on: what exists stays.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
-pub struct CreateCustomLimitRequest {
-    pub kind: LimitedKind,
-    pub on: BTreeSet<LimitedMethod>,
+pub struct CreateCustomConstraintRequest {
+    pub kind: ConstrainedKind,
+    pub on: BTreeSet<ConstrainedMethod>,
     /// The formula, in CEL. The request passes when it is true.
     pub expression: String,
     /// What the person whose request is refused reads.
     pub message: String,
 }
 
-impl CreateCustomLimitRequest {
+impl CreateCustomConstraintRequest {
     /// The limit it makes under `name`.
-    pub fn named(self, name: Name) -> CustomLimit {
-        CustomLimit {
+    pub fn named(self, name: Name) -> CustomConstraint {
+        CustomConstraint {
             name,
             kind: self.kind,
             on: self.on,
@@ -115,22 +115,22 @@ impl CreateCustomLimitRequest {
     }
 }
 
-/// The body that changes a custom limit. What is left out stays as it is; `null` is refused. The
+/// The body that changes a custom constraint. What is left out stays as it is; `null` is refused. The
 /// limit is there all along: as it was until the change is made, and as it is from then on. Its
 /// `kind` does not change. The other fields may be sent as the limit has them: they change nothing,
 /// and refuse the change if they are not.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
-pub struct UpdateCustomLimitRequest {
+pub struct UpdateCustomConstraintRequest {
     /// The whole new list.
-    #[cfg_attr(feature = "schema", schemars(with = "BTreeSet<LimitedMethod>"))]
+    #[cfg_attr(feature = "schema", schemars(with = "BTreeSet<ConstrainedMethod>"))]
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
         deserialize_with = "present"
     )]
-    pub on: Option<BTreeSet<LimitedMethod>>,
+    pub on: Option<BTreeSet<ConstrainedMethod>>,
     #[cfg_attr(feature = "schema", schemars(with = "String"))]
     #[serde(
         default,
@@ -145,7 +145,7 @@ pub struct UpdateCustomLimitRequest {
         deserialize_with = "present"
     )]
     pub message: Option<String>,
-    /// Refuses the change when a custom limit of the organization changed since this etag was read.
+    /// Refuses the change when a custom constraint of the organization changed since this etag was read.
     #[cfg_attr(feature = "schema", schemars(with = "Etag"))]
     #[serde(
         default,
@@ -155,16 +155,16 @@ pub struct UpdateCustomLimitRequest {
     pub etag: Option<Etag>,
 }
 
-impl UpdateCustomLimitRequest {
-    /// As [`CustomLimit::validate`], of what is there.
-    pub fn validate(&self) -> Result<(), CustomLimitError> {
+impl UpdateCustomConstraintRequest {
+    /// As [`CustomConstraint::validate`], of what is there.
+    pub fn validate(&self) -> Result<(), CustomConstraintError> {
         self.on.as_ref().map_or(Ok(()), check_on)?;
         self.expression.as_deref().map_or(Ok(()), scan)?;
         self.message.as_deref().map_or(Ok(()), check_message)
     }
 
     /// `limit` as it is after the change.
-    pub fn applied_to(&self, limit: &CustomLimit) -> CustomLimit {
+    pub fn applied_to(&self, limit: &CustomConstraint) -> CustomConstraint {
         let mut limit = limit.clone();
         if let Some(on) = &self.on {
             limit.on.clone_from(on);
@@ -179,19 +179,19 @@ impl UpdateCustomLimitRequest {
     }
 }
 
-/// A custom limit, as it is answered. Who made or changed it is in the record alone: every member
+/// A custom constraint, as it is answered. Who made or changed it is in the record alone: every member
 /// reads this answer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-pub struct CustomLimitView {
+pub struct CustomConstraintView {
     pub name: Name,
-    pub kind: LimitedKind,
-    pub on: BTreeSet<LimitedMethod>,
+    pub kind: ConstrainedKind,
+    pub on: BTreeSet<ConstrainedMethod>,
     /// The formula, in CEL. The request passes when it is true.
     pub expression: String,
     /// What the person whose request is refused reads.
     pub message: String,
-    /// Of all the custom limits of the organization together: a change of another one makes it old.
+    /// Of all the custom constraints of the organization together: a change of another one makes it old.
     pub etag: Etag,
     #[cfg_attr(feature = "schema", schemars(with = "crate::schema::Time"))]
     #[serde(with = "time::serde::rfc3339")]
@@ -201,9 +201,9 @@ pub struct CustomLimitView {
     pub update_time: OffsetDateTime,
 }
 
-/// What is wrong with a custom limit. No message repeats a text.
+/// What is wrong with a custom constraint. No message repeats a text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-pub enum CustomLimitError {
+pub enum CustomConstraintError {
     #[error("on must name create, update or both")]
     On,
     #[error("expression must have between 1 and {MAX_EXPRESSION_LEN} bytes")]
@@ -235,15 +235,15 @@ pub enum CustomLimitError {
          hidden ones"
     )]
     Message,
-    #[error("an organization has at most {MAX_PER_KIND} custom limits on one kind")]
+    #[error("an organization has at most {MAX_PER_KIND} custom constraints on one kind")]
     PerKind,
-    #[error("two custom limits have the same name")]
+    #[error("two custom constraints have the same name")]
     NameTwice,
 }
 
-impl CustomLimit {
+impl CustomConstraint {
     /// All that can be said of it without reading its formula as CEL.
-    pub fn validate(&self) -> Result<(), CustomLimitError> {
+    pub fn validate(&self) -> Result<(), CustomConstraintError> {
         check_on(&self.on)?;
         scan(&self.expression)?;
         check_message(&self.message)
@@ -261,49 +261,49 @@ impl CustomLimit {
     }
 }
 
-fn check_on(on: &BTreeSet<LimitedMethod>) -> Result<(), CustomLimitError> {
+fn check_on(on: &BTreeSet<ConstrainedMethod>) -> Result<(), CustomConstraintError> {
     if on.is_empty() {
-        return Err(CustomLimitError::On);
+        return Err(CustomConstraintError::On);
     }
     Ok(())
 }
 
-fn check_message(message: &str) -> Result<(), CustomLimitError> {
+fn check_message(message: &str) -> Result<(), CustomConstraintError> {
     let fits = !message.trim().is_empty() && message.chars().count() <= MAX_MESSAGE_CHARS;
     if !fits || message.chars().any(crate::is_hidden) {
-        return Err(CustomLimitError::Message);
+        return Err(CustomConstraintError::Message);
     }
     Ok(())
 }
 
-/// The name of a custom limit in a refusal, which no fixed limit can have.
+/// The name of a custom constraint in a refusal, which no fixed limit can have.
 fn custom(name: &Name) -> String {
     format!("custom/{name}")
 }
 
-/// Checks all the custom limits of an organization, each and together.
+/// Checks all the custom constraints of an organization, each and together.
 pub fn validate_all<'a>(
-    limits: impl IntoIterator<Item = &'a CustomLimit>,
-) -> Result<(), CustomLimitError> {
+    limits: impl IntoIterator<Item = &'a CustomConstraint>,
+) -> Result<(), CustomConstraintError> {
     // So many on each kind is never more than an organization may have in all.
-    const { assert!(MAX_PER_KIND * LimitedKind::ALL.len() <= MAX_PER_ORGANIZATION) };
+    const { assert!(MAX_PER_KIND * ConstrainedKind::ALL.len() <= MAX_PER_ORGANIZATION) };
     let mut names = BTreeSet::new();
     let mut of_kind = BTreeMap::new();
     for limit in limits {
         limit.validate()?;
         if !names.insert(&limit.name) {
-            return Err(CustomLimitError::NameTwice);
+            return Err(CustomConstraintError::NameTwice);
         }
         let count = of_kind.entry(limit.kind).or_insert(0);
         *count += 1;
         if *count > MAX_PER_KIND {
-            return Err(CustomLimitError::PerKind);
+            return Err(CustomConstraintError::PerKind);
         }
     }
     Ok(())
 }
 
-/// The `details` of a `400 CONSTRAINT_FAILED`: the custom limits that gave no answer for the
+/// The `details` of a `400 CONSTRAINT_FAILED`: the custom constraints that gave no answer for the
 /// request, which is refused for it. An administrator of the organization can delete them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -321,7 +321,7 @@ pub struct Failure {
 }
 
 impl Failure {
-    /// Of the custom limit `name` of `org`.
+    /// Of the custom constraint `name` of `org`.
     pub fn new(name: &Name, org: &Name) -> Self {
         Self {
             constraint: custom(name),
@@ -342,13 +342,13 @@ impl Failure {
 /// `=`, `&` or `|`.
 ///
 /// A formula that passes may still be no CEL.
-pub fn scan(expression: &str) -> Result<(), CustomLimitError> {
+pub fn scan(expression: &str) -> Result<(), CustomConstraintError> {
     if expression.trim().is_empty() || expression.len() > MAX_EXPRESSION_LEN {
-        return Err(CustomLimitError::ExpressionLength);
+        return Err(CustomConstraintError::ExpressionLength);
     }
     let shown = |c| matches!(c, '\n' | '\t') || !crate::is_hidden(c);
     if !expression.chars().all(shown) {
-        return Err(CustomLimitError::ExpressionCharacter);
+        return Err(CustomConstraintError::ExpressionCharacter);
     }
     let (mut depth, mut operators) = (0, 0);
     let mut before = ' ';
@@ -359,13 +359,13 @@ pub fn scan(expression: &str) -> Result<(), CustomLimitError> {
             '\'' | '"' => {
                 let closed = !is_word(before) && skip_text(&mut rest, c);
                 if !closed || matches!(rest.peek(), Some('\'' | '"')) {
-                    return Err(CustomLimitError::ExpressionText);
+                    return Err(CustomConstraintError::ExpressionText);
                 }
             }
             '0'..='9' if !is_word(before) => {
                 while rest.next_if(char::is_ascii_digit).is_some() {}
                 if rest.peek().copied().is_some_and(is_word) {
-                    return Err(CustomLimitError::ExpressionNumber);
+                    return Err(CustomConstraintError::ExpressionNumber);
                 }
             }
             '/' if next == Some('/') => {
@@ -377,7 +377,7 @@ pub fn scan(expression: &str) -> Result<(), CustomLimitError> {
             }
             ')' | ']' | '}' => {
                 if depth == 0 {
-                    return Err(CustomLimitError::ExpressionBrackets);
+                    return Err(CustomConstraintError::ExpressionBrackets);
                 }
                 depth -= 1;
             }
@@ -399,18 +399,18 @@ pub fn scan(expression: &str) -> Result<(), CustomLimitError> {
             c if is_word(c) || matches!(c, ' ' | '\n' | '\t') => {}
             // No CEL. Its reader goes on after such a character, and may skip the next one too, which
             // can be the quote that opens a text.
-            _ => return Err(CustomLimitError::ExpressionCharacter),
+            _ => return Err(CustomConstraintError::ExpressionCharacter),
         }
         if depth > MAX_NESTING {
-            return Err(CustomLimitError::ExpressionNesting);
+            return Err(CustomConstraintError::ExpressionNesting);
         }
         if operators > MAX_OPERATORS {
-            return Err(CustomLimitError::ExpressionOperators);
+            return Err(CustomConstraintError::ExpressionOperators);
         }
         before = c;
     }
     if depth != 0 {
-        return Err(CustomLimitError::ExpressionBrackets);
+        return Err(CustomConstraintError::ExpressionBrackets);
     }
     Ok(())
 }
@@ -439,18 +439,18 @@ mod tests {
 
     use super::*;
 
-    fn limit(name: &str, kind: LimitedKind) -> CustomLimit {
-        CustomLimit {
+    fn limit(name: &str, kind: ConstrainedKind) -> CustomConstraint {
+        CustomConstraint {
             name: Name::new(name).unwrap(),
             kind,
-            on: BTreeSet::from([LimitedMethod::Create, LimitedMethod::Update]),
+            on: BTreeSet::from([ConstrainedMethod::Create, ConstrainedMethod::Update]),
             expression: "resource.spec.vcpus <= 8".into(),
             message: "At most 8 vCPUs.".into(),
         }
     }
 
     #[test]
-    fn a_custom_limit_known_answer() {
+    fn a_custom_constraint_known_answer() {
         let known = json!({
             "name": "prod-size",
             "kind": "instance",
@@ -458,9 +458,9 @@ mod tests {
             "expression": "resource.spec.vcpus <= 8",
             "message": "At most 8 vCPUs.",
         });
-        let prod = limit("prod-size", LimitedKind::Instance);
+        let prod = limit("prod-size", ConstrainedKind::Instance);
         assert_eq!(serde_json::to_value(&prod).unwrap(), known);
-        let read = |v| serde_json::from_value::<CustomLimit>(v);
+        let read = |v| serde_json::from_value::<CustomConstraint>(v);
         assert_eq!(read(known.clone()).unwrap(), prod);
         assert_eq!(prod.validate(), Ok(()));
         for (field, bad) in [
@@ -478,15 +478,15 @@ mod tests {
             v.as_object_mut().unwrap().remove(field);
             assert!(read(v).is_err(), "{field}");
         }
-        let kinds = serde_json::to_value(LimitedKind::ALL).unwrap();
+        let kinds = serde_json::to_value(ConstrainedKind::ALL).unwrap();
         assert_eq!(kinds, json!(["instance", "volume", "image", "network"]));
     }
 
     /// The details of the two refusals, as clients parse them.
     #[test]
-    fn a_custom_limit_s_refusals_known_answer() {
+    fn a_custom_constraint_s_refusals_known_answer() {
         let acme = Name::new("acme").unwrap();
-        let prod = limit("prod-size", LimitedKind::Instance);
+        let prod = limit("prod-size", ConstrainedKind::Instance);
         assert_eq!(
             serde_json::to_value(prod.violation(&acme)).unwrap(),
             json!({
@@ -507,9 +507,9 @@ mod tests {
     #[test]
     fn a_message_is_plain_text_within_its_bound() {
         let said = |message: String| {
-            let limit = CustomLimit {
+            let limit = CustomConstraint {
                 message,
-                ..limit("a", LimitedKind::Volume)
+                ..limit("a", ConstrainedKind::Volume)
             };
             limit.validate()
         };
@@ -522,28 +522,28 @@ mod tests {
             "two\nlines".into(),
             "turned \u{202E}round".into(),
         ] {
-            assert_eq!(said(bad.clone()), Err(CustomLimitError::Message), "{bad:?}");
+            assert_eq!(said(bad.clone()), Err(CustomConstraintError::Message), "{bad:?}");
         }
-        let never = CustomLimit {
+        let never = CustomConstraint {
             on: BTreeSet::new(),
-            ..limit("a", LimitedKind::Volume)
+            ..limit("a", ConstrainedKind::Volume)
         };
-        assert_eq!(never.validate(), Err(CustomLimitError::On));
+        assert_eq!(never.validate(), Err(CustomConstraintError::On));
     }
 
     /// What makes a limit is the whole of it but its name, which the request's address has; what
     /// changes one says only what changes, and never its kind.
     #[test]
-    fn the_requests_for_a_custom_limit_known_answer() {
-        let prod = limit("prod-size", LimitedKind::Instance);
+    fn the_requests_for_a_custom_constraint_known_answer() {
+        let prod = limit("prod-size", ConstrainedKind::Instance);
         let mut body = serde_json::to_value(&prod).unwrap();
         body.as_object_mut().unwrap().remove("name");
-        let make = |v| serde_json::from_value::<CreateCustomLimitRequest>(v);
+        let make = |v| serde_json::from_value::<CreateCustomConstraintRequest>(v);
         assert_eq!(make(body.clone()).unwrap().named(prod.name.clone()), prod);
         body["name"] = json!("other");
         assert!(make(body).is_err());
 
-        let change = |v| serde_json::from_value::<UpdateCustomLimitRequest>(v);
+        let change = |v| serde_json::from_value::<UpdateCustomConstraintRequest>(v);
         let nothing = change(json!({})).unwrap();
         assert_eq!(
             (nothing.validate(), nothing.applied_to(&prod)),
@@ -552,21 +552,21 @@ mod tests {
         let every = json!({"on": ["update"], "expression": "false", "message": "No.", "etag": "a"});
         let every = change(every).unwrap();
         assert_eq!(every.validate(), Ok(()));
-        let changed = CustomLimit {
-            on: BTreeSet::from([LimitedMethod::Update]),
+        let changed = CustomConstraint {
+            on: BTreeSet::from([ConstrainedMethod::Update]),
             expression: "false".into(),
             message: "No.".into(),
             ..prod.clone()
         };
         assert_eq!(every.applied_to(&prod), changed);
         for (field, bad, refused) in [
-            ("on", json!([]), CustomLimitError::On),
+            ("on", json!([]), CustomConstraintError::On),
             (
                 "expression",
                 json!("("),
-                CustomLimitError::ExpressionBrackets,
+                CustomConstraintError::ExpressionBrackets,
             ),
-            ("message", json!(" "), CustomLimitError::Message),
+            ("message", json!(" "), CustomConstraintError::Message),
         ] {
             let asked = change(json!({ field: bad })).unwrap();
             assert_eq!(asked.validate(), Err(refused));
@@ -593,27 +593,27 @@ mod tests {
     }
 
     #[test]
-    fn an_organization_has_so_many_custom_limits() {
+    fn an_organization_has_so_many_custom_constraints() {
         let mut all = Vec::new();
-        for kind in LimitedKind::ALL {
+        for kind in ConstrainedKind::ALL {
             for i in 0..MAX_PER_KIND {
                 all.push(limit(&format!("{kind:?}{i}").to_lowercase(), kind));
             }
         }
         assert_eq!(all.len(), MAX_PER_ORGANIZATION);
         assert_eq!(validate_all(&all), Ok(()));
-        all.push(limit("more", LimitedKind::Image));
-        assert_eq!(validate_all(&all), Err(CustomLimitError::PerKind));
+        all.push(limit("more", ConstrainedKind::Image));
+        assert_eq!(validate_all(&all), Err(CustomConstraintError::PerKind));
         let twice = [
-            limit("a", LimitedKind::Image),
-            limit("a", LimitedKind::Volume),
+            limit("a", ConstrainedKind::Image),
+            limit("a", ConstrainedKind::Volume),
         ];
-        assert_eq!(validate_all(&twice), Err(CustomLimitError::NameTwice));
-        let mut bad = limit("a", LimitedKind::Image);
+        assert_eq!(validate_all(&twice), Err(CustomConstraintError::NameTwice));
+        let mut bad = limit("a", ConstrainedKind::Image);
         bad.expression = "(".into();
         assert_eq!(
             validate_all(&[bad]),
-            Err(CustomLimitError::ExpressionBrackets)
+            Err(CustomConstraintError::ExpressionBrackets)
         );
     }
 
@@ -637,9 +637,9 @@ mod tests {
     /// Every bound at its value and one past it.
     #[test]
     fn a_formula_past_a_bound_is_refused_before_any_parser() {
-        use CustomLimitError::{ExpressionLength, ExpressionNesting, ExpressionOperators};
+        use CustomConstraintError::{ExpressionLength, ExpressionNesting, ExpressionOperators};
         type Make = fn(usize) -> String;
-        let cases: [(Make, usize, CustomLimitError); 8] = [
+        let cases: [(Make, usize, CustomConstraintError); 8] = [
             (
                 |n| format!("'{}'", "a".repeat(n - 2)),
                 MAX_EXPRESSION_LEN,
@@ -694,36 +694,36 @@ mod tests {
         let half = "(".repeat(MAX_NESTING - 1);
         for closes in ["'))))'", "\"))))\"", r"'\'))))'", "// ))))\n1"] {
             let e = format!("{half}{closes} + {half}1");
-            assert_eq!(scan(&e), Err(CustomLimitError::ExpressionNesting), "{e}");
+            assert_eq!(scan(&e), Err(CustomConstraintError::ExpressionNesting), "{e}");
         }
         for (bad, refused) in [
-            ("x(1,", CustomLimitError::ExpressionBrackets),
-            ("1)", CustomLimitError::ExpressionBrackets),
-            (r"r'\' == '('", CustomLimitError::ExpressionText),
-            ("b'a'", CustomLimitError::ExpressionText),
-            ("'''a'''", CustomLimitError::ExpressionText),
-            (r#""""a""""#, CustomLimitError::ExpressionText),
-            ("'a", CustomLimitError::ExpressionText),
-            ("'a\nb'", CustomLimitError::ExpressionText),
-            ("'a\\\nb'", CustomLimitError::ExpressionText),
-            (r"'a\'", CustomLimitError::ExpressionText),
-            (r"'\x28'", CustomLimitError::ExpressionText),
-            ("0x1f", CustomLimitError::ExpressionNumber),
-            ("1u", CustomLimitError::ExpressionNumber),
-            ("1e5", CustomLimitError::ExpressionNumber),
-            ("1_0", CustomLimitError::ExpressionNumber),
-            ("a.`b`", CustomLimitError::ExpressionCharacter),
-            ("a = 1", CustomLimitError::ExpressionCharacter),
-            ("a === 1", CustomLimitError::ExpressionCharacter),
-            ("a & b", CustomLimitError::ExpressionCharacter),
-            ("a | b", CustomLimitError::ExpressionCharacter),
-            ("a &&& b", CustomLimitError::ExpressionCharacter),
-            ("$a", CustomLimitError::ExpressionCharacter),
-            (r"a\b", CustomLimitError::ExpressionCharacter),
-            ("a;b", CustomLimitError::ExpressionCharacter),
-            ("1\u{a0}< 2", CustomLimitError::ExpressionCharacter),
-            ("1 // a\rb", CustomLimitError::ExpressionCharacter),
-            ("'\u{202E}'", CustomLimitError::ExpressionCharacter),
+            ("x(1,", CustomConstraintError::ExpressionBrackets),
+            ("1)", CustomConstraintError::ExpressionBrackets),
+            (r"r'\' == '('", CustomConstraintError::ExpressionText),
+            ("b'a'", CustomConstraintError::ExpressionText),
+            ("'''a'''", CustomConstraintError::ExpressionText),
+            (r#""""a""""#, CustomConstraintError::ExpressionText),
+            ("'a", CustomConstraintError::ExpressionText),
+            ("'a\nb'", CustomConstraintError::ExpressionText),
+            ("'a\\\nb'", CustomConstraintError::ExpressionText),
+            (r"'a\'", CustomConstraintError::ExpressionText),
+            (r"'\x28'", CustomConstraintError::ExpressionText),
+            ("0x1f", CustomConstraintError::ExpressionNumber),
+            ("1u", CustomConstraintError::ExpressionNumber),
+            ("1e5", CustomConstraintError::ExpressionNumber),
+            ("1_0", CustomConstraintError::ExpressionNumber),
+            ("a.`b`", CustomConstraintError::ExpressionCharacter),
+            ("a = 1", CustomConstraintError::ExpressionCharacter),
+            ("a === 1", CustomConstraintError::ExpressionCharacter),
+            ("a & b", CustomConstraintError::ExpressionCharacter),
+            ("a | b", CustomConstraintError::ExpressionCharacter),
+            ("a &&& b", CustomConstraintError::ExpressionCharacter),
+            ("$a", CustomConstraintError::ExpressionCharacter),
+            (r"a\b", CustomConstraintError::ExpressionCharacter),
+            ("a;b", CustomConstraintError::ExpressionCharacter),
+            ("1\u{a0}< 2", CustomConstraintError::ExpressionCharacter),
+            ("1 // a\rb", CustomConstraintError::ExpressionCharacter),
+            ("'\u{202E}'", CustomConstraintError::ExpressionCharacter),
         ] {
             assert_eq!(scan(bad), Err(refused), "{bad:?}");
         }
@@ -751,7 +751,7 @@ mod tests {
 
     #[test]
     fn a_formula_that_cel_reads_otherwise_is_refused() {
-        use CustomLimitError::{ExpressionCharacter, ExpressionNumber, ExpressionText};
+        use CustomConstraintError::{ExpressionCharacter, ExpressionNumber, ExpressionText};
         let nested = |n| format!("{}1{}", "(".repeat(n), ")".repeat(n));
         for (bad, refused) in [
             (format!(r"'\q{}'", "(".repeat(1000)), ExpressionText),

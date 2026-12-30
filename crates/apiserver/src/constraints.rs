@@ -2,7 +2,7 @@
 //!
 //! They bind what a request makes or makes larger in a project, whoever sends it: a person, an
 //! account, and the administrator's key too, which can change them. The organization's own limits
-//! ([`crate::custom_limits`]) are asked with them, of every create and change of a kind that they are
+//! ([`crate::custom_constraints`]) are asked with them, of every create and change of a kind that they are
 //! on, and what is said here of both holds for those too. Nothing else asks them: what
 //! the platform writes by itself (the boot disk of an instance that was let in, the volumes of an
 //! image) follows from a request that did, and a restore writes back what the backup holds, the
@@ -24,8 +24,8 @@ use torngat_api::constraints::{
     self as limits, Constraints, ConstraintsRecord, ConstraintsSpec, ProjectImages,
     PutConstraintsRequest, Unreadable, Violation,
 };
-use torngat_api::custom_limit::LimitedKind;
-use torngat_api::custom_limit::views::{ImageView, InstanceView, NetworkView, Seen, VolumeView};
+use torngat_api::custom_constraint::ConstrainedKind;
+use torngat_api::custom_constraint::views::{ImageView, InstanceView, NetworkView, Seen, VolumeView};
 use torngat_api::image::ImageSpec;
 use torngat_api::network::{
     HostNetworkSpec, NetworkSpec, PoolScope, ProviderNetwork, ProviderNetworkSpec,
@@ -38,7 +38,7 @@ use torngat_store::{Condition, Key, Operation, StoreError, Versioned};
 use crate::answer::Show;
 use crate::auth::Authorized;
 use crate::crud::invalid;
-use crate::custom_limits::judged;
+use crate::custom_constraints::judged;
 use crate::handlers::{body, in_own_task, name, now, store_key};
 use crate::merge::Flat;
 use crate::networks::{PROVIDER_NETWORKS, exists};
@@ -71,12 +71,12 @@ pub(crate) trait Asks: Sized {
     /// What does not grow asks nothing: a limit set since then is on nobody's way.
     fn asks(&self, old: Option<&Self>) -> Vec<Ask<'_>>;
 
-    /// What a custom limit reads of an object of it.
+    /// What a custom constraint reads of an object of it.
     type View: Default + Serialize + Send + Sync + 'static;
 
-    /// The kind that a custom limit names for it, and the object `of` as its formula reads it.
-    /// `None`: no custom limit is ever on it.
-    fn seen<So>(of: &Object<Self, So>) -> Option<(LimitedKind, Seen<Self::View>)>;
+    /// The kind that a custom constraint names for it, and the object `of` as its formula reads it.
+    /// `None`: no custom constraint is ever on it.
+    fn seen<So>(of: &Object<Self, So>) -> Option<(ConstrainedKind, Seen<Self::View>)>;
 }
 
 /// `ask` of `new`, if that is more than there was.
@@ -102,8 +102,8 @@ impl Asks for InstanceSpec {
 
     type View = InstanceView;
 
-    fn seen<So>(of: &Object<Self, So>) -> Option<(LimitedKind, Seen<InstanceView>)> {
-        Some((LimitedKind::Instance, of.into()))
+    fn seen<So>(of: &Object<Self, So>) -> Option<(ConstrainedKind, Seen<InstanceView>)> {
+        Some((ConstrainedKind::Instance, of.into()))
     }
 }
 
@@ -120,8 +120,8 @@ impl Asks for VolumeSpec {
 
     type View = VolumeView;
 
-    fn seen<So>(of: &Object<Self, So>) -> Option<(LimitedKind, Seen<VolumeView>)> {
-        Some((LimitedKind::Volume, of.into()))
+    fn seen<So>(of: &Object<Self, So>) -> Option<(ConstrainedKind, Seen<VolumeView>)> {
+        Some((ConstrainedKind::Volume, of.into()))
     }
 }
 
@@ -138,8 +138,8 @@ impl Asks for ImageSpec {
 
     type View = ImageView;
 
-    fn seen<So>(of: &Object<Self, So>) -> Option<(LimitedKind, Seen<ImageView>)> {
-        Some((LimitedKind::Image, of.into()))
+    fn seen<So>(of: &Object<Self, So>) -> Option<(ConstrainedKind, Seen<ImageView>)> {
+        Some((ConstrainedKind::Image, of.into()))
     }
 }
 
@@ -158,8 +158,8 @@ impl Asks for NetworkSpec {
 
     type View = NetworkView;
 
-    fn seen<So>(of: &Object<Self, So>) -> Option<(LimitedKind, Seen<NetworkView>)> {
-        Some((LimitedKind::Network, of.into()))
+    fn seen<So>(of: &Object<Self, So>) -> Option<(ConstrainedKind, Seen<NetworkView>)> {
+        Some((ConstrainedKind::Network, of.into()))
     }
 }
 
@@ -177,7 +177,7 @@ macro_rules! of_the_platform {
 
             type View = ();
 
-            fn seen<So>(_: &Object<Self, So>) -> Option<(LimitedKind, Seen<()>)> {
+            fn seen<So>(_: &Object<Self, So>) -> Option<(ConstrainedKind, Seen<()>)> {
                 None
             }
         }

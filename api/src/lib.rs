@@ -16,7 +16,7 @@ pub mod admin;
 pub mod compute;
 pub mod condition;
 pub mod constraints;
-pub mod custom_limit;
+pub mod custom_constraint;
 pub mod deny;
 #[cfg(feature = "schema")]
 pub mod describe;

@@ -28,7 +28,7 @@ use crate::constraints::{
     ComputeConstraints, Constraints, ConstraintsSpec, MaxInstance, NetworkConstraints,
     ProjectImages, StorageConstraints,
 };
-use crate::custom_limit::{CustomLimitView, LimitedKind, LimitedMethod};
+use crate::custom_constraint::{CustomConstraintView, ConstrainedKind, ConstrainedMethod};
 use crate::deny::{
     DenyPrincipal, DenyRule, DenyRuleMeta, DenyRuleSpec, DenyRuleState, DenyRuleStatus, NamedUser,
     NamedUserState, PermissionSet,
@@ -485,8 +485,8 @@ pub const CONSTRAINTS_SHOWN: &[&str] = &[
     "update_time",
 ];
 
-/// The fields of a custom limit ([`custom_limit`]), all shown.
-pub const CUSTOM_LIMIT_SHOWN: &[&str] = &[
+/// The fields of a custom constraint ([`custom_constraint`]), all shown.
+pub const CUSTOM_CONSTRAINT_SHOWN: &[&str] = &[
     "create_time",
     "etag",
     "expression",
@@ -1620,12 +1620,12 @@ pub fn constraints() -> Constraints {
     }
 }
 
-/// A custom limit with every field.
-pub fn custom_limit() -> CustomLimitView {
-    CustomLimitView {
+/// A custom constraint with every field.
+pub fn custom_constraint() -> CustomConstraintView {
+    CustomConstraintView {
         name: name("prod-size"),
-        kind: LimitedKind::Instance,
-        on: [LimitedMethod::Create, LimitedMethod::Update].into(),
+        kind: ConstrainedKind::Instance,
+        on: [ConstrainedMethod::Create, ConstrainedMethod::Update].into(),
         expression: "resource.spec.vcpus <= 8".to_owned(),
         message: "At most 8 vCPUs.".to_owned(),
         etag: serde_json::from_str(r#""opaque""#).unwrap_or_else(|e| unreachable!("{e}")),

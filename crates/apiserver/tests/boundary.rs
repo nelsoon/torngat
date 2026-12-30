@@ -14,8 +14,8 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use torngat_api::access::{CreateEligibilityRequest, CreateSupportRequest};
 use torngat_api::constraints::PutConstraintsRequest;
-use torngat_api::custom_limit::{
-    CreateCustomLimitRequest, TestCustomLimitRequest, UpdateCustomLimitRequest,
+use torngat_api::custom_constraint::{
+    CreateCustomConstraintRequest, TestCustomConstraintRequest, UpdateCustomConstraintRequest,
 };
 use torngat_api::deny::CreateDenyRuleRequest;
 use torngat_api::group::CreateGroupRequest;
@@ -680,7 +680,7 @@ fn flat() -> [Top; 3] {
         },
         Top {
             made: (
-                "/v1/orgs/acme/constraints/custom?custom_limit_id=size",
+                "/v1/orgs/acme/constraints/custom?custom_constraint_id=size",
                 limit,
             ),
             one: "/v1/orgs/acme/constraints/custom/size",
@@ -1239,10 +1239,10 @@ async fn every_validate_runs_on_the_other_requests() {
         ),
         (
             Method::POST,
-            "/v1/orgs/acme/constraints/custom?custom_limit_id=size",
+            "/v1/orgs/acme/constraints/custom?custom_constraint_id=size",
             json!({"kind": "instance", "on": ["create"], "expression": "(", "message": "No."}),
             |body| {
-                let asked: CreateCustomLimitRequest = serde_json::from_value(body.clone()).unwrap();
+                let asked: CreateCustomConstraintRequest = serde_json::from_value(body.clone()).unwrap();
                 let refused = asked.named(Name::new("size").unwrap()).validate();
                 refused.err().map(|e| e.to_string())
             },
@@ -1251,13 +1251,13 @@ async fn every_validate_runs_on_the_other_requests() {
             Method::PATCH,
             "/v1/orgs/acme/constraints/custom/size",
             json!({"message": " "}),
-            refusal!(UpdateCustomLimitRequest),
+            refusal!(UpdateCustomConstraintRequest),
         ),
         (
             Method::POST,
             "/v1/orgs/acme/constraints/custom:test",
             json!({"expression": "true"}),
-            refusal!(TestCustomLimitRequest),
+            refusal!(TestCustomConstraintRequest),
         ),
         (
             Method::POST,
@@ -1412,7 +1412,7 @@ const SUSPENSION: &str = "/v1/platform/suspensions/{id}";
 /// The kinds above are all of them: every route that changes an object (`PATCH`), and every
 /// collection a client creates one in. Not among them, as they take no object with metadata, a spec
 /// and a status: node registrations, administrator keys, join tokens, role bindings, custom roles, deny
-/// rules, custom limits, tag keys, tags, suspensions, service accounts (`load/tests/accounts.rs`), the settings (`PUT`) and the exchange of a token for a session, whose
+/// rules, custom constraints, tag keys, tags, suspensions, service accounts (`load/tests/accounts.rs`), the settings (`PUT`) and the exchange of a token for a session, whose
 /// body is a client's name; those with a `validate()` are in
 /// [`every_validate_runs_on_the_other_requests`].
 #[test]
@@ -1455,7 +1455,7 @@ fn the_kinds_checked_are_every_kind_a_client_writes() {
                 | "/v1/platform/organizations/{org}/accessRequests"
                 | "/v1/platform/organizations/{org}/accessRequests/{request}"
                 | "/v1/orgs/{org}/constraints/custom"
-                | "/v1/orgs/{org}/constraints/custom/{limit}"
+                | "/v1/orgs/{org}/constraints/custom/{constraint}"
                 | "/v1/orgs/{org}/constraints/custom:test"
                 | "/v1/orgs/{org}/tagKeys"
                 | "/v1/orgs/{org}/tagKeys/{key}/values"

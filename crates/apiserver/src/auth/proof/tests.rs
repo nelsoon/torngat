@@ -192,7 +192,7 @@ fn every_place_that_a_handler_asks_on_is_known() {
         ("access_requests.rs is_to_answer: .lacks_past_a_suspension(", 1),
         ("access_requests.rs list_access_requests: Sees::of(", 1),
         ("access_requests/approve.rs approve_in: .giving_in(", 1),
-        ("custom_limits/trial.rs test_custom_limit: .also_now(", 1),
+        ("custom_constraints/trial.rs test_custom_constraint: .also_now(", 1),
         ("deny_rules.rs that_name:  named_to(", 1),
         ("eligibilities.rs create_in: .giving_in(", 2),
         ("eligibilities.rs get_eligibility: Sees::of(", 1),
@@ -490,8 +490,8 @@ fn every_create_and_resize_is_checked() {
         // The limits themselves, the organizations, the projects, their providers, role bindings, custom
         // roles, deny rules and tags.
         "constraints.rs put_constraints: transact_within",
-        "custom_limits.rs change: transact_within",
-        "custom_limits.rs delete_custom_limits: transact_within",
+        "custom_constraints.rs change: transact_within",
+        "custom_constraints.rs delete_custom_constraints: transact_within",
         "custom_roles.rs write: write_on",
         "deny_rules.rs create_in: write_on",
         "deny_rules.rs delete_in: write_on",

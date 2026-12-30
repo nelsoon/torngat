@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use super::LimitedKind;
+use super::ConstrainedKind;
 use super::views::{ProjectView, Seen, Viewed};
 use crate::Name;
 use crate::compute::InstanceSpec;
@@ -23,7 +23,7 @@ const MAX_TAGS: usize = 2 * MAX_TAGS_PER_NODE;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
-pub struct TestCustomLimitRequest {
+pub struct TestCustomConstraintRequest {
     /// The formula, in CEL.
     pub expression: String,
     /// The whole object, as it would be.
@@ -49,12 +49,12 @@ pub enum SampleObject {
 }
 
 impl SampleObject {
-    pub fn kind(&self) -> LimitedKind {
+    pub fn kind(&self) -> ConstrainedKind {
         match self {
-            Self::Instance(_) => LimitedKind::Instance,
-            Self::Volume(_) => LimitedKind::Volume,
-            Self::Image(_) => LimitedKind::Image,
-            Self::Network(_) => LimitedKind::Network,
+            Self::Instance(_) => ConstrainedKind::Instance,
+            Self::Volume(_) => ConstrainedKind::Volume,
+            Self::Image(_) => ConstrainedKind::Image,
+            Self::Network(_) => ConstrainedKind::Network,
         }
     }
 }
@@ -107,7 +107,7 @@ impl From<SampleProject> for ProjectView {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct ExistingObject {
-    pub kind: LimitedKind,
+    pub kind: ConstrainedKind,
     /// A project of the organization.
     pub project: Name,
     pub name: Name,
@@ -124,10 +124,10 @@ pub enum TrialError {
     Tags,
 }
 
-impl TestCustomLimitRequest {
+impl TestCustomConstraintRequest {
     /// What the formula would be a limit on; refused when the parts do not go together. The formula
     /// and the object are checked as they are for a limit and for a create.
-    pub fn validate(&self) -> Result<LimitedKind, TrialError> {
+    pub fn validate(&self) -> Result<ConstrainedKind, TrialError> {
         let tags = self.project.as_ref().map_or(0, |p| p.tags.len());
         if tags > MAX_TAGS {
             return Err(TrialError::Tags);
@@ -155,7 +155,7 @@ impl TestCustomLimitRequest {
 /// What the formula says of the object.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-pub struct TestCustomLimitResult {
+pub struct TestCustomConstraintResult {
     pub result: FormulaResult,
     /// Why there is no answer, and where in the formula. Only with `no_answer`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -180,7 +180,7 @@ mod tests {
 
     use super::*;
 
-    fn read(body: Value) -> TestCustomLimitRequest {
+    fn read(body: Value) -> TestCustomConstraintRequest {
         serde_json::from_value(body).unwrap()
     }
 
@@ -195,10 +195,10 @@ mod tests {
         let project = json!({"name": "web"});
         let existing = json!({"kind": "volume", "project": "web", "name": "a"});
         let none = Value::Null;
-        let volumes = Ok(LimitedKind::Volume);
+        let volumes = Ok(ConstrainedKind::Volume);
         for (object, project, existing, want) in [
             (&volume("a"), &project, &none, volumes),
-            (&network, &project, &none, Ok(LimitedKind::Network)),
+            (&network, &project, &none, Ok(ConstrainedKind::Network)),
             (&none, &none, &existing, volumes),
             (&volume("a"), &none, &existing, volumes),
             (&volume("b"), &none, &existing, Err(TrialError::Another)),
@@ -230,7 +230,7 @@ mod tests {
     fn the_answer_known_answer() {
         let said = |result, reason: Option<&str>| {
             let reason = reason.map(str::to_owned);
-            serde_json::to_value(TestCustomLimitResult { result, reason }).unwrap()
+            serde_json::to_value(TestCustomConstraintResult { result, reason }).unwrap()
         };
         assert_eq!(said(FormulaResult::True, None), json!({"result": "true"}));
         assert_eq!(said(FormulaResult::False, None), json!({"result": "false"}));

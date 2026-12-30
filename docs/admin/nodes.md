@@ -629,7 +629,7 @@ with its files in `/var/lib/torngat-controller-tenant`: it answers the customers
 uploads of projects there, and holds no connection to a node: a console goes through the serving program. It stops and
 restarts with the controller program. The extension of a release also has the **formula program**,
 which runs twice: `torngat-formulas.service`, as the user `torngat-formulas`, checks and runs the formulas of customers'
-custom limits, and `torngat-formulas-conditions.service`, as the user `torngat-formulas-conditions`, judges the conditions of roles
+custom constraints, and `torngat-formulas-conditions.service`, as the user `torngat-formulas-conditions`, judges the conditions of roles
 and deny rules. While the first does not run on a controller, customers with such limits get
 `503` there for what these are on; without the second, so does whoever a condition could let in or hold back. Neither has files or a network. They start and stop with the controller program too; do not
 enable or start them yourself. Their logs are `journalctl -u torngat-formulas` and `journalctl -u

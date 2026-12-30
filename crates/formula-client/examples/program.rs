@@ -15,7 +15,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use time::OffsetDateTime;
 use torngat_api::Name;
-use torngat_api::custom_limit::LimitedKind;
+use torngat_api::custom_constraint::ConstrainedKind;
 use torngat_formula_client::{
     CallError, Checked, CheckedCondition, Down, Evaluated, Formulas, MAX_CONDITIONS, MAX_FORMULAS,
     NamedTag, Reason,
@@ -23,7 +23,7 @@ use torngat_formula_client::{
 
 type Failure = Box<dyn std::error::Error>;
 
-const VM: LimitedKind = LimitedKind::Instance;
+const VM: ConstrainedKind = ConstrainedKind::Instance;
 /// The vectors that the program answers and the API's scan refuses before: CEL that a plain reader
 /// could take for something else. Any other one that is not sent is a failure.
 const REFUSED_BY_THE_SCAN: [&str; 3] = [

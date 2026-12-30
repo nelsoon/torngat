@@ -755,18 +755,18 @@ torngat deny-rule delete acme/no-changes
 
 See [deny rules](../user/access.md#deny-rules-what-nobody-may-do-whatever-their-roles).
 
-## Limits with a formula
+## Custom constraints
 
 ```sh
-torngat custom-limit create acme/size --kind instance|volume|image|network [--on create,update]
+torngat custom-constraint create acme/size --kind instance|volume|image|network [--on create,update]
                             --expression FORMULA | --expression-file FILE --message TEXT
-torngat custom-limit list --org acme
-torngat custom-limit show acme/size
-torngat custom-limit update acme/size [--on create,update] [--expression FORMULA | --expression-file FILE] [--message TEXT]
-torngat custom-limit test --org acme --kind instance|volume|image|network --expression FORMULA | --expression-file FILE
+torngat custom-constraint list --org acme
+torngat custom-constraint show acme/size
+torngat custom-constraint update acme/size [--on create,update] [--expression FORMULA | --expression-file FILE] [--message TEXT]
+torngat custom-constraint test --org acme --kind instance|volume|image|network --expression FORMULA | --expression-file FILE
                           --object-file FILE --in-project NAME [--tag KEY=VALUE ...] | --existing PROJECT/NAME [--object-file FILE]
-torngat custom-limit delete acme/size
-torngat custom-limit delete-all acme [--confirm acme]
+torngat custom-constraint delete acme/size
+torngat custom-constraint delete-all acme [--confirm acme]
 ```
 
 - A limit is written `ORG/LIMIT` and is for all the projects of the organization: `--project` is refused.
@@ -782,7 +782,7 @@ torngat custom-limit delete-all acme [--confirm acme]
   platform, or a return to the version before, look first whether the other version reads them.
 - The limits hold for the organization's super admin too.
 
-See [limits with a formula](../user/projects.md#limits-with-a-formula).
+See [limits with a formula](../user/projects.md#custom-constraints).
 
 ## Tags
 

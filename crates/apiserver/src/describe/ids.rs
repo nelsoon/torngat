@@ -165,31 +165,31 @@ pub(super) const SHARED: [(&str, &str); 115] = [
     ),
     (
         "GET /v1/orgs/{org}/constraints/custom",
-        "tenancy.customLimits.list",
+        "tenancy.customConstraints.list",
     ),
     (
         "POST /v1/orgs/{org}/constraints/custom",
-        "tenancy.customLimits.create",
+        "tenancy.customConstraints.create",
     ),
     (
         "DELETE /v1/orgs/{org}/constraints/custom",
-        "tenancy.customLimits.deleteUnreadable",
+        "tenancy.customConstraints.deleteUnreadable",
     ),
     (
         "POST /v1/orgs/{org}/constraints/custom:test",
-        "tenancy.customLimits.test",
+        "tenancy.customConstraints.test",
     ),
     (
-        "GET /v1/orgs/{org}/constraints/custom/{limit}",
-        "tenancy.customLimits.get",
+        "GET /v1/orgs/{org}/constraints/custom/{constraint}",
+        "tenancy.customConstraints.get",
     ),
     (
-        "PATCH /v1/orgs/{org}/constraints/custom/{limit}",
-        "tenancy.customLimits.update",
+        "PATCH /v1/orgs/{org}/constraints/custom/{constraint}",
+        "tenancy.customConstraints.update",
     ),
     (
-        "DELETE /v1/orgs/{org}/constraints/custom/{limit}",
-        "tenancy.customLimits.delete",
+        "DELETE /v1/orgs/{org}/constraints/custom/{constraint}",
+        "tenancy.customConstraints.delete",
     ),
     ("GET /v1/orgs/{org}/catalog/images", "catalog.images.list"),
     (

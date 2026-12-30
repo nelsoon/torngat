@@ -1,10 +1,10 @@
-//! The custom limits of an organization ([`crate::custom_limits`], #561): what is stored, when, and
+//! The custom constraints of an organization ([`crate::custom_constraints`], #561): what is stored, when, and
 //! what the formula program is asked for it. The program here is a stand-in
 //! ([`testing::FormulaProgram`]): what it says of a formula is what the test says.
 
 use axum::Extension;
 use axum::extract::{Path, State};
-use torngat_api::custom_limit::{CustomLimitsRecord, MAX_DEPTH, MAX_NODES, MAX_PER_KIND};
+use torngat_api::custom_constraint::{CustomConstraintsRecord, MAX_DEPTH, MAX_NODES, MAX_PER_KIND};
 use torngat_store::Versioned;
 
 use super::*;
@@ -60,7 +60,7 @@ fn one(name: &str) -> String {
 }
 
 fn new(name: &str) -> String {
-    format!("{CUSTOM}?custom_limit_id={name}")
+    format!("{CUSTOM}?custom_constraint_id={name}")
 }
 
 impl Env {
@@ -74,14 +74,14 @@ impl Env {
         self.store.get(&at(RECORD)).await.unwrap()
     }
 
-    async fn custom_limits(&self) -> CustomLimitsRecord {
-        CustomLimitsRecord::decode(&self.stored_custom().await.unwrap().value).unwrap()
+    async fn custom_constraints(&self) -> CustomConstraintsRecord {
+        CustomConstraintsRecord::decode(&self.stored_custom().await.unwrap().value).unwrap()
     }
 }
 
 /// What the program said of the formula is kept with it, and not shown; so is who made it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_custom_limit_is_checked_and_kept_and_read_by_all() {
+async fn a_custom_constraint_is_checked_and_kept_and_read_by_all() {
     let e = env(measured).await;
     e.grant(&org(), "admin", "ann").await;
     e.grant(&org(), "viewer", "vera").await;
@@ -100,7 +100,7 @@ async fn a_custom_limit_is_checked_and_kept_and_read_by_all() {
     assert_eq!(asked[0]["formulas"], json!(["resource.spec.vcpus <= 8"]));
     assert_eq!(asked[0]["env"], "limit/instance/1");
 
-    let record = e.custom_limits().await;
+    let record = e.custom_constraints().await;
     let kept = record.get("size").unwrap();
     assert_eq!(kept.names, ["resource.spec.vcpus"]);
     assert_eq!((kept.depth, kept.nodes), (2, 3));
@@ -131,7 +131,7 @@ async fn a_custom_limit_is_checked_and_kept_and_read_by_all() {
     // None of it is the record that cannot be read.
     let (status, said) = e.sends("DELETE", CUSTOM, json!(null)).await;
     assert_eq!(status, 400);
-    let why = "orgs/acme has custom limits that can be read: delete each by its name";
+    let why = "orgs/acme has custom constraints that can be read: delete each by its name";
     assert_eq!(said["error"]["message"], why);
     let gone = e.sends("DELETE", &one("size"), json!(null)).await;
     assert_eq!(gone, (200, json!({})));
@@ -143,7 +143,7 @@ async fn a_custom_limit_is_checked_and_kept_and_read_by_all() {
 
 /// The names and the counts are refused before the program is asked; a page is by name.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn what_the_stored_custom_limits_refuse_asks_no_program() {
+async fn what_the_stored_custom_constraints_refuse_asks_no_program() {
     let e = env(measured).await;
     for i in 0..MAX_PER_KIND {
         let (status, made) = e
@@ -197,7 +197,7 @@ async fn what_the_stored_custom_limits_refuse_asks_no_program() {
 /// #561, Q801 b: a limit is replaced in one write, once its new formula is checked. What leaves the
 /// formula as it is asks nothing, and what changes nothing writes nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_custom_limit_is_replaced_in_one_write() {
+async fn a_custom_constraint_is_replaced_in_one_write() {
     let says: Says = |request| {
         if request["formulas"] == json!(["bad"]) {
             return Some(json!([{"failed": "unknown_name", "at": 0}]));
@@ -209,7 +209,7 @@ async fn a_custom_limit_is_replaced_in_one_write() {
         .sends("POST", &new("size"), limit("volume", "resource.name"))
         .await
         .1;
-    let first = e.custom_limits().await.get("size").unwrap().clone();
+    let first = e.custom_constraints().await.get("size").unwrap().clone();
     let patch = async |body: Value| e.sends("PATCH", &one("size"), body).await;
 
     // Nothing, or what it is already.
@@ -237,7 +237,7 @@ async fn a_custom_limit_is_replaced_in_one_write() {
         (&json!("Smaller."), &json!(["update"]))
     );
     assert_eq!(e.program.asked().len(), asked, "the formula is as it was");
-    let kept = e.custom_limits().await.get("size").unwrap().clone();
+    let kept = e.custom_constraints().await.get("size").unwrap().clone();
     assert_eq!(kept.names, first.names);
 
     // Of the revision it was read at.
@@ -246,7 +246,7 @@ async fn a_custom_limit_is_replaced_in_one_write() {
     let next = json!({"expression": "resource.labels", "etag": told["etag"]});
     let (status, next) = patch(next).await;
     assert_eq!(status, 200, "{next}");
-    let record = e.custom_limits().await;
+    let record = e.custom_constraints().await;
     let kept = record.get("size").unwrap();
     assert_eq!(kept.limit.expression, "resource.labels");
     assert_eq!(kept.names, ["resource.labels"]);
@@ -388,7 +388,7 @@ async fn without_the_formula_program_nothing_is_made_and_all_can_be_deleted() {
             200,
             "{what}"
         );
-        assert_eq!(e.custom_limits().await, CustomLimitsRecord::default());
+        assert_eq!(e.custom_constraints().await, CustomConstraintsRecord::default());
         e.store.shutdown().await.unwrap();
     }
 }
@@ -396,14 +396,14 @@ async fn without_the_formula_program_nothing_is_made_and_all_can_be_deleted() {
 /// A record that cannot be read is never read as no limit, and no limit takes its place: it is
 /// deleted whole, which is all that can be done with it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn custom_limits_that_cannot_be_read_are_deleted_whole() {
+async fn custom_constraints_that_cannot_be_read_are_deleted_whole() {
     let e = env(measured).await;
     assert_eq!(
         e.sends("DELETE", CUSTOM, json!(null)).await.0,
         400,
         "there are none"
     );
-    let none = "orgs/acme has no custom limits that cannot be read";
+    let none = "orgs/acme has no custom constraints that cannot be read";
     let said = e.sends("DELETE", CUSTOM, json!(null)).await.1;
     assert_eq!(said["error"]["message"], none);
     e.put_raw(RECORD, b"{\"v\":2,\"limits\":[]}".to_vec()).await;
@@ -419,7 +419,7 @@ async fn custom_limits_that_cannot_be_read_are_deleted_whole() {
         let reason = &said["error"]["details"][0]["reason"];
         assert_eq!(
             (status, reason),
-            (503, &json!("CUSTOM_LIMITS_UNREADABLE")),
+            (503, &json!("CUSTOM_CONSTRAINTS_UNREADABLE")),
             "{method} {uri}"
         );
     }
@@ -437,14 +437,14 @@ async fn custom_limits_that_cannot_be_read_are_deleted_whole() {
 
 /// Changes at one moment: each is made on what the others left, or refused.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn custom_limits_made_at_once_are_all_kept_within_the_bound() {
+async fn custom_constraints_made_at_once_are_all_kept_within_the_bound() {
     let e = env(measured).await;
     let made = (0..MAX_PER_KIND + 2).map(|i| {
         let (e, uri) = (&e, new(&format!("v-{i}")));
         async move { e.sends("POST", &uri, limit("volume", "true")).await }
     });
     let answers = futures_util::future::join_all(made).await;
-    let kept = e.custom_limits().await.limits().len();
+    let kept = e.custom_constraints().await.limits().len();
     let ok = answers.iter().filter(|(status, _)| *status == 200).count();
     assert_eq!(ok, kept, "{answers:?}");
     assert!((1..=MAX_PER_KIND).contains(&kept), "{answers:?}");
@@ -467,7 +467,7 @@ async fn one_name_is_not_made_twice_at_once() {
     let (a, b) = tokio::join!(create("1 < 2"), create("2 < 3"));
     let (made, refused) = if a.0 == 200 { (a, b) } else { (b, a) };
     assert_eq!((made.0, refused.0), (200, 409), "{} {}", made.1, refused.1);
-    let kept = e.custom_limits().await;
+    let kept = e.custom_constraints().await;
     assert_eq!(kept.limits().len(), 1);
     let formula = &kept.get("size").unwrap().limit.expression;
     assert_eq!(made.1["expression"], json!(formula));
@@ -483,9 +483,9 @@ async fn one_name_is_not_made_twice_at_once() {
     // The write fails first for the state key alone, so that the request is decided again.
     change_state(&e.st, &org(), e.acme, Meanwhile::PutBack).await;
     let asked = e.program.asked().len();
-    let q = serde_json::from_value(json!({"custom_limit_id": "size"}));
+    let q = serde_json::from_value(json!({"custom_constraint_id": "size"}));
     let body = serde_json::from_value(limit("volume", "3 < 4"));
-    let made = crate::custom_limits::create_custom_limit(
+    let made = crate::custom_constraints::create_custom_constraint(
         State(e.st.clone()),
         Extension(testing::principal()),
         Extension(by),
@@ -533,7 +533,7 @@ async fn a_formula_is_not_put_on_a_kind_it_was_not_checked_for() {
     // The write fails first for the state key alone, so that the request is decided again.
     change_state(&e.st, &org(), e.acme, Meanwhile::PutBack).await;
     let body = serde_json::from_value(json!({"expression": "resource.spec.size_gib < 9"}));
-    let changed = crate::custom_limits::update_custom_limit(
+    let changed = crate::custom_constraints::update_custom_constraint(
         State(e.st.clone()),
         Extension(testing::principal()),
         Extension(by),
@@ -546,9 +546,9 @@ async fn a_formula_is_not_put_on_a_kind_it_was_not_checked_for() {
     e.store.shutdown().await.unwrap();
 }
 
-/// A suspended organization's custom limits are read, and not changed; they go with the organization.
+/// A suspended organization's custom constraints are read, and not changed; they go with the organization.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn custom_limits_are_suspended_and_deleted_with_the_organization() {
+async fn custom_constraints_are_suspended_and_deleted_with_the_organization() {
     let e = env(measured).await;
     e.grant(&org(), "admin", "ann").await;
     assert_eq!(

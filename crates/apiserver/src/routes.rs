@@ -976,7 +976,7 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
         access_requests, allowed,
         auth::browser,
         auth::passkey::{enrolment, program, providers},
-        catalog, console, constraints, custom_limits, custom_roles, deny_rules, eligibilities,
+        catalog, console, constraints, custom_constraints, custom_roles, deny_rules, eligibilities,
         super_admin, suspensions, groups, identity_providers, images, networks, outside, power,
         quotas as customers_quotas, role_bindings, service_accounts, storage, tag_bindings, tags,
         tenancy, tokens, troubleshoot, trusts, users,
@@ -1052,8 +1052,8 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
     const PROJECT_BINDINGS: &str = "/v1/orgs/{org}/projects/{project}/roleBindings";
     const PROJECT_BINDING: &str = "/v1/orgs/{org}/projects/{project}/roleBindings/{binding}";
     const CONSTRAINTS: &str = "/v1/orgs/{org}/constraints";
-    const CUSTOM_LIMITS: &str = "/v1/orgs/{org}/constraints/custom";
-    const CUSTOM_LIMIT: &str = "/v1/orgs/{org}/constraints/custom/{limit}";
+    const CUSTOM_CONSTRAINTS: &str = "/v1/orgs/{org}/constraints/custom";
+    const CUSTOM_CONSTRAINT: &str = "/v1/orgs/{org}/constraints/custom/{constraint}";
     const CUSTOM_ROLES: &str = "/v1/orgs/{org}/roles";
     const CUSTOM_ROLE: &str = "/v1/orgs/{org}/roles/{role}";
     const DENY_RULES: &str = "/v1/orgs/{org}/denyRules";
@@ -2213,52 +2213,52 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
     )
     .add(
         Get,
-        CUSTOM_LIMITS,
+        CUSTOM_CONSTRAINTS,
         Reads,
         organization(TenancyConstraintsGet),
-        custom_limits::list_custom_limits,
+        custom_constraints::list_custom_constraints,
     )
     .add(
         Post,
-        CUSTOM_LIMITS,
+        CUSTOM_CONSTRAINTS,
         Writes,
         organization(TenancyConstraintsUpdate),
-        custom_limits::create_custom_limit,
+        custom_constraints::create_custom_constraint,
     )
     .add(
         Delete,
-        CUSTOM_LIMITS,
+        CUSTOM_CONSTRAINTS,
         Writes,
         organization(TenancyConstraintsUpdate),
-        custom_limits::delete_custom_limits,
+        custom_constraints::delete_custom_constraints,
     )
     .add(
         Post,
         "/v1/orgs/{org}/constraints/custom:test",
         Writes,
         organization(TenancyConstraintsUpdate),
-        custom_limits::test_custom_limit,
+        custom_constraints::test_custom_constraint,
     )
     .add(
         Get,
-        CUSTOM_LIMIT,
+        CUSTOM_CONSTRAINT,
         Reads,
         organization(TenancyConstraintsGet),
-        custom_limits::get_custom_limit,
+        custom_constraints::get_custom_constraint,
     )
     .add(
         Patch,
-        CUSTOM_LIMIT,
+        CUSTOM_CONSTRAINT,
         Writes,
         organization(TenancyConstraintsUpdate),
-        custom_limits::update_custom_limit,
+        custom_constraints::update_custom_constraint,
     )
     .add(
         Delete,
-        CUSTOM_LIMIT,
+        CUSTOM_CONSTRAINT,
         Writes,
         organization(TenancyConstraintsUpdate),
-        custom_limits::delete_custom_limit,
+        custom_constraints::delete_custom_constraint,
     )
     .add(
         Get,
@@ -3636,7 +3636,7 @@ mod tests {
 /v1/orgs/{org}/catalog/volumeTypes/{type}
 /v1/orgs/{org}/constraints
 /v1/orgs/{org}/constraints/custom
-/v1/orgs/{org}/constraints/custom/{limit}
+/v1/orgs/{org}/constraints/custom/{constraint}
 /v1/orgs/{org}/constraints/custom:test
 /v1/orgs/{org}/suspensions
 /v1/orgs/{org}/identityProviders
@@ -4037,7 +4037,7 @@ mod tests {
                  PUT /v1/platform/images/{image}/upload/parts/{part}"
             )
         );
-        // A change is a merge patch, but a custom limit's, a custom role's and a suspension's, whose body
+        // A change is a merge patch, but a custom constraint's, a custom role's and a suspension's, whose body
         // is flat.
         let merged = |c: &Call| c.shape.media == Some(crate::shape::MERGE_PATCH);
         let patches = |c: &Call| c.verb == Verb::Patch;
@@ -4045,7 +4045,7 @@ mod tests {
         assert_eq!(
             named(&|c| patches(c) != merged(c)),
             known(
-                "PATCH /v1/orgs/{org}/constraints/custom/{limit}\n\
+                "PATCH /v1/orgs/{org}/constraints/custom/{constraint}\n\
                  PATCH /v1/orgs/{org}/roles/{role}\n\
                  PATCH /v1/platform/suspensions/{id}"
             )
@@ -4658,9 +4658,9 @@ GET /v1/orgs/{org}/constraints/custom tenancy.constraints.get
 POST /v1/orgs/{org}/constraints/custom tenancy.constraints.update
 DELETE /v1/orgs/{org}/constraints/custom tenancy.constraints.update
 POST /v1/orgs/{org}/constraints/custom:test tenancy.constraints.update
-GET /v1/orgs/{org}/constraints/custom/{limit} tenancy.constraints.get
-PATCH /v1/orgs/{org}/constraints/custom/{limit} tenancy.constraints.update
-DELETE /v1/orgs/{org}/constraints/custom/{limit} tenancy.constraints.update
+GET /v1/orgs/{org}/constraints/custom/{constraint} tenancy.constraints.get
+PATCH /v1/orgs/{org}/constraints/custom/{constraint} tenancy.constraints.update
+DELETE /v1/orgs/{org}/constraints/custom/{constraint} tenancy.constraints.update
 GET /v1/orgs/{org}/policy iam.policy.get
 POST /v1/orgs/{org}/policy:troubleshoot iam.policyTroubleshooter.get
 GET /v1/orgs/{org}/folders/{folder}/policy iam.policy.get
@@ -5067,9 +5067,9 @@ GET /v1/orgs/{org}/constraints/custom: viewer, editor, admin, auditor
 POST /v1/orgs/{org}/constraints/custom: admin
 DELETE /v1/orgs/{org}/constraints/custom: admin
 POST /v1/orgs/{org}/constraints/custom:test: admin
-GET /v1/orgs/{org}/constraints/custom/{limit}: viewer, editor, admin, auditor
-PATCH /v1/orgs/{org}/constraints/custom/{limit}: admin
-DELETE /v1/orgs/{org}/constraints/custom/{limit}: admin
+GET /v1/orgs/{org}/constraints/custom/{constraint}: viewer, editor, admin, auditor
+PATCH /v1/orgs/{org}/constraints/custom/{constraint}: admin
+DELETE /v1/orgs/{org}/constraints/custom/{constraint}: admin
 GET /v1/orgs/{org}/policy: admin, auditor
 POST /v1/orgs/{org}/policy:troubleshoot: admin, auditor
 GET /v1/orgs/{org}/folders/{folder}/policy: admin, auditor

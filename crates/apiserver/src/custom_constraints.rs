@@ -1,7 +1,7 @@
-//! An organization's custom limits (#561): their routes and their writes.
+//! An organization's custom constraints (#561): their routes and their writes.
 //!
 //! In the keyspace `iam`, `orgs/<org>/customlimits`: all of them in one record
-//! ([`CustomLimitsRecord`]), so that a request is judged by all as they were at one moment
+//! ([`CustomConstraintsRecord`]), so that a request is judged by all as they were at one moment
 //! ([`judge`]). As for the fixed limits ([`crate::constraints`]), a change of them moves nothing that
 //! says who may do what: what goes by them is written on the condition that they are as read.
 //!
@@ -13,14 +13,14 @@
 //!
 //! A record that cannot be read is not taken for no limit, and no new limit takes its place, which
 //! would hide that there were others: its administrator deletes it whole first
-//! ([`delete_custom_limits`]).
+//! ([`delete_custom_constraints`]).
 
 use axum::extract::{Extension, Path, State};
 use serde::Deserialize;
-use torngat_api::custom_limit::views::VIEW;
-use torngat_api::custom_limit::{
-    CreateCustomLimitRequest, CustomLimit, CustomLimitError, CustomLimitView, CustomLimitsRecord,
-    LANGUAGE, LimitedKind, MAX_DEPTH, MAX_NODES, StoredCustomLimit, UpdateCustomLimitRequest,
+use torngat_api::custom_constraint::views::VIEW;
+use torngat_api::custom_constraint::{
+    CreateCustomConstraintRequest, CustomConstraint, CustomConstraintError, CustomConstraintView, CustomConstraintsRecord,
+    LANGUAGE, ConstrainedKind, MAX_DEPTH, MAX_NODES, StoredCustomConstraint, UpdateCustomConstraintRequest,
     validate_all,
 };
 use torngat_api::view::Empty;
@@ -48,53 +48,53 @@ mod judge;
 mod trial;
 
 pub(crate) use judge::judged;
-pub use trial::test_custom_limit;
+pub use trial::test_custom_constraint;
 
-impl From<CustomLimitError> for ApiError {
-    fn from(e: CustomLimitError) -> Self {
+impl From<CustomConstraintError> for ApiError {
+    fn from(e: CustomConstraintError) -> Self {
         invalid(e)
     }
 }
 
-const KIND: &str = "custom limit";
+const KIND: &str = "custom constraint";
 
 fn limits_key(org: &Name) -> Result<Key, ApiError> {
     store_key("iam", &["orgs", org.as_str(), "customlimits"])
 }
 
 fn limit_path(org: &Name, limit: &Name) -> String {
-    format!("orgs/{org}/constraints/custom/{limit}")
+    format!("orgs/{org}/constraints/custom/{constraint}")
 }
 
-/// The custom limits of `org`, and what they were read from: at revision 0 while there are none.
-async fn stored(st: &AppState, org: &Name) -> Result<(CustomLimitsRecord, Versioned), ApiError> {
+/// The custom constraints of `org`, and what they were read from: at revision 0 while there are none.
+async fn stored(st: &AppState, org: &Name) -> Result<(CustomConstraintsRecord, Versioned), ApiError> {
     let Some(found) = st.seam.get(&limits_key(org)?).await? else {
         let none = Versioned {
             value: Vec::new(),
             revision: 0,
         };
-        return Ok((CustomLimitsRecord::default(), none));
+        return Ok((CustomConstraintsRecord::default(), none));
     };
-    let record = CustomLimitsRecord::decode(&found.value).map_err(|error| {
-        tracing::error!(%org, %error, "the stored custom limits of an organization cannot be used");
-        ApiError::CustomLimitsUnreadable(org.clone())
+    let record = CustomConstraintsRecord::decode(&found.value).map_err(|error| {
+        tracing::error!(%org, %error, "the stored custom constraints of an organization cannot be used");
+        ApiError::CustomConstraintsUnreadable(org.clone())
     })?;
     Ok((record, found))
 }
 
 fn found<'a>(
-    record: &'a CustomLimitsRecord,
+    record: &'a CustomConstraintsRecord,
     org: &Name,
     limit: &Name,
-) -> Result<&'a StoredCustomLimit, ApiError> {
+) -> Result<&'a StoredCustomConstraint, ApiError> {
     let found = record.get(limit.as_str());
     found.ok_or_else(|| ApiError::NotFound(limit_path(org, limit)))
 }
 
 /// `limit` as everyone of the organization reads it.
-fn shown(st: &AppState, limit: &StoredCustomLimit, revision: u64) -> CustomLimitView {
+fn shown(st: &AppState, limit: &StoredCustomConstraint, revision: u64) -> CustomConstraintView {
     let of = limit.limit.clone();
-    CustomLimitView {
+    CustomConstraintView {
         name: of.name,
         kind: of.kind,
         on: of.on,
@@ -113,7 +113,7 @@ fn shown(st: &AppState, limit: &StoredCustomLimit, revision: u64) -> CustomLimit
 async fn checked(
     turn: &Turn<'_>,
     org: &Name,
-    (kind, expression): (LimitedKind, &str),
+    (kind, expression): (ConstrainedKind, &str),
 ) -> Result<(Measured, String), ApiError> {
     let answer = turn.check(kind, &[expression]).await;
     let mut answer = answer.map_err(|why| unanswered(org, why))?;
@@ -140,14 +140,14 @@ pub(crate) fn at_character(why: &str, at: Option<u32>) -> String {
 }
 
 /// Why a formula of a limit on `kind` is refused, after "expression".
-fn in_words(reason: Reason, kind: LimitedKind) -> &'static str {
+fn in_words(reason: Reason, kind: ConstrainedKind) -> &'static str {
     match reason {
         Reason::Syntax => "is not a formula in CEL",
         Reason::UnknownName => match kind {
-            LimitedKind::Instance => "names what a limit on instances cannot read",
-            LimitedKind::Volume => "names what a limit on volumes cannot read",
-            LimitedKind::Image => "names what a limit on images cannot read",
-            LimitedKind::Network => "names what a limit on networks cannot read",
+            ConstrainedKind::Instance => "names what a limit on instances cannot read",
+            ConstrainedKind::Volume => "names what a limit on volumes cannot read",
+            ConstrainedKind::Image => "names what a limit on images cannot read",
+            ConstrainedKind::Network => "names what a limit on networks cannot read",
         },
         Reason::Type => "is not true or false, or uses a value where another type is needed",
         Reason::NotAllowed => "uses a part of CEL that is not allowed in a limit",
@@ -161,18 +161,18 @@ fn in_words(reason: Reason, kind: LimitedKind) -> &'static str {
 // ---------- the write ----------
 
 fn moved() -> ApiError {
-    ApiError::Aborted("the custom limits changed: read them again and retry".into())
+    ApiError::Aborted("the custom constraints changed: read them again and retry".into())
 }
 
-/// Changes the custom limits of `org` by `edit`, which gets them again when they changed before they
+/// Changes the custom constraints of `org` by `edit`, which gets them again when they changed before they
 /// were written, and says whether it changed them. They as they are then, and their revision.
 async fn change(
     st: &AppState,
     within: &Resolved,
     org: &Name,
     log: impl Fn(&Result<u64, StoreError>),
-    edit: impl Fn(&mut CustomLimitsRecord, &Versioned) -> Result<bool, ApiError>,
-) -> Result<(CustomLimitsRecord, u64), ApiError> {
+    edit: impl Fn(&mut CustomConstraintsRecord, &Versioned) -> Result<bool, ApiError>,
+) -> Result<(CustomConstraintsRecord, u64), ApiError> {
     let key = limits_key(org)?;
     for failed in 0..CAS_RETRIES {
         if failed > 0 {
@@ -202,12 +202,12 @@ async fn change(
 
 // ---------- the routes ----------
 
-pub async fn list_custom_limits(
+pub async fn list_custom_constraints(
     State(st): State<AppState>,
     Extension(authorized): Extension<Authorized>,
     Path(org): Path<String>,
     q: Params<ListQuery>,
-) -> Result<Show<ListResponse<CustomLimitView>>, ApiError> {
+) -> Result<Show<ListResponse<CustomConstraintView>>, ApiError> {
     let q = query(q)?;
     let org = name("organization", &org)?;
     authorized.there()?;
@@ -219,11 +219,11 @@ pub async fn list_custom_limits(
     Ok(Show(pages::of(q.page_size, items, None)))
 }
 
-pub async fn get_custom_limit(
+pub async fn get_custom_constraint(
     State(st): State<AppState>,
     Extension(authorized): Extension<Authorized>,
     Path((org, limit)): Path<(String, String)>,
-) -> Result<Show<CustomLimitView>, ApiError> {
+) -> Result<Show<CustomConstraintView>, ApiError> {
     let org = name("organization", &org)?;
     let limit = name(KIND, &limit)?;
     authorized.there()?;
@@ -237,19 +237,19 @@ pub async fn get_custom_limit(
 
 #[derive(Debug, Deserialize)]
 #[cfg_attr(feature = "describe", derive(schemars::JsonSchema))]
-pub struct CreateCustomLimitQuery {
-    custom_limit_id: String,
+pub struct CreateCustomConstraintQuery {
+    custom_constraint_id: String,
 }
 
-pub async fn create_custom_limit(
+pub async fn create_custom_constraint(
     State(st): State<AppState>,
     Extension(by): Extension<Principal>,
     Extension(authorized): Extension<Authorized>,
     Path(org): Path<String>,
-    q: Params<CreateCustomLimitQuery>,
-    b: Body<Only<CreateCustomLimitRequest>>,
-) -> Result<Show<CustomLimitView>, ApiError> {
-    let id = name(KIND, &query(q)?.custom_limit_id)?;
+    q: Params<CreateCustomConstraintQuery>,
+    b: Body<Only<CreateCustomConstraintRequest>>,
+) -> Result<Show<CustomConstraintView>, ApiError> {
+    let id = name(KIND, &query(q)?.custom_constraint_id)?;
     let org = name("organization", &org)?;
     let Only(asked) = body(b)?;
     let limit = asked.named(id);
@@ -258,17 +258,17 @@ pub async fn create_custom_limit(
     in_own_task(async move { create_in(&st, &by, &within, &org, limit).await }).await
 }
 
-/// The rest of [`create_custom_limit`]. What the limits that are stored refuse is refused before the
+/// The rest of [`create_custom_constraint`]. What the limits that are stored refuse is refused before the
 /// program is asked, and looked at again for the write.
 async fn create_in(
     st: &AppState,
     by: &Principal,
     within: &Resolved,
     org: &Name,
-    limit: CustomLimit,
-) -> Result<Show<CustomLimitView>, ApiError> {
+    limit: CustomConstraint,
+) -> Result<Show<CustomConstraintView>, ApiError> {
     let what = limit_path(org, &limit.name);
-    let has_room = |record: &CustomLimitsRecord| {
+    let has_room = |record: &CustomConstraintsRecord| {
         if record.get(limit.name.as_str()).is_some() {
             return Err(ApiError::AlreadyExists(what.clone()));
         }
@@ -283,7 +283,7 @@ async fn create_in(
     )
     .await?;
     let (time, author) = (now(), by.author());
-    let new = StoredCustomLimit {
+    let new = StoredCustomConstraint {
         limit: limit.clone(),
         language: LANGUAGE.to_owned(),
         view: VIEW,
@@ -306,13 +306,13 @@ async fn create_in(
     Ok(Show(shown(st, &new, revision)))
 }
 
-pub async fn update_custom_limit(
+pub async fn update_custom_constraint(
     State(st): State<AppState>,
     Extension(by): Extension<Principal>,
     Extension(authorized): Extension<Authorized>,
     Path((org, limit)): Path<(String, String)>,
-    b: Body<Flat<UpdateCustomLimitRequest, CustomLimitView>>,
-) -> Result<Show<CustomLimitView>, ApiError> {
+    b: Body<Flat<UpdateCustomConstraintRequest, CustomConstraintView>>,
+) -> Result<Show<CustomConstraintView>, ApiError> {
     let org = name("organization", &org)?;
     let limit = name(KIND, &limit)?;
     let asked = body(b)?;
@@ -326,7 +326,7 @@ pub async fn update_custom_limit(
     .await
 }
 
-/// The rest of [`update_custom_limit`]: the limit is replaced in one write (Q801 b), so there is no
+/// The rest of [`update_custom_constraint`]: the limit is replaced in one write (Q801 b), so there is no
 /// moment without it, and it stays as it was until its new formula is checked. When nothing would
 /// change, nothing is written.
 async fn update_in(
@@ -334,10 +334,10 @@ async fn update_in(
     by: &Principal,
     within: &Resolved,
     (org, limit): (&Name, &Name),
-    (asked, compares): (&Flat<UpdateCustomLimitRequest, CustomLimitView>, bool),
-) -> Result<Show<CustomLimitView>, ApiError> {
+    (asked, compares): (&Flat<UpdateCustomConstraintRequest, CustomConstraintView>, bool),
+) -> Result<Show<CustomConstraintView>, ApiError> {
     // The limit as it is stored, and as it is to be.
-    let both = |record: &CustomLimitsRecord, read: &Versioned| {
+    let both = |record: &CustomConstraintsRecord, read: &Versioned| {
         let old = found(record, org, limit)?;
         check_etag(st.cluster, asked.change.etag.as_ref(), read)?;
         if compares {
@@ -380,7 +380,7 @@ async fn update_in(
     Ok(Show(shown(st, found(&record, org, limit)?, revision)))
 }
 
-pub async fn delete_custom_limit(
+pub async fn delete_custom_constraint(
     State(st): State<AppState>,
     Extension(by): Extension<Principal>,
     Extension(authorized): Extension<Authorized>,
@@ -405,9 +405,9 @@ pub async fn delete_custom_limit(
     .await
 }
 
-/// Deletes the record of all the custom limits, only while it cannot be read: then none can be
+/// Deletes the record of all the custom constraints, only while it cannot be read: then none can be
 /// deleted by its name.
-pub async fn delete_custom_limits(
+pub async fn delete_custom_constraints(
     State(st): State<AppState>,
     Extension(by): Extension<Principal>,
     Extension(authorized): Extension<Authorized>,
@@ -419,10 +419,10 @@ pub async fn delete_custom_limits(
     in_own_task(async move {
         let read = st.seam.get(&key).await?;
         let refused = |why| ApiError::FailedPrecondition(format!("orgs/{org} {why}"));
-        let unreadable = read.ok_or_else(|| refused("has no custom limits that cannot be read"))?;
-        if CustomLimitsRecord::decode(&unreadable.value).is_ok() {
+        let unreadable = read.ok_or_else(|| refused("has no custom constraints that cannot be read"))?;
+        if CustomConstraintsRecord::decode(&unreadable.value).is_ok() {
             return Err(refused(
-                "has custom limits that can be read: delete each by its name",
+                "has custom constraints that can be read: delete each by its name",
             ));
         }
         let read = as_read(key.clone(), Some(unreadable.revision));
@@ -430,7 +430,7 @@ pub async fn delete_custom_limits(
         let object = format!("orgs/{org}");
         log_change(
             &by,
-            "custom limits of",
+            "custom constraints of",
             &object,
             within.uid,
             "deleted",

@@ -95,7 +95,7 @@ torngat org constraints set acme --max-vcpus none
   changed, and sending the request again does not help. An
   `admin` of the organization sets all the limits again, with `--replace`.
 
-### Limits with a formula
+### Custom constraints
 
 An `admin` of the organization can add limits of its own, each with a formula in [CEL](https://cel.dev). They hold for
 everybody in all its projects, beside the limits above.
@@ -103,13 +103,13 @@ everybody in all its projects, beside the limits above.
 With the command-line client:
 
 ```sh
-torngat custom-limit create acme/prod-size --kind instance \
+torngat custom-constraint create acme/prod-size --kind instance \
   --expression 'resource.spec.vcpus <= old.spec.vcpus || resource.spec.vcpus <= 8' \
   --message 'At most 8 vCPUs. Ask the platform team for more.'
-torngat custom-limit list --org acme
-torngat custom-limit show acme/prod-size
-torngat custom-limit update acme/prod-size --message 'At most 8 vCPUs.'
-torngat custom-limit delete acme/prod-size
+torngat custom-constraint list --org acme
+torngat custom-constraint show acme/prod-size
+torngat custom-constraint update acme/prod-size --message 'At most 8 vCPUs.'
+torngat custom-constraint delete acme/prod-size
 ```
 
 A limit is written `ORG/LIMIT`. Put a formula in single quotes, or in a file: `--expression-file size.cel`. `--on create` or
@@ -119,7 +119,7 @@ A limit is written `ORG/LIMIT`. Put a formula in single quotes, or in a file: `-
 The same limit in the API:
 
 ```
-POST /v1/orgs/acme/constraints/custom?custom_limit_id=prod-size
+POST /v1/orgs/acme/constraints/custom?custom_constraint_id=prod-size
 {
   "kind": "instance",
   "on": ["create", "update"],
@@ -149,7 +149,7 @@ POST /v1/orgs/acme/constraints/custom?custom_limit_id=prod-size
 - At most 8 limits on one kind, 1,024 bytes for a formula and 256 characters for a message.
 - `GET /v1/orgs/{org}/constraints/custom` lists them, and `GET`, `PATCH` and `DELETE .../custom/{name}` are for one. A
   `PATCH` with any of `on`, `expression` and `message` replaces the limit in one step: there is no moment without it. Its kind
-  stays. `torngat custom-limit update` does the same.
+  stays. `torngat custom-constraint update` does the same.
 - There is one `etag` for all the limits of the organization: a change of one makes the `etag` of the others old, and a request
   with an old one is refused (`409`). Leave it out when you change several at once.
 
@@ -159,7 +159,7 @@ An `admin` can try a formula on one object before making a limit of it. Nothing 
 
 ```sh
 echo '{"name": "vm1", "spec": {"vcpus": 12, "memory_mib": 4096}}' > vm.json
-torngat custom-limit test --org acme --kind instance --object-file vm.json --in-project web --tag env=prod \
+torngat custom-constraint test --org acme --kind instance --object-file vm.json --in-project web --tag env=prod \
   --expression "!('env' in project.tags && project.tags['env'] == 'prod') || resource.spec.vcpus <= 8"
 ```
 
@@ -192,7 +192,7 @@ A create or a change of what a limit is on can be refused with:
 | `400 CONSTRAINT_VIOLATED` | a formula is false. `error.details` lists every limit that the request is over, those above too; one of these is `custom/` and its name, with its `message`. Ask for something else, or ask an `admin` to change the limit |
 | `400 CONSTRAINT_FAILED` | a formula has no answer for this request: it reads a label or a tag that is not there, divides by zero, or has too much to go through. Sending it again does not help. `error.details` lists these limits: an `admin` corrects or deletes them |
 | `503` "a formula cannot be checked now" | nothing was made or changed. Send the request again. If it stays so while other requests get through, an `admin` makes the formula simpler |
-| `503` "the custom limits of orgs/acme cannot be read" | see the table below: nothing of these four kinds is made or changed until an `admin` deals with it |
+| `503` "the custom constraints of orgs/acme cannot be read" | see the table below: nothing of these four kinds is made or changed until an `admin` deals with it |
 
 And saving a limit with:
 
@@ -202,7 +202,7 @@ And saving a limit with:
 | `400 FAILED_PRECONDITION` | there are 8 limits on that kind already |
 | `409 ALREADY_EXISTS` | the organization has a limit of that name: change that one, or take another name |
 | `503` "a formula cannot be checked now" | nothing was stored. Send the request again. If the same formula stays without an answer while others get one, make it simpler |
-| `503` "the custom limits of orgs/acme cannot be read" (reason `CUSTOM_LIMITS_UNREADABLE`) | what is stored is damaged, or of another version. If the platform was just updated, or put back to the version before, ask its operator first: the limits may be read again later. Else an `admin` deletes all of them, with `torngat custom-limit delete-all ORG` or `DELETE /v1/orgs/{org}/constraints/custom`, and makes them again. That is refused while they can be read |
+| `503` "the custom constraints of orgs/acme cannot be read" (reason `CUSTOM_CONSTRAINTS_UNREADABLE`) | what is stored is damaged, or of another version. If the platform was just updated, or put back to the version before, ask its operator first: the limits may be read again later. Else an `admin` deletes all of them, with `torngat custom-constraint delete-all ORG` or `DELETE /v1/orgs/{org}/constraints/custom`, and makes them again. That is refused while they can be read |
 
 <a id="quota"></a>
 

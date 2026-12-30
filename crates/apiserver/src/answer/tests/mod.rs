@@ -19,8 +19,8 @@ use torngat_api::access::{Actor, Member};
 use torngat_api::compute::{Instance, PowerState};
 use torngat_api::condition::{Condition, ConditionTag, ConditionTagValue};
 use torngat_api::constraints::{Constraints, ConstraintsRecord, ConstraintsSpec};
-use torngat_api::custom_limit::views::VIEW;
-use torngat_api::custom_limit::{CustomLimit, CustomLimitsRecord, LANGUAGE, StoredCustomLimit};
+use torngat_api::custom_constraint::views::VIEW;
+use torngat_api::custom_constraint::{CustomConstraint, CustomConstraintsRecord, LANGUAGE, StoredCustomConstraint};
 use torngat_api::deny::{DenyPrincipal, NewDenyRuleSpec};
 use torngat_api::iam::{
     AccountOwner, Identity, Node, Origin, RoleBinding, RoleName, ServiceAccount,
@@ -102,7 +102,7 @@ const NAMES: [(&str, &str); 24] = [
     ("{folder}", "sites"),
     ("{other}", "partner"),
     ("{trusted}", "prog"),
-    ("{limit}", "prod-size"),
+    ("{constraint}", "prod-size"),
     ("{org}", "acme"),
     ("{project}", "web"),
     ("{provider}", "corp"),
@@ -176,8 +176,8 @@ struct Stored {
     bindings: bool,
     /// The limits of the organization, if some are set.
     limits: Option<ConstraintsSpec>,
-    /// Whether its custom limit, which is always there, can be read.
-    custom_limits_read: bool,
+    /// Whether its custom constraint, which is always there, can be read.
+    custom_constraints_read: bool,
     /// Whether the organization has a super admin, with two passkeys.
     super_admin: bool,
     /// Whether the request for a role for a time has no answer yet.
@@ -295,7 +295,7 @@ impl Stored {
             suspension: None,
             bindings: true,
             limits: None,
-            custom_limits_read: true,
+            custom_constraints_read: true,
             super_admin: false,
             request_waits: false,
             user_disabled: false,
@@ -654,10 +654,10 @@ impl Stored {
             let value = record.encode().unwrap();
             put("iam", &["orgs", "acme", "constraints"], value);
         }
-        let mut custom = CustomLimitsRecord::default();
-        let limit = samples::custom_limit();
-        custom.insert(StoredCustomLimit {
-            limit: CustomLimit {
+        let mut custom = CustomConstraintsRecord::default();
+        let limit = samples::custom_constraint();
+        custom.insert(StoredCustomConstraint {
+            limit: CustomConstraint {
                 name: limit.name,
                 kind: limit.kind,
                 on: limit.on,
@@ -676,7 +676,7 @@ impl Stored {
             updated_by: MARKERS[0].to_owned(),
         });
         let mut custom = custom.encode().unwrap();
-        if !self.custom_limits_read {
+        if !self.custom_constraints_read {
             custom.truncate(1);
         }
         put("iam", &["orgs", "acme", "customlimits"], custom);
@@ -1342,12 +1342,12 @@ fn row(route: &Route) -> Option<Row> {
     }
 
     if route.path.starts_with("/v1/orgs/{org}/constraints/custom") {
-        let row = |ok| Row::new(&[samples::CUSTOM_LIMIT_SHOWN], ok);
+        let row = |ok| Row::new(&[samples::CUSTOM_CONSTRAINT_SHOWN], ok);
         let sent = json!({
             "kind": "volume", "on": ["create"], "expression": "true", "message": "Yes.",
         });
         let stale_too = json!({"etag": crate::revision::etag(testing::cluster(), 1)});
-        let unread = || with(|s| s.custom_limits_read = false);
+        let unread = || with(|s| s.custom_constraints_read = false);
         return Some(match route.verb {
             Verb::Get => {
                 let row = row(ask(live(), "", "")).refuses(503, ask(unread(), "", ""));
@@ -1356,9 +1356,9 @@ fn row(route: &Route) -> Option<Row> {
                     ..row
                 }
             }
-            Verb::Post => row(ask(live(), "custom_limit_id=new", &sent))
-                .refuses(400, ask(live(), "custom_limit_id=new", "{"))
-                .refuses(409, ask(live(), "custom_limit_id=prod-size", &sent)),
+            Verb::Post => row(ask(live(), "custom_constraint_id=new", &sent))
+                .refuses(400, ask(live(), "custom_constraint_id=new", "{"))
+                .refuses(409, ask(live(), "custom_constraint_id=prod-size", &sent)),
             Verb::Patch => row(ask(live(), "", json!({"expression": "true"})))
                 .refuses(400, ask(live(), "", json!({"kind": "volume"})))
                 .refuses(409, ask(live(), "", stale_too)),

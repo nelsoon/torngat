@@ -1,4 +1,4 @@
-//! A formula tried on one object, given or existing ([`TestCustomLimitRequest`]): nothing is stored,
+//! A formula tried on one object, given or existing ([`TestCustomConstraintRequest`]): nothing is stored,
 //! made or changed, and no limit that is stored is looked at.
 //!
 //! It is for whoever may make a limit, and refused under a suspension as that is. The formula is checked
@@ -12,10 +12,10 @@ use axum::Json;
 use serde::Serialize;
 use serde::de::{DeserializeOwned, IgnoredAny};
 use torngat_api::compute::InstanceSpec;
-use torngat_api::custom_limit::views::{Input, ProjectView, Seen, Viewed};
-use torngat_api::custom_limit::{
-    ExistingObject, FormulaResult, Sample, SampleObject, SampleProject, TestCustomLimitRequest,
-    TestCustomLimitResult, TrialError, scan,
+use torngat_api::custom_constraint::views::{Input, ProjectView, Seen, Viewed};
+use torngat_api::custom_constraint::{
+    ExistingObject, FormulaResult, Sample, SampleObject, SampleProject, TestCustomConstraintRequest,
+    TestCustomConstraintResult, TrialError, scan,
 };
 use torngat_api::image::ImageSpec;
 use torngat_api::meta::validate_labels;
@@ -40,12 +40,12 @@ impl From<TrialError> for ApiError {
     }
 }
 
-pub async fn test_custom_limit(
+pub async fn test_custom_constraint(
     State(st): State<AppState>,
     Extension(authorized): Extension<Authorized>,
     Path(org): Path<String>,
-    b: Body<Only<TestCustomLimitRequest>>,
-) -> Result<Show<TestCustomLimitResult>, ApiError> {
+    b: Body<Only<TestCustomConstraintRequest>>,
+) -> Result<Show<TestCustomConstraintResult>, ApiError> {
     let org = name("organization", &org)?;
     let Only(asked) = body(b)?;
     let kind = asked.validate()?;
@@ -68,10 +68,10 @@ pub async fn test_custom_limit(
             Some(SampleObject::Image(o)) => tried(&st, on, Some(o), formula).await,
             Some(SampleObject::Network(o)) => tried(&st, on, Some(o), formula).await,
             None => match kind {
-                LimitedKind::Instance => tried::<InstanceSpec>(&st, on, None, formula).await,
-                LimitedKind::Volume => tried::<VolumeSpec>(&st, on, None, formula).await,
-                LimitedKind::Image => tried::<ImageSpec>(&st, on, None, formula).await,
-                LimitedKind::Network => tried::<NetworkSpec>(&st, on, None, formula).await,
+                ConstrainedKind::Instance => tried::<InstanceSpec>(&st, on, None, formula).await,
+                ConstrainedKind::Volume => tried::<VolumeSpec>(&st, on, None, formula).await,
+                ConstrainedKind::Image => tried::<ImageSpec>(&st, on, None, formula).await,
+                ConstrainedKind::Network => tried::<NetworkSpec>(&st, on, None, formula).await,
             },
         }
     };
@@ -86,12 +86,12 @@ fn in_project(org: &Name, project: &Name) -> Scope {
 }
 
 /// Where the objects of `kind` are, and the permission to read one.
-fn of_kind(kind: LimitedKind) -> (Kind, Permission) {
+fn of_kind(kind: ConstrainedKind) -> (Kind, Permission) {
     match kind {
-        LimitedKind::Instance => (INSTANCES, Permission::ComputeInstancesGet),
-        LimitedKind::Volume => (VOLUMES, Permission::StorageVolumesGet),
-        LimitedKind::Image => (IMAGES, Permission::ComputeImagesGet),
-        LimitedKind::Network => (NETWORKS, Permission::NetworkNetworksGet),
+        ConstrainedKind::Instance => (INSTANCES, Permission::ComputeInstancesGet),
+        ConstrainedKind::Volume => (VOLUMES, Permission::StorageVolumesGet),
+        ConstrainedKind::Image => (IMAGES, Permission::ComputeImagesGet),
+        ConstrainedKind::Network => (NETWORKS, Permission::NetworkNetworksGet),
     }
 }
 
@@ -125,8 +125,8 @@ async fn tried<S>(
     st: &AppState,
     (org, project, existing): (&Name, Option<SampleProject>, Option<ExistingObject>),
     given: Option<Sample<S>>,
-    (kind, expression): (LimitedKind, &str),
-) -> Result<TestCustomLimitResult, ApiError>
+    (kind, expression): (ConstrainedKind, &str),
+) -> Result<TestCustomConstraintResult, ApiError>
 where
     S: Viewed<View: Default + Serialize> + DeserializeOwned,
 {
@@ -161,7 +161,7 @@ where
         // The time was over: another time there may be an answer.
         _ => return Err(ApiError::FormulasUnanswered),
     };
-    Ok(TestCustomLimitResult { result, reason })
+    Ok(TestCustomConstraintResult { result, reason })
 }
 
 /// Why a formula that can be kept has no answer.

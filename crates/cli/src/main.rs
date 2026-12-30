@@ -7,7 +7,7 @@ mod backup;
 mod catalog;
 mod common;
 mod compute;
-mod custom_limit;
+mod custom_constraint;
 mod deny_rule;
 mod eligible;
 mod suspension;
@@ -60,7 +60,7 @@ use common::{
     key_file, parse, patch_read, patch_spec, print, print_json, read,
 };
 use compute::{ImageArgs, ImageCmd, InstanceCmd, image_body, instance_body, parse_ssh_keys};
-use custom_limit::CustomLimitCmd;
+use custom_constraint::CustomConstraintCmd;
 use deny_rule::DenyRuleCmd;
 use suspension::SuspensionCmd;
 use http::{Client, ClusterCa};
@@ -222,9 +222,9 @@ enum Command {
     /// Other organizations: whose people an organization lets in, and to whom it lets its own out
     #[command(subcommand)]
     Outside(ExternalCmd),
-    /// Limits with a formula of an organization: what may be made and changed in all its projects
+    /// Custom constraints of an organization: what may be made and changed in all its projects
     #[command(subcommand)]
-    CustomLimit(CustomLimitCmd),
+    CustomConstraint(CustomConstraintCmd),
     /// Roles: what each holds and where it can be given
     #[command(subcommand)]
     Role(RoleCmd),
@@ -526,7 +526,7 @@ async fn run_plain(cli: &Cli, body: Option<zeroize::Zeroizing<Vec<u8>>>) -> Resu
         Command::Access(cmd) => access::access(c, cli, cmd).await,
         Command::DenyRule(cmd) => deny_rule::run(c, cli, cmd).await,
         Command::External(cmd) => external::run(c, cli, cmd).await,
-        Command::CustomLimit(cmd) => custom_limit::run(c, cli, cmd).await,
+        Command::CustomConstraint(cmd) => custom_constraint::run(c, cli, cmd).await,
         Command::Role(cmd) => access::role(c, cli, cmd).await,
         Command::Tag(cmd) => tag::run(c, cli, cmd).await,
         Command::ServiceAccount(cmd) => service_account::run(c, cli, cmd).await,

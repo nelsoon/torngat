@@ -1,4 +1,4 @@
-//! What the formula of a custom limit can read: for each kind a closed list of fields, its view.
+//! What the formula of a custom constraint can read: for each kind a closed list of fields, its view.
 //!
 //! - A field has the name it has in the object, except where the object's shape would leave it out:
 //!   **every field is always there**, `0`, `false`, empty text or an empty list when it is not set.
@@ -19,7 +19,7 @@ use std::collections::BTreeMap;
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use super::{LimitedKind, LimitedMethod};
+use super::{ConstrainedKind, ConstrainedMethod};
 use crate::compute::{BootDisk, Capability, DiskRef, ImageRef, InstanceSpec, PowerState};
 use crate::image::{ImageSource, ImageSpec, host};
 use crate::network::{InterfaceRef, NetworkSpec};
@@ -42,7 +42,7 @@ macro_rules! typed {
     };
 }
 typed!(u32 => "int", u64 => "int", bool => "bool", String => "string",
-    Name => "string", Capability => "string", LimitedMethod => "string");
+    Name => "string", Capability => "string", ConstrainedMethod => "string");
 
 impl<T: Typed> Typed for Vec<T> {
     fn declared() -> Value {
@@ -159,7 +159,7 @@ view! {
 /// How the object is asked for.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RequestView {
-    pub method: LimitedMethod,
+    pub method: ConstrainedMethod,
 }
 
 /// All that a formula can read.
@@ -176,7 +176,7 @@ pub struct Input<S> {
 impl<S: Default> Input<S> {
     pub fn create(resource: impl Into<Seen<S>>, project: ProjectView) -> Self {
         Self::new(
-            LimitedMethod::Create,
+            ConstrainedMethod::Create,
             Seen::default(),
             resource.into(),
             project,
@@ -188,10 +188,10 @@ impl<S: Default> Input<S> {
         resource: impl Into<Seen<S>>,
         project: ProjectView,
     ) -> Self {
-        Self::new(LimitedMethod::Update, old.into(), resource.into(), project)
+        Self::new(ConstrainedMethod::Update, old.into(), resource.into(), project)
     }
 
-    fn new(method: LimitedMethod, old: Seen<S>, resource: Seen<S>, project: ProjectView) -> Self {
+    fn new(method: ConstrainedMethod, old: Seen<S>, resource: Seen<S>, project: ProjectView) -> Self {
         Self {
             resource,
             old,
@@ -204,7 +204,7 @@ impl<S: Default> Input<S> {
 /// The number of the views of this release, which is kept with each stored limit.
 pub const VIEW: u32 = 1;
 
-impl LimitedKind {
+impl ConstrainedKind {
     /// The view of this kind, with its number, as the formula program is asked for it.
     pub fn view(self) -> &'static str {
         match self {
@@ -217,20 +217,20 @@ impl LimitedKind {
 }
 
 /// The view of `kind` with the type of every field: the content of its file in `formulas/views/`.
-pub fn declaration(kind: LimitedKind) -> Value {
+pub fn declaration(kind: ConstrainedKind) -> Value {
     fn fields<S: Typed>() -> Value {
         json!({
             "resource": Seen::<S>::declared(),
             "old": Seen::<S>::declared(),
             "project": ProjectView::declared(),
-            "request": {"object": {"method": LimitedMethod::declared()}},
+            "request": {"object": {"method": ConstrainedMethod::declared()}},
         })
     }
     let fields = match kind {
-        LimitedKind::Instance => fields::<InstanceView>(),
-        LimitedKind::Volume => fields::<VolumeView>(),
-        LimitedKind::Image => fields::<ImageView>(),
-        LimitedKind::Network => fields::<NetworkView>(),
+        ConstrainedKind::Instance => fields::<InstanceView>(),
+        ConstrainedKind::Volume => fields::<VolumeView>(),
+        ConstrainedKind::Image => fields::<ImageView>(),
+        ConstrainedKind::Network => fields::<NetworkView>(),
     };
     json!({"view": kind.view(), "fields": fields})
 }
@@ -431,7 +431,7 @@ mod tests {
     }
 
     /// The input as JSON, after a look at its declaration.
-    fn seen(kind: LimitedKind, input: &impl Serialize) -> Value {
+    fn seen(kind: ConstrainedKind, input: &impl Serialize) -> Value {
         let v = json(input);
         is_as_declared(&v, &json!({"object": declaration(kind)["fields"]}), "");
         v
@@ -447,7 +447,7 @@ mod tests {
 
         assert_eq!(
             seen(
-                LimitedKind::Instance,
+                ConstrainedKind::Instance,
                 &Input::create(&samples::instance(), project())
             ),
             json!({
@@ -486,7 +486,7 @@ mod tests {
 
         assert_eq!(
             seen(
-                LimitedKind::Volume,
+                ConstrainedKind::Volume,
                 &Input::create(&samples::volume(), project())
             ),
             json!({
@@ -501,7 +501,7 @@ mod tests {
 
         assert_eq!(
             seen(
-                LimitedKind::Image,
+                ConstrainedKind::Image,
                 &Input::create(&samples::image(), project())
             ),
             json!({
@@ -525,7 +525,7 @@ mod tests {
             json!({"kind": "provider", "cidr": "", "provider_network": "public"}),
         ]) {
             assert_eq!(
-                seen(LimitedKind::Network, &Input::create(network, project())),
+                seen(ConstrainedKind::Network, &Input::create(network, project())),
                 json!({
                     "resource": {"name": "net", "labels": labels, "spec": spec},
                     "old": {"name": "", "labels": {}, "spec":
@@ -543,7 +543,7 @@ mod tests {
         let mut after = before.clone();
         after.spec.size_gib = 20;
         let v = seen(
-            LimitedKind::Volume,
+            ConstrainedKind::Volume,
             &Input::update(&before, &after, project()),
         );
         assert_eq!(v["old"]["spec"]["size_gib"], 10);
@@ -608,7 +608,7 @@ mod tests {
     fn the_files_of_the_formula_views_are_not_stale() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../formulas/views");
         let mut files = Vec::new();
-        for kind in LimitedKind::ALL {
+        for kind in ConstrainedKind::ALL {
             let file = format!("{}.json", kind.view().replace('/', "-"));
             let content = format!("{:#}\n", declaration(kind));
             if std::env::var_os("TORNGAT_WRITE_VIEWS").is_some() {

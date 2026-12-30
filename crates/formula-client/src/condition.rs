@@ -1,5 +1,5 @@
 //! What the formula of a condition can read: the view `condition/1`, the tags of the node that is asked
-//! about and the time. The view of a limit is in `torngat_api::custom_limit::views`.
+//! about and the time. The view of a limit is in `torngat_api::custom_constraint::views`.
 //!
 //! A formula can compare a tag with exact values only, and ask whether it is there, so the program tells
 //! every key and value that it names ([`crate::MeasuredCondition::tags`]). Whoever asks for answers

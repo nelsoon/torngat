@@ -2760,7 +2760,7 @@ async fn organizations_let_people_in_and_out() {
 /// command line or a file; a request that one refuses, or that has no answer, says which and how to
 /// see it; and when they cannot be read, that nothing was made and how all are deleted.
 #[tokio::test(flavor = "multi_thread")]
-async fn custom_limits_are_made_changed_and_deleted() {
+async fn custom_constraints_are_made_changed_and_deleted() {
     let e = Env::new().await;
     // The stand-in knows no CEL: a formula is false, has no answer or is true by a word in it.
     let program = testing::FormulaProgram::start(e.dir.path().join("formulas"), |asked| {
@@ -2791,7 +2791,7 @@ async fn custom_limits_are_made_changed_and_deleted() {
         assert!(o.stderr.contains(why), "{args:?}: {}", o.stderr);
         o.stderr
     };
-    let limit = |rest: &[&'static str]| [&["custom-limit"], rest].concat();
+    let limit = |rest: &[&'static str]| [&["custom-constraint"], rest].concat();
     ok(&["org", "create", "acme"]).await;
     ok(&["project", "create", "acme/web"]).await;
 
@@ -2807,7 +2807,7 @@ async fn custom_limits_are_made_changed_and_deleted() {
         "At most 8 vCPUs.",
     ]);
     let o = ok(&made).await;
-    let take_back = "to take it back: torngat custom-limit delete acme/size\n";
+    let take_back = "to take it back: torngat custom-constraint delete acme/size\n";
     assert_eq!(o.stderr, take_back);
     let shown = o.json();
     assert_eq!(shown["on"], json!(["create", "update"]), "both by default");
@@ -2845,7 +2845,7 @@ async fn custom_limits_are_made_changed_and_deleted() {
     let vm = "--project acme/web instance create vm --vcpus 9 --memory-mib 64";
     let vm: Vec<_> = vm.split(' ').collect();
     let said = refused(&vm, 1, "CONSTRAINT_VIOLATED: At most 8 vCPUs.").await;
-    let see = "torngat custom-limit show acme/size\n";
+    let see = "torngat custom-constraint show acme/size\n";
     assert!(said.contains(see), "{said}");
     let label = "resource.labels['team'] == 'a'";
     let change = limit(&["update", "acme/size", "--expression", label]);
@@ -3004,8 +3004,8 @@ async fn custom_limits_are_made_changed_and_deleted() {
     let mut other = vm.clone();
     other[4] = "vm2";
     for args in [other, limit(&["list", "--org", "acme"])] {
-        let said = refused(&args, 1, "the custom limits of orgs/acme cannot be read").await;
-        assert!(said.contains("torngat custom-limit delete-all"), "{said}");
+        let said = refused(&args, 1, "the custom constraints of orgs/acme cannot be read").await;
+        assert!(said.contains("torngat custom-constraint delete-all"), "{said}");
         assert!(said.contains("operator"), "{said}");
         assert!(!said.contains("may have been made"), "{said}");
     }
@@ -6085,7 +6085,7 @@ async fn pasted_key_text_is_never_printed() {
     // element `TORNGAT_…=@` for the rest with the text in that variable.
     let reads: [(&[&str], &str); 9] = [
         (
-            &["custom-limit", "update", "acme/x", "--expression-file=@"],
+            &["custom-constraint", "update", "acme/x", "--expression-file=@"],
             "--expression-file",
         ),
         (&["--key-file=@", "node", "list"], "--key-file"),
@@ -6352,10 +6352,10 @@ async fn key_armour_is_refused_in_every_free_text_input() {
             "--for=all",
             "--permission=@",
         ],
-        vec!["custom-limit", "update", "acme/x", "--expression=@"],
-        vec!["custom-limit", "update", "acme/x", "--message=@"],
-        vec!["custom-limit", "update", "acme/x", "--expression-file=@"],
-        vec!["custom-limit", "delete", "@"],
+        vec!["custom-constraint", "update", "acme/x", "--expression=@"],
+        vec!["custom-constraint", "update", "acme/x", "--message=@"],
+        vec!["custom-constraint", "update", "acme/x", "--expression-file=@"],
+        vec!["custom-constraint", "delete", "@"],
         vec!["tag", "key", "create", "acme/env", "--description=@"],
         vec!["tag", "value", "create", "acme/env", "@"],
         vec!["tag", "attach", "@", "--org=acme"],

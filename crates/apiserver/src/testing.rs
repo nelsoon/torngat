@@ -485,7 +485,7 @@ async fn answer_formulas(
     says: &(dyn Fn(&Value) -> Option<Value> + Send + Sync),
     asked: &Mutex<Vec<Vec<u8>>>,
 ) {
-    use torngat_api::custom_limit::LimitedKind;
+    use torngat_api::custom_constraint::ConstrainedKind;
     use torngat_formula_client::PROTOCOL;
     use torngat_formula_client::frame::{read_frame, write_frame};
     let mut greeted = false;
@@ -499,7 +499,7 @@ async fn answer_formulas(
             json!({"id": request["id"], "results": results})
         } else {
             greeted = true;
-            let mut views = LimitedKind::ALL.map(LimitedKind::view).to_vec();
+            let mut views = ConstrainedKind::ALL.map(ConstrainedKind::view).to_vec();
             views.push("condition/1");
             json!({"protocol": PROTOCOL, "views": views, "implementation": "stand-in 1"})
         };

@@ -478,12 +478,12 @@ fn constraints_shown_fields() {
 }
 
 #[test]
-fn custom_limit_shown_fields() {
+fn custom_constraint_shown_fields() {
     fn is_shown(_: &impl Shown) {}
-    let limit = samples::custom_limit();
+    let limit = samples::custom_constraint();
     is_shown(&limit);
     let seen = paths(&to_json(&limit));
-    assert!(seen.iter().eq(samples::CUSTOM_LIMIT_SHOWN), "{seen:?}");
+    assert!(seen.iter().eq(samples::CUSTOM_CONSTRAINT_SHOWN), "{seen:?}");
 }
 
 #[test]

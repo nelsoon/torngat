@@ -114,7 +114,7 @@ use crate::access::{
 };
 use crate::compute::{InstancePhase, InstanceSpec, InstanceStatus};
 use crate::constraints::Constraints;
-use crate::custom_limit::{CustomLimitView, TestCustomLimitResult};
+use crate::custom_constraint::{CustomConstraintView, TestCustomConstraintResult};
 use crate::deny::{DenyRule, NamedUser};
 use crate::passkey::{
     SuperAdminAccount, PasskeyChallenge, PasskeyEnrolment, ProgramCode,
@@ -177,8 +177,8 @@ shown!(
     FolderView,
     ProjectView,
     Constraints,
-    CustomLimitView,
-    TestCustomLimitResult,
+    CustomConstraintView,
+    TestCustomConstraintResult,
     IdentityProviderView,
     SuspensionView,
     RoleBinding,
