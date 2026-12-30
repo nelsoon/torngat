@@ -90,17 +90,24 @@ pub(crate) struct UserRead {
     /// The name that they have now, for who reads the answer; `None`: there is nobody, or their record
     /// cannot be read. Nothing is decided on it.
     pub(crate) name: Option<String>,
+    /// The groups that they are in now.
+    pub(crate) groups: Vec<Uuid>,
 }
 
 impl UserRead {
-    const fn without_name(found: Found) -> Self {
-        Self { found, name: None }
+    const fn nameless(found: Found) -> Self {
+        Self {
+            found,
+            name: None,
+            groups: Vec::new(),
+        }
     }
 
     fn of(record: Option<&User>) -> Self {
         Self {
             found: Found::of(record),
             name: record.map(|user| user.name().to_owned()),
+            groups: record.map_or_else(Vec::new, |user| user.groups().to_vec()),
         }
     }
 }
@@ -116,7 +123,7 @@ pub(crate) async fn find(
     ids: BTreeSet<&str>,
     by: Instant,
 ) -> Result<Users, ApiError> {
-    let not_there = || UserRead::without_name(Found::NotThere);
+    let not_there = || UserRead::nameless(Found::NotThere);
     let nobody = ids.iter().map(|id| ((*id).to_owned(), not_there()));
     let mut found: Users = nobody.collect();
     let users: Vec<Uuid> = ids.into_iter().filter_map(local_uid).collect();
@@ -133,7 +140,7 @@ pub(crate) async fn find(
         };
         for (n, user) in some.iter().enumerate() {
             let one = match &read {
-                None => UserRead::without_name(Found::Unreadable),
+                None => UserRead::nameless(Found::Unreadable),
                 Some(read) => match read.get(n).and_then(Option::as_ref) {
                     None => not_there(),
                     Some(stored) => UserRead::of(User::decode(uid, *user, &stored.value).as_ref()),

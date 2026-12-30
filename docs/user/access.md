@@ -27,8 +27,8 @@ They run the machines that your instances and disks are on: this is about the pl
 |---|---|
 | `viewer` | read the projects and what is in them, and the [folders](folders.md); no console, and no console output |
 | `editor` | all of that, and create projects, also in a [folder](folders.md); create and change folders; create, change and delete what is in projects; use consoles |
-| `admin` | all that an editor can do, and change and delete projects, delete folders, manage the identity providers, the [local users](#local-users) and their [groups](#groups-of-local-users), the [tag](tags.md) keys, attach tags and take them off, set the [limits](projects.md#limits-of-the-organization) of the organization, give and take back roles, and make and delete deny rules. An `admin` of one project alone can neither make tag keys nor attach tags |
-| `auditor` | read the projects' settings, the folders, the identity providers, the [local users](#local-users) and their groups, who has which role, who may ask for one, the deny rules, and the organization's emergency account; not what is in the projects |
+| `admin` | all that an editor can do, and change and delete projects, delete folders, manage the identity providers, the [local users](#local-users) and their [groups](users.md#groups), the [tag](tags.md) keys, attach tags and take them off, set the [limits](projects.md#limits-of-the-organization) of the organization, give and take back roles, and make and delete deny rules. An `admin` of one project alone can neither make tag keys nor attach tags |
+| `auditor` | read the projects' settings, the folders, the identity providers, the [local users](#local-users) and their groups, who has which role and [why](#why-somebody-may-do-something-or-may-not), who may ask for one, the deny rules, and the organization's emergency account; not what is in the projects |
 | `service-account-key-admin` | read the [service accounts](service-accounts.md), and make and delete their keys; nothing else |
 
 **Whoever has `service-account-key-admin` can act as any service account of the organization**, one that is `admin` too: they
@@ -177,8 +177,8 @@ the last lines name those that would do. It changes nothing.
   too): ask on the organization. A deny rule on the project can still refuse them, and the refusal names that rule.
 - **It says nothing of people and service accounts of another organization**: ask an administrator of theirs about the account itself, and
   look at the role bindings here with `torngat access list`.
-- **A [local user](#local-users)** is asked about as `user:local/marie`. They are in no group. One
-  who is disabled is told as the people of a disabled identity provider are: `denied`, on a line of its own, with no role named.
+- **A [local user](#local-users)** is asked about as `user:local/marie`. Leave out their
+  groups: your organization knows them. One who is disabled is told as the people of a disabled identity provider are: `denied`, on a line of its own, with no role named.
 - `allowed` for `iam.users.resetPasskeys` does not cover the passkeys of another `admin`, or of one whom an
   eligibility names for it: only the [emergency account](#the-emergency-account) resets those.
 - `iam.groups.addMember` is `allowed` for an `admin` whose role has a condition, who can add nobody to a [group](users.md#groups), and for one
@@ -647,31 +647,7 @@ the last `admin`:
 ## Local users
 
 A **local user** is a person whose account your organization keeps here, with no identity provider. An `admin` creates them, gives them a
-code for their first passkey, and disables, resets or deletes them: see [Local users](users.md).
-
-### Groups of local users
-
-Local users can be in **groups**, which an `admin` makes in the API. A group of your identity provider is another thing: that one is
-managed there.
-
-```
-POST /v1/orgs/acme/groups?group_id=network-team
-{"spec": {"display_name": "Network team"}}
-
-POST /v1/orgs/acme/groups/network-team:addMember
-{"user": "marie"}
-```
-
-- **Whoever is added or removed is signed out**, and has the groups of now once they sign in again. To add somebody who is in the group
-  already changes nothing, and so does to remove somebody who is not.
-- `:removeMember`, with the same body, takes somebody out. `GET .../groups/network-team/members` says who is in it, and
-  `status.groups` of a user which groups they are in, by the groups' `uid`.
-- `PATCH` changes the display name, and `:rename` with `{"name": "net"}` the name. It is the same group, with the same members.
-- `DELETE` deletes a group that has no members: remove them first. A group that is made later under the name is another.
-- An organization can have 64 groups, and a user can be in 32. An `admin` and an `auditor` see them all.
-- An `admin` whose role ends (it was [asked for](#say-who-may-get-a-role-for-a-time)) adds others and not themself. One whose role has a
-  condition adds nobody.
-- While the operator has frozen your organization no group changes. To keep somebody out then, `:disable` them.
+code for their first passkey, disables, resets or deletes them, and puts them into groups: see [Local users](users.md).
 
 ## Keep access small
 
@@ -708,13 +684,8 @@ POST /v1/orgs/acme/groups/network-team:addMember
 | List | `GET` on the same |
 | Read, take back | `GET`, `DELETE .../roleBindings/{id}` |
 | What was given there and above it, with whether it counts | `GET /v1/orgs/{org}/policy`, `GET /v1/orgs/{org}/projects/{project}/policy` |
-| Local users: create, list, read | `POST /v1/orgs/{org}/users?user_id=NAME`, `GET` on the same, `GET /v1/orgs/{org}/users/{user}` |
-| Keep one out; let them in again; end their sessions | `POST /v1/orgs/{org}/users/{user}:disable`, `:enable`, `:revokeSessions` |
-| Make a new code for one; take a passkey away; rename | `POST /v1/orgs/{org}/users/{user}:resetPasskeys`, `:removePasskey`, `:rename` |
-| Change a display name; delete one | `PATCH`, `DELETE /v1/orgs/{org}/users/{user}` |
-| Groups of local users: create, list, read | `POST /v1/orgs/{org}/groups?group_id=NAME`, `GET` on the same, `GET /v1/orgs/{org}/groups/{group}` |
-| Who is in one; add a user; remove one | `GET /v1/orgs/{org}/groups/{group}/members`, `POST /v1/orgs/{org}/groups/{group}:addMember`, `:removeMember` |
-| Change a display name; rename; delete one | `PATCH /v1/orgs/{org}/groups/{group}`, `POST .../{group}:rename`, `DELETE /v1/orgs/{org}/groups/{group}` |
+| Why somebody has a permission in a place, or not | `POST /v1/orgs/{org}/policy:troubleshoot` |
+| Local users | [see there](users.md#in-the-api) |
 | The roles of the organization | `GET /v1/orgs/{org}/roles`, `GET /v1/orgs/{org}/roles/{role}` |
 | Make, change, delete one of its own | `POST /v1/orgs/{org}/roles?role_id=NAME`, `PATCH`, `DELETE /v1/orgs/{org}/roles/{role}` |
 | Deny rules: make, list | `POST /v1/orgs/{org}/denyRules?deny_rule_id=<name>`, `GET` on the same |

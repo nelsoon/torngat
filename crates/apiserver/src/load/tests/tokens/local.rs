@@ -682,7 +682,11 @@ async fn what_is_told_of_a_local_user_is_what_their_own_request_gets() {
     s.stores(&user).await;
     let mut in_a_group = asks();
     in_a_group["groups"] = json!(["ops"]);
-    assert!(s.refuses(WHY, in_a_group).await.contains("no groups yet"));
+    let said = s.refuses(WHY, in_a_group).await;
+    assert!(
+        said.contains("the organization knows those of a local user"),
+        "{said}"
+    );
     for (body, why) in [
         (local(None, "ann"), "named by their uid"),
         (local(None, Uuid::now_v7()), "there is no local user"),

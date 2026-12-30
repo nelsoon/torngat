@@ -750,7 +750,7 @@ pub fn is_last_administrator(
 /// condition: it can stop being true, and nobody could answer it. Nor does a guest: another
 /// organization can end what lets them in. A local user ([`crate::LOCAL_PROVIDER`]) counts while
 /// `signs_in` says of their uid that they are there and not disabled, whether they ever enrolled or
-/// not. A group of them does not: nobody is in one yet (#557).
+/// not. A group of them does not: nothing names one yet (#557).
 pub fn has_administrator(
     catalogue: &Catalogue,
     on: &NodeFacts,

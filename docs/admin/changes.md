@@ -41,8 +41,12 @@ node; without them no update can be made.
   `.resetPasskeys`, `.removePasskey` and `.delete` in `admin` alone. A role of an organization's own can have the first two and `.delete`.
 - The passkeys of a user who has `admin` on the organization, or whom an eligibility there lets ask for it or approve it, are reset by the organization's emergency account alone, or by themself:
   anybody else gets `403` with the reason `EMERGENCY_ACCOUNT_ONLY`.
-- A deny rule says in `status.local_users` which of the organization's local users that it names are disabled or gone.
-- Local users can be in groups, up to 64 in an organization: `/v1/orgs/{org}/groups` ([how](../user/access.md#groups-of-local-users)). Whoever is added
+- What names a local user of the organization by the `uid` shows the name too: a role binding and an eligibility in `user_name`, a deny rule
+  and a request for access in `local_users`, with whether they are active, disabled or gone. `whoami` and the answer to a sign-in tell a local user their own, in
+  `user_name`.
+- Commands that name a local user take `user:local/NAME` too, look the user up and send the `uid`: `torngat access grant`, `torngat access
+  eligible add`, `torngat access troubleshoot` and `torngat deny-rule create`. The lists show the name beside it.
+- Local users can be in groups, up to 64 in an organization: `/v1/orgs/{org}/groups` ([how](../user/users.md#groups)). Whoever is added
   to one or removed is signed out. The permissions are new: `iam.groups.list` and `.get` in `admin` and `auditor`, `.create`, `.update`, `.delete`,
   `.addMember` and `.removeMember` in `admin` alone. A role of an organization's own can have none of
   `.update`, `.addMember` and `.removeMember`. No role, deny rule or eligibility can name such a group yet.

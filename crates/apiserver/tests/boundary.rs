@@ -1224,7 +1224,7 @@ async fn every_validate_runs_on_the_other_requests() {
         let asked: CreateGroupRequest = serde_json::from_value(body.clone()).unwrap();
         asked.spec.validate().err().map(|e| e.to_string())
     };
-    let cases: [(Method, &str, Value, Refusal); 25] = [
+    let cases: [(Method, &str, Value, Refusal); 26] = [
         (
             Method::POST,
             "/v1/orgs/acme/users?user_id=ann",

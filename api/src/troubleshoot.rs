@@ -32,7 +32,8 @@ pub struct TroubleshootPolicyRequest {
     /// The groups that the user is in, by their identifiers at the provider: only the user's token says
     /// them. Left out, the answer can be `depends_on_groups`. An empty list is for a user in
     /// no group: `whoami` shows them an empty list too. Where it shows `null`, the token does not say, and this
-    /// is left out. For the users of a provider without a `groups_claim`, no group is taken.
+    /// is left out. For the users of a provider without a `groups_claim`, no group is taken, nor for a local
+    /// user, whose groups the organization knows.
     #[cfg_attr(feature = "schema", schemars(with = "Vec<String>"))]
     #[serde(
         default,

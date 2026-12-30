@@ -15,6 +15,7 @@ use torngat_accounts::testing as passkeys;
 use torngat_accounts::{
     CodeKind, CodeRecord, EnrolmentCode, Found, Group as LocalGroup, User as LocalUser,
 };
+use torngat_api::access::{Actor, Member};
 use torngat_api::compute::{Instance, PowerState};
 use torngat_api::condition::{Condition, ConditionTag, ConditionTagValue};
 use torngat_api::constraints::{Constraints, ConstraintsRecord, ConstraintsSpec};
@@ -472,7 +473,7 @@ impl Stored {
         if self.user_disabled {
             user = user.disabled().unwrap();
         }
-        let group = LocalGroup::new(of, Uuid::from_u128(22), "ops", "Ops", MARKERS[0], at);
+        let group = LocalGroup::new(of, Uuid::from_u128(23), "ops", "Ops", MARKERS[0], at);
         let group = group.unwrap();
         if !self.group_empty {
             user = user.added_to(group.uid()).unwrap().unwrap();
@@ -506,7 +507,10 @@ impl Stored {
         }
         // Another, disabled, whom what names people names below.
         let mark = LocalUser::new(of, Uuid::from_u128(22), "mark", "Mark", MARKERS[0], at);
-        let mark = mark.unwrap().disabled().unwrap();
+        let mut mark = mark.unwrap().disabled().unwrap();
+        if !self.group_empty {
+            mark = mark.added_to(group.uid()).unwrap().unwrap();
+        }
         let named = Identity::at_home(Name::new("local").unwrap(), of, mark.uid().to_string());
         for (kind, name, value) in [
             ("users", &named.id[..], mark.encode()),

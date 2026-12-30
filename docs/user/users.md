@@ -163,5 +163,8 @@ provider: a role that you give to one of them counts.
 | Let one in again | `POST /v1/orgs/{org}/users/{user}:enable` with the `metadata.etag` that you read |
 | End the sessions; take a passkey away; rename | `POST /v1/orgs/{org}/users/{user}:revokeSessions`; `:removePasskey` with `{"name": "phone"}`; `:rename` with `{"name": "marie-t"}` |
 | Change the display name; delete one | `PATCH`, `DELETE /v1/orgs/{org}/users/{user}` |
+| Groups of local users: create, list, read | `POST /v1/orgs/{org}/groups?group_id=NAME`, `GET` on the same, `GET /v1/orgs/{org}/groups/{group}` |
+| Who is in one; add a user; remove one | `GET /v1/orgs/{org}/groups/{group}/members`, `POST /v1/orgs/{org}/groups/{group}:addMember`, `:removeMember` |
+| Change a display name; rename; delete one | `PATCH /v1/orgs/{org}/groups/{group}`, `POST .../{group}:rename`, `DELETE /v1/orgs/{org}/groups/{group}` |
 
 The answer that has a `code` shows it this once. `code_ttl_seconds` says how long it can be used.
