@@ -37,6 +37,7 @@ use crate::freeze::{
     ENFORCED, Freeze, FreezeChange, FreezeDeletes, FreezeLevel, FreezeTerms, FrozenInstances,
     Lifted,
 };
+use crate::group::{Group, GroupMeta, GroupSpec, GroupStatus};
 use crate::iam::{
     AccountOwner, AccountRef, Identity, Node, NodeKind, NotApplied, Origin, Policy, Principal,
     Role, RoleBinding, RoleBindingMeta, RoleBindingSpec, RoleBindingStatus, RoleName, RoleOwner,
@@ -733,11 +734,26 @@ pub const USER_SHOWN: &[&str] = &[
     "metadata.uid",
     "spec.display_name",
     "status.code_expire_time",
+    "status.groups[]",
     "status.passkeys[].create_time",
     "status.passkeys[].last_use_time",
     "status.passkeys[].name",
     "status.state",
 ];
+
+/// The fields of a [`Group`] of local users.
+pub const GROUP_SHOWN: &[&str] = &[
+    "metadata.create_time",
+    "metadata.created_by",
+    "metadata.etag",
+    "metadata.name",
+    "metadata.uid",
+    "spec.display_name",
+    "status.member_count",
+];
+
+/// The fields of a [`crate::group::GroupMember`].
+pub const GROUP_MEMBER_SHOWN: &[&str] = &["name", "uid"];
 
 /// The fields of an operation ([`crate::Operation::sample`]), all shown: it is its own view.
 pub const OPERATION_SHOWN: &[&str] = &[
@@ -1769,7 +1785,25 @@ pub fn user() -> User {
                 create_time: time(1),
                 last_use_time: Some(time(2)),
             }],
+            groups: vec![Uuid::from_u128(22)],
         },
+    }
+}
+
+/// A group of local users with one member.
+pub fn group() -> Group {
+    Group {
+        metadata: GroupMeta {
+            name: name("ops"),
+            uid: Some(Uuid::from_u128(22)),
+            etag: serde_json::from_str(r#""opaque""#).unwrap_or_else(|e| unreachable!("{e}")),
+            create_time: Some(time(1)),
+            created_by: Some("test".to_owned()),
+        },
+        spec: Some(GroupSpec {
+            display_name: "Operations".to_owned(),
+        }),
+        status: GroupStatus { member_count: 1 },
     }
 }
 

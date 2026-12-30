@@ -112,6 +112,13 @@ iam.users.delete: admin
 iam.users.disable: admin
 iam.users.resetPasskeys: admin
 iam.users.removePasskey: admin
+iam.groups.list: admin, auditor
+iam.groups.create: admin
+iam.groups.get: admin, auditor
+iam.groups.update: admin
+iam.groups.delete: admin
+iam.groups.addMember: admin
+iam.groups.removeMember: admin
 iam.serviceAccounts.list: admin, auditor, service-account-key-admin
 iam.serviceAccounts.create: admin
 iam.serviceAccounts.get: admin, auditor, service-account-key-admin

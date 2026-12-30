@@ -56,6 +56,8 @@ impl Permission {
             | Self::IamDenyRulesGet
             | Self::IamUsersList
             | Self::IamUsersGet
+            | Self::IamGroupsList
+            | Self::IamGroupsGet
             | Self::IamServiceAccountsList
             | Self::IamServiceAccountsGet
             | Self::IamOutsideOrganizationsList
@@ -102,6 +104,11 @@ impl Permission {
             | Self::IamUsersResetPasskeys
             | Self::IamUsersRemovePasskey
             | Self::IamUsersDelete
+            | Self::IamGroupsCreate
+            | Self::IamGroupsUpdate
+            | Self::IamGroupsDelete
+            | Self::IamGroupsAddMember
+            | Self::IamGroupsRemoveMember
             | Self::IamServiceAccountsCreate
             | Self::IamServiceAccountsUpdate
             | Self::IamServiceAccountsDelete
@@ -309,6 +316,13 @@ iam.users.delete: Refused
 iam.users.disable: Refused
 iam.users.resetPasskeys: Refused
 iam.users.removePasskey: Refused
+iam.groups.list: Stays
+iam.groups.create: Refused
+iam.groups.get: Stays
+iam.groups.update: Refused
+iam.groups.delete: Refused
+iam.groups.addMember: Refused
+iam.groups.removeMember: Refused
 iam.serviceAccounts.list: Stays
 iam.serviceAccounts.create: Refused
 iam.serviceAccounts.get: Stays

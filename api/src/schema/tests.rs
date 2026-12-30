@@ -75,6 +75,8 @@ described! {
     crate::error: ErrorBody, ErrorInfo, Status, ErrorDetail;
     crate::freeze: FreezeLevel, FreezeDeletes, NewFreeze, ChangeFreeze, LiftFreeze, LiftFreezeOf,
         Freeze, FreezeChange, FreezeTerms, Lifted, FrozenInstances;
+    crate::group: GroupSpec, CreateGroupRequest, RenameGroupRequest, AddGroupMemberRequest,
+        RemoveGroupMemberRequest, GroupMeta, GroupStatus, Group, GroupMember;
     crate::iam: Node, NodeKind, Principal, Identity, AccountRef, AccountOwner, RoleBindingSpec,
         NewRoleBindingSpec, RoleName, RoleOwner, CreateRoleBindingRequest, Origin,
         RoleBindingMeta, NotApplied, RoleBindingStatus, RoleBinding, Policy, Role,

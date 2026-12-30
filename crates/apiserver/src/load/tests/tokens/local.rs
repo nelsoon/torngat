@@ -150,7 +150,14 @@ fn ends(org: Uuid, user: &LocalUser) -> Vec<(&'static str, Option<Vec<u8>>)> {
     let record = |user: LocalUser| Some(user.encode().unwrap());
     let another = named(org, Uuid::now_v7(), "ann");
     let elsewhere = named(Uuid::now_v7(), user.uid(), "ann");
+    let group = Uuid::now_v7();
+    let member = user.added_to(group).unwrap().unwrap();
     vec![
+        (
+            "taken out of a group",
+            record(member.removed_from(group).unwrap()),
+        ),
+        ("put into a group", record(member)),
         ("signed out", record(user.signed_out())),
         ("disabled", record(user.disabled().unwrap())),
         ("deleted", None),

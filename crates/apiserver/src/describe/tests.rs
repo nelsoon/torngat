@@ -909,6 +909,7 @@ GET /v1/orgs/{org}/eligibilities/{eligibility} iam.eligibilities.get
 GET /v1/orgs/{org}/folders/{folder}/policy iam.folderPolicy.get
 GET /v1/orgs/{org}/folders/{folder}/roleBindings iam.folderRoleBindings.list
 GET /v1/orgs/{org}/folders/{folder}/roleBindings/{binding} iam.folderRoleBindings.get
+GET /v1/orgs/{org}/groups/{group}/members iam.groups.listMembers
 GET /v1/orgs/{org}/policy iam.organizationPolicy.get
 GET /v1/orgs/{org}/projects/{project}/images/{image}/upload compute.images.getUpload
 GET /v1/orgs/{org}/projects/{project}/policy iam.projectPolicy.get
@@ -949,6 +950,7 @@ POST /v1/orgs/{org}/emergency:redeem iam.emergency.redeem
 POST /v1/orgs/{org}/emergency:signIn iam.emergency.signIn
 POST /v1/orgs/{org}/emergency:signInProgram iam.emergency.signInProgram
 POST /v1/orgs/{org}/folders/{folder}/roleBindings iam.folderRoleBindings.create
+POST /v1/orgs/{org}/groups/{group}:rename iam.groups.rename
 POST /v1/orgs/{org}/identityProviders/{provider}:disable iam.identityProviders.disable
 POST /v1/orgs/{org}/identityProviders/{provider}:enable iam.identityProviders.enable
 POST /v1/orgs/{org}/identityProviders/{provider}:removeWebClientSecret iam.identityProviders.removeWebClientSecret
@@ -1096,6 +1098,11 @@ async fn every_described_read_takes_the_parameters_of_a_read() {
         let account = ["orgs", org, "serviceaccounts", "x"];
         let account = torngat_store::Key::new("iam", account).unwrap();
         let there = store.put(account, b"{}".to_vec(), torngat_store::Precondition::None);
+        there.await.unwrap();
+        // A group that cannot be read is shown, and has nobody in it.
+        let group = ["orgs", org, "local", "groupnames", "x"];
+        let group = torngat_store::Key::new("iam", group).unwrap();
+        let there = store.put(group, b"{}".to_vec(), torngat_store::Precondition::None);
         there.await.unwrap();
     }
     crate::ensure_platform_organization(&store).await.unwrap();

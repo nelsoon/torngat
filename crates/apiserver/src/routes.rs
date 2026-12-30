@@ -977,7 +977,7 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
         auth::browser,
         auth::emergency::{enrolment, program, providers},
         catalog, console, constraints, custom_limits, custom_roles, deny_rules, eligibilities,
-        emergency_account, freezes, identity_providers, images, networks, outside, power,
+        emergency_account, freezes, groups, identity_providers, images, networks, outside, power,
         quotas as customers_quotas, role_bindings, service_accounts, storage, tag_bindings, tags,
         tenancy, tokens, troubleshoot, trusts, users,
     };
@@ -1070,6 +1070,9 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
     const PROJECT_POLICY: &str = "/v1/orgs/{org}/projects/{project}/policy";
     const USERS: &str = "/v1/orgs/{org}/users";
     const USER: &str = "/v1/orgs/{org}/users/{user}";
+    const GROUPS: &str = "/v1/orgs/{org}/groups";
+    const GROUP: &str = "/v1/orgs/{org}/groups/{group}";
+    const GROUP_MEMBERS: &str = "/v1/orgs/{org}/groups/{group}/members";
     const ACCOUNTS: &str = "/v1/orgs/{org}/serviceAccounts";
     const ACCOUNT: &str = "/v1/orgs/{org}/serviceAccounts/{account}";
     const ACCOUNT_KEYS: &str = "/v1/orgs/{org}/serviceAccounts/{account}/keys";
@@ -2658,6 +2661,63 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
     )
     .add(
         Get,
+        GROUPS,
+        Reads,
+        organization(IamGroupsList),
+        groups::list_groups,
+    )
+    .add(
+        Post,
+        GROUPS,
+        Writes,
+        organization(IamGroupsCreate),
+        groups::create_group,
+    )
+    .add(
+        Get,
+        GROUP,
+        Reads,
+        organization(IamGroupsGet),
+        groups::get_group,
+    )
+    .add_methods(
+        Post,
+        GROUP,
+        Writes,
+        organization(IamGroupsUpdate).with_methods(&[
+            (groups::RENAME, IamGroupsUpdate),
+            (groups::ADD_MEMBER, IamGroupsAddMember),
+            (groups::REMOVE_MEMBER, IamGroupsRemoveMember),
+        ]),
+        custom(groups::RENAME, groups::rename_group),
+        vec![
+            custom(groups::ADD_MEMBER, groups::add_group_member),
+            custom(groups::REMOVE_MEMBER, groups::remove_group_member),
+        ],
+    )
+    .add(
+        Patch,
+        GROUP,
+        Writes,
+        organization(IamGroupsUpdate),
+        groups::update_group,
+    )
+    .add(
+        Delete,
+        GROUP,
+        Writes,
+        organization(IamGroupsDelete),
+        groups::delete_group,
+    )
+    .add(
+        Get,
+        GROUP_MEMBERS,
+        Reads,
+        organization(IamGroupsGet),
+        groups::list_group_members,
+    )
+    .add(
+        Get,
         ACCOUNTS,
         Reads,
         organization(IamServiceAccountsList),
@@ -3301,6 +3361,7 @@ mod tests {
                 || r.path.starts_with("/v1/orgs/{org}/eligibilities")
                 || r.path.starts_with("/v1/orgs/{org}/tagKeys")
                 || r.path.starts_with("/v1/orgs/{org}/users")
+                || r.path.starts_with("/v1/orgs/{org}/groups")
                 || r.path.starts_with("/v1/orgs/{org}/serviceAccounts")
                 || r.path == "/v1/orgs/{org}/outsideOrganizations"
                 || r.path == "/v1/orgs/{org}/outsideOrganizations/{other}"
@@ -3314,7 +3375,7 @@ mod tests {
             {
                 // The organization itself, the collections of its folders and its projects, the freezes in it, its
                 // identity providers, its limits, its emergency account, its own roles, its deny rules and tag keys, the role
-                // bindings on it, its local users, its service accounts, what it says of other organizations, the catalog
+                // bindings on it, its local users and their groups, its service accounts, what it says of other organizations, the catalog
                 // as it is read in it.
                 Scope::Organization { org: "a-org" }
             } else if r.path.starts_with("/v1/orgs/{org}/folders/{folder}") {
@@ -3645,6 +3706,9 @@ mod tests {
 /v1/orgs/{org}/projects/{project}/tagBindings/{key}
 /v1/orgs/{org}/users
 /v1/orgs/{org}/users/{user}
+/v1/orgs/{org}/groups
+/v1/orgs/{org}/groups/{group}
+/v1/orgs/{org}/groups/{group}/members
 /v1/orgs/{org}/serviceAccounts
 /v1/orgs/{org}/serviceAccounts/{account}
 /v1/orgs/{org}/serviceAccounts/{account}/keys
@@ -4141,6 +4205,19 @@ mod tests {
                 "remove_user_passkey",
                 "RemoveUserPasskeyRequest",
                 "User",
+            ),
+            (":rename", "rename_group", "RenameGroupRequest", "Group"),
+            (
+                ":addMember",
+                "add_group_member",
+                "AddGroupMemberRequest",
+                "Group",
+            ),
+            (
+                ":removeMember",
+                "remove_group_member",
+                "RemoveGroupMemberRequest",
+                "Group",
             ),
             (
                 ":newReference",
@@ -4646,6 +4723,16 @@ POST /v1/orgs/{org}/users/{user}:resetPasskeys iam.users.resetPasskeys
 POST /v1/orgs/{org}/users/{user}:removePasskey iam.users.removePasskey
 PATCH /v1/orgs/{org}/users/{user} iam.users.update
 DELETE /v1/orgs/{org}/users/{user} iam.users.delete
+GET /v1/orgs/{org}/groups iam.groups.list
+POST /v1/orgs/{org}/groups iam.groups.create
+GET /v1/orgs/{org}/groups/{group} iam.groups.get
+POST /v1/orgs/{org}/groups/{group} iam.groups.update
+POST /v1/orgs/{org}/groups/{group}:rename iam.groups.update
+POST /v1/orgs/{org}/groups/{group}:addMember iam.groups.addMember
+POST /v1/orgs/{org}/groups/{group}:removeMember iam.groups.removeMember
+PATCH /v1/orgs/{org}/groups/{group} iam.groups.update
+DELETE /v1/orgs/{org}/groups/{group} iam.groups.delete
+GET /v1/orgs/{org}/groups/{group}/members iam.groups.get
 GET /v1/orgs/{org}/serviceAccounts iam.serviceAccounts.list
 POST /v1/orgs/{org}/serviceAccounts iam.serviceAccounts.create
 GET /v1/orgs/{org}/serviceAccounts/{account} iam.serviceAccounts.get
@@ -5045,6 +5132,16 @@ POST /v1/orgs/{org}/users/{user}:resetPasskeys: admin
 POST /v1/orgs/{org}/users/{user}:removePasskey: admin
 PATCH /v1/orgs/{org}/users/{user}: admin
 DELETE /v1/orgs/{org}/users/{user}: admin
+GET /v1/orgs/{org}/groups: admin, auditor
+POST /v1/orgs/{org}/groups: admin
+GET /v1/orgs/{org}/groups/{group}: admin, auditor
+POST /v1/orgs/{org}/groups/{group}: admin
+POST /v1/orgs/{org}/groups/{group}:rename: admin
+POST /v1/orgs/{org}/groups/{group}:addMember: admin
+POST /v1/orgs/{org}/groups/{group}:removeMember: admin
+PATCH /v1/orgs/{org}/groups/{group}: admin
+DELETE /v1/orgs/{org}/groups/{group}: admin
+GET /v1/orgs/{org}/groups/{group}/members: admin, auditor
 GET /v1/orgs/{org}/serviceAccounts: admin, auditor, service-account-key-admin
 POST /v1/orgs/{org}/serviceAccounts: admin
 GET /v1/orgs/{org}/serviceAccounts/{account}: admin, auditor, service-account-key-admin

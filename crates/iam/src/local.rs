@@ -1,8 +1,8 @@
 //! Where an organization's local users are stored (#557). What the records say is of `torngat-accounts`.
 //!
 //! The customers' API writes all of them. A user, their account and their code are under the user's uid, in
-//! the form that a uid has everywhere else (36 characters, lowercase), and never move. The place of a name
-//! has the uid.
+//! the form that a uid has everywhere else (36 characters, lowercase), and never move. So is a group of them.
+//! The place of a name has the uid.
 
 use torngat_api::Name;
 use uuid::Uuid;
@@ -31,6 +31,16 @@ pub fn local_user_path<'a>(org: &'a Name, uid: &'a str) -> (&'static str, [&'a s
 /// The uid of the user who has the name now.
 pub fn local_user_name_path<'a>(org: &'a Name, name: &'a Name) -> (&'static str, [&'a str; 5]) {
     of(org, "usernames", name.as_str())
+}
+
+/// Which group it is.
+pub fn local_group_path<'a>(org: &'a Name, uid: &'a str) -> (&'static str, [&'a str; 5]) {
+    of(org, "groups", uid)
+}
+
+/// The uid of the group that has the name now.
+pub fn local_group_name_path<'a>(org: &'a Name, name: &'a Name) -> (&'static str, [&'a str; 5]) {
+    of(org, "groupnames", name.as_str())
 }
 
 /// The account that the user signs in with, once they enrolled.

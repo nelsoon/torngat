@@ -143,6 +143,8 @@ pub const PARAMETERS: &[(&str, &str)] = &[
     ),
     ("folder", "The folder's name."),
     ("folder_id", "The name of the new folder."),
+    ("group", "The name of the group of local users."),
+    ("group_id", "The name of the new group of local users."),
     ("host_network_id", "The name of the new host network."),
     ("id", "The id."),
     (

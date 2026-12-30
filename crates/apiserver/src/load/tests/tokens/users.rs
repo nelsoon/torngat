@@ -64,7 +64,7 @@ pub(super) fn uid_of(user: &Value) -> Uuid {
 }
 
 /// [`SignedIn`] with a session of `ada`, who is `admin` of the organization.
-async fn with_ada() -> (SignedIn, String) {
+pub(super) async fn with_ada() -> (SignedIn, String) {
     let s = SignedIn::new().await;
     s.e.grant(&org(), "admin", "ada").await;
     let ada = s.signed("ada").await;
@@ -223,7 +223,8 @@ async fn a_user_is_created_with_a_code_shown_once() {
         for value in [another_s_account(s.e.acme), b"x".to_vec()] {
             s.e.put_raw(&key_of("accounts", uid), value).await;
             let found = state().await;
-            assert_eq!(found, json!({"state": "reset", "passkeys": []}));
+            let none = json!({"state": "reset", "passkeys": [], "groups": []});
+            assert_eq!(found, none);
         }
         s.e.put_raw(&key_of("accounts", uid), account).await;
         let disable = format!("{ANN}:disable");
@@ -434,7 +435,8 @@ async fn a_code_that_waits_goes_with_a_disable() {
     };
     assert!(is_there(&code_at).await);
     let on = off_and_on().await;
-    assert_eq!(on, json!({"state": "invited", "passkeys": []}));
+    let invited = json!({"state": "invited", "passkeys": [], "groups": []});
+    assert_eq!(on, invited);
     assert!(!is_there(&code_at).await);
 
     let (code, record) = first_code(s.e.acme, uid);

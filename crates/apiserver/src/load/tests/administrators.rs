@@ -108,6 +108,7 @@ async fn a_first_code_asks_for_an_empty_organization() {
         ("tenancy/orgs/fresh/folders/dev", "a folder"),
         (ACCOUNT_KEY, "an emergency account"),
         ("iam/orgs/fresh/local/users/u1", "a local user"),
+        ("iam/orgs/fresh/local/groups/g1", "a group of local users"),
         ("iam/orgs/fresh/serviceaccounts/app", "a service account"),
         (
             "iam/orgs/fresh/outside/partner",

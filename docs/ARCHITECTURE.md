@@ -1751,8 +1751,11 @@ instance's link cleared (one transaction).
   `crates/apiserver/src/users.rs`), at most 256, and is answered the code for their first passkey, once; `:disable`, `:enable`
   and `:revokeSessions` on one stop them, let them in again and end their sessions, `:resetPasskeys` answers a new code and shuts the
   account until it is used (of another administrator, or of one whom an eligibility names for `admin`, by the emergency account alone), `:removePasskey` takes one passkey away, never the last, and `:rename` moves the name. A user is
-  deleted once they are disabled and no role binding, no deny rule and no eligibility names them. A user signs in, enrols
-  a passkey and signs a program in (`torngat login --user`, whose page has `/user` at the end of its address) by the emergency account's requests with `?account=user` (`crates/apiserver/src/auth/emergency/user.rs`):
+  deleted once they are disabled and no role binding, no deny rule and no eligibility names them. Local users can be in groups
+  (`/v1/orgs/{org}/groups`, `api/src/group.rs`, `crates/apiserver/src/groups.rs`), at most 64: a group is a record at `groups/<uid>`
+  (`crates/accounts/src/group.rs`) and its uid at `groupnames/<name>`, beside the users, and who is in it is in the users' own records, by the
+  group's uid. `:addMember` and `:removeMember` write the user, whose sessions end by it, and a group is deleted once nobody is in it. A user signs in, enrols
+  a passkey and signs a program in by the emergency account's requests with `?account=user` (`crates/apiserver/src/auth/emergency/user.rs`):
   the device says the uid, an administrator's code comes with the user's name, and what is written rests on the user's
   record, the account and the code as they were read. The session is one as anybody's (`exchange::Stored::add_one`). What names a user
   shows the name that their record has then (`local_users::named`), and keeps the uid alone. No identity

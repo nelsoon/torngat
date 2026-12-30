@@ -305,6 +305,7 @@ wire!(
     crate::tenancy::ListInQuery,
     crate::tenancy::folders::CreateFolderQuery,
     crate::tenancy::delete::DeleteTenancyQuery,
+    crate::groups::CreateGroupQuery,
     crate::users::CreateUserQuery,
 );
 
@@ -358,6 +359,11 @@ wire!(
     torngat_api::emergency::EnrolEmergencyPasskey,
     torngat_api::emergency::ConfirmEmergencyEnrolment,
     torngat_api::emergency::RemoveEmergencyPasskey,
+    torngat_api::group::AddGroupMemberRequest,
+    torngat_api::group::CreateGroupRequest,
+    torngat_api::group::GroupSpec,
+    torngat_api::group::RemoveGroupMemberRequest,
+    torngat_api::group::RenameGroupRequest,
     torngat_api::user::CreateUserRequest,
     torngat_api::user::DisableUserRequest,
     torngat_api::user::EnableUserRequest,

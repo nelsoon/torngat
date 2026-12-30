@@ -37,7 +37,7 @@ pub struct User {
     disabled: bool,
     /// A session counts while this is what it was at the sign-in.
     generation: NonZeroU64,
-    /// The uids, in their order, each once. Nothing puts one in yet.
+    /// The uids of the groups that they are in ([`crate::Group`]), in their order, each once.
     groups: Vec<Uuid>,
     #[serde(with = "rfc3339")]
     create_time: OffsetDateTime,
@@ -47,17 +47,31 @@ pub struct User {
 /// What is stored at a name's place.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct AtName {
+pub(crate) struct AtName {
     #[serde(deserialize_with = "version")]
     version: u32,
     uid: Uuid,
+}
+
+impl AtName {
+    /// What says that the name is of `uid`.
+    pub(crate) fn of(uid: Uuid) -> Result<Vec<u8>, Refused> {
+        encode(&Self {
+            version: VERSION,
+            uid,
+        })
+    }
+
+    pub(crate) fn uid(value: &[u8]) -> Option<Uuid> {
+        decode(value).map(|at: Self| at.uid)
+    }
 }
 
 shows_nothing!(User);
 
 /// Of the form that every name in the API has: a lowercase letter, then such letters, digits and `-`, which
 /// is not the last.
-fn is_name(name: &str) -> bool {
+pub(crate) fn is_name(name: &str) -> bool {
     let part = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-';
     name.len() <= MAX_USER_NAME
         && name.starts_with(|c: char| c.is_ascii_lowercase())
@@ -65,7 +79,7 @@ fn is_name(name: &str) -> bool {
         && name.bytes().all(part)
 }
 
-fn is_shown(name: &str) -> bool {
+pub(crate) fn is_shown(name: &str) -> bool {
     name.len() <= MAX_DISPLAY_NAME && !name.chars().any(char::is_control)
 }
 
@@ -118,16 +132,13 @@ impl User {
 
     /// What is stored at the place of the user's name.
     pub fn at_name(&self) -> Result<Vec<u8>, Refused> {
-        encode(&AtName {
-            version: VERSION,
-            uid: self.uid,
-        })
+        AtName::of(self.uid)
     }
 
     /// The uid in what is stored at a name's place. The user at the place of that uid is the one of the name
     /// only if [`User::name`] says so too.
     pub fn uid_at_name(value: &[u8]) -> Option<Uuid> {
-        decode(value).map(|at: AtName| at.uid)
+        AtName::uid(value)
     }
 
     pub fn uid(&self) -> Uuid {
@@ -191,6 +202,28 @@ impl User {
             disabled: false,
             ..self.clone()
         })
+    }
+
+    /// The user in the group too, with every session over, as a session has the groups of its sign-in; `None`:
+    /// they are in it.
+    pub fn added_to(&self, group: Uuid) -> Result<Option<Self>, Refused> {
+        let Err(at) = self.groups.binary_search(&group) else {
+            return Ok(None);
+        };
+        if self.groups.len() >= MAX_GROUPS {
+            return Err(Refused::Full);
+        }
+        let mut after = self.signed_out();
+        after.groups.insert(at, group);
+        Ok(Some(after))
+    }
+
+    /// The user without the group, with every session over; `None`: they are not in it.
+    pub fn removed_from(&self, group: Uuid) -> Option<Self> {
+        let at = self.groups.binary_search(&group).ok()?;
+        let mut after = self.signed_out();
+        after.groups.remove(at);
+        Some(after)
     }
 
     /// The user with every session over. It changes something each time: with a new code, a passkey taken

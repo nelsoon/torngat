@@ -14,7 +14,9 @@ pub enum Class {
     /// administrator. Who adds a key to a service account is that
     /// account, and who changes an account makes a disabled one's keys good again. Who creates a local
     /// user has the code that signs them in, who changes one lets a disabled one in again, and who
-    /// disables them can take every administrator away. Who adds a platform image, or changes
+    /// disables them can take every administrator away. Who adds a member to a group of local users gives
+    /// them all that the group has, and who removes one takes it, and what a deny rule says of the group.
+    /// Who adds a platform image, or changes
     /// where images may come from, gets into the instances that customers start from platform
     /// images. Who deletes a deny rule lifts it, and who makes one takes away what others hold.
     /// Who removes a passkey of the emergency account can leave it only one that is lost.
@@ -66,6 +68,8 @@ impl Permission {
             | Self::IamUsersDisable
             | Self::IamUsersResetPasskeys
             | Self::IamUsersRemovePasskey
+            | Self::IamGroupsAddMember
+            | Self::IamGroupsRemoveMember
             | Self::IamServiceAccountsUpdate
             | Self::IamServiceAccountKeysCreate
             | Self::IamEmergencyRemovePasskey
@@ -141,6 +145,11 @@ impl Permission {
             | Self::IamUsersList
             | Self::IamUsersGet
             | Self::IamUsersDelete
+            | Self::IamGroupsList
+            | Self::IamGroupsGet
+            | Self::IamGroupsCreate
+            | Self::IamGroupsUpdate
+            | Self::IamGroupsDelete
             | Self::IamServiceAccountsList
             | Self::IamServiceAccountsCreate
             | Self::IamServiceAccountsGet
@@ -321,6 +330,13 @@ iam.users.delete: Open
 iam.users.disable: PredefinedOnly
 iam.users.resetPasskeys: PredefinedOnly
 iam.users.removePasskey: PredefinedOnly
+iam.groups.list: Open
+iam.groups.create: Open
+iam.groups.get: Open
+iam.groups.update: Open
+iam.groups.delete: Open
+iam.groups.addMember: PredefinedOnly
+iam.groups.removeMember: PredefinedOnly
 iam.serviceAccounts.list: Open
 iam.serviceAccounts.create: Open
 iam.serviceAccounts.get: Open

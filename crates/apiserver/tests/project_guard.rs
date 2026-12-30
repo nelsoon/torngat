@@ -1694,6 +1694,9 @@ async fn a_deleted_organization_leaves_nothing_in_iam() {
     for local in ["users/u", "usernames/ann", "accounts/u", "codes/u"] {
         put(&format!("orgs/acme/local/{local}")).await;
     }
+    for local in ["groups/g", "groupnames/ops"] {
+        put(&format!("orgs/acme/local/{local}")).await;
+    }
     put("orgs/acme/projects/web/bindings/x").await;
     let env = json!({"name": "env", "values": [{"name": "prod"}]});
     let (s, v) = e.call("POST", "/v1/orgs/acme/tagKeys", Some(env)).await;
@@ -1704,10 +1707,11 @@ async fn a_deleted_organization_leaves_nothing_in_iam() {
     }
     let before = in_iam().await;
     // The others', the emergency account and its code, the provider and when it was made, the role
-    // bindings, the role, the tag key, the account with its key and the count, the local user, the names.
+    // bindings, the role, the tag key, the account with its key and the count, the local user, their
+    // group, the names.
     assert_eq!(
         before.len(),
-        3 + 2 + 2 + 2 + 1 + 1 + 3 + 4 + 20,
+        3 + 2 + 2 + 2 + 1 + 1 + 3 + 4 + 2 + 20,
         "{before:?}"
     );
     assert_eq!(e.answer("DELETE", ORG).await.0, 400);
@@ -1715,7 +1719,7 @@ async fn a_deleted_organization_leaves_nothing_in_iam() {
     // The role binding on the project went with it, and nothing else.
     let mut without = before;
     without.retain(|(k, _)| k != "iam/orgs/acme/projects/web/bindings/x");
-    assert_eq!(without.len(), 3 + 2 + 2 + 1 + 1 + 1 + 3 + 4 + 20);
+    assert_eq!(without.len(), 3 + 2 + 2 + 1 + 1 + 1 + 3 + 4 + 2 + 20);
     assert_eq!(in_iam().await, without);
     // Left by a clean-up that was cut.
     put("orgs/acme/projects/web/bindings/x").await;

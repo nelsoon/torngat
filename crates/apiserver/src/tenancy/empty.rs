@@ -3,7 +3,7 @@
 //! that code is used.
 //!
 //! Whoever writes on this answer does it on the revision of the organization's state key that was read
-//! before: a provider, a role binding, a local user, a service account, what the organization says of another
+//! before: a provider, a role binding, a local user, a group of them, a service account, what the organization says of another
 //! ([`crate::outside`]), a freeze and an emergency account each move that key. A project and a folder do
 //! not; one that appears meanwhile was made with an administrator's key, as nobody has a role there.
 
@@ -12,6 +12,7 @@ use torngat_store::{Key, KeyError, Prefix};
 
 use super::delete::freeze_key;
 use super::path;
+use crate::groups::groups;
 use crate::load::given_on;
 use crate::pages::DEFAULT_PAGE;
 use crate::users::users;
@@ -39,6 +40,7 @@ pub(crate) async fn refuse_in_use(st: &AppState, org: &Name) -> Result<(), ApiEr
             given_on(&of, "outside")?,
         ),
         ("a local user", users(org)?),
+        ("a group of local users", groups(org)?),
         ("an emergency account", local),
     ] {
         if !st.seam.list(&at, None, 1).await?.is_empty() {

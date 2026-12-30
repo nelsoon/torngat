@@ -195,6 +195,8 @@ fn the_operators_caller_names_nobody_in_an_organization() {
         "iam/orgs/acme/local/usernames/marie",
         "iam/orgs/acme/local/accounts/u1",
         "iam/orgs/acme/local/codes/u1",
+        "iam/orgs/acme/local/groups/g1",
+        "iam/orgs/acme/local/groupnames/ops",
         "iam/orgs/acme/projects/bindings/b1",
         "iam/orgs/acme/requests/r1",
         "iam/orgs/acme/projects/web/bindings/b1",

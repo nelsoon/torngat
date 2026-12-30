@@ -98,7 +98,7 @@ impl UserName {
 }
 
 /// The uid of the organization in the request's path, to read what is in it.
-fn uid_there(by: &Authorized) -> Result<Uuid, ApiError> {
+pub(crate) fn uid_there(by: &Authorized) -> Result<Uuid, ApiError> {
     let of = by.there()?;
     by.uid()?.ok_or_else(|| ApiError::NotFound(path(of)))
 }
@@ -194,6 +194,7 @@ impl Read {
                 state: self.state(),
                 code_expire_time: code.map(CodeRecord::expire_time),
                 passkeys,
+                groups: user.map(|u| u.groups().to_vec()).unwrap_or_default(),
             },
         }
     }
@@ -412,7 +413,7 @@ async fn create_in(
     Err(changed(of))
 }
 
-fn put(key: Key, value: Vec<u8>) -> Operation {
+pub(crate) fn put(key: Key, value: Vec<u8>) -> Operation {
     Operation::Put { key, value }
 }
 
@@ -876,7 +877,7 @@ async fn unreadable_at(
 }
 
 /// Whether the local user `uid` is who asks.
-fn is_caller(by: &Authorized, uid: Uuid) -> bool {
+pub(crate) fn is_caller(by: &Authorized, uid: Uuid) -> bool {
     matches!(by.who(), Who::User(user) if user.local_uid() == Some(uid))
 }
 

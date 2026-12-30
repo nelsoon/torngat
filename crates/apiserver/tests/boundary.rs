@@ -18,6 +18,7 @@ use torngat_api::custom_limit::{
     CreateCustomLimitRequest, TestCustomLimitRequest, UpdateCustomLimitRequest,
 };
 use torngat_api::deny::CreateDenyRuleRequest;
+use torngat_api::group::CreateGroupRequest;
 use torngat_api::iam::{CreateRoleBindingRequest, CreateRoleRequest, Node, UpdateRoleRequest};
 use torngat_api::join::{CreateJoinTokenRequest, CreateRenewalTokenRequest};
 use torngat_api::settings::{BootSettings, ImageSettings};
@@ -738,6 +739,11 @@ async fn every_update_takes_the_object_as_it_was_read() {
     let (s, v) = call(&e.app, Method::POST, user, Some(&json!({}))).await;
     assert_eq!(s, StatusCode::OK, "{v}");
     all.push("/v1/orgs/acme/users/max");
+    // As a group of them: `a_group_sent_back_as_read_is_taken_and_no_other`.
+    let group = "/v1/orgs/acme/groups?group_id=ops";
+    let (s, v) = call(&e.app, Method::POST, group, Some(&json!({}))).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    all.push("/v1/orgs/acme/groups/ops");
     all.extend(tops.keys().map(String::as_str));
     let table = routes::table();
     for r in table
@@ -878,6 +884,10 @@ fn creates() -> Vec<(String, Value)> {
         (
             "/v1/orgs/acme/users?user_id=ann".into(),
             json!({"spec": {"display_name": "Ann"}, "code_ttl_seconds": 600}),
+        ),
+        (
+            "/v1/orgs/acme/groups?group_id=ops".into(),
+            json!({"spec": {"display_name": "Operations"}}),
         ),
         ("/v1/platform/freezes".into(), freeze),
     ];
@@ -1210,12 +1220,22 @@ async fn every_validate_runs_on_the_other_requests() {
         let asked: PutConstraintsRequest = serde_json::from_value(body.clone()).unwrap();
         asked.spec.validate().err().map(|e| e.to_string())
     };
+    let group: Refusal = |body| {
+        let asked: CreateGroupRequest = serde_json::from_value(body.clone()).unwrap();
+        asked.spec.validate().err().map(|e| e.to_string())
+    };
     let cases: [(Method, &str, Value, Refusal); 25] = [
         (
             Method::POST,
             "/v1/orgs/acme/users?user_id=ann",
             json!({"spec": {"display_name": "a\nb"}}),
             refusal!(CreateUserRequest),
+        ),
+        (
+            Method::POST,
+            "/v1/orgs/acme/groups?group_id=ops",
+            json!({"spec": {"display_name": "a\nb"}}),
+            group,
         ),
         (
             Method::POST,
@@ -1444,6 +1464,9 @@ fn the_kinds_checked_are_every_kind_a_client_writes() {
                 // A display name, and the custom methods of a user: `load/tests/tokens/users.rs`.
                 | "/v1/orgs/{org}/users"
                 | "/v1/orgs/{org}/users/{user}"
+                // The same of a group: `load/tests/tokens/groups.rs`.
+                | "/v1/orgs/{org}/groups"
+                | "/v1/orgs/{org}/groups/{group}"
                 | "/v1/orgs/{org}/serviceAccounts"
                 | "/v1/orgs/{org}/serviceAccounts/{account}"
                 | "/v1/orgs/{org}/serviceAccounts/{account}/keys"

@@ -1347,6 +1347,8 @@ mod tests {
             (vec!["orgs", "acme", "local", "users", binding[1]], true),
             (vec!["orgs", "acme", "local", "accounts", binding[1]], true),
             (vec!["orgs", "acme", "local", "codes", binding[1]], true),
+            (vec!["orgs", "acme", "local", "groups", binding[1]], true),
+            (vec!["orgs", "acme", "local", "groupnames", "session"], true),
             (vec!["emergency", "orgs", "acme"], true),
         ] {
             let key = Key::new("iam", path).unwrap();

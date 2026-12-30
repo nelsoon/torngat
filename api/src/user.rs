@@ -44,10 +44,14 @@ pub struct UserSpec {
 
 impl UserSpec {
     pub fn validate(&self) -> Result<(), UserError> {
-        let shown = &self.display_name;
-        let fits = shown.len() <= MAX_USER_DISPLAY_NAME_LEN && !shown.contains(crate::is_hidden);
-        fits.then_some(()).ok_or(UserError::DisplayName)
+        let is_shown = is_shown(&self.display_name);
+        is_shown.then_some(()).ok_or(UserError::DisplayName)
     }
+}
+
+/// Whether `name` can be the `display_name` of a user, or of a group of them.
+pub(crate) fn is_shown(name: &str) -> bool {
+    name.len() <= MAX_USER_DISPLAY_NAME_LEN && !name.contains(crate::is_hidden)
 }
 
 /// The body that creates a user.
@@ -273,6 +277,9 @@ pub struct UserStatus {
     /// Four at most. They sign in only while the user is `active`.
     #[serde(default)]
     pub passkeys: Vec<UserPasskey>,
+    /// The groups that the user is in, by their uid, 32 at most.
+    #[serde(default)]
+    pub groups: Vec<Uuid>,
 }
 
 /// A local user of an organization.

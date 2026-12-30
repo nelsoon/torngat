@@ -34,6 +34,7 @@ mod answer;
 pub mod browser;
 mod ceremony;
 mod code;
+mod group;
 mod passkey;
 mod seal;
 mod stored;
@@ -52,6 +53,7 @@ pub use account::{
 pub use answer::{EnrolmentAnswer, SignInAnswer};
 pub use ceremony::{Asked, Enrolling, ForProgram, Passkeys};
 pub use code::EnrolmentCode;
+pub use group::Group;
 pub use seal::LIFETIME;
 pub use stored::Passkey;
 pub use user::{MAX_DISPLAY_NAME, MAX_GROUPS, User};
