@@ -19,6 +19,7 @@ use crate::common::{
     project_path, say_of_variable, show_items, show_list,
 };
 use crate::eligible::{self, EligibleCmd};
+use crate::group;
 use crate::http::Client;
 use crate::members::confirm;
 use crate::output;
@@ -321,8 +322,8 @@ pub(crate) enum AccessCmd {
         role_owner: Option<String>,
         /// user:PROVIDER/ID or group:PROVIDER/ID, with the identifier exactly as the identity
         /// provider gives it: never an e-mail address or a display name for a user. A local user of the
-        /// organization: user:local/NAME, or their uid in the name's place. A group of local users:
-        /// group:local/UID. Of another organization, once both agreed that its people may come:
+        /// organization: user:local/NAME, and a group of them: group:local/NAME, or the uid in the
+        /// name's place. Of another organization, once both agreed that its people may come:
         /// user:ORG:PROVIDER/ID or group:ORG:PROVIDER/ID, with the name of its provider. A service
         /// account of the organization: orgs/ORG/serviceAccounts/ACCOUNT, as `torngat access list`
         /// shows it
@@ -675,8 +676,11 @@ pub(crate) async fn access(c: &Client, cli: &Cli, cmd: &AccessCmd) -> Result<(),
                 ask_of_group(c, &path, who, confirm.as_ref()).await?;
             }
             let mut principal = principal.clone();
-            if let Principal::User(who) = &mut principal {
-                user::by_uid(c, on.node(cli)?.org(), who).await?;
+            let node = on.node(cli)?;
+            match &mut principal {
+                Principal::User(who) => user::by_uid(c, node.org(), who).await?,
+                Principal::Group(who) => group::by_uid(c, node.org(), who).await?,
+                _ => {}
             }
             let roles = format!("{path}/roleBindings");
             let mut body = json!({"spec": {"role": role, "principal": principal}});

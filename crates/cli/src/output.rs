@@ -1531,6 +1531,24 @@ pub const USERS: Columns = Columns {
     },
 };
 
+/// Of local users.
+pub const GROUPS: Columns = Columns {
+    headers: &["NAME", "UID", "MEMBERS", "DISPLAY NAME"],
+    row: |v| {
+        vec![
+            field(v, "/metadata/name"),
+            field(v, "/metadata/uid"),
+            field(v, "/status/member_count"),
+            field(v, "/spec/display_name"),
+        ]
+    },
+};
+
+pub const GROUP_MEMBERS: Columns = Columns {
+    headers: &["NAME", "UID"],
+    row: |v| vec![field(v, "/name"), field(v, "/uid")],
+};
+
 pub const POOLS: Columns = Columns {
     headers: &["NAME", "NODE", "DRIVER", "HEALTH", "CAPACITY GIB"],
     row: |v| {

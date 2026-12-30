@@ -9,16 +9,16 @@ use time::format_description::well_known::Rfc3339;
 use super::*;
 
 /// What is said of a code that can still be used.
-const STILL_USED: &str = "can still be used";
+pub(super) const STILL_USED: &str = "can still be used";
 
-struct Users {
-    e: Env,
+pub(super) struct Users {
+    pub(super) e: Env,
     dir: tempfile::TempDir,
 }
 
 impl Users {
     /// With the organization `acme`.
-    async fn new() -> Self {
+    pub(super) async fn new() -> Self {
         let e = Env::new().await;
         e.ok(&["org", "create", "acme"]).await;
         let dir = tempfile::TempDir::new().unwrap();
@@ -29,11 +29,11 @@ impl Users {
         self.dir.path().join(name)
     }
 
-    async fn run(&self, line: &str) -> Out {
+    pub(super) async fn run(&self, line: &str) -> Out {
         self.e.run(&line.split(' ').collect::<Vec<_>>()).await
     }
 
-    async fn ok(&self, line: &str) -> Out {
+    pub(super) async fn ok(&self, line: &str) -> Out {
         let o = self.run(line).await;
         assert_eq!(o.code, 0, "{line}: {}", o.stderr);
         o
@@ -52,7 +52,8 @@ impl Users {
         (o.json(), code)
     }
 
-    async fn create(&self, name: &str) -> String {
+    /// Makes the user `name` of `acme`: their uid.
+    pub(super) async fn create(&self, name: &str) -> String {
         let line = format!("user create acme/{name} --display-name of-{name}");
         let (user, _) = self.coded(&line, name).await;
         user["metadata"]["uid"].as_str().unwrap().to_owned()
@@ -63,7 +64,7 @@ impl Users {
         user["status"]["state"].clone()
     }
 
-    async fn end(self) {
+    pub(super) async fn end(self) {
         self.e.store.shutdown().await.unwrap();
     }
 }
@@ -299,24 +300,11 @@ async fn a_local_user_is_named_by_their_name() {
 #[tokio::test(flavor = "multi_thread")]
 async fn who_is_in_a_group_that_gets_admin_is_warned_of() {
     let u = Users::new().await;
-    let marie = u.create("marie").await;
-    u.create("bob").await;
-    let at = |kind: &str, uid: &str| Key::new("iam", ["orgs", "acme", "local", kind, uid]).unwrap();
-    let ops = "0f8c2f0e-6c1d-4a55-8a53-0d8f0c7f9b11";
-    // As the API stores them.
-    let key = at("users", &marie);
-    let stored = u.e.store.get(&key).await.unwrap().unwrap().value;
-    let mut stored: Value = serde_json::from_slice(&stored).unwrap();
-    stored["groups"] = json!([ops]);
-    let group = json!({
-        "version": stored["version"], "organization": stored["organization"], "uid": ops,
-        "name": "ops", "display_name": "", "create_time": stored["create_time"], "created_by": "test",
-    });
-    for (key, record) in [(key, stored), (at("groups", ops), group)] {
-        let value = serde_json::to_vec(&record).unwrap();
-        let put = u.e.store.put(key, value, Precondition::None);
-        put.await.unwrap();
+    for name in ["marie", "bob"] {
+        u.create(name).await;
     }
+    let ops = u.group("ops").await;
+    u.ok("group add-member acme/ops marie").await;
 
     let grant = format!("access grant admin group:local/{ops}");
     let add = "access eligible add --org acme --role admin";
