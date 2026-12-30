@@ -59,7 +59,7 @@ fn naming_as(on: &Value, role: &str, id: &str) -> Value {
     asked
 }
 
-fn uid_of(user: &Value) -> Uuid {
+pub(super) fn uid_of(user: &Value) -> Uuid {
     serde_json::from_value(user["metadata"]["uid"].clone()).unwrap()
 }
 

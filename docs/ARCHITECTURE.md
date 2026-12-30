@@ -1751,7 +1751,11 @@ instance's link cleared (one transaction).
   `crates/apiserver/src/users.rs`), at most 256, and is answered the code for their first passkey, once; `:disable`, `:enable`
   and `:revokeSessions` on one stop them, let them in again and end their sessions, `:resetPasskeys` answers a new code and shuts the
   account until it is used (of another administrator, or of one whom an eligibility names for `admin`, by the emergency account alone), `:removePasskey` takes one passkey away, never the last, and `:rename` moves the name. A user is
-  deleted once they are disabled and no role binding, no deny rule and no eligibility names them. Nobody signs in as one yet. No identity
+  deleted once they are disabled and no role binding, no deny rule and no eligibility names them. A user signs in, enrols
+  a passkey and signs a program in by the emergency account's requests with `?account=user` (`crates/apiserver/src/auth/emergency/user.rs`):
+  the device says the uid, an administrator's code comes with the user's name, and what is written rests on the user's
+  record, the account and the code as they were read. The session is one as anybody's (`exchange::Stored::add_one`). The pages of
+  the sign-in do not ask for one yet. No identity
   provider can be named `local`, which stands for the provider in their names with the organization's own uid as its
   uid (`crates/apiserver/src/local_users.rs`). A session of one, and a visit made of it, lets them in only while the
   gate finds their record there, not disabled, with the generation that the session has: the record is one key more in
