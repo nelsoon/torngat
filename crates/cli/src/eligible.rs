@@ -4,10 +4,10 @@ use clap::Subcommand;
 use serde_json::json;
 use torngat_api::Name;
 use torngat_api::access::{CreateEligibilityRequest, EligibilitySpec, Member, check_seconds};
-use torngat_api::iam::{Principal, RoleName, RoleOwner};
+use torngat_api::iam::{Node, Principal, RoleName, RoleOwner};
 
 use crate::Cli;
-use crate::access::{On, parse_principal, parse_role};
+use crate::access::{On, Where, parse_principal, parse_role};
 use crate::common::{answer, encode, list_all, show_items};
 use crate::http::Client;
 use crate::output;
@@ -38,9 +38,9 @@ pub(crate) enum EligibleCmd {
         #[arg(long, value_name = "TIME", value_parser = parse_time, default_value = "1h")]
         for_at_most: u32,
         #[command(flatten)]
-        on: On,
+        on: Where,
     },
-    /// The eligibilities of the organization, those on its projects too; without the permission for
+    /// The eligibilities of the organization, those on its folders and projects too; without the permission for
     /// all, those that name you
     List {
         #[command(flatten)]
@@ -107,9 +107,8 @@ fn note_of_one(approvers: &[Member]) -> Option<&'static str> {
     )
 }
 
-/// The path of the eligibilities of the organization that `on` is, or is in.
-fn collection(on: &On, cli: &Cli) -> Result<String, String> {
-    let node = on.node(cli)?;
+/// The path of the eligibilities of the organization that `node` is, or is in.
+fn collection(node: &Node) -> Result<String, String> {
     let org: &Name = node.org().ok_or("no organization is named")?;
     Ok(format!("/v1/orgs/{org}/eligibilities"))
 }
@@ -127,8 +126,10 @@ pub(crate) async fn run(c: &Client, cli: &Cli, cmd: &EligibleCmd) -> Result<(), 
         } => {
             let principal = user.as_ref().or(group.as_ref());
             let principal = principal.ok_or("give --user or --group")?;
+            let node = on.node(cli)?;
+            let path = collection(&node)?;
             let asked = CreateEligibilityRequest {
-                node: on.node(cli)?,
+                node,
                 spec: EligibilitySpec {
                     role: role.clone(),
                     role_owner: role_owner.as_ref().map(|_| RoleOwner::Organization),
@@ -140,17 +141,17 @@ pub(crate) async fn run(c: &Client, cli: &Cli, cmd: &EligibleCmd) -> Result<(), 
             };
             asked.validate().map_err(|e| e.to_string())?;
             let body = json!(asked).to_string().into_bytes();
-            answer(&c.request("POST", &collection(on, cli)?, Some(body)).await?);
+            answer(&c.request("POST", &path, Some(body)).await?);
             if let Some(note) = note_of_one(approvers) {
                 eprintln!("{note}");
             }
         }
         EligibleCmd::List { on } => {
-            let all = list_all(c, &collection(on, cli)?).await?;
+            let all = list_all(c, &collection(&on.node(cli)?)?).await?;
             show_items(cli, all, &output::ELIGIBILITIES);
         }
         EligibleCmd::Remove { id, on } => {
-            let path = format!("{}/{}", collection(on, cli)?, encode(id));
+            let path = format!("{}/{}", collection(&on.node(cli)?)?, encode(id));
             answer(&c.request("DELETE", &path, None).await?);
         }
     }
@@ -249,6 +250,26 @@ mod tests {
         ] {
             assert!(parsed(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn an_eligibility_is_added_on_a_folder() {
+        let words =
+            "torngat access eligible add --role viewer --user corp/ann --approver user:corp/bob";
+        let words = words.split(' ').chain(["--folder", "acme/eng"]);
+        let cli = <Cli as clap::Parser>::try_parse_from(words).unwrap();
+        let crate::Command::Access(crate::access::AccessCmd::Eligible(EligibleCmd::Add {
+            on, ..
+        })) = &cli.command
+        else {
+            panic!()
+        };
+        let node = on.node(&cli).unwrap();
+        assert_eq!(
+            json!(node),
+            json!({"kind": "folder", "org": "acme", "folder": "eng"})
+        );
+        assert_eq!(collection(&node).unwrap(), "/v1/orgs/acme/eligibilities");
     }
 
     /// The hint is for one person alone: a group can have more, and two are what it recommends.

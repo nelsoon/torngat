@@ -42,9 +42,9 @@ use crate::answer::Show;
 use crate::auth::Authorized;
 use crate::crud::{CAS_RETRIES, Params, invalid, retry_wait};
 use crate::custom_roles::as_read;
-use crate::deny_rules::project_of;
-use crate::eligibilities::{Judge, Sees, eligibilities_of, eligibility_key};
+use crate::eligibilities::{Judge, Sees, below, eligibilities_of, eligibility_key};
 use crate::handlers::{ListQuery, ListResponse, body, in_own_task, last_segment, name, now, query};
+use crate::load::folders::{Placed, placed};
 use crate::load::{NodeRead, Stamp};
 use crate::merge::Tagged;
 use crate::pages;
@@ -54,7 +54,7 @@ use crate::routes::{Side, Target};
 use crate::tenancy::delete::state_as;
 use crate::tenancy::empty::refuse_frozen;
 use crate::tenancy::{Body, changed, log_change, path, resolved, state_key, state_now};
-use crate::{ApiError, AppState};
+use crate::{ApiError, AppState, tag_bindings};
 
 /// The custom method that takes one back: `{request}:cancel`.
 pub(crate) const CANCEL: &str = ":cancel";
@@ -356,7 +356,7 @@ pub(crate) async fn get_access_request(
     Ok(Show(one.into()))
 }
 
-/// Asks for the role of an eligibility that names the caller, in its place or in a project of it. It gives
+/// Asks for the role of an eligibility that names the caller, in its place or in a folder or a project in it. It gives
 /// nothing until one of the approvers approves it.
 pub(crate) async fn create_access_request(
     State(st): State<AppState>,
@@ -402,8 +402,8 @@ async fn ask_in(
         };
         let mut was = vec![Condition::Absent { key: key.clone() }];
         let within = (&by_which.node, by_which.node_uid);
-        let (node, node_uid, project) = place(st, within, asked.node.as_ref()).await?;
-        was.extend(project.as_ref().and_then(stays));
+        let place = place(st, org_uid, within, asked.node.as_ref()).await?;
+        was.extend(place.stays());
         still_counts(st, on, &by_which).await?;
         let spec = by_which.spec;
         let seconds = asked.seconds.unwrap_or(spec.max_seconds);
@@ -434,8 +434,8 @@ async fn ask_in(
                 role: spec.role,
                 role_owner: spec.role_owner,
                 role_uid: spec.role_uid,
-                node,
-                node_uid,
+                node: place.on,
+                node_uid: place.uid,
                 seconds,
             },
             answer_by: now + WAITS,
@@ -474,10 +474,10 @@ pub(crate) async fn ask_for_support(
         let at = there_now(st, &of).await?;
         let org_uid = at.0.uid;
         refuse_frozen(st, &of).await?;
-        let (node, node_uid, project) =
-            place(st, (&Node::from(&of), org_uid), asked.node.as_ref()).await?;
+        let within = (&Node::from(&of), org_uid);
+        let place = place(st, org_uid, within, asked.node.as_ref()).await?;
         let mut was = vec![Condition::Absent { key: key.clone() }];
-        was.extend(project.as_ref().and_then(stays));
+        was.extend(place.stays());
         let asker = actor(by, org_uid);
         let asker = asker
             .ok_or_else(|| ApiError::Internal("somebody who is no key asks for support".into()))?;
@@ -496,8 +496,8 @@ pub(crate) async fn ask_for_support(
                 role: role.clone(),
                 role_owner: None,
                 role_uid: None,
-                node,
-                node_uid,
+                node: place.on,
+                node_uid: place.uid,
                 seconds: asked.seconds.unwrap_or(DEFAULT_SUPPORT_SECONDS),
             },
             answer_by: now + WAITS_FOR_SUPPORT,
@@ -523,42 +523,68 @@ async fn there_now(st: &AppState, of: &Scope) -> Result<(StateKey, u64), ApiErro
     now.ok_or_else(|| ApiError::NotFound(path(of)))
 }
 
-/// The place that is `asked` for in `of`, a node and the uid it had: that itself, which `None` is too, or a
-/// project in it. With the uid of what is there now, and of a project its state, which is not frozen.
-async fn place(
-    st: &AppState,
-    (of, of_uid): (&Node, Uuid),
-    asked: Option<&Node>,
-) -> Result<(Node, Uuid, Option<NodeRead>), ApiError> {
-    let node = asked.unwrap_or(of);
-    let is_in_it = project_of(of)?.is_none() && node.org() == of.org();
-    if node != of && !is_in_it {
-        return Err(invalid(
-            "node: it is neither the place that the role is for nor a project in it",
-        ));
-    }
-    let Some(project) = project_of(node)? else {
-        return Ok((node.clone(), of_uid, None));
-    };
-    let (state, at) = state_now(st, &project).await?.unzip();
-    let uid = resolved(&project, state)?;
-    refuse_frozen(st, &project).await?;
-    let stamp = Stamp {
-        key: state_key(&project)?,
-        revision: at,
-    };
-    let read = NodeRead {
-        of: (&project).into(),
-        stamp,
-        state,
-    };
-    Ok((node.clone(), uid, Some(read)))
+/// Where somebody asks for a role, or is given one.
+struct Place {
+    on: Node,
+    /// Of what is there now.
+    uid: Uuid,
+    /// Of a folder or a project, as it was read.
+    below: Option<Placed>,
 }
 
-/// That a project is as it was read.
-fn stays(project: &NodeRead) -> Option<Condition> {
-    let Stamp { key, revision } = &project.stamp;
-    Some(as_read(key.clone(), (*revision)?))
+impl Place {
+    /// Whether it is `of`, or in it: of a folder, by the tree, and in the one of `uid`. Whether `of` is the
+    /// one of `uid` when it is the place itself is not said here.
+    fn is_in(&self, (of, uid): (&Node, Uuid)) -> bool {
+        self.on == *of
+            || match of {
+                Node::Organization { .. } => self.on.org() == of.org(),
+                _ => self.below.as_ref().is_some_and(|b| b.is_below(of, uid)),
+            }
+    }
+
+    /// That it is there, and where it is, as it was read.
+    fn stays(&self) -> impl Iterator<Item = Condition> {
+        let stamps = self.below.iter().flat_map(Placed::stamps);
+        stamps.map(|Stamp { key, revision }| tag_bindings::as_read(key.clone(), *revision))
+    }
+}
+
+/// The place that is `asked` for in `of`, a node of the organization of `org_uid` and the uid it had: that
+/// itself, which `None` is too, or a folder or a project in it. It is there, and not frozen. What is not in
+/// a folder is refused alike whether it is there or not: whoever may ask in that folder alone is not told.
+async fn place(
+    st: &AppState,
+    org_uid: Uuid,
+    of: (&Node, Uuid),
+    asked: Option<&Node>,
+) -> Result<Place, ApiError> {
+    let mut place = Place {
+        on: asked.unwrap_or(of.0).clone(),
+        uid: org_uid,
+        below: None,
+    };
+    if let Some(node) = below(&place.on).filter(|node| node.org() == of.0.org()) {
+        let read = placed(&st.loads, &st.seam, node).await;
+        place.below = Some(read.map_err(|e| match e {
+            // It is no permission that is not known here.
+            ApiError::PermissionUnchecked => ApiError::Unavailable,
+            e => e,
+        })?);
+    }
+    if !place.is_in(of) {
+        return Err(invalid(
+            "node: it is neither the place that the role is for nor a project or a folder in it",
+        ));
+    }
+    if let Some(below) = &place.below {
+        place.uid = resolved(&place.on, below.node.state)?;
+        // Nothing freezes a folder.
+        if let Some(project) = place.on.scope() {
+            refuse_frozen(st, &project).await?;
+        }
+    }
+    Ok(place)
 }
 
 /// Refuses to ask or to approve by `eligibility`, one of the organization `on`, when who may ask by it does
@@ -883,7 +909,7 @@ pub(crate) async fn end_in(
                 return Err(authorized.denied(refused));
             }
             let id = binding.to_string();
-            let (on_it, gone) = without_binding(st, &node, (&on_node, node_uid), &id).await?;
+            let (on_it, gone) = without_binding(st, (&on_node, node_uid), &id).await?;
             was.extend(on_it);
             changes.extend(gone);
             said = format!(", with its role binding {id} on {node_uid}");
@@ -1002,26 +1028,24 @@ async fn is_to_answer(
 }
 
 /// The removal of `binding`, which an approval made on `node`, and what it is on. Neither when it is gone, or
-/// its project is, which took it with it.
+/// its folder or project is, which took it with it.
 async fn without_binding(
     st: &AppState,
-    org: &Node,
     (node, node_uid): (&Node, Uuid),
     binding: &str,
 ) -> Result<(Vec<Condition>, Vec<Operation>), ApiError> {
-    let project = project_of(node)?;
     let (mut was, mut changes) = (Vec::new(), Vec::new());
-    if let Some(of) = &project {
-        let now = state_now(st, of).await?;
+    // The write that this goes into has the organization's state key.
+    if let Some(node) = below(node) {
+        let now = state_now(st, node).await?;
         let Some((state, at)) = now.filter(|(s, _)| s.uid == node_uid) else {
             return Ok((was, changes));
         };
         // Also of one that is being deleted: it is put again as it is.
-        was.push(as_read(state_key(of)?, at));
-        changes.push(state_as(of, state.uid, state.state)?);
+        was.push(as_read(state_key(node)?, at));
+        changes.push(state_as(node, state.uid, state.state)?);
     }
-    let of = project.map_or_else(|| org.clone(), |p| Node::from(&p));
-    let key = binding_key(&of, binding)?;
+    let key = binding_key(node, binding)?;
     if let Some(there) = st.seam.get(&key).await? {
         was.push(as_read(key.clone(), there.revision));
         changes.push(Operation::Delete { key });

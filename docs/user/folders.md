@@ -73,6 +73,8 @@ A [role of your own](access.md) has what you add to it: `tenancy.folders.list`, 
 - An `admin` of a folder gives and takes back roles on it and on all below it, not above it or beside it. That includes the roles that
   an administrator of the organization gave there. A role that nobody in the folder is to take back is given on the organization.
 - A role on a folder goes with the folder: one created later under the same name has none of its roles.
+- A role on a folder can also be given [for a time](access.md#say-who-may-get-a-role-for-a-time): somebody asks for it, and somebody else
+  approves. What is left of that on a deleted folder counts for no later one.
 
 ## Move a folder or a project
 

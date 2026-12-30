@@ -18,7 +18,7 @@ use crate::iam::{
 };
 use crate::{Etag, Name};
 
-/// Most eligibilities of an organization, those on its projects among them.
+/// Most eligibilities of an organization, those on its folders and projects among them.
 pub const MAX_ELIGIBILITIES_PER_ORGANIZATION: usize = 256;
 
 /// Most requests of an organization's own people that wait for an answer or whose time runs.
@@ -48,10 +48,11 @@ pub const MAX_ACCESS_REFERENCE_LEN: usize = 64;
 /// What is wrong with an eligibility or a request. No message repeats a text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum AccessError {
-    #[error("access for a time is on an organization or a project of it")]
+    #[error("access for a time is on an organization or a project or folder of it")]
     Node,
-    /// Until role bindings on folders exist.
-    #[error("access for a time is not given on a folder yet: name the organization or a project")]
+    #[error(
+        "the platform's support has access to the organization or to a project of it, never to a folder"
+    )]
     Folder,
     #[error("a time is {MIN_ACCESS_SECONDS} to {MAX_ACCESS_SECONDS} seconds")]
     Seconds,
@@ -180,7 +181,7 @@ impl EligibilitySpec {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct CreateEligibilityRequest {
-    /// The organization itself, or a project of it.
+    /// The organization itself, or a folder or a project of it.
     pub node: Node,
     pub spec: EligibilitySpec,
 }
@@ -188,7 +189,6 @@ pub struct CreateEligibilityRequest {
 impl CreateEligibilityRequest {
     /// Whether there is such a role, and such a provider, only the server knows.
     pub fn validate(&self) -> Result<(), AccessError> {
-        not_on_a_folder(&self.node)?;
         let mut members = [&self.spec.principal]
             .into_iter()
             .chain(&self.spec.approvers);
@@ -219,8 +219,8 @@ pub struct EligibilityMeta {
     /// Where the role is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node: Option<Node>,
-    /// The uid that the organization or the project had when it was made: of another one of the name it
-    /// says nothing.
+    /// The uid that the organization, the folder or the project had when it was made: of another one of
+    /// the name it says nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node_uid: Option<Uuid>,
     #[cfg_attr(feature = "schema", schemars(with = "Option<crate::schema::Time>"))]
@@ -330,8 +330,8 @@ pub struct AskedAccess {
     )]
     pub role_uid: Option<Uuid>,
     pub node: Node,
-    /// The uid that the organization or the project had: another one of the name is not what was asked
-    /// for.
+    /// The uid that the organization, the folder or the project had: another one of the name is not what
+    /// was asked for.
     pub node_uid: Uuid,
     /// For how long, from the approval on.
     pub seconds: u32,
@@ -503,7 +503,8 @@ pub struct AccessRequest {
 pub struct CreateAccessRequest {
     /// Its id.
     pub eligibility: Uuid,
-    /// A project of the eligibility's organization; left out: where the eligibility is.
+    /// A folder or a project in the place that the eligibility is on; left out: that place, with all that is
+    /// in it.
     #[cfg_attr(feature = "schema", schemars(with = "Node"))]
     #[serde(
         default,
@@ -568,7 +569,7 @@ pub struct CreateSupportRequest {
     /// `viewer` if left out.
     #[serde(default)]
     pub role: SupportRole,
-    /// A project of the organization; left out: the organization, with all of its projects.
+    /// A project of the organization, never a folder; left out: the organization, with all of its projects.
     #[cfg_attr(feature = "schema", schemars(with = "Node"))]
     #[serde(
         default,
@@ -599,6 +600,9 @@ pub struct CreateSupportRequest {
 impl CreateSupportRequest {
     pub fn validate(&self) -> Result<(), AccessError> {
         check_words(&self.reason, self.reference.as_deref())?;
+        if matches!(self.node, Some(Node::Folder { .. })) {
+            return Err(AccessError::Folder);
+        }
         check_part(self.node.as_ref(), self.seconds)
     }
 }
@@ -747,7 +751,7 @@ impl From<AccessRequest> for SupportRequest {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct ApproveAccessRequest {
-    /// A project in the place that was asked.
+    /// A folder or a project in the place that was asked. For the platform's support a project alone.
     #[cfg_attr(feature = "schema", schemars(with = "Node"))]
     #[serde(
         default,
@@ -800,8 +804,7 @@ pub fn check_member(who: &Identity) -> Result<(), AccessError> {
     Ok(())
 }
 
-/// Whether access for a time can be on `node`: for a request and for what is stored alike, so a folder
-/// is one here.
+/// Whether access for a time can be on `node`: for a request and for what is stored alike.
 pub fn check_node(node: &Node) -> Result<(), AccessError> {
     match node.kind() {
         NodeKind::Platform => Err(AccessError::Node),
@@ -832,19 +835,9 @@ pub fn check_words(reason: &str, reference: Option<&str>) -> Result<(), AccessEr
     Ok(())
 }
 
-fn not_on_a_folder(node: &Node) -> Result<(), AccessError> {
-    if node.kind() == NodeKind::Folder {
-        return Err(AccessError::Folder);
-    }
-    Ok(())
-}
-
 /// Checks the place and the time that a body names, if it does.
 fn check_part(node: Option<&Node>, seconds: Option<u32>) -> Result<(), AccessError> {
-    if let Some(node) = node {
-        check_node(node)?;
-        not_on_a_folder(node)?;
-    }
+    node.map_or(Ok(()), check_node)?;
     seconds.map_or(Ok(()), check_seconds)
 }
 
@@ -903,16 +896,15 @@ mod tests {
                 "/node",
                 json!({"kind": "project", "org": "acme", "project": "web"}),
             ),
+            (
+                "/node",
+                json!({"kind": "folder", "org": "acme", "folder": "eng"}),
+            ),
         ] {
             assert_eq!(create(at, value.clone()), Ok(()), "{at} {value}");
         }
         for (at, value, error) in [
             ("/node", json!({"kind": "platform"}), AccessError::Node),
-            (
-                "/node",
-                json!({"kind": "folder", "org": "acme", "folder": "eng"}),
-                AccessError::Folder,
-            ),
             ("/spec/max_seconds", json!(299), AccessError::Seconds),
             ("/spec/max_seconds", json!(86_401), AccessError::Seconds),
             ("/spec/approvers", json!([]), AccessError::ApproverCount),
@@ -1022,7 +1014,7 @@ mod tests {
             ("reference", long(65), Err(AccessError::Reference)),
             ("reference", json!(""), Err(AccessError::Reference)),
             ("node", web, Ok(())),
-            ("node", eng, Err(AccessError::Folder)),
+            ("node", eng, Ok(())),
             ("node", json!({"kind": "platform"}), Err(AccessError::Node)),
             ("seconds", json!(300), Ok(())),
             ("seconds", json!(299), Err(AccessError::Seconds)),
@@ -1038,6 +1030,30 @@ mod tests {
         let role = json!({"role": "admin"});
         assert!(serde_json::from_value::<ApproveAccessRequest>(role).is_err());
         assert_eq!(ApproveAccessRequest::default().validate(), Ok(()));
+    }
+
+    #[test]
+    fn support_asks_for_no_folder() {
+        let ask = |node: Value| {
+            let asked = json!({"reason": "the disk is full", "node": node});
+            serde_json::from_value::<CreateSupportRequest>(asked)
+                .unwrap()
+                .validate()
+        };
+        for (node, want) in [
+            (json!({"kind": "organization", "org": "acme"}), Ok(())),
+            (
+                json!({"kind": "project", "org": "acme", "project": "web"}),
+                Ok(()),
+            ),
+            (
+                json!({"kind": "folder", "org": "acme", "folder": "eng"}),
+                Err(AccessError::Folder),
+            ),
+            (json!({"kind": "platform"}), Err(AccessError::Node)),
+        ] {
+            assert_eq!(ask(node.clone()), want, "{node}");
+        }
     }
 
     /// Only ever added to. A field of a later release keeps nobody from reading an answer.

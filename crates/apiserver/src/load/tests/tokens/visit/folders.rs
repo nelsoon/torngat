@@ -169,7 +169,7 @@ async fn a_guest_has_a_role_on_a_folder() {
 
 /// The create of an eligibility with the most conditions is made: by a guest, on a project below four
 /// folders, of a role of the organization's own, with people of as many providers as it can have. One
-/// condition more is left in a transaction.
+/// condition more is left in a transaction. One on the fourth folder itself has one less.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_largest_create_of_an_eligibility_fits_a_transaction() {
     let s = SignedIn::agreed().await;
@@ -195,10 +195,13 @@ async fn the_largest_create_of_an_eligibility_fits_a_transaction() {
     let approvers = people.split_off(1);
     let spec = json!({"role": "ops", "role_owner": "organization", "max_seconds": 300,
         "principal": people[0], "approvers": approvers});
-    let asked = json!({"node": node(&site()), "spec": spec});
-    let made = request("POST", "/v1/orgs/partner/eligibilities", &visit, asked);
-    let (status, _, v) = s.send(made).await;
-    assert_eq!(status, 200, "{v}");
+    let lowest = json!({"kind": "folder", "org": "partner", "folder": others[2]});
+    for on in [json!(node(&site())), lowest] {
+        let asked = json!({"node": on, "spec": spec});
+        let made = request("POST", "/v1/orgs/partner/eligibilities", &visit, asked);
+        let (status, _, v) = s.send(made).await;
+        assert_eq!(status, 200, "{v}");
+    }
 
     // Its own key and the role; of the proof the state keys of the organization, the folders and the
     // project and the guest's session, and two of their own organization.

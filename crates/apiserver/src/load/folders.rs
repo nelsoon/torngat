@@ -162,15 +162,32 @@ impl Above {
     }
 }
 
-/// The folders above `node`, a project or a folder, for who is answered what is on them and whose decision
-/// reads none: the administrator's key and the emergency account. Nothing is decided on it. It is refused
-/// for what is neither: that nothing is above it is not known here.
-pub(crate) async fn above(
-    loads: &Loads,
-    seam: &Seam,
-    node: &NodeRead,
-) -> Result<Vec<NodeRead>, ApiError> {
-    let (on, by) = (&node.of, loads.by());
+/// A folder or a project as one read found it, and where it is in the tree.
+#[derive(Debug)]
+pub(crate) struct Placed {
+    /// Without a state when nothing of the name is there.
+    pub(crate) node: NodeRead,
+    above: Option<Above>,
+}
+
+impl Placed {
+    /// Whether it is below the folder `of`, the one of `uid`.
+    pub(crate) fn is_below(&self, of: &Node, uid: Uuid) -> bool {
+        let mut folders = self.above.iter().flat_map(|above| &above.folders);
+        folders.any(|f| f.of == *of && f.uid == uid)
+    }
+
+    /// What a write rests on so that it is still there and in the same folders: its state key, which a move
+    /// of itself puts again, and of what is in a folder the tree, which a move of any folder above it writes.
+    pub(crate) fn stamps(&self) -> impl Iterator<Item = &Stamp> {
+        let tree = self.above.as_ref().map(|above| &above.tree);
+        [&self.node.stamp].into_iter().chain(tree)
+    }
+}
+
+/// Where `on`, a project or a folder, is now. It is refused for what is neither: that nothing is above it is
+/// not known here.
+pub(crate) async fn placed(loads: &Loads, seam: &Seam, on: &Node) -> Result<Placed, ApiError> {
     // Where a folder is, only the tree says; a project's record names its folder.
     let (org, record) = match on {
         Node::Folder { org, .. } => (org, None),
@@ -180,22 +197,51 @@ pub(crate) async fn above(
     let cannot = |key: Key| unreadable(on, format!("{} cannot be read", key.as_str()));
     let (keyspace, at) = folder_tree_path(org);
     let tree = store_key(keyspace, &at)?;
-    let keys = [tree.clone()].into_iter().chain(record.clone()).collect();
-    let set = ReadSet::new(keys, Vec::new())?;
-    let mut read = seam.read_set(set, by).await?.keys.into_iter();
-    let value = read.next().flatten();
+    let key = state_key(on)?;
+    let keys = [key.clone(), tree.clone()].into_iter();
+    let set = ReadSet::new(keys.chain(record.clone()).collect(), Vec::new())?;
+    let mut read = seam.read_set(set, loads.by()).await?.keys.into_iter();
+    let (value, in_tree) = (read.next().flatten(), read.next().flatten());
+    let revision = value.as_ref().map(|v| v.revision);
+    let state = value.map(|v| read_state(on, &v)).transpose();
+    let state = state.map_err(|_| cannot(key.clone()))?;
+    let node = NodeRead {
+        of: on.clone(),
+        stamp: Stamp { key, revision },
+        state,
+    };
+    if state.is_none() {
+        return Ok(Placed { node, above: None });
+    }
     let in_folder = match record {
         None => None,
-        Some(record) => {
-            folder_of(read.next().flatten(), node.state).ok_or_else(|| cannot(record))?
-        }
+        Some(record) => folder_of(read.next().flatten(), state).ok_or_else(|| cannot(record))?,
     };
-    let above = Above::of(node, in_folder.as_ref(), tree, value);
-    let Some(above) = above.map_err(cannot)? else {
+    let above = Above::of(&node, in_folder.as_ref(), tree, in_tree).map_err(cannot)?;
+    Ok(Placed { node, above })
+}
+
+/// The folders above `node`, a project or a folder, for who is answered what is on them and whose decision
+/// reads none: the administrator's key and the emergency account. Nothing is decided on it.
+pub(crate) async fn above(
+    loads: &Loads,
+    seam: &Seam,
+    node: &NodeRead,
+) -> Result<Vec<NodeRead>, ApiError> {
+    let on = &node.of;
+    let placed = placed(loads, seam, on).await?;
+    let uid = |n: &NodeRead| n.state.map(|s| s.uid);
+    if uid(&placed.node) != uid(node) {
+        let key = placed.node.stamp.key;
+        return Err(unreadable(on, format!("{} is of another", key.as_str())));
+    }
+    let Some(above) = placed.above else {
         return Ok(Vec::new());
     };
+    let by = loads.by();
     let states = above.folders.iter().map(|f| f.state.clone()).collect();
     let read = seam.read_set(ReadSet::new(states, Vec::new())?, by).await?;
     let nodes = above.nodes(read.keys.into_iter(), Vec::new());
+    let cannot = |key: Key| unreadable(on, format!("{} cannot be read", key.as_str()));
     Ok(nodes.map_err(cannot)?.0)
 }

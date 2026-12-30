@@ -1082,12 +1082,12 @@ Only the API writes a type's record; the controller's passes read it, whether it
   binding for the person, of the origin `approval`, that names the request and ends at a time by its condition
   (`Formula::until`). `decide` treats it as any other with a condition. For giving to others it counts too, which no other with a
   condition does (`Counts`): but what is held by it alone is not given where it can come back to its holder. `Reach` says that, from who
-  asks and whom the request names, and is a part of what the request gives (`Gives`). The format of an eligibility takes a folder, which a
-  request for one refuses until role bindings on folders exist.
+  asks and whom the request names, and is a part of what the request gives (`Gives`). An eligibility and a request
+  can be on the organization, on a folder or on a project of it (#559); what the platform's support asks for on a folder is refused.
 
   Eligibilities are made, listed, read and deleted at `/v1/orgs/{org}/eligibilities` (`crates/apiserver/src/eligibilities.rs`),
-  those on a project too. A create asks that its caller hold all of the role in its place: for a project, with
-  `Authorized::giving_in`, which decides on the project beside the organization. It asks for `iam.roleBindings.create` there too, so
+  those on a folder and on a project too. A create asks that its caller hold all of the role in its place: for a folder or a project, with
+  `Authorized::giving_in`, which decides on it beside the organization. It asks for `iam.roleBindings.create` there too, so
   that a deny rule about giving roles holds it. The writes are made as those of deny rules
   are. Both reads let in whoever belongs to the organization, and guests, and ask for `iam.eligibilities.list` or `.get` themselves
   (`Authorized::lacks`): without it, a caller gets those that name them, and a guest `403`. A list is then read on until the page is
@@ -1101,8 +1101,17 @@ Only the API writes a type's record; the controller's passes read it, whether it
   (`AccessRequestRecord::over`): nothing writes that its time is over. The lists of both read on with `pages::picked`. What the
   customer is answered is `AccessRequestView`, which leaves out which administrator's key did something.
 
+  Whether what is asked for, or approved, is in the folder that an eligibility or a request is on, only the tree says: a
+  record's `lets` and `is_within` compare names alone. `place` reads the state key, the record of a project and the tree in one read
+  (`load::folders::placed`), and the write rests on the state key and, below a folder, on the tree as it was read: a move of the
+  place puts the first again and a move of a folder above it writes the second. An approval asks both, that its place is in the one
+  that was asked for and in the eligibility's, so what was moved out since is not approved. A move asks nothing of an access that
+  runs: its role binding is on its node and goes along with it. The delete of a folder looks at none of these, as that of a project:
+  the role bindings on it are cleared, and an eligibility or a request names the uid of the folder that is gone.
+
   `:approve` (`crates/apiserver/src/access_requests/approve.rs`) is the one write that makes a role binding without a permission of its
-  caller. In one write, on the organization's state key, the request's revision and, for a project, that of its state key, it stores
+  caller. In one write, on the organization's state key, the request's revision and, for a folder or a project, that of its state key and
+  what says where it is (`Place::stays`), it stores
   the role binding (`Origin::Approval`, for the person who asked, with the condition `Formula::until`) and what was approved in the
   request, and removes up to four role bindings of approvals there that ran out. The role binding is judged before
   as any other is (`Given::status`, `Given::takes`). `:deny`, `:cancel` and `:revoke` are one function (`end_in`); `:revoke` removes the role

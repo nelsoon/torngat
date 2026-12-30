@@ -3,6 +3,7 @@ use std::fmt::Write as _;
 use clap::{Args, Subcommand};
 use serde_json::{Value, json};
 use torngat_api::Name;
+use torngat_api::iam::Node;
 
 use crate::Cli;
 use crate::common::{
@@ -392,6 +393,13 @@ pub(crate) struct FolderName {
 impl FolderName {
     pub(crate) fn path(&self) -> String {
         format!("/v1/orgs/{}/folders/{}", self.org, self.folder)
+    }
+
+    pub(crate) fn node(&self) -> Node {
+        Node::Folder {
+            org: self.org.clone(),
+            folder: self.folder.clone(),
+        }
     }
 }
 

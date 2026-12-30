@@ -76,7 +76,7 @@ impl On {
     }
 }
 
-/// Where a role is given: [`On`], or a folder.
+/// Where a role is given, or asked for: [`On`], or a folder.
 #[derive(Args, Debug)]
 pub(crate) struct Where {
     #[command(flatten)]
@@ -97,6 +97,15 @@ impl Where {
                 Err("give one of --org, --folder and --project".into())
             }
             Some(folder) => Ok(folder.path()),
+        }
+    }
+
+    /// The organization, the folder or the project, as [`Where::path`] takes it.
+    pub(crate) fn node(&self, cli: &Cli) -> Result<Node, String> {
+        self.path(cli)?;
+        match &self.folder {
+            None => self.on.node(cli),
+            Some(folder) => Ok(folder.node()),
         }
     }
 

@@ -1,10 +1,11 @@
 //! Who may ask for a role for a time, and who may approve it (#557): the routes of an organization's
 //! eligibilities and their writes.
 //!
-//! In the keyspace `iam`, `orgs/<org>/eligible/<uid>` ([`EligibilityRecord`]), those on a project of
-//! it among them. One is made and deleted, never changed, and gives nothing by itself. Both put the
-//! organization's state key again, as it is, on the condition that it is the one that was read before
-//! the eligibilities were, so their number is exact.
+//! In the keyspace `iam`, `orgs/<org>/eligible/<uid>` ([`EligibilityRecord`]), those on a folder or a
+//! project of it among them: one stays when its place is deleted, and does not count any more. One is made
+//! and deleted, never changed, and gives nothing by itself. Both put the organization's state key again, as
+//! it is, on the condition that it is the one that was read before the eligibilities were, so their number is
+//! exact.
 //!
 //! Whoever makes one holds all of its role in its place, as whoever gives the role: any one of its
 //! approvers can hand it out from then on.
@@ -31,7 +32,6 @@ use crate::answer::Show;
 use crate::auth::Authorized;
 use crate::crud::{CAS_RETRIES, Params, invalid, retry_wait};
 use crate::custom_roles::as_read;
-use crate::deny_rules::project_of;
 use crate::handlers::{ListQuery, ListResponse, body, in_own_task, last_segment, name, now, query};
 use crate::load::NodeRead;
 use crate::merge::Tagged;
@@ -66,12 +66,18 @@ fn eligibility_path(org: &Name, id: &str) -> String {
 
 const KIND: &str = "eligibility";
 
+/// `on`, a folder or a project that an eligibility or a request is on; `None`: it is on the organization
+/// itself.
+pub(crate) fn below(on: &Node) -> Option<&Node> {
+    Some(on).filter(|on| !matches!(on, Node::Organization { .. }))
+}
+
 /// What says of eligibilities whether those whom they name count.
 pub(crate) struct Judge<'a> {
     st: &'a AppState,
     given: Given,
-    /// The projects looked at, each once: `None`, its state cannot be read.
-    projects: BTreeMap<Scope, Option<Option<StateKey>>>,
+    /// The folders and projects looked at, each once: `None`, its state cannot be read.
+    places: BTreeMap<Node, Option<Option<StateKey>>>,
 }
 
 impl<'a> Judge<'a> {
@@ -79,17 +85,17 @@ impl<'a> Judge<'a> {
         Self {
             st,
             given,
-            projects: BTreeMap::new(),
+            places: BTreeMap::new(),
         }
     }
 
-    async fn state_of(&mut self, project: Scope) -> Option<Option<StateKey>> {
-        if let Some(read) = self.projects.get(&project) {
+    async fn state_of(&mut self, place: &Node) -> Option<Option<StateKey>> {
+        if let Some(read) = self.places.get(place) {
             return *read;
         }
-        let now = state_now(self.st, &project).await.ok();
+        let now = state_now(self.st, place).await.ok();
         let read = now.map(|now| now.map(|(state, _)| state));
-        self.projects.insert(project, read);
+        self.places.insert(place.clone(), read);
         read
     }
 
@@ -115,9 +121,9 @@ impl<'a> Judge<'a> {
                 condition: None,
             }),
         };
-        let principal = match project_of(&record.node) {
-            Ok(None) => self.given.status(&as_if_given),
-            Ok(Some(of)) => match self.state_of(of).await {
+        let principal = match below(&record.node) {
+            None => self.given.status(&as_if_given),
+            Some(place) => match self.state_of(place).await {
                 Some(state) => {
                     let on = NodeFacts {
                         node: record.node.clone(),
@@ -131,7 +137,6 @@ impl<'a> Judge<'a> {
                 // Not said when it cannot be read, which is in the log: that holds up no list.
                 None => RoleBindingStatus::default(),
             },
-            Err(_) => RoleBindingStatus::default(),
         };
         let approvers = record.spec.approvers.iter();
         EligibilityStatus {
@@ -294,13 +299,13 @@ async fn create_in(
     org: &Name,
     asked: CreateEligibilityRequest,
 ) -> Result<Show<Eligibility>, ApiError> {
-    let project = project_of(&asked.node)?;
+    let place = below(&asked.node).cloned();
     // Who may ask, and who may give it to those.
     let named = std::iter::once(&asked.spec.principal).chain(&asked.spec.approvers);
     let named: Vec<_> = named.cloned().map(Grantee::from).collect();
     let reach = Reach::of(by, org, &named);
     let gives = Gives::Role(asked.spec.role.clone(), asked.spec.role_owner, reach);
-    match &project {
+    match &place {
         None => authorized.giving(gives.clone()).await?,
         Some(of) => {
             let now = state_now(st, of).await?;
@@ -341,7 +346,7 @@ async fn create_in(
             )));
         }
         let mut was = vec![Condition::Absent { key: key.clone() }];
-        if let Some(of) = &project {
+        if let Some(of) = &place {
             let now = state_now(st, of).await?;
             record.node_uid = resolved(of, now.map(|(state, _)| state))?;
             let key = state_key(of)?;

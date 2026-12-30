@@ -81,7 +81,7 @@ impl Env {
     }
 
     /// What moves the folder `of` into `parent`, as the route writes it, but for its record.
-    async fn move_of_folder(&self, of: &str, parent: Option<&str>) -> Vec<Operation> {
+    pub(super) async fn move_of_folder(&self, of: &str, parent: Option<&str>) -> Vec<Operation> {
         let mut tree = self.tree().await;
         tree.move_to(&name(of), parent.map(name)).unwrap();
         let tree = put(TREE, tree.encode().unwrap().unwrap());
@@ -89,7 +89,7 @@ impl Env {
     }
 
     /// The same of the project `web`.
-    async fn move_of_web(&self, parent: Option<&str>) -> Vec<Operation> {
+    pub(super) async fn move_of_web(&self, parent: Option<&str>) -> Vec<Operation> {
         let mut record = self.json_at(WEB_RECORD).await;
         record["spec"]["parent"] = json!(parent);
         let record = put(WEB_RECORD, record.to_string().into_bytes());

@@ -64,7 +64,7 @@ pub struct EligibilityRecord {
     pub v: Format,
     /// The id in its key too.
     pub uid: Uuid,
-    /// The organization, or a folder or a project of it. No request names a folder yet.
+    /// The organization, or a folder or a project of it.
     pub node: Node,
     /// The uid of the object that had the node's name.
     pub node_uid: Uuid,
@@ -109,7 +109,8 @@ impl EligibilityRecord {
     }
 
     /// Whether `request` is one that this lets who asked it ask: its role, its place or one in it, its time.
-    /// Of a group it is only the provider that is compared: who is in it now a record does not say.
+    /// Of a group it is only the provider that is compared: who is in it now a record does not say. Nor
+    /// what is in a folder, which the handler that approves checks ([`is_lesser`]).
     pub fn lets(&self, request: &AccessRequestRecord) -> bool {
         let (spec, asked) = (&self.spec, &request.asked);
         let named = spec.principal.identity();
@@ -120,10 +121,7 @@ impl EligibilityRecord {
         let role = (&spec.role, spec.role_owner, spec.role_uid);
         let is_there = match asked.node == self.node {
             true => asked.node_uid == self.node_uid,
-            false => {
-                matches!(self.node, Node::Organization { .. })
-                    && asked.node.org() == self.node.org()
-            }
+            false => is_lesser(&asked.node, &self.node),
         };
         is_theirs
             && named.provider_uid == who.provider_uid
@@ -152,6 +150,14 @@ impl EligibilityRecord {
         }
         Ok(())
     }
+}
+
+/// Whether `node`, by its path alone, can be in `of`, and is not that itself. A folder or a project counts
+/// as less than any folder of its organization: which one it is in only the tree says.
+fn is_lesser(node: &Node, of: &Node) -> bool {
+    matches!(of.kind(), NodeKind::Organization | NodeKind::Folder)
+        && matches!(node.kind(), NodeKind::Folder | NodeKind::Project)
+        && node.org() == of.org()
 }
 
 /// A request as stored, at-rest format version 1: JSON with these fields and no other.
@@ -305,17 +311,15 @@ impl AccessRequestRecord {
     }
 
     /// Whether what was approved is what was asked or less, by all that the two say, and by somebody of
-    /// the organization. A folder or a project counts as less than any folder of its organization:
-    /// whether it is in the one that was asked the two do not say, and the handler that approves checks it.
+    /// the organization. Whether it is in the folder that was asked the handler that approves checks
+    /// ([`is_lesser`]).
     fn is_within(&self, approved: &ApprovedAccess) -> bool {
         let asked = &self.asked;
         let (from, to) = (&asked.node, &approved.node);
         let place = if from == to {
             asked.node_uid == approved.node_uid
         } else {
-            matches!(from.kind(), NodeKind::Organization | NodeKind::Folder)
-                && matches!(to.kind(), NodeKind::Folder | NodeKind::Project)
-                && from.org() == to.org()
+            is_lesser(to, from)
         };
         // Of support alone, less: a member's role is the eligibility's.
         let role = approved.role == asked.role

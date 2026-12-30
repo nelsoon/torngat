@@ -711,7 +711,7 @@
           },
           "node": {
             "$ref": "#/components/schemas/GrantNodeInput",
-            "description": "A project in the place that was asked."
+            "description": "A folder or a project in the place that was asked. For the platform's support a project alone."
           },
           "role": {
             "$ref": "#/components/schemas/SupportRole",
@@ -828,7 +828,7 @@
             "$ref": "#/components/schemas/GrantNode"
           },
           "node_uid": {
-            "description": "The uid that the organization or the project had: another one of the name is not what was asked for.",
+            "description": "The uid that the organization, the folder or the project had: another one of the name is not what was asked for.",
             "format": "uuid",
             "type": "string"
           },
@@ -2102,7 +2102,7 @@
           },
           "node": {
             "$ref": "#/components/schemas/GrantNodeInput",
-            "description": "A project of the eligibility's organization; left out: where the eligibility is."
+            "description": "A folder or a project in the place that the eligibility is on; left out: that place, with all that is in it."
           },
           "reason": {
             "description": "Why, for who approves: 1 to 500 bytes.",
@@ -2180,7 +2180,7 @@
         "properties": {
           "node": {
             "$ref": "#/components/schemas/GrantNodeInput",
-            "description": "The organization itself, or a project of it."
+            "description": "The organization itself, or a folder or a project of it."
           },
           "spec": {
             "$ref": "#/components/schemas/EligibilitySpecInput"
@@ -2523,7 +2523,7 @@
         "properties": {
           "node": {
             "$ref": "#/components/schemas/GrantNodeInput",
-            "description": "A project of the organization; left out: the organization, with all of its projects."
+            "description": "A project of the organization, never a folder; left out: the organization, with all of its projects."
           },
           "reason": {
             "description": "Why, for who approves in the organization: 1 to 500 bytes.",
@@ -3699,7 +3699,7 @@
             "description": "Where the role is."
           },
           "node_uid": {
-            "description": "The uid that the organization or the project had when it was made: of another one of the name it says nothing.",
+            "description": "The uid that the organization, the folder or the project had when it was made: of another one of the name it says nothing.",
             "format": "uuid",
             "type": [
               "string",

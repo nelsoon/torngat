@@ -345,19 +345,20 @@ torngat access eligible remove 0f8c2f0e-6c1d-4a55-8a53-0d8f0c7f9b11 --org acme
   organization can; the `admin` of one project alone cannot. A deny rule that keeps you from giving roles there
   (`iam.roleBindings.create`) keeps you from this too. You are asked when you make it, and not again: it stays when you lose the role
   later.
-- With `--project acme/web` the role is for that project. With `--group` in place of `--user`, each person of the group may ask, for
+- With `--project acme/web` the role is for that project. With `--folder acme/team` it is for that [folder](folders.md), and so for every
+  folder and project in it. Only an `admin` of the organization can make one there too: the `admin` of the folder alone cannot. With `--group` in place of `--user`, each person of the group may ask, for
   themselves alone. All of them are people of your own organization: no service account, and nobody of another organization.
 - The time is 5 minutes (`5m`) to 24 hours (`24h`) at most.
 - An `admin` and an `auditor` see all of them, also one from another organization to whom you gave that role. Everybody else in your
   organization sees those that name them, as who may ask or as an approver, with the others whom they name.
 - `(no: provider_disabled)` or `(no: provider_gone)` beside a name in the list says that the person or the group no longer counts, and why.
   Whether somebody has left, only your identity provider knows: look at the list now and then.
-- Beside who may ask, the reason can also be the role or the project: `unknown_role` (the role was deleted), `role_replaced` (deleted, and
-  another made with its name) or `another_incarnation` (the project was deleted, also when another has its name now). Such an eligibility never counts again: remove it, and make
+- Beside who may ask, the reason can also be the role or the place: `unknown_role` (the role was deleted), `role_replaced` (deleted, and
+  another made with its name) or `another_incarnation` (the folder or the project was deleted, also when another has its name now). Such an eligibility never counts again: remove it, and make
   another if you still want one.
 - An eligibility cannot be changed: remove it, and make another. A second one for the same person or group, role and place is refused.
-- An organization can have 256, those on its projects included. One whose project was deleted stays in the list, and counts, until you
-  remove it.
+- An organization can have 256, those on its folders and projects included. One whose folder or project was deleted stays in the list, and
+  counts, until you remove it.
 
 ### Ask for the role
 
@@ -371,7 +372,8 @@ torngat access request cancel 0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b --org acme
 - **You need no role to ask**, only an eligibility that names you or a group that your sign-in states. Give its ID: the first line lists
   yours. Your colleagues who approve read the reason, so write what you need the role for.
 - You ask for the eligibility's role, where the eligibility is and for as long as it allows. For less, add `--for`, or
-  `--project acme/web` for that project alone when the eligibility is on the organization.
+  `--project acme/web` or `--folder acme/team` for that project or folder alone when the eligibility is on the organization or on a folder
+  that it is in.
 - **A request gives you nothing until somebody approves it.** Without an answer it is over after 24 hours: ask again.
 - When it is approved you have the role at once, without a new sign-in, until the time that the list shows as UNTIL. It then ends by itself. To
   go on, ask again.
@@ -435,7 +437,8 @@ torngat access request revoke 0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b --org acme
   a folder where they have a role that does not end, and at the instances made in that time.
 - A person with an account at two of your identity providers is two people here: nobody can tell that they approve their own request.
   Choose approvers of the provider that who asks signs in with.
-- You can give less than was asked: a shorter time with `--for`, one project of the organization with `--project`. Never more.
+- You can give less than was asked: a shorter time with `--for`, one project or one folder of the place with `--project` or `--folder`.
+  Never more.
 - An approval makes a role binding for that person, which `torngat access list` shows with the others; COUNTS says `until` and the time
   when it ends. It goes some time after that, when another request there is approved. Until then it counts among the role bindings
   of its place, and among the 32 there that can have a condition, which it shares with your own. When there are 32, nothing more is
@@ -448,8 +451,11 @@ torngat access request revoke 0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b --org acme
 - The end is as exact as the clocks of the platform's servers. A role of your own that was changed after the request is given as it is
   when it is approved. When the operator restores a backup, a role that was revoked after it is there again, until its time.
 - When a request that was approved cannot be read any more, `cancel` by an `admin` removes it and ends the role that it gave.
-- A request for a project that was deleted, or made again, cannot be approved: deny it. When a project is deleted while a role on it
-  runs, the role gives nothing, and its request is shown as `active` until its time is over.
+- A request for a folder or a project that was deleted, or made again, cannot be approved: deny it. Nor can one for what was
+  [moved](folders.md#move-a-folder-or-a-project) out of the eligibility's folder since. When a folder or a project is deleted while a role
+  on it runs, the role gives nothing, and its request is shown as `active` until its time is over.
+- When something is moved into or out of a folder while a role on that folder runs, the role counts in what is in the folder now. A role
+  that runs on what is moved stays on it.
 - While the operator has frozen the organization nothing is approved. `deny`, `cancel` and `revoke` work.
 
 ### Keys and trusts stay after the hour
@@ -508,7 +514,8 @@ torngat access request revoke 0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b --org acme
   `--role viewer`.
 - `approve` shows the request that it approves. When the request is changed at that moment, nothing is approved and you are told to read it
   again. Through the API, send the `etag` that you read.
-- Give less with `--project` for one project, `--for` for a shorter time, and `--role viewer`. Never more than was asked.
+- Give less with `--project` for one project, `--for` for a shorter time, and `--role viewer`. Never more than was asked. Support is given
+  no folder.
 - **An `admin` of the organization answers, or its [emergency account](#the-emergency-account)**: so support can be let in also when nobody can
   sign in. In a role of your own the permission is `iam.accessRequests.approveSupport`, with `iam.accessRequests.list` and
   `iam.accessRequests.get` to see the requests, and you can only approve what you hold yourself. Someone of another organization and a

@@ -382,7 +382,8 @@ What else changes:
   `torngat access request create` (`/v1/orgs/{org}/accessRequests`), see the requests with `torngat access request list` and take one back with
   `torngat access request cancel`. The approvers answer with
   `torngat access request approve` or `deny`: the person then has the role until its time is over, or until `torngat access request revoke`.
-  An approver needs no role, and the operator's key does not approve. Who has a role for a time can give it to others, who keep it, and not to
+  The role can be on the organization, a folder (`--folder`) or a project. An approver needs no role, and the operator's key does not
+  approve. Who has a role for a time can give it to others, who keep it, and not to
   themself. See the [guide](../user/access.md#say-who-may-get-a-role-for-a-time).
 - **You can ask an organization for access, for support**: `torngat support request`, `list`, `show`, `cancel` and `revoke`,
   `/v1/platform/organizations/{org}/accessRequests`. An `admin` there, or the emergency account, approves it with
