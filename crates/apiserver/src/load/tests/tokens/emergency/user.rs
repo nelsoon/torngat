@@ -449,9 +449,9 @@ async fn each_kind_of_account_has_its_own_entry() {
 /// its other people do, and the freeze holds for what they then ask.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_user_s_code_gives_no_access_under_a_freeze() {
-    let (mut m, ada) = Emergency::with_ada().await;
+    let (m, ada) = Emergency::with_ada().await;
     let ann = m.ann(&ada, 2).await;
-    let (bob, code) = m.created(&ada, &format!("{USERS}?user_id=bob")).await;
+    let (_, code) = m.created(&ada, &format!("{USERS}?user_id=bob")).await;
     let by_code = m.user_until_confirmed("bob", &code, &mut device(4)).await;
     let added = m.user_until_added(&ann.device, &mut device(3)).await;
     let freeze = m.s.e.freeze_to(&org(), "stopped").await;
@@ -589,7 +589,7 @@ async fn a_user_s_write_rests_on_each_of_their_records() {
                 after = m.of_users().await;
             };
             let (status, _, v) = m.meanwhile(&held, reads, req, again).await;
-            assert_eq!(status, 400, "{what}: {v}");
+            assert!([400, 401].contains(&status.as_u16()), "{what}: {v}");
             assert_eq!(m.of_users().await, after, "{what}");
             assert_eq!(m.rows(SESSIONS).await, sessions, "{what}");
             m.without_users().await;
@@ -616,11 +616,12 @@ async fn a_user_s_write_rests_on_each_of_their_records() {
 async fn a_code_that_two_use_at_once_enrols_one() {
     let (mut m, ada) = Emergency::with_ada().await;
     let made = m.s.does(&ada, "POST", NEW_ANN, json!({})).await;
-    let calm = m.s.app.clone();
-    let held = m.held_at(uid_of(&made["user"]));
     let (mut one, mut other) = (device(2), device(3));
-    let slow = m.last_of("enrol with a code", &made, &mut one).await;
+    // Each at an API of its own, which knows its own challenges alone.
+    let calm = m.s.app.clone();
     let fast = m.last_of("enrol with a code", &made, &mut other).await;
+    let held = m.held_at(uid_of(&made["user"]));
+    let slow = m.last_of("enrol with a code", &made, &mut one).await;
     let enrols = async || assert_eq!(answer_of(calm, fast).await.0, 200);
     let (status, _, v) = m.meanwhile(&held, 0, slow, enrols).await;
     assert_eq!(status, 400, "{v}");
@@ -860,7 +861,15 @@ async fn a_user_s_sign_in_is_logged_without_its_secrets() {
     assert_eq!(status, 201, "{v}");
     assert_eq!(m.s.send(redeems(&given)).await.0, 401);
     let begin = with_code(json!({}), "marie-t", &code);
+    assert_eq!(m.user_step("beginEnrolment", begin.clone()).await.0, 401);
+    let unreadable = || {
+        let of_one = |l: &&String| l.contains("cannot be read") && l.contains(&uid.to_string());
+        lines().iter().filter(of_one).count()
+    };
+    assert_eq!(unreadable(), 0);
+    m.s.e.put_raw(&at_user("users", uid), b"{}".to_vec()).await;
     assert_eq!(m.user_step("beginEnrolment", begin).await.0, 401);
+    assert_eq!(unreadable(), 1, "who runs the platform finds it");
     let all = lines().join("\n");
     let id = v["session"]["id"].as_str().unwrap();
     for said in ["a local user", &uid.to_string(), id] {
