@@ -359,7 +359,10 @@ async fn a_service_account_is_allowed_outside_and_taken_back() {
         .lines()
         .map(|line| line.split_whitespace().collect())
         .collect();
-    let want = [["ORGANIZATION", "EXTERNAL", "ID"], ["partner", &first]];
+    let want = [
+        vec!["ORGANIZATION", "EXTERNAL", "ID"],
+        vec!["partner", &first],
+    ];
     assert_eq!(rows, want);
     let new = ["external-org", "new-external-id", "acme/app", "partner"];
     let new = a.ok(&new).await.json();
