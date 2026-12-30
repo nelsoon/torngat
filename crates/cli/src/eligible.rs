@@ -153,7 +153,7 @@ pub(crate) async fn run(c: &Client, cli: &Cli, cmd: &EligibleCmd) -> Result<(), 
             if let Some(note) = note_of_one(&asked.spec.approvers) {
                 eprintln!("{note}");
             }
-            // Who asks for it can have it, and who approves can be asked by another of theirs.
+            // Who approves can make an administrator too.
             if let (ADMIN, None, Node::Organization { org }) =
                 (role.as_str(), role_owner, &asked.node)
             {

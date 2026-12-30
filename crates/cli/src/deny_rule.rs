@@ -231,6 +231,7 @@ pub(crate) async fn run(c: &Client, cli: &Cli, cmd: &DenyRuleCmd) -> Result<(), 
             under,
         } => {
             let RuleName { org, rule } = &one.name;
+            let node = on(cli, org, *whole_org)?;
             let (mut principals, mut except) = (principals.clone(), except.clone());
             for who in principals.iter_mut().chain(&mut except) {
                 if let DenyPrincipal::User(who) = who {
@@ -239,7 +240,7 @@ pub(crate) async fn run(c: &Client, cli: &Cli, cmd: &DenyRuleCmd) -> Result<(), 
             }
             let sets = changes.then_some(PermissionSet::Changes);
             let asked = CreateDenyRuleRequest {
-                node: on(cli, org, *whole_org)?,
+                node,
                 spec: NewDenyRuleSpec {
                     principals,
                     except: except.clone(),
