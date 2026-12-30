@@ -521,7 +521,7 @@ fn every_create_and_resize_is_checked() {
         "platform/members.rs follow_roles: make",
         // Of its own too, a session's: written by the `commit` above.
         "auth/exchange.rs create_session: make",
-        "auth/exchange.rs once: make",
+        "auth/exchange.rs add_one: make",
         "auth/exchange/code.rs made: make",
         // Of its own too, an offer to a browser: it is in that session.
         "auth/browser.rs offered: make",

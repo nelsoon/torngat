@@ -15,14 +15,14 @@ use super::local::{gives, local, rule};
 use super::web::{cooked, web_app_at};
 use super::*;
 
-const USERS: &str = "/v1/orgs/acme/users";
-const NEW_ANN: &str = "/v1/orgs/acme/users?user_id=ann";
-const ANN: &str = "/v1/orgs/acme/users/ann";
+pub(super) const USERS: &str = "/v1/orgs/acme/users";
+pub(super) const NEW_ANN: &str = "/v1/orgs/acme/users?user_id=ann";
+pub(super) const ANN: &str = "/v1/orgs/acme/users/ann";
 const NAME_KEY: &str = "iam/orgs/acme/local/usernames/ann";
 const NEW_TEAM: &str = "/v1/orgs/acme/folders?folder_id=team";
 const ON_TEAM: &str = "/v1/orgs/acme/folders/team/roleBindings";
 
-fn key_of(kind: &str, uid: Uuid) -> String {
+pub(super) fn key_of(kind: &str, uid: Uuid) -> String {
     format!("iam/orgs/acme/local/{kind}/{uid}")
 }
 
@@ -34,7 +34,7 @@ fn acknowledged() -> Value {
     json!({"acknowledge_lock_out": true})
 }
 
-fn uid_of(user: &Value) -> Uuid {
+pub(super) fn uid_of(user: &Value) -> Uuid {
     serde_json::from_value(user["metadata"]["uid"].clone()).unwrap()
 }
 
@@ -48,13 +48,19 @@ async fn with_ada() -> (SignedIn, String) {
 
 impl SignedIn {
     /// The answer to who has the session `token`.
-    async fn by(&self, token: &str, method: &str, uri: &str, body: Value) -> (u16, Value) {
+    pub(super) async fn by(
+        &self,
+        token: &str,
+        method: &str,
+        uri: &str,
+        body: Value,
+    ) -> (u16, Value) {
         let (status, _, v) = self.send(request(method, uri, token, body)).await;
         (status.as_u16(), v)
     }
 
     /// [`SignedIn::by`], done.
-    async fn does(&self, token: &str, method: &str, uri: &str, body: Value) -> Value {
+    pub(super) async fn does(&self, token: &str, method: &str, uri: &str, body: Value) -> Value {
         let (status, v) = self.by(token, method, uri, body).await;
         assert_eq!(status, 200, "{method} {uri}: {v}");
         v

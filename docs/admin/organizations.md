@@ -337,6 +337,13 @@ then, with the passkeys that the recovery ended.
 Each recovery writes a warning with `event=operator_recovery` in the log of the controller that leads. If the person got no
 answer to the last step of the code's use, they should try to sign in first: the passkey may be the account's already.
 
+### After a break-in to a controller
+
+Whoever had the program of the customers' API could add passkeys, and those sign in after everybody was signed out too. Have
+each organization look through the passkeys of its emergency account and of all its [local users](../user/access.md#local-users). Begin with
+the emergency account: only it can reset an administrator. If it has a passkey that nobody knows, it gets a recovery; a user who has one
+gets a reset.
+
 ## How long a session lasts
 
 A person who signs in to the web interface stays signed in for 1 hour, and with `torngat login` for 8 hours. An `admin` of the

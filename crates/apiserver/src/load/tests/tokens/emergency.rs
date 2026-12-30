@@ -4,6 +4,7 @@ mod enrolment;
 mod last_admin;
 mod passkeys;
 mod program;
+mod user;
 mod way_in;
 
 use base64::Engine as _;
@@ -529,6 +530,31 @@ async fn a_counter_that_went_back_is_recorded() {
     m.device.counter = 6;
     assert_eq!(m.sign_in().await.0, 201);
     m.s.end().await;
+}
+
+/// It is recorded also when somebody changes something in the organization meanwhile, which has nothing to do
+/// with it; what changes the account itself is the newer word.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_counter_that_went_back_is_recorded_beside_another_change() {
+    let state = state_key(&org()).unwrap();
+    for (changed, uses) in [(state.as_str(), 2), (ACCOUNT_KEY, 1)] {
+        let mut m = Emergency::new().await;
+        m.device.counter = 5;
+        assert_eq!(m.sign_in().await.0, 201);
+        m.device.counter = 3;
+        let held = m.s.held_after_reading_of(ACCOUNT_KEY);
+        m.s.app = web_app_at(&m.s.e.st, &m.s.keys, ORIGIN);
+        let changes = async {
+            held.until_entered(1).await;
+            let as_it_is = m.s.e.raw(changed).await.value;
+            m.s.e.put_raw(changed, as_it_is).await;
+            held.go.add_permits(1000);
+        };
+        let (told, ()) = tokio::join!(m.sign_in(), changes);
+        assert_eq!(told.0, 401, "{}", told.2);
+        assert_eq!(m.rows(USES).await, uses, "{changed}");
+        m.s.end().await;
+    }
 }
 
 /// A full or frozen organization, or one without its provider, does not keep the account out.

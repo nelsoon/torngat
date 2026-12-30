@@ -30,12 +30,14 @@ const CLIENT: &str = "cli";
 pub(crate) async fn give_code(
     Extension(by): Extension<Stranger>,
     Path(org): Path<Name>,
+    q: Params<AccountQuery>,
     asked: Body<EmergencySignInRequest>,
 ) -> Result<Show<EmergencyProgramCode>, ApiError> {
+    let of = AccountQuery::of(q, org)?;
     let asked = body(asked)?;
     let answer = answered(&asked)?;
     // In a task of its own, as a browser's is.
-    let made = tokio::spawn(async move { by.code_for(&org, &asked.sealed, &answer).await });
+    let made = tokio::spawn(async move { by.code_for(&of, &asked.sealed, &answer).await });
     let code = made.await.map_err(|e| stopped(&e))??;
     Ok(Show(EmergencyProgramCode {
         code,
@@ -47,11 +49,13 @@ pub(crate) async fn give_code(
 pub(crate) async fn redeem(
     Extension(by): Extension<Stranger>,
     Path(org): Path<Name>,
+    q: Params<AccountQuery>,
     asked: Body<RedeemEmergencyProgramCode>,
 ) -> Result<NewSession, ApiError> {
+    let of = AccountQuery::of(q, org)?;
     let RedeemEmergencyProgramCode { code, secret } = body(asked)?;
     let secret = Zeroizing::new(secret);
-    let made = tokio::spawn(async move { by.redeem(&org, &code, &secret).await });
+    let made = tokio::spawn(async move { by.redeem(&of, &code, &secret).await });
     made.await.map_err(|e| stopped(&e))?
 }
 
@@ -62,32 +66,33 @@ fn stopped(why: &tokio::task::JoinError) -> ApiError {
 impl Stranger {
     async fn code_for(
         &self,
-        org: &Name,
+        of: &Of,
         sealed: &str,
         answer: &SignInAnswer,
     ) -> Result<String, ApiError> {
         let how: (Check, After) = (Passkeys::finish_program, Account::proved);
-        let shown = self.shown(org, sealed, answer, how).await?;
+        let shown = self.shown(of, sealed, answer, how).await?;
         let (found, after) = (shown.found, shown.after);
         let (code, id) = (found.code.as_ref(), &answer.credential_id);
         let given = self
             .passkeys()?
-            .code_for(sealed, &after, code, id, shown.at)
-            .map_err(|why| self.refused(org, why))?;
-        self.write(org, found, recording(org, &after, &shown.used)?, None)
-            .await?;
-        tracing::warn!(%org, source = ?self.source,
-            "a passkey of the emergency account of an organization was used to sign a program in");
+            .code_for(sealed, &after, code, id, found.generation(), shown.at)
+            .map_err(|why| self.refused(of, why))?;
+        let writes = found.recording(&of.org, &after, &shown.used)?;
+        let whose = found.whose();
+        self.write(of, found, writes, None).await?;
+        let what = format!("a passkey of {} was used to sign a program in", of.whose());
+        self.log(&of.org, whose, &what);
         Ok(given)
     }
 
-    async fn redeem(&self, org: &Name, code: &str, secret: &str) -> Result<NewSession, ApiError> {
-        let (at, not) = (now(), |why| self.unknown(org, why));
-        let of = self.passkeys()?.redeemed(bound_to(org), code, secret, at);
-        let of = of.map_err(not)?;
-        let found = read(&self.gate.state, org).await?;
+    async fn redeem(&self, of: &Of, code: &str, secret: &str) -> Result<NewSession, ApiError> {
+        let (at, not) = (now(), |why| self.unknown(of, why));
+        let given = self.passkeys()?.redeemed(of.bound(), code, secret, at);
+        let given = given.map_err(not)?;
+        let found = self.found(of, given.account()).await?;
         let account = found.account().ok_or(ApiError::Unauthenticated)?;
-        let after = account.redeemed(&of, found.code.as_ref(), at);
+        let after = account.redeemed(&given, found.code.as_ref(), found.generation(), at);
         let (after, used) = after.map_err(not)?;
         let shown = Shown {
             found,
@@ -95,7 +100,7 @@ impl Stranger {
             used,
             at,
         };
-        match self.session(org, shown, CLIENT).await {
+        match self.session(of, shown, CLIENT).await {
             // Its records changed since they were read: another was before it.
             Err(ApiError::FailedPrecondition(_)) => Err(not(Refused::Code)),
             made => made,

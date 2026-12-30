@@ -625,6 +625,8 @@ POST /v1/orgs/acme/users?user_id=marie
   new. She finds that her own passkey no longer works.
 - `:removePasskey` with `{"name": "phone"}` takes one passkey away, for a phone that was stolen, and ends her sessions. It works while your
   organization is frozen. The last one is never taken away: use `:resetPasskeys` or `:disable`.
+  **If somebody uses the stolen passkey now, `:disable` her first**, then take it away, then `:enable`: who signs in again and
+  again can make `:removePasskey` fail, but not `:disable`.
 - `PATCH .../users/marie` changes the display name. `:rename` with `{"name": "marie-t"}` gives her another name to sign in with. She is the same
   user: her roles, passkeys and sessions stay. The earlier name is free, and somebody else can get it.
 - `DELETE .../users/marie` deletes her, for good: disable her first, and remove the role bindings and the deny rules that name her. The refusal

@@ -117,7 +117,7 @@ described! {
     crate::registration: CreateNodeRegistrationRequest, NodeRegistrationInfo;
     crate::scheduling: ResourceClaimSpec, DeviceRequest, Constraint, ResourceClaimStatus,
         Allocation, ResourceClaim;
-    crate::emergency: ChallengePurpose, EmergencyChallenge, EmergencySignInRequest, NewEmergencyCode, EmergencyCode,
+    crate::emergency: AccountKind, ChallengePurpose, EmergencyChallenge, EmergencySignInRequest, NewEmergencyCode, EmergencyCode,
         EmergencyProgramCode, RedeemEmergencyProgramCode, BeginEmergencyEnrolment, EmergencyEnrolment, EnrolEmergencyPasskey,
         ConfirmEmergencyEnrolment, RemoveEmergencyPasskey, EmergencyAccount, EmergencyAccountStatus,
         EmergencyState, EmergencyPasskey;

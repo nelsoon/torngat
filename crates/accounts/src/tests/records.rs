@@ -328,6 +328,14 @@ fn hash(secret: &str) -> [u8; 32] {
 /// The account, as [`opened`] makes it, right after its device was shown for the program with `secret`; and
 /// that program's code.
 fn shown_for(secret: &str) -> (crate::Passkeys, CodeRecord, Account, String) {
+    shown_by(None, secret)
+}
+
+/// The same of the account of a local user of this `generation`.
+fn shown_by(
+    generation: Option<u64>,
+    secret: &str,
+) -> (crate::Passkeys, CodeRecord, Account, String) {
     let (s, mut d) = (site(), Device::es256());
     let (record, account) = opened(&s, &mut d, ORG, now());
     let asked = s.begin_program(ORG, hash(secret), now()).unwrap();
@@ -336,8 +344,24 @@ fn shown_for(secret: &str) -> (crate::Passkeys, CodeRecord, Account, String) {
     let shown = s.finish_program(ORG, &asked.sealed, &answer, account.uid(), &has, now());
     let (account, used) = account.proved(shown.unwrap(), now()).unwrap();
     assert_eq!((used.what(), used.number()), (What::Proved, 0));
-    let code = s.code_for(&asked.sealed, &account, Some(&record), &d.id, now());
+    let newest = Some(&record);
+    let code = s.code_for(&asked.sealed, &account, newest, &d.id, generation, now());
     (s, record, account, code.unwrap())
+}
+
+/// A local user's is over once their generation is another: they were signed out, disabled or reset.
+#[test]
+fn a_program_s_code_is_of_one_generation() {
+    let (s, record, account, code) = shown_by(Some(3), "ours");
+    let of = s.redeemed(ORG, &code, "ours", now()).unwrap();
+    let told = |generation| {
+        let used = account.redeemed(&of, Some(&record), generation, now());
+        used.err()
+    };
+    for other in [Some(2), Some(4), None] {
+        assert_eq!(told(other), Some(Refused::Code), "{other:?}");
+    }
+    assert_eq!(told(Some(3)), None);
 }
 
 /// The code of a program holds with its secret alone, at its organization, until its end.
@@ -372,9 +396,9 @@ fn a_program_s_code_does_once_and_not_after_a_change() {
     let its = || s.redeemed(ORG, &code, "ours", now()).unwrap();
     assert_eq!(its().account(), account.uid(), "whose it is, to be read by");
     let code = Some(&record);
-    let (once, used) = account.redeemed(&its(), code, after(1)).unwrap();
+    let (once, used) = account.redeemed(&its(), code, None, after(1)).unwrap();
     assert_eq!((used.what(), used.number()), (What::SignIn, 1));
-    let used = |account: &Account, code| account.redeemed(&its(), code, now()).err();
+    let used = |account: &Account, code| account.redeemed(&its(), code, None, now()).err();
     assert_eq!(used(&once, code), Some(Refused::Code), "twice");
 
     let (_, other) = device(9);

@@ -22,12 +22,41 @@
 //! only one; that a passkey was shown is recorded at the first request. An administrator of the
 //! organization removes one (`POST /v1/orgs/{org}/emergency:removePasskey`).
 //!
+//! The local users of an organization ([`crate::user`]) sign in and enrol passkeys by the same requests, each
+//! with `?account=user` ([`AccountKind`]). With their code they send their name. What an administrator gave
+//! them is a code of a user, and the passkey is one of that user.
+//!
 //! Bytes are base64url text without padding, as a browser writes them.
 
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
+
+use crate::Name;
+
+/// Whose account such a request is for, its query's `account`. A passkey or a code of the other kind does
+/// not do.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum AccountKind {
+    /// The organization's emergency account.
+    #[default]
+    Emergency,
+    /// That of one of the organization's local users.
+    User,
+}
+
+impl AccountKind {
+    /// Refuses a request for such an account that says who the user is where nothing needs it, or does not
+    /// where it is `with_code`. Without a code, what it is done with says it.
+    pub fn check_user(self, user: Option<&Name>, with_code: bool) -> Result<(), EmergencyError> {
+        let needed = self == Self::User && with_code;
+        let right = user.is_some() == needed;
+        right.then_some(()).ok_or(EmergencyError::UserOfCode)
+    }
+}
 
 /// Longest name of a passkey, in characters.
 pub const MAX_PASSKEY_NAME: usize = 64;
@@ -149,6 +178,9 @@ pub struct EmergencyCode {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct BeginEmergencyEnrolment {
+    /// The name of the local user whose code it is: with one of a user, and only then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<Name>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code: Option<String>,
     /// To a challenge of `emergency:challenge?purpose=enrolment`: that of a sign-in does not do.
@@ -196,6 +228,9 @@ pub struct EmergencyEnrolment {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct EnrolEmergencyPasskey {
+    /// The name of the local user whose code it is: with one of a user, and only then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<Name>,
     /// If it was begun with one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code: Option<String>,
@@ -213,6 +248,9 @@ pub struct EnrolEmergencyPasskey {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct ConfirmEmergencyEnrolment {
+    /// The name of the local user whose code it is: with one of a user, and only then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<Name>,
     /// If it was begun with one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code: Option<String>,
@@ -338,6 +376,8 @@ pub enum EmergencyError {
     PasskeyName,
     #[error("send either code or answer")]
     CodeOrAnswer,
+    #[error("send user with the code of a local user, and only then")]
+    UserOfCode,
 }
 
 /// Nothing of what is in it.
@@ -438,10 +478,53 @@ mod tests {
         assert_eq!(serde_json::from_str::<T>(text).unwrap(), *value);
     }
 
+    /// A user's code comes with the user's name, and nothing else does.
+    #[test]
+    fn a_user_s_enrolment_known_answers() {
+        assert_eq!(AccountKind::default(), AccountKind::Emergency);
+        known(&AccountKind::Emergency, r#""emergency""#);
+        known(&AccountKind::User, r#""user""#);
+        let ann = Name::new("ann").unwrap();
+        let begin = BeginEmergencyEnrolment {
+            user: Some(ann.clone()),
+            code: Some("c".to_owned()),
+            answer: None,
+        };
+        known(&begin, r#"{"user":"ann","code":"c"}"#);
+        let enrol = EnrolEmergencyPasskey {
+            user: Some(ann.clone()),
+            code: Some("c".to_owned()),
+            sealed: "c2U".to_owned(),
+            client_data_json: "e30".to_owned(),
+            attestation_object: "b2I".to_owned(),
+        };
+        let text = concat!(
+            r#"{"user":"ann","code":"c","sealed":"c2U","client_data_json":"e30","#,
+            r#""attestation_object":"b2I"}"#
+        );
+        known(&enrol, text);
+        let unnamed = r#"{"user":"Ann","code":"c"}"#;
+        assert!(serde_json::from_str::<BeginEmergencyEnrolment>(unnamed).is_err());
+        for (kind, name, with_code, right) in [
+            (AccountKind::User, true, true, true),
+            (AccountKind::User, false, false, true),
+            (AccountKind::User, false, true, false),
+            (AccountKind::User, true, false, false),
+            (AccountKind::Emergency, false, true, true),
+            (AccountKind::Emergency, false, false, true),
+            (AccountKind::Emergency, true, true, false),
+        ] {
+            let told = kind.check_user(name.then_some(&ann), with_code);
+            let why = (!right).then_some(EmergencyError::UserOfCode);
+            assert_eq!(told.err(), why, "{kind:?} {name} {with_code}");
+        }
+    }
+
     /// The forms without a code.
     fn by_the_account_itself(answer: EmergencySignInRequest, mut asked: EmergencyEnrolment) {
         let sent = serde_json::to_string(&answer).unwrap();
         let mut begin = BeginEmergencyEnrolment {
+            user: None,
             code: None,
             answer: Some(answer.clone()),
         };
@@ -456,6 +539,7 @@ mod tests {
         known(&asked, &text);
         assert!(text.contains(r#""algorithms":[-7,-257],"exclude_credentials":["aWQ"],"#));
         let enrol = EnrolEmergencyPasskey {
+            user: None,
             code: None,
             sealed: "c2U".to_owned(),
             client_data_json: "e30".to_owned(),
@@ -465,6 +549,7 @@ mod tests {
         known(&enrol, text);
         let name = "vault".to_owned();
         let confirm = ConfirmEmergencyEnrolment {
+            user: None,
             code: None,
             name: name.clone(),
             answer,
@@ -500,6 +585,7 @@ mod tests {
         let text = r#"{"code":"torngate1.a.b","expire_time":"1970-01-01T00:00:00Z"}"#;
         known(&code, text);
         let begin = BeginEmergencyEnrolment {
+            user: None,
             code: Some(s("c")),
             answer: None,
         };
@@ -520,6 +606,7 @@ mod tests {
         );
         known(&asked, text);
         let enrol = EnrolEmergencyPasskey {
+            user: None,
             code: Some(s("c")),
             sealed: s("c2U"),
             client_data_json: s("e30"),
@@ -529,6 +616,7 @@ mod tests {
             r#"{"code":"c","sealed":"c2U","client_data_json":"e30","attestation_object":"b2I"}"#;
         known(&enrol, text);
         let mut confirm = ConfirmEmergencyEnrolment {
+            user: None,
             code: Some(s("c")),
             name: s("safe, head office"),
             answer: EmergencySignInRequest {

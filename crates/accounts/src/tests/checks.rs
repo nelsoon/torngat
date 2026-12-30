@@ -123,7 +123,11 @@ fn an_enrolment_by_the_account_ends_with_any_change_of_it() {
     };
     let asked = s.begin_enrolment(&itself(1), "ann", &[], now()).unwrap();
     let answer = d.enrolled(&asked);
-    for other in [itself(2), who()] {
+    let of_a_user = Enrolling {
+        generation: Some(1),
+        ..itself(1)
+    };
+    for other in [itself(2), who(), of_a_user] {
         let next = s.enrol(&other, &asked.sealed, &answer, now());
         assert_eq!(next.err(), Some(Refused::Challenge));
     }

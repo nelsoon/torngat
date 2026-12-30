@@ -114,18 +114,18 @@ fn names(org: &Name) -> Result<Prefix, ApiError> {
         .map_err(|e| ApiError::Internal(e.to_string()))
 }
 
-fn name_key(org: &Name, user: &Name) -> Result<Key, ApiError> {
+pub(crate) fn name_key(org: &Name, user: &Name) -> Result<Key, ApiError> {
     let (keyspace, path) = local_user_name_path(org, user);
     store_key(keyspace, &path)
 }
 
-fn account_key(org: &Name, uid: Uuid) -> Result<Key, ApiError> {
+pub(crate) fn account_key(org: &Name, uid: Uuid) -> Result<Key, ApiError> {
     let uid = uid.to_string();
     let (keyspace, path) = local_account_path(org, &uid);
     store_key(keyspace, &path)
 }
 
-fn code_key(org: &Name, uid: Uuid) -> Result<Key, ApiError> {
+pub(crate) fn code_key(org: &Name, uid: Uuid) -> Result<Key, ApiError> {
     let uid = uid.to_string();
     let (keyspace, path) = local_code_path(org, &uid);
     store_key(keyspace, &path)

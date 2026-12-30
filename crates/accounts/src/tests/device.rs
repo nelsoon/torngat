@@ -40,6 +40,7 @@ pub fn who() -> Enrolling {
         account: Uuid::from_u128(0x0b),
         code: Some("00112233445566aa".into()),
         changes: None,
+        generation: None,
     }
 }
 
