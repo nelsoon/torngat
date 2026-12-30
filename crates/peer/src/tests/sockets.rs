@@ -52,7 +52,7 @@ pub(super) fn peer_config(c: &Cluster, id: NodeId, to: NodeId) -> Arc<rustls::Cl
     .unwrap())
 }
 
-/// A connection to member `to`'s listener with `config`, from `127.0.0.<source>`.
+/// A connection to member `to`'s listener with `config`, from member `source`'s address.
 pub(super) fn dial(
     c: &Cluster,
     config: &Arc<rustls::ClientConfig>,
@@ -63,7 +63,7 @@ pub(super) fn dial(
         config.clone(),
         &c.creds[&to].node,
         c.record(to).address,
-        Some(ip(source)),
+        Some(c.ip(source)),
     )
 }
 
@@ -360,8 +360,14 @@ pub(super) async fn closed(s: &mut tokio::net::TcpStream, within: Duration) -> b
     )
 }
 
+/// A TCP connection to `to` from member `source`'s address, in the network of `to`.
 pub(super) async fn connect_from(source: u8, to: SocketAddr) -> tokio::net::TcpStream {
-    crate::dial::tcp_connect(to, Some(ip(source)))
+    let IpAddr::V4(at) = to.ip() else {
+        panic!("not a member's address: {to}");
+    };
+    let [a, b, c, _] = at.octets();
+    let from = Ipv4Addr::new(a, b, c, source);
+    crate::dial::tcp_connect(to, Some(from.into()))
         .await
         .unwrap()
 }
