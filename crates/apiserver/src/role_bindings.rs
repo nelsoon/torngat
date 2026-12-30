@@ -741,11 +741,15 @@ pub(crate) async fn may_make_admin(
 ) -> Result<Option<StoredBinding>, ApiError> {
     let (rows, _) = st.seam.read_prefixes(&[given_on(of, "bindings")?]).await?;
     let user = user.to_string();
-    Ok(decoded(rows).into_iter().find(|stored| {
-        stored.binding.as_ref().is_none_or(|b| {
-            b.role.as_str() == "admin" && own_local(&b.principal).is_some_and(|who| who.id == user)
-        })
-    }))
+    let is_admin = |b: &BindingRecord| {
+        let always = BindingRecord {
+            condition: None,
+            ..b.clone()
+        };
+        own_local(&b.principal).is_some_and(|who| who.id == user) && gives_admin(&always)
+    };
+    let mut bindings = decoded(rows).into_iter();
+    Ok(bindings.find(|stored| stored.binding.as_ref().is_none_or(is_admin)))
 }
 
 /// The other organization that `to` is of.

@@ -573,7 +573,8 @@ POST /v1/orgs/acme/users?user_id=marie
   `torngat access grant viewer user:local/0f8c2f0e-6c1d-4a55-8a53-0d8f0c7f9b11 --org acme`.
 - `POST .../users/marie:disable` keeps her out from the next request on, and ends her sessions. It works while the operator has frozen
   the organization. If it is yourself, or the only one left who is `admin` of the organization, it is refused (`WOULD_LOCK_OUT`)
-  unless you send `{"acknowledge_lock_out": true}`.
+  unless you send `{"acknowledge_lock_out": true}`. Look first whether your [emergency account](#the-emergency-account) opens: when it does
+  not, only the operator can let somebody in again, by a recovery of it.
 - `:disable` also ends a code that was not used yet. After `:enable` such a user needs a new one.
   Sent again for a user who is disabled already, it ends a code that a reset made since then.
 - `:enable` lets her in again, **with all the passkeys that she had**, a stolen one too: remove that
