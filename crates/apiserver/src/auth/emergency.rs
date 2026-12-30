@@ -604,7 +604,10 @@ impl Stranger {
                 }
                 found = again;
             }
-            let as_read = found.as_read(but_state);
+            let as_read = match but_state {
+                true => found.as_read(),
+                false => found.all_as_read(),
+            };
             if commit(&self.gate.state, as_read, writes.clone()).await? {
                 return Ok(());
             }
@@ -659,7 +662,7 @@ impl Stranger {
             tracing::warn!(%org, ?user, source = ?self.source, "the counter of a passkey of {whose} went \
                 back: there may be a copy of it");
             let writes = found.recording(org, &after, &used)?;
-            commit(&self.gate.state, found.as_read(false), writes).await?;
+            commit(&self.gate.state, found.as_read(), writes).await?;
         }
         Ok(())
     }
@@ -686,7 +689,7 @@ pub(crate) fn removal(
     writes.push(Operation::Delete {
         key: session_key(org)?,
     });
-    Ok((found.as_read(false), writes, after.labels().count()))
+    Ok((found.all_as_read(), writes, after.labels().count()))
 }
 
 /// The writes of the emergency account as it is `after` it was `used`.
