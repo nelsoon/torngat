@@ -1078,12 +1078,12 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
     const ACCOUNT_KEYS: &str = "/v1/orgs/{org}/serviceAccounts/{account}/keys";
     const ACCOUNT_KEY: &str = "/v1/orgs/{org}/serviceAccounts/{account}/keys/{key}";
     const ALLOWED_ORGANIZATIONS: &str =
-        "/v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations";
+        "/v1/orgs/{org}/serviceAccounts/{account}/externalOrganizations";
     const ALLOWED_ORGANIZATION: &str =
-        "/v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations/{other}";
+        "/v1/orgs/{org}/serviceAccounts/{account}/externalOrganizations/{other}";
     const ACCOUNT_TRUST: &str = "/v1/orgs/{org}/serviceAccounts/{account}/trusts/{other}/{trusted}";
-    const OUTSIDE_ORGANIZATIONS: &str = "/v1/orgs/{org}/outsideOrganizations";
-    const OUTSIDE_ORGANIZATION: &str = "/v1/orgs/{org}/outsideOrganizations/{other}";
+    const EXTERNAL_ORGANIZATIONS: &str = "/v1/orgs/{org}/externalOrganizations";
+    const EXTERNAL_ORGANIZATION: &str = "/v1/orgs/{org}/externalOrganizations/{other}";
     const PROJECTS: &str = "/v1/orgs/{org}/projects";
     const PROJECT: &str = "/v1/orgs/{org}/projects/{project}";
     const FOLDERS: &str = "/v1/orgs/{org}/folders";
@@ -2783,15 +2783,15 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
         Put,
         ALLOWED_ORGANIZATION,
         Writes,
-        organization(IamServiceAccountsAllowOutside),
+        organization(IamServiceAccountsAllowExternal),
         allowed::put_allowed_organization,
     )
     .add_methods(
         Post,
         ALLOWED_ORGANIZATION,
         Writes,
-        organization(IamServiceAccountsAllowOutside)
-            .with_methods(&[(allowed::NEW_REFERENCE, IamServiceAccountsAllowOutside)]),
+        organization(IamServiceAccountsAllowExternal)
+            .with_methods(&[(allowed::NEW_REFERENCE, IamServiceAccountsAllowExternal)]),
         custom(allowed::NEW_REFERENCE, allowed::new_allowed_reference),
         vec![],
     )
@@ -2799,7 +2799,7 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
         Delete,
         ALLOWED_ORGANIZATION,
         Writes,
-        organization(IamServiceAccountsAllowOutside).with_past_a_suspension(&[""]),
+        organization(IamServiceAccountsAllowExternal).with_past_a_suspension(&[""]),
         allowed::delete_allowed_organization,
     )
     .add(
@@ -2818,31 +2818,31 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
     )
     .add(
         Get,
-        OUTSIDE_ORGANIZATIONS,
+        EXTERNAL_ORGANIZATIONS,
         Reads,
-        organization(IamOutsideOrganizationsList),
-        outside::list_outside_organizations,
+        organization(IamExternalOrganizationsList),
+        external::list_external_organizations,
     )
     .add(
         Get,
-        OUTSIDE_ORGANIZATION,
+        EXTERNAL_ORGANIZATION,
         Reads,
-        organization(IamOutsideOrganizationsGet),
-        outside::get_outside_organization,
+        organization(IamExternalOrganizationsGet),
+        external::get_external_organization,
     )
     .add(
         Put,
-        OUTSIDE_ORGANIZATION,
+        EXTERNAL_ORGANIZATION,
         Writes,
-        organization(IamOutsideOrganizationsSet),
-        outside::put_outside_organization,
+        organization(IamExternalOrganizationsSet),
+        external::put_external_organization,
     )
     .add(
         Delete,
-        OUTSIDE_ORGANIZATION,
+        EXTERNAL_ORGANIZATION,
         Writes,
-        organization(IamOutsideOrganizationsDelete).with_past_a_suspension(&[""]),
-        outside::delete_outside_organization,
+        organization(IamExternalOrganizationsDelete).with_past_a_suspension(&[""]),
+        external::delete_external_organization,
     )
     .add(
         Get,
@@ -3363,8 +3363,8 @@ mod tests {
                 || r.path.starts_with("/v1/orgs/{org}/users")
                 || r.path.starts_with("/v1/orgs/{org}/groups")
                 || r.path.starts_with("/v1/orgs/{org}/serviceAccounts")
-                || r.path == "/v1/orgs/{org}/outsideOrganizations"
-                || r.path == "/v1/orgs/{org}/outsideOrganizations/{other}"
+                || r.path == "/v1/orgs/{org}/externalOrganizations"
+                || r.path == "/v1/orgs/{org}/externalOrganizations/{other}"
                 || r.path.starts_with("/v1/orgs/{org}/catalog/")
                 || r.path.starts_with("/v1/orgs/{org}/tagBindings")
                 // Who attaches a tag to a project, or takes one off, is asked on the organization:
@@ -3713,11 +3713,11 @@ mod tests {
 /v1/orgs/{org}/serviceAccounts/{account}
 /v1/orgs/{org}/serviceAccounts/{account}/keys
 /v1/orgs/{org}/serviceAccounts/{account}/keys/{key}
-/v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations
-/v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations/{other}
+/v1/orgs/{org}/serviceAccounts/{account}/externalOrganizations
+/v1/orgs/{org}/serviceAccounts/{account}/externalOrganizations/{other}
 /v1/orgs/{org}/serviceAccounts/{account}/trusts/{other}/{trusted}
-/v1/orgs/{org}/outsideOrganizations
-/v1/orgs/{org}/outsideOrganizations/{other}
+/v1/orgs/{org}/externalOrganizations
+/v1/orgs/{org}/externalOrganizations/{other}
 ";
         const PLATFORM: &str = "\
 /v1/version
@@ -3827,9 +3827,9 @@ mod tests {
             "POST /v1/orgs/{org}/users/{user}:removePasskey",
             "PATCH /v1/orgs/{org}/serviceAccounts/{account}",
             "DELETE /v1/orgs/{org}/serviceAccounts/{account}/keys/{key}",
-            "DELETE /v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations/{other}",
+            "DELETE /v1/orgs/{org}/serviceAccounts/{account}/externalOrganizations/{other}",
             "DELETE /v1/orgs/{org}/serviceAccounts/{account}/trusts/{other}/{trusted}",
-            "DELETE /v1/orgs/{org}/outsideOrganizations/{other}",
+            "DELETE /v1/orgs/{org}/externalOrganizations/{other}",
         ];
         // Of no permission, so no class says it: the gate looks for no suspension there, and each of them
         // passes. A change that comes here is decided as one of `KNOWN`: those that are here make a
@@ -4054,7 +4054,7 @@ mod tests {
             named(&|c| c.shape.may_be_empty),
             known(
                 "POST /v1/orgs/{org}/identityProviders/{provider}:disable\n\
-                 POST /v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations/{other}:newReference\n\
+                 POST /v1/orgs/{org}/serviceAccounts/{account}/externalOrganizations/{other}:newReference\n\
                  POST /v1/orgs/{org}/users/{user}:disable\n\
                  POST /v1/orgs/{org}/users/{user}:resetPasskeys\n\
                  POST /v1/orgs/{org}/users/{user}:revokeSessions\n\
@@ -4223,7 +4223,7 @@ mod tests {
                 ":newReference",
                 "new_allowed_reference",
                 "NewReferenceRequest",
-                "AllowedOutside",
+                "AllowedExternal",
             ),
             (":move", "move_folder", "MoveRequest", "FolderStatusView>"),
             (":move", "move_project", "MoveRequest", "ProjectStatusView>"),
@@ -4740,18 +4740,18 @@ PATCH /v1/orgs/{org}/serviceAccounts/{account} iam.serviceAccounts.update
 DELETE /v1/orgs/{org}/serviceAccounts/{account} iam.serviceAccounts.delete
 POST /v1/orgs/{org}/serviceAccounts/{account}/keys iam.serviceAccountKeys.create
 DELETE /v1/orgs/{org}/serviceAccounts/{account}/keys/{key} iam.serviceAccountKeys.delete
-GET /v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations iam.serviceAccounts.get
-GET /v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations/{other} iam.serviceAccounts.get
-PUT /v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations/{other} iam.serviceAccounts.allowOutside
-POST /v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations/{other} iam.serviceAccounts.allowOutside
-POST /v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations/{other}:newReference iam.serviceAccounts.allowOutside
-DELETE /v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations/{other} iam.serviceAccounts.allowOutside
+GET /v1/orgs/{org}/serviceAccounts/{account}/externalOrganizations iam.serviceAccounts.get
+GET /v1/orgs/{org}/serviceAccounts/{account}/externalOrganizations/{other} iam.serviceAccounts.get
+PUT /v1/orgs/{org}/serviceAccounts/{account}/externalOrganizations/{other} iam.serviceAccounts.allowExternal
+POST /v1/orgs/{org}/serviceAccounts/{account}/externalOrganizations/{other} iam.serviceAccounts.allowExternal
+POST /v1/orgs/{org}/serviceAccounts/{account}/externalOrganizations/{other}:newReference iam.serviceAccounts.allowExternal
+DELETE /v1/orgs/{org}/serviceAccounts/{account}/externalOrganizations/{other} iam.serviceAccounts.allowExternal
 PUT /v1/orgs/{org}/serviceAccounts/{account}/trusts/{other}/{trusted} iam.serviceAccounts.trust
 DELETE /v1/orgs/{org}/serviceAccounts/{account}/trusts/{other}/{trusted} iam.serviceAccounts.deleteTrust
-GET /v1/orgs/{org}/outsideOrganizations iam.outsideOrganizations.list
-GET /v1/orgs/{org}/outsideOrganizations/{other} iam.outsideOrganizations.get
-PUT /v1/orgs/{org}/outsideOrganizations/{other} iam.outsideOrganizations.set
-DELETE /v1/orgs/{org}/outsideOrganizations/{other} iam.outsideOrganizations.delete
+GET /v1/orgs/{org}/externalOrganizations iam.externalOrganizations.list
+GET /v1/orgs/{org}/externalOrganizations/{other} iam.externalOrganizations.get
+PUT /v1/orgs/{org}/externalOrganizations/{other} iam.externalOrganizations.set
+DELETE /v1/orgs/{org}/externalOrganizations/{other} iam.externalOrganizations.delete
 GET /v1/orgs/{org}/folders tenancy.folders.list
 POST /v1/orgs/{org}/folders tenancy.folders.create
 GET /v1/orgs/{org}/folders/{folder} tenancy.folders.get
@@ -5149,18 +5149,18 @@ PATCH /v1/orgs/{org}/serviceAccounts/{account}: admin
 DELETE /v1/orgs/{org}/serviceAccounts/{account}: admin
 POST /v1/orgs/{org}/serviceAccounts/{account}/keys: admin, service-account-key-admin
 DELETE /v1/orgs/{org}/serviceAccounts/{account}/keys/{key}: admin, service-account-key-admin
-GET /v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations: admin, auditor, service-account-key-admin
-GET /v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations/{other}: admin, auditor, service-account-key-admin
-PUT /v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations/{other}: admin
-POST /v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations/{other}: admin
-POST /v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations/{other}:newReference: admin
-DELETE /v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations/{other}: admin
+GET /v1/orgs/{org}/serviceAccounts/{account}/externalOrganizations: admin, auditor, service-account-key-admin
+GET /v1/orgs/{org}/serviceAccounts/{account}/externalOrganizations/{other}: admin, auditor, service-account-key-admin
+PUT /v1/orgs/{org}/serviceAccounts/{account}/externalOrganizations/{other}: admin
+POST /v1/orgs/{org}/serviceAccounts/{account}/externalOrganizations/{other}: admin
+POST /v1/orgs/{org}/serviceAccounts/{account}/externalOrganizations/{other}:newReference: admin
+DELETE /v1/orgs/{org}/serviceAccounts/{account}/externalOrganizations/{other}: admin
 PUT /v1/orgs/{org}/serviceAccounts/{account}/trusts/{other}/{trusted}: admin
 DELETE /v1/orgs/{org}/serviceAccounts/{account}/trusts/{other}/{trusted}: admin
-GET /v1/orgs/{org}/outsideOrganizations: admin, auditor
-GET /v1/orgs/{org}/outsideOrganizations/{other}: admin, auditor
-PUT /v1/orgs/{org}/outsideOrganizations/{other}: admin
-DELETE /v1/orgs/{org}/outsideOrganizations/{other}: admin
+GET /v1/orgs/{org}/externalOrganizations: admin, auditor
+GET /v1/orgs/{org}/externalOrganizations/{other}: admin, auditor
+PUT /v1/orgs/{org}/externalOrganizations/{other}: admin
+DELETE /v1/orgs/{org}/externalOrganizations/{other}: admin
 GET /v1/orgs/{org}/folders: viewer, editor, admin, auditor
 POST /v1/orgs/{org}/folders: editor, admin
 GET /v1/orgs/{org}/folders/{folder}: viewer, editor, admin, auditor

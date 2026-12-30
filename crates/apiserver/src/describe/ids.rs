@@ -372,23 +372,23 @@ pub(super) const SHARED: [(&str, &str); 115] = [
         "iam.serviceAccounts.get",
     ),
     (
-        "GET /v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations",
-        "iam.serviceAccounts.listOutside",
+        "GET /v1/orgs/{org}/serviceAccounts/{account}/externalOrganizations",
+        "iam.serviceAccounts.listExternal",
     ),
     (
-        "GET /v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations/{other}",
-        "iam.serviceAccounts.getOutside",
+        "GET /v1/orgs/{org}/serviceAccounts/{account}/externalOrganizations/{other}",
+        "iam.serviceAccounts.getExternal",
     ),
     (
-        "PUT /v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations/{other}",
-        "iam.serviceAccounts.allowOutside",
+        "PUT /v1/orgs/{org}/serviceAccounts/{account}/externalOrganizations/{other}",
+        "iam.serviceAccounts.allowExternal",
     ),
     (
-        "POST /v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations/{other}:newReference",
-        "iam.serviceAccounts.newOutsideReference",
+        "POST /v1/orgs/{org}/serviceAccounts/{account}/externalOrganizations/{other}:newReference",
+        "iam.serviceAccounts.newExternalId",
     ),
     (
-        "DELETE /v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations/{other}",
-        "iam.serviceAccounts.deleteOutside",
+        "DELETE /v1/orgs/{org}/serviceAccounts/{account}/externalOrganizations/{other}",
+        "iam.serviceAccounts.deleteExternal",
     ),
 ];

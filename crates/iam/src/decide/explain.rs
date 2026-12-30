@@ -122,7 +122,7 @@ pub enum Unexplained {
     /// They are a person or a service of another organization than the one asked in (owner's decision
     /// Q857 a): what they have rests on that one too, and nothing of it is told.
     #[error("the principal is of another organization")]
-    FromOutside,
+    FromExternal,
     /// What was found does not account for the outcome, so one of the two is wrong.
     #[error("what was found does not account for the decision")]
     Unaccounted,
@@ -148,7 +148,7 @@ pub fn explain<'a>(
     let is_from_outside =
         |root: &NodeFacts| root.uid().is_some() && from_outside(who, root).is_some();
     if root.is_some_and(is_from_outside) {
-        return Err(Unexplained::FromOutside);
+        return Err(Unexplained::FromExternal);
     }
     let rules = rules_about(facts, who, scope);
     let question = Question {

@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use torngat_api::outside::MAX_ACCOUNTS_LET_OUT;
+use torngat_api::external::MAX_ACCOUNTS_LET_OUT;
 use torngat_iam::StoredAllowed;
 use torngat_store::{MAX_OPERATIONS, Operation};
 
@@ -12,9 +12,9 @@ use super::*;
 use crate::tenancy::race_tests::{Meanwhile, change_state};
 
 const APP: &str = "/v1/orgs/acme/serviceAccounts/app";
-const ALL: &str = "/v1/orgs/acme/serviceAccounts/app/outsideOrganizations";
-const ONE: &str = "/v1/orgs/acme/serviceAccounts/app/outsideOrganizations/partner";
-const ANEW: &str = "/v1/orgs/acme/serviceAccounts/app/outsideOrganizations/partner:newReference";
+const ALL: &str = "/v1/orgs/acme/serviceAccounts/app/externalOrganizations";
+const ONE: &str = "/v1/orgs/acme/serviceAccounts/app/externalOrganizations/partner";
+const ANEW: &str = "/v1/orgs/acme/serviceAccounts/app/externalOrganizations/partner:newReference";
 const ONE_KEY: &str = "iam/orgs/acme/outsideaccounts/app/partner";
 const APP_KEY: &str = "iam/orgs/acme/serviceaccounts/app";
 const ACME_STATE: &str = "tenancy/state/organizations/acme";
@@ -110,7 +110,7 @@ async fn a_service_account_is_allowed_into_another_organization() {
     assert_eq!(record.reference_by, "test");
     assert_eq!(ada("GET", ONE, json!({})).await, made);
     assert_eq!(ada("GET", ALL, json!({})).await, json!({"items": [made]}));
-    let of_web = "/v1/orgs/acme/serviceAccounts/web/outsideOrganizations";
+    let of_web = "/v1/orgs/acme/serviceAccounts/web/externalOrganizations";
     assert_eq!(ada("GET", of_web, json!({})).await, json!({"items": []}));
 
     let state = e.raw(ACME_STATE).await;
@@ -125,7 +125,7 @@ async fn a_service_account_is_allowed_into_another_organization() {
     assert_eq!(ada("DELETE", ONE, json!({})).await, json!({}));
     for (method, uri) in [("GET", ONE), ("DELETE", ONE), ("POST", ANEW)] {
         let answer = e.by_key(method, uri, json!({})).await;
-        refused(answer, 404, "outsideOrganizations/partner not found");
+        refused(answer, 404, "externalOrganizations/partner not found");
     }
     e.store.shutdown().await.unwrap();
 }
@@ -146,8 +146,8 @@ async fn a_reference_is_new_each_time_and_never_one_that_was_sent() {
     assert_eq!(e.store.export().await.unwrap(), before);
 
     let mut seen = BTreeSet::new();
-    let web = "/v1/orgs/acme/serviceAccounts/web/outsideOrganizations/partner";
-    let third = "/v1/orgs/acme/serviceAccounts/app/outsideOrganizations/third";
+    let web = "/v1/orgs/acme/serviceAccounts/web/externalOrganizations/partner";
+    let third = "/v1/orgs/acme/serviceAccounts/app/externalOrganizations/third";
     for uri in [ONE, web, third] {
         assert!(seen.insert(reference(&e.done("PUT", uri, json!({})).await)));
     }
@@ -215,7 +215,7 @@ async fn an_allowed_organization_is_changed_as_it_was_read() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn only_an_account_that_is_there_is_allowed() {
     let (e, _) = Env::with_accounts().await;
-    let none = "/v1/orgs/acme/serviceAccounts/none/outsideOrganizations";
+    let none = "/v1/orgs/acme/serviceAccounts/none/externalOrganizations";
     let before = e.store.export().await.unwrap();
     for (method, uri) in [
         ("GET", none.to_owned()),
@@ -267,14 +267,14 @@ async fn only_an_organization_s_administrator_allows_an_account() {
         }
         for (method, uri) in [("PUT", ONE), ("POST", ANEW), ("DELETE", ONE)] {
             let answer = e.says(e.user(who), (method, uri, json!({}))).await;
-            refused(answer, 403, "iam.serviceAccounts.allowOutside");
+            refused(answer, 403, "iam.serviceAccounts.allowExternal");
         }
     }
     assert_eq!(e.raw(ONE_KEY).await, before);
     let stranger = As::of(Uuid::from_u128(9), "x");
     let mut said = Vec::new();
     for account in ["app", "none"] {
-        let uri = format!("/v1/orgs/acme/serviceAccounts/{account}/outsideOrganizations/partner");
+        let uri = format!("/v1/orgs/acme/serviceAccounts/{account}/externalOrganizations/partner");
         let (status, v) = e.says(stranger.clone(), ("GET", &uri, json!({}))).await;
         assert_eq!(status, 403, "{v}");
         said.push(v.to_string().replace(account, ""));
@@ -333,7 +333,7 @@ async fn the_allowed_organizations_of_an_organization_are_bounded() {
     refused(e.by_key("PUT", &over, json!({})).await, 400, full);
     assert_eq!(e.done("PUT", ONE, json!({})).await, last);
     e.done("POST", ANEW, json!({})).await;
-    let broken = "/v1/orgs/acme/serviceAccounts/web/outsideOrganizations/broken";
+    let broken = "/v1/orgs/acme/serviceAccounts/web/externalOrganizations/broken";
     e.done("PUT", broken, json!({})).await;
     refused(e.by_key("PUT", &over, json!({})).await, 400, full);
     e.done("DELETE", broken, json!({})).await;
@@ -406,7 +406,7 @@ async fn a_deleted_organization_s_allowed_accounts_go_with_it() {
     let accounts = "/v1/orgs/partner/serviceAccounts";
     let bot = format!("{accounts}?service_account_id=bot");
     e.done("POST", &bot, json!({"spec": {}})).await;
-    let allowed = format!("{accounts}/bot/outsideOrganizations/acme");
+    let allowed = format!("{accounts}/bot/externalOrganizations/acme");
     e.done("PUT", &allowed, json!({})).await;
     let stored = at("iam/orgs/partner/outsideaccounts/bot/acme");
     assert!(e.store.get(&stored).await.unwrap().is_some());

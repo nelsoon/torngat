@@ -20,9 +20,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use axum::extract::{Extension, Path, State};
 use tokio::time::Instant;
 use torngat_api::identity::IdentityProvider;
-use torngat_api::outside::{
-    AgreementState, MAX_LET_IN, MAX_LET_OUT, OutsideAgreement, OutsideError,
-    PutOutsideAgreementRequest,
+use torngat_api::external::{
+    AgreementState, MAX_LET_IN, MAX_LET_OUT, ExternalAgreement, ExternalError,
+    PutExternalAgreementRequest,
 };
 use torngat_api::tenancy::State as Life;
 use torngat_api::view::Empty;
@@ -51,8 +51,8 @@ use crate::tenancy::{
 };
 use crate::{ApiError, AppState};
 
-impl From<OutsideError> for ApiError {
-    fn from(e: OutsideError) -> Self {
+impl From<ExternalError> for ApiError {
+    fn from(e: ExternalError) -> Self {
         invalid(e)
     }
 }
@@ -74,7 +74,7 @@ impl Named {
     }
 
     fn path(&self) -> String {
-        format!("orgs/{}/outsideOrganizations/{}", self.org, self.other)
+        format!("orgs/{}/externalOrganizations/{}", self.org, self.other)
     }
 
     fn stored_at(&self) -> Result<Key, ApiError> {
@@ -259,7 +259,7 @@ fn of(org: &Name) -> Scope {
 pub(crate) fn not_agreed(at: &Name, home: &Name) -> ApiError {
     ApiError::FailedPrecondition(format!(
         "orgs/{at} and orgs/{home} have not both agreed that the people of orgs/{home} may come to \
-         orgs/{at}: each says it of the other in its outsideOrganizations"
+         orgs/{at}: each says it of the other in its externalOrganizations"
     ))
 }
 
@@ -302,7 +302,7 @@ fn shown(
     name: Name,
     v: &Versioned,
     theirs: Option<&StoredAgreement>,
-) -> OutsideAgreement {
+) -> ExternalAgreement {
     let read = StoredAgreement::decode(name.as_str(), &v.value).ok();
     let state = |says: Option<bool>, agrees: Option<bool>| {
         (says == Some(true)).then_some(match agrees {
@@ -312,7 +312,7 @@ fn shown(
     };
     let lets_in = read.as_ref().map(|r| r.lets_in);
     let lets_out = read.as_ref().map(|r| r.lets_out);
-    OutsideAgreement {
+    ExternalAgreement {
         name,
         lets_in,
         lets_out,
@@ -325,7 +325,7 @@ fn shown(
 }
 
 /// [`shown`] of one, with what the other says now.
-async fn show(st: &AppState, named: &Named, v: &Versioned) -> Result<OutsideAgreement, ApiError> {
+async fn show(st: &AppState, named: &Named, v: &Versioned) -> Result<ExternalAgreement, ApiError> {
     let others = std::slice::from_ref(&named.other);
     let theirs = said_of(st, &named.org, others).await?.pop().flatten();
     Ok(shown(st, named.other.clone(), v, theirs.as_ref()))
@@ -333,12 +333,12 @@ async fn show(st: &AppState, named: &Named, v: &Versioned) -> Result<OutsideAgre
 
 // ---------- the routes ----------
 
-pub async fn list_outside_organizations(
+pub async fn list_external_organizations(
     State(st): State<AppState>,
     Extension(authorized): Extension<Authorized>,
     Path(org): Path<String>,
     q: Params<ListQuery>,
-) -> Result<Show<ListResponse<OutsideAgreement>>, ApiError> {
+) -> Result<Show<ListResponse<ExternalAgreement>>, ApiError> {
     let q = query(q)?;
     let org = name("organization", &org)?;
     authorized.there()?;
@@ -355,11 +355,11 @@ pub async fn list_outside_organizations(
     Ok(Show(found.page()))
 }
 
-pub async fn get_outside_organization(
+pub async fn get_external_organization(
     State(st): State<AppState>,
     Extension(authorized): Extension<Authorized>,
     Path((org, other)): Path<(String, String)>,
-) -> Result<Show<OutsideAgreement>, ApiError> {
+) -> Result<Show<ExternalAgreement>, ApiError> {
     let named = Named::parse(&org, &other)?;
     authorized.there()?;
     let found = st.seam.get(&named.stored_at()?).await?;
@@ -371,7 +371,7 @@ pub async fn get_outside_organization(
 enum Change {
     /// It says this from then on, whatever it said before.
     Put {
-        asked: Flat<PutOutsideAgreementRequest, OutsideAgreement>,
+        asked: Flat<PutExternalAgreementRequest, ExternalAgreement>,
         /// Whether what the server sets was sent too, to be compared.
         compares: bool,
     },
@@ -380,13 +380,13 @@ enum Change {
     },
 }
 
-pub async fn put_outside_organization(
+pub async fn put_external_organization(
     State(st): State<AppState>,
     Extension(by): Extension<Principal>,
     Extension(authorized): Extension<Authorized>,
     Path((org, other)): Path<(String, String)>,
-    b: Body<Flat<PutOutsideAgreementRequest, OutsideAgreement>>,
-) -> Result<Show<OutsideAgreement>, ApiError> {
+    b: Body<Flat<PutExternalAgreementRequest, ExternalAgreement>>,
+) -> Result<Show<ExternalAgreement>, ApiError> {
     let named = Named::parse(&org, &other)?;
     let asked = body(b)?;
     asked.change.validate_between(&named.org, &named.other)?;
@@ -401,7 +401,7 @@ pub async fn put_outside_organization(
 }
 
 /// What the organization said of the other is gone: its half of the agreement, both ways.
-pub async fn delete_outside_organization(
+pub async fn delete_external_organization(
     State(st): State<AppState>,
     Extension(by): Extension<Principal>,
     Extension(authorized): Extension<Authorized>,
@@ -516,7 +516,7 @@ async fn change(
 async fn has_room(
     st: &AppState,
     named: &Named,
-    new: &PutOutsideAgreementRequest,
+    new: &PutExternalAgreementRequest,
 ) -> Result<(), ApiError> {
     let (all, own) = (all_of(&named.org)?, named.stored_at()?);
     let (mut lets_in, mut lets_out, mut after) = (0, 0, None);

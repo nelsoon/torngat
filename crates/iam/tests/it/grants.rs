@@ -106,7 +106,7 @@ fn a_role_binding_names_another_organization_whole_or_gives_nothing() {
         assert_eq!(why(&known, change), Some(NotApplied::Unreadable));
     }
     let another = why(&known, |who| who.organization_uid = Some(uid(7)));
-    assert_eq!(another, Some(NotApplied::OutsideNotAllowed));
+    assert_eq!(another, Some(NotApplied::ExternalNotAllowed));
     let mut on_the_platform = known.clone();
     on_the_platform.node = Node::Platform {};
     on_the_platform.node_uid = None;

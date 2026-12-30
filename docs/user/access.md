@@ -121,7 +121,7 @@ torngat role delete acme/night-shift
 ## People of another organization
 
 A role can be for a person or a group of another organization that you let in, written `user:ORG:PROVIDER/ID` or
-`group:ORG:PROVIDER/ID`. Read [people of other organizations](other-organizations.md#give-them-a-role) first: such a role gives
+`group:ORG:PROVIDER/ID`. Read [people of other organizations](external-organizations.md#give-them-a-role) first: such a role gives
 them all that it gives your own.
 
 ## What is refused
@@ -230,7 +230,7 @@ torngat deny-rule delete acme/no-prod-deletes
   project does not hold them.
 - **Who** (`--for`, 1 to 4 times): `all`, `users`, `service_accounts`, or one `user:PROVIDER/ID`, `group:PROVIDER/ID` or
   `orgs/ORG/serviceAccounts/ACCOUNT` (a service account of your organization), written as in a role. `--except` lets up to 4 of them through.
-- **People of another organization** that you [let in](other-organizations.md) are held by `all` and `users`. `outside:ORG` is everybody who
+- **People of another organization** that you [let in](external-organizations.md) are held by `all` and `users`. `external:ORG` is everybody who
   comes from one, and `user:ORG:PROVIDER/ID` or `group:ORG:PROVIDER/ID` one of them. A rule can name them once both organizations have
   agreed. An exception lets them through only when it names them or their organization: `--except users` is your own people alone.
 - **What**: `--permission`, up to 16 by name, or `--changes`: everything that is more than reading, consoles too.
@@ -757,6 +757,6 @@ The deny rule above, as the API takes it (`--changes` is `"sets": ["changes"]`):
 ```
 
 In a role, `kind` is `user`, `group` or `service_account`, and `organization` beside it names people
-[of another organization](other-organizations.md#give-them-a-role). A grant is never changed: take it back and give another. A `403 PERMISSION_DENIED` names, in
+[of another organization](external-organizations.md#give-them-a-role). A grant is never changed: take it back and give another. A `403 PERMISSION_DENIED` names, in
 `error.details`, the permission that was missing, where, and the roles that hold it. When a deny rule refused it, `reason` is
 `DENIED_BY_RULE` and `decided_by` names the rules, four at most: no role would do.

@@ -4,7 +4,7 @@
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use torngat_api::Name;
-use torngat_api::outside::AccountReference;
+use torngat_api::external::AccountReference;
 use uuid::Uuid;
 
 use crate::Format;

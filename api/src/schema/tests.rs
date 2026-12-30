@@ -70,7 +70,7 @@ described! {
         TestCustomLimitRequest, SampleObject, Sample<S>, SampleProject, ExistingObject,
         TestCustomLimitResult, FormulaResult;
     crate::deny: DenyPrincipal, PermissionSet, NewDenyRuleSpec, CreateDenyRuleRequest,
-        DenyRuleMeta, DenyRuleSpec, DenyRuleState, DenyRuleStatus, DenyRule, OutsideOrganization,
+        DenyRuleMeta, DenyRuleSpec, DenyRuleState, DenyRuleStatus, DenyRule, ExternalOrganization,
         NamedUserState, NamedUser;
     crate::error: ErrorBody, ErrorInfo, Status, ErrorDetail;
     crate::suspension: SuspensionLevel, SuspensionDeletes, NewSuspension, ChangeSuspension, ResumeRequest, ResumeSuspensionOf,
@@ -107,8 +107,8 @@ described! {
         NodeCertificate, Arch, Inventory, NumaNode, DeviceKind, Device, AttrValue, Node,
         HealthState, RoleStatus, RolePlacement, RoleHealth, LastHealth, HealthRemoval, HoldLevel;
     crate::operation: Operation, OperationError, OperationVerb;
-    crate::outside: PutOutsideAgreementRequest, AgreementState, OutsideAgreement, AccountReference,
-        AllowOutsideRequest, NewReferenceRequest, AllowedOutside, TrustAccountRequest,
+    crate::external: PutExternalAgreementRequest, AgreementState, ExternalAgreement, AccountReference,
+        AllowExternalRequest, NewReferenceRequest, AllowedExternal, TrustAccountRequest,
         AccountTrust;
     crate::placement: PlacedKind, Placed<compute::InstancePhase>, Placed<storage::VolumePhase>,
         Placed<image::ImagePhase>;
@@ -725,7 +725,7 @@ const OPEN: [(&str, &[&str]); 21] = [
             "user_gone",
             "user_disabled",
             "group_gone",
-            "outside_not_allowed",
+            "external_not_allowed",
         ],
     ),
     (

@@ -122,7 +122,7 @@ torngat access grant viewer group:local/network-team --project acme/web
   group, with the same members and roles.
 - **A role, an eligibility and a deny rule take `group:local/network-team`**: the client finds its `uid`, which is what they keep. With
   `group:local/UID` no group is looked for. The lists show the `uid` alone: `torngat group list --org acme` says which group it is.
-- **To add somebody to a group gives them all that the group has**, also what [another organization](other-organizations.md) gave it. You do
+- **To add somebody to a group gives them all that the group has**, also what [another organization](external-organizations.md) gave it. You do
   not see that here: ask them. A deny rule that keeps somebody from giving roles
   (`iam.roleBindings.create`) does not keep them from this: name `iam.groups.addMember` in it too. A group with the role `admin` makes
   everybody in it an administrator: then only the super admin [makes a new code](#a-passkey-is-lost-or-stolen) for them.
@@ -164,7 +164,7 @@ torngat deny-rule create acme/no-local-users --whole-org --for all --permission 
 
 Those who are there stay until you disable them. Any `admin` can delete the rule, and the super admin passes it.
 
-**An organization that you [let in](other-organizations.md) brings its local users too**, as it does the people of its identity
+**An organization that you [let in](external-organizations.md) brings its local users too**, as it does the people of its identity
 provider: a role that you give to one of them counts.
 
 ## In the API

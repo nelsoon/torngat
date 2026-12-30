@@ -1,7 +1,7 @@
 //! A visit (`POST /v1/orgs/{org}/visits`, #559): a session that a person of one organization has at
 //! another, for the session that they have at their own, which is the one in the path.
 //!
-//! Both organizations must have agreed to it ([`crate::outside`]), and then it gives nothing by itself: a
+//! Both organizations must have agreed to it ([`crate::external`]), and then it gives nothing by itself: a
 //! role there does. It never outlasts the session at home, and holds only while that one does, the
 //! person's provider is as it was and the agreement stands: each decision about them reads all of it
 //! again ([`crate::load::visitor`]).
@@ -45,7 +45,7 @@ use super::*;
 use crate::crud::{invalid, retry_wait};
 use crate::handlers::{body, now};
 use crate::merge::Only;
-use crate::outside::{agreed_since, both};
+use crate::external::{agreed_since, both};
 use crate::service_accounts::{account_key, fingerprint_at};
 use crate::tenancy::{Body, record_key};
 use crate::trusts::{says_so, says_so_at};
@@ -54,7 +54,7 @@ use crate::trusts::{says_so, says_so_at};
 const SERVICE_CLIENT: &str = "service-account";
 
 /// Visits of the people and the service accounts of one organization at another, those that ended and are
-/// not yet removed too. There are at most [`torngat_api::outside::MAX_LET_IN`] times as many at one
+/// not yet removed too. There are at most [`torngat_api::external::MAX_LET_IN`] times as many at one
 /// organization.
 pub const MAX_VISITS: u32 = 256;
 

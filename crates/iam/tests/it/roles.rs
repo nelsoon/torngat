@@ -126,13 +126,13 @@ iam.serviceAccounts.update: admin
 iam.serviceAccounts.delete: admin
 iam.serviceAccountKeys.create: admin, service-account-key-admin
 iam.serviceAccountKeys.delete: admin, service-account-key-admin
-iam.serviceAccounts.allowOutside: admin
+iam.serviceAccounts.allowExternal: admin
 iam.serviceAccounts.trust: admin
 iam.serviceAccounts.deleteTrust: admin
-iam.outsideOrganizations.list: admin, auditor
-iam.outsideOrganizations.get: admin, auditor
-iam.outsideOrganizations.set: admin
-iam.outsideOrganizations.delete: admin
+iam.externalOrganizations.list: admin, auditor
+iam.externalOrganizations.get: admin, auditor
+iam.externalOrganizations.set: admin
+iam.externalOrganizations.delete: admin
 iam.eligibilities.list: admin, auditor
 iam.eligibilities.get: admin, auditor
 iam.eligibilities.create: admin

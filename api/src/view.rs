@@ -130,7 +130,7 @@ use crate::identity::{
 };
 use crate::image::{ImageFormat, ImagePhase, ImageSpec, ImageStatus};
 use crate::network::{InterfaceStatus, NetworkSpec, NetworkStatus};
-use crate::outside::{AccountTrust, AllowedOutside, OutsideAgreement};
+use crate::external::{AccountTrust, AllowedExternal, ExternalAgreement};
 use crate::quota::{OrganizationQuotaView, ProjectQuotaView};
 use crate::session::{BrowserSession, CreateSessionResponse, SessionInfo};
 use crate::storage::{Fill, VolumeOwner, VolumePhase, VolumeSpec, VolumeStatus};
@@ -190,8 +190,8 @@ shown!(
     AccessRequestView,
     TagKey,
     TagBinding,
-    OutsideAgreement,
-    AllowedOutside,
+    ExternalAgreement,
+    AllowedExternal,
     AccountTrust,
     ServiceAccount,
     ServiceAccountKey,

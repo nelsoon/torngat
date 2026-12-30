@@ -3,14 +3,14 @@
 //! They are to come to act as it, and that is said in its record ([`torngat_iam::AccountRecord`]), so
 //! they end with it and every write of one is a write of the account ([`crate::service_accounts`]).
 //!
-//! A trust is made only of what holds then: both organizations agree ([`crate::outside`]), and the other
+//! A trust is made only of what holds then: both organizations agree ([`crate::external`]), and the other
 //! one allows its account in here with the reference that the request has ([`crate::allowed`]). What the
 //! other organization changes later is not written here, so whoever is to act on a trust compares all of it
 //! again ([`says_so`]).
 
 use axum::extract::{Extension, Path, State};
 use torngat_api::iam::AccountOwner;
-use torngat_api::outside::{AccountTrust, TrustAccountRequest};
+use torngat_api::external::{AccountTrust, TrustAccountRequest};
 use torngat_api::view::Empty;
 use torngat_api::{Etag, Name};
 use torngat_iam::{AccountRecord, ServiceVisit, StoredAllowed, StoredTrust};
@@ -21,7 +21,7 @@ use crate::answer::Show;
 use crate::auth::Authorized;
 use crate::crud::Params;
 use crate::handlers::{DeleteQuery, body, name, now, query};
-use crate::outside::{Others, agreed_with};
+use crate::external::{Others, agreed_with};
 use crate::role_bindings::shown_author;
 use crate::service_accounts::{AccountName, Change, account_key, kept, write};
 use crate::tenancy::Body;

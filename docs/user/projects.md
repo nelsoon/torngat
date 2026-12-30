@@ -306,9 +306,9 @@ Your settings stay: the instances that should run start again by themselves then
   still **disable** an identity provider, for example when its signing key was stolen, but not enable it again before the
   resume. For the one they signed in with, that needs `--acknowledge-lock-out`, and nobody of it signs in before the suspension ends.
   They can also take away the secret of its web client (`torngat provider web-secret remove`), and give none before the suspension ends.
-  They can also end an agreement with [another organization](other-organizations.md) (`torngat outside delete`), in both
+  They can also end an agreement with [another organization](external-organizations.md) (`torngat external-org delete`), in both
   directions at once, and not agree again before the suspension ends, and take back that a service account may act in another organization
-  (`torngat service-account outside delete`), or that one of yours trusts another organization's (`torngat service-account trust delete`).
+  (`torngat service-account external-org delete`), or that one of yours trusts another organization's (`torngat service-account trust delete`).
   Who may ask for a role for a time can be removed too (`torngat access eligible remove`), and a request for one cancelled
   (`torngat access request cancel`, `deny`), or the role that it gave (`revoke`); nobody asks or approves before the suspension ends.
 - An instance that was being deleted when the suspension came is stopped, at both levels, and stays until the suspension ends, or until the operator allows deletes, then

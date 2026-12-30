@@ -19,7 +19,7 @@ use crate::meta::ObjectMeta;
 use crate::name::MAX_NAME_LEN;
 use crate::network::{Cidr, IpRange};
 use crate::node::{Role, UNKNOWN_PARTS, UnknownParts};
-use crate::outside::AccountReference;
+use crate::external::AccountReference;
 use crate::view::{View, ViewMeta};
 use crate::{Name, Object};
 

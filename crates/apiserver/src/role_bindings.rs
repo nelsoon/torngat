@@ -51,7 +51,7 @@ use crate::identity_providers::{no_such_provider, uid_to_name, whole_record};
 use crate::load::{NodeRead, SearchTurn, custom_roles, decoded, folders, given_on};
 use crate::local_users::{self, Found, LocalRead, Locals, These, is_local};
 use crate::merge::Tagged;
-use crate::outside::{Agreed, Others, agreed_with, not_agreed};
+use crate::external::{Agreed, Others, agreed_with, not_agreed};
 use crate::pages;
 use crate::revision::etag;
 use crate::service_accounts::{account_key, no_such_account, unreadable_account};

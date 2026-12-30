@@ -691,7 +691,7 @@ pub fn standing(
         Some(from) => {
             let mut theirs = outside_of(outside, on.node.org(), from).peekable();
             if theirs.peek().is_none() {
-                return Some(NotApplied::OutsideNotAllowed);
+                return Some(NotApplied::ExternalNotAllowed);
             }
             let read = theirs.filter_map(|o| is_disabled(&o.providers, principal_uid));
             read.max()

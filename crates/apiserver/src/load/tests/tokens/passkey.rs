@@ -582,7 +582,7 @@ async fn the_super_admin_visits_nobody() {
         ("acme", "partner", (false, true)),
         ("partner", "acme", (true, false)),
     ] {
-        let uri = format!("/v1/orgs/{one}/outsideOrganizations/{other}");
+        let uri = format!("/v1/orgs/{one}/externalOrganizations/{other}");
         let says = json!({"lets_in": says.0, "lets_out": says.1});
         m.s.e.done("PUT", &uri, says).await;
     }
@@ -684,7 +684,7 @@ async fn the_super_admin_repairs_a_role_before_it_gives_it() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_super_admin_stops_every_way_in_under_a_suspension() {
     const ACCOUNT: &str = "/v1/orgs/acme/serviceAccounts/app";
-    const AGREED: &str = "/v1/orgs/acme/outsideOrganizations";
+    const AGREED: &str = "/v1/orgs/acme/externalOrganizations";
     for level in LEVELS {
         let m = SuperAdmin::new().await;
         testing::write_project(&m.s.e.store, "partner", "web").await;

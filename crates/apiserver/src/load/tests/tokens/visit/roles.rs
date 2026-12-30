@@ -55,8 +55,8 @@ impl SignedIn {
     async fn agrees_too(&self, org: &str) -> String {
         testing::write_project(&self.e.store, org, "web").await;
         self.provider_at(org).await;
-        let theirs = format!("/v1/orgs/{org}/outsideOrganizations/partner");
-        let ours = format!("/v1/orgs/partner/outsideOrganizations/{org}");
+        let theirs = format!("/v1/orgs/{org}/externalOrganizations/partner");
+        let ours = format!("/v1/orgs/partner/externalOrganizations/{org}");
         self.e.done("PUT", &theirs, says(false, true)).await;
         self.e.done("PUT", &ours, says(true, false)).await;
         theirs
@@ -312,7 +312,7 @@ async fn a_role_of_a_guest_says_whether_it_counts() {
     assert_eq!(status().await, counts);
     for end in [End::LetsOut, End::LetsIn] {
         s.ends(end, "").await;
-        assert_eq!(status().await, not("outside_not_allowed"), "{end:?}");
+        assert_eq!(status().await, not("external_not_allowed"), "{end:?}");
         s.agree().await;
         assert_eq!(status().await, counts, "{end:?}");
     }
@@ -326,7 +326,7 @@ async fn a_role_of_a_guest_says_whether_it_counts() {
         .await;
     assert_eq!(status().await, not("provider_gone"));
     s.gone(Vec::new()).await;
-    assert_eq!(status().await, not("outside_not_allowed"));
+    assert_eq!(status().await, not("external_not_allowed"));
     s.e.done("DELETE", &one, json!({})).await;
     s.end().await;
 }

@@ -28,7 +28,7 @@ use torngat_api::iam::{
     ServiceAccountSpec, ServiceAccountStatus, UsableFrom,
 };
 use torngat_api::network::IpRange;
-use torngat_api::outside::{MAX_ACCOUNT_TRUSTS, TrustAccountRequest};
+use torngat_api::external::{MAX_ACCOUNT_TRUSTS, TrustAccountRequest};
 use torngat_api::view::Empty;
 use torngat_api::{Etag, Name};
 use torngat_iam::{

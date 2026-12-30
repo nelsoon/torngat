@@ -34,7 +34,7 @@ pub mod name;
 pub mod network;
 pub mod node;
 pub mod operation;
-pub mod outside;
+pub mod external;
 pub mod placement;
 pub mod quota;
 pub mod read;

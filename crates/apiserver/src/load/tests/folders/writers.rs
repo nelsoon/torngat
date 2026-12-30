@@ -431,17 +431,17 @@ impl Writers {
         self.delete(&format!("{app}/keys/ci")).await;
 
         let both = json!({"lets_in": true, "lets_out": true});
-        let ours = &format!("{ACME}/outsideOrganizations/partner");
+        let ours = &format!("{ACME}/externalOrganizations/partner");
         self.done("PUT", ours, both.clone()).await;
-        let theirs = format!("{PARTNER}/outsideOrganizations/acme");
+        let theirs = format!("{PARTNER}/externalOrganizations/acme");
         self.done("PUT", &theirs, both).await;
-        let there = &format!("{app}/outsideOrganizations/partner");
+        let there = &format!("{app}/externalOrganizations/partner");
         self.done("PUT", there, json!({})).await;
         self.post(&format!("{there}:newReference"), json!({})).await;
         self.delete(there).await;
         let new = format!("{PARTNER}/serviceAccounts?service_account_id=prog");
         self.post(&new, json!({})).await;
-        let here = format!("{PARTNER}/serviceAccounts/prog/outsideOrganizations/acme");
+        let here = format!("{PARTNER}/serviceAccounts/prog/externalOrganizations/acme");
         let allowed = self.done("PUT", &here, json!({})).await;
         let trust = &format!("{app}/trusts/partner/prog");
         let with = json!({"reference": allowed["reference"]});

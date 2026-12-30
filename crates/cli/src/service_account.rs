@@ -14,8 +14,8 @@ use torngat_api::iam::{
     UsableFrom,
 };
 use torngat_api::network::IpRange;
-use torngat_api::outside::{
-    AccountReference, AllowOutsideRequest, NoReference, TrustAccountRequest,
+use torngat_api::external::{
+    AccountReference, AllowExternalRequest, NoReference, TrustAccountRequest,
 };
 use torngat_pki::admin::AdminFingerprint;
 
@@ -69,7 +69,7 @@ impl One {
     }
 
     fn outside(&self) -> String {
-        format!("{}/outsideOrganizations", self.path())
+        format!("{}/externalOrganizations", self.path())
     }
 
     async fn read(&self, c: &Client) -> Result<ServiceAccount, String> {
@@ -137,7 +137,7 @@ pub(crate) enum ServiceAccountCmd {
     /// The other organizations that a service account may act in, each with a reference for the
     /// administrator there, who then trusts it
     #[command(subcommand)]
-    Outside(OutsideCmd),
+    Outside(ExternalCmd),
     /// The service accounts of other organizations that may come to act as this one; `get` shows them
     #[command(subcommand)]
     Trust(TrustCmd),
@@ -162,7 +162,7 @@ impl Trusted {
 
 #[derive(Subcommand, Debug)]
 pub(crate) enum TrustCmd {
-    /// Trust it. Both organizations must have agreed (`torngat outside`), and the other one must have
+    /// Trust it. Both organizations must have agreed (`torngat external-org`), and the other one must have
     /// allowed its account into yours. With another reference than before, that one takes its place
     Add {
         #[command(flatten)]
@@ -193,7 +193,7 @@ impl In {
 }
 
 #[derive(Subcommand, Debug)]
-pub(crate) enum OutsideCmd {
+pub(crate) enum ExternalCmd {
     /// Where it may act, with the reference for each
     List(One),
     #[command(visible_alias = "show")]
@@ -316,7 +316,7 @@ pub(crate) async fn run(c: &Client, cli: &Cli, cmd: &ServiceAccountCmd) -> Resul
         }
         ServiceAccountCmd::Key(KeyCmd::Create(new)) => create_key(c, new).await,
         ServiceAccountCmd::Key(KeyCmd::Delete { one, key }) => delete_key(c, one, key).await,
-        ServiceAccountCmd::Outside(cmd) => outside(c, cli, cmd).await,
+        ServiceAccountCmd::External(cmd) => outside(c, cli, cmd).await,
         ServiceAccountCmd::Trust(cmd) => trust(c, cmd).await,
     }
 }
@@ -338,23 +338,23 @@ async fn trust(c: &Client, cmd: &TrustCmd) -> Result<(), String> {
     }
 }
 
-async fn outside(c: &Client, cli: &Cli, cmd: &OutsideCmd) -> Result<(), String> {
+async fn outside(c: &Client, cli: &Cli, cmd: &ExternalCmd) -> Result<(), String> {
     match cmd {
-        OutsideCmd::List(one) => show_list(c, cli, &one.outside(), &output::ALLOWED_OUTSIDE).await,
-        OutsideCmd::Get(of) => {
+        ExternalCmd::List(one) => show_list(c, cli, &one.outside(), &output::ALLOWED_EXTERNAL).await,
+        ExternalCmd::Get(of) => {
             print_json(&parse(&c.request("GET", &of.path(), None).await?)?);
             Ok(())
         }
-        OutsideCmd::Allow(of) => {
+        ExternalCmd::Allow(of) => {
             let AccountName { org, .. } = &of.one.name;
-            AllowOutsideRequest::validate_between(org, &of.other).map_err(|e| e.to_string())?;
+            AllowExternalRequest::validate_between(org, &of.other).map_err(|e| e.to_string())?;
             send(c, "PUT", &of.path(), &json!({})).await
         }
-        OutsideCmd::NewReference(of) => {
+        ExternalCmd::NewReference(of) => {
             let path = format!("{}:newReference", of.path());
             send(c, "POST", &path, &json!({})).await
         }
-        OutsideCmd::Delete(of) => {
+        ExternalCmd::Delete(of) => {
             answer(&c.request("DELETE", &of.path(), None).await?);
             Ok(())
         }

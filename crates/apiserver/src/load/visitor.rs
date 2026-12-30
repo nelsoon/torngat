@@ -27,7 +27,7 @@ use crate::suspensions;
 use crate::handlers::{now, store_key};
 use crate::identity_providers::whole_record;
 use crate::local_users::{self, Found};
-use crate::outside::{agreed_since, both};
+use crate::external::{agreed_since, both};
 use crate::service_accounts::fingerprint_key;
 use crate::tenancy::delete::suspension_key;
 use crate::tenancy::{read_state, state_key};

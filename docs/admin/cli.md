@@ -102,7 +102,7 @@ no option to skip the check.
   without `--session` only when there is no other. A session keeps the API's addresses and the CA certificate it was made with: they are used when neither
   `--api` nor `TORNGAT_API`, or neither `--ca-file` nor `TORNGAT_CA_FILE`, is given. `torngat whoami` says who the API takes you for (with a key, give
   `--organization`), and `torngat logout` ends a session and removes it. `torngat visit ORG` makes one at another organization
-  of the session you have ([people of other organizations](../user/other-organizations.md#go-to-another-organization)),
+  of the session you have ([people of other organizations](../user/external-organizations.md#go-to-another-organization)),
   or of a service account's key ([service accounts](../user/service-accounts.md#use-it-in-your-program)): that session is used
   beside the key, whose file it names, and only with the key it was made with: another key in the file makes a new one.
 - `--project ORG/PROJECT` (`TORNGAT_PROJECT`): for volumes, instances, and the images and networks of a project. A delete
@@ -548,8 +548,8 @@ torngat project delete acme/web [--uid UID]
   [limits of one project](../user/projects.md#quota-of-a-project).
 - `torngat service-account` works on the service accounts of an organization and their keys: see
   [service accounts](../user/service-accounts.md).
-- `torngat outside` works on what an organization says of others: see
-  [people of other organizations](../user/other-organizations.md).
+- `torngat external-org` works on what an organization says of others: see
+  [people of other organizations](../user/external-organizations.md).
 - A delete is refused while something is in the object. Without `--uid`, the delete of a project or a folder is of the one that has the
   name now; give it in a script that may send the delete again.
 - `org delete` asks you to type the organization's name before it sends anything, because that name can never be used
@@ -699,7 +699,7 @@ torngat access revoke 0f8c2f0e-6c1d-4a55-8a53-0d8f0c7f9b11 --org acme
 - Whom a role is for is written `user:PROVIDER/ID` or `group:PROVIDER/ID`, with the identifier as the provider gives it, or
   `orgs/ORG/serviceAccounts/ACCOUNT` for a service account of the organization. A [local user](../user/users.md#name-a-user) is
   `user:local/NAME`, and a [group](../user/users.md#groups) of them `group:local/NAME`. Of another organization, once both agreed, it is
-  `user:ORG:PROVIDER/ID` or `group:ORG:PROVIDER/ID`; lists show it so too. In a deny rule `outside:ORG` is everybody who comes from it.
+  `user:ORG:PROVIDER/ID` or `group:ORG:PROVIDER/ID`; lists show it so too. In a deny rule `external:ORG` is everybody who comes from it.
 - `grant` to a group of a provider marked with `--groups-are-names true` asks for the provider's name; `--confirm` gives it
   without a terminal.
 - After a `grant` or a `revoke` with `--org`, a warning says when fewer than two users or groups have `admin` there. A group

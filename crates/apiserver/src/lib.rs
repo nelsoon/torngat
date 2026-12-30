@@ -62,7 +62,7 @@ pub mod load;
 mod local_users;
 mod merge;
 mod networks;
-mod outside;
+mod external;
 mod pages;
 pub mod places;
 mod platform;

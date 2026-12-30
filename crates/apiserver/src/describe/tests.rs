@@ -823,7 +823,7 @@ fn a_body_that_may_be_left_out_is_not_required() {
         Vec::from_iter(free),
         [
             "POST /v1/orgs/{org}/identityProviders/{provider}:disable",
-            "POST /v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations/{other}:newReference",
+            "POST /v1/orgs/{org}/serviceAccounts/{account}/externalOrganizations/{other}:newReference",
             "POST /v1/orgs/{org}/users/{user}:disable",
             "POST /v1/orgs/{org}/users/{user}:resetPasskeys",
             "POST /v1/orgs/{org}/users/{user}:revokeSessions",
@@ -888,7 +888,7 @@ DELETE /v1/orgs/{org}/projects/{project}/roleBindings/{binding} iam.projectRoleB
 DELETE /v1/orgs/{org}/projects/{project}/tagBindings iam.projectTagBindings.deleteMany
 DELETE /v1/orgs/{org}/projects/{project}/tagBindings/{key} iam.projectTagBindings.delete
 DELETE /v1/orgs/{org}/roleBindings/{binding} iam.organizationRoleBindings.delete
-DELETE /v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations/{other} iam.serviceAccounts.deleteOutside
+DELETE /v1/orgs/{org}/serviceAccounts/{account}/externalOrganizations/{other} iam.serviceAccounts.deleteExternal
 DELETE /v1/orgs/{org}/sessions/current iam.sessions.deleteCurrent
 DELETE /v1/orgs/{org}/tagBindings iam.organizationTagBindings.deleteMany
 DELETE /v1/orgs/{org}/tagBindings/{key} iam.organizationTagBindings.delete
@@ -920,8 +920,8 @@ GET /v1/orgs/{org}/roleBindings iam.organizationRoleBindings.list
 GET /v1/orgs/{org}/roleBindings/{binding} iam.organizationRoleBindings.get
 GET /v1/orgs/{org}/roles iam.roles.list
 GET /v1/orgs/{org}/roles/{role} iam.roles.get
-GET /v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations iam.serviceAccounts.listOutside
-GET /v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations/{other} iam.serviceAccounts.getOutside
+GET /v1/orgs/{org}/serviceAccounts/{account}/externalOrganizations iam.serviceAccounts.listExternal
+GET /v1/orgs/{org}/serviceAccounts/{account}/externalOrganizations/{other} iam.serviceAccounts.getExternal
 GET /v1/orgs/{org}/sessions/current iam.sessions.getCurrent
 GET /v1/orgs/{org}/signIn iam.signIn.listProviders
 GET /v1/orgs/{org}/tagBindings iam.organizationTagBindings.list
@@ -961,7 +961,7 @@ POST /v1/orgs/{org}/projects/{project}/instances/{instance}:stop compute.instanc
 POST /v1/orgs/{org}/projects/{project}/roleBindings iam.projectRoleBindings.create
 POST /v1/orgs/{org}/projects/{project}/tagBindings iam.projectTagBindings.create
 POST /v1/orgs/{org}/roleBindings iam.organizationRoleBindings.create
-POST /v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations/{other}:newReference iam.serviceAccounts.newOutsideReference
+POST /v1/orgs/{org}/serviceAccounts/{account}/externalOrganizations/{other}:newReference iam.serviceAccounts.newExternalId
 POST /v1/orgs/{org}/sessions iam.sessions.create
 POST /v1/orgs/{org}/sessions/current:refresh iam.sessions.refreshCurrent
 POST /v1/orgs/{org}/sessions/current:register iam.sessions.registerCurrent

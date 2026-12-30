@@ -1015,14 +1015,14 @@ Only the API writes a type's record; the controller's passes read it, whether it
   the state of the service's organization, which every change of the key, the account and what is allowed puts again. It has 32 sessions as one
   account at most, in the places of its organization's visits, and one more ends none.
 
-  What each organization says of others (`crates/apiserver/src/outside.rs`, `/v1/orgs/{org}/outsideOrganizations`) is one record
+  What each organization says of others (`crates/apiserver/src/outside.rs`, `/v1/orgs/{org}/externalOrganizations`) is one record
   a side, `iam/orgs/<org>/outside/<other>` (`crates/iam/src/agreement.rs`), written by that organization alone: whether it lets
   the other's people in, and its own out. The two agree one way when one lets in and the other lets out. A read answers
   `agreed`, or `waiting` for all other cases, a name that nobody has among them, from the same reads each time: the other's state
   key and record. Every write puts the organization's own state key again, so the bounds are exact (32 let in, 1,024 let out to).
 
   In which other organizations a **service account** may act (`crates/apiserver/src/allowed.rs`,
-  `/v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations`) is one record for each,
+  `/v1/orgs/{org}/serviceAccounts/{account}/externalOrganizations`) is one record for each,
   `iam/orgs/<org>/outsideaccounts/<account>/<other>` (`crates/iam/src/allowed.rs`), with the account's uid and a reference that the
   server makes: 16 random bytes, in the clear, as it is no secret. The other organization trusts the account with that reference (below),
   and each decision about a visit of the account reads it. Every write puts the organization's state key again, as every

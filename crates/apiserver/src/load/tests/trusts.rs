@@ -12,13 +12,13 @@ const APP: &str = "/v1/orgs/acme/serviceAccounts/app";
 const TRUST: &str = "/v1/orgs/acme/serviceAccounts/app/trusts/partner/prog";
 const APP_KEY: &str = "iam/orgs/acme/serviceaccounts/app";
 /// What each says of the other, for the people of `partner` to come to `acme`.
-const LETS_IN: &str = "/v1/orgs/acme/outsideOrganizations/partner";
-const LETS_OUT: &str = "/v1/orgs/partner/outsideOrganizations/acme";
+const LETS_IN: &str = "/v1/orgs/acme/externalOrganizations/partner";
+const LETS_OUT: &str = "/v1/orgs/partner/externalOrganizations/acme";
 /// The vendor's: its accounts, `prog` among them, and where that one may act.
 const THEIRS: &str = "/v1/orgs/partner/serviceAccounts";
 const PROG: &str = "/v1/orgs/partner/serviceAccounts/prog";
 const PROG_KEY: &str = "iam/orgs/partner/serviceaccounts/prog";
-const ALLOWED: &str = "/v1/orgs/partner/serviceAccounts/prog/outsideOrganizations/acme";
+const ALLOWED: &str = "/v1/orgs/partner/serviceAccounts/prog/externalOrganizations/acme";
 const ALLOWED_KEY: &str = "iam/orgs/partner/outsideaccounts/prog/acme";
 
 fn partner() -> Scope {
@@ -56,7 +56,7 @@ impl Env {
     async fn vendor(&self, name: &str) -> Value {
         let new = format!("{THEIRS}?service_account_id={name}");
         self.done("POST", &new, json!({})).await;
-        let allow = format!("{THEIRS}/{name}/outsideOrganizations/acme");
+        let allow = format!("{THEIRS}/{name}/externalOrganizations/acme");
         self.done("PUT", &allow, json!({})).await["reference"].clone()
     }
 

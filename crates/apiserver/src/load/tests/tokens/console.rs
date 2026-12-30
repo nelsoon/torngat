@@ -475,7 +475,7 @@ async fn an_open_console_of_a_guest_ends_with_the_session_at_home() {
             }
             "provider" => s.change(|r| r["spec"]["disabled"] = json!(true)).await,
             "agreement" => {
-                let ours = "/v1/orgs/acme/outsideOrganizations/partner";
+                let ours = "/v1/orgs/acme/externalOrganizations/partner";
                 s.e.done("DELETE", ours, json!({})).await;
             }
             "role" => {

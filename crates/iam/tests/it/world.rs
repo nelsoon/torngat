@@ -151,7 +151,7 @@ pub fn assert_explained(
     });
     let found = explain(catalogue, facts, who, &named(who), p, scope(node), got);
     let found = match found {
-        Err(Unexplained::FromOutside) => {
+        Err(Unexplained::FromExternal) => {
             assert!(is_from_outside, "{}", told());
             return;
         }

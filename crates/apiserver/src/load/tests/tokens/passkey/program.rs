@@ -262,7 +262,7 @@ async fn a_program_s_super_admin_session_visits_nobody() {
         ("acme", "partner", (false, true)),
         ("partner", "acme", (true, false)),
     ] {
-        let uri = format!("/v1/orgs/{one}/outsideOrganizations/{other}");
+        let uri = format!("/v1/orgs/{one}/externalOrganizations/{other}");
         let says = json!({"lets_in": says.0, "lets_out": says.1});
         m.s.e.done("PUT", &uri, says).await;
     }

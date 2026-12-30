@@ -53,8 +53,8 @@ use crate::network::{
     Cidr, InterfaceRef, InterfaceStatus, IpPool, IpRange, Network, NetworkSpec, NetworkStatus,
     PoolScope, ProviderNetwork, ProviderNetworkSpec,
 };
-use crate::outside::{
-    AccountReference, AccountTrust, AgreementState, AllowedOutside, OutsideAgreement,
+use crate::external::{
+    AccountReference, AccountTrust, AgreementState, AllowedExternal, ExternalAgreement,
 };
 use crate::storage::{
     Burst, DiskLimits, Fill, Limit, PoolRef, Volume, VolumeOwner, VolumePhase, VolumeSpec,
@@ -664,8 +664,8 @@ pub const TAG_BINDING_SHOWN: &[&str] = &[
     "value_uid",
 ];
 
-/// The fields of what an organization says of another ([`outside_agreement`]), all shown.
-pub const OUTSIDE_AGREEMENT_SHOWN: &[&str] = &[
+/// The fields of what an organization says of another ([`external_agreement`]), all shown.
+pub const EXTERNAL_AGREEMENT_SHOWN: &[&str] = &[
     "etag",
     "in_state",
     "lets_in",
@@ -677,7 +677,7 @@ pub const OUTSIDE_AGREEMENT_SHOWN: &[&str] = &[
 ];
 
 /// The fields of another organization that a service account may act in ([`allowed_outside`]), all shown.
-pub const ALLOWED_OUTSIDE_SHOWN: &[&str] =
+pub const ALLOWED_EXTERNAL_SHOWN: &[&str] =
     &["etag", "name", "reference", "reference_time", "unreadable"];
 
 /// The fields of a role ([`role`]), all shown.
@@ -1666,8 +1666,8 @@ pub fn tag_binding() -> TagBinding {
 }
 
 /// What an organization says of another with every field, also the one that says it cannot be read.
-pub fn outside_agreement() -> OutsideAgreement {
-    OutsideAgreement {
+pub fn external_agreement() -> ExternalAgreement {
+    ExternalAgreement {
         name: name("partner"),
         lets_in: Some(true),
         lets_out: Some(true),
@@ -1681,9 +1681,9 @@ pub fn outside_agreement() -> OutsideAgreement {
 
 /// Another organization that a service account may act in with every field, also the one that says it
 /// cannot be read.
-pub fn allowed_outside() -> AllowedOutside {
+pub fn allowed_outside() -> AllowedExternal {
     let reference = AccountReference::new("0123456789abcdef".repeat(2));
-    AllowedOutside {
+    AllowedExternal {
         name: name("partner"),
         reference: Some(reference.unwrap_or_else(|e| unreachable!("{e}"))),
         etag: serde_json::from_str(r#""opaque""#).unwrap_or_else(|e| unreachable!("{e}")),

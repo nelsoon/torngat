@@ -4,7 +4,7 @@ use time::{Duration, OffsetDateTime};
 use torngat_api::Name;
 use torngat_api::iam::AccountOwner;
 use torngat_api::identity::Groups;
-use torngat_api::outside::AccountReference;
+use torngat_api::external::AccountReference;
 use torngat_iam::{
     Account, ActingFor, SUPER_ADMIN_SESSION_LIFE, MAX_SESSION_LIFE, MAX_SESSION_RECORD_LEN,
     NewSessionError, NotRenewed, Owner, Person, PersonOwner, SERVICE_SESSION_LIFE, ServiceVisit,

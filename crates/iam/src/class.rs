@@ -75,10 +75,10 @@ impl Permission {
             | Self::IamServiceAccountsUpdate
             | Self::IamServiceAccountKeysCreate
             | Self::IamSuperAdminRemovePasskey
-            | Self::IamServiceAccountsAllowOutside
+            | Self::IamServiceAccountsAllowExternal
             | Self::IamServiceAccountsTrust
-            | Self::IamOutsideOrganizationsSet
-            | Self::IamOutsideOrganizationsDelete
+            | Self::IamExternalOrganizationsSet
+            | Self::IamExternalOrganizationsDelete
             | Self::PlatformJoinTokensCreate
             | Self::PlatformNodeRegistrationsCreate
             | Self::PlatformTpmSettingsUpdate
@@ -157,8 +157,8 @@ impl Permission {
             | Self::IamServiceAccountsDelete
             | Self::IamServiceAccountKeysDelete
             | Self::IamServiceAccountsDeleteTrust
-            | Self::IamOutsideOrganizationsList
-            | Self::IamOutsideOrganizationsGet
+            | Self::IamExternalOrganizationsList
+            | Self::IamExternalOrganizationsGet
             | Self::IamEligibilitiesList
             | Self::IamEligibilitiesGet
             | Self::IamEligibilitiesCreate
@@ -345,13 +345,13 @@ iam.serviceAccounts.update: PredefinedOnly
 iam.serviceAccounts.delete: Open
 iam.serviceAccountKeys.create: PredefinedOnly
 iam.serviceAccountKeys.delete: Open
-iam.serviceAccounts.allowOutside: PredefinedOnly
+iam.serviceAccounts.allowExternal: PredefinedOnly
 iam.serviceAccounts.trust: PredefinedOnly
 iam.serviceAccounts.deleteTrust: Open
-iam.outsideOrganizations.list: Open
-iam.outsideOrganizations.get: Open
-iam.outsideOrganizations.set: PredefinedOnly
-iam.outsideOrganizations.delete: PredefinedOnly
+iam.externalOrganizations.list: Open
+iam.externalOrganizations.get: Open
+iam.externalOrganizations.set: PredefinedOnly
+iam.externalOrganizations.delete: PredefinedOnly
 iam.eligibilities.list: Open
 iam.eligibilities.get: Open
 iam.eligibilities.create: Open

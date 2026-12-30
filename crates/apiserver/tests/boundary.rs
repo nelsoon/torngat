@@ -1471,7 +1471,7 @@ fn the_kinds_checked_are_every_kind_a_client_writes() {
                 | "/v1/orgs/{org}/serviceAccounts/{account}"
                 | "/v1/orgs/{org}/serviceAccounts/{account}/keys"
                 // An etag alone, for `:newReference`: `load/tests/allowed.rs`.
-                | "/v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations/{other}"
+                | "/v1/orgs/{org}/serviceAccounts/{account}/externalOrganizations/{other}"
                 // A reference: `a_trust_is_asked_whole_and_of_the_account_as_read`.
                 | "/v1/orgs/{org}/serviceAccounts/{account}/trusts/{other}/{trusted}"
                 // The name of an organization: `who_may_not_visit_is_told_one_thing`.

@@ -2,7 +2,7 @@
 //! `partner`, whose one program works for two customers. What it has in every case of a small world is in
 //! `small_world.rs`.
 
-use torngat_api::deny::{DenyPrincipal, NewDenyRuleSpec, OutsideOrganization, PermissionSet};
+use torngat_api::deny::{DenyPrincipal, NewDenyRuleSpec, ExternalOrganization, PermissionSet};
 use torngat_api::iam::{AccountOwner, AccountRef, Node, Principal as Grantee};
 use torngat_iam::{
     Account, ActingFor, Catalogue, DenyRuleRecord, Format, Suspended, Give, Outcome, Permission,
@@ -219,7 +219,7 @@ fn a_service_as_an_account_of_a_project_stays_in_the_project() {
 #[test]
 fn a_deny_rule_knows_a_service_by_where_it_is_from() {
     let outside = |org: &str, id| {
-        DenyPrincipal::Outside(OutsideOrganization {
+        DenyPrincipal::External(ExternalOrganization {
             organization: name(org),
             organization_uid: Some(uid(id)),
         })

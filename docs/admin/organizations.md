@@ -232,7 +232,7 @@ torngat org super-admin-status acme
 - Tell them the address too, by another way: the one in `SIGN_IN` with the organization's name, such as `https://signin.example.com/#acme`. There
   they choose "I have a code for the super admin": [what they do](../user/sign-in.md#the-super-admin).
 - The organization must be **empty** and not suspended when the code is made and when it is used: without an identity provider, a role
-  given on it, a folder, a project, a service account, or an agreement with [another organization](../user/other-organizations.md), damaged
+  given on it, a folder, a project, a service account, or an agreement with [another organization](../user/external-organizations.md), damaged
   ones too. So have it used before you make anything else there. For an organization that is in use and has no super admin, or
   lost it, an administrator's key makes a code with `--recover` ([below](#when-every-passkey-is-lost)).
 - The second shows whether the account opens, and nothing else of the organization:
@@ -689,7 +689,7 @@ an organization is suspended, its projects. Everything else stays refused.
   none before the suspension ends.
 - They can turn off a [service account](changes.md#service-accounts-can-be-recorded) and remove a key of it, for the same
   reason. They cannot add a key, nor make, turn on or delete an account.
-- They can delete what their organization says of [another one](../user/other-organizations.md) (`torngat outside delete`),
+- They can delete what their organization says of [another one](../user/external-organizations.md) (`torngat external-org delete`),
   which ends an agreement in both directions. They cannot end one direction alone, nor agree again before the suspension ends. They can also take
   back that a [service account](../user/service-accounts.md#let-it-act-in-another-organization) may act in another organization, and
   that one of theirs [trusts another organization's](../user/service-accounts.md#trust-another-organizations-service-account).

@@ -18,7 +18,7 @@ use time::{Duration, OffsetDateTime};
 use torngat_api::Name;
 use torngat_api::iam::AccountOwner;
 use torngat_api::identity::{Groups, TOKEN_AGE_SECONDS};
-use torngat_api::outside::AccountReference;
+use torngat_api::external::AccountReference;
 use torngat_api::session::WEB_CLIENT;
 use torngat_api::tenancy::SYSTEM_ORGANIZATION;
 use torngat_pki::admin::AdminFingerprint;

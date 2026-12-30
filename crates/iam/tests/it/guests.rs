@@ -3,7 +3,7 @@
 
 use std::collections::BTreeSet;
 
-use torngat_api::deny::{DenyPrincipal, NewDenyRuleSpec, OutsideOrganization, PermissionSet};
+use torngat_api::deny::{DenyPrincipal, NewDenyRuleSpec, ExternalOrganization, PermissionSet};
 use torngat_api::iam::{Node, NotApplied, Principal as Grantee};
 use torngat_api::identity::Groups;
 use torngat_api::tenancy::State;
@@ -185,7 +185,7 @@ fn nobody_is_a_guest_without_the_agreement() {
             &facts.outside,
             &facts.chain[0].bindings[0],
         );
-        assert_eq!(why, Some(NotApplied::OutsideNotAllowed));
+        assert_eq!(why, Some(NotApplied::ExternalNotAllowed));
         // In the ordinary course of things, so no line in the log.
         assert_eq!(damaged(&catalogue, &facts).count(), 0);
     }
@@ -520,7 +520,7 @@ pub fn rule(principals: &[DenyPrincipal], except: &[DenyPrincipal]) -> StoredDen
 }
 
 fn outside(from: &str, id: u128) -> DenyPrincipal {
-    DenyPrincipal::Outside(OutsideOrganization {
+    DenyPrincipal::External(ExternalOrganization {
         organization: name(from),
         organization_uid: Some(uid(id)),
     })

@@ -10,14 +10,14 @@ Then the people of the one can go to the other, where they may do what a role al
 
 ```sh
 # At acme, whose machines the people of partner are to run:
-torngat outside set acme/partner --lets-in
+torngat external-org set acme/partner --lets-in
 
 # At partner:
-torngat outside set partner/acme --lets-out
+torngat external-org set partner/acme --lets-out
 
-torngat outside list --org acme
-torngat outside show acme/partner
-torngat outside delete acme/partner
+torngat external-org list --org acme
+torngat external-org show acme/partner
+torngat external-org delete acme/partner
 ```
 
 - An agreement is written `ORG/OTHER`: what `ORG` says of `OTHER`. It takes an `admin` of `ORG`; an `auditor` can read it.
@@ -61,7 +61,7 @@ torngat access revoke 5b1d7c34-2f0a-4c0e-9c59-7a4a0b8d2e61 --project acme/web
 - **A deny rule about a group holds only those whom they leave in it**, for the same reason. For a rule that must hold, name
   `outside:partner`, or the user.
 - They never count as your last `admin`: you need one of your own, or a super admin that opens.
-- COUNTS in `access list` says `no` once their people may not come any more (`outside_not_allowed`), or the provider there is disabled
+- COUNTS in `access list` says `no` once their people may not come any more (`external_not_allowed`), or the provider there is disabled
   or gone. The role stays, and counts again when they may come again or the provider is enabled: take it back if you do not want that.
   A provider that is gone does not come back, also when one is made again under its name: give the role again.
 - To hold all of them at once, make a [deny rule](access.md#deny-rules-what-nobody-may-do-whatever-their-roles) for `outside:partner`.
@@ -106,7 +106,7 @@ torngat --session acme logout                # leaves acme, and not your own org
   the visits of the people of both. Where the agreement still holds, or is made again, you visit again: `torngat` does it by
   itself. A console that is open there closes within about a minute.
 - `you cannot go to that organization` is one answer for every reason: ask the administrators of both whether each said its
-  half (`torngat outside show`), and check the name. From a visit you go nowhere else: use the session at your own.
+  half (`torngat external-org show`), and check the name. From a visit you go nowhere else: use the session at your own.
 - 256 sessions of the people and the service accounts of one organization fit in another, 8 of them yours.
 
 ## Before you agree
@@ -130,10 +130,10 @@ A person's session at another organization is made with the one at their own: `P
 
 | Operation | Request |
 |---|---|
-| List | `GET /v1/orgs/{org}/outsideOrganizations` |
-| Read | `GET /v1/orgs/{org}/outsideOrganizations/{other}` |
-| Say it, or replace it | `PUT /v1/orgs/{org}/outsideOrganizations/{other}` |
-| Take it back | `DELETE /v1/orgs/{org}/outsideOrganizations/{other}` |
+| List | `GET /v1/orgs/{org}/externalOrganizations` |
+| Read | `GET /v1/orgs/{org}/externalOrganizations/{other}` |
+| Say it, or replace it | `PUT /v1/orgs/{org}/externalOrganizations/{other}` |
+| Take it back | `DELETE /v1/orgs/{org}/externalOrganizations/{other}` |
 
 ```json
 {"lets_in": true, "lets_out": false}

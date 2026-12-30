@@ -708,7 +708,7 @@ async fn a_service_account_with_admin_makes_no_account_trust_another() {
     let (status, v) = s.asks(1, "PUT", &trust, asked).await;
     let lacks = &v["error"]["details"][0]["permission"];
     assert_eq!((status, lacks), (403, &json!("iam.serviceAccounts.trust")));
-    let outside = format!("{ALL}/app/outsideOrganizations/partner");
+    let outside = format!("{ALL}/app/externalOrganizations/partner");
     assert_eq!(s.asks(1, "PUT", &outside, json!({})).await.0, 200);
     s.end().await;
 }

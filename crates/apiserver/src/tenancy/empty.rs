@@ -4,7 +4,7 @@
 //!
 //! Whoever writes on this answer does it on the revision of the organization's state key that was read
 //! before: a provider, a role binding, a local user, a group of them, a service account, what the organization says of another
-//! ([`crate::outside`]), a suspension and a super admin each move that key. A project and a folder do
+//! ([`crate::external`]), a suspension and a super admin each move that key. A project and a folder do
 //! not; one that appears meanwhile was made with an administrator's key, as nobody has a role there.
 
 use torngat_api::{Name, Scope};

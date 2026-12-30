@@ -17,7 +17,7 @@ use uuid::Uuid;
 
 use crate::condition::{Condition, ConditionError, NewCondition};
 use crate::iam::{AccountRef, Identity, Node, NodeKind, present, valid_principal_id};
-use crate::outside::{OutsideError, two_customers};
+use crate::external::{ExternalError, two_customers};
 use crate::{Etag, Name};
 
 /// Most deny rules of an organization, those on its projects among them.
@@ -49,7 +49,7 @@ pub enum DenyRuleError {
     #[error("a principal's organization is another one than the rule's own")]
     OwnOrganization,
     #[error("a principal's organization: {0}")]
-    Outside(OutsideError),
+    Outside(ExternalError),
     #[error(
         "a deny rule names a permission or a set, and at most {MAX_DENY_PERMISSIONS} permissions"
     )]
@@ -85,8 +85,8 @@ pub enum DenyPrincipal {
     Group(Identity),
     ServiceAccount(AccountRef),
     /// Everybody who comes from another organization: its people and, once they can come, its services.
-    /// In a request, both must have agreed that its people may come (`outsideOrganizations`).
-    Outside(OutsideOrganization),
+    /// In a request, both must have agreed that its people may come (`externalOrganizations`).
+    Outside(ExternalOrganization),
 }
 
 impl DenyPrincipal {
@@ -94,7 +94,7 @@ impl DenyPrincipal {
     pub fn organization(&self) -> Option<&Name> {
         match self {
             Self::User(who) | Self::Group(who) => who.organization.as_ref(),
-            Self::Outside(other) => Some(&other.organization),
+            Self::External(other) => Some(&other.organization),
             _ => None,
         }
     }
@@ -104,7 +104,7 @@ impl DenyPrincipal {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
-pub struct OutsideOrganization {
+pub struct ExternalOrganization {
     pub organization: Name,
     /// Set by the server, and refused in a request: the organization's uid.
     #[cfg_attr(feature = "schema", schemars(with = "Uuid"))]
@@ -176,15 +176,15 @@ impl CreateDenyRuleRequest {
                     }
                 }
                 DenyPrincipal::ServiceAccount(account) => of(account.account_uid)?,
-                DenyPrincipal::Outside(other) => of(other.organization_uid)?,
+                DenyPrincipal::External(other) => of(other.organization_uid)?,
                 DenyPrincipal::All {}
                 | DenyPrincipal::Users {}
                 | DenyPrincipal::ServiceAccounts {} => {}
             }
             if let (Some(own), Some(other)) = (self.node.org(), p.organization())
-                && let Err(e @ OutsideError::System) = two_customers(own, other)
+                && let Err(e @ ExternalError::System) = two_customers(own, other)
             {
-                return Err(DenyRuleError::Outside(e));
+                return Err(DenyRuleError::External(e));
             }
         }
         (self.spec.condition.as_ref()).map_or(Ok(()), NewCondition::validate)?;
@@ -528,7 +528,7 @@ mod tests {
         for mut who in [group, outside] {
             for at in ["/spec/principals/1", "/spec/except/0"] {
                 assert_eq!(check(&with(at, who.clone())), Ok(()));
-                let system = Err(DenyRuleError::Outside(OutsideError::System));
+                let system = Err(DenyRuleError::External(ExternalError::System));
                 let mut of_system = with(at, who.clone());
                 of_system["node"] = json!({"kind": "organization", "org": "system"});
                 assert_eq!(check(&of_system), system);

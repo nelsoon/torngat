@@ -29,8 +29,8 @@ const SITES: &str = "/v1/orgs/partner/projects/web/networks";
 const SITE: &str = "/v1/orgs/partner/projects/web/networks/n1";
 const SITE_KEY: &str = "network/orgs/partner/projects/web/networks/n1";
 /// What each says of the other: `acme` lets its people go, `partner` lets them in.
-const LETS_OUT: &str = "/v1/orgs/acme/outsideOrganizations/partner";
-const LETS_IN: &str = "/v1/orgs/partner/outsideOrganizations/acme";
+const LETS_OUT: &str = "/v1/orgs/acme/externalOrganizations/partner";
+const LETS_IN: &str = "/v1/orgs/partner/externalOrganizations/acme";
 pub(super) const LETS_OUT_KEY: &str = "iam/orgs/acme/outside/partner";
 pub(super) const LETS_IN_KEY: &str = "iam/orgs/partner/outside/acme";
 const COUNT: &str = "iam/orgs/partner/visits/acme/count";
@@ -301,7 +301,7 @@ async fn a_stored_visit_of_a_service_lets_nobody_in_yet() {
                 account_uid: Uuid::now_v7(),
             }),
         },
-        reference: torngat_api::outside::AccountReference::new("00".repeat(16)).unwrap(),
+        reference: torngat_api::external::AccountReference::new("00".repeat(16)).unwrap(),
         key: testing::admin_key().1,
         key_name: Name::new("ci").unwrap(),
     };
@@ -376,9 +376,9 @@ async fn who_may_not_visit_is_told_one_thing() {
 
     // From a visit, though `partner` lets its own people out to an organization that lets them in.
     testing::write_project(&s.e.store, "third", "web").await;
-    let out = "/v1/orgs/partner/outsideOrganizations/third";
+    let out = "/v1/orgs/partner/externalOrganizations/third";
     s.e.done("PUT", out, says(false, true)).await;
-    let back = "/v1/orgs/third/outsideOrganizations/partner";
+    let back = "/v1/orgs/third/externalOrganizations/partner";
     s.e.done("PUT", back, says(true, false)).await;
     let visit = {
         assert_eq!(s.get(WHO, &visit).await.0, 401, "agreed again since");
@@ -713,9 +713,9 @@ async fn full_visits_keep_nobody_else_out() {
     testing::write_project(&s.e.store, "third", "web").await;
     s.provider_at("third").await;
     let said = says(false, true);
-    let lets_out = "/v1/orgs/third/outsideOrganizations/partner";
+    let lets_out = "/v1/orgs/third/externalOrganizations/partner";
     s.e.done("PUT", lets_out, said).await;
-    let lets_in = "/v1/orgs/partner/outsideOrganizations/third";
+    let lets_in = "/v1/orgs/partner/externalOrganizations/third";
     s.e.done("PUT", lets_in, says(true, false)).await;
 
     let full = SessionCount(MAX_VISITS).encode().unwrap();

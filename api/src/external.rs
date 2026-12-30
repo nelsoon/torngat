@@ -18,7 +18,7 @@ pub const MAX_LET_OUT: usize = 1024;
 
 /// Why an organization cannot say this of another.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-pub enum OutsideError {
+pub enum ExternalError {
     #[error("lets_in and lets_out are both false: delete it instead")]
     Neither,
     #[error("an organization lets in and out people of others, not its own")]
@@ -36,7 +36,7 @@ pub enum OutsideError {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
-pub struct PutOutsideAgreementRequest {
+pub struct PutExternalAgreementRequest {
     /// Whether the other organization's people may come into this one, and later its service accounts
     /// that are trusted here one by one.
     pub lets_in: bool,
@@ -48,11 +48,11 @@ pub struct PutOutsideAgreementRequest {
     pub etag: Option<Etag>,
 }
 
-impl PutOutsideAgreementRequest {
+impl PutExternalAgreementRequest {
     /// Checks what `org` would say of `other`. Whether there is such an organization is not told.
-    pub fn validate_between(&self, org: &Name, other: &Name) -> Result<(), OutsideError> {
+    pub fn validate_between(&self, org: &Name, other: &Name) -> Result<(), ExternalError> {
         if !self.lets_in && !self.lets_out {
-            return Err(OutsideError::Neither);
+            return Err(ExternalError::Neither);
         }
         two_customers(org, other)
     }
@@ -60,15 +60,15 @@ impl PutOutsideAgreementRequest {
 
 /// Checks that one of `org` and `other` can let the other's people in: they are two, and neither is the
 /// platform's own.
-pub(crate) fn two_customers(org: &Name, other: &Name) -> Result<(), OutsideError> {
+pub(crate) fn two_customers(org: &Name, other: &Name) -> Result<(), ExternalError> {
     if org == other {
-        return Err(OutsideError::Itself);
+        return Err(ExternalError::Itself);
     }
     if [org, other]
         .iter()
         .any(|n| n.as_str() == SYSTEM_ORGANIZATION)
     {
-        return Err(OutsideError::System);
+        return Err(ExternalError::System);
     }
     Ok(())
 }
@@ -93,7 +93,7 @@ pub enum AgreementState {
 /// What an organization says of another one, and whether that one agrees.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-pub struct OutsideAgreement {
+pub struct ExternalAgreement {
     /// The other organization's name.
     pub name: Name,
     /// Whether its people may come into this one. Absent, as `lets_out` is, when what is stored cannot
@@ -171,17 +171,17 @@ pub struct NoReference;
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
-pub struct AllowOutsideRequest {
+pub struct AllowExternalRequest {
     /// Of what is there now, as it was read: refused if it has changed since. Absent: whatever is
     /// there, if anything is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub etag: Option<Etag>,
 }
 
-impl AllowOutsideRequest {
+impl AllowExternalRequest {
     /// Checks that a service account of `org` can be allowed into `other`. Whether there is such an
     /// organization is not told.
-    pub fn validate_between(org: &Name, other: &Name) -> Result<(), OutsideError> {
+    pub fn validate_between(org: &Name, other: &Name) -> Result<(), ExternalError> {
         two_customers(org, other)
     }
 }
@@ -200,11 +200,11 @@ pub struct NewReferenceRequest {
 /// Another organization that a service account may act in: that is what its own organization says of it.
 ///
 /// By itself it gives nothing. The other organization is to trust the account too, with this reference,
-/// and both have to agree (`outsideOrganizations`). The account then gets a session there
+/// and both have to agree (`externalOrganizations`). The account then gets a session there
 /// (`POST /v1/orgs/{org}/visits`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-pub struct AllowedOutside {
+pub struct AllowedExternal {
     /// The other organization's name.
     pub name: Name,
     /// For that organization's administrator, who gives it when they trust the account. Absent when
@@ -233,7 +233,7 @@ pub const MAX_ACCOUNT_TRUSTS: usize = 4;
 /// changes nothing; another reference takes the place of the one before.
 ///
 /// Refused, with one text for every reason, unless both organizations have agreed that the other's people
-/// may come here (`outsideOrganizations`) and the other one has allowed its service account in here with
+/// may come here (`externalOrganizations`) and the other one has allowed its service account in here with
 /// this reference.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -250,7 +250,7 @@ pub struct TrustAccountRequest {
 impl TrustAccountRequest {
     /// Checks that a service account of `org` can trust one of `other`. Whether there is such an
     /// organization is not told.
-    pub fn validate_between(org: &Name, other: &Name) -> Result<(), OutsideError> {
+    pub fn validate_between(org: &Name, other: &Name) -> Result<(), ExternalError> {
         two_customers(org, other)
     }
 }
@@ -258,7 +258,7 @@ impl TrustAccountRequest {
 /// A service account of another organization that a service account trusts.
 ///
 /// It says who may come to act as this service account, with what the roles given to it allow and nothing
-/// more. By itself it lets nobody in: both organizations have to agree (`outsideOrganizations`), and the
+/// more. By itself it lets nobody in: both organizations have to agree (`externalOrganizations`), and the
 /// other one has to allow its account in here with this reference.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -281,7 +281,7 @@ mod tests {
 
     use super::*;
 
-    fn read(body: Value) -> Result<PutOutsideAgreementRequest, serde_json::Error> {
+    fn read(body: Value) -> Result<PutExternalAgreementRequest, serde_json::Error> {
         serde_json::from_value(body)
     }
 
@@ -296,12 +296,12 @@ mod tests {
         for (lets_in, lets_out) in [(true, false), (false, true), (true, true)] {
             let says = |org, other| says(lets_in, lets_out, org, other);
             assert_eq!(says("acme", "partner"), Ok(()));
-            assert_eq!(says("acme", "acme"), Err(OutsideError::Itself));
-            assert_eq!(says("acme", "system"), Err(OutsideError::System));
-            assert_eq!(says("system", "acme"), Err(OutsideError::System));
+            assert_eq!(says("acme", "acme"), Err(ExternalError::Itself));
+            assert_eq!(says("acme", "system"), Err(ExternalError::System));
+            assert_eq!(says("system", "acme"), Err(ExternalError::System));
         }
         let nothing = says(false, false, "acme", "partner");
-        assert_eq!(nothing, Err(OutsideError::Neither));
+        assert_eq!(nothing, Err(ExternalError::Neither));
     }
 
     /// Both halves are said, so that one left out is not taken for either; and a field that is not
@@ -346,7 +346,7 @@ mod tests {
     #[test]
     fn who_allows_an_account_chooses_no_reference() {
         let one = "0123456789abcdef".repeat(2);
-        let asked = |body: Value| serde_json::from_value::<AllowOutsideRequest>(body).is_ok();
+        let asked = |body: Value| serde_json::from_value::<AllowExternalRequest>(body).is_ok();
         let anew = |body: Value| serde_json::from_value::<NewReferenceRequest>(body).is_ok();
         for (body, good) in [
             (json!({}), true),

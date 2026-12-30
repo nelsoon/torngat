@@ -244,7 +244,7 @@ pub(super) struct At<'a> {
     pub(super) org: &'a Name,
     pub(super) uid: Uuid,
     /// Of visits, the organization whose people they are of, and since when the two agree
-    /// ([`crate::outside::agreed_since`]): a visit made before that is over.
+    /// ([`crate::external::agreed_since`]): a visit made before that is over.
     pub(super) visits: Option<(&'a Name, u64)>,
 }
 

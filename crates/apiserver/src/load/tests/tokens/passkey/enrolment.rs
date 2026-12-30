@@ -335,7 +335,7 @@ async fn an_organization_in_use_gets_an_account_by_the_administrator_s_key() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_first_code_is_refused_where_others_could_have_let_somebody_in() {
     let account = "/v1/orgs/fresh/serviceAccounts?service_account_id=app";
-    let agreement = "/v1/orgs/fresh/outsideOrganizations/partner";
+    let agreement = "/v1/orgs/fresh/externalOrganizations/partner";
     let says = json!({"lets_in": false, "lets_out": true});
     for (method, uri, body, what) in [
         ("POST", account, json!({}), "a service account"),

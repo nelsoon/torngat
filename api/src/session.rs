@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
 use crate::Name;
-use crate::outside::{AccountReference, OutsideError, two_customers};
+use crate::external::{AccountReference, ExternalError, two_customers};
 use crate::whoami::WhoAmI;
 
 /// The reason in a `401`: the session lets nobody in. One whose `renewable_until` is ahead is renewed, and
@@ -106,7 +106,7 @@ impl fmt::Debug for CreateSessionRequest {
 }
 
 /// Body of `POST /v1/orgs/{org}/visits`: a session for the caller at another organization. The path has
-/// their own. Both must have agreed to it (`outsideOrganizations`), and then the session alone gives
+/// their own. Both must have agreed to it (`externalOrganizations`), and then the session alone gives
 /// nothing there: a role does.
 ///
 /// A person asks with their session at their own organization, and names the other one alone. A service
@@ -130,7 +130,7 @@ pub struct CreateVisitRequest {
 pub struct ActAs {
     /// Its name there.
     pub account: Name,
-    /// The reference that the caller's own organization has for the other one (`outsideOrganizations` of
+    /// The reference that the caller's own organization has for the other one (`externalOrganizations` of
     /// the caller's account). Send the one of the customer that you work for, never one that a customer
     /// sent you.
     pub reference: AccountReference,
@@ -138,7 +138,7 @@ pub struct ActAs {
 
 impl CreateVisitRequest {
     /// Checks it for a caller of the organization `home`.
-    pub fn validate_from(&self, home: &Name) -> Result<(), OutsideError> {
+    pub fn validate_from(&self, home: &Name) -> Result<(), ExternalError> {
         two_customers(home, &self.organization)
     }
 }

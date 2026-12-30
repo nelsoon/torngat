@@ -42,7 +42,7 @@ use serde_json::Value;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use torngat_api::Name;
-use torngat_api::outside::AccountReference;
+use torngat_api::external::AccountReference;
 use torngat_api::session::{ActAs, CreateVisitRequest};
 use zeroize::Zeroizing;
 

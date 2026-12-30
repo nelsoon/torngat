@@ -28,7 +28,7 @@ use torngat_api::iam::{
 use torngat_api::identity::IdentityProvider;
 use torngat_api::image::{Checksum, Image, ImagePhase};
 use torngat_api::network::{Network, ProviderNetwork};
-use torngat_api::outside::AccountTrust;
+use torngat_api::external::AccountTrust;
 use torngat_api::storage::{Volume, VolumeType};
 use torngat_api::tag::TagValue;
 use torngat_api::tenancy::{Folder, Organization, Project, State, StateKey};
@@ -59,7 +59,7 @@ const PROVIDER: &str = "/v1/orgs/{org}/identityProviders/{provider}";
 const USER: &str = "/v1/orgs/{org}/users/{user}";
 const GROUP: &str = "/v1/orgs/{org}/groups/{group}";
 const ALLOWED_ORGANIZATION: &str =
-    "/v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations/{other}";
+    "/v1/orgs/{org}/serviceAccounts/{account}/externalOrganizations/{other}";
 /// The role binding on the organization, and on the project ([`samples::role_binding`]). Beside it is
 /// one that gives `viewer`.
 const BINDING: &str = "00000000-0000-0000-0000-00000000000a";
@@ -700,7 +700,7 @@ impl Stored {
             &["orgs", "acme", "tag-keys", "env"],
             tag.encode().unwrap(),
         );
-        let outside = samples::outside_agreement();
+        let outside = samples::external_agreement();
         let agreement = StoredAgreement {
             v: Format,
             organization: outside.name,
@@ -1260,11 +1260,11 @@ fn row(route: &Route) -> Option<Row> {
 
     if route
         .path
-        .starts_with("/v1/orgs/{org}/outsideOrganizations")
+        .starts_with("/v1/orgs/{org}/externalOrganizations")
     {
-        let row = |ok| Row::new(&[samples::OUTSIDE_AGREEMENT_SHOWN], ok);
+        let row = |ok| Row::new(&[samples::EXTERNAL_AGREEMENT_SHOWN], ok);
         // It can be read.
-        let mut all = set(samples::OUTSIDE_AGREEMENT_SHOWN);
+        let mut all = set(samples::EXTERNAL_AGREEMENT_SHOWN);
         assert!(all.remove("unreadable"));
         let row = |ok| Row {
             all: Some(all.clone()),
@@ -1474,14 +1474,14 @@ fn row(route: &Route) -> Option<Row> {
 
     if route
         .path
-        .contains("/serviceAccounts/{account}/outsideOrganizations")
+        .contains("/serviceAccounts/{account}/externalOrganizations")
     {
         // It can be read.
-        let mut all = set(samples::ALLOWED_OUTSIDE_SHOWN);
+        let mut all = set(samples::ALLOWED_EXTERNAL_SHOWN);
         assert!(all.remove("unreadable"));
         let row = |ok| Row {
             all: Some(all.clone()),
-            ..Row::new(&[samples::ALLOWED_OUTSIDE_SHOWN], ok)
+            ..Row::new(&[samples::ALLOWED_EXTERNAL_SHOWN], ok)
         };
         let seen = json!({"etag": crate::revision::etag(testing::cluster(), 1)});
         return Some(match route.verb {

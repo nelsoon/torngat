@@ -530,12 +530,12 @@ fn tag_key_shown_fields() {
 }
 
 #[test]
-fn outside_agreement_shown_fields() {
+fn external_agreement_shown_fields() {
     fn is_shown(_: &impl Shown) {}
-    let agreement = samples::outside_agreement();
+    let agreement = samples::external_agreement();
     is_shown(&agreement);
     let seen = paths(&to_json(&agreement));
-    assert!(seen.iter().eq(samples::OUTSIDE_AGREEMENT_SHOWN), "{seen:?}");
+    assert!(seen.iter().eq(samples::EXTERNAL_AGREEMENT_SHOWN), "{seen:?}");
 }
 
 #[test]
@@ -544,7 +544,7 @@ fn allowed_outside_shown_fields() {
     let allowed = samples::allowed_outside();
     is_shown(&allowed);
     let seen = paths(&to_json(&allowed));
-    assert!(seen.iter().eq(samples::ALLOWED_OUTSIDE_SHOWN), "{seen:?}");
+    assert!(seen.iter().eq(samples::ALLOWED_EXTERNAL_SHOWN), "{seen:?}");
 }
 
 #[test]

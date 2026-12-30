@@ -15,7 +15,7 @@ use crate::load::tests::accounts::key;
 pub(in super::super) const PROG: &str = "/v1/orgs/acme/serviceAccounts/prog";
 pub(in super::super) const APP_THERE: &str = "/v1/orgs/partner/serviceAccounts/app";
 pub(in super::super) const ALLOWED: &str =
-    "/v1/orgs/acme/serviceAccounts/prog/outsideOrganizations/partner";
+    "/v1/orgs/acme/serviceAccounts/prog/externalOrganizations/partner";
 pub(in super::super) const TRUST: &str = "/v1/orgs/partner/serviceAccounts/app/trusts/acme/prog";
 const ROLES_THERE: &str = "/v1/orgs/partner/projects/web/roleBindings";
 /// The keys: `prog`'s, another of its own, `app`'s, and one that nobody recorded.
@@ -578,7 +578,7 @@ async fn a_service_s_visit_ends_no_later_than_its_key() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_service_s_visit_is_used_from_its_addresses_alone() {
     const INSIDE: &str = "203.0.113.7:4000";
-    const OUTSIDE: &str = "198.51.100.7:4000";
+    const EXTERNAL: &str = "198.51.100.7:4000";
     let (s, reference) = SignedIn::with_services().await;
     let ranges = json!({"usable_from": {"addresses": ["203.0.113.0/24"]}});
     s.change_account(PROG, ranges).await;
@@ -592,12 +592,12 @@ async fn a_service_s_visit_is_used_from_its_addresses_alone() {
     let (_, _, v) = s.send(at_address(INSIDE, get(WHO))).await;
     assert_eq!(v["source"], "203.0.113.7");
     // An address that is not known is in no range.
-    for req in [at_address(OUTSIDE, get(SITE)), get(SITE)] {
+    for req in [at_address(EXTERNAL, get(SITE)), get(SITE)] {
         let (status, _, v) = s.send(req).await;
         let told = (status.as_u16(), reason(&v));
         assert_eq!(told, (401, &json!(SESSION_ENDED)), "{v}");
     }
-    let (status, _, v) = s.send(make(OUTSIDE)).await;
+    let (status, _, v) = s.send(make(EXTERNAL)).await;
     assert_eq!((status.as_u16(), v), (401, nothing(&s).await));
     s.end().await;
 }

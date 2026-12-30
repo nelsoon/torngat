@@ -51,7 +51,7 @@
 
 use time::OffsetDateTime;
 use torngat_api::Name;
-use torngat_api::deny::{DenyPrincipal, NewDenyRuleSpec, OutsideOrganization, PermissionSet};
+use torngat_api::deny::{DenyPrincipal, NewDenyRuleSpec, ExternalOrganization, PermissionSet};
 use torngat_api::iam::{
     ACCOUNT_KEY_ROLE, AccountOwner, AccountRef, Identity, Node, Origin, Principal, RoleOwner,
 };
@@ -877,7 +877,7 @@ impl Whom {
             ..of(provider, id)
         };
         match self {
-            Self::Outside => DenyPrincipal::Outside(OutsideOrganization {
+            Self::Outside => DenyPrincipal::External(ExternalOrganization {
                 organization: name("umbrella"),
                 organization_uid: Some(uid(UMBRELLA.1)),
             }),

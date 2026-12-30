@@ -556,7 +556,7 @@ fn nothing_is_told_of_a_principal_of_another_organization() {
         assert!(matches!(got, Ok(Outcome::Allow { .. })), "{got:?}");
         let to = named(&who);
         let told = explain(&catalogue, &facts, &who, &to, WRITE, scope(&web), &got);
-        assert_eq!(told, Err(Unexplained::FromOutside));
+        assert_eq!(told, Err(Unexplained::FromExternal));
     }
 }
 

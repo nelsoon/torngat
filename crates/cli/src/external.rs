@@ -1,4 +1,4 @@
-//! `torngat outside`: whose people an organization lets in, and to whom it lets its own out.
+//! `torngat external-org`: whose people an organization lets in, and to whom it lets its own out.
 //!
 //! An agreement is always named with the organization that says it, `ORG/OTHER`: a variable set for
 //! something else does not choose it.
@@ -6,7 +6,7 @@
 use clap::{ArgGroup, Args, Subcommand};
 use serde_json::json;
 use torngat_api::Name;
-use torngat_api::outside::PutOutsideAgreementRequest;
+use torngat_api::external::PutExternalAgreementRequest;
 
 use crate::Cli;
 use crate::common::{answer, list_all, parse, parse_name, print_json, show_items};
@@ -43,11 +43,11 @@ impl One {
 }
 
 fn collection(org: &Name) -> String {
-    format!("/v1/orgs/{org}/outsideOrganizations")
+    format!("/v1/orgs/{org}/externalOrganizations")
 }
 
 #[derive(Subcommand, Debug)]
-pub(crate) enum OutsideCmd {
+pub(crate) enum ExternalCmd {
     /// What an organization says of others, and whether they agree (`agreed`, `waiting`)
     List {
         #[arg(long, value_parser = parse_name)]
@@ -74,24 +74,24 @@ pub(crate) enum OutsideCmd {
     Delete(One),
 }
 
-pub(crate) async fn run(c: &Client, cli: &Cli, cmd: &OutsideCmd) -> Result<(), String> {
+pub(crate) async fn run(c: &Client, cli: &Cli, cmd: &ExternalCmd) -> Result<(), String> {
     if cli.project_typed {
         return Err("--project is not for this: an agreement is of the whole organization".into());
     }
     match cmd {
-        OutsideCmd::List { org } => {
+        ExternalCmd::List { org } => {
             let said = list_all(c, &collection(org)).await?;
-            show_items(cli, said, &output::OUTSIDE);
+            show_items(cli, said, &output::EXTERNAL);
         }
-        OutsideCmd::Get(one) => {
+        ExternalCmd::Get(one) => {
             print_json(&parse(&c.request("GET", &one.path(), None).await?)?);
         }
-        OutsideCmd::Set {
+        ExternalCmd::Set {
             one,
             lets_in,
             lets_out,
         } => {
-            let asked = PutOutsideAgreementRequest {
+            let asked = PutExternalAgreementRequest {
                 lets_in: *lets_in,
                 lets_out: *lets_out,
                 etag: None,
@@ -103,7 +103,7 @@ pub(crate) async fn run(c: &Client, cli: &Cli, cmd: &OutsideCmd) -> Result<(), S
             let body = json!(asked).to_string().into_bytes();
             answer(&c.request("PUT", &one.path(), Some(body)).await?);
         }
-        OutsideCmd::Delete(one) => {
+        ExternalCmd::Delete(one) => {
             answer(&c.request("DELETE", &one.path(), None).await?);
         }
     }

@@ -34,7 +34,7 @@ use super::session::{Current, NotIn, Open, Sent, is_web, still_vouched};
 use super::*;
 use crate::answer::{Answer, Answered, Show};
 use crate::handlers::{in_own_task, now};
-use crate::outside::{agreed_since, both};
+use crate::external::{agreed_since, both};
 use crate::shape::Form;
 use crate::web::{Cookies, WebInterface, pass_cookie, secret_header};
 

@@ -23,7 +23,7 @@ mod network;
 mod nodes;
 mod operation;
 mod output;
-mod outside;
+mod external;
 mod placement;
 mod provider;
 mod quota;
@@ -77,7 +77,7 @@ use nodes::{
 };
 use operation::OperationCmd;
 use output::FileArg;
-use outside::OutsideCmd;
+use external::ExternalCmd;
 use placement::PlacementCmd;
 use provider::ProviderCmd;
 use quota::QuotaCmd;
@@ -221,7 +221,7 @@ enum Command {
     DenyRule(DenyRuleCmd),
     /// Other organizations: whose people an organization lets in, and to whom it lets its own out
     #[command(subcommand)]
-    Outside(OutsideCmd),
+    Outside(ExternalCmd),
     /// Limits with a formula of an organization: what may be made and changed in all its projects
     #[command(subcommand)]
     CustomLimit(CustomLimitCmd),
@@ -324,7 +324,7 @@ enum Command {
         #[arg(long, value_parser = common::parse_name)]
         organization: Option<torngat_api::Name>,
     },
-    /// Go to another organization whose administrator and yours both allow it (`torngat outside`), and
+    /// Go to another organization whose administrator and yours both allow it (`torngat external-org`), and
     /// keep the session there. It is made of your session at your own (--session, or the one there is),
     /// renewed with it and over with it; what you may do there is what a role there gives. A service
     /// account goes with its key (--key-file, with --from, --account and --reference), as an account there
@@ -525,7 +525,7 @@ async fn run_plain(cli: &Cli, body: Option<zeroize::Zeroizing<Vec<u8>>>) -> Resu
         Command::Provider(cmd) => provider::run(c, cli, cmd).await,
         Command::Access(cmd) => access::access(c, cli, cmd).await,
         Command::DenyRule(cmd) => deny_rule::run(c, cli, cmd).await,
-        Command::Outside(cmd) => outside::run(c, cli, cmd).await,
+        Command::External(cmd) => external::run(c, cli, cmd).await,
         Command::CustomLimit(cmd) => custom_limit::run(c, cli, cmd).await,
         Command::Role(cmd) => access::role(c, cli, cmd).await,
         Command::Tag(cmd) => tag::run(c, cli, cmd).await,

@@ -350,24 +350,24 @@ What else changes:
 
 ## Two organizations can agree on their people
 
-- An `admin` says whose people may come into their organization, and to which others its own may go: `torngat outside set`,
-  `/v1/orgs/{org}/outsideOrganizations`. See [people of other organizations](../user/other-organizations.md).
+- An `admin` says whose people may come into their organization, and to which others its own may go: `torngat external-org set`,
+  `/v1/orgs/{org}/externalOrganizations`. See [people of other organizations](../user/external-organizations.md).
 - Once both say so, a person of one can go to the other with the session they have: `torngat visit ORG`,
   `POST /v1/orgs/{org}/visits`.
 - They may do there what a role allows that names them: `torngat access grant editor user:ORG:PROVIDER/ID`, in the API
   `organization` in the principal of a role binding. It gives them what it gives the organization's own people, `admin` too, but
   that they are never the last `admin`. A deny rule can name them too, or everybody who comes from an organization
-  (`outside:ORG`). A client that reads principals must look at `organization`: without it, somebody of another organization looks
+  (`external:ORG`). A client that reads principals must look at `organization`: without it, somebody of another organization looks
   like one of its own.
 - `GET /v1/orgs/{org}/whoami` says `"guest": true` to such a person, with their own organization in `organization`. For
   everybody else the answer is as before.
 - A suspension of an organization also stops what its people change in others.
-- `admin` has the permissions `iam.outsideOrganizations.list`, `.get`, `.set` and `.delete`, and `auditor` the first two.
+- `admin` has the permissions `iam.externalOrganizations.list`, `.get`, `.set` and `.delete`, and `auditor` the first two.
 
 ## A service account can act in other organizations
 
-- An `admin` says in which other organizations a service account may act: `torngat service-account outside allow`,
-  `/v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations`. Each gets a reference, for the administrator there. See
+- An `admin` says in which other organizations a service account may act: `torngat service-account external-org allow`,
+  `/v1/orgs/{org}/serviceAccounts/{account}/externalOrganizations`. Each gets a reference, for the administrator there. See
   [service accounts](../user/service-accounts.md#let-it-act-in-another-organization).
 - The other organization's `admin` makes a service account of theirs trust that one, with the reference:
   `torngat service-account trust add`, `/v1/orgs/{org}/serviceAccounts/{account}/trusts/{other}/{trusted}`. See
@@ -381,7 +381,7 @@ What else changes:
   of a person does.
 - A request that comes with a key and with the token of a visit is now judged by both. Before, the token was ignored. A client that
   sends such a token beside a key by mistake is refused (`401`).
-- `admin` has the new permissions `iam.serviceAccounts.allowOutside`, `iam.serviceAccounts.trust` and `iam.serviceAccounts.deleteTrust`.
+- `admin` has the new permissions `iam.serviceAccounts.allowExternal`, `iam.serviceAccounts.trust` and `iam.serviceAccounts.deleteTrust`.
   No service account has the second one, whatever its role: only a person makes a trust. The third can be in a role of your own. Whoever has `iam.serviceAccounts.get` reads what is said.
 - The delete of a service account takes these with it.
 - **Update all controllers before a service account is made to trust another one.** An earlier version cannot read such an account: it
@@ -426,7 +426,7 @@ What else changes:
   See [its super admin](organizations.md#its-super-admin). The pages
   where a code is used are in the web interface (next).
 - **The first code is for an empty organization**: one with a provider, a role, a project, a service account or an agreement about
-  [people of other organizations](../user/other-organizations.md) is not. A code that you handed out before does not work
+  [people of other organizations](../user/external-organizations.md) is not. A code that you handed out before does not work
   while one of these is there.
 - With `--recover` it ends every passkey of the account at once, takes an administrator's key, and writes a warning with
   `event=operator_recovery` in the log. It also makes the account for an organization that is in use and has none.

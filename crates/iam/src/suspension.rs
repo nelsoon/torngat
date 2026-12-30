@@ -60,8 +60,8 @@ impl Permission {
             | Self::IamGroupsGet
             | Self::IamServiceAccountsList
             | Self::IamServiceAccountsGet
-            | Self::IamOutsideOrganizationsList
-            | Self::IamOutsideOrganizationsGet
+            | Self::IamExternalOrganizationsList
+            | Self::IamExternalOrganizationsGet
             | Self::IamEligibilitiesList
             | Self::IamEligibilitiesGet
             | Self::IamAccessRequestsList
@@ -115,11 +115,11 @@ impl Permission {
             | Self::IamServiceAccountKeysCreate
             | Self::IamServiceAccountKeysDelete
             | Self::IamSuperAdminRemovePasskey
-            | Self::IamServiceAccountsAllowOutside
+            | Self::IamServiceAccountsAllowExternal
             | Self::IamServiceAccountsTrust
             | Self::IamServiceAccountsDeleteTrust
-            | Self::IamOutsideOrganizationsSet
-            | Self::IamOutsideOrganizationsDelete
+            | Self::IamExternalOrganizationsSet
+            | Self::IamExternalOrganizationsDelete
             | Self::IamEligibilitiesCreate
             | Self::IamEligibilitiesDelete
             | Self::IamAccessRequestsCancel
@@ -330,13 +330,13 @@ iam.serviceAccounts.update: Refused
 iam.serviceAccounts.delete: Refused
 iam.serviceAccountKeys.create: Refused
 iam.serviceAccountKeys.delete: Refused
-iam.serviceAccounts.allowOutside: Refused
+iam.serviceAccounts.allowExternal: Refused
 iam.serviceAccounts.trust: Refused
 iam.serviceAccounts.deleteTrust: Refused
-iam.outsideOrganizations.list: Stays
-iam.outsideOrganizations.get: Stays
-iam.outsideOrganizations.set: Refused
-iam.outsideOrganizations.delete: Refused
+iam.externalOrganizations.list: Stays
+iam.externalOrganizations.get: Stays
+iam.externalOrganizations.set: Refused
+iam.externalOrganizations.delete: Refused
 iam.eligibilities.list: Stays
 iam.eligibilities.get: Stays
 iam.eligibilities.create: Refused

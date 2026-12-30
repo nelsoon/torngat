@@ -1338,7 +1338,7 @@ fn denied(who: DenyPrincipal) -> String {
         DenyPrincipal::User(who) => given_to(Principal::User(who)),
         DenyPrincipal::Group(who) => given_to(Principal::Group(who)),
         DenyPrincipal::ServiceAccount(a) => given_to(Principal::ServiceAccount(a)),
-        DenyPrincipal::Outside(other) => format!("outside:{}", other.organization),
+        DenyPrincipal::External(other) => format!("external:{}", other.organization),
     }
 }
 
@@ -1389,7 +1389,7 @@ pub const DENY_RULES: Columns = Columns {
 };
 
 /// What an organization says of others: whether each way is allowed and the other agrees.
-pub const OUTSIDE: Columns = Columns {
+pub const EXTERNAL: Columns = Columns {
     headers: &["ORGANIZATION", "LETS IN", "LETS OUT"],
     row: |v| {
         let way = |says: &str, state: &str| match v[says].as_bool() {
@@ -1407,7 +1407,7 @@ pub const OUTSIDE: Columns = Columns {
 };
 
 /// The other organizations that a service account may act in.
-pub const ALLOWED_OUTSIDE: Columns = Columns {
+pub const ALLOWED_EXTERNAL: Columns = Columns {
     headers: &["ORGANIZATION", "REFERENCE"],
     row: |v| {
         let reference = v["reference"].as_str().unwrap_or("unreadable");

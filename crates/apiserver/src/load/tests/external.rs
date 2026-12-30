@@ -1,6 +1,6 @@
-//! The routes of what an organization says of others ([`crate::outside`]).
+//! The routes of what an organization says of others ([`crate::external`]).
 
-use torngat_api::outside::{MAX_LET_IN, MAX_LET_OUT};
+use torngat_api::external::{MAX_LET_IN, MAX_LET_OUT};
 use torngat_store::{MAX_OPERATIONS, Operation};
 
 use super::custom_routes::refused;
@@ -8,10 +8,10 @@ use super::suspension::LEVELS;
 use super::*;
 use crate::tenancy::race_tests::{Meanwhile, change_state};
 
-const ALL: &str = "/v1/orgs/acme/outsideOrganizations";
+const ALL: &str = "/v1/orgs/acme/externalOrganizations";
 /// What `acme` says of `partner`, and the other way round.
-const OURS: &str = "/v1/orgs/acme/outsideOrganizations/partner";
-const THEIRS: &str = "/v1/orgs/partner/outsideOrganizations/acme";
+const OURS: &str = "/v1/orgs/acme/externalOrganizations/partner";
+const THEIRS: &str = "/v1/orgs/partner/externalOrganizations/acme";
 const OURS_KEY: &str = "iam/orgs/acme/outside/partner";
 const THEIRS_KEY: &str = "iam/orgs/partner/outside/acme";
 const ACME_STATE: &str = "tenancy/state/organizations/acme";
@@ -132,7 +132,7 @@ async fn an_agreement_does_not_tell_whether_the_other_is_there() {
     };
     let silent = said(OURS).await;
     assert_eq!(
-        said("/v1/orgs/acme/outsideOrganizations/none").await,
+        said("/v1/orgs/acme/externalOrganizations/none").await,
         silent
     );
 
@@ -217,8 +217,8 @@ async fn only_an_organization_s_administrator_agrees() {
             assert_eq!(e.status(e.user(who), "GET", uri).await, reads, "{who}");
         }
         for (method, body, needs) in [
-            ("PUT", says(true, true), "iam.outsideOrganizations.set"),
-            ("DELETE", json!({}), "iam.outsideOrganizations.delete"),
+            ("PUT", says(true, true), "iam.externalOrganizations.set"),
+            ("DELETE", json!({}), "iam.externalOrganizations.delete"),
         ] {
             refused(e.says(e.user(who), (method, OURS, body)).await, 403, needs);
         }
@@ -227,7 +227,7 @@ async fn only_an_organization_s_administrator_agrees() {
     let stranger = As::of(Uuid::from_u128(9), "x");
     let mut said = Vec::new();
     for org in ["acme", "none"] {
-        let uri = format!("/v1/orgs/{org}/outsideOrganizations/partner");
+        let uri = format!("/v1/orgs/{org}/externalOrganizations/partner");
         let (status, v) = e.says(stranger.clone(), ("GET", &uri, json!({}))).await;
         assert_eq!(status, 403, "{v}");
         said.push(v.to_string().replace(org, ""));
@@ -258,7 +258,7 @@ async fn an_agreement_is_with_another_organization() {
     ] {
         refused(e.by_key("PUT", &uri, body).await, 400, why);
     }
-    let system = "/v1/orgs/system/outsideOrganizations/acme";
+    let system = "/v1/orgs/system/externalOrganizations/acme";
     let (status, v) = e.by_key("PUT", system, both).await;
     assert!(status.is_client_error(), "{v}");
     assert_eq!(e.store.export().await.unwrap(), before);

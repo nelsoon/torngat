@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use torngat_api::Name;
 use torngat_api::deny::{
     CreateDenyRuleRequest, DenyPrincipal, MAX_DENY_RULES_PER_ORGANIZATION, NewDenyRuleSpec,
-    OutsideOrganization, PermissionSet,
+    ExternalOrganization, PermissionSet,
 };
 use torngat_api::iam::{Node, Principal};
 
@@ -63,10 +63,10 @@ fn collection(org: &Name) -> String {
 
 fn parse_who(s: &str) -> Result<DenyPrincipal, &'static str> {
     const FORM: &str = "all, users, service_accounts, user:PROVIDER/ID, group:PROVIDER/ID or \
-                        orgs/ORG/serviceAccounts/ACCOUNT, and outside:ORG, user:ORG:PROVIDER/ID or \
+                        orgs/ORG/serviceAccounts/ACCOUNT, and external:ORG, user:ORG:PROVIDER/ID or \
                         group:ORG:PROVIDER/ID of another organization";
     if let Some(org) = s.strip_prefix("outside:") {
-        return Ok(DenyPrincipal::Outside(OutsideOrganization {
+        return Ok(DenyPrincipal::External(ExternalOrganization {
             organization: Name::new(org).map_err(|_| FORM)?,
             organization_uid: None,
         }));
@@ -105,7 +105,7 @@ pub(crate) enum DenyRuleCmd {
         /// Who it is about: all, users, service_accounts, user:PROVIDER/ID, group:PROVIDER/ID or
         /// orgs/ORG/serviceAccounts/ACCOUNT, user:local/NAME for a local user and group:local/NAME for a
         /// group of them, or the uid in the name's place. Of another organization, once both agreed
-        /// that its people may come: outside:ORG for everybody who comes from it, user:ORG:PROVIDER/ID or
+        /// that its people may come: external:ORG for everybody who comes from it, user:ORG:PROVIDER/ID or
         /// group:ORG:PROVIDER/ID. Several (at most 4): the option again
         #[arg(long = "for", value_name = "WHO", value_parser = parse_who, required = true)]
         principals: Vec<DenyPrincipal>,

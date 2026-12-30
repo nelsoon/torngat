@@ -103,7 +103,7 @@ impl DenyRuleRecord {
                     && who.is_proper_in(self.node.org())
             }
             DenyPrincipal::ServiceAccount(a) => a.account_uid.is_some_and(|u| !u.is_nil()),
-            DenyPrincipal::Outside(o) => o.organization_uid.is_some_and(|u| !u.is_nil()),
+            DenyPrincipal::External(o) => o.organization_uid.is_some_and(|u| !u.is_nil()),
         };
         let mut principals = self.spec.principals.iter().chain(&self.spec.except);
         if self.uid.is_nil() || self.node_uid.is_nil() || !principals.all(named) {
@@ -255,7 +255,7 @@ fn names(principal: &DenyPrincipal, who: &Who, from: Option<Uuid>, in_doubt: boo
         (DenyPrincipal::ServiceAccount(to), Who::Account(account)) => {
             to.account_uid == Some(account.uid) && (in_doubt || to.owner == account.owner)
         }
-        (DenyPrincipal::Outside(to), Who::User(_) | Who::Account(_)) => {
+        (DenyPrincipal::External(to), Who::User(_) | Who::Account(_)) => {
             from.is_some() && to.organization_uid == from
         }
         (
@@ -394,13 +394,13 @@ iam.serviceAccounts.update: changes
 iam.serviceAccounts.delete: changes
 iam.serviceAccountKeys.create: changes
 iam.serviceAccountKeys.delete: changes
-iam.serviceAccounts.allowOutside: changes
+iam.serviceAccounts.allowExternal: changes
 iam.serviceAccounts.trust: changes
 iam.serviceAccounts.deleteTrust: changes
-iam.outsideOrganizations.list: deniable
-iam.outsideOrganizations.get: deniable
-iam.outsideOrganizations.set: changes
-iam.outsideOrganizations.delete: changes
+iam.externalOrganizations.list: deniable
+iam.externalOrganizations.get: deniable
+iam.externalOrganizations.set: changes
+iam.externalOrganizations.delete: changes
 iam.eligibilities.list: deniable
 iam.eligibilities.get: deniable
 iam.eligibilities.create: changes

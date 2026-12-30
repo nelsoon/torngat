@@ -16,8 +16,8 @@
 
 use axum::extract::{Extension, Path, State};
 use torngat_api::iam::Node;
-use torngat_api::outside::{
-    AccountReference, AllowOutsideRequest, AllowedOutside, MAX_ACCOUNTS_LET_OUT,
+use torngat_api::external::{
+    AccountReference, AllowExternalRequest, AllowedExternal, MAX_ACCOUNTS_LET_OUT,
     NewReferenceRequest,
 };
 use torngat_api::tenancy::StateKey;
@@ -70,7 +70,7 @@ impl Named {
 
     fn path(&self) -> String {
         format!(
-            "{}/outsideOrganizations/{}",
+            "{}/externalOrganizations/{}",
             self.account_path(),
             self.other
         )
@@ -121,9 +121,9 @@ fn shown(
     of: Option<Uuid>,
     other: Name,
     v: &Versioned,
-) -> AllowedOutside {
+) -> AllowedExternal {
     let read = read(account, of, &other, v);
-    AllowedOutside {
+    AllowedExternal {
         name: other,
         etag: etag(st.cluster, v.revision),
         reference_time: read.as_ref().map(|r| r.reference_time),
@@ -158,7 +158,7 @@ pub async fn list_allowed_organizations(
     Extension(authorized): Extension<Authorized>,
     Path((org, account)): Path<(String, String)>,
     q: Params<ListQuery>,
-) -> Result<Show<ListResponse<AllowedOutside>>, ApiError> {
+) -> Result<Show<ListResponse<AllowedExternal>>, ApiError> {
     let q = query(q)?;
     let org = name("organization", &org)?;
     let account = name("service account", &account)?;
@@ -177,7 +177,7 @@ pub async fn get_allowed_organization(
     State(st): State<AppState>,
     Extension(authorized): Extension<Authorized>,
     Path((org, account, other)): Path<(String, String, String)>,
-) -> Result<Show<AllowedOutside>, ApiError> {
+) -> Result<Show<AllowedExternal>, ApiError> {
     let named = Named::parse(&org, &account, &other)?;
     authorized.there()?;
     let of = uid_there(&st, &named.org, &named.account).await?;
@@ -190,7 +190,7 @@ pub async fn get_allowed_organization(
 enum Change {
     /// The account may act there; when it may already, nothing changes.
     Allow {
-        asked: Flat<AllowOutsideRequest, AllowedOutside>,
+        asked: Flat<AllowExternalRequest, AllowedExternal>,
         /// Whether what the server sets was sent too, to be compared.
         compares: bool,
     },
@@ -202,16 +202,16 @@ pub async fn put_allowed_organization(
     State(st): State<AppState>,
     Extension(authorized): Extension<Authorized>,
     Path((org, account, other)): Path<(String, String, String)>,
-    b: Body<Flat<AllowOutsideRequest, AllowedOutside>>,
-) -> Result<Show<AllowedOutside>, ApiError> {
+    b: Body<Flat<AllowExternalRequest, AllowedExternal>>,
+) -> Result<Show<AllowedExternal>, ApiError> {
     let named = Named::parse(&org, &account, &other)?;
     let asked = body(b)?;
-    AllowOutsideRequest::validate_between(&named.org, &named.other)?;
+    AllowExternalRequest::validate_between(&named.org, &named.other)?;
     let compares = asked.compares(&authorized).await?;
     kept(st, authorized, named, Change::Allow { asked, compares }).await
 }
 
-/// `POST .../outsideOrganizations/{other}:newReference`. Whoever was told the reference before needs the
+/// `POST .../externalOrganizations/{other}:newReference`. Whoever was told the reference before needs the
 /// new one.
 pub(crate) async fn new_allowed_reference(
     State(st): State<AppState>,
@@ -219,7 +219,7 @@ pub(crate) async fn new_allowed_reference(
     Path((org, account, _)): Path<(String, String, String)>,
     Extension(Target(other)): Extension<Target>,
     OrEmpty(b): OrEmpty<NewReferenceRequest>,
-) -> Result<Show<AllowedOutside>, ApiError> {
+) -> Result<Show<AllowedExternal>, ApiError> {
     let named = Named::parse(&org, &account, &other)?;
     let etag = body(b)?.etag;
     kept(st, authorized, named, Change::NewReference(etag)).await
@@ -246,7 +246,7 @@ async fn kept(
     authorized: Authorized,
     named: Named,
     what: Change,
-) -> Result<Show<AllowedOutside>, ApiError> {
+) -> Result<Show<AllowedExternal>, ApiError> {
     in_own_task(async move {
         let made = change(&st, &authorized, &named, what).await?;
         let made = made.ok_or_else(|| ApiError::Internal("nothing was stored".into()))?;
@@ -261,7 +261,7 @@ async fn change(
     authorized: &Authorized,
     named: &Named,
     change: Change,
-) -> Result<Option<AllowedOutside>, ApiError> {
+) -> Result<Option<AllowedExternal>, ApiError> {
     let on = authorized.node()?;
     let by = &authorized.within()?.by;
     let key = named.stored_at()?;
