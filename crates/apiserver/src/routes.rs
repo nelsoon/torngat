@@ -979,7 +979,7 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
         catalog, console, constraints, custom_limits, custom_roles, deny_rules, eligibilities,
         emergency_account, freezes, identity_providers, images, networks, outside, power,
         quotas as customers_quotas, role_bindings, service_accounts, storage, tag_bindings, tags,
-        tenancy, tokens, troubleshoot, trusts,
+        tenancy, tokens, troubleshoot, trusts, users,
     };
     use Group::*;
     use Verb::*;
@@ -2964,10 +2964,8 @@ pub fn table() -> Table {
 }
 
 /// Where a handler asks a permission that no route asks there
-/// (`every_place_that_a_handler_asks_on_is_known`). What a handler asks on a project once the route
-/// had it on the organization (`tenancy.projectQuotas.update`, `iam.eligibilities.create`) is not here: to
-/// have it on the project alone lets nobody do anything.
-const ASKED_BY_HANDLERS: [(Permission, ScopeFrom); 10] = {
+/// (`every_place_that_a_handler_asks_on_is_known`). Not those of [`ASKED_BELOW_TOO`].
+const ASKED_BY_HANDLERS: [(Permission, ScopeFrom); 11] = {
     use Permission as P;
     use ScopeFrom::{Folder, Organization, Platform};
     [
@@ -2979,12 +2977,30 @@ const ASKED_BY_HANDLERS: [(Permission, ScopeFrom); 10] = {
         (P::IamAccessRequestsGet, Organization),
         (P::IamAccessRequestsCancel, Organization),
         (P::IamAccessRequestsRevoke, Organization),
+        // Of a request of the platform's support, as its record says.
+        (P::IamAccessRequestsApproveSupport, Organization),
         // Where something is moved from and to.
         (P::TenancyProjectsMove, Organization),
         (P::TenancyProjectsMove, Folder),
         (P::TenancyFoldersMove, Organization),
     ]
 };
+
+/// What a handler asks on a place in the organization too, once the route had it on the organization. To have
+/// one on that place alone lets nobody do anything, so [`asked_on`] has the organization alone.
+const ASKED_BELOW_TOO: [(Permission, &str); 2] = [
+    (Permission::TenancyProjectQuotasUpdate, "the project"),
+    (
+        Permission::IamEligibilitiesCreate,
+        "the folder or the project",
+    ),
+];
+
+/// Where `permission` is asked too, once it was asked on the organization.
+pub(crate) fn asked_below_too(permission: Permission) -> Option<&'static str> {
+    let of = ASKED_BELOW_TOO.iter().find(|(p, _)| *p == permission);
+    of.map(|(_, place)| *place)
+}
 
 /// The kinds of place that a request asks `permission` on. On another a role can hold it and gives nothing.
 pub(crate) fn asked_on(permission: Permission) -> &'static BTreeSet<NodeKind> {
@@ -3729,7 +3745,7 @@ mod tests {
     /// turning off (`a_frozen_customer_can_still_turn_an_account_off`).
     #[test]
     fn what_passes_a_freeze_known_answer() {
-        const KNOWN: [&str; 14] = [
+        const KNOWN: [&str; 16] = [
             "GET /v1/orgs/{org}/projects/{project}/images/{image}/upload",
             "POST /v1/orgs/{org}/emergency:removePasskey",
             "POST /v1/orgs/{org}/identityProviders/{provider}:disable",
@@ -3741,6 +3757,10 @@ mod tests {
             "POST /v1/orgs/{org}/accessRequests/{request}:revoke",
             // It changes nothing: a question, whose body is too long for a path.
             "POST /v1/orgs/{org}/policy:troubleshoot",
+            // Not `:revokeSessions` beside it: what is disabled writes once.
+            "POST /v1/orgs/{org}/users/{user}:disable",
+            // Three times at most for a user, as the last passkey stays.
+            "POST /v1/orgs/{org}/users/{user}:removePasskey",
             "PATCH /v1/orgs/{org}/serviceAccounts/{account}",
             "DELETE /v1/orgs/{org}/serviceAccounts/{account}/keys/{key}",
             "DELETE /v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations/{other}",

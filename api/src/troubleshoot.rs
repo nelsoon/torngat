@@ -21,7 +21,8 @@ pub const MAX_ASKED_GROUPS: usize = 256;
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct TroubleshootPolicyRequest {
-    /// A user or a service account of this organization, named as in a role binding.
+    /// A user or a service account of this organization, named as in a role binding, or the platform's
+    /// support. A local user is one of the provider `local`, by their uid.
     pub principal: Principal,
     /// The permission, as `iam.roleBindings.create`.
     pub permission: String,
@@ -64,7 +65,7 @@ pub enum TroubleshootError {
     ServerSet,
     #[error("principal.id is not one that a provider can give")]
     PrincipalId,
-    #[error("groups is given with a user only")]
+    #[error("groups is given with a user of an identity provider only")]
     GroupsOfAccount,
     #[error("groups has at most {MAX_ASKED_GROUPS}, each an id that a provider can give")]
     Groups,
@@ -92,6 +93,10 @@ impl TroubleshootPolicyRequest {
                     return Err(E::GroupsOfAccount);
                 }
             }
+            Principal::PlatformSupport {} if self.groups.is_some() => {
+                return Err(E::GroupsOfAccount);
+            }
+            Principal::PlatformSupport {} => {}
         }
         let groups = self.groups.as_deref().unwrap_or_default();
         if groups.len() > MAX_ASKED_GROUPS || !groups.iter().all(|g| valid_principal_id(g)) {
@@ -120,6 +125,7 @@ impl TroubleshootPolicyRequest {
                     return Err(E::AccountOwner);
                 }
             },
+            Principal::PlatformSupport {} => None,
             Principal::Group(_) => return Err(E::Group),
         };
         match from {
@@ -211,8 +217,8 @@ pub struct TroubleshotPrincipal {
     /// bindings say. Always true for the platform's support. Absent when that could not be read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub belongs: Option<bool>,
-    /// Whether the service account, or the identity provider of the user, is disabled: they cannot make a
-    /// request then, whatever `access` says.
+    /// Whether the service account, the local user, or the identity provider of the user is disabled: they
+    /// cannot make a request then, whatever `access` says.
     pub disabled: bool,
     /// Whether they are a service account, and this is a permission that no role gives to one.
     pub withheld: bool,
@@ -380,6 +386,7 @@ mod tests {
             (ann(), project("acme")),
             (ann(), folder),
             (account(acme()), acme()),
+            (json!({"kind": "platform_support"}), acme()),
         ] {
             assert_eq!(asked(principal.clone(), node, None), None, "{principal}");
         }
@@ -422,8 +429,10 @@ mod tests {
         ] {
             assert_eq!(asked(ann(), acme(), Some(groups)), want);
         }
-        let groups = asked(account(acme()), acme(), Some(json!([])));
-        assert_eq!(groups, Some(E::GroupsOfAccount));
+        for who in [account(acme()), json!({"kind": "platform_support"})] {
+            let groups = asked(who, acme(), Some(json!([])));
+            assert_eq!(groups, Some(E::GroupsOfAccount));
+        }
     }
 
     /// `null` is not "not said", and a field that is not known is refused: the answer would be about another

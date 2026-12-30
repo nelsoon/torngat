@@ -8327,7 +8327,7 @@
           },
           "principal": {
             "$ref": "#/components/schemas/PrincipalInput",
-            "description": "A user or a service account of this organization, named as in a role binding."
+            "description": "A user or a service account of this organization, named as in a role binding, or the platform's support. A local user is one of the provider `local`, by their uid."
           }
         },
         "required": [
@@ -8496,7 +8496,7 @@
             ]
           },
           "disabled": {
-            "description": "Whether the service account, or the identity provider of the user, is disabled: they cannot make a request then, whatever `access` says.",
+            "description": "Whether the service account, the local user, or the identity provider of the user is disabled: they cannot make a request then, whatever `access` says.",
             "type": "boolean"
           },
           "groups_stated": {

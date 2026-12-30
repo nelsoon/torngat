@@ -137,6 +137,9 @@ described! {
     crate::troubleshoot: TroubleshootPolicyRequest, TroubleshootPolicyResult, TroubleshootAccess,
         UndecidedReason, TroubleshotPrincipal, TroubleshotRoleBinding, RoleBindingEffect,
         TroubleshotDenyRule, DenyRuleEffect, TroubleshotFreeze, NotChecked;
+    crate::user: UserSpec, CreateUserRequest, CreateUserResponse, DisableUserRequest, EnableUserRequest,
+        RevokeUserSessionsRequest, RenameUserRequest, ResetUserPasskeysRequest,
+        ResetUserPasskeysResponse, RemoveUserPasskeyRequest, UserMeta, UserState, UserPasskey, UserStatus, User;
     crate::version: VersionInfo;
     crate::view: List<InstanceView>, Upload, UploadPart, Deleted, Empty, ViewMeta,
         InstanceStatusView, InterfaceStatusView, VolumeStatusView, VolumeOwnerView, FillView,
@@ -667,7 +670,7 @@ impl<'de> Deserialize<'de> for Own {";
 /// The enums that read a value they do not know, and the values of today. One added to an enum is
 /// added here: the description has it. `unknown`, which stands for such a value,
 /// is not one to expect.
-const OPEN: [(&str, &[&str]); 20] = [
+const OPEN: [(&str, &[&str]); 21] = [
     ("AccessRequestKind", &["member", "support"]),
     (
         "AccessRequestState",

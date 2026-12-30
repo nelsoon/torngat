@@ -396,8 +396,10 @@ impl FolderName {
     }
 
     pub(crate) fn node(&self) -> Node {
-        let (org, folder) = (self.org.clone(), self.folder.clone());
-        Node::Folder { org, folder }
+        Node::Folder {
+            org: self.org.clone(),
+            folder: self.folder.clone(),
+        }
     }
 }
 

@@ -101,12 +101,12 @@ impl Where {
         }
     }
 
-    /// The same place.
-    fn node(&self, cli: &Cli) -> Result<Node, String> {
+    /// The organization, the folder or the project, as [`Where::path`] takes it.
+    pub(crate) fn node(&self, cli: &Cli) -> Result<Node, String> {
         self.path(cli)?;
         match &self.folder {
-            Some(folder) => Ok(folder.node()),
             None => self.on.node(cli),
+            Some(folder) => Ok(folder.node()),
         }
     }
 
@@ -192,6 +192,14 @@ pub(crate) fn parse_principal(s: &str) -> Result<Principal, &'static str> {
         "user" => Ok(Principal::User(who)),
         "group" => Ok(Principal::Group(who)),
         _ => Err(FORM),
+    }
+}
+
+/// Whom can be asked about: also the platform's support, whom nobody gives a role by its name.
+fn parse_asked(s: &str) -> Result<Principal, &'static str> {
+    match s {
+        "platform_support" => Ok(Principal::PlatformSupport {}),
+        s => parse_principal(s),
     }
 }
 
@@ -329,8 +337,9 @@ pub(crate) enum AccessCmd {
     /// Why somebody has a permission in a place, or does not. For an administrator or an auditor of the
     /// organization
     Troubleshoot {
-        /// user:PROVIDER/ID or orgs/ORG/serviceAccounts/ACCOUNT, as `torngat access list` shows them
-        #[arg(long, value_parser = parse_principal)]
+        /// user:PROVIDER/ID or orgs/ORG/serviceAccounts/ACCOUNT, as `torngat access list` shows them. A local
+        /// user is user:local/UID, and the platform's support is `platform_support`
+        #[arg(long, value_parser = parse_asked)]
         principal: Principal,
         /// The permission, as a refusal names it: compute.instances.create
         #[arg(long, value_parser = parse_permission)]

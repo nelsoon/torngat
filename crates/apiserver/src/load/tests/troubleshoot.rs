@@ -9,10 +9,10 @@ use super::grants::{ACME, parsed};
 use super::*;
 use torngat_api::identity::Groups;
 
-const WHY: &str = "/v1/orgs/acme/policy:troubleshoot";
+pub(super) const WHY: &str = "/v1/orgs/acme/policy:troubleshoot";
 const TROUBLESHOOTER: &str = "iam.policyTroubleshooter.get";
-const LIST: &str = "network.networks.list";
-const CREATE: &str = "network.networks.create";
+pub(super) const LIST: &str = "network.networks.list";
+pub(super) const CREATE: &str = "network.networks.create";
 
 fn person(id: &str) -> Value {
     json!({"kind": "user", "provider": "idp", "id": id})
@@ -23,12 +23,12 @@ fn app() -> Value {
     json!({"kind": "service_account", "owner": acme, "account": "app"})
 }
 
-fn question(principal: Value, permission: &str, on: &Scope) -> Value {
+pub(super) fn question(principal: Value, permission: &str, on: &Scope) -> Value {
     json!({"principal": principal, "permission": permission, "node": node(on)})
 }
 
 /// The effect of each role binding that is told, by its role.
-fn effects(told: &Value) -> Vec<(&str, &str)> {
+pub(super) fn effects(told: &Value) -> Vec<(&str, &str)> {
     let told = told["role_bindings"].as_array().unwrap().iter();
     told.map(|b| {
         let role = b["role_binding"]["spec"]["role"].as_str();
@@ -39,7 +39,7 @@ fn effects(told: &Value) -> Vec<(&str, &str)> {
 
 impl Env {
     /// The administrator's key asks why.
-    async fn why(&self, body: Value) -> Value {
+    pub(super) async fn why(&self, body: Value) -> Value {
         let told = self.done("POST", WHY, body).await;
         // As a client reads it, nothing in it is unknown to this version.
         let read: TroubleshootPolicyResult = serde_json::from_value(told.clone()).unwrap();
@@ -262,7 +262,6 @@ async fn a_permission_is_explained_where_it_is_asked() {
     for (permission, on, place) in [
         ("iam.tagKeys.create", web(), "the organization"),
         (TROUBLESHOOTER, web(), "the organization"),
-        ("tenancy.projectQuotas.update", web(), "the organization"),
         (CREATE, org(), "a project"),
         (
             "tenancy.projects.create",

@@ -1170,7 +1170,10 @@ pub fn troubleshot(asked: &TroubleshootPolicyRequest, told: &TroubleshootPolicyR
         asked.node
     )];
     let principal = &told.principal;
-    let disabled = match asked.principal {
+    let disabled = match &asked.principal {
+        Principal::User(who) if who.provider.as_str() == "local" => {
+            "The user is disabled: they can make no request, whatever their roles are"
+        }
         Principal::ServiceAccount(_) => {
             "The service account is disabled: it can make no request, whatever its roles are"
         }

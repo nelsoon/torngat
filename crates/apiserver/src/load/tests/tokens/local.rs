@@ -9,6 +9,7 @@ use torngat_iam::{LOCAL_PROVIDER, Person, PersonOwner, StoredSession, Subject};
 use torngat_store::Prefix;
 
 use super::super::grants::WEB;
+use super::super::troubleshoot::{CREATE, LIST, WHY, effects, question};
 use super::session::key_of;
 use super::visit::WHO;
 use super::*;
@@ -525,5 +526,76 @@ async fn as_many_local_users_as_can_be_named_are_read() {
         (all.len(), applied.count()),
         (MAX_ROLE_BINDINGS_PER_NODE, 1)
     );
+    s.end().await;
+}
+
+/// What is told of a local user is what their own request gets, and who is disabled is told beside it. Whoever
+/// is not there cannot be asked about, nor is a group said of them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_is_told_of_a_local_user_is_what_their_own_request_gets() {
+    let s = SignedIn::new().await;
+    let user = s.local_user("ann").await;
+    let ann = s.session_of(&user).await;
+    let who = || local(None, user.uid());
+    let as_own = async |method: &str| {
+        let (permission, uri) = match method {
+            "GET" => (LIST, NETWORKS),
+            _ => (CREATE, NEW_NETWORK),
+        };
+        let (status, _, v) = s.send(request(method, uri, &ann, network())).await;
+        let want = match status.as_u16() {
+            // There since the first time.
+            200 | 409 => "allowed",
+            403 => "denied",
+            other => unreachable!("{other}: {v}"),
+        };
+        let told = s.e.why(question(who(), permission, &web())).await;
+        assert_eq!(told["access"], want, "{method}: {status} {v}, {told}");
+        let principal = json!({
+            "belongs": true, "disabled": false, "withheld": false, "groups_stated": true,
+        });
+        assert_eq!(told["principal"], principal);
+        told
+    };
+    let both = async || [as_own("GET").await, as_own("POST").await].map(|t| t["access"].clone());
+    assert_eq!(both().await, ["denied", "denied"]);
+    s.gives(WEB, "viewer", who()).await;
+    assert_eq!(both().await, ["allowed", "denied"]);
+    let told = as_own("POST").await;
+    assert_eq!(effects(&told), [("viewer", "role_lacks_permission")]);
+    assert_eq!(told["roles"], json!(["editor", "admin"]));
+    s.gives(WEB, "editor", who()).await;
+    assert_eq!(both().await, ["allowed", "allowed"]);
+    let rules = "/v1/orgs/acme/denyRules?deny_rule_id=r";
+    s.e.done("POST", rules, rule("acme", &[who()], &[])).await;
+    assert_eq!(both().await, ["allowed", "denied"]);
+
+    let asks = || question(who(), LIST, &web());
+    s.stores(&user.disabled().unwrap()).await;
+    assert!(ended(&s.get(NETWORKS, &ann).await));
+    let told = s.e.why(asks()).await;
+    assert_eq!(told["access"], "denied");
+    let principal = json!({
+        "belongs": false, "disabled": true, "withheld": false, "groups_stated": true,
+    });
+    assert_eq!(told["principal"], principal);
+    assert_eq!(told["roles"], json!([]));
+    assert_eq!(told["role_bindings"].as_array().unwrap().len(), 2, "{told}");
+    for given in told["role_bindings"].as_array().unwrap() {
+        let status = json!({"applies": false, "reason": "user_disabled"});
+        assert_eq!(given["role_binding"]["status"], status);
+        assert_eq!(given["effect"], "not_applied");
+    }
+    s.stores(&user).await;
+    let mut in_a_group = asks();
+    in_a_group["groups"] = json!(["ops"]);
+    assert!(s.refuses(WHY, in_a_group).await.contains("no groups yet"));
+    for (body, why) in [
+        (local(None, "ann"), "named by their uid"),
+        (local(None, Uuid::now_v7()), "there is no local user"),
+    ] {
+        let why_not = s.refuses(WHY, question(body, LIST, &web())).await;
+        assert!(why_not.contains(why), "{why_not}");
+    }
     s.end().await;
 }

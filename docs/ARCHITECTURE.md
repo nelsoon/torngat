@@ -1144,7 +1144,7 @@ Only the API writes a type's record; the controller's passes read it, whether it
   `api/src/troubleshoot.rs`; permission `iam.policyTroubleshooter.get` on the organization, of `auditor` and `admin`). It is given
   the outcome of `decide` and never decides: it lists each role binding and each deny rule about the principal with what
   it does, and is an error when the list does not account for the outcome. The handler finds the principal in the organization of the
-  path by one read of its provider or account, and then makes the decision that the gate would make for them: `Loads::read`,
+  path by one read of its provider, account or local user (the platform's support has no record), and then makes the decision that the gate would make for them: `Loads::read`,
   `auth::with_bound_roles` and `conditions::judge` are the gate's own. So one call costs two decisions, the asker's and the one asked
   about, in the ordinary turns; it has no bound of its own. It is a read (`Group::Reads`) with a `POST` for its body. A record that
   cannot be read is told as `undecided`, but that of the principal itself, which is refused, as it says who they are; a list

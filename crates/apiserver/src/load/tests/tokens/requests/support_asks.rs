@@ -7,6 +7,7 @@ use torngat_api::view::samples::SUPPORT_REQUEST_SHOWN;
 use torngat_api::view::{SUPPORT_EDITOR_NOTICE, SUPPORT_VIEWER_NOTICE};
 use torngat_iam::MAX_ACCESS_REQUEST_RECORD_LEN;
 
+use super::super::super::troubleshoot::{CREATE, LIST, WHY, effects, question};
 use super::approvals::{ON_ORG, ON_WEB, Timed};
 use super::support::{assert_refused, by_key, labels, reads};
 use super::*;
@@ -1058,4 +1059,46 @@ fn the_editor_s_words_name_deletes() {
         assert!(names.contains(&permission), "{permission}");
         assert!(SUPPORT_EDITOR_NOTICE.contains(words), "{words}");
     }
+}
+
+/// What is told of the platform's support is what its own request gets, before and after an approval: with the
+/// role binding of the approval, and with the roles alone that an organization can approve.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_is_told_of_support_is_what_its_own_request_gets() {
+    let t = Timed::new().await;
+    let s = &t.s;
+    s.e.grant(&org(), "admin", "ada").await;
+    let ada = s.signed("ada").await;
+    let as_own = async |method: &str| {
+        let (permission, uri) = match method {
+            "GET" => (LIST, NETWORKS),
+            _ => (CREATE, NEW_NETWORK),
+        };
+        let (status, v) = by_key(s, (method, uri), network()).await;
+        let want = match status {
+            200 | 409 => "allowed",
+            403 => "denied",
+            other => unreachable!("{other}: {v}"),
+        };
+        let body = question(json!({"kind": "platform_support"}), permission, &web());
+        let told = s.has(&ada, ("POST", WHY), body, 200).await;
+        assert_eq!(told["access"], want, "{method}: {status} {v}, {told}");
+        assert_eq!(told["principal"]["belongs"], true);
+        told
+    };
+    let told = as_own("GET").await;
+    assert_eq!(told["access"], "denied");
+    assert_eq!(told["roles"], json!(["viewer", "editor"]));
+    assert_eq!(as_own("POST").await["roles"], json!(["editor"]));
+    let id = s.supports(on_web("viewer")).await;
+    s.says("ada", (&id, "approve"), json!({}), 200).await;
+    let told = as_own("GET").await;
+    assert_eq!(told["access"], "allowed");
+    assert_eq!(effects(&told), [("viewer", "gives")]);
+    let told = as_own("POST").await;
+    assert_eq!(told["access"], "denied");
+    assert_eq!(told["roles"], json!(["editor"]));
+    s.says("ada", (&id, "revoke"), json!({}), 200).await;
+    assert_eq!(as_own("GET").await["access"], "denied");
+    t.s.end().await;
 }

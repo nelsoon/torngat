@@ -154,11 +154,11 @@ fn nothing_decides_but_where_conditions_are_judged() {
 
 /// Each place where a handler asks a permission past its route's: the permission and where it is asked are in
 /// `routes::ASKED_BY_HANDLERS`, unless a route asks the same there, or the route's own had to be there
-/// first. A new line here is one to look at for that: without it the troubleshooter
+/// first. A new line here, or another call in one, is one to look at for that: without it the troubleshooter
 /// refuses a question that has an answer.
 #[test]
 fn every_place_that_a_handler_asks_on_is_known() {
-    let mut found = BTreeSet::new();
+    let mut found = std::collections::BTreeMap::new();
     each_file(|file, code| {
         if file == "auth/proof.rs" {
             return;
@@ -173,33 +173,48 @@ fn every_place_that_a_handler_asks_on_is_known() {
             ".lacks_past_a_freeze(",
             ".giving_in(",
             "Sees::of(",
+            " named_to(",
         ] {
             for (at, _) in code.match_indices(asks) {
-                found.insert(format!("{file} {}: {asks}", function(&code, at)));
+                // Where it is made, and not called.
+                if code[..at].ends_with("fn") {
+                    continue;
+                }
+                let line = format!("{file} {}: {asks}", function(&code, at));
+                *found.entry(line).or_insert(0) += 1;
             }
         }
     });
     let known = [
-        "access_requests.rs end_in: .lacks_past_a_freeze(",
-        "access_requests.rs get_access_request: Sees::of(",
-        "access_requests.rs list_access_requests: Sees::of(",
-        "custom_limits/trial.rs test_custom_limit: .also_now(",
-        "eligibilities.rs create_in: .giving_in(",
-        "eligibilities.rs get_eligibility: Sees::of(",
-        "eligibilities.rs list_eligibilities: Sees::of(",
-        "eligibilities.rs of: .lacks(",
-        "eligibilities.rs twice: .lacks(",
-        "platform/members.rs make: .asking(",
-        "platform/nodes.rs update_node: .also(",
-        "quotas.rs change: .also(",
-        "quotas.rs change: .also_now(",
-        "role_bindings.rs create_in: .also(",
-        "role_bindings.rs get_policy: .also(",
-        "role_bindings.rs named_to: .also_now(",
-        "tag_bindings.rs edited: .also_now(",
-        "tenancy/moves.rs asked: .moving(",
+        ("access_requests.rs end_in: .lacks_past_a_freeze(", 2),
+        ("access_requests.rs get_access_request: Sees::of(", 1),
+        ("access_requests.rs is_to_answer: .lacks(", 1),
+        ("access_requests.rs is_to_answer: .lacks_past_a_freeze(", 1),
+        ("access_requests.rs list_access_requests: Sees::of(", 1),
+        ("access_requests/approve.rs approve_in: .giving_in(", 1),
+        ("custom_limits/trial.rs test_custom_limit: .also_now(", 1),
+        ("deny_rules.rs none_names_user:  named_to(", 1),
+        ("eligibilities.rs create_in: .giving_in(", 2),
+        ("eligibilities.rs get_eligibility: Sees::of(", 1),
+        ("eligibilities.rs list_eligibilities: Sees::of(", 1),
+        ("eligibilities.rs of: .lacks(", 1),
+        ("eligibilities.rs twice: .lacks(", 1),
+        ("platform/members.rs make: .asking(", 1),
+        ("platform/nodes.rs update_node: .also(", 1),
+        ("quotas.rs change: .also(", 1),
+        ("quotas.rs change: .also_now(", 1),
+        ("role_bindings.rs create_in: .also(", 1),
+        ("role_bindings.rs get_policy: .also(", 1),
+        ("role_bindings.rs named_to: .also_now(", 1),
+        ("role_bindings.rs none_gives:  named_to(", 1),
+        ("role_bindings.rs none_names_user:  named_to(", 1),
+        ("tag_bindings.rs edited: .also_now(", 1),
+        ("tags.rs none_has:  named_to(", 1),
+        ("tags.rs none_reads:  named_to(", 1),
+        ("tenancy/moves.rs asked: .moving(", 1),
     ];
-    assert_eq!(found, known.map(str::to_owned).into());
+    let known = known.map(|(line, calls)| (line.to_owned(), calls));
+    assert_eq!(found, known.into());
 }
 
 const KNOWN: &[&str] = &[

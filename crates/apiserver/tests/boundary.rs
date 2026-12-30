@@ -23,6 +23,7 @@ use torngat_api::join::{CreateJoinTokenRequest, CreateRenewalTokenRequest};
 use torngat_api::settings::{BootSettings, ImageSettings};
 use torngat_api::tag::{CreateTagKeyRequest, NewTagValue};
 use torngat_api::troubleshoot::TroubleshootPolicyRequest;
+use torngat_api::user::CreateUserRequest;
 use torngat_api::{Name, compute, freeze, identity, image, network, node, storage, tenancy};
 use torngat_apiserver::{routes, testing};
 use torngat_iam::Permission;
@@ -1209,7 +1210,13 @@ async fn every_validate_runs_on_the_other_requests() {
         let asked: PutConstraintsRequest = serde_json::from_value(body.clone()).unwrap();
         asked.spec.validate().err().map(|e| e.to_string())
     };
-    let cases: [(Method, &str, Value, Refusal); 23] = [
+    let cases: [(Method, &str, Value, Refusal); 25] = [
+        (
+            Method::POST,
+            "/v1/orgs/acme/users?user_id=ann",
+            json!({"spec": {"display_name": "a\nb"}}),
+            refusal!(CreateUserRequest),
+        ),
         (
             Method::POST,
             "/v1/orgs/acme/constraints/custom?custom_limit_id=size",

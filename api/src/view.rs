@@ -139,6 +139,7 @@ use crate::tenancy::{
     TenancyPhase,
 };
 use crate::troubleshoot::TroubleshootPolicyResult;
+use crate::user::{CreateUserResponse, ResetUserPasskeysResponse, User};
 use crate::whoami::WhoAmI;
 use crate::{Etag, Name, Object, ObjectMeta, Operation, Scope};
 
