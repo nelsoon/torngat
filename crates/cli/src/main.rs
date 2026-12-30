@@ -11,6 +11,7 @@ mod custom_limit;
 mod deny_rule;
 mod eligible;
 mod freeze;
+mod group;
 mod http;
 mod input;
 mod issuer;
@@ -237,6 +238,9 @@ enum Command {
     /// sign in with a passkey
     #[command(subcommand)]
     User(user::UserCmd),
+    /// Groups of an organization's local users: what is given to a group is for everybody in it
+    #[command(subcommand)]
+    Group(group::GroupCmd),
     /// Nodes
     #[command(subcommand)]
     Node(NodeCmd),
@@ -527,6 +531,7 @@ async fn run_plain(cli: &Cli, body: Option<zeroize::Zeroizing<Vec<u8>>>) -> Resu
         Command::Tag(cmd) => tag::run(c, cli, cmd).await,
         Command::ServiceAccount(cmd) => service_account::run(c, cli, cmd).await,
         Command::User(cmd) => user::run(c, cli, cmd).await,
+        Command::Group(cmd) => group::run(c, cli, cmd).await,
         Command::Node(NodeCmd::Crud(k)) => crud(c, &NODE, cli, k).await,
         Command::Member(MemberCmd::List { removed: true }) => {
             show_removals(c, cli, None, true, |r| {

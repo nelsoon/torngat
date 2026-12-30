@@ -407,7 +407,7 @@ torngat access eligible remove 0f8c2f0e-6c1d-4a55-8a53-0d8f0c7f9b11 --org acme
   themselves alone. All of them are people of your own organization: no service account, and nobody of another organization.
 - A [local user](#local-users) of your organization is named by `local` and their name, `--user local/marie` or
   `--approver user:local/marie`, or by their `uid` in its place ([how](users.md#name-a-user)). A [group](users.md#groups) of them is
-  named by `local` and its `uid` alone: `--group local/0f8c2f0e-6c1d-4a55-8a53-0d8f0c7f9b11`.
+  named the same way: `--group local/network-team`, or by its `uid`.
 - The time is 5 minutes (`5m`) to 24 hours (`24h`) at most.
 - An `admin` and an `auditor` see all of them, also one from another organization to whom you gave that role. Everybody else in your
   organization sees those that name them, as who may ask or as an approver, with the others whom they name.

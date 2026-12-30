@@ -85,7 +85,7 @@ impl ApiError {
         self.is_unknown() || self.status == 200 || self.status >= 500
     }
 
-    /// Whether the API may answer otherwise a little later:it is busy, fails, or was not reached.
+    /// Whether the API may answer otherwise a little later: it is busy, fails, or was not reached.
     pub fn may_pass(&self) -> bool {
         !self.settled && matches!(self.status, 0 | 429 | 500..)
     }

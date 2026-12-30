@@ -19,7 +19,7 @@ use crate::access::{Under, names_groups_by_name, parse_permission, parse_princip
 use crate::common::{answer, list_all, org_and_project, parse, parse_name, print_json, show_items};
 use crate::http::Client;
 use crate::output;
-use crate::user::by_uid;
+use crate::{group, user};
 
 /// `ORG/RULE`. The rule's is any name that the API can have stored, not a [`Name`] alone: a damaged
 /// one is deleted by it.
@@ -103,8 +103,8 @@ pub(crate) enum DenyRuleCmd {
         #[arg(long)]
         whole_org: bool,
         /// Who it is about: all, users, service_accounts, user:PROVIDER/ID, group:PROVIDER/ID or
-        /// orgs/ORG/serviceAccounts/ACCOUNT, and user:local/NAME for a local user, or their uid in the
-        /// name's place, and group:local/UID for a group of them. Of another organization, once both agreed
+        /// orgs/ORG/serviceAccounts/ACCOUNT, user:local/NAME for a local user and group:local/NAME for a
+        /// group of them, or the uid in the name's place. Of another organization, once both agreed
         /// that its people may come: outside:ORG for everybody who comes from it, user:ORG:PROVIDER/ID or
         /// group:ORG:PROVIDER/ID. Several (at most 4): the option again
         #[arg(long = "for", value_name = "WHO", value_parser = parse_who, required = true)]
@@ -234,8 +234,10 @@ pub(crate) async fn run(c: &Client, cli: &Cli, cmd: &DenyRuleCmd) -> Result<(), 
             let node = on(cli, org, *whole_org)?;
             let (mut principals, mut except) = (principals.clone(), except.clone());
             for who in principals.iter_mut().chain(&mut except) {
-                if let DenyPrincipal::User(who) = who {
-                    by_uid(c, Some(org), who).await?;
+                match who {
+                    DenyPrincipal::User(who) => user::by_uid(c, Some(org), who).await?,
+                    DenyPrincipal::Group(who) => group::by_uid(c, Some(org), who).await?,
+                    _ => {}
                 }
             }
             let sets = changes.then_some(PermissionSet::Changes);

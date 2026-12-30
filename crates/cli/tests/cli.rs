@@ -9,6 +9,8 @@ use serde_json::{Value, json};
 use torngat_apiserver::{Listener, testing};
 use torngat_store::{Key, Precondition};
 
+#[path = "cli/group.rs"]
+mod group;
 #[path = "cli/operation.rs"]
 mod operation;
 #[path = "cli/service_account.rs"]

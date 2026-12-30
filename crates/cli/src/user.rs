@@ -13,7 +13,8 @@ use uuid::Uuid;
 
 use crate::Cli;
 use crate::common::{
-    answer, encode, list_all, org_and_project, parse, parse_name, print_json, show_list,
+    act_on, answer, encode, etag_of, list_all, org_and_project, parse, parse_name, patch_spec,
+    print_json, show_list,
 };
 use crate::http::{ApiError, Client};
 use crate::input::path_arg;
@@ -21,8 +22,8 @@ use crate::members::confirm;
 use crate::nodes::made_secret;
 use crate::output;
 
-/// What stands in the provider's place for them.
-const LOCAL: &str = "local";
+/// What stands in the provider's place for them, and for their groups.
+pub(crate) const LOCAL: &str = "local";
 
 /// `ORG/USER`.
 #[derive(Debug, Clone)]
@@ -57,21 +58,6 @@ impl UserName {
 
     async fn read(&self, c: &Client) -> Result<Value, String> {
         parse(&c.request("GET", &self.path(), None).await?)
-    }
-
-    /// The etag, for a change that is made on the user as they are now.
-    async fn etag(&self, c: &Client) -> Result<String, String> {
-        let user = self.read(c).await?;
-        let etag = user["metadata"]["etag"].as_str();
-        Ok(etag.ok_or("the answer is not a user")?.to_owned())
-    }
-
-    /// Does `act`, `:disable` for one, and prints the user after it.
-    async fn does(&self, c: &Client, act: &str, body: &Value) -> Result<(), String> {
-        let path = format!("{}:{act}", self.path());
-        let body = body.to_string().into_bytes();
-        answer(&c.request("POST", &path, Some(body)).await?);
-        Ok(())
     }
 }
 
@@ -166,7 +152,7 @@ pub(crate) enum UserCmd {
     },
 }
 
-fn collection(org: &Name) -> String {
+pub(crate) fn collection(org: &Name) -> String {
     format!("/v1/orgs/{org}/users")
 }
 
@@ -199,28 +185,28 @@ pub(crate) async fn run(c: &Client, cli: &Cli, cmd: &UserCmd) -> Result<(), Stri
             one: One { name },
             display_name,
         } => {
-            let body = json!({"spec": {"display_name": display_name}});
-            let body = body.to_string().into_bytes();
-            answer(&c.request("PATCH", &name.path(), Some(body)).await?);
-            Ok(())
+            let spec = json!({"display_name": display_name});
+            patch_spec(c, &name.path(), spec).await.map(drop)
         }
         UserCmd::Rename {
             one: One { name },
             new_name,
         } => {
-            let body = json!({"name": new_name, "etag": name.etag(c).await?});
-            name.does(c, "rename", &body).await
+            let path = name.path();
+            let body = json!({"name": new_name, "etag": etag_of(c, &path).await?});
+            act_on(c, &path, "rename", &body).await
         }
         UserCmd::Disable {
             one: One { name },
             acknowledge_lock_out,
         } => {
             let body = json!({"acknowledge_lock_out": acknowledge_lock_out});
-            name.does(c, "disable", &body).await
+            act_on(c, &name.path(), "disable", &body).await
         }
         UserCmd::Enable(One { name }) => {
-            let body = json!({"etag": name.etag(c).await?});
-            name.does(c, "enable", &body).await
+            let path = name.path();
+            let body = json!({"etag": etag_of(c, &path).await?});
+            act_on(c, &path, "enable", &body).await
         }
         UserCmd::ResetPasskeys {
             one: One { name },
@@ -257,15 +243,17 @@ pub(crate) async fn run(c: &Client, cli: &Cli, cmd: &UserCmd) -> Result<(), Stri
             passkey,
         } => {
             let body = json!({"name": passkey});
-            name.does(c, "removePasskey", &body).await
+            act_on(c, &name.path(), "removePasskey", &body).await
         }
-        UserCmd::RevokeSessions(One { name }) => name.does(c, "revokeSessions", &json!({})).await,
+        UserCmd::RevokeSessions(One { name }) => {
+            act_on(c, &name.path(), "revokeSessions", &json!({})).await
+        }
         UserCmd::Delete {
             one: One { name },
             confirm: confirmed,
         } => {
             // So that another user made under the name meanwhile stays.
-            let etag = encode(&name.etag(c).await?);
+            let etag = encode(&etag_of(c, &name.path()).await?);
             eprintln!("Deleting the user {name} cannot be undone.");
             confirm(("user", &name.user), confirmed.as_ref())?;
             let path = format!("{}?etag={etag}", name.path());
@@ -334,21 +322,31 @@ pub(crate) async fn by_uid(
     org: Option<&Name>,
     who: &mut Identity,
 ) -> Result<(), String> {
+    let hint = "The local user was looked for by their name; local/UID names them without that";
+    by_uid_in(c, org.map(collection), who, hint).await
+}
+
+/// [`by_uid`], of what has its names in the collection `of` of an organization: its users, or their groups.
+/// `hint`: what is said when it is not found.
+pub(crate) async fn by_uid_in(
+    c: &Client,
+    of: Option<String>,
+    who: &mut Identity,
+    hint: &str,
+) -> Result<(), String> {
     let is_uid = Uuid::parse_str(&who.id).is_ok_and(|uid| uid.to_string() == who.id);
     if !is_local(who) || is_uid {
         return Ok(());
     }
-    let user = Name::new(&who.id)
-        .map_err(|_| "local/ takes the name or the uid of a local user of the organization")?;
-    let org = org.ok_or("no organization is named")?.clone();
-    let user = UserName { org, user }.read(c).await.map_err(|e| {
-        format!(
-            "{e}. The local user was looked for by their name; local/UID names them without that"
-        )
-    })?;
-    let uid = user["metadata"]["uid"].as_str();
+    let name = Name::new(&who.id).map_err(
+        |_| "local/ takes the name or the uid of a local user, or of a group of them, of the organization",
+    )?;
+    let of = of.ok_or("no organization is named")?;
+    let found = c.request("GET", &format!("{of}/{name}"), None).await;
+    let found = parse(&found.map_err(|e| format!("{e}. {hint}"))?)?;
+    let uid = found["metadata"]["uid"].as_str();
     who.id = uid
-        .ok_or("what is stored of this user cannot be read, so nothing can name them")?
+        .ok_or("what is stored under this name cannot be read, so nothing can name it")?
         .to_owned();
     Ok(())
 }
@@ -376,12 +374,17 @@ pub(crate) async fn warn_of_codes(c: &Client, org: &Name, what: &str, these: &[G
         }
     };
     for (name, gets) in with_a_code(&users, these) {
-        eprintln!(
-            "warning: a code for a passkey of {name} can still be used: whoever has it {gets} of {org}. If \
-             somebody else can have it, take the {what} away first, then run `torngat user reset-passkeys \
-             {org}/{name} --out FILE`: with the {what}, only the emergency account can make their next code"
-        );
+        say_of_code((org, &name), what, gets);
     }
+}
+
+/// The warning of [`warn_of_codes`], of the user `name` of `org`.
+pub(crate) fn say_of_code((org, name): (&Name, &str), what: &str, gets: &str) {
+    eprintln!(
+        "warning: a code for a passkey of {name} can still be used: whoever has it {gets} of {org}. If \
+         somebody else can have it, take the {what} away first, then run `torngat user reset-passkeys \
+         {org}/{name} --out FILE`: with the {what}, only the emergency account can make their next code"
+    );
 }
 
 /// The names of those of `these`, and of who is in a group that is one, for whom a code can still be used, each

@@ -11,7 +11,8 @@ use crate::access::{ADMIN, On, Where, parse_principal, parse_role};
 use crate::common::{answer, encode, list_all, show_items};
 use crate::http::Client;
 use crate::output;
-use crate::user::{Gets, by_uid, warn_of_codes};
+use crate::user::{Gets, warn_of_codes};
+use crate::{group, user};
 
 #[derive(Subcommand, Debug)]
 pub(crate) enum EligibleCmd {
@@ -28,12 +29,12 @@ pub(crate) enum EligibleCmd {
         /// gives it; local/NAME for a local user of the organization, or their uid in the name's place
         #[arg(long, value_name = "PROVIDER/ID", value_parser = parse_user, required_unless_present = "group")]
         user: Option<Box<Member>>,
-        /// The group whose people may ask, each for themself: PROVIDER/ID; local/UID for a group
-        /// of local users of the organization
+        /// The group whose people may ask, each for themself: PROVIDER/ID; local/NAME for a group
+        /// of local users of the organization, or its uid in the name's place
         #[arg(long, value_name = "PROVIDER/ID", value_parser = parse_group, conflicts_with = "user")]
         group: Option<Box<Member>>,
         /// Who may approve: user:PROVIDER/ID or group:PROVIDER/ID, with user:local/NAME for a local
-        /// user and group:local/UID for a group of them; repeated, 1 to 8. Any one of them is enough,
+        /// user and group:local/NAME for a group of them; repeated, 1 to 8. Any one of them is enough,
         /// and they need no role
         #[arg(long = "approver", value_name = "WHO", value_parser = parse_member, required = true)]
         approvers: Vec<Member>,
@@ -121,21 +122,22 @@ pub(crate) async fn run(c: &Client, cli: &Cli, cmd: &EligibleCmd) -> Result<(), 
         EligibleCmd::Add {
             role,
             role_owner,
-            user,
-            group,
+            user: one,
+            group: several,
             approvers,
             for_at_most,
             on,
         } => {
-            let principal = user.as_ref().or(group.as_ref());
+            let principal = one.as_ref().or(several.as_ref());
             let principal = principal.ok_or("give --user or --group")?;
             let node = on.node(cli)?;
             let path = collection(&node)?;
             let mut principal = Member::clone(principal);
             let mut approvers = approvers.clone();
             for member in std::iter::once(&mut principal).chain(&mut approvers) {
-                if let Member::User(who) = member {
-                    by_uid(c, node.org(), who).await?;
+                match member {
+                    Member::User(who) => user::by_uid(c, node.org(), who).await?,
+                    Member::Group(who) => group::by_uid(c, node.org(), who).await?,
                 }
             }
             let asked = CreateEligibilityRequest {

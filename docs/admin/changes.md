@@ -46,8 +46,8 @@ node; without them no update can be made.
   `user_name`.
 - Commands that name a local user take `user:local/NAME` too, look the user up and send the `uid`: `torngat access grant`, `torngat access
   eligible add`, `torngat access troubleshoot` and `torngat deny-rule create`. The lists show the name beside it.
-- Local users can be in groups, up to 64 in an organization: `/v1/orgs/{org}/groups` ([how](../user/users.md#groups)). Whoever is added
-  to one or removed is signed out. The permissions are new: `iam.groups.list` and `.get` in `admin` and `auditor`, `.create`, `.update`, `.delete`,
+- Local users can be in groups, up to 64 in an organization: `/v1/orgs/{org}/groups` in the API and `torngat group` ([how](../user/users.md#groups)). Whoever is added
+  to one or removed is signed out. Commands that take `user:local/NAME` for a role, an eligibility or a deny rule take `group:local/NAME` too. The permissions are new: `iam.groups.list` and `.get` in `admin` and `auditor`, `.create`, `.update`, `.delete`,
   `.addMember` and `.removeMember` in `admin` alone. A role of an organization's own can have none of
   `.update`, `.addMember` and `.removeMember`.
 - Role bindings, deny rules and eligibilities name such a group by the provider `local` and its uid. A role binding can say `group_gone`, a new

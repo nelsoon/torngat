@@ -22,9 +22,9 @@ The answer has the user, with a `metadata.uid`. The file has a **code**, which i
 - **Give the role `admin`, or an [eligibility](access.md#say-who-may-get-a-role-for-a-time) for it, once she has made her passkey.** A code that was
   made before is still good after either, and whoever has it is then an `admin`, or can become one. The client
   warns you, before it asks for the role, when a code of hers can still be used. If somebody else can have the code, take the role or the
-  eligibility away first, then run `torngat user reset-passkeys acme/marie`: once she has `admin`, only the emergency account can make her next code.
+  eligibility away first, then run `torngat user reset-passkeys acme/marie --out marie-code`: once she has `admin`, only the emergency account can make her next code.
 - **If the file is lost, or the client says that the code may be lost**, the user can be there all the same: they keep the name, and one of the 256 places.
-  Make a new code with `torngat user reset-passkeys acme/marie`, or delete the user.
+  Make a new code with `torngat user reset-passkeys acme/marie --out marie-code`, or delete the user.
 - An organization can have 256 local users, disabled ones included. Service accounts are not among them.
 
 ## Name a user
@@ -105,35 +105,34 @@ sessions end. The passkey that she makes with it replaces them all. For yourself
 
 ## Groups
 
-Local users can be in **groups**, which an `admin` makes in the API. A group of your identity provider is another thing: that one is
+Local users can be in **groups**, which an `admin` makes. A group of your identity provider is another thing: that one is
 managed there.
 
-```
-POST /v1/orgs/acme/groups?group_id=network-team
-{"spec": {"display_name": "Network team"}}
-
-POST /v1/orgs/acme/groups/network-team:addMember
-{"user": "marie"}
+```sh
+torngat group create acme/network-team --display-name "Network team"
+torngat group add-member acme/network-team marie
+torngat access grant viewer group:local/network-team --project acme/web
 ```
 
 - **Whoever is added or removed is signed out**, and has the groups of now once they sign in again. To add somebody who is in the group
   already changes nothing, and so does to remove somebody who is not.
-- `:removeMember`, with the same body, takes somebody out. `GET .../groups/network-team/members` says who is in it, and
-  `status.groups` of a user which groups they are in, by the groups' `uid`.
-- `PATCH` changes the display name, and `:rename` with `{"name": "net"}` the name. It is the same group, with the same members.
-- **A role, a deny rule or an eligibility names a group by `local` and its `uid`**, never by its name:
-  `torngat access grant viewer group:local/0f8c2f0e-6c1d-4a55-8a53-0d8f0c7f9b11 --project acme/web`. In the API it is a `principal` of the kind
-  `group`, with `"provider": "local"`.
+- `torngat group remove-member acme/network-team marie` takes her out. `torngat group list-members acme/network-team` says who is in it, and
+  `torngat user get acme/marie` which groups she is in, by their `uid`.
+- `torngat group update` changes the display name (`--display-name`), and `torngat group rename acme/network-team net` the name. It is the same
+  group, with the same members and roles.
+- **A role, an eligibility and a deny rule take `group:local/network-team`**: the client finds its `uid`, which is what they keep. With
+  `group:local/UID` no group is looked for. The lists show the `uid` alone: `torngat group list --org acme` says which group it is.
 - **To add somebody to a group gives them all that the group has**, also what [another organization](other-organizations.md) gave it. You do
   not see that here: ask them. A deny rule that keeps somebody from giving roles
   (`iam.roleBindings.create`) does not keep them from this: name `iam.groups.addMember` in it too. A group with the role `admin` makes
   everybody in it an administrator: then only the emergency account [makes a new code](#a-passkey-is-lost-or-stolen) for them.
   So add Marie to such a group once she has made her passkey, as with the role itself. When you give a group the role `admin`, or an eligibility
-  for it, the client [warns you](#add-a-user) of each member whose code can still be used. It does not when you add somebody later.
+  for it, the client [warns you](#add-a-user) of each member whose code can still be used, and so it does when you add somebody to such a group. It does not know
+  what another organization gave the group.
 - **A deny rule on a group holds who is in it.** It does not hold an `admin` of the organization: they can take themself
   out, or delete the rule, which no rule can keep them from.
-- The last one who administers your organization by a group is taken out of it only when the request says `"acknowledge_lock_out": true`.
-- `DELETE` deletes a group that has no members and that nothing in your organization names. The refusal says how many members are to be removed, and which role
+- The last one who administers your organization by a group is taken out of it only with `--acknowledge-lock-out`.
+- `torngat group delete` deletes a group that has no members and that nothing in your organization names. The refusal says how many members are to be removed, and which role
   bindings, deny rules and eligibilities. An exception of a deny rule does not count: it then lets nobody through. A group that is made
   later under the name is another. A role that another organization gave the group does not hold back the delete. It stays there, for nobody,
   until they remove it.
@@ -179,7 +178,9 @@ provider: a role that you give to one of them counts.
 | End the sessions; take a passkey away; rename | `POST /v1/orgs/{org}/users/{user}:revokeSessions`; `:removePasskey` with `{"name": "phone"}`; `:rename` with `{"name": "marie-t"}` |
 | Change the display name; delete one | `PATCH`, `DELETE /v1/orgs/{org}/users/{user}` |
 | Groups of local users: create, list, read | `POST /v1/orgs/{org}/groups?group_id=NAME`, `GET` on the same, `GET /v1/orgs/{org}/groups/{group}` |
-| Who is in one; add a user; remove one | `GET /v1/orgs/{org}/groups/{group}/members`, `POST /v1/orgs/{org}/groups/{group}:addMember`, `:removeMember` |
+| Who is in one; add a user; remove one | `GET /v1/orgs/{org}/groups/{group}/members`, `POST /v1/orgs/{org}/groups/{group}:addMember` with `{"user": "marie"}`, `:removeMember` with the same, and `"acknowledge_lock_out": true` for the last `admin` |
 | Change a display name; rename; delete one | `PATCH /v1/orgs/{org}/groups/{group}`, `POST .../{group}:rename`, `DELETE /v1/orgs/{org}/groups/{group}` |
+
+A role, a deny rule and an eligibility name a group by its `uid`: `{"kind": "group", "provider": "local", "id": "UID"}`.
 
 The answer that has a `code` shows it this once. `code_ttl_seconds` says how long it can be used.
