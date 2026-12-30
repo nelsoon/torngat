@@ -123,7 +123,26 @@ passkey of a phone or a computer. The administrator tells you the address of the
 - A code or a passkey that does not work says no more than that: the code can be over, a newer one can have been made, or you can be
   disabled. Ask your administrator.
 - **Your passkey suddenly does not work**: an administrator reset or disabled your account, or somebody who acts as one. Ask.
-- The `torngat` client cannot sign you in yet.
+
+**With the command-line client**, on the machine where your browser is, once you have a passkey:
+
+```sh
+torngat login --user --organization acme --sign-in https://signin.example.com
+```
+
+1. The client needs the API's address and the cluster's CA certificate, as for every command ([Connect](../admin/cli.md#connect)). `--sign-in` is
+   the address of the sign-in page. The API's address must be the one on the network, `https://<controller>:8443`.
+2. Your browser opens that page. It says that the torngat command on this computer signs in as you. **If you did not just type the command
+   yourself, close the page**: whoever sent you there could do all that you can.
+3. Show the passkey. Go back to the terminal: it says as whom you are signed in, and until when.
+
+- The session is named after the organization, or as `--session NAME` says, and is used and ended [as any other](#use-a-session). It lasts as
+  long as your organization chose for the command line, and is not renewed: sign in again.
+- A session of somebody else is not replaced: the command says so and signs nobody in. Give `--session NAME` to keep both.
+- `--no-browser` and `--redirect-port PORT` are as [above](#sign-in), also for a machine that you reach over SSH.
+- Do it on a machine that nobody else uses: another user of it could have you open such a page for a command of theirs.
+- **If the page shows the usual ways to sign in**, and does not ask to let the command in, the address was cut, or the page is of another
+  version than your client: open the whole address that the command shows, or tell your operator.
 
 ## Use a session
 

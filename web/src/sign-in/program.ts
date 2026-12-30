@@ -1,20 +1,25 @@
 import { isName } from '../shared/config'
+import type { Account } from './emergency'
 
-/** A program on this computer that waits to be let in: `torngat login --emergency`. */
-export interface Program {
-  org: string
+/** A program on this computer that waits to be let in as an account: `torngat login --emergency` or `--user`. */
+export interface Program extends Account {
   port: number
   /** The hash of a secret that only the program has. */
   hash: string
 }
 
-/** What the address says of one, `acme/program/<port>/<hash>`: each part by its form, or nothing at all. */
+/**
+ * What the address says of one, `acme/program/<port>/<hash>` and `/user` for a local user: each part by its
+ * form, or nothing at all.
+ */
 export function programIn(fragment: string): Program | null {
-  const [org = '', kind, port = '', hash = '', ...more] = fragment.split('/')
+  const [org = '', what, port = '', hash = '', ...more] = fragment.split('/')
+  const isUser = more.length === 1 && more[0] === 'user'
   const isPort = /^[1-9][0-9]{3,4}$/.test(port) && Number(port) >= 1024 && Number(port) <= 65535
   const isHash = /^[A-Za-z0-9_-]{43}$/.test(hash)
-  if (kind !== 'program' || !isName(org) || !isPort || !isHash || more.length > 0) return null
-  return { org, port: Number(port), hash }
+  if (what !== 'program' || !isName(org) || !isPort || !isHash) return null
+  if (more.length > 0 && !isUser) return null
+  return { org, kind: isUser ? 'user' : 'emergency', port: Number(port), hash }
 }
 
 /**

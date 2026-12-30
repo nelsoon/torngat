@@ -39,9 +39,8 @@ export async function signIn(of: Account, waits: Waits): Promise<void> {
 }
 
 /** Has the passkey let `program` in: a code for it, and nothing for this browser. */
-export async function signInProgram({ org, hash }: Program, waits: Waits): Promise<string> {
-  const of: Account = { org, kind: 'emergency' }
-  const asked = await challenge(of, `challenge?purpose=program&program=${hash}`, waits)
+export async function signInProgram(of: Program, waits: Waits): Promise<string> {
+  const asked = await challenge(of, `challenge?purpose=program&program=${of.hash}`, waits)
   const answer = await show(asked, waits)
   const { code } = await request<{ code: string }>(
     'POST',

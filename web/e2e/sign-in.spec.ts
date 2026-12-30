@@ -51,6 +51,14 @@ const heading = (page: Page) => page.getByRole('heading', { level: 1 })
 const trouble = (page: Page) => page.getByRole('alert')
 const nameField = (page: Page) => page.getByLabel('Name of the new passkey')
 
+/** Has the API answer for a local user what it answers for the emergency account. */
+function forUsers(api: Api) {
+  const answers = Object.entries(usual).filter(([act]) => act.includes(' emergency:'))
+  for (const [act, answer] of answers) {
+    api.answers[`${act}${act.includes('?') ? '&' : '?'}account=user`] = answer
+  }
+}
+
 async function openEmergency(page: Page) {
   // Not only another fragment, which would not load the page again.
   await page.goto('about:blank')
@@ -107,10 +115,7 @@ test('a local user makes a passkey with their name and code, and signs in', asyn
   page,
   api,
 }) => {
-  const answers = Object.entries(usual).filter(([act]) => act.includes(' emergency:'))
-  for (const [act, answer] of answers) {
-    api.answers[`${act}${act.includes('?') ? '&' : '?'}account=user`] = answer
-  }
+  forUsers(api)
   await plugIn(page)
   await page.goto(`${signInPage}/#acme`)
   await press(page, 'Sign in with a passkey')
@@ -282,6 +287,41 @@ test('a program is let in by a form that this computer alone gets', async ({ pag
   program.end()
 })
 
+test('a program is let in as a local user, and the page says so first', async ({ page, api }) => {
+  forUsers(api)
+  await plugIn(page)
+  await makeByCode(page)
+  await press(page, 'Show the new passkey')
+  await expect(heading(page)).toHaveText('The passkey is ready')
+  const program = await listens(api)
+  api.asked.length = 0
+  await page.goto('about:blank')
+  await page.goto(`${signInPage}/#acme/program/${program.port}/${hash}/user`)
+  await expect(heading(page)).toHaveText('Let the torngat command into acme?')
+  const main = page.getByRole('main')
+  await expect(main).toContainText(
+    'The torngat command on this computer signs in to acme as you, a local user, and can do there what you can.',
+  )
+  await expect(main).toContainText('Close this page if you did not just type torngat login --user.')
+  await expect(main).not.toContainText('emergency')
+  await expect(main.getByRole('button')).toHaveText(['Let it in with the passkey'])
+  expect(api.acts()).toEqual([])
+
+  const act = 'signInProgram?account=user'
+  const given = { body: { code: programCode, expires_in: 60 } }
+  api.answers[`POST emergency:${act}`] = [refused, given]
+  await press(page, 'Let it in with the passkey')
+  await expect(trouble(page)).toHaveText(/This passkey did not sign you in to acme/)
+  expect(program.got).toEqual([])
+  await press(page, 'Let it in with the passkey')
+  await expect(page).toHaveURL(`http://127.0.0.1:${program.port}/`)
+  const type = 'application/x-www-form-urlencoded'
+  expect(program.got).toEqual([{ method: 'POST', url: '/', type, body: `code=${programCode}` }])
+  const asked = `challenge?purpose=program&program=${hash}&account=user`
+  expect(api.acts()).toEqual([asked, act, asked, act])
+  program.end()
+})
+
 test('the page takes three parts or none', async ({ page, api }) => {
   await page.addInitScript(() => {
     if (navigator.credentials) navigator.credentials.get = () => Promise.reject(new Error('asked'))
@@ -294,6 +334,15 @@ test('the page takes three parts or none', async ({ page, api }) => {
     `acme/program/04000/${hash}`,
     `acme/program/4000/${hash}x`,
     `acme/program/4000/${hash}/more`,
+    `acme/program/4000/${hash}/`,
+    `acme/program/4000/${hash}/User`,
+    `acme/program/4000/${hash}/users`,
+    `acme/program/4000/${hash}/emergency`,
+    `acme/program/4000/${hash}/user/`,
+    `acme/program/4000/${hash}/user/more`,
+    `acme/program/4000/user/${hash}`,
+    `acme/program/80/${hash}/user`,
+    `acme/program/4000/${hash}x/user`,
     `acme/program/4000@example.com/${hash}`,
     `acme/other/4000/${hash}`,
     `Acme/program/4000/${hash}`,
@@ -309,6 +358,9 @@ test('the page takes three parts or none', async ({ page, api }) => {
   await expect(heading(page)).toHaveText('Let the torngat command into acme?')
   await page.evaluate((to) => (location.hash = to), `beta/program/4000/${hash}`)
   await expect(heading(page)).toHaveText('Let the torngat command into beta?')
+  await expect(page.getByRole('main')).toContainText('It signs in as the emergency account.')
+  await page.evaluate((to) => (location.hash = to), `beta/program/4000/${hash}/user`)
+  await expect(page.getByRole('main')).toContainText('as you, a local user')
   await page.evaluate(() => (location.hash = 'acme'))
   await expect(page.getByLabel('Organization')).toHaveValue('acme')
   expect(api.acts()).toEqual([])

@@ -1,4 +1,4 @@
-//! `torngat login --emergency`: the real binary, with the test as the platform's sign-in page.
+//! `torngat login --emergency` and `--user`: the real binary, with the test as the platform's sign-in page.
 
 use super::*;
 
@@ -6,7 +6,7 @@ use super::*;
 const GOOD: &str = "eyJ.program-secret";
 const PAGE: &str = "https://signin.example.com";
 
-/// A sign-in as the emergency account under way.
+/// A sign-in with a passkey under way.
 struct Waits {
     login: Login,
     port: String,
@@ -15,22 +15,36 @@ struct Waits {
 
 impl Signed {
     fn emergency_command(&self, more: &[&str]) -> Command {
-        let args = "login --organization acme --emergency --no-browser --sign-in";
-        let args: Vec<&str> = args.split(' ').chain([PAGE]).collect();
-        self.command(&self.api, &[&args, more].concat())
+        self.passkey_command("--emergency", more)
+    }
+
+    /// The sign-in as the `account`, `--emergency` or `--user`.
+    fn passkey_command(&self, account: &str, more: &[&str]) -> Command {
+        let args = ["login", "--organization", "acme", account, "--no-browser"];
+        let args = [&args[..], &["--sign-in", PAGE], more].concat();
+        self.command(&self.api, &args)
     }
 
     fn emergency(&self, more: &[&str]) -> Waits {
-        let login = self.begin(self.emergency_command(more));
+        self.waits("--emergency", more)
+    }
+
+    fn waits(&self, account: &str, more: &[&str]) -> Waits {
+        let login = self.begin(self.passkey_command(account, more));
         let at = login.url().strip_prefix(PAGE).unwrap().to_owned();
         let parts: Vec<&str> = at.split('/').collect();
-        let ["", "#acme", "program", port, hash] = parts[..] else {
+        let (redeem, of) = match account {
+            "--user" => (REDEEM_USER, &["user"][..]),
+            _ => (REDEEM, &[][..]),
+        };
+        let ["", "#acme", "program", port, hash, ref whose @ ..] = parts[..] else {
             panic!("{at}")
         };
+        assert_eq!(*whose, *of);
         assert_eq!(hash.len(), 43);
         // The API was asked first, with no code, whether it takes one.
         let asked = self.state().api.pop();
-        assert_eq!(asked, Some((REDEEM.to_owned(), String::new(), false)));
+        assert_eq!(asked, Some((redeem.to_owned(), String::new(), false)));
         let (port, hash) = (port.to_owned(), hash.to_owned());
         Waits { login, port, hash }
     }
@@ -43,7 +57,11 @@ impl Signed {
 
     /// Signs in as the emergency account, whole.
     fn signs_in_as_emergency(&self, more: &[&str]) -> Out {
-        let w = self.emergency(more);
+        self.signs_in_by_passkey("--emergency", more)
+    }
+
+    fn signs_in_by_passkey(&self, account: &str, more: &[&str]) -> Out {
+        let w = self.waits(account, more);
         self.shown(&w, GOOD);
         w.post(GOOD);
         let o = w.end();
@@ -311,4 +329,82 @@ async fn an_emergency_sign_in_takes_no_other_session_s_name() {
     s.signs_in_as_emergency(&["--session", "safe"]);
     assert_eq!(s.kept_as("safe")["token"], session_token(3));
     assert_eq!(s.kept(), before);
+}
+
+/// What `cmd`, which is refused before anybody is sent to a page, says.
+fn refusal(mut cmd: Command) -> String {
+    let o = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).output();
+    let o = o.unwrap();
+    let said = String::from_utf8(o.stderr).unwrap();
+    assert!(!o.status.success(), "{said}");
+    assert!(!said.contains("/program/"), "{said}");
+    said
+}
+
+/// A local user signs in with their passkey as others with an identity provider: the session has the
+/// organization's name, and the user is told by theirs. Their own is replaced; that of anybody else is not, a
+/// local user or not, and the one just made is ended.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_local_user_signs_in_with_a_passkey() {
+    let s = Signed::new(3600).await;
+    let before = s.kept();
+    let said = refusal(s.passkey_command("--user", &[]));
+    let taken = "that is not a local user's: give this one another name with --session";
+    assert!(said.contains(taken), "{said}");
+    assert_eq!(s.sent(), []);
+    assert_eq!(s.kept(), before);
+    std::fs::remove_file(s.path("acme.json")).unwrap();
+
+    let redeem = || (REDEEM_USER.to_owned(), String::new(), false);
+    let ended = |n| (END.to_owned(), session_token(n), false);
+    let o = s.signs_in_by_passkey("--user", &[]);
+    let said = "signed in to acme as marie, session acme, until ";
+    assert!(o.stdout.contains(said), "{}", o.stdout);
+    let kept = s.kept();
+    let whose = json!({"kind": "local_user", "uid": "uid-of-marie"});
+    assert_eq!((&kept["whose"], &kept["refresh"]), (&whose, &json!(null)));
+    assert_eq!(kept["token"], session_token(1));
+    assert_eq!(s.sent(), [redeem()]);
+    let o = s.run(&["api", "GET", PROJECTS]).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert!(!o.stderr.contains("emergency"), "{}", o.stderr);
+    let asked = (format!("GET {PROJECTS}"), session_token(1), false);
+    assert_eq!(s.sent(), [asked]);
+
+    s.signs_in_by_passkey("--user", &[]);
+    assert_eq!(s.sent(), [redeem(), ended(1)]);
+    let before = s.kept();
+    s.state().user = "bob";
+    let w = s.waits("--user", &[]);
+    s.shown(&w, GOOD);
+    w.post(GOOD);
+    let o = w.end();
+    assert_eq!(o.code, 1, "{}", o.stderr);
+    let other = "of another person than the one who signed in now";
+    assert!(o.stderr.contains(other), "{}", o.stderr);
+    assert_eq!(s.kept(), before);
+    assert_eq!(s.sent(), [redeem(), ended(3)]);
+    let o = s.signs_in_by_passkey("--user", &["--session", "bob"]);
+    let said = "signed in to acme as bob, session bob, until ";
+    assert!(o.stdout.contains(said), "{}", o.stdout);
+    assert_eq!(s.kept(), before);
+}
+
+/// A passkey is of one account, and nothing of a provider's sign-in goes with `--user`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_user_s_sign_in_takes_no_other_way_in() {
+    let s = Signed::new(3600).await;
+    for more in [
+        &["--emergency"][..],
+        &["--issuer", "https://idp.test"],
+        &["--client-id", "torngat-cli"],
+        &["--file", FILE],
+    ] {
+        let said = refusal(s.passkey_command("--user", more));
+        assert!(said.contains("cannot be used with"), "{said}");
+    }
+    let args = ["login", "--organization", "acme", "--user"];
+    let said = refusal(s.command(&s.api, &args));
+    assert!(said.contains("--sign-in"), "{said}");
+    assert_eq!(s.sent(), []);
 }

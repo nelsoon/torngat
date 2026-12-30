@@ -47,6 +47,8 @@ const BY_KEY: [&str; 10] = [
 ];
 /// Where a code for a passkey of the emergency account is handed in for a session.
 const REDEEM: &str = "POST /v1/orgs/acme/emergency:redeem";
+/// The same for a passkey of a local user.
+const REDEEM_USER: &str = "POST /v1/orgs/acme/emergency:redeem?account=user";
 /// What the API answers to anything but `whoami`.
 const OBJECT: &str = r#"{"metadata": {"etag": "1"}, "spec": {}}"#;
 /// A command of two requests: it reads the object, then changes it on the etag read.
@@ -86,6 +88,8 @@ struct State {
     /// The codes for a passkey of the emergency account that it takes once, each with the hash of the secret
     /// that it is good with.
     codes: HashMap<String, String>,
+    /// The local user whose passkey a code is for; none: `marie`.
+    user: &'static str,
     /// What it answers where one is handed in: to no code, if not `400`, and to any code.
     to_no_code: Option<u16>,
     to_a_code: Option<u16>,
@@ -419,7 +423,7 @@ fn api_double(state: Arc<Mutex<State>>) -> axum::Router {
             (StatusCode::UNAUTHORIZED, axum::Json(refused)).into_response()
         };
         let at = |t: OffsetDateTime| t.format(&Rfc3339).unwrap();
-        if asked == REDEEM {
+        if [REDEEM, REDEEM_USER].contains(&asked.as_str()) {
             assert_eq!(header, None);
             let body: Value = serde_json::from_slice(body).unwrap();
             let status = match body == json!({}) {
@@ -443,9 +447,15 @@ fn api_double(state: Arc<Mutex<State>>) -> axum::Router {
             s.sessions.insert(made.clone(), until);
             // What END looks for.
             s.renewable.insert(made.clone(), until);
+            let mut who = json!({"kind": "user", "subject": "emergency", "until": at(until)});
+            if asked == REDEEM_USER {
+                let user = if s.user.is_empty() { "marie" } else { s.user };
+                who["subject"] = json!(format!("uid-of-{user}"));
+                who["user_name"] = json!(user);
+            }
             let answer = json!({"token": made, "session": {"id": "1", "client": "cli",
                 "create_time": at(ahead(0)), "expire_time": at(until), "expires_in": 3600},
-                "who": {"kind": "user", "subject": "emergency", "until": at(until)}});
+                "who": who});
             return (StatusCode::CREATED, axum::Json(answer)).into_response();
         }
         let Some(until) = taken.get(&token).copied() else {

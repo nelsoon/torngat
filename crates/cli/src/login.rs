@@ -47,7 +47,7 @@ use crate::issuer::{Issuer, known_error};
 use crate::login_file;
 use crate::output::sanitize;
 use crate::provider::read_ca;
-use crate::session::{AtProvider, Place, Refresh, Secret, SignedIn, Told};
+use crate::session::{Account, AtProvider, Place, Refresh, Secret, SignedIn, Told};
 
 mod emergency;
 
@@ -89,19 +89,26 @@ pub(crate) struct LoginArgs {
     pub organization: Option<Name>,
     /// Sign in as the organization's emergency account, with one of its passkeys, on the platform's sign-in
     /// page: for when nobody can sign in at an identity provider, or there is none yet
-    #[arg(long, requires_all = ["organization", "sign_in"], conflicts_with_all = [
+    #[arg(long, group = "passkey", requires_all = ["organization", "sign_in"], conflicts_with_all = [
         "file", "issuer", "client_id", "scopes", "no_refresh", "redirect_host", "issuer_ca_file",
         "client_secret_file",
     ])]
     emergency: bool,
+    /// Sign in as a local user of the organization, with your passkey, on the platform's sign-in page: for who
+    /// has an account in the organization itself, and not at an identity provider
+    #[arg(long, group = "passkey", requires_all = ["organization", "sign_in"], conflicts_with_all = [
+        "file", "issuer", "client_id", "scopes", "no_refresh", "redirect_host", "issuer_ca_file",
+        "client_secret_file",
+    ])]
+    user: bool,
     /// The address of the platform's sign-in page, as your operator told you
-    #[arg(long, value_name = "URL", requires = "emergency", value_parser = emergency::page_at)]
+    #[arg(long, value_name = "URL", requires = "passkey", value_parser = emergency::page_at)]
     sign_in: Option<String>,
     /// The identity provider's address, exactly as the organization recorded it
-    #[arg(long, required_unless_present_any = ["file", "emergency"])]
+    #[arg(long, required_unless_present_any = ["file", "emergency", "user"])]
     pub issuer: Option<String>,
     /// The client id made at the provider for signing in to Torngat
-    #[arg(long, required_unless_present_any = ["file", "emergency"])]
+    #[arg(long, required_unless_present_any = ["file", "emergency", "user"])]
     pub client_id: Option<String>,
     /// Another scope to ask for besides `openid` and the login file's; again for more. Many providers let a session be
     /// renewed only with `offline_access`
@@ -135,7 +142,11 @@ pub(crate) async fn login(cli: &Cli, a: &LoginArgs) -> Result<(), String> {
     if let Some(organization) = &a.organization {
         refuse_the_platform_s(organization)?;
         if let Some(sign_in) = &a.sign_in {
-            return emergency::login(cli, a, organization, sign_in).await;
+            let account = match a.user {
+                true => Account::User,
+                false => Account::Emergency,
+            };
+            return emergency::login(cli, a, (organization, account), sign_in).await;
         }
     }
     let (file, cluster_ca, replaced) = match &a.file {

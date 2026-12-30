@@ -88,6 +88,9 @@ export const strings = {
           'This code does not work, or no longer. Check the organization, then ask for a new code.',
         doneText: (name: string, org: string) =>
           `"${name}" now opens the emergency account of ${org}.`,
+        programText: (org: string) =>
+          `The torngat command on this computer gets full control of ${org} for one hour. It signs in as the emergency account.`,
+        programClose: 'Close this page if you did not just type torngat login --emergency.',
       },
       user: {
         title: (org: string) => `Sign in to ${org} with a passkey`,
@@ -96,15 +99,15 @@ export const strings = {
         codeRefused:
           "This code does not work, or no longer. Check the organization and your user name, then ask your organization's administrator for a new code.",
         doneText: (name: string, org: string) => `"${name}" now signs you in to ${org}.`,
+        programText: (org: string) =>
+          `The torngat command on this computer signs in to ${org} as you, a local user, and can do there what you can.`,
+        programClose: 'Close this page if you did not just type torngat login --user.',
       },
     },
     withPasskey: 'Sign in with the passkey',
     another: 'Add another passkey',
 
     program: (org: string) => `Let the torngat command into ${org}?`,
-    programText: (org: string) =>
-      `The torngat command on this computer gets full control of ${org} for one hour. It signs in as the emergency account.`,
-    programClose: 'Close this page if you did not just type torngat login --emergency.',
     programLetIn: 'Let it in with the passkey',
 
     codeTitle: (org: string) => `Make a passkey for ${org}`,
