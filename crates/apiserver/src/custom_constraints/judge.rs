@@ -22,7 +22,7 @@ use serde_json::Value;
 use torngat_api::constraints::Violation;
 use torngat_api::custom_constraint::views::{Input, ProjectView, Seen};
 use torngat_api::custom_constraint::{
-    Failure, ConstrainedKind, ConstrainedMethod, MAX_DEPTH, MAX_NODES, StoredCustomConstraint,
+    ConstrainedKind, ConstrainedMethod, Failure, MAX_DEPTH, MAX_NODES, StoredCustomConstraint,
 };
 use torngat_api::{Name, Object, Scope};
 use torngat_formula_client::message::Failed;

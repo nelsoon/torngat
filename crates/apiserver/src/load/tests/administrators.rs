@@ -2,8 +2,8 @@
 //! no identity provider is recorded before that account opens, through the gate and decided by the roles in
 //! the store. How it comes to another one is in `tokens/emergency/way_in.rs`.
 
-use super::suspension::LEVELS;
 use super::grants::parsed;
+use super::suspension::LEVELS;
 use super::*;
 
 const FIRST_CODE: &str = "/v1/platform/organizations/fresh:newSetupCode";

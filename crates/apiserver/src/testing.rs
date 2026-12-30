@@ -196,7 +196,7 @@ pub async fn write_project(store: &Store, org: &str, project: &str) {
 /// Opens the super admin of `org`, which is there: what comes before an identity provider is recorded.
 pub async fn open_super_admin(store: &Store, org: &str) {
     use torngat_accounts::testing::{Device, opened, site};
-    use torngat_iam::{super_admin_path, super_admin_code_path};
+    use torngat_iam::{super_admin_code_path, super_admin_path};
 
     let org = torngat_api::Name::new(org).unwrap();
     let of = torngat_api::Scope::Organization { org: org.clone() };

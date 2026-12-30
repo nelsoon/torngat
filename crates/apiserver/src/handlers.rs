@@ -408,7 +408,11 @@ const NOT_STARTED: &str =
 
 /// Gives those of `instances`, of the project `of`, that a suspension keeps on no node, the message
 /// that says why. The suspensions are read only when there is such an instance.
-async fn say_suspended(st: &AppState, of: &Scope, instances: &mut [Instance]) -> Result<(), ApiError> {
+async fn say_suspended(
+    st: &AppState,
+    of: &Scope,
+    instances: &mut [Instance],
+) -> Result<(), ApiError> {
     let waits = |i: &&mut Instance| {
         i.status.node.is_none()
             && i.metadata.delete_time.is_none()

@@ -9,10 +9,12 @@ fn main() -> std::io::Result<()> {
     std::io::stdin().read_to_string(&mut all)?;
     let said: String = all
         .split_terminator('\0')
-        .map(|formula| match torngat_api::custom_constraint::scan(formula) {
-            Ok(()) => "1\n",
-            Err(_) => "0\n",
-        })
+        .map(
+            |formula| match torngat_api::custom_constraint::scan(formula) {
+                Ok(()) => "1\n",
+                Err(_) => "0\n",
+            },
+        )
         .collect();
     std::io::stdout().write_all(said.as_bytes())
 }

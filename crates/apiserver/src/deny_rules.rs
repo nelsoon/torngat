@@ -31,6 +31,7 @@ use crate::auth::Authorized;
 use crate::conditions::save::Checked;
 use crate::crud::{CAS_RETRIES, Params, invalid, retry_wait};
 use crate::custom_roles::as_read;
+use crate::external::{Agreed, Others, agreed_with, not_agreed};
 use crate::handlers::{
     DeleteQuery, ListQuery, ListResponse, body, in_own_task, last_segment, name, now, query,
 };
@@ -38,7 +39,6 @@ use crate::identity_providers::nameable;
 use crate::load::NodeRead;
 use crate::local_users::{self, These, is_local};
 use crate::merge::Tagged;
-use crate::external::{Agreed, Others, agreed_with, not_agreed};
 use crate::pages;
 use crate::revision::{check_etag, etag};
 use crate::role_bindings::{is_own_local, named_to, shown_author, some_of, still_there, write_on};

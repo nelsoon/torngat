@@ -880,9 +880,11 @@ async fn a_suspension_of_an_earlier_project_holds_nothing() {
     let uid = e.web_uid().await;
     for uri in [&delete_of(uid), ORG] {
         let suspension = suspension_of(uri);
-        let put = e
-            .store
-            .put(suspension.clone(), b"no record".to_vec(), Precondition::None);
+        let put = e.store.put(
+            suspension.clone(),
+            b"no record".to_vec(),
+            Precondition::None,
+        );
         put.await.unwrap();
         let before = e.store.export().await.unwrap();
         let (s, why) = e.answer("DELETE", uri).await;

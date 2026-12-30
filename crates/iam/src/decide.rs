@@ -1085,7 +1085,11 @@ impl Steps {
             return Ok(refused);
         }
         let is_refused = q.suspended()?.refuses(q.permission);
-        Ok(if is_refused { Outcome::Suspended } else { outcome })
+        Ok(if is_refused {
+            Outcome::Suspended
+        } else {
+            outcome
+        })
     }
 }
 

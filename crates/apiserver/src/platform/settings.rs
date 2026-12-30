@@ -5,9 +5,9 @@ use axum::extract::rejection::JsonRejection;
 use axum::{Extension, Json};
 use torngat_api::Etag;
 use torngat_api::settings::{
-    BootSettings, ImageSettings, LevelHold, LevelSettings, NewNodes, DefaultNodeRolesSettings, NodeStreams,
-    NodeStreamsSettings, NodeWrites, NodeWritesChange, NodeWritesSettings, StreamsFrom,
-    TpmSettings,
+    BootSettings, DefaultNodeRolesSettings, ImageSettings, LevelHold, LevelSettings, NewNodes,
+    NodeStreams, NodeStreamsSettings, NodeWrites, NodeWritesChange, NodeWritesSettings,
+    StreamsFrom, TpmSettings,
 };
 use torngat_members::level::{self, LevelError, Stored};
 use torngat_pki::{BOOT_POLICY_KEY, BOOT_POLICY_VERSION, BootPolicy, TPM_POLICY_KEY, TpmPolicy};
@@ -218,7 +218,9 @@ fn new_nodes_key() -> Result<Key, ApiError> {
 
 /// The setting and the etag of its record (that of revision 0: no record yet, which reads no
 /// role). A stored value that does not decode is an error, never read as a value.
-pub async fn get_new_nodes(State(st): State<AppState>) -> Result<Json<DefaultNodeRolesSettings>, ApiError> {
+pub async fn get_new_nodes(
+    State(st): State<AppState>,
+) -> Result<Json<DefaultNodeRolesSettings>, ApiError> {
     let (roles, etag) = match st.seam.get(&new_nodes_key()?).await? {
         Some(v) => (
             NewNodes::decode(&v.value)

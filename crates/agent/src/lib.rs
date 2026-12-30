@@ -3470,7 +3470,8 @@ pub async fn reconcile<'s, R: Runtime>(
     // What an instance is to do. Being deleted, it must not run: stopped (never started), and
     // reported stopped at the generation that carries the delete, which is what lets the
     // controller remove it. Suspended, likewise.
-    let power = |i: &Instance, suspended: bool| match i.metadata.delete_time.is_some() || suspended {
+    let power = |i: &Instance, suspended: bool| match i.metadata.delete_time.is_some() || suspended
+    {
         true => PowerState::Stopped,
         false => i.spec.power_state,
     };

@@ -165,9 +165,15 @@ async fn a_suspension_is_made_read_and_lifted() {
         for list in [SUSPENSIONS.to_owned(), format!("{SUSPENSIONS}?org=acme")] {
             assert_eq!(e.items(&list).await, [listed.clone()], "{list}");
         }
-        let of_web = e.items(&format!("{SUSPENSIONS}?org=acme&project=web")).await;
+        let of_web = e
+            .items(&format!("{SUSPENSIONS}?org=acme&project=web"))
+            .await;
         assert_eq!(of_web.len(), usize::from(project));
-        assert!(e.items(&format!("{SUSPENSIONS}?org=acme-2")).await.is_empty());
+        assert!(
+            e.items(&format!("{SUSPENSIONS}?org=acme-2"))
+                .await
+                .is_empty()
+        );
         let theirs = e.items(OF_ACME).await;
         assert_eq!((theirs.len(), &theirs[0]["reason"]), (1, &json!("unpaid")));
         // Words that no id and no time can hold by chance, as `4711` could (#139).
@@ -182,7 +188,9 @@ async fn a_suspension_is_made_read_and_lifted() {
         assert_eq!(resumed["resumed"]["reason"], "paid");
         assert_eq!(e.store.get(&suspension).await.unwrap(), None);
         assert!(e.items(SUSPENSIONS).await.is_empty() && e.items(OF_ACME).await.is_empty());
-        let ended = e.items(&format!("{SUSPENSIONS}?state=resumed&org=acme")).await;
+        let ended = e
+            .items(&format!("{SUSPENSIONS}?state=resumed&org=acme"))
+            .await;
         assert_eq!(ended, [resumed]);
         let of_web = format!("{SUSPENSIONS}?state=resumed&org=acme&project=web");
         assert_eq!(e.items(&of_web).await.len(), usize::from(project));
@@ -228,7 +236,10 @@ async fn a_gone_or_missing_node_is_not_suspended() {
     }
     // What only the platform sets is refused by its name in a resume too, as in every create.
     let of = json!({"organization": "acme", "reason": "x"});
-    for (uri, good) in [(format!("{SUSPENSIONS}/{id}:resume"), why), (LIFT.into(), of)] {
+    for (uri, good) in [
+        (format!("{SUSPENSIONS}/{id}:resume"), why),
+        (LIFT.into(), of),
+    ] {
         for (field, name_it) in [
             ("metadata", true),
             ("status", true),
@@ -287,7 +298,11 @@ async fn a_suspension_that_cannot_be_read_is_lifted_by_the_names() {
     let resumed = e.ok("POST", LIFT, Some(by_name.clone())).await;
     assert_eq!(resumed["resumed"]["reason"], "damaged");
     assert!(e.items(SUSPENSIONS).await.is_empty());
-    assert!(e.items(&format!("{SUSPENSIONS}?state=resumed")).await.is_empty());
+    assert!(
+        e.items(&format!("{SUSPENSIONS}?state=resumed"))
+            .await
+            .is_empty()
+    );
 
     // Of an object that is not the one there now, and on a state that cannot be read.
     let made = e.ok("POST", SUSPENSIONS, Some(asked(true))).await;
@@ -310,7 +325,11 @@ async fn a_suspension_that_cannot_be_read_is_lifted_by_the_names() {
         let resume = format!("{SUSPENSIONS}/{}:resume", made["uid"].as_str().unwrap());
         let resumed = e.ok("POST", &resume, Some(json!({"reason": "x"}))).await;
         assert_eq!(resumed["uid"], made["uid"], "{left}");
-        assert_eq!(e.store.get(&web_suspension()).await.unwrap(), None, "{left}");
+        assert_eq!(
+            e.store.get(&web_suspension()).await.unwrap(),
+            None,
+            "{left}"
+        );
         e.put(web_suspension(), hold.to_string()).await;
     }
     e.store.shutdown().await.unwrap();
@@ -738,7 +757,10 @@ async fn a_suspension_is_changed() {
         (&resumed["changes"], &resumed["etag"]),
         (&back["changes"], &Value::Null)
     );
-    assert_eq!(e.items(&format!("{SUSPENSIONS}?state=resumed")).await, [resumed]);
+    assert_eq!(
+        e.items(&format!("{SUSPENSIONS}?state=resumed")).await,
+        [resumed]
+    );
     assert_eq!(e.call("PATCH", &one, to("allowed", None)).await.0, 404);
 
     // One can be made so.
@@ -781,7 +803,10 @@ async fn a_suspension_can_always_be_made_stricter() {
         let resume = format!("{one}:resume");
         let resumed = e.ok("POST", &resume, Some(json!({"reason": reason}))).await;
         assert_eq!(resumed["changes"], full["changes"]);
-        assert_eq!(e.items(&format!("{SUSPENSIONS}?state=resumed")).await, [resumed]);
+        assert_eq!(
+            e.items(&format!("{SUSPENSIONS}?state=resumed")).await,
+            [resumed]
+        );
         e.store.shutdown().await.unwrap();
     }
 }
@@ -814,7 +839,10 @@ async fn a_suspension_that_cannot_be_changed_is_lifted() {
         resumed["changes"].as_array().unwrap().len(),
         holds::MAX_CHANGES
     );
-    assert_eq!(e.items(&format!("{SUSPENSIONS}?state=resumed")).await, [resumed]);
+    assert_eq!(
+        e.items(&format!("{SUSPENSIONS}?state=resumed")).await,
+        [resumed]
+    );
 
     let made = e.ok("POST", SUSPENSIONS, Some(asked(true))).await;
     let one = format!("{SUSPENSIONS}/{}", made["uid"].as_str().unwrap());

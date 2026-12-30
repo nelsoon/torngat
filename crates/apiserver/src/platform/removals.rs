@@ -39,8 +39,8 @@ use torngat_api::{Name, Scope};
 use time::Duration;
 use torngat_api::compute::Instance;
 use torngat_api::node::{
-    FORCE_WAIT_DEFAULT_SECONDS, ForceRemoveRole, RemoveMember, MemberState, MembershipReport, Node,
-    RemovalHolder, Role, RoleRemoval, RoleRemovalList, CancelForceRemoveRole,
+    CancelForceRemoveRole, FORCE_WAIT_DEFAULT_SECONDS, ForceRemoveRole, MemberState,
+    MembershipReport, Node, RemovalHolder, RemoveMember, Role, RoleRemoval, RoleRemovalList,
 };
 use torngat_iam::Principal;
 use torngat_members::cleared::How;

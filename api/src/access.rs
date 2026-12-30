@@ -295,7 +295,8 @@ pub enum Actor {
     /// A person of the organization, or of another one that has a role in it.
     User(Identity),
     /// The organization's own, of which there is one.
-    #[serde(rename = "emergency_account")] SuperAdmin {},
+    #[serde(rename = "emergency_account")]
+    SuperAdmin {},
     ServiceAccount(AccountRef),
     /// The platform's operator, with an administrator's key.
     AdminKey {

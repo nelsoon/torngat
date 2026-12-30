@@ -2,11 +2,11 @@
 //! `partner`, whose one program works for two customers. What it has in every case of a small world is in
 //! `small_world.rs`.
 
-use torngat_api::deny::{DenyPrincipal, NewDenyRuleSpec, ExternalOrganization, PermissionSet};
+use torngat_api::deny::{DenyPrincipal, ExternalOrganization, NewDenyRuleSpec, PermissionSet};
 use torngat_api::iam::{AccountOwner, AccountRef, Node, Principal as Grantee};
 use torngat_iam::{
-    Account, ActingFor, Catalogue, DenyRuleRecord, Format, Suspended, Give, Outcome, Permission,
-    Provider, StoredDenyRule, WITHHELD_FROM_ACCOUNTS, Who, belongs, decide, is_guest,
+    Account, ActingFor, Catalogue, DenyRuleRecord, Format, Give, Outcome, Permission, Provider,
+    StoredDenyRule, Suspended, WITHHELD_FROM_ACCOUNTS, Who, belongs, decide, is_guest,
     is_last_administrator, may_give,
 };
 

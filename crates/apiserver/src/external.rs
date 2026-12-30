@@ -19,15 +19,15 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use axum::extract::{Extension, Path, State};
 use tokio::time::Instant;
-use torngat_api::identity::IdentityProvider;
 use torngat_api::external::{
-    AgreementState, MAX_INBOUND, MAX_OUTBOUND, ExternalAgreement, ExternalError,
+    AgreementState, ExternalAgreement, ExternalError, MAX_INBOUND, MAX_OUTBOUND,
     PutExternalAgreementRequest,
 };
+use torngat_api::identity::IdentityProvider;
 use torngat_api::tenancy::State as Life;
 use torngat_api::view::Empty;
 use torngat_api::{Etag, Name, Scope};
-use torngat_iam::{Format, Suspended, Outside, Principal, Provider, StoredAgreement};
+use torngat_iam::{Format, Outside, Principal, Provider, StoredAgreement, Suspended};
 use torngat_store::{
     Condition, Key, MAX_SET_KEYS, Operation, Prefix, ReadSet, StoreError, Versioned,
 };
@@ -217,10 +217,19 @@ pub(crate) async fn agreed_with(
         for (home, providers) in these {
             let its = EACH + providers.len().min(MOST);
             let its: Vec<_> = read.by_ref().take(its).collect();
-            let [(key, state), (_, inbound_access), (_, outbound_access), records @ ..] = its.as_slice() else {
+            let [
+                (key, state),
+                (_, inbound_access),
+                (_, outbound_access),
+                records @ ..,
+            ] = its.as_slice()
+            else {
                 return Err(ApiError::Internal("a read without its keys".into()));
             };
-            let since = agreed_since((at, inbound_access.as_ref()), (home, outbound_access.as_ref()));
+            let since = agreed_since(
+                (at, inbound_access.as_ref()),
+                (home, outbound_access.as_ref()),
+            );
             let (Some(state), Some(_)) = (state, since) else {
                 continue;
             };
@@ -480,7 +489,10 @@ async fn change(
                     update_time: now(),
                     updated_by: by.author(),
                 };
-                let how = format!("set: inbound_access {}, outbound_access {}", new.inbound_access, new.outbound_access);
+                let how = format!(
+                    "set: inbound_access {}, outbound_access {}",
+                    new.inbound_access, new.outbound_access
+                );
                 let value = record.encode();
                 (
                     Some(value.map_err(|e| ApiError::Internal(e.to_string()))?),

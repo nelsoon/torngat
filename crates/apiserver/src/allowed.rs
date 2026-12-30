@@ -15,11 +15,10 @@
 //! What is said of the name of an organization that is not there is taken as of any other.
 
 use axum::extract::{Extension, Path, State};
-use torngat_api::iam::Node;
 use torngat_api::external::{
-    ExternalId, AllowExternalRequest, AllowedExternal, MAX_ACCOUNTS_OUTBOUND,
-    NewExternalIdRequest,
+    AllowExternalRequest, AllowedExternal, ExternalId, MAX_ACCOUNTS_OUTBOUND, NewExternalIdRequest,
 };
+use torngat_api::iam::Node;
 use torngat_api::tenancy::StateKey;
 use torngat_api::view::Empty;
 use torngat_api::{Etag, Name};

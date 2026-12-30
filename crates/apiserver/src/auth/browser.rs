@@ -33,8 +33,8 @@ use super::exchange::{TRIES, as_it_was, encoded, organization};
 use super::session::{Current, NotIn, Open, Sent, is_web, still_vouched};
 use super::*;
 use crate::answer::{Answer, Answered, Show};
-use crate::handlers::{in_own_task, now};
 use crate::external::{agreed_since, both};
+use crate::handlers::{in_own_task, now};
 use crate::shape::Form;
 use crate::web::{Cookies, WebInterface, pass_cookie, secret_header};
 
@@ -200,7 +200,10 @@ async fn still_agreed(
     let read = state.seam.read_set(set, state.loads.by()).await;
     let mut values = read.map_err(|e| unwritten(&e))?.keys.into_iter();
     let (inbound_access, outbound_access) = (values.next().flatten(), values.next().flatten());
-    match agreed_since((at, inbound_access.as_ref()), (home, outbound_access.as_ref())) {
+    match agreed_since(
+        (at, inbound_access.as_ref()),
+        (home, outbound_access.as_ref()),
+    ) {
         Some(since) if since < revision => {}
         _ => return Err(ApiError::SessionEnded),
     }

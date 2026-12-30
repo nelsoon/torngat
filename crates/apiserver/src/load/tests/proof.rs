@@ -336,7 +336,10 @@ async fn a_suspension_decided_before_its_grant_went_is_refused() {
                     let body = json!({"deletes": "allowed", "reason": "abuse"});
                     (format!("{SUSPENSIONS}/{id}"), body)
                 } else {
-                    (format!("{SUSPENSIONS}/{id}:resume"), json!({"reason": "paid"}))
+                    (
+                        format!("{SUSPENSIONS}/{id}:resume"),
+                        json!({"reason": "paid"}),
+                    )
                 }
             }
             "resumed unread" => {

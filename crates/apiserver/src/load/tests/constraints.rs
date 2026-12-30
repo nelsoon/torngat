@@ -416,7 +416,10 @@ async fn an_unreadable_record_is_replaceable() {
             let why = "the constraints of orgs/acme cannot be read, so nothing was made or changed: its \
                        administrator sets them again";
             assert_eq!(error["message"], why, "{kind}");
-            assert_eq!(error["details"][0]["reason"], "CONSTRAINTS_UNREADABLE", "{kind}");
+            assert_eq!(
+                error["details"][0]["reason"], "CONSTRAINTS_UNREADABLE",
+                "{kind}"
+            );
         }
         // To come again does not help, and nobody is told to. Who may not make it is not told at all.
         let uri = format!("{PROJECT}/volumes?volume_id=new");

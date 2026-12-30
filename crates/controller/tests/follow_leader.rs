@@ -3084,10 +3084,14 @@ async fn an_upload_on_a_controller_that_does_not_lead_outlasts_a_suspension() {
     assert!(holds(&three, a, uid).await, "removed while suspended");
     let leader = three.leader().await;
     leader.delete(suspension, Precondition::None).await.unwrap();
-    until("removed after the suspension ends", Duration::from_secs(20), || {
-        days_pass();
-        holds_nothing(&three, a, uid)
-    })
+    until(
+        "removed after the suspension ends",
+        Duration::from_secs(20),
+        || {
+            days_pass();
+            holds_nothing(&three, a, uid)
+        },
+    )
     .await;
 }
 

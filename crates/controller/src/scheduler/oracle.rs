@@ -638,7 +638,10 @@ fn the_core_places_nothing_suspended_and_the_rest_as_the_old_pass() {
         }
     }
     assert!(placed >= 100, "{placed} placed");
-    assert!(fewer >= 100, "{fewer} steps where the suspension left some out");
+    assert!(
+        fewer >= 100,
+        "{fewer} steps where the suspension left some out"
+    );
 }
 
 /// Nodes with the same free memory are filled from the last in key order, then the one before:

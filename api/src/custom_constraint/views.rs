@@ -188,10 +188,20 @@ impl<S: Default> Input<S> {
         resource: impl Into<Seen<S>>,
         project: ProjectView,
     ) -> Self {
-        Self::new(ConstrainedMethod::Update, old.into(), resource.into(), project)
+        Self::new(
+            ConstrainedMethod::Update,
+            old.into(),
+            resource.into(),
+            project,
+        )
     }
 
-    fn new(method: ConstrainedMethod, old: Seen<S>, resource: Seen<S>, project: ProjectView) -> Self {
+    fn new(
+        method: ConstrainedMethod,
+        old: Seen<S>,
+        resource: Seen<S>,
+        project: ProjectView,
+    ) -> Self {
         Self {
             resource,
             old,

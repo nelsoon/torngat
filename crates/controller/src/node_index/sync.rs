@@ -1396,7 +1396,7 @@ mod tests {
     /// known: the kind cannot be read for it, never "nothing is suspended".
     #[test]
     fn holds_always_go_also_empty_and_keep_their_revision_while_unchanged() {
-        use crate::node_index::tests::{suspension_key, ikey, instance, node_record, node_uid};
+        use crate::node_index::tests::{ikey, instance, node_record, node_uid, suspension_key};
         let layout = super::super::Layout::new().unwrap();
         let node = Name::new("n1").unwrap();
         let key = keys::node(&node).unwrap();

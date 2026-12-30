@@ -621,7 +621,10 @@ async fn own_limits_that_cannot_be_read_hold_every_create_and_change() {
     assert_eq!(status, 200, "{said}");
     let (status, said) = e.power("one", "start").await;
     let reason = &said["error"]["details"][0]["reason"];
-    assert_eq!((status, reason), (503, &json!("CUSTOM_CONSTRAINTS_UNREADABLE")));
+    assert_eq!(
+        (status, reason),
+        (503, &json!("CUSTOM_CONSTRAINTS_UNREADABLE"))
+    );
     let one = format!("{PROJECT}/instances/one");
     let (status, said) = e.ask("DELETE", &one, json!(null)).await;
     assert_eq!(status, 200, "{said}");

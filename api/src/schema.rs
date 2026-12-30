@@ -14,12 +14,12 @@ use schemars::transform::RecursiveTransform;
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde_json::{Map, Value, json};
 
+use crate::external::ExternalId;
 use crate::iam::{PLATFORM_ROLE_PREFIX, RoleName};
 use crate::meta::ObjectMeta;
 use crate::name::MAX_NAME_LEN;
 use crate::network::{Cidr, IpRange};
 use crate::node::{Role, UNKNOWN_PARTS, UnknownParts};
-use crate::external::ExternalId;
 use crate::view::{View, ViewMeta};
 use crate::{Name, Object};
 

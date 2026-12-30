@@ -6,8 +6,8 @@ use super::super::conditions::open;
 use super::super::conditions::saved::knows_tags;
 use super::super::custom::{READS, give_own};
 use super::super::custom_routes::{NEW_OPS, OPS, refused};
-use super::super::suspension::LEVELS;
 use super::super::grants::give;
+use super::super::suspension::LEVELS;
 use super::super::tags::{ENV, KEYS, PROD, env_key};
 use super::*;
 

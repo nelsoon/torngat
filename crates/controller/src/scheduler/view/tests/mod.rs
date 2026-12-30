@@ -24,10 +24,10 @@ use super::*;
 use crate::node_index::tests::{caller, ikey, instance, logged, n, node_uid, okey, store};
 use crate::{Controller, keys};
 
-mod suspension;
 mod history;
 mod parked;
 mod starts;
+mod suspension;
 
 /// `ctl`'s store with the store's own bounds, for the test's own writes and reads: a test gives
 /// the controller's handle short ones (300 ms, 1 s) only for the passes it stalls (#139: through

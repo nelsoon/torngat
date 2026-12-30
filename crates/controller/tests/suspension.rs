@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use common::{Env, env_with, n, node_cfg};
 use serde_json::{Value, json};
-use torngat_agent::holds::{SUSPENDED, NOT_TOLD, Standing};
+use torngat_agent::holds::{NOT_TOLD, SUSPENDED, Standing};
 use torngat_agent::runtime::{INTERFACES_TAKEN, PROCESS_ENDED};
 use torngat_agent::{AgentConfig, FakeRuntime, Runtime};
 use torngat_api::Scope;
@@ -172,7 +172,10 @@ async fn an_instance_placed_as_the_suspension_lands_never_starts() {
         .await;
         assert_eq!(runtime.starts(*uid), 0);
     }
-    assert!(runtime.running().await.contains(&other_uid), "not suspended");
+    assert!(
+        runtime.running().await.contains(&other_uid),
+        "not suspended"
+    );
     assert!(!s.is_finished());
     s.abort();
     e.store.shutdown().await.unwrap();

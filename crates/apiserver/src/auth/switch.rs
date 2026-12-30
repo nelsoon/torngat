@@ -34,7 +34,7 @@ use torngat_api::external::ExternalId;
 use torngat_api::session::{ImpersonateRequest, SwitchSessionRequest};
 use torngat_api::tenancy::State as Life;
 use torngat_iam::{
-    Account, AccountRecord, ActingFor, NewSessionError, Impersonation, StoredSession,
+    Account, AccountRecord, ActingFor, Impersonation, NewSessionError, StoredSession,
 };
 use torngat_pki::{Holder, SwitchToken};
 use torngat_store::Key;
@@ -44,9 +44,9 @@ use super::proof::Again;
 use super::session::{Open, acting, is_web};
 use super::*;
 use crate::crud::{invalid, retry_wait};
+use crate::external::{agreed_since, both};
 use crate::handlers::{body, now};
 use crate::merge::Only;
-use crate::external::{agreed_since, both};
 use crate::service_accounts::{account_key, fingerprint_at};
 use crate::tenancy::{Body, record_key};
 use crate::trusts::{says_so, says_so_at};
@@ -320,7 +320,10 @@ impl Switch {
         let Some(there) = there.filter(|s| s.state == Life::Active) else {
             return Err(self.refused(to));
         };
-        if let Making::Service { switch, said_at, .. } = &making {
+        if let Making::Service {
+            switch, said_at, ..
+        } = &making
+        {
             let [allowed, account] = said_at.each_ref().map(|key| found.at(key));
             let account = says_so(switch, allowed, account);
             let account = account.filter(|a| a.owner_uid == there.uid);

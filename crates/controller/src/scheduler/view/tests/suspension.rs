@@ -6,7 +6,7 @@ use torngat_store::Key;
 
 use super::*;
 use crate::node_index::tests::{
-    suspension, suspension_at, suspension_key, suspension_with, in_project, resume, projects,
+    in_project, projects, resume, suspension, suspension_at, suspension_key, suspension_with,
 };
 
 fn acme() -> Scope {
@@ -153,7 +153,12 @@ async fn the_view_under_suspensions_equals_a_full_read() {
             let value = in_project(&projects()[1], any_instance(&mut r, &name, &m));
             let mut rev = ctl.store.put(key, value, Precondition::None).await.unwrap();
             let scope = &scopes[r.below(3) as usize];
-            let there = ctl.store.get(&suspension_key(scope)).await.unwrap().is_some();
+            let there = ctl
+                .store
+                .get(&suspension_key(scope))
+                .await
+                .unwrap()
+                .is_some();
             match r.below(6) {
                 0 => rev = suspension(&ctl.store, scope).await,
                 1 => rev = suspension_with(&ctl.store, scope, b"no record".to_vec()).await,
@@ -223,7 +228,10 @@ async fn the_view_under_suspensions_equals_a_full_read() {
         }
         ctl.store.shutdown().await.unwrap();
     }
-    assert!(some_suspended >= 20, "{some_suspended} steps with some left out");
+    assert!(
+        some_suspended >= 20,
+        "{some_suspended} steps with some left out"
+    );
     assert!(
         some_left >= 10,
         "{some_left} steps with a suspension and some left in"

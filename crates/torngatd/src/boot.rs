@@ -39,7 +39,11 @@ enum Found {
 /// The policy to record, and lines saying what it is and why (with the SHA-256 of every
 /// certificate recorded). With `auto` and TPMs required, a log that is there but cannot be read
 /// is an error, not a reason to record boot attestation as optional.
-pub fn for_init(mode: BootAttestation, tpm_required: bool, log: &Path) -> Res<(BootPolicy, String)> {
+pub fn for_init(
+    mode: BootAttestation,
+    tpm_required: bool,
+    log: &Path,
+) -> Res<(BootPolicy, String)> {
     let found = match read(log) {
         Err(NoLog::Missing(why)) => Found::Missing(why),
         Err(NoLog::Failed(why)) => Found::Unreadable(why),
@@ -166,7 +170,10 @@ mod tests {
         }
         // With each certificate's subject beside its hash.
         assert!(line.lines().skip(1).all(|l| l.contains("CN=")), "{line}");
-        assert_eq!(p, for_init(BootAttestation::Required, false, &log).unwrap().0);
+        assert_eq!(
+            p,
+            for_init(BootAttestation::Required, false, &log).unwrap().0
+        );
         let (p, line) = for_init(BootAttestation::Auto, false, &log).unwrap();
         assert!(!p.required && !p.db.is_empty(), "{line}");
         let (p, _) = for_init(BootAttestation::Optional, true, &log).unwrap();
@@ -180,7 +187,10 @@ mod tests {
             assert!(line.contains("no boot event log"), "{line}");
         }
         let err = for_init(BootAttestation::Required, true, &none).unwrap_err();
-        assert!(err.to_string().contains("--boot-attestation required"), "{err}");
+        assert!(
+            err.to_string().contains("--boot-attestation required"),
+            "{err}"
+        );
         // A log that is there but cannot be read: an error while TPMs are required, never a
         // silent "optional".
         std::fs::write(&log, b"junk").unwrap();

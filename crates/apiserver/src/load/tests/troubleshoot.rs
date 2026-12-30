@@ -176,7 +176,10 @@ async fn what_is_told_is_what_their_own_request_gets() {
     assert_eq!(told["suspension"], held);
     // It is told beside another reason, and not where it refuses nothing.
     assert_eq!(e.why_as_own("vera", None, "POST").await["suspension"], held);
-    assert_eq!(e.why_as_own("vera", None, "GET").await.get("suspension"), None);
+    assert_eq!(
+        e.why_as_own("vera", None, "GET").await.get("suspension"),
+        None
+    );
     e.store.shutdown().await.unwrap();
 }
 

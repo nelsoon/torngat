@@ -3,13 +3,13 @@
 
 use std::collections::BTreeSet;
 
-use torngat_api::deny::{DenyPrincipal, NewDenyRuleSpec, ExternalOrganization, PermissionSet};
+use torngat_api::deny::{DenyPrincipal, ExternalOrganization, NewDenyRuleSpec, PermissionSet};
 use torngat_api::iam::{Node, NotApplied, Principal as Grantee};
 use torngat_api::identity::Groups;
 use torngat_api::tenancy::State;
 use torngat_iam::{
-    Account, Answer, Catalogue, DenyRuleRecord, Format, Suspended, Give, Outcome, Owner, Permission,
-    Provider, StoredDenyRule, Undecided, User, Who, belongs, damaged, decide, is_guest,
+    Account, Answer, Catalogue, DenyRuleRecord, Format, Give, Outcome, Owner, Permission, Provider,
+    StoredDenyRule, Suspended, Undecided, User, Who, belongs, damaged, decide, is_guest,
     is_last_administrator, may_give, standing,
 };
 
@@ -317,7 +317,10 @@ fn a_condition_counts_for_a_guest() {
     }
     let of_others = ruled(outside("other", 3));
     for answer in [Some(true), Some(false), None] {
-        assert!(allowed(asks(&of_others, answer, Suspended::No)), "{answer:?}");
+        assert!(
+            allowed(asks(&of_others, answer, Suspended::No)),
+            "{answer:?}"
+        );
     }
 }
 

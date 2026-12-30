@@ -22,27 +22,27 @@ use axum::{Extension, Json};
 use serde::Deserialize;
 use torngat_api::compute::{Instance, InstancePhase};
 use torngat_api::suspension::{
-    self as api, ChangeSuspension, Suspension, SuspensionDeletes, SuspensionError, SuspensionLevel, SuspendedInstances,
-    ResumeRequest, ResumeSuspensionOf, MAX_CHANGES, NewSuspension,
+    self as api, ChangeSuspension, MAX_CHANGES, NewSuspension, ResumeRequest, ResumeSuspensionOf,
+    SuspendedInstances, Suspension, SuspensionDeletes, SuspensionError, SuspensionLevel,
 };
 use torngat_api::tenancy::State as Life;
 use torngat_api::{Name, Scope};
 use torngat_iam::Principal;
 use torngat_seam::holds::{
-    self, Change, Deletes, Hold, Level, Resumed, MAX_SUSPENSIONS, Note, Terms, VERSION,
+    self, Change, Deletes, Hold, Level, MAX_SUSPENSIONS, Note, Resumed, Terms, VERSION,
 };
 use torngat_store::{Condition, Key, KeyError, Operation, Prefix, StoreError, Versioned};
 use uuid::Uuid;
 
 use crate::auth::Authorized;
 use crate::crud::{CAS_RETRIES, Params, invalid, retry_wait};
-use crate::suspensions::{find_row, page, read, shown};
 use crate::handlers::{ListResponse, body, in_own_task, name, now, query};
 use crate::merge::{Flat, Only};
 use crate::platform::node_records::read_together;
 use crate::revision::check_etag;
 use crate::routes::Target;
-use crate::tenancy::delete::{suspension_key, state_as};
+use crate::suspensions::{find_row, page, read, shown};
+use crate::tenancy::delete::{state_as, suspension_key};
 use crate::tenancy::{
     Body, changed, changed_nothing, path, resolved, state_key, state_now, write_at,
 };
@@ -370,7 +370,9 @@ async fn answer(
     let mut suspension = shown(st, of, Some(hold), at)?;
     suspension.note = note;
     suspension.instances = instances
-        .inspect_err(|e| tracing::warn!(error = %e, "the instances of a suspension were not counted"))
+        .inspect_err(
+            |e| tracing::warn!(error = %e, "the instances of a suspension were not counted"),
+        )
         .ok();
     Ok(suspension)
 }
@@ -388,7 +390,8 @@ async fn already(
     };
     let what = path(of);
     let Some(there) = read(&v) else {
-        let why = format!("{what} is suspended already, by a record that cannot be read: resume it");
+        let why =
+            format!("{what} is suspended already, by a record that cannot be read: resume it");
         return Err(ApiError::NameTaken(why));
     };
     let noted = note_of(st, Some(there.uid)).await?;
@@ -398,7 +401,9 @@ async fn already(
         && noted.as_ref() == note;
     if !same {
         let id = there.uid;
-        let why = format!("{what} is suspended already, by the suspension {id}: change or resume that one");
+        let why = format!(
+            "{what} is suspended already, by the suspension {id}: change or resume that one"
+        );
         return Err(ApiError::NameTaken(why));
     }
     let at = v.revision;

@@ -25,7 +25,9 @@ use torngat_api::constraints::{
     PutConstraintsRequest, Unreadable, Violation,
 };
 use torngat_api::custom_constraint::ConstrainedKind;
-use torngat_api::custom_constraint::views::{ImageView, InstanceView, NetworkView, Seen, VolumeView};
+use torngat_api::custom_constraint::views::{
+    ImageView, InstanceView, NetworkView, Seen, VolumeView,
+};
 use torngat_api::image::ImageSpec;
 use torngat_api::network::{
     HostNetworkSpec, NetworkSpec, PoolScope, ProviderNetwork, ProviderNetworkSpec,

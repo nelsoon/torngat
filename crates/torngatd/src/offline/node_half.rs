@@ -629,7 +629,8 @@ pub(crate) fn init(data: &Path, a: &InitArgs, launch: &Launch) -> Res<()> {
     crate::fresh_node_or_busy(data)?;
     let required = a.tpm == crate::TpmRequirement::Required;
     let key_cfg = node_key::for_controller(required, &a.tpm_device)?;
-    let (boot_policy, boot_line) = crate::boot::for_init(a.boot_attestation, required, &a.boot_log)?;
+    let (boot_policy, boot_line) =
+        crate::boot::for_init(a.boot_attestation, required, &a.boot_log)?;
     let mut tpm_ca = String::new();
     let mut roots = 0;
     for f in &a.tpm_ca {

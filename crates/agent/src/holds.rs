@@ -194,7 +194,10 @@ mod tests {
         let suspended = now.clone();
         now.take(Some(NONE));
         assert_eq!(view.standing(&now, &scope("acme")), Standing::Superseded);
-        assert_eq!(suspended.standing(&now, &scope("acme")), Standing::Suspended);
+        assert_eq!(
+            suspended.standing(&now, &scope("acme")),
+            Standing::Suspended
+        );
         assert_eq!(now.standing(&now, &scope("acme")), Standing::Free);
     }
 }

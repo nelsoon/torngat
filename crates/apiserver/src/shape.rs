@@ -44,8 +44,9 @@ use axum::extract::{Extension, Path, Query, State};
 use serde::de::DeserializeOwned;
 use torngat_api::view::{Deleted, Empty, List, Upload, UploadPart};
 use torngat_api::{
-    access, admin, compute, constraints, custom_constraint, deny, suspension, iam, identity, image, join,
-    network, node, placement, registration, session, settings, storage, tag, tenancy, version,
+    access, admin, compute, constraints, custom_constraint, deny, iam, identity, image, join,
+    network, node, placement, registration, session, settings, storage, suspension, tag, tenancy,
+    version,
 };
 
 use crate::answer::{Answer, Answered};
@@ -53,8 +54,8 @@ use crate::handlers::OrEmpty;
 use crate::merge::{Flat, Input, Only, Tagged, Update};
 use crate::query::Takes;
 use crate::{
-    console, custom_constraints, custom_roles, handlers, identity_providers, images, networks, platform,
-    role_bindings, service_accounts,
+    console, custom_constraints, custom_roles, handlers, identity_providers, images, networks,
+    platform, role_bindings, service_accounts,
 };
 
 /// The media type of a body or an answer that is not JSON.

@@ -8,8 +8,8 @@ use torngat_api::Scope;
 use torngat_api::passkey::{SuperAdminAccountStatus, SuperAdminState};
 
 use crate::auth::passkey;
-use crate::super_admin::opens;
 use crate::handlers::name;
+use crate::super_admin::opens;
 use crate::tenancy::path;
 use crate::{ApiError, AppState};
 

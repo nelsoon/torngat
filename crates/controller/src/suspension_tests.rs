@@ -11,7 +11,7 @@ use torngat_members::removal::{self, Removal};
 use torngat_store::Precondition;
 
 use crate::keys;
-use crate::node_index::tests::{suspension, ikey, instance, resume, n, node_uid, projects, store};
+use crate::node_index::tests::{ikey, instance, n, node_uid, projects, resume, store, suspension};
 use crate::removals::compute_once;
 
 /// A suspension and a resume move no generation, so a `stopped` report at the instance's generation

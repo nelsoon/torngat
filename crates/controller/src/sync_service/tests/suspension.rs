@@ -4,7 +4,9 @@
 use std::sync::atomic::Ordering::SeqCst;
 
 use super::*;
-use crate::node_index::tests::{suspension, suspension_with, resume, place_and_suspension, projects};
+use crate::node_index::tests::{
+    place_and_suspension, projects, resume, suspension, suspension_with,
+};
 
 fn acme() -> torngat_api::Scope {
     torngat_api::Scope::Organization { org: n("acme") }
@@ -150,7 +152,11 @@ async fn a_suspension_or_resume_missed_by_a_rebuilt_index_is_sent_again() {
         assert!(fx.index.sync().await);
         let mut p = Peer::open(&fx.cx, "n1", &cert, synced);
         p.compared().await;
-        assert_eq!(holds(&p), at_first, "suspended at first: {suspended_at_first}");
+        assert_eq!(
+            holds(&p),
+            at_first,
+            "suspended at first: {suspended_at_first}"
+        );
         p.quiet(Duration::from_millis(300)).await;
         fx.store.shutdown().await.unwrap();
     }

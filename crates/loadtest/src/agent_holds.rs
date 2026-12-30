@@ -174,7 +174,10 @@ async fn suspended_instances_are_stopped_together_within_a_bound() {
         .map(|i| put(&a, &format!("i-{i}"), 1 + i as u64))
         .collect();
     let s = session(&pki, &a, &runtime);
-    until("all run", || suspended.iter().all(|u| runtime.starts(*u) == 1)).await;
+    until("all run", || {
+        suspended.iter().all(|u| runtime.starts(*u) == 1)
+    })
+    .await;
     let hold = Arc::new(tokio::sync::Semaphore::new(0));
     runtime.hold_stops(hold.clone());
     a.put(Kind::Holds, "", 100, WEB_SUSPENDED.to_vec());

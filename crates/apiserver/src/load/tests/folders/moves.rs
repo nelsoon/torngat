@@ -2,8 +2,8 @@
 //! as it is, what is refused, and what comes between its decision and its write.
 
 use super::super::conditions::saved::knows_tags;
-use super::super::suspension::LEVELS;
 use super::super::grants::{WEB, give};
+use super::super::suspension::LEVELS;
 use super::super::tags::{KEYS, env_key};
 use super::*;
 use crate::places::tests::logged_from;

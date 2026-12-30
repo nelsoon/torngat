@@ -5,7 +5,7 @@ use torngat_api::compute::{InstancePhase, PowerState};
 use torngat_api::operation::{Operation as Record, OperationVerb};
 
 use super::*;
-use crate::node_index::tests::{suspension, projects};
+use crate::node_index::tests::{projects, suspension};
 use crate::scheduler::WINDOW;
 
 /// The instance `name`, stopped on `node` at its second generation, whose start is asked, and the record

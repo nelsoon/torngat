@@ -28,8 +28,7 @@
 
 use torngat_accounts::{CodeKind, Enrolling, EnrolmentAnswer, EnrolmentCode};
 use torngat_api::passkey::{
-    BeginPasskeyEnrolment, ConfirmPasskeyEnrolment, PasskeyEnrolment, SuperAdminError,
-    EnrolPasskey,
+    BeginPasskeyEnrolment, ConfirmPasskeyEnrolment, EnrolPasskey, PasskeyEnrolment, SuperAdminError,
 };
 use torngat_api::view::Empty;
 

@@ -677,7 +677,7 @@ fn phase(i: &Instance) -> &'static str {
 /// ([`torngat_agent::holds`]): a suspended instance is stopped, and none starts while the node was not
 /// told what is suspended.
 fn state(i: &Instance, holds: Option<&NodeHolds>) -> (&'static str, &'static str) {
-    use torngat_agent::holds::{SUSPENDED, NOT_TOLD};
+    use torngat_agent::holds::{NOT_TOLD, SUSPENDED};
     match (phase(i), holds) {
         (phase, _) if i.metadata.delete_time.is_some() => (phase, ""),
         (_, Some(h)) if h.covers(&i.metadata.scope) => ("stopped", SUSPENDED),
@@ -853,7 +853,7 @@ mod tests {
     /// the suspensions, none runs.
     #[test]
     fn a_suspended_instance_is_reported_stopped() {
-        use torngat_agent::holds::{SUSPENDED, NOT_TOLD};
+        use torngat_agent::holds::{NOT_TOLD, SUSPENDED};
         let mut i: Instance = serde_json::from_value(serde_json::json!({
             "metadata": {"name": "a", "scope": {"kind": "project", "org": "acme", "project": "web"},
                          "uid": uuid::Uuid::now_v7(), "generation": 2},

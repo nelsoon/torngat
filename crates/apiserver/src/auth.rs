@@ -60,8 +60,8 @@ use crate::{ApiError, AppState, Gate, Listener, body_time, places, query};
 pub(crate) mod account;
 pub(crate) mod bounds;
 pub(crate) mod browser;
-pub(crate) mod passkey;
 pub mod exchange;
+pub(crate) mod passkey;
 pub(crate) mod proof;
 pub(crate) mod session;
 pub(crate) mod switch;
@@ -1285,7 +1285,9 @@ async fn needs_of(route: Option<&routes::Route>, req: &mut Request) -> Result<As
         (On::Node(on), Access::Needs(needs)) if needs.passes_a_suspension(&params) => {
             On::PastASuspension(on)
         }
-        (On::Node(on), Access::Named(by)) if !by.passes_a_suspension(&params) => On::UnlessSuspended(on),
+        (On::Node(on), Access::Named(by)) if !by.passes_a_suspension(&params) => {
+            On::UnlessSuspended(on)
+        }
         (On::Node(on), _) if route.is_some_and(is_for_guests) => On::WithGuests(on),
         (on, _) => on,
     };

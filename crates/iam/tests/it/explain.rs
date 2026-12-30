@@ -6,8 +6,8 @@ use torngat_api::iam::{AccountOwner, Node, NotApplied, Principal as Grantee};
 use torngat_api::identity::Groups;
 use torngat_iam::{
     Access, Account, ActingFor, Answer, BindingEffect, By, Catalogue, DenyRuleRecord, Explained,
-    Facts, Format, Suspended, MAX_EXPLAINED_BINDINGS, Outcome, Owner, Permission, Provider, Said,
-    StoredDenyRule, Undecided, Unexplained, User, Who, decide, explain,
+    Facts, Format, MAX_EXPLAINED_BINDINGS, Outcome, Owner, Permission, Provider, Said,
+    StoredDenyRule, Suspended, Undecided, Unexplained, User, Who, decide, explain,
 };
 
 use crate::world::{
@@ -514,7 +514,10 @@ fn a_suspension_is_told() {
     };
     for (p, access) in [(WRITE, Access::Suspended), (READ, Access::Allowed)] {
         let (_, told) = asked(&facts, &ann(in_groups(&[])), p);
-        assert_eq!((told.access, told.suspended), (access, Suspended::ExceptDeletes));
+        assert_eq!(
+            (told.access, told.suspended),
+            (access, Suspended::ExceptDeletes)
+        );
         assert_eq!(bindings(&told), [(100, GIVES)]);
     }
 }

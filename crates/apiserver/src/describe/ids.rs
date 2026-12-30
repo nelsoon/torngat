@@ -350,18 +350,12 @@ pub(super) const SHARED: [(&str, &str); 116] = [
         "POST /v1/orgs/{org}/passkeys:challenge",
         "iam.passkeys.challenge",
     ),
-    (
-        "POST /v1/orgs/{org}/passkeys:signIn",
-        "iam.passkeys.signIn",
-    ),
+    ("POST /v1/orgs/{org}/passkeys:signIn", "iam.passkeys.signIn"),
     (
         "POST /v1/orgs/{org}/passkeys:signInProgram",
         "iam.passkeys.signInProgram",
     ),
-    (
-        "POST /v1/orgs/{org}/passkeys:redeem",
-        "iam.passkeys.redeem",
-    ),
+    ("POST /v1/orgs/{org}/passkeys:redeem", "iam.passkeys.redeem"),
     (
         "POST /v1/orgs/{org}/passkeys:beginEnrolment",
         "iam.passkeys.beginEnrolment",

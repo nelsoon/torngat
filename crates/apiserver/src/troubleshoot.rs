@@ -15,8 +15,8 @@ use torngat_api::iam::{AccountOwner, Node, NodeKind, NotApplied, Principal as Gr
 use torngat_api::identity::Groups;
 use torngat_api::troubleshoot::{
     DenyRuleEffect, NotChecked, RoleBindingEffect, TroubleshootAccess, TroubleshootError,
-    TroubleshootPolicyRequest, TroubleshootPolicyResult, TroubleshotDenyRule, TroubleshotSuspension,
-    TroubleshotPrincipal, TroubleshotRoleBinding, UndecidedReason,
+    TroubleshootPolicyRequest, TroubleshootPolicyResult, TroubleshotDenyRule, TroubleshotPrincipal,
+    TroubleshotRoleBinding, TroubleshotSuspension, UndecidedReason,
 };
 use torngat_iam::{
     Access, Account, AccountRecord, BindingEffect, Evaluator, Explained, ExplainedBinding,
@@ -31,7 +31,6 @@ use crate::answer::Show;
 use crate::auth::{Authorized, with_bound_roles, with_custom};
 use crate::conditions::{Question, judge};
 use crate::crud::invalid;
-use crate::suspensions::terms;
 use crate::handlers::{body, name, now};
 use crate::identity_providers::{no_such_provider, provider_key, uid_to_name, whole_record};
 use crate::load::switched::CheckedBy;
@@ -39,6 +38,7 @@ use crate::local_users::{self, Found, is_local};
 use crate::role_bindings::{shown_as, shown_with, status_of};
 use crate::routes::{asked_below_too, asked_on};
 use crate::service_accounts::{account_key, no_such_account, unreadable_account};
+use crate::suspensions::terms;
 use crate::tenancy::{Body, resolved};
 use crate::{ApiError, AppState};
 
@@ -295,12 +295,14 @@ impl About {
             .suspended
             .refuses(permission)
             .then(|| read.named_suspension(delete));
-        let suspension = suspension.flatten().map(|(on, hold)| TroubleshotSuspension {
-            node: (&on).into(),
-            uid: hold.as_ref().map(|h| h.uid),
-            level: hold.as_ref().map(|h| terms(h.terms()).level),
-            reason: hold.map(|h| h.reason),
-        });
+        let suspension = suspension
+            .flatten()
+            .map(|(on, hold)| TroubleshotSuspension {
+                node: (&on).into(),
+                uid: hold.as_ref().map(|h| h.uid),
+                level: hold.as_ref().map(|h| terms(h.terms()).level),
+                reason: hold.map(|h| h.reason),
+            });
         Ok(TroubleshootPolicyResult {
             undecided,
             time: facts.now.unwrap_or_else(now),

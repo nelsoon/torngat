@@ -907,7 +907,9 @@ pub(crate) async fn end_in(
                     None => false,
                 };
                 if !is_theirs
-                    && let Some(refused) = authorized.lacks_past_a_suspension(permission, &node).await?
+                    && let Some(refused) = authorized
+                        .lacks_past_a_suspension(permission, &node)
+                        .await?
                 {
                     return Err(authorized.denied(refused));
                 }

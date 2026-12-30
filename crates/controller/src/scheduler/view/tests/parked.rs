@@ -4,7 +4,7 @@ use torngat_api::compute::{InstancePhase, PowerState};
 
 use super::starts::{asked, ended};
 use super::*;
-use crate::node_index::tests::{suspension, projects};
+use crate::node_index::tests::{projects, suspension};
 
 /// Puts [`instance`] `name` on n1, changed by `change`.
 async fn put(ctl: &Controller, name: &str, change: impl FnOnce(&mut Value)) {

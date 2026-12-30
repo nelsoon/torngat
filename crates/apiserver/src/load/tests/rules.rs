@@ -102,7 +102,11 @@ async fn the_stored_deny_rules_decide() {
     e.rule(&org(), "all-suspension").await;
     let (status, v) = e.asked(e.user("ada"), "PATCH", ORG, labels()).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{v}");
-    let details = denied_by("tenancy.organizations.update", "orgs/acme", &["all-suspension"]);
+    let details = denied_by(
+        "tenancy.organizations.update",
+        "orgs/acme",
+        &["all-suspension"],
+    );
     assert_eq!(v["error"]["details"], details);
     // At most four are named, in their order.
     for name in ["d", "c", "e", "b"] {

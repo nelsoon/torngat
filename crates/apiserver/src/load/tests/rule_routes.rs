@@ -623,7 +623,8 @@ async fn a_deny_rule_is_made_on_what_is_there_when_it_is_written() {
     let is = uid(&e.store, &web()).await;
     assert_ne!(is, was);
     assert_eq!(parsed(&said)["metadata"]["node_uid"], json!(is));
-    e.key_gets(("DELETE", &of("suspension"), json!({})), 200).await;
+    e.key_gets(("DELETE", &of("suspension"), json!({})), 200)
+        .await;
 
     let (reached, go) = e.store.pause_after_next_get(at(IDP_KEY));
     let disabled = async {

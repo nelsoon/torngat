@@ -350,7 +350,8 @@ impl Authorized {
     /// name, everybody who belongs there reads it, and so whoever may change it
     /// (`each_changed_object_has_a_permission_to_read_it`).
     pub(crate) async fn may_read(&self) -> Result<bool, ApiError> {
-        let (Some(asked), On::Node(on) | On::PastASuspension(on) | On::Stop(on)) = &self.proof.asked
+        let (Some(asked), On::Node(on) | On::PastASuspension(on) | On::Stop(on)) =
+            &self.proof.asked
         else {
             return Ok(false);
         };
@@ -372,7 +373,9 @@ impl Authorized {
     /// the proof ([`Authorized::also`]): a suspension that comes before the write refuses it too.
     pub(crate) async fn unless_suspended(&self) -> Result<(), ApiError> {
         match &self.proof.asked {
-            (Some(asked), On::PastASuspension(on) | On::Stop(on)) => self.also_now(*asked, on).await,
+            (Some(asked), On::PastASuspension(on) | On::Stop(on)) => {
+                self.also_now(*asked, on).await
+            }
             _ => Ok(()),
         }
     }

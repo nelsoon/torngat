@@ -8,10 +8,10 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::Name;
-use crate::suspension::SuspensionLevel;
 use crate::iam::{
     AccountOwner, Node, Principal, RoleBinding, RoleName, present, valid_principal_id,
 };
+use crate::suspension::SuspensionLevel;
 
 /// Most groups that a person can be asked about with: as many as a sign-in takes from a token.
 pub const MAX_ASKED_GROUPS: usize = 256;

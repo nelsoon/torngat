@@ -19,8 +19,6 @@ mod condition;
 mod custom;
 mod decide;
 mod deny;
-mod super_admin;
-mod suspension;
 mod grant;
 mod local;
 mod permission;
@@ -29,6 +27,8 @@ mod reach;
 mod record;
 mod role;
 mod session;
+mod super_admin;
+mod suspension;
 mod tag;
 mod tree;
 
@@ -61,21 +61,16 @@ pub use custom::{
     Custom, CustomOwner, DamagedRole, Format, RoleDamage, StoredRole, StoredRoles, decode_roles,
 };
 pub use decide::{
-    Access, BindingEffect, By, Explained, ExplainedBinding, ExplainedRule, Facts, Suspended, Give,
-    MAX_EXPLAINED_BINDINGS, NodeFacts, Outcome, Outside, Owner, Provider, Said, Undecided,
-    Unexplained, User, WITHHELD_FROM_ACCOUNTS, Who, belongs, custom_roles_for, damaged, decide,
-    decide_for_giving, explain, first_lacking, formulas_asked, gives_admin, has_administrator,
-    is_guest, is_last_administrator, may_give, may_give_role, may_give_this, standing,
-    unusable_rules,
+    Access, BindingEffect, By, Explained, ExplainedBinding, ExplainedRule, Facts, Give,
+    MAX_EXPLAINED_BINDINGS, NodeFacts, Outcome, Outside, Owner, Provider, Said, Suspended,
+    Undecided, Unexplained, User, WITHHELD_FROM_ACCOUNTS, Who, belongs, custom_roles_for, damaged,
+    decide, decide_for_giving, explain, first_lacking, formulas_asked, gives_admin,
+    has_administrator, is_guest, is_last_administrator, may_give, may_give_role, may_give_this,
+    standing, unusable_rules,
 };
 pub use deny::{
     DenyRule, DenyRuleDamage, DenyRuleRecord, MAX_DENY_RULE_RECORD_LEN, StoredDenyRule,
 };
-pub use super_admin::{
-    SUPER_ADMIN_PROVIDER, super_admin_path, super_admin_code_path, super_admin_session_path,
-    super_admin_use_path,
-};
-pub use suspension::UnderSuspension;
 pub use grant::{BindingRecord, StoredBinding};
 pub use local::{
     LOCAL_PROVIDER, local_account_path, local_code_path, local_group_name_path, local_group_path,
@@ -87,11 +82,16 @@ pub use reach::Reach;
 pub use record::Misread;
 pub use role::{Catalogue, CatalogueError, KEY_ONLY, Role};
 pub use session::{
-    SUPER_ADMIN_SESSION_LIFE, MAX_SESSION_LIFE, MAX_SESSION_RECORD_LEN, NewSessionError, NotRenewed,
-    PLATFORM_SESSION_COUNT_PATH, SERVICE_SESSION_LIFE, Impersonation, SessionCount, SessionDamage,
-    SignIn, StoredSession, platform_session_path, session_count_path, session_path,
+    Impersonation, MAX_SESSION_LIFE, MAX_SESSION_RECORD_LEN, NewSessionError, NotRenewed,
+    PLATFORM_SESSION_COUNT_PATH, SERVICE_SESSION_LIFE, SUPER_ADMIN_SESSION_LIFE, SessionCount,
+    SessionDamage, SignIn, StoredSession, platform_session_path, session_count_path, session_path,
     switch_count_path, switch_path,
 };
+pub use super_admin::{
+    SUPER_ADMIN_PROVIDER, super_admin_code_path, super_admin_path, super_admin_session_path,
+    super_admin_use_path,
+};
+pub use suspension::UnderSuspension;
 pub use tag::{
     MAX_NODE_TAGS_RECORD_LEN, MAX_TAG_KEY_RECORD_LEN, StoredTagKey, StoredTagValue, TagDamage,
     Tags, decode_node_tags, decode_tags, encode_tags,

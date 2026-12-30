@@ -12,7 +12,7 @@ use torngat_api::identity::IdentityProvider;
 use torngat_api::tenancy::State as Life;
 use torngat_api::{Name, Scope};
 use torngat_iam::{
-    AccountKeyRecord, AccountRecord, Outside, Owner, Provider, Impersonation, StoredSession,
+    AccountKeyRecord, AccountRecord, Impersonation, Outside, Owner, Provider, StoredSession,
     session_path,
 };
 use torngat_pki::SessionId;
@@ -23,12 +23,12 @@ use uuid::Uuid;
 use super::{Stamp, suspended_by};
 use crate::ApiError;
 use crate::auth::{due, is_from};
-use crate::suspensions;
+use crate::external::{agreed_since, both};
 use crate::handlers::{now, store_key};
 use crate::identity_providers::whole_record;
 use crate::local_users::{self, Found};
-use crate::external::{agreed_since, both};
 use crate::service_accounts::fingerprint_key;
+use crate::suspensions;
 use crate::tenancy::delete::suspension_key;
 use crate::tenancy::{read_state, state_key};
 use crate::trusts::{says_so, says_so_at};
@@ -110,7 +110,12 @@ impl Keys {
     pub(super) fn new(of: &Arc<Guest>) -> Result<Self, ApiError> {
         let home = of.scope();
         let [inbound_access, outbound_access] = both(&of.at, &of.home)?;
-        let mut keys = vec![state_key(&home)?, suspension_key(&home)?, inbound_access, outbound_access];
+        let mut keys = vec![
+            state_key(&home)?,
+            suspension_key(&home)?,
+            inbound_access,
+            outbound_access,
+        ];
         keys.extend(of.by.keys(&of.home)?);
         let of = of.clone();
         Ok(Self { of, keys })
@@ -144,7 +149,10 @@ impl Keys {
         let state = state.map(|v| read_state(&home, &v)).transpose();
         let state = state.map_err(|_| keys[0].clone())?;
         let is_there = state.is_some_and(|s| s.uid == of.home_uid && s.state == Life::Active);
-        let since = agreed_since((&of.at, inbound_access.as_ref()), (&of.home, outbound_access.as_ref()));
+        let since = agreed_since(
+            (&of.at, inbound_access.as_ref()),
+            (&of.home, outbound_access.as_ref()),
+        );
         let is_agreed = since.is_some_and(|since| since < of.revision);
         let providers = match &of.by {
             By::Person { .. } => {

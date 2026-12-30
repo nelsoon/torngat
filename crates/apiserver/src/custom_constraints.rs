@@ -19,9 +19,9 @@ use axum::extract::{Extension, Path, State};
 use serde::Deserialize;
 use torngat_api::custom_constraint::views::VIEW;
 use torngat_api::custom_constraint::{
-    CreateCustomConstraintRequest, CustomConstraint, CustomConstraintError, CustomConstraintView, CustomConstraintsRecord,
-    LANGUAGE, ConstrainedKind, MAX_DEPTH, MAX_NODES, StoredCustomConstraint, UpdateCustomConstraintRequest,
-    validate_all,
+    ConstrainedKind, CreateCustomConstraintRequest, CustomConstraint, CustomConstraintError,
+    CustomConstraintView, CustomConstraintsRecord, LANGUAGE, MAX_DEPTH, MAX_NODES,
+    StoredCustomConstraint, UpdateCustomConstraintRequest, validate_all,
 };
 use torngat_api::view::Empty;
 use torngat_api::{Etag, Name};
@@ -67,7 +67,10 @@ fn limit_path(org: &Name, limit: &Name) -> String {
 }
 
 /// The custom constraints of `org`, and what they were read from: at revision 0 while there are none.
-async fn stored(st: &AppState, org: &Name) -> Result<(CustomConstraintsRecord, Versioned), ApiError> {
+async fn stored(
+    st: &AppState,
+    org: &Name,
+) -> Result<(CustomConstraintsRecord, Versioned), ApiError> {
     let Some(found) = st.seam.get(&limits_key(org)?).await? else {
         let none = Versioned {
             value: Vec::new(),
@@ -334,7 +337,10 @@ async fn update_in(
     by: &Principal,
     within: &Resolved,
     (org, limit): (&Name, &Name),
-    (asked, compares): (&Flat<UpdateCustomConstraintRequest, CustomConstraintView>, bool),
+    (asked, compares): (
+        &Flat<UpdateCustomConstraintRequest, CustomConstraintView>,
+        bool,
+    ),
 ) -> Result<Show<CustomConstraintView>, ApiError> {
     // The limit as it is stored, and as it is to be.
     let both = |record: &CustomConstraintsRecord, read: &Versioned| {
@@ -419,7 +425,8 @@ pub async fn delete_custom_constraints(
     in_own_task(async move {
         let read = st.seam.get(&key).await?;
         let refused = |why| ApiError::FailedPrecondition(format!("orgs/{org} {why}"));
-        let unreadable = read.ok_or_else(|| refused("has no custom constraints that cannot be read"))?;
+        let unreadable =
+            read.ok_or_else(|| refused("has no custom constraints that cannot be read"))?;
         if CustomConstraintsRecord::decode(&unreadable.value).is_ok() {
             return Err(refused(
                 "has custom constraints that can be read: delete each by its name",

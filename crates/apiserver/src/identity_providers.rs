@@ -29,7 +29,7 @@ use torngat_api::identity::{
 };
 use torngat_api::view::{Empty, IdentityProviderView};
 use torngat_api::{Etag, Name, Scope};
-use torngat_iam::{SUPER_ADMIN_PROVIDER, LOCAL_PROVIDER, Principal};
+use torngat_iam::{LOCAL_PROVIDER, Principal, SUPER_ADMIN_PROVIDER};
 use torngat_seam::provider_secret::{self, ProviderSecretRecord, Text};
 use torngat_seam::{OpError, ProviderAt};
 use torngat_store::{Condition, Key, Operation, Prefix, StoreError, Versioned};
@@ -44,7 +44,6 @@ use crate::crud::{
     update_object,
 };
 use crate::custom_roles::as_read;
-use crate::super_admin;
 use crate::handlers::{
     DeleteQuery, ListQuery, ListResponse, OrEmpty, body, in_own_task, last_segment, name, now,
     page, query, resource_path, store_key,
@@ -54,6 +53,7 @@ use crate::platform::state;
 use crate::revision::{check_etag, etag};
 use crate::role_bindings::none_names;
 use crate::routes::Target;
+use crate::super_admin;
 use crate::tenancy::{
     Body, Resolved, log_change, refuse_for_the_platform_s, transact_within, unreadable,
 };

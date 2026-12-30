@@ -25,10 +25,12 @@ mod record;
 mod trial;
 pub mod views;
 
-pub use record::{CustomConstraintsRecord, LANGUAGE, MAX_RECORD_LEN, StoredCustomConstraint, Unwritable};
+pub use record::{
+    CustomConstraintsRecord, LANGUAGE, MAX_RECORD_LEN, StoredCustomConstraint, Unwritable,
+};
 pub use trial::{
-    ExistingObject, FormulaResult, Sample, SampleObject, SampleProject, TestCustomConstraintRequest,
-    TestCustomConstraintResult, TrialError,
+    ExistingObject, FormulaResult, Sample, SampleObject, SampleProject,
+    TestCustomConstraintRequest, TestCustomConstraintResult, TrialError,
 };
 
 /// Longest formula, in bytes.
@@ -522,7 +524,11 @@ mod tests {
             "two\nlines".into(),
             "turned \u{202E}round".into(),
         ] {
-            assert_eq!(said(bad.clone()), Err(CustomConstraintError::Message), "{bad:?}");
+            assert_eq!(
+                said(bad.clone()),
+                Err(CustomConstraintError::Message),
+                "{bad:?}"
+            );
         }
         let never = CustomConstraint {
             on: BTreeSet::new(),
@@ -694,7 +700,11 @@ mod tests {
         let half = "(".repeat(MAX_NESTING - 1);
         for closes in ["'))))'", "\"))))\"", r"'\'))))'", "// ))))\n1"] {
             let e = format!("{half}{closes} + {half}1");
-            assert_eq!(scan(&e), Err(CustomConstraintError::ExpressionNesting), "{e}");
+            assert_eq!(
+                scan(&e),
+                Err(CustomConstraintError::ExpressionNesting),
+                "{e}"
+            );
         }
         for (bad, refused) in [
             ("x(1,", CustomConstraintError::ExpressionBrackets),

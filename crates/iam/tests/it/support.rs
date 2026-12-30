@@ -5,8 +5,8 @@ use torngat_api::deny::DenyPrincipal;
 use torngat_api::iam::{Node, NotApplied, Origin, Principal as Grantee};
 use torngat_api::identity::Groups;
 use torngat_iam::{
-    Answer, Catalogue, Suspended, Give, Gives, Outcome, Owner, Permission, Principal as Caller,
-    Provider, Reach, StoredDenyRule, Undecided, User, Who, belongs, decide, first_lacking,
+    Answer, Catalogue, Give, Gives, Outcome, Owner, Permission, Principal as Caller, Provider,
+    Reach, StoredDenyRule, Suspended, Undecided, User, Who, belongs, decide, first_lacking,
     is_guest, may_give, may_give_this, standing,
 };
 use torngat_pki::admin::AdminFingerprint;

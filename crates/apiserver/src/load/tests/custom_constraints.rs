@@ -388,7 +388,10 @@ async fn without_the_formula_program_nothing_is_made_and_all_can_be_deleted() {
             200,
             "{what}"
         );
-        assert_eq!(e.custom_constraints().await, CustomConstraintsRecord::default());
+        assert_eq!(
+            e.custom_constraints().await,
+            CustomConstraintsRecord::default()
+        );
         e.store.shutdown().await.unwrap();
     }
 }

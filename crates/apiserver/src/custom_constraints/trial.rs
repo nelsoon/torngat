@@ -14,8 +14,8 @@ use serde::de::{DeserializeOwned, IgnoredAny};
 use torngat_api::compute::InstanceSpec;
 use torngat_api::custom_constraint::views::{Input, ProjectView, Seen, Viewed};
 use torngat_api::custom_constraint::{
-    ExistingObject, FormulaResult, Sample, SampleObject, SampleProject, TestCustomConstraintRequest,
-    TestCustomConstraintResult, TrialError, scan,
+    ExistingObject, FormulaResult, Sample, SampleObject, SampleProject,
+    TestCustomConstraintRequest, TestCustomConstraintResult, TrialError, scan,
 };
 use torngat_api::image::ImageSpec;
 use torngat_api::meta::validate_labels;

@@ -2,12 +2,12 @@
 
 use time::{Duration, OffsetDateTime};
 use torngat_api::Name;
+use torngat_api::external::ExternalId;
 use torngat_api::iam::AccountOwner;
 use torngat_api::identity::Groups;
-use torngat_api::external::ExternalId;
 use torngat_iam::{
-    Account, ActingFor, SUPER_ADMIN_SESSION_LIFE, MAX_SESSION_LIFE, MAX_SESSION_RECORD_LEN,
-    NewSessionError, NotRenewed, Owner, Person, PersonOwner, SERVICE_SESSION_LIFE, Impersonation,
+    Account, ActingFor, Impersonation, MAX_SESSION_LIFE, MAX_SESSION_RECORD_LEN, NewSessionError,
+    NotRenewed, Owner, Person, PersonOwner, SERVICE_SESSION_LIFE, SUPER_ADMIN_SESSION_LIFE,
     SessionCount, SessionDamage, SignIn, StoredSession, Subject,
 };
 use torngat_pki::admin::AdminFingerprint;
@@ -871,9 +871,15 @@ fn the_super_admin_session_known_answer() {
     let decode = |v: &str| StoredSession::decode(HOME, token.id(), v.as_bytes());
     let value = String::from_utf8(made.encode().unwrap().unwrap()).unwrap();
     let value = value.replace(&token.secret_sha256(), SECRET_SHA256);
-    assert_eq!(value.replace(token.id().id(), &"05".repeat(16)), SUPER_ADMIN);
+    assert_eq!(
+        value.replace(token.id().id(), &"05".repeat(16)),
+        SUPER_ADMIN
+    );
     // Another session of the account has the same place, so the id is checked: it is what the log says.
-    assert_eq!(decode(SUPER_ADMIN).err(), Some(SessionDamage::AnotherHolder));
+    assert_eq!(
+        decode(SUPER_ADMIN).err(),
+        Some(SessionDamage::AnotherHolder)
+    );
     let known = token
         .encode()
         .replacen(token.id().id(), &"05".repeat(16), 1);

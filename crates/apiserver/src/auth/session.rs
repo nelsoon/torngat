@@ -20,7 +20,7 @@ use torngat_api::Name;
 use torngat_api::session::{SessionInfo, WEB_CLIENT};
 use torngat_api::view::Empty;
 use torngat_iam::{
-    Owner, PersonOwner, Impersonation, SessionDamage, StoredSession, local_uid, session_path,
+    Impersonation, Owner, PersonOwner, SessionDamage, StoredSession, local_uid, session_path,
     switch_path,
 };
 use torngat_pki::{SessionId, SessionToken, SwitchToken};
@@ -267,7 +267,9 @@ impl Sent {
             let (id, value) = (token.id(), &v.value);
             let read = match sent {
                 SentToken::Own(_) => StoredSession::decode(Owner::Organization(uid), id, value),
-                SentToken::Switch(switch) => StoredSession::decode_switch(uid, &switch.home, id, value),
+                SentToken::Switch(switch) => {
+                    StoredSession::decode_switch(uid, &switch.home, id, value)
+                }
             };
             match read {
                 Ok(session) => Some(session),

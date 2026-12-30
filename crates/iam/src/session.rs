@@ -16,9 +16,9 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use time::{Duration, OffsetDateTime};
 use torngat_api::Name;
+use torngat_api::external::ExternalId;
 use torngat_api::iam::AccountOwner;
 use torngat_api::identity::{Groups, TOKEN_AGE_SECONDS};
-use torngat_api::external::ExternalId;
 use torngat_api::session::WEB_CLIENT;
 use torngat_api::tenancy::SYSTEM_ORGANIZATION;
 use torngat_pki::admin::AdminFingerprint;
@@ -27,7 +27,7 @@ use uuid::Uuid;
 
 use crate::bound::{BoundBrowser, BoundKey};
 use crate::{
-    Account, ActingFor, SUPER_ADMIN_PROVIDER, Format, LOCAL_PROVIDER, Owner, Person, PersonOwner,
+    Account, ActingFor, Format, LOCAL_PROVIDER, Owner, Person, PersonOwner, SUPER_ADMIN_PROVIDER,
     Subject, local_uid,
 };
 
@@ -166,7 +166,8 @@ impl Record {
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum SessionPrincipal {
     User(SessionUser),
-    #[serde(rename = "emergency")] SuperAdmin(SessionSuperAdmin),
+    #[serde(rename = "emergency")]
+    SuperAdmin(SessionSuperAdmin),
     ServiceAccount(SessionAccount),
 }
 

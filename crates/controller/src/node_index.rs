@@ -1475,7 +1475,9 @@ impl World {
                 };
                 // In name order: each organization once, before its next.
                 if told.orgs.last().is_none_or(|h| h.org != *org)
-                    && self.suspended.holds(&Scope::Organization { org: org.clone() })
+                    && self
+                        .suspended
+                        .holds(&Scope::Organization { org: org.clone() })
                 {
                     let org = org.clone();
                     told.orgs.push(HeldOrg { org, level });

@@ -212,7 +212,10 @@ mod tests {
         ] {
             let written = String::from_utf8(record.encode().unwrap()).unwrap();
             assert_eq!(written, bytes);
-            assert_eq!(CustomConstraintsRecord::decode(bytes.as_bytes()), Ok(record));
+            assert_eq!(
+                CustomConstraintsRecord::decode(bytes.as_bytes()),
+                Ok(record)
+            );
         }
     }
 
@@ -290,7 +293,10 @@ mod tests {
         assert_eq!(record.limits().len(), MAX_PER_ORGANIZATION);
         let written = record.encode().unwrap();
         assert!(written.len() > MAX_RECORD_LEN / 2, "{}", written.len());
-        assert_eq!(CustomConstraintsRecord::decode(&written), Ok(record.clone()));
+        assert_eq!(
+            CustomConstraintsRecord::decode(&written),
+            Ok(record.clone())
+        );
 
         let mut one_more = record.clone();
         one_more.insert(stored("z", ConstrainedKind::Image));

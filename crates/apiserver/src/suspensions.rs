@@ -5,7 +5,8 @@ use axum::extract::{Extension, State};
 use serde::Deserialize;
 use torngat_api::Scope;
 use torngat_api::suspension::{
-    Suspension, SuspensionChange, SuspensionDeletes, SuspensionLevel, SuspensionTerms, Resumed, NOT_ENFORCED_YET,
+    NOT_ENFORCED_YET, Resumed, Suspension, SuspensionChange, SuspensionDeletes, SuspensionLevel,
+    SuspensionTerms,
 };
 use torngat_api::view::SuspensionView;
 use torngat_seam::holds::{Change, Deletes, Hold, Level, Terms, suspended_at};

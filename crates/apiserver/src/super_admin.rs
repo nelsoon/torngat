@@ -6,10 +6,10 @@
 
 use axum::Extension;
 use axum::extract::State;
-use torngat_api::passkey::{
-    SuperAdminAccount, SuperAdminPasskey, SuperAdminState, RemoveSuperAdminPasskey,
-};
 use torngat_api::iam::Node;
+use torngat_api::passkey::{
+    RemoveSuperAdminPasskey, SuperAdminAccount, SuperAdminPasskey, SuperAdminState,
+};
 use torngat_api::view::Empty;
 use torngat_api::{Name, Scope};
 use torngat_store::{Condition, StoreError};
@@ -69,10 +69,7 @@ pub(crate) async fn comes_first(st: &AppState, org: &Name) -> Result<Condition, 
             "no super admin yet",
             ", with --recover once the organization is in use",
         ),
-        SuperAdminState::Blocked => (
-            "a super admin that does not open",
-            ", with --recover",
-        ),
+        SuperAdminState::Blocked => ("a super admin that does not open", ", with --recover"),
     };
     let waiting = waits.map_or("", |_| "have the waiting code used, or ");
     Err(ApiError::FailedPrecondition(format!(
