@@ -455,7 +455,10 @@ torngat access request revoke 0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b --org acme
   [moved](folders.md#move-a-folder-or-a-project) out of the eligibility's folder since. When a folder or a project is deleted while a role
   on it runs, the role gives nothing, and its request is shown as `active` until its time is over.
 - When something is moved into or out of a folder while a role on that folder runs, the role counts in what is in the folder now. A role
-  that runs on what is moved stays on it.
+  that runs on what is moved stays on it. Who may ask for a role on the folder can then ask for it in what is moved in, and a request that waits
+  for the folder covers it too.
+- **When you approve on a folder, you approve for what is in it at each moment** until the end, also for what is moved in after you looked. To
+  give less, name one project with `--project`.
 - While the operator has frozen the organization nothing is approved. `deny`, `cancel` and `revoke` work.
 
 ### Keys and trusts stay after the hour

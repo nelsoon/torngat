@@ -5,7 +5,7 @@ one, up to four deep, and an organization has at most 256.
 
 ## What does not work yet
 
-- A role on a folder is all that can be put on one: no deny rule, no tag, no limit.
+- A role on a folder, or access to one for a time, is all that can be put on one: no deny rule, no tag, no limit.
 
 ## Use folders
 
@@ -115,6 +115,9 @@ is now.
 - the roles on the folders it was in, and on those above them, no longer count in it. Who had access only by one of those has none, and
   an open console of theirs closes after about a minute;
 - the roles on the folders it comes into, and on those above them, count in it.
+
+Who [may ask for a role](access.md#say-who-may-get-a-role-for-a-time) on a folder can then ask for it in what is moved in, and a request that
+waits for the folder covers it too. The command does not show these: see `torngat access eligible list`.
 
 All else stays: roles on the project or the folder itself and on what is in it (one that was approved for a time, until its end), deny
 rules, tags, limits, service accounts and their keys, and every name and address. Running instances are not touched.
