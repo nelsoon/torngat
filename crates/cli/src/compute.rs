@@ -219,7 +219,7 @@ pub(crate) async fn delete(
     (kind, what): (&Kind, &str),
     OneArgs { name, wait }: &OneArgs,
 ) -> Result<ExitCode, String> {
-    let path = kind.item_path(cli.project.as_deref(), name)?;
+    let path = kind.item_path(kind.project_of(cli)?, name)?;
     let op = c.request("DELETE", &path, None).await?;
     if let Some(limit) = wait.limit() {
         return follow(c, cli, kind, &op, limit).await;
@@ -260,7 +260,7 @@ pub(crate) async fn power(
     method: &'static str,
     OneArgs { name, wait }: &OneArgs,
 ) -> Result<ExitCode, String> {
-    let path = INSTANCE.item_path(cli.project.as_deref(), name)?;
+    let path = INSTANCE.item_path(cli.project()?, name)?;
     let op = c.request("POST", &format!("{path}:{method}"), None).await?;
     began(c, cli, &INSTANCE, &op, wait).await
 }

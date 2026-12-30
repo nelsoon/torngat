@@ -143,6 +143,27 @@ async fn the_super_admin_sign_in_leaves_the_person_s_file() {
     assert_eq!(s.sent(), [(REDEEM.to_owned(), String::new(), false)]);
 }
 
+/// A local user's sign-in is the current session where there is one; the super admin's never, so that an
+/// emergency does not move the person's commands.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_super_admin_s_sign_in_is_never_the_current_session() {
+    let s = Signed::new(3600).await;
+    assert_eq!(s.run(&["org", "switch", "acme"]).await.code, 0);
+    let first = Some(json!(["acme", "acme"]));
+    for more in [&[][..], &["--session", "work"]] {
+        let o = s.signs_in_as_super_admin(more);
+        assert!(!o.stderr.contains("current session"), "{}", o.stderr);
+        assert_eq!(s.current(), first);
+    }
+    let o = s.signs_in_by_passkey("--user", &["--session", "marie"]);
+    assert!(
+        o.stderr.contains("marie is the current session now"),
+        "{}",
+        o.stderr
+    );
+    assert_eq!(s.current(), Some(json!(["marie", "acme"])));
+}
+
 /// A person's session goes before the super admin's, which is used only when it is alone or named.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_super_admin_session_is_chosen_by_its_name_beside_another() {

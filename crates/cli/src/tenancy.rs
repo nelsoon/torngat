@@ -16,7 +16,7 @@ use crate::moves::{self, To};
 use crate::nodes::made_until;
 use crate::output;
 use crate::quota::ProjectLimits;
-use crate::session::{self, SwitchArgs};
+use crate::session::SwitchArgs;
 use crate::suspension::{self, Target, Why};
 
 const ORGS_PATH: &str = "/v1/platform/organizations";
@@ -225,10 +225,11 @@ pub(crate) enum ProjectQuotaCmd {
 #[derive(Subcommand, Debug)]
 pub(crate) enum OrgCmd {
     List,
-    /// Switch to another organization whose administrator and yours both allow it (`torngat external-org`),
-    /// and keep the session there. It is made of your session at your own (--session, or the one there is),
-    /// renewed with it and over with it; what you may do there is what a role there gives. Later commands
-    /// need `--session ORG`: this keeps a session, it does not switch yet
+    /// Switch to another organization: later commands act there, in every terminal of this user, until the
+    /// next switch. With a session of your own there, to that one. Else to one that is made of your session at
+    /// your own organization (--session, or the one there is), where the administrators of both allow it
+    /// (`torngat external-org`): it is renewed with that one and over with it, and what you may do there is
+    /// what a role there gives
     Switch(SwitchArgs),
     /// Suspend an organization: its changes are refused, and the instances of all its projects are stopped and none starts,
     /// until the suspension ends. With `--level changes` they run on. Nothing is deleted. Asks you
@@ -530,7 +531,8 @@ async fn delete(c: &Client, path: &str) -> Result<(), String> {
 pub(crate) async fn org(c: &Client, cli: &Cli, cmd: &OrgCmd) -> Result<(), String> {
     match cmd {
         OrgCmd::List => show_list(c, cli, ORGS_PATH, &output::ORGS).await,
-        OrgCmd::Switch(a) => session::switch(c, a).await,
+        // Done before there is a client: it chooses the session itself.
+        OrgCmd::Switch(_) => Ok(()),
         OrgCmd::Suspend { name, why, confirm } => {
             suspension::make(c, name, None, why, confirm.as_ref()).await
         }

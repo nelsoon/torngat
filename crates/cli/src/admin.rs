@@ -100,6 +100,7 @@ pub(crate) async fn replace_admin_key(
     name: &Name,
 ) -> Result<(), String> {
     use http::KeyFile;
+    crate::session::refuse_the_platform(cli)?;
     let old_key = KeyFile::read(&key_file(cli)?)?;
     let new_key = KeyFile::read(new_key_file)?;
     let old = old_key.fingerprint()?.to_string();

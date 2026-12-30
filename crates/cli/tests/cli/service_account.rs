@@ -227,7 +227,7 @@ async fn the_addresses_of_a_service_account_are_set_and_taken_away() {
 
     let o = a.ok(&["usable-from", "acme/app", "--anywhere"]).await;
     assert_eq!(o.json()["spec"], json!({"disabled": false}));
-    assert_eq!(o.stderr, "");
+    assert_eq!(o.stderr, IN_ACME);
     for bad in [
         &["0.0.0.0/0"][..],
         &["203.0.113.7/24"],

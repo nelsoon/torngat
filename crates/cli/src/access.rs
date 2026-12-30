@@ -40,7 +40,7 @@ impl On {
     /// of the environment gives way.
     pub(crate) fn path(&self, cli: &Cli) -> Result<String, String> {
         let Some(org) = &self.org else {
-            return project_path(cli.project.as_deref())
+            return project_path(cli.project()?)
                 .map_err(|e| format!("{e}, or --org ORG for the organization itself"));
         };
         if cli.project_typed {
@@ -55,7 +55,7 @@ impl On {
         if let Some(org) = self.org.clone() {
             return Ok(Node::Organization { org });
         }
-        let named = cli.project.as_deref().and_then(org_and_project);
+        let named = cli.project()?.and_then(org_and_project);
         let (org, project) = named.ok_or("--project must be ORG/PROJECT, with valid names")?;
         Ok(Node::Project { org, project })
     }

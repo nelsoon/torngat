@@ -299,7 +299,7 @@ async fn a_change_waits_for_its_operation() {
         let said = format!("operation {id} is done: {target}\n");
         assert_eq!(o.stdout, said, "{args:?}");
         let again = format!("torngat operation wait {id} --project acme/web");
-        let first = format!("note: operation {id} began; to wait for it again: {again}\n");
+        let first = format!("{IN_ACME}note: operation {id} began; to wait for it again: {again}\n");
         assert!(o.stderr.starts_with(&first), "{}", o.stderr);
         // What the next command deletes is on a node.
         if !keyspace.is_empty() {
@@ -354,7 +354,7 @@ async fn a_change_that_waits_ends_as_a_wait_does() {
     assert_eq!((o.code, &o.json()["done"]), (1, &json!(false)));
     assert!(o.stderr.contains("UNAUTHENTICATED"), "{}", o.stderr);
     let id = o.json()["id"].as_str().unwrap().to_owned();
-    let began = format!("note: operation {id} began; ");
+    let began = format!("{IN_ACME}note: operation {id} began; ");
     assert!(o.stderr.starts_with(&began), "{}", o.stderr);
     e.store.shutdown().await.unwrap();
 }
@@ -374,13 +374,14 @@ async fn a_change_that_is_over_or_refused_does_not_wait() {
         .await;
     let delete = [&["instance", "delete", "vm", "--wait"], &PROJECT[..]].concat();
     let o = e.exec(&delete, "key", &api).await;
-    assert_eq!((o.code, o.stderr.as_str()), (0, ""));
+    assert_eq!((o.code, o.stderr.as_str()), (0, IN_ACME));
     let done = " is done: orgs/acme/projects/web/instances/vm\n";
     assert!(o.stdout.ends_with(done), "{}", o.stdout);
     assert_eq!(asked.load(Ordering::SeqCst), 1);
     let o = e.exec(&delete, "key", &api).await;
     assert_eq!((o.code, o.stdout.as_str()), (1, ""));
-    assert!(o.stderr.starts_with("error: NOT_FOUND"), "{}", o.stderr);
+    let said = format!("{IN_ACME}error: NOT_FOUND");
+    assert!(o.stderr.starts_with(&said), "{}", o.stderr);
     assert_eq!(asked.load(Ordering::SeqCst), 2);
 
     // Nothing is sent: a limit without a wait, and a delete that begins no operation.

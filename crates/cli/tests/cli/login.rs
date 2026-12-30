@@ -515,6 +515,37 @@ async fn a_session_is_not_replaced_by_another_person_s() {
     assert_eq!(s.kept(), session);
 }
 
+/// A sign-in is the current session where there is a current one, and makes none current else. One whose
+/// name is of the variable is that terminal's alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sign_in_is_the_current_session_only_where_there_is_one() {
+    let s = Signed::unsigned().await;
+    let signs_in = |name: &str, variable: bool| {
+        let named = ["--session", name];
+        let mut cmd = s.login_command(if variable { &[] } else { &named });
+        if variable {
+            cmd.env("TORNGAT_SESSION", name);
+        }
+        let l = s.begin(cmd);
+        s.signs_in(&l, &json!({}));
+        l.succeed();
+        let o = l.end();
+        assert_eq!(o.code, 0, "{}", o.stderr);
+        o.stderr.contains("is the current session now")
+    };
+    assert!(!signs_in("acme", false));
+    assert_eq!(s.current(), None);
+    assert_eq!(s.run(&["org", "switch", "acme"]).await.code, 0);
+    let first = Some(json!(["acme", "acme"]));
+    // Again the same: there is nothing to say.
+    assert!(!signs_in("acme", false));
+    assert_eq!(s.current(), first);
+    assert!(!signs_in("mine", true));
+    assert_eq!(s.current(), first);
+    assert!(signs_in("mine", false));
+    assert_eq!(s.current(), Some(json!(["mine", "acme"])));
+}
+
 /// A new sign-in in place of one's own session: that one is ended, also from a file that others could
 /// open. The API may be busy first, and may fail to end it.
 #[tokio::test(flavor = "multi_thread")]

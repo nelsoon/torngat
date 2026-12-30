@@ -153,18 +153,21 @@ torngat login --user --organization acme --sign-in https://signin.example.com
 |---|---|
 | See who the platform takes you for, and until when | `torngat whoami` |
 | Choose a session, when you have several | `--session NAME`, or `TORNGAT_SESSION=NAME` |
+| Have later commands act in another organization, or with another session | `torngat org switch ORG`, `torngat --session NAME org switch ORG` |
 | Sign out: end the session and remove it from this machine | `torngat logout` |
 
-- Without `--session`, the client uses the key file that you name (`--key-file`), else the one session there is. The administrator's key
+- Without `--session`, the client uses the key file that you name (`--key-file`), else the
+  [current session](../admin/cli.md#the-current-session) if you have switched, else the one session there is. The administrator's key
   of who runs the platform, in `~/.config/torngat/admin.pem`, is not used in an organization. If you give both a session and a key file, an option goes before a variable; two options, or
   two variables, are refused.
 - A session is of one cluster, whose CA certificate it holds. If the server at its address is not of that cluster, or you give
   another cluster's certificate (`--ca-file`, `TORNGAT_CA_FILE`), the client stops and sends nothing. For a new CA
   certificate of your cluster, see [Sign in](#sign-in).
-- To switch to another organization that agreed with yours, make a session there of the one you have
-  ([External organizations](external-organizations.md#switch-to-another-organization)).
+- To switch to another organization that agreed with yours, run `torngat org switch ORG`
+  ([People of other organizations](external-organizations.md#switch-to-another-organization)).
 - A session is of one organization, and works only for what is in it. For anything else the client stops and sends
-  nothing.
+  nothing. Only when your current session is of another organization than the command names does it look for a second one, made of the
+  same sign-in.
 - Give the address of each controller to `--api`, not one name for all of them: only the one that leads takes a
   sign-in, and the client finds it by trying each.
 
@@ -238,7 +241,7 @@ torngat login --super-admin --organization acme --sign-in https://signin.example
 3. Show the passkey. Go back to the terminal: it says until when you are signed in, an hour. Nothing makes it longer: sign in again.
 
 - The session is named `acme-super-admin`, or as `--session NAME` says, and your own session stays as it is. While you have
-  another one, commands use that: give `--session acme-super-admin` for this one. Each command that uses it says "as the super admin of acme".
+  another one, commands use that: give `--session acme-super-admin` for this one. It never is the current session. Each command that uses it says "as the super admin of acme".
 - It is administrator of the organization. Do what is needed and no more, then `torngat --session acme-super-admin logout`.
 - The account has one session: signing in here ends the one in a browser, and the other way round.
 - `--no-browser` and `--redirect-port PORT` are as [above](#sign-in), also for a machine that you reach over SSH.
