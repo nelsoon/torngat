@@ -78,7 +78,7 @@ tenancy.projectQuotas.get: viewer, editor, admin, auditor
 tenancy.projectQuotas.update: admin
 tenancy.constraints.get: viewer, editor, admin, auditor
 tenancy.constraints.update: admin
-tenancy.freezes.list: viewer, editor, admin, auditor
+tenancy.suspensions.list: viewer, editor, admin, auditor
 iam.identityProviders.list: admin, auditor
 iam.identityProviders.create: admin
 iam.identityProviders.get: admin, auditor
@@ -90,8 +90,8 @@ iam.roleBindings.get: admin, auditor
 iam.roleBindings.delete: admin
 iam.policy.get: admin, auditor
 iam.policyTroubleshooter.get: admin, auditor
-iam.emergency.get: admin, auditor
-iam.emergency.removePasskey: admin
+iam.superAdmin.get: admin, auditor
+iam.superAdmin.removePasskey: admin
 iam.roles.create: admin
 iam.roles.update: admin
 iam.roles.delete: admin
@@ -126,13 +126,13 @@ iam.serviceAccounts.update: admin
 iam.serviceAccounts.delete: admin
 iam.serviceAccountKeys.create: admin, service-account-key-admin
 iam.serviceAccountKeys.delete: admin, service-account-key-admin
-iam.serviceAccounts.allowOutside: admin
+iam.serviceAccounts.allowExternal: admin
 iam.serviceAccounts.trust: admin
 iam.serviceAccounts.deleteTrust: admin
-iam.outsideOrganizations.list: admin, auditor
-iam.outsideOrganizations.get: admin, auditor
-iam.outsideOrganizations.set: admin
-iam.outsideOrganizations.delete: admin
+iam.externalOrganizations.list: admin, auditor
+iam.externalOrganizations.get: admin, auditor
+iam.externalOrganizations.set: admin
+iam.externalOrganizations.delete: admin
 iam.eligibilities.list: admin, auditor
 iam.eligibilities.get: admin, auditor
 iam.eligibilities.create: admin
@@ -147,8 +147,8 @@ platform.organizations.create: platform.admin
 platform.organizations.get: platform.viewer, platform.admin
 platform.organizations.delete: platform.admin
 platform.organizations.newSetupCode: platform.admin
-platform.organizations.recoverEmergencyAccount: the administrator's key only
-platform.organizations.getEmergencyAccount: platform.admin
+platform.organizations.recoverSuperAdmin: the administrator's key only
+platform.organizations.getSuperAdmin: platform.admin
 platform.accessRequests.list: platform.viewer, platform.admin
 platform.accessRequests.get: platform.viewer, platform.admin
 platform.accessRequests.create: the administrator's key only
@@ -159,11 +159,11 @@ platform.identityProviders.create: platform.admin
 platform.identityProviders.get: platform.viewer, platform.admin
 platform.identityProviders.update: platform.admin
 platform.identityProviders.delete: platform.admin
-platform.freezes.list: platform.viewer, platform.admin
-platform.freezes.create: platform.admin
-platform.freezes.get: platform.viewer, platform.admin
-platform.freezes.update: platform.admin
-platform.freezes.lift: platform.admin
+platform.suspensions.list: platform.viewer, platform.admin
+platform.suspensions.create: platform.admin
+platform.suspensions.get: platform.viewer, platform.admin
+platform.suspensions.update: platform.admin
+platform.suspensions.resume: platform.admin
 platform.quotas.list: platform.viewer, platform.admin
 platform.quotas.get: platform.viewer, platform.admin
 platform.quotas.update: platform.admin
@@ -175,10 +175,10 @@ platform.nodes.delete: platform.admin
 platform.nodes.makeController: the administrator's key only
 platform.nodes.createRenewalToken: platform.admin
 platform.nodes.forceRemoveRole: platform.admin
-platform.nodes.withdrawForce: platform.admin
+platform.nodes.cancelForceRemoveRole: platform.admin
 platform.members.list: platform.viewer, platform.admin
 platform.members.renew: platform.admin
-platform.members.forget: the administrator's key only
+platform.members.remove: the administrator's key only
 platform.roleRemovals.list: platform.viewer, platform.admin
 platform.joinTokens.list: platform.admin
 platform.joinTokens.create: platform.admin
@@ -200,8 +200,8 @@ platform.bootSettings.get: platform.admin
 platform.bootSettings.update: platform.admin
 platform.nodeStreamsSettings.get: platform.admin
 platform.nodeStreamsSettings.update: platform.admin
-platform.newNodesSettings.get: platform.admin
-platform.newNodesSettings.update: platform.admin
+platform.defaultNodeRolesSettings.get: platform.admin
+platform.defaultNodeRolesSettings.update: platform.admin
 platform.nodeWritesSettings.get: platform.admin
 platform.nodeWritesSettings.update: platform.admin
 platform.imageSettings.get: platform.admin

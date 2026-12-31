@@ -1,5 +1,5 @@
 //! The program that checks and runs customers' formulas (`formulas/`), as this API asks it: one of its
-//! units for custom limits (#561), another for the conditions of role bindings and deny rules (#559).
+//! units for custom constraints (#561), another for the conditions of role bindings and deny rules (#559).
 //!
 //! Each takes few requests at once, of all organizations together ([`CONNECTIONS`]). So one
 //! organization has at most [`PER_ORGANIZATION`] with it ([`Formulas::turn`],
@@ -166,7 +166,7 @@ impl Formulas {
     pub(crate) async fn turn(&self, org: &Name) -> Result<Turn<'_>, ApiError> {
         let Some(program) = &self.0 else {
             return Err(ApiError::FailedPrecondition(format!(
-                "orgs/{org} is the platform's own: it has no limits with a formula"
+                "orgs/{org} is the platform's own: it has no custom constraints"
             )));
         };
         let turn = program.of_limits.of(org, PER_ORGANIZATION);

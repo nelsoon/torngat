@@ -9,7 +9,7 @@
 //!   that are not known are refused on both sides, and whole numbers are exact;
 //! - at most [`CONNECTIONS`] requests at once, and [`ANSWER_WITHIN`] for each ([`client`]).
 //!
-//! It is asked about custom limits (#561), and about the conditions of role bindings and deny rules
+//! It is asked about custom constraints (#561), and about the conditions of role bindings and deny rules
 //! (#559, #560). A program serves the views of the one or of the other, and a [`Formulas`] is of one.
 //!
 //! The program is not trusted beyond the truth of a formula: whatever it says that is not in the

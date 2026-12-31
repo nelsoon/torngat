@@ -15,12 +15,12 @@ use torngat_api::iam::{AccountOwner, Node, NodeKind, NotApplied, Principal as Gr
 use torngat_api::identity::Groups;
 use torngat_api::troubleshoot::{
     DenyRuleEffect, NotChecked, RoleBindingEffect, TroubleshootAccess, TroubleshootError,
-    TroubleshootPolicyRequest, TroubleshootPolicyResult, TroubleshotDenyRule, TroubleshotFreeze,
-    TroubleshotPrincipal, TroubleshotRoleBinding, UndecidedReason,
+    TroubleshootPolicyRequest, TroubleshootPolicyResult, TroubleshotDenyRule, TroubleshotPrincipal,
+    TroubleshotRoleBinding, TroubleshotSuspension, UndecidedReason,
 };
 use torngat_iam::{
     Access, Account, AccountRecord, BindingEffect, Evaluator, Explained, ExplainedBinding,
-    ExplainedRule, Outcome, Owner, Permission, Said, Undecided, UnderFreeze, User, Who,
+    ExplainedRule, Outcome, Owner, Permission, Said, Undecided, UnderSuspension, User, Who,
 };
 use uuid::Uuid;
 
@@ -31,14 +31,14 @@ use crate::answer::Show;
 use crate::auth::{Authorized, with_bound_roles, with_custom};
 use crate::conditions::{Question, judge};
 use crate::crud::invalid;
-use crate::freezes::terms;
 use crate::handlers::{body, name, now};
 use crate::identity_providers::{no_such_provider, provider_key, uid_to_name, whole_record};
-use crate::load::visitor::CheckedBy;
+use crate::load::switched::CheckedBy;
 use crate::local_users::{self, Found, is_local};
 use crate::role_bindings::{shown_as, shown_with, status_of};
 use crate::routes::{asked_below_too, asked_on};
 use crate::service_accounts::{account_key, no_such_account, unreadable_account};
+use crate::suspensions::terms;
 use crate::tenancy::{Body, resolved};
 use crate::{ApiError, AppState};
 
@@ -151,7 +151,7 @@ impl About {
                     provider_uid: org_uid,
                     id: user.id.clone(),
                     groups: Groups::Stated(of.iter().map(Uuid::to_string).collect()),
-                    emergency: false,
+                    super_admin: false,
                 });
                 (who, is_disabled)
             }
@@ -178,7 +178,7 @@ impl About {
                     provider_uid,
                     id: user.id.clone(),
                     groups: groups.map_or(Groups::NotStated, Groups::Stated),
-                    emergency: false,
+                    super_admin: false,
                 });
                 (who, is_disabled)
             }
@@ -290,22 +290,24 @@ impl About {
             }
             _ => Vec::new(),
         };
-        let delete = permission.under_a_freeze() == UnderFreeze::RefusedUnlessDeletes;
-        let freeze = found
-            .frozen
+        let delete = permission.under_a_suspension() == UnderSuspension::RefusedUnlessDeletes;
+        let suspension = found
+            .suspended
             .refuses(permission)
-            .then(|| read.named_freeze(delete));
-        let freeze = freeze.flatten().map(|(on, hold)| TroubleshotFreeze {
-            node: (&on).into(),
-            uid: hold.as_ref().map(|h| h.uid),
-            level: hold.as_ref().map(|h| terms(h.terms()).level),
-            reason: hold.map(|h| h.reason),
-        });
+            .then(|| read.named_suspension(delete));
+        let suspension = suspension
+            .flatten()
+            .map(|(on, hold)| TroubleshotSuspension {
+                node: (&on).into(),
+                uid: hold.as_ref().map(|h| h.uid),
+                level: hold.as_ref().map(|h| terms(h.terms()).level),
+                reason: hold.map(|h| h.reason),
+            });
         Ok(TroubleshootPolicyResult {
             undecided,
             time: facts.now.unwrap_or_else(now),
             custom_roles,
-            freeze,
+            suspension,
             ..self.told(found)
         })
     }
@@ -315,7 +317,7 @@ impl About {
             access: match found.access {
                 Access::Allowed => TroubleshootAccess::Allowed,
                 Access::Denied => TroubleshootAccess::Denied,
-                Access::Frozen => TroubleshootAccess::Frozen,
+                Access::Suspended => TroubleshootAccess::Suspended,
                 Access::Undecided => TroubleshootAccess::Undecided,
                 Access::DependsOnGroups if self.says_no_groups => TroubleshootAccess::Denied,
                 Access::DependsOnGroups => TroubleshootAccess::DependsOnGroups,
@@ -378,7 +380,7 @@ impl About {
             role_bindings: Vec::new(),
             truncated: false,
             deny_rules: Vec::new(),
-            freeze: None,
+            suspension: None,
             roles: Vec::new(),
             custom_roles: Vec::new(),
             not_checked: NotChecked::ALL.to_vec(),

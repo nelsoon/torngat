@@ -1,10 +1,10 @@
 //! Which providers an organization's people sign in with in a browser
-//! (`crate::auth::emergency::providers`), and the client that they do it with.
+//! (`crate::auth::passkey::providers`), and the client that they do it with.
 
 use super::web::{APP, from, sent_from};
 use super::*;
-use crate::auth::emergency::AT_ONCE_EACH;
-use crate::auth::emergency::providers::MAX_EMPTY;
+use crate::auth::passkey::AT_ONCE_EACH;
+use crate::auth::passkey::providers::MAX_EMPTY;
 use crate::tokens::StrangerAsks;
 
 const WAYS: &str = "/v1/orgs/acme/signIn";
@@ -43,8 +43,8 @@ async fn anybody_learns_where_an_organization_signs_in() {
     assert_eq!(head[header::ACCESS_CONTROL_ALLOW_ORIGIN], PAGES);
     assert!(!head.contains_key(header::SET_COOKIE));
 
-    // A frozen customer's people still sign in.
-    s.e.freeze_to(&org(), LEVELS[0]).await;
+    // A suspended customer's people still sign in.
+    s.e.suspension_to(&org(), LEVELS[0]).await;
     later().await;
     assert_eq!(s.send(ask("acme")).await.2, v);
     s.end().await;
@@ -99,7 +99,7 @@ async fn names_are_not_tried_one_after_another() {
     assert_eq!(told(&two, "acme").await, 200);
     let mut challenge = ask("acme");
     *challenge.method_mut() = axum::http::Method::POST;
-    *challenge.uri_mut() = "/v1/orgs/acme/emergency:challenge".parse().unwrap();
+    *challenge.uri_mut() = "/v1/orgs/acme/passkeys:challenge".parse().unwrap();
     assert_eq!(s.send(sent_from(&one, challenge)).await.0, 200);
     s.end().await;
 }

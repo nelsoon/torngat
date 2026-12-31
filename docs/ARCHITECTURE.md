@@ -166,7 +166,7 @@ tree in one transaction, on the state of the folder it is made in and on the tre
 the second reads the tree again, ten times at most, then answers `409`. The tree refuses more than 256 folders and a
 fifth one down. A change of a folder's texts writes its record alone, as no decision reads it. A delete has the steps of
 a project's: refused while a folder or a project is directly in it, then the mark, another look, and an *end* that
-takes the record, the state key and the place in the tree in one write; it has no key and no freeze of its own. The role
+takes the record, the state key and the place in the tree in one write; it has no key and no suspension of its own. The role
 bindings on it go after the end, in pages, however many there are, and a create of the name clears first what a cut
 delete left. With a tree that cannot be read none is made or deleted (`503`); the administrator's key still reads and
 changes one, and the answer then has no `ancestors`. A list with `parent` reads on until its page is full, so its token
@@ -258,7 +258,7 @@ asks for before it writes it.
   etag. A limit below what is held is taken, and the answer says so (`over`): nothing is deleted or stopped. The delete of an
   organization takes its record along.
 - `PUT` and `DELETE /v1/orgs/{org}/projects/{project}/quota` (`quotas.rs`) do the same for a project. The permission is asked on the
-  organization by the route and on the project by the handler, whose freeze and deny rules so hold too. The write is also on the
+  organization by the route and on the project by the handler, whose suspension and deny rules so hold too. The write is also on the
   condition of the project's record: one that is deleted meanwhile is left no limits.
 
 **One object for a uid** (`used` in `crates/seam/src/record.rs`, `crates/controller/src/one_uid.rs`; #571). Of the
@@ -430,7 +430,7 @@ Only the API writes a type's record; the controller's passes read it, whether it
   automatic setup, or none; the first node's by `torngatd init`,
   with the roles chosen there, in phase `provisioning`. The automatic setup
   (`platform/settings/newnodes`, `torngat_api::settings::NewNodes`, versioned, strict reader; set
-  by an administrator through `PUT /v1/platform/settings/newnodes`) names the roles a new node
+  by an administrator through `PUT /v1/platform/settings/defaultnoderoles`) names the roles a new node
   receives: `compute`, `storage`, `gateway`, never a member role (Q251 a). It is read in the join's
   write only, and that write is conditional on it as read (at its revision, or absent; if the
   setting or the registration below changes in between, the join reads both again and writes
@@ -522,24 +522,24 @@ Only the API writes a type's record; the controller's passes read it, whether it
   (`node_offline`) with its health under `last` and `last_seen` as `last_time`, except a role being removed, which
   stays `removing` with the node's last report under `last`. `Node::health_of` and `Node::takes_instances` do not read
   it, and a source check pins its readers (`reachability_decides_nothing`). `node list` shows it as `REACHABLE`.
-- A freeze of an organization or a project (#552 R3-12) is one record under `holds/orgs/`
-  (`crates/seam/src/holds.rs`), written by the operator's routes under `/v1/platform/freezes`
-  (`crates/apiserver/src/platform/freezes.rs`); lifted, it moves to `holds/ended/` with its id, and
+- A suspension of an organization or a project (#552 R3-12) is one record under `holds/orgs/`
+  (`crates/seam/src/holds.rs`), written by the operator's routes under `/v1/platform/suspensions`
+  (`crates/apiserver/src/platform/suspensions.rs`); resumed, it moves to `holds/ended/` with its id, and
   the operator's note on it is apart, `platform/holdnotes/<uid>`. The scheduler's view
-  and the node index each keep the frozen scopes from their watch: the scheduler places and
-  starts nothing under one, and each node is told the frozen scopes of what is on it (`Sync` kind
+  and the node index each keep the suspended scopes from their watch: the scheduler places and
+  starts nothing under one, and each node is told the suspended scopes of what is on it (`Sync` kind
   `HOLDS`, `torngat_api::node::NodeHolds`, `World::holds_of`), always, also when there is none,
   and before any instance that comes with them. The agent (`crates/agent/src/holds.rs`) asks at
-  each start: it stops what is frozen, reports it `stopped` with a fixed message, and starts
-  nothing before it was told. The instance's record is not touched, so a lift alone gives back
-  what the customer wants. The gate reads the freezes of the request's organization and project with
+  each start: it stops what is suspended, reports it `stopped` with a fixed message, and starts
+  nothing before it was told. The instance's record is not touched, so a resume alone gives back
+  what the customer wants. The gate reads the suspensions of the request's organization and project with
   the grants (`crates/apiserver/src/load.rs`), and refuses under one what
-  `Permission::under_a_freeze` (`crates/iam/src/freeze.rs`) says, to a caller who may do it
-  otherwise; a route's exception is in the route table (`Needs::past_a_freeze`). The scheduling code
-  removes no instance under a freeze (`crates/controller/src/deletes.rs`). A freeze can allow
+  `Permission::under_a_suspension` (`crates/iam/src/suspension.rs`) says, to a caller who may do it
+  otherwise; a route's exception is in the route table (`Needs::past_a_suspension`). The scheduling code
+  removes no instance under a suspension (`crates/controller/src/deletes.rs`). A suspension can allow
   deletes (`deletes` in the record, changed in place by `PATCH`, which writes the state key again as
-  the freeze did): the gate and the delete pass then let deletes through where every freeze over the
-  object says so. At the level `changes` a freeze is not among the frozen scopes of the view and the
+  the suspension did): the gate and the delete pass then let deletes through where every suspension over the
+  object says so. At the level `changes` a suspension is not among the suspended scopes of the view and the
   index, so the instances are placed and run and no node is told of it; the gate, the delete pass and
   the clean-up of uploads read the record and treat it as one at `stopped`. A record that cannot be
   read is `stopped`, with deletes refused (`Terms::UNREADABLE`).
@@ -616,7 +616,7 @@ Only the API writes a type's record; the controller's passes read it, whether it
   that did not end, a fault or a disk that stalls its writes), then up to `CLOSE_TIMEOUT` (30 s)
   for their close, the last handle's sync of pending writes ("did not finish closing": a slow or
   stalled disk). The store's own handle is dropped on a blocking thread, so the close is timed
-  even when that handle is the last. Raft's stop itself is not bounded: a disk frozen in the
+  even when that handle is the last. Raft's stop itself is not bounded: a disk suspended in the
   middle of one of Raft's storage calls holds it (#160), and the log's close may run at its end
   (when Raft's task holds the last handle), before the close wait; in `torngatd run`,
   `STOP_LIMIT` bounds the stop as a whole. A close past `CLOSE_TIMEOUT` goes on on its thread:
@@ -951,7 +951,7 @@ Only the API writes a type's record; the controller's passes read it, whether it
      (`torngat_iam::belongs`: its own users through a provider that is not disabled, its
      service accounts, and in `system` the administrator's key; `GET /v1/orgs/{org}/whoami`, and its custom roles), or a person with a
      provider's token, for a session (`Exchange`: `POST /v1/orgs/{org}/sessions`), or whoever has a session
-     about that one, and a service account for a visit (`Session`: `GET` and `DELETE /v1/orgs/{org}/sessions/current`, `POST /v1/orgs/{org}/visits`). A
+     about that one, a person to switch and a service account to impersonate (`Session`: `GET` and `DELETE /v1/orgs/{org}/sessions/current`, `POST /v1/orgs/{org}/sessions:switch` and `:impersonate`). A
      person, or a service account, calls the routes of an organization and of what is in it, and no other, so not `GET /v1/roles`. The gate
      reads what the decision needs (`load.rs`, below) and the evaluator (`torngat_iam::Evaluator`) decides; only
      an allow goes on, a denial is `403`, a read or an evaluation that fails `503`. Where a role binding or a deny
@@ -985,47 +985,47 @@ Only the API writes a type's record; the controller's passes read it, whether it
   give, `may_give_this` also whether what they hold only for a time can come back to them, and `standing` why a stored grant gives nothing.
 
   A **guest** is a person of one organization in another that lets them in, once both organizations' administrators agree
-  (#559). `decide` is given those organizations as facts (`Facts::outside`: the uid, the providers, the freeze) and takes a
+  (#559). `decide` is given those organizations as facts (`Facts::outside`: the uid, the providers, the suspension) and takes a
   person of one as somebody, for whom only a role binding counts that says their organization, with its uid, beside the
   provider. The role gives them what it gives anybody; docs/SECURITY-NOTES.md says what else holds. A role binding or a deny
   rule names people of another organization only while both agree. The API reads that, the other's state and its provider in one view
-  (`agreed_with` in `crates/apiserver/src/outside.rs`), and writes on the condition that the other's state key is as it was.
+  (`agreed_with` in `crates/apiserver/src/external.rs`), and writes on the condition that the other's state key is as it was.
 
-  They come by a **visit**, a session at the other organization made of the one that they have at their own
-  (`POST /v1/orgs/{org}/visits`, `crates/apiserver/src/auth/visit.rs`), without the provider's token. It is stored by the code
+  They come by a **switch**, a session at the other organization made of the one that they have at their own
+  (`POST /v1/orgs/{org}/sessions:switch`, `crates/apiserver/src/auth/switch.rs`), without the provider's token. It is stored by the code
   of the exchange, in places of its own, `iam/orgs/<at>/visits/<home>/sessions/<2>/<62>/<id>` with `.../visits/<home>/count`
   beside them, and names the session at home. Its token begins with `torngatv1.<home>.`, which tells the gate where to look.
-  A decision about a guest reads six keys more, in the same view (`load/visitor.rs`): their organization's state and freeze,
+  A decision about a guest reads six keys more, in the same view (`load/switched.rs`): their organization's state and suspension,
   the session at home, their provider, and what each organization says of the other. Any of them that is not as it was ends the
-  visit. The first two of a write's conditions for it are the state and the session at home, as whoever changes the others
+  switch. The first two of a write's conditions for it are the state and the session at home, as whoever changes the others
   puts the state again. With the tree of the folders it is 15 of the 16 keys that one read can have, and with two
-  left free the largest create has 16 of 16 conditions. When what one says of the other changes, the visits from before go (`visit::clear`, after the write).
+  left free the largest create has 16 of 16 conditions. When what one says of the other changes, the switches from before go (`switch::clear`, after the write).
 
   A **service** of another organization comes as a service account of this one: `Account::acting_for` says which service acts as
-  it. Its roles are the account's; it is somebody only while the other organization is in `Facts::outside`, whose freeze holds
+  it. Its roles are the account's; it is somebody only while the other organization is in `Facts::outside`, whose suspension holds
   it too, and `belongs` never takes it for the organization's own. It comes by the same route as a guest, with its key instead of
-  a session, and names the account there and the reference that its own organization has for that one. Its session is a visit
-  without a session at home (`StoredSession::make_service`, `ServiceVisit`), an hour long, bound to the key: every request there
+  a session, and names the account there and the reference that its own organization has for that one. Its session is a switch
+  without a session at home (`StoredSession::make_service`, `Impersonation`), an hour long, bound to the key: every request there
   is on a connection with that key and has the session as its bearer. `credential` in `auth.rs` takes the two together only for a
-  bearer with a visit's form; an administrator's key is still judged first and alone. A decision about it reads seven keys more:
-  its organization's state and freeze, what each organization says of the other, the record of its key, what its own organization
+  bearer with a switch's form; an administrator's key is still judged first and alone. A decision about it reads seven keys more:
+  its organization's state and suspension, what each organization says of the other, the record of its key, what its own organization
   says of it there (`outsideaccounts`), and the account there, whose `trusts` must have it (`says_so` in `trusts.rs`). With the tree of
   the folders that is all of the 16 keys that one read can have: one more needs a larger bound in the store, or a read of its
   own in one view with the first, as for the folders above. A write has one condition more than one of the organization's own,
   the state of the service's organization, which every change of the key, the account and what is allowed puts again. It has 32 sessions as one
-  account at most, in the places of its organization's visits, and one more ends none.
+  account at most, in the places of its organization's switches, and one more ends none.
 
-  What each organization says of others (`crates/apiserver/src/outside.rs`, `/v1/orgs/{org}/outsideOrganizations`) is one record
+  What each organization says of others (`crates/apiserver/src/external.rs`, `/v1/orgs/{org}/externalOrganizations`) is one record
   a side, `iam/orgs/<org>/outside/<other>` (`crates/iam/src/agreement.rs`), written by that organization alone: whether it lets
   the other's people in, and its own out. The two agree one way when one lets in and the other lets out. A read answers
   `agreed`, or `waiting` for all other cases, a name that nobody has among them, from the same reads each time: the other's state
   key and record. Every write puts the organization's own state key again, so the bounds are exact (32 let in, 1,024 let out to).
 
   In which other organizations a **service account** may act (`crates/apiserver/src/allowed.rs`,
-  `/v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations`) is one record for each,
+  `/v1/orgs/{org}/serviceAccounts/{account}/externalOrganizations`) is one record for each,
   `iam/orgs/<org>/outsideaccounts/<account>/<other>` (`crates/iam/src/allowed.rs`), with the account's uid and a reference that the
   server makes: 16 random bytes, in the clear, as it is no secret. The other organization trusts the account with that reference (below),
-  and each decision about a visit of the account reads it. Every write puts the organization's state key again, as every
+  and each decision about a switch of the account reads it. Every write puts the organization's state key again, as every
   write of an account does, so there are 1,024 at most of all accounts together, and none for an account that is gone. An account's
   delete takes them with it: up to 8 in its own write, as a transaction has 16 operations; more are deleted before it, 15 in a write
   (`end_most`), and the account last.
@@ -1034,12 +1034,12 @@ Only the API writes a type's record; the controller's passes read it, whether it
   `/v1/orgs/{org}/serviceAccounts/{account}/trusts/{other}/{trusted}`): `trusts` of `AccountRecord` (`crates/iam/src/account.rs`), 4 at
   most and left out when there is none, each with both names, both uids and the reference. The server looks the uids up, and makes one
   only while both organizations agree and the other one allows its account here with that reference; the write is on the other's state
-  key too. Each decision about a visit reads it again.
+  key too. Each decision about a switch reads it again.
 
   A **deny rule** (`api/src/deny.rs`, `crates/iam/src/deny.rs`; #560) says what an organization's callers may not do in it, whatever their roles give. It is on the organization or
   on one of its projects and reaches all that is below; it names up to 4 principals (all, every user, every service
   account, or one user, group or account), up to 4 it lets through, and up to 16 permissions, or the set `changes` (each
-  that is not a `get` or a `list`, but for `iam.denyRules.delete`, as no rule denies what repairs the rules, nor the list of the freezes). An
+  that is not a `get` or a `list`, but for `iam.denyRules.delete`, as no rule denies what repairs the rules, nor the list of the suspensions). An
   organization has 32 at most. As stored (`DenyRuleRecord`, version 1, at most 8 KiB)
   it is read whole or not at all. `decide` is given every rule of the organization (`Facts::rules`): it keeps those on
   the nodes of the chain that are about the caller, once for all the permissions of a request. One that cannot be read is
@@ -1070,7 +1070,7 @@ Only the API writes a type's record; the controller's passes read it, whether it
   role bindings. An account is the organization's own (a project's cannot be recorded yet), and can be disabled; the role binding of one that was deleted stays, with the reason
   `account_gone`, until it is removed. So the bound of 256, the refusal of a second one that gives the
   same, and that of removing the last `admin` of an organization hold when requests come at once. The last `admin` goes only while
-  the organization's emergency account opens (`emergency_account::opens`): the account and its code, as read, are then among the
+  the organization's super admin opens (`super_admin::opens`): the account and its code, as read, are then among the
   conditions of the write. One is removed while its project is `deleting`
   too, and the delete goes on after it.
 
@@ -1096,7 +1096,7 @@ Only the API writes a type's record; the controller's passes read it, whether it
 
   Requests are at `/v1/orgs/{org}/accessRequests` (`crates/apiserver/src/access_requests.rs`): asked for, listed, read, and answered
   or ended with `:approve`, `:deny`, `:cancel` and `:revoke`. The gate asks no permission for those that write (`Access::Named`, in `routes.rs`: whom a record names), and refuses
-  the methods that their route does not list as past a freeze while the organization is frozen; the handler finds the caller in the
+  the methods that their route does not list as past a suspension while the organization is suspended; the handler finds the caller in the
   eligibility, or asks for `iam.accessRequests.cancel` or `.revoke`. The state of a request is computed when it is read
   (`AccessRequestRecord::over`): nothing writes that its time is over. The lists of both read on with `pages::picked`. What the
   customer is answered is `AccessRequestView`, which leaves out which administrator's key did something.
@@ -1128,10 +1128,10 @@ Only the API writes a type's record; the controller's passes read it, whether it
   the approval find its role binding by the request's id (`of_request`), and `:revoke` ends that also when the request says otherwise or is
   gone.
 
-  The **first administrator of an organization** is named by its emergency account, which comes before its first identity
-  provider: a provider is recorded only while that account opens (`emergency_account::comes_first`, #557), on the condition that
+  The **first administrator of an organization** is named by its super admin, which comes before its first identity
+  provider: a provider is recorded only while that account opens (`super_admin::comes_first`, #557), on the condition that
   no code was made since. **One more administrator, for an organization that lost its own**, is named by that account too, once the
-  operator recovered it (`:recoverEmergencyAccount`, `crates/apiserver/src/platform/emergency_codes.rs`): the operators' API names nobody
+  operator recovered it (`:recoverSuperAdmin`, `crates/apiserver/src/platform/super_admin_codes.rs`): the operators' API names nobody
   in an organization, and its caller may write no provider and no role binding there (`PLATFORM_WRITES`).
 
   `GET .../policy` answers all that counts on an organization, a folder or a project in one list: its own role
@@ -1160,21 +1160,21 @@ Only the API writes a type's record; the controller's passes read it, whether it
   absent: when only that fails they read and check again. The gate does not read the record, and a change of
   it leaves the organization's state key as it is. What the controllers write is not asked.
 
-  **Custom limits** (#561): formulas in CEL that an organization's administrator writes, each true for
-  an object of one kind to be made or changed. `api/src/custom_limit.rs` has the limit, its bounds and the plain scan
-  of a formula before any parser, and `api/src/custom_limit/views.rs` the fields that a formula reads, a numbered view
+  **Custom constraints** (#561): formulas in CEL that an organization's administrator writes, each true for
+  an object of one kind to be made or changed. `api/src/custom_constraint.rs` has the limit, its bounds and the plain scan
+  of a formula before any parser, and `api/src/custom_constraint/views.rs` the fields that a formula reads, a numbered view
   for each kind (`limit/instance/1`). The program that runs the formulas knows the fields and their types from
   `formulas/views/*.json`, which a test of `api/` makes from the types and compares.
-  An organization's are one record, `iam/orgs/<org>/customlimits` (`api/src/custom_limit/record.rs`, version 1): the
+  An organization's are one record, `iam/orgs/<org>/customlimits` (`api/src/custom_constraint/record.rs`, version 1): the
   text of each formula, and what its check found. `/v1/orgs/{org}/constraints/custom` makes, changes and deletes them one
-  by one (`crates/apiserver/src/custom_limits.rs`), each write on the condition that the record is as read. A new or
+  by one (`crates/apiserver/src/custom_constraints.rs`), each write on the condition that the record is as read. A new or
   changed formula is checked by the program first, outside the write's retries: without its answer nothing is stored
   (`503`). A change replaces the limit in one write. Deleting asks nothing of the program. A record that cannot be read
   answers `503` to all of it, and is deleted whole at the collection's own `DELETE`.
   `POST /v1/orgs/{org}/constraints/custom:test` tries a formula on one object, given or existing, and stores nothing
-  (`crates/apiserver/src/custom_limits/trial.rs`).
+  (`crates/apiserver/src/custom_constraints/trial.rs`).
   Each create and change of an instance, a volume, an image or a network asks them where it asks the fixed limits
-  (`constraints::held`), of the object as it would be stored (`crates/apiserver/src/custom_limits/judge.rs`). Only a
+  (`constraints::held`), of the object as it would be stored (`crates/apiserver/src/custom_constraints/judge.rs`). Only a
   clear `true` passes: a formula that is false is `400 CONSTRAINT_VIOLATED`, told with the fixed limits that the request
   is over; one without an answer is `400 CONSTRAINT_FAILED`; no program, or no time left for the formula, is `503`. A change is asked about by the limits
   that read a field it changes, by the fields that the check found or by the formula's own words, and by those that
@@ -1186,7 +1186,7 @@ Only the API writes a type's record; the controller's passes read it, whether it
   transaction's 16 conditions with that, two of them left free.
   `crates/apiserver/src/formulas.rs` is what the API holds of the program: one organization has at most two requests
   with it at once. The customers' program alone can reach it, so the platform's own organization, the only one that
-  the operators' side makes anything in, has no custom limits; if its record had one, what that is on would be refused.
+  the operators' side makes anything in, has no custom constraints; if its record had one, what that is on would be refused.
   `crates/formula-client` is how the API asks that program: over a local socket, version 1 of a protocol of ours
   (four bytes of length, a JSON body of at most 192 KiB), at most four requests at once and 250 ms for each. One that
   was sent is followed to its end also when its caller is gone. Whatever is not an answer in the protocol fails every
@@ -1197,7 +1197,7 @@ Only the API writes a type's record; the controller's passes read it, whether it
   own bounds, a walk that refuses what is not in our part of the language (`internal/formula/language.go`), the check
   of types against the view, a look at the types it gave, and the making of the program to run, which it keeps by view
   and text (2,048 of them) when the request says so: not for a formula that is only tried. A run has a cost limit and 50 ms, a request 200 ms, and four requests run at once. It
-  runs on a controller and a standby controller ([the formula program](#the-formula-program)); the check of a custom limit asks it, and each create or change that one is on.
+  runs on a controller and a standby controller ([the formula program](#the-formula-program)); the check of a custom constraint asks it, and each create or change that one is on.
   `formulas/README.md` has the rules for its tests and for another version of the library.
 
   The same program judges the **conditions** of role bindings and deny rules (below) when it is started with the word
@@ -1246,7 +1246,7 @@ Only the API writes a type's record; the controller's passes read it, whether it
   Those addresses (`usable_from`, up to 16 ranges) are compared with the connection's own, which each listener puts on its
   requests (`auth::Peer`), when the key is checked: outside them it is a key that nobody has. No header is asked. A service of
   another organization that acts as the account is held by them too, beside those of its own account (`work_from` in
-  `load/visitor.rs`).
+  `load/switched.rs`).
   Every write is one transaction on the organization's state key, active, and puts it again; a key's record is
   written only with its account's. So the limits are exact: 256 accounts and 2,048 keys an organization, 2 keys an
   account, ended ones among them. An account whose record cannot be read is listed as `unreadable`, and takes no
@@ -1319,7 +1319,7 @@ Only the API writes a type's record; the controller's passes read it, whether it
   count on the node, inherited ones too, each with the node it is on. `POST {key, value}` takes the place of another
   value of the key. `iam.tagBindings.create` and `delete` are asked on the organization, for a project's tags too.
   `DELETE .../tagBindings/{key}` takes off one, `?key_uid=<uid>` one whose key is gone or cannot be read, and
-  `?all=true` all of them, for the organization's emergency account alone (in `system`, the administrator's key); any other
+  `?all=true` all of them, for the organization's super admin alone (in `system`, the administrator's key); any other
   query is refused. Each write is made on the
   revisions of the organization's state key, which it puts again, of the project's and of the node's tags. The key's
   record needs no condition: its writers put the organization's state key, which is read first.
@@ -1333,7 +1333,7 @@ Only the API writes a type's record; the controller's passes read it, whether it
   session's own text; it moves that second time and takes the new groups, writes over the one record on the condition that it is as
   read, and changes neither the session's end, id or secret nor the count. The clean-up and the counts go by the end. A
   sign-in is told from a renewal by a secret: the `nonce` that the client asked the provider with is made of its SHA-256
-  (`PROGRAM_NONCE_PREFIX`), and a token that a refresh gave has no such secret to go with it. A visit is made to end no later than the
+  (`PROGRAM_NONCE_PREFIX`), and a token that a refresh gave has no such secret to go with it. A switch is made to end no later than the
   session at home lets its person in at that moment, and is not renewed. The gate
   takes a provider's token at the exchange alone, and a session everywhere else
   (`crates/apiserver/src/auth/session.rs`): it reads the session's record with its organization's
@@ -1359,7 +1359,7 @@ Only the API writes a type's record; the controller's passes read it, whether it
   **What is asked on** (`On` in `crates/apiserver/src/auth.rs`), and each node of the path that a decision reads, is a
   `Node`: the platform, an organization, a folder or a project. A resource is in a `Scope`, which a folder is not: what
   serves a resource takes its scope from the node (`Resolved::scope`, `Authorized::scope_there`), and so do what
-  reads a freeze and the delete of an organization or a project. A route is about what its path names, with one exception: where
+  reads a suspension and the delete of an organization or a project. A route is about what its path names, with one exception: where
   its query takes a `parent` (`Route::takes_a_parent`: the create and the list of folders and of projects), the permission is asked on
   the folder that this names, so the gate reads that one parameter, strictly, before the decision
   (`the_routes_that_take_a_parent_known_answer`).
@@ -1390,7 +1390,7 @@ Only the API writes a type's record; the controller's passes read it, whether it
   refuse with `503` too. The folders go into the chain between the organization and the project, so their state keys
   are conditions of the request's write; the tree is none, as a move puts the state key of what it moves again. The
   second read has places of its own, 16 in one program, asked for while the first's is held. The administrator's key
-  and the emergency account need no role binding: one read, without the tree. The policy of a project or a folder reads
+  and the super admin need no role binding: one read, without the tree. The policy of a project or a folder reads
   the folders above it for them, and is refused with `503` where it cannot.
   The handler gets an `Authorized`: the caller, and the nodes of the path with their state and the
   revision (or absence) of each state key. A create takes the project it writes in from there
@@ -1615,7 +1615,7 @@ A start is asked, and granted by the same passes (#145, `scheduler/starts.rs`): 
 placements, and only when the hold below does not hold it, a pass answers what was asked, up to 256: it
 writes the wish, a new generation and the phase `scheduled`, in one transaction on the node's record and the
 instance as the view holds them, pinned to the lead; or, where the instance's node is gone, silent or cannot run
-instances, or the project is frozen, it ends the operation with why and writes nothing else but the message. An
+instances, or the project is suspended, it ends the operation with why and writes nothing else but the message. An
 instance on no node is wanted running from then on and placed as any other. The agent never reads
 `start_asked`: it goes by the wish. A `:stop` writes the wish itself. Both operations end as a create's does
 (below), but only on what the node reports of the generation that the stop or the grant made.
@@ -1630,7 +1630,7 @@ pass, which leave their room alone (it is counted beside the view), and an answe
 a grant in flight, unsettles the view as a placement does. A start that found its room taken by another of the same
 pass waits for the next: the other may not have landed. One that was asked before the instance was parked kept its memory
 all along and is granted without asking. Only a start that a person asks can fail so: an instance that is wanted
-running holds its memory, whatever its guest, its node or a freeze does. Its size (`vcpus`, `memory_mib`) changes only
+running holds its memory, whatever its guest, its node or a suspension does. Its size (`vcpus`, `memory_mib`) changes only
 on the same proof, or on no node, and with no start asked (`Instance::may_resize`): the API checks it on the record that
 its write is conditioned on, and the controller program checks it again of the customers' caller, so what is counted for
 a machine is what it was started with.
@@ -1691,9 +1691,9 @@ instance's link cleared (one transaction).
 - Image uploads (`crates/uploads`) are kept on the disk of the controller that led when each part came, until
   shared storage (R4). Each controller that runs the controller's services removes its own, leader or not, every
   minute and at its start (`crates/controller/src/uploads.rs`, #443): it lists its uploads, then reads every image
-  and every freeze linearizably (on the leader through the store, elsewhere behind a read index of the leader), and removes the listed
+  and every suspension linearizably (on the leader through the store, elsewhere behind a read index of the leader), and removes the listed
   uploads of images gone, being deleted, ready, failed or from a URL; a failed read removes nothing. It removes an
-  unfinished one after 24 hours without a change, which a freeze makes begin again. The scheduler's
+  unfinished one after 24 hours without a change, which a suspension makes begin again. The scheduler's
   image pass touches no upload.
 - Uploads leave the store room (`crates/uploads/src/space.rs`, #571): the program that writes them refuses a byte that
   would leave less than a fifth of the disk free (at least 5 GiB, at most 50), or give an organization more than is then
@@ -1728,21 +1728,21 @@ instance's link cleared (one transaction).
   a form of our own. The library that does the check (`webauthn-rs`) is named in `src/passkey.rs` alone.
   An account is two records (`src/account.rs`): the newest code that lets somebody enrol, which the
   operators' side writes, and the account with its passkeys, which the customers' API writes and which is
-  open only while it has answered that code. The one there will be first is an organization's emergency
-  account: `crates/iam/src/emergency.rs` says where both are stored (`iam/emergency/orgs/<org>` and
-  `iam/orgs/<org>/local/emergency/...`), and `decide` gives a `Person` with the mark `emergency` what
-  `admin` has in its organization. It signs in at `/v1/orgs/{org}/emergency:challenge` and `:signIn`
-  (`crates/apiserver/src/auth/emergency.rs`), for one session at a fixed key. The operators' API makes the
-  codes (`:newSetupCode` for an organization with nothing in it, `:recoverEmergencyAccount`;
-  `crates/apiserver/src/platform/emergency_codes.rs`), and a code is used at `emergency:beginEnrolment`,
-  `:enrol` and `:confirmEnrolment` (`crates/apiserver/src/auth/emergency/enrolment.rs`). A program is signed in
-  with a passkey too (`torngat login --emergency`; `crates/apiserver/src/auth/emergency/program.rs`): it opens the sign-in's page with the
-  hash of a secret and the port that it listens on, the page gets a code for the passkey at `emergency:signInProgram` and posts it there, and the
-  program hands code and secret in at `emergency:redeem`, on the listener for programs. These seven,
+  open only while it has answered that code. The one there will be first is an organization's super
+  admin: `crates/iam/src/super_admin.rs` says where both are stored (`iam/emergency/orgs/<org>` and
+  `iam/orgs/<org>/local/emergency/...`), and `decide` gives a `Person` with the mark `super_admin` what
+  `admin` has in its organization. It signs in at `/v1/orgs/{org}/passkeys:challenge` and `:signIn`
+  (`crates/apiserver/src/auth/passkey.rs`), for one session at a fixed key. The operators' API makes the
+  codes (`:newSetupCode` for an organization with nothing in it, `:recoverSuperAdmin`;
+  `crates/apiserver/src/platform/super_admin_codes.rs`), and a code is used at `passkeys:beginEnrolment`,
+  `:enrol` and `:confirmEnrolment` (`crates/apiserver/src/auth/passkey/enrolment.rs`). A program is signed in
+  with a passkey too (`torngat login --super-admin`; `crates/apiserver/src/auth/passkey/program.rs`): it opens the sign-in's page with the
+  hash of a secret and the port that it listens on, the page gets a code for the passkey at `passkeys:signInProgram` and posts it there, and the
+  program hands code and secret in at `passkeys:redeem`, on the listener for programs. These seven,
   `GET /v1/orgs/{org}/signIn` and the exchange of a provider's code (below) are all that takes a request of nobody known. The same three enrol another passkey, up to four, for
   the account itself, which brings no code but the answer of a passkey that it has. An `admin` removes one at
-  `emergency:removePasskey` (`crates/apiserver/src/emergency_account.rs`), never the last. The platform's
-  administrator reads at `GET /v1/platform/organizations/{org}/emergency` whether the account opens, since when, by how
+  `superAdmin:removePasskey` (`crates/apiserver/src/super_admin.rs`), never the last. The platform's
+  administrator reads at `GET /v1/platform/organizations/{org}/superAdmin` whether the account opens, since when, by how
   many passkeys, and until when a code waits; no more.
   An organization's local users have the same two records each, under their uid. Who such a user is, whether
   they are disabled and the number that ends their sessions is a third one (`crates/accounts/src/user.rs`), and a
@@ -1750,17 +1750,17 @@ instance's link cleared (one transaction).
   `accounts/<uid>` and `codes/<uid>`, under `iam/orgs/<org>/local/`. An `admin` makes one at `/v1/orgs/{org}/users` (`api/src/user.rs`,
   `crates/apiserver/src/users.rs`), at most 256, and is answered the code for their first passkey, once; `:disable`, `:enable`
   and `:revokeSessions` on one stop them, let them in again and end their sessions, `:resetPasskeys` answers a new code and shuts the
-  account until it is used (of another administrator, or of one whom an eligibility names for `admin`, by the emergency account alone), `:removePasskey` takes one passkey away, never the last, and `:rename` moves the name. A user is
+  account until it is used (of another administrator, or of one whom an eligibility names for `admin`, by the super admin alone), `:removePasskey` takes one passkey away, never the last, and `:rename` moves the name. A user is
   deleted once they are disabled and no role binding, no deny rule and no eligibility names them. Local users can be in groups
   (`/v1/orgs/{org}/groups`, `api/src/group.rs`, `crates/apiserver/src/groups.rs`), at most 64: a group is a record at `groups/<uid>`
   (`crates/accounts/src/group.rs`) and its uid at `groupnames/<name>`, beside the users, and who is in it is in the users' own records, by the
   group's uid. `:addMember` and `:removeMember` write the user, whose sessions end by it, and a group is deleted once nobody is in it and no role binding, no deny rule and no eligibility names it. These name it by `local` and its uid. A user signs in, enrols
-  a passkey and signs a program in (`torngat login --user`, whose page has `/user` at the end of its address) by the emergency account's requests with `?account=user` (`crates/apiserver/src/auth/emergency/user.rs`):
+  a passkey and signs a program in (`torngat login --user`, whose page has `/user` at the end of its address) by the super admin's requests with `?account=user` (`crates/apiserver/src/auth/passkey/user.rs`):
   the device says the uid, an administrator's code comes with the user's name, and what is written rests on the user's
   record, the account and the code as they were read. The session is one as anybody's (`exchange::Stored::add_one`). What names a user
   shows the name that their record has then (`local_users::named`), and keeps the uid alone. No identity
   provider can be named `local`, which stands for the provider in their names with the organization's own uid as its
-  uid (`crates/apiserver/src/local_users.rs`). A session of one, and a visit made of it, lets them in only while the
+  uid (`crates/apiserver/src/local_users.rs`). A session of one, and a switch made of it, lets them in only while the
   gate finds their record there, not disabled, with the generation that the session has: the record is one key more in
   the set of a decision, for a guest it is read in the place of the provider's. It is no condition of a write, as every
   act on a user puts the organization's state key again. A role binding, a deny rule and an eligibility name a user who is there,
@@ -1768,7 +1768,7 @@ instance's link cleared (one transaction).
 - An organization's identity providers (`api/src/identity.rs`, `crates/apiserver/src/identity_providers.rs`):
   recorded, changed and deleted at `/v1/orgs/{org}/identityProviders`. One of a provider's client ids can be
   the web interface's (`web_client_id`): `GET /v1/orgs/{org}/signIn` tells a page of the sign-in, before anybody is
-  known, the providers that have one (`crates/apiserver/src/auth/emergency/providers.rs`), and the exchange makes a session of
+  known, the providers that have one (`crates/apiserver/src/auth/passkey/providers.rs`), and the exchange makes a session of
   the web interface only of a token for that client. In the keyspace `iam`:
 
   | Key | Holds |
@@ -1792,7 +1792,7 @@ instance's link cleared (one transaction).
   etag read; a `PATCH` that changes it is refused.
 - A person's session at the CLI (`crates/cli/src/session.rs`): a file (format 3) with the token of a session that the
   API made, until when the API takes it (`until`) and renews it (`ends`), who signed in (`whose`: of the kind `provider`, with the
-  issuer, client id and `sub`, or `emergency`; a kind it does not know is refused), the refresh token and the
+  issuer, client id and `sub`, or `emergency`, the super admin's; a kind it does not know is refused), the refresh token and the
   cluster's CA (another cluster's API gets nothing). `Client::fetch` reads the
   file for each request and sends the session's token with no client certificate (but for a service account's, below). A minute before the end, or once in a
   command after a `401`, it renews under a lock on `<name>.lock`: a new ID token from the provider, handed to
@@ -1803,12 +1803,12 @@ instance's link cleared (one transaction).
   `torngat login` (`login.rs`) makes a session: discovery, the browser, a listener on loopback for its
   answer, the code exchanged, the ID token checked by `torngat_oidc` and its nonce, the exchange for a session with the secret that
   the nonce is made of, the file.
-  `torngat visit` makes one at another organization of a session kept beside it, whose name its file holds (`home`): it is
-  renewed by another visit, after that session is renewed if it must be, and holds nothing of the provider's.
-  With a service account's key (`--key-file`, `--from`, `--account`, `--reference`) it makes that account's visit. `whose` then
+  `torngat org switch` makes one at another organization of a session kept beside it, whose name its file holds (`home`): it is
+  renewed by another switch, after that session is renewed if it must be, and holds nothing of the provider's.
+  With a service account's key, `torngat service-account impersonate` (`--key-file`, `--from`, `--external-id`) makes an impersonation. `whose` then
   says where the key's file is and the key's fingerprint, of which organization the account is, and whom it acts as with which
-  reference: every request has the key and the token, and the next visit is asked for with the key alone, also when the file has
-  another key than the visit was made with.
+  reference: every request has the key and the token, and the next impersonation is asked for with the key alone, also when the file has
+  another key than the impersonation was made with.
 - The platform's identity providers, those that operators will sign in through (`/v1/platform/identityProviders`,
   on the operators' side only; `crates/apiserver/src/platform/identity_providers.rs`): the same records, rules and code, for
   another `Owner`, at `iam/platform/providers/<name>`, `iam/gone/platform/providers/<name>` and
@@ -1826,7 +1826,7 @@ instance's link cleared (one transaction).
   kept, which the caller then checks as any other.
   The sign-in itself: `server_finishes` of `GET /v1/orgs/{org}/signIn` tells the page to send the code, its PKCE verifier and
   the `nonce` to the exchange (grant `provider_code`), with no token. The gate lets it in as a request of nobody known
-  (`emergency::let_in`). `SignIn::by_code` (`crates/apiserver/src/tokens/code.rs`) reads the provider once, waits up to 5 s for its keys,
+  (`passkey::let_in`). `SignIn::by_code` (`crates/apiserver/src/tokens/code.rs`) reads the provider once, waits up to 5 s for its keys,
   has the secret opened for that very record, asks the provider, and checks the token and its `nonce`; from there on
   it is the exchange of a page's token. All of it from the first wait on is in a task of its own, in places of its own
   (`crates/apiserver/src/auth/exchange/code.rs`: 2 of an organization, 8 in all). Once the code was sent, and when
@@ -1848,7 +1848,7 @@ instance's link cleared (one transaction).
   federated through token exchange (RFC 8693).
 - Secrets in OpenBao. Volumes encrypted by default with per-project keys.
 - Node identity backed by the TPM, mTLS between all components.
-- Boot proof (`crates/attest/src/boot.rs`, `crates/controller/src/boot.rs`): the attestation key a
+- Boot attestation (`crates/attest/src/boot.rs`, `crates/controller/src/boot.rs`): the attestation key a
   node's join proves to live in its TPM is kept by the node (beside its node key) and recorded in
   its identity; the first node's is made and recorded by `init` (or a restore onto a new machine),
   proven by the join's code where its TPM has an endorsement certificate (one it cannot read
@@ -1859,7 +1859,7 @@ instance's link cleared (one transaction).
   certificate accepted for boot) against the cluster's setting (`platform/settings/boot`). It is
   done at join (a cluster that requires it refuses a node that cannot prove its boot) and when the
   controller asks (`boot::prove_boot`, over the node's `Requests` stream, carried by a
-  `boot::BootRelay` that decides nothing: the boot proof's code makes the nonce and checks the quote,
+  `boot::BootRelay` that decides nothing: the boot attestation's code makes the nonce and checks the quote,
   #144 S2-4c). The last check of each
   node is recorded and shown in its status (`status.boot`). A proof asked for the call, never the
   record of an earlier one, is what lets a controller member take the keys (below).
@@ -1888,7 +1888,7 @@ instance's link cleared (one transaction).
   force in the same write as it is given back (refused while a force waits or after it started),
   and deletes the record with its node (not while a removal is open). A force of it is an
   administrator's request with a wait of 0 to 24 hours (`forceRemoveRole`, `wait_seconds`),
-  replaced or withdrawn (`withdrawForce`) until it starts. Each round, after the member removal
+  replaced or cancelled (`cancelForceRemoveRole`) until it starts. Each round, after the member removal
   pass, the leader's compute pass (`removals::compute_once`) opens a removal for a node whose role
   is gone, with none open and something still there (an instance, or a report that is not `off`
   and is not of the removal that ended last;
@@ -1922,7 +1922,7 @@ instance's link cleared (one transaction).
   what its machine may still hold) and lists the removed records whose removal is not over in
   the member list; neither is stored. `GET /v1/platform/roleRemovals` lists them for every node, a node record gone
   included, or with `?state=ended` the ones that ended (how, when, by whom). An administrator ends a wait by hand
-  (RR-4, `crates/apiserver/src/platform/removals.rs`): `:forget` on a member, `:forceRemoveRole` on a node, one removed record
+  (RR-4, `crates/apiserver/src/platform/removals.rs`): `:remove` on a member, `:forceRemoveRole` on a node, one removed record
   per call, which writes its mark (`forgotten`, `forced`, with the proved client key's fingerprint,
   `torngat_members::cleared::end_wait`) and nothing else: nothing reaches the node. `torngatd init` records its node as member 1, a controller voter, at the peer address
   given with `--peer-address` (required: a controller without one could get no other member), and
@@ -2017,7 +2017,7 @@ instance's link cleared (one transaction).
   connection are not on their path. Once per member record, given by the confirmed leader to a caller the peer gate
   admitted with its pinned key, whose record is its node's current one, a controller's, a `learner` and caught up
   (the leader's own Raft metrics), whose node key is in its TPM, while the boot setting's `boot` and `db` lists are
-  set, after a boot proof asked of its node (over the node's `Requests` stream) for that call that passed, with the
+  set, after a boot attestation asked of its node (over the node's `Requests` stream) for that call that passed, with the
   node's identity, the record, the pin and the `Requests` stream unchanged after it and the leadership confirmed
   again; the record is marked (`keys_sent`, compare-and-swap) before they are sent. The member
   checks them against its CA certificate and the store's platform key id (read on its replica behind the leader's
@@ -2251,7 +2251,7 @@ services out of the controller program, and S2-8c the scheduling loops (below):
 - The cluster keys (CA key and platform key) reach a new controller over its own peer
   connection to the leader, with the conditions of today, two of them
   reworded: the caller is a current controller member presenting its pinned key, and its node's
-  key is in its TPM. The boot proof is still asked of the node through the agent during the
+  key is in its TPM. The boot attestation is still asked of the node through the agent during the
   call, but the agent never sees the keys. Done in S1-4 on the single process: the control call
   that carried them is removed, the call is `Cluster.TakeControllerKeys`, and the code that takes and
   writes them moved out of the agent crate (`crates/controller/src/key_files.rs`); until S1-6 it
@@ -2316,7 +2316,7 @@ services out of the controller program, and S2-8c the scheduling loops (below):
   command: the half that opens the controller's directory runs as the controller user.
 - Last in step 1: the gate of issue 240. A role is given back to a node only once the node has
   finished removing it, including the states where the node is removed and still clearing its
-  data. `torngat member forget` and `torngat node force-remove` end a wait by hand.
+  data. `torngat member remove` and `torngat node force-remove` end a wait by hand.
 
 Limit of the member key: the peer key leaves the TPM and becomes a file. Anyone who reads the
 controller's directory gets it. At the first issuance the leader cannot tell the controller
@@ -2370,7 +2370,7 @@ the customers' (`Caller::Tenant`) and the operators' (`Caller::Platform`), each 
 of keys to read, to write and to delete only, its own calls (`TENANT_CALLS`, `PLATFORM_CALLS`), its
 own bounds and the one server certificate it may ask for. The customers' puts an organization's
 state key again as it is and changes it in no other way, and the operators' a project's, beside a
-freeze of it (`organization_state.rs`). What the customers' writes of an
+suspension of it (`organization_state.rs`). What the customers' writes of an
 instance, a volume, an image or a network is checked too (`customers_write.rs`): each write says the
 exact state of its key, a record written again keeps its uid and, but for a short list, its status, one
 of which something may be on a node is not removed, and a new one has a uid that the
@@ -2389,14 +2389,14 @@ link. Since S2-4c it reads liveness through an interface, `Heard` (when each nod
 and since when the source has listened without a break), which since S2-8c the client of the
 liveness stream fills (`Streamed`); the table it is sent is the serving program's, counted as open
 no earlier than that program's present connection to the controller program
-(`serve::HeardThrough`); the boot proof reaches a node through another, `BootRelay` (`torngat_seam::relay` since
-S2-6b), which the serving code's links fill, so that the boot proof's code names no link; across the
-seam it is `RelayOverSeam`, and the boot proof's code bounds the relay's answer itself
+(`serve::HeardThrough`); the boot attestation reaches a node through another, `BootRelay` (`torngat_seam::relay` since
+S2-6b), which the serving code's links fill, so that the boot attestation's code names no link; across the
+seam it is `RelayOverSeam`, and the boot attestation's code bounds the relay's answer itself
 (`PROVE_WITHIN`). Since S2-6a the serving code runs on a value of its own too
 (`torngat_controller::Serving`: the serving handle, the liveness table, the links, uploads, the
 leader, `Current`, the cluster uid and the control protocol numbers), not the controller: the
 control service and the clean-up of uploads are given it (the node index, the `Sync` streams and the
-join endpoint already took only a handle). It names no store, no key, no CA and no boot proof, and
+join endpoint already took only a handle). It names no store, no key, no CA and no boot attestation, and
 reaches the store only through its handle, as its `Leader` and `Current` do. The `Controller`
 converts into it for the controller crate's own tests, which run both in one process. The re-signing of the
 node's own certificate with the CA left the server certificates' renewer: it is a task of the
@@ -2540,13 +2540,13 @@ S2-3c's operations are: plain functions in `crates/seam`) and Q399 (what the rem
   store's check, so that a serving program never goes on against a controller program started
   again (`Fault::OtherRun`), while one that reconnects to the same run goes on. Two services are
   asked the other way, on the serving socket (the scheduling socket refuses both by name):
-  `Relay.ProveBoot`, the boot proof's relay, whose requests the controller program sends and the
+  `Relay.ProveBoot`, the boot attestation's relay, whose requests the controller program sends and the
   serving program answers with its links (`torngat_seam::relay`: `RelayOverSeam` on the
   controller program's side, `Client::serve_relay` on the other; one call at a time, a newer one
   replacing the older, which ends `ABORTED`, 64 requests in flight, a proof bound to the call
   and the stream of the node's last proof it carried, by a stream number of the controller
   program's own; the controller program makes the relay and gives it to its server,
-  `Server::with_relay`, and to its boot proof); and `Serving.State`, a stream on which the
+  `Server::with_relay`, and to its boot attestation); and `Serving.State`, a stream on which the
   serving program says whether it serves, `false` once it ends in any way (`Server::serving`). Since protocol 17
   (#571) the customers' program says the same on its own socket, once its listeners are open
   (`Client::report_customers`).
@@ -2717,12 +2717,12 @@ S2-3c's operations are: plain functions in `crates/seam`) and Q399 (what the rem
   them first; what it cannot do is write a key record or an identity itself.
 - **The end of a project** (#555 R3-3c; built, `crates/seam/src/operations/project.rs`):
   `Project.End` takes a project, its uid and the revision its state key got when it was marked
-  `deleting`, and on its own reads checks the state key, that no freeze is on the project, that no
+  `deleting`, and on its own reads checks the state key, that no suspension is on the project, that no
   volume object is in it,
   and that no volume key record that still holds a key names the project's key or its path (all
   of `keys/volumes/` is read, in pages; a record that does not decode refuses the end, unless it
   is damaged in today's form and says that it is of another project and under another key). Then one
-  transaction, on the state key and the project's key record as read and still no freeze, puts a tombstone in the key
+  transaction, on the state key and the project's key record as read and still no suspension, puts a tombstone in the key
   record's place and deletes the project's record and its state key. A volume's key record is made
   only on the revision of an *active* state key, so none can appear while the end reads. A key
   record made for another path stays, and only the asked path ends (Q665 b); so it is when there is
@@ -2783,7 +2783,7 @@ S2-3c's operations are: plain functions in `crates/seam`) and Q399 (what the rem
   answers its refusal with the code and the message of before. It names no CA, no store, no
   vendor root and no record. Each operation does everything else, in the order the endpoint did:
   the CSR, both policies, the join token against its record, the root disk's value (sent as the
-  node's number), the vendor roots and the TPM's proof, the boot proof, the token's expiry at the
+  node's number), the vendor roots and the TPM's proof, the boot attestation, the token's expiry at the
   finish, the leadership before the signature, the one write; a resume reads the identity
   itself; a renewal token is parsed and redeemed there. The table of open TPM challenges is the
   controller program's memory: one per controller, whatever endpoint began a challenge. The
@@ -2983,10 +2983,10 @@ the planned seam are the step 2 spec's; the scan shows where the code differs fr
 | `compute/`, `storage/`, `images/`, `network/`, `ops/` | read, write | read, write | read, write | read, write |
 | `platform/nodes/`, `platform/storagepools/`, `platform/roleremovals/` | read, write | read, write | read, write | read, write |
 | `tenancy/` | read, write | read, write (#555) | no | no |
-| `holds/orgs/` (the operator's freezes, #552) | read, write | read, write | read | read |
-| `holds/ended/`, `platform/holdnotes/` (freezes lifted, the operator's notes) | read, write | read, write | no | no |
+| `holds/orgs/` (the operator's suspensions, #552) | read, write | read, write | read | read |
+| `holds/ended/`, `platform/holdnotes/` (suspensions resumed, the operator's notes) | read, write | read, write | no | no |
 | `iam/orgs/`, `iam/gone/orgs/` | read, write | read, write (#557) | no | no |
-| `iam/emergency/orgs/` (the codes of emergency accounts, #557; the customers' API reads it and never writes it) | read, write | read; write by the operators' API alone | no | no |
+| `iam/emergency/orgs/` (the codes of super admin accounts, #557; the customers' API reads it and never writes it) | read, write | read; write by the operators' API alone | no | no |
 | `iam/platform/`, `iam/gone/platform/` | read, write | read, for the gate's decisions (#556); write of its `providers`, `providerchange` and `state`, for the platform's identity providers (#557) | no | no |
 | `platform/providernetworks/` | read, write | read, write | read | read (since S2-4n an address is given in the network's allocation record, under `network/`; the network's key is only in the transaction's condition) |
 | `platform/volumetypes/` | read, write | read, write | read | read (the scan also counts it written) |
@@ -3024,10 +3024,10 @@ by passes only, so it is the scheduling program's alone (the spec had it shared)
 
 `torngat-formulas` (`formulas/`, #561), unit `torngat-formulas.service`, user `torngat-formulas`, no directory but its
 socket's. It parses what customers write, so it has nothing: no key, no store, no network, no file of the node.
-This unit serves the custom limits. A second one, `torngat-formulas-conditions.service`, serves the conditions of access
+This unit serves the custom constraints. A second one, `torngat-formulas-conditions.service`, serves the conditions of access
 (#559) with the same program.
 
-- *Two units*, so that formulas in custom limits neither hold up nor end the answers that access rests on. Beside a
+- *Two units*, so that formulas in custom constraints neither hold up nor end the answers that access rests on. Beside a
   program of limits that was kept busy, a condition took 13 ms in the same process and 0.3 ms in one of its own. Each has
   its own user, socket, memory, four requests at once with their turns, and 2,048 kept formulas, and each refuses the
   other's view. The second unit is the first line by line, but for its name, user and directory
@@ -3088,10 +3088,10 @@ no socket to another program, no call outward, nothing of a person. A browser ta
 
 `web/` (#558), two builds of one source, as each name has pages of its own and shares no file with the other.
 
-- *Sign-in* (`src/sign-in/`): where a person's organization signs in, the emergency account's sign-in, its first passkey with a code, one more with one that it has. One page,
+- *Sign-in* (`src/sign-in/`): where a person's organization signs in, the super admin's sign-in, its first passkey with a code, one more with one that it has. One page,
   whose steps are not in the address: `/#acme` fills in the organization. `/#acme/program/<port>/<hash>` is for a program that waits for a passkey of
-  the emergency account (`src/sign-in/program.ts`): the page then does that alone. Nothing else is taken from there. It asks the API by
-  `emergency:*`, gets the session's cookie from it and goes to the application's page of that organization.
+  the super admin (`src/sign-in/program.ts`): the page then does that alone. Nothing else is taken from there. It asks the API by
+  `passkeys:*`, gets the session's cookie from it and goes to the application's page of that organization.
 - *The way to an identity provider and back* (`src/sso/`, at `/sso/<org>/<provider>`): a page of its own, as it alone may ask other
   sites (`connect-src https:`) and it may use no passkeys: a mistake in one page then does little in the other. It is no boundary, as
   both are of one origin.
@@ -3104,8 +3104,8 @@ no socket to another program, no call outward, nothing of a person. A browser ta
 - *Application* (`src/application/`): `/orgs/<org>`, who is signed in and until when, by `whoami` and `sessions/current`. The end is
   counted from the seconds that were left, not from the computer's clock.
 - *A session tied to its browser* ("Device Bound Session Credentials", a W3C draft that Chrome has): the pages do nothing for
-  it. The answer that has a session's cookie has an offer (`Secure-Session-Registration`): of a person's sign-in, of a visit, and of
-  the emergency account's passkey (`browser::offered`, for each). A browser that
+  it. The answer that has a session's cookie has an offer (`Secure-Session-Registration`): of a person's sign-in, of a switch, and of
+  the super admin's passkey (`browser::offered`, for each). A browser that
   knows it makes a key and asks `POST …/sessions/current:register` by itself, of the API's own origin; the answer
   (`BrowserSession` in `api/src/session.rs`) names the second cookie that it is to have, the *pass*, good for ten minutes, and which
   requests need it. Before one of those goes out without a pass that is good, the browser signs a challenge at
@@ -3116,20 +3116,20 @@ no socket to another program, no call outward, nothing of a person. A browser ta
   - *Two steps to the bind*: the answer to a registration can be lost, so the cookie does alone until the first request that shows a pass,
     which writes the last step. The page's requests that were overtaken get `503` with `Retry-After` for a minute, and `request.ts`
     sends them again.
-  - *A visit's two writes* (`browser::replace`) read what the two organizations say of each other, and are on the condition of both
-    records: the revision of a visit's record says that it was made after they agreed, and a write gives it a newer one.
+  - *A switch's two writes* (`browser::replace`) read what the two organizations say of each other, and are on the condition of both
+    records: the revision of a switch's record says that it was made after they agreed, and a write gives it a newer one.
   - *Refusals*: a browser ends its session at a `4xx`, so those two routes answer `403` with a challenge, `503`, or `200` with
     `"continue": false` for a session that is over.
 - *Failures* (`src/shared/request.ts`, `problem.ts`, `src/strings.ts`): each by the answer's status and reason, with a sentence of the
   page's own. Sent again by itself only with `Retry-After`, which says that nothing was done, and never with a passkey's answer in it: its
   challenge can be spent before the API says that it is busy. A browser itself can repeat a `POST` that was cut, so after the last step
   the page says that the passkey may be ready all the same. A request is given up after 15 s, a device once its challenge is over.
-- *The limit of today*: the emergency account can sign in, see that it is, and add a passkey. It can change nothing here: these pages
-  have no action. With `torngat login --emergency` it does everything.
+- *The limit of today*: the super admin can sign in, see that it is, and add a passkey. It can change nothing here: these pages
+  have no action. With `torngat login --super-admin` it does everything.
 - *Tests*: the built files as `torngatd web` serves them, an API that the test plays and holds to `api/openapi/customer.json`, and
   Chromium's made-up security key. `scripts/sign-in-check.sh` (workflow `sign-in`) does the whole way with the real programs: a code, two
   passkeys, in and out, with the sign-in and the last step sent twice, one after the other. And a service
-  account's visit to another organization, from the command line.
+  account's switch to another organization, from the command line.
 - *While controllers are updated one by one* a page of one can ask another for a file that only the first has. The page's own text
   then says to load it again. The files of the version before are not given too: that would help the other way round.
   Two cases do not show that text: where only the stylesheet changed, the page works without its looks; and a page of the new version works, but
@@ -3283,7 +3283,7 @@ and onboarded with TPM attestation.
 | M1 | VMs on one node, local storage, cloud-init metadata, console |
 | R1 Single node | M1 made releasable on one node: node certificate renewal, separate release signing keys, release process with build attestations, CLI image and network commands, extension trust (in-place image update moved to R2) |
 | R2 Cluster | Three controllers, API on the network, node roles, witness, node placement states, lost-node removal, beginning of the binary split, TPM policy review |
-| R3 Tenancy | Organizations, folders and projects, users from an external OIDC provider, access control, organization policies, audit log, API description, Terraform |
+| R3 Tenancy | Organizations, folders and projects, users from an external OIDC provider, access control, organization policies, audit log, API description |
 | R4 Storage | Storage release, before network: disk uses and storage profiles, image uploads kept on storage every controller can reach, Ceph RBD run by the storage role (hyperconverged or dedicated nodes), encryption on every backend, live moves of volumes |
 | R4-v2 Storage | Second storage release: snapshots, clones as full copies, storage QoS, object storage, file storage, external storage, standby replica |
 | R5 Network | VPCs, security groups, NAT, floating IPs, IPv6, L4 load balancer, DNS, VPN; first web UI |

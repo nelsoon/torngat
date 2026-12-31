@@ -57,10 +57,10 @@ fn run(w: &WantedSet, inv: &[Held], rebase: bool) -> Plan {
     plan(w, inv, &Declared::all_kinds(rebase), AT).unwrap()
 }
 
-/// The node's freezes (#552) are the first message, though their kind is the last of the wanted
+/// The node's suspensions (#552) are the first message, though their kind is the last of the wanted
 /// map's order: new to the node, older there, or sent again in a rebase; and before a `Remove`.
 #[test]
-fn the_freezes_are_the_first_message_of_a_comparison() {
+fn the_suspensions_are_the_first_message_of_a_comparison() {
     let w = wanted(&[
         (Kind::Instance, "a", 5),
         (Kind::Roles, "", 6),

@@ -858,8 +858,8 @@ async fn a_project_made_again_finds_nothing_of_the_old_one() {
     e.store.shutdown().await.unwrap();
 }
 
-/// The freeze of the organization `acme`, or of its project `web`.
-fn freeze_of(uri: &str) -> Key {
+/// The suspension of the organization `acme`, or of its project `web`.
+fn suspension_of(uri: &str) -> Key {
     let (org, web) = (Name::new("acme").unwrap(), Name::new("web").unwrap());
     if uri == ORG {
         torngat_seam::holds::org_key(&org).unwrap()
@@ -868,48 +868,50 @@ fn freeze_of(uri: &str) -> Key {
     }
 }
 
-/// A freeze goes by its key, so by the name of what it freezes (#552). It is never left for a later
-/// project of the name: a frozen one is not deleted, nor is a frozen organization, and the refusal
-/// writes nothing, whatever the record holds. Once the freeze is lifted the delete goes, and the
+/// A suspension goes by its key, so by the name of what it suspends (#552). It is never left for a later
+/// project of the name: a suspended one is not deleted, nor is a suspended organization, and the refusal
+/// writes nothing, whatever the record holds. Once the suspension ends the delete goes, and the
 /// project made again has none.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_freeze_of_an_earlier_project_holds_nothing() {
+async fn a_suspension_of_an_earlier_project_holds_nothing() {
     let e = Env::new().await;
     e.ok("POST", NEW_ORG).await;
     e.ok("POST", NEW_WEB).await;
     let uid = e.web_uid().await;
     for uri in [&delete_of(uid), ORG] {
-        let freeze = freeze_of(uri);
-        let put = e
-            .store
-            .put(freeze.clone(), b"no record".to_vec(), Precondition::None);
+        let suspension = suspension_of(uri);
+        let put = e.store.put(
+            suspension.clone(),
+            b"no record".to_vec(),
+            Precondition::None,
+        );
         put.await.unwrap();
         let before = e.store.export().await.unwrap();
         let (s, why) = e.answer("DELETE", uri).await;
         // The customer's own delete is refused by the gate, as every change (g2).
         assert_eq!(s, if uri == ORG { 400 } else { 403 }, "{why}");
         assert!(
-            why.ends_with("is frozen by the platform's operator"),
+            why.ends_with("is suspended by the platform's operator"),
             "{why}"
         );
         assert_eq!(e.store.export().await.unwrap(), before, "{uri}");
-        e.remove(freeze.as_str()).await;
+        e.remove(suspension.as_str()).await;
         e.ok("DELETE", uri).await;
         if uri != ORG {
             e.ok("POST", NEW_WEB).await;
             assert_ne!(e.web_uid().await, uid);
-            assert_eq!(e.store.get(&freeze).await.unwrap(), None);
+            assert_eq!(e.store.get(&suspension).await.unwrap(), None);
             e.ok("DELETE", &delete_of(e.web_uid().await)).await;
         }
     }
     e.store.shutdown().await.unwrap();
 }
 
-/// A freeze that comes while a delete holds its mark stops it: the project, or the organization, is
-/// active again, with its uid, and frozen. So does one found by a delete that goes on with one cut
+/// A suspension that comes while a delete holds its mark stops it: the project, or the organization, is
+/// active again, with its uid, and suspended. So does one found by a delete that goes on with one cut
 /// after its mark.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_freeze_after_the_mark_puts_the_project_back() {
+async fn a_suspension_after_the_mark_puts_the_project_back() {
     for (of_org, cut) in [(false, false), (false, true), (true, false), (true, true)] {
         let e = Env::new().await;
         e.ok("POST", NEW_ORG).await;
@@ -928,7 +930,7 @@ async fn a_freeze_after_the_mark_puts_the_project_back() {
             (delete_of(uid), web_state())
         };
         let any = Precondition::None;
-        let freeze = e.store.put(freeze_of(&uri), b"no record".to_vec(), any);
+        let suspension = e.store.put(suspension_of(&uri), b"no record".to_vec(), any);
         let (s, why) = if cut {
             let deleting = State::Deleting(time::OffsetDateTime::now_utc());
             let mark = StateKey {
@@ -937,11 +939,11 @@ async fn a_freeze_after_the_mark_puts_the_project_back() {
             };
             let mark = e.store.put(state.clone(), mark.encode().unwrap(), any);
             mark.await.unwrap();
-            // Once the gate let the delete in: it refuses one of what is frozen already.
+            // Once the gate let the delete in: it refuses one of what is suspended already.
             let (reached, release) = e.store.pause_next_get(state);
             let meanwhile = async {
                 reached.await.unwrap();
-                freeze.await.unwrap();
+                suspension.await.unwrap();
                 release.send(()).unwrap();
             };
             tokio::join!(e.answer("DELETE", &uri), meanwhile).0
@@ -949,14 +951,14 @@ async fn a_freeze_after_the_mark_puts_the_project_back() {
             let (reached, release) = e.store.pause_after_next_put(state);
             let meanwhile = async {
                 reached.await.unwrap();
-                freeze.await.unwrap();
+                suspension.await.unwrap();
                 release.send(()).unwrap();
             };
             tokio::join!(e.answer("DELETE", &uri), meanwhile).0
         };
         assert_eq!(s, 400, "{why}");
         assert!(
-            why.ends_with("is frozen by the platform's operator"),
+            why.ends_with("is suspended by the platform's operator"),
             "{why}"
         );
         let (_, now) = e.call("GET", at, None).await;
@@ -966,10 +968,10 @@ async fn a_freeze_after_the_mark_puts_the_project_back() {
     }
 }
 
-/// A freeze that refused a delete's last write and is lifted before the delete asks why: the delete
+/// A suspension that refused a delete's last write and is resumed before the delete asks why: the delete
 /// goes on, and leaves no project `deleting`, nor an organization.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_freeze_lifted_during_a_delete_does_not_leave_it_half_done() {
+async fn a_suspension_lifted_during_a_delete_does_not_leave_it_half_done() {
     for of_org in [false, true] {
         let e = Env::with_project().await;
         let uri = delete_of(e.web_uid().await);
@@ -994,21 +996,21 @@ async fn a_freeze_lifted_during_a_delete_does_not_leave_it_half_done() {
         let any = Precondition::None;
         let mark = e.store.put(state.clone(), mark.encode().unwrap(), any);
         mark.await.unwrap();
-        let freeze = freeze_of(&uri);
-        let put = e.store.put(freeze.clone(), b"no record".to_vec(), any);
-        // Once the gate let the delete in: it refuses one of what is frozen already.
+        let suspension = suspension_of(&uri);
+        let put = e.store.put(suspension.clone(), b"no record".to_vec(), any);
+        // Once the gate let the delete in: it refuses one of what is suspended already.
         let (let_in, go_on) = e.store.pause_next_get(state);
-        let lift = async {
+        let resume = async {
             let_in.await.unwrap();
             put.await.unwrap();
-            // The delete goes on after its mark: it asks for the freeze first at its end.
-            let (reached, release) = e.store.pause_next_get(freeze.clone());
+            // The delete goes on after its mark: it asks for the suspension first at its end.
+            let (reached, release) = e.store.pause_next_get(suspension.clone());
             go_on.send(()).unwrap();
             reached.await.unwrap();
-            e.remove(freeze.as_str()).await;
+            e.remove(suspension.as_str()).await;
             release.send(()).unwrap();
         };
-        let ((s, why), ()) = tokio::join!(e.answer("DELETE", &uri), lift);
+        let ((s, why), ()) = tokio::join!(e.answer("DELETE", &uri), resume);
         assert_eq!(s, 200, "{why}");
         assert_eq!(e.answer("GET", at).await.0, 404);
         e.store.shutdown().await.unwrap();
@@ -1683,7 +1685,7 @@ async fn a_deleted_organization_leaves_nothing_in_iam() {
     let others = others.map(|k| format!("iam/{k}"));
     let new_in = |org: &str| format!("/v1/orgs/{org}/identityProviders?identity_provider_id=corp");
     let corp = json!({"spec": {"issuer": "https://idp.example", "audiences": ["torngat"]}});
-    testing::open_emergency_account(&e.store, "acme").await;
+    testing::open_super_admin(&e.store, "acme").await;
     let (s, v) = e.call("POST", &new_in("acme"), Some(corp.clone())).await;
     assert_eq!(s, 200, "{v}");
     put("orgs/acme/bindings/x").await;
@@ -1706,7 +1708,7 @@ async fn a_deleted_organization_leaves_nothing_in_iam() {
         put(&format!("gone/orgs/acme/providers/old-{i}")).await;
     }
     let before = in_iam().await;
-    // The others', the emergency account and its code, the provider and when it was made, the role
+    // The others', the super admin and its code, the provider and when it was made, the role
     // bindings, the role, the tag key, the account with its key and the count, the local user, their
     // group, the names.
     assert_eq!(
@@ -1736,7 +1738,7 @@ async fn a_deleted_organization_leaves_nothing_in_iam() {
     e.ok("POST", &NEW_ORG.replace("=acme", "=next")).await;
     let list = e.call("GET", "/v1/orgs/next/identityProviders", None);
     assert_eq!(list.await, (200, json!({"items": []})));
-    testing::open_emergency_account(&e.store, "next").await;
+    testing::open_super_admin(&e.store, "next").await;
     let (s, v) = e.call("POST", &new_in("next"), Some(corp)).await;
     assert_eq!(s, 200, "{v}");
     e.store.shutdown().await.unwrap();

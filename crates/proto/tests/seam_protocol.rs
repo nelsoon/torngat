@@ -102,7 +102,7 @@ fn every_seam_message_has_a_bound() {
 /// `Member.FirstCertificates` are let through the word `member` by name, and every other name
 /// holding it is refused (owner's decision Q449 a on #144). Since protocol 6 (S2-6b) the two
 /// services the controller program asks of the serving program, each of one call: the boot
-/// proof's relay (`Node.ProveBoot`) and the serving program's state. Since protocol 16 (#571) the
+/// attestation's relay (`Node.ProveBoot`) and the serving program's state. Since protocol 16 (#571) the
 /// scheduling program's state likewise, and `Scheduler.State`, which gives it to the API.
 #[test]
 fn the_seam_s_calls_are_the_pinned_list() {

@@ -6,8 +6,8 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use serde_json::value::RawValue;
-use torngat_api::custom_limit::views::declaration;
-use torngat_api::custom_limit::{LimitedKind, MAX_PER_KIND};
+use torngat_api::custom_constraint::views::declaration;
+use torngat_api::custom_constraint::{ConstrainedKind, MAX_PER_KIND};
 
 use crate::condition;
 
@@ -29,7 +29,7 @@ const MAX_IMPLEMENTATION_LEN: usize = 64;
 /// What a formula is written for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum View {
-    Limit(LimitedKind),
+    Limit(ConstrainedKind),
     Condition,
 }
 
@@ -285,7 +285,7 @@ fn are_of(names: &[String], view: View) -> bool {
 /// The names that a formula on `kind` can be said to read: every field of the view and every object
 /// in it (`resource`, `resource.spec`, `resource.spec.disks`). What is in a list or a map goes by
 /// the name of the list or the map.
-pub fn names(kind: LimitedKind) -> BTreeSet<String> {
+pub fn names(kind: ConstrainedKind) -> BTreeSet<String> {
     names_in(&declaration(kind))
 }
 

@@ -5,7 +5,7 @@
 #   SSH_KEY=KEY CERT=FILE image/test/instances.sh IMAGE
 #
 # Run it on a Debian build host with KVM (nested), qemu, swtpm, OVMF, python3-virt-firmware and jq,
-# and an image built with KEY authorized. The node boots with Secure Boot (the boot proof of
+# and an image built with KEY authorized. The node boots with Secure Boot (the boot attestation of
 # `torngatd init` needs it), trusting only CERT. Environment:
 #   SSH_KEY   private key whose public half is the image's root authorized key (required)
 #   CERT      certificate the image is signed with (required: image/keys is readable by root

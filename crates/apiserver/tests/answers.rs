@@ -200,13 +200,13 @@ async fn a_custom_method_reaches_its_handler_and_any_other_is_404() {
     for (call_on, good, want, bad) in [
         ("nodes/n9:renewalToken", "{}", &no_node, r#"{"x":1}"#),
         (
-            "nodes/n9:withdrawForce",
+            "nodes/n9:cancelForceRemoveRole",
             r#"{"role":"compute","number":1}"#,
             &no_node,
             "{}",
         ),
         ("nodes/n9:forceRemoveRole", force, &no_node, "{}"),
-        ("members/n9:forget", r#"{"member":9}"#, &no_member, "{}"),
+        ("members/n9:remove", r#"{"member":9}"#, &no_member, "{}"),
         // It takes no body, and does not read one.
         ("members/n9:renew", "", &no_node, ""),
     ] {
@@ -224,7 +224,7 @@ async fn a_custom_method_reaches_its_handler_and_any_other_is_404() {
     }
     let unknown = error(404, "resource not found", "NOT_FOUND");
     for path in ["nodes/n9", "members/n9"] {
-        for suffix in ["", ":other", ":renewa", ":renews", ":forget:x", "renew"] {
+        for suffix in ["", ":other", ":renewa", ":renews", ":remove:x", "renew"] {
             for body in ["", "{}", "not JSON"] {
                 let uri = format!("/v1/platform/{path}{suffix}");
                 let (s, _, text) = call(&app, "POST", &uri, body).await;
@@ -235,7 +235,7 @@ async fn a_custom_method_reaches_its_handler_and_any_other_is_404() {
     // A method of the other path is none here.
     for uri in [
         "nodes/n9:renew",
-        "nodes/n9:forget",
+        "nodes/n9:remove",
         "members/n9:renewalToken",
     ] {
         let (_, _, text) = call(&app, "POST", &format!("/v1/platform/{uri}"), "{}").await;

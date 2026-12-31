@@ -2,19 +2,19 @@
 
 use std::collections::BTreeSet;
 
-use torngat_api::outside::MAX_ACCOUNTS_LET_OUT;
+use torngat_api::external::MAX_ACCOUNTS_OUTBOUND;
 use torngat_iam::StoredAllowed;
 use torngat_store::{MAX_OPERATIONS, Operation};
 
 use super::custom_routes::refused;
-use super::freeze::LEVELS;
+use super::suspension::LEVELS;
 use super::*;
 use crate::tenancy::race_tests::{Meanwhile, change_state};
 
 const APP: &str = "/v1/orgs/acme/serviceAccounts/app";
-const ALL: &str = "/v1/orgs/acme/serviceAccounts/app/outsideOrganizations";
-const ONE: &str = "/v1/orgs/acme/serviceAccounts/app/outsideOrganizations/partner";
-const ANEW: &str = "/v1/orgs/acme/serviceAccounts/app/outsideOrganizations/partner:newReference";
+const ALL: &str = "/v1/orgs/acme/serviceAccounts/app/externalOrganizations";
+const ONE: &str = "/v1/orgs/acme/serviceAccounts/app/externalOrganizations/partner";
+const ANEW: &str = "/v1/orgs/acme/serviceAccounts/app/externalOrganizations/partner:newExternalId";
 const ONE_KEY: &str = "iam/orgs/acme/outsideaccounts/app/partner";
 const APP_KEY: &str = "iam/orgs/acme/serviceaccounts/app";
 const ACME_STATE: &str = "tenancy/state/organizations/acme";
@@ -28,7 +28,7 @@ fn uid_of(account: &Value) -> Uuid {
 }
 
 fn reference(allowed: &Value) -> String {
-    let text = allowed["reference"].as_str().unwrap();
+    let text = allowed["external_id"].as_str().unwrap();
     assert_eq!(text.len(), 32, "{text}");
     text.to_owned()
 }
@@ -100,7 +100,7 @@ async fn a_service_account_is_allowed_into_another_organization() {
     };
     let made = ada("PUT", ONE, json!({})).await;
     let fields: Vec<_> = made.as_object().unwrap().keys().collect();
-    assert_eq!(fields, ["etag", "name", "reference", "reference_time"]);
+    assert_eq!(fields, ["etag", "external_id", "external_id_time", "name"]);
     assert_eq!(made["name"], "partner");
     let stored = e.raw(ONE_KEY).await;
     let record = StoredAllowed::decode("app", "partner", &stored.value).unwrap();
@@ -110,7 +110,7 @@ async fn a_service_account_is_allowed_into_another_organization() {
     assert_eq!(record.reference_by, "test");
     assert_eq!(ada("GET", ONE, json!({})).await, made);
     assert_eq!(ada("GET", ALL, json!({})).await, json!({"items": [made]}));
-    let of_web = "/v1/orgs/acme/serviceAccounts/web/outsideOrganizations";
+    let of_web = "/v1/orgs/acme/serviceAccounts/web/externalOrganizations";
     assert_eq!(ada("GET", of_web, json!({})).await, json!({"items": []}));
 
     let state = e.raw(ACME_STATE).await;
@@ -125,7 +125,7 @@ async fn a_service_account_is_allowed_into_another_organization() {
     assert_eq!(ada("DELETE", ONE, json!({})).await, json!({}));
     for (method, uri) in [("GET", ONE), ("DELETE", ONE), ("POST", ANEW)] {
         let answer = e.by_key(method, uri, json!({})).await;
-        refused(answer, 404, "outsideOrganizations/partner not found");
+        refused(answer, 404, "externalOrganizations/partner not found");
     }
     e.store.shutdown().await.unwrap();
 }
@@ -136,7 +136,7 @@ async fn a_service_account_is_allowed_into_another_organization() {
 async fn a_reference_is_new_each_time_and_never_one_that_was_sent() {
     let (e, _) = Env::with_accounts().await;
     let sent = "ab".repeat(16);
-    let choice = json!({"reference": sent});
+    let choice = json!({"external_id": sent});
     let before = e.store.export().await.unwrap();
     refused(
         e.by_key("PUT", ONE, choice.clone()).await,
@@ -146,13 +146,17 @@ async fn a_reference_is_new_each_time_and_never_one_that_was_sent() {
     assert_eq!(e.store.export().await.unwrap(), before);
 
     let mut seen = BTreeSet::new();
-    let web = "/v1/orgs/acme/serviceAccounts/web/outsideOrganizations/partner";
-    let third = "/v1/orgs/acme/serviceAccounts/app/outsideOrganizations/third";
+    let web = "/v1/orgs/acme/serviceAccounts/web/externalOrganizations/partner";
+    let third = "/v1/orgs/acme/serviceAccounts/app/externalOrganizations/third";
     for uri in [ONE, web, third] {
         assert!(seen.insert(reference(&e.done("PUT", uri, json!({})).await)));
     }
     let first = e.done("GET", ONE, json!({})).await;
-    refused(e.by_key("PUT", ONE, choice.clone()).await, 400, "reference");
+    refused(
+        e.by_key("PUT", ONE, choice.clone()).await,
+        400,
+        "external_id",
+    );
     refused(e.by_key("POST", ANEW, choice).await, 400, "not the JSON");
     assert_eq!(e.done("GET", ONE, json!({})).await, first);
 
@@ -215,13 +219,13 @@ async fn an_allowed_organization_is_changed_as_it_was_read() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn only_an_account_that_is_there_is_allowed() {
     let (e, _) = Env::with_accounts().await;
-    let none = "/v1/orgs/acme/serviceAccounts/none/outsideOrganizations";
+    let none = "/v1/orgs/acme/serviceAccounts/none/externalOrganizations";
     let before = e.store.export().await.unwrap();
     for (method, uri) in [
         ("GET", none.to_owned()),
         ("GET", format!("{none}/partner")),
         ("PUT", format!("{none}/partner")),
-        ("POST", format!("{none}/partner:newReference")),
+        ("POST", format!("{none}/partner:newExternalId")),
         ("DELETE", format!("{none}/partner")),
     ] {
         refused(e.by_key(method, &uri, json!({})).await, 404, "none");
@@ -267,14 +271,14 @@ async fn only_an_organization_s_administrator_allows_an_account() {
         }
         for (method, uri) in [("PUT", ONE), ("POST", ANEW), ("DELETE", ONE)] {
             let answer = e.says(e.user(who), (method, uri, json!({}))).await;
-            refused(answer, 403, "iam.serviceAccounts.allowOutside");
+            refused(answer, 403, "iam.serviceAccounts.allowExternal");
         }
     }
     assert_eq!(e.raw(ONE_KEY).await, before);
     let stranger = As::of(Uuid::from_u128(9), "x");
     let mut said = Vec::new();
     for account in ["app", "none"] {
-        let uri = format!("/v1/orgs/acme/serviceAccounts/{account}/outsideOrganizations/partner");
+        let uri = format!("/v1/orgs/acme/serviceAccounts/{account}/externalOrganizations/partner");
         let (status, v) = e.says(stranger.clone(), ("GET", &uri, json!({}))).await;
         assert_eq!(status, 403, "{v}");
         said.push(v.to_string().replace(account, ""));
@@ -304,7 +308,7 @@ async fn an_account_is_allowed_into_another_organization_alone() {
     for other in ["partner", "nowhere"] {
         let mut made = e.done("PUT", &format!("{ALL}/{other}"), json!({})).await;
         assert_eq!(made["name"], other);
-        for own in ["name", "etag", "reference", "reference_time"] {
+        for own in ["name", "etag", "external_id", "external_id_time"] {
             made[own] = Value::Null;
         }
         said.push(made);
@@ -324,7 +328,7 @@ async fn the_allowed_organizations_of_an_organization_are_bounded() {
     );
     // More than one read of the list has.
     e.allow_many("app", app, 1000).await;
-    e.allow_many("web", web, MAX_ACCOUNTS_LET_OUT - 1002).await;
+    e.allow_many("web", web, MAX_ACCOUNTS_OUTBOUND - 1002).await;
     let broken = "iam/orgs/acme/outsideaccounts/web/broken";
     e.put(broken, json!({"v": 9})).await;
     let last = e.done("PUT", ONE, json!({})).await;
@@ -333,7 +337,7 @@ async fn the_allowed_organizations_of_an_organization_are_bounded() {
     refused(e.by_key("PUT", &over, json!({})).await, 400, full);
     assert_eq!(e.done("PUT", ONE, json!({})).await, last);
     e.done("POST", ANEW, json!({})).await;
-    let broken = "/v1/orgs/acme/serviceAccounts/web/outsideOrganizations/broken";
+    let broken = "/v1/orgs/acme/serviceAccounts/web/externalOrganizations/broken";
     e.done("PUT", broken, json!({})).await;
     refused(e.by_key("PUT", &over, json!({})).await, 400, full);
     e.done("DELETE", broken, json!({})).await;
@@ -359,7 +363,7 @@ async fn the_allowed_organizations_of_an_organization_are_bounded() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_deleted_account_takes_its_allowed_organizations_with_it() {
     // None, as many as fit beside it, one more, and all that there can be.
-    for n in [0, 7, 8, MAX_ACCOUNTS_LET_OUT - 2] {
+    for n in [0, 7, 8, MAX_ACCOUNTS_OUTBOUND - 2] {
         let (e, app) = Env::with_accounts().await;
         let web = uid_of(
             &e.done("GET", "/v1/orgs/acme/serviceAccounts/web", json!({}))
@@ -406,7 +410,7 @@ async fn a_deleted_organization_s_allowed_accounts_go_with_it() {
     let accounts = "/v1/orgs/partner/serviceAccounts";
     let bot = format!("{accounts}?service_account_id=bot");
     e.done("POST", &bot, json!({"spec": {}})).await;
-    let allowed = format!("{accounts}/bot/outsideOrganizations/acme");
+    let allowed = format!("{accounts}/bot/externalOrganizations/acme");
     e.done("PUT", &allowed, json!({})).await;
     let stored = at("iam/orgs/partner/outsideaccounts/bot/acme");
     assert!(e.store.get(&stored).await.unwrap().is_some());
@@ -555,7 +559,7 @@ async fn an_allowed_organization_is_written_on_what_was_read() {
         last = now;
     }
 
-    e.allow_many("app", app, MAX_ACCOUNTS_LET_OUT - 1).await;
+    e.allow_many("app", app, MAX_ACCOUNTS_OUTBOUND - 1).await;
     let (reached, go) = e.store.pause_after_next_get(at(ONE_KEY));
     let meanwhile = async {
         reached.await.unwrap();
@@ -607,26 +611,26 @@ async fn an_allowed_organization_is_written_on_what_was_read() {
     e.store.shutdown().await.unwrap();
 }
 
-/// Q754: while the organization is frozen no account is allowed anywhere, nor given a new reference, and
+/// Q754: while the organization is suspended no account is allowed anywhere, nor given a new reference, and
 /// what was allowed can be taken back.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_allowed_organization_is_taken_back_past_a_freeze_and_not_made() {
+async fn an_allowed_organization_is_taken_back_past_a_suspension_and_not_made() {
     for level in LEVELS {
         let (e, _) = Env::with_accounts().await;
         e.grant(&org(), "admin", "ada").await;
         e.done("PUT", ONE, json!({})).await;
-        let freeze = e.freeze_to(&org(), level).await;
+        let suspension = e.suspension_to(&org(), level).await;
         for (method, uri) in [("PUT", ONE), ("POST", ANEW)] {
             refused(
                 e.says(e.user("ada"), (method, uri, json!({}))).await,
                 403,
-                "is frozen by the platform's operator",
+                "is suspended by the platform's operator",
             );
         }
         let (status, v) = e.says(e.user("ada"), ("DELETE", ONE, json!({}))).await;
         assert_eq!(status, 200, "{level}: {v}");
         assert_eq!(e.allowed("app").await, 0);
-        e.lift(&freeze).await;
+        e.resume(&suspension).await;
         e.done("PUT", ONE, json!({})).await;
         e.store.shutdown().await.unwrap();
     }

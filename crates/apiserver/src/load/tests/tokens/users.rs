@@ -11,8 +11,8 @@ use super::super::accounts::acme_s;
 use super::super::conditions::{Says, cond};
 use super::super::grants::WEB;
 use super::account::by as by_account;
-use super::emergency::Emergency;
 use super::local::{ELIGIBLE, all_of, gives, lets_ask, local, rule};
+use super::passkey::SuperAdmin;
 use super::web::{cooked, web_app_at};
 use super::*;
 
@@ -483,7 +483,7 @@ async fn a_code_that_waits_goes_with_a_disable() {
 async fn a_guest_who_is_admin_creates_and_disables_a_user() {
     let s = SignedIn::agreed().await;
     let org = Name::new("partner").unwrap();
-    let guest = s.visits(&s.signed("ann").await).await;
+    let guest = s.switches(&s.signed("ann").await).await;
     let new = "/v1/orgs/partner/users?user_id=max";
     assert_eq!(s.by(&guest, "POST", new, json!({})).await.0, 403);
     s.grant_guest(&Scope::Organization { org }, "admin", "ann")
@@ -496,8 +496,8 @@ async fn a_guest_who_is_admin_creates_and_disables_a_user() {
         .does(&guest, "POST", &format!("{max}:disable"), json!({}))
         .await;
     assert_eq!(off["status"]["state"], "disabled");
-    let lets_out = "/v1/orgs/acme/outsideOrganizations/partner";
-    s.e.done("DELETE", lets_out, json!({})).await;
+    let outbound_access = "/v1/orgs/acme/externalOrganizations/partner";
+    s.e.done("DELETE", outbound_access, json!({})).await;
     assert_eq!(s.get(max, &guest).await.0, 401);
     let read = s.e.done("GET", max, json!(null)).await;
     assert_eq!(read, off);
@@ -1120,18 +1120,18 @@ async fn another_user_of_the_name_is_not_meant() {
     s.end().await;
 }
 
-/// While the organization is frozen a user can still be disabled, and read. They cannot be created or let in
+/// While the organization is suspended a user can still be disabled, and read. They cannot be created or let in
 /// again, and their sessions are not ended by themselves: that writes each time it is asked for. So does a
 /// reset; a passkey that was stolen is taken away.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn sessions_are_not_revoked_under_a_freeze() {
+async fn sessions_are_not_revoked_under_a_suspension() {
     for level in LEVELS {
         let (s, ada) = with_ada().await;
         let made = s.does(&ada, "POST", NEW_ANN, json!({})).await;
         s.e.enrols(&made, &["laptop", "stolen"]).await;
         let uid = uid_of(&made["user"]);
         let session = s.session_of(&s.user_at(uid).await).await;
-        s.e.freeze_to(&org(), level).await;
+        s.e.suspension_to(&org(), level).await;
         let named = json!({"etag": made["user"]["metadata"]["etag"]});
         for (method, uri, body) in [
             ("POST", format!("{USERS}?user_id=bob"), json!({})),
@@ -1144,7 +1144,7 @@ async fn sessions_are_not_revoked_under_a_freeze() {
         ] {
             let (status, v) = s.by(&ada, method, &uri, body).await;
             assert_eq!(status, 403, "{level}, {method} {uri}: {v}");
-            assert_eq!(reason(&v), "FROZEN", "{level}, {method} {uri}: {v}");
+            assert_eq!(reason(&v), "SUSPENDED", "{level}, {method} {uri}: {v}");
         }
         assert_eq!(s.get(WHOAMI, &session).await.0, 200, "{level}");
         let remove = format!("{ANN}:removePasskey");
@@ -1166,7 +1166,7 @@ async fn sessions_are_not_revoked_under_a_freeze() {
 /// know it. Who says so does: a passkey that was stolen can always be stopped.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_disable_that_locks_out_is_acknowledged() {
-    let m = Emergency::new().await;
+    let m = SuperAdmin::new().await;
     let s = &m.s;
     let mut both = Vec::new();
     for name in ["ann", "bob"] {
@@ -1249,19 +1249,19 @@ async fn a_disable_that_locks_out_is_acknowledged() {
     m.s.end().await;
 }
 
-/// That a reset was refused as one of the emergency account's alone.
+/// That a reset was refused as one of the super admin's alone.
 fn refused_for_the_account((status, v): &(u16, Value)) {
     assert_eq!(*status, 403, "{v}");
     let reason = &v["error"]["details"][0]["reason"];
-    assert_eq!(reason, "EMERGENCY_ACCOUNT_ONLY", "{v}");
+    assert_eq!(reason, "SUPER_ADMIN_ONLY", "{v}");
     assert!(message(v).contains("Sign in with it"), "{v}");
 }
 
 /// Owner's decision Q864: whoever has a user's code is that user, so nobody who has `admin`, for good or for a
-/// time, a person or a program, resets another administrator, nor does the operator. The emergency account does.
+/// time, a person or a program, resets another administrator, nor does the operator. The super admin does.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_emergency_account_alone_resets_an_administrator() {
-    let mut m = Emergency::new().await;
+async fn the_super_admin_alone_resets_an_administrator() {
+    let mut m = SuperAdmin::new().await;
     let says = Says::new();
     let _program = m.s.e.judged_by(move |request| says.of(request));
     m.s.app = web_app_at(&m.s.e.st, &m.s.keys, ORIGIN);
@@ -1330,7 +1330,7 @@ async fn the_emergency_account_alone_resets_an_administrator() {
 /// neither opens a reset to an administrator.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_role_that_does_not_apply_now_still_guards_a_reset() {
-    let m = Emergency::new().await;
+    let m = SuperAdmin::new().await;
     let s = &m.s;
     s.e.grant(&org(), "admin", "ada").await;
     let ada = s.signed("ada").await;
@@ -1354,12 +1354,12 @@ async fn a_role_that_does_not_apply_now_still_guards_a_reset() {
     m.s.end().await;
 }
 
-/// Q864: whom an eligibility lets ask for `admin` on the organization, or approve it, is reset by the emergency
-/// account alone, as one can become an administrator and the other makes them. One that cannot be read could say
+/// Q864: whom an eligibility lets ask for `admin` on the organization, or approve it, is reset by the super
+/// admin alone, as one can become an administrator and the other makes them. One that cannot be read could say
 /// so. Another role, another place and a role of the organization's own with the name keep nobody from it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_emergency_account_alone_resets_who_may_become_administrator() {
-    let m = Emergency::new().await;
+async fn the_super_admin_alone_resets_who_may_become_administrator() {
+    let m = SuperAdmin::new().await;
     let s = &m.s;
     s.e.grant(&org(), "admin", "ada").await;
     let ada = s.signed("ada").await;

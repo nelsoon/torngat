@@ -117,7 +117,14 @@ fn only_the_api_server_may_use_accounts() {
 fn accounts_does_not_know_what_an_account_is_for() {
     for (path, text) in sources() {
         let text = text.to_lowercase();
-        for word in ["emergency", "break-glass", "break glass"] {
+        for word in [
+            "emergency",
+            "break-glass",
+            "break glass",
+            "super admin",
+            "super_admin",
+            "superadmin",
+        ] {
             assert!(!text.contains(word), "{} names {word}", path.display());
         }
     }

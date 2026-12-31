@@ -39,21 +39,21 @@ export const challenge = {
 export const enrolment = {
   ...challenge,
   sealed: 'sealed-2',
-  user_id: base64url('acme-emergency-1'),
-  user_name: 'acme emergency',
+  user_id: base64url('acme-super-admin-1'),
+  user_name: 'acme super admin',
   algorithms: [-7, -8, -257],
 }
 export const usual: Record<string, Answer> = {
-  'POST emergency:challenge': { body: challenge },
-  'POST emergency:challenge?purpose=enrolment': { body: challenge },
-  [`POST emergency:challenge?purpose=program&program=${hash}`]: { body: challenge },
-  'POST emergency:signInProgram': { body: { code: programCode, expires_in: 60 } },
-  'POST emergency:signIn': { status: 201, body: {} },
-  'POST emergency:beginEnrolment': { body: enrolment },
-  'POST emergency:enrol': { body: { ...challenge, sealed: 'sealed-3' } },
-  'POST emergency:confirmEnrolment': { body: {} },
+  'POST passkeys:challenge': { body: challenge },
+  'POST passkeys:challenge?purpose=enrolment': { body: challenge },
+  [`POST passkeys:challenge?purpose=program&program=${hash}`]: { body: challenge },
+  'POST passkeys:signInProgram': { body: { code: programCode, expires_in: 60 } },
+  'POST passkeys:signIn': { status: 201, body: {} },
+  'POST passkeys:beginEnrolment': { body: enrolment },
+  'POST passkeys:enrol': { body: { ...challenge, sealed: 'sealed-3' } },
+  'POST passkeys:confirmEnrolment': { body: {} },
   'POST sessions': { status: 201, body: {} },
-  'GET whoami': { body: { kind: 'user', provider: 'emergency', subject: 'account' } },
+  'GET whoami': { body: { kind: 'user', provider: 'super-admin', subject: 'account' } },
   'GET sessions/current': { body: { expires_in: 3600 } },
   'DELETE sessions/current': { body: {} },
 }
@@ -101,7 +101,7 @@ export class Api {
   readonly console: string[] = []
   readonly answers: Record<string, Told | Told[]> = {}
 
-  acts = () => this.asked.map(({ act }) => act.replace(/^POST emergency:/, ''))
+  acts = () => this.asked.map(({ act }) => act.replace(/^POST passkeys:/, ''))
   body = (act: string) => this.asked.filter((one) => one.act === act).at(-1)?.body
 
   /** `kept`: what a page may leave in the storage of its tab. */

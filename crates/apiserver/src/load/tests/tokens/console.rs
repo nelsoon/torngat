@@ -433,7 +433,7 @@ async fn an_open_console_ends_with_what_let_it_in() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
-/// The console of a guest at another organization ends in the same way with what their visit rests on at
+/// The console of a guest at another organization ends in the same way with what their switch rests on at
 /// home, though nothing changed where it is open; and with their role there, or by a rule about them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_open_console_of_a_guest_ends_with_the_session_at_home() {
@@ -463,9 +463,9 @@ async fn an_open_console_of_a_guest_ends_with_the_session_at_home() {
         let role = s.e.done("POST", roles, role).await;
         let role = role["metadata"]["uid"].as_str().unwrap();
         let ann = s.signed("ann").await;
-        let visit = s.visits(&ann).await;
+        let switch = s.switches(&ann).await;
         let path = CONSOLE.replace("acme", "partner");
-        let open = a.asked_of(a.at[0], &path, Some(&visit)).await;
+        let open = a.asked_of(a.at[0], &path, Some(&switch)).await;
         let mut open = open.unwrap_or_else(|s| panic!("{s}"));
         open.stays_open(SOON * 4).await;
         match taken {
@@ -475,7 +475,7 @@ async fn an_open_console_of_a_guest_ends_with_the_session_at_home() {
             }
             "provider" => s.change(|r| r["spec"]["disabled"] = json!(true)).await,
             "agreement" => {
-                let ours = "/v1/orgs/acme/outsideOrganizations/partner";
+                let ours = "/v1/orgs/acme/externalOrganizations/partner";
                 s.e.done("DELETE", ours, json!({})).await;
             }
             "role" => {
@@ -484,7 +484,7 @@ async fn an_open_console_of_a_guest_ends_with_the_session_at_home() {
             }
             _ => {
                 let on = json!({"kind": "organization", "org": "partner"});
-                let everybody = json!([{"kind": "outside", "organization": "acme"}]);
+                let everybody = json!([{"kind": "external", "organization": "acme"}]);
                 let rule = json!({
                     "node": on, "spec": {"principals": everybody, "sets": ["changes"]},
                 });
@@ -503,7 +503,7 @@ async fn an_open_console_of_a_guest_ends_with_the_session_at_home() {
 /// account's addresses are changed to others than the caller's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_open_console_of_a_service_ends_with_what_lets_it_act() {
-    use super::visit::services::{ALLOWED, APP_THERE, CI, PROG, TRUST};
+    use super::switch::services::{ALLOWED, APP_THERE, CI, PROG, TRUST};
     let key = format!("{PROG}/keys/ci");
     for (taken, why) in [
         (ALLOWED, SIGNED_OUT),
@@ -547,12 +547,12 @@ async fn an_open_console_of_a_service_ends_with_what_lets_it_act() {
     }
 }
 
-/// A freeze, however far it goes and whether of the project or of its organization, leaves open the
+/// A suspension, however far it goes and whether of the project or of its organization, leaves open the
 /// consoles there are, a person's and an administrator's key's, as it lets them open one: a check under
 /// it lets them on, and still ends the console of who lost it otherwise. What it stops, it stops on the
 /// node.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_open_console_stays_under_a_freeze() {
+async fn an_open_console_stays_under_a_suspension() {
     let a = Served::new(SOON, LONG).await;
     let s = &a.s;
     s.e.grant(&web(), "editor", "ann").await;
@@ -560,18 +560,18 @@ async fn an_open_console_stays_under_a_freeze() {
     let mut open = [a.console(Some(&ann)).await, a.console(None).await];
     for level in LEVELS {
         for on in [org(), web()] {
-            let freeze = s.e.freeze_to(&on, level).await;
+            let suspension = s.e.suspension_to(&on, level).await;
             let vm = CONSOLE.trim_end_matches("/console");
             let change = request("PATCH", vm, &ann, json!({"labels": {"a": "b"}}));
             let (status, _, v) = s.send(change).await;
-            assert_eq!((status.as_u16(), reason(&v)), (403, &json!("FROZEN")));
+            assert_eq!((status.as_u16(), reason(&v)), (403, &json!("SUSPENDED")));
             for console in &mut open {
                 console.stays_open(SOON * 4).await;
             }
-            s.e.lift(&freeze).await;
+            s.e.resume(&suspension).await;
         }
     }
-    s.e.freeze_to(&org(), "stopped").await;
+    s.e.suspension_to(&org(), "stopped").await;
     s.e.delete(&key_of(&ann)).await;
     a.key_replaced().await;
     for mut console in open {
@@ -580,9 +580,9 @@ async fn an_open_console_stays_under_a_freeze() {
     a.s.end().await;
 }
 
-/// A freeze that is lifted before the next check leaves nothing: the console goes on.
+/// A suspension that is resumed before the next check leaves nothing: the console goes on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_open_console_does_not_notice_a_freeze_lifted_before_its_check() {
+async fn an_open_console_does_not_notice_a_suspension_lifted_before_its_check() {
     let check = Duration::from_secs(4);
     let a = Served::new(check, LONG).await;
     a.s.e.grant(&web(), "editor", "ann").await;
@@ -590,8 +590,8 @@ async fn an_open_console_does_not_notice_a_freeze_lifted_before_its_check() {
     let mut open = [a.console(Some(&ann)).await, a.console(None).await];
     for level in LEVELS {
         for on in [org(), web()] {
-            let freeze = a.s.e.freeze_to(&on, level).await;
-            a.s.e.lift(&freeze).await;
+            let suspension = a.s.e.suspension_to(&on, level).await;
+            a.s.e.resume(&suspension).await;
         }
     }
     for console in &mut open {
@@ -601,7 +601,7 @@ async fn an_open_console_does_not_notice_a_freeze_lifted_before_its_check() {
 }
 
 /// #571: over the local channel too the gate comes first: nobody without credentials, without the
-/// permission or under a deny rule has the node-facing program asked. A freeze refuses no console.
+/// permission or under a deny rule has the node-facing program asked. A suspension refuses no console.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_console_by_the_channel_is_asked_for_only_past_the_gate() {
     let a = Served::by_channel(LONG).await;
@@ -621,7 +621,7 @@ async fn a_console_by_the_channel_is_asked_for_only_past_the_gate() {
     s.rule_about("quiet", json!([{"kind": "users"}])).await;
     refused(&ann, 403).await;
     s.e.no_rule("quiet").await;
-    s.e.freeze_to(&org(), "stopped").await;
+    s.e.suspension_to(&org(), "stopped").await;
     a.console(Some(&ann)).await.stays_open(SOON).await;
     // Past the gate: what the played side says of an output.
     assert_eq!(s.get(&output, &ann).await.0, 503);

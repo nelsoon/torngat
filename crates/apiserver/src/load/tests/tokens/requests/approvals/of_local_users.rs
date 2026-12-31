@@ -475,7 +475,7 @@ async fn only_who_may_read_a_request_reads_its_names() {
         .await;
     let all = "/v1/orgs/partner/accessRequests";
     let one = format!("{all}/{id}");
-    let guest = s.visits(&s.signed("ann").await).await;
+    let guest = s.switches(&s.signed("ann").await).await;
     for uri in [all, &one] {
         let v = s.looks(&guest, uri, 403).await;
         assert!(!tells(&v), "{v}");

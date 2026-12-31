@@ -2849,7 +2849,7 @@ async fn put_voters_is_not_checked_against_the_level() {
     e.store.shutdown().await.unwrap();
 }
 
-const NEW_NODES: &str = "/v1/platform/settings/newnodes";
+const NEW_NODES: &str = "/v1/platform/settings/defaultnoderoles";
 
 /// Where the automatic setup is stored: the key the controller's join reads.
 fn new_nodes_key() -> torngat_store::Key {
@@ -7834,7 +7834,7 @@ async fn raw_record_of(
 }
 
 /// A controller lost for good (its record `removed` with no cleared mark, as the recovery of the
-/// store leaves it): its node is not deleted, and the refusal says why. `member forget` ends the
+/// store leaves it): its node is not deleted, and the refusal says why. `member remove` ends the
 /// wait, and then the node is deleted. With an instance still on the node the refusal after the
 /// forget no longer names the member's removal but still names the instances.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -7885,7 +7885,7 @@ async fn a_lost_controller_is_deleted_once_forgotten() {
         );
     }
     for (n, id) in [("n1", lost), ("n2", lost2)] {
-        let uri = format!("/v1/platform/members/{n}:forget");
+        let uri = format!("/v1/platform/members/{n}:remove");
         let (s, v) = call(&e.app, "POST", &uri, Some(json!({"member": id})), true).await;
         assert_eq!(s, StatusCode::OK, "{v}");
     }
@@ -7941,7 +7941,7 @@ async fn force_and_forget_are_for_administrators_and_only_for_a_removal_that_wai
     let old = raw_record(&e, "n4", MemberState::Removed).await;
     let live = raw_record(&e, "n4", MemberState::Ready).await;
     const FORCE: &str = "/v1/platform/nodes/n1:forceRemoveRole";
-    const FORGET: &str = "/v1/platform/members/n1:forget";
+    const FORGET: &str = "/v1/platform/members/n1:remove";
     let force = |n: &str, body: Value| {
         let app = e.app.clone();
         let uri = format!("/v1/platform/nodes/{n}:forceRemoveRole");
@@ -7949,7 +7949,7 @@ async fn force_and_forget_are_for_administrators_and_only_for_a_removal_that_wai
     };
     let forget = |n: &str, body: Value| {
         let app = e.app.clone();
-        let uri = format!("/v1/platform/members/{n}:forget");
+        let uri = format!("/v1/platform/members/{n}:remove");
         async move { call(&app, "POST", &uri, Some(body), true).await }
     };
     let standby = |id: u64| json!({"role": "standby-controller", "member": id});
@@ -8189,7 +8189,7 @@ async fn force_and_forget_refuse_a_report_stamped_far_ahead() {
             "/v1/platform/nodes/n1:forceRemoveRole",
             json!({"role": "standby-controller", "member": gone}),
         );
-        let forget = ("/v1/platform/members/n1:forget", json!({"member": gone}));
+        let forget = ("/v1/platform/members/n1:remove", json!({"member": gone}));
         for (uri, body) in [&force, &forget] {
             let (s, v) = call(&e.app, "POST", uri, Some(body.clone()), true).await;
             for part in [
@@ -8282,7 +8282,7 @@ async fn an_ended_wait_lets_the_node_back_only_on_its_own_report() {
     let (s, v) = call(
         &e.app,
         "POST",
-        "/v1/platform/members/n2:forget",
+        "/v1/platform/members/n2:remove",
         Some(json!({"member": gone2})),
         true,
     )
@@ -8302,7 +8302,7 @@ async fn an_ended_wait_lets_the_node_back_only_on_its_own_report() {
     let (s, v) = call(
         &e.app,
         "POST",
-        "/v1/platform/members/n3:forget",
+        "/v1/platform/members/n3:remove",
         Some(json!({"member": gone3})),
         true,
     )
@@ -8392,7 +8392,7 @@ async fn role_removals_are_listed_running_or_ended_with_what_may_remain() {
     let (s, v) = call(
         &e.app,
         "POST",
-        "/v1/platform/members/n3:forget",
+        "/v1/platform/members/n3:remove",
         Some(json!({"member": gone3})),
         true,
     )
@@ -8505,7 +8505,7 @@ async fn role_removals_take_the_parameters_of_a_read() {
     e.store.shutdown().await.unwrap();
 }
 
-/// `/v1/platform/settings/boot` (`docs/SECURITY-NOTES.md`, **boot proof**): administrators only;
+/// `/v1/platform/settings/boot` (`docs/SECURITY-NOTES.md`, **boot attestation**): administrators only;
 /// without a record, as required as TPMs are and nothing accepted; lists of SHA-256 digests,
 /// bounded, checked, stored as a versioned record.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -9098,38 +9098,38 @@ async fn a_tenancy_delete_is_logged_with_its_uid() {
     assert_eq!(tenancy_lines(&logs), want);
 }
 
-/// A freeze and its lift are logged with what they are on, the freeze's id and the administrator
+/// A suspension and its resume are logged with what they are on, the suspension's id and the administrator
 /// key's name, and never with the reason or the note. A refused one, and the same one asked for
 /// again, log nothing. On one thread, so that the capture sees the task the write runs in.
 #[tokio::test]
-async fn a_freeze_and_its_lift_are_logged() {
-    const FREEZES: &str = "/v1/platform/freezes";
+async fn a_suspension_and_its_resume_are_logged() {
+    const SUSPENSIONS: &str = "/v1/platform/suspensions";
     let e = env().await;
     let logs = LogCapture::start();
     let body = json!({"organization": "acme", "level": "stopped", "reason": "secret one",
                       "note": "secret two"});
-    let (s, made) = call(&e.app, "POST", FREEZES, Some(body.clone()), true).await;
+    let (s, made) = call(&e.app, "POST", SUSPENSIONS, Some(body.clone()), true).await;
     assert_eq!(s, StatusCode::OK, "{made}");
-    let (s, v) = call(&e.app, "POST", FREEZES, Some(body.clone()), true).await;
+    let (s, v) = call(&e.app, "POST", SUSPENSIONS, Some(body.clone()), true).await;
     assert_eq!((s, &v), (StatusCode::OK, &made));
     let mut other = body;
     other["reason"] = json!("secret three");
-    let (s, v) = call(&e.app, "POST", FREEZES, Some(other), true).await;
+    let (s, v) = call(&e.app, "POST", SUSPENSIONS, Some(other), true).await;
     assert_eq!(s, StatusCode::CONFLICT, "{v}");
     let uid = made["uid"].as_str().unwrap();
-    let lift = format!("{FREEZES}/{uid}:lift");
+    let resume = format!("{SUSPENSIONS}/{uid}:resume");
     for want in [StatusCode::OK, StatusCode::NOT_FOUND] {
         let why = json!({"reason": "secret four"});
-        let (s, v) = call(&e.app, "POST", &lift, Some(why), true).await;
+        let (s, v) = call(&e.app, "POST", &resume, Some(why), true).await;
         assert_eq!(s, want, "{v}");
     }
     let text = logs.text();
     let lines: Vec<_> = text
         .lines()
-        .filter(|l| l.contains("operator_freeze"))
+        .filter(|l| l.contains("operator_suspension"))
         .collect();
     assert_eq!(lines.len(), 2, "{text}");
-    for (line, said) in lines.iter().zip(["freeze made", "freeze lifted"]) {
+    for (line, said) in lines.iter().zip(["suspension made", "suspension resumed"]) {
         for part in [said, "WARN", "orgs/acme", uid, "by_name=test"] {
             assert!(line.contains(part), "{part}: {line}");
         }
@@ -9138,19 +9138,19 @@ async fn a_freeze_and_its_lift_are_logged() {
     e.store.shutdown().await.unwrap();
 }
 
-/// A change of a freeze is logged as the freeze is, with what it changed and never the reason; one
+/// A change of a suspension is logged as the suspension is, with what it changed and never the reason; one
 /// that changes nothing is not. On one thread, so that the capture sees the task the write runs in.
 #[tokio::test]
-async fn a_change_of_a_freeze_is_logged() {
-    const FREEZES: &str = "/v1/platform/freezes";
+async fn a_change_of_a_suspension_is_logged() {
+    const SUSPENSIONS: &str = "/v1/platform/suspensions";
     let e = env().await;
     let logs = LogCapture::start();
     let body = json!({"organization": "acme", "level": "stopped", "deletes": "allowed",
                       "reason": "secret one"});
-    let (s, made) = call(&e.app, "POST", FREEZES, Some(body), true).await;
+    let (s, made) = call(&e.app, "POST", SUSPENSIONS, Some(body), true).await;
     assert_eq!(s, StatusCode::OK, "{made}");
     let uid = made["uid"].as_str().unwrap();
-    let one = format!("{FREEZES}/{uid}");
+    let one = format!("{SUSPENSIONS}/{uid}");
     let say = async |deletes| {
         let to = json!({"deletes": deletes, "reason": "secret two"});
         let (s, v) = call(&e.app, "PATCH", &one, Some(to), true).await;
@@ -9167,7 +9167,7 @@ async fn a_change_of_a_freeze_is_logged() {
     let text = logs.text();
     let lines: Vec<_> = text
         .lines()
-        .filter(|l| l.contains("operator_freeze"))
+        .filter(|l| l.contains("operator_suspension"))
         .collect();
     let terms = [
         ("stopped", "allowed"),
@@ -9180,9 +9180,9 @@ async fn a_change_of_a_freeze_is_logged() {
     for (i, (line, (level, deletes))) in lines.iter().zip(terms).enumerate() {
         let now = format!(" level=\"{level}\" deletes=\"{deletes}\"");
         let (said, from) = match i.checked_sub(1).map(|before| terms[before]) {
-            None => ("freeze made, with deletes allowed", String::new()),
+            None => ("suspension made, with deletes allowed", String::new()),
             Some((level, deletes)) => (
-                "freeze changed",
+                "suspension changed",
                 format!(" from_level=\"{level}\" from_deletes=\"{deletes}\""),
             ),
         };
@@ -9206,17 +9206,17 @@ async fn a_change_of_a_freeze_is_logged() {
     e.store.shutdown().await.unwrap();
 }
 
-/// A freeze whose record can be read but has no room left for its end is lifted all the same, without
-/// history, as one that cannot be read: nothing stays frozen for good. The log says so, with nothing
+/// A suspension whose record can be read but has no room left for its end is resumed all the same, without
+/// history, as one that cannot be read: nothing stays suspended for good. The log says so, with nothing
 /// of the record. On one thread, so that the capture sees the task the write runs in.
 #[tokio::test]
-async fn a_freeze_with_no_room_for_its_end_is_lifted_without_history() {
+async fn a_suspension_with_no_room_for_its_end_is_lifted_without_history() {
     use torngat_seam::holds::{Hold, MAX_HOLD_BYTES, note_key, org_key};
-    const FREEZES: &str = "/v1/platform/freezes";
+    const SUSPENSIONS: &str = "/v1/platform/suspensions";
     let e = env().await;
     let body = json!({"organization": "acme", "level": "stopped", "reason": "secret one",
                       "note": "secret two"});
-    let (s, made) = call(&e.app, "POST", FREEZES, Some(body.clone()), true).await;
+    let (s, made) = call(&e.app, "POST", SUSPENSIONS, Some(body.clone()), true).await;
     assert_eq!(s, StatusCode::OK, "{made}");
     let uid = made["uid"].as_str().unwrap();
     let key = org_key(&"acme".try_into().unwrap()).unwrap();
@@ -9230,12 +9230,12 @@ async fn a_freeze_with_no_room_for_its_end_is_lifted_without_history() {
     put.await.unwrap();
 
     let logs = LogCapture::start();
-    let lift = format!("{FREEZES}/{uid}:lift");
+    let resume = format!("{SUSPENSIONS}/{uid}:resume");
     let why = json!({"reason": "secret three"});
-    let (s, v) = call(&e.app, "POST", &lift, Some(why), true).await;
+    let (s, v) = call(&e.app, "POST", &resume, Some(why), true).await;
     assert_eq!((s, &v["uid"]), (StatusCode::OK, &made["uid"]), "{v}");
-    for state in ["in_force", "lifted"] {
-        let list = format!("{FREEZES}?state={state}");
+    for state in ["in_force", "resumed"] {
+        let list = format!("{SUSPENSIONS}?state={state}");
         let (s, v) = call(&e.app, "GET", &list, None, true).await;
         assert_eq!((s, &v["items"]), (StatusCode::OK, &json!([])), "{state}");
     }
@@ -9245,10 +9245,10 @@ async fn a_freeze_with_no_room_for_its_end_is_lifted_without_history() {
     let line = text.lines().find(|l| l.contains("keeps no history"));
     let line = line.unwrap();
     assert!(line.contains("orgs/acme") && line.contains(uid), "{line}");
-    assert!(text.contains("freeze lifted"), "{text}");
+    assert!(text.contains("suspension resumed"), "{text}");
     assert!(!text.contains("secret") && !text.contains("sss"), "{text}");
-    let (s, v) = call(&e.app, "POST", FREEZES, Some(body), true).await;
-    assert_eq!(s, StatusCode::OK, "it can be frozen again: {v}");
+    let (s, v) = call(&e.app, "POST", SUSPENSIONS, Some(body), true).await;
+    assert_eq!(s, StatusCode::OK, "it can be suspended again: {v}");
     e.store.shutdown().await.unwrap();
 }
 
@@ -9258,7 +9258,7 @@ async fn a_freeze_with_no_room_for_its_end_is_lifted_without_history() {
 #[tokio::test]
 async fn a_change_of_an_identity_provider_is_logged() {
     let e = env().await;
-    testing::open_emergency_account(&e.store, "acme").await;
+    testing::open_super_admin(&e.store, "acme").await;
     let logs = LogCapture::start();
     let corp = "/v1/orgs/acme/identityProviders/corp";
     let disable = "/v1/orgs/acme/identityProviders/corp:disable";
@@ -9337,7 +9337,7 @@ async fn a_change_of_an_identity_provider_is_logged() {
 #[tokio::test]
 async fn a_role_given_and_taken_away_is_logged() {
     let e = env().await;
-    testing::open_emergency_account(&e.store, "acme").await;
+    testing::open_super_admin(&e.store, "acme").await;
     let logs = LogCapture::start();
     let provider = json!({"spec": {"issuer": "https://idp.example", "audiences": ["a"]}});
     let new = "/v1/orgs/acme/identityProviders?identity_provider_id=corp";
@@ -9520,7 +9520,7 @@ async fn host_target_and_role_changes_log_the_administrator_key_s_name() {
     let gone = removed_standby(&e, "n2").await;
     let post = async |uri: &str, body: Value| call(&e.app, "POST", uri, Some(body), true).await;
     const FORCE: &str = "/v1/platform/nodes/n1:forceRemoveRole";
-    const WITHDRAW: &str = "/v1/platform/nodes/n1:withdrawForce";
+    const WITHDRAW: &str = "/v1/platform/nodes/n1:cancelForceRemoveRole";
     let removal = json!({"role": "compute", "number": 1});
     let logs = LogCapture::start();
     for (s, v) in [
@@ -9539,7 +9539,7 @@ async fn host_target_and_role_changes_log_the_administrator_key_s_name() {
             json!({"roles": ["compute"], "host_version": "2026.2.0"}),
         )
         .await,
-        post("/v1/platform/members/n2:forget", json!({"member": gone})).await,
+        post("/v1/platform/members/n2:remove", json!({"member": gone})).await,
         set_spec(
             &e,
             "n3",
@@ -9562,7 +9562,7 @@ async fn host_target_and_role_changes_log_the_administrator_key_s_name() {
             ("host target changed", 1),
             ("compute taken away", 1),
             ("a force of the removal of compute was asked", 1),
-            ("the force of a removal of compute was withdrawn", 1),
+            ("the force of a removal of compute was cancelled", 1),
             ("compute given back", 1),
             ("the wait for a removed member was ended", 1),
             ("placement changed", 1),
@@ -9746,7 +9746,7 @@ async fn an_undone_node_update_logs_the_administrator_key_s_name() {
         to(adding, learner).await;
     })
     .await;
-    refused(answer, "withdraw the force first");
+    refused(answer, "cancel the force first");
     assert_named(
         &logs.text(),
         &[

@@ -38,7 +38,7 @@ use crate::role_bindings::{
 };
 use crate::routes::{Side, Target};
 use crate::tenancy::delete::state_as;
-use crate::tenancy::empty::refuse_frozen;
+use crate::tenancy::empty::refuse_suspended;
 use crate::tenancy::{Body, changed, log_change, resolved};
 use crate::{ApiError, AppState};
 
@@ -69,7 +69,7 @@ pub(crate) async fn approve_access_request(
     .await
 }
 
-/// The rest of [`approve_access_request`]. All of it is on the organization's state key: a freeze, a change of
+/// The rest of [`approve_access_request`]. All of it is on the organization's state key: a suspension, a change of
 /// the eligibility and another answer each move it.
 ///
 /// Of the 16 conditions that a write can have, this one has 8 at most: the state keys of the organization and of
@@ -95,7 +95,7 @@ async fn approve_in(
         let at = still_there(st, on).await?;
         let org_uid = resolved(&on.of, Some(at.0))?;
         // The gate refused one that it saw. One made since moves the state key that the write is on.
-        refuse_frozen(st, &Scope::Organization { org: org.clone() }).await?;
+        refuse_suspended(st, &Scope::Organization { org: org.clone() }).await?;
         let Found {
             key,
             stored,

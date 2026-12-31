@@ -22,15 +22,15 @@ members, settings, organizations and so on), port 8444 for the operators' API. G
 
 ```sh
 # Once: take the cluster's CA certificate, checked against the CA: sha256:... line that torngatd init printed.
-torngat trust --api https://<controller>:8443 --ca-fingerprint sha256:...
+torngat ca download --api https://<controller>:8443 --ca-fingerprint sha256:...
 export TORNGAT_API=https://<controller>:8443
 torngat node list
 ```
 
-`torngat trust` connects, takes from the certificates the server presents the one whose SHA-256 is the fingerprint
+`torngat ca download` connects, takes from the certificates the server presents the one whose SHA-256 is the fingerprint
 given, writes it to `~/.config/torngat/ca.pem` (or `--out FILE`, mode 0600), and uses nothing else from that
 connection: it sends no request. A standby has no customers' API: to take the CA from one, name its port 8444
-(`torngat trust --api https://<standby>:8444 ...`, or add `--platform-api https://<standby>:8444`).
+(`torngat ca download --api https://<standby>:8444 ...`, or add `--platform-api https://<standby>:8444`).
 If no certificate has that fingerprint, it writes nothing; check the address and the line you kept.
 If the file already holds another CA certificate (a cluster set up again has a new CA), or anything
 that is not one CA certificate, it is refused and the file is left as it is: check that the new fingerprint is the
@@ -77,7 +77,7 @@ no option to skip the check.
   `https://` at an IP address (never to a name) where the API's certificate checks as above, proves your key there
   again, and sends the request there (its body too). Your machine must reach ports 8443 and 8444 of every controller: if the
   one that leads cannot be reached, the error names its address. After 3 redirects, when no address is left, the
-  error says that the cluster has no leader: try again a moment later. `torngat trust` uses the first address that presents the CA.
+  error says that the cluster has no leader: try again a moment later. `torngat ca download` uses the first address that presents the CA.
 - `--platform-api URL` (`TORNGAT_PLATFORM_API`): the operators' API, for what is under `/v1/platform/` and for
   [your own organization](organizations.md#your-own-workloads), `system`. Without it, the
   client uses each host of `--api` at port 8444, or at 8081 for a loopback address, whatever the port given to `--api`.
@@ -86,7 +86,7 @@ no option to skip the check.
   `api.torngat`. `torngat api METHOD PATH` chooses by the path. The error `cannot connect` names the address it made and
   this option.
 - `--ca-file PATH` (`TORNGAT_CA_FILE`): the cluster's CA certificate. Default: with a session, the one kept in it; else `~/.config/torngat/ca.pem` if that
-  file exists (`torngat trust` writes it there), else `/var/lib/torngat/identity/ca.pem` (on a node of the cluster,
+  file exists (`torngat ca download` writes it there), else `/var/lib/torngat/identity/ca.pem` (on a node of the cluster,
   readable by root only). If it cannot be read, or the server cannot be verified against it,
   the client stops before it sends any request.
 - `--key-file PATH` (`TORNGAT_KEY_FILE`): the key file (its certificate, then its key, PEM) of an administrator or of a
@@ -95,14 +95,14 @@ no option to skip the check.
   that you name is used on both, and an administrator's key is refused by the customers' API (`403`,
   [what you cannot do there](organizations.md#what-you-cannot-do-in-a-customers-organization)). The key is never taken on the command line, never printed, and never sent: the
   client proves it in the TLS handshake. See [Administrator keys](#administrator-keys).
-- `--session NAME` (`TORNGAT_SESSION`): act with a [session](../user/sign-in.md), a person's sign-in or a service account's visit to another
+- `--session NAME` (`TORNGAT_SESSION`): act with a [session](../user/sign-in.md), a person's sign-in or a service account's impersonation in another
   organization, not with a key file alone. Without it, the key file that you name is used; else, for the operators' API, the one at its default place, if it is there; else
   the one session there is. Of a session and a key file both given, an option goes before a variable; both as options, or both as
-  variables, are refused. `torngat login` makes one, `torngat login --user` one of a [local user](../user/sign-in.md#sign-in-with-a-passkey), and `torngat login --emergency` one of the organization's [emergency account](../user/sign-in.md#the-emergency-account), which is used
+  variables, are refused. `torngat login` makes one, `torngat login --user` one of a [local user](../user/sign-in.md#sign-in-with-a-passkey), and `torngat login --super-admin` one of the organization's [super admin](../user/sign-in.md#the-super-admin), which is used
   without `--session` only when there is no other. A session keeps the API's addresses and the CA certificate it was made with: they are used when neither
   `--api` nor `TORNGAT_API`, or neither `--ca-file` nor `TORNGAT_CA_FILE`, is given. `torngat whoami` says who the API takes you for (with a key, give
-  `--organization`), and `torngat logout` ends a session and removes it. `torngat visit ORG` makes one at another organization
-  of the session you have ([people of other organizations](../user/other-organizations.md#go-to-another-organization)),
+  `--organization`), and `torngat logout` ends a session and removes it. `torngat org switch ORG` makes one at another organization
+  of the session you have ([external organizations](../user/external-organizations.md#switch-to-another-organization)),
   or of a service account's key ([service accounts](../user/service-accounts.md#use-it-in-your-program)): that session is used
   beside the key, whose file it names, and only with the key it was made with: another key in the file makes a new one.
 - `--project ORG/PROJECT` (`TORNGAT_PROJECT`): for volumes, instances, and the images and networks of a project. A delete
@@ -115,8 +115,8 @@ Errors go to standard error as `error: <status>: <message>`, with exit code 1. F
 not reachable, the answer is not JSON, a timeout) also print `error: ...` and exit with 1. A change (create,
 update, delete) answered `503` without `Retry-After`, or with no answer at all, may have been made: the error says
 so. Read before you send it again; a `409` (`ALREADY_EXISTS`, or a changed object) or a `404` right after you run a
-create or a delete again may mean that the first one was done. When the limits of an organization cannot be read, the
-`503` says that nothing was made; so it does for its limits with a formula. A wrong command line
+create or a delete again may mean that the first one was done. When the constraints of an organization cannot be read, the
+`503` says that nothing was made; so it does for its custom constraints. A wrong command line
 exits with 2. Hidden characters in what the server says (control, bidi and zero-width characters) are shown as
 `^X` or `\u{XXXX}` in tables, errors and console output, and as JSON escapes in JSON.
 
@@ -201,7 +201,7 @@ its machine may still hold, until the node reports that membership cleared (`sin
 `node force-remove <node> <role>` stops the cluster's wait for the node to clear a `controller` or
 `standby-controller` membership that was taken away (see
 [End a removal's wait from the controller](nodes.md#end-a-removals-wait-from-the-controller)): it does exactly what
-`member forget` does (below), for that role only, `--drop-report-time` included. `compute` has no removal to force
+`member remove` does (below), for that role only, `--drop-report-time` included. `compute` has no removal to force
 in this release.
 
 ## Administrator keys
@@ -308,16 +308,16 @@ the change only if nobody changed it since.
 ## Roles of new nodes
 
 ```sh
-torngat new-nodes show
-torngat new-nodes set-roles compute     # or compute,storage; none: no role
+torngat default-node-roles show
+torngat default-node-roles set compute     # or compute,storage; none: no role
 ```
 
-`new-nodes show` prints the roles every node receives when it joins: `{"roles": ["compute"], "etag": "..."}`; by
-default none. `new-nodes set-roles` replaces them, among `compute`, `storage` and `gateway` (`controller` and
+`default-node-roles show` prints the roles every node receives when it joins: `{"roles": ["compute"], "etag": "..."}`; by
+default none. `default-node-roles set` replaces them, among `compute`, `storage` and `gateway` (`controller` and
 `standby-controller` are refused), and prints the setting as stored afterwards. Only nodes that join afterwards
 receive them: a node already listed keeps its roles. While it holds `compute`, a join token is worth that role (see
 [Give roles to new nodes automatically](nodes.md#give-roles-to-new-nodes-automatically)). Only an administrator can
-use these commands. The API takes the same setting at `/v1/platform/settings/newnodes`; send back the `etag` that `GET`
+use these commands. The API takes the same setting at `/v1/platform/settings/defaultnoderoles`; send back the `etag` that `GET`
 gave to make the change only if nobody changed it since.
 
 ## Node write budget
@@ -393,7 +393,7 @@ torngat member list
 torngat member list -o json
 torngat member list --removed
 torngat member renew n2
-torngat member forget n2 [--confirm n2] [--drop-report-time]
+torngat member remove n2 [--confirm n2] [--drop-report-time]
 ```
 
 `member list` shows every member of the controllers' store that is not removed, then each removed one whose removal
@@ -430,7 +430,7 @@ fails, the time stays cleared, with the same effect; run the command again. A ti
 kept: the flag then changes nothing. The API refuses it with `compute` in a `forceRemoveRole` body. Without the flag, wait until the controller's clock
 is within 5 minutes of the time the error shows, or restart `torngatd` on the node so that it reports again.
 
-`member forget <node>` stops the cluster's wait for a node whose `controller` or `standby-controller` role was taken
+`member remove <node>` stops the cluster's wait for a node whose `controller` or `standby-controller` role was taken
 away and that never reported that membership cleared (see
 [End a removal's wait from the controller](nodes.md#end-a-removals-wait-from-the-controller)). Nothing is erased on
 the node. It first shows each membership of the node that waits, what the node reports of it, and what its machine
@@ -452,7 +452,7 @@ majority that answers, see
 [A cluster that lost most of its controllers](backup.md#a-cluster-that-lost-most-of-its-controllers)). It is also
 refused before anything is asked while the node holds a current membership, and when nothing waits. It works for a
 node whose record was deleted under an earlier release; `node force-remove` needs the node, and says so first.
-`torngat api` can make the same calls (`POST /v1/platform/members/<node>:forget` with `{"member": 7}`,
+`torngat api` can make the same calls (`POST /v1/platform/members/<node>:remove` with `{"member": 7}`,
 `POST /v1/platform/nodes/<node>:forceRemoveRole` with `{"role": "standby-controller", "member": 7}`) without the
 confirmation. A controller of a release without these commands answers `the controller runs a release without this
 command: update the controllers first`.
@@ -470,7 +470,7 @@ A `torngatd` command refused because another process holds the state directory i
 `torngatd member reset` while `torngatd` runs) exits with 75; most other failures exit with 1. An offline command refused
 in `/var/lib/torngat-controller` (its controller half) still exits with 1.
 
-## Boot proof
+## Boot attestation
 
 ```sh
 torngat boot show
@@ -480,13 +480,13 @@ torngat boot remove-signer <pk|kek|db|boot> --sha256 <hex>  # or the SHA-256 tha
 torngat boot set-required <true|false>
 ```
 
-`boot show` prints the boot proof setting: whether nodes must prove what they booted when they join, and the Secure
-Boot certificates accepted in each list (see [Boot proof](nodes.md#boot-proof)). `add-signer` takes the
+`boot show` prints the boot attestation setting: whether nodes must prove what they booted when they join, and the Secure
+Boot certificates accepted in each list (see [Boot attestation](nodes.md#boot-attestation)). `add-signer` takes the
 certificate file only: it computes the SHA-256 of the certificate's DER encoding itself, the value the setting lists.
 `add-signer` and `remove-signer` read the setting, change one list and write it back whole; the other lists and `required` are kept. `set-required`
 changes `required` only. Each writes only if the setting has not changed since it was read; otherwise it is refused and
 changes nothing: run it again. Adding a certificate already in the list, or removing one that is not, is refused and
-changes nothing. A file that is not one certificate is refused. While boot proof is required, a change that would refuse
+changes nothing. A file that is not one certificate is refused. While boot attestation is required, a change that would refuse
 every join is refused; `boot show` prints a note on standard error when the setting refuses every join. `node get`
 shows a node's last check in `status.boot`.
 
@@ -512,10 +512,10 @@ torngat org list
 torngat org show acme
 torngat org update acme --display-name "Acme Group" [--description TEXT] [--web-session SECONDS|unset] [--cli-session SECONDS|unset]
 torngat org quota get acme
-torngat org emergency-status acme
-torngat org emergency acme
-torngat org emergency-code acme --out FILE [--ttl-seconds N] [--recover [--confirm acme]]
-torngat org remove-emergency-passkey acme "safe, head office"
+torngat org super-admin-status acme
+torngat org super-admin acme
+torngat org super-admin-code acme --out FILE [--ttl-seconds N] [--recover [--confirm acme]]
+torngat org remove-super-admin-passkey acme "safe, head office"
 torngat org delete acme [--confirm acme]
 torngat org constraints show acme
 torngat org constraints set acme [--max-vcpus N] [--max-memory-mib N] [--max-volume-gib N]
@@ -548,23 +548,23 @@ torngat project delete acme/web [--uid UID]
   [limits of one project](../user/projects.md#quota-of-a-project).
 - `torngat service-account` works on the service accounts of an organization and their keys: see
   [service accounts](../user/service-accounts.md).
-- `torngat outside` works on what an organization says of others: see
-  [people of other organizations](../user/other-organizations.md).
+- `torngat external-org` works on what an organization says of others: see
+  [external organizations](../user/external-organizations.md).
 - A delete is refused while something is in the object. Without `--uid`, the delete of a project or a folder is of the one that has the
   name now; give it in a script that may send the delete again.
 - `org delete` asks you to type the organization's name before it sends anything, because that name can never be used
   again. `--confirm <name>` gives the same name; without a terminal it is needed. With another name nothing is sent.
-- `org emergency-code` writes a code for the [emergency account](organizations.md#its-emergency-account) of an organization to a new
+- `org super-admin-code` writes a code for the [super admin](organizations.md#its-super-admin) of an organization to a new
   file, with mode `0600`, and never to the terminal. This comes first in a new organization. With `--recover` it works in one that
   is in use too, and every passkey the account has stops at once: it asks for the organization's name, or takes it from `--confirm`,
   and needs an administrator's key. That is the way in to an organization
-  [that nobody administers any more](organizations.md#when-nobody-administers-it-any-more). `org emergency-status` says whether the account opens, by how many passkeys, and whether a code
-  waits; it is for the platform's operators. `org emergency` shows the account to the organization's own `admin` and `auditor`, with
-  the passkeys' names, and `org remove-emergency-passkey` takes one of them away, by name, but not the last.
+  [that nobody administers any more](organizations.md#when-nobody-administers-it-any-more). `org super-admin-status` says whether the account opens, by how many passkeys, and whether a code
+  waits; it is for the platform's operators. `org super-admin` shows the account to the organization's own `admin` and `auditor`, with
+  the passkeys' names, and `org remove-super-admin-passkey` takes one of them away, by name, but not the last.
 - `--request-id` takes a UUID that you make: the same command sent again with it makes nothing twice, and prints the
   organization the first one made. With another name or other texts, the same id is refused.
 - `update` changes the texts given and keeps the other. An empty text (`--description ""`) clears it.
-- `org constraints` shows and changes the [limits](../user/projects.md#limits-of-the-organization) on what may be made in an
+- `org constraints` shows and changes the [constraints](../user/projects.md#constraints-of-the-organization) on what may be made in an
   organization. `set` changes the limits given and keeps the others; with `--replace` those not given are taken away.
   `none` in the place of a number is no limit.
 - The customer can read and change the description and labels of its organization and its projects, once there are
@@ -572,36 +572,36 @@ torngat project delete acme/web [--uid UID]
 
 See [organizations and projects](organizations.md).
 
-## Freezes
+## Suspensions
 
 ```sh
-torngat freeze org acme --reason TEXT [--note TEXT] [--level changes] [--deletes allowed] [--confirm acme]
-torngat freeze project acme/web --reason TEXT [--note TEXT] [--level changes] [--deletes allowed] [--confirm web]
-torngat freeze list [--org acme] [--lifted]
-torngat freeze show ID|ORG|ORG/PROJECT
-torngat freeze change ID|ORG|ORG/PROJECT [--level stopped|changes] [--deletes allowed|refused] --reason TEXT [--confirm NAME]
-torngat freeze lift ID|ORG|ORG/PROJECT --reason TEXT
+torngat org suspend acme --reason TEXT [--note TEXT] [--level changes] [--deletes allowed] [--confirm acme]
+torngat project suspend acme/web --reason TEXT [--note TEXT] [--level changes] [--deletes allowed] [--confirm web]
+torngat suspension list [--org acme] [--resumed]
+torngat suspension show ID|ORG|ORG/PROJECT
+torngat suspension change ID|ORG|ORG/PROJECT [--level stopped|changes] [--deletes allowed|refused] --reason TEXT [--confirm NAME]
+torngat suspension resume ID|ORG|ORG/PROJECT --reason TEXT
 ```
 
-- A freeze refuses the customer's changes until it is lifted. It deletes nothing. At its usual level, `stopped`, it also stops
+- A suspension refuses the customer's changes until it is resumed. It deletes nothing. At its usual level, `stopped`, it also stops
   the instances of the organization or the project, and none starts.
 - With `--level changes` the instances run. That keeps no evidence: what is inside them
   can still change.
-- `freeze change` takes `--level`, `--deletes` or both. `--level stopped` asks for the name again; `--level changes` starts
+- `suspension change` takes `--level`, `--deletes` or both. `--level stopped` asks for the name again; `--level changes` starts
   everything that should run, at once.
-- With `--deletes allowed`, what is in the organization or project can be deleted while it is frozen, by its people too,
-  unless another freeze on it refuses. A deleted disk is erased for good, with any evidence on it.
-- The customer reads the `--reason` of a freeze. It never reads the `--note`, nor the reason of a change or a lift.
-- `freeze org` and `freeze project` ask you to type the name again before they send anything; `--confirm` gives it, and
+- With `--deletes allowed`, what is in the organization or project can be deleted while it is suspended, by its people too,
+  unless another suspension on it refuses. A deleted disk is erased for good, with any evidence on it.
+- The customer reads the `--reason` of a suspension. It never reads the `--note`, nor the reason of a change or a resume.
+- `org suspend` and `project suspend` ask you to type the name again before they send anything; `--confirm` gives it, and
   is needed without a terminal.
-- After a freeze, and with `show`, the last line counts the instances that their nodes have not reported stopped, and
+- After a suspension, and with `show`, the last line counts the instances that their nodes have not reported stopped, and
   names the nodes. Those may still run.
-- `lift` with a name finds the freeze's id and prints it. If no answer comes, send the lift again with that id: by the
-  name, it would lift a later freeze.
-- `lift` says when what was frozen stays frozen by another freeze, of the organization or of a project.
+- `resume` with a name finds the suspension's id and prints it. If no answer comes, send the resume again with that id: by the
+  name, it would resume a later suspension.
+- `resume` says when what was suspended stays suspended by another suspension, of the organization or of a project.
 - Every change by the customer's people is refused; they can still read, and disable an identity provider.
 
-See [Freeze a customer](organizations.md#freeze-a-customer).
+See [Suspend a customer](organizations.md#suspend-a-customer).
 
 ## Access for support
 
@@ -661,11 +661,11 @@ torngat provider delete acme/corp
 - `torngat provider web-secret set ORG/PROVIDER [--secret-file PATH] [--etag ETAG]` gives that client's secret, on standard input or in a file, and
   `web-secret remove ORG/PROVIDER` takes it away ([the secret of a web client](identity-providers.md#the-secret-of-a-web-client)).
 - `--provider-ca FILE` is the certificate of the provider; `--ca-file` is always that of the cluster.
-- `disable` never has to wait; a [deny rule](identity-providers.md#when-something-is-wrong) can refuse it to an `admin` of the organization, never to its [emergency account](organizations.md#its-emergency-account). `enable`, `create`, `delete`, and `update` with `--new-keys`, `--provider-ca` or
+- `disable` never has to wait; a [deny rule](identity-providers.md#when-something-is-wrong) can refuse it to an `admin` of the organization, never to its [super admin](organizations.md#its-super-admin). `enable`, `create`, `delete`, and `update` with `--new-keys`, `--provider-ca` or
   `--no-provider-ca`, can answer that it is too soon, with the seconds to wait (after about 2 seconds: the
   client tries once more first, as for any `429` with `Retry-After`).
 - `disable --acknowledge-lock-out` disables the provider that you signed in with, which locks you out. Without it you are refused that;
-  the emergency account is not asked.
+  the super admin is not asked.
 - When `disable` fails, its message says whether the provider **is NOT stopped** or is not known to be. See
   [when something is wrong](identity-providers.md#when-something-is-wrong).
 - `enable` is refused when someone else changed the provider at the same moment: look at it, then run it again.
@@ -699,12 +699,12 @@ torngat access revoke 0f8c2f0e-6c1d-4a55-8a53-0d8f0c7f9b11 --org acme
 - Whom a role is for is written `user:PROVIDER/ID` or `group:PROVIDER/ID`, with the identifier as the provider gives it, or
   `orgs/ORG/serviceAccounts/ACCOUNT` for a service account of the organization. A [local user](../user/users.md#name-a-user) is
   `user:local/NAME`, and a [group](../user/users.md#groups) of them `group:local/NAME`. Of another organization, once both agreed, it is
-  `user:ORG:PROVIDER/ID` or `group:ORG:PROVIDER/ID`; lists show it so too. In a deny rule `outside:ORG` is everybody who comes from it.
+  `user:ORG:PROVIDER/ID` or `group:ORG:PROVIDER/ID`; lists show it so too. In a deny rule `external:ORG` is everybody who comes from it.
 - `grant` to a group of a provider marked with `--groups-are-names true` asks for the provider's name; `--confirm` gives it
   without a terminal.
 - After a `grant` or a `revoke` with `--org`, a warning says when fewer than two users or groups have `admin` there. A group
   counts as one, also when nobody is in it. Nothing is said when it is not known which count. The warning says who can help:
-  the organization's [emergency account](organizations.md#its-emergency-account) while it opens, or else the platform's operator alone. It names
+  the organization's [super admin](organizations.md#its-super-admin) while it opens, or else the platform's operator alone. It names
   both when you may not see the account.
 - `revoke` of the last `admin` of an organization asks for the organization's name when the role is your own, or of a group that you
   are or may be in; `--confirm` gives it without a terminal.
@@ -751,38 +751,38 @@ torngat deny-rule delete acme/no-changes
   the rule back.
 - `create` warns when an exception is a group of a provider marked with `--groups-are-names true`.
 - `list` warns when a rule is `unreadable`, with the commands that delete the first five, and when there are more than 32.
-- No rule holds the organization's [emergency account](organizations.md#its-emergency-account) back.
+- No rule holds the organization's [super admin](organizations.md#its-super-admin) back.
 
 See [deny rules](../user/access.md#deny-rules-what-nobody-may-do-whatever-their-roles).
 
-## Limits with a formula
+## Custom constraints
 
 ```sh
-torngat custom-limit create acme/size --kind instance|volume|image|network [--on create,update]
+torngat custom-constraint create acme/size --kind instance|volume|image|network [--on create,update]
                             --expression FORMULA | --expression-file FILE --message TEXT
-torngat custom-limit list --org acme
-torngat custom-limit show acme/size
-torngat custom-limit update acme/size [--on create,update] [--expression FORMULA | --expression-file FILE] [--message TEXT]
-torngat custom-limit test --org acme --kind instance|volume|image|network --expression FORMULA | --expression-file FILE
+torngat custom-constraint list --org acme
+torngat custom-constraint show acme/size
+torngat custom-constraint update acme/size [--on create,update] [--expression FORMULA | --expression-file FILE] [--message TEXT]
+torngat custom-constraint test --org acme --kind instance|volume|image|network --expression FORMULA | --expression-file FILE
                           --object-file FILE --in-project NAME [--tag KEY=VALUE ...] | --existing PROJECT/NAME [--object-file FILE]
-torngat custom-limit delete acme/size
-torngat custom-limit delete-all acme [--confirm acme]
+torngat custom-constraint delete acme/size
+torngat custom-constraint delete-all acme [--confirm acme]
 ```
 
-- A limit is written `ORG/LIMIT` and is for all the projects of the organization: `--project` is refused.
+- A constraint is written `ORG/CONSTRAINT` and is for all the projects of the organization: `--project` is refused.
 - `test` tries a formula on an object in a file, or on one that exists, and stores nothing
   ([an example](../user/projects.md#try-a-formula)). It succeeds whatever the formula says: look at `result`.
-- `--on` says when the limit counts; without it, `create` and `update` both. `update` replaces what is given in one step and
+- `--on` says when the constraint counts; without it, `create` and `update` both. `update` replaces what is given in one step and
   keeps the rest.
 - Everybody with a role on the organization can read a formula and its message. A file that holds a private key is not sent.
-- A create or a change that a limit refuses (`CONSTRAINT_VIOLATED`), or that has no answer (`CONSTRAINT_FAILED`), prints
-  the command that shows each of these limits. `503` "a formula cannot be checked now" was tried twice already: see
+- A create or a change that a constraint refuses (`CONSTRAINT_VIOLATED`), or that has no answer (`CONSTRAINT_FAILED`), prints
+  the command that shows each of these constraints. `503` "a formula cannot be checked now" was tried twice already: see
   [troubleshooting](troubleshooting.md).
-- `delete-all` works only when the limits cannot be read, and asks you to type the organization's name. After an update of the
+- `delete-all` works only when the constraints cannot be read, and asks you to type the organization's name. After an update of the
   platform, or a return to the version before, look first whether the other version reads them.
-- The limits hold for the organization's emergency account too.
+- The constraints hold for the organization's super admin too.
 
-See [limits with a formula](../user/projects.md#limits-with-a-formula).
+See [custom constraints](../user/projects.md#custom-constraints).
 
 ## Tags
 
@@ -804,8 +804,8 @@ torngat tag detach --all --project acme/web
 - A key that cannot be read is not deleted while something has its tag, or may have it. In this order: `tag list` in the
   places that the refusal names, `tag detach --key-uid UID` there, `tag key delete`.
 - `detach --all` takes all the tags of the organization or the project off, also when they cannot be read. With `--org` it
-  takes the organization's own, not those of its projects. It needs the organization's emergency
-  account (in `system`, an administrator's key), and asks for the name of the
+  takes the organization's own, not those of its projects. It needs the organization's super
+  admin (in `system`, an administrator's key), and asks for the name of the
   organization or the project; `--confirm` gives it without a terminal. Give `--org` or `--project` on the command line: the
   project of `TORNGAT_PROJECT` is not taken for it. Attach the tags again after.
 

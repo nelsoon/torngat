@@ -6,12 +6,12 @@ use torngat_iam::{DenyRuleRecord, Format, StoredDenyRule};
 
 use super::*;
 
-/// What lists, reads and deletes the rules, and what lists the freezes, which no rule denies.
+/// What lists, reads and deletes the rules, and what lists the suspensions, which no rule denies.
 const NEVER_DENIED: [&str; 4] = [
     "iam.denyRules.list",
     "iam.denyRules.get",
     "iam.denyRules.delete",
-    "tenancy.freezes.list",
+    "tenancy.suspensions.list",
 ];
 
 /// Who a rule names, in the words of the plan.
@@ -224,7 +224,7 @@ fn the_evaluator_agrees_with_an_independent_model_of_deny_rules() {
                 unstated += usize::from(!stated);
             }
             Outcome::Deny { rules, .. } => assert!(rules.is_empty(), "{plan:?}"),
-            Outcome::Frozen => panic!("nothing is frozen"),
+            Outcome::Suspended => panic!("nothing is suspended"),
         }
         let by_key = decide(&catalogue, &facts, &Who::Key, p, scope(&node));
         assert_eq!(by_key, Ok(Outcome::Allow { by: By::AdminKey }));

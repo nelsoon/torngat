@@ -5,7 +5,7 @@
 //!
 //! **A project's own limits are the organization's to set**: the permission is asked on the organization, as
 //! who runs a project could otherwise lift what holds it. It is then asked on the project too, whose own
-//! freeze and deny rules hold. They take from what the project may have and never add to it.
+//! suspension and deny rules hold. They take from what the project may have and never add to it.
 
 use std::time::Duration;
 

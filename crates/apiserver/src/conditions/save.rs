@@ -10,14 +10,14 @@
 
 use torngat_api::Name;
 use torngat_api::condition::NewCondition;
-use torngat_api::custom_limit::{MAX_DEPTH, MAX_NODES};
+use torngat_api::custom_constraint::{MAX_DEPTH, MAX_NODES};
 use torngat_api::iam::Node;
 use torngat_formula_client::message::NamedTag as InFormula;
 use torngat_formula_client::{CheckedCondition, Reason};
 use torngat_iam::{Condition, Formula, FormulaEnv, NamedTag, NamedValue};
 
 use crate::crud::invalid;
-use crate::custom_limits::at_character;
+use crate::custom_constraints::at_character;
 use crate::tags::Named;
 use crate::tenancy::path;
 use crate::{ApiError, AppState};

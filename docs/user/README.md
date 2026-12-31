@@ -33,14 +33,14 @@ change or delete answered `503` without it (or not answered at all) may still ha
 then repeat only what is missing (a create repeated after it was made answers `409 ALREADY_EXISTS`, a delete `404
 NOT_FOUND`; a change sent with the old `etag` is refused if the first one was made). So a `409` or `404` right after
 you sent a create or delete again may mean that the first one was done. A `503` without the header can be an exception: with
-the reason `LIMITS_UNREADABLE` in `error.details` nothing was made or changed, and sending it again does not help. An `admin` of
-the organization [sets its limits again](projects.md#limits-of-the-organization). So it is with `QUOTA_UNREADABLE`, but
+the reason `CONSTRAINTS_UNREADABLE` in `error.details` nothing was made or changed, and sending it again does not help. An `admin` of
+the organization [sets its constraints again](projects.md#constraints-of-the-organization). So it is with `QUOTA_UNREADABLE`, but
 the platform's operator sets those, unless the message says that they are the project's.
 
 `400 CONSTRAINT_VIOLATED` means that the request goes over a [limit of the
-organization](projects.md#limits-of-the-organization). Nothing was done: ask for less, or ask an `admin` of the organization
-to change the limit. `400 CONSTRAINT_FAILED` means that a [limit with a formula](projects.md#limits-with-a-formula) could not be
-checked for this request. Nothing was done, and sending it again does not help: an `admin` of the organization corrects that limit.
+organization](projects.md#constraints-of-the-organization). Nothing was done: ask for less, or ask an `admin` of the organization
+to change the limit. `400 CONSTRAINT_FAILED` means that a [custom constraint](projects.md#custom-constraints) could not be
+checked for this request. Nothing was done, and sending it again does not help: an `admin` of the organization corrects that constraint.
 
 `403 RESOURCE_EXHAUSTED` means that the request goes over the [quota](projects.md#quota) of the organization or of the
 project. Nothing was done: delete something, or ask for more. The message says whom.
@@ -216,7 +216,7 @@ Make the project first: a create in a project that does not exist answers `404 N
 [Projects](projects.md) to create, list and change projects, [Folders](folders.md) to group things in the organization, and [Who may do what](access.md) to give people roles in them.
 [Tags](tags.md) are keys and values that an organization attaches to itself and to its projects.
 [Service accounts](service-accounts.md) for programs: make one, give it a key, replace the key.
-[Other organizations](other-organizations.md): agree with one that its people may come into yours, and give them roles there.
+[Other organizations](external-organizations.md): agree with one that its people may come into yours, and give them roles there.
 
 ## Instances
 
@@ -283,7 +283,7 @@ torngat instance start vm-1 --project acme/web --wait
   |---|---|---|
   | `UNAVAILABLE` | `NO_CAPACITY` | the machine that holds your instance and its disks has not the memory free now. Start it again later, or [change it](#changing-the-size-of-an-instance) to less memory first; if it lasts, ask your operator |
   | `UNAVAILABLE` | `NODE_UNAVAILABLE` | the machine that holds your instance cannot start it now: it is down, or its software is not ready. Start it again later; if it lasts, ask your operator |
-  | `FAILED_PRECONDITION` | `FROZEN` | the operator [froze](projects.md#when-the-operator-froze-it) your project or organization just then. Start it after the lift |
+  | `FAILED_PRECONDITION` | `SUSPENDED` | the operator [suspended](projects.md#when-the-operator-suspended-it) your project or organization just then. Start it after the suspension ends |
 
 - A limit of your organization can refuse a start, at the request itself (`400`). Until the start is granted, a change of the
   instance is held to the limits as if it ran.
@@ -331,8 +331,8 @@ The command wants the project typed; the one of `TORNGAT_PROJECT` is not taken f
 
 - An instance that runs on a node is not removed at once. It stays, with `status.phase` `deleting`, until its node has
   stopped it. Then it disappears and its operation is done. Until then the operation is not done and its `message`
-  says "waiting for the instance's node to stop it". If the operator [froze](projects.md#when-the-operator-froze-it) your
-  project or organization meanwhile, the message is the same, and the instance goes once the freeze is lifted.
+  says "waiting for the instance's node to stop it". If the operator [suspended](projects.md#when-the-operator-suspended-it) your
+  project or organization meanwhile, the message is the same, and the instance goes once the suspension ends.
 - While it is `deleting` nothing can change it: a `PATCH`, a start and a stop are refused with
   `FAILED_PRECONDITION` ("being deleted").
 - A second delete of an instance that is `deleting` changes nothing and answers the same operation.
@@ -516,8 +516,8 @@ POST /v1/orgs/acme/projects/web/images?image_id=debian-13
 - `DELETE` answers with an operation too, done once the image and its storage are gone; an image that was not begun with is
   gone at once. If the image was still being imported, the operation of its create ends `CANCELLED`. A second `DELETE`
   meanwhile answers the same operation.
-- If the operator [froze](projects.md#when-the-operator-froze-it) your project or organization after you deleted an image, the
-  image still goes. An instance is different: it waits until the freeze is lifted.
+- If the operator [suspended](projects.md#when-the-operator-suspended-it) your project or organization after you deleted an image, the
+  image still goes. An instance is different: it waits until the suspension ends.
 - `status.phase`: `pending`, `importing`, `ready`, `failed` (`status.message` says why) or `deleting`. `status.size_bytes` is
   the size of the disk it holds (for a raw image, its length rounded up to 512 bytes), and `status.format` what was found.
 - The image's volumes are listed with the project's volumes, with `status.owner.image`. They cannot be changed, deleted or

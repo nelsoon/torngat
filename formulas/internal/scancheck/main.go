@@ -1,5 +1,5 @@
 // scancheck compares the plain scan that the API does on a formula before any parser gets it
-// (api/src/custom_limit.rs) with CEL's own reader: no text that the scan lets through has brackets
+// (api/src/custom_constraint.rs) with CEL's own reader: no text that the scan lets through has brackets
 // nested deeper, or more operators, separators and opened brackets, than the scan's bounds. It makes
 // texts of the pieces that the two could read otherwise. scripts/formulas-check.sh runs it; it is no
 // part of the program.

@@ -1,7 +1,7 @@
 import { isName } from '../shared/config'
-import type { Account } from './emergency'
+import type { Account } from './accountPasskeys'
 
-/** A program on this computer that waits to be let in as an account: `torngat login --emergency` or `--user`. */
+/** A program on this computer that waits to be let in as an account: `torngat login --super-admin` or `--user`. */
 export interface Program extends Account {
   port: number
   /** The hash of a secret that only the program has. */
@@ -19,7 +19,7 @@ export function programIn(fragment: string): Program | null {
   const isHash = /^[A-Za-z0-9_-]{43}$/.test(hash)
   if (what !== 'program' || !isName(org) || !isPort || !isHash) return null
   if (more.length > 0 && !isUser) return null
-  return { org, kind: isUser ? 'user' : 'emergency', port: Number(port), hash }
+  return { org, kind: isUser ? 'user' : 'super_admin', port: Number(port), hash }
 }
 
 /**

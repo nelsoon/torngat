@@ -101,7 +101,7 @@ fn init(dir: &Path) -> std::path::PathBuf {
 /// `init` takes the administrator's key as a fingerprint: without one, or with one that is not a
 /// fingerprint (the key file itself included), it is refused and makes nothing; with one, it
 /// writes no secret for the administrator (no token file), prints the key and the CA's
-/// fingerprint with the `torngat trust` line, and that key is the administrator's (edge 1).
+/// fingerprint with the `torngat ca download` line, and that key is the administrator's (edge 1).
 #[test]
 fn init_takes_a_key_fingerprint_and_writes_no_secret() {
     let dir = tempfile::tempdir().unwrap();

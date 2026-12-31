@@ -28,14 +28,13 @@ use crate::constraints::{
     ComputeConstraints, Constraints, ConstraintsSpec, MaxInstance, NetworkConstraints,
     ProjectImages, StorageConstraints,
 };
-use crate::custom_limit::{CustomLimitView, LimitedKind, LimitedMethod};
+use crate::custom_constraint::{ConstrainedKind, ConstrainedMethod, CustomConstraintView};
 use crate::deny::{
     DenyPrincipal, DenyRule, DenyRuleMeta, DenyRuleSpec, DenyRuleState, DenyRuleStatus, NamedUser,
     NamedUserState, PermissionSet,
 };
-use crate::freeze::{
-    ENFORCED, Freeze, FreezeChange, FreezeDeletes, FreezeLevel, FreezeTerms, FrozenInstances,
-    Lifted,
+use crate::external::{
+    AccountTrust, AgreementState, AllowedExternal, ExternalAgreement, ExternalId,
 };
 use crate::group::{Group, GroupMeta, GroupSpec, GroupStatus};
 use crate::iam::{
@@ -53,12 +52,13 @@ use crate::network::{
     Cidr, InterfaceRef, InterfaceStatus, IpPool, IpRange, Network, NetworkSpec, NetworkStatus,
     PoolScope, ProviderNetwork, ProviderNetworkSpec,
 };
-use crate::outside::{
-    AccountReference, AccountTrust, AgreementState, AllowedOutside, OutsideAgreement,
-};
 use crate::storage::{
     Burst, DiskLimits, Fill, Limit, PoolRef, Volume, VolumeOwner, VolumePhase, VolumeSpec,
     VolumeStatus, VolumeType, VolumeTypeSpec,
+};
+use crate::suspension::{
+    ENFORCED, Resumed, SuspendedInstances, Suspension, SuspensionChange, SuspensionDeletes,
+    SuspensionLevel, SuspensionTerms,
 };
 use crate::tag::{TagBinding, TagKey, TagValue};
 use crate::tenancy::{
@@ -473,7 +473,7 @@ pub const DENY_RULE_SHOWN: &[&str] = &[
     "status.state",
 ];
 
-/// The fields of the limits of an organization ([`constraints`]), all shown.
+/// The fields of the constraints of an organization ([`constraints`]), all shown.
 pub const CONSTRAINTS_SHOWN: &[&str] = &[
     "etag",
     "spec.compute.max_instance.memory_mib",
@@ -485,8 +485,8 @@ pub const CONSTRAINTS_SHOWN: &[&str] = &[
     "update_time",
 ];
 
-/// The fields of a custom limit ([`custom_limit`]), all shown.
-pub const CUSTOM_LIMIT_SHOWN: &[&str] = &[
+/// The fields of a custom constraint ([`custom_constraint`]), all shown.
+pub const CUSTOM_CONSTRAINT_SHOWN: &[&str] = &[
     "create_time",
     "etag",
     "expression",
@@ -497,8 +497,8 @@ pub const CUSTOM_LIMIT_SHOWN: &[&str] = &[
     "update_time",
 ];
 
-/// The fields of what an organization is shown of its emergency account ([`emergency_account`]).
-pub const EMERGENCY_ACCOUNT_SHOWN: &[&str] = &[
+/// The fields of what an organization is shown of its super admin ([`super_admin`]).
+pub const SUPER_ADMIN_ACCOUNT_SHOWN: &[&str] = &[
     "changes",
     "code_expire_time",
     "counter_back_time",
@@ -509,12 +509,12 @@ pub const EMERGENCY_ACCOUNT_SHOWN: &[&str] = &[
     "uses",
 ];
 
-pub fn emergency_account() -> crate::emergency::EmergencyAccount {
+pub fn super_admin() -> crate::passkey::SuperAdminAccount {
     let at = time::OffsetDateTime::UNIX_EPOCH;
-    crate::emergency::EmergencyAccount {
-        state: crate::emergency::EmergencyState::Blocked,
+    crate::passkey::SuperAdminAccount {
+        state: crate::passkey::SuperAdminState::Blocked,
         code_expire_time: Some(at),
-        passkeys: vec![crate::emergency::EmergencyPasskey {
+        passkeys: vec![crate::passkey::SuperAdminPasskey {
             name: "safe".to_owned(),
             create_time: at,
             last_use_time: Some(at),
@@ -664,21 +664,26 @@ pub const TAG_BINDING_SHOWN: &[&str] = &[
     "value_uid",
 ];
 
-/// The fields of what an organization says of another ([`outside_agreement`]), all shown.
-pub const OUTSIDE_AGREEMENT_SHOWN: &[&str] = &[
+/// The fields of what an organization says of another ([`external_agreement`]), all shown.
+pub const EXTERNAL_AGREEMENT_SHOWN: &[&str] = &[
     "etag",
-    "in_state",
-    "lets_in",
-    "lets_out",
+    "inbound_access",
+    "inbound_state",
     "name",
-    "out_state",
+    "outbound_access",
+    "outbound_state",
     "unreadable",
     "update_time",
 ];
 
 /// The fields of another organization that a service account may act in ([`allowed_outside`]), all shown.
-pub const ALLOWED_OUTSIDE_SHOWN: &[&str] =
-    &["etag", "name", "reference", "reference_time", "unreadable"];
+pub const ALLOWED_EXTERNAL_SHOWN: &[&str] = &[
+    "etag",
+    "external_id",
+    "external_id_time",
+    "name",
+    "unreadable",
+];
 
 /// The fields of a role ([`role`]), all shown.
 pub const ROLE_SHOWN: &[&str] = &[
@@ -720,8 +725,8 @@ pub const SERVICE_ACCOUNT_SHOWN: &[&str] = &[
     "status.trusts[].account",
     "status.trusts[].create_time",
     "status.trusts[].created_by",
+    "status.trusts[].external_id",
     "status.trusts[].organization",
-    "status.trusts[].reference",
     "status.unreadable",
 ];
 
@@ -779,8 +784,8 @@ pub const UPLOAD_PART_SHOWN: &[&str] = &["bytes", "part"];
 /// The fields of a [`Deleted`].
 pub const DELETED_SHOWN: &[&str] = &["cleanup"];
 
-/// Of a [`Freeze`]: what the customer reads, and what is the operator's.
-pub const FREEZE_SHOWN: &[&str] = &[
+/// Of a [`Suspension`]: what the customer reads, and what is the operator's.
+pub const SUSPENSION_SHOWN: &[&str] = &[
     "deletes",
     "enforced[]",
     "level",
@@ -793,7 +798,7 @@ pub const FREEZE_SHOWN: &[&str] = &[
     "uid",
 ];
 
-pub const FREEZE_HIDDEN: &[&str] = &[
+pub const SUSPENSION_HIDDEN: &[&str] = &[
     "by",
     "changes[].by",
     "changes[].from.deletes",
@@ -808,10 +813,10 @@ pub const FREEZE_HIDDEN: &[&str] = &[
     "instances.not_reported_stopped",
     "instances.reported_stopped",
     "instances.total",
-    "lifted.by",
-    "lifted.reason",
-    "lifted.time",
     "note",
+    "resumed.by",
+    "resumed.reason",
+    "resumed.time",
 ];
 
 // The catalog's items. All of these objects are the operator's, so the hidden lists are the long ones.
@@ -1170,41 +1175,41 @@ pub fn deleted() -> Deleted {
     }
 }
 
-/// A freeze of the project, every field set.
-pub fn freeze() -> Freeze {
-    Freeze {
+/// A suspension of the project, every field set.
+pub fn suspension() -> Suspension {
+    Suspension {
         organization: name("acme"),
         project: Some(name("web")),
         uid: Some(Uuid::from_u128(11)),
         object_uid: Some(Uuid::from_u128(12)),
-        level: FreezeLevel::Stopped,
-        deletes: FreezeDeletes::Refused,
+        level: SuspensionLevel::Stopped,
+        deletes: SuspensionDeletes::Refused,
         reason: Some("unpaid".to_owned()),
         note: Some("marker-message".to_owned()),
         by: Some("marker-node".to_owned()),
         time: Some(time(4)),
-        changes: vec![FreezeChange {
+        changes: vec![SuspensionChange {
             by: "marker-node".to_owned(),
             time: time(5),
             reason: "marker-message".to_owned(),
-            from: FreezeTerms {
-                level: FreezeLevel::Stopped,
-                deletes: FreezeDeletes::Allowed,
+            from: SuspensionTerms {
+                level: SuspensionLevel::Stopped,
+                deletes: SuspensionDeletes::Allowed,
             },
-            to: FreezeTerms {
-                level: FreezeLevel::Stopped,
-                deletes: FreezeDeletes::Refused,
+            to: SuspensionTerms {
+                level: SuspensionLevel::Stopped,
+                deletes: SuspensionDeletes::Refused,
             },
         }],
         etag: serde_json::from_str(r#""opaque""#).ok(),
-        lifted: Some(Lifted {
+        resumed: Some(Resumed {
             by: "marker-node".to_owned(),
             time: time(5),
             reason: "marker-message".to_owned(),
         }),
         enforced: vec![ENFORCED[0].to_owned()],
         not_enforced_yet: vec!["changes".to_owned()],
-        instances: Some(FrozenInstances {
+        instances: Some(SuspendedInstances {
             total: MARKER_BYTES,
             not_placed: MARKER_BYTES,
             reported_stopped: MARKER_BYTES,
@@ -1573,7 +1578,7 @@ pub fn deny_rule() -> DenyRule {
     });
     DenyRule {
         metadata: DenyRuleMeta {
-            name: "freeze".to_owned(),
+            name: "suspension".to_owned(),
             uid: Some(Uuid::from_u128(15)),
             etag: serde_json::from_str(r#""opaque""#).ok(),
             node: Some(Node::Project { org, project }),
@@ -1595,7 +1600,7 @@ pub fn deny_rule() -> DenyRule {
     }
 }
 
-/// The limits of an organization with every field; no answer has both the limits and that they
+/// The constraints of an organization with every field; no answer has both the limits and that they
 /// cannot be read.
 pub fn constraints() -> Constraints {
     Constraints {
@@ -1620,12 +1625,12 @@ pub fn constraints() -> Constraints {
     }
 }
 
-/// A custom limit with every field.
-pub fn custom_limit() -> CustomLimitView {
-    CustomLimitView {
+/// A custom constraint with every field.
+pub fn custom_constraint() -> CustomConstraintView {
+    CustomConstraintView {
         name: name("prod-size"),
-        kind: LimitedKind::Instance,
-        on: [LimitedMethod::Create, LimitedMethod::Update].into(),
+        kind: ConstrainedKind::Instance,
+        on: [ConstrainedMethod::Create, ConstrainedMethod::Update].into(),
         expression: "resource.spec.vcpus <= 8".to_owned(),
         message: "At most 8 vCPUs.".to_owned(),
         etag: serde_json::from_str(r#""opaque""#).unwrap_or_else(|e| unreachable!("{e}")),
@@ -1666,13 +1671,13 @@ pub fn tag_binding() -> TagBinding {
 }
 
 /// What an organization says of another with every field, also the one that says it cannot be read.
-pub fn outside_agreement() -> OutsideAgreement {
-    OutsideAgreement {
+pub fn external_agreement() -> ExternalAgreement {
+    ExternalAgreement {
         name: name("partner"),
-        lets_in: Some(true),
-        lets_out: Some(true),
-        in_state: Some(AgreementState::Agreed),
-        out_state: Some(AgreementState::Waiting),
+        inbound_access: Some(true),
+        outbound_access: Some(true),
+        inbound_state: Some(AgreementState::Agreed),
+        outbound_state: Some(AgreementState::Waiting),
         etag: serde_json::from_str(r#""opaque""#).unwrap_or_else(|e| unreachable!("{e}")),
         update_time: Some(time(1)),
         unreadable: true,
@@ -1681,13 +1686,13 @@ pub fn outside_agreement() -> OutsideAgreement {
 
 /// Another organization that a service account may act in with every field, also the one that says it
 /// cannot be read.
-pub fn allowed_outside() -> AllowedOutside {
-    let reference = AccountReference::new("0123456789abcdef".repeat(2));
-    AllowedOutside {
+pub fn allowed_outside() -> AllowedExternal {
+    let external_id = ExternalId::new("0123456789abcdef".repeat(2));
+    AllowedExternal {
         name: name("partner"),
-        reference: Some(reference.unwrap_or_else(|e| unreachable!("{e}"))),
+        external_id: Some(external_id.unwrap_or_else(|e| unreachable!("{e}"))),
         etag: serde_json::from_str(r#""opaque""#).unwrap_or_else(|e| unreachable!("{e}")),
-        reference_time: Some(time(1)),
+        external_id_time: Some(time(1)),
         unreadable: true,
     }
 }
@@ -1716,11 +1721,11 @@ pub fn role() -> Role {
 /// A service account of another organization that one trusts: its fields are among
 /// [`SERVICE_ACCOUNT_SHOWN`].
 pub fn account_trust() -> AccountTrust {
-    let reference = AccountReference::new("0123456789abcdef".repeat(2));
+    let external_id = ExternalId::new("0123456789abcdef".repeat(2));
     AccountTrust {
         organization: name("partner"),
         account: name("prog"),
-        reference: reference.unwrap_or_else(|e| unreachable!("{e}")),
+        external_id: external_id.unwrap_or_else(|e| unreachable!("{e}")),
         create_time: time(1),
         created_by: "test".to_owned(),
     }

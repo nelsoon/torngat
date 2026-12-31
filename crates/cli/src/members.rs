@@ -30,7 +30,7 @@ pub(crate) enum MemberCmd {
     /// erased on the node: it may still hold a copy of the store and its member keys, and a
     /// former controller the cluster CA's key and the platform key (not revoked); run `torngatd
     /// member reset` there, or wipe it. Shows what may remain and asks you to type the node's name
-    Forget {
+    Remove {
         #[arg(value_parser = parse_name)]
         node: Name,
         /// Confirm without a terminal: the node's name again
@@ -95,7 +95,7 @@ pub(crate) async fn show_removals(
 }
 
 /// The typed confirmation of an act that cannot be taken back (`force-remove`, `forget`, `org
-/// delete`), or that stops a customer (`freeze`): the name of the `what` (a node, an organization,
+/// delete`), or that stops a customer (`suspension`): the name of the `what` (a node, an organization,
 /// a project), given with `--confirm`
 /// (`given`), or typed at a prompt written to `out` and read from `input` when that is a terminal
 /// (`tty`). Refused otherwise. `--confirm` takes only a name (key text pasted there by mistake is
@@ -143,7 +143,7 @@ pub(crate) fn confirm(named: (&str, &Name), given: Option<&Name>) -> Result<(), 
     confirm_name(named, given, tty, input, out)
 }
 
-/// `torngat node force-remove <node> <role>` (`role` given) and `torngat member forget <node>`:
+/// `torngat node force-remove <node> <role>` (`role` given) and `torngat member remove <node>`:
 /// reads the removals that wait for the node (of that role), shows each with what its node reports
 /// and what ending its wait does and may leave (owner's decision Q85 a), asks once for the typed
 /// confirmation, then ends each, one call per member id it showed (owner's decision Q81 a), and
@@ -209,7 +209,7 @@ pub(crate) async fn end_waits(
     {
         return Err(match e.status {
             404 => format!(
-                "node {node} does not exist: a force needs it (`torngat member forget {node}` \
+                "node {node} does not exist: a force needs it (`torngat member remove {node}` \
                  ends the wait of a membership whose node is gone)"
             ),
             _ => e.into(),
@@ -240,7 +240,7 @@ pub(crate) async fn end_waits(
                 json!({"role": ro, "member": id}),
             ),
             None => (
-                format!("/v1/platform/members/{node}:forget"),
+                format!("/v1/platform/members/{node}:remove"),
                 json!({ "member": id }),
             ),
         };
@@ -349,7 +349,7 @@ pub(crate) async fn force_compute(
         None => "in 60 minutes".to_owned(),
     };
     eprintln!(
-        "The force starts {when}, unless the node is empty by then or the force is withdrawn. Then \
+        "The force starts {when}, unless the node is empty by then or the force is cancelled. Then \
          every guest still on node {node} is asked to shut down, gets 120 s, and is stopped."
     );
     for h in &holders {
@@ -385,15 +385,15 @@ pub(crate) async fn force_compute(
     Ok(())
 }
 
-/// `torngat node withdraw-force <node>` (#240 RR-6): withdraws the force of the removal of compute
+/// `torngat node cancel-force-remove <node>` (#240 RR-6): cancels the force of the removal of compute
 /// while it waits.
-pub(crate) async fn withdraw_force(c: &Client, cli: &Cli, node: &Name) -> Result<(), String> {
+pub(crate) async fn cancel_force_remove(c: &Client, cli: &Cli, node: &Name) -> Result<(), String> {
     let r = compute_removal(c, node).await?;
     let number = r["compute"]["number"].as_u64().unwrap_or_default();
     let out = c
         .request(
             "POST",
-            &format!("/v1/platform/nodes/{node}:withdrawForce"),
+            &format!("/v1/platform/nodes/{node}:cancelForceRemoveRole"),
             Some(
                 json!({"role": "compute", "number": number})
                     .to_string()
@@ -406,7 +406,7 @@ pub(crate) async fn withdraw_force(c: &Client, cli: &Cli, node: &Name) -> Result
         print_json(&a);
     } else {
         print(&format!(
-            "removal {number} of compute ({node}): force withdrawn, the removal goes on without it\n"
+            "removal {number} of compute ({node}): force cancelled, the removal goes on without it\n"
         ));
     }
     Ok(())

@@ -5,9 +5,9 @@
 //! A record that is damaged, of another version, or states something that nothing enforces yet is
 //! nobody's session: it gives nothing, and stops no other.
 //!
-//! A visit (#559) is the session that a person of one organization has at another, made of their session
+//! A switch (#559) is the session that a person of one organization has at another, made of their session
 //! at home: the same record, which names that session and has a place of its own. Neither is ever read
-//! as the other. The visit of a service ([`ServiceVisit`]) is made of no session but by a key, and is bound
+//! as the other. The switch of a service ([`Impersonation`]) is made of no session but by a key, and is bound
 //! to it.
 
 use std::fmt;
@@ -16,9 +16,9 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use time::{Duration, OffsetDateTime};
 use torngat_api::Name;
+use torngat_api::external::ExternalId;
 use torngat_api::iam::AccountOwner;
 use torngat_api::identity::{Groups, TOKEN_AGE_SECONDS};
-use torngat_api::outside::AccountReference;
 use torngat_api::session::WEB_CLIENT;
 use torngat_api::tenancy::SYSTEM_ORGANIZATION;
 use torngat_pki::admin::AdminFingerprint;
@@ -27,7 +27,7 @@ use uuid::Uuid;
 
 use crate::bound::{BoundBrowser, BoundKey};
 use crate::{
-    Account, ActingFor, EMERGENCY_PROVIDER, Format, LOCAL_PROVIDER, Owner, Person, PersonOwner,
+    Account, ActingFor, Format, LOCAL_PROVIDER, Owner, Person, PersonOwner, SUPER_ADMIN_PROVIDER,
     Subject, local_uid,
 };
 
@@ -37,8 +37,8 @@ pub const MAX_SESSION_RECORD_LEN: usize = 20 << 10;
 /// Longest a person's session can last from when their provider's token was issued: the greatest age
 /// that a provider's record can allow its tokens.
 pub const MAX_SESSION_LIFE: Duration = Duration::seconds(*TOKEN_AGE_SECONDS.end() as i64);
-/// How long a session of an organization's emergency account lasts (#557).
-pub const EMERGENCY_SESSION_LIFE: Duration = Duration::hours(1);
+/// How long a session of an organization's super admin lasts (#557).
+pub const SUPER_ADMIN_SESSION_LIFE: Duration = Duration::hours(1);
 /// Longest a service of another organization acts as an account by one session.
 pub const SERVICE_SESSION_LIFE: Duration = Duration::hours(1);
 /// How far a provider's clock can be ahead: as much as when its token was checked.
@@ -65,10 +65,10 @@ pub fn session_count_path(org: &Name) -> (&'static str, [&str; 3]) {
 /// Where the platform's is.
 pub const PLATFORM_SESSION_COUNT_PATH: (&str, [&str; 2]) = ("iam", ["platform", "sessioncount"]);
 
-/// Where a visit is stored: the session at `at` of a person of the organization `home`. Apart from
+/// Where a switch is stored: the session at `at` of a person of the organization `home`. Apart from
 /// `at`'s own sessions, so that those of one organization can be counted, and found, by themselves:
 /// `iam/orgs/<at>/visits/<home>/sessions/<2 digits>/<62 digits>/<id>`.
-pub fn visit_path<'a>(
+pub fn switch_path<'a>(
     at: &'a Name,
     home: &'a Name,
     session: &'a SessionId,
@@ -81,8 +81,8 @@ pub fn visit_path<'a>(
     )
 }
 
-/// Where the [`SessionCount`] of the visits at `at` of the people of `home` is stored.
-pub fn visit_count_path<'a>(at: &'a Name, home: &'a Name) -> (&'static str, [&'a str; 5]) {
+/// Where the [`SessionCount`] of the switches at `at` of the people of `home` is stored.
+pub fn switch_count_path<'a>(at: &'a Name, home: &'a Name) -> (&'static str, [&'a str; 5]) {
     (
         "iam",
         ["orgs", at.as_str(), "visits", home.as_str(), "count"],
@@ -114,7 +114,7 @@ struct Record {
     #[serde(with = "time::serde::rfc3339")]
     expire_time: OffsetDateTime,
     client: Name,
-    // The three that narrow a session or say for whom it acts. A service's visit has the first and the
+    // The three that narrow a session or say for whom it acts. A service's switch has the first and the
     // last ([`Record::service`]), and a browser's session at home the first ([`BoundBrowser`]). Else nothing
     // enforces one yet: only `null`, `"none"` and `null` pass.
     bound_key: BoundKey,
@@ -129,8 +129,8 @@ struct Record {
         deserialize_with = "present_time"
     )]
     vouched_until: Option<OffsetDateTime>,
-    /// Of a visit alone, and always there: the id of the session at home that it was made of. Its
-    /// holder is the visit's own.
+    /// Of a switch alone, and always there: the id of the session at home that it was made of. Its
+    /// holder is the switch's own.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -166,7 +166,8 @@ impl Record {
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum SessionPrincipal {
     User(SessionUser),
-    Emergency(SessionEmergency),
+    #[serde(rename = "emergency")]
+    SuperAdmin(SessionSuperAdmin),
     ServiceAccount(SessionAccount),
 }
 
@@ -180,7 +181,7 @@ struct SessionAccount {
     account_uid: Uuid,
 }
 
-/// The service, and the reference that its organization had for the account's when the visit was made.
+/// The service, and the reference that its organization had for the account's when the switch was made.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SessionActingFor {
@@ -190,27 +191,27 @@ struct SessionActingFor {
     account_uid: Uuid,
     /// The name that its key had, for people alone: `bound_key` says which key it is.
     key: Name,
-    reference: AccountReference,
+    reference: ExternalId,
 }
 
-/// What the visit of a service says: a service account of one organization, as an account of another. It
+/// What the switch of a service says: a service account of one organization, as an account of another. It
 /// holds only by the key that it is bound to, and while both organizations still say so: whoever takes one
 /// compares the uids and the reference with what is stored then.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ServiceVisit {
+pub struct Impersonation {
     /// The account that it acts as, with who it is in [`Account::acting_for`].
     pub account: Account,
-    pub reference: AccountReference,
+    pub reference: ExternalId,
     /// The service's key.
     pub key: AdminFingerprint,
-    /// What that key was called when the visit was made. To show and to log, never compared.
+    /// What that key was called when the switch was made. To show and to log, never compared.
     pub key_name: Name,
 }
 
-/// The organization's emergency account, which no provider vouches for.
+/// The organization's super admin, which no provider vouches for.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct SessionEmergency {
+struct SessionSuperAdmin {
     org: Name,
     uid: Uuid,
     account: Uuid,
@@ -296,7 +297,7 @@ pub enum SessionDamage {
 pub enum NewSessionError {
     #[error("what the person signed in with has ended")]
     Ended,
-    #[error("no visit is made of this kind of session")]
+    #[error("no switch is made of this kind of session")]
     NoVisitor,
     #[error("the session cannot be stored: {0}")]
     Damage(#[from] SessionDamage),
@@ -470,9 +471,9 @@ impl StoredSession {
         }
     }
 
-    /// A new session of the emergency account `account` of the organization `org`, whose uid is `uid`,
+    /// A new session of the super admin `account` of the organization `org`, whose uid is `uid`,
     /// and its token. `code` is the id of the code that the account has answered.
-    pub fn make_emergency(
+    pub fn make_super_admin(
         org: &Name,
         uid: Uuid,
         account: Uuid,
@@ -480,22 +481,22 @@ impl StoredSession {
         client: Name,
         now: OffsetDateTime,
     ) -> Result<(SessionToken, Self), NewSessionError> {
-        let token = SessionToken::generate(Holder::emergency(org))?;
-        let principal = SessionPrincipal::Emergency(SessionEmergency {
+        let token = SessionToken::generate(Holder::super_admin(org))?;
+        let principal = SessionPrincipal::SuperAdmin(SessionSuperAdmin {
             org: org.clone(),
             uid,
             account,
             code: code.to_owned(),
             id: token.id().id().to_owned(),
         });
-        let times = (now, now.saturating_add(EMERGENCY_SESSION_LIFE), None);
+        let times = (now, now.saturating_add(SUPER_ADMIN_SESSION_LIFE), None);
         Self::new(token, Owner::Organization(uid), principal, times, client)
     }
 
-    /// A visit: a session of this one's person at another organization, whose uid is `at`, and its token.
+    /// A switch: a session of this one's person at another organization, whose uid is `at`, and its token.
     /// `id` is this session's own. It never outlasts this one as it is now ([`Self::until`]), nor `lasts`:
-    /// a renewal of this one does not move its end, and its groups are those of now. A visit makes none,
-    /// nor does the emergency account's session or an operator's.
+    /// a renewal of this one does not move its end, and its groups are those of now. A switch makes none,
+    /// nor does the super admin's session or an operator's.
     pub fn visit(
         &self,
         id: &SessionId,
@@ -504,10 +505,10 @@ impl StoredSession {
         now: OffsetDateTime,
     ) -> Result<(SessionToken, Self), NewSessionError> {
         let home = &self.0;
-        let is_visitor = matches!(&home.principal, SessionPrincipal::User(_))
+        let is_guest = matches!(&home.principal, SessionPrincipal::User(_))
             && home.home_session.is_none()
             && home.owner_uid.is_some_and(|uid| uid != at);
-        if !is_visitor {
+        if !is_guest {
             return Err(NewSessionError::NoVisitor);
         }
         if self.ended(now) {
@@ -528,16 +529,16 @@ impl StoredSession {
             home_session: Some(id.id().to_owned()),
             ..home.clone()
         };
-        let visit = Self::checked(record, Owner::Organization(at), token.id())?;
-        Ok((token, visit))
+        let switch = Self::checked(record, Owner::Organization(at), token.id())?;
+        Ok((token, switch))
     }
 
-    /// The visit of a service at the organization of the account that it acts as, and its token. It lasts
+    /// The switch of a service at the organization of the account that it acts as, and its token. It lasts
     /// [`SERVICE_SESSION_LIFE`], and never longer than the key, which ends at `key_ends`. None is made for
     /// an account of a project or of the platform, or one as which no service of another organization acts,
     /// nor for a browser ([`WEB_CLIENT`]).
     pub fn make_service(
-        of: &ServiceVisit,
+        of: &Impersonation,
         key_ends: OffsetDateTime,
         client: Name,
         now: OffsetDateTime,
@@ -578,8 +579,8 @@ impl StoredSession {
             vouched_until: None,
             home_session: None,
         };
-        let visit = Self::checked(record, Owner::Organization(at), token.id())?;
-        Ok((token, visit))
+        let switch = Self::checked(record, Owner::Organization(at), token.id())?;
+        Ok((token, switch))
     }
 
     fn new(
@@ -615,36 +616,36 @@ impl StoredSession {
     }
 
     /// The session stored under `id` of `owner`: the organization there is now, by its uid, or the
-    /// platform. Never a visit.
+    /// platform. Never a switch.
     pub fn decode(owner: Owner, id: &SessionId, value: &[u8]) -> Result<Self, SessionDamage> {
         let session = Self::checked(read(value)?, owner, id)?;
-        let is_visit = session.0.home_session.is_some() || session.0.is_service();
-        (!is_visit)
+        let is_switch = session.0.home_session.is_some() || session.0.is_service();
+        (!is_switch)
             .then_some(session)
             .ok_or(SessionDamage::AnotherOwner)
     }
 
-    /// The visit stored under `id` at the organization there is now with the uid `at`, below the name
+    /// The switch stored under `id` at the organization there is now with the uid `at`, below the name
     /// `home`: of a person or a service of an organization of that name, and nothing else.
-    pub fn decode_visit(
+    pub fn decode_switch(
         at: Uuid,
         home: &Name,
         id: &SessionId,
         value: &[u8],
     ) -> Result<Self, SessionDamage> {
-        let visit = Self::checked(read(value)?, Owner::Organization(at), id)?;
-        let is_theirs = match &visit.0.principal {
+        let switch = Self::checked(read(value)?, Owner::Organization(at), id)?;
+        let is_theirs = match &switch.0.principal {
             SessionPrincipal::User(user) => {
-                visit.home().is_some() && user.owner.name() == Some(home)
+                switch.home().is_some() && user.owner.name() == Some(home)
             }
             SessionPrincipal::ServiceAccount(_) => {
-                let by = visit.service().and_then(|s| s.account.acting_for);
+                let by = switch.service().and_then(|s| s.account.acting_for);
                 by.is_some_and(|by| by.organization == *home)
             }
-            SessionPrincipal::Emergency(_) => false,
+            SessionPrincipal::SuperAdmin(_) => false,
         };
         is_theirs
-            .then_some(visit)
+            .then_some(switch)
             .ok_or(SessionDamage::AnotherOwner)
     }
 
@@ -677,8 +678,8 @@ impl StoredSession {
                 };
                 (home, Holder::person(user.provider_uid, &user.subject))
             }
-            SessionPrincipal::Emergency(of) => {
-                (Owner::Organization(of.uid), Holder::emergency(&of.org))
+            SessionPrincipal::SuperAdmin(of) => {
+                (Owner::Organization(of.uid), Holder::super_admin(&of.org))
             }
             SessionPrincipal::ServiceAccount(of) => {
                 let by = record.service().and_then(|s| s.account.acting_for);
@@ -687,18 +688,18 @@ impl StoredSession {
                 (Owner::Organization(by.organization_uid), holder)
             }
         };
-        // A person of one organization with a session at another: a visit, which says so.
+        // A person of one organization with a session at another: a switch, which says so.
         match &record.home_session {
             None if owner != home && !is_service => {
                 return Err(SessionDamage::NotEnforced("principal's owner"));
             }
             None => {}
             Some(session) => {
-                let is_visit = owner != home
+                let is_switch = owner != home
                     && ![owner, home].contains(&Owner::Platform)
                     && matches!(record.principal, SessionPrincipal::User(_))
                     && torngat_pki::unhex::<16>(session).is_some();
-                if !is_visit {
+                if !is_switch {
                     return Err(SessionDamage::BadIdentity);
                 }
             }
@@ -710,7 +711,7 @@ impl StoredSession {
                     && Subject::new(&user.subject).is_ok()
                     && user.is_local_whole_or_not()
             }
-            SessionPrincipal::Emergency(of) => {
+            SessionPrincipal::SuperAdmin(of) => {
                 !of.account.is_nil() && torngat_pki::unhex::<8>(&of.code).is_some()
             }
             // [`Record::service`] looked.
@@ -723,7 +724,7 @@ impl StoredSession {
             return Err(SessionDamage::BadIdentity);
         }
         let is_another =
-            matches!(&record.principal, SessionPrincipal::Emergency(of) if of.id != id.id());
+            matches!(&record.principal, SessionPrincipal::SuperAdmin(of) if of.id != id.id());
         if holder != *id.holder() || is_another {
             return Err(SessionDamage::AnotherHolder);
         }
@@ -741,8 +742,8 @@ impl StoredSession {
                     || !(user.token_iat < vouched
                         && vouched <= user.token_iat.saturating_add(MAX_SESSION_LIFE))
             }
-            (SessionPrincipal::Emergency(_), vouched) => {
-                vouched.is_some() || expire > create.saturating_add(EMERGENCY_SESSION_LIFE)
+            (SessionPrincipal::SuperAdmin(_), vouched) => {
+                vouched.is_some() || expire > create.saturating_add(SUPER_ADMIN_SESSION_LIFE)
             }
             // Not renewed: its service makes another with its key.
             (SessionPrincipal::ServiceAccount(_), vouched) => {
@@ -755,12 +756,12 @@ impl StoredSession {
         Ok(Self(record))
     }
 
-    /// Of the visit of a service, what it says; `None` for any other session.
-    pub fn service(&self) -> Option<ServiceVisit> {
+    /// Of the switch of a service, what it says; `None` for any other session.
+    pub fn service(&self) -> Option<Impersonation> {
         self.0.service()
     }
 
-    /// Of a person's visit, the session at home that it was made of: it holds only while that one does.
+    /// Of a person's switch, the session at home that it was made of: it holds only while that one does.
     pub fn home(&self) -> Option<SessionId> {
         let (SessionPrincipal::User(user), Some(id)) = (&self.0.principal, &self.0.home_session)
         else {
@@ -802,19 +803,19 @@ impl StoredSession {
         let user = match &self.0.principal {
             SessionPrincipal::User(user) => user,
             SessionPrincipal::ServiceAccount(_) => return None,
-            SessionPrincipal::Emergency(of) => {
+            SessionPrincipal::SuperAdmin(of) => {
                 return Some(Person {
                     owner: PersonOwner::Organization {
                         name: of.org.clone(),
                         uid: of.uid,
                     },
-                    provider: Name::new(EMERGENCY_PROVIDER).ok()?,
+                    provider: Name::new(SUPER_ADMIN_PROVIDER).ok()?,
                     provider_uid: of.account,
                     subject: Subject::new("account").ok()?,
                     groups: Groups::Stated(Vec::new()),
                     groups_are_names: false,
                     until: self.0.expire_time,
-                    emergency: true,
+                    super_admin: true,
                 });
             }
         };
@@ -832,27 +833,27 @@ impl StoredSession {
             groups: user.groups.clone(),
             groups_are_names: user.groups_are_names,
             until: self.until(),
-            emergency: false,
+            super_admin: false,
         })
     }
 
     /// The generation that the provider's record had. With another one the provider's settings are
-    /// no longer those that the person signed in under. 0, which no record has, for the emergency
-    /// account and for a service: who does not ask for [`Self::answered_code`] or [`Self::service`] finds that
+    /// no longer those that the person signed in under. 0, which no record has, for the super
+    /// admin and for a service: who does not ask for [`Self::answered_code`] or [`Self::service`] finds that
     /// nothing vouches for it.
     pub fn provider_generation(&self) -> u64 {
         match &self.0.principal {
             SessionPrincipal::User(user) => user.provider_generation,
-            SessionPrincipal::Emergency(_) | SessionPrincipal::ServiceAccount(_) => 0,
+            SessionPrincipal::SuperAdmin(_) | SessionPrincipal::ServiceAccount(_) => 0,
         }
     }
 
-    /// Of the emergency account's session, the id of the code that the account had answered at the
+    /// Of the super admin's session, the id of the code that the account had answered at the
     /// sign-in: the session holds only while that is the one it has answered.
     pub fn answered_code(&self) -> Option<&str> {
         match &self.0.principal {
             SessionPrincipal::User(_) | SessionPrincipal::ServiceAccount(_) => None,
-            SessionPrincipal::Emergency(of) => Some(&of.code),
+            SessionPrincipal::SuperAdmin(of) => Some(&of.code),
         }
     }
 
@@ -860,7 +861,7 @@ impl StoredSession {
     pub fn token_iat(&self) -> OffsetDateTime {
         match &self.0.principal {
             SessionPrincipal::User(user) => user.token_iat,
-            SessionPrincipal::Emergency(_) | SessionPrincipal::ServiceAccount(_) => {
+            SessionPrincipal::SuperAdmin(_) | SessionPrincipal::ServiceAccount(_) => {
                 self.0.create_time
             }
         }
@@ -885,7 +886,7 @@ impl Record {
     }
 
     /// Not of a service: a browser's session at an organization may be bound to it, a person's, a guest's or
-    /// the emergency account's, any other to nothing.
+    /// the super admin's, any other to nothing.
     fn is_bound_as_it_may(&self) -> bool {
         let may_be = self.owner_uid.is_some()
             && self.vouched_until.is_none()
@@ -899,7 +900,7 @@ impl Record {
     /// Of a service, all that it says of who acts as which account and by which key. `None`: it is not a
     /// service's, or does not say that whole, or the two are of one organization, or it is a browser's: a
     /// cookie carries no service.
-    fn service(&self) -> Option<ServiceVisit> {
+    fn service(&self) -> Option<Impersonation> {
         let SessionPrincipal::ServiceAccount(of) = &self.principal else {
             return None;
         };
@@ -915,7 +916,7 @@ impl Record {
         if !are_two || is_web || uids.iter().any(Uuid::is_nil) {
             return None;
         }
-        Some(ServiceVisit {
+        Some(Impersonation {
             account: Account {
                 owner: AccountOwner::Organization {
                     org: of.org.clone(),

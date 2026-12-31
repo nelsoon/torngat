@@ -75,7 +75,7 @@ pub enum How {
     Reported,
     /// The record never got a peer key pinned and the node reports holding nothing.
     NeverJoined,
-    /// An administrator's `torngat member forget`.
+    /// An administrator's `torngat member remove`.
     Forgotten,
     /// An administrator's forced removal.
     Forced,
@@ -330,7 +330,7 @@ pub async fn report_time(
 
 /// An administrator ends the wait for member `id` of `node` (role removal, RR-4): `how` is
 /// [`How::Forced`] (`torngat node force-remove`; `kind`, the kind of member the forced role makes)
-/// or [`How::Forgotten`] (`torngat member forget`; `kind` `None`), `by` the administrator's key.
+/// or [`How::Forgotten`] (`torngat member remove`; `kind` `None`), `by` the administrator's key.
 /// The one function of both commands: it writes member `id`'s cleared mark ([`mark`]) and nothing
 /// else. Nothing is sent to the node, nothing is erased there.
 ///

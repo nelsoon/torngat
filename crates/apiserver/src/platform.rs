@@ -5,9 +5,6 @@
 pub(crate) mod access_requests;
 pub(crate) mod admin_keys;
 pub(crate) mod backup;
-pub(crate) mod emergency_codes;
-pub(crate) mod emergency_status;
-pub(crate) mod freezes;
 pub(crate) mod host_networks;
 pub(crate) mod identity_providers;
 pub(crate) mod images;
@@ -27,5 +24,8 @@ pub(crate) mod renewal_tokens;
 pub(crate) mod roles;
 pub(crate) mod settings;
 pub(crate) mod state;
+pub(crate) mod super_admin_codes;
+pub(crate) mod super_admin_status;
+pub(crate) mod suspensions;
 pub(crate) mod version;
 pub(crate) mod volume_types;

@@ -16,7 +16,7 @@
 //!   token), an attestation key in that TPM answers a credential challenge, and certifies the node
 //!   key as non-exportable. While the cluster requires TPMs, a node that says its root file
 //!   system is not sealed to its TPM is refused first ([`check_root_disk`]). The same attestation
-//!   key quotes the node's boot ([`crate::boot::at_join`]): while the cluster requires boot proof,
+//!   key quotes the node's boot ([`crate::boot::at_join`]): while the cluster requires boot attestation,
 //!   a join without one, or whose proof fails, is refused; the key is recorded in the identity.
 //!   The open challenges are kept here, on the controller program's side, not by the endpoint.
 //!
@@ -234,7 +234,7 @@ impl Joins {
             .required
         {
             return Err(Status::failed_precondition(
-                "this cluster requires boot proof, which needs a TPM-held node key",
+                "this cluster requires boot attestation, which needs a TPM-held node key",
             ));
         }
         let (tkey, revision, rec) = self
@@ -1468,11 +1468,9 @@ mod tests {
     /// parts would pass it; a prefix reader such as the backup sees every key).
     #[test]
     fn the_setting_is_read_only_in_the_join() {
-        const ALLOWED: [&str; 5] = [
+        const ALLOWED: [&str; 3] = [
             "crates/controller/src/join.rs",
             "crates/apiserver/src/platform/settings.rs",
-            "crates/apiserver/src/routes.rs",
-            "crates/cli/src/settings.rs",
             "api/src/settings.rs",
         ];
         let found = platform_files_naming("newnodes");

@@ -84,7 +84,7 @@ impl SignedIn {
             groups: torngat_api::identity::Groups::NotStated,
             groups_are_names: true,
             until: from + lasts,
-            emergency: false,
+            super_admin: false,
         };
         let sign_in = torngat_iam::SignIn {
             person: &person,
@@ -190,20 +190,20 @@ async fn a_provider_token_is_exchanged_for_a_session() {
     s.end().await;
 }
 
-/// A freeze of their organization keeps nobody from signing in, however far it goes: they get a session,
-/// which reads, and changes nothing until the freeze is lifted.
+/// A suspension of their organization keeps nobody from signing in, however far it goes: they get a session,
+/// which reads, and changes nothing until the suspension ends.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_frozen_customer_signs_in() {
+async fn a_suspended_customer_signs_in() {
     let s = SignedIn::with_network().await;
     for level in LEVELS {
-        let freeze = s.e.freeze_to(&org(), level).await;
+        let suspension = s.e.suspension_to(&org(), level).await;
         let ann = s.signed("ann").await;
         let was = s.e.values().await;
         assert_eq!(s.get(NETWORK, &ann).await.0, 200, "{level}");
         let (status, v) = s.change_network(&ann).await;
-        assert_eq!((status, reason(&v)), (403, &json!("FROZEN")), "{level}");
+        assert_eq!((status, reason(&v)), (403, &json!("SUSPENDED")), "{level}");
         assert_eq!(s.e.values().await, was, "{level}");
-        s.e.lift(&freeze).await;
+        s.e.resume(&suspension).await;
         assert_eq!(s.change_network(&ann).await.0, 200, "{level}");
     }
     s.end().await;
@@ -1210,21 +1210,21 @@ async fn a_session_secret_never_reaches_the_log_or_an_error() {
 /// over the session that it read. What a deleted organization left goes all at once, its count too
 /// (`tenancy/delete.rs`), on the condition that it is gone.
 ///
-/// The one exception is the session of an organization's emergency account (`auth/emergency.rs`,
-/// `emergency_session_path`). It is at one key, whose path is of the organization alone, so there is never
-/// more than one, whatever the number of sign-ins (`there_is_never_more_than_one_emergency_session`): there is
+/// The one exception is the session of an organization's super admin (`auth/passkey.rs`,
+/// `super_admin_session_path`). It is at one key, whose path is of the organization alone, so there is never
+/// more than one, whatever the number of sign-ins (`there_is_never_more_than_one_super_admin_session`): there is
 /// nothing to count, and in the count it would take a place from the people, or be refused in a full
 /// organization, which it must not be. That file names no other session.
 ///
-/// The visits of another organization's people (#559) are counted apart, by the same code.
+/// The switches of another organization's people (#559) are counted apart, by the same code.
 #[test]
 fn every_writer_of_a_session_writes_the_count() {
     const NAMES: [&str; 6] = [
         "session_path(",
         "\"sessions\"",
         "sessioncount",
-        "visit_path(",
-        "visit_count_path(",
+        "switch_path(",
+        "switch_count_path(",
         "\"visits\"",
     ];
     let mut dirs = vec![std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..")];
@@ -1256,31 +1256,31 @@ fn every_writer_of_a_session_writes_the_count() {
     assert!(read > 100, "{read} files");
     named.sort();
     let known = [
-        "apiserver/src/auth/emergency.rs",
         "apiserver/src/auth/exchange.rs",
+        "apiserver/src/auth/passkey.rs",
         "apiserver/src/auth/session.rs",
-        "apiserver/src/load/visitor.rs",
-        "iam/src/emergency.rs",
+        "apiserver/src/load/switched.rs",
+        "iam/src/super_admin.rs",
         "torngatd/src/backup.rs",
     ];
     assert_eq!(named.len(), known.len(), "{named:?}");
     for (path, known) in named.iter().zip(known) {
         assert!(path.ends_with(known), "{path:?}");
     }
-    let emergency = include_str!("../../../auth/emergency.rs");
-    let where_it_is = include_str!("../../../../../iam/src/emergency.rs");
+    let emergency = include_str!("../../../auth/passkey.rs");
+    let where_it_is = include_str!("../../../../../iam/src/super_admin.rs");
     for text in [emergency, where_it_is] {
-        let others = text.replace("emergency_session_path(", "");
+        let others = text.replace("super_admin_session_path(", "");
         for name in NAMES {
             assert!(!others.contains(name), "{name}");
         }
     }
-    assert!(where_it_is.contains("fn emergency_session_path(org: &Name) ->"));
+    assert!(where_it_is.contains("fn super_admin_session_path(org: &Name) ->"));
     let session = include_str!("../../../auth/session.rs");
     assert!(!session.contains("Transaction::new(") && !session.contains(".transact("));
     // It reads the session at home of a guest.
-    let visitor = include_str!("../../visitor.rs");
-    assert!(!visitor.contains("Transaction") && !visitor.contains(".transact("));
+    let guest = include_str!("../../switched.rs");
+    assert!(!guest.contains("Transaction") && !guest.contains(".transact("));
     let source = include_str!("../../../auth/exchange.rs");
     let count = |what| source.matches(what).count();
     assert_eq!((count("Transaction::new("), count(".transact(")), (2, 2));

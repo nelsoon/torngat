@@ -8,8 +8,8 @@ use torngat_api::iam::{
 use torngat_api::identity::Groups;
 use torngat_api::tenancy::{State, StateKey};
 use torngat_iam::{
-    Account, Catalogue, Custom, CustomOwner, Facts, Frozen, Give, KEY_ONLY, Outcome, Owner,
-    Permission, Provider, Role, Undecided, UnderFreeze, User, Who, belongs, custom_roles_for,
+    Account, Catalogue, Custom, CustomOwner, Facts, Give, KEY_ONLY, Outcome, Owner, Permission,
+    Provider, Role, Suspended, Undecided, UnderSuspension, User, Who, belongs, custom_roles_for,
     damaged, decide, is_last_administrator, may_give, standing,
 };
 use uuid::Uuid;
@@ -86,7 +86,7 @@ fn ann() -> Who {
         provider_uid: uid(CORP),
         id: "ann".to_owned(),
         groups: Groups::NotStated,
-        emergency: false,
+        super_admin: false,
     })
 }
 
@@ -202,7 +202,7 @@ fn an_account_holds_nothing_where_its_organization_is_not_there() {
         provider_uid: uid(CORP),
         id: "ann".to_owned(),
         groups: Groups::NotStated,
-        emergency: false,
+        super_admin: false,
     });
     let mut w = world();
     w.grant(100, &dev, "viewer", to(&app));
@@ -487,7 +487,7 @@ fn a_key_role_grant_to_an_account_gives_nothing() {
             provider_uid: uid(CORP),
             id: id.to_owned(),
             groups: Groups::NotStated,
-            emergency: false,
+            super_admin: false,
         })
     };
     for p in Permission::ALL {
@@ -602,11 +602,11 @@ fn an_account_s_grant_needs_no_provider() {
     assert_eq!(why, None);
 }
 
-/// F7, F11, F12: a freeze refuses each change to whoever may make it, the administrator's key and a
+/// F7, F11, F12: a suspension refuses each change to whoever may make it, the administrator's key and a
 /// service account too, and nothing that only reads. Only they are told of it: for anyone else,
 /// and for a caller of another organization, every answer is what it was before.
 #[test]
-fn a_freeze_holds_for_every_caller() {
+fn a_suspension_holds_for_every_caller() {
     let (acme, dev) = (org("acme"), project("acme", "dev"));
     let app = account(&dev, 50);
     let mut w = world();
@@ -619,7 +619,7 @@ fn a_freeze_holds_for_every_caller() {
             provider_uid: uid(CORP),
             id: id.to_owned(),
             groups: Groups::Stated(Vec::new()),
-            emergency: false,
+            super_admin: false,
         })
     };
     // Of `umbrella`, with the identifier that `acme` has as its administrator.
@@ -632,18 +632,18 @@ fn a_freeze_holds_for_every_caller() {
             let ask =
                 |facts: &Facts| decide(&Catalogue::predefined(), facts, caller, *p, scope(on));
             let before = ask(&facts).unwrap();
-            facts.frozen = Frozen::Whole;
+            facts.suspended = Suspended::Whole;
             let after = ask(&facts).unwrap();
             let may = matches!(before, Outcome::Allow { .. });
-            if may && p.under_a_freeze() != UnderFreeze::Stays {
-                assert_eq!(after, Outcome::Frozen, "{caller:?} {p} on {on}");
+            if may && p.under_a_suspension() != UnderSuspension::Stays {
+                assert_eq!(after, Outcome::Suspended, "{caller:?} {p} on {on}");
                 told[i] += 1;
             } else {
                 assert_eq!(after, before, "{caller:?} {p} on {on}");
             }
             // One that allows deletes lets those through, to whom may make them, and nothing else.
-            facts.frozen = Frozen::ExceptDeletes;
-            let a_delete = p.under_a_freeze() == UnderFreeze::RefusedUnlessDeletes;
+            facts.suspended = Suspended::ExceptDeletes;
+            let a_delete = p.under_a_suspension() == UnderSuspension::RefusedUnlessDeletes;
             let but_deletes = ask(&facts).unwrap();
             let want = if a_delete { &before } else { &after };
             assert_eq!(&but_deletes, want, "{caller:?} {p} on {on}");

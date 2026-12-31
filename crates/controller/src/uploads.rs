@@ -6,16 +6,16 @@
 //!
 //! One pass ([`sweep_once`]), in this order, which is its safety rule:
 //! 1. the uploads on this controller's disk are listed (none: the pass ends, nothing is read);
-//! 2. every image and every freeze is read linearizably, after the listing ([`read_images`]): on
+//! 2. every image and every suspension is read linearizably, after the listing ([`read_images`]): on
 //!    the leader through the store, on another controller behind a read index of the leader asked
 //!    now. A read that fails removes nothing; this replica's copy as it is is never read;
 //! 3. each upload listed, and only those, is decided from that read ([`verdict`]): its image gone,
 //!    being deleted, ready, failed or downloaded from its URL, it goes; pending or importing, it
 //!    stays (unless never finished and untouched for [`UPLOAD_STALE`]).
 //!
-//! While the operator freezes the image's project or organization (#552), nobody can go on with its
+//! While the operator suspends the image's project or organization (#552), nobody can go on with its
 //! upload: it stays, and has the whole [`UPLOAD_STALE`] again from the last pass that found the
-//! freeze.
+//! suspension.
 //!
 //! Why it never removes an upload in progress: the API makes an upload's directory only after it
 //! read the image linearizably, so the image's creation was committed before the directory was
@@ -85,20 +85,20 @@ impl Images {
             blind: 0,
         };
         // By its key, whatever its record holds.
-        let is_freeze = |key: &Key| holds::frozen_at(key).is_some();
-        let freezes: BTreeSet<_> = rows
+        let is_suspension = |key: &Key| holds::suspended_at(key).is_some();
+        let suspensions: BTreeSet<_> = rows
             .iter()
             .map(|(k, _)| k)
-            .filter(|k| is_freeze(k))
+            .filter(|k| is_suspension(k))
             .collect();
-        let frozen = |i: &Image| {
+        let suspended = |i: &Image| {
             let over = holds::keys_over(&i.metadata.scope);
-            over.is_ok_and(|over| over.iter().any(|key| freezes.contains(key)))
+            over.is_ok_and(|over| over.iter().any(|key| suspensions.contains(key)))
         };
-        for (k, v) in rows.iter().filter(|(k, _)| !is_freeze(k)) {
+        for (k, v) in rows.iter().filter(|(k, _)| !is_suspension(k)) {
             let (uid, verdict) = match Image::decode(k, &v.value) {
                 Ok(i) => match verdict(Some(&i)) {
-                    Verdict::InProgress if frozen(&i) => (i.metadata.uid, Verdict::Held),
+                    Verdict::InProgress if suspended(&i) => (i.metadata.uid, Verdict::Held),
                     verdict => (i.metadata.uid, verdict),
                 },
                 Err(_) => {
@@ -134,7 +134,7 @@ impl Images {
 }
 
 /// One clean-up of `uploads`: lists them, then calls `read` for every image record and every
-/// freeze (it must read linearizably, and is called only after the listing, only if there is
+/// suspension (it must read linearizably, and is called only after the listing, only if there is
 /// something listed), then removes the uploads listed that no image takes any more. Returns how
 /// many it removed. A failed read removes nothing ([`CleanUpError::Read`]); an upload that cannot
 /// be removed is logged and tried again at the next pass.
@@ -174,7 +174,7 @@ struct Read {
     projects: bool,
 }
 
-/// The image records of `by` and every freeze in force, read linearizably: through the store while
+/// The image records of `by` and every suspension in force, read linearizably: through the store while
 /// this replica takes itself for the leader (refused if it does not lead), otherwise behind a read
 /// index of the leader asked now ([`torngat_members::leader::Current::read_prefixes`]), by
 /// [`READ_WITHIN`]. Never from this replica's copy as it is.
@@ -407,13 +407,13 @@ mod tests {
         assert!(held(&uploads).await.contains(&absent));
     }
 
-    /// #552: the upload of an image whose project or organization is frozen stays for as long, and
-    /// has its whole time again after the lift. An image being deleted keeps none, frozen or not.
+    /// #552: the upload of an image whose project or organization is suspended stays for as long, and
+    /// has its whole time again after the suspension ends. An image being deleted keeps none, suspended or not.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn an_upload_outlasts_a_freeze() {
+    async fn an_upload_outlasts_a_suspension() {
         use crate::node_index::tests::{projects, store};
         let web = projects()[0].clone();
-        for freeze in holds::keys_over(&web).unwrap() {
+        for suspension in holds::keys_over(&web).unwrap() {
             let (_store_dir, store) = store().await;
             let key = Arc::new(torngat_keys::PlatformKey::generate().unwrap());
             let ctl = Serving::from(crate::Controller::new(store.clone(), key));
@@ -443,20 +443,20 @@ mod tests {
             let sweep = async || sweep_once(&uploads, || read_images(&by)).await.unwrap();
 
             days_pass();
-            put(&freeze, b"no record".to_vec()).await;
-            assert_eq!(sweep().await, 0, "{freeze:?}");
-            store.delete(freeze.clone(), any).await.unwrap();
-            assert_eq!(sweep().await, 0, "just lifted: {freeze:?}");
+            put(&suspension, b"no record".to_vec()).await;
+            assert_eq!(sweep().await, 0, "{suspension:?}");
+            store.delete(suspension.clone(), any).await.unwrap();
+            assert_eq!(sweep().await, 0, "just lifted: {suspension:?}");
             days_pass();
             let other = Key::new("holds", ["orgs", "acme", "projects", "other"]).unwrap();
             put(&other, b"no record".to_vec()).await;
-            assert_eq!(sweep().await, 1, "long lifted: {freeze:?}");
+            assert_eq!(sweep().await, 1, "long lifted: {suspension:?}");
 
             uploads.put_part(uid, 1, &b"a"[..]).await.unwrap();
-            put(&freeze, b"no record".to_vec()).await;
+            put(&suspension, b"no record".to_vec()).await;
             up.metadata.delete_time = Some(time::OffsetDateTime::UNIX_EPOCH);
             put(&at, serde_json::to_vec(&up).unwrap()).await;
-            assert_eq!(sweep().await, 1, "being deleted: {freeze:?}");
+            assert_eq!(sweep().await, 1, "being deleted: {suspension:?}");
             store.shutdown().await.unwrap();
         }
     }

@@ -160,7 +160,7 @@ test('one file keeps something, for its tab alone', async () => {
 test('one file names this computer, and no other', async () => {
   const code = 'export const a = (port: number) => `http://127.0.0.1:${port}/`'
   expect(await errors(code, 'src/sign-in/program.ts')).toEqual([])
-  for (const path of ['src/program.ts', 'src/sso/program.ts', 'src/sign-in/emergency.ts']) {
+  for (const path of ['src/program.ts', 'src/sso/program.ts', 'src/sign-in/accountPasskeys.ts']) {
     expect(await errors(code, path), path).toEqual(['no-restricted-syntax'])
   }
   for (const other of [

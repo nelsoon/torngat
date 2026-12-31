@@ -1,5 +1,5 @@
 //! The real agent against this crate's fake controller, for what a real controller never sends
-//! (#552 R3-12): freezes that cannot be read, and none at all.
+//! (#552 R3-12): suspensions that cannot be read, and none at all.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -13,8 +13,8 @@ use uuid::Uuid;
 
 use crate::fake::{Fake, Pki, instance};
 
-/// A freeze of the project of [`put`]'s instances.
-const WEB_FROZEN: &[u8] =
+/// A suspension of the project of [`put`]'s instances.
+const WEB_SUSPENDED: &[u8] =
     br#"{"v":1,"orgs":[],"projects":[{"org":"acme","project":"web","level":"stopped"}]}"#;
 
 /// A session of node `n1`, as the agent runs it, without storage.
@@ -85,7 +85,7 @@ async fn passed(a: &Fake, runtime: &FakeRuntime) {
 }
 
 /// Freezes the node cannot read start nothing and stop nothing: what runs goes on, what comes
-/// waits; the next freezes it can read decide.
+/// waits; the next suspensions it can read decide.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_holds_the_node_cannot_read_starts_nothing_and_stops_nothing() {
     let pki = Pki::new();
@@ -111,10 +111,10 @@ async fn a_holds_the_node_cannot_read_starts_nothing_and_stops_nothing() {
     s.abort();
 }
 
-/// A controller that sends no freezes (one of the release before): the node starts nothing until
+/// A controller that sends no suspensions (one of the release before): the node starts nothing until
 /// it is told, and says why.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_node_told_nothing_of_the_freezes_starts_nothing() {
+async fn a_node_told_nothing_of_the_suspensions_starts_nothing() {
     let pki = Pki::new();
     let a = Fake::start(&pki).await;
     a.forget(Kind::Holds);
@@ -132,8 +132,8 @@ async fn a_node_told_nothing_of_the_freezes_starts_nothing() {
 }
 
 /// A pass in flight works on a view that still has an instance which left the node meanwhile, and
-/// with it the freeze of its project (as a controller tells a node only of what is on it): the
-/// newest freezes no longer name the project, and the instance does not start by them.
+/// with it the suspension of its project (as a controller tells a node only of what is on it): the
+/// newest suspensions no longer name the project, and the instance does not start by them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_instance_removed_during_a_pass_never_starts() {
     let pki = Pki::new();
@@ -145,7 +145,7 @@ async fn an_instance_removed_during_a_pass_never_starts() {
     let (one, two) = (put(&a, "one", 1), put(&a, "two", 2));
     let s = session(&pki, &a, &runtime);
     until("the first start held", || runtime.holding() == 1).await;
-    a.put(Kind::Holds, "", 3, WEB_FROZEN.to_vec());
+    a.put(Kind::Holds, "", 3, WEB_SUSPENDED.to_vec());
     a.remove(Kind::Instance, &two.to_string(), 4);
     let nothing = br#"{"v":1,"orgs":[],"projects":[]}"#.to_vec();
     a.put(Kind::Holds, "", 5, nothing);
@@ -161,23 +161,26 @@ async fn an_instance_removed_during_a_pass_never_starts() {
     s.abort();
 }
 
-/// The instances a freeze stops are stopped together, at most [`STOPS_AT_ONCE`] at a time: a
+/// The instances a suspension stops are stopped together, at most [`STOPS_AT_ONCE`] at a time: a
 /// guest that does not shut down does not hold the stops of the others, and another project's
 /// instance starts after them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn frozen_instances_are_stopped_together_within_a_bound() {
+async fn suspended_instances_are_stopped_together_within_a_bound() {
     let pki = Pki::new();
     let a = Fake::start(&pki).await;
     let runtime = FakeRuntime::default();
     let count = STOPS_AT_ONCE + 4;
-    let frozen: Vec<Uuid> = (0..count)
+    let suspended: Vec<Uuid> = (0..count)
         .map(|i| put(&a, &format!("i-{i}"), 1 + i as u64))
         .collect();
     let s = session(&pki, &a, &runtime);
-    until("all run", || frozen.iter().all(|u| runtime.starts(*u) == 1)).await;
+    until("all run", || {
+        suspended.iter().all(|u| runtime.starts(*u) == 1)
+    })
+    .await;
     let hold = Arc::new(tokio::sync::Semaphore::new(0));
     runtime.hold_stops(hold.clone());
-    a.put(Kind::Holds, "", 100, WEB_FROZEN.to_vec());
+    a.put(Kind::Holds, "", 100, WEB_SUSPENDED.to_vec());
     let other = Uuid::now_v7();
     put_other(&a, other, 101);
     until("stops at once", || runtime.holding() == STOPS_AT_ONCE).await;
@@ -185,7 +188,7 @@ async fn frozen_instances_are_stopped_together_within_a_bound() {
     assert_eq!(runtime.holding(), STOPS_AT_ONCE, "the bound");
     // One ends: the next takes its place, whatever the others do.
     hold.add_permits(1);
-    let tried = || frozen.iter().filter(|u| runtime.stops(**u) > 0).count();
+    let tried = || suspended.iter().filter(|u| runtime.stops(**u) > 0).count();
     until("the next stop", || tried() == STOPS_AT_ONCE + 1).await;
     hold.add_permits(1000);
     until("the other starts", || runtime.starts(other) == 1).await;
@@ -194,7 +197,7 @@ async fn frozen_instances_are_stopped_together_within_a_bound() {
     s.abort();
 }
 
-/// A freeze lifted while the instances it covers are being stopped: each is stopped once, and
+/// A suspension resumed while the instances it covers are being stopped: each is stopped once, and
 /// runs again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_instance_lifted_while_the_others_stop_runs_again() {
@@ -206,7 +209,7 @@ async fn an_instance_lifted_while_the_others_stop_runs_again() {
     until("both run", || uids.iter().all(|u| runtime.starts(*u) == 1)).await;
     let hold = Arc::new(tokio::sync::Semaphore::new(0));
     runtime.hold_stops(hold.clone());
-    a.put(Kind::Holds, "", 100, WEB_FROZEN.to_vec());
+    a.put(Kind::Holds, "", 100, WEB_SUSPENDED.to_vec());
     until("both stop", || runtime.holding() == 2).await;
     a.put(
         Kind::Holds,
@@ -224,11 +227,11 @@ async fn an_instance_lifted_while_the_others_stop_runs_again() {
     s.abort();
 }
 
-/// A freeze told while a pass is at another start, and lifted while that pass stops what it
+/// A suspension told while a pass is at another start, and resumed while that pass stops what it
 /// covers: the instances whose stop had not begun are left running, and those stopped are started
 /// by the next pass, without a word that they run in between.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_lift_during_the_stops_leaves_the_rest_running() {
+async fn a_resume_during_the_stops_leaves_the_rest_running() {
     let pki = Pki::new();
     let a = Fake::start(&pki).await;
     let runtime = FakeRuntime::default();
@@ -246,7 +249,7 @@ async fn a_lift_during_the_stops_leaves_the_rest_running() {
     runtime.hold_stops(stop.clone());
     put_other(&a, first, 100);
     until("the first start held", || runtime.holding() == 1).await;
-    a.put(Kind::Holds, "", 101, WEB_FROZEN.to_vec());
+    a.put(Kind::Holds, "", 101, WEB_SUSPENDED.to_vec());
     // Time for the node's reader to take it in while the pass is held.
     tokio::time::sleep(Duration::from_secs(1)).await;
     start.add_permits(1);
@@ -260,7 +263,7 @@ async fn a_lift_during_the_stops_leaves_the_rest_running() {
     stop.add_permits(1000);
     until("the next pass", || runtime.holding() == 1).await;
     let left: Vec<_> = uids.iter().filter(|u| runtime.stops(**u) == 0).collect();
-    assert_eq!(left.len(), 4, "stopped after the lift");
+    assert_eq!(left.len(), 4, "stopped after the suspension ends");
     assert_eq!(told(), before, "reported running before they run again");
     start.add_permits(1000);
     let again = || uids.iter().filter(|u| runtime.starts(**u) == 2).count();

@@ -447,14 +447,14 @@ async fn who_administers_under_a_condition_adds_nobody() {
     s.end().await;
 }
 
-/// While the organization is frozen its groups are read and stay as they are.
+/// While the organization is suspended its groups are read and stay as they are.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn no_group_changes_under_a_freeze() {
+async fn no_group_changes_under_a_suspension() {
     let (s, ada) = with_ada().await;
     s.does(&ada, "POST", NEW_OPS, json!({})).await;
     s.does(&ada, "POST", NEW_ANN, json!({})).await;
     s.does(&ada, "POST", ADD, user("ann")).await;
-    s.e.freeze_to(&org(), "stopped").await;
+    s.e.suspension_to(&org(), "stopped").await;
     let rename = format!("{OPS}:rename");
     for (method, uri, body) in [
         ("POST", "/v1/orgs/acme/groups?group_id=dev", json!({})),
@@ -464,7 +464,7 @@ async fn no_group_changes_under_a_freeze() {
         ("PATCH", OPS, json!({"spec": {}})),
         ("DELETE", OPS, json!({})),
     ] {
-        s.is_refused(&ada, (method, uri), body, (403, "frozen"))
+        s.is_refused(&ada, (method, uri), body, (403, "suspended"))
             .await;
     }
     for uri in [GROUPS, OPS, MEMBERS] {

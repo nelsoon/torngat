@@ -378,7 +378,7 @@ fn init_args(dir: &Path) -> InitArgs {
         name: "n1".into(),
         admin_key: format!("torngatk1-sha256:{}", "ab".repeat(32)),
         tpm: crate::TpmRequirement::Optional,
-        boot_proof: crate::boot::BootProof::Auto,
+        boot_attestation: crate::boot::BootAttestation::Auto,
         tpm_device: "none".into(),
         tpm_ca: Vec::new(),
         roles: vec![crate::NodeRole::Controller, crate::NodeRole::Compute],

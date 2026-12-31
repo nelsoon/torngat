@@ -69,8 +69,8 @@ A backup opens only whole and unchanged. Test restoring from time to time, on a 
 
 ## Restore
 
-If a controller still answers, and customers are [frozen](organizations.md#freeze-a-customer), first save the list of
-the freezes, `torngat freeze list -o json` (`GET /v1/platform/freezes`), away from the cluster: you need it after the
+If a controller still answers, and customers are [suspended](organizations.md#suspend-a-customer), first save the list of
+the suspensions, `torngat suspension list -o json` (`GET /v1/platform/suspensions`), away from the cluster: you need it after the
 restore.
 
 1. Make sure that the old controllers are all off and never come back: two at once corrupt the cluster. If one was
@@ -197,13 +197,13 @@ The cluster is then as it was at the backup:
   backup that has them. Until a node connects, its instances made since then keep running, and their network
   addresses, free in the restored controller, can be given to new instances. Instances deleted since then start again.
   Use the latest backup.
-- **The freezes are those of then.** One that was lifted since is back: the customer's instances stop again. One that was
+- **The suspensions are those of then.** One that was resumed since is back: the customer's instances stop again. One that was
   made since is gone: **the instances it kept stopped start** as soon as their node connects. Compare
-  `torngat freeze list` with the list you saved as soon as the restored controller answers, if you can before the other
-  nodes reach it (step 4): freeze again what is missing, and lift what came back. Compare LEVEL and DELETES too, and set
-  them right with `torngat freeze change`: a freeze is back as it was then. **One that you raised to `stopped` since is at
+  `torngat suspension list` with the list you saved as soon as the restored controller answers, if you can before the other
+  nodes reach it (step 4): suspend again what is missing, and resume what came back. Compare LEVEL and DELETES too, and set
+  them right with `torngat suspension change`: a suspension is back as it was then. **One that you raised to `stopped` since is at
   `changes` again, and its instances run**; one that you made refuse deletes since can allow them again. Without a saved
-  list, the logs of the old API servers have a line with `operator_freeze` for each freeze, each change and each lift. A
+  list, the logs of the old API servers have a line with `operator_suspension` for each suspension, each change and each resume. A
   later version will compare them for you.
 - Volumes made since then are unknown, and their keys are gone: their data is lost. So is that of a volume which was made
   before the backup and first used after it: it is still listed, but with an error, as its disk does not open.
@@ -224,8 +224,8 @@ The cluster is then as it was at the backup:
   a passkey that was taken away or reset since signs in again, and a code that was used since can be used again until its
   time is over. Their [groups](../user/users.md#groups) and who is in them are those of then too: whoever was taken out of one since is in it
   again. Tell each
-  organization to look through its users, their passkeys, its groups and who is in them. An organization's [emergency
-  account](organizations.md#its-emergency-account) comes back as it was, too: ask for another recovery if one was made since.
+  organization to look through its users, their passkeys, its groups and who is in them. An organization's [super
+  admin](organizations.md#its-super-admin) comes back as it was, too: ask for another recovery if one was made since.
 - Join tokens do not come back: make new ones. Nodes' renewal tokens do not come back either: a node whose
   certificate has expired joins again.
 - Settings are those of then, such as whether nodes need a TPM, and which TPM makers' certificates are trusted.

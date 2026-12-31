@@ -11,8 +11,8 @@
 //! `boot_disk.keep`: `torngat_seam::remove_instance`), as for any instance that is gone, and the
 //! node gets the instance's `Remove` (`crate::node_index`).
 //!
-//! What the operator froze is not removed, though its node stopped it (#552): the delete waits until
-//! no freeze is over it, or every one there allows deletes. The write is on the condition that they
+//! What the operator suspended is not removed, though its node stopped it (#552): the delete waits until
+//! no suspension is over it, or every one there allows deletes. The write is on the condition that they
 //! are as this pass read them.
 //!
 //! What finishes a delete is the instance's own status, which only its node writes
@@ -126,7 +126,7 @@ async fn finish_one(
     if !confirmed(inst, nodes) {
         return Ok(false);
     }
-    let Some(unfrozen) = unfrozen(seam, &inst.metadata.scope, lets).await? else {
+    let Some(unsuspended) = unsuspended(seam, &inst.metadata.scope, lets).await? else {
         return Ok(false);
     };
     let op = inst.status.pending_operation;
@@ -136,27 +136,27 @@ async fn finish_one(
             None => None,
         };
         let (mut conditions, writes): (Vec<_>, Vec<_>) = done.into_iter().unzip();
-        conditions.extend(unfrozen);
+        conditions.extend(unsuspended);
         Ok((conditions, writes))
     };
     match torngat_seam::remove_instance(seam, inst, revision, with).await {
         Ok(_) => Ok(true),
-        // It, its boot volume, its operation or whether it is frozen changed since it was read: the
+        // It, its boot volume, its operation or whether it is suspended changed since it was read: the
         // next pass looks again.
         Err(ScheduleError::Store(StoreError::PreconditionFailed { .. })) => Ok(false),
         Err(e) => Err(e),
     }
 }
 
-/// The freezes read in a pass, by their keys: the condition on which each lets a delete finish. It
+/// The suspensions read in a pass, by their keys: the condition on which each lets a delete finish. It
 /// is not there, or it allows deletes and is as it was read. `None`: it holds deletes back, as one
 /// whose record cannot be read does.
 type Lets = BTreeMap<Key, Option<Condition>>;
 
-/// The conditions on which the freezes over what is in `of` let its delete finish; `None` when one
-/// holds it back. Each freeze's key is read once in a pass. One made or changed since fails the
-/// condition, and one lifted since is seen by the next pass.
-async fn unfrozen(
+/// The conditions on which the suspensions over what is in `of` let its delete finish; `None` when one
+/// holds it back. Each suspension's key is read once in a pass. One made or changed since fails the
+/// condition, and one resumed since is seen by the next pass.
+async fn unsuspended(
     seam: &Seam,
     of: &Scope,
     lets: &mut Lets,
@@ -244,18 +244,18 @@ mod tests {
         }
     }
 
-    /// F15: what is frozen, by its project's freeze or its organization's, stays though its node
-    /// stopped it, also when the freeze comes between the look for one and the write; it goes once
-    /// the freeze is lifted. One of another project goes.
+    /// F15: what is suspended, by its project's suspension or its organization's, stays though its node
+    /// stopped it, also when the suspension comes between the look for one and the write; it goes once
+    /// the suspension ends. One of another project goes.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_frozen_instance_is_not_removed_until_the_lift() {
+    async fn a_suspended_instance_is_not_removed_until_the_resume() {
         let project = Scope::Project {
             org: Name::new("acme").unwrap(),
             project: Name::new("web").unwrap(),
         };
-        let freezes = holds::keys_over(&project).unwrap();
-        assert_eq!(freezes.len(), 2);
-        for freeze in freezes {
+        let suspensions = holds::keys_over(&project).unwrap();
+        assert_eq!(suspensions.len(), 2);
+        for suspension in suspensions {
             let (_dir, store) = store().await;
             n1(&store).await;
             let ctl = ctl(&store);
@@ -264,21 +264,21 @@ mod tests {
             let any = Precondition::None;
             store.put(ikey("a"), stopped.clone(), any).await.unwrap();
 
-            let (reached, release) = store.pause_after_next_get(freeze.clone());
+            let (reached, release) = store.pause_after_next_get(suspension.clone());
             let meanwhile = async {
                 reached.await.unwrap();
-                let made = store.put(freeze.clone(), b"no record".to_vec(), any);
+                let made = store.put(suspension.clone(), b"no record".to_vec(), any);
                 made.await.unwrap();
                 release.send(()).unwrap();
             };
             let (removed, ()) = tokio::join!(finish_deletes_once(ctl.sched()), meanwhile);
-            assert_eq!(removed.unwrap(), 0, "{freeze:?}, made meanwhile");
+            assert_eq!(removed.unwrap(), 0, "{suspension:?}, made meanwhile");
             assert_eq!(finish_deletes_once(ctl.sched()).await.unwrap(), 0);
             let left = store.get(&ikey("a")).await.unwrap().unwrap();
             assert_eq!(left.value, stopped);
             assert!(!op_done(&store, op).await);
 
-            store.delete(freeze, any).await.unwrap();
+            store.delete(suspension, any).await.unwrap();
             let other = Key::new("holds", ["orgs", "acme", "projects", "other"]).unwrap();
             store.put(other, b"no record".to_vec(), any).await.unwrap();
             assert_eq!(finish_deletes_once(ctl.sched()).await.unwrap(), 1);
@@ -287,8 +287,8 @@ mod tests {
         }
     }
 
-    /// The record of a freeze at `level` that says `deletes`.
-    fn freeze(level: &str, deletes: &str) -> Vec<u8> {
+    /// The record of a suspension at `level` that says `deletes`.
+    fn suspension(level: &str, deletes: &str) -> Vec<u8> {
         let (uid, node_uid) = (Uuid::now_v7(), Uuid::now_v7());
         let time = "2026-12-23T00:00:00Z";
         let record = json!({"v": 1, "uid": uid, "node_uid": node_uid, "level": level,
@@ -300,13 +300,13 @@ mod tests {
         record.to_string().into_bytes()
     }
 
-    /// While every freeze over it allows deletes, a deleted instance goes once its node stopped it.
+    /// While every suspension over it allows deletes, a deleted instance goes once its node stopped it.
     /// One that refuses them, or cannot be read, holds it back, also one that came to refuse them
     /// between the look at it and the write. So does one that stops no instance.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_delete_finishes_under_a_freeze_that_allows_deletes() {
+    async fn a_delete_finishes_under_a_suspension_that_allows_deletes() {
         let project = projects()[0].clone();
-        let freezes = holds::keys_over(&project).unwrap();
+        let suspensions = holds::keys_over(&project).unwrap();
         let any = Precondition::None;
         for (changed, other, level) in [
             (0, 1, "stopped"),
@@ -320,9 +320,9 @@ mod tests {
             let op = Uuid::now_v7();
             let stopped = deleting("a", Some("n1"), "stopped", 2, op);
             store.put(ikey("a"), stopped, any).await.unwrap();
-            let (changed, other) = (&freezes[changed], &freezes[other]);
+            let (changed, other) = (&suspensions[changed], &suspensions[other]);
             let says = async |key: &Key, deletes| {
-                let record = freeze(level, deletes);
+                let record = suspension(level, deletes);
                 store.put(key.clone(), record, any).await.unwrap();
             };
 
@@ -349,22 +349,22 @@ mod tests {
         }
     }
 
-    /// However many instances of a project wait, a pass reads each freeze over them once.
+    /// However many instances of a project wait, a pass reads each suspension over them once.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_pass_reads_a_freeze_once() {
+    async fn a_pass_reads_a_suspension_once() {
         let (_dir, store) = store().await;
         let ctl = ctl(&store);
         let web = projects()[0].clone();
         let mut lets = Lets::new();
-        let conditions = unfrozen(&ctl.sched().seam, &web, &mut lets).await;
+        let conditions = unsuspended(&ctl.sched().seam, &web, &mut lets).await;
         assert_eq!(conditions.unwrap().unwrap().len(), 2);
         // Made since: not looked for again in this pass, and seen by the next.
         let of_web = holds::key_of(&web).unwrap().unwrap();
         let made = store.put(of_web, b"no record".to_vec(), Precondition::None);
         made.await.unwrap();
-        let again = unfrozen(&ctl.sched().seam, &web, &mut lets).await;
+        let again = unsuspended(&ctl.sched().seam, &web, &mut lets).await;
         assert_eq!(again.unwrap().unwrap().len(), 2);
-        let next = unfrozen(&ctl.sched().seam, &web, &mut Lets::new()).await;
+        let next = unsuspended(&ctl.sched().seam, &web, &mut Lets::new()).await;
         assert!(next.unwrap().is_none());
     }
 

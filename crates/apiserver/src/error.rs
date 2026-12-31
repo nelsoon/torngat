@@ -1,7 +1,7 @@
 //! Errors, answered as an [`ErrorBody`] (the AIP-193 shape), with `details` where a client may want
 //! the reason apart from the text ([`ApiError::PrincipalInFlight`],
-//! [`ApiError::ApiBusy`], [`ApiError::PermissionDenied`], [`ApiError::Frozen`],
-//! [`ApiError::ConstraintViolated`], [`ApiError::LimitsUnreadable`], [`ApiError::QuotaExceeded`]).
+//! [`ApiError::ApiBusy`], [`ApiError::PermissionDenied`], [`ApiError::Suspended`],
+//! [`ApiError::ConstraintViolated`], [`ApiError::ConstraintsUnreadable`], [`ApiError::QuotaExceeded`]).
 
 use std::collections::BTreeMap;
 
@@ -9,7 +9,7 @@ use axum::Json;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use torngat_api::constraints::{ConstraintViolated, Violation};
-use torngat_api::custom_limit::{ConstraintFailed, Failure};
+use torngat_api::custom_constraint::{ConstraintFailed, Failure};
 use torngat_api::error::{ErrorBody, ErrorDetail, ErrorInfo, Status};
 use torngat_api::iam::{
     ACCOUNT_DISABLED, DENIED_BY_RULE, KEY_EXPIRED, MAX_CUSTOM_ROLES_NAMED, MAX_DENY_RULES_NAMED,
@@ -20,7 +20,7 @@ use torngat_api::session::{
     ORGANIZATION_SESSIONS_FULL, PERSON_SESSIONS_FULL, SERVICE_SESSIONS_FULL, SESSION_ENDED,
     SIGN_IN_NOT_FINISHED,
 };
-use torngat_api::user::EMERGENCY_ACCOUNT_ONLY;
+use torngat_api::user::SUPER_ADMIN_ONLY;
 use torngat_api::{Name, Scope};
 use torngat_seam::OpError;
 use torngat_seam::holds::Hold;
@@ -224,7 +224,7 @@ pub enum ApiError {
     /// The request goes over limits of its organization (#561): all of them, with a text for each.
     #[error("{}", .0.iter().map(|(text, _)| text.as_str()).collect::<Vec<_>>().join("; "))]
     ConstraintViolated(Vec<(String, Violation)>),
-    /// Custom limits of its organization have no answer for the request, and none that has one refuses
+    /// Custom constraints of its organization have no answer for the request, and none that has one refuses
     /// it (#561). To come again does not help.
     #[error(
         "{} of {} could not be checked for this request, so nothing was made or changed: ask an \
@@ -233,20 +233,20 @@ pub enum ApiError {
         .0.first().map_or("the organization", |f| f.set_on.as_str())
     )]
     ConstraintFailed(Vec<Failure>),
-    /// The limits of the organization, which the request must be checked against, cannot be read:
+    /// The constraints of the organization, which the request must be checked against, cannot be read:
     /// `503` without `Retry-After`, as it stays so until they are set again. Its reason is what
     /// tells a client that nothing was done, which a `503` like that does not say otherwise.
     #[error(
-        "the limits of orgs/{0} cannot be read, so nothing was made or changed: its administrator \
+        "the constraints of orgs/{0} cannot be read, so nothing was made or changed: its administrator \
          sets them again"
     )]
-    LimitsUnreadable(torngat_api::Name),
-    /// The same of its custom limits, which are one record of their own.
+    ConstraintsUnreadable(torngat_api::Name),
+    /// The same of its custom constraints, which are one record of their own.
     #[error(
-        "the custom limits of orgs/{0} cannot be read, so nothing was made or changed: its \
+        "the custom constraints of orgs/{0} cannot be read, so nothing was made or changed: its \
          administrator deletes them all and makes them again"
     )]
-    CustomLimitsUnreadable(torngat_api::Name),
+    CustomConstraintsUnreadable(torngat_api::Name),
     /// The record of this project cannot be read, so it may be in the folder that was to be deleted:
     /// `503` without `Retry-After`, as it stays so until the record is repaired.
     #[error(
@@ -260,7 +260,7 @@ pub enum ApiError {
     QuotaExceeded(Vec<QuotaOver>),
     /// The limits that the request must be checked against cannot be read: nothing was done, and it stays
     /// so until they are set again, by whom depends on the layer. `503` without `Retry-After`, as
-    /// [`ApiError::LimitsUnreadable`].
+    /// [`ApiError::ConstraintsUnreadable`].
     #[error(
         "the limits of the {layer}'s quota cannot be read, so nothing was made or changed: {} sets \
          them again",
@@ -346,29 +346,29 @@ pub enum ApiError {
     /// it ends no other kind. The same answer.
     #[error("you have the most sessions you can have, none of them of a browser: sign out of one")]
     PersonSessionsFull,
-    /// A visit of a service account that has as many as it can as that account. The same answer.
+    /// A switch of a service account that has as many as it can as that account. The same answer.
     #[error(
         "this service account has the most sessions it can have as that account: use one of them for \
          many requests, until it ends"
     )]
     ServiceSessionsFull,
-    /// A visit that is not made, whatever the reason: the other organization is not there, is being
+    /// A switch that is not made, whatever the reason: the other organization is not there, is being
     /// deleted or does not let the caller's in, the caller's own does not let them out, or they came by a
-    /// visit themselves or by the emergency account ([`crate::auth::visit`]). Which it is is not told.
+    /// switch themselves or by the super admin ([`crate::auth::switch`]). Which it is is not told.
     #[error(
-        "you cannot go to that organization: both must allow it, and you go there from a sign-in of \
+        "you cannot switch to that organization: both must allow it, and you switch from a sign-in of \
          your own at yours"
     )]
-    NoVisit,
+    NoSwitch,
     /// The same, to a service account: also when its own organization does not allow it there, when the
     /// account that it named is not there or is disabled, and when that one does not trust it with this
     /// reference or does not work from the caller's address.
     #[error(
-        "this service account cannot act there as that account: the two organizations must have agreed, \
-         its own must allow it there, and the account there must trust it with this reference and work \
-         from the address that this one calls from"
+        "this service account cannot impersonate that account: the two organizations must have agreed, \
+         its own must allow it there, and that account must trust it with this external ID and work from \
+         the address that this one calls from"
     )]
-    NoServiceVisit,
+    NoImpersonation,
     /// With a cookie, or for a session of the web interface, from anything but its own pages: any page
     /// under the same domain has the browser send the cookie. Nothing was looked at, and nothing is
     /// counted.
@@ -396,14 +396,14 @@ pub enum ApiError {
         resource: String,
         roles: Box<WouldDo>,
     },
-    /// The operator froze what the request would change, or what it is in (#552). Only for a caller
+    /// The operator suspended what the request would change, or what it is in (#552). Only for a caller
     /// who may make the change otherwise: anyone else gets [`ApiError::PermissionDenied`], which does
-    /// not tell of the freeze. Who made it, and the operator's note, are not told.
-    #[error("{of} is frozen by the platform's operator{}", why(.reason.as_deref()))]
-    Frozen {
+    /// not tell of the suspension. Who made it, and the operator's note, are not told.
+    #[error("{of} is suspended by the platform's operator{}", why(.reason.as_deref()))]
+    Suspended {
         of: String,
         /// These three `None`: its record cannot be read.
-        freeze: Option<uuid::Uuid>,
+        suspension: Option<uuid::Uuid>,
         level: Option<torngat_seam::holds::Level>,
         reason: Option<String>,
     },
@@ -482,18 +482,18 @@ pub enum ApiError {
         "an administrator's key does nothing on the customers' API but what an organization approved \
          for the platform's support, until it ends: no such access allows this now. What is the \
          platform's, and the organization system, is on the operators' API (port 8444). In a customer's \
-         organization, its people, its service accounts and its emergency account do what is to be done"
+         organization, its people, its service accounts and its super admin do what is to be done"
     )]
     AdminKeyRefused,
-    /// As [`ApiError::AdminKeyOnly`], in an organization that can repair it itself: its emergency account may too.
+    /// As [`ApiError::AdminKeyOnly`], in an organization that can repair it itself: its super admin may too.
     #[error(
-        "only the organization's emergency account (in `system`, an administrator's key) can make this change"
+        "only the organization's super admin (in `system`, an administrator's key) can make this change"
     )]
-    KeyOrEmergencyOnly,
-    /// The change is the organization's emergency account's alone: the message says why, and that one signs in
+    KeyOrSuperAdminOnly,
+    /// The change is the organization's super admin's alone: the message says why, and that one signs in
     /// with it.
     #[error("{0}")]
-    EmergencyOnly(String),
+    SuperAdminOnly(String),
     /// Whether the caller has the permission could not be decided (logged): nothing was done,
     /// `503` with `Retry-After`. Never an allow.
     #[error("the permission this request needs cannot be checked now: retry")]
@@ -532,7 +532,7 @@ pub enum ApiError {
     Internal(String),
 }
 
-/// The reason of a freeze, after what it is on.
+/// The reason of a suspension, after what it is on.
 fn why(reason: Option<&str>) -> String {
     reason.map_or_else(String::new, |r| format!(": {r}"))
 }
@@ -617,8 +617,8 @@ kinds! {
     QuotaExceeded: FORBIDDEN ResourceExhausted false,
     QuotaUnreadable: SERVICE_UNAVAILABLE Unavailable false,
     QuotaBusy: SERVICE_UNAVAILABLE Unavailable true,
-    LimitsUnreadable: SERVICE_UNAVAILABLE Unavailable false,
-    CustomLimitsUnreadable: SERVICE_UNAVAILABLE Unavailable false,
+    ConstraintsUnreadable: SERVICE_UNAVAILABLE Unavailable false,
+    CustomConstraintsUnreadable: SERVICE_UNAVAILABLE Unavailable false,
     ProjectUnreadable: SERVICE_UNAVAILABLE Unavailable false,
     FormulasUnanswered: SERVICE_UNAVAILABLE Unavailable true,
     ProviderUnread: SERVICE_UNAVAILABLE Unavailable true,
@@ -637,13 +637,13 @@ kinds! {
     SessionsFull: TOO_MANY_REQUESTS ResourceExhausted false,
     PersonSessionsFull: TOO_MANY_REQUESTS ResourceExhausted false,
     ServiceSessionsFull: TOO_MANY_REQUESTS ResourceExhausted false,
-    NoVisit: FORBIDDEN PermissionDenied false,
-    NoServiceVisit: FORBIDDEN PermissionDenied false,
+    NoSwitch: FORBIDDEN PermissionDenied false,
+    NoImpersonation: FORBIDDEN PermissionDenied false,
     OtherOrigin: FORBIDDEN PermissionDenied false,
     SignInRefusedForNow: SERVICE_UNAVAILABLE Unavailable true,
     SignInNotFinished: SERVICE_UNAVAILABLE Unavailable false,
     PermissionDenied: FORBIDDEN PermissionDenied false,
-    Frozen: FORBIDDEN PermissionDenied false,
+    Suspended: FORBIDDEN PermissionDenied false,
     DeniedAfter: FORBIDDEN PermissionDenied false,
     NotOf: FORBIDDEN PermissionDenied false,
     NotNamed: FORBIDDEN PermissionDenied false,
@@ -656,8 +656,8 @@ kinds! {
     AdminKeyOnly: FORBIDDEN PermissionDenied false,
     AdminKeyOnlyEmptyRole: FORBIDDEN PermissionDenied false,
     AdminKeyRefused: FORBIDDEN PermissionDenied false,
-    KeyOrEmergencyOnly: FORBIDDEN PermissionDenied false,
-    EmergencyOnly: FORBIDDEN PermissionDenied false,
+    KeyOrSuperAdminOnly: FORBIDDEN PermissionDenied false,
+    SuperAdminOnly: FORBIDDEN PermissionDenied false,
     PermissionUnchecked: SERVICE_UNAVAILABLE Unavailable true,
     PermissionUnread: SERVICE_UNAVAILABLE Unavailable true,
     DenyRulesUnreadable: SERVICE_UNAVAILABLE Unavailable true,
@@ -668,16 +668,16 @@ kinds! {
 }
 
 impl ApiError {
-    /// The refusal of a change by the freeze of `of`, whose record is `hold` if it can be read.
-    pub(crate) fn frozen(of: &Scope, hold: Option<Hold>) -> Self {
-        let (freeze, level, reason) = match hold {
+    /// The refusal of a change by the suspension of `of`, whose record is `hold` if it can be read.
+    pub(crate) fn suspended(of: &Scope, hold: Option<Hold>) -> Self {
+        let (suspension, level, reason) = match hold {
             Some(h) => (Some(h.uid), Some(h.level), Some(h.reason)),
             None => (None, None, None),
         };
         let of = crate::tenancy::path(of);
-        ApiError::Frozen {
+        ApiError::Suspended {
             of,
-            freeze,
+            suspension,
             level,
             reason,
         }
@@ -761,8 +761,8 @@ impl ApiError {
     /// ([`crate::places`]) refused the request, or why the caller's token was, as the `reason` of an
     /// `ErrorInfo`, or which role binding gives the same, which key of the account it is already,
     /// or that the limits cannot be read, that a condition has no answer, or that the key is an
-    /// administrator's; or `FROZEN`
-    /// as that, with what is frozen, the freeze's id, its level and the operator's reason; or the
+    /// administrator's; or `SUSPENDED`
+    /// as that, with what is suspended, the suspension's id, its level and the operator's reason; or the
     /// permission it lacks and the roles that would do ([`torngat_api::iam::PermissionDenied`]); or the
     /// limits it goes over ([`torngat_api::constraints::ConstraintViolated`]), or those without an answer.
     fn detail(&self) -> Option<ErrorDetail> {
@@ -789,11 +789,11 @@ impl ApiError {
             }
             ApiError::DeniedAfter(e) => return e.denied.detail(),
             ApiError::AdminKeyRefused => ("ADMIN_KEY_REFUSED", none),
-            ApiError::EmergencyOnly(_) => (EMERGENCY_ACCOUNT_ONLY, none),
+            ApiError::SuperAdminOnly(_) => (SUPER_ADMIN_ONLY, none),
             ApiError::DenyRulesUnreadable => ("DENY_RULES_UNREADABLE", none),
             ApiError::ConditionUnanswered => ("CONDITION_UNANSWERED", none),
-            ApiError::LimitsUnreadable(_) => ("LIMITS_UNREADABLE", none),
-            ApiError::CustomLimitsUnreadable(_) => ("CUSTOM_LIMITS_UNREADABLE", none),
+            ApiError::ConstraintsUnreadable(_) => ("CONSTRAINTS_UNREADABLE", none),
+            ApiError::CustomConstraintsUnreadable(_) => ("CUSTOM_CONSTRAINTS_UNREADABLE", none),
             ApiError::QuotaUnreadable { .. } => (QUOTA_UNREADABLE, none),
             ApiError::KeyRecorded(name) => {
                 let key = BTreeMap::from([("key".to_owned(), name.to_string())]);
@@ -827,22 +827,22 @@ impl ApiError {
                     roles: roles.predefined.clone(),
                 }));
             }
-            ApiError::Frozen {
+            ApiError::Suspended {
                 of,
-                freeze,
+                suspension,
                 level,
                 reason,
             } => {
                 let mut about = vec![("resource", of.clone())];
-                if let (Some(freeze), Some(level), Some(reason)) = (freeze, level, reason) {
+                if let (Some(suspension), Some(level), Some(reason)) = (suspension, level, reason) {
                     about.extend([
-                        ("freeze", freeze.to_string()),
+                        ("suspension", suspension.to_string()),
                         ("level", level.name().to_owned()),
-                        ("freeze_reason", reason.clone()),
+                        ("suspension_reason", reason.clone()),
                     ]);
                 }
                 let about = about.into_iter().map(|(k, v)| (k.to_owned(), v));
-                ("FROZEN", about.collect())
+                ("SUSPENDED", about.collect())
             }
             ApiError::ConstraintViolated(over) => {
                 let violations = over.iter().map(|(_, v)| v.clone()).collect();
@@ -1152,12 +1152,12 @@ mod tests {
                 r#"{"error":{"code":503,"message":"other requests on their way may take what is left of the quota: this one did nothing, retry","status":"UNAVAILABLE"}}"#,
             ),
             (
-                ApiError::LimitsUnreadable(acme.clone()),
-                r#"{"error":{"code":503,"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","domain":"api.torngat","metadata":{},"reason":"LIMITS_UNREADABLE"}],"message":"the limits of orgs/acme cannot be read, so nothing was made or changed: its administrator sets them again","status":"UNAVAILABLE"}}"#,
+                ApiError::ConstraintsUnreadable(acme.clone()),
+                r#"{"error":{"code":503,"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","domain":"api.torngat","metadata":{},"reason":"CONSTRAINTS_UNREADABLE"}],"message":"the constraints of orgs/acme cannot be read, so nothing was made or changed: its administrator sets them again","status":"UNAVAILABLE"}}"#,
             ),
             (
-                ApiError::CustomLimitsUnreadable(acme.clone()),
-                r#"{"error":{"code":503,"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","domain":"api.torngat","metadata":{},"reason":"CUSTOM_LIMITS_UNREADABLE"}],"message":"the custom limits of orgs/acme cannot be read, so nothing was made or changed: its administrator deletes them all and makes them again","status":"UNAVAILABLE"}}"#,
+                ApiError::CustomConstraintsUnreadable(acme.clone()),
+                r#"{"error":{"code":503,"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","domain":"api.torngat","metadata":{},"reason":"CUSTOM_CONSTRAINTS_UNREADABLE"}],"message":"the custom constraints of orgs/acme cannot be read, so nothing was made or changed: its administrator deletes them all and makes them again","status":"UNAVAILABLE"}}"#,
             ),
             (
                 ApiError::ProjectUnreadable(s("orgs/acme/projects/web")),
@@ -1232,12 +1232,12 @@ mod tests {
                 r#"{"error":{"code":429,"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","domain":"api.torngat","metadata":{},"reason":"SERVICE_SESSIONS_FULL"}],"message":"this service account has the most sessions it can have as that account: use one of them for many requests, until it ends","status":"RESOURCE_EXHAUSTED"}}"#,
             ),
             (
-                ApiError::NoVisit,
-                r#"{"error":{"code":403,"message":"you cannot go to that organization: both must allow it, and you go there from a sign-in of your own at yours","status":"PERMISSION_DENIED"}}"#,
+                ApiError::NoSwitch,
+                r#"{"error":{"code":403,"message":"you cannot switch to that organization: both must allow it, and you switch from a sign-in of your own at yours","status":"PERMISSION_DENIED"}}"#,
             ),
             (
-                ApiError::NoServiceVisit,
-                r#"{"error":{"code":403,"message":"this service account cannot act there as that account: the two organizations must have agreed, its own must allow it there, and the account there must trust it with this reference and work from the address that this one calls from","status":"PERMISSION_DENIED"}}"#,
+                ApiError::NoImpersonation,
+                r#"{"error":{"code":403,"message":"this service account cannot impersonate that account: the two organizations must have agreed, its own must allow it there, and that account must trust it with this external ID and work from the address that this one calls from","status":"PERMISSION_DENIED"}}"#,
             ),
             (
                 ApiError::OtherOrigin,
@@ -1260,13 +1260,13 @@ mod tests {
                 r#"{"error":{"code":403,"details":[{"@type":"api.torngat/PermissionDenied","decided_by":[],"permission":"compute.instances.get","resource":"orgs/acme","roles":["viewer"]}],"message":"compute.instances.get is not granted on orgs/acme","status":"PERMISSION_DENIED"}}"#,
             ),
             (
-                ApiError::Frozen {
+                ApiError::Suspended {
                     of: s("orgs/acme"),
-                    freeze: Some(uuid::Uuid::nil()),
+                    suspension: Some(uuid::Uuid::nil()),
                     level: Some(torngat_seam::holds::Level::Stopped),
                     reason: Some(s("unpaid")),
                 },
-                r#"{"error":{"code":403,"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","domain":"api.torngat","metadata":{"freeze":"00000000-0000-0000-0000-000000000000","freeze_reason":"unpaid","level":"stopped","resource":"orgs/acme"},"reason":"FROZEN"}],"message":"orgs/acme is frozen by the platform's operator: unpaid","status":"PERMISSION_DENIED"}}"#,
+                r#"{"error":{"code":403,"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","domain":"api.torngat","metadata":{"level":"stopped","resource":"orgs/acme","suspension":"00000000-0000-0000-0000-000000000000","suspension_reason":"unpaid"},"reason":"SUSPENDED"}],"message":"orgs/acme is suspended by the platform's operator: unpaid","status":"PERMISSION_DENIED"}}"#,
             ),
             (
                 denied.having_saved(s("the labels were saved")),
@@ -1330,15 +1330,15 @@ mod tests {
             ),
             (
                 ApiError::AdminKeyRefused,
-                r#"{"error":{"code":403,"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","domain":"api.torngat","metadata":{},"reason":"ADMIN_KEY_REFUSED"}],"message":"an administrator's key does nothing on the customers' API but what an organization approved for the platform's support, until it ends: no such access allows this now. What is the platform's, and the organization system, is on the operators' API (port 8444). In a customer's organization, its people, its service accounts and its emergency account do what is to be done","status":"PERMISSION_DENIED"}}"#,
+                r#"{"error":{"code":403,"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","domain":"api.torngat","metadata":{},"reason":"ADMIN_KEY_REFUSED"}],"message":"an administrator's key does nothing on the customers' API but what an organization approved for the platform's support, until it ends: no such access allows this now. What is the platform's, and the organization system, is on the operators' API (port 8444). In a customer's organization, its people, its service accounts and its super admin do what is to be done","status":"PERMISSION_DENIED"}}"#,
             ),
             (
-                ApiError::KeyOrEmergencyOnly,
-                r#"{"error":{"code":403,"message":"only the organization's emergency account (in `system`, an administrator's key) can make this change","status":"PERMISSION_DENIED"}}"#,
+                ApiError::KeyOrSuperAdminOnly,
+                r#"{"error":{"code":403,"message":"only the organization's super admin (in `system`, an administrator's key) can make this change","status":"PERMISSION_DENIED"}}"#,
             ),
             (
-                ApiError::EmergencyOnly(s("x")),
-                r#"{"error":{"code":403,"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","domain":"api.torngat","metadata":{},"reason":"EMERGENCY_ACCOUNT_ONLY"}],"message":"x","status":"PERMISSION_DENIED"}}"#,
+                ApiError::SuperAdminOnly(s("x")),
+                r#"{"error":{"code":403,"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","domain":"api.torngat","metadata":{},"reason":"SUPER_ADMIN_ONLY"}],"message":"x","status":"PERMISSION_DENIED"}}"#,
             ),
             (
                 ApiError::PermissionUnchecked,
@@ -1420,15 +1420,15 @@ mod tests {
                 },
                 r#"{"error":{"code":503,"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","domain":"api.torngat","metadata":{},"reason":"QUOTA_UNREADABLE"}],"message":"the limits of the project's quota cannot be read, so nothing was made or changed: an administrator of the organization sets them again","status":"UNAVAILABLE"}}"#,
             ),
-            // A freeze whose record cannot be read.
+            // A suspension whose record cannot be read.
             (
-                ApiError::Frozen {
+                ApiError::Suspended {
                     of: s("orgs/acme"),
-                    freeze: None,
+                    suspension: None,
                     level: None,
                     reason: None,
                 },
-                r#"{"error":{"code":403,"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","domain":"api.torngat","metadata":{"resource":"orgs/acme"},"reason":"FROZEN"}],"message":"orgs/acme is frozen by the platform's operator","status":"PERMISSION_DENIED"}}"#,
+                r#"{"error":{"code":403,"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","domain":"api.torngat","metadata":{"resource":"orgs/acme"},"reason":"SUSPENDED"}],"message":"orgs/acme is suspended by the platform's operator","status":"PERMISSION_DENIED"}}"#,
             ),
             (
                 ApiError::AlreadyGiven {

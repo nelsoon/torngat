@@ -40,8 +40,8 @@ const VOLUME_KEY: &str = "storage/orgs/acme/projects/web/volumes/v1";
 
 const ADDRESS: &str = "10.0.0.9:7445";
 const FORCE: &str = "/v1/platform/nodes/n1:forceRemoveRole";
-const FREEZES: &str = "/v1/platform/freezes";
-const WEB_FREEZE: &str = "holds/orgs/acme/projects/web";
+const SUSPENSIONS: &str = "/v1/platform/suspensions";
+const WEB_SUSPENSION: &str = "holds/orgs/acme/projects/web";
 
 const OTHER_KEY: AdminFingerprint = AdminFingerprint([9; 32]);
 
@@ -63,7 +63,7 @@ fn image() -> Value {
     json!({"spec": {"source": source, "volume_type": "fast"}})
 }
 
-fn freeze_of_web() -> Value {
+fn suspension_of_web() -> Value {
     json!({"organization": "acme", "project": "web", "level": "stopped", "reason": "unpaid"})
 }
 
@@ -174,7 +174,7 @@ impl Env {
         }
     }
 
-    /// Every freeze there is, those lifted, and the state of `web`.
+    /// Every suspension there is, those resumed, and the state of `web`.
     async fn held(&self) -> Vec<(Key, Vec<u8>)> {
         let all = self.store.export().await.unwrap().into_iter();
         all.filter(|(k, _)| k.as_str().starts_with("holds/") || k.as_str() == WEB_STATE)
@@ -318,35 +318,38 @@ async fn a_platform_write_decided_before_its_grant_went_is_refused() {
     }
 }
 
-/// A freeze is made, changed and lifted by a decision on the platform: with the right to it gone between that
+/// A suspension is made, changed and resumed by a decision on the platform: with the right to it gone between that
 /// decision and the commit, nothing is written. Another write on the platform does not stop it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_freeze_decided_before_its_grant_went_is_refused() {
+async fn a_suspension_decided_before_its_grant_went_is_refused() {
     let e = Env::new().await;
     let olga = || As::operator("olga");
-    for step in ["made", "changed", "lifted", "made again", "lifted unread"] {
+    for step in ["made", "changed", "resumed", "made again", "resumed unread"] {
         let mut method = "POST";
         let (uri, body) = match step {
-            "changed" | "lifted" => {
-                let hold = e.value(WEB_FREEZE).await.unwrap();
+            "changed" | "resumed" => {
+                let hold = e.value(WEB_SUSPENSION).await.unwrap();
                 let hold: Value = serde_json::from_slice(&hold).unwrap();
                 let id = hold["uid"].as_str().unwrap();
                 if step == "changed" {
                     method = "PATCH";
                     let body = json!({"deletes": "allowed", "reason": "abuse"});
-                    (format!("{FREEZES}/{id}"), body)
+                    (format!("{SUSPENSIONS}/{id}"), body)
                 } else {
-                    (format!("{FREEZES}/{id}:lift"), json!({"reason": "paid"}))
+                    (
+                        format!("{SUSPENSIONS}/{id}:resume"),
+                        json!({"reason": "paid"}),
+                    )
                 }
             }
-            "lifted unread" => {
-                e.put(WEB_FREEZE, json!("no record")).await;
+            "resumed unread" => {
+                e.put(WEB_SUSPENSION, json!("no record")).await;
                 let body = json!({"organization": "acme", "project": "web", "reason": "x"});
-                (format!("{FREEZES}:lift"), body)
+                (format!("{SUSPENSIONS}:resume"), body)
             }
-            _ => (FREEZES.to_owned(), freeze_of_web()),
+            _ => (SUSPENSIONS.to_owned(), suspension_of_web()),
         };
-        let asked: Asked = (method, uri.leak(), body, WEB_FREEZE);
+        let asked: Asked = (method, uri.leak(), body, WEB_SUSPENSION);
         let before = e.held().await;
         let admin = e.grant(&Scope::Platform, "platform.admin", "olga").await;
         let taken = async || e.revoke(&Scope::Platform, &admin).await;
@@ -364,11 +367,11 @@ async fn a_freeze_decided_before_its_grant_went_is_refused() {
     e.store.shutdown().await.unwrap();
 }
 
-/// The decision on a freeze reads nothing of what it freezes: what is written to the state key of
-/// that between the freeze's last read of it and its commit is seen all the same. A project that is
-/// being deleted, gone or made again by then takes no freeze; one put back does.
+/// The decision on a suspension reads nothing of what it suspends: what is written to the state key of
+/// that between the suspension's last read of it and its commit is seen all the same. A project that is
+/// being deleted, gone or made again by then takes no suspension; one put back does.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_freeze_does_not_land_on_a_project_marked_or_made_again() {
+async fn a_suspension_does_not_land_on_a_project_marked_or_made_again() {
     for (change, want) in [
         (Meanwhile::PutBack, StatusCode::OK),
         (Meanwhile::DeleteBegan, StatusCode::BAD_REQUEST),
@@ -378,9 +381,9 @@ async fn a_freeze_does_not_land_on_a_project_marked_or_made_again() {
     ] {
         let e = Env::new().await;
         let uid = uid(&e.store, &web()).await;
-        let (looks, look) = e.store.pause_next_get(at(WEB_FREEZE));
+        let (looks, look) = e.store.pause_next_get(at(WEB_SUSPENSION));
         let meanwhile = async {
-            // It read the state key before it looked for a freeze: the next read is its last.
+            // It read the state key before it looked for a suspension: the next read is its last.
             looks.await.unwrap();
             let (read, go) = e.store.pause_after_next_get(at(WEB_STATE));
             drop(look);
@@ -388,19 +391,19 @@ async fn a_freeze_does_not_land_on_a_project_marked_or_made_again() {
             change_state(&e.st, &web(), uid, change).await;
             drop(go);
         };
-        let asked = ("POST", FREEZES, freeze_of_web());
+        let asked = ("POST", SUSPENSIONS, suspension_of_web());
         let (status, body) = e.call_beside(Roles::default(), asked, meanwhile).await;
         assert_eq!(status, want, "{change:?}: {body}");
-        let frozen = e.value(WEB_FREEZE).await.is_some();
-        assert_eq!(frozen, want == StatusCode::OK, "{change:?}");
+        let suspended = e.value(WEB_SUSPENSION).await.is_some();
+        assert_eq!(suspended, want == StatusCode::OK, "{change:?}");
         e.store.shutdown().await.unwrap();
     }
 }
 
-/// The same for a change of a freeze: on a project marked for deletion, gone or made again between
-/// the change's read of its state key and its commit, the freeze stays as it was.
+/// The same for a change of a suspension: on a project marked for deletion, gone or made again between
+/// the change's read of its state key and its commit, the suspension stays as it was.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_freeze_is_not_changed_on_a_project_marked_or_made_again() {
+async fn a_suspension_is_not_changed_on_a_project_marked_or_made_again() {
     for (change, want) in [
         (Meanwhile::PutBack, StatusCode::OK),
         (Meanwhile::DeleteBegan, StatusCode::BAD_REQUEST),
@@ -410,11 +413,11 @@ async fn a_freeze_is_not_changed_on_a_project_marked_or_made_again() {
     ] {
         let e = Env::new().await;
         let uid = uid(&e.store, &web()).await;
-        let made = e.call(Roles::default(), "POST", FREEZES, freeze_of_web());
+        let made = e.call(Roles::default(), "POST", SUSPENSIONS, suspension_of_web());
         assert_eq!(made.await.0, StatusCode::OK);
-        let before = e.value(WEB_FREEZE).await.unwrap();
+        let before = e.value(WEB_SUSPENSION).await.unwrap();
         let hold: Value = serde_json::from_slice(&before).unwrap();
-        let uri = format!("{FREEZES}/{}", hold["uid"].as_str().unwrap());
+        let uri = format!("{SUSPENSIONS}/{}", hold["uid"].as_str().unwrap());
         let (read, go) = e.store.pause_after_next_get(at(WEB_STATE));
         let meanwhile = async {
             read.await.unwrap();
@@ -425,7 +428,7 @@ async fn a_freeze_is_not_changed_on_a_project_marked_or_made_again() {
         let asked = ("PATCH", uri.as_str(), body);
         let (status, body) = e.call_beside(Roles::default(), asked, meanwhile).await;
         assert_eq!(status, want, "{change:?}: {body}");
-        let changed = e.value(WEB_FREEZE).await.unwrap() != before;
+        let changed = e.value(WEB_SUSPENSION).await.unwrap() != before;
         assert_eq!(changed, want == StatusCode::OK, "{change:?}");
         e.store.shutdown().await.unwrap();
     }
@@ -492,29 +495,29 @@ async fn a_write_of_a_platform_provider_decided_before_its_grant_went_is_refused
     }
 }
 
-/// Whoever is to be frozen can move the state key that the freeze is written on, with every change of
-/// a role, a provider, a tag key, a tag, a deny rule or the project: the freeze outlasts more of these
+/// Whoever is to be suspended can move the state key that the suspension is written on, with every change of
+/// a role, a provider, a tag key, a tag, a deny rule or the project: the suspension outlasts more of these
 /// than any other write would.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_freeze_outlasts_changes_of_what_it_is_on() {
+async fn a_suspension_outlasts_changes_of_what_it_is_on() {
     let e = Env::new().await;
     let beaten = e.beaten(4 * crate::crud::CAS_RETRIES);
-    let asked = ("POST", FREEZES, freeze_of_web());
+    let asked = ("POST", SUSPENSIONS, suspension_of_web());
     let (status, body) = e.call_beside(Roles::default(), asked, beaten).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert!(e.value(WEB_FREEZE).await.is_some());
+    assert!(e.value(WEB_SUSPENSION).await.is_some());
     e.store.shutdown().await.unwrap();
 }
 
-/// So does a change that makes a freeze stricter: it is against the same people.
+/// So does a change that makes a suspension stricter: it is against the same people.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_stricter_freeze_outlasts_changes_of_what_it_is_on() {
+async fn a_stricter_suspension_outlasts_changes_of_what_it_is_on() {
     let e = Env::new().await;
-    let mut allowed = freeze_of_web();
+    let mut allowed = suspension_of_web();
     allowed["deletes"] = json!("allowed");
-    let made = e.call(Roles::default(), "POST", FREEZES, allowed).await;
+    let made = e.call(Roles::default(), "POST", SUSPENSIONS, allowed).await;
     let made: Value = serde_json::from_str(&made.2).unwrap();
-    let uri = format!("{FREEZES}/{}", made["uid"].as_str().unwrap());
+    let uri = format!("{SUSPENSIONS}/{}", made["uid"].as_str().unwrap());
     let beaten = e.beaten(4 * crate::crud::CAS_RETRIES);
     let refuse = json!({"deletes": "refused", "reason": "evidence"});
     let asked = ("PATCH", uri.as_str(), refuse);
@@ -525,10 +528,10 @@ async fn a_stricter_freeze_outlasts_changes_of_what_it_is_on() {
     e.store.shutdown().await.unwrap();
 }
 
-/// A deny rule made between a freeze's read of its organization and its write: the freeze goes round
+/// A deny rule made between a suspension's read of its organization and its write: the suspension goes round
 /// again, and both are there. Its read is the only one that waits.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_freeze_and_a_deny_rule_made_at_once_are_both_there() {
+async fn a_suspension_and_a_deny_rule_made_at_once_are_both_there() {
     const RULE: &str = "/v1/orgs/acme/denyRules?deny_rule_id=no-reads";
     let e = Env::new().await;
     let rule = json!({"node": node(&org()), "spec": {
@@ -541,8 +544,8 @@ async fn a_freeze_and_a_deny_rule_made_at_once_are_both_there() {
         assert_eq!(status, StatusCode::OK, "{body}");
         drop(go);
     };
-    let freeze = json!({"organization": "acme", "level": "stopped", "reason": "unpaid"});
-    let asked = ("POST", FREEZES, freeze);
+    let suspension = json!({"organization": "acme", "level": "stopped", "reason": "unpaid"});
+    let asked = ("POST", SUSPENSIONS, suspension);
     let (status, body) = e.call_beside(Roles::default(), asked, made).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(e.value("holds/orgs/acme").await.is_some());
@@ -551,16 +554,16 @@ async fn a_freeze_and_a_deny_rule_made_at_once_are_both_there() {
     e.store.shutdown().await.unwrap();
 }
 
-/// A freeze that is beaten at every try ends with its time, and leaves nothing.
+/// A suspension that is beaten at every try ends with its time, and leaves nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_freeze_that_does_not_land_ends_and_leaves_nothing() {
+async fn a_suspension_that_does_not_land_ends_and_leaves_nothing() {
     let e = Env::new().await;
     let by = crate::auth::proof::let_in(&e.st, &Scope::Platform).await;
     let (by, before) = (by.unwrap(), e.held().await);
-    let asked = serde_json::from_value(freeze_of_web()).unwrap();
+    let asked = serde_json::from_value(suspension_of_web()).unwrap();
     let within = Duration::from_millis(300);
     let ended = tokio::select! {
-        ended = crate::platform::freezes::create(&e.st, &by, asked, within) => Some(ended),
+        ended = crate::platform::suspensions::create(&e.st, &by, asked, within) => Some(ended),
         () = e.beaten(usize::MAX) => None,
     };
     let refused = matches!(ended, Some(Err(crate::ApiError::Aborted(_))));
@@ -1243,7 +1246,7 @@ async fn a_member_request_decided_before_its_grant_went_writes_nothing() {
         let (uri, body) = match what {
             "renew" => ("/v1/platform/members/n1:renew", json!({})),
             "force" => (FORCE, json!({"role": "standby-controller", "member": id})),
-            _ => ("/v1/platform/members/n1:forget", json!({"member": id})),
+            _ => ("/v1/platform/members/n1:remove", json!({"member": id})),
         };
         let asked: Asked = ("POST", uri, body, NODE_KEY);
         let stored = async || {

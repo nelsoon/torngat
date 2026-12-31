@@ -52,7 +52,7 @@ use crate::revision::etag;
 use crate::role_bindings::{binding_key, is_own_local, of_request, role_as, still_there, write_on};
 use crate::routes::{Side, Target};
 use crate::tenancy::delete::state_as;
-use crate::tenancy::empty::refuse_frozen;
+use crate::tenancy::empty::refuse_suspended;
 use crate::tenancy::{Body, changed, log_change, path, resolved, state_key, state_now};
 use crate::{ApiError, AppState, local_users, tag_bindings};
 
@@ -83,7 +83,7 @@ const NOT_NAMED: &str = "you can ask only by an eligibility of this organization
 /// Of support's too: whether a request is of support is not said to who may not answer it.
 const NOT_AN_APPROVER: &str = "you can answer only a request whose eligibility names you as an approver, yourself or by \
      a group that your sign-in states, and one of the platform's support only as a person of the organization, or its \
-     emergency account, with the permission iam.accessRequests.approveSupport";
+     super admin, with the permission iam.accessRequests.approveSupport";
 const OWN_REQUEST: &str = "nobody approves or denies what they asked for themself: another approver can, and you can \
      cancel it";
 
@@ -441,7 +441,7 @@ async fn ask_in(
         let at = still_there(st, on).await?;
         let org_uid = resolved(&on.of, Some(at.0))?;
         // The gate refused one that it saw. One made since moves the state key that the write is on.
-        refuse_frozen(st, &Scope::Organization { org: org.clone() }).await?;
+        refuse_suspended(st, &Scope::Organization { org: org.clone() }).await?;
         // One answer whether there is none, or it does not name them, or it cannot be read.
         let by_which = eligibility(st, org, asked.eligibility).await?;
         let Some(by_which) = by_which.filter(|e| e.lets_ask(&who)) else {
@@ -519,7 +519,7 @@ pub(crate) async fn ask_for_support(
         }
         let at = there_now(st, &of).await?;
         let org_uid = at.0.uid;
-        refuse_frozen(st, &of).await?;
+        refuse_suspended(st, &of).await?;
         let within = (&Node::from(&of), org_uid);
         let place = place(st, org_uid, within, asked.node.as_ref()).await?;
         let mut was = vec![Condition::Absent { key: key.clone() }];
@@ -597,7 +597,7 @@ impl Place {
 }
 
 /// The place that is `asked` for in `of`, a node of the organization of `org_uid` and the uid it had: that
-/// itself, which `None` is too, or a folder or a project in it. It is there, and not frozen. What is not in
+/// itself, which `None` is too, or a folder or a project in it. It is there, and not suspended. What is not in
 /// a folder is refused alike whether it is there or not: whoever may ask in that folder alone is not told.
 async fn place(
     st: &AppState,
@@ -625,9 +625,9 @@ async fn place(
     }
     if let Some(below) = &place.below {
         place.uid = resolved(&place.on, below.node.state)?;
-        // Nothing freezes a folder.
+        // Nothing suspends a folder.
         if let Some(project) = place.on.scope() {
-            refuse_frozen(st, &project).await?;
+            refuse_suspended(st, &project).await?;
         }
     }
     Ok(place)
@@ -810,7 +810,7 @@ impl How {
 }
 
 /// `POST /v1/orgs/{org}/accessRequests/{request}:cancel`. Of whom it concerns, or who has the permission; past
-/// a freeze, as it only takes away.
+/// a suspension, as it only takes away.
 pub(crate) async fn cancel_access_request(
     State(st): State<AppState>,
     Extension(by): Extension<Principal>,
@@ -821,7 +821,7 @@ pub(crate) async fn cancel_access_request(
     end(st, by, authorized, (&org, id), How::Cancel).await
 }
 
-/// `:deny`, of an approver alone; past a freeze.
+/// `:deny`, of an approver alone; past a suspension.
 pub(crate) async fn deny_access_request(
     State(st): State<AppState>,
     Extension(by): Extension<Principal>,
@@ -907,7 +907,9 @@ pub(crate) async fn end_in(
                     None => false,
                 };
                 if !is_theirs
-                    && let Some(refused) = authorized.lacks_past_a_freeze(permission, &node).await?
+                    && let Some(refused) = authorized
+                        .lacks_past_a_suspension(permission, &node)
+                        .await?
                 {
                     return Err(authorized.denied(refused));
                 }
@@ -952,7 +954,7 @@ pub(crate) async fn end_in(
             // On the operators' side the key alone comes here, which may do all of it.
             if side == Side::Tenant
                 && how != How::Revoke
-                && let Some(refused) = authorized.lacks_past_a_freeze(revoke, &node).await?
+                && let Some(refused) = authorized.lacks_past_a_suspension(revoke, &node).await?
             {
                 return Err(authorized.denied(refused));
             }
@@ -1037,14 +1039,14 @@ fn is_open(
 
 /// Refuses whoever is no approver of `record` now, with one answer whether there is one or not; and who asked
 /// for it, also when they are one of its approvers. The eligibility by which they answer; `None`: it is a
-/// request of support, which the organization's people and its emergency account answer by their permission.
+/// request of support, which the organization's people and its super admin answer by their permission.
 async fn is_to_answer(
     st: &AppState,
     by: &Principal,
     authorized: &Authorized,
     org: &Name,
     record: Option<&AccessRequestRecord>,
-    past_a_freeze: bool,
+    past_a_suspension: bool,
 ) -> Result<Option<EligibilityRecord>, ApiError> {
     let who = authorized.who();
     if let Some(record) = record.filter(|r| r.kind == AccessRequestKind::Support) {
@@ -1052,9 +1054,9 @@ async fn is_to_answer(
         let permission = Permission::IamAccessRequestsApproveSupport;
         let on = Node::Organization { org: org.clone() };
         let may = can
-            && match past_a_freeze {
+            && match past_a_suspension {
                 false => authorized.lacks(permission, on).await?,
-                true => authorized.lacks_past_a_freeze(permission, on).await?,
+                true => authorized.lacks_past_a_suspension(permission, on).await?,
             }
             .is_none();
         return match may {
@@ -1188,7 +1190,7 @@ mod tests {
         let end = EndedAccess {
             cause: EndCause::Cancelled,
             by: Some("ada".into()),
-            who: Some(Actor::EmergencyAccount {}),
+            who: Some(Actor::SuperAdmin {}),
             time,
         };
         let key = request_key(&org, AccessRequestKind::Support, "a").unwrap();

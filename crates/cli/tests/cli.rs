@@ -69,7 +69,7 @@ impl Env {
         let store = testing::open_store(dir.path()).await;
         let ca = torngat_pki::Ca::generate().unwrap();
         std::fs::write(dir.path().join(CA), ca.cert_pem()).unwrap();
-        // As `torngatd init` prints it, for `torngat trust`.
+        // As `torngatd init` prints it, for `torngat ca download`.
         std::fs::write(dir.path().join("ca-fingerprint"), ca.hash().to_string()).unwrap();
         let api_tls = both_names(&ca);
         let api = serve_api(
@@ -124,10 +124,10 @@ impl Env {
         o
     }
 
-    /// Makes the organization `org`, whose emergency account opens: it can record an identity provider.
+    /// Makes the organization `org`, whose super admin opens: it can record an identity provider.
     async fn org_with_account(&self, org: &str) {
         self.ok(&["org", "create", org]).await;
-        testing::open_emergency_account(&self.store, org).await;
+        testing::open_super_admin(&self.store, org).await;
     }
 }
 
@@ -442,7 +442,7 @@ async fn cli_against_the_api() {
     e.ok(&["node", "set-roles", "n1", "compute"]).await;
     // Taken away also while an instance is on the node (owner's decision Q28 a, #240 RR-6): its
     // removal opens and names the instance; its force waits `--wait`, asked with the typed
-    // confirmation, and is withdrawn; given back, the removal is cancelled.
+    // confirmation, and is cancelled; given back, the removal is cancelled.
     e.ok(&["node", "set-roles", "n1", "storage"]).await;
     let o = e.ok(&["node", "removals"]).await;
     assert!(
@@ -485,13 +485,9 @@ async fn cli_against_the_api() {
     );
     let o = e.run(&["node", "set-roles", "n1", "compute,storage"]).await;
     assert_eq!(o.code, 1);
-    assert!(
-        o.stderr.contains("withdraw the force first"),
-        "{}",
-        o.stderr
-    );
-    let o = e.ok(&["node", "withdraw-force", "n1"]).await;
-    assert!(o.stdout.contains("force withdrawn"), "{}", o.stdout);
+    assert!(o.stderr.contains("cancel the force first"), "{}", o.stderr);
+    let o = e.ok(&["node", "cancel-force-remove", "n1"]).await;
+    assert!(o.stdout.contains("force cancelled"), "{}", o.stdout);
     e.ok(&["node", "set-roles", "n1", "compute,storage"]).await;
     // On a node: it stays, `deleting`, until its node has stopped it.
     let o = e.ok(&run(&["instance", "delete", "onnode"])).await;
@@ -571,7 +567,7 @@ async fn a_list_goes_on_after_a_page_that_is_short() {
     e.store.shutdown().await.unwrap();
 }
 
-/// The limits of an organization are shown and changed: those not given are kept, or taken away with
+/// The constraints of an organization are shown and changed: those not given are kept, or taken away with
 /// `--replace`, which also sets them again when what is stored cannot be read.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_limits_of_an_organization_against_the_api() {
@@ -1365,16 +1361,16 @@ async fn an_organization_sets_the_limits_of_a_project() {
     e.store.shutdown().await.unwrap();
 }
 
-/// The freezes of the operator: made only once the name is typed, shown and lifted by the id or by
+/// The suspensions of the operator: made only once the name is typed, shown and resumed by the id or by
 /// what they are on. What is printed says that the customer reads the reason, what it can still do,
 /// and what the nodes reported.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_customer_is_frozen_and_the_freeze_lifted() {
+async fn a_customer_is_suspended_and_the_suspension_lifted() {
     let e = Env::new().await;
     e.ok(&["org", "create", "acme"]).await;
     e.ok(&["project", "create", "acme/web"]).await;
-    let web = ["freeze", "project", "acme/web", "--reason", "unpaid"];
-    let of_org = ["freeze", "org", "acme", "--reason", "abuse"];
+    let web = ["project", "suspend", "acme/web", "--reason", "unpaid"];
+    let of_org = ["org", "suspend", "acme", "--reason", "abuse"];
     for (args, what) in [(web, "project web"), (of_org, "organization acme")] {
         let name = what.split(' ').next_back().unwrap();
         for (confirm, why) in [
@@ -1390,7 +1386,7 @@ async fn a_customer_is_frozen_and_the_freeze_lifted() {
             }
         }
     }
-    let none = e.ok(&["freeze", "list", "-o", "json"]).await.json();
+    let none = e.ok(&["suspension", "list", "-o", "json"]).await.json();
     assert_eq!(none, json!([]));
 
     let o = e
@@ -1401,17 +1397,21 @@ async fn a_customer_is_frozen_and_the_freeze_lifted() {
         (&made["reason"], &made["note"]),
         (&json!("unpaid"), &json!("t1"))
     );
-    let said = "acme/web is frozen. There is no instance in it.";
+    let said = "acme/web is suspended. There is no instance in it.";
     assert!(o.stderr.contains(said), "{}", o.stderr);
     let uid = made["uid"].as_str().unwrap();
     for target in [uid, "acme/web"] {
-        let shown = e.ok(&["freeze", "show", target]).await.json();
+        let shown = e.ok(&["suspension", "show", target]).await.json();
         assert_eq!(shown, made, "{target}");
     }
-    let o = e.run(&["freeze", "show", "acme"]).await;
-    assert!(o.stderr.contains("no freeze of its own"), "{}", o.stderr);
+    let o = e.run(&["suspension", "show", "acme"]).await;
+    assert!(
+        o.stderr.contains("no suspension of its own"),
+        "{}",
+        o.stderr
+    );
     e.ok(&[&of_org[..], &["--confirm", "acme"]].concat()).await;
-    let o = e.ok(&["freeze", "list", "--org", "acme"]).await;
+    let o = e.ok(&["suspension", "list", "--org", "acme"]).await;
     let on: Vec<_> = o
         .stdout
         .lines()
@@ -1421,21 +1421,25 @@ async fn a_customer_is_frozen_and_the_freeze_lifted() {
     assert!(o.stdout.contains(uid), "{}", o.stdout);
 
     for (target, said) in [
-        ("acme/web", "but acme is still frozen"),
+        ("acme/web", "but acme is still suspended"),
         ("acme", "No other is on acme"),
     ] {
-        let o = e.ok(&["freeze", "lift", target, "--reason", "paid"]).await;
-        assert_eq!(o.json()["lifted"]["reason"], "paid", "{target}");
+        let o = e
+            .ok(&["suspension", "resume", target, "--reason", "paid"])
+            .await;
+        assert_eq!(o.json()["resumed"]["reason"], "paid", "{target}");
         assert!(o.stderr.contains(said), "{}", o.stderr);
         let id = o.json()["uid"].as_str().unwrap().to_owned();
-        let again = format!("torngat freeze lift {id} --reason");
+        let again = format!("torngat suspension resume {id} --reason");
         assert!(o.stderr.contains(&again), "{}", o.stderr);
     }
-    for (target, why) in [("acme", "no freeze of its own"), (uid, "NOT_FOUND")] {
-        let o = e.run(&["freeze", "lift", target, "--reason", "paid"]).await;
+    for (target, why) in [("acme", "no suspension of its own"), (uid, "NOT_FOUND")] {
+        let o = e
+            .run(&["suspension", "resume", target, "--reason", "paid"])
+            .await;
         assert!(o.stderr.contains(why), "{}", o.stderr);
     }
-    // One whose record cannot be read has no id: it is shown and lifted by the names.
+    // One whose record cannot be read has no id: it is shown and resumed by the names.
     let web = torngat_store::Key::new("holds", ["orgs", "acme", "projects", "web"]).unwrap();
     let put = e.store.put(
         web,
@@ -1443,25 +1447,27 @@ async fn a_customer_is_frozen_and_the_freeze_lifted() {
         torngat_store::Precondition::Absent,
     );
     put.await.unwrap();
-    let o = e.ok(&["freeze", "show", "acme/web"]).await;
+    let o = e.ok(&["suspension", "show", "acme/web"]).await;
     assert!(o.stderr.contains("cannot be read"), "{}", o.stderr);
-    e.ok(&["freeze", "lift", "acme/web", "--reason", "damaged"])
+    e.ok(&["suspension", "resume", "acme/web", "--reason", "damaged"])
         .await;
-    let none = e.ok(&["freeze", "list", "-o", "json"]).await.json();
+    let none = e.ok(&["suspension", "list", "-o", "json"]).await.json();
     assert_eq!(none, json!([]));
-    let lifted = e.ok(&["freeze", "list", "--lifted", "-o", "json"]).await;
-    assert_eq!(lifted.json().as_array().unwrap().len(), 2);
+    let resumed = e
+        .ok(&["suspension", "list", "--resumed", "-o", "json"])
+        .await;
+    assert_eq!(resumed.json().as_array().unwrap().len(), 2);
     e.store.shutdown().await.unwrap();
 }
 
-/// Deletes are allowed when a freeze is made or later, by its id or by what it is on, and the command
+/// Deletes are allowed when a suspension is made or later, by its id or by what it is on, and the command
 /// says each time that a deleted disk is erased; one whose record cannot be read is not changed.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_freeze_is_changed() {
+async fn a_suspension_is_changed() {
     let e = Env::new().await;
     e.ok(&["org", "create", "acme"]).await;
     e.ok(&["project", "create", "acme/web"]).await;
-    let web = ["freeze", "project", "acme/web", "--reason", "abuse"];
+    let web = ["project", "suspend", "acme/web", "--reason", "abuse"];
     let made = e.ok(&[&web[..], &["--confirm", "web"]].concat()).await;
     assert_eq!(made.json()["deletes"], "refused");
     let uid = made.json()["uid"].as_str().unwrap().to_owned();
@@ -1469,7 +1475,7 @@ async fn a_freeze_is_changed() {
     assert!(!made.stderr.contains(erased), "{}", made.stderr);
     for (target, deletes) in [("acme/web", "allowed"), (&uid, "refused")] {
         let args = [
-            "freeze",
+            "suspension",
             "change",
             target,
             "--deletes",
@@ -1490,12 +1496,12 @@ async fn a_freeze_is_changed() {
             "{}",
             o.stderr
         );
-        let list = e.ok(&["freeze", "list"]).await.stdout;
+        let list = e.ok(&["suspension", "list"]).await.stdout;
         assert!(list.contains(deletes), "{list}");
     }
     let org = [
-        "freeze",
         "org",
+        "suspend",
         "acme",
         "--reason",
         "x",
@@ -1511,7 +1517,7 @@ async fn a_freeze_is_changed() {
         .put(key, b"damaged".to_vec(), torngat_store::Precondition::None);
     put.await.unwrap();
     let args = [
-        "freeze",
+        "suspension",
         "change",
         "acme",
         "--deletes",
@@ -1528,15 +1534,15 @@ async fn a_freeze_is_changed() {
     e.store.shutdown().await.unwrap();
 }
 
-/// A freeze of changes alone is made and changed: the command says that the instances run and that
-/// this keeps no evidence, that they start at once when a freeze no longer stops them, and asks for
-/// the name before it stops them, also of a freeze named by its id.
+/// A suspension of changes alone is made and changed: the command says that the instances run and that
+/// this keeps no evidence, that they start at once when a suspension no longer stops them, and asks for
+/// the name before it stops them, also of a suspension named by its id.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_freeze_s_level_is_changed() {
+async fn a_suspension_s_level_is_changed() {
     let e = Env::new().await;
     e.ok(&["org", "create", "acme"]).await;
     e.ok(&["project", "create", "acme/web"]).await;
-    let web = ["freeze", "project", "acme/web", "--reason", "abuse"];
+    let web = ["project", "suspend", "acme/web", "--reason", "abuse"];
     let changes = ["--level", "changes", "--confirm", "web"];
     let made = e.ok(&[&web[..], &changes].concat()).await;
     let uid = made.json()["uid"].as_str().unwrap().to_owned();
@@ -1545,13 +1551,13 @@ async fn a_freeze_s_level_is_changed() {
     for said in [
         "refuses every change in it",
         runs,
-        "This freeze stops no instance.",
+        "This suspension stops no instance.",
     ] {
         assert!(made.stderr.contains(said), "{said}: {}", made.stderr);
     }
 
     let change = |target, rest: &[&'static str]| {
-        [&["freeze", "change", target, "--reason", "x"], rest].concat()
+        [&["suspension", "change", target, "--reason", "x"], rest].concat()
     };
     let o = e.run(&change("acme/web", &[])).await;
     assert!(o.code == 2 && o.stderr.contains("--level"), "{}", o.stderr);
@@ -1563,10 +1569,10 @@ async fn a_freeze_s_level_is_changed() {
             let stop = [&["--level", "stopped"], confirm].concat();
             let o = e.run(&change(target, &stop)).await;
             assert_eq!(o.code, 1, "{}", o.stderr);
-            for said in ["Freezing project acme/web stops its instances", why] {
+            for said in ["Suspending project acme/web stops its instances", why] {
                 assert!(o.stderr.contains(said), "{said}: {}", o.stderr);
             }
-            let now = e.ok(&["freeze", "show", target]).await.json();
+            let now = e.ok(&["suspension", "show", target]).await.json();
             assert_eq!(now["level"], "changes");
         }
         let stop = ["--level", "stopped", "--confirm", "web"];
@@ -1579,8 +1585,8 @@ async fn a_freeze_s_level_is_changed() {
             assert!(o.stderr.contains(said), "{said}: {}", o.stderr);
         }
     }
-    let o = e.ok(&["freeze", "lift", &uid, "--reason", "x"]).await;
-    let said = "No other is on acme/web: this freeze was not stopping any instance.";
+    let o = e.ok(&["suspension", "resume", &uid, "--reason", "x"]).await;
+    let said = "No other is on acme/web: this suspension was not stopping any instance.";
     assert!(o.stderr.contains(said), "{}", o.stderr);
     e.store.shutdown().await.unwrap();
 }
@@ -1931,13 +1937,13 @@ async fn a_new_provider_has_a_client_for_the_web_interface() {
 
 /// The code goes to a new file of its owner alone and nowhere else, and a recovery is confirmed.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_code_for_the_emergency_account_goes_to_a_file() {
+async fn a_code_for_the_super_admin_goes_to_a_file() {
     let e = Env::new().await;
     e.ok(&["org", "create", "acme"]).await;
-    let state = async || e.ok(&["org", "emergency", "acme"]).await.json()["state"].clone();
+    let state = async || e.ok(&["org", "super-admin", "acme"]).await.json()["state"].clone();
     assert_eq!(state().await, "none");
     let status = async || {
-        let shown = e.ok(&["org", "emergency-status", "acme"]).await;
+        let shown = e.ok(&["org", "super-admin-status", "acme"]).await;
         shown.json()
     };
     let nothing = serde_json::json!({"state": "none", "passkey_count": 0});
@@ -1945,7 +1951,7 @@ async fn a_code_for_the_emergency_account_goes_to_a_file() {
     let dir = tempfile::TempDir::new().unwrap();
     let out = dir.path().join("code");
     let file = out.to_str().unwrap();
-    let new = ["org", "emergency-code", "acme", "--out", file];
+    let new = ["org", "super-admin-code", "acme", "--out", file];
     let o = e.ok(&new).await;
     let code = std::fs::read_to_string(&out).unwrap();
     assert!(code.starts_with("torngate1."), "{code}");
@@ -1959,7 +1965,7 @@ async fn a_code_for_the_emergency_account_goes_to_a_file() {
     assert_eq!(std::fs::read_to_string(&out).unwrap(), code);
 
     let out = dir.path().join("recovery");
-    let recover = ["org", "emergency-code", "acme", "--recover", "--out"];
+    let recover = ["org", "super-admin-code", "acme", "--recover", "--out"];
     let recover = [&recover[..], &[out.to_str().unwrap()]].concat();
     let o = e.run(&recover).await;
     assert_eq!(o.code, 1, "{}", o.stderr);
@@ -1995,12 +2001,12 @@ async fn a_code_for_the_emergency_account_goes_to_a_file() {
     e.store.shutdown().await.unwrap();
 }
 
-/// A passkey of the emergency account is removed by its name, in any words.
+/// A passkey of the super admin is removed by its name, in any words.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_passkey_of_the_emergency_account_is_removed_by_its_name() {
+async fn a_passkey_of_the_super_admin_is_removed_by_its_name() {
     let e = Env::new().await;
     e.ok(&["org", "create", "acme"]).await;
-    let remove = ["org", "remove-emergency-passkey", "acme", "safe, office"];
+    let remove = ["org", "remove-super-admin-passkey", "acme", "safe, office"];
     let o = e.run(&remove).await;
     assert_eq!(o.code, 1);
     assert!(o.stderr.contains("the passkey"), "{}", o.stderr);
@@ -2586,19 +2592,20 @@ async fn deny_rules_are_made_listed_and_deleted() {
         let var = Some(("TORNGAT_PROJECT", "acme/prod"));
         exec_with(&e, &e.api, &split(args), var, b"").await
     };
-    let freeze = "deny-rule create acme/freeze --for users --for service_accounts --changes";
-    for o in [run(freeze).await, in_prod(freeze).await] {
+    let suspension =
+        "deny-rule create acme/suspension --for users --for service_accounts --changes";
+    for o in [run(suspension).await, in_prod(suspension).await] {
         assert_eq!(o.code, 1, "{}", o.stdout);
         for named in ["--project ORG/PROJECT", "--whole-org", "nothing was done"] {
             assert!(o.stderr.contains(named), "{named}: {}", o.stderr);
         }
     }
-    let both = format!("{freeze} --whole-org --project acme/prod");
+    let both = format!("{suspension} --whole-org --project acme/prod");
     refused(&both, 1, "not both").await;
     let rules = ok("deny-rule list --org acme -o json").await.json();
     assert_eq!(rules.as_array().unwrap().len(), 1);
-    let o = in_prod(&format!("{freeze} --whole-org")).await;
-    assert_eq!(o.stderr, take_back("freeze"));
+    let o = in_prod(&format!("{suspension} --whole-org")).await;
+    assert_eq!(o.stderr, take_back("suspension"));
     assert_eq!(o.json()["metadata"]["node"]["kind"], "organization");
 
     let listed = ok("deny-rule list --org acme").await;
@@ -2611,9 +2618,9 @@ async fn deny_rules_are_made_listed_and_deleted() {
         rows,
         [
             "NAME ON FOR EXCEPT DENIES STATE",
-            "freeze orgs/acme users,service_accounts - changes active",
             "no-deletes orgs/acme/projects/prod all group:corp/ops \
              storage.volumes.delete,compute.instances.delete active",
+            "suspension orgs/acme users,service_accounts - changes active",
         ]
     );
 
@@ -2643,7 +2650,7 @@ async fn deny_rules_are_made_listed_and_deleted() {
             2,
             "a permission, such as",
         ),
-        ("deny-rule delete freeze".into(), 2, "ORG/RULE"),
+        ("deny-rule delete suspension".into(), 2, "ORG/RULE"),
         ("deny-rule list".into(), 2, "--org"),
         (
             "deny-rule list --org acme --project acme/prod".into(),
@@ -2651,7 +2658,7 @@ async fn deny_rules_are_made_listed_and_deleted() {
             "for create only",
         ),
         (
-            "deny-rule delete acme/freeze --project acme/prod".into(),
+            "deny-rule delete acme/suspension --project acme/prod".into(),
             1,
             "for create only",
         ),
@@ -2659,7 +2666,7 @@ async fn deny_rules_are_made_listed_and_deleted() {
         refused(&args, code, why).await;
     }
     // The variable gives a delete no organization either.
-    let o = in_prod("deny-rule delete freeze").await;
+    let o = in_prod("deny-rule delete suspension").await;
     assert_eq!(o.code, 2, "{}", o.stdout);
     let rules = ok("deny-rule list --org acme -o json").await.json();
     assert_eq!(rules.as_array().unwrap().len(), 2);
@@ -2673,11 +2680,11 @@ async fn deny_rules_are_made_listed_and_deleted() {
     assert!(row.ends_with("unreadable"), "{row}");
     let how = "torngat deny-rule delete acme/bad_one\n";
     assert!(o.stderr.contains(how), "{}", o.stderr);
-    for rule in ["bad_one", "freeze", "no-deletes"] {
+    for rule in ["bad_one", "suspension", "no-deletes"] {
         let gone = ok(&format!("deny-rule delete acme/{rule}")).await;
         assert_eq!(gone.json(), json!({}));
     }
-    refused("deny-rule show acme/freeze", 1, "NOT_FOUND").await;
+    refused("deny-rule show acme/suspension", 1, "NOT_FOUND").await;
 
     // A group known by its name alone, as an exception: said, and the rule is made.
     ok("provider update acme/corp --groups-are-names=true").await;
@@ -2707,7 +2714,7 @@ async fn deny_rules_are_made_listed_and_deleted() {
     let listed = ok("deny-rule list --org acme").await.stdout;
     let who = "\"user:corp/a, b\",user:corp/c ";
     assert!(listed.contains(who), "{listed}");
-    refused("deny-rule delete acme/freeze", 1, "NOT_FOUND").await;
+    refused("deny-rule delete acme/suspension", 1, "NOT_FOUND").await;
     e.store.shutdown().await.unwrap();
 }
 
@@ -2729,30 +2736,35 @@ async fn organizations_let_people_in_and_out() {
     };
     // Neither the spaces between the columns nor those at the end of a line.
     let table = async |org: &str| {
-        let listed = ok(&format!("outside list --org {org}")).await.stdout;
+        let listed = ok(&format!("external-org list --org {org}")).await.stdout;
         let line = |l: &str| l.split_whitespace().collect::<Vec<_>>().join(" ");
         listed.lines().map(line).collect::<Vec<_>>()
     };
-    const HEAD: &str = "ORGANIZATION LETS IN LETS OUT";
+    const HEAD: &str = "ORGANIZATION INBOUND OUTBOUND";
     ok("org create acme").await;
     ok("org create partner").await;
-    ok("outside set acme/partner --lets-in").await;
+    ok("external-org set acme/partner --inbound").await;
     assert_eq!(table("acme").await, [HEAD, "partner waiting no"]);
-    ok("outside set partner/acme --lets-in --lets-out").await;
+    ok("external-org set partner/acme --inbound --outbound").await;
     assert_eq!(table("acme").await, [HEAD, "partner agreed no"]);
     assert_eq!(table("partner").await, [HEAD, "acme waiting agreed"]);
-    let one = ok("outside show partner/acme").await.json();
-    assert_eq!(one["in_state"], "waiting");
+    let one = ok("external-org show partner/acme").await.json();
+    assert_eq!(one["inbound_state"], "waiting");
     // What is not given is not allowed any more.
-    ok("outside set partner/acme --lets-in").await;
+    ok("external-org set partner/acme --inbound").await;
     assert_eq!(table("acme").await, [HEAD, "partner waiting no"]);
-    ok("outside delete partner/acme").await;
-    refused("outside get partner/acme", 1, "NOT_FOUND").await;
-    refused("outside set acme/partner", 2, "--lets-in").await;
-    refused("outside set partner --lets-in", 2, "ORG/OTHER").await;
-    refused("outside set acme/acme --lets-in", 1, "not its own").await;
-    refused("outside list", 2, "--org").await;
-    refused("outside list --org acme --project acme/x", 1, "--project").await;
+    ok("external-org delete partner/acme").await;
+    refused("external-org get partner/acme", 1, "NOT_FOUND").await;
+    refused("external-org set acme/partner", 2, "--inbound").await;
+    refused("external-org set partner --inbound", 2, "ORG/OTHER").await;
+    refused("external-org set acme/acme --inbound", 1, "not its own").await;
+    refused("external-org list", 2, "--org").await;
+    refused(
+        "external-org list --org acme --project acme/x",
+        1,
+        "--project",
+    )
+    .await;
     e.store.shutdown().await.unwrap();
 }
 
@@ -2760,7 +2772,7 @@ async fn organizations_let_people_in_and_out() {
 /// command line or a file; a request that one refuses, or that has no answer, says which and how to
 /// see it; and when they cannot be read, that nothing was made and how all are deleted.
 #[tokio::test(flavor = "multi_thread")]
-async fn custom_limits_are_made_changed_and_deleted() {
+async fn custom_constraints_are_made_changed_and_deleted() {
     let e = Env::new().await;
     // The stand-in knows no CEL: a formula is false, has no answer or is true by a word in it.
     let program = testing::FormulaProgram::start(e.dir.path().join("formulas"), |asked| {
@@ -2791,7 +2803,7 @@ async fn custom_limits_are_made_changed_and_deleted() {
         assert!(o.stderr.contains(why), "{args:?}: {}", o.stderr);
         o.stderr
     };
-    let limit = |rest: &[&'static str]| [&["custom-limit"], rest].concat();
+    let limit = |rest: &[&'static str]| [&["custom-constraint"], rest].concat();
     ok(&["org", "create", "acme"]).await;
     ok(&["project", "create", "acme/web"]).await;
 
@@ -2807,7 +2819,7 @@ async fn custom_limits_are_made_changed_and_deleted() {
         "At most 8 vCPUs.",
     ]);
     let o = ok(&made).await;
-    let take_back = "to take it back: torngat custom-limit delete acme/size\n";
+    let take_back = "to take it back: torngat custom-constraint delete acme/size\n";
     assert_eq!(o.stderr, take_back);
     let shown = o.json();
     assert_eq!(shown["on"], json!(["create", "update"]), "both by default");
@@ -2845,7 +2857,7 @@ async fn custom_limits_are_made_changed_and_deleted() {
     let vm = "--project acme/web instance create vm --vcpus 9 --memory-mib 64";
     let vm: Vec<_> = vm.split(' ').collect();
     let said = refused(&vm, 1, "CONSTRAINT_VIOLATED: At most 8 vCPUs.").await;
-    let see = "torngat custom-limit show acme/size\n";
+    let see = "torngat custom-constraint show acme/size\n";
     assert!(said.contains(see), "{said}");
     let label = "resource.labels['team'] == 'a'";
     let change = limit(&["update", "acme/size", "--expression", label]);
@@ -2969,7 +2981,7 @@ async fn custom_limits_are_made_changed_and_deleted() {
         ),
         (new(&["--expression-file=pasted"]), 1, "holds a private key"),
         (limit(&["update", "acme/size"]), 2, "--expression"),
-        (limit(&["delete", "size"]), 2, "ORG/LIMIT"),
+        (limit(&["delete", "size"]), 2, "ORG/CONSTRAINT"),
         (limit(&["list"]), 2, "--org"),
         (
             limit(&["list", "--org=acme", "--project=acme/web"]),
@@ -3004,8 +3016,16 @@ async fn custom_limits_are_made_changed_and_deleted() {
     let mut other = vm.clone();
     other[4] = "vm2";
     for args in [other, limit(&["list", "--org", "acme"])] {
-        let said = refused(&args, 1, "the custom limits of orgs/acme cannot be read").await;
-        assert!(said.contains("torngat custom-limit delete-all"), "{said}");
+        let said = refused(
+            &args,
+            1,
+            "the custom constraints of orgs/acme cannot be read",
+        )
+        .await;
+        assert!(
+            said.contains("torngat custom-constraint delete-all"),
+            "{said}"
+        );
         assert!(said.contains("operator"), "{said}");
         assert!(!said.contains("may have been made"), "{said}");
     }
@@ -3236,7 +3256,7 @@ async fn changing_provider(
     (serve_app(app, Listener::Loopback, chain, key).await, sent)
 }
 
-/// Who can help when the last administrator cannot sign in, or there is none for good: the emergency account
+/// Who can help when the last administrator cannot sign in, or there is none for good: the super admin
 /// while it opens, else the platform's operator alone. Who may not read of the account is told of both.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_warning_of_few_administrators_says_who_can_help() {
@@ -3244,9 +3264,9 @@ async fn a_warning_of_few_administrators_says_who_can_help() {
     let e = Env::new().await;
     let none = "warning: this organization has no administrator for good: ";
     let one = "warning: this organization has one administrator; if that sign-in is lost, ";
-    let account = "its emergency account can ";
+    let account = "its super admin can ";
     let operator = "only the platform's operator can ";
-    let either = "its emergency account, if it opens, or the platform's operator can ";
+    let either = "its super admin, if it opens, or the platform's operator can ";
     let admin = json!({"spec": {"role": "admin", "principal": {"kind": "user"}},
                        "status": {"applies": true}});
     for (admins, state, said) in [
@@ -3269,8 +3289,8 @@ async fn a_warning_of_few_administrators_says_who_can_help() {
         let items = vec![admin.clone(); admins];
         let app = axum::Router::new().fallback(move |req: axum::extract::Request| {
             let (status, told) = match (req.method().as_str(), req.uri().path(), state) {
-                ("GET", "/v1/orgs/acme/emergency", None) => (StatusCode::FORBIDDEN, json!({})),
-                ("GET", "/v1/orgs/acme/emergency", _) => (StatusCode::OK, json!({"state": state})),
+                ("GET", "/v1/orgs/acme/superAdmin", None) => (StatusCode::FORBIDDEN, json!({})),
+                ("GET", "/v1/orgs/acme/superAdmin", _) => (StatusCode::OK, json!({"state": state})),
                 ("GET", "/v1/orgs/acme/roleBindings", _) => {
                     (StatusCode::OK, json!({"items": items}))
                 }
@@ -3568,7 +3588,7 @@ async fn the_defaults_are_the_controllers_own_listener_and_ca() {
         assert!(o.stdout.contains(default), "{default}: {}", o.stdout);
     }
     // Without --ca-file or TORNGAT_CA_FILE: ~/.config/torngat/ca.pem if it exists (as `torngat
-    // trust` writes it), else the node's copy.
+    // ca download` writes it), else the node's copy.
     let o = e.exec_ca(&["node", "list"], "key", &e.api, None).await;
     assert_eq!(o.code, 1);
     assert!(
@@ -3579,7 +3599,12 @@ async fn the_defaults_are_the_controllers_own_listener_and_ca() {
     // `trust` writes it there and says that no option is needed.
     let fp = std::fs::read_to_string(e.dir.path().join("ca-fingerprint")).unwrap();
     let o = e
-        .exec_ca(&["trust", "--ca-fingerprint", &fp], "missing", &e.api, None)
+        .exec_ca(
+            &["ca", "download", "--ca-fingerprint", &fp],
+            "missing",
+            &e.api,
+            None,
+        )
         .await;
     assert_eq!(o.code, 0, "{}", o.stderr);
     assert!(
@@ -3926,26 +3951,28 @@ async fn set_roles_keeps_a_placement() {
     e.store.shutdown().await.unwrap();
 }
 
-/// #167: `new-nodes show` and `new-nodes set-roles` through the API; a member role is refused
+/// #167: `default-node-roles show` and `default-node-roles set` through the API; a member role is refused
 /// by it, and the setting is as it was.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_new_nodes_setting_is_shown_and_set_through_the_api() {
     let e = Env::new().await;
     let roles = |o: &Out| o.json()["roles"].clone();
-    let o = e.ok(&["new-nodes", "show"]).await;
+    let o = e.ok(&["default-node-roles", "show"]).await;
     assert_eq!(roles(&o), json!([]));
-    let o = e.ok(&["new-nodes", "set-roles", "storage,compute"]).await;
+    let o = e
+        .ok(&["default-node-roles", "set", "storage,compute"])
+        .await;
     assert_eq!(roles(&o), json!(["compute", "storage"]));
-    let o = e.ok(&["new-nodes", "show"]).await;
+    let o = e.ok(&["default-node-roles", "show"]).await;
     assert_eq!(roles(&o), json!(["compute", "storage"]));
     let o = e
-        .run(&["new-nodes", "set-roles", "compute,controller"])
+        .run(&["default-node-roles", "set", "compute,controller"])
         .await;
     assert_ne!(o.code, 0);
     assert!(o.stderr.contains("controller"), "{}", o.stderr);
-    let o = e.ok(&["new-nodes", "show"]).await;
+    let o = e.ok(&["default-node-roles", "show"]).await;
     assert_eq!(roles(&o), json!(["compute", "storage"]));
-    let o = e.ok(&["new-nodes", "set-roles", "none"]).await;
+    let o = e.ok(&["default-node-roles", "set", "none"]).await;
     assert_eq!(roles(&o), json!([]));
     e.store.shutdown().await.unwrap();
 }
@@ -5167,7 +5194,7 @@ async fn a_ca_is_kept_only_under_its_fingerprint() {
     ] {
         let o = e
             .exec_ca(
-                &["trust", "--ca-fingerprint", fp, "--out", out_s],
+                &["ca", "download", "--ca-fingerprint", fp, "--out", out_s],
                 "missing",
                 &e.api,
                 None,
@@ -5179,7 +5206,7 @@ async fn a_ca_is_kept_only_under_its_fingerprint() {
     }
     let o = e
         .exec_ca(
-            &["trust", "--ca-fingerprint", &ca, "--out", out_s],
+            &["ca", "download", "--ca-fingerprint", &ca, "--out", out_s],
             "missing",
             &e.api,
             None,
@@ -5204,7 +5231,7 @@ async fn a_ca_is_kept_only_under_its_fingerprint() {
     // certificate: refused without --force, the file as it was; replaced with it.
     let trust = async |extra: &[&str]| {
         let args = [
-            &["trust", "--ca-fingerprint", &ca, "--out", out_s][..],
+            &["ca", "download", "--ca-fingerprint", &ca, "--out", out_s][..],
             extra,
         ]
         .concat();
@@ -6085,7 +6112,12 @@ async fn pasted_key_text_is_never_printed() {
     // element `TORNGAT_…=@` for the rest with the text in that variable.
     let reads: [(&[&str], &str); 9] = [
         (
-            &["custom-limit", "update", "acme/x", "--expression-file=@"],
+            &[
+                "custom-constraint",
+                "update",
+                "acme/x",
+                "--expression-file=@",
+            ],
             "--expression-file",
         ),
         (&["--key-file=@", "node", "list"], "--key-file"),
@@ -6115,14 +6147,17 @@ async fn pasted_key_text_is_never_printed() {
     ];
     let writes: [(&[&str], &str); 4] = [
         (&["backup", "save", "@"], "backup save"),
-        (&["trust", "--ca-fingerprint", &ca, "--out=@"], "--out"),
+        (
+            &["ca", "download", "--ca-fingerprint", &ca, "--out=@"],
+            "--out",
+        ),
         (&["node", "renewal-token", "n1", "--out=@"], "--out"),
         (&["admin-key", "new", "--key-file=@"], "--key-file"),
     ];
     // Elsewhere: refused, whatever the message (`--label` may take a bare line: it goes in the
     // certificate, never printed).
     let others: [&[&str]; 20] = [
-        &["trust", "--ca-fingerprint=@"],
+        &["ca", "download", "--ca-fingerprint=@"],
         &["admin-key", "add", "x", "@"],
         &["admin-key", "remove", "x", "--fingerprint=@"],
         &["api", "@", "/v1/platform/nodes"],
@@ -6136,7 +6171,7 @@ async fn pasted_key_text_is_never_printed() {
         // API's chain does not have).
         &["boot", "remove-signer", "db", "--sha256=@"],
         &["boot", "add-signer", "db", "--sha256=@"],
-        &["trust", "--ca-fingerprint=sha256:@"],
+        &["ca", "download", "--ca-fingerprint=sha256:@"],
         // The API's address and the project, as options and as their variables (#257).
         &["--api=@", "node", "list"],
         &["--api=https://@:8443", "api", "GET", "/v1/orgs/acme"],
@@ -6291,22 +6326,24 @@ async fn key_armour_is_refused_in_every_free_text_input() {
         vec!["--api=@", "node", "list"],
         vec!["--platform-api=@", "node", "list"],
         vec!["--project=@", "volume", "list"],
-        vec!["trust", "--ca-fingerprint=@"],
+        vec!["ca", "download", "--ca-fingerprint=@"],
         vec!["org", "create", "acme", "--display-name=@"],
         vec!["org", "create", "acme", "--request-id=@"],
         vec!["project", "update", "acme/web", "--description=@"],
         vec!["project", "delete", "acme/web", "--uid=@"],
-        vec!["freeze", "org", "acme", "--reason=@"],
-        vec!["freeze", "project", "acme/web", "--reason", "x", "--note=@"],
+        vec!["org", "suspend", "acme", "--reason=@"],
         vec![
-            "freeze",
+            "project", "suspend", "acme/web", "--reason", "x", "--note=@",
+        ],
+        vec![
+            "suspension",
             "change",
             "acme",
             "--deletes",
             "allowed",
             "--reason=@",
         ],
-        vec!["freeze", "lift", "acme", "--reason=@"],
+        vec!["suspension", "resume", "acme", "--reason=@"],
         vec!["provider", "get", "--platform=@"],
         vec!["provider", "update", "acme/corp", "--client-id=@"],
         vec!["provider", "update", "acme/corp", "--groups-claim=@"],
@@ -6340,9 +6377,9 @@ async fn key_armour_is_refused_in_every_free_text_input() {
         vec!["role", "delete", "@"],
         vec!["role", "list", "--org=acme", "--permission=@"],
         vec!["access", "list", "--org=acme", "--role=@"],
-        vec!["outside", "list", "--org=@"],
-        vec!["outside", "get", "@"],
-        vec!["outside", "set", "@", "--lets-in"],
+        vec!["external-org", "list", "--org=@"],
+        vec!["external-org", "get", "@"],
+        vec!["external-org", "set", "@", "--inbound"],
         vec!["deny-rule", "delete", "@"],
         vec!["deny-rule", "create", "acme/x", "--for=@", "--changes"],
         vec![
@@ -6352,10 +6389,15 @@ async fn key_armour_is_refused_in_every_free_text_input() {
             "--for=all",
             "--permission=@",
         ],
-        vec!["custom-limit", "update", "acme/x", "--expression=@"],
-        vec!["custom-limit", "update", "acme/x", "--message=@"],
-        vec!["custom-limit", "update", "acme/x", "--expression-file=@"],
-        vec!["custom-limit", "delete", "@"],
+        vec!["custom-constraint", "update", "acme/x", "--expression=@"],
+        vec!["custom-constraint", "update", "acme/x", "--message=@"],
+        vec![
+            "custom-constraint",
+            "update",
+            "acme/x",
+            "--expression-file=@",
+        ],
+        vec!["custom-constraint", "delete", "@"],
         vec!["tag", "key", "create", "acme/env", "--description=@"],
         vec!["tag", "value", "create", "acme/env", "@"],
         vec!["tag", "attach", "@", "--org=acme"],
@@ -6371,16 +6413,16 @@ async fn key_armour_is_refused_in_every_free_text_input() {
             "ci",
             "--fingerprint=@",
         ],
-        vec!["service-account", "outside", "list", "@"],
-        vec!["service-account", "outside", "allow", "acme/app", "@"],
-        vec!["service-account", "outside", "delete", "@", "partner"],
+        vec!["service-account", "external-org", "list", "@"],
+        vec!["service-account", "external-org", "allow", "acme/app", "@"],
+        vec!["service-account", "external-org", "delete", "@", "partner"],
         vec![
             "service-account",
             "trust",
             "add",
             "acme/app",
             "@",
-            "--reference=00",
+            "--external-id=00",
         ],
         vec![
             "service-account",
@@ -6388,7 +6430,7 @@ async fn key_armour_is_refused_in_every_free_text_input() {
             "add",
             "acme/app",
             "partner/prog",
-            "--reference=@",
+            "--external-id=@",
         ],
         vec!["service-account", "trust", "delete", "acme/app", "@"],
         vec!["boot", "remove-signer", "db", "--sha256=@"],
@@ -6841,7 +6883,7 @@ async fn removed_member(e: &Env, node: &str, kind: torngat_api::node::MemberKind
 }
 
 /// `--drop-report-time` (#240, owner's decision Q140 c): while the node's last report is stamped
-/// far ahead of the controller's clock, `torngat member forget` and `torngat node force-remove` are
+/// far ahead of the controller's clock, `torngat member remove` and `torngat node force-remove` are
 /// refused, naming the flag, and nothing is written; with the flag each ends the wait and the
 /// node's report time is gone.
 #[tokio::test(flavor = "multi_thread")]
@@ -6849,7 +6891,7 @@ async fn drop_report_time_ends_a_wait_refused_for_a_report_stamped_ahead() {
     use torngat_api::node::MemberKind;
     for (command, how) in [
         (
-            &["member", "forget", "n1", "--confirm", "n1"][..],
+            &["member", "remove", "n1", "--confirm", "n1"][..],
             "forgotten",
         ),
         (
@@ -6915,7 +6957,7 @@ async fn drop_report_time_ends_a_wait_refused_for_a_report_stamped_ahead() {
     }
 }
 
-/// `torngat member forget` and `torngat node force-remove` (spec row 6, owner's decisions Q81 a,
+/// `torngat member remove` and `torngat node force-remove` (spec row 6, owner's decisions Q81 a,
 /// Q85 a): before anything is sent they show the removal, what its node reports and what ending
 /// its wait leaves (fixed texts: a standby's, a controller's keys not revoked); without a terminal
 /// they refuse unless `--confirm` names the node, and nothing is written; confirmed, the wait ends
@@ -6946,8 +6988,8 @@ async fn the_confirmation_names_what_may_remain() {
     );
     // Not confirmed (no terminal), or confirmed with another name: shown, refused, nothing written.
     for args in [
-        &["member", "forget", "n1"][..],
-        &["member", "forget", "n1", "--confirm", "n2"][..],
+        &["member", "remove", "n1"][..],
+        &["member", "remove", "n1", "--confirm", "n2"][..],
     ] {
         let o = e.run(args).await;
         assert_eq!(o.code, 1, "{args:?}: {}", o.stdout);
@@ -6969,7 +7011,7 @@ async fn the_confirmation_names_what_may_remain() {
         o.stdout
     );
     // Confirmed: ended with this administrator's key; the answer says what may remain.
-    let o = e.ok(&["member", "forget", "n1", "--confirm", "n1"]).await;
+    let o = e.ok(&["member", "remove", "n1", "--confirm", "n1"]).await;
     assert!(
         o.stdout.contains(&format!(
             "member {standby} (n1): the wait ended (forgotten). {standby_text}"
@@ -7003,7 +7045,7 @@ async fn the_confirmation_names_what_may_remain() {
     }
     let o = e.ok(&["node", "removals", "-o", "json"]).await;
     assert_eq!(o.json()["removals"], json!([]));
-    let o = e.run(&["member", "forget", "n1", "--confirm", "n1"]).await;
+    let o = e.run(&["member", "remove", "n1", "--confirm", "n1"]).await;
     assert_eq!(o.code, 1);
     assert!(
         o.stderr
@@ -7064,7 +7106,7 @@ async fn the_confirmation_names_what_may_remain() {
     // gate left such a pair; written as it was): refused before anything is shown or asked.
     let old = removed_member(&e, "n2", MemberKind::NonVoting).await;
     let next = raw_record(&e, "n2", MemberState::Ready).await;
-    let o = e.run(&["member", "forget", "n2", "--confirm", "n2"]).await;
+    let o = e.run(&["member", "remove", "n2", "--confirm", "n2"]).await;
     assert_eq!(o.code, 1, "{}", o.stdout);
     assert!(
         o.stderr
@@ -7107,7 +7149,7 @@ async fn the_confirmation_names_what_may_remain() {
         )
         .await
         .unwrap();
-    let o = e.run(&["member", "forget", "n3", "--confirm", "n3"]).await;
+    let o = e.run(&["member", "remove", "n3", "--confirm", "n3"]).await;
     assert_eq!(o.code, 1, "{}", o.stdout);
     assert!(
         o.stderr
@@ -7130,7 +7172,7 @@ async fn the_confirmation_names_what_may_remain() {
     // record is current, so the call is refused before anything is asked).
     let waits = removed_member(&e, "n5", MemberKind::NonVoting).await;
     let requested = raw_record(&e, "n5", MemberState::Removing).await;
-    let o = e.run(&["member", "forget", "n5", "--confirm", "n5"]).await;
+    let o = e.run(&["member", "remove", "n5", "--confirm", "n5"]).await;
     assert_eq!(o.code, 1, "{}", o.stdout);
     assert!(
         o.stderr.contains(&format!(
@@ -7201,7 +7243,7 @@ async fn key_text_is_never_a_confirmation() {
         line.as_str(),
     ] {
         for args in [
-            &["member", "forget", "n1", "--confirm", text][..],
+            &["member", "remove", "n1", "--confirm", text][..],
             &[
                 "node",
                 "force-remove",

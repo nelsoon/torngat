@@ -109,7 +109,7 @@ pub struct WebInterface {
     login: Origin,
     /// Of the API, as those pages call it.
     api: Origin,
-    /// The check of the passkeys of emergency accounts, which are used on those pages: bound to their
+    /// The check of the passkeys of super admin accounts, which are used on those pages: bound to their
     /// host's name, for ever.
     passkeys: Arc<Passkeys>,
 }

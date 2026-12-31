@@ -1,8 +1,8 @@
-//! The binding of the sessions that are not of a person at home: a guest's, a visit, and the emergency
-//! account's.
+//! The binding of the sessions that are not of a person at home: a guest's, a switch, and the super
+//! admin's.
 
-use super::super::emergency::{Emergency, SESSION_KEY};
-use super::super::visit::{HERE, LETS_IN_KEY, LETS_OUT_KEY, VISITS, WHO};
+use super::super::passkey::{SESSION_KEY, SuperAdmin};
+use super::super::switch::{HERE, LETS_IN_KEY, LETS_OUT_KEY, SWITCHES, WHO};
 use super::*;
 
 const REFRESH_THERE: &str = "/v1/orgs/partner/sessions/current:refresh";
@@ -33,15 +33,15 @@ impl SignedIn {
         s
     }
 
-    /// The answer to somebody with the cookies `home` who asks for a visit.
+    /// The answer to somebody with the cookies `home` who asks for a switch.
     async fn goes_with(&self, home: &str) -> Answered {
         let to = json!({"organization": "partner"});
-        self.send(from(Some(APP), cooked("POST", VISITS, home, to)))
+        self.send(from(Some(APP), cooked("POST", SWITCHES, home, to)))
             .await
     }
 
-    /// A visit that its browser may bind.
-    async fn visit_offered(&self, home: &str) -> Made {
+    /// A switch that its browser may bind.
+    async fn switch_offered(&self, home: &str) -> Made {
         let told = self.goes_with(home).await;
         assert_eq!(told.0, 201, "{}", told.2);
         assert_eq!(told.2["session"]["browser_bound"], false);
@@ -52,18 +52,19 @@ impl SignedIn {
         self.send(get(WHO, cookie)).await
     }
 
-    /// The key of the visit in `made`, and its record.
-    async fn visit_record(&self, made: &Made) -> (String, torngat_store::Versioned) {
-        let visit = torngat_pki::VisitToken::parse(text_of(&made.cookie)).unwrap();
+    /// The key of the switch in `made`, and its record.
+    async fn switch_record(&self, made: &Made) -> (String, torngat_store::Versioned) {
+        let switch = torngat_pki::SwitchToken::parse(text_of(&made.cookie)).unwrap();
         let partner = Name::new("partner").unwrap();
-        let (keyspace, path) = torngat_iam::visit_path(&partner, &visit.home, visit.session.id());
+        let (keyspace, path) =
+            torngat_iam::switch_path(&partner, &switch.home, switch.session.id());
         let key = format!("{keyspace}/{}", path.join("/"));
         let record = self.e.raw(&key).await;
         (key, record)
     }
 
     /// Ends the agreement in the half at `key` and has it there again: by hand, so that nothing removes the
-    /// visits from before.
+    /// switches from before.
     async fn agrees_anew(&self, key: &str) {
         let was = self.e.raw(key).await.value;
         self.e.delete(key).await;
@@ -71,14 +72,14 @@ impl SignedIn {
     }
 }
 
-/// A visit is a session of its own: another cookie, another key and another pass than those of the session
+/// A switch is a session of its own: another cookie, another key and another pass than those of the session
 /// at home, and neither opens the other. A copy of the cookie of one that is bound at home makes none.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_visit_is_bound_to_a_key_of_its_own() {
+async fn a_switch_is_bound_to_a_key_of_its_own() {
     let s = SignedIn::agreed_with_web().await;
     let (home, home_both) = s.bound(&Browser::new()).await;
     assert_eq!(s.goes_with(&home).await.0, 503, "without a pass");
-    let made = s.visit_offered(&home_both).await;
+    let made = s.switch_offered(&home_both).await;
     assert_eq!(s.there(&made.cookie).await.0, 200, "it has no pass yet");
 
     let browser = Browser::new();
@@ -89,7 +90,7 @@ async fn a_visit_is_bound_to_a_key_of_its_own() {
     let borrowed = of_home.replace("pass-acme", "pass-partner");
     assert_ne!(of_home, borrowed);
     assert_eq!(s.there(&both(&made, &borrowed)).await.0, 503);
-    let (key, record) = s.visit_record(&made).await;
+    let (key, record) = s.switch_record(&made).await;
     let record = bound_before(&record.value);
     let its = record["bound_key"]["key"].clone();
     assert_eq!(its, torngat_pki::hex(&browser.key()));
@@ -114,33 +115,33 @@ async fn a_visit_is_bound_to_a_key_of_its_own() {
     s.end().await;
 }
 
-/// The revision of its record says that a visit was made after the two agreed, and each of the two writes of
-/// a binding gives it a newer one: neither brings back a visit from before they agreed again.
+/// The revision of its record says that a switch was made after the two agreed, and each of the two writes of
+/// a binding gives it a newer one: neither brings back a switch from before they agreed again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn no_binding_brings_back_a_visit_from_before_an_agreement() {
+async fn no_binding_brings_back_a_switch_from_before_an_agreement() {
     let s = SignedIn::agreed_with_web().await;
     let home = s.cookie("ann").await;
     for key in [LETS_OUT_KEY, LETS_IN_KEY] {
         let browser = Browser::new();
-        let offered = s.visit_offered(&home).await;
-        let registered = s.visit_offered(&home).await;
+        let offered = s.switch_offered(&home).await;
+        let registered = s.switch_offered(&home).await;
         let pass = pass_at("partner", &s.registers(&registered, &browser).await);
         let with_a_pass = both(&registered, &pass);
         s.agrees_anew(key).await;
         let mut before = Vec::new();
         for made in [&offered, &registered] {
-            before.push((made, s.visit_record(made).await.1.revision));
+            before.push((made, s.switch_record(made).await.1.revision));
         }
         over_at("partner", &s.registers(&offered, &browser).await);
         for cookie in [&with_a_pass, &registered.cookie, &offered.cookie] {
             ended(&s.there(cookie).await);
         }
         for (made, before) in before {
-            let now = s.visit_record(made).await.1.revision;
+            let now = s.switch_record(made).await.1.revision;
             assert_eq!(now, before, "{key}: it was written");
         }
         // One that is made now is good, and is bound.
-        let made = s.visit_offered(&home).await;
+        let made = s.switch_offered(&home).await;
         let pass = pass_at("partner", &s.registers(&made, &browser).await);
         assert_eq!(s.there(&both(&made, &pass)).await.0, 200, "{key}");
     }
@@ -148,9 +149,9 @@ async fn no_binding_brings_back_a_visit_from_before_an_agreement() {
 }
 
 /// The agreement ends between the read of it and each of the two writes, and is there again before the next
-/// look: nothing is written, and the visit is over.
+/// look: nothing is written, and the switch is over.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_agreement_that_ends_while_a_visit_is_bound_wins() {
+async fn an_agreement_that_ends_while_a_switch_is_bound_wins() {
     for (is_registered, key) in [
         (false, LETS_OUT_KEY),
         (false, LETS_IN_KEY),
@@ -159,7 +160,7 @@ async fn an_agreement_that_ends_while_a_visit_is_bound_wins() {
     ] {
         let mut s = SignedIn::agreed_with_web().await;
         let home = s.cookie("ann").await;
-        let made = s.visit_offered(&home).await;
+        let made = s.switch_offered(&home).await;
         let browser = Browser::new();
         // A registration reads the agreement for its decision first.
         let (req, reads) = match is_registered {
@@ -172,7 +173,7 @@ async fn an_agreement_that_ends_while_a_visit_is_bound_wins() {
                 (asks(&made.register, &made.cookie, Some(&shown)), 1)
             }
         };
-        let before = s.visit_record(&made).await.1.revision;
+        let before = s.switch_record(&made).await.1.revision;
         let held = s.held_after_reading_of(LETS_IN_KEY);
         s.app = web_app(&s.e.st, &s.keys);
         held.go.add_permits(reads);
@@ -186,19 +187,19 @@ async fn an_agreement_that_ends_while_a_visit_is_bound_wins() {
             true => ended(&told),
             false => over_at("partner", &told),
         }
-        let now = s.visit_record(&made).await.1.revision;
+        let now = s.switch_record(&made).await.1.revision;
         assert_eq!(now, before, "{key} {is_registered}: it was written");
         ended(&s.there(&made.cookie).await);
         s.end().await;
     }
 }
 
-/// The emergency account's is bound by the answer to its passkey, and its cookie alone opens the
+/// The super admin's is bound by the answer to its passkey, and its cookie alone opens the
 /// organization no more. Its next sign-in is another session with another key, and a recovery ends it for its
 /// browser too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_emergency_account_s_session_is_bound_too() {
-    let m = Emergency::new().await;
+async fn the_super_admin_s_session_is_bound_too() {
+    let m = SuperAdmin::new().await;
     let (s, browser) = (&m.s, Browser::new());
     let signs_in = async || {
         let told = m.sign_in().await;
@@ -232,12 +233,12 @@ async fn the_emergency_account_s_session_is_bound_too() {
     m.s.end().await;
 }
 
-/// The binding writes the record of the emergency account's session too, so what ends that session looks
+/// The binding writes the record of the super admin's session too, so what ends that session looks
 /// again when it changed: none is left that a sign-out, or a second key, was told of as ended. A sign-in that
 /// takes its place meanwhile is another, and stays.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_end_of_the_emergency_account_s_session_wins_over_its_binding() {
-    let mut m = Emergency::new().await;
+async fn an_end_of_the_super_admin_s_session_wins_over_its_binding() {
+    let mut m = SuperAdmin::new().await;
     // The last read of the gate, which looks twice before a sign-out, and the first of the end.
     for (by_two_keys, read) in [(false, 2), (false, 3), (true, 1), (true, 2)] {
         let made = made_at("acme", &m.sign_in().await);
@@ -278,8 +279,8 @@ async fn an_end_of_the_emergency_account_s_session_wins_over_its_binding() {
 
 /// A session that is written again at each look is not said to be ended.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_end_of_the_emergency_account_s_session_that_is_not_made_says_so() {
-    let mut m = Emergency::new().await;
+async fn an_end_of_the_super_admin_s_session_that_is_not_made_says_so() {
+    let mut m = SuperAdmin::new().await;
     let made = made_at("acme", &m.sign_in().await);
     let out = cooked("DELETE", CURRENT, &made.cookie, json!({}));
     let (held, app) = m.s.held_app(SESSION_KEY);
@@ -302,15 +303,15 @@ async fn an_end_of_the_emergency_account_s_session_that_is_not_made_says_so() {
     m.s.end().await;
 }
 
-/// A visit that its holder or a second key ends while a write of its binding is under way is not written
+/// A switch that its holder or a second key ends while a write of its binding is under way is not written
 /// back.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_visit_that_ends_while_it_is_bound_is_not_written_back() {
+async fn a_switch_that_ends_while_it_is_bound_is_not_written_back() {
     let mut s = SignedIn::agreed_with_web().await;
     let home = s.cookie("ann").await;
     // A registration by one key ends nothing of another's before it is written.
     for (is_registered, by_two_keys) in [(false, false), (true, false), (true, true)] {
-        let made = s.visit_offered(&home).await;
+        let made = s.switch_offered(&home).await;
         let browser = Browser::new();
         // The read before a write, as in the test above.
         let (req, read) = match is_registered {
@@ -323,7 +324,7 @@ async fn a_visit_that_ends_while_it_is_bound_is_not_written_back() {
                 (asks(&made.register, &made.cookie, Some(&shown)), 2)
             }
         };
-        let (key, _) = s.visit_record(&made).await;
+        let (key, _) = s.switch_record(&made).await;
         let app = s.held_app(LETS_IN_KEY);
         let ends = async {
             if by_two_keys {

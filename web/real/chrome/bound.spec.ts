@@ -151,7 +151,7 @@ test('a site of the same domain cannot end the session by an offer for our route
   expect(await cookie(context, pass)).toBeDefined()
 })
 
-test('a visit is bound beside the session at home, each by its own key', async ({
+test('a switch is bound beside the session at home, each by its own key', async ({
   page,
   browser,
 }) => {
@@ -160,12 +160,12 @@ test('a visit is bound beside the session at home, each by its own key', async (
   const events = await said(page)
   await signIn(page, events)
   const before = events.length
-  const made = await page.evaluate(async (visits) => {
+  const made = await page.evaluate(async (switches) => {
     const body = JSON.stringify({ organization: 'partner' })
     const headers = { 'content-type': 'application/json' }
-    const told = await fetch(visits, { method: 'POST', credentials: 'include', headers, body })
+    const told = await fetch(switches, { method: 'POST', credentials: 'include', headers, body })
     return told.status
-  }, `${api}/v1/orgs/acme/visits`)
+  }, `${api}/v1/orgs/acme/sessions:switch`)
   expect(made).toBe(201)
   await given(page, passThere, events, before)
   const isBound = async () => {

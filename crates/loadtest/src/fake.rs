@@ -232,9 +232,9 @@ pub struct Fake {
     compared: Arc<AtomicU64>,
 }
 
-/// The operator's freezes as a controller always sends them, naming nothing (#552): a node without
+/// The operator's suspensions as a controller always sends them, naming nothing (#552): a node without
 /// them starts nothing.
-fn nothing_frozen() -> Put {
+fn nothing_suspended() -> Put {
     Put {
         kind: Kind::Holds as i32,
         id: String::new(),
@@ -251,7 +251,7 @@ impl Fake {
             addr: listener.local_addr().unwrap(),
             mode: Arc::new(watch::channel(Mode::Leads).0),
             hold: Arc::new(watch::channel(false).0),
-            objects: Arc::new(Mutex::new(vec![nothing_frozen()])),
+            objects: Arc::new(Mutex::new(vec![nothing_suspended()])),
             changes: broadcast::channel(64).0,
             reports: Arc::default(),
             answered: Arc::default(),

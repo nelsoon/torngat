@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::constraints::ConstraintViolated;
-use crate::custom_limit::ConstraintFailed;
+use crate::custom_constraint::ConstraintFailed;
 use crate::iam::PermissionDenied;
 
 /// `{"error": {...}}`.
@@ -51,7 +51,7 @@ pub enum Status {
     WouldLockOut,
     /// A `400`: the request goes over limits of its organization.
     ConstraintViolated,
-    /// A `400`: a custom limit of the organization has no answer for the request, which is refused for
+    /// A `400`: a custom constraint of the organization has no answer for the request, which is refused for
     /// it.
     ConstraintFailed,
     /// One of a later version. Never sent.

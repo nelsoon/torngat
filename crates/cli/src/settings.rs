@@ -29,13 +29,13 @@ pub(crate) enum StreamsCmd {
 }
 
 #[derive(Subcommand, Debug)]
-pub(crate) enum NewNodesCmd {
+pub(crate) enum DefaultNodeRolesCmd {
     /// Show the roles a new node receives when it joins
     Show,
     /// Replace the roles a new node receives when it joins: comma-separated among `compute`,
     /// `storage` and `gateway`, or `none`. Only nodes that join afterwards get them; a node
     /// already listed keeps its roles
-    SetRoles {
+    Set {
         /// Comma-separated role names, or `none`
         #[arg(value_parser = parse_roles)]
         roles: Roles,
@@ -275,12 +275,15 @@ pub(crate) async fn streams(c: &Client, cmd: &StreamsCmd) -> Result<(), String> 
     Ok(())
 }
 
-/// `new-nodes show`, `new-nodes set-roles`: the answer is the setting as stored after.
-pub(crate) async fn new_nodes(c: &Client, cmd: &NewNodesCmd) -> Result<(), String> {
-    const PATH: &str = "/v1/platform/settings/newnodes";
+/// `default-node-roles show`, `default-node-roles set`: the answer is the setting as stored after.
+pub(crate) async fn default_node_roles(
+    c: &Client,
+    cmd: &DefaultNodeRolesCmd,
+) -> Result<(), String> {
+    const PATH: &str = "/v1/platform/settings/defaultnoderoles";
     let out = match cmd {
-        NewNodesCmd::Show => c.request("GET", PATH, None).await?,
-        NewNodesCmd::SetRoles { roles } => {
+        DefaultNodeRolesCmd::Show => c.request("GET", PATH, None).await?,
+        DefaultNodeRolesCmd::Set { roles } => {
             let body = json!({ "roles": roles.0 });
             c.request("PUT", PATH, Some(body.to_string().into_bytes()))
                 .await?
@@ -391,32 +394,32 @@ mod tests {
         }
     }
 
-    /// #167: `new-nodes show` and `new-nodes set-roles <roles|none>`; an unknown role name is
+    /// #167: `default-node-roles show` and `default-node-roles set <roles|none>`; an unknown role name is
     /// refused here (a member role is refused by the API).
     #[test]
     fn new_nodes_commands() {
         use torngat_api::node::Role;
         assert!(matches!(
-            parsed(&["new-nodes", "show"]),
-            Command::NewNodes(NewNodesCmd::Show)
+            parsed(&["default-node-roles", "show"]),
+            Command::DefaultNodeRoles(DefaultNodeRolesCmd::Show)
         ));
         for (arg, want) in [
             ("compute", vec![Role::Compute]),
             ("compute,storage", vec![Role::Compute, Role::Storage]),
             ("none", vec![]),
         ] {
-            match parsed(&["new-nodes", "set-roles", arg]) {
-                Command::NewNodes(NewNodesCmd::SetRoles { roles }) => {
+            match parsed(&["default-node-roles", "set", arg]) {
+                Command::DefaultNodeRoles(DefaultNodeRolesCmd::Set { roles }) => {
                     assert_eq!(roles.0, want, "{arg}")
                 }
                 c => panic!("{arg}: {c:?}"),
             }
         }
         for bad in [
-            &["new-nodes"][..],
-            &["new-nodes", "set-roles"],
-            &["new-nodes", "set-roles", "worker"],
-            &["new-nodes", "show", "now"],
+            &["default-node-roles"][..],
+            &["default-node-roles", "set"],
+            &["default-node-roles", "set", "worker"],
+            &["default-node-roles", "show", "now"],
         ] {
             let mut v = vec!["torngat"];
             v.extend_from_slice(bad);

@@ -1,5 +1,5 @@
 //! An organization's local users (`crate::local_users`): through the gate, at another organization that
-//! they visit, and named by role bindings and deny rules. They are stored here as the acts on them
+//! they switch, and named by role bindings and deny rules. They are stored here as the acts on them
 //! ([`super::users`]) store them, with the organization's state key put again.
 
 use torngat_accounts::User as LocalUser;
@@ -12,7 +12,7 @@ use torngat_store::Prefix;
 use super::super::grants::WEB;
 use super::super::troubleshoot::{CREATE, LIST, WHY, effects, question};
 use super::session::key_of;
-use super::visit::WHO;
+use super::switch::WHO;
 use super::*;
 
 const SITE: &str = "/v1/orgs/partner/projects/web/networks/n1";
@@ -116,7 +116,7 @@ impl SignedIn {
             groups: Groups::Stated(user.groups().iter().map(Uuid::to_string).collect()),
             groups_are_names: false,
             until: now() + Duration::from_secs(3600),
-            emergency: false,
+            super_admin: false,
         };
         let sign_in = torngat_iam::SignIn {
             person: &person,
@@ -237,28 +237,28 @@ async fn a_local_user_is_nobody_elsewhere() {
     s.end().await;
 }
 
-/// A local user at another organization: a visit rests on their record at home, as on a provider's, and ends
+/// A local user at another organization: a switch rests on their record at home, as on a provider's, and ends
 /// with their sessions, for a write that was decided before too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_visit_of_a_local_user_ends_with_their_sessions() {
+async fn a_switch_of_a_local_user_ends_with_their_sessions() {
     let s = SignedIn::agreed().await;
     let user = s.local_user("ann").await;
     s.gives(ON_SITE, "editor", local(Some("acme"), user.uid()))
         .await;
-    let visit = s.visits(&s.session_of(&user).await).await;
-    let change = || request("PATCH", SITE, &visit, labels());
+    let switch = s.switches(&s.session_of(&user).await).await;
+    let change = || request("PATCH", SITE, &switch, labels());
     assert_eq!(s.write(change(), SITE_KEY, async || ()).await.0, 200);
     // They are told their own name there, and nobody else is.
-    assert_eq!(s.get(WHO, &visit).await.2["user_name"], "ann");
+    assert_eq!(s.get(WHO, &switch).await.2["user_name"], "ann");
     for (what, after) in ends(s.e.acme, &user) {
         s.stores(&user).await;
-        assert_eq!(s.get(SITE, &visit).await.0, 200, "{what}");
+        assert_eq!(s.get(SITE, &switch).await.0, 200, "{what}");
         let was = s.e.raw(SITE_KEY).await;
         let end = async || s.becomes(user.uid(), after).await;
         let (status, v) = s.write(change(), SITE_KEY, end).await;
         assert_eq!(status, 401, "{what}: {v}");
         assert_eq!(s.e.raw(SITE_KEY).await, was, "{what}");
-        assert!(ended(&s.get(WHO, &visit).await), "{what}");
+        assert!(ended(&s.get(WHO, &switch).await), "{what}");
     }
     s.end().await;
 }

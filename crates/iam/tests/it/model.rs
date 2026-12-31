@@ -406,9 +406,9 @@ pub fn means(role: &str, permission: &str, on: NodeKind) -> bool {
                 && !any(&[
                     "adminKeys.",
                     "backup.",
-                    "members.forget",
+                    "members.remove",
                     "nodes.makeController",
-                    "organizations.recoverEmergencyAccount",
+                    "organizations.recoverSuperAdmin",
                     "accessRequests.create",
                     "accessRequests.cancel",
                     "accessRequests.revoke",
@@ -474,7 +474,7 @@ fn the_evaluator_agrees_with_an_independent_model() {
                 to_operators += usize::from(spot == Spot::Platform);
             }
             Outcome::Allow { by } => panic!("a user allowed by {by:?}"),
-            Outcome::Frozen => panic!("nothing is frozen"),
+            Outcome::Suspended => panic!("nothing is suspended"),
             Outcome::Deny {
                 held_by,
                 rules,

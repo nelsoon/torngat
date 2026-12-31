@@ -61,13 +61,13 @@ torngat project delete acme/web
 - A list has 100 projects a page, or `page_size` (at most 1000). While the answer has a `next_page_token`, ask again with
   `page_token` set to it. A page can have fewer than you asked for and not be the last.
 
-## Limits of the organization
+## Constraints of the organization
 
 An `admin` of the organization can limit what is made in all its projects. Everybody with a role on the organization can read the
-limits. With a role on a project only, you cannot (`403`): a refusal then tells you the limit you met. There are none until
+constraints. With a role on a project only, you cannot (`403`): a refusal then tells you the constraint you met. There are none until
 somebody sets them.
 
-| Limit | What it is for |
+| Constraint | What it is for |
 |---|---|
 | `compute.max_instance` | the most `vcpus` and `memory_mib` of an instance |
 | `storage.max_volume_gib` | the largest volume, the boot disk of an instance too |
@@ -80,46 +80,46 @@ torngat org constraints set acme --max-vcpus 8 --max-volume-gib 500
 torngat org constraints set acme --max-vcpus none
 ```
 
-- They hold for everybody, those who set them too. A request over a limit answers `400 CONSTRAINT_VIOLATED`;
-  `error.details` lists every limit it goes over, with the field and what is allowed. Make it smaller, or ask an `admin`
-  of the organization to change the limit.
-- **What exists stays as it is** when a limit is set: it runs on, can be changed and made smaller. Only making it larger is
+- They hold for everybody, those who set them too. A request over a constraint answers `400 CONSTRAINT_VIOLATED`;
+  `error.details` lists every constraint it goes over, with the field and what is allowed. Make it smaller, or ask an `admin`
+  of the organization to change the constraint.
+- **What exists stays as it is** when a constraint is set: it runs on, can be changed and made smaller. Only making it larger is
   checked. A new instance can still use an external network that a project has already, and an image that was made
   before can still be uploaded.
 - They are no quota: none counts what there is in all. That is [below](#quota).
-- In the API: `GET` and `PUT /v1/orgs/{org}/constraints`. The `PUT` replaces all the limits, and one that you leave out is no
-  limit any more: read them, change `spec`, and send `{"spec": ..., "etag": ...}` with the etag you read. What else you read may stay in,
+- In the API: `GET` and `PUT /v1/orgs/{org}/constraints`. The `PUT` replaces all the constraints, and one that you leave out is no
+  constraint any more: read them, change `spec`, and send `{"spec": ..., "etag": ...}` with the etag you read. What else you read may stay in,
   as it was: another `update_time` or `unreadable` is refused with `400`. `409 ABORTED`
   means that they changed since: read them again.
-- `503` "the limits of orgs/acme cannot be read" (reason `LIMITS_UNREADABLE`): what is stored is damaged. Nothing was made or
+- `503` "the constraints of orgs/acme cannot be read" (reason `CONSTRAINTS_UNREADABLE`): what is stored is damaged. Nothing was made or
   changed, and sending the request again does not help. An
-  `admin` of the organization sets all the limits again, with `--replace`.
+  `admin` of the organization sets all the constraints again, with `--replace`.
 
-### Limits with a formula
+### Custom constraints
 
-An `admin` of the organization can add limits of its own, each with a formula in [CEL](https://cel.dev). They hold for
-everybody in all its projects, beside the limits above.
+An `admin` of the organization can add constraints of its own, each with a formula in [CEL](https://cel.dev). They hold for
+everybody in all its projects, beside the constraints above.
 
 With the command-line client:
 
 ```sh
-torngat custom-limit create acme/prod-size --kind instance \
+torngat custom-constraint create acme/prod-size --kind instance \
   --expression 'resource.spec.vcpus <= old.spec.vcpus || resource.spec.vcpus <= 8' \
   --message 'At most 8 vCPUs. Ask the platform team for more.'
-torngat custom-limit list --org acme
-torngat custom-limit show acme/prod-size
-torngat custom-limit update acme/prod-size --message 'At most 8 vCPUs.'
-torngat custom-limit delete acme/prod-size
+torngat custom-constraint list --org acme
+torngat custom-constraint show acme/prod-size
+torngat custom-constraint update acme/prod-size --message 'At most 8 vCPUs.'
+torngat custom-constraint delete acme/prod-size
 ```
 
-A limit is written `ORG/LIMIT`. Put a formula in single quotes, or in a file: `--expression-file size.cel`. `--on create` or
-`--on update` makes the limit count for one of the two only. To see a limit
+A constraint is written `ORG/CONSTRAINT`. Put a formula in single quotes, or in a file: `--expression-file size.cel`. `--on create` or
+`--on update` makes the constraint count for one of the two only. To see a constraint
 (`list`, `show`) you need a role on the organization: with one on a project alone, ask an `admin`.
 
-The same limit in the API:
+The same constraint in the API:
 
 ```
-POST /v1/orgs/acme/constraints/custom?custom_limit_id=prod-size
+POST /v1/orgs/acme/constraints/custom?custom_constraint_id=prod-size
 {
   "kind": "instance",
   "on": ["create", "update"],
@@ -128,38 +128,38 @@ POST /v1/orgs/acme/constraints/custom?custom_limit_id=prod-size
 }
 ```
 
-- `kind` is `instance`, `volume`, `image` or `network`, and `on` says when the limit counts: `create`, `update` or both. The
+- `kind` is `instance`, `volume`, `image` or `network`, and `on` says when the constraint counts: `create`, `update` or both. The
   request passes when the formula is true; else whoever sent it reads `message`.
-- **What exists stays as it is** when a limit is made. A change of it is checked by the limits on `update` that read a field
-  it changes: with the limit above, an instance of 16 vCPUs can get another label or less memory. A limit that reads nothing of the
-  object, only the project, is checked at every change. To make smaller what is over a limit, compare with `old`, as above.
+- **What exists stays as it is** when a constraint is made. A change of it is checked by the constraints on `update` that read a field
+  it changes: with the constraint above, an instance of 16 vCPUs can get another label or less memory. A constraint that reads nothing of the
+  object, only the project, is checked at every change. To make smaller what is over a constraint, compare with `old`, as above.
 - A stop, a delete and a read are never checked. A start is an update: `resource` is the instance as it is once it runs, with
-  `resource.spec.power_state` `running`, so a limit that reads that field, or none, can refuse to start a stopped instance; and one can refuse to turn a volume's `delete_protection` off. An `admin` of the organization can always
-  delete the limit, and then it can be done.
+  `resource.spec.power_state` `running`, so a constraint that reads that field, or none, can refuse to start a stopped instance; and one can refuse to turn a volume's `delete_protection` off. An `admin` of the organization can always
+  delete the constraint, and then it can be done.
 - A formula reads `resource`, the object as it would be stored (`name`, `labels`, `spec`), `old`, the same before an update,
   `project` (`name`, `tags`) and `request.method`. The fields in `spec` have the names they have in the API, and are always there:
   `0`, `false`, empty text or an empty list when they are not set, so `old.spec.vcpus` is `0` at a create. An image has
   `source.fetched` and `source.host`, the host of its address, in place of the address, and a network has `kind`, `cidr` and
   `provider_network`. User data and SSH keys cannot be read.
 - Look whether a label or a tag is there before you read it: `'env' in resource.labels && resource.labels['env'] == 'prod'`.
-- A limit on volumes does not see boot disks: those are `resource.spec.boot_disk` of an instance. `source.host` is the first
+- A constraint on volumes does not see boot disks: those are `resource.spec.boot_disk` of an instance. `source.host` is the first
   host only: an address can send on to another.
 - The language is a part of CEL: comparisons, `&&`, `||`, `!`, `? :`, `in`, `+ - * / %`, `size`, `contains`, `startsWith`,
   `endsWith`, `has`, `all` and `exists`. Numbers are whole. There are no regular expressions, no conversions and no times.
-- At most 8 limits on one kind, 1,024 bytes for a formula and 256 characters for a message.
+- At most 8 constraints on one kind, 1,024 bytes for a formula and 256 characters for a message.
 - `GET /v1/orgs/{org}/constraints/custom` lists them, and `GET`, `PATCH` and `DELETE .../custom/{name}` are for one. A
-  `PATCH` with any of `on`, `expression` and `message` replaces the limit in one step: there is no moment without it. Its kind
-  stays. `torngat custom-limit update` does the same.
-- There is one `etag` for all the limits of the organization: a change of one makes the `etag` of the others old, and a request
+  `PATCH` with any of `on`, `expression` and `message` replaces the constraint in one step: there is no moment without it. Its kind
+  stays. `torngat custom-constraint update` does the same.
+- There is one `etag` for all the constraints of the organization: a change of one makes the `etag` of the others old, and a request
   with an old one is refused (`409`). Leave it out when you change several at once.
 
 #### Try a formula
 
-An `admin` can try a formula on one object before making a limit of it. Nothing is stored, made or changed:
+An `admin` can try a formula on one object before making a constraint of it. Nothing is stored, made or changed:
 
 ```sh
 echo '{"name": "vm1", "spec": {"vcpus": 12, "memory_mib": 4096}}' > vm.json
-torngat custom-limit test --org acme --kind instance --object-file vm.json --in-project web --tag env=prod \
+torngat custom-constraint test --org acme --kind instance --object-file vm.json --in-project web --tag env=prod \
   --expression "!('env' in project.tags && project.tags['env'] == 'prod') || resource.spec.vcpus <= 8"
 ```
 
@@ -178,31 +178,31 @@ torngat custom-limit test --org acme --kind instance --object-file vm.json --in-
   `{"expression": "...", "object": {"instance": {"name": "vm1", "spec": {...}}}, "project": {"name": "web", "tags": {"env": "prod"}}}`,
   or with `"existing": {"kind": "instance", "project": "web", "name": "vm1"}` in place of `object` and
   `project`. With `object` kept, it is a change to that object.
-- Only this formula is tried: other limits can still refuse the object, and a change that does not touch what a limit
+- Only this formula is tried: other constraints can still refuse the object, and a change that does not touch what a constraint
   reads is not checked by it.
-- A formula that could not be saved is refused as when it is saved (below). While the operator has frozen the organization, none can
+- A formula that could not be saved is refused as when it is saved (below). While the operator has suspended the organization, none can
   be tried.
 
-#### When a limit refuses
+#### When a constraint refuses
 
-A create or a change of what a limit is on can be refused with:
+A create or a change of what a constraint is on can be refused with:
 
 | Refused with | Why, and what to do |
 |---|---|
-| `400 CONSTRAINT_VIOLATED` | a formula is false. `error.details` lists every limit that the request is over, those above too; one of these is `custom/` and its name, with its `message`. Ask for something else, or ask an `admin` to change the limit |
-| `400 CONSTRAINT_FAILED` | a formula has no answer for this request: it reads a label or a tag that is not there, divides by zero, or has too much to go through. Sending it again does not help. `error.details` lists these limits: an `admin` corrects or deletes them |
+| `400 CONSTRAINT_VIOLATED` | a formula is false. `error.details` lists every constraint that the request is over, those above too; one of these is `custom/` and its name, with its `message`. Ask for something else, or ask an `admin` to change the constraint |
+| `400 CONSTRAINT_FAILED` | a formula has no answer for this request: it reads a label or a tag that is not there, divides by zero, or has too much to go through. Sending it again does not help. `error.details` lists these constraints: an `admin` corrects or deletes them |
 | `503` "a formula cannot be checked now" | nothing was made or changed. Send the request again. If it stays so while other requests get through, an `admin` makes the formula simpler |
-| `503` "the custom limits of orgs/acme cannot be read" | see the table below: nothing of these four kinds is made or changed until an `admin` deals with it |
+| `503` "the custom constraints of orgs/acme cannot be read" | see the table below: nothing of these four kinds is made or changed until an `admin` deals with it |
 
-And saving a limit with:
+And saving a constraint with:
 
 | Refused with | Why, and what to do |
 |---|---|
 | `400 INVALID_ARGUMENT` | the formula, the message or a field is not allowed: the text says what, and where in the formula |
-| `400 FAILED_PRECONDITION` | there are 8 limits on that kind already |
-| `409 ALREADY_EXISTS` | the organization has a limit of that name: change that one, or take another name |
+| `400 FAILED_PRECONDITION` | there are 8 constraints on that kind already |
+| `409 ALREADY_EXISTS` | the organization has a constraint of that name: change that one, or take another name |
 | `503` "a formula cannot be checked now" | nothing was stored. Send the request again. If the same formula stays without an answer while others get one, make it simpler |
-| `503` "the custom limits of orgs/acme cannot be read" (reason `CUSTOM_LIMITS_UNREADABLE`) | what is stored is damaged, or of another version. If the platform was just updated, or put back to the version before, ask its operator first: the limits may be read again later. Else an `admin` deletes all of them, with `torngat custom-limit delete-all ORG` or `DELETE /v1/orgs/{org}/constraints/custom`, and makes them again. That is refused while they can be read |
+| `503` "the custom constraints of orgs/acme cannot be read" (reason `CUSTOM_CONSTRAINTS_UNREADABLE`) | what is stored is damaged, or of another version. If the platform was just updated, or put back to the version before, ask its operator first: the constraints may be read again later. Else an `admin` deletes all of them, with `torngat custom-constraint delete-all ORG` or `DELETE /v1/orgs/{org}/constraints/custom`, and makes them again. That is refused while they can be read |
 
 <a id="quota"></a>
 
@@ -269,56 +269,56 @@ torngat project quota reset acme/web
   `get`, the answer to a change has the limits alone, and not `usage`, `over` or `organization_limits`.
 - They limit a project, not a person. Who may create projects can make another one, which has no limits of its own until you set
   some, and use what the organization may have. So can an `admin` of the project who may create projects: they delete it and make it again.
-- While the project or the organization is frozen, they cannot be changed. They go with the project when it is deleted.
+- While the project or the organization is suspended, they cannot be changed. They go with the project when it is deleted.
 
-## When the operator froze it
+## When the operator suspended it
 
-The platform's operator can **freeze** a project, or your whole organization: nothing in it can be changed until the operator
-lifts the freeze, and, at the level `stopped`, the instances in it are stopped and none starts. The freeze deletes nothing.
+The platform's operator can **suspend** a project, or your whole organization: nothing in it can be changed until the operator
+resumes the suspension, and, at the level `stopped`, the instances in it are stopped and none starts. The suspension deletes nothing.
 Your settings stay: the instances that should run start again by themselves then.
 
-- `GET /v1/orgs/{org}/freezes` lists the freezes on your organization and its projects: what is frozen (`project`; without
-  it, the whole organization), since when (`time`), and the operator's `reason`. A freeze whose record is damaged has no
-  `reason` and no `time`; it freezes all the same. The list is asked on the organization: with a role on one project alone
-  you see in the `status.message` of its instances that it is frozen, and not why. Ask an administrator of your organization.
+- `GET /v1/orgs/{org}/suspensions` lists the suspensions on your organization and its projects: what is suspended (`project`; without
+  it, the whole organization), since when (`time`), and the operator's `reason`. A suspension whose record is damaged has no
+  `reason` and no `time`; it suspends all the same. The list is asked on the organization: with a role on one project alone
+  you see in the `status.message` of its instances that it is suspended, and not why. Ask an administrator of your organization.
 - `level` says how far it goes. `stopped`: the instances are off. `changes`: they run, and one that should run is started, but
-  you cannot change, start or stop any. When both a project and its organization are frozen, the stricter one counts. The
+  you cannot change, start or stop any. When both a project and its organization are suspended, the stricter one counts. The
   operator can change the level.
 - `deletes` says whether you can delete what is in it: `refused`, or `allowed` when the operator lets you. With `allowed`,
-  your people who may delete instances, volumes, images, networks and, in a frozen organization, projects can do so. **A
-  deleted volume is erased for good.** Only what is frozen itself, the project or the organization, cannot be deleted. When
-  both a project and its organization are frozen, both freezes must say `allowed`.
-- At `stopped`, a frozen instance does not run, and its `status.message` says that the operator froze it. One that was running becomes
+  your people who may delete instances, volumes, images, networks and, in a suspended organization, projects can do so. **A
+  deleted volume is erased for good.** Only what is suspended itself, the project or the organization, cannot be deleted. When
+  both a project and its organization are suspended, both suspensions must say `allowed`.
+- At `stopped`, a suspended instance does not run, and its `status.message` says that the operator suspended it. One that was running becomes
   `stopped`; one that no node had yet waits in `pending`.
-- Every create, change and, unless `deletes` is `allowed`, delete in what is frozen is refused with
+- Every create, change and, unless `deletes` is `allowed`, delete in what is suspended is refused with
   `403 PERMISSION_DENIED`, a start of an instance, the parts of an image's upload, giving or taking away a role, and changing
   your own roles, your tags, your deny rules and your organization's limits too. What is also over a limit gets the
-  freeze's refusal, and that of the limit after the lift. Someone who must lose access meanwhile is removed at your
+  suspension's refusal, and that of the limit after the suspension ends. Someone who must lose access meanwhile is removed at your
   identity provider: they cannot sign in again, but the session they have goes on to its end (1 hour after they signed in
   unless you chose another time, 24 hours at most). To stop them at once, disable the identity provider: that signs out
-  everybody of it, until the lift. If you signed in with that provider yourself, add `--acknowledge-lock-out`: you are signed out
-  too. A service account can still be turned off (`disabled`), and not on again before the lift, and a key of
-  it removed; a request that turns it off and changes anything else is refused. The message says what is frozen and the operator's reason. In `details`, `reason` is `FROZEN`, and
-  `metadata` has the frozen `resource`, the id of the `freeze`, its `level` and the operator's reason as
-  `freeze_reason`; only `resource` when the freeze's record is damaged. Someone who may not make the change anyway gets
-  the usual refusal, which does not speak of the freeze.
-- You can still sign in, read everything, and open the console of an instance. An administrator of a frozen organization can
+  everybody of it, until the suspension ends. If you signed in with that provider yourself, add `--acknowledge-lock-out`: you are signed out
+  too. A service account can still be turned off (`disabled`), and not on again before the suspension ends, and a key of
+  it removed; a request that turns it off and changes anything else is refused. The message says what is suspended and the operator's reason. In `details`, `reason` is `SUSPENDED`, and
+  `metadata` has the suspended `resource`, the id of the `suspension`, its `level` and the operator's reason as
+  `suspension_reason`; only `resource` when the suspension's record is damaged. Someone who may not make the change anyway gets
+  the usual refusal, which does not speak of the suspension.
+- You can still sign in, read everything, and open the console of an instance. An administrator of a suspended organization can
   still **disable** an identity provider, for example when its signing key was stolen, but not enable it again before the
-  lift. For the one they signed in with, that needs `--acknowledge-lock-out`, and nobody of it signs in before the lift.
-  They can also take away the secret of its web client (`torngat provider web-secret remove`), and give none before the lift.
-  They can also end an agreement with [another organization](other-organizations.md) (`torngat outside delete`), in both
-  directions at once, and not agree again before the lift, and take back that a service account may act in another organization
-  (`torngat service-account outside delete`), or that one of yours trusts another organization's (`torngat service-account trust delete`).
+  resume. For the one they signed in with, that needs `--acknowledge-lock-out`, and nobody of it signs in before the suspension ends.
+  They can also take away the secret of its web client (`torngat provider web-secret remove`), and give none before the suspension ends.
+  They can also end an agreement with [another organization](external-organizations.md) (`torngat external-org delete`), in both
+  directions at once, and not agree again before the suspension ends, and take back that a service account may act in another organization
+  (`torngat service-account external-org delete`), or that one of yours trusts another organization's (`torngat service-account trust delete`).
   Who may ask for a role for a time can be removed too (`torngat access eligible remove`), and a request for one cancelled
-  (`torngat access request cancel`, `deny`), or the role that it gave (`revoke`); nobody asks or approves before the lift.
-- An instance that was being deleted when the freeze came is stopped, at both levels, and stays until the lift, or until the operator allows deletes, then
+  (`torngat access request cancel`, `deny`), or the role that it gave (`revoke`); nobody asks or approves before the suspension ends.
+- An instance that was being deleted when the suspension came is stopped, at both levels, and stays until the suspension ends, or until the operator allows deletes, then
   goes by itself; its
   operation still says "waiting for the instance's node to stop it". A volume or an image
   that was being deleted is deleted.
-- An upload that was not finished can go on after the lift. The parts that you sent are kept, and you have a day again
-  before an unfinished upload is removed. A part that you were sending when the freeze came may have arrived or not: read
+- An upload that was not finished can go on after the suspension ends. The parts that you sent are kept, and you have a day again
+  before an unfinished upload is removed. A part that you were sending when the suspension came may have arrived or not: read
   the upload to see.
-- Only the operator can lift a freeze. Ask them, and name what is frozen.
+- Only the operator can end a suspension. Ask them, and name what is suspended.
 
 ## Delete a project
 

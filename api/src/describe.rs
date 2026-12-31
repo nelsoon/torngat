@@ -30,7 +30,7 @@ pub const EXCHANGE: &str = "Asks no permission: for people of this organization,
 pub const OWN_SESSION: &str = "Asks no permission: about the session that the request is made with. \
     An administrator's key has none.";
 /// Of the one that gives a session at another organization.
-pub const VISIT: &str = "Asks no permission: for a person of this organization, with their session \
+pub const SWITCH: &str = "Asks no permission: for a person of this organization, with their session \
     here, and for a service account of it, with its key. The answer has a session at the other \
     organization. An administrator's key gets none.";
 /// Of a call that nobody has to be known for.
@@ -62,27 +62,27 @@ pub const ACCESS_REQUESTS: &str = "For people who are signed in to this organiza
 /// Of the request for a role for a time.
 pub const ASK_FOR_ACCESS: &str = "For the people whom the eligibility names as who may ask, whatever \
     their roles: no permission lets anyone else ask, and an administrator's key cannot. It gives nothing \
-    until one of the approvers approves it. Refused while the organization, or the project, is frozen.";
+    until one of the approvers approves it. Refused while the organization, or the project, is suspended.";
 /// Of the answer yes to one.
 pub const APPROVE_ACCESS_REQUEST: &str = "For the approvers whom the eligibility names, whatever their \
     roles, and never for the person who asked: no permission lets anyone else approve, and an \
     administrator's key cannot. It gives what was asked, or the less that the body says, as a role binding \
     that ends at its time. A request of the platform's support is approved with the permission \
-    `iam.accessRequests.approveSupport` on the organization, by one of its people or its emergency account, \
-    who hold all of what they approve. Refused while the organization, or the project, is frozen.";
+    `iam.accessRequests.approveSupport` on the organization, by one of its people or its super admin, \
+    who hold all of what they approve. Refused while the organization, or the project, is suspended.";
 /// Of the denial.
 pub const DENY_ACCESS_REQUEST: &str = "For the approvers whom the eligibility names, and never for the \
     person who asked; of a request of the platform's support, for one of the organization's people or its \
-    emergency account with the permission `iam.accessRequests.approveSupport`. It gives nothing, so it is \
-    answered while the organization is frozen too.";
+    super admin with the permission `iam.accessRequests.approveSupport`. It gives nothing, so it is \
+    answered while the organization is suspended too.";
 /// Of the end of what was approved.
 pub const REVOKE_ACCESS_REQUEST: &str = "For whoever asked, for the approvers whom the eligibility names \
     and for whoever has the permission `iam.accessRequests.revoke`. It removes the role binding of an \
-    active request. It only takes away, so it is answered while the organization is frozen too.";
+    active request. It only takes away, so it is answered while the organization is suspended too.";
 /// Of the cancelling of one.
 pub const CANCEL_ACCESS_REQUEST: &str = "For whoever asked, for the approvers whom the eligibility names \
     and for whoever has the permission `iam.accessRequests.cancel`, which one that cannot be read needs. It \
-    only takes away, so it is answered while the organization is frozen too.";
+    only takes away, so it is answered while the organization is suspended too.";
 /// Of a call for an administrator's key alone: no role holds its permission, or its handler refuses
 /// everyone else.
 pub const KEY_ALONE: &str = "Only an administrator's key can make this call: anyone else is \
@@ -118,7 +118,7 @@ pub const PARAMETERS: &[(&str, &str)] = &[
     (
         "all",
         "`true`: all the tags are taken off, also those that cannot be read. In place of `key_uid`, \
-         and only for the organization's emergency account, or in `system` an administrator's key.",
+         and only for the organization's super admin, or in `system` an administrator's key.",
     ),
     ("binding", "The role binding's id: its `metadata.uid`."),
     (
@@ -130,7 +130,11 @@ pub const PARAMETERS: &[(&str, &str)] = &[
         "`leader`: a read is answered from the newest state, never from a copy that may be some \
          seconds old.",
     ),
-    ("custom_limit_id", "The name of the new custom limit."),
+    ("constraint", "The custom constraint's name."),
+    (
+        "custom_constraint_id",
+        "The name of the new custom constraint.",
+    ),
     ("deny_rule_id", "The name of the new deny rule."),
     ("eligibility", "The eligibility's id: its `metadata.uid`."),
     (
@@ -160,7 +164,6 @@ pub const PARAMETERS: &[(&str, &str)] = &[
         "The `key_uid` of the tag to take off, for one whose key has no name any more.",
     ),
     ("keys/{key}", "The name of the service account's key."),
-    ("limit", "The custom limit's name."),
     (
         "min_revision",
         "A state at least as new as this one is read: an etag that the server gave, without its \
@@ -243,7 +246,7 @@ pub const PARAMETERS: &[(&str, &str)] = &[
     (
         "state",
         "Of role removals: `running`, also if absent, those that are not over; `ended`, those that \
-         are. Of freezes: `in_force`, also if absent; `lifted`, those of before.",
+         are. Of suspensions: `in_force`, also if absent; `resumed`, those of before.",
     ),
     ("storage_pool_id", "The name of the new storage pool."),
     ("tagBindings/{key}", "The name of the tag's key."),

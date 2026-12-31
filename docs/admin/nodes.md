@@ -73,15 +73,15 @@ name. A token without `node` is not concerned, and neither is a name you only
 |---|---|
 | List nodes | `GET /v1/platform/nodes` |
 | Set a node's roles or target host version | `PATCH /v1/platform/nodes/{node}` ([Roles](#roles), [Target host version](#target-host-version)) |
-| Roles new nodes receive | `GET`, `PUT /v1/platform/settings/newnodes` ([Give roles to new nodes automatically](#give-roles-to-new-nodes-automatically)) |
+| Roles new nodes receive | `GET`, `PUT /v1/platform/settings/defaultnoderoles` ([Give roles to new nodes automatically](#give-roles-to-new-nodes-automatically)) |
 | Register a node in advance, list, delete | `POST /v1/platform/nodeRegistrations?node_registration_id={node}`, `GET /v1/platform/nodeRegistrations[/{node}]`, `DELETE /v1/platform/nodeRegistrations/{node}` ([Register a node in advance](#register-a-node-in-advance)) |
 | Set a node's labels | `PATCH /v1/platform/nodes/{node}` with `{"etag": ..., "labels": {...}}` ([Labels](#labels)) |
 | List, revoke tokens | `GET /v1/platform/joinTokens`, `DELETE /v1/platform/joinTokens/{id}` |
 | Renewal token for a node whose certificate expired | `POST /v1/platform/nodes/{node}:renewalToken` ([below](#a-node-whose-certificate-has-expired)) |
 | Allow nodes without a TPM | `PUT /v1/platform/settings/tpm` with `{"required": false}` (weaker) |
-| Boot proof setting | `GET`, `PUT /v1/platform/settings/boot` ([Boot proof](#boot-proof)) |
+| Boot attestation setting | `GET`, `PUT /v1/platform/settings/boot` ([Boot attestation](#boot-attestation)) |
 
-## Boot proof
+## Boot attestation
 
 With its TPM as witness, a node proves to the controller what it booted: Secure Boot was on, the firmware's Secure
 Boot lists (PK, KEK, db) held only certificates you accept, and every boot component (boot loader, kernel image, option
@@ -90,7 +90,7 @@ PCR 7 and PCR 11 over a fresh number the controller chose, with a key the join p
 sends its boot event log; the controller checks that the log gives the PCR 7 the TPM signed, then reads the Secure
 Boot state from it.
 
-It is checked when a node joins. While boot proof is **required**, a node that cannot prove its boot, or whose boot is
+It is checked when a node joins. While boot attestation is **required**, a node that cannot prove its boot, or whose boot is
 not accepted, is refused and its token kept. While it is not required, the node joins anyway and the result is shown.
 
 The setting is at `/v1/platform/settings/boot`:
@@ -103,14 +103,14 @@ Each list holds the SHA-256 of a certificate's DER encoding (64 lowercase hex di
 and `db` are the certificates accepted in the firmware's list of that name (every certificate there must be in its list;
 an entry that is not a certificate, such as an image hash in db, is not accepted); `boot` are the certificates accepted
 to verify boot components (each must also be in db). `torngatd init` records those of its own machine's boot, prints the SHA-256 and
-the subject of each (so that you can tell a vendor's certificate from a test key), and makes boot proof required when TPMs are; on a machine without Secure Boot or without a boot event log it makes
-it optional and says so (`--boot-proof required` refuses instead, `--boot-proof optional` never requires it). A boot
+the subject of each (so that you can tell a vendor's certificate from a test key), and makes boot attestation required when TPMs are; on a machine without Secure Boot or without a boot event log it makes
+it optional and says so (`--boot-attestation required` refuses instead, `--boot-attestation optional` never requires it). A boot
 event log that is there but cannot be read (or is larger than 1 MiB, or does not parse) stops `init` while TPMs are
-required: fix it, or choose `--boot-proof optional`. A cluster made before
-boot proof has no setting: it then counts as required when TPMs are, with nothing accepted, so no node can join until
-you set it (see [Updates and changes](changes.md#boot-proof-at-join)).
+required: fix it, or choose `--boot-attestation optional`. A cluster made before
+boot attestation has no setting: it then counts as required when TPMs are, with nothing accepted, so no node can join until
+you set it (see [Updates and changes](changes.md#boot-attestation-at-join)).
 
-Change it with the CLI ([cli](cli.md#boot-proof)), for instance when you rotate a Secure Boot key: accept the new
+Change it with the CLI ([cli](cli.md#boot-attestation)), for instance when you rotate a Secure Boot key: accept the new
 certificate before any node boots with it, and stop accepting the old one once none does.
 
 ```sh
@@ -121,11 +121,11 @@ torngat boot remove-signer boot --cert old-db.pem
 torngat boot set-required true                     # or false
 ```
 
-While boot proof is required, a change that would refuse every join (a list that accepts nothing) or that accepts a
+While boot attestation is required, a change that would refuse every join (a list that accepts nothing) or that accepts a
 certificate for boot without accepting it in db is refused, and `torngat boot show` says when the setting as it stands
 refuses every join. To fill the setting in from nothing, set it not required first, add the certificates, then require
 it. Each command reads the setting and writes it back only if nobody changed it meanwhile: if someone did, it is
-refused (`409`), and you run it again. A node whose key is in a file cannot prove its boot: while boot proof is required,
+refused (`409`), and you run it again. A node whose key is in a file cannot prove its boot: while boot attestation is required,
 such a node cannot join.
 
 What a certificate in `boot` accepts, in practice: every boot component that certificate ever signed, older versions
@@ -137,9 +137,9 @@ accepts every boot loader it signed too. Machines that boot through an intermedi
 or `no_answer`), `reason` when it did not pass, and, when the TPM vouched for them, `pcr7`, `pcr11` (hex) and the TPM's
 `reset_count`, `restart_count` and `clock_safe`. PCR 11 (what the operating system's own boot measured) and the counters
 are shown and judged by nothing: `passed` does not cover them. Only
-administrators can read it. `cannot_prove` means the node has no TPM key, joined before boot proof (join it again to
+administrators can read it. `cannot_prove` means the node has no TPM key, joined before boot attestation (join it again to
 give it one), or runs a release that cannot answer. The reasons are listed in
-[troubleshooting](troubleshooting.md#boot-proof).
+[troubleshooting](troubleshooting.md#boot-attestation).
 
 What a check proves is the boot as it was when the TPM signed: not what was done on the node since (root on the node
 can still change it while it runs), not which signed version of the operating system booted, and nothing about the
@@ -205,10 +205,10 @@ You can set the roles every node receives when it joins, so that a new machine t
 `set-roles` of its own:
 
 ```sh
-torngat new-nodes show                      # {"roles": [], "etag": "..."}: no role, the default
-torngat new-nodes set-roles compute         # every node that joins from now on gets compute
-torngat new-nodes set-roles compute,storage
-torngat new-nodes set-roles none            # back to no role
+torngat default-node-roles show                      # {"roles": [], "etag": "..."}: no role, the default
+torngat default-node-roles set compute         # every node that joins from now on gets compute
+torngat default-node-roles set compute,storage
+torngat default-node-roles set none            # back to no role
 ```
 
 - **Only at the join.** A node receives these roles in the same step as its join, and never afterwards. Changing the
@@ -225,7 +225,7 @@ torngat new-nodes set-roles none            # back to no role
 - **A machine that must not get these roles** (a future controller, for example): best, [register it in
   advance](#register-a-node-in-advance) with no role (`torngat node register <node>`): its registration decides,
   not this setting. Or run
-  `torngat new-nodes set-roles none` before its `torngatd join`, and set the roles back once it has joined. The
+  `torngat default-node-roles set none` before its `torngatd join`, and set the roles back once it has joined. The
   setting is for the whole cluster: any other node that joins meanwhile also gets no role. Otherwise, run
   `torngat node set-roles <node> none` after `torngatd join` and **before** you start `torngatd` on it: nothing is
   placed on a `joining` node, and taking `compute` away then removes it at once. Once `torngatd` has connected, the
@@ -235,10 +235,10 @@ torngat new-nodes set-roles none            # back to no role
   kept: run `torngatd join` again.
 - The controller logs each join with the roles the node received (`roles=compute, from the automatic setup`, or
   `roles=none`). If the stored setting cannot be read (written by another release, for example), nodes join with no
-  role and the controller logs an error; `torngat new-nodes show` then fails, and `torngat new-nodes set-roles`
+  role and the controller logs an error; `torngat default-node-roles show` then fails, and `torngat default-node-roles set`
   replaces the value.
 
-The API takes the same setting at `/v1/platform/settings/newnodes`: `{"roles": ["compute"]}`. Send back the `etag`
+The API takes the same setting at `/v1/platform/settings/defaultnoderoles`: `{"roles": ["compute"]}`. Send back the `etag`
 that `GET` gave to make the change only if nobody changed it since (`409` otherwise). Only an administrator can read
 or change it.
 
@@ -479,7 +479,7 @@ has no error, and the role becomes `ready`.
 torngat node set-roles n2 storage                    # compute taken away: removal 1 of compute opens
 torngat node removals                                # what still holds the node
 torngat node force-remove n2 compute --wait 30m      # stop what is left, in 30 minutes
-torngat node withdraw-force n2                       # changed your mind before it started
+torngat node cancel-force-remove n2                       # changed your mind before it started
 torngat node set-roles n2 compute,storage            # give it back: the removal is cancelled
 ```
 
@@ -501,9 +501,9 @@ that still hold the node (`org/project/name`, and whether each has a disk on the
   for each instance, what the force will do to it, and asks you to type the node's name (`--confirm <node>` to give
   it on the command line). The force is due 60 minutes after you ask, or after `--wait` (`0`, `90s`, `30m`, `2h`; at
   most `24h`; `0` is at once). Until it starts you can ask it again with another wait (counted from the new request)
-  or withdraw it (`torngat node withdraw-force <node>`): the removal goes on as a normal one. Once it has started,
+  or cancel it (`torngat node cancel-force-remove <node>`): the removal goes on as a normal one. Once it has started,
   nothing changes it. The API is `POST /v1/platform/nodes/{node}:forceRemoveRole` with
-  `{"role": "compute", "number": N, "wait_seconds": S}` and `POST /v1/platform/nodes/{node}:withdrawForce` with
+  `{"role": "compute", "number": N, "wait_seconds": S}` and `POST /v1/platform/nodes/{node}:cancelForceRemoveRole` with
   `{"role": "compute", "number": N}`.
 - **When the force is due**, the leading controller records that it started, once, and tells the node. The node gives
   every guest 120 seconds to shut down, then stops what is left ([below](#what-a-node-runs-from-its-roles)), and
@@ -516,7 +516,7 @@ that still hold the node (`org/project/name`, and whether each has a disk on the
 - **A node that does not report** (off, unreachable) keeps its instances: nothing is taken off a node that has not
   said it stopped them. Bring it back, or [remove the node](#remove-a-node) once it is gone for good.
 - **Giving `compute` back** cancels a removal that has no force, in the same write. It is refused while a force
-  waits (`withdraw the force first`) and once the force has started (`the removal cannot be cancelled`): give it back
+  waits (`cancel the force first`) and once the force has started (`the removal cannot be cancelled`): give it back
   once the removal is over.
 - The controller logs every step with the fingerprint of the administrator's key that asked it (`by`), or, for a
   person, what they are called and the uid of their identity provider.
@@ -629,7 +629,7 @@ with its files in `/var/lib/torngat-controller-tenant`: it answers the customers
 uploads of projects there, and holds no connection to a node: a console goes through the serving program. It stops and
 restarts with the controller program. The extension of a release also has the **formula program**,
 which runs twice: `torngat-formulas.service`, as the user `torngat-formulas`, checks and runs the formulas of customers'
-custom limits, and `torngat-formulas-conditions.service`, as the user `torngat-formulas-conditions`, judges the conditions of roles
+custom constraints, and `torngat-formulas-conditions.service`, as the user `torngat-formulas-conditions`, judges the conditions of roles
 and deny rules. While the first does not run on a controller, customers with such limits get
 `503` there for what these are on; without the second, so does whoever a condition could let in or hold back. Neither has files or a network. They start and stop with the controller program too; do not
 enable or start them yourself. Their logs are `journalctl -u torngat-formulas` and `journalctl -u
@@ -959,7 +959,7 @@ cluster CA's key and the platform key until it reports its membership cleared.
 
 ### End a removal's wait from the controller
 
-`torngat member forget <node>` (or `torngat node force-remove <node> <role>`, for one role) stops the cluster's wait
+`torngat member remove <node>` (or `torngat node force-remove <node> <role>`, for one role) stops the cluster's wait
 for a removed membership the node never reported cleared. It erases nothing on the node, and sends it nothing: it
 only records that the wait ended, by your administrator key. It shows first what that machine may still hold, and
 asks you to type the node's name:
@@ -1004,7 +1004,7 @@ for the machine to report its membership cleared, which it never will. To take i
 1. If the cluster lost its majority with it, do
    [a recovery](backup.md#a-cluster-that-lost-most-of-its-controllers) first. Otherwise take its role away
    ([Removing a controller](#removing-a-controller)) and wait until its membership is `removed`.
-2. Run `torngat member forget <node>` ([above](#end-a-removals-wait-from-the-controller)). `torngat node removals`
+2. Run `torngat member remove <node>` ([above](#end-a-removals-wait-from-the-controller)). `torngat node removals`
    no longer lists it as waiting. The forget revokes nothing: the lost machine may still hold the cluster CA's key and
    the platform key, and anyone who holds its disk holds them (see
    [End a removal's wait from the controller](#end-a-removals-wait-from-the-controller)).

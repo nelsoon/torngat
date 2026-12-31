@@ -350,7 +350,8 @@ impl Authorized {
     /// name, everybody who belongs there reads it, and so whoever may change it
     /// (`each_changed_object_has_a_permission_to_read_it`).
     pub(crate) async fn may_read(&self) -> Result<bool, ApiError> {
-        let (Some(asked), On::Node(on) | On::PastAFreeze(on) | On::Stop(on)) = &self.proof.asked
+        let (Some(asked), On::Node(on) | On::PastASuspension(on) | On::Stop(on)) =
+            &self.proof.asked
         else {
             return Ok(false);
         };
@@ -367,12 +368,14 @@ impl Authorized {
         }
     }
 
-    /// On a route that a freeze lets through ([`On::PastAFreeze`]), for a body that asks for another
-    /// change than the one it does so for: refused under a freeze, as on any other route. It is part of
-    /// the proof ([`Authorized::also`]): a freeze that comes before the write refuses it too.
-    pub(crate) async fn unless_frozen(&self) -> Result<(), ApiError> {
+    /// On a route that a suspension lets through ([`On::PastASuspension`]), for a body that asks for another
+    /// change than the one it does so for: refused under a suspension, as on any other route. It is part of
+    /// the proof ([`Authorized::also`]): a suspension that comes before the write refuses it too.
+    pub(crate) async fn unless_suspended(&self) -> Result<(), ApiError> {
         match &self.proof.asked {
-            (Some(asked), On::PastAFreeze(on) | On::Stop(on)) => self.also_now(*asked, on).await,
+            (Some(asked), On::PastASuspension(on) | On::Stop(on)) => {
+                self.also_now(*asked, on).await
+            }
             _ => Ok(()),
         }
     }
@@ -422,13 +425,13 @@ impl Authorized {
         self.lacks_as(permission, On::Node(on.into())).await
     }
 
-    /// [`Authorized::lacks`] of what a freeze does not refuse: it only takes away.
-    pub(crate) async fn lacks_past_a_freeze(
+    /// [`Authorized::lacks`] of what a suspension does not refuse: it only takes away.
+    pub(crate) async fn lacks_past_a_suspension(
         &self,
         permission: Permission,
         on: impl Into<Node>,
     ) -> Result<Option<ApiError>, ApiError> {
-        let on = On::PastAFreeze(on.into());
+        let on = On::PastASuspension(on.into());
         self.lacks_as(permission, on).await
     }
 
@@ -450,7 +453,7 @@ impl Authorized {
 
     /// Whether the caller is of another organization, a person or a service.
     pub(crate) fn is_a_guest_s(&self) -> bool {
-        self.caller.visitor().is_some()
+        self.caller.guest().is_some()
     }
 
     /// Asks whether the caller holds all of what the request gives, on what it is about, as nobody

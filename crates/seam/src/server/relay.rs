@@ -1,6 +1,6 @@
 //! The two services the controller program asks of the serving program (protocol 6, #144 S2-6b),
 //! on the serving socket (the gate refuses them to the scheduling caller by name): the boot
-//! proof's relay (`Relay.ProveBoot`, [`Relays`]) and the serving program's state
+//! attestation's relay (`Relay.ProveBoot`, [`Relays`]) and the serving program's state
 //! (`Serving.State`, [`States`]); the second also on the customers' program's socket, for that
 //! program's state (protocol 17, #571). Each is one call per connection and one at a time on the
 //! socket: a newer call replaces the older, which ends `ABORTED` ([`REPLACED`]). Neither is among

@@ -17,11 +17,11 @@
 //! says that one is sent before it is, a new one is stored before anything else is asked, and one that
 //! may have been used is not sent again.
 //!
-//! A visit, the session of a guest at another organization ([`visit`]), is made of a session at the
+//! A switch, the session of a guest at another organization ([`switch`]), is made of a session at the
 //! person's own, whose name its file holds, and is over when that one is. So nothing else renews it: that
-//! one is renewed if it must be, and another visit is made of it.
+//! one is renewed if it must be, and another switch is made of it.
 //!
-//! A visit of a service account ([`ByKey`]) is made of its key instead, and used beside it alone. Its file
+//! A switch of a service account ([`ByKey`]) is made of its key instead, and used beside it alone. Its file
 //! says where the key's file is and which key it was made with, and holds nothing secret of the key.
 //!
 //! A session is of one cluster, whose CA certificate it holds: with another cluster's address and CA,
@@ -42,8 +42,8 @@ use serde_json::Value;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use torngat_api::Name;
-use torngat_api::outside::AccountReference;
-use torngat_api::session::{ActAs, CreateVisitRequest};
+use torngat_api::external::ExternalId;
+use torngat_api::session::{ImpersonateRequest, SwitchSessionRequest};
 use zeroize::Zeroizing;
 
 use crate::Cli;
@@ -54,6 +54,7 @@ use crate::http::{ApiError, Client, ClusterCa, KeyFile, TIMEOUT, customer_in, lo
 use crate::issuer::{self, NotRenewed, Renewed};
 use crate::login_file::LoginFile;
 use crate::output::{self, FileArg};
+use crate::service_account::AccountName;
 
 /// The file's format.
 const VERSION: u32 = 3;
@@ -134,7 +135,7 @@ pub struct Session {
     ends: Option<OffsetDateTime>,
     /// What it is renewed with; absent: it ends at `until`.
     pub refresh: Option<Refresh>,
-    /// Of a person's visit, what it was made of.
+    /// Of a person's switch, what it was made of.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     home: Option<Home>,
 }
@@ -146,11 +147,12 @@ pub struct Session {
 enum Whose {
     /// A person, at an identity provider.
     Provider(AtProvider),
-    /// The organization's emergency account.
-    Emergency {},
+    /// The organization's super admin.
+    #[serde(rename = "emergency")]
+    SuperAdmin {},
     /// A local user of the organization, by their uid.
     LocalUser { uid: String },
-    /// A service account of another organization, on a visit.
+    /// A service account of another organization, on a switch.
     ServiceAccount(ByKey),
 }
 
@@ -164,7 +166,7 @@ impl Whose {
             (Self::Provider(a), Self::Provider(b)) => {
                 a.issuer == b.issuer && a.subject == b.subject
             }
-            (Self::Emergency {}, Self::Emergency {}) => true,
+            (Self::SuperAdmin {}, Self::SuperAdmin {}) => true,
             (Self::LocalUser { uid: a }, Self::LocalUser { uid: b }) => a == b,
             (Self::ServiceAccount(a), Self::ServiceAccount(b)) => {
                 a.organization == b.organization && a.act_as.account == b.act_as.account
@@ -184,11 +186,19 @@ pub struct AtProvider {
     pub subject: String,
 }
 
+/// The service account of another organization that one acts as, as the session's file keeps it.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ActAs {
+    account: Name,
+    reference: ExternalId,
+}
+
 /// A service account of `organization`, by its key, and whom it acts as.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ByKey {
-    /// Where each command reads the key. With another one put there later, another visit is made.
+    /// Where each command reads the key. With another one put there later, another switch is made.
     key_file: PathBuf,
     /// The fingerprint of the key that the session was made with, which is public.
     key: String,
@@ -198,25 +208,36 @@ struct ByKey {
 
 impl ByKey {
     /// A session at `to`, by the key that `c` proves. `need` as in [`exchange`].
-    async fn visited(&self, c: &Client, to: &Name, need: bool) -> Result<Made, ApiError> {
-        let (path, body) = visit_request(&self.organization, to, Some(self.act_as.clone()))?;
+    async fn switched_to(&self, c: &Client, to: &Name, need: bool) -> Result<Made, ApiError> {
+        let (path, body) = switch_request(&self.organization, to, Some(self.act_as.clone()))?;
         ask(c, &path, &body, None, None, need).await
     }
 }
 
-/// The path and the body that ask `home` for a session at `to`.
-fn visit_request(
+/// The path and the body that ask `home` for a session at `to`: a switch, or with `act_as` an
+/// impersonation.
+fn switch_request(
     home: &Name,
     to: &Name,
     act_as: Option<ActAs>,
 ) -> Result<(String, Bytes), ApiError> {
     let organization = to.clone();
-    let asked = CreateVisitRequest {
-        organization,
-        act_as,
+    let (verb, body) = match act_as {
+        None => (
+            "switch",
+            serde_json::to_vec(&SwitchSessionRequest { organization }),
+        ),
+        Some(ActAs { account, reference }) => (
+            "impersonate",
+            serde_json::to_vec(&ImpersonateRequest {
+                organization,
+                service_account: account,
+                external_id: reference,
+            }),
+        ),
     };
-    let body = serde_json::to_vec(&asked).map_err(|e| settled(e.to_string()))?;
-    Ok((format!("/v1/orgs/{home}/visits"), body.into()))
+    let body = body.map_err(|e| settled(e.to_string()))?;
+    Ok((format!("/v1/orgs/{home}/sessions:{verb}"), body.into()))
 }
 
 /// A session at a person's own organization, kept beside.
@@ -254,8 +275,8 @@ pub struct SignedIn {
 /// Whose passkey lets this command in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Account {
-    /// The organization's emergency account.
-    Emergency,
+    /// The organization's super admin.
+    SuperAdmin,
     /// A local user of the organization: who, their passkey says.
     User,
 }
@@ -421,14 +442,14 @@ impl Session {
     pub fn at_provider(&self) -> Option<&AtProvider> {
         match &self.whose {
             Whose::Provider(at) => Some(at),
-            Whose::Emergency {} | Whose::LocalUser { .. } | Whose::ServiceAccount(_) => None,
+            Whose::SuperAdmin {} | Whose::LocalUser { .. } | Whose::ServiceAccount(_) => None,
         }
     }
 
     fn by_key(&self) -> Option<&ByKey> {
         match &self.whose {
             Whose::ServiceAccount(by) => Some(by),
-            Whose::Provider(_) | Whose::Emergency {} | Whose::LocalUser { .. } => None,
+            Whose::Provider(_) | Whose::SuperAdmin {} | Whose::LocalUser { .. } => None,
         }
     }
 
@@ -489,7 +510,7 @@ impl Session {
 
     /// Whether it is at another organization than its holder's own: another one takes its place, and
     /// nothing makes it longer.
-    fn is_visit(&self) -> bool {
+    fn is_switch(&self) -> bool {
         self.home.is_some() || self.by_key().is_some()
     }
 
@@ -518,10 +539,10 @@ impl Session {
             .is_some_and(|ends| ends <= OffsetDateTime::now_utc())
     }
 
-    /// Whether a renewal can make it last longer. A visit is renewed by another one.
+    /// Whether a renewal can make it last longer. A switch is renewed by another one.
     fn can_be_renewed(&self) -> bool {
         let ahead = |ends| ends > self.until && !self.is_over();
-        self.is_visit() || (self.refresh.is_some() && self.ends.is_some_and(ahead))
+        self.is_switch() || (self.refresh.is_some() && self.ends.is_some_and(ahead))
     }
 
     /// Takes over what the API answered. What renews it goes when nothing is left to renew.
@@ -691,10 +712,10 @@ const MADE: u16 = 201;
 /// Where a code for a passkey of the `account` is handed in.
 fn redeem_path(organization: &Name, account: Account) -> String {
     let of = match account {
-        Account::Emergency => "",
+        Account::SuperAdmin => "",
         Account::User => "?account=user",
     };
-    format!("/v1/orgs/{organization}/emergency:redeem{of}")
+    format!("/v1/orgs/{organization}/passkeys:redeem{of}")
 }
 
 /// Refuses where the API takes no such code, and where nothing answers. Asked with no code: where one is
@@ -742,7 +763,7 @@ pub struct Place {
     failed: Mutex<Option<Failed>>,
     /// How many of those answers this command did not get.
     lost: AtomicU32,
-    /// Where the session is kept that the visit here is made of: one for the whole command, as what that one's
+    /// Where the session is kept that the switch here is made of: one for the whole command, as what that one's
     /// renewals came to holds for the next try too.
     home: Mutex<Option<Arc<Self>>>,
     /// What this command goes on with, as it could not be written.
@@ -811,8 +832,8 @@ impl Place {
     }
 
     /// Whether it is one at another organization than whose it is. Not where it cannot be read.
-    pub(crate) fn is_visit(&self) -> bool {
-        self.read().is_ok_and(|session| session.is_visit())
+    pub(crate) fn is_switch(&self) -> bool {
+        self.read().is_ok_and(|session| session.is_switch())
     }
 
     fn parse(&self, bytes: &[u8]) -> Result<Session, String> {
@@ -1028,7 +1049,7 @@ impl Place {
             let what_does = match customer_in(path) {
                 Some(_) => {
                     "for another organization, sign in there with `torngat login`, or make a session \
-                     there from this one with `torngat visit`, and give its name with --session"
+                     there from this one with `torngat org switch`, and give its name with --session"
                 }
                 None => "this needs an administrator's key (--key-file, without --session)",
             };
@@ -1055,7 +1076,7 @@ impl Place {
     fn key_of(&self, s: &Session) -> Result<Option<KeyFile>, String> {
         s.key(&format!(
             "the session {} is used with that key: put it back, or make the session again with \
-             `torngat visit` and the key's new place",
+             `torngat service-account impersonate` and the key's new place",
             self.name
         ))
     }
@@ -1124,9 +1145,9 @@ impl Place {
     }
 
     /// A session at `to` for the one kept here, which is the person's own. `need` as in [`exchange`].
-    async fn visited(&self, c: &Client, to: &Name, need: bool) -> Result<Made, ApiError> {
+    async fn switched_to(&self, c: &Client, to: &Name, need: bool) -> Result<Made, ApiError> {
         let of = self.read().map_err(settled)?.organization;
-        let (path, body) = visit_request(&of, to, None)?;
+        let (path, body) = switch_request(&of, to, None)?;
         let shown = self.token(c, &path, None).await?;
         match ask(c, &path, &body, Some(&shown.token), None, need).await {
             // Refused before its time: renewed once, as for any request.
@@ -1138,7 +1159,7 @@ impl Place {
         }
     }
 
-    /// The session that the visit `s` is made of, if it is still the same person's at the same organization.
+    /// The session that the switch `s` is made of, if it is still the same person's at the same organization.
     fn home_of(&self, s: &Session, home: &Home) -> Result<Arc<Self>, String> {
         let place = {
             let mut place = locked(&self.home);
@@ -1159,7 +1180,7 @@ impl Place {
         Ok(place)
     }
 
-    /// Has the API take the session for longer, for a new token of the provider; or makes another visit, of what
+    /// Has the API take the session for longer, for a new token of the provider; or makes another switch, of what
     /// this one was made of, and ends the old one. What came of it is stored. Without that, `s`
     /// stays as it was, and says why in `ended`.
     async fn renew(
@@ -1172,7 +1193,7 @@ impl Place {
     ) -> Result<(), String> {
         let lasted = s.lasts(Duration::ZERO, refused);
         let mut id = None;
-        if !s.is_visit() {
+        if !s.is_switch() {
             let unspent = locked(&self.unspent).take();
             id = unspent.filter(|id| !s.is_over() && issuer::is_ours(s, id));
         }
@@ -1181,9 +1202,9 @@ impl Place {
             let asked = if let Some(home) = &s.home {
                 let home = self.home_of(s, home)?;
                 // Boxed: it renews that session by this same function.
-                Box::pin(home.visited(c, &s.organization, !lasted)).await
+                Box::pin(home.switched_to(c, &s.organization, !lasted)).await
             } else if let Some(by) = s.by_key() {
-                by.visited(c, &s.organization, !lasted).await
+                by.switched_to(c, &s.organization, !lasted).await
             } else {
                 if id.is_none() {
                     id = self.new_token(lock, s, ended).await?;
@@ -1204,7 +1225,7 @@ impl Place {
                 id = None;
                 continue;
             }
-            let what = if s.is_visit() {
+            let what = if s.is_switch() {
                 "gives no new session"
             } else {
                 "does not renew the session"
@@ -1255,7 +1276,7 @@ impl Place {
         self.is_free(c, organization, replaced, None)?;
         match self.read().map(|s| s.whose) {
             Ok(Whose::LocalUser { .. }) => Err(self.taken("of a local user")),
-            Ok(Whose::Emergency {}) => Err(self.taken("of the emergency account")),
+            Ok(Whose::SuperAdmin {}) => Err(self.taken("of the super admin")),
             _ => Ok(()),
         }
     }
@@ -1280,7 +1301,7 @@ impl Place {
             }
             Ok(s) if s.by_key().is_some() => "of a service account".into(),
             Ok(s) if new.is_some_and(|new| !s.whose.is(new)) => match new {
-                Some(Whose::Emergency {}) => "that is not the emergency account's".into(),
+                Some(Whose::SuperAdmin {}) => "that is not the super admin's".into(),
                 _ => "of another person than the one who signed in now".into(),
             },
             _ => return Ok(()),
@@ -1368,7 +1389,7 @@ impl Place {
     ) -> Result<(), String> {
         self.has_folder()?;
         match account {
-            Account::Emergency => self.is_free(c, organization, None, Some(&Whose::Emergency {})),
+            Account::SuperAdmin => self.is_free(c, organization, None, Some(&Whose::SuperAdmin {})),
             Account::User => {
                 self.is_free(c, organization, None, None)?;
                 match self.read() {
@@ -1418,7 +1439,7 @@ impl Place {
             }
         })?;
         let whose = match account {
-            Account::Emergency => Whose::Emergency {},
+            Account::SuperAdmin => Whose::SuperAdmin {},
             Account::User => Whose::LocalUser {
                 uid: made.answer.who["subject"].as_str().unwrap_or("").into(),
             },
@@ -1442,19 +1463,19 @@ impl Place {
         &self.name
     }
 
-    /// Whether the session kept is an emergency account's.
-    fn is_the_emergency_account_s(&self) -> bool {
+    /// Whether the session kept is a super admin's.
+    fn is_the_super_admin_s(&self) -> bool {
         self.read()
-            .is_ok_and(|s| matches!(s.whose, Whose::Emergency {}))
+            .is_ok_and(|s| matches!(s.whose, Whose::SuperAdmin {}))
     }
 
-    /// Says so where the session is an emergency account's: it can do everything, and is no person's.
-    pub fn say_if_emergency(&self) -> Result<(), String> {
+    /// Says so where the session is a super admin's: it can do everything, and is no person's.
+    pub fn say_if_super_admin(&self) -> Result<(), String> {
         let s = self.read()?;
-        if matches!(s.whose, Whose::Emergency {}) {
+        if matches!(s.whose, Whose::SuperAdmin {}) {
             let until = s.until.to_offset(time::UtcOffset::UTC);
             eprintln!(
-                "as the emergency account of {}, until {:02}:{:02} UTC",
+                "as the super admin of {}, until {:02}:{:02} UTC",
                 s.organization,
                 until.hour(),
                 until.minute()
@@ -1465,9 +1486,9 @@ impl Place {
 
     /// Goes to the organization `to` with the session `home`, and keeps the session made there, in place of
     /// an earlier one of the same: for whom and until when.
-    async fn keep_visit(&self, c: &Client, home: &Self, to: &Name) -> Result<Told, String> {
+    async fn keep_switch(&self, c: &Client, home: &Self, to: &Name) -> Result<Told, String> {
         let of = home.read()?;
-        if of.is_visit() {
+        if of.is_switch() {
             return Err(format!(
                 "the session {} is at another organization than your own already, and no other is \
                  reached from there: choose the one at your own with --session",
@@ -1490,7 +1511,7 @@ impl Place {
         {
             return Err(self.taken_by("that is not one of these", "--as"));
         }
-        let made = home.visited(c, to, true).await;
+        let made = home.switched_to(c, to, true).await;
         let made = made.map_err(|e| format!("no session at {to}: {e}"))?;
         let s = Session {
             organization: to.clone(),
@@ -1507,7 +1528,7 @@ impl Place {
 
     /// Goes to the organization `to` as `by` says, whose key `c` proves, and keeps the session made there, in
     /// place of an earlier one of the same: for whom and until when.
-    async fn keep_visit_by_key(&self, c: &Client, by: ByKey, to: &Name) -> Result<Told, String> {
+    async fn keep_switch_by_key(&self, c: &Client, by: ByKey, to: &Name) -> Result<Told, String> {
         make_folder_of(&self.file("json"))?;
         self.has_folder()?;
         let lock = self.lock(LOCK_WAIT).await?.ok_or_else(|| self.in_use())?;
@@ -1518,7 +1539,7 @@ impl Place {
         {
             return Err(self.taken_by("that is not one of these", "--as"));
         }
-        let made = by.visited(c, to, true).await;
+        let made = by.switched_to(c, to, true).await;
         let made = made.map_err(|e| format!("no session at {to}: {e}"))?;
         let s = Session {
             version: VERSION,
@@ -1650,7 +1671,7 @@ fn private(file: &FileArg, m: &std::fs::Metadata, mode: &str) -> Result<(), Stri
     Ok(())
 }
 
-/// The one session of `dir`; `None` if there is none. An emergency account's counts only where there is no other:
+/// The one session of `dir`; `None` if there is none. A super admin's counts only where there is no other:
 /// a person's commands go on as that person.
 fn only(dir: PathBuf) -> Result<Option<Place>, String> {
     let entries = match std::fs::read_dir(&dir) {
@@ -1667,7 +1688,7 @@ fn only(dir: PathBuf) -> Result<Option<Place>, String> {
     places.sort_by(|a, b| a.name.cmp(&b.name));
     let names: Vec<_> = places.iter().map(|p| p.name.to_string()).collect();
     if places.len() > 1 {
-        let of_people = |p: &Place| !p.is_the_emergency_account_s();
+        let of_people = |p: &Place| !p.is_the_super_admin_s();
         if places.iter().any(of_people) {
             places.retain(of_people);
         }
@@ -1682,7 +1703,7 @@ fn only(dir: PathBuf) -> Result<Option<Place>, String> {
 }
 
 /// Where the session of the `account` of `organization` is kept: by the name given, or the organization's as
-/// that of any person, and the emergency account's by one that no person's session has.
+/// that of any person, and the super admin's by one that no person's session has.
 pub(crate) fn of_account(
     cli: &Cli,
     organization: &Name,
@@ -1691,7 +1712,7 @@ pub(crate) fn of_account(
     let name = match (&cli.session, account) {
         (Some(name), _) => name.clone(),
         (None, Account::User) => organization.clone(),
-        (None, Account::Emergency) => Name::new(format!("{organization}-emergency")).map_err(|_| {
+        (None, Account::SuperAdmin) => Name::new(format!("{organization}-super-admin")).map_err(|_| {
             format!("the name of {organization} is too long to name the session after: give --session NAME")
         })?,
     };
@@ -1762,65 +1783,82 @@ pub(crate) async fn logout(cli: &Cli) -> Result<(), String> {
 }
 
 #[derive(clap::Args, Debug)]
-pub(crate) struct VisitArgs {
-    /// The organization to go to
+pub(crate) struct SwitchArgs {
+    /// The organization to switch to
     #[arg(value_parser = crate::common::parse_name)]
     organization: Name,
     /// The name to keep the session there by. Default: the organization's
     #[arg(long = "as", value_name = "NAME", value_parser = crate::common::parse_name)]
     name: Option<Name>,
-    /// With the key of a service account (--key-file): the organization that it is of
-    #[arg(long, value_name = "ORG", requires = "account", value_parser = crate::common::parse_name)]
-    from: Option<Name>,
-    /// With a key: the service account of the other organization to act as, which trusts the key's
-    #[arg(long, requires = "reference", value_parser = crate::common::parse_name)]
-    account: Option<Name>,
-    /// With a key: the reference that your organization has for the other one (`torngat service-account
-    /// outside show`)
-    #[arg(long, requires = "from", value_parser = crate::service_account::parse_reference)]
-    reference: Option<AccountReference>,
 }
 
-/// `torngat visit`: a session at another organization for the one chosen, which is at the person's own, or
-/// for the service account whose key is chosen.
-pub(crate) async fn visit(c: &Client, cli: &Cli, a: &VisitArgs) -> Result<(), String> {
-    const NOT_BY_SESSION: &str = "--from, --account and --reference are for the key of a service \
-                                  account (--key-file), not for a session";
-    const BY_WHAT: &str = "this needs your session (--session), or with the key of a service \
-                           account --from, --account and --reference";
-    let c = c.customer()?;
-    let to = &a.organization;
-    let name = a.name.as_ref().unwrap_or(to).clone();
-    let place = Place::new(config_file("sessions")?, name);
-    let by = (&a.from, &a.account, &a.reference);
-    let (told, with) = match (c.session(), by) {
-        (Some(home), (None, None, None)) => {
-            let told = place.keep_visit(c, home, to).await?;
-            (told, format!("the session {}", home.name))
-        }
-        (None, (Some(from), Some(account), Some(reference))) => {
-            let file = std::path::absolute(key_file(cli)?.path());
-            let by = ByKey {
-                key_file: file.map_err(|e| format!("cannot tell where the key file is: {e}"))?,
-                key: c.key().ok_or(BY_WHAT)?.to_owned(),
-                organization: from.clone(),
-                act_as: ActAs {
-                    account: account.clone(),
-                    reference: reference.clone(),
-                },
-            };
-            let told = place.keep_visit_by_key(c, by, to).await?;
-            (told, "the key file, which stays where it is".into())
-        }
-        (Some(_), _) => return Err(NOT_BY_SESSION.into()),
-        (None, _) => return Err(BY_WHAT.into()),
-    };
+#[derive(clap::Args, Debug)]
+pub(crate) struct ImpersonateArgs {
+    /// The service account of the other organization to act as, which trusts the key's: ORG/ACCOUNT
+    #[arg(value_name = "ORG/ACCOUNT", value_parser = crate::service_account::parse_account)]
+    target: AccountName,
+    /// The organization that the key's service account is of
+    #[arg(long, value_name = "ORG", value_parser = crate::common::parse_name)]
+    from: Name,
+    /// The external ID that your organization has for the other one (`torngat service-account
+    /// external-org show`)
+    #[arg(long, value_parser = crate::service_account::parse_external_id)]
+    external_id: ExternalId,
+    /// The name to keep the session there by. Default: the organization's
+    #[arg(long = "as", value_name = "NAME", value_parser = crate::common::parse_name)]
+    name: Option<Name>,
+}
+
+/// Where the session at `to` is kept.
+fn kept_at(to: &Name, name: Option<&Name>) -> Result<Place, String> {
+    Ok(Place::new(
+        config_file("sessions")?,
+        name.unwrap_or(to).clone(),
+    ))
+}
+
+fn say_made(to: &Name, place: &Place, told: Told, with: &str) {
     let Told { subject, until, .. } = told;
     let text = format!(
         "at {to} as {subject}, session {}, until {until}, then renewed with {with}\n",
         place.name
     );
     print(&output::sanitize(text.as_bytes()));
+}
+
+/// `torngat org switch`: a session at another organization for the one chosen, which is at the person's own.
+pub(crate) async fn switch(c: &Client, a: &SwitchArgs) -> Result<(), String> {
+    let c = c.customer()?;
+    let to = &a.organization;
+    let place = kept_at(to, a.name.as_ref())?;
+    let home = c.session().ok_or("this needs your session (--session)")?;
+    let told = place.keep_switch(c, home, to).await?;
+    say_made(to, &place, told, &format!("the session {}", home.name));
+    Ok(())
+}
+
+/// `torngat service-account impersonate`: a session as a service account of another organization, for the
+/// service account whose key is chosen.
+pub(crate) async fn impersonate(c: &Client, cli: &Cli, a: &ImpersonateArgs) -> Result<(), String> {
+    const BY_KEY: &str = "this needs the key of a service account (--key-file), not a session";
+    let c = c.customer()?;
+    if c.session().is_some() {
+        return Err(BY_KEY.into());
+    }
+    let (to, account) = (&a.target.org, &a.target.account);
+    let place = kept_at(to, a.name.as_ref())?;
+    let file = std::path::absolute(key_file(cli)?.path());
+    let by = ByKey {
+        key_file: file.map_err(|e| format!("cannot tell where the key file is: {e}"))?,
+        key: c.key().ok_or(BY_KEY)?.to_owned(),
+        organization: a.from.clone(),
+        act_as: ActAs {
+            account: account.clone(),
+            reference: a.external_id.clone(),
+        },
+    };
+    let told = place.keep_switch_by_key(c, by, to).await?;
+    say_made(to, &place, told, "the key file, which stays where it is");
     Ok(())
 }
 

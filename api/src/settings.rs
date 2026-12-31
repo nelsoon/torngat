@@ -77,13 +77,13 @@ impl BootSettings {
         }
         if self.pk.is_empty() || self.kek.is_empty() || self.db.is_empty() {
             return Some(
-                "boot proof is required and pk, kek or db accepts no certificate: every join \
+                "boot attestation is required and pk, kek or db accepts no certificate: every join \
                  would be refused",
             );
         }
         if self.boot.is_empty() {
             return Some(
-                "boot proof is required and no certificate is accepted for boot: every join \
+                "boot attestation is required and no certificate is accepted for boot: every join \
                  would be refused",
             );
         }
@@ -548,14 +548,14 @@ pub fn new_node_roles(roles: &BTreeSet<Role>) -> Result<(), String> {
     Ok(())
 }
 
-/// Body of `GET` and `PUT /v1/platform/settings/newnodes` (#167): the roles a new node receives at
+/// Body of `GET` and `PUT /v1/platform/settings/defaultnoderoles` (#167): the roles a new node receives at
 /// its join.
 ///
 /// What is stored is [`NewNodes`]; its format version is not part of this body.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
-pub struct NewNodesSettings {
+pub struct DefaultNodeRolesSettings {
     pub roles: BTreeSet<Role>,
     /// The setting's version, as `GET` gives it. Sent back with `PUT`, the change is made only if
     /// the setting has not changed since (`409` otherwise); left out, it is made whatever.
@@ -1001,14 +1001,14 @@ mod tests {
     /// etag, no format version, unknown fields and unknown role names refused.
     #[test]
     fn new_nodes_settings_on_the_wire() {
-        let both = NewNodesSettings {
+        let both = DefaultNodeRolesSettings {
             roles: [Role::Compute].into(),
             etag: Some(crate::Etag(r#""7""#.into())),
         };
         let json = r#"{"roles":["compute"],"etag":"\"7\""}"#;
         assert_eq!(serde_json::to_string(&both).ok().as_deref(), Some(json));
         assert_eq!(
-            serde_json::from_str::<NewNodesSettings>(json).ok(),
+            serde_json::from_str::<DefaultNodeRolesSettings>(json).ok(),
             Some(both)
         );
         for bad in [
@@ -1018,7 +1018,7 @@ mod tests {
             r#"{}"#,
         ] {
             assert!(
-                serde_json::from_str::<NewNodesSettings>(bad).is_err(),
+                serde_json::from_str::<DefaultNodeRolesSettings>(bad).is_err(),
                 "{bad}"
             );
         }

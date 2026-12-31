@@ -19,8 +19,6 @@ mod condition;
 mod custom;
 mod decide;
 mod deny;
-mod emergency;
-mod freeze;
 mod grant;
 mod local;
 mod permission;
@@ -29,6 +27,8 @@ mod reach;
 mod record;
 mod role;
 mod session;
+mod super_admin;
+mod suspension;
 mod tag;
 mod tree;
 
@@ -61,21 +61,16 @@ pub use custom::{
     Custom, CustomOwner, DamagedRole, Format, RoleDamage, StoredRole, StoredRoles, decode_roles,
 };
 pub use decide::{
-    Access, BindingEffect, By, Explained, ExplainedBinding, ExplainedRule, Facts, Frozen, Give,
-    MAX_EXPLAINED_BINDINGS, NodeFacts, Outcome, Outside, Owner, Provider, Said, Undecided,
-    Unexplained, User, WITHHELD_FROM_ACCOUNTS, Who, belongs, custom_roles_for, damaged, decide,
-    decide_for_giving, explain, first_lacking, formulas_asked, gives_admin, has_administrator,
-    is_guest, is_last_administrator, may_give, may_give_role, may_give_this, standing,
-    unusable_rules,
+    Access, BindingEffect, By, Explained, ExplainedBinding, ExplainedRule, Facts, Give,
+    MAX_EXPLAINED_BINDINGS, NodeFacts, Outcome, Outside, Owner, Provider, Said, Suspended,
+    Undecided, Unexplained, User, WITHHELD_FROM_ACCOUNTS, Who, belongs, custom_roles_for, damaged,
+    decide, decide_for_giving, explain, first_lacking, formulas_asked, gives_admin,
+    has_administrator, is_guest, is_last_administrator, may_give, may_give_role, may_give_this,
+    standing, unusable_rules,
 };
 pub use deny::{
     DenyRule, DenyRuleDamage, DenyRuleRecord, MAX_DENY_RULE_RECORD_LEN, StoredDenyRule,
 };
-pub use emergency::{
-    EMERGENCY_PROVIDER, emergency_account_path, emergency_code_path, emergency_session_path,
-    emergency_use_path,
-};
-pub use freeze::UnderFreeze;
 pub use grant::{BindingRecord, StoredBinding};
 pub use local::{
     LOCAL_PROVIDER, local_account_path, local_code_path, local_group_name_path, local_group_path,
@@ -87,11 +82,16 @@ pub use reach::Reach;
 pub use record::Misread;
 pub use role::{Catalogue, CatalogueError, KEY_ONLY, Role};
 pub use session::{
-    EMERGENCY_SESSION_LIFE, MAX_SESSION_LIFE, MAX_SESSION_RECORD_LEN, NewSessionError, NotRenewed,
-    PLATFORM_SESSION_COUNT_PATH, SERVICE_SESSION_LIFE, ServiceVisit, SessionCount, SessionDamage,
-    SignIn, StoredSession, platform_session_path, session_count_path, session_path,
-    visit_count_path, visit_path,
+    Impersonation, MAX_SESSION_LIFE, MAX_SESSION_RECORD_LEN, NewSessionError, NotRenewed,
+    PLATFORM_SESSION_COUNT_PATH, SERVICE_SESSION_LIFE, SUPER_ADMIN_SESSION_LIFE, SessionCount,
+    SessionDamage, SignIn, StoredSession, platform_session_path, session_count_path, session_path,
+    switch_count_path, switch_path,
 };
+pub use super_admin::{
+    SUPER_ADMIN_PROVIDER, super_admin_code_path, super_admin_path, super_admin_session_path,
+    super_admin_use_path,
+};
+pub use suspension::UnderSuspension;
 pub use tag::{
     MAX_NODE_TAGS_RECORD_LEN, MAX_TAG_KEY_RECORD_LEN, StoredTagKey, StoredTagValue, TagDamage,
     Tags, decode_node_tags, decode_tags, encode_tags,
@@ -136,7 +136,7 @@ pub struct Account {
     pub name: Name,
     pub uid: Uuid,
     /// The service of another organization that acts as this account. It has the account's roles; to a deny
-    /// rule, a freeze and a record of who made something it is not the organization's own program.
+    /// rule, a suspension and a record of who made something it is not the organization's own program.
     pub acting_for: Option<ActingFor>,
 }
 
@@ -192,10 +192,10 @@ impl Principal {
         }
     }
 
-    /// Whether it is the emergency account of an organization. Which one's is not said: a request that
+    /// Whether it is the super admin of an organization. Which one's is not said: a request that
     /// was let in is on its own, as it has nothing elsewhere.
-    pub fn is_emergency(&self) -> bool {
-        matches!(self, Self::User(person) if person.emergency)
+    pub fn is_super_admin(&self) -> bool {
+        matches!(self, Self::User(person) if person.super_admin)
     }
 }
 
@@ -666,7 +666,7 @@ mod tests {
             groups: Groups::Stated(vec!["secret-group".into()]),
             groups_are_names: false,
             until: time::OffsetDateTime::UNIX_EPOCH,
-            emergency: false,
+            super_admin: false,
         })
     }
 

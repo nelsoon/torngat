@@ -33,8 +33,8 @@ pub(super) struct Start {
     pub(super) key: Key,
     pub(super) revision: u64,
     pub(super) inst: Arc<Instance>,
-    /// Whether its project or organization is frozen (#552).
-    pub(super) frozen: bool,
+    /// Whether its project or organization is suspended (#552).
+    pub(super) suspended: bool,
     /// Its node's record and revision; none where it is on no node, or on one that is gone or was
     /// joined again since.
     pub(super) node: Option<(Node, u64)>,
@@ -50,7 +50,7 @@ pub(super) struct Starts {
 /// Why a start is refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum No {
-    Frozen,
+    Suspended,
     NodeUnavailable,
     Full,
 }
@@ -59,7 +59,7 @@ impl No {
     /// Its tenant is told nothing of the node, nor how much it asked too much.
     fn error(self) -> OperationError {
         let (reason, message) = match self {
-            No::Frozen => return ops::frozen(),
+            No::Suspended => return ops::suspended(),
             No::NodeUnavailable => (
                 "NODE_UNAVAILABLE",
                 "the machine that holds this instance cannot start it now: start it again later",
@@ -95,8 +95,8 @@ impl Start {
         live: impl FnOnce(&Node) -> bool,
         used: &HashMap<Uuid, u64>,
     ) -> Result<(), No> {
-        if self.frozen {
-            return Err(No::Frozen);
+        if self.suspended {
+            return Err(No::Suspended);
         }
         match &self.node {
             Some((node, _)) if runs(node) && live(node) => {

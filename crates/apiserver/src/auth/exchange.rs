@@ -32,7 +32,7 @@
 //! whole API: of those, exchanges have [`ARRIVING_IN_ORGANIZATION`] and [`ARRIVING`] at most, as they are
 //! the only requests with a body that somebody without any role may send.
 //!
-//! The people of another organization who visit ([`super::visit`], #559) have a count and places of
+//! The people of another organization who switch ([`super::switch`], #559) have a count and places of
 //! their own here ([`At`]), kept in the same way. The requests that make them have the places of the
 //! exchanges of the organization that the person is of.
 
@@ -51,7 +51,7 @@ use torngat_api::tenancy::{Organization, StateKey, Unreadable};
 use torngat_api::whoami::WhoAmI;
 use torngat_iam::{
     NewSessionError, NotRenewed, Owner, Person, PersonOwner, SessionCount, SignIn, StoredSession,
-    session_count_path, session_path, visit_count_path, visit_path,
+    session_count_path, session_path, switch_count_path, switch_path,
 };
 use torngat_oidc::Refusal;
 use torngat_pki::{Holder, SessionId, SessionToken};
@@ -61,7 +61,7 @@ use torngat_store::{
 use zeroize::{Zeroize, Zeroizing};
 
 use super::browser::REGISTRATION;
-use super::emergency::Stranger;
+use super::passkey::Stranger;
 use super::proof::Again;
 use super::session::is_web;
 use super::*;
@@ -86,7 +86,7 @@ pub const AT_ONCE: usize = 32;
 /// Sessions of one person in an organization: one more ends the oldest, and a sign-in in a browser the
 /// oldest of a browser alone, as a website can make one begin.
 pub const MAX_SESSIONS_PER_PERSON: usize = 8;
-/// Sessions of one service account as one account of another organization ([`super::visit`]), of each of its
+/// Sessions of one service account as one account of another organization ([`super::switch`]), of each of its
 /// keys: those of one that was removed do not keep the next one out. None is ended for one more: the
 /// program that has it may be another copy of the same one, at work.
 pub const MAX_SESSIONS_OF_SERVICE: usize = 32;
@@ -108,7 +108,7 @@ const _: () = assert!(WRITTEN + MAX_SESSIONS_PER_PERSON + REMOVED <= torngat_sto
 /// the places of the whole API ([`crate::places`]), which slow bodies would fill. Chosen, not measured.
 pub const ARRIVING_IN_ORGANIZATION: usize = 16;
 pub const ARRIVING: usize = 64;
-/// How many visits one transaction removes when what the two organizations agreed has changed.
+/// How many switches one transaction removes when what the two organizations agreed has changed.
 const CLEARED: usize = 14;
 /// How long one exchange may hold its place.
 pub(super) const MADE_WITHIN: Duration = Duration::from_secs(10);
@@ -237,39 +237,39 @@ impl<'a> SignedInNow<'a> {
     }
 }
 
-/// Where sessions are: those of an organization's own people, or the visits there of another's.
+/// Where sessions are: those of an organization's own people, or the switches there of another's.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct At<'a> {
     /// The organization that they are sessions at.
     pub(super) org: &'a Name,
     pub(super) uid: Uuid,
-    /// Of visits, the organization whose people they are of, and since when the two agree
-    /// ([`crate::outside::agreed_since`]): a visit made before that is over.
-    pub(super) visits: Option<(&'a Name, u64)>,
+    /// Of switches, the organization whose people they are of, and since when the two agree
+    /// ([`crate::external::agreed_since`]): a switch made before that is over.
+    pub(super) switches: Option<(&'a Name, u64)>,
 }
 
 impl At<'_> {
     fn key(&self, id: &SessionId) -> Result<Key, ApiError> {
-        match self.visits {
+        match self.switches {
             None => {
                 let (keyspace, path) = session_path(self.org, id);
                 store_key(keyspace, &path)
             }
             Some((home, _)) => {
-                let (keyspace, path) = visit_path(self.org, home, id);
+                let (keyspace, path) = switch_path(self.org, home, id);
                 store_key(keyspace, &path)
             }
         }
     }
 
     fn count_key(&self) -> Result<Key, ApiError> {
-        match self.visits {
+        match self.switches {
             None => {
                 let (keyspace, path) = session_count_path(self.org);
                 store_key(keyspace, &path)
             }
             Some((home, _)) => {
-                let (keyspace, path) = visit_count_path(self.org, home);
+                let (keyspace, path) = switch_count_path(self.org, home);
                 store_key(keyspace, &path)
             }
         }
@@ -279,7 +279,7 @@ impl At<'_> {
     fn under(&self, below: &[&str]) -> Result<Prefix, ApiError> {
         let org = self.org.as_str();
         let below = below.iter().copied();
-        let under = match self.visits {
+        let under = match self.switches {
             None => Prefix::new("iam", ["orgs", org, "sessions"].into_iter().chain(below)),
             Some((home, _)) => Prefix::new(
                 "iam",
@@ -301,10 +301,10 @@ impl At<'_> {
         let mut end = key.as_str().rsplit('/');
         let (id, rest, part) = (end.next()?, end.next()?, end.next()?);
         let id = SessionId::parse(&format!("{part}{rest}"), id).ok()?;
-        match self.visits {
+        match self.switches {
             None => StoredSession::decode(Owner::Organization(self.uid), &id, &v.value).ok(),
             Some((_, since)) if v.revision <= since => None,
-            Some((home, _)) => StoredSession::decode_visit(self.uid, home, &id, &v.value).ok(),
+            Some((home, _)) => StoredSession::decode_switch(self.uid, home, &id, &v.value).ok(),
         }
     }
 
@@ -460,7 +460,7 @@ impl Room {
     }
 }
 
-/// The sessions of an organization in the store, or the visits there: the one place that reads them
+/// The sessions of an organization in the store, or the switches there: the one place that reads them
 /// together with their count, and that writes either.
 pub(super) struct Stored<'a> {
     state: &'a AppState,
@@ -925,7 +925,7 @@ impl Exchange {
         let at = At {
             org: by.org,
             uid: by.uid,
-            visits: None,
+            switches: None,
         };
         let stored = Stored::new(&self.gate.state, at);
         let key = at.key(token.id())?;
@@ -971,7 +971,7 @@ impl Exchange {
         let at = At {
             org: by.org,
             uid: by.uid,
-            visits: None,
+            switches: None,
         };
         let stored = Stored::new(&self.gate.state, at);
         // The organization's record says how long a session lasts.

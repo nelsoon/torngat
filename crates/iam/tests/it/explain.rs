@@ -6,8 +6,8 @@ use torngat_api::iam::{AccountOwner, Node, NotApplied, Principal as Grantee};
 use torngat_api::identity::Groups;
 use torngat_iam::{
     Access, Account, ActingFor, Answer, BindingEffect, By, Catalogue, DenyRuleRecord, Explained,
-    Facts, Format, Frozen, MAX_EXPLAINED_BINDINGS, Outcome, Owner, Permission, Provider, Said,
-    StoredDenyRule, Undecided, Unexplained, User, Who, decide, explain,
+    Facts, Format, MAX_EXPLAINED_BINDINGS, Outcome, Owner, Permission, Provider, Said,
+    StoredDenyRule, Suspended, Undecided, Unexplained, User, Who, decide, explain,
 };
 
 use crate::world::{
@@ -47,7 +47,7 @@ fn ann(groups: Groups) -> Who {
         provider_uid: uid(CORP),
         id: "ann".to_owned(),
         groups,
-        emergency: false,
+        super_admin: false,
     })
 }
 
@@ -503,18 +503,21 @@ fn a_rule_is_told_when_nothing_gives_the_permission() {
     assert_eq!(roles, ["editor", "admin"]);
 }
 
-/// A freeze is told whether or not it refuses this, and as the reason only when it is.
+/// A suspension is told whether or not it refuses this, and as the reason only when it is.
 #[test]
-fn a_freeze_is_told() {
+fn a_suspension_is_told() {
     let mut world = world();
     world.grant(100, &web(), "editor", to_ann());
     let facts = Facts {
-        frozen: Frozen::ExceptDeletes,
+        suspended: Suspended::ExceptDeletes,
         ..world.facts(&web())
     };
-    for (p, access) in [(WRITE, Access::Frozen), (READ, Access::Allowed)] {
+    for (p, access) in [(WRITE, Access::Suspended), (READ, Access::Allowed)] {
         let (_, told) = asked(&facts, &ann(in_groups(&[])), p);
-        assert_eq!((told.access, told.frozen), (access, Frozen::ExceptDeletes));
+        assert_eq!(
+            (told.access, told.suspended),
+            (access, Suspended::ExceptDeletes)
+        );
         assert_eq!(bindings(&told), [(100, GIVES)]);
     }
 }
@@ -536,7 +539,7 @@ fn nothing_is_told_of_a_principal_of_another_organization() {
         provider_uid: uid(20),
         id: "ann".to_owned(),
         groups: in_groups(&[]),
-        emergency: false,
+        super_admin: false,
     });
     let service = Who::Account(Account {
         acting_for: Some(ActingFor {
@@ -556,7 +559,7 @@ fn nothing_is_told_of_a_principal_of_another_organization() {
         assert!(matches!(got, Ok(Outcome::Allow { .. })), "{got:?}");
         let to = named(&who);
         let told = explain(&catalogue, &facts, &who, &to, WRITE, scope(&web), &got);
-        assert_eq!(told, Err(Unexplained::FromOutside));
+        assert_eq!(told, Err(Unexplained::FromExternal));
     }
 }
 
@@ -589,28 +592,28 @@ fn an_outcome_that_the_list_does_not_account_for_is_an_error() {
     };
     let mut lifted = has.clone();
     lifted.rules = vec![rule("r", WRITE, &[denies_ann()], &[], Some("no"))];
-    let frozen = |facts| Facts {
-        frozen: Frozen::Whole,
+    let suspended = |facts| Facts {
+        suspended: Suspended::Whole,
         ..facts
     };
     let wrong = [
         // Nothing gives it.
         (world(), allow(100)),
-        (world(), Outcome::Frozen),
+        (world(), Outcome::Suspended),
         (world(), deny(&["r"])),
-        // Something does: another than is said, without a rule, and with no freeze.
+        // Something does: another than is said, without a rule, and with no suspension.
         (has.clone(), allow(101)),
         (has.clone(), allow(102)),
         (has.clone(), deny(&[])),
         (has.clone(), deny(&["r"])),
-        (has.clone(), Outcome::Frozen),
+        (has.clone(), Outcome::Suspended),
         (refused.clone(), deny(&["other"])),
         (ruled, deny(&["r"])),
         (lifted, deny(&["r"])),
         // A rule refuses.
         (refused.clone(), allow(100)),
         (has.clone(), Outcome::Allow { by: By::AdminKey }),
-        (has, Outcome::Allow { by: By::Emergency }),
+        (has, Outcome::Allow { by: By::SuperAdmin }),
     ];
     let (catalogue, web) = (Catalogue::predefined(), web());
     for (world, outcome) in wrong {
@@ -628,7 +631,7 @@ fn an_outcome_that_the_list_does_not_account_for_is_an_error() {
         assert_eq!(told, Err(Unexplained::Unaccounted), "{said:?}");
     }
 
-    // A freeze is there, and is not what refuses; and who has no place, or may never have it, is not allowed.
+    // A suspension is there, and is not what refuses; and who has no place, or may never have it, is not allowed.
     let app = Who::Account(app());
     let before = Who::Account(Account {
         owner_uid: Some(uid(77)),
@@ -643,8 +646,8 @@ fn an_outcome_that_the_list_does_not_account_for_is_an_error() {
         (&theirs, &before, WRITE),
         (&theirs, &app, keys),
     ] {
-        let facts = frozen(answered(world, &[]));
-        for outcome in [Outcome::Frozen, allow(100)] {
+        let facts = suspended(answered(world, &[]));
+        for outcome in [Outcome::Suspended, allow(100)] {
             let said = Ok(outcome);
             let told = explain(&catalogue, &facts, who, &named(who), p, scope(&web), &said);
             assert_eq!(told, Err(Unexplained::Unaccounted), "{who:?} {said:?}");

@@ -170,7 +170,7 @@ fn every_place_that_a_handler_asks_on_is_known() {
             ".asking(",
             ".moving(",
             ".lacks(",
-            ".lacks_past_a_freeze(",
+            ".lacks_past_a_suspension(",
             ".giving_in(",
             "Sees::of(",
             " named_to(",
@@ -186,13 +186,19 @@ fn every_place_that_a_handler_asks_on_is_known() {
         }
     });
     let known = [
-        ("access_requests.rs end_in: .lacks_past_a_freeze(", 2),
+        ("access_requests.rs end_in: .lacks_past_a_suspension(", 2),
         ("access_requests.rs get_access_request: Sees::of(", 1),
         ("access_requests.rs is_to_answer: .lacks(", 1),
-        ("access_requests.rs is_to_answer: .lacks_past_a_freeze(", 1),
+        (
+            "access_requests.rs is_to_answer: .lacks_past_a_suspension(",
+            1,
+        ),
         ("access_requests.rs list_access_requests: Sees::of(", 1),
         ("access_requests/approve.rs approve_in: .giving_in(", 1),
-        ("custom_limits/trial.rs test_custom_limit: .also_now(", 1),
+        (
+            "custom_constraints/trial.rs test_custom_constraint: .also_now(",
+            1,
+        ),
         ("deny_rules.rs that_name:  named_to(", 1),
         ("eligibilities.rs create_in: .giving_in(", 2),
         ("eligibilities.rs get_eligibility: Sees::of(", 1),
@@ -235,12 +241,12 @@ const KNOWN: &[&str] = &[
     "auth.rs decide: to read",
     "auth.rs signed_in: to check",
     "auth/browser.rs let_in: to read",
-    "auth/emergency/providers.rs list: to providers_of",
     "auth/exchange.rs has_a_role: to read",
     // Of a sign-in with a provider's code: the providers, and the controller program's opening of the
     // client's secret, which writes nothing.
     "auth/exchange/code.rs session_by: to finishing",
     "auth/exchange/code.rs made: to by_code",
+    "auth/passkey/providers.rs list: to providers_of",
     "platform/admin_keys.rs add_key: to read",
     "platform/admin_keys.rs get_keys: to read",
     "platform/admin_keys.rs remove_key: to read",
@@ -259,14 +265,14 @@ const KNOWN: &[&str] = &[
     // and its own record's (`what_ends_a_session_during_its_renewal_wins`).
     "auth/exchange.rs replace: transact",
     // The same session once its browser answered with a key, and once it showed its first pass, by whoever has
-    // its secret: on its own record as it was read, which only the binding of it changes, and for a visit on
+    // its secret: on its own record as it was read, which only the binding of it changes, and for a switch on
     // what the two organizations say of each other (`passes_that_come_together_bind_once`,
-    // `a_session_that_goes_is_not_written_back`, `an_agreement_that_ends_while_a_visit_is_bound_wins`).
+    // `a_session_that_goes_is_not_written_back`, `an_agreement_that_ends_while_a_switch_is_bound_wins`).
     "auth/browser.rs replace: transact",
-    // The session of an organization's emergency account, by whoever holds its passkey or has that session,
+    // The session of an organization's super admin, by whoever holds its passkey or has that session,
     // with what is recorded of the passkey: on the records that the passkey was checked against, or on the
     // session's (`a_sign_in_is_written_only_over_the_records_it_was_checked_against`).
-    "auth/emergency.rs commit: transact",
+    "auth/passkey.rs commit: transact",
     // The uid of what a create makes (#571): asking for one writes nothing.
     "creates.rs with_new_uid: fresh_uid",
     "creates.rs with_new_uid: new_uid",
@@ -438,7 +444,7 @@ fn nothing_removes_a_node_before_a_proved_commit() {
     );
 }
 
-/// Every way there is to change an object, named with who takes it: the limits of the organization
+/// Every way there is to change an object, named with who takes it: the constraints of the organization
 /// are asked (`held`) of every create (`creates::make`) and of what [`crate::crud::Kind::update`] and
 /// `put_held` write (#561), and each write that goes past them is here with what it writes. A new
 /// line in the second list makes or changes something without them: say why. It does not see a write
@@ -490,8 +496,8 @@ fn every_create_and_resize_is_checked() {
         // The limits themselves, the organizations, the projects, their providers, role bindings, custom
         // roles, deny rules and tags.
         "constraints.rs put_constraints: transact_within",
-        "custom_limits.rs change: transact_within",
-        "custom_limits.rs delete_custom_limits: transact_within",
+        "custom_constraints.rs change: transact_within",
+        "custom_constraints.rs delete_custom_constraints: transact_within",
         "custom_roles.rs write: write_on",
         "deny_rules.rs create_in: write_on",
         "deny_rules.rs delete_in: write_on",
@@ -500,6 +506,7 @@ fn every_create_and_resize_is_checked() {
         "access_requests.rs end_in: write_on",
         "access_requests/approve.rs approve_in: write_on",
         "eligibilities.rs delete_in: write_on",
+        "external.rs change: write_on",
         "identity_providers.rs create_in: write_in",
         "identity_providers.rs delete_in: write_in",
         "identity_providers.rs put: write_in",
@@ -510,11 +517,10 @@ fn every_create_and_resize_is_checked() {
         "identity_providers.rs update_in: put",
         "identity_providers.rs write_in: state::write",
         "identity_providers.rs write_in: transact_within",
-        "outside.rs change: write_on",
-        // The code for an organization's emergency account, made by the operator.
-        "platform/emergency_codes.rs make: write_at",
-        "platform/emergency_codes.rs new_setup_code: make",
-        "platform/emergency_codes.rs recover_emergency_account: make",
+        // The code for an organization's super admin, made by the operator.
+        "platform/super_admin_codes.rs make: write_at",
+        "platform/super_admin_codes.rs new_setup_code: make",
+        "platform/super_admin_codes.rs recover_super_admin: make",
         "platform/organizations.rs create_organization_as: .transact",
         "role_bindings.rs write: write_on",
         "role_bindings.rs write_on: write_at",
@@ -537,10 +543,10 @@ fn every_create_and_resize_is_checked() {
         "auth/exchange.rs commit: .transact",
         "auth/exchange.rs replace: .transact",
         "auth/browser.rs replace: .transact",
-        // The emergency account's one session, which is no resource either, and its own record.
-        "auth/emergency.rs commit: .transact",
+        // The super admin's one session, which is no resource either, and its own record.
+        "auth/passkey.rs commit: .transact",
         // It takes a passkey away from that account.
-        "emergency_account.rs remove_emergency_passkey: transact_within",
+        "super_admin.rs remove_super_admin_passkey: transact_within",
         // An organization's service accounts and their keys: their numbers are bounded where they are
         // made, and none of the organization's limits is on them.
         "service_accounts.rs write: write_in",
@@ -556,12 +562,12 @@ fn every_create_and_resize_is_checked() {
         "allowed.rs end_some: write_on",
         // The platform's own organization, which no request makes: an organization is under no limit.
         "tenancy/platform.rs ensure_platform_organization: .transact",
-        // The operator's freezes: a record of its own, which makes nothing in a project.
-        "platform/freezes.rs change: write_at",
-        "platform/freezes.rs create: write_at",
-        "platform/freezes.rs lift: write_at",
+        // The operator's suspensions: a record of its own, which makes nothing in a project.
+        "platform/suspensions.rs change: write_at",
+        "platform/suspensions.rs create: write_at",
+        "platform/suspensions.rs resume: write_at",
         // The limits of the quotas, which the operator sets, and those of a project, which its
-        // organization does: records of their own, as the freezes.
+        // organization does: records of their own, as the suspensions.
         "platform/quotas.rs made: .transact",
         // The platform's own.
         "crud.rs create_on_node_from: .transact",
@@ -582,7 +588,7 @@ fn every_create_and_resize_is_checked() {
         "platform/settings.rs put_tpm: .put",
         "platform/state.rs write: .transact",
     ];
-    const OTHER: [&str; 8] = [
+    const OTHER: [&str; 9] = [
         // A volume type's delete: its mark, and that taken back.
         "platform/volume_types.rs delete_type_then: .put",
         // A `make` of its own, which makes a backup.
@@ -596,7 +602,8 @@ fn every_create_and_resize_is_checked() {
         // Of its own too, an offer to a browser: it is in that session.
         "auth/browser.rs offered: make",
         // A session too, at another organization (#559), by the same `commit`.
-        "auth/visit.rs create_visit: make",
+        "auth/switch.rs create_impersonation: make",
+        "auth/switch.rs create_switch: make",
     ];
     let known = [&CHECKED[..], &DIRECT, &OTHER];
     let calls = [

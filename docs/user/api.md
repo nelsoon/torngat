@@ -80,7 +80,7 @@ Most objects have three parts:
 The platform sets `metadata` (except the labels) and `status`. `uid` tells an object from a later one with the same
 name. `generation` goes up when `spec` changes.
 
-A few kinds, such as roles and the limits of an organization, are built differently: the OpenAPI file shows each.
+A few kinds, such as roles and the constraints of an organization, are built differently: the OpenAPI file shows each.
 
 Labels: at most 64. A key has at most 63 characters of `a-z`, `0-9`, `-`, `_` and `.`. A value has at most 255 bytes,
 without control or hidden characters.
@@ -131,7 +131,7 @@ For other creates, read the object before you send the create again.
   not change, and never send `null` for it.
 - A change that changes nothing answers the object and writes nothing.
 
-`PUT` sets the whole of what it names, such as the limits of an organization.
+`PUT` sets the whole of what it names, such as the constraints of an organization.
 
 **Sending back what you read.** You may send `metadata` and `status` with a `PATCH`. A value equal to what the object has
 now is ignored. A different one is refused with `400`, and the message names it. This includes `metadata.etag` and
@@ -218,8 +218,8 @@ is one, `details[0]`: it has an `@type`, and often a `reason`.
 |---|---|---|---|
 | 400 | `INVALID_ARGUMENT` | the request is wrong | no, correct it |
 | 400 | `FAILED_PRECONDITION` | the object is not in a state for this | after that changes |
-| 400 | `CONSTRAINT_VIOLATED` | over a [limit of the organization](projects.md#limits-of-the-organization) | ask for less |
-| 400 | `CONSTRAINT_FAILED` | a [limit with a formula](projects.md#limits-with-a-formula) could not be checked | no, an admin corrects it |
+| 400 | `CONSTRAINT_VIOLATED` | over a [constraint of the organization](projects.md#constraints-of-the-organization) | ask for less |
+| 400 | `CONSTRAINT_FAILED` | a [custom constraint](projects.md#custom-constraints) could not be checked | no, an admin corrects it |
 | 401 | `UNAUTHENTICATED` | no valid key or session, or no such call | after you correct it |
 | 403 | `PERMISSION_DENIED` | you may not; `details` can name what is missing | no |
 | 403 | `RESOURCE_EXHAUSTED` | over the [quota](projects.md#quota) of the organization or the project | after you delete something, or are given more |
@@ -232,8 +232,8 @@ is one, `details[0]`: it has an `@type`, and often a `reason`.
 | 500 | `INTERNAL` | the platform failed | as `503` without `Retry-After` |
 | 503 | `UNAVAILABLE` | the platform cannot answer now | see below |
 
-The reason `FROZEN` with a `403` means that the platform's operator
-[froze](projects.md#when-the-operator-froze-it) the project or organization.
+The reason `SUSPENDED` with a `403` means that the platform's operator
+[suspended](projects.md#when-the-operator-suspended-it) the project or organization.
 
 ### What to send again
 
@@ -247,7 +247,7 @@ The reason `FROZEN` with a `403` means that the platform's operator
   can mean that the first one was done.
 - **A create with a `request_id`**: send it again with the same id, no need to read first. A `409 ALREADY_EXISTS` then
   means that another create took the name, and yours made nothing.
-- **`503` with the reason `LIMITS_UNREADABLE` or `CUSTOM_LIMITS_UNREADABLE`**: nothing was done, and sending again does
+- **`503` with the reason `CONSTRAINTS_UNREADABLE` or `CUSTOM_CONSTRAINTS_UNREADABLE`**: nothing was done, and sending again does
   not help. An admin of the organization sets the limits again. The same with `QUOTA_UNREADABLE`, but the platform's operator
   sets them, unless the message says that they are the project's.
 

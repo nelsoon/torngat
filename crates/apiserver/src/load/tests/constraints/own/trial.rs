@@ -1,4 +1,4 @@
-//! A formula tried on one object ([`crate::custom_limits`], `POST .../constraints/custom:test`): it
+//! A formula tried on one object ([`crate::custom_constraints`], `POST .../constraints/custom:test`): it
 //! says what a limit with it would say, and does nothing else.
 
 use super::*;
@@ -166,14 +166,14 @@ async fn a_trial_says_nothing_that_its_caller_may_not_read() {
     assert_eq!(try_as("ann", &elsewhere).await.0, 404);
 
     let asked = program.asked().len();
-    let freeze = e.freeze_to(&org(), "changes").await;
+    let suspension = e.suspension_to(&org(), "changes").await;
     for body in [&alone, &on("volumes", "one")] {
         let (status, said) = try_as("ann", body).await;
         assert_eq!(status, 403, "{said}");
-        assert!(said.contains("FROZEN"), "{said}");
+        assert!(said.contains("SUSPENDED"), "{said}");
     }
     assert_eq!(program.asked().len(), asked);
-    e.lift(&freeze).await;
+    e.resume(&suspension).await;
     assert_eq!(try_as("ann", &alone).await.0, 200);
     e.store.shutdown().await.unwrap();
 }

@@ -24,7 +24,7 @@ use torngat_api::Name;
 use torngat_api::compute::{Instance, InstancePhase};
 use torngat_api::node::Node;
 use torngat_seam::Fence;
-use torngat_seam::holds::Frozen;
+use torngat_seam::holds::Suspended;
 use torngat_store::{LeadToken, MAX_LIST, StoreError};
 use uuid::Uuid;
 
@@ -1051,15 +1051,15 @@ fn tally(
     nodes: &[(Node, u64)],
     instances: Vec<(torngat_store::Key, torngat_store::Versioned)>,
 ) -> Tally {
-    tally_frozen(nodes, instances, &Frozen::default())
+    tally_suspended(nodes, instances, &Suspended::default())
 }
 
-/// [`tally`] under the freezes `frozen`.
+/// [`tally`] under the suspensions `suspended`.
 #[cfg(test)]
-fn tally_frozen(
+fn tally_suspended(
     nodes: &[(Node, u64)],
     instances: Vec<(torngat_store::Key, torngat_store::Versioned)>,
-    frozen: &Frozen,
+    suspended: &Suspended,
 ) -> Tally {
     let uids: HashMap<Name, Uuid> = nodes
         .iter()
@@ -1069,14 +1069,14 @@ fn tally_frozen(
         .into_iter()
         .filter_map(|(k, v)| Slot::of(&k, v.revision, &v.value).map(|s| (k, s)))
         .collect();
-    tally_slots(&uids, slots.iter().map(|(k, s)| (k, s)), frozen)
+    tally_slots(&uids, slots.iter().map(|(k, s)| (k, s)), suspended)
 }
 
 /// [`tally`] of instances already read ([`Slot`]), with the id of each node record by name.
 fn tally_slots<'a>(
     uids: &HashMap<Name, Uuid>,
     slots: impl Iterator<Item = (&'a torngat_store::Key, &'a Slot)>,
-    frozen: &Frozen,
+    suspended: &Suspended,
 ) -> Tally {
     let mut t = Tally {
         used: HashMap::new(),
@@ -1091,8 +1091,8 @@ fn tally_slots<'a>(
                     *t.count.entry(u).or_default() += 1;
                 }
             }
-            // Not placed while it is frozen (#552); it stays in the view, for the lift.
-            Slot::Pending { .. } if frozen.covers(k) => {}
+            // Not placed while it is suspended (#552); it stays in the view, for the resume.
+            Slot::Pending { .. } if suspended.covers(k) => {}
             Slot::Pending { revision, inst } => {
                 t.pending.push((k.clone(), *revision, inst.clone()))
             }

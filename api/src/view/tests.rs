@@ -381,9 +381,24 @@ fn a_request_of_support_shown_on_each_side() {
     }
     // Ended by somebody of the organization: the operators read no key, and no name.
     let mut by_them = whole;
-    by_them.ended.as_mut().unwrap().who = Some(Actor::EmergencyAccount {});
+    by_them.ended.as_mut().unwrap().who = Some(Actor::SuperAdmin {});
     let ended = to_json(&SupportRequest::from(by_them).ended);
     assert!(ended.get("key").is_none(), "{ended}");
+}
+
+/// The super admin is stored in the word it always was, and shown in the new one: a record written
+/// before the rename is read.
+#[test]
+fn a_stored_emergency_account_is_shown_as_the_super_admin() {
+    let stored = r#"{"kind":"emergency_account"}"#;
+    let who: Actor = serde_json::from_str(stored).unwrap();
+    assert_eq!(who, Actor::SuperAdmin {});
+    assert_eq!(serde_json::to_string(&who).unwrap(), stored);
+    assert_eq!(
+        to_json(&ActorView::from(who)),
+        json!({"kind": "super_admin"})
+    );
+    assert!(serde_json::from_str::<Actor>(r#"{"kind":"super_admin"}"#).is_err());
 }
 
 /// Whoever approves is told what the role lets support do, while they can still approve less or deny it.
@@ -439,7 +454,10 @@ fn who_did_something_with_a_request_is_shown() {
     for (who, shown) in [
         (Actor::User(of(None)), None),
         (Actor::User(of(Some("partner"))), None),
-        (Actor::EmergencyAccount {}, None),
+        (
+            Actor::SuperAdmin {},
+            Some((json!({"kind": "super_admin"}), "the text")),
+        ),
         (Actor::ServiceAccount(account), None),
         (key, Some(platform)),
     ] {
@@ -478,21 +496,24 @@ fn constraints_shown_fields() {
 }
 
 #[test]
-fn custom_limit_shown_fields() {
+fn custom_constraint_shown_fields() {
     fn is_shown(_: &impl Shown) {}
-    let limit = samples::custom_limit();
+    let limit = samples::custom_constraint();
     is_shown(&limit);
     let seen = paths(&to_json(&limit));
-    assert!(seen.iter().eq(samples::CUSTOM_LIMIT_SHOWN), "{seen:?}");
+    assert!(seen.iter().eq(samples::CUSTOM_CONSTRAINT_SHOWN), "{seen:?}");
 }
 
 #[test]
-fn emergency_account_shown_fields() {
+fn super_admin_shown_fields() {
     fn is_shown(_: &impl Shown) {}
-    let account = samples::emergency_account();
+    let account = samples::super_admin();
     is_shown(&account);
     let seen = paths(&to_json(&account));
-    assert!(seen.iter().eq(samples::EMERGENCY_ACCOUNT_SHOWN), "{seen:?}");
+    assert!(
+        seen.iter().eq(samples::SUPER_ADMIN_ACCOUNT_SHOWN),
+        "{seen:?}"
+    );
 }
 
 /// A project's says nothing of what its organization holds.
@@ -530,12 +551,15 @@ fn tag_key_shown_fields() {
 }
 
 #[test]
-fn outside_agreement_shown_fields() {
+fn external_agreement_shown_fields() {
     fn is_shown(_: &impl Shown) {}
-    let agreement = samples::outside_agreement();
+    let agreement = samples::external_agreement();
     is_shown(&agreement);
     let seen = paths(&to_json(&agreement));
-    assert!(seen.iter().eq(samples::OUTSIDE_AGREEMENT_SHOWN), "{seen:?}");
+    assert!(
+        seen.iter().eq(samples::EXTERNAL_AGREEMENT_SHOWN),
+        "{seen:?}"
+    );
 }
 
 #[test]
@@ -544,7 +568,7 @@ fn allowed_outside_shown_fields() {
     let allowed = samples::allowed_outside();
     is_shown(&allowed);
     let seen = paths(&to_json(&allowed));
-    assert!(seen.iter().eq(samples::ALLOWED_OUTSIDE_SHOWN), "{seen:?}");
+    assert!(seen.iter().eq(samples::ALLOWED_EXTERNAL_SHOWN), "{seen:?}");
 }
 
 #[test]
@@ -624,20 +648,20 @@ fn upload_and_deleted_shown_fields() {
     assert!(deleted.iter().eq(samples::DELETED_SHOWN), "{deleted:?}");
 }
 
-/// The customer reads that something is frozen and why; who froze it, the note, how it ended and the
+/// The customer reads that something is suspended and why; who suspended it, the note, how it ended and the
 /// nodes are the operator's.
 #[test]
-fn freeze_view_shown_fields() {
+fn suspension_view_shown_fields() {
     fn is_shown(_: &impl Shown) {}
-    let freeze = samples::freeze();
-    let view = FreezeView::from(freeze.clone());
+    let suspension = samples::suspension();
+    let view = SuspensionView::from(suspension.clone());
     is_shown(&view);
     let shown = to_json(&view);
     let seen = paths(&shown);
-    assert!(seen.iter().eq(samples::FREEZE_SHOWN), "{seen:?}");
-    let whole = paths(&to_json(&freeze));
+    assert!(seen.iter().eq(samples::SUSPENSION_SHOWN), "{seen:?}");
+    let whole = paths(&to_json(&suspension));
     let hidden: Vec<_> = whole.difference(&seen).collect();
-    assert!(hidden.into_iter().eq(samples::FREEZE_HIDDEN));
+    assert!(hidden.into_iter().eq(samples::SUSPENSION_HIDDEN));
     let text = shown.to_string();
     for marker in MARKERS {
         assert!(!text.contains(marker), "{marker}: {text}");

@@ -736,16 +736,16 @@ async fn what_holds_a_delete_back_is_not_named_without_an_answer() {
     e.store.shutdown().await.unwrap();
 }
 
-/// The list of an organization's freezes, which no deny rule can keep from anybody, still needs a role:
+/// The list of an organization's suspensions, which no deny rule can keep from anybody, still needs a role:
 /// whose only one has a condition without an answer is told to come again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_freezes_are_shown_when_the_only_role_is_known_to_count() {
+async fn the_suspensions_are_shown_when_the_only_role_is_known_to_count() {
     let mut e = Env::new().await;
     let _program = e.judged_by(all_said);
     for (text, want) in [("yes", 200), ("no", 403), ("costly", 503)] {
         e.grant_under(&org(), "viewer", text, cond(text)).await;
         let got = e
-            .sends_as(text, "GET", "/v1/orgs/acme/freezes", json!(null))
+            .sends_as(text, "GET", "/v1/orgs/acme/suspensions", json!(null))
             .await;
         assert_eq!(got.0, want, "{text}: {}", got.1);
         if want == 503 {

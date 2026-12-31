@@ -3,7 +3,7 @@
 use torngat_iam::{AccountRecord, StoredTrust};
 
 use super::custom_routes::refused;
-use super::freeze::LEVELS;
+use super::suspension::LEVELS;
 use super::*;
 use crate::tenancy::race_tests::{Meanwhile, change_state};
 
@@ -12,13 +12,13 @@ const APP: &str = "/v1/orgs/acme/serviceAccounts/app";
 const TRUST: &str = "/v1/orgs/acme/serviceAccounts/app/trusts/partner/prog";
 const APP_KEY: &str = "iam/orgs/acme/serviceaccounts/app";
 /// What each says of the other, for the people of `partner` to come to `acme`.
-const LETS_IN: &str = "/v1/orgs/acme/outsideOrganizations/partner";
-const LETS_OUT: &str = "/v1/orgs/partner/outsideOrganizations/acme";
+const LETS_IN: &str = "/v1/orgs/acme/externalOrganizations/partner";
+const LETS_OUT: &str = "/v1/orgs/partner/externalOrganizations/acme";
 /// The vendor's: its accounts, `prog` among them, and where that one may act.
 const THEIRS: &str = "/v1/orgs/partner/serviceAccounts";
 const PROG: &str = "/v1/orgs/partner/serviceAccounts/prog";
 const PROG_KEY: &str = "iam/orgs/partner/serviceaccounts/prog";
-const ALLOWED: &str = "/v1/orgs/partner/serviceAccounts/prog/outsideOrganizations/acme";
+const ALLOWED: &str = "/v1/orgs/partner/serviceAccounts/prog/externalOrganizations/acme";
 const ALLOWED_KEY: &str = "iam/orgs/partner/outsideaccounts/prog/acme";
 
 fn partner() -> Scope {
@@ -26,12 +26,12 @@ fn partner() -> Scope {
     Scope::Organization { org }
 }
 
-fn both(lets_in: bool, lets_out: bool) -> Value {
-    json!({"lets_in": lets_in, "lets_out": lets_out})
+fn both(inbound_access: bool, outbound_access: bool) -> Value {
+    json!({"inbound_access": inbound_access, "outbound_access": outbound_access})
 }
 
 fn with(reference: &Value) -> Value {
-    json!({ "reference": reference })
+    json!({ "external_id": reference })
 }
 
 fn trusts(account: &Value) -> Vec<Value> {
@@ -56,8 +56,8 @@ impl Env {
     async fn vendor(&self, name: &str) -> Value {
         let new = format!("{THEIRS}?service_account_id={name}");
         self.done("POST", &new, json!({})).await;
-        let allow = format!("{THEIRS}/{name}/outsideOrganizations/acme");
-        self.done("PUT", &allow, json!({})).await["reference"].clone()
+        let allow = format!("{THEIRS}/{name}/externalOrganizations/acme");
+        self.done("PUT", &allow, json!({})).await["external_id"].clone()
     }
 
     pub(super) async fn json_at(&self, key: &str) -> Value {
@@ -95,7 +95,7 @@ async fn an_account_trusts_one_of_another_organization() {
     let made = ada("PUT", TRUST, with(&reference)).await;
     assert_eq!(made["organization"], "partner");
     assert_eq!(made["account"], "prog");
-    assert_eq!(made["reference"], reference);
+    assert_eq!(made["external_id"], reference);
     let read = ada("GET", APP, json!({})).await;
     assert_eq!(json!(trusts(&read)), json!([made]));
 
@@ -113,12 +113,12 @@ async fn an_account_trusts_one_of_another_organization() {
     assert_eq!(ada("PUT", TRUST, with(&reference)).await, made);
     assert_eq!(e.store.export().await.unwrap(), before);
 
-    let anew = format!("{ALLOWED}:newReference");
-    let anew = e.done("POST", &anew, json!({})).await["reference"].clone();
+    let anew = format!("{ALLOWED}:newExternalId");
+    let anew = e.done("POST", &anew, json!({})).await["external_id"].clone();
     let old = e.says(e.user("ada"), ("PUT", TRUST, with(&reference)));
     refused(old.await, 400, "cannot be trusted");
     let changed = ada("PUT", TRUST, with(&anew)).await;
-    assert_eq!(changed["reference"], anew);
+    assert_eq!(changed["external_id"], anew);
     // What else changes in the account leaves it.
     e.new_key("app", "ci", 1).await;
     ada("PATCH", APP, json!({"spec": {"disabled": true}})).await;
@@ -282,8 +282,8 @@ async fn an_account_trusts_four_at_most() {
         400,
         "the most it can",
     );
-    let anew = format!("{ALLOWED}:newReference");
-    let anew = e.done("POST", &anew, json!({})).await["reference"].clone();
+    let anew = format!("{ALLOWED}:newExternalId");
+    let anew = e.done("POST", &anew, json!({})).await["external_id"].clone();
     e.done("PUT", TRUST, with(&anew)).await;
     e.done("DELETE", &of("p2"), json!({})).await;
     e.done("PUT", &of("p5"), with(&fifth)).await;
@@ -411,7 +411,7 @@ async fn a_trust_is_written_on_what_was_checked() {
             reached.await.unwrap();
             match change {
                 "a new reference" => {
-                    let anew = format!("{ALLOWED}:newReference");
+                    let anew = format!("{ALLOWED}:newExternalId");
                     e.done("POST", &anew, json!({})).await;
                 }
                 "no account" => {
@@ -432,21 +432,21 @@ async fn a_trust_is_written_on_what_was_checked() {
     }
 }
 
-/// Q754: while the organization is frozen an account comes to trust nobody, and what it trusts can be
-/// taken back. The other organization's freeze is not looked at: nobody comes by this alone.
+/// Q754: while the organization is suspended an account comes to trust nobody, and what it trusts can be
+/// taken back. The other organization's suspension is not looked at: nobody comes by this alone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_trust_is_taken_back_past_a_freeze_and_not_made() {
+async fn a_trust_is_taken_back_past_a_suspension_and_not_made() {
     for level in LEVELS {
         let (e, reference) = Env::with_vendor().await;
         e.grant(&org(), "admin", "ada").await;
         e.done("PUT", TRUST, with(&reference)).await;
-        let freeze = e.freeze_to(&org(), level).await;
+        let suspension = e.suspension_to(&org(), level).await;
         let put = e.says(e.user("ada"), ("PUT", TRUST, with(&reference)));
-        refused(put.await, 403, "is frozen by the platform's operator");
+        refused(put.await, 403, "is suspended by the platform's operator");
         let (status, v) = e.says(e.user("ada"), ("DELETE", TRUST, json!({}))).await;
         assert_eq!(status, 200, "{level}: {v}");
         assert!(e.stored_app().await.trusts.is_empty());
-        e.lift(&freeze).await;
+        e.resume(&suspension).await;
         e.done("PUT", TRUST, with(&reference)).await;
         e.store.shutdown().await.unwrap();
     }

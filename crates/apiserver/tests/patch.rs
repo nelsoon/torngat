@@ -75,7 +75,7 @@ async fn env() -> Env {
         let body = json!({"spec": spec, "labels": {"env": "dev", "team": "a"}});
         ok(e.send("POST", uri, "application/json", &body).await);
         if uri.ends_with("?organization_id=acme") {
-            testing::open_emergency_account(&e.store, "acme").await;
+            testing::open_super_admin(&e.store, "acme").await;
         }
     }
     e

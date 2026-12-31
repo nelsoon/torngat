@@ -18,6 +18,8 @@ use crate::custom::{IMPLIES, Implies, imply};
 use crate::record::{Misread, exactly, written};
 use crate::{Condition, Format, Formula, Permission, User, Who};
 
+mod stored;
+
 /// Longest record of a deny rule as stored, in bytes, its condition too. Every rule without one that a
 /// request can ask for fits; one with a condition may not, and is then not stored.
 pub const MAX_DENY_RULE_RECORD_LEN: usize = 8 * 1024;
@@ -56,6 +58,7 @@ pub struct DenyRuleRecord {
     pub node_uid: Uuid,
     /// Each principal with the uid of its provider's record, or of the account; never with a condition,
     /// which is beside it.
+    #[serde(with = "stored::Spec")]
     pub spec: NewDenyRuleSpec,
     #[serde(with = "time::serde::rfc3339")]
     pub create_time: OffsetDateTime,
@@ -103,7 +106,7 @@ impl DenyRuleRecord {
                     && who.is_proper_in(self.node.org())
             }
             DenyPrincipal::ServiceAccount(a) => a.account_uid.is_some_and(|u| !u.is_nil()),
-            DenyPrincipal::Outside(o) => o.organization_uid.is_some_and(|u| !u.is_nil()),
+            DenyPrincipal::External(o) => o.organization_uid.is_some_and(|u| !u.is_nil()),
         };
         let mut principals = self.spec.principals.iter().chain(&self.spec.except);
         if self.uid.is_nil() || self.node_uid.is_nil() || !principals.all(named) {
@@ -131,7 +134,7 @@ impl DenyRuleRecord {
 impl Permission {
     /// Whether a deny rule can take it away. None of the platform's is asked in an organization.
     /// What repairs the rules never is denied, whatever is stored of them, or an organization could
-    /// lock itself out for good. Nor is the list of its freezes: that the operator stopped it, and
+    /// lock itself out for good. Nor is the list of its suspensions: that the operator stopped it, and
     /// why, stays to be read, whatever the rules. Who may read it only by a role under a condition
     /// needs an answer to that one, as for anything else.
     pub fn deniable(self) -> bool {
@@ -140,7 +143,7 @@ impl Permission {
             Self::IamDenyRulesList
                 | Self::IamDenyRulesGet
                 | Self::IamDenyRulesDelete
-                | Self::TenancyFreezesList
+                | Self::TenancySuspensionsList
         );
         !self.is_platform() && !never
     }
@@ -255,7 +258,7 @@ fn names(principal: &DenyPrincipal, who: &Who, from: Option<Uuid>, in_doubt: boo
         (DenyPrincipal::ServiceAccount(to), Who::Account(account)) => {
             to.account_uid == Some(account.uid) && (in_doubt || to.owner == account.owner)
         }
-        (DenyPrincipal::Outside(to), Who::User(_) | Who::Account(_)) => {
+        (DenyPrincipal::External(to), Who::User(_) | Who::Account(_)) => {
             from.is_some() && to.organization_uid == from
         }
         (
@@ -346,7 +349,7 @@ tenancy.projectQuotas.get: deniable
 tenancy.projectQuotas.update: changes
 tenancy.constraints.get: deniable
 tenancy.constraints.update: changes
-tenancy.freezes.list: never denied
+tenancy.suspensions.list: never denied
 iam.identityProviders.list: deniable
 iam.identityProviders.create: changes
 iam.identityProviders.get: deniable
@@ -358,8 +361,8 @@ iam.roleBindings.get: deniable
 iam.roleBindings.delete: changes
 iam.policy.get: deniable
 iam.policyTroubleshooter.get: deniable
-iam.emergency.get: deniable
-iam.emergency.removePasskey: changes
+iam.superAdmin.get: deniable
+iam.superAdmin.removePasskey: changes
 iam.roles.create: changes
 iam.roles.update: changes
 iam.roles.delete: changes
@@ -394,13 +397,13 @@ iam.serviceAccounts.update: changes
 iam.serviceAccounts.delete: changes
 iam.serviceAccountKeys.create: changes
 iam.serviceAccountKeys.delete: changes
-iam.serviceAccounts.allowOutside: changes
+iam.serviceAccounts.allowExternal: changes
 iam.serviceAccounts.trust: changes
 iam.serviceAccounts.deleteTrust: changes
-iam.outsideOrganizations.list: deniable
-iam.outsideOrganizations.get: deniable
-iam.outsideOrganizations.set: changes
-iam.outsideOrganizations.delete: changes
+iam.externalOrganizations.list: deniable
+iam.externalOrganizations.get: deniable
+iam.externalOrganizations.set: changes
+iam.externalOrganizations.delete: changes
 iam.eligibilities.list: deniable
 iam.eligibilities.get: deniable
 iam.eligibilities.create: changes

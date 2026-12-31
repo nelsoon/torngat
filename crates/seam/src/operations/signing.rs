@@ -78,7 +78,7 @@ pub trait Operations: Send + Sync {
     fn join_begin(&self, join: TpmJoin) -> OpFuture<'_, Challenge>;
 
     /// `Join.Finish` (`FinishTpmJoin`): the TPM's answer to an open challenge (taken out whatever
-    /// the outcome) and its boot proof, then the enrollment as `Join.FileKey`'s.
+    /// the outcome) and its boot attestation, then the enrollment as `Join.FileKey`'s.
     fn join_finish(&self, answer: TpmAnswer) -> OpFuture<'_, Certificate>;
 
     /// `Join.Resume` (`ResumeJoin`): a certificate again for node `node`'s enrolled key, from

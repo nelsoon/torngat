@@ -20,7 +20,7 @@ const PLATFORM: &str = "/v1/platform";
 const NOT_BY_STATE: [&str; 3] = ["sessions", "sessioncount", "visits"];
 
 /// The calls that write nothing which a decision on a project of theirs rests on: the resources in a
-/// project, limits, sessions, the emergency account, whose own record no role binding has, and the secret
+/// project, limits, sessions, the super admin, whose own record no role binding has, and the secret
 /// of a provider's client, which has a key of its own. And the question why somebody has a permission, which
 /// writes nothing at all.
 const OF_NOTHING_READ: [&str; 12] = [
@@ -31,8 +31,8 @@ const OF_NOTHING_READ: [&str; 12] = [
     "/constraints",
     "/quota",
     "/sessions",
-    "/visits",
-    "mergency",
+    "uperAdmin",
+    "/passkeys:",
     ":newSetupCode",
     "WebClientSecret",
     "/policy:troubleshoot",
@@ -121,7 +121,7 @@ impl Writers {
         let (e, app, [ann, bob]) = signed_in(["ann", "bob"]).await;
         testing::write_project(&e.store, "partner", "site").await;
         // No identity provider is recorded before it opens.
-        testing::open_emergency_account(&e.store, "acme").await;
+        testing::open_super_admin(&e.store, "acme").await;
         let kept = ["iam", "tenancy", "holds"].map(|k| Prefix::new(k, [""; 0]).unwrap());
         Self {
             changes: e.store.watch_any(kept.to_vec()),
@@ -210,11 +210,11 @@ impl Writers {
                     continue;
                 };
                 self.written.insert(of.key.as_str().to_owned());
-                // A freeze only refuses: whoever read one that is lifted now is refused by it.
-                let is_lift = of.value.is_none() && of.key.as_str().starts_with("holds/");
+                // A suspension only refuses: whoever read one that is resumed now is refused by it.
+                let is_resume = of.value.is_none() && of.key.as_str().starts_with("holds/");
                 let moves = group.iter().any(|with| states.contains(&with.key));
                 assert!(
-                    moves || is_lift || self.gone.contains(own),
+                    moves || is_resume || self.gone.contains(own),
                     "{method} {uri}: {:?} alone",
                     of.key
                 );
@@ -430,21 +430,22 @@ impl Writers {
         self.post(&format!("{app}/keys"), key("ci", 1)).await;
         self.delete(&format!("{app}/keys/ci")).await;
 
-        let both = json!({"lets_in": true, "lets_out": true});
-        let ours = &format!("{ACME}/outsideOrganizations/partner");
+        let both = json!({"inbound_access": true, "outbound_access": true});
+        let ours = &format!("{ACME}/externalOrganizations/partner");
         self.done("PUT", ours, both.clone()).await;
-        let theirs = format!("{PARTNER}/outsideOrganizations/acme");
+        let theirs = format!("{PARTNER}/externalOrganizations/acme");
         self.done("PUT", &theirs, both).await;
-        let there = &format!("{app}/outsideOrganizations/partner");
+        let there = &format!("{app}/externalOrganizations/partner");
         self.done("PUT", there, json!({})).await;
-        self.post(&format!("{there}:newReference"), json!({})).await;
+        self.post(&format!("{there}:newExternalId"), json!({}))
+            .await;
         self.delete(there).await;
         let new = format!("{PARTNER}/serviceAccounts?service_account_id=prog");
         self.post(&new, json!({})).await;
-        let here = format!("{PARTNER}/serviceAccounts/prog/outsideOrganizations/acme");
+        let here = format!("{PARTNER}/serviceAccounts/prog/externalOrganizations/acme");
         let allowed = self.done("PUT", &here, json!({})).await;
         let trust = &format!("{app}/trusts/partner/prog");
-        let with = json!({"reference": allowed["reference"]});
+        let with = json!({"external_id": allowed["external_id"]});
         self.done("PUT", trust, with).await;
         self.delete(trust).await;
         self.delete(ours).await;
@@ -454,24 +455,24 @@ impl Writers {
 
     /// What the operator does to an organization, up to its end.
     async fn of_the_operator(&mut self) {
-        let freezes = &format!("{PLATFORM}/freezes");
+        let suspensions = &format!("{PLATFORM}/suspensions");
         let of_acme = json!({"organization": "acme", "level": "changes", "reason": "unpaid"});
         let mut of_web = of_acme.clone();
         of_web["project"] = json!("web");
-        for freeze in [of_acme, of_web] {
-            let made = self.post(freezes, freeze).await;
-            let one = &format!("{freezes}/{}", made["uid"].as_str().unwrap());
+        for suspension in [of_acme, of_web] {
+            let made = self.post(suspensions, suspension).await;
+            let one = &format!("{suspensions}/{}", made["uid"].as_str().unwrap());
             let to = json!({"deletes": "allowed", "reason": "cleaning up"});
             self.done("PATCH", one, to).await;
             let paid = json!({"reason": "paid"});
-            self.post(&format!("{one}:lift"), paid).await;
+            self.post(&format!("{one}:resume"), paid).await;
         }
-        // One that cannot be read is lifted by its names.
+        // One that cannot be read is resumed by its names.
         let damaged = put("holds/orgs/acme", br#"{"v":2}"#.to_vec());
         let written = vec![self.e.state_again(&org()).await, damaged];
         self.e.writes(written).await;
         let of = json!({"organization": "acme", "reason": "damaged"});
-        self.post(&format!("{freezes}:lift"), of).await;
+        self.post(&format!("{suspensions}:resume"), of).await;
 
         let all = &format!("{PLATFORM}/organizations");
         let new = format!("{all}?organization_id=fresh");
@@ -535,7 +536,7 @@ impl Writers {
 
 /// Whatever a decision about a user rests on, below the organization or on it, is written together with the
 /// state key of its node or organization, by every route: each is called here, or named as one that writes
-/// nothing of the kind. A freeze that is lifted needs none, as it only refuses. On an organization or a
+/// nothing of the kind. A suspension that is resumed needs none, as it only refuses. On an organization or a
 /// project that is gone nothing gives anything any more, and what is left is cleared without one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn every_writer_of_what_a_decision_reads_moves_a_state_key() {
@@ -579,7 +580,7 @@ async fn every_writer_of_what_a_decision_reads_moves_a_state_key() {
     let (_, table) = routes::all(None);
     let of_one = [
         "/v1/orgs/",
-        "/v1/platform/freezes",
+        "/v1/platform/suspensions",
         "/v1/platform/organizations",
     ];
     let calls = table.calls().iter().filter(|c| c.verb != Verb::Get);

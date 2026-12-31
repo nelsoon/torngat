@@ -280,45 +280,45 @@ async fn the_end_refuses_a_project_not_being_deleted() {
     w.close().await;
 }
 
-/// A frozen project is not ended, whatever the freeze's record holds: neither one frozen before the
-/// end nor one frozen between its reads and its write, whose key is still live then. The refusal
-/// says so. A freeze lifted again before the end asks why lets it go on, and a freeze of the
+/// A suspended project is not ended, whatever the suspension's record holds: neither one suspended before the
+/// end nor one suspended between its reads and its write, whose key is still live then. The refusal
+/// says so. A suspension resumed again before the end asks why lets it go on, and a suspension of the
 /// organization or of another project does not hold it back.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_frozen_project_keeps_its_key() {
+async fn a_suspended_project_keeps_its_key() {
     let w = World::new().await;
     let (uid, marked) = w.marked("web").await;
     w.project_key(uid, "web").await;
-    let freeze = "holds/orgs/acme/projects/web";
-    let is_frozen = "orgs/acme/projects/web is frozen by the platform's operator";
+    let suspension = "holds/orgs/acme/projects/web";
+    let is_suspended = "orgs/acme/projects/web is suspended by the platform's operator";
     w.put("holds/orgs/acme", "no record").await;
     w.put("holds/orgs/acme/projects/api", "no record").await;
 
     let between = async || {
-        w.put(freeze, "no record").await;
+        w.put(suspension, "no record").await;
     };
     let r = w.end_while(uid, marked, between).await;
     assert!(w.is_live(uid).await, "{r:?}");
-    assert_eq!(text(r.unwrap_err()), is_frozen);
+    assert_eq!(text(r.unwrap_err()), is_suspended);
     let state = key("tenancy/state/orgs/acme/projects/web");
     let now = w.store.get(&state).await.unwrap().unwrap();
     assert_eq!(now.revision, marked);
-    assert_eq!(text(w.refused("web", uid, marked).await), is_frozen);
-    w.remove(freeze).await;
+    assert_eq!(text(w.refused("web", uid, marked).await), is_suspended);
+    w.remove(suspension).await;
 
     let (arm, armed) = tokio::sync::oneshot::channel();
     let mut arm = Some(arm);
     let between = async || {
         if let Some(arm) = arm.take() {
-            w.put(freeze, "no record").await;
-            let _ = arm.send(w.store.pause_next_get(key(freeze)));
+            w.put(suspension, "no record").await;
+            let _ = arm.send(w.store.pause_next_get(key(suspension)));
         }
     };
     let end = w.end_while(uid, marked, between);
     let others = async {
         let (reached, release) = armed.await.unwrap();
         reached.await.unwrap();
-        w.remove(freeze).await;
+        w.remove(suspension).await;
         release.send(()).unwrap();
     };
     let (r, ()) = tokio::join!(end, others);

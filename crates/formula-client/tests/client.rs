@@ -14,8 +14,8 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
-use torngat_api::custom_limit::views::{Input, ProjectView, Seen};
-use torngat_api::custom_limit::{LimitedKind, MAX_EXPRESSION_LEN};
+use torngat_api::custom_constraint::views::{Input, ProjectView, Seen};
+use torngat_api::custom_constraint::{ConstrainedKind, MAX_EXPRESSION_LEN};
 use torngat_api::view::samples;
 use torngat_api::{Name, compute, image, meta, network, storage, tag};
 use torngat_formula_client::frame::{read_frame, write_frame};
@@ -25,7 +25,7 @@ use torngat_formula_client::{
     MAX_INPUT, Reason,
 };
 
-const VM: LimitedKind = LimitedKind::Instance;
+const VM: ConstrainedKind = ConstrainedKind::Instance;
 /// Longer than any answer takes, on a loaded machine too.
 const LONG: Duration = Duration::from_secs(20);
 /// For what is never answered.
@@ -361,7 +361,7 @@ async fn a_check_that_cannot_be_of_its_formula_is_no_answer() {
     assert_eq!(answer.results, [at_its_end]);
 
     // All that the views have at once.
-    for kind in LimitedKind::ALL {
+    for kind in ConstrainedKind::ALL {
         let all: Vec<_> = names(kind).into_iter().collect();
         let measured = json!({"names": all, "depth": u32::MAX, "nodes": u32::MAX});
         let said = format!(r#"{{"id":ID,"results":[{measured}]}}"#);
@@ -369,7 +369,7 @@ async fn a_check_that_cannot_be_of_its_formula_is_no_answer() {
         assert!(p.client().check(kind, &["a"]).await.is_ok(), "{kind:?}");
     }
     assert_eq!(
-        Vec::from_iter(names(LimitedKind::Volume)),
+        Vec::from_iter(names(ConstrainedKind::Volume)),
         [
             "old",
             "old.labels",
@@ -612,7 +612,7 @@ async fn the_largest_objects_and_formulas_fit_a_request() {
     let image = Input::update(&debian, &debian, project);
     assert!(c.evaluate(VM, &formulas, &vm).await.is_ok());
     assert!(
-        c.evaluate(LimitedKind::Image, &formulas, &image)
+        c.evaluate(ConstrainedKind::Image, &formulas, &image)
             .await
             .is_ok()
     );

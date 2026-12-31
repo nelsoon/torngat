@@ -43,10 +43,10 @@
    remove, `/var/lib/torngat` and `/var/lib/torngat-controller`.
 
    Store the recovery code that it shows: it opens [backups](backup.md). Keep the `CA: sha256:...` line it prints:
-   clients check the cluster against it (`torngat trust`, see [Connect](cli.md#connect)). `--peer-address` is where other controllers
+   clients check the cluster against it (`torngat ca download`, see [Connect](cli.md#connect)). `--peer-address` is where other controllers
    will reach this one: one of this machine's own addresses, which the other controllers can reach. It is required
-   and cannot be changed later (see [Nodes](nodes.md)). The `Boot proof:` line says whether nodes must prove what they booted when they join, and which
-   Secure Boot certificates of this machine's boot it accepts (see [Boot proof](nodes.md#boot-proof)). With its key in
+   and cannot be changed later (see [Nodes](nodes.md)). The `Boot attestation:` line says whether nodes must prove what they booted when they join, and which
+   Secure Boot certificates of this machine's boot it accepts (see [Boot attestation](nodes.md#boot-attestation)). With its key in
    the TPM, this node also gets the attestation key it proves its own boot with, as a joining node does; the
    `Attestation key:` line says how it was checked: proven in this TPM when an endorsement certificate can be read
    from it (by a `--tpm-ca` vendor root, or taken on your word when no vendor root signs it or it is not valid now),
@@ -142,10 +142,10 @@ systemctl try-restart torngat-controller-tenant
 
 The web interface is in the release and opens no port until you give it its names. **Without them no customer can use the platform**, and
 you cannot do it for them: your own organization `system` is all that works. So write them before your first customer. An
-organization records an identity provider only once its [emergency account](organizations.md#its-emergency-account) opens, and the
+organization records an identity provider only once its [super admin](organizations.md#its-super-admin) opens, and the
 passkey of that account is made on these pages and nowhere else. **What it does today**: people sign in there
 with their company account, once their organization's administrator [set it up](identity-providers.md#for-the-web-interface); an
-organization's [emergency account](organizations.md#its-emergency-account) gets its passkeys there and signs in; and whoever is signed in
+organization's [super admin](organizations.md#its-super-admin) gets its passkeys there and signs in; and whoever is signed in
 sees who they are and until when. Nothing can be changed there yet: that is the [command-line client](cli.md)'s. It needs three names of your own domain and certificates that browsers trust:
 
 | Name (example) | What answers | Port |
@@ -203,14 +203,14 @@ sees who they are and until when. Nothing can be changed there yet: that is the 
    ```
 
 5. Open the address in `SIGN_IN` in a browser: a page with the title "Sign in" and the buttons "Sign in with your company
-   account", "Sign in with a passkey", "Use the emergency account" and "I have a code for the emergency account". Then make an
-   [emergency account](organizations.md#its-emergency-account) for a first organization: its code, its passkey and its sign-in go
+   account", "Sign in with a passkey", "Sign in as super admin" and "I have a code for the super admin". Then make a
+   [super admin](organizations.md#its-super-admin) for a first organization: its code, its passkey and its sign-in go
    through every part of this.
 
 Good to know:
 
 - **Choose the name in `SIGN_IN` for good.** The passkeys of organizations'
-  [emergency accounts](organizations.md#its-emergency-account) are bound to it for ever.
+  [super admin accounts](organizations.md#its-super-admin) are bound to it for ever.
 - **The certificate of the API's name must not be good for the other two, nor that of the pages for the API's**, so no
   `*.example.com`: it is refused. So who breaks into one of the two programs cannot answer in the place of the other.
 - **A new certificate needs no restart**: the files are read every minute. One that is over, for another name, or without its key is not

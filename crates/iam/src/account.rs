@@ -10,8 +10,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use time::OffsetDateTime;
 use torngat_api::Name;
+use torngat_api::external::{ExternalId, MAX_ACCOUNT_TRUSTS};
 use torngat_api::iam::{AccountOwner, MAX_ACCOUNT_KEYS, UsableFrom};
-use torngat_api::outside::{AccountReference, MAX_ACCOUNT_TRUSTS};
 use torngat_pki::admin::AdminFingerprint;
 use uuid::Uuid;
 
@@ -43,7 +43,7 @@ pub struct StoredTrust {
     pub account: Name,
     pub account_uid: Uuid,
     /// What its organization had for this one when the trust was made.
-    pub reference: AccountReference,
+    pub reference: ExternalId,
     #[serde(with = "time::serde::rfc3339")]
     pub create_time: OffsetDateTime,
     pub created_by: String,

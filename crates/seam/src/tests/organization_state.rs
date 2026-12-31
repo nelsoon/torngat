@@ -67,11 +67,11 @@ async fn the_customers_caller_puts_an_organization_s_state_again_as_it_is() {
     puts_again(Caller::Tenant, state_of, "iam/orgs/acme/providers/p1").await;
 }
 
-/// What a freeze of a project does (#552), the same.
+/// What a suspension of a project does (#552), the same.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_operators_caller_puts_a_project_s_state_again_as_it_is() {
-    let freeze = "holds/orgs/acme/projects/web";
-    puts_again(Caller::Platform, state_of_project, freeze).await;
+    let suspension = "holds/orgs/acme/projects/web";
+    puts_again(Caller::Platform, state_of_project, suspension).await;
 }
 
 async fn puts_again(caller: Caller, state_of: fn(&str) -> Key, beside: &str) {

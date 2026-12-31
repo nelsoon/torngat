@@ -377,10 +377,10 @@ async fn a_binding_removed_marks_its_request() {
     t.s.end().await;
 }
 
-/// While the organization is frozen nothing is approved, and a request is still denied, and what was approved
-/// revoked, though not by the delete of its role binding. A freeze of the project alone refuses an approval there.
+/// While the organization is suspended nothing is approved, and a request is still denied, and what was approved
+/// revoked, though not by the delete of its role binding. A suspension of the project alone refuses an approval there.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn nothing_is_approved_under_a_freeze() {
+async fn nothing_is_approved_under_a_suspension() {
     let t = Timed::new().await;
     let s = &t.s;
     let by = s.eligible(&org(), "viewer", named("user", "ann")).await;
@@ -391,52 +391,52 @@ async fn nothing_is_approved_under_a_freeze() {
     ];
     let given = s.approves("bob", &ids[0], 200).await;
     s.e.grant(&org(), "admin", "ada").await;
-    let freeze = s.e.freeze_to(&org(), "changes").await;
+    let suspension = s.e.suspension_to(&org(), "changes").await;
     let refused = s.approves("bob", &ids[1], 403).await;
-    assert_eq!(*reason(&refused), "FROZEN");
+    assert_eq!(*reason(&refused), "SUSPENDED");
     // By the gate, before the body is read.
     let bad = json!({"seconds": 1});
     let refused = s.says("bob", (&ids[1], "approve"), bad, 403).await;
-    assert_eq!(*reason(&refused), "FROZEN");
+    assert_eq!(*reason(&refused), "SUSPENDED");
     s.says("bob", (&ids[1], "deny"), json!({}), 200).await;
     // The role binding is removed by the revoke alone: its own delete is a change of roles as any other.
     let binding = format!("{ON_ORG}/{}", text(&given, "/approved/binding"));
     let ada = s.signed("ada").await;
     let refused = s.has(&ada, ("DELETE", &binding), json!({}), 403).await;
-    assert_eq!(*reason(&refused), "FROZEN");
+    assert_eq!(*reason(&refused), "SUSPENDED");
     assert_eq!(s.approved_at(ON_ORG).await.len(), 1);
     s.says("ann", (&ids[0], "revoke"), json!({}), 200).await;
     assert_eq!(s.networks("ann").await, 403);
-    s.e.lift(&freeze).await;
-    s.e.freeze_to(&web(), "changes").await;
+    s.e.resume(&suspension).await;
+    s.e.suspension_to(&web(), "changes").await;
     let there = json!({"node": node(&web())});
     let refused = s.says("bob", (&ids[2], "approve"), there, 403).await;
-    assert_eq!(*reason(&refused), "FROZEN");
+    assert_eq!(*reason(&refused), "SUSPENDED");
     s.approves("bob", &ids[2], 200).await;
     t.s.end().await;
 }
 
-/// A freeze made after the gate let the approval in, of the organization or of the project that it is for,
+/// A suspension made after the gate let the approval in, of the organization or of the project that it is for,
 /// refuses it all the same; so does the delete of the eligibility. Nothing is given.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_approval_racing_a_freeze_gives_nothing() {
-    for frozen in [Some(org()), Some(web()), None] {
+async fn an_approval_racing_a_suspension_gives_nothing() {
+    for suspended in [Some(org()), Some(web()), None] {
         let t = Timed::new().await;
         let s = &t.s;
         let by = s.eligible(&web(), "viewer", named("user", "ann")).await;
         let id = s.requested("ann", &by).await;
         let bob = s.signed("bob").await;
         let one = format!("{ELIGIBLE}/{by}");
-        let asks_for = match &frozen {
-            Some(of) => crate::tenancy::delete::freeze_key(of).unwrap(),
+        let asks_for = match &suspended {
+            Some(of) => crate::tenancy::delete::suspension_key(of).unwrap(),
             None => at(&eligible_at(&by)),
         };
         let (reached, go) = s.e.store.pause_after_next_get(asks_for);
         let overtaken = async {
             reached.await.unwrap();
-            match &frozen {
+            match &suspended {
                 Some(of) => {
-                    s.e.freeze_to(of, "changes").await;
+                    s.e.suspension_to(of, "changes").await;
                 }
                 None => {
                     s.e.done("DELETE", &one, json!({})).await;
@@ -446,9 +446,9 @@ async fn an_approval_racing_a_freeze_gives_nothing() {
         };
         let req = request("POST", &format!("{ALL}/{id}:approve"), &bob, json!({}));
         let ((status, _, v), ()) = tokio::join!(s.send(req), overtaken);
-        assert_eq!(status, 403, "{frozen:?}: {v}");
-        if frozen.is_some() {
-            assert_eq!(*reason(&v), "FROZEN", "{v}");
+        assert_eq!(status, 403, "{suspended:?}: {v}");
+        if suspended.is_some() {
+            assert_eq!(*reason(&v), "SUSPENDED", "{v}");
         }
         assert_eq!(s.approved_at(ON_WEB).await.len(), 0);
         assert_eq!(s.stored_request(&id).await["approved"], json!(null));
@@ -478,7 +478,7 @@ async fn an_approver_whose_provider_is_off_does_not_count() {
     let make = json!({"spec": {"issuer": "https://corp.example", "audiences": ["torngat"]}});
     let new = format!("{providers}?identity_provider_id=corp");
     // No identity provider is recorded before it opens.
-    testing::open_emergency_account(&s.e.store, "acme").await;
+    testing::open_super_admin(&s.e.store, "acme").await;
     let corp = s.e.done("POST", &new, make).await;
     let who = json!({"kind": "user", "provider": "corp", "id": "ann"});
     let by = s.eligible(&org(), "viewer", who).await;
@@ -815,7 +815,7 @@ async fn what_an_approval_gave_is_given_until_its_end() {
 }
 
 /// Q837, Q851: whoever is `admin` for a time takes away every other `admin`, the last too once the
-/// organization's emergency account opens. When their time is over, that account alone is left.
+/// organization's super admin opens. When their time is over, that account alone is left.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_temporary_admin_removes_the_last_admin() {
     let t = Timed::new().await;
@@ -827,7 +827,7 @@ async fn a_temporary_admin_removes_the_last_admin() {
     // The one that an approval gave does not count as another.
     let v = s.has(&ann, ("DELETE", &ada), json!(null), 409).await;
     assert_eq!(text(&v, "/error/status"), "WOULD_LOCK_OUT");
-    s.an_emergency_account("acme").await;
+    s.a_super_admin("acme").await;
     s.has(&ann, ("DELETE", &ada), json!(null), 200).await;
     s.has(&ann, ("GET", ON_ORG), json!(null), 200).await;
     t.later.store(3600, Ordering::SeqCst);
@@ -866,7 +866,7 @@ async fn a_deny_rule_keeps_keys_from_a_temporary_admin_until_they_delete_it() {
         let make = format!("{rules}?deny_rule_id=lasting");
         s.has(&ada, ("POST", &make), rule, 200).await;
         let made = key(&format!("k{n}"), n);
-        let reference = json!({"reference": "0".repeat(32)});
+        let reference = json!({"external_id": "0".repeat(32)});
         for (method, uri, body) in [("POST", keys, made.clone()), ("PUT", trust, reference)] {
             let v = s.has(&ann, (method, uri), body, 403).await;
             let by = &v["error"]["details"][0]["decided_by"];
@@ -1116,9 +1116,9 @@ async fn a_request_that_cannot_be_read_leaves_no_role() {
         // Who may cancel and not revoke ends no role by it.
         s.says("cid", (&id, "cancel"), json!({}), 403).await;
         assert_eq!(s.networks("ann").await, 200);
-        let freeze = s.e.freeze_to(&org(), "changes").await;
+        let suspension = s.e.suspension_to(&org(), "changes").await;
         s.says("ada", (&id, "cancel"), json!({}), 200).await;
-        s.e.lift(&freeze).await;
+        s.e.resume(&suspension).await;
         assert_eq!(s.networks("ann").await, 403);
         assert_eq!(s.approved_at(uri).await.len(), 0);
         assert_eq!(s.stored_requests().await.len(), 0);

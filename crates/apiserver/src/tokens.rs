@@ -42,8 +42,8 @@ use zeroize::Zeroizing;
 use crate::answer::Show;
 use crate::auth::Authorized;
 use crate::auth::bounds::{PROVIDER_READS_EACH, READS_EACH, ReadPlace, ReadPlaces};
-use crate::auth::emergency;
 use crate::auth::exchange::Exchanges;
+use crate::auth::passkey;
 use crate::auth::session::SentToken;
 use crate::auth::{Check, Peer, RefusalLimit, Source, account, session};
 use crate::handlers::{last_segment, now};
@@ -379,7 +379,7 @@ impl Presented {
             groups: identity.groups().clone(),
             groups_are_names: by.groups_are_names,
             until: identity.until(),
-            emergency: false,
+            super_admin: false,
         };
         Ok(Checked {
             person,
@@ -432,13 +432,13 @@ impl SignIn {
             exchanges: Exchanges::default(),
             sessions: ReadPlaces::new(session::READS, READS_EACH),
             account_keys: ReadPlaces::new(account::READS, READS_EACH),
-            strangers: ReadPlaces::new(emergency::AT_ONCE, emergency::AT_ONCE_EACH),
-            lookups: ReadPlaces::new(emergency::AT_ONCE, emergency::AT_ONCE_EACH),
-            codes: ReadPlaces::new(emergency::AT_ONCE, emergency::AT_ONCE_EACH),
+            strangers: ReadPlaces::new(passkey::AT_ONCE, passkey::AT_ONCE_EACH),
+            lookups: ReadPlaces::new(passkey::AT_ONCE, passkey::AT_ONCE_EACH),
+            codes: ReadPlaces::new(passkey::AT_ONCE, passkey::AT_ONCE_EACH),
             codes_refused: RefusalLimit::default(),
-            empty: emergency::providers::MAX_EMPTY.into(),
-            enrolments: ReadPlaces::new(emergency::AT_ONCE, emergency::AT_ONCE_EACH),
-            programs: ReadPlaces::new(emergency::AT_ONCE, emergency::AT_ONCE_EACH),
+            empty: passkey::providers::MAX_EMPTY.into(),
+            enrolments: ReadPlaces::new(passkey::AT_ONCE, passkey::AT_ONCE_EACH),
+            programs: ReadPlaces::new(passkey::AT_ONCE, passkey::AT_ONCE_EACH),
         };
         Self(Arc::new(inner), None)
     }

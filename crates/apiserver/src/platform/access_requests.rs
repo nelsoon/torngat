@@ -4,7 +4,7 @@
 //! every administrator's key has.
 //!
 //! The operators read and end what support asked for alone, and are told of the organization's people that
-//! they answered, not who. A frozen organization is not asked: it could not approve.
+//! they answered, not who. A suspended organization is not asked: it could not approve.
 
 use axum::extract::{Path, State};
 use axum::{Extension, Json};

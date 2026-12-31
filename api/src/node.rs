@@ -359,10 +359,10 @@ pub struct RoleRemoval {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ComputeRemoval {
-    /// Its number, from 1: what `forceRemoveRole` and `withdrawForce` name.
+    /// Its number, from 1: what `forceRemoveRole` and `cancelForceRemoveRole` name.
     pub number: u64,
     /// When an administrator last asked to force it (`by` names whose key); absent: no force
-    /// asked, or withdrawn.
+    /// asked, or cancelled.
     #[cfg_attr(feature = "schema", schemars(with = "Option<crate::schema::Time>"))]
     #[serde(
         default,
@@ -420,7 +420,7 @@ pub const HOW_NEVER_JOINED: &str = "never_joined";
 pub const HOW_RESTORE: &str = "restore";
 /// `how`: an administrator forced the removal (`torngat node force-remove`).
 pub const HOW_FORCED: &str = "forced";
-/// `how`: an administrator forgot the membership (`torngat member forget`).
+/// `how`: an administrator forgot the membership (`torngat member remove`).
 pub const HOW_FORGOTTEN: &str = "forgotten";
 /// `how`, of a removal of `compute`: nothing was left on the node, by the controller's own facts
 /// and the node's report (#240 RR-6). Its forced end is [`HOW_FORCED`].
@@ -515,23 +515,23 @@ impl ForceRemoveRole {
     }
 }
 
-/// Body of `POST /v1/platform/nodes/{node}:withdrawForce` (operator API, #240 RR-6, owner's
-/// decision Q239 c): withdraws the force of `compute`'s removal `number` while it waits; the
+/// Body of `POST /v1/platform/nodes/{node}:cancelForceRemoveRole` (operator API, #240 RR-6, owner's
+/// decision Q239 c): cancels the force of `compute`'s removal `number` while it waits; the
 /// removal is a normal one again. Refused once the force has started.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
-pub struct WithdrawForce {
+pub struct CancelForceRemoveRole {
     pub role: Role,
     pub number: u64,
 }
 
-impl WithdrawForce {
+impl CancelForceRemoveRole {
     /// `compute`, whose removal has a force with a wait, and a number above 0.
     pub fn validate(&self) -> Result<(), String> {
         if self.role != Role::Compute {
             return Err(format!(
-                "the role {} has no force that waits: only that of compute can be withdrawn",
+                "the role {} has no force that waits: only that of compute can be cancelled",
                 self.role.name()
             ));
         }
@@ -542,12 +542,12 @@ impl WithdrawForce {
     }
 }
 
-/// Body of `POST /v1/platform/members/{node}:forget` (operator API): ends the wait for member
+/// Body of `POST /v1/platform/members/{node}:remove` (operator API): ends the wait for member
 /// `member` of that node (one id per call) without its node's word.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
-pub struct ForgetMember {
+pub struct RemoveMember {
     pub member: u64,
     /// Forget when the node last reported its membership before the wait is ended: for a node whose
     /// report has a time far ahead, as its removal is otherwise refused until it reports again. The
@@ -563,7 +563,7 @@ pub struct ForgetMember {
     pub drop_report_time: bool,
 }
 
-impl ForgetMember {
+impl RemoveMember {
     /// A member id above 0.
     pub fn validate(&self) -> Result<(), String> {
         if self.member == 0 {
@@ -976,11 +976,11 @@ fn known_roles<'de, D: serde::Deserializer<'de>>(d: D) -> Result<BTreeSet<Role>,
     Ok(names.iter().filter_map(|n| role_named(n)).collect())
 }
 
-/// What a node is told of the operator's freezes, which the controller sends it in its `Sync`
-/// stream (kind `HOLDS`, one object per node, also when it names nothing): the frozen
+/// What a node is told of the operator's suspensions, which the controller sends it in its `Sync`
+/// stream (kind `HOLDS`, one object per node, also when it names nothing): the suspended
 /// organizations and projects that have an instance on the node, in name order. The node runs no
 /// instance under one of them, whatever its instance object says. Control protocol only; never a
-/// freeze's reason, nor who made it.
+/// suspension's reason, nor who made it.
 ///
 /// A small JSON value with a format version. Fields this release does not know are ignored, and
 /// a level it does not know is `stopped`, the strictest.
@@ -992,14 +992,14 @@ pub struct NodeHolds {
     pub projects: Vec<HeldProject>,
 }
 
-/// A frozen organization, as a node is told it ([`NodeHolds::orgs`]).
+/// A suspended organization, as a node is told it ([`NodeHolds::orgs`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HeldOrg {
     pub org: crate::Name,
     pub level: HoldLevel,
 }
 
-/// A frozen project, as a node is told it ([`NodeHolds::projects`]).
+/// A suspended project, as a node is told it ([`NodeHolds::projects`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HeldProject {
     pub org: crate::Name,
@@ -1007,7 +1007,7 @@ pub struct HeldProject {
     pub level: HoldLevel,
 }
 
-/// How far a freeze goes, as a node is told it.
+/// How far a suspension goes, as a node is told it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[cfg_attr(feature = "schema", schemars(transform = crate::schema::open))]
@@ -1020,7 +1020,7 @@ pub enum HoldLevel {
 }
 
 impl Default for NodeHolds {
-    /// Nothing frozen.
+    /// Nothing suspended.
     fn default() -> Self {
         Self {
             v: Self::VERSION,
@@ -1043,7 +1043,7 @@ impl NodeHolds {
         }
     }
 
-    /// Whether what is in `scope` is frozen: by its project's freeze or its organization's.
+    /// Whether what is in `scope` is suspended: by its project's suspension or its organization's.
     pub fn covers(&self, scope: &crate::Scope) -> bool {
         use crate::Scope;
         let org_held = |org: &crate::Name| self.orgs.iter().any(|h| h.org == *org);
@@ -2041,7 +2041,7 @@ pub enum BootResult {
     /// The node answered, and its answer does not prove such a boot.
     Failed,
     /// The node cannot answer: it holds its key in a file, it has no attestation key on record
-    /// (joined before boot proof), or it does not know the request (an older release).
+    /// (joined before boot attestation), or it does not know the request (an older release).
     CannotProve,
     /// The node did not answer in time, or is not connected.
     NoAnswer,
@@ -2086,7 +2086,7 @@ pub enum BootReason {
     ForeignSigner,
     /// The node holds its key in a file: it has no TPM to vouch for its boot.
     FileKey,
-    /// No attestation key is recorded for the node (it joined before boot proof).
+    /// No attestation key is recorded for the node (it joined before boot attestation).
     NoAttestationKey,
     /// The node could not answer, or does not know the request (an older release).
     NotAnswered,
@@ -2393,7 +2393,7 @@ pub enum InventoryError {
     BadControllerList,
     #[error("a node's roles not of their form")]
     BadNodeRoles,
-    #[error("a node's freezes not of their form")]
+    #[error("a node's suspensions not of their form")]
     BadNodeHolds,
     #[error("maintenance is not in this release: a placement is eligible or ineligible")]
     MaintenanceNotInRelease,
@@ -3413,11 +3413,11 @@ mod tests {
             force(serde_json::json!({"role": "controller", "member": 4, "all": true})).is_err()
         );
         // Forget: one member id, above 0.
-        let forget = |v: serde_json::Value| serde_json::from_value::<ForgetMember>(v);
+        let forget = |v: serde_json::Value| serde_json::from_value::<RemoveMember>(v);
         let f = forget(serde_json::json!({"member": 5})).unwrap_or_else(|e| unreachable!("{e}"));
         assert_eq!(
             f,
-            ForgetMember {
+            RemoveMember {
                 member: 5,
                 drop_report_time: false
             }
@@ -4732,7 +4732,7 @@ mod tests {
         Ok(())
     }
 
-    /// What a node is told of the freezes, on the wire (the control protocol's `HOLDS` object):
+    /// What a node is told of the suspensions, on the wire (the control protocol's `HOLDS` object):
     /// pinned (known answer, only ever added to); fields this release does not know are ignored,
     /// another version is refused.
     #[test]
@@ -4763,7 +4763,7 @@ mod tests {
         assert!(later.covers(&project("acme", "any")?));
         let v2: NodeHolds = serde_json::from_str(r#"{"v":2,"orgs":[],"projects":[]}"#)?;
         assert_eq!(v2.validate(), Err(InventoryError::BadNodeHolds));
-        // Never "nothing is frozen" from a value that lacks a list.
+        // Never "nothing is suspended" from a value that lacks a list.
         assert!(serde_json::from_str::<NodeHolds>(r#"{"v":1,"orgs":[]}"#).is_err());
         assert!(serde_json::from_str::<NodeHolds>("{}").is_err());
         Ok(())

@@ -246,11 +246,11 @@ fn tags_that_were_not_read_are_an_error() {
 fn no_decision_reads_a_label() {
     let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
     let mut files = Vec::new();
-    for of in ["iam/src", "iam/src/decide"] {
+    for of in ["iam/src", "iam/src/decide", "iam/src/deny"] {
         let ours = std::fs::read_dir(crates.join(of)).unwrap();
         files.extend(ours.map(|f| f.unwrap().path()));
     }
-    files.retain(|f| !f.ends_with("iam/src/decide"));
+    files.retain(|f| !f.ends_with("iam/src/decide") && !f.ends_with("iam/src/deny"));
     for of in ["decide.rs", "decide/explain.rs"] {
         assert!(files.iter().any(|f| f.ends_with(of)), "{of}");
     }

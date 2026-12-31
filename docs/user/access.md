@@ -13,11 +13,11 @@ people, roles, limits, consoles. They can:
 - see which instances, volumes and images there are, to run the machines: the name, the project, the state, the size and the machine of each.
   Not what you wrote in them, such as labels, descriptions, user data or SSH keys. The platform's backups hold them too, encrypted; whoever
   has a backup and its recovery code can read them;
-- [freeze](projects.md) it, which stops its instances or refuses changes, with a reason that you read; and delete it, once no project is
+- [suspend](projects.md) it, which stops its instances or refuses changes, with a reason that you read; and delete it, once no project is
   in it;
-- recover its [emergency account](#the-emergency-account): every passkey that you have for it stops, and whoever gets the new code
+- recover its [super admin](#the-super-admin): every passkey that you have for it stops, and whoever gets the new code
   is administrator. That is how a lost account comes back, and it is **the one way in they have**. You see it: your passkeys no longer
-  sign in, `torngat org emergency ORG` shows another list, and the platform's log keeps who did it.
+  sign in, `torngat org super-admin ORG` shows another list, and the platform's log keeps who did it.
 
 They run the machines that your instances and disks are on: this is about the platform's interface, not about its hardware.
 
@@ -27,8 +27,8 @@ They run the machines that your instances and disks are on: this is about the pl
 |---|---|
 | `viewer` | read the projects and what is in them, and the [folders](folders.md); no console, and no console output |
 | `editor` | all of that, and create projects, also in a [folder](folders.md); create and change folders; create, change and delete what is in projects; use consoles |
-| `admin` | all that an editor can do, and change and delete projects, delete folders, manage the identity providers, the [local users](#local-users) and their [groups](users.md#groups), the [tag](tags.md) keys, attach tags and take them off, set the [limits](projects.md#limits-of-the-organization) of the organization, give and take back roles, and make and delete deny rules. An `admin` of one project alone can neither make tag keys nor attach tags |
-| `auditor` | read the projects' settings, the folders, the identity providers, the [local users](#local-users) and their groups, who has which role and [why](#why-somebody-may-do-something-or-may-not), who may ask for one, the deny rules, and the organization's emergency account; not what is in the projects |
+| `admin` | all that an editor can do, and change and delete projects, delete folders, manage the identity providers, the [local users](#local-users) and their [groups](users.md#groups), the [tag](tags.md) keys, attach tags and take them off, set the [constraints](projects.md#constraints-of-the-organization) of the organization, give and take back roles, and make and delete deny rules. An `admin` of one project alone can neither make tag keys nor attach tags |
+| `auditor` | read the projects' settings, the folders, the identity providers, the [local users](#local-users) and their groups, who has which role and [why](#why-somebody-may-do-something-or-may-not), who may ask for one, the deny rules, and the organization's super admin; not what is in the projects |
 | `service-account-key-admin` | read the [service accounts](service-accounts.md), and make and delete their keys; nothing else |
 
 **Whoever has `service-account-key-admin` can act as any service account of the organization**, one that is `admin` too: they
@@ -98,7 +98,7 @@ torngat role delete acme/night-shift
 
 - `torngat role show acme/admin` lists the names of the permissions. A few of them are only in the roles above, as they
   would let a person take over others' access, or lift what holds for everybody: managing the identity providers is one, and
-  setting the limits of the organization another. The answer names the one that is.
+  setting the constraints of the organization another. The answer names the one that is.
 - **`--role-owner organization` says that the role is one of yours.** Without it, `grant` gives the role above of that name,
   or is refused when there is none.
 - A change counts at once for everyone who has the role, wherever it was given to them. Nobody is told.
@@ -121,7 +121,7 @@ torngat role delete acme/night-shift
 ## People of another organization
 
 A role can be for a person or a group of another organization that you let in, written `user:ORG:PROVIDER/ID` or
-`group:ORG:PROVIDER/ID`. Read [people of other organizations](other-organizations.md#give-them-a-role) first: such a role gives
+`group:ORG:PROVIDER/ID`. Read [external organizations](external-organizations.md#give-them-a-role) first: such a role gives
 them all that it gives your own.
 
 ## What is refused
@@ -132,10 +132,10 @@ them all that it gives your own.
   a role that you have for good, when you may give roles only for a time. What you hold under a condition of another kind, you give to nobody.
 - **You can only make a role of what you hold yourself on the organization**, and add to one only what you hold there. What
   you hold on a project alone does not count.
-- **The last `admin` of the organization cannot be taken away while its [emergency account](#the-emergency-account) does not open**: give
+- **The last `admin` of the organization cannot be taken away while its [super admin](#the-super-admin) does not open**: give
   `admin` to someone else first. While the account opens, the last one goes too, and the account can give `admin` again
   ([before you do that](#without-an-admin-for-good)).
-- With one `admin` or none, `grant` and `revoke` warn you, and say who can help when nobody can sign in: the emergency account, or, without one
+- With one `admin` or none, `grant` and `revoke` warn you, and say who can help when nobody can sign in: the super admin, or, without one
   that opens, the platform's operator alone. The operator can always recover the account. Without it have two, and at least one of them a person, not a group: a group that nobody is in
   still counts as one.
 - **This does not protect the grants of a disabled identity provider**: they count for nothing, and the last `admin` among
@@ -161,7 +161,7 @@ role binding 5b1d7c34-2f0a-4c0e-9c59-7a4a0b8d2e61, editor to group:corp/3f0c9a4e
 Not checked: their sign-in or key; constraints and quotas; the resource itself; what giving a role takes too; any other permission that a request needs
 ```
 
-The first line is what a request of theirs would get now. Then comes what it is made of: whether they belong to the organization, a freeze,
+The first line is what a request of theirs would get now. Then comes what it is made of: whether they belong to the organization, a suspension,
 each deny rule about them, and each role binding about them there and above, with why it gives the permission or not. When a role would help,
 the last lines name those that would do. It changes nothing.
 
@@ -180,7 +180,7 @@ the last lines name those that would do. It changes nothing.
 - **A [local user](#local-users)** is asked about as `user:local/marie`. Leave out their
   groups: your organization knows them. One who is disabled is told as the people of a disabled identity provider are: `denied`, on a line of its own, with no role named.
 - `allowed` for `iam.users.resetPasskeys` does not cover the passkeys of another `admin`, or of one whom an
-  eligibility names for it: only the [emergency account](#the-emergency-account) resets those.
+  eligibility names for it: only the [super admin](#the-super-admin) resets those.
 - `iam.groups.addMember` is `allowed` for an `admin` whose role has a condition, who can add nobody to a [group](users.md#groups), and for one
   who has the role [for a time](#say-who-may-get-a-role-for-a-time), who cannot add themself.
 - **The [platform's support](#let-the-platforms-support-in)** is asked about as `platform_support`. The roles named for it are those that you can approve.
@@ -190,14 +190,14 @@ the last lines name those that would do. It changes nothing.
 - **An identity provider that is disabled** is said on a line of its own too. Its people do not belong to the organization while it is, so
   the answer is `denied`, and no role is named: none counts until the provider is enabled.
 - A project or a folder that is being deleted cannot be asked about.
-- While a freeze holds the organization or the project, a request that only takes access away can still go through where the answer is
-  `refused by a freeze`.
+- While a suspension holds the organization or the project, a request that only takes access away can still go through where the answer is
+  `refused by a suspension`.
 - A role for a time whose time is over is shown as a condition that is false, with its end. That somebody may *ask* for a role is not shown:
   see `torngat access eligible list`.
-- **When a deny rule cannot be read**, everybody's requests are refused, this one too. The [emergency account](#the-emergency-account) can still ask, and
+- **When a deny rule cannot be read**, everybody's requests are refused, this one too. The [super admin](#the-super-admin) can still ask, and
   delete the rule.
 - To let somebody else ask, give them a [role of your own](#roles-of-your-own) with `iam.policyTroubleshooter.get`, on the organization. It shows them
-  the role bindings and the deny rules about whoever they ask about, the reason of a freeze, and the names of tags that a condition needs, also when
+  the role bindings and the deny rules about whoever they ask about, the reason of a suspension, and the names of tags that a condition needs, also when
   they may not list those. A deny rule on reading role
   bindings does not stop it: to keep somebody from being told, name `iam.policyTroubleshooter.get` in the rule, on the organization.
 
@@ -230,11 +230,11 @@ torngat deny-rule delete acme/no-prod-deletes
   project does not hold them.
 - **Who** (`--for`, 1 to 4 times): `all`, `users`, `service_accounts`, or one `user:PROVIDER/ID`, `group:PROVIDER/ID` or
   `orgs/ORG/serviceAccounts/ACCOUNT` (a service account of your organization), written as in a role. `--except` lets up to 4 of them through.
-- **People of another organization** that you [let in](other-organizations.md) are held by `all` and `users`. `outside:ORG` is everybody who
+- **People of another organization** that you [let in](external-organizations.md) are held by `all` and `users`. `external:ORG` is everybody who
   comes from one, and `user:ORG:PROVIDER/ID` or `group:ORG:PROVIDER/ID` one of them. A rule can name them once both organizations have
   agreed. An exception lets them through only when it names them or their organization: `--except users` is your own people alone.
 - **What**: `--permission`, up to 16 by name, or `--changes`: everything that is more than reading, consoles too.
-- **Your [emergency account](#the-emergency-account) passes every rule**: `all` is everybody else of your organization, people and service
+- **Your [super admin](#the-super-admin) passes every rule**: `all` is everybody else of your organization, people and service
   accounts. Do not try a rule with it: the disk is deleted.
 - A rule counts from the next request on. An organization can have 32, those of deleted projects (`node_gone`) included.
 - **To replace a rule, make the new one under another name first, then delete the old one**: a rule is never changed. When
@@ -242,7 +242,7 @@ torngat deny-rule delete acme/no-prod-deletes
   between the two, nothing is kept from anybody.
 - **You can always take a rule back.** No rule can keep an `admin` of the organization from listing and deleting the rules.
   A rule that denies every change to everyone also keeps you from making another rule until you delete it.
-- No rule hides that the platform's operator [froze](projects.md#when-the-operator-froze-it) your organization or a project,
+- No rule hides that the platform's operator [suspended](projects.md#when-the-operator-suspended-it) your organization or a project,
   nor stops the operator from doing it.
 - **Who is refused by a rule sees its name**: do not put anything secret in it.
 - **What a rule keeps from you, you cannot give**: a role that allows it, there, is refused.
@@ -257,15 +257,15 @@ torngat deny-rule delete acme/no-prod-deletes
   `{"kind": "service_account", "owner": {"kind": "organization", "org": "acme"}, "account": "app"}`.
 - An exception for somebody of an identity provider that was deleted since lets nobody through. The rule still says `active`.
 - **A rule can hold back the emergency stop of an identity provider**, when it denies you every change or `iam.identityProviders.update`.
-  Delete the rule first, or use the [emergency account](#the-emergency-account), which no rule holds back.
+  Delete the rule first, or use the [super admin](#the-super-admin), which no rule holds back.
 - **Who disables the identity provider that they signed in with locks themselves out**, and everybody else of it. So you
   are refused that (`409 WOULD_LOCK_OUT`, the provider is NOT stopped) until you say that you know it:
   `torngat provider disable acme/corp --acknowledge-lock-out`. When the provider's signing key is stolen, do say it. An `admin` of
-  another provider, or the emergency account, enables it again.
+  another provider, or the super admin, enables it again.
 - **When everything you ask answers `503`**, what is stored of one of your identity providers can be damaged: your organization's
-  [emergency account](#the-emergency-account) deletes that provider, and it is recorded again. If you are an `admin` signed in with another one, you can still disable a provider meanwhile, by its name:
+  [super admin](#the-super-admin) deletes that provider, and it is recorded again. If you are an `admin` signed in with another one, you can still disable a provider meanwhile, by its name:
   `torngat provider disable acme/corp`. So can a service account that is `admin`. Nobody can sign in with a provider until it is
-  repaired; the emergency account is not held back by it.
+  repaired; the super admin is not held back by it.
 
 `torngat deny-rule list` is for an `admin` and an `auditor` of the organization. **STATE** (`status.state` in the API) says what each does:
 
@@ -440,7 +440,7 @@ torngat access request cancel 0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b --org acme
   go on, ask again.
 - You are the only one who has it, also when a group of yours let you ask.
 - You see your own requests, and an approver those that they can answer. An `admin` and an `auditor` see all of them.
-- `cancel` takes a request back. The person who asked can, an approver, and an `admin`. It also works while the operator has frozen the
+- `cancel` takes a request back. The person who asked can, an approver, and an `admin`. It also works while the operator has suspended the
   organization; asking does not.
 - You can have 4 requests that are pending or active, and an organization 64. When it is full, cancel one.
 - When the eligibility was removed, a request by it stays open, and counts among the 64, until its day is over or somebody cancels it.
@@ -507,7 +507,7 @@ torngat access request revoke 0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b --org acme
   of its place, and among the 32 there that can have a condition, which it shares with your own. When there are 32, nothing more is
   approved there: remove one.
 - `revoke` ends the role before its time. The person who has it can, an approver, and an `admin`. Removing the role binding with
-  `torngat access revoke` does the same, but not while the organization is frozen.
+  `torngat access revoke` does the same, but not while the organization is suspended.
 - Removing the eligibility ends no role that was approved: revoke that too.
 - A deny rule about giving roles (`iam.roleBindings.create`) stops no approval: who approves gives by the eligibility. Remove the
   eligibility too.
@@ -526,7 +526,7 @@ torngat access request revoke 0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b --org acme
   for the folder covers it too.
 - **When you approve on a folder, you approve for what is in it at each moment** until the end, also for what is moved in after you looked. To
   give less, name one project with `--project`.
-- While the operator has frozen the organization nothing is approved. `deny`, `cancel` and `revoke` work.
+- While the operator has suspended the organization nothing is approved. `deny`, `cancel` and `revoke` work.
 
 ### Keys and trusts stay after the hour
 
@@ -586,7 +586,7 @@ torngat access request revoke 0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b --org acme
   again. Through the API, send the `etag` that you read.
 - Give less with `--project` for one project, `--for` for a shorter time, and `--role viewer`. Never more than was asked. Support is given
   no folder.
-- **An `admin` of the organization answers, or its [emergency account](#the-emergency-account)**: so support can be let in also when nobody can
+- **An `admin` of the organization answers, or its [super admin](#the-super-admin)**: so support can be let in also when nobody can
   sign in. In a role of your own the permission is `iam.accessRequests.approveSupport`, with `iam.accessRequests.list` and
   `iam.accessRequests.get` to see the requests, and you can only approve what you hold yourself. Someone of another organization and a
   service account cannot answer.
@@ -600,9 +600,11 @@ torngat access request revoke 0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b --org acme
   the platform's support, revoke the request, or remove the role binding.
 - A deny rule does not hold support, and one on `iam.roleBindings.create` does not keep anybody from letting it in. To keep people
   from it, deny `iam.accessRequests.approveSupport`.
-- While the operator has frozen the organization you cannot let support in. You can deny and end it.
+- While the operator has suspended the organization you cannot let support in. You can deny and end it.
 
-## The emergency account
+## The super admin
+
+An organization's **super admin** is an account, not a role: it cannot be given to anybody.
 
 The first account of your organization needs no identity provider. You begin with it, and after that it is for the day when nobody can sign in the usual way:
 the provider is down, was set up wrongly, or a deny rule keeps everybody out. It signs in with a **passkey**: a security key, or
@@ -612,17 +614,17 @@ the passkey of a phone or a computer.
   passkey in a safe place, and its PIN somewhere else.
 - **It starts with a code of the platform's operator.** This comes before anything else: **no identity provider can be
   recorded until the account opens**. The code is used once, on the sign-in's pages, and makes your passkey the account's:
-  [step by step](sign-in.md#the-emergency-account). Give the passkey a name that says where it is kept, not whose it is.
-- **It does its work with the command-line client**, for an hour at a time: `torngat login --emergency`
-  ([how](sign-in.md#the-emergency-account)). Try it once before you need it. The pages of the sign-in only add passkeys.
+  [step by step](sign-in.md#the-super-admin). Give the passkey a name that says where it is kept, not whose it is.
+- **It does its work with the command-line client**, for an hour at a time: `torngat login --super-admin`
+  ([how](sign-in.md#the-super-admin)). Try it once before you need it. The pages of the sign-in only add passkeys.
 - An `admin` and an `auditor` can see whether it opens, its passkeys by name, and how often it was used:
-  `torngat org emergency ORG`, or `GET /v1/orgs/ORG/emergency`. Look at it now and then: a use that nobody can explain is a reason to call the operator. So is an
+  `torngat org super-admin ORG`, or `GET /v1/orgs/ORG/superAdmin`. Look at it now and then: a use that nobody can explain is a reason to call the operator. So is an
   account that none of you made: the operator can make one for an organization that has none, and nothing else tells you.
 - **Have a second passkey, kept in another place.** The account can have four. On the sign-in's page, use the one that you have, then
-  add the other. While the platform's operator has frozen the organization, none can be added.
+  add the other. While the platform's operator has suspended the organization, none can be added.
 - When the platform changes the controller that leads just while you sign in, the page asks you to touch your key once more.
 - **When one is lost and you have another**, an `admin` takes it away by its name, and the account's session ends:
-  `torngat org remove-emergency-passkey ORG NAME`, or `POST /v1/orgs/ORG/emergency:removePasskey`. The last one stays.
+  `torngat org remove-super-admin-passkey ORG NAME`, or `POST /v1/orgs/ORG/superAdmin:removePasskey`. The last one stays.
 - **When one was stolen, look at the whole list**: whoever has a passkey can add another.
 - **When you have none left, or do not know which are yours**, ask the operator for a recovery. From then on no passkey of the account signs in, and their
   new code makes one new passkey its only one. Until it is used you cannot record another identity provider; those that you have go
@@ -641,11 +643,11 @@ the last `admin`:
    warns you of nothing afterwards: you may not see the role bindings then.
 
 - **Whoever has `admin` in another way can take away every `admin` that is for good, the last too**: for a time, as a person of another organization, or as a
-  service account. So can anybody with the permission `iam.roleBindings.delete`. The emergency account can undo it while somebody has a passkey of it.
+  service account. So can anybody with the permission `iam.roleBindings.delete`. The super admin can undo it while somebody has a passkey of it.
 - **A hostile `admin`, also for an hour, can take that away too**: they remove the passkeys of the account but one that is lost, and then the last
   `admin`. Then nobody in the organization gets in, and only the operator can help, by a recovery. Nobody in the organization can prevent that one. So
   remove a passkey from the account on the day it is lost, and approve an hour of `admin` as you would give it for good.
-- A [recovery](#the-emergency-account) that the operator begins closes the account until its code is used. With no `admin` left, nobody
+- A [recovery](#the-super-admin) that the operator begins closes the account until its code is used. With no `admin` left, nobody
   administers the organization in between but who has `admin` for a time.
 - The last passkey cannot be taken away, with an `admin` or without.
 
@@ -723,7 +725,7 @@ To ask why somebody has a permission or not. `node` is the organization, or a fo
 }
 ```
 
-Leave `groups` out for a person whose `whoami` has `"groups": null`; `[]` is for one whose has `[]`. `access` in the answer is `allowed`, `denied`, `frozen`, `depends_on_groups` or `undecided`; each entry of `role_bindings` and `deny_rules` has its `effect`.
+Leave `groups` out for a person whose `whoami` has `"groups": null`; `[]` is for one whose has `[]`. `access` in the answer is `allowed`, `denied`, `suspended`, `depends_on_groups` or `undecided`; each entry of `role_bindings` and `deny_rules` has its `effect`.
 
 The body of `:approve` is `{}` for all that was asked, or less of it: `{"seconds": 600, "node": {"kind": "project", "org": "acme",
 "project": "web"}}`. Add the `"etag"` of the request as you read it: when it was changed since, it is not approved (`409`).
@@ -757,6 +759,6 @@ The deny rule above, as the API takes it (`--changes` is `"sets": ["changes"]`):
 ```
 
 In a role, `kind` is `user`, `group` or `service_account`, and `organization` beside it names people
-[of another organization](other-organizations.md#give-them-a-role). A grant is never changed: take it back and give another. A `403 PERMISSION_DENIED` names, in
+[of another organization](external-organizations.md#give-them-a-role). A grant is never changed: take it back and give another. A `403 PERMISSION_DENIED` names, in
 `error.details`, the permission that was missing, where, and the roles that hold it. When a deny rule refused it, `reason` is
 `DENIED_BY_RULE` and `decided_by` names the rules, four at most: no role would do.

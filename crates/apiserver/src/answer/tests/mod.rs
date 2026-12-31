@@ -19,16 +19,18 @@ use torngat_api::access::{Actor, Member};
 use torngat_api::compute::{Instance, PowerState};
 use torngat_api::condition::{Condition, ConditionTag, ConditionTagValue};
 use torngat_api::constraints::{Constraints, ConstraintsRecord, ConstraintsSpec};
-use torngat_api::custom_limit::views::VIEW;
-use torngat_api::custom_limit::{CustomLimit, CustomLimitsRecord, LANGUAGE, StoredCustomLimit};
+use torngat_api::custom_constraint::views::VIEW;
+use torngat_api::custom_constraint::{
+    CustomConstraint, CustomConstraintsRecord, LANGUAGE, StoredCustomConstraint,
+};
 use torngat_api::deny::{DenyPrincipal, NewDenyRuleSpec};
+use torngat_api::external::AccountTrust;
 use torngat_api::iam::{
     AccountOwner, Identity, Node, Origin, RoleBinding, RoleName, ServiceAccount,
 };
 use torngat_api::identity::IdentityProvider;
 use torngat_api::image::{Checksum, Image, ImagePhase};
 use torngat_api::network::{Network, ProviderNetwork};
-use torngat_api::outside::AccountTrust;
 use torngat_api::storage::{Volume, VolumeType};
 use torngat_api::tag::TagValue;
 use torngat_api::tenancy::{Folder, Organization, Project, State, StateKey};
@@ -59,7 +61,7 @@ const PROVIDER: &str = "/v1/orgs/{org}/identityProviders/{provider}";
 const USER: &str = "/v1/orgs/{org}/users/{user}";
 const GROUP: &str = "/v1/orgs/{org}/groups/{group}";
 const ALLOWED_ORGANIZATION: &str =
-    "/v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations/{other}";
+    "/v1/orgs/{org}/serviceAccounts/{account}/externalOrganizations/{other}";
 /// The role binding on the organization, and on the project ([`samples::role_binding`]). Beside it is
 /// one that gives `viewer`.
 const BINDING: &str = "00000000-0000-0000-0000-00000000000a";
@@ -75,12 +77,12 @@ const TROUBLESHOT: &[&str] = &[
     "deny_rules[].effect",
     "deny_rules[].missing_tags[]",
     "deny_rules[].name",
-    "freeze.level",
-    "freeze.node.kind",
-    "freeze.node.org",
-    "freeze.node.project",
-    "freeze.reason",
-    "freeze.uid",
+    "suspension.level",
+    "suspension.node.kind",
+    "suspension.node.org",
+    "suspension.node.project",
+    "suspension.reason",
+    "suspension.uid",
     "not_checked[]",
     "principal.belongs",
     "principal.disabled",
@@ -102,7 +104,7 @@ const NAMES: [(&str, &str); 24] = [
     ("{folder}", "sites"),
     ("{other}", "partner"),
     ("{trusted}", "prog"),
-    ("{limit}", "prod-size"),
+    ("{constraint}", "prod-size"),
     ("{org}", "acme"),
     ("{project}", "web"),
     ("{provider}", "corp"),
@@ -115,7 +117,7 @@ const NAMES: [(&str, &str); 24] = [
     ("{binding}", BINDING),
     ("{role}", "viewer"),
     ("{account}", "app"),
-    ("{rule}", "freeze"),
+    ("{rule}", "suspension"),
     // Its uid ([`samples::eligibility`]).
     ("{eligibility}", "00000000-0000-0000-0000-000000000013"),
     // Its uid ([`samples::access_request`]).
@@ -171,15 +173,15 @@ struct Stored {
     volume_types: Vec<VolumeType>,
     provider_networks: Vec<ProviderNetwork>,
     /// On the project.
-    freeze: Option<Hold>,
+    suspension: Option<Hold>,
     /// Whether there are role bindings, which name the provider, and tags, which name the tag key.
     bindings: bool,
-    /// The limits of the organization, if some are set.
+    /// The constraints of the organization, if some are set.
     limits: Option<ConstraintsSpec>,
-    /// Whether its custom limit, which is always there, can be read.
-    custom_limits_read: bool,
-    /// Whether the organization has an emergency account, with two passkeys.
-    emergency: bool,
+    /// Whether its custom constraint, which is always there, can be read.
+    custom_constraints_read: bool,
+    /// Whether the organization has a super admin, with two passkeys.
+    super_admin: bool,
     /// Whether the request for a role for a time has no answer yet.
     request_waits: bool,
     /// Whether the local user is disabled.
@@ -195,7 +197,7 @@ fn stored_trust(shown: AccountTrust) -> StoredTrust {
         organization_uid: Uuid::from_u128(0x70),
         account: shown.account,
         account_uid: Uuid::from_u128(0x71),
-        reference: shown.reference,
+        reference: shown.external_id,
         create_time: shown.create_time,
         created_by: shown.created_by,
     }
@@ -222,9 +224,9 @@ fn stored_condition(shown: Condition) -> torngat_iam::Condition {
     }
 }
 
-/// The freeze that [`samples::freeze`] shows whole.
+/// The suspension that [`samples::suspension`] shows whole.
 fn hold() -> Hold {
-    let f = samples::freeze();
+    let f = samples::suspension();
     Hold {
         v: holds::VERSION,
         uid: f.uid.unwrap(),
@@ -292,11 +294,11 @@ impl Stored {
             provider_networks: catalog(samples::provider_network(), "net", |n| {
                 n.spec.tenants = false;
             }),
-            freeze: None,
+            suspension: None,
             bindings: true,
             limits: None,
-            custom_limits_read: true,
-            emergency: false,
+            custom_constraints_read: true,
+            super_admin: false,
             request_waits: false,
             user_disabled: false,
             group_empty: false,
@@ -326,7 +328,7 @@ impl Stored {
             images: first(s.images),
             networks: first(s.networks),
             // As a new provider asks for.
-            emergency: true,
+            super_admin: true,
             ..s
         }
     }
@@ -452,7 +454,7 @@ impl Stored {
         let above = above.as_ref().unwrap().as_str();
         let at = ["state", "orgs", "acme", "folders", above];
         put("tenancy", &at, state.encode().unwrap());
-        if self.emergency {
+        if self.super_admin {
             let (site, mut first) = (passkeys::site(), passkeys::Device::es256());
             let (at, uid) = (crate::handlers::now(), self.organization.metadata.uid);
             let (code, account) = passkeys::opened(&site, &mut first, uid, at);
@@ -461,9 +463,9 @@ impl Stored {
             let second = passkeys::passkey(&site, &second);
             let (account, _) = account.added(second, "safe", at).unwrap();
             let acme = Name::new("acme").unwrap();
-            let (keyspace, path) = torngat_iam::emergency_code_path(&acme);
+            let (keyspace, path) = torngat_iam::super_admin_code_path(&acme);
             put(keyspace, &path, code.encode().unwrap());
-            let (keyspace, path) = torngat_iam::emergency_account_path(&acme);
+            let (keyspace, path) = torngat_iam::super_admin_path(&acme);
             put(keyspace, &path, account.encode().unwrap());
         }
         // A local user with a passkey, and a new code that they did not use.
@@ -554,7 +556,7 @@ impl Stored {
             let at = ["orgs", "acme", "providersecrets", &uid];
             put("iam", &at, json_of(&secret));
         }
-        if let Some(hold) = &self.freeze {
+        if let Some(hold) = &self.suspension {
             put("holds", &[&["orgs"], &WEB[1..]].concat(), json_of(hold));
         }
         // An own role under a predefined one's name, with a permission that is set aside.
@@ -589,7 +591,7 @@ impl Stored {
         let rule = DenyRuleRecord {
             v: Format,
             uid: rule.metadata.uid.unwrap(),
-            name: Name::new("freeze").unwrap(),
+            name: Name::new("suspension").unwrap(),
             node: rule.metadata.node.unwrap(),
             node_uid: self.project.metadata.uid,
             spec,
@@ -598,7 +600,7 @@ impl Stored {
             condition: shown.condition.map(stored_condition),
         };
         let rule = rule.encode().unwrap();
-        put("iam", &["orgs", "acme", "denyrules", "freeze"], rule);
+        put("iam", &["orgs", "acme", "denyrules", "suspension"], rule);
         let one = samples::eligibility();
         let mut spec = one.spec.unwrap();
         spec.principal = Member::User(named.clone());
@@ -654,10 +656,10 @@ impl Stored {
             let value = record.encode().unwrap();
             put("iam", &["orgs", "acme", "constraints"], value);
         }
-        let mut custom = CustomLimitsRecord::default();
-        let limit = samples::custom_limit();
-        custom.insert(StoredCustomLimit {
-            limit: CustomLimit {
+        let mut custom = CustomConstraintsRecord::default();
+        let limit = samples::custom_constraint();
+        custom.insert(StoredCustomConstraint {
+            limit: CustomConstraint {
                 name: limit.name,
                 kind: limit.kind,
                 on: limit.on,
@@ -676,7 +678,7 @@ impl Stored {
             updated_by: MARKERS[0].to_owned(),
         });
         let mut custom = custom.encode().unwrap();
-        if !self.custom_limits_read {
+        if !self.custom_constraints_read {
             custom.truncate(1);
         }
         put("iam", &["orgs", "acme", "customlimits"], custom);
@@ -700,12 +702,12 @@ impl Stored {
             &["orgs", "acme", "tag-keys", "env"],
             tag.encode().unwrap(),
         );
-        let outside = samples::outside_agreement();
+        let outside = samples::external_agreement();
         let agreement = StoredAgreement {
             v: Format,
             organization: outside.name,
-            lets_in: outside.lets_in.unwrap(),
-            lets_out: outside.lets_out.unwrap(),
+            lets_in: outside.inbound_access.unwrap(),
+            lets_out: outside.outbound_access.unwrap(),
             update_time: time,
             updated_by: MARKERS[0].to_owned(),
         };
@@ -830,7 +832,7 @@ impl Stored {
             account: account.name.clone(),
             organization: allowed.name,
             account_uid: account.uid,
-            reference: allowed.reference.unwrap(),
+            reference: allowed.external_id.unwrap(),
             reference_time: time,
             reference_by: MARKERS[0].to_owned(),
         };
@@ -1153,7 +1155,7 @@ fn row(route: &Route) -> Option<Row> {
             }
             Verb::Post => row(ask(live(), "deny_rule_id=new", &asked))
                 .refuses(400, ask(live(), "deny_rule_id=new", "{"))
-                .refuses(409, ask(live(), "deny_rule_id=freeze", &asked)),
+                .refuses(409, ask(live(), "deny_rule_id=suspension", &asked)),
             Verb::Delete => nothing(ask(live(), "", "")).refuses(409, ask(live(), &stale, "")),
             _ => return None,
         });
@@ -1260,17 +1262,17 @@ fn row(route: &Route) -> Option<Row> {
 
     if route
         .path
-        .starts_with("/v1/orgs/{org}/outsideOrganizations")
+        .starts_with("/v1/orgs/{org}/externalOrganizations")
     {
-        let row = |ok| Row::new(&[samples::OUTSIDE_AGREEMENT_SHOWN], ok);
+        let row = |ok| Row::new(&[samples::EXTERNAL_AGREEMENT_SHOWN], ok);
         // It can be read.
-        let mut all = set(samples::OUTSIDE_AGREEMENT_SHOWN);
+        let mut all = set(samples::EXTERNAL_AGREEMENT_SHOWN);
         assert!(all.remove("unreadable"));
         let row = |ok| Row {
             all: Some(all.clone()),
             ..row(ok)
         };
-        let asked = json!({"lets_in": true, "lets_out": true});
+        let asked = json!({"inbound_access": true, "outbound_access": true});
         let mut stale_too = asked.clone();
         stale_too["etag"] = json!(crate::revision::etag(testing::cluster(), 1));
         return Some(match route.verb {
@@ -1342,12 +1344,12 @@ fn row(route: &Route) -> Option<Row> {
     }
 
     if route.path.starts_with("/v1/orgs/{org}/constraints/custom") {
-        let row = |ok| Row::new(&[samples::CUSTOM_LIMIT_SHOWN], ok);
+        let row = |ok| Row::new(&[samples::CUSTOM_CONSTRAINT_SHOWN], ok);
         let sent = json!({
             "kind": "volume", "on": ["create"], "expression": "true", "message": "Yes.",
         });
         let stale_too = json!({"etag": crate::revision::etag(testing::cluster(), 1)});
-        let unread = || with(|s| s.custom_limits_read = false);
+        let unread = || with(|s| s.custom_constraints_read = false);
         return Some(match route.verb {
             Verb::Get => {
                 let row = row(ask(live(), "", "")).refuses(503, ask(unread(), "", ""));
@@ -1356,9 +1358,9 @@ fn row(route: &Route) -> Option<Row> {
                     ..row
                 }
             }
-            Verb::Post => row(ask(live(), "custom_limit_id=new", &sent))
-                .refuses(400, ask(live(), "custom_limit_id=new", "{"))
-                .refuses(409, ask(live(), "custom_limit_id=prod-size", &sent)),
+            Verb::Post => row(ask(live(), "custom_constraint_id=new", &sent))
+                .refuses(400, ask(live(), "custom_constraint_id=new", "{"))
+                .refuses(409, ask(live(), "custom_constraint_id=prod-size", &sent)),
             Verb::Patch => row(ask(live(), "", json!({"expression": "true"})))
                 .refuses(400, ask(live(), "", json!({"kind": "volume"})))
                 .refuses(409, ask(live(), "", stale_too)),
@@ -1370,11 +1372,11 @@ fn row(route: &Route) -> Option<Row> {
         });
     }
 
-    if route.path == "/v1/orgs/{org}/emergency" {
-        // There is none. What is told of one: `an_empty_organization_gets_its_emergency_account`.
+    if route.path == "/v1/orgs/{org}/superAdmin" {
+        // There is none. What is told of one: `an_empty_organization_gets_its_super_admin`.
         let none = ["passkeys"];
-        let shown = [samples::EMERGENCY_ACCOUNT_SHOWN, &none];
-        let mut row = Row::new(&shown, ask(with(|s| s.emergency = false), "", ""));
+        let shown = [samples::SUPER_ADMIN_ACCOUNT_SHOWN, &none];
+        let mut row = Row::new(&shown, ask(with(|s| s.super_admin = false), "", ""));
         row.all = Some(set(&["changes", "passkeys", "state", "uses"]));
         return (route.verb == Verb::Get).then_some(row);
     }
@@ -1408,7 +1410,7 @@ fn row(route: &Route) -> Option<Row> {
         };
     }
 
-    if route.path == crate::emergency_account::REMOVE {
+    if route.path == crate::super_admin::REMOVE {
         let of = |name: &str| ask(live(), "", json!({"name": name}));
         let row = nothing(of("safe")).refuses(404, of("cellar"));
         return Some(row.refuses(400, ask(live(), "", "{}")));
@@ -1474,14 +1476,14 @@ fn row(route: &Route) -> Option<Row> {
 
     if route
         .path
-        .contains("/serviceAccounts/{account}/outsideOrganizations")
+        .contains("/serviceAccounts/{account}/externalOrganizations")
     {
         // It can be read.
-        let mut all = set(samples::ALLOWED_OUTSIDE_SHOWN);
+        let mut all = set(samples::ALLOWED_EXTERNAL_SHOWN);
         assert!(all.remove("unreadable"));
         let row = |ok| Row {
             all: Some(all.clone()),
-            ..Row::new(&[samples::ALLOWED_OUTSIDE_SHOWN], ok)
+            ..Row::new(&[samples::ALLOWED_EXTERNAL_SHOWN], ok)
         };
         let seen = json!({"etag": crate::revision::etag(testing::cluster(), 1)});
         return Some(match route.verb {
@@ -1498,7 +1500,7 @@ fn row(route: &Route) -> Option<Row> {
         let of_trust = samples::SERVICE_ACCOUNT_SHOWN.iter();
         let of_trust = of_trust.filter_map(|s| s.strip_prefix("status.trusts[]."));
         let of_trust: Vec<_> = of_trust.collect();
-        let asked = json!({"reference": samples::account_trust().reference});
+        let asked = json!({"external_id": samples::account_trust().external_id});
         let mut stale_too = asked.clone();
         stale_too["etag"] = json!(crate::revision::etag(testing::cluster(), 1));
         return Some(match route.verb {
@@ -1685,10 +1687,10 @@ fn row(route: &Route) -> Option<Row> {
                 .refuses(409, ask(empty(), &other, ""))
                 .refuses(409, ask(empty(), &format!("{uid}&{stale}"), ""))
         }
-        (Verb::Get, "/v1/orgs/{org}/freezes") => {
-            let frozen = with(|s| s.freeze = Some(hold()));
-            let mut row = Row::new(&[samples::FREEZE_SHOWN], ask(frozen, "", ""));
-            // Nothing is left that a freeze does not do: that list is there, and empty.
+        (Verb::Get, "/v1/orgs/{org}/suspensions") => {
+            let suspended = with(|s| s.suspension = Some(hold()));
+            let mut row = Row::new(&[samples::SUSPENSION_SHOWN], ask(suspended, "", ""));
+            // Nothing is left that a suspension does not do: that list is there, and empty.
             let empty = |f: &String| match f.as_str() {
                 "not_enforced_yet[]" => "not_enforced_yet".to_owned(),
                 f => f.to_owned(),
@@ -1930,7 +1932,7 @@ async fn no_tenant_route_shows_an_operator_field() {
             continue;
         }
         if route.access == Access::Stranger {
-            // What they answer: `the_emergency_account_signs_in_with_its_passkey`,
+            // What they answer: `the_super_admin_signs_in_with_its_passkey`,
             // `anybody_learns_where_an_organization_signs_in`.
             let at = uri(route.path, &names);
             let ask = ask(Stored::live(), "", "");
@@ -1957,7 +1959,7 @@ async fn no_tenant_route_shows_an_operator_field() {
             (Verb::Post, INSTANCE) => ":start",
             (Verb::Post, PROVIDER | USER) => ":disable",
             (Verb::Post, GROUP) => ":removeMember",
-            (Verb::Post, ALLOWED_ORGANIZATION) => ":newReference",
+            (Verb::Post, ALLOWED_ORGANIZATION) => ":newExternalId",
             (Verb::Post, crate::routes::ACCESS_REQUEST) => ":cancel",
             (Verb::Post, FOLDER | PROJECT) => ":move",
             _ => "",

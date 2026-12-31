@@ -370,7 +370,7 @@ fn put_of<J: Clone + Into<Json>>(key: &ObjectKey, w: &Wanted<J>) -> Change {
 /// - [`Plan::unknown_kinds`], [`Plan::undeclared`]: count them.
 /// - An `Err` is a refusal of the stream; nothing was planned.
 ///
-/// The `Put` of the node's freezes (`HOLDS`) is the first message; the others are in no order a
+/// The `Put` of the node's suspensions (`HOLDS`) is the first message; the others are in no order a
 /// node may rely on.
 ///
 /// The plan and the wanted map given to [`Outgoing::begin`] must come from the same snapshot of
@@ -431,7 +431,7 @@ pub fn plan<J: AsRef<[u8]> + Clone + Into<Json>>(
             plan.messages.push(put_of(key, w));
         }
     }
-    // The freezes first: a node is told what is frozen before it is told of an instance.
+    // The suspensions first: a node is told what is suspended before it is told of an instance.
     let holds = |m: &Change| {
         matches!(
             m,

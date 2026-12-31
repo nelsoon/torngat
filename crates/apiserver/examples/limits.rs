@@ -94,7 +94,7 @@ impl Api {
         let limit = json!({
             "kind": kind, "on": ["create", "update"], "expression": formula, "message": "No.",
         });
-        let ask = format!("POST {LIMITS}?custom_limit_id={name}");
+        let ask = format!("POST {LIMITS}?custom_constraint_id={name}");
         self.expect(&ask, limit, "200").await
     }
 }

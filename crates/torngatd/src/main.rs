@@ -241,8 +241,8 @@ enum Cmd {
         /// components accepted by the Secure Boot certificates of this machine's own boot (which
         /// are recorded as the accepted ones). `auto`: required when TPMs are and this machine's
         /// boot shows them, otherwise optional.
-        #[arg(long, value_enum, default_value_t = boot::BootProof::Auto)]
-        boot_proof: boot::BootProof,
+        #[arg(long, value_enum, default_value_t = boot::BootAttestation::Auto)]
+        boot_attestation: boot::BootAttestation,
         /// Tests only, refused as root: the controller half runs as a child process of this
         /// one, as its user, in the directory beside --data.
         #[arg(long, hide = true)]
@@ -2906,7 +2906,7 @@ struct KeysSide {
 /// handle; on the customers' program's, the first of these under that caller's lists, without the
 /// backup and `Volume.Key` ([`torngat_seam::Seam::for_customers`]); and beside each, the peer
 /// transport's read index, the member records, the cluster's uid and the CA's certificate. The
-/// serving socket carries the boot proof's `relay`, the one the controller was given.
+/// serving socket carries the boot attestation's `relay`, the one the controller was given.
 struct SeamHandles {
     serving: torngat_seam::Seam,
     scheduling: torngat_seam::Seam,
@@ -2969,7 +2969,7 @@ async fn start_keys_side(
             // The single voter of a cluster that never had one: made, as `init` does.
             None => Arc::new(load_platform_key(&store, data).await?),
         };
-    // Its boot proofs reach the nodes through the serving program, on the serving socket.
+    // Its boot attestations reach the nodes through the serving program, on the serving socket.
     let relay = torngat_seam::relay::RelayOverSeam::default();
     let ctl = torngat_controller::Controller::new(store.clone(), platform_key.clone())
         .with_ca(ca.clone())
@@ -3097,7 +3097,7 @@ impl KeysSide {
 /// Follows what the serving program says of itself (`serves`, `Serving.State`; owner's decision
 /// Q521 a), for ever. While it says that it serves, and only then: the keys a leader needs are
 /// given on the peer listener with this controller (`desk`: its nodes' streams, for the boot
-/// proof, are the serving program's), and its node's report says that it runs the controller's
+/// attestation, are the serving program's), and its node's report says that it runs the controller's
 /// services, what lets the leader make it a voter (a node that does not run them never votes).
 ///
 /// The first time it says so, the certificates a leader issued this node while it did not run
@@ -3172,10 +3172,10 @@ fn stop_result<E: Into<Box<dyn std::error::Error + Send + Sync>>>(
 /// for the scheduling program (its unit's `TimeoutStopSec=`, 10 s, #144 S2-8c), then for the
 /// serving program (8 s, #144 S2-6e): 109 s; measured with systemd killing the first two at their
 /// limits, 109.3 s. The rest is the room for that and for what has no bound of its own: the peer
-/// listener's graceful close, Raft's stop (a disk frozen in one of its storage calls holds it) and
+/// listener's graceful close, Raft's stop (a disk suspended in one of its storage calls holds it) and
 /// running volume formats (seconds). So the store
 /// reports a slow close itself rather than being cut short by this limit (issue 397). Within the
-/// units' `TimeoutStopSec` (120 s): a frozen disk (issue 160) that holds the stop longer still ends
+/// units' `TimeoutStopSec` (120 s): a suspended disk (issue 160) that holds the stop longer still ends
 /// here, before systemd's SIGKILL. The store survives an abrupt end by design (as after a power
 /// loss). 90 s before S2-6d, 100 s before S2-8c.
 const STOP_LIMIT: Duration = Duration::from_secs(112);
@@ -3448,7 +3448,7 @@ async fn main_async() -> Res<()> {
             allow_unsealed_root,
             roles,
             peer_address,
-            boot_proof,
+            boot_attestation,
             admin_key,
             controller_child,
         } => {
@@ -3458,7 +3458,7 @@ async fn main_async() -> Res<()> {
                 name,
                 admin_key,
                 tpm,
-                boot_proof,
+                boot_attestation,
                 tpm_device,
                 tpm_ca,
                 roles,
@@ -3963,7 +3963,7 @@ mod tests {
                 .await
                 .unwrap();
             let put = |k, v: Vec<u8>| store.put(k, v, Precondition::None);
-            // TPMs are required, the boot proof is not, and the software TPM's vendor is trusted.
+            // TPMs are required, the boot attestation is not, and the software TPM's vendor is trusted.
             let policy = torngat_pki::TpmPolicy { required: true };
             put(
                 keys::tpm_policy().unwrap(),
@@ -4198,7 +4198,7 @@ mod tests {
     }
 
     /// `torngatd init` of controller `c1` in `data`, its controller half in this process: its key
-    /// in the software TPM at `tcti` (required), the boot proof required and its signers read
+    /// in the software TPM at `tcti` (required), the boot attestation required and its signers read
     /// from the boot log in `dir` ([`test_boot`]), `tpm_ca` the vendor roots.
     #[cfg(feature = "tpm")]
     fn init_with_tpm(data: &Path, dir: &Path, tcti: &str, tpm_ca: Vec<PathBuf>) -> Res<()> {
@@ -4206,7 +4206,7 @@ mod tests {
             name: "c1".into(),
             admin_key: admin_key(),
             tpm: TpmRequirement::Required,
-            boot_proof: boot::BootProof::Required,
+            boot_attestation: boot::BootAttestation::Required,
             tpm_device: tcti.into(),
             tpm_ca,
             roles: vec![NodeRole::Controller, NodeRole::Compute],
@@ -4257,7 +4257,7 @@ mod tests {
             store.shutdown().await.unwrap();
             (ident, policy)
         });
-        assert!(policy.required, "the boot proof is required");
+        assert!(policy.required, "the boot attestation is required");
         let ak_sha256 = ident
             .ak_sha256
             .clone()

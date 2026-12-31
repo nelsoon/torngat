@@ -403,7 +403,7 @@ async fn a_key_or_value_that_a_node_has_is_not_deleted() {
     e.delete(&tags_of(&org())).await;
     e.does("DELETE", PROD, json!({})).await;
 
-    testing::lift_quotas(&e.store).await;
+    testing::resume_quotas(&e.store).await;
     for i in 0..11 {
         testing::write_project(&e.store, "acme", &format!("p{i}")).await;
         let project = Name::new(format!("p{i}")).unwrap();
@@ -848,7 +848,7 @@ async fn items(e: &Env, tags: &str) -> usize {
 
 /// Tags that cannot be read are never taken for none: a user is refused everything there, and
 /// nothing is attached beside them. The administrator's key takes all of them off, and beside it only the
-/// emergency account (`the_emergency_account_takes_off_tags_that_cannot_be_read`). Those of an earlier
+/// super admin (`the_super_admin_takes_off_tags_that_cannot_be_read`). Those of an earlier
 /// object of the name are none.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tags_that_cannot_be_read_are_the_key_s_to_take_off() {
@@ -893,7 +893,7 @@ async fn tags_that_cannot_be_read_are_the_key_s_to_take_off() {
             Ok(axum::extract::Query::try_from_uri(&all.parse().unwrap()).unwrap()),
         );
         let why = asked.await.err().unwrap();
-        assert!(matches!(why, ApiError::KeyOrEmergencyOnly), "{why:?}");
+        assert!(matches!(why, ApiError::KeyOrSuperAdminOnly), "{why:?}");
         assert_eq!(items(&e, tags).await, 1);
         e.does("DELETE", &all, json!({})).await;
         assert_eq!(items(&e, tags).await, 0);
@@ -925,7 +925,7 @@ async fn a_decision_is_handed_the_tags() {
     e.does("POST", WEB_TAGS, tag("env", "dev")).await;
     assert_eq!(read(ada(), &web()).await, [Some(of(0)), Some(of(1))]);
     assert_eq!(read(ada(), &org()).await, [Some(of(0))]);
-    e.rule(&web(), "freeze").await;
+    e.rule(&web(), "suspension").await;
     let asked = Some(Permission::NetworkNetworksCreate);
     let both = facts(ada(), &web(), asked).await;
     assert_eq!(tags(&both), [Some(of(0)), Some(of(1))]);

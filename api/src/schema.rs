@@ -14,12 +14,12 @@ use schemars::transform::RecursiveTransform;
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde_json::{Map, Value, json};
 
+use crate::external::ExternalId;
 use crate::iam::{PLATFORM_ROLE_PREFIX, RoleName};
 use crate::meta::ObjectMeta;
 use crate::name::MAX_NAME_LEN;
 use crate::network::{Cidr, IpRange};
 use crate::node::{Role, UNKNOWN_PARTS, UnknownParts};
-use crate::outside::AccountReference;
 use crate::view::{View, ViewMeta};
 use crate::{Name, Object};
 
@@ -171,8 +171,8 @@ text! {
     RoleName:
         "pattern" = format!("^({}\\.)?{}$", PLATFORM_ROLE_PREFIX.trim_end_matches('.'), name()),
         "description" = "A role's name; a role of the platform's has `platform.` before it.";
-    AccountReference:
-        "pattern" = format!("^[0-9a-f]{{{}}}$", AccountReference::LEN),
+    ExternalId:
+        "pattern" = format!("^[0-9a-f]{{{}}}$", ExternalId::LEN),
         "description" = "What the platform made for one service account in one other organization. It is no secret.";
     Cidr:
         "pattern" = format!("^({OCTET}\\.){{3}}{OCTET}/(3[0-2]|[12]?[0-9])$"),

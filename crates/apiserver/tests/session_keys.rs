@@ -3,10 +3,10 @@
 
 use torngat_api::Name;
 use torngat_iam::{
-    PLATFORM_SESSION_COUNT_PATH, emergency_account_path, emergency_code_path, emergency_use_path,
-    local_account_path, local_code_path, local_group_name_path, local_group_path,
-    local_user_name_path, local_user_path, platform_session_path, session_count_path, session_path,
-    visit_count_path, visit_path,
+    PLATFORM_SESSION_COUNT_PATH, local_account_path, local_code_path, local_group_name_path,
+    local_group_path, local_user_name_path, local_user_path, platform_session_path,
+    session_count_path, session_path, super_admin_code_path, super_admin_path,
+    super_admin_use_path, switch_count_path, switch_path,
 };
 use torngat_pki::SessionId;
 use torngat_seam::{PLATFORM_WRITES, TENANT_WRITES};
@@ -15,11 +15,11 @@ use torngat_store::{Key, Prefix};
 /// A format at rest: what is here never changes. The customers' API may write the account and
 /// its uses, and not the code record, which blocks and opens it (Q799 b).
 #[test]
-fn the_emergency_account_s_keys_known_answer() {
+fn the_super_admin_s_keys_known_answer() {
     let acme = Name::new("acme").unwrap();
-    let (keyspace, account) = emergency_account_path(&acme);
-    let (_, used) = emergency_use_path(&acme, ("signins", "007"));
-    let (_, code) = emergency_code_path(&acme);
+    let (keyspace, account) = super_admin_path(&acme);
+    let (_, used) = super_admin_use_path(&acme, ("signins", "007"));
+    let (_, code) = super_admin_code_path(&acme);
     for (path, stored, is_written) in [
         (&account[..], "iam/orgs/acme/local/emergency/account", true),
         (&used, "iam/orgs/acme/local/emergency/signins/007", true),
@@ -115,13 +115,13 @@ fn the_session_keys_known_answer() {
         let count = Key::new(keyspace, path).unwrap();
         assert_eq!(count.as_str(), format!("iam/orgs/{org}/sessioncount"));
     }
-    // A visit's place names both organizations, the longest names too.
+    // A switch's place names both organizations, the longest names too.
     for (at, home) in [("acme", "corp"), (&longest, &longest)] {
         let [at_name, home_name] = [at, home].map(|name| Name::new(name).unwrap());
-        let (keyspace, path) = visit_path(&at_name, &home_name, &session);
+        let (keyspace, path) = switch_path(&at_name, &home_name, &session);
         let key = Key::new(keyspace, path).unwrap();
         assert_eq!(key.as_str(), format!("iam/orgs/{at}/visits/{home}/{below}"));
-        let (keyspace, path) = visit_count_path(&at_name, &home_name);
+        let (keyspace, path) = switch_count_path(&at_name, &home_name);
         let count = Key::new(keyspace, path).unwrap();
         let stored = format!("iam/orgs/{at}/visits/{home}/count");
         assert_eq!(count.as_str(), stored);

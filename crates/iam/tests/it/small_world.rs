@@ -51,7 +51,7 @@
 
 use time::OffsetDateTime;
 use torngat_api::Name;
-use torngat_api::deny::{DenyPrincipal, NewDenyRuleSpec, OutsideOrganization, PermissionSet};
+use torngat_api::deny::{DenyPrincipal, ExternalOrganization, NewDenyRuleSpec, PermissionSet};
 use torngat_api::iam::{
     ACCOUNT_KEY_ROLE, AccountOwner, AccountRef, Identity, Node, Origin, Principal, RoleOwner,
 };
@@ -192,8 +192,8 @@ enum Caller {
     App(Place, bool),
     /// The same, as which a service account of `umbrella` acts.
     Service(Place, bool),
-    /// The emergency account of this organization; whether of an earlier one of its name.
-    Emergency(Place, bool),
+    /// The super admin of this organization; whether of an earlier one of its name.
+    SuperAdmin(Place, bool),
     /// That of `acme`, where its flag was forgotten.
     Unflagged,
 }
@@ -236,7 +236,7 @@ const BEFORE: u128 = 900;
 const APP: u128 = 40;
 const APP_BEFORE: u128 = 41;
 const OPS: u128 = 70;
-const EMERGENCY: u128 = 50;
+const SUPER_ADMIN: u128 = 50;
 /// `umbrella`, as a grant or a rule of `acme` names it.
 const UMBRELLA: (&str, u128) = ("umbrella", Umbrella as u128);
 
@@ -402,7 +402,7 @@ impl Case {
                 let is_home = home == self.asked.home() && self.is_there(home);
                 is_home || self.is_guest()
             }
-            Caller::Emergency(home, before) => {
+            Caller::SuperAdmin(home, before) => {
                 !before && home == self.asked.home() && self.is_there(home)
             }
             Caller::Unflagged => self.asked.home() == Acme && self.is_there(Acme),
@@ -434,14 +434,14 @@ impl Case {
         self.caller == Caller::Key || self.is_admin() || has(When::Always) || has(When::True)
     }
 
-    fn is_emergency(&self) -> bool {
-        matches!(self.caller, Caller::Emergency(..))
+    fn is_super_admin(&self) -> bool {
+        matches!(self.caller, Caller::SuperAdmin(..))
     }
 
-    /// The emergency account has at home what `admin` has, whatever is stored.
+    /// The super admin has at home what `admin` has, whatever is stored.
     fn is_admin(&self) -> bool {
         let admins = means("admin", self.permission.name(), self.asked.node().kind());
-        self.is_emergency() && self.belongs() && admins
+        self.is_super_admin() && self.belongs() && admins
     }
 
     /// Whether nothing is decided for want of an answer: with one, the caller could be allowed.
@@ -518,8 +518,8 @@ impl Case {
     /// one.
     fn stops(&self) -> bool {
         let is_damaged = |r: &Rule| r.denies == Denies::Unreadable || r.on == Acme && r.before;
-        // Q748: no rule is about the emergency account.
-        !self.is_emergency() && self.belongs() && self.rules.iter().any(is_damaged)
+        // Q748: no rule is about the super admin.
+        !self.is_super_admin() && self.belongs() && self.rules.iter().any(is_damaged)
     }
 
     /// Whether the caller is allowed.
@@ -574,7 +574,7 @@ impl Case {
             // The key is the platform's: no customer's rule is about it.
             (_, Caller::Key) => false,
             // Q748: nor about the account that is there for when the rules are wrong.
-            (_, Caller::Emergency(..)) => false,
+            (_, Caller::SuperAdmin(..)) => false,
             (Whom::All, _) => true,
             (Whom::Users, _) => !is_account && (in_doubt || !self.is_guest()),
             (Whom::Accounts, _) => is_account && (in_doubt || !self.is_guest()),
@@ -692,7 +692,7 @@ impl Case {
             name: name("umbrella"),
             uid: uid(Umbrella as u128),
             providers: providers(Umbrella),
-            frozen: torngat_iam::Frozen::No,
+            suspended: torngat_iam::Suspended::No,
         };
         let is_acme_s = self.agreed && self.asked.home() == Acme;
         let mut facts = Facts {
@@ -700,7 +700,7 @@ impl Case {
             providers: providers(self.asked.home()),
             outside: is_acme_s.then(umbrella).into_iter().collect(),
             rules: Some((0..).zip(&self.rules).map(|(n, r)| r.stored(n)).collect()),
-            frozen: torngat_iam::Frozen::No,
+            suspended: torngat_iam::Suspended::No,
             now: None,
             answers: Default::default(),
         };
@@ -740,7 +740,7 @@ impl Caller {
                 provider_uid: uid(home.first_provider()),
                 id: "ann".to_owned(),
                 groups: Groups::Stated(in_staff.then(|| "staff".to_owned()).into_iter().collect()),
-                emergency: false,
+                super_admin: false,
             }),
             Self::AnnSilent(home) => {
                 let Who::User(ann) = Self::Ann(home, true).who() else {
@@ -760,21 +760,21 @@ impl Caller {
                     ..ann
                 })
             }
-            Self::Emergency(home, before) => Who::User(User {
+            Self::SuperAdmin(home, before) => Who::User(User {
                 owner: home.uid().map_or(Owner::Platform, |id| {
                     Owner::Organization(uid(if before { BEFORE } else { id }))
                 }),
-                provider_uid: uid(EMERGENCY),
+                provider_uid: uid(SUPER_ADMIN),
                 id: "account".to_owned(),
                 groups: Groups::Stated(Vec::new()),
-                emergency: true,
+                super_admin: true,
             }),
             Self::Unflagged => {
-                let Who::User(account) = Self::Emergency(Acme, false).who() else {
+                let Who::User(account) = Self::SuperAdmin(Acme, false).who() else {
                     unreachable!()
                 };
                 Who::User(User {
-                    emergency: false,
+                    super_admin: false,
                     ..account
                 })
             }
@@ -877,7 +877,7 @@ impl Whom {
             ..of(provider, id)
         };
         match self {
-            Self::Outside => DenyPrincipal::Outside(OutsideOrganization {
+            Self::Outside => DenyPrincipal::External(ExternalOrganization {
                 organization: name("umbrella"),
                 organization_uid: Some(uid(UMBRELLA.1)),
             }),
@@ -1287,7 +1287,7 @@ impl Case {
                 expected
                     && match by {
                         By::AdminKey => self.caller == Caller::Key,
-                        By::Emergency => self.is_emergency(),
+                        By::SuperAdmin => self.is_super_admin(),
                         By::Binding { id, .. } => counts(*id),
                     }
             }
@@ -1315,8 +1315,8 @@ impl Case {
                         rules.is_empty() && told.eq(known)
                     }
             }
-            // Nothing is frozen here.
-            Ok(Outcome::Frozen) => false,
+            // Nothing is suspended here.
+            Ok(Outcome::Suspended) => false,
             Err(Undecided::UnreadableDenyRule) => self.stops(),
             Err(e) => !self.stops() && self.is_open() && *e == Undecided::NoAnswer,
         }
@@ -1325,27 +1325,27 @@ impl Case {
 
 const PLACES: [Place; 5] = [Platform, Acme, Eng, Web, Db];
 
-/// The emergency accounts, and one whose flag was forgotten.
+/// The super admin accounts, and one whose flag was forgotten.
 const EMERGENCIES: &[Caller] = &[
-    Caller::Emergency(Acme, false),
-    Caller::Emergency(Acme, true),
-    Caller::Emergency(Umbrella, false),
+    Caller::SuperAdmin(Acme, false),
+    Caller::SuperAdmin(Acme, true),
+    Caller::SuperAdmin(Umbrella, false),
     // There is none of the platform. Were there one, it would have nothing.
-    Caller::Emergency(Platform, false),
+    Caller::SuperAdmin(Platform, false),
     Caller::Unflagged,
 ];
 
 /// What each may do with one grant to anybody, itself too, where a node or a provider is not as it should
 /// be: `acme`'s has in `acme` what `admin` has, and nobody else has anything.
 #[test]
-fn an_emergency_account_has_what_admin_has_at_home() {
+fn a_super_admin_has_what_admin_has_at_home() {
     let of = Size {
         gives: &[
             Gives::Predefined("admin"),
             Gives::Predefined("platform.admin"),
             Gives::Unreadable,
         ],
-        to: &[To::User(10, "ann"), To::User(EMERGENCY, "someone")],
+        to: &[To::User(10, "ann"), To::User(SUPER_ADMIN, "someone")],
         callers: EMERGENCIES,
         asks: [Permission::ALL; 2],
         explains: Explains::None,
@@ -1359,7 +1359,7 @@ fn an_emergency_account_has_what_admin_has_at_home() {
 
 /// Q748: with every one of these rules, also one that cannot be read, which refuses everybody else.
 #[test]
-fn no_deny_rule_is_about_the_emergency_account() {
+fn no_deny_rule_is_about_the_super_admin() {
     let of = Size {
         callers: EMERGENCIES,
         ..RULED
@@ -1380,7 +1380,7 @@ fn no_deny_rule_is_about_the_emergency_account() {
 /// I10: it may give every role of an organization at home, and where its flag is forgotten, none. Of
 /// `acme`'s, four roles in each of its four places, and on `acme` itself the one for accounts' keys.
 #[test]
-fn the_emergency_account_gives_the_roles_of_its_organization() {
+fn the_super_admin_gives_the_roles_of_its_organization() {
     let mut compared = Compared::default();
     for asked in PLACES {
         let case = [Case::new(asked, Vec::new())].into_iter();
@@ -1773,7 +1773,7 @@ const GUESTS: &[Caller] = &[
     Caller::Ann(Umbrella, true),
     Caller::AnnSilent(Umbrella),
     Caller::Ann(Platform, true),
-    Caller::Emergency(Umbrella, false),
+    Caller::SuperAdmin(Umbrella, false),
     Caller::App(Acme, false),
     Caller::App(Umbrella, false),
 ];
@@ -2384,7 +2384,7 @@ fn every_chain_is_whole_or_an_error() {
                 disabled: false,
             }],
             rules: Some(Vec::new()),
-            frozen: torngat_iam::Frozen::No,
+            suspended: torngat_iam::Suspended::No,
             outside: Vec::new(),
             now: None,
             answers: Default::default(),
@@ -2399,8 +2399,8 @@ fn every_chain_is_whole_or_an_error() {
             let agrees = match &got {
                 Ok(Outcome::Allow { .. }) => whole && in_acme,
                 Ok(Outcome::Deny { .. }) => whole && !in_acme,
-                // Nothing is frozen here.
-                Ok(Outcome::Frozen) => false,
+                // Nothing is suspended here.
+                Ok(Outcome::Suspended) => false,
                 Err(e) => !whole && *e == Undecided::BrokenChain,
             };
             compared.one(facts.chain.len(), agrees, whole, || {

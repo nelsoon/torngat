@@ -24,10 +24,10 @@ use super::*;
 use crate::node_index::tests::{caller, ikey, instance, logged, n, node_uid, okey, store};
 use crate::{Controller, keys};
 
-mod freeze;
 mod history;
 mod parked;
 mod starts;
+mod suspension;
 
 /// `ctl`'s store with the store's own bounds, for the test's own writes and reads: a test gives
 /// the controller's handle short ones (300 ms, 1 s) only for the passes it stalls (#139: through
@@ -838,7 +838,7 @@ async fn the_view_equals_a_full_read() {
                         .map(|(k, r, _)| (k.as_str().to_owned(), *r))
                         .collect()
                 };
-            let scanned = due_keys(crate::ops::scan_due(rows.clone(), &Frozen::default()));
+            let scanned = due_keys(crate::ops::scan_due(rows.clone(), &Suspended::default()));
             let lead = ctl.store.lead_token().unwrap();
             let held = due_keys(ctl.sched.views.due(number, &lead, usize::MAX).unwrap());
             assert_eq!(held, scanned, "seed {seed} step {step}: due");

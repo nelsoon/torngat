@@ -4,7 +4,7 @@
 //! [`torngat_agent::HEARTBEAT_EVERY`] from a random phase (with its stream's numbering and
 //! digest), opens the `Sync` and request streams (listing what it holds,
 //! [`torngat_agent::Synced`], kept across its sessions as the agent keeps it), reports each
-//! instance it is wanted to hold as running (or stopped; also one its freezes cover, #552) once
+//! instance it is wanted to hold as running (or stopped; also one its suspensions cover, #552) once
 //! per generation and session, and honours the controller's refusal of a report for its write
 //! budget as the agent does ([`torngat_agent::budget`], counted as `report_instance.refused`).
 //!
@@ -58,7 +58,7 @@ pub enum FlapKind {
 #[derive(Default)]
 struct Set {
     instances: Vec<Instance>,
-    /// The operator's freezes; `None`: not told, or not readable, and nothing starts.
+    /// The operator's suspensions; `None`: not told, or not readable, and nothing starts.
     holds: Option<NodeHolds>,
 }
 
@@ -673,14 +673,14 @@ fn phase(i: &Instance) -> &'static str {
     }
 }
 
-/// [`phase`] under the operator's freezes `holds`, with the message the agent reports it with
-/// ([`torngat_agent::holds`]): a frozen instance is stopped, and none starts while the node was not
-/// told what is frozen.
+/// [`phase`] under the operator's suspensions `holds`, with the message the agent reports it with
+/// ([`torngat_agent::holds`]): a suspended instance is stopped, and none starts while the node was not
+/// told what is suspended.
 fn state(i: &Instance, holds: Option<&NodeHolds>) -> (&'static str, &'static str) {
-    use torngat_agent::holds::{FROZEN, NOT_TOLD};
+    use torngat_agent::holds::{NOT_TOLD, SUSPENDED};
     match (phase(i), holds) {
         (phase, _) if i.metadata.delete_time.is_some() => (phase, ""),
-        (_, Some(h)) if h.covers(&i.metadata.scope) => ("stopped", FROZEN),
+        (_, Some(h)) if h.covers(&i.metadata.scope) => ("stopped", SUSPENDED),
         ("running", None) => ("starting", NOT_TOLD),
         (phase, _) => (phase, ""),
     }
@@ -848,12 +848,12 @@ mod tests {
         assert_eq!((r.phase.as_str(), r.observed_generation), ("stopped", 2));
     }
 
-    /// As the agent (#552): an instance of a frozen project is reported stopped with the fixed
-    /// message, at its generation; one being deleted as without a freeze; and without a word on
-    /// the freezes, none runs.
+    /// As the agent (#552): an instance of a suspended project is reported stopped with the fixed
+    /// message, at its generation; one being deleted as without a suspension; and without a word on
+    /// the suspensions, none runs.
     #[test]
-    fn a_frozen_instance_is_reported_stopped() {
-        use torngat_agent::holds::{FROZEN, NOT_TOLD};
+    fn a_suspended_instance_is_reported_stopped() {
+        use torngat_agent::holds::{NOT_TOLD, SUSPENDED};
         let mut i: Instance = serde_json::from_value(serde_json::json!({
             "metadata": {"name": "a", "scope": {"kind": "project", "org": "acme", "project": "web"},
                          "uid": uuid::Uuid::now_v7(), "generation": 2},
@@ -866,7 +866,7 @@ mod tests {
             .unwrap()
         };
         assert_eq!(state(&i, Some(&holds("globex"))), ("running", ""));
-        assert_eq!(state(&i, Some(&holds("acme"))), ("stopped", FROZEN));
+        assert_eq!(state(&i, Some(&holds("acme"))), ("stopped", SUSPENDED));
         assert_eq!(state(&i, None), ("starting", NOT_TOLD));
         i.metadata.delete_time = Some(OffsetDateTime::now_utc());
         assert_eq!(state(&i, Some(&holds("acme"))), ("stopped", ""));

@@ -497,7 +497,7 @@ impl Node {
     }
 
     /// Makes the organization `acme`, if it is not there, and its project `web` as a customer does:
-    /// with the operator's code a passkey is made on the sign-in's page, the emergency account signs in
+    /// with the operator's code a passkey is made on the sign-in's page, the super admin signs in
     /// with it, and makes a service account with the role `admin`, whose key does the rest
     /// ([`Node::exchange`]). `trusted`: of [`Node::open_to_browsers`], before the program started. The
     /// headers of the account's session, for what no service account may do.
@@ -532,9 +532,10 @@ impl Node {
             until_ready(&sent, uri)
         };
         let from = "Origin: https://login.example\r\n";
-        let step = |step: &str, body| page(from, &format!("/emergency:{step}"), &body);
+        let step = |step: &str, body| page(from, &format!("/passkeys:{step}"), &body);
         let code = code["code"].as_str().unwrap();
-        let key = torngat_apiserver::testing::use_emergency_code(code, |of, body| step(of, body).0);
+        let key =
+            torngat_apiserver::testing::use_super_admin_code(code, |of, body| step(of, body).0);
         let asked = step("challenge", json!({})).0;
         let (_, told) = step("signIn", key.answer(&asked));
         let told = String::from_utf8(told).unwrap();

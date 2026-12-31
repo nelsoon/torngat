@@ -6,7 +6,7 @@ export type Kind =
   | 'invalid'
   /** What was begun is over, or its answer does not hold: to begin again can help. */
   | 'over'
-  | 'frozen'
+  | 'suspended'
   | 'inUse'
   /** Too many refusals from this address: a minute. */
   | 'tooMany'

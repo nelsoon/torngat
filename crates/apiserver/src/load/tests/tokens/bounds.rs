@@ -260,9 +260,9 @@ async fn off_the_leader_a_session_is_told_to_come_again() {
 /// So is a service account of another organization with its session and its key, and anybody with such a
 /// session beside a key that is no administrator's: never `401`, for which it would throw the session away.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_visit_of_a_service_waits_for_the_leader() {
-    use super::visit::WHO;
-    use super::visit::services::{CI, beside};
+async fn a_switch_of_a_service_waits_for_the_leader() {
+    use super::switch::WHO;
+    use super::switch::services::{CI, beside};
     let (s, reference) = SignedIn::with_services().await;
     let token = s.acts(&reference).await;
     let peer = Name::new("other").unwrap();

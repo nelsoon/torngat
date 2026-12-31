@@ -4,8 +4,8 @@
 //! The order never changes: what refuses everyone, the organization's deny rules, the credential's
 //! own ceiling, the built-in rule of the administrator's key, role bindings; whatever none of them
 //! allows is refused. The first is empty in this version, and there is one ceiling: what no service
-//! account has ([`WITHHELD_FROM_ACCOUNTS`]). Last, the operator's freeze refuses what they allowed, to
-//! every caller ([`Outcome::Frozen`]): it is asked after them because only someone whom it alone
+//! account has ([`WITHHELD_FROM_ACCOUNTS`]). Last, the operator's suspension refuses what they allowed, to
+//! every caller ([`Outcome::Suspended`]): it is asked after them because only someone whom it alone
 //! refuses is told of it. Anyone else gets the refusal they would get without it.
 //!
 //! A fact that is missing where it must be or contradicts another is an error ([`Undecided`]),
@@ -23,14 +23,14 @@
 //! A person is of the organization of their provider. In another one they are nobody, unless the gate
 //! read that the two agree ([`Facts::outside`]): then they are a *guest*, and have there what the role
 //! bindings give that name them with their organization, as anybody has (owner's decision Q818). The
-//! deny rules and the freeze hold a guest too, and so does a freeze of their own organization.
+//! deny rules and the suspension hold a guest too, and so does a suspension of their own organization.
 //!
 //! A service account of another organization comes only as one of this one's ([`Account::acting_for`]):
 //! it has what that one has, while the two organizations agree, and no role names it. The deny rules know
-//! that it is from outside, and a freeze of its own organization holds it too.
+//! that it is from outside, and a suspension of its own organization holds it too.
 //!
 //! The platform's support ([`Who::Support`]) has in an organization what a role binding gives that names it,
-//! which only an approval there makes, and nothing else. The freeze holds it as everybody; the organization's
+//! which only an approval there makes, and nothing else. The suspension holds it as everybody; the organization's
 //! deny rules are not about it.
 
 mod explain;
@@ -58,7 +58,7 @@ use crate::local::local_uid;
 use crate::{
     Account, Answer, BindingRecord, Catalogue, DenyRule, Formula, FormulaOf, Gives,
     MAX_FORMULAS_ASKED, Permission, PersonOwner, Principal, Reach, Scope, StoredBinding,
-    StoredDenyRule, Tags, UnderFreeze,
+    StoredDenyRule, Tags, UnderSuspension,
 };
 
 /// Who asks, as a decision sees it.
@@ -85,17 +85,17 @@ pub struct User {
     /// The user's groups at that provider. Not stated gives what no group gives, nothing, and is
     /// every group that a deny rule is about.
     pub groups: Groups,
-    /// Whether it is the organization's emergency account ([`Person::emergency`]): it has what `admin`
-    /// has, by [`By::Emergency`], and no role binding, deny rule or provider makes a difference. A place
+    /// Whether it is the organization's super admin ([`Person::emergency`]): it has what `admin`
+    /// has, by [`By::SuperAdmin`], and no role binding, deny rule or provider makes a difference. A place
     /// that forgets to ask sees a user of a provider that is not there, who has nothing.
-    pub emergency: bool,
+    pub super_admin: bool,
 }
 
 impl User {
     /// The uid of the local user that they are ([`crate::LOCAL_PROVIDER`]): what stands for their provider
     /// has the uid of their own organization, which no provider has. `None`: a provider vouched for them.
     pub fn local_uid(&self) -> Option<Uuid> {
-        let is_local = !self.emergency && self.owner == Owner::Organization(self.provider_uid);
+        let is_local = !self.super_admin && self.owner == Owner::Organization(self.provider_uid);
         local_uid(&self.id).filter(|_| is_local)
     }
 }
@@ -122,7 +122,7 @@ impl From<&Principal> for Who {
                 provider_uid: person.provider_uid,
                 id: person.subject.as_str().to_owned(),
                 groups: person.groups.clone(),
-                emergency: person.emergency,
+                super_admin: person.super_admin,
             }),
         }
     }
@@ -136,8 +136,8 @@ pub struct Facts {
     pub chain: Vec<NodeFacts>,
     /// The identity providers of the first node of the chain, the organization or the platform.
     pub providers: Vec<Provider>,
-    /// What the operator froze of the chain.
-    pub frozen: Frozen,
+    /// What the operator suspended of the chain.
+    pub suspended: Suspended,
     /// The other organizations whose people and services may come to that one: each is there, and the
     /// administrators of both agree. Those of one that is not here are nobody, so to leave one out allows
     /// nothing.
@@ -162,13 +162,13 @@ pub struct Outside {
     pub uid: Uuid,
     /// Its identity providers, as far as they were read: one that is not here vouches for nobody.
     pub providers: Vec<Provider>,
-    /// What the operator froze of it: its people are held to that wherever they are.
-    pub frozen: Frozen,
+    /// What the operator suspended of it: its people are held to that wherever they are.
+    pub suspended: Suspended,
 }
 
-/// What the freezes on a chain refuse, by records that can be read or not: a later one refuses more.
+/// What the suspensions on a chain refuse, by records that can be read or not: a later one refuses more.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Frozen {
+pub enum Suspended {
     /// None is on it.
     #[default]
     No,
@@ -178,14 +178,14 @@ pub enum Frozen {
     Whole,
 }
 
-impl Frozen {
+impl Suspended {
     /// Whether it refuses `permission` to who has it otherwise.
     #[must_use]
     pub fn refuses(self, permission: Permission) -> bool {
-        match (self, permission.under_a_freeze()) {
+        match (self, permission.under_a_suspension()) {
             (Self::No, _)
-            | (_, UnderFreeze::Stays)
-            | (Self::ExceptDeletes, UnderFreeze::RefusedUnlessDeletes) => false,
+            | (_, UnderSuspension::Stays)
+            | (Self::ExceptDeletes, UnderSuspension::RefusedUnlessDeletes) => false,
             (Self::ExceptDeletes | Self::Whole, _) => true,
         }
     }
@@ -235,9 +235,9 @@ pub enum Outcome {
         /// have allowed it, or, when a rule refuses, of a rule that does ([`Answer::NoTag`]).
         missing_tags: BTreeSet<Name>,
     },
-    /// Refused by a freeze ([`Facts::frozen`]), and by nothing else: the caller may do it again once
-    /// the freeze is lifted.
-    Frozen,
+    /// Refused by a suspension ([`Facts::suspended`]), and by nothing else: the caller may do it again once
+    /// the suspension ends.
+    Suspended,
 }
 
 /// What allowed a request. For the server's log, and for the troubleshooter, whose caller holds its
@@ -246,8 +246,8 @@ pub enum Outcome {
 pub enum By {
     /// The rule that an administrator's key may do everything.
     AdminKey,
-    /// The rule that an organization's emergency account has there what `admin` has.
-    Emergency,
+    /// The rule that an organization's super admin has there what `admin` has.
+    SuperAdmin,
     /// The role binding `id`. When several allow, one without a condition; of those, or without any,
     /// the one nearest the organization, and there the one with the lowest id.
     Binding {
@@ -278,7 +278,7 @@ pub enum Undecided {
     NoAnswer,
 }
 
-/// Whether `who` has `permission` on `scope`. Of `facts`, only whether it is frozen is looked at for
+/// Whether `who` has `permission` on `scope`. Of `facts`, only whether it is suspended is looked at for
 /// an administrator's key. The formulas are asked before, by [`formulas_asked`] alone, which bounds
 /// them.
 pub fn decide(
@@ -399,7 +399,7 @@ pub fn formulas_asked<'a>(
 
 /// Whether `who` belongs where `scope` is, for what asks them no permission: a user of the
 /// organization (or the platform) that it is or is in, through a provider that is there and is not
-/// disabled, its emergency account, a service account whose owner is there, or an administrator's key.
+/// disabled, its super admin, a service account whose owner is there, or an administrator's key.
 /// It says nothing of whether they have a role there. A guest does not belong there, nor does a service
 /// of another organization, whichever account it acts as: what it has there is that account's roles. Nor
 /// does the platform's support, whatever the organization approved for it.
@@ -411,7 +411,7 @@ pub fn belongs(facts: &Facts, who: &Who, scope: Scope<'_>) -> Result<bool, Undec
     let vouched_for = match who {
         Who::User(user) if !is_at_home(user, root) => false,
         // By the account's own record, which the gate looks at.
-        Who::User(user) if user.emergency => true,
+        Who::User(user) if user.super_admin => true,
         Who::User(user) => is_disabled(&facts.providers, user.provider_uid) == Some(false),
         // By its key, which the gate looked at.
         Who::Account(account) => account.acting_for.is_none(),
@@ -591,7 +591,7 @@ pub(crate) fn lacking_by(
         };
         match STEPS.decide(&question) {
             Ok(Outcome::Allow { .. }) => {}
-            Ok(Outcome::Deny { .. } | Outcome::Frozen) => return Ok(Some(permission)),
+            Ok(Outcome::Deny { .. } | Outcome::Suspended) => return Ok(Some(permission)),
             // One of the others may be lacking whatever the answer is.
             Err(Undecided::NoAnswer) => is_open = true,
             Err(e) => return Err(e),
@@ -691,7 +691,7 @@ pub fn standing(
         Some(from) => {
             let mut theirs = outside_of(outside, on.node.org(), from).peekable();
             if theirs.peek().is_none() {
-                return Some(NotApplied::OutsideNotAllowed);
+                return Some(NotApplied::ExternalNotAllowed);
             }
             let read = theirs.filter_map(|o| is_disabled(&o.providers, principal_uid));
             read.max()
@@ -830,8 +830,8 @@ fn scope_of(node: &Node) -> Scope<'_> {
     }
 }
 
-fn is_emergency(who: &Who) -> bool {
-    matches!(who, Who::User(user) if user.emergency)
+fn is_super_admin(who: &Who) -> bool {
+    matches!(who, Who::User(user) if user.super_admin)
 }
 
 /// Whether `user` belongs to the organization, or the platform, that `root` is.
@@ -869,14 +869,14 @@ fn from_outside(who: &Who, root: &NodeFacts) -> Option<Uuid> {
 }
 
 /// What was read of the organization that `who` comes from, if they are a guest where the first node is
-/// `root`, or a service that acts as an account; of anybody else, nothing. An emergency account is never a
+/// `root`, or a service that acts as an account; of anybody else, nothing. A super admin is never a
 /// guest: it is there for its own organization.
 fn guest_of<'a>(
     who: &Who,
     root: &'a NodeFacts,
     facts: &'a Facts,
 ) -> impl Iterator<Item = &'a Outside> {
-    let from = from_outside(who, root).filter(|_| !is_emergency(who));
+    let from = from_outside(who, root).filter(|_| !is_super_admin(who));
     let theirs = move |uid| outside_of(&facts.outside, root.node.org(), uid);
     from.into_iter().flat_map(theirs)
 }
@@ -914,7 +914,7 @@ fn is_somebody(who: &Who, root: &NodeFacts, facts: &Facts) -> bool {
 
 /// The deny rules that are about `who` on `scope`, whatever the permission: on a node of the chain,
 /// the very object it was made on. None for whom no rule of an organization is about: an
-/// administrator's key, support, the emergency account, which is there for when the rules are wrong (owner's
+/// administrator's key, support, the super admin, which is there for when the rules are wrong (owner's
 /// decision Q748), whoever does not belong there (they have nothing, and are not told that a
 /// rule cannot be read), and on the platform.
 ///
@@ -923,7 +923,7 @@ fn is_somebody(who: &Who, root: &NodeFacts, facts: &Facts) -> bool {
 /// again, so there was no such organization. A project's name is, and a rule on the one before holds
 /// nothing.
 fn rules_about<'a>(facts: &'a Facts, who: &Who, scope: Scope<'_>) -> About<'a> {
-    let is_above = matches!(who, Who::Key | Who::Support) || is_emergency(who);
+    let is_above = matches!(who, Who::Key | Who::Support) || is_super_admin(who);
     if is_above || scope == Scope::Platform {
         return Ok(Vec::new());
     }
@@ -1075,7 +1075,7 @@ impl Steps {
         }
         let outcome = match q.who {
             Who::Key => Outcome::Allow { by: By::AdminKey },
-            Who::User(user) if user.emergency => q.by_emergency()?,
+            Who::User(user) if user.super_admin => q.by_super_admin()?,
             Who::User(_) | Who::Account(_) | Who::Support => q.by_binding()?,
         };
         if !matches!(outcome, Outcome::Allow { .. }) {
@@ -1084,21 +1084,25 @@ impl Steps {
         if let Some(refused) = q.refused_by(&rules)? {
             return Ok(refused);
         }
-        let is_refused = q.frozen()?.refuses(q.permission);
-        Ok(if is_refused { Outcome::Frozen } else { outcome })
+        let is_refused = q.suspended()?.refuses(q.permission);
+        Ok(if is_refused {
+            Outcome::Suspended
+        } else {
+            outcome
+        })
     }
 }
 
 impl Question<'_> {
-    /// What the freezes refuse the caller: those here and, of a guest or a service, those of the
+    /// What the suspensions refuse the caller: those here and, of a guest or a service, those of the
     /// organization that they come from.
-    fn frozen(&self) -> Result<Frozen, Undecided> {
-        let here = self.facts.frozen;
+    fn suspended(&self) -> Result<Suspended, Undecided> {
+        let here = self.facts.suspended;
         if self.facts.outside.is_empty() {
             return Ok(here);
         }
         let theirs = guest_of(self.who, root(self.facts, self.scope)?, self.facts);
-        Ok(theirs.map(|o| o.frozen).fold(here, Frozen::max))
+        Ok(theirs.map(|o| o.suspended).fold(here, Suspended::max))
     }
 
     /// Whether the caller is a service account and this is what none has.
@@ -1154,15 +1158,15 @@ impl Question<'_> {
         }))
     }
 
-    /// Allows the emergency account what `admin` holds on such a node of its own organization, or
+    /// Allows the super admin what `admin` holds on such a node of its own organization, or
     /// refuses. A role binding that names it gives nothing.
-    fn by_emergency(&self) -> Result<Outcome, Undecided> {
+    fn by_super_admin(&self) -> Result<Outcome, Undecided> {
         let root = root(self.facts, self.scope)?;
         let holding = self.catalogue.holding(self.permission, kind(self.scope));
         let is_admin_s = holding.iter().any(|r| r.as_str() == "admin");
         let is_ours = is_somebody(self.who, root, self.facts);
         Ok(match is_admin_s && is_ours {
-            true => Outcome::Allow { by: By::Emergency },
+            true => Outcome::Allow { by: By::SuperAdmin },
             false => self.deny(),
         })
     }
@@ -1206,7 +1210,7 @@ impl Question<'_> {
 
 /// The role bindings that give the caller the permission, if their conditions are true, from the
 /// organization down and by id on each node. The first without a condition alone, when there is one
-/// on a node: no other makes a difference. None for the emergency account.
+/// on a node: no other makes a difference. None for the super admin.
 fn giving<'a>(
     catalogue: &Catalogue,
     facts: &'a Facts,
@@ -1215,7 +1219,7 @@ fn giving<'a>(
     scope: Scope<'_>,
 ) -> Result<Vec<&'a BindingRecord>, Undecided> {
     let (root, chain) = (root(facts, scope)?, &facts.chain);
-    if !is_somebody(who, root, facts) || is_emergency(who) {
+    if !is_somebody(who, root, facts) || is_super_admin(who) {
         return Ok(Vec::new());
     }
     let over = |on: &&NodeFacts| on.bindings.len() > MAX_ROLE_BINDINGS_PER_NODE;
@@ -1355,7 +1359,7 @@ mod tests {
             provider_uid,
             id: "ann".into(),
             groups: Groups::NotStated,
-            emergency: false,
+            super_admin: false,
         });
         let grant = BindingRecord {
             v: crate::Format,
@@ -1393,7 +1397,7 @@ mod tests {
                 uid: provider_uid,
                 disabled: false,
             }],
-            frozen: Frozen::No,
+            suspended: Suspended::No,
             outside: Vec::new(),
             rules: Some(Vec::new()),
             now: None,
@@ -1500,10 +1504,10 @@ mod tests {
         let grant = format!(r#"{{{made},"origin":"direct","role":"admin","principal":{to}}}"#);
         let grant: BindingRecord = serde_json::from_str(&grant).unwrap();
         let rule = format!(
-            r#"{{{made},"name":"freeze","spec":{{"principals":[{to}],"sets":["changes"]}}}}"#
+            r#"{{{made},"name":"suspension","spec":{{"principals":[{to}],"sets":["changes"]}}}}"#
         );
         let rule: crate::DenyRuleRecord = serde_json::from_str(&rule).unwrap();
-        let rule = StoredDenyRule::decode("freeze", &rule.encode().unwrap());
+        let rule = StoredDenyRule::decode("suspension", &rule.encode().unwrap());
         let facts = Facts {
             chain: vec![NodeFacts {
                 node: grant.node.clone(),
@@ -1523,7 +1527,7 @@ mod tests {
                 disabled: false,
             }],
             rules: None,
-            frozen: Frozen::No,
+            suspended: Suspended::No,
             outside: Vec::new(),
             now: None,
             answers: BTreeMap::new(),
@@ -1533,7 +1537,7 @@ mod tests {
             provider_uid: corp,
             id: "ann".into(),
             groups: Groups::NotStated,
-            emergency: false,
+            super_admin: false,
         });
         let ask = |deny, ceiling, rules: &About<'_>| {
             let outcome = Steps { deny, ceiling }.decide(&Question {
@@ -1548,17 +1552,17 @@ mod tests {
             Ok(match outcome {
                 Outcome::Allow { .. } => None,
                 Outcome::Deny { rules, .. } => Some(rules.len()),
-                // Nothing is frozen here, so no check below expects it.
-                Outcome::Frozen => Some(usize::MAX),
+                // Nothing is suspended here, so no check below expects it.
+                Outcome::Suspended => Some(usize::MAX),
             })
         };
-        let (none, freeze) = (Ok(Vec::new()), Ok(vec![rule.rule.as_ref().unwrap()]));
+        let (none, suspension) = (Ok(Vec::new()), Ok(vec![rule.rule.as_ref().unwrap()]));
         let unread = Err(Undecided::DenyRulesNotRead);
         let refused_by_none = Ok(Some(0));
         assert_eq!(ask(&[], &[], &none), Ok(None));
-        assert_eq!(ask(&[], &[], &freeze), Ok(Some(1)));
-        assert_eq!(ask(&[], &[ALWAYS], &freeze), refused_by_none);
-        assert_eq!(ask(&[ALWAYS], &[], &freeze), refused_by_none);
+        assert_eq!(ask(&[], &[], &suspension), Ok(Some(1)));
+        assert_eq!(ask(&[], &[ALWAYS], &suspension), refused_by_none);
+        assert_eq!(ask(&[ALWAYS], &[], &suspension), refused_by_none);
         assert_eq!(ask(&[ALWAYS], &[], &unread), refused_by_none);
         let not_read = Err(Undecided::DenyRulesNotRead);
         assert_eq!(ask(&[], &[ALWAYS], &unread), not_read);

@@ -7,10 +7,10 @@ mod backup;
 mod catalog;
 mod common;
 mod compute;
-mod custom_limit;
+mod custom_constraint;
 mod deny_rule;
 mod eligible;
-mod freeze;
+mod external;
 mod group;
 mod http;
 mod input;
@@ -23,7 +23,6 @@ mod network;
 mod nodes;
 mod operation;
 mod output;
-mod outside;
 mod placement;
 mod provider;
 mod quota;
@@ -32,6 +31,7 @@ mod session;
 mod settings;
 mod storage;
 mod support;
+mod suspension;
 mod tag;
 mod tenancy;
 mod user;
@@ -60,16 +60,16 @@ use common::{
     key_file, parse, patch_read, patch_spec, print, print_json, read,
 };
 use compute::{ImageArgs, ImageCmd, InstanceCmd, image_body, instance_body, parse_ssh_keys};
-use custom_limit::CustomLimitCmd;
+use custom_constraint::CustomConstraintCmd;
 use deny_rule::DenyRuleCmd;
-use freeze::FreezeCmd;
+use external::ExternalCmd;
 use http::{Client, ClusterCa};
 use input::{
     ARMOUR_REFUSED, PRIVATE_KEY_REFUSED, api_body, armoured, holds_private_key, path_arg,
     without_input,
 };
 use login::LoginArgs;
-use members::{MemberCmd, end_waits, force_compute, show_removals, withdraw_force};
+use members::{MemberCmd, cancel_force_remove, end_waits, force_compute, show_removals};
 use network::{NetKind, NetworkArgs, NetworkCmd};
 use nodes::{
     NodeCmd, label_map, labels_arg, member_address_note, placement_change, relabelled,
@@ -77,17 +77,18 @@ use nodes::{
 };
 use operation::OperationCmd;
 use output::FileArg;
-use outside::OutsideCmd;
 use placement::PlacementCmd;
 use provider::ProviderCmd;
 use quota::QuotaCmd;
 use service_account::ServiceAccountCmd;
-use session::{Chosen, Place, VisitArgs};
+use session::{Chosen, Place};
 use settings::{
-    BOOT_SETTING, BootCmd, LevelCmd, NewNodesCmd, NodeWritesCmd, StreamsCmd, cert_sha256,
-    change_boot, change_signer, level, new_nodes, node_writes, print_boot, signer_sha256, streams,
+    BOOT_SETTING, BootCmd, DefaultNodeRolesCmd, LevelCmd, NodeWritesCmd, StreamsCmd, cert_sha256,
+    change_boot, change_signer, default_node_roles, level, node_writes, print_boot, signer_sha256,
+    streams,
 };
 use storage::{PoolCmd, TypeCmd, VolumeCmd, pool_body, type_body, volume_body};
+use suspension::SuspensionCmd;
 use tag::TagCmd;
 use tenancy::{FolderCmd, OrgCmd, ProjectCmd};
 
@@ -128,7 +129,7 @@ struct Cli {
     /// The cluster CA certificate (PEM, that one alone) that the API is verified against, whatever
     /// its address: the customers' as api.torngat, the operators' as platform.torngat. Default:
     /// with a session, the one kept in it; else ~/.config/torngat/ca.pem if it exists (`torngat
-    /// trust` writes it), else the node's own copy, /var/lib/torngat/identity/ca.pem
+    /// ca download` writes it), else the node's own copy, /var/lib/torngat/identity/ca.pem
     #[arg(long, global = true, env = "TORNGAT_CA_FILE", value_parser = path_arg())]
     ca_file: Option<PathBuf>,
     /// The key file (certificate and private key, PEM) of an administrator, made with `torngat
@@ -137,8 +138,8 @@ struct Cli {
     /// Default: ~/.config/torngat/admin.pem, for the operators' API alone
     #[arg(long, global = true, env = "TORNGAT_KEY_FILE", value_parser = path_arg())]
     key_file: Option<PathBuf>,
-    /// The session to act with, by its name: a person's sign-in, or a visit that a service account
-    /// made with its key (`torngat visit`), in place of a key file. An option goes before a variable,
+    /// The session to act with, by its name: a person's sign-in, or an impersonation
+    /// (`torngat service-account impersonate`), in place of a key file. An option goes before a variable,
     /// of --key-file and this; both as options, or both as variables, are refused. Default: the one
     /// session there is; not for the operators' API if there is a key file
     #[arg(long, global = true, env = "TORNGAT_SESSION", value_parser = common::parse_name)]
@@ -188,6 +189,28 @@ enum Format {
 }
 
 #[derive(Subcommand, Debug)]
+enum CaCmd {
+    /// Fetch the cluster CA certificate from the API at --api, then --platform-api if given (the
+    /// first address that presents it) and keep it (in ~/.config/torngat/ca.pem, or --out) only if
+    /// its fingerprint is the one given: the `CA:` line that `torngatd init` printed. Nothing else
+    /// from that connection is used
+    Download {
+        /// The CA certificate's fingerprint, `sha256:<64 hex>`
+        // A value that starts with `-` (a key file pasted by mistake) is taken as the value, which
+        // the fingerprint check refuses without echoing it.
+        #[arg(long, allow_hyphen_values = true)]
+        ca_fingerprint: String,
+        /// Where to write it (default ~/.config/torngat/ca.pem)
+        #[arg(long, value_parser = path_arg())]
+        out: Option<PathBuf>,
+        /// Replace a file that holds another CA certificate (refused otherwise: a cluster made
+        /// again has another CA)
+        #[arg(long)]
+        force: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
 enum Command {
     /// Organizations
     #[command(subcommand)]
@@ -198,10 +221,10 @@ enum Command {
     /// Projects of an organization
     #[command(subcommand)]
     Project(ProjectCmd),
-    /// Freezes of an organization or a project: its changes are refused, and its instances are stopped
-    /// unless the freeze lets them run
+    /// Suspensions of an organization or a project: its changes are refused, and its instances are stopped
+    /// unless the suspension lets them run
     #[command(subcommand)]
-    Freeze(FreezeCmd),
+    Suspension(SuspensionCmd),
     /// Access to a customer's organization for the platform's support, when the customer approves it. For
     /// the operator
     #[command(subcommand)]
@@ -221,10 +244,10 @@ enum Command {
     DenyRule(DenyRuleCmd),
     /// Other organizations: whose people an organization lets in, and to whom it lets its own out
     #[command(subcommand)]
-    Outside(OutsideCmd),
-    /// Limits with a formula of an organization: what may be made and changed in all its projects
+    ExternalOrg(ExternalCmd),
+    /// Custom constraints of an organization: what may be made and changed in all its projects
     #[command(subcommand)]
-    CustomLimit(CustomLimitCmd),
+    CustomConstraint(CustomConstraintCmd),
     /// Roles: what each holds and where it can be given
     #[command(subcommand)]
     Role(RoleCmd),
@@ -282,11 +305,11 @@ enum Command {
     Streams(StreamsCmd),
     /// The roles a new node receives when it joins (the automatic setup)
     #[command(subcommand)]
-    NewNodes(NewNodesCmd),
+    DefaultNodeRoles(DefaultNodeRolesCmd),
     /// The node write budget: how many writes to the cluster's store each node may cause
     #[command(subcommand)]
     NodeWrites(NodeWritesCmd),
-    /// Boot proof: whether nodes must prove what they booted, and the Secure Boot certificates
+    /// Boot attestation: whether nodes must prove what they booted, and the Secure Boot certificates
     /// accepted
     #[command(subcommand)]
     Boot(BootCmd),
@@ -297,26 +320,11 @@ enum Command {
     /// The cluster's encrypted backup
     #[command(subcommand)]
     Backup(BackupCmd),
-    /// Fetch the cluster CA certificate from the API at --api, then --platform-api if given (the
-    /// first address that presents it) and keep it (in ~/.config/torngat/ca.pem, or --out) only if
-    /// its fingerprint is the one given: the `CA:` line that `torngatd init` printed. Nothing else
-    /// from that connection is used
-    Trust {
-        /// The CA certificate's fingerprint, `sha256:<64 hex>`
-        // A value that starts with `-` (a key file pasted by mistake) is taken as the value, which
-        // the fingerprint check refuses without echoing it.
-        #[arg(long, allow_hyphen_values = true)]
-        ca_fingerprint: String,
-        /// Where to write it (default ~/.config/torngat/ca.pem)
-        #[arg(long, value_parser = path_arg())]
-        out: Option<PathBuf>,
-        /// Replace a file that holds another CA certificate (refused otherwise: a cluster made
-        /// again has another CA)
-        #[arg(long)]
-        force: bool,
-    },
+    /// The cluster CA certificate
+    #[command(subcommand)]
+    Ca(CaCmd),
     /// Sign in to an organization in a browser, at its identity provider, or with a passkey (--user,
-    /// --emergency), and keep the session (named by --session, or by the organization)
+    /// --super-admin), and keep the session (named by --session, or by the organization)
     Login(LoginArgs),
     /// Who the API takes you for: with a session, the person, their groups and until when
     Whoami {
@@ -324,11 +332,6 @@ enum Command {
         #[arg(long, value_parser = common::parse_name)]
         organization: Option<torngat_api::Name>,
     },
-    /// Go to another organization whose administrator and yours both allow it (`torngat outside`), and
-    /// keep the session there. It is made of your session at your own (--session, or the one there is),
-    /// renewed with it and over with it; what you may do there is what a role there gives. A service
-    /// account goes with its key (--key-file, with --from, --account and --reference), as an account there
-    Visit(VisitArgs),
     /// Remove a session from this machine (--session, or the one there is). The identity provider
     /// is not told
     Logout,
@@ -431,7 +434,7 @@ fn with_session(cli: &Cli) -> impl FnOnce(Place) -> Result<Client, String> + Sen
     let ca_file = cli.ca_file.is_some().then(|| ca_file(cli));
     move |session| {
         let (apis, ca, key) = session.api()?;
-        session.say_if_emergency()?;
+        session.say_if_super_admin()?;
         let ca = ca_file.map_or(Ok(ca), |file| ClusterCa::read(&file))?;
         Client::signed_in((&given.unwrap_or(apis), &platform_api), session, key, ca)
     }
@@ -497,11 +500,11 @@ async fn run_plain(cli: &Cli, body: Option<zeroize::Zeroizing<Vec<u8>>>) -> Resu
             let new_key_file = FileArg::given(new_key_file.clone(), "--new-key-file");
             return replace_admin_key(cli, &new_key_file, name).await;
         }
-        Command::Trust {
+        Command::Ca(CaCmd::Download {
             ca_fingerprint,
             out,
             force,
-        } => {
+        }) => {
             let out = match out {
                 Some(p) => FileArg::given(p.clone(), "--out"),
                 None => FileArg::default(config_file("ca.pem")?),
@@ -519,14 +522,14 @@ async fn run_plain(cli: &Cli, body: Option<zeroize::Zeroizing<Vec<u8>>>) -> Resu
         Command::Org(cmd) => tenancy::org(c, cli, cmd).await,
         Command::Folder(cmd) => tenancy::folder(c, cli, cmd).await,
         Command::Project(cmd) => tenancy::project(c, cli, cmd).await,
-        Command::Freeze(cmd) => freeze::freeze(c, cli, cmd).await,
+        Command::Suspension(cmd) => suspension::suspension(c, cli, cmd).await,
         Command::Support(cmd) => support::run(c, cli, cmd).await,
         Command::Quota(cmd) => quota::quota(c, cli, cmd).await,
         Command::Provider(cmd) => provider::run(c, cli, cmd).await,
         Command::Access(cmd) => access::access(c, cli, cmd).await,
         Command::DenyRule(cmd) => deny_rule::run(c, cli, cmd).await,
-        Command::Outside(cmd) => outside::run(c, cli, cmd).await,
-        Command::CustomLimit(cmd) => custom_limit::run(c, cli, cmd).await,
+        Command::ExternalOrg(cmd) => external::run(c, cli, cmd).await,
+        Command::CustomConstraint(cmd) => custom_constraint::run(c, cli, cmd).await,
         Command::Role(cmd) => access::role(c, cli, cmd).await,
         Command::Tag(cmd) => tag::run(c, cli, cmd).await,
         Command::ServiceAccount(cmd) => service_account::run(c, cli, cmd).await,
@@ -542,7 +545,7 @@ async fn run_plain(cli: &Cli, body: Option<zeroize::Zeroizing<Vec<u8>>>) -> Resu
         Command::Node(NodeCmd::Removals { node, ended }) => {
             show_removals(c, cli, node.as_ref(), *ended, |_| true).await
         }
-        Command::Member(MemberCmd::Forget {
+        Command::Member(MemberCmd::Remove {
             node,
             confirm,
             drop_report_time,
@@ -566,7 +569,9 @@ async fn run_plain(cli: &Cli, body: Option<zeroize::Zeroizing<Vec<u8>>>) -> Resu
                 end_waits(c, cli, node, Some(*role), asked).await
             }
         },
-        Command::Node(NodeCmd::WithdrawForce { node }) => withdraw_force(c, cli, node).await,
+        Command::Node(NodeCmd::CancelForceRemoveRole { node }) => {
+            cancel_force_remove(c, cli, node).await
+        }
         Command::Member(MemberCmd::List { removed: false }) => {
             let v = parse(&c.request("GET", "/v1/platform/members", None).await?)?;
             if cli.output == Some(Format::Json) {
@@ -669,7 +674,7 @@ async fn run_plain(cli: &Cli, body: Option<zeroize::Zeroizing<Vec<u8>>>) -> Resu
         }
         Command::Level(cmd) => level(c, cmd).await,
         Command::Streams(cmd) => streams(c, cmd).await,
-        Command::NewNodes(cmd) => new_nodes(c, cmd).await,
+        Command::DefaultNodeRoles(cmd) => default_node_roles(c, cmd).await,
         Command::NodeWrites(cmd) => node_writes(c, cmd).await,
         Command::Boot(BootCmd::Show) => {
             print_boot(&parse(&c.request("GET", BOOT_SETTING, None).await?)?);
@@ -771,7 +776,6 @@ async fn run_plain(cli: &Cli, body: Option<zeroize::Zeroizing<Vec<u8>>>) -> Resu
         }
         Command::Backup(BackupCmd::Save { file }) => backup::save(c, file).await,
         Command::Whoami { organization } => session::whoami(c, organization.as_ref()).await,
-        Command::Visit(a) => session::visit(c, cli, a).await,
         Command::Version
         | Command::Operation(_)
         | Command::Image(_)
@@ -784,7 +788,7 @@ async fn run_plain(cli: &Cli, body: Option<zeroize::Zeroizing<Vec<u8>>>) -> Resu
         )
         | Command::Login(_)
         | Command::Logout
-        | Command::Trust { .. }
+        | Command::Ca(CaCmd::Download { .. })
         | Command::AdminKey(
             AdminKeyCmd::New { .. } | AdminKeyCmd::Fingerprint | AdminKeyCmd::Replace { .. },
         ) => Ok(()),
@@ -879,6 +883,182 @@ mod tests {
         }
         assert!(cli.ca_file.is_some() && cli.key_file.is_some());
         assert!(matches!(cli.command, Command::Whoami { organization } if organization.is_some()));
+    }
+
+    /// No old name is left in what `torngat` says of itself: its commands, options, value names and help.
+    /// The rest of what users read is scanned in `torngat-apiserver`'s `names` test.
+    #[test]
+    fn help_has_no_old_name() {
+        const REFUSED: &[&str] = &[
+            "emergency",
+            "visit",
+            "freez",
+            "froz",
+            "thaw",
+            "lifted",
+            "suspension lift",
+            "outside organization",
+            "torngat outside",
+            "account outside",
+            "newreference",
+            "new-reference",
+            "reference_time",
+            "--reference",
+            "member forget",
+            "withdraw",
+            "force-withdraw",
+            "custom limit",
+            "custom-limit",
+            "lets_in",
+            "lets_out",
+            "lets-",
+            "boot proof",
+            "boot-proof",
+            "torngat trust",
+            "new-nodes",
+        ];
+        fn said(command: &clap::Command, path: String, out: &mut Vec<(String, String)>) {
+            let mut text = vec![path.clone()];
+            text.extend(command.get_all_aliases().map(str::to_owned));
+            let about = [command.get_about(), command.get_long_about()];
+            text.extend(about.into_iter().flatten().map(ToString::to_string));
+            for arg in command.get_arguments() {
+                text.extend(arg.get_long().map(|l| format!("--{l}")));
+                let names = arg.get_value_names().unwrap_or_default();
+                text.extend(names.iter().map(ToString::to_string));
+                let help = [arg.get_help(), arg.get_long_help()];
+                text.extend(help.into_iter().flatten().map(ToString::to_string));
+            }
+            for sub in command.get_subcommands() {
+                said(sub, format!("{path} {}", sub.get_name()), out);
+            }
+            out.push((path, text.join("\n").to_lowercase()));
+        }
+        let mut commands = Vec::new();
+        said(&Cli::command(), "torngat".to_owned(), &mut commands);
+        assert!(commands.len() > 100, "{}", commands.len());
+        let mut found = Vec::new();
+        for (path, mut text) in commands {
+            // The ordinary word.
+            text = text.replace("emergency stop", "");
+            // A request for access or for support says which of the caller's own it is for.
+            if path.contains("request") || path.starts_with("torngat support") {
+                text = text.replace("--reference", "");
+            }
+            let old = REFUSED.iter().filter(|old| text.contains(*old));
+            found.extend(old.map(|old| format!("{path}: {old}")));
+        }
+        assert!(found.is_empty(), "{found:#?}");
+    }
+
+    /// The first word of a command line of `torngat` that names no command or option of it.
+    fn unknown_word<'a>(torngat: &clap::Command, line: &'a str) -> Option<&'a str> {
+        let mut at = torngat;
+        // What a shell puts in is not read.
+        let line = line.split_once("$(").map_or(line, |(before, _)| before);
+        let mut words = line.split_whitespace().skip(1);
+        while let Some(word) = words.next() {
+            if word.starts_with(['#', '|', '>', '&', ';']) {
+                break;
+            }
+            let word = word.trim_matches(['[', ']', '(', ')', ',']);
+            if let Some(option) = word.strip_prefix('-') {
+                let name = option.trim_start_matches('-').split(['=', '|']).next()?;
+                let arg = at.get_arguments().find(|a| {
+                    a.get_long() == Some(name)
+                        || a.get_all_aliases().is_some_and(|all| all.contains(&name))
+                        || a.get_short().is_some_and(|c| name == c.to_string())
+                });
+                match arg {
+                    Some(arg) if arg.get_action().takes_values() && !option.contains('=') => {
+                        words.next();
+                    }
+                    Some(_) => {}
+                    None => return Some(word),
+                }
+            } else if at.has_subcommands() {
+                let mut named = word.split('|').map(|w| at.find_subcommand(w));
+                match named.next().flatten() {
+                    Some(sub) if named.all(|s| s.is_some()) => at = sub,
+                    // A placeholder or an ellipsis, not a word of a command.
+                    _ if !word.starts_with(|c: char| c.is_ascii_lowercase()) => break,
+                    _ => return Some(word),
+                }
+            }
+        }
+        None
+    }
+
+    fn markdown(dir: &std::path::Path, found: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                markdown(&path, found);
+            } else if path.extension().is_some_and(|e| e == "md") {
+                found.push(path);
+            }
+        }
+    }
+
+    /// Every `torngat` command that a guide or a README shows, in a block or in a line of text, names
+    /// commands and options that there are. The map of old names to new ones is not read.
+    #[test]
+    fn the_guides_commands_are_commands() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut files: Vec<_> = [
+            "README.md",
+            "web/README.md",
+            "image/README.md",
+            "docs/README.md",
+        ]
+        .map(|f| root.join(f))
+        .into();
+        markdown(&root.join("docs/user"), &mut files);
+        markdown(&root.join("docs/admin"), &mut files);
+        let mut torngat = Cli::command();
+        torngat.build();
+        let (mut read, mut wrong) = (0, Vec::new());
+        for file in files {
+            let page = std::fs::read_to_string(&file).unwrap();
+            let (mut lines, mut text) = (Vec::new(), String::new());
+            let (mut block, mut map) = (false, false);
+            for line in page.lines() {
+                if line.starts_with("## ") && !block {
+                    map = line == "## Names changed to standard terms (breaking)";
+                }
+                if map {
+                    continue;
+                }
+                if line.trim_start().starts_with("```") {
+                    block = !block;
+                } else if block {
+                    let at = line.find("torngat ");
+                    let at = at.filter(|i| *i == 0 || line[..*i].ends_with([' ', '(']));
+                    lines.extend(at.map(|i| line[i..].to_owned()));
+                } else {
+                    text.push_str(line);
+                    text.push(' ');
+                }
+            }
+            let spans = text.split('`').skip(1).step_by(2);
+            lines.extend(
+                spans
+                    .filter(|s| s.starts_with("torngat "))
+                    .map(str::to_owned),
+            );
+            for line in lines {
+                // The change notes name it as a command that is gone.
+                if line == "torngat org recover" {
+                    continue;
+                }
+                read += 1;
+                if let Some(word) = unknown_word(&torngat, &line) {
+                    wrong.push(format!("{}: `{word}` in {line}", file.display()));
+                }
+            }
+        }
+        assert!(read > 300, "{read}");
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     #[test]

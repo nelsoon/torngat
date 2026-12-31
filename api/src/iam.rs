@@ -26,8 +26,8 @@ use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
 use crate::condition::{Condition, ConditionError, NewCondition};
+use crate::external::{AccountTrust, ExternalError, two_customers};
 use crate::network::IpRange;
-use crate::outside::{AccountTrust, OutsideError, two_customers};
 use crate::{Etag, Name, Scope};
 
 /// Longest identifier of a user or a group, in bytes.
@@ -95,7 +95,7 @@ pub enum RoleBindingError {
     ServerSet,
     /// The platform itself counts as its own organization.
     #[error("principal.organization: {0}")]
-    Outside(#[from] OutsideError),
+    External(#[from] ExternalError),
     #[error("role_owner is \"organization\" or \"platform\", or left out for a predefined role")]
     RoleOwner,
     #[error("a role with a role_owner is named as other objects are, without a \".\"")]
@@ -362,7 +362,7 @@ pub enum Principal {
 pub struct Identity {
     /// The organization they belong to, whose provider it is, when that is another than the one of the
     /// role or the rule. Left out: its own. In a request, both must have agreed that its people may come
-    /// (`outsideOrganizations`).
+    /// (`externalOrganizations`).
     ///
     /// Never the organization itself: such a record is not read.
     #[cfg_attr(feature = "schema", schemars(with = "Name"))]
@@ -588,7 +588,7 @@ impl CreateRoleBindingRequest {
         let Some(other) = &who.organization else {
             return Ok(());
         };
-        let own = node.org().ok_or(OutsideError::System)?;
+        let own = node.org().ok_or(ExternalError::System)?;
         Ok(two_customers(own, other)?)
     }
 
@@ -714,7 +714,7 @@ pub enum NotApplied {
     GroupGone,
     /// It is for people of another organization, and the two do not agree that they come here. Not
     /// told apart from an organization that was deleted.
-    OutsideNotAllowed,
+    ExternalNotAllowed,
     /// Any word this version does not know, one of a later release: in an answer alone.
     #[serde(other)]
     #[cfg_attr(feature = "schema", schemars(skip))]
@@ -1099,7 +1099,7 @@ pub struct ServiceAccountStatus {
     pub keys: Vec<ServiceAccountKey>,
     /// The service accounts of other organizations that may come to act as this one, four at most.
     ///
-    /// [`crate::outside::MAX_ACCOUNT_TRUSTS`].
+    /// [`crate::external::MAX_ACCOUNT_TRUSTS`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub trusts: Vec<AccountTrust>,
     /// What is stored cannot be read: none of its keys works, and only its name, its owner and its
@@ -1317,12 +1317,12 @@ mod tests {
             let named = json!({"organization": "partner"});
             assert_eq!(ask(json!({})).unwrap(), Ok(()));
             assert_eq!(ask(named.clone()).unwrap(), Ok(()));
-            let system = RoleBindingError::Outside(OutsideError::System);
+            let system = RoleBindingError::External(ExternalError::System);
             assert_eq!(ask_on("system", named.clone()).unwrap(), Err(system));
             let of_system = json!({"organization": "system"});
             assert_eq!(ask(of_system).unwrap(), Err(system));
             let of_acme = json!({"organization": "acme"});
-            let own = RoleBindingError::Outside(OutsideError::Itself);
+            let own = RoleBindingError::External(ExternalError::Itself);
             assert_eq!(ask(of_acme).unwrap(), Err(own));
             let who =
                 json!({"kind": kind, "organization": "partner", "provider": "corp", "id": "u"});
@@ -1372,8 +1372,8 @@ mod tests {
                 assert!(!half.is_proper_in(Some(&name("acme"))), "{half:?}");
             }
         }
-        let reason = serde_json::to_value(NotApplied::OutsideNotAllowed).unwrap();
-        assert_eq!(reason, json!("outside_not_allowed"));
+        let reason = serde_json::to_value(NotApplied::ExternalNotAllowed).unwrap();
+        assert_eq!(reason, json!("external_not_allowed"));
     }
 
     /// The binding as answered. A field of a later release does not keep a client from reading it,

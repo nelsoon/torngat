@@ -117,19 +117,19 @@ async fn the_operations_of_a_project_are_read_with_a_role_on_it() {
     e.store.shutdown().await.unwrap();
 }
 
-/// A deny rule takes reading them away, from the administrator too. A freeze does not.
+/// A deny rule takes reading them away, from the administrator too. A suspension does not.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_deny_rule_refuses_the_operations_and_a_freeze_does_not() {
+async fn a_deny_rule_refuses_the_operations_and_a_suspension_does_not() {
     let e = Env::new().await;
     e.operation_of_web(1).await;
     e.grant(&org(), "admin", "ada").await;
     let one = format!("{OPERATIONS}/{}", id(1));
     let read = async |uri| e.read_at(e.user("ada"), uri).await;
     for on in [web(), org()] {
-        e.freeze_to(&on, "stopped").await;
+        e.suspension_to(&on, "stopped").await;
         for uri in [&one, OPERATIONS] {
             let (status, v) = read(uri).await;
-            assert_eq!(status, 200, "{uri} with {on:?} frozen: {v}");
+            assert_eq!(status, 200, "{uri} with {on:?} suspended: {v}");
         }
     }
     for permission in ["ops.operations.get", "ops.operations.list"] {

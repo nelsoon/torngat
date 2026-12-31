@@ -13,7 +13,7 @@ use crate::load::tests::grants::WEB;
 
 const APP: &str = "/v1/orgs/acme/serviceAccounts/app";
 const INSIDE: &str = "203.0.113.7:4000";
-const OUTSIDE: &str = "198.51.100.7:4000";
+const EXTERNAL: &str = "198.51.100.7:4000";
 const RANGE: &str = "203.0.113.0/24";
 
 fn from(ranges: &[&str]) -> Value {
@@ -87,7 +87,7 @@ impl SignedIn {
 async fn a_key_from_another_address_is_refused_like_an_unknown_key() {
     let s = SignedIn::with_ranged_app().await;
     let nobody = s.nobody().await;
-    assert_eq!(s.whoami_at(OUTSIDE).await, nobody);
+    assert_eq!(s.whoami_at(EXTERNAL).await, nobody);
     // An address that is not known is in no range.
     let (status, _, v) = s.send(by(1, "GET", WHOAMI, json!(null))).await;
     assert_eq!((status.as_u16(), v), nobody);
@@ -103,12 +103,12 @@ async fn a_key_from_another_address_is_refused_like_an_unknown_key() {
         s.send(req).await.0.as_u16()
     };
     for _ in 0..2 * MAX_REFUSALS {
-        assert_eq!(ask(1, OUTSIDE).await, 401);
+        assert_eq!(ask(1, EXTERNAL).await, 401);
     }
     for n in 2..=10 {
-        assert_eq!(ask(n, OUTSIDE).await, 401);
+        assert_eq!(ask(n, EXTERNAL).await, 401);
     }
-    assert_eq!(ask(1, OUTSIDE).await, 429);
+    assert_eq!(ask(1, EXTERNAL).await, 429);
     s.end().await;
 }
 
@@ -130,7 +130,7 @@ async fn no_header_moves_an_account_s_address() {
             "forwarded" => format!("{name}: for={address}\r\n"),
             _ => format!("{name}: {address}\r\n"),
         };
-        let (status, v) = s.connected(OUTSIDE, &says("203.0.113.7")).await;
+        let (status, v) = s.connected(EXTERNAL, &says("203.0.113.7")).await;
         assert_eq!((status, reason(&v)), (401, &json!(null)), "{name}: {v}");
         let (status, v) = s.connected(INSIDE, &says("198.51.100.7")).await;
         assert_eq!(
@@ -149,7 +149,7 @@ async fn no_header_moves_an_account_s_address() {
     assert_eq!(s.connected(INSIDE, "").await.0, 401);
     // Without ranges, from everywhere.
     s.e.change_app(json!({"usable_from": null})).await;
-    for peer in [INSIDE, OUTSIDE, "[2001:db8:13::7]:4000"] {
+    for peer in [INSIDE, EXTERNAL, "[2001:db8:13::7]:4000"] {
         assert_eq!(s.connected(peer, "").await.0, 200, "{peer}");
     }
     s.end().await;
@@ -164,12 +164,12 @@ async fn a_reason_is_told_only_at_an_allowed_address() {
     s.e.done("PATCH", APP, is_disabled(true)).await;
     let (status, v) = s.whoami_at(INSIDE).await;
     assert_eq!((status, reason(&v)), (401, &json!(ACCOUNT_DISABLED)));
-    assert_eq!(s.whoami_at(OUTSIDE).await, nobody);
+    assert_eq!(s.whoami_at(EXTERNAL).await, nobody);
     s.e.change_app(json!({"disabled": false})).await;
     s.key_ends(1, now()).await;
     let (status, v) = s.whoami_at(INSIDE).await;
     assert_eq!((status, reason(&v)), (401, &json!("KEY_EXPIRED")));
-    assert_eq!(s.whoami_at(OUTSIDE).await, nobody);
+    assert_eq!(s.whoami_at(EXTERNAL).await, nobody);
     s.end().await;
 }
 
@@ -211,7 +211,7 @@ async fn a_renewer_cannot_use_the_key_it_made() {
     let (status, v) = ask("POST", &format!("{APP}/keys"), key("next", 2)).await;
     assert_eq!(status, 200, "{v}");
     let whoami = async |peer: &str| s.at(peer, 2, "GET", WHOAMI, json!(null)).await;
-    assert_eq!(whoami(OUTSIDE).await, s.nobody().await);
+    assert_eq!(whoami(EXTERNAL).await, s.nobody().await);
     assert_eq!(whoami(INSIDE).await.0, 200);
 
     let etag = ask("GET", APP, json!(null)).await.1["metadata"]["etag"].clone();
@@ -254,7 +254,7 @@ async fn an_account_cannot_change_its_own_usable_from() {
         let said = v["error"]["message"].as_str().unwrap();
         assert!(said.contains("cannot change its own usable_from"), "{said}");
     }
-    assert_eq!(s.whoami_at(OUTSIDE).await.0, 401);
+    assert_eq!(s.whoami_at(EXTERNAL).await.0, 401);
     // Sent back as it is, it changes nothing of it.
     assert_eq!(change("app", from(&[RANGE])).await.0, 200);
     let (status, v) = change("other", from(&[RANGE])).await;

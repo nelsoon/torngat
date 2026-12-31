@@ -19,8 +19,8 @@ pub struct Explained<'a> {
     pub belongs: bool,
     /// Whether they are a service account, and it is what none has ([`WITHHELD_FROM_ACCOUNTS`]).
     pub withheld: bool,
-    /// What the freezes refuse there, whether or not they refuse this.
-    pub frozen: Frozen,
+    /// What the suspensions refuse there, whether or not they refuse this.
+    pub suspended: Suspended,
     /// The predefined roles that would do, as the refusal names them ([`Outcome::Deny`]): none where no role
     /// would help, or nothing is refused.
     pub held_by: Vec<RoleName>,
@@ -40,8 +40,8 @@ pub struct Explained<'a> {
 pub enum Access {
     Allowed,
     Denied,
-    /// A freeze refuses, and nothing else.
-    Frozen,
+    /// A suspension refuses, and nothing else.
+    Suspended,
     /// Nothing was decided: the outcome says why.
     Undecided,
     /// It is refused, and might not be if the groups of the person were stated. The one word that is not the
@@ -122,7 +122,7 @@ pub enum Unexplained {
     /// They are a person or a service of another organization than the one asked in (owner's decision
     /// Q857 a): what they have rests on that one too, and nothing of it is told.
     #[error("the principal is of another organization")]
-    FromOutside,
+    FromExternal,
     /// What was found does not account for the outcome, so one of the two is wrong.
     #[error("what was found does not account for the decision")]
     Unaccounted,
@@ -132,7 +132,7 @@ pub enum Unexplained {
 /// asking its formulas. `asked` is `who` by the names they have now, which finds the role bindings of an
 /// earlier one of the same name.
 ///
-/// For the administrator's key and an emergency account the list is empty: no role binding and no rule makes
+/// For the administrator's key and a super admin the list is empty: no role binding and no rule makes
 /// a difference to them. So it is when the chain is broken.
 pub fn explain<'a>(
     catalogue: &Catalogue,
@@ -148,7 +148,7 @@ pub fn explain<'a>(
     let is_from_outside =
         |root: &NodeFacts| root.uid().is_some() && from_outside(who, root).is_some();
     if root.is_some_and(is_from_outside) {
-        return Err(Unexplained::FromOutside);
+        return Err(Unexplained::FromExternal);
     }
     let rules = rules_about(facts, who, scope);
     let question = Question {
@@ -178,7 +178,7 @@ pub fn explain<'a>(
         },
         unanswered,
     };
-    let is_above = *who == Who::Key || is_emergency(who);
+    let is_above = *who == Who::Key || is_super_admin(who);
     let root = root.filter(|_| !is_above);
     let is_somebody = root.is_some_and(|root| is_somebody(who, root, facts));
     // Support belongs to no organization and comes to each, where a role binding then gives.
@@ -190,7 +190,7 @@ pub fn explain<'a>(
         access: Access::Undecided,
         belongs: has_a_place,
         withheld: question.is_withheld(),
-        frozen: question.frozen().unwrap_or(facts.frozen),
+        suspended: question.suspended().unwrap_or(facts.suspended),
         held_by: match outcome {
             Ok(Outcome::Deny { held_by, .. }) => held_by.clone(),
             _ => Vec::new(),
@@ -205,7 +205,7 @@ pub fn explain<'a>(
     found.access = match outcome {
         Err(_) => Access::Undecided,
         Ok(Outcome::Allow { .. }) => Access::Allowed,
-        Ok(Outcome::Frozen) => Access::Frozen,
+        Ok(Outcome::Suspended) => Access::Suspended,
         Ok(Outcome::Deny { .. }) if is_somebody && found.depends_on_groups(who) => {
             Access::DependsOnGroups
         }
@@ -234,12 +234,12 @@ impl Explained<'_> {
             return true;
         };
         let is_given = is_above || self.is_given();
-        // Nothing stands before what a role binding gives but a freeze.
+        // Nothing stands before what a role binding gives but a suspension.
         let is_free = is_above
             || is_somebody && !self.withheld && !self.deny_rules.iter().any(|r| r.said.refuses());
         match outcome {
             Outcome::Allow {
-                by: By::AdminKey | By::Emergency,
+                by: By::AdminKey | By::SuperAdmin,
             } => is_above,
             Outcome::Allow {
                 by: By::Binding { id, .. },
@@ -260,7 +260,7 @@ impl Explained<'_> {
             }
             // By no role binding, which one alone does not tell of who has no place there.
             Outcome::Deny { .. } => self.withheld || !is_somebody || !is_given,
-            Outcome::Frozen => is_free && is_given && self.frozen != Frozen::No,
+            Outcome::Suspended => is_free && is_given && self.suspended != Suspended::No,
         }
     }
 

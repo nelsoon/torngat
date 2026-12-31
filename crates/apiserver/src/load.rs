@@ -3,7 +3,7 @@
 //! identity providers and custom roles of their organization (or of the platform), and the
 //! organization's deny rules, all in one view of the store ([`torngat_store::ReadSet`]).
 //! For the administrator's key, whose rule needs no fact, the state keys alone, and nothing on the
-//! platform. For everyone the freezes of these nodes (#552), of which only that there is one
+//! platform. For everyone the suspensions of these nodes (#552), of which only that there is one
 //! decides. With them, what the check of the caller rested on (for the administrator's key the
 //! list of the keys), so that the caller and the facts are of one moment.
 //!
@@ -16,8 +16,8 @@
 //! passes it over. A deny rule that does not is given to it too, and refuses. The rules are left out
 //! for a permission that none can deny: what repairs them must not need them.
 //!
-//! For an organization's emergency account (#557), which is there for when the rest is wrong: the states,
-//! the freezes, the account and its newest code, and nothing that others of the organization write.
+//! For an organization's super admin (#557), which is there for when the rest is wrong: the states,
+//! the suspensions, the account and its newest code, and nothing that others of the organization write.
 //! For a local user of one ([`crate::local_users`]) also their own record: it says of their session what
 //! a provider's record says of anybody else's.
 //!
@@ -44,9 +44,9 @@ use torngat_api::identity::IdentityProvider;
 use torngat_api::tenancy::{Project, StateKey};
 use torngat_api::{Name, Scope};
 use torngat_iam::{
-    CustomOwner, Facts, Formula, Frozen, NodeFacts, Owner, Permission, Provider, StoredBinding,
-    StoredDenyRule, StoredRoles, Tags, Undecided, Who, decode_node_tags, decode_roles,
-    emergency_account_path, emergency_code_path, folder_tree_path, unusable_rules,
+    CustomOwner, Facts, Formula, NodeFacts, Owner, Permission, Provider, StoredBinding,
+    StoredDenyRule, StoredRoles, Suspended, Tags, Undecided, Who, decode_node_tags, decode_roles,
+    folder_tree_path, super_admin_code_path, super_admin_path, unusable_rules,
 };
 use torngat_seam::Seam;
 use torngat_seam::holds::{Hold, Terms};
@@ -59,15 +59,15 @@ use crate::identity_providers::whole_record;
 use crate::local_users::{self, Found};
 use crate::platform::state;
 use crate::tags::tags_at;
-use crate::tenancy::delete::freeze_key;
+use crate::tenancy::delete::suspension_key;
 use crate::tenancy::{read_state, record_key, state_key};
-use crate::{ApiError, freezes};
+use crate::{ApiError, suspensions};
 
 pub(crate) mod folders;
-pub(crate) mod visitor;
+pub(crate) mod switched;
 
 use folders::Above;
-use visitor::{AtHome, CheckedBy};
+use switched::{AtHome, CheckedBy};
 
 /// Reads for a user's decision at once in one program, both listeners together. What each found
 /// counts until its decision is made, or waits for the formula program
@@ -163,14 +163,14 @@ pub(crate) struct Loaded {
     damaged_providers: Vec<Key>,
     /// What the caller was checked against, as it is now; `None` when it was not looked at.
     pub(crate) checked: Option<Stamp>,
-    /// The nodes of the chain that are frozen, each with its freeze's record if that can be read.
-    pub(crate) freezes: Vec<(Scope, Option<Hold>)>,
+    /// The nodes of the chain that are suspended, each with its suspension's record if that can be read.
+    pub(crate) suspensions: Vec<(Scope, Option<Hold>)>,
     /// The generation that the caller's session must be of: that of the record of their provider, or of a
     /// local user's own. `None`: there is no such record, or it lets the user in no more.
     pub(crate) provider_generation: Option<u64>,
     /// Of a guest, what was found of their own organization. `None`: the caller is none.
     pub(crate) at_home: Option<AtHome>,
-    /// For the emergency account, the id of the code that it has answered; `None`: it is not open, or
+    /// For the super admin, the id of the code that it has answered; `None`: it is not open, or
     /// is not there.
     pub(crate) opened_by: Option<String>,
     /// The folders above the node, which are not among the nodes yet.
@@ -180,49 +180,49 @@ pub(crate) struct Loaded {
     pub(crate) places: Vec<OwnedSemaphorePermit>,
 }
 
-/// What a freeze says whose record is `hold` if it can be read.
+/// What a suspension says whose record is `hold` if it can be read.
 fn terms_of(hold: Option<&Hold>) -> Terms {
     hold.map_or(Terms::UNREADABLE, Hold::terms)
 }
 
-/// What `freezes` refuse together.
-fn frozen_by(freezes: &[(Scope, Option<Hold>)]) -> Frozen {
-    let mut says = freezes.iter().map(|(_, h)| terms_of(h.as_ref()));
-    if freezes.is_empty() {
-        Frozen::No
+/// What `suspensions` refuse together.
+fn suspended_by(suspensions: &[(Scope, Option<Hold>)]) -> Suspended {
+    let mut says = suspensions.iter().map(|(_, h)| terms_of(h.as_ref()));
+    if suspensions.is_empty() {
+        Suspended::No
     } else if says.all(Terms::allows_deletes) {
-        Frozen::ExceptDeletes
+        Suspended::ExceptDeletes
     } else {
-        Frozen::Whole
+        Suspended::Whole
     }
 }
 
 impl Loaded {
-    /// The freeze that a refusal names, of a `delete` or of another change: the strictest, and the
+    /// The suspension that a refusal names, of a `delete` or of another change: the strictest, and the
     /// first of the chain among equals. Of a delete it is one that refuses deletes, if there is one,
-    /// so that it is a freeze that makes the refusal.
+    /// so that it is a suspension that makes the refusal.
     /// A guest is held by their own organization's too.
-    pub(crate) fn named_freeze(self, delete: bool) -> Option<(Scope, Option<Hold>)> {
+    pub(crate) fn named_suspension(self, delete: bool) -> Option<(Scope, Option<Hold>)> {
         let strictness = |(_, hold): &(Scope, Option<Hold>)| {
             let Terms { level, deletes } = terms_of(hold.as_ref());
             (delete.then_some(deletes), level, deletes)
         };
-        let theirs = self.at_home.and_then(|home| home.freeze);
+        let theirs = self.at_home.and_then(|home| home.suspension);
         // The last of equals is taken: from the end, that is the first.
-        let all = self.freezes.into_iter().chain(theirs);
+        let all = self.suspensions.into_iter().chain(theirs);
         all.rev().max_by_key(strictness)
     }
 
-    /// Whether a freeze is on where it is asked or above.
-    pub(crate) fn is_frozen(&self) -> bool {
-        !self.freezes.is_empty()
+    /// Whether a suspension is on where it is asked or above.
+    pub(crate) fn is_suspended(&self) -> bool {
+        !self.suspensions.is_empty()
     }
 
-    /// No freeze of where it is asked refuses it ([`crate::routes::Needs::past_a_freeze`]), and none is
+    /// No suspension of where it is asked refuses it ([`crate::routes::Needs::past_a_suspension`]), and none is
     /// named. That of a guest's own organization still does: it holds them in all they change elsewhere.
-    pub(crate) fn pass_freezes(&mut self) {
-        self.facts.frozen = Frozen::No;
-        self.freezes.clear();
+    pub(crate) fn pass_suspensions(&mut self) {
+        self.facts.suspended = Suspended::No;
+        self.suspensions.clear();
     }
 
     /// Of a guest, what a write by them needs unchanged in their own organization.
@@ -451,7 +451,7 @@ impl Loads {
             let rules = unusable_rules(facts);
             tracing::error!(%of, ?rules, error = %why,
                 "the deny rules of an organization cannot be used: everybody there is refused, but \
-                 its emergency account");
+                 its super admin");
         }
     }
 
@@ -563,7 +563,7 @@ fn unreadable(on: &Node, why: impl std::fmt::Display) -> ApiError {
 
 /// What a decision reads.
 struct Plan {
-    /// Whose the caller is, for a guest the organization they visit, and for a person the uid of the provider that vouched for them; `None` for
+    /// Whose the caller is, for a guest the organization they switch, and for a person the uid of the provider that vouched for them; `None` for
     /// the administrator's key. What is read for a person is read for a service account too: it is
     /// one of the users here.
     user_of: Option<(Owner, Option<Uuid>)>,
@@ -578,7 +578,7 @@ struct Plan {
     tags: Vec<Key>,
     /// What the caller was checked against.
     checked: Option<Key>,
-    /// The key of the freeze of each organization and project, in their order.
+    /// The key of the suspension of each organization and project, in their order.
     holds: Vec<(Scope, Key)>,
     /// Whether that is one of the providers that are read. It is then not read by itself too: twice,
     /// the longest record would not fit [`torngat_store::MAX_SET_BYTES`] beside all the rest.
@@ -590,10 +590,10 @@ struct Plan {
     rules: bool,
     /// Whether it is for the platform's support: of the prefixes, the role bindings alone.
     support: bool,
-    /// For an organization's emergency account ([`torngat_iam::User::emergency`]), where it and its newest
+    /// For an organization's super admin ([`torngat_iam::User::emergency`]), where it and its newest
     /// code are stored. Of the rest that is read for a user it needs nothing, and nothing of that can
     /// refuse it: no role binding, provider, tag or deny rule. Custom roles are read when it gives a role.
-    emergency: Option<[Key; 2]>,
+    super_admin: Option<[Key; 2]>,
     /// For a local user who is no guest, their uid and where their record is.
     local: Option<(Uuid, Key)>,
     /// Whether it is for the stop of an identity provider, and nothing else (Q762 a). A provider whose
@@ -601,9 +601,9 @@ struct Plan {
     /// not among those that can be read is refused as for all else.
     stops_a_provider: bool,
     /// For a guest, what is read of their own organization, after everything else. The providers of
-    /// the one they visit are not read then: none of them vouches for the guest, and beside the
+    /// the one they switch are not read then: none of them vouches for the guest, and beside the
     /// guest's own the longest would not fit [`torngat_store::MAX_SET_BYTES`].
-    at_home: Option<visitor::Keys>,
+    at_home: Option<switched::Keys>,
 }
 
 impl Plan {
@@ -614,12 +614,12 @@ impl Plan {
         asked: Option<Permission>,
     ) -> Result<Self, ApiError> {
         let (on, checked) = (&on.into(), checked.into());
-        let at_home = checked.visitor.map(visitor::Keys::new).transpose()?;
+        let at_home = checked.guest.map(switched::Keys::new).transpose()?;
         let user_of = match who {
             Who::Key | Who::Support => None,
             Who::User(user) => {
-                let visited = checked.visitor.map(|v| Owner::Organization(v.at_uid));
-                Some((visited.unwrap_or(user.owner), Some(user.provider_uid)))
+                let switched_to = checked.guest.map(|v| Owner::Organization(v.at_uid));
+                Some((switched_to.unwrap_or(user.owner), Some(user.provider_uid)))
             }
             // The platform's have no uid of an owner: the gate refuses them before this.
             Who::Account(account) => {
@@ -627,11 +627,11 @@ impl Plan {
                 uid.map(|uid| (Owner::Organization(uid), None))
             }
         };
-        let is_emergency = matches!(who, Who::User(user) if user.emergency);
-        let emergency = match on.org() {
-            Some(org) if is_emergency => {
-                let (in_account, account) = emergency_account_path(org);
-                let (in_code, code) = emergency_code_path(org);
+        let is_super_admin = matches!(who, Who::User(user) if user.super_admin);
+        let super_admin = match on.org() {
+            Some(org) if is_super_admin => {
+                let (in_account, account) = super_admin_path(org);
+                let (in_code, code) = super_admin_code_path(org);
                 Some([store_key(in_account, &account)?, store_key(in_code, &code)?])
             }
             _ => None,
@@ -643,8 +643,8 @@ impl Plan {
             }
             _ => None,
         };
-        // What is read for a user, and not for the emergency account.
-        let user = user_of.is_some() && emergency.is_none();
+        // What is read for a user, and not for the super admin.
+        let user = user_of.is_some() && super_admin.is_none();
         // Whom a role binding serves.
         let support = *who == Who::Support;
         let by_binding = user || support;
@@ -660,7 +660,7 @@ impl Plan {
             prefixes: Vec::new(),
             rules: user && on.org().is_some() && asked.is_some_and(Permission::deniable),
             support,
-            emergency,
+            super_admin,
             local,
             stops_a_provider: false,
             at_home,
@@ -684,8 +684,8 @@ impl Plan {
             }
         }
         let scopes = plan.nodes.iter().filter_map(|(of, _)| of.scope());
-        let frozen = scopes.filter(|of| *of != Scope::Platform);
-        let holds = frozen.map(|of| freeze_key(&of).map(|key| (of, key)));
+        let suspended = scopes.filter(|of| *of != Scope::Platform);
+        let holds = suspended.map(|of| suspension_key(&of).map(|key| (of, key)));
         plan.holds = holds.collect::<Result<_, _>>()?;
         if by_binding && on.org().is_some() {
             let with_tags = plan.nodes.iter().filter(|(of, _)| of.scope().is_some());
@@ -699,7 +699,7 @@ impl Plan {
             let none_of_root = if support { 2 } else { 0 };
             let of_root = of_root.skip(none_of_root + usize::from(plan.at_home.is_some()));
             plan.prefixes = bindings.chain(of_root).collect::<Result<_, _>>()?;
-        } else if plan.emergency.is_some() && asked.is_some_and(Permission::gives_a_role) {
+        } else if plan.super_admin.is_some() && asked.is_some_and(Permission::gives_a_role) {
             plan.prefixes = of_root.skip(1).collect::<Result<_, _>>()?;
         }
         if let (Some(key), Some(providers)) = (&plan.checked, plan.prefixes.get(plan.nodes.len())) {
@@ -718,9 +718,9 @@ impl Plan {
         let keys = states.chain(&self.record).chain(&self.tree);
         let keys = keys.chain(&self.tags);
         let keys = keys.chain(self.checked.iter().filter(|_| !self.checked_is_provider));
-        let keys = keys.chain(holds).chain(self.emergency.iter().flatten());
+        let keys = keys.chain(holds).chain(self.super_admin.iter().flatten());
         let keys = keys.chain(self.local.iter().map(|(_, key)| key));
-        let keys = keys.chain(self.at_home.iter().flat_map(visitor::Keys::all));
+        let keys = keys.chain(self.at_home.iter().flat_map(switched::Keys::all));
         let keys = keys.cloned().collect();
         ReadSet::new(keys, self.prefixes.clone())
     }
@@ -800,22 +800,22 @@ impl Plan {
                 let mut providers = providers.into_iter().flatten();
                 providers.find(|(k, _)| *k == key).map(|(_, v)| v.revision)
             } else {
-                // Taken: the freezes come after it.
+                // Taken: the suspensions come after it.
                 values.next().flatten().map(|v| v.revision)
             };
             found.checked = Some(Stamp { key, revision });
         }
         // A stranger is refused without it.
         let holds: Vec<_> = self.holds.into_iter().zip(values.by_ref()).collect();
-        let frozen = holds.into_iter().filter(|_| !stranger);
-        let frozen = frozen.filter_map(|((of, _), v)| Some((of, freezes::read(&v?))));
-        found.freezes = frozen.collect();
-        found.facts.frozen = frozen_by(&found.freezes);
+        let suspended = holds.into_iter().filter(|_| !stranger);
+        let suspended = suspended.filter_map(|((of, _), v)| Some((of, suspensions::read(&v?))));
+        found.suspensions = suspended.collect();
+        found.facts.suspended = suspended_by(&found.suspensions);
         if stranger {
             rows = Vec::new().into_iter();
         }
-        let is_emergency = self.emergency.is_some();
-        if let (true, Some(Owner::Organization(uid))) = (is_emergency && !stranger, owner) {
+        let is_super_admin = self.super_admin.is_some();
+        if let (true, Some(Owner::Organization(uid))) = (is_super_admin && !stranger, owner) {
             let mut stored = || values.next().flatten().map(|v| v.value);
             let account = stored().and_then(|v| Account::decode(uid, &v));
             let code = stored().and_then(|v| CodeRecord::decode(uid, &v));
@@ -830,8 +830,8 @@ impl Plan {
                 state: n.state,
                 bindings: decoded(rows.next().unwrap_or_default()),
                 // The platform has none, nor has a folder. For the administrator's key and the
-                // emergency account they are not read.
-                tags: ((owner.is_some() || self.support) && !is_emergency)
+                // super admin they are not read.
+                tags: ((owner.is_some() || self.support) && !is_super_admin)
                     .then(|| tags.next().unwrap_or_default()),
             });
         }
@@ -865,7 +865,7 @@ impl Plan {
         {
             return Err(key.clone());
         }
-        if !is_emergency {
+        if !is_super_admin {
             found.roles = rows.next().unwrap_or_default();
         }
         // One over the bound is enough to say so. Whoever does not belong there has nothing that a

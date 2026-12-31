@@ -65,16 +65,16 @@ described! {
     crate::constraints: ConstraintsSpec, ComputeConstraints, ProjectImages, MaxInstance,
         StorageConstraints, NetworkConstraints, Constraints, PutConstraintsRequest,
         ConstraintViolated, Violation;
-    crate::custom_limit: LimitedKind, LimitedMethod, CustomLimit, CreateCustomLimitRequest,
-        UpdateCustomLimitRequest, CustomLimitView, ConstraintFailed, Failure,
-        TestCustomLimitRequest, SampleObject, Sample<S>, SampleProject, ExistingObject,
-        TestCustomLimitResult, FormulaResult;
+    crate::custom_constraint: ConstrainedKind, ConstrainedMethod, CustomConstraint, CreateCustomConstraintRequest,
+        UpdateCustomConstraintRequest, CustomConstraintView, ConstraintFailed, Failure,
+        TestCustomConstraintRequest, SampleObject, Sample<S>, SampleProject, ExistingObject,
+        TestCustomConstraintResult, FormulaResult;
     crate::deny: DenyPrincipal, PermissionSet, NewDenyRuleSpec, CreateDenyRuleRequest,
-        DenyRuleMeta, DenyRuleSpec, DenyRuleState, DenyRuleStatus, DenyRule, OutsideOrganization,
+        DenyRuleMeta, DenyRuleSpec, DenyRuleState, DenyRuleStatus, DenyRule, ExternalOrganization,
         NamedUserState, NamedUser;
     crate::error: ErrorBody, ErrorInfo, Status, ErrorDetail;
-    crate::freeze: FreezeLevel, FreezeDeletes, NewFreeze, ChangeFreeze, LiftFreeze, LiftFreezeOf,
-        Freeze, FreezeChange, FreezeTerms, Lifted, FrozenInstances;
+    crate::suspension: SuspensionLevel, SuspensionDeletes, NewSuspension, ChangeSuspension, ResumeRequest, ResumeSuspensionOf,
+        Suspension, SuspensionChange, SuspensionTerms, Resumed, SuspendedInstances;
     crate::group: GroupSpec, CreateGroupRequest, RenameGroupRequest, AddGroupMemberRequest,
         RemoveGroupMemberRequest, GroupMeta, GroupStatus, Group, GroupMember;
     crate::iam: Node, NodeKind, Principal, Identity, AccountRef, AccountOwner, RoleBindingSpec,
@@ -98,7 +98,7 @@ described! {
         HostNetwork, ProviderNetwork, Network;
     crate::node: Role, MemberKind, MemberState, MemberStatus, MemberList, MemberHealth,
         RemovalState, RoleRemoval, ComputeRemoval, RemovalHolder, RoleRemovalList,
-        ForceRemoveRole, WithdrawForce, ForgetMember, RaftRole, MemberInstruction, MemberAction,
+        ForceRemoveRole, CancelForceRemoveRole, RemoveMember, RaftRole, MemberInstruction, MemberAction,
         MemberLeader, ControllerList, ListedController, ListedKind, NodeSpec, Placement,
         PlacementFrom, NodePhase, NodeStatus, SchedulerStatus, SchedulerRunState, Reachability,
         ReachabilityState, ComputeReport, ComputeState, MembershipReport, UnknownParts,
@@ -107,8 +107,8 @@ described! {
         NodeCertificate, Arch, Inventory, NumaNode, DeviceKind, Device, AttrValue, Node,
         HealthState, RoleStatus, RolePlacement, RoleHealth, LastHealth, HealthRemoval, HoldLevel;
     crate::operation: Operation, OperationError, OperationVerb;
-    crate::outside: PutOutsideAgreementRequest, AgreementState, OutsideAgreement, AccountReference,
-        AllowOutsideRequest, NewReferenceRequest, AllowedOutside, TrustAccountRequest,
+    crate::external: PutExternalAgreementRequest, AgreementState, ExternalAgreement, ExternalId,
+        AllowExternalRequest, NewExternalIdRequest, AllowedExternal, TrustAccountRequest,
         AccountTrust;
     crate::placement: PlacedKind, Placed<compute::InstancePhase>, Placed<storage::VolumePhase>,
         Placed<image::ImagePhase>;
@@ -119,15 +119,15 @@ described! {
     crate::registration: CreateNodeRegistrationRequest, NodeRegistrationInfo;
     crate::scheduling: ResourceClaimSpec, DeviceRequest, Constraint, ResourceClaimStatus,
         Allocation, ResourceClaim;
-    crate::emergency: AccountKind, ChallengePurpose, EmergencyChallenge, EmergencySignInRequest, NewEmergencyCode, EmergencyCode,
-        EmergencyProgramCode, RedeemEmergencyProgramCode, BeginEmergencyEnrolment, EmergencyEnrolment, EnrolEmergencyPasskey,
-        ConfirmEmergencyEnrolment, RemoveEmergencyPasskey, EmergencyAccount, EmergencyAccountStatus,
-        EmergencyState, EmergencyPasskey;
-    crate::session: CreateSessionRequest, CreateVisitRequest, ActAs, SessionInfo, CreateSessionResponse,
+    crate::passkey: AccountKind, ChallengePurpose, PasskeyChallenge, PasskeySignInRequest, NewSuperAdminCode, SuperAdminCode,
+        ProgramCode, RedeemProgramCode, BeginPasskeyEnrolment, PasskeyEnrolment, EnrolPasskey,
+        ConfirmPasskeyEnrolment, RemoveSuperAdminPasskey, SuperAdminAccount, SuperAdminAccountStatus,
+        SuperAdminState, SuperAdminPasskey;
+    crate::session: CreateSessionRequest, SwitchSessionRequest, ImpersonateRequest, SessionInfo, CreateSessionResponse,
         BrowserSession, BrowserInstructions, BrowserScope, BrowserScopeRule, BrowserCredential;
     crate::settings: TpmSettings, LevelSettings, LevelHold, BootSettings, NodeStreams,
         StreamsFrom, NodeStreamsSettings, BudgetMode, NodeWritesSettings, NodeWritesChange,
-        NewNodesSettings, ImageSettings;
+        DefaultNodeRolesSettings, ImageSettings;
     crate::storage: StorageDriver, StoragePoolSpec, StorageCapabilities, StoragePoolStatus,
         PoolHealthState, ScanKind, PoolScan, PoolHealth, VolumeTypeSpec, Limit, Burst, DiskLimits,
         VolumeSpec, VolumePhase, VolumeOwner, Fill, PoolRef, VolumeStatus, StoragePool,
@@ -138,7 +138,7 @@ described! {
         FolderStatus, ProjectStatus, Organization, Folder, Project, MoveRequest;
     crate::troubleshoot: TroubleshootPolicyRequest, TroubleshootPolicyResult, TroubleshootAccess,
         UndecidedReason, TroubleshotPrincipal, TroubleshotRoleBinding, RoleBindingEffect,
-        TroubleshotDenyRule, DenyRuleEffect, TroubleshotFreeze, NotChecked;
+        TroubleshotDenyRule, DenyRuleEffect, TroubleshotSuspension, NotChecked;
     crate::user: UserSpec, CreateUserRequest, CreateUserResponse, DisableUserRequest, EnableUserRequest,
         RevokeUserSessionsRequest, RenameUserRequest, ResetUserPasskeysRequest,
         ResetUserPasskeysResponse, RemoveUserPasskeyRequest, UserMeta, UserState, UserPasskey, UserStatus, User;
@@ -146,7 +146,7 @@ described! {
     crate::view: List<InstanceView>, Upload, UploadPart, Deleted, Empty, ViewMeta,
         InstanceStatusView, InterfaceStatusView, VolumeStatusView, VolumeOwnerView, FillView,
         ImageStatusView, NetworkStatusView, OrganizationStatusView, FolderStatusView,
-        ProjectStatusView, IdentityProviderStatusView, FreezeView,
+        ProjectStatusView, IdentityProviderStatusView, SuspensionView,
         ActorView, ApprovedAccessView, EndedAccessView, AccessRequestView,
         View<compute::InstanceSpec, InstanceStatusView>, InstanceView, VolumeView, ImageView,
         NetworkView, OrganizationView, FolderView, ProjectView, IdentityProviderView,
@@ -158,10 +158,13 @@ described! {
 /// The types that no client sends or reads, and where they are instead.
 const NOT_DESCRIBED: [(&str, &str); 14] = [
     ("constraints::ConstraintsRecord", "the store"),
-    ("custom_limit::CustomLimitsRecord", "the store"),
-    ("custom_limit::Input", "the program that reads formulas"),
-    ("custom_limit::RequestView", "in Input"),
-    ("custom_limit::StoredCustomLimit", "the store"),
+    ("custom_constraint::CustomConstraintsRecord", "the store"),
+    (
+        "custom_constraint::Input",
+        "the program that reads formulas",
+    ),
+    ("custom_constraint::RequestView", "in Input"),
+    ("custom_constraint::StoredCustomConstraint", "the store"),
     ("node::HeldOrg", "in NodeHolds"),
     ("node::HeldProject", "in NodeHolds"),
     ("node::NodeHolds", "the control stream, to a node"),
@@ -725,7 +728,7 @@ const OPEN: [(&str, &[&str]); 21] = [
             "user_gone",
             "user_disabled",
             "group_gone",
-            "outside_not_allowed",
+            "external_not_allowed",
         ],
     ),
     (
@@ -762,7 +765,7 @@ const OPEN: [(&str, &[&str]); 21] = [
         &[
             "allowed",
             "denied",
-            "frozen",
+            "suspended",
             "undecided",
             "depends_on_groups",
         ],

@@ -336,7 +336,7 @@ async fn register_cannot_carry_or_keep_roles() {
     e.store.shutdown().await.unwrap();
 }
 
-/// A node's boot check is server-set (`docs/SECURITY-NOTES.md`, **boot proof**): what a node
+/// A node's boot check is server-set (`docs/SECURITY-NOTES.md`, **boot attestation**): what a node
 /// reports of it is never stored with the node, so the API shows only the controller's record.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn register_cannot_set_a_boot_check() {
@@ -1897,7 +1897,7 @@ async fn set_new_nodes(api: &axum::Router, roles: Value) {
     let (s, v) = call(
         api,
         "PUT",
-        "/v1/platform/settings/newnodes",
+        "/v1/platform/settings/defaultnoderoles",
         Some(json!({ "roles": roles })),
     )
     .await;

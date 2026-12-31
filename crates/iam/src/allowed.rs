@@ -4,7 +4,7 @@
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use torngat_api::Name;
-use torngat_api::outside::AccountReference;
+use torngat_api::external::ExternalId;
 use uuid::Uuid;
 
 use crate::Format;
@@ -26,7 +26,7 @@ pub struct StoredAllowed {
     pub account: Name,
     pub organization: Name,
     pub account_uid: Uuid,
-    pub reference: AccountReference,
+    pub reference: ExternalId,
     /// Who had the reference made, and when.
     #[serde(with = "time::serde::rfc3339")]
     pub reference_time: OffsetDateTime,

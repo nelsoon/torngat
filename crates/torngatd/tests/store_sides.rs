@@ -618,18 +618,18 @@ const KEYLESS: &[(&str, &str, &str)] = &[
         "crates/apiserver/src/auth/browser.rs",
         "replace",
         "its callers': the session that a browser binds (`torngat_iam`'s path of its id), on itself as it was \
-         read, and for a visit on what its two organizations say of each other (`outside::both`)",
+         read, and for a switch on what its two organizations say of each other (`external::both`)",
     ),
     (
-        "crates/apiserver/src/auth/emergency.rs",
+        "crates/apiserver/src/auth/passkey.rs",
         "commit",
-        "its callers': the emergency account's session, its record with a passkey's counter, and that record \
+        "its callers': the super admin's session, its record with a passkey's counter, and that record \
          as a code's use makes it, with the organization's state",
     ),
     (
         "crates/apiserver/src/auth/exchange.rs",
         "commit",
-        "its `At`'s: sessions of an organization or visits there (`torngat_iam`'s paths) and their count, on what \
+        "its `At`'s: sessions of an organization or switches there (`torngat_iam`'s paths) and their count, on what \
          its callers read with them",
     ),
     (
@@ -639,9 +639,9 @@ const KEYLESS: &[(&str, &str, &str)] = &[
          provider's record and its organization's state",
     ),
     (
-        "crates/apiserver/src/platform/emergency_codes.rs",
+        "crates/apiserver/src/platform/super_admin_codes.rs",
         "make",
-        "`torngat_iam`'s paths of the emergency account and of its code, of the organization in the path",
+        "`torngat_iam`'s paths of the super admin and of its code, of the organization in the path",
     ),
     (
         "crates/apiserver/src/auth/proof.rs",
@@ -710,9 +710,9 @@ const KEYLESS: &[(&str, &str, &str)] = &[
          of one organization or project",
     ),
     (
-        "crates/apiserver/src/freezes.rs",
+        "crates/apiserver/src/suspensions.rs",
         "page",
-        "the prefix of its caller: the freezes in force or those lifted, all or those of an organization or project",
+        "the prefix of its caller: the suspensions in force or those resumed, all or those of an organization or project",
     ),
     (
         "crates/apiserver/src/identity_providers.rs",
@@ -720,9 +720,9 @@ const KEYLESS: &[(&str, &str, &str)] = &[
         "the providers of the `Owner` it is given, as `has_room`",
     ),
     (
-        "crates/apiserver/src/freezes.rs",
+        "crates/apiserver/src/suspensions.rs",
         "find_row",
-        "the prefix of its caller: the freezes in force (`holds::prefix`), or the instances of an organization or project (`instances_of`)",
+        "the prefix of its caller: the suspensions in force (`holds::prefix`), or the instances of an organization or project (`instances_of`)",
     ),
     (
         "crates/apiserver/src/crud.rs",
@@ -772,7 +772,7 @@ const KEYLESS: &[(&str, &str, &str)] = &[
     (
         "crates/apiserver/src/platform/node_records.rs",
         "read_together",
-        "the keys and the prefix of its caller, `read`: the removals', the boot checks', the identities'; and of `list_freezes`: the notes' (`holds::notes_prefix`)",
+        "the keys and the prefix of its caller, `read`: the removals', the boot checks', the identities'; and of `list_suspensions`: the notes' (`holds::notes_prefix`)",
     ),
     (
         "crates/apiserver/src/identity_providers.rs",
@@ -923,11 +923,11 @@ const KEYLESS: &[(&str, &str, &str)] = &[
 /// pins, never the whole prefix (no recovery record).
 const SERVING_READS: &[&str] = &[
     "compute",
-    // The freezes that were lifted, and those in force (#552): the API's, and what each node is told
+    // The suspensions that were resumed, and those in force (#552): the API's, and what each node is told
     // of them.
     "holds/ended",
     "holds/orgs",
-    // The codes of the organizations' emergency accounts (#557): of the operators' API to write.
+    // The codes of the organizations' super admin accounts (#557): of the operators' API to write.
     "iam/emergency/orgs",
     "iam/gone/orgs",
     "iam/gone/platform",
@@ -942,7 +942,7 @@ const SERVING_READS: &[&str] = &[
     "network",
     "ops",
     "platform/bootchecks",
-    // The operator's notes on freezes (#552).
+    // The operator's notes on suspensions (#552).
     "platform/holdnotes",
     "platform/hostnetworks",
     "platform/jointokens",
@@ -976,7 +976,7 @@ const SERVING_READS: &[&str] = &[
 /// `keys/` and no identity (`Volume.DestroyKey`, `Node.RenewalToken`, `Node.Remove`).
 const SERVING_WRITES: &[&str] = &[
     "compute",
-    // The operator's freezes (#552): lifted, in force, the notes on them.
+    // The operator's suspensions (#552): resumed, in force, the notes on them.
     "holds/ended",
     "holds/orgs",
     "iam/gone/orgs",
@@ -1435,7 +1435,7 @@ fn functions(t: &[Tok]) -> Vec<Func> {
 /// The family of a key: its keyspace, and in `platform`, `keys` and `holds` its first segment (and its
 /// second in `platform/settings` and `platform/raft`); a prefix of fewer segments ends in `/`.
 /// `iam` is split by whose it is (an organization's or the platform's, and what is left of one
-/// deleted, under `gone`; the operator's codes for emergency accounts, under `emergency`), and the platform's by its next segment, or whole when that is not read: a
+/// deleted, under `gone`; the operator's codes for super admin accounts, under `emergency`), and the platform's by its next segment, or whole when that is not read: a
 /// key of it whose first segments are not read, or are others, is the whole keyspace, which is on no
 /// list.
 fn family(ks: &str, segs: &[&str]) -> String {
@@ -2010,7 +2010,7 @@ const PAGE_READS: &[(&str, &str)] = &[
     ("crates/apiserver/src/pages.rs", "picked"),
     ("crates/apiserver/src/handlers.rs", "page"),
     ("crates/apiserver/src/handlers.rs", "list"),
-    ("crates/apiserver/src/freezes.rs", "page"),
+    ("crates/apiserver/src/suspensions.rs", "page"),
 ];
 const FOUND_READ: [&str; 2] = ["Found", "read"];
 
@@ -3066,7 +3066,7 @@ const NAMED_AND_NOT_GIVEN: &[(&str, &str, &[&str])] = &[
 const CALLERS: &[&str] = &["Platform", "Scheduling", "Serving"];
 
 /// The words of `t` that name what the nodes' side of the serving program has: the links to nodes and
-/// when they were heard, their index, the control and the join endpoint, the boot proofs' relay, the
+/// when they were heard, their index, the control and the join endpoint, the boot attestations' relay, the
 /// liveness stream, what that program says of itself, and another caller than the customers'.
 fn names_a_link_or_an_endpoint(t: &[Tok]) -> BTreeSet<&str> {
     const WORDS: &[&str] = &[
@@ -3170,7 +3170,7 @@ fn the_customers_program_names_no_link_and_no_endpoint() {
 /// (`torngat_keys`, `torngat_pki`, `torngat_attest`, `torngat_boottrust`), the controller's key
 /// modules as paths (`volume_keys::`, `controller_keys::`), the controller itself, which holds
 /// them all (`Controller`, but a tuple variant of that name: `PlaceError::Controller(..)`), a
-/// field `links` or `ca` (`.links`, `.ca`), and the boot proofs' nonces (`boot_nonces`).
+/// field `links` or `ca` (`.links`, `.ca`), and the boot attestations' nonces (`boot_nonces`).
 fn names_a_key_a_ca_or_a_link(t: &[Tok]) -> BTreeSet<&'static str> {
     const WORDS: &[&str] = &[
         "platform_key",
@@ -3272,13 +3272,13 @@ fn the_scheduling_side_names_no_key_no_ca_and_no_link() {
 }
 
 /// #144 S2-4c (spec-144-s2-4 5.2; fails first: `boot.rs` asked `ctl.links.prove_boot` and
-/// `controller_keys.rs` compared `ctl.links.stream_of`): the boot proof's code, which makes the
+/// `controller_keys.rs` compared `ctl.links.stream_of`): the boot attestation's code, which makes the
 /// nonce and checks the quote, names no link (`.links`, [`names_a_key_a_ca_or_a_link`], without
 /// comments and tests). It reaches the node only through the relay the controller is given
 /// (`BootRelay`), which the serving code fills; a source check, so a link reached under another
 /// name would pass it.
 #[test]
-fn the_boot_proof_names_no_link() {
+fn the_boot_attestation_names_no_link() {
     let files = read_files(&root());
     for path in [
         "crates/controller/src/boot.rs",
@@ -3482,13 +3482,13 @@ const OPERATORS_TOO: [(&str, &str); 22] = [
     ("custom_roles.rs", OF_SYSTEM),
     ("deny_rules.rs", OF_SYSTEM),
     ("eligibilities.rs", OF_SYSTEM),
-    ("freezes.rs", SHARED),
+    ("suspensions.rs", SHARED),
     ("handlers.rs", SHARED),
     ("identity_providers.rs", SHARED),
     ("images.rs", SHARED),
     ("load.rs", SHARED),
     ("networks.rs", OF_SYSTEM),
-    ("outside.rs", OF_SYSTEM),
+    ("external.rs", OF_SYSTEM),
     ("role_bindings.rs", SHARED),
     ("storage.rs", SHARED),
     ("tag_bindings.rs", OF_SYSTEM),
@@ -3662,14 +3662,14 @@ const API_OFF_LIST: &[(&str, &str, &str, &str, &str)] = &[
         "clear",
         "Tenant",
         "holds/ended",
-        "of the delete of an organization, the operators': a project's clears no freeze",
+        "of the delete of an organization, the operators': a project's clears no suspension",
     ),
     (
         "crates/apiserver/src/tenancy/delete.rs",
         "clear",
         "Tenant",
         "platform/holdnotes",
-        "of the delete of an organization, the operators': a project's clears no freeze",
+        "of the delete of an organization, the operators': a project's clears no suspension",
     ),
     (
         "crates/apiserver/src/platform/pools.rs",
@@ -4521,13 +4521,13 @@ const NAMES_AN_ORGANIZATION: &[(&str, &str, usize, &str)] = &[(
 /// calls the one that refuses something for it. A new one is one more thing in which that
 /// organization is not like any other: it is said in docs/SECURITY-NOTES.md (tenancy).
 const READS_THE_SYSTEM_ORGANIZATION_S_NAME: &[(&str, &str)] = &[
-    // It lets nobody in or out, no organization says so of it, and nobody visits it or from it.
-    ("api/src/outside.rs", "two_customers"),
+    // It lets nobody in or out, no organization says so of it, and nobody switches to it or from it.
+    ("api/src/external.rs", "two_customers"),
     ("api/src/tenancy.rs", "is_on_operators_side"),
     ("crates/apiserver/src/auth.rs", "asked_of"),
     ("crates/apiserver/src/auth.rs", "credential"),
     ("crates/apiserver/src/auth.rs", "is_a_customer_s"),
-    ("crates/apiserver/src/auth/emergency.rs", "let_in"),
+    ("crates/apiserver/src/auth/passkey.rs", "let_in"),
     ("crates/apiserver/src/identity_providers.rs", "new_provider"),
     // It has no local users: none is made or named in it, and no session is one's (below, of
     // `torngat-iam`).
@@ -4537,7 +4537,7 @@ const READS_THE_SYSTEM_ORGANIZATION_S_NAME: &[(&str, &str)] = &[
         "crates/apiserver/src/platform/access_requests.rs",
         "asked_of",
     ),
-    ("crates/apiserver/src/platform/emergency_codes.rs", "make"),
+    ("crates/apiserver/src/platform/super_admin_codes.rs", "make"),
     ("crates/apiserver/src/routes.rs", "of_organization"),
     ("crates/apiserver/src/tenancy/delete.rs", "delete"),
     (
@@ -4699,12 +4699,12 @@ fn only_these_places_read_the_platform_organization_s_name() {
     assert_eq!(
         outside,
         [
-            ("api/src/outside.rs", 1),
+            ("api/src/external.rs", 1),
             ("api/src/tenancy.rs", 2),
             ("crates/apiserver/src/identity_providers.rs", 1),
             ("crates/apiserver/src/local_users.rs", 1),
             ("crates/apiserver/src/platform/access_requests.rs", 1),
-            ("crates/apiserver/src/platform/emergency_codes.rs", 1),
+            ("crates/apiserver/src/platform/super_admin_codes.rs", 1),
             ("crates/apiserver/src/tenancy.rs", 1),
             ("crates/apiserver/src/tenancy/delete.rs", 1),
             ("crates/apiserver/src/tenancy/platform.rs", 1),

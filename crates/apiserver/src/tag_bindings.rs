@@ -157,7 +157,7 @@ pub struct DeleteTagsQuery {
 
 /// Takes off the tag of the key `key_uid`, also when no key of that uid can be read; or `all` of the
 /// node's, also when they cannot be read. That is for the administrator's key and the organization's
-/// emergency account, as nobody can say which rules it lifts: no rule holds either of them. Tags that
+/// super admin, as nobody can say which rules it lifts: no rule holds either of them. Tags that
 /// cannot be read keep everybody else of the organization out.
 pub async fn delete_tag_bindings(
     State(st): State<AppState>,
@@ -171,8 +171,8 @@ pub async fn delete_tag_bindings(
     let edit = match (key_uid, all) {
         (Some(uid), false) => Some(Edit::TakeOffUid(uid)),
         (None, true) => {
-            if by.admin_key().is_none() && !by.is_emergency() {
-                return Err(ApiError::KeyOrEmergencyOnly);
+            if by.admin_key().is_none() && !by.is_super_admin() {
+                return Err(ApiError::KeyOrSuperAdminOnly);
             }
             None
         }
@@ -372,7 +372,7 @@ async fn edited(
 
 fn unreadable_tags(of: &Node) -> ApiError {
     ApiError::FailedPrecondition(format!(
-        "{0} has tags that cannot be read: the organization's emergency account (in \
+        "{0} has tags that cannot be read: the organization's super admin (in \
          `system`, an administrator's key) can take all of them off, with DELETE {0}/tagBindings?all=true",
         path(of)
     ))

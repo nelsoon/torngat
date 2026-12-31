@@ -39,7 +39,7 @@ use time::OffsetDateTime;
 
 pub use ca::{Ca, Issued, LEAF_LIFETIME, ServerRole, Validity, renew_due};
 pub use member::{MEMBER_LIFETIME, MemberServer, PeerCert};
-pub use session::{Holder, SessionId, SessionToken, VisitToken};
+pub use session::{Holder, SessionId, SessionToken, SwitchToken};
 pub use token::{CaHash, JoinToken, JoinTokenRecord, RenewalToken, RenewalTokenRecord};
 
 /// DNS name the controller's certificate is issued for.
@@ -108,9 +108,9 @@ pub struct NodeIdentity {
     /// most one certificate; gone with the identity when the node is removed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub renewal_token: Option<RenewalTokenRecord>,
-    /// For TPM keys joined with boot proof: SHA-256 (hex) of the marshalled `TPMT_PUBLIC` of the
+    /// For TPM keys joined with boot attestation: SHA-256 (hex) of the marshalled `TPMT_PUBLIC` of the
     /// attestation key the join proved to live in the node's TPM (the digest of its TPM name),
-    /// which the node keeps to quote its boot. Absent for nodes joined before boot proof and for
+    /// which the node keeps to quote its boot. Absent for nodes joined before boot attestation and for
     /// file keys, so that such an identity is stored byte for byte as before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ak_sha256: Option<String>,
@@ -503,7 +503,7 @@ mod tests {
     }
 
     /// Known-answer vector (only ever added to): an identity with the attestation key of a join
-    /// with boot proof. Without the key it is stored as before
+    /// with boot attestation. Without the key it is stored as before
     /// (`an_identity_without_a_renewal_token_is_stored_as_before`).
     #[test]
     fn an_identity_with_an_attestation_key_known_answer() {

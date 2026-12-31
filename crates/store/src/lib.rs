@@ -240,7 +240,7 @@ pub const READ_TIMEOUT: Duration = Duration::from_secs(5);
 ///
 /// Proposed starting value (design, not an owner decision). Why 10 s: a write costs two fsyncs
 /// (the log on a quorum, then the state machine), milliseconds each on a healthy disk; 10 s leaves
-/// room for a burst queued ahead of it and for an election, while a frozen disk (writes that
+/// room for a burst queued ahead of it and for an election, while a suspended disk (writes that
 /// waited 59 s, issue 160) is answered well within the CLI's own 60 s. Twice [`READ_TIMEOUT`]: a
 /// write waits for what a read waits for, then for two fsyncs.
 pub const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -259,7 +259,7 @@ pub const RELEASE_TIMEOUT: Duration = Duration::from_secs(30);
 /// handle), before this wait begins, and Raft's stop is not bounded.
 ///
 /// Why 30 s (issue 397, owner decision Q205 a): closes measured under heavy load took 0.5 to 3 s
-/// (one sync up to 1.54 s), so 30 s is ten times the longest seen. On a frozen disk (writes that
+/// (one sync up to 1.54 s), so 30 s is ten times the longest seen. On a suspended disk (writes that
 /// waited 59 s, issue 160) `shutdown` returns after this wait and tells the caller that the disk
 /// is slow, but the close goes on on its own thread: a process that waits for its blocking
 /// threads as it ends (`torngatd restore` and `recover-store`, whose runtime is dropped at the
@@ -1568,7 +1568,7 @@ impl Store {
     /// every holder of the log and the database to let go ("still in use": a holder that did not
     /// end, a fault or a disk that stalls its writes), then [`CLOSE_TIMEOUT`] for their close
     /// ("did not finish closing": a slow or stalled disk). A later call waits again for what had
-    /// not completed. Raft's own stop, before these waits, is not bounded: a disk frozen in the
+    /// not completed. Raft's own stop, before these waits, is not bounded: a disk suspended in the
     /// middle of one of Raft's storage calls holds it (issue 160); `torngatd`'s stop limit bounds
     /// the daemon's stop as a whole.
     pub async fn shutdown(&self) -> Result<(), StoreError> {

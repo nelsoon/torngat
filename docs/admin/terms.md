@@ -8,7 +8,7 @@ notes, tickets and questions. Where a word is often mixed up with a neighbour, t
 - [The controllers' store](#the-controllers-store): store, member, voter, learner, standby, leader, peer address
 - [Membership](#membership): membership, member record and its states, held, cleared, clearing, removal, cleared mark, renew, reset
 - [Backup and recovery](#backup-and-recovery): restore, recover-store, recovery code, recovery key
-- [Software and access](#software-and-access): host image, platform extension, cluster level, join token, renewal token, administrator's key, boot proof, sealed
+- [Software and access](#software-and-access): host image, platform extension, cluster level, join token, renewal token, administrator's key, boot attestation, sealed
 
 ## The machines
 
@@ -79,7 +79,7 @@ and the role takes new work; `starting`: given, not run yet; also `error`, `remo
 [A node that is offline](nodes.md#a-node-that-is-offline).
 
 <a id="automatic-setup"></a>**Automatic setup**: the roles an administrator sets for new nodes
-(`torngat new-nodes set-roles`). A node receives them once, when it joins; changing the setting later changes no node
+(`torngat default-node-roles set`). A node receives them once, when it joins; changing the setting later changes no node
 that has already joined. Only `compute`, `storage` and `gateway`. See [Give roles to new nodes
 automatically](nodes.md#give-roles-to-new-nodes-automatically).
 
@@ -201,8 +201,8 @@ organization ([more](organizations.md#what-you-cannot-do-in-a-customers-organiza
 The cluster keeps only its fingerprint; the key stays in a file on your own machine. It replaced the *admin token*, an
 older name for what is now this key. See [Administrator keys](cli.md#administrator-keys).
 
-**Boot proof**: what a node proves, with its TPM, about how it booted, when it joins. See [Boot
-proof](nodes.md#boot-proof).
+**Boot attestation**: what a node proves, with its TPM, about how it booted, when it joins. See [Boot
+attestation](nodes.md#boot-attestation).
 
 **Sealed**: a node whose root file system is encrypted with a key that its TPM holds (`torngat-seal-root`). See
 [Secure Boot, TPM and the recovery key](disk-encryption.md).

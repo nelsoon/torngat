@@ -87,7 +87,7 @@ pub(crate) struct Which {
     #[arg(long, value_name = "UID", value_parser = parse_uuid)]
     key_uid: Option<String>,
     /// All the tags attached there, also when they cannot be read. With --org the organization's own,
-    /// not those of its projects. For the organization's emergency account and an
+    /// not those of its projects. For the organization's super admin and an
     /// administrator's key only
     #[arg(long)]
     all: bool,

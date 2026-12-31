@@ -172,6 +172,26 @@ fn a_rule_that_half_names_another_organization_is_not_read() {
     }
 }
 
+/// The API says `external` of another organization, and the record says `outside`, as it always did.
+#[test]
+fn another_organization_is_stored_in_the_record_s_own_word() {
+    let stored = StoredDenyRule::decode("no-prod-deletes", KNOWN_OUTSIDE.as_bytes());
+    let spec = stored.rule.unwrap().record().spec.clone();
+    let api = serde_json::to_value(&spec).unwrap();
+    assert_eq!(api["principals"][0]["kind"], "external");
+
+    let mut record: DenyRuleRecord = serde_json::from_str(KNOWN_OUTSIDE).unwrap();
+    record.spec = serde_json::from_value(api).unwrap();
+    assert_eq!(record.encode().unwrap(), KNOWN_OUTSIDE.as_bytes());
+
+    let new_word = KNOWN_OUTSIDE.replace(r#""kind":"outside""#, r#""kind":"external""#);
+    let value: Value = serde_json::from_str(&new_word).unwrap();
+    assert_eq!(
+        read(&value),
+        Err(DenyRuleDamage::Misread(Misread::Unreadable))
+    );
+}
+
 /// A condition that is damaged is never read as none, nor passed over: the rule is not read, which
 /// stops what it could be about. Its title alone, which decides nothing, stops nobody. It takes its
 /// part of the bound of the record.
@@ -366,7 +386,7 @@ fn user(id: &str, groups: Groups) -> Who {
         provider_uid: uid(CORP),
         id: id.to_owned(),
         groups,
-        emergency: false,
+        super_admin: false,
     })
 }
 
@@ -458,10 +478,14 @@ fn refused_by(rules: &[&str]) -> Result<Outcome, Undecided> {
 fn a_rule_reaches_what_is_below_it_and_nothing_else() {
     let (acme, eng) = (org("acme"), folder("acme", "eng"));
     let (prod, dev) = (project("acme", "prod"), project("acme", "dev"));
-    let mut w = with(vec![rule("freeze", on_acme(), &[users()], &[])]);
+    let mut w = with(vec![rule("suspension", on_acme(), &[users()], &[])]);
     w.grant(110, &prod, "admin", principal(CORP, "ann"));
     for on in [&acme, &eng, &prod, &dev] {
-        assert_eq!(w.ask(&ann(), WRITE, on), refused_by(&["freeze"]), "{on}");
+        assert_eq!(
+            w.ask(&ann(), WRITE, on),
+            refused_by(&["suspension"]),
+            "{on}"
+        );
         assert!(w.allows(&ann(), READ, on), "{on}");
     }
     let w = with(vec![rule("prod-only", (prod.clone(), 3), &[users()], &[])]);
@@ -652,7 +676,7 @@ fn rules_that_cannot_be_read_stop_the_organization_and_not_the_key() {
         provider_uid: uid(OPERATORS),
         id: "ann".to_owned(),
         groups: Groups::NotStated,
-        emergency: false,
+        super_admin: false,
     });
     let nodes = [org("acme"), folder("acme", "eng"), project("acme", "prod")];
     for (rules, why) in damaged() {
@@ -737,16 +761,16 @@ fn an_organization_s_administrator_can_always_repair_its_rules() {
     }
 }
 
-/// Of a rule and a freeze that both refuse, the rule is told, as only someone whom the freeze alone
-/// refuses is told of it. A freeze lets nobody past a rule, and adds nothing to a refusal.
+/// Of a rule and a suspension that both refuse, the rule is told, as only someone whom the suspension alone
+/// refuses is told of it. A suspension lets nobody past a rule, and adds nothing to a refusal.
 #[test]
-fn a_rule_is_told_before_a_freeze() {
+fn a_rule_is_told_before_a_suspension() {
     let (catalogue, acme) = (Catalogue::predefined(), org("acme"));
     let all = rule("all", on_acme(), &[DenyPrincipal::All {}], &[]);
     let refused = refused_by(&["all"]);
-    for (rules, told) in [(vec![all], refused), (Vec::new(), Ok(Outcome::Frozen))] {
+    for (rules, told) in [(vec![all], refused), (Vec::new(), Ok(Outcome::Suspended))] {
         let mut facts = with(rules).facts(&acme);
-        facts.frozen = torngat_iam::Frozen::Whole;
+        facts.suspended = torngat_iam::Suspended::Whole;
         assert_eq!(
             decide(&catalogue, &facts, &ann(), WRITE, scope(&acme)),
             told
@@ -754,11 +778,11 @@ fn a_rule_is_told_before_a_freeze() {
     }
 }
 
-/// A condition is asked before a freeze too: without an answer that could make the difference, of a
-/// rule's or of a role binding's, nothing is decided, and it is not told as a refusal by the freeze.
-/// Whom the condition refuses is not told of the freeze.
+/// A condition is asked before a suspension too: without an answer that could make the difference, of a
+/// rule's or of a role binding's, nothing is decided, and it is not told as a refusal by the suspension.
+/// Whom the condition refuses is not told of the suspension.
 #[test]
-fn a_condition_is_asked_before_a_freeze() {
+fn a_condition_is_asked_before_a_suspension() {
     let (catalogue, acme) = (Catalogue::predefined(), org("acme"));
     let mut under_one = rule("cond", on_acme(), &[users()], &[])
         .rule
@@ -776,21 +800,21 @@ fn a_condition_is_asked_before_a_freeze() {
     given.bindings[0].condition = Some(condition("grant"));
     let ask = |w: &World, text: &str, answer: Option<bool>, p| {
         let mut facts = w.facts(&acme);
-        facts.frozen = torngat_iam::Frozen::Whole;
+        facts.suspended = torngat_iam::Suspended::Whole;
         let formula = condition(text).formula;
         facts.answers.extend(answer.map(|a| (formula, a.into())));
         decide(&catalogue, &facts, &ann(), p, scope(&acme))
     };
-    let (none, frozen) = (Err(Undecided::NoAnswer), Ok(Outcome::Frozen));
+    let (none, suspended) = (Err(Undecided::NoAnswer), Ok(Outcome::Suspended));
     assert_eq!(ask(&ruled, "rule", None, WRITE), none);
     let refused = refused_by(&["cond"]);
     assert_eq!(ask(&ruled, "rule", Some(true), WRITE), refused);
-    assert_eq!(ask(&ruled, "rule", Some(false), WRITE), frozen);
+    assert_eq!(ask(&ruled, "rule", Some(false), WRITE), suspended);
     assert_eq!(ask(&given, "grant", None, WRITE), none);
-    assert_eq!(ask(&given, "grant", Some(true), WRITE), frozen);
+    assert_eq!(ask(&given, "grant", Some(true), WRITE), suspended);
     let without = ask(&given, "grant", Some(false), WRITE);
     assert!(matches!(without, Ok(Outcome::Deny { .. })), "{without:?}");
-    // What a freeze leaves goes on.
+    // What a suspension leaves goes on.
     let read = ask(&given, "grant", Some(true), READ);
     assert!(matches!(read, Ok(Outcome::Allow { .. })), "{read:?}");
 }

@@ -209,11 +209,11 @@ fn the_customers_description_holds_no_operator_route_or_type() {
 }
 
 /// Values without a place of their own (`Burst`, `Cidr`, `Name`, `Time`, ...); specs and phases that
-/// a tenant's own object of the kind shows too (`ImageSpec`, `VolumePhase`, ...); of a freeze, what
-/// the customer is told of it (`FreezeLevel`, `FreezeDeletes`); and the identity providers, which an
+/// a tenant's own object of the kind shows too (`ImageSpec`, `VolumePhase`, ...); of a suspension, what
+/// the customer is told of it (`SuspensionLevel`, `SuspensionDeletes`); and the identity providers, which an
 /// organization has of its own and the platform has too, shown alike (`IdentityProviderView` and
 /// what is in it); and an operation, of which a tenant reads all that is recorded (`Operation`). Whether
-/// an emergency account opens (`EmergencyState`) both are told; and so are they the limits of an
+/// a super admin opens (`SuperAdminState`) both are told; and so are they the limits of an
 /// organization's quota and what it holds (`QuotaLimits`, `QuotaUsage` and what is in them). The roles that
 /// every platform has are the operators' to read, and an organization's list of its own has them too
 /// (`IamRole` and what is in it).
@@ -225,12 +225,9 @@ const SHARED_TYPES: [&str; 50] = [
     "Cidr",
     "Deleted",
     "DiskLimits",
-    "EmergencyState",
     "Empty",
     "EndCause",
     "Etag",
-    "FreezeDeletes",
-    "FreezeLevel",
     "GrantNode",
     "GrantNodeKind",
     "IamRole",
@@ -259,6 +256,9 @@ const SHARED_TYPES: [&str; 50] = [
     "RoleOwner",
     "Scope",
     "SubjectClaim",
+    "SuperAdminState",
+    "SuspensionDeletes",
+    "SuspensionLevel",
     "TenancyPhase",
     "Time",
     "TokenAlgorithm",
@@ -270,27 +270,32 @@ const SHARED_TYPES: [&str; 50] = [
     "WebClientSecret",
 ];
 
-/// A customer is told that and why there is a freeze: not who made it, what changed or what the
+/// A customer is told that and why there is a suspension: not who made it, what changed or what the
 /// operator noted.
 #[test]
-fn a_customer_is_not_told_who_made_a_freeze() {
+fn a_customer_is_not_told_who_made_a_suspension() {
     let [customer, operator] = both();
     let fields = |document: &Value, of: &str| -> BTreeSet<String> {
         let schema = &document["components"]["schemas"][of]["properties"];
         schema.as_object().unwrap().keys().cloned().collect()
     };
-    let shown = fields(&customer, "FreezeView");
-    let kept = fields(&operator, "Freeze");
+    let shown = fields(&customer, "SuspensionView");
+    let kept = fields(&operator, "Suspension");
     let kept: Vec<_> = kept.difference(&shown).collect();
     assert_eq!(
         kept,
-        ["by", "changes", "etag", "instances", "lifted", "note"]
+        ["by", "changes", "etag", "instances", "note", "resumed"]
     );
-    let freezes = operation(&customer, "GET /v1/orgs/{org}/freezes");
-    let reached = reached(&customer, &freezes["responses"]["200"]);
-    assert!(reached.contains("FreezeView") && !reached.contains("Freeze"));
+    let suspensions = operation(&customer, "GET /v1/orgs/{org}/suspensions");
+    let reached = reached(&customer, &suspensions["responses"]["200"]);
+    assert!(reached.contains("SuspensionView") && !reached.contains("Suspension"));
     let named = customer["components"]["schemas"].as_object().unwrap();
-    for theirs in ["Freeze", "FreezeChange", "FrozenInstances", "Lifted"] {
+    for theirs in [
+        "Suspension",
+        "SuspensionChange",
+        "SuspendedInstances",
+        "Resumed",
+    ] {
         assert!(!named.contains_key(theirs), "{theirs}");
     }
 }
@@ -733,7 +738,7 @@ fn an_operation_says_what_it_is_called_with() {
             json!([{"providerToken": []}, {}]),
         ),
         ("DELETE /v1/orgs/{org}/sessions/current", json!([session])),
-        ("POST /v1/orgs/{org}/visits", json!([key, session])),
+        ("POST /v1/orgs/{org}/sessions:switch", json!([key, session])),
         (
             "POST /v1/orgs/{org}/sessions/current:register",
             json!([session]),
@@ -742,8 +747,8 @@ fn an_operation_says_what_it_is_called_with() {
             "POST /v1/orgs/{org}/sessions/current:refresh",
             json!([session]),
         ),
-        ("POST /v1/orgs/{org}/emergency:signIn", json!([])),
-        ("POST /v1/orgs/{org}/emergency:redeem", json!([])),
+        ("POST /v1/orgs/{org}/passkeys:signIn", json!([])),
+        ("POST /v1/orgs/{org}/passkeys:redeem", json!([])),
     ] {
         assert_eq!(told(call), want, "{call}");
     }
@@ -804,10 +809,11 @@ fn a_new_session_is_told_as_201() {
     });
     let other: Vec<_> = good.filter(|told| !told.ends_with(" 200")).collect();
     let made = [
-        "POST /v1/orgs/{org}/emergency:redeem 201",
-        "POST /v1/orgs/{org}/emergency:signIn 201",
+        "POST /v1/orgs/{org}/passkeys:redeem 201",
+        "POST /v1/orgs/{org}/passkeys:signIn 201",
         "POST /v1/orgs/{org}/sessions 201",
-        "POST /v1/orgs/{org}/visits 201",
+        "POST /v1/orgs/{org}/sessions:impersonate 201",
+        "POST /v1/orgs/{org}/sessions:switch 201",
     ];
     assert_eq!(other, made);
 }
@@ -823,7 +829,7 @@ fn a_body_that_may_be_left_out_is_not_required() {
         Vec::from_iter(free),
         [
             "POST /v1/orgs/{org}/identityProviders/{provider}:disable",
-            "POST /v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations/{other}:newReference",
+            "POST /v1/orgs/{org}/serviceAccounts/{account}/externalOrganizations/{other}:newExternalId",
             "POST /v1/orgs/{org}/users/{user}:disable",
             "POST /v1/orgs/{org}/users/{user}:resetPasskeys",
             "POST /v1/orgs/{org}/users/{user}:revokeSessions",
@@ -880,15 +886,15 @@ fn the_operation_ids_known_answer() {
     // Every other operation's id is its permission's name, which
     // `the_routes_permissions_known_answer` pins.
     let known = "\
-DELETE /v1/orgs/{org}/constraints/custom tenancy.customLimits.deleteUnreadable
-DELETE /v1/orgs/{org}/constraints/custom/{limit} tenancy.customLimits.delete
+DELETE /v1/orgs/{org}/constraints/custom tenancy.customConstraints.deleteUnreadable
+DELETE /v1/orgs/{org}/constraints/custom/{constraint} tenancy.customConstraints.delete
 DELETE /v1/orgs/{org}/folders/{folder}/roleBindings/{binding} iam.folderRoleBindings.delete
 DELETE /v1/orgs/{org}/projects/{project}/quota tenancy.projectQuotas.delete
 DELETE /v1/orgs/{org}/projects/{project}/roleBindings/{binding} iam.projectRoleBindings.delete
 DELETE /v1/orgs/{org}/projects/{project}/tagBindings iam.projectTagBindings.deleteMany
 DELETE /v1/orgs/{org}/projects/{project}/tagBindings/{key} iam.projectTagBindings.delete
 DELETE /v1/orgs/{org}/roleBindings/{binding} iam.organizationRoleBindings.delete
-DELETE /v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations/{other} iam.serviceAccounts.deleteOutside
+DELETE /v1/orgs/{org}/serviceAccounts/{account}/externalOrganizations/{other} iam.serviceAccounts.deleteExternal
 DELETE /v1/orgs/{org}/sessions/current iam.sessions.deleteCurrent
 DELETE /v1/orgs/{org}/tagBindings iam.organizationTagBindings.deleteMany
 DELETE /v1/orgs/{org}/tagBindings/{key} iam.organizationTagBindings.delete
@@ -902,8 +908,8 @@ GET /v1/orgs/{org}/catalog/networks catalog.networks.list
 GET /v1/orgs/{org}/catalog/networks/{network} catalog.networks.get
 GET /v1/orgs/{org}/catalog/volumeTypes catalog.volumeTypes.list
 GET /v1/orgs/{org}/catalog/volumeTypes/{type} catalog.volumeTypes.get
-GET /v1/orgs/{org}/constraints/custom tenancy.customLimits.list
-GET /v1/orgs/{org}/constraints/custom/{limit} tenancy.customLimits.get
+GET /v1/orgs/{org}/constraints/custom tenancy.customConstraints.list
+GET /v1/orgs/{org}/constraints/custom/{constraint} tenancy.customConstraints.get
 GET /v1/orgs/{org}/eligibilities iam.eligibilities.list
 GET /v1/orgs/{org}/eligibilities/{eligibility} iam.eligibilities.get
 GET /v1/orgs/{org}/folders/{folder}/policy iam.folderPolicy.get
@@ -920,8 +926,8 @@ GET /v1/orgs/{org}/roleBindings iam.organizationRoleBindings.list
 GET /v1/orgs/{org}/roleBindings/{binding} iam.organizationRoleBindings.get
 GET /v1/orgs/{org}/roles iam.roles.list
 GET /v1/orgs/{org}/roles/{role} iam.roles.get
-GET /v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations iam.serviceAccounts.listOutside
-GET /v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations/{other} iam.serviceAccounts.getOutside
+GET /v1/orgs/{org}/serviceAccounts/{account}/externalOrganizations iam.serviceAccounts.listExternal
+GET /v1/orgs/{org}/serviceAccounts/{account}/externalOrganizations/{other} iam.serviceAccounts.getExternal
 GET /v1/orgs/{org}/sessions/current iam.sessions.getCurrent
 GET /v1/orgs/{org}/signIn iam.signIn.listProviders
 GET /v1/orgs/{org}/tagBindings iam.organizationTagBindings.list
@@ -934,47 +940,48 @@ GET /v1/platform/placement/volumes platform.placement.listVolumes
 GET /v1/roles iam.predefinedRoles.list
 GET /v1/roles/{role} iam.predefinedRoles.get
 GET /v1/version version.get
-PATCH /v1/orgs/{org}/constraints/custom/{limit} tenancy.customLimits.update
+PATCH /v1/orgs/{org}/constraints/custom/{constraint} tenancy.customConstraints.update
 POST /v1/orgs/{org}/accessRequests iam.accessRequests.create
 POST /v1/orgs/{org}/accessRequests/{request}:approve iam.accessRequests.approve
 POST /v1/orgs/{org}/accessRequests/{request}:cancel iam.accessRequests.cancel
 POST /v1/orgs/{org}/accessRequests/{request}:deny iam.accessRequests.deny
 POST /v1/orgs/{org}/accessRequests/{request}:revoke iam.accessRequests.revoke
-POST /v1/orgs/{org}/constraints/custom tenancy.customLimits.create
-POST /v1/orgs/{org}/constraints/custom:test tenancy.customLimits.test
-POST /v1/orgs/{org}/emergency:beginEnrolment iam.emergency.beginEnrolment
-POST /v1/orgs/{org}/emergency:challenge iam.emergency.challenge
-POST /v1/orgs/{org}/emergency:confirmEnrolment iam.emergency.confirmEnrolment
-POST /v1/orgs/{org}/emergency:enrol iam.emergency.enrol
-POST /v1/orgs/{org}/emergency:redeem iam.emergency.redeem
-POST /v1/orgs/{org}/emergency:signIn iam.emergency.signIn
-POST /v1/orgs/{org}/emergency:signInProgram iam.emergency.signInProgram
+POST /v1/orgs/{org}/constraints/custom tenancy.customConstraints.create
+POST /v1/orgs/{org}/constraints/custom:test tenancy.customConstraints.test
 POST /v1/orgs/{org}/folders/{folder}/roleBindings iam.folderRoleBindings.create
 POST /v1/orgs/{org}/groups/{group}:rename iam.groups.rename
 POST /v1/orgs/{org}/identityProviders/{provider}:disable iam.identityProviders.disable
 POST /v1/orgs/{org}/identityProviders/{provider}:enable iam.identityProviders.enable
 POST /v1/orgs/{org}/identityProviders/{provider}:removeWebClientSecret iam.identityProviders.removeWebClientSecret
 POST /v1/orgs/{org}/identityProviders/{provider}:setWebClientSecret iam.identityProviders.setWebClientSecret
+POST /v1/orgs/{org}/passkeys:beginEnrolment iam.passkeys.beginEnrolment
+POST /v1/orgs/{org}/passkeys:challenge iam.passkeys.challenge
+POST /v1/orgs/{org}/passkeys:confirmEnrolment iam.passkeys.confirmEnrolment
+POST /v1/orgs/{org}/passkeys:enrol iam.passkeys.enrol
+POST /v1/orgs/{org}/passkeys:redeem iam.passkeys.redeem
+POST /v1/orgs/{org}/passkeys:signIn iam.passkeys.signIn
+POST /v1/orgs/{org}/passkeys:signInProgram iam.passkeys.signInProgram
 POST /v1/orgs/{org}/projects/{project}/images/{image}/upload:finish compute.images.finishUpload
 POST /v1/orgs/{org}/projects/{project}/instances/{instance}:start compute.instances.start
 POST /v1/orgs/{org}/projects/{project}/instances/{instance}:stop compute.instances.stop
 POST /v1/orgs/{org}/projects/{project}/roleBindings iam.projectRoleBindings.create
 POST /v1/orgs/{org}/projects/{project}/tagBindings iam.projectTagBindings.create
 POST /v1/orgs/{org}/roleBindings iam.organizationRoleBindings.create
-POST /v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations/{other}:newReference iam.serviceAccounts.newOutsideReference
+POST /v1/orgs/{org}/serviceAccounts/{account}/externalOrganizations/{other}:newExternalId iam.serviceAccounts.newExternalId
 POST /v1/orgs/{org}/sessions iam.sessions.create
 POST /v1/orgs/{org}/sessions/current:refresh iam.sessions.refreshCurrent
 POST /v1/orgs/{org}/sessions/current:register iam.sessions.registerCurrent
+POST /v1/orgs/{org}/sessions:impersonate iam.sessions.impersonate
+POST /v1/orgs/{org}/sessions:switch iam.sessions.switch
 POST /v1/orgs/{org}/tagBindings iam.organizationTagBindings.create
 POST /v1/orgs/{org}/tagKeys/{key}/values iam.tagValues.create
 POST /v1/orgs/{org}/users/{user}:enable iam.users.enable
 POST /v1/orgs/{org}/users/{user}:rename iam.users.rename
 POST /v1/orgs/{org}/users/{user}:revokeSessions iam.users.revokeSessions
-POST /v1/orgs/{org}/visits iam.visits.create
-POST /v1/platform/freezes:lift platform.freezes.liftUnreadable
 POST /v1/platform/identityProviders/{provider}:disable platform.identityProviders.disable
 POST /v1/platform/identityProviders/{provider}:enable platform.identityProviders.enable
 POST /v1/platform/images/{image}/upload:finish platform.images.finishUpload
+POST /v1/platform/suspensions:resume platform.suspensions.resumeUnreadable
 PUT /v1/orgs/{org}/projects/{project}/images/{image}/upload/parts/{part} compute.images.uploadPart
 PUT /v1/platform/images/{image}/upload/parts/{part} platform.images.uploadPart";
     assert_eq!(found, known.lines().collect::<Vec<_>>());
@@ -1039,9 +1046,9 @@ fn a_custom_method_has_its_own_path_and_permission() {
     assert_eq!(
         posts,
         [
+            ":cancelForceRemoveRole platform.nodes.cancelForceRemoveRole",
             ":forceRemoveRole platform.nodes.forceRemoveRole",
             ":renewalToken platform.nodes.createRenewalToken",
-            ":withdrawForce platform.nodes.withdrawForce",
         ]
     );
     let node = &operator["paths"]["/v1/platform/nodes/{node}"];
@@ -1219,7 +1226,8 @@ fn an_operation_says_how_it_is_called() {
                 }
                 (Some("provider-token"), Some("organization")) => Some(texts::EXCHANGE),
                 (Some("own-session"), Some("organization")) => Some(match &*call {
-                    "POST /v1/orgs/{org}/visits" => texts::VISIT,
+                    "POST /v1/orgs/{org}/sessions:switch"
+                    | "POST /v1/orgs/{org}/sessions:impersonate" => texts::SWITCH,
                     "POST /v1/orgs/{org}/sessions/current:register"
                     | "POST /v1/orgs/{org}/sessions/current:refresh" => texts::BROWSER,
                     _ => texts::OWN_SESSION,
@@ -1289,7 +1297,7 @@ fn a_call_that_no_role_can_hold_is_told_as_the_keys_alone() {
         [
             "GET /v1/platform/backup",
             "GET /v1/platform/adminKeys",
-            "POST /v1/platform/organizations/{org}:recoverEmergencyAccount",
+            "POST /v1/platform/organizations/{org}:recoverSuperAdmin",
             "POST /v1/platform/organizations/{org}/accessRequests",
             "POST /v1/platform/organizations/{org}/accessRequests/{request}:cancel",
             "POST /v1/platform/organizations/{org}/accessRequests/{request}:revoke",

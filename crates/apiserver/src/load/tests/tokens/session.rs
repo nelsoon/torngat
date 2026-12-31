@@ -132,6 +132,9 @@ async fn a_session_ends_at_its_token_s_bound() {
         // They change what the session is bound to, and nothing else of it.
         "Post /v1/orgs/{org}/sessions/current:register",
         "Post /v1/orgs/{org}/sessions/current:refresh",
+        // Each makes another session.
+        "Post /v1/orgs/{org}/sessions:switch",
+        "Post /v1/orgs/{org}/sessions:impersonate",
     ];
     assert_eq!(about, want);
     s.end().await;

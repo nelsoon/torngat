@@ -207,7 +207,7 @@ async fn a_request_under_way_at_the_loss_is_answered() {
 
     let client = Client(testing::client_config(&trusted, None));
     let mut c = client.connect(at).await;
-    let ask = b"POST /v1/orgs/acme/emergency:signIn HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\
+    let ask = b"POST /v1/orgs/acme/passkeys:signIn HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\
                 Content-Type: application/json\r\nOrigin: https://signin.example.com\r\n\r\n";
     c.write_all(ask).await.unwrap();
     // It waits for its body before anything of it is judged.

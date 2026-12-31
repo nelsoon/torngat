@@ -166,17 +166,17 @@ async fn a_deny_rule_of_the_organization_holds_for_its_folders() {
     e.store.shutdown().await.unwrap();
 }
 
-/// A freeze of the organization refuses that a folder is made or changed, and lets it be read; it is
-/// deleted only where the freeze lets things be deleted.
+/// A suspension of the organization refuses that a folder is made or changed, and lets it be read; it is
+/// deleted only where the suspension lets things be deleted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_frozen_organization_s_folders_are_only_read() {
+async fn a_suspended_organization_s_folders_are_only_read() {
     let e = Env::new().await;
     let spec = json!({"spec": {}});
     e.done("POST", &new_in("eng", None), spec.clone()).await;
     e.grant(&org(), "admin", "ada").await;
-    let freezes = "/v1/platform/freezes";
-    let freeze = json!({"organization": "acme", "level": "changes", "reason": "unpaid"});
-    let made = e.done("POST", freezes, freeze).await;
+    let suspensions = "/v1/platform/suspensions";
+    let suspension = json!({"organization": "acme", "level": "changes", "reason": "unpaid"});
+    let made = e.done("POST", suspensions, suspension).await;
     let one = &format!("{FOLDERS}/eng");
     let gone = &format!("{one}?uid={}", e.uid_of_folder("eng").await);
     for (method, uri, want) in [
@@ -190,11 +190,11 @@ async fn a_frozen_organization_s_folders_are_only_read() {
     ] {
         let (status, v) = e.answers("ada", method, uri, spec.clone()).await;
         assert_eq!(status, want, "{method} {uri}: {v}");
-        assert!(status == 200 || v.to_string().contains("FROZEN"), "{v}");
+        assert!(status == 200 || v.to_string().contains("SUSPENDED"), "{v}");
     }
-    let freeze = format!("{freezes}/{}", made["uid"].as_str().unwrap());
+    let suspension = format!("{suspensions}/{}", made["uid"].as_str().unwrap());
     let to = json!({"deletes": "allowed", "reason": "cleaning up"});
-    e.done("PATCH", &freeze, to).await;
+    e.done("PATCH", &suspension, to).await;
     assert_eq!(e.answers("ada", "DELETE", gone, json!({})).await.0, 200);
     e.store.shutdown().await.unwrap();
 }

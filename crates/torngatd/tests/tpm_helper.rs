@@ -20,7 +20,7 @@ fn the_helper_signs_with_the_node_key() {
     };
     let (key, blob) = TpmKey::create(&tcti).unwrap();
     let public = key.public_marshalled().unwrap();
-    // The attestation key a join makes and keeps, for boot proof.
+    // The attestation key a join makes and keeps, for boot attestation.
     let att = key.attest().unwrap();
     let (ak_public, ak_blob) = (att.ak_public.clone(), att.ak_blob.clone());
     drop(att);
@@ -51,7 +51,7 @@ fn the_helper_signs_with_the_node_key() {
     );
     drop(tls);
 
-    // Boot proof through the helper: it quotes with the attestation key it was given. The quote
+    // Boot attestation through the helper: it quotes with the attestation key it was given. The quote
     // passes the controller's checks of a quote (structure, signature by that key, nonce): it is
     // refused only at the boot log, which this software TPM has none of.
     assert!(

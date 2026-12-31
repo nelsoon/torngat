@@ -26,7 +26,7 @@ use torngat_store::{MAX_SET_BYTES, MAX_SET_ROWS, Precondition, Store};
 use tower::ServiceExt as _;
 use uuid::Uuid;
 
-use super::visitor::{By, Visitor};
+use super::switched::{By, Guest};
 use super::*;
 use crate::routes::{self, Side};
 use crate::{AppState, testing};
@@ -51,16 +51,16 @@ impl As {
                 provider_uid: IDP,
                 id: id.into(),
                 groups: torngat_api::identity::Groups::NotStated,
-                emergency: false,
+                super_admin: false,
             },
             Roles::default(),
         )
     }
 
-    /// The emergency account `account` of the organization `org`.
-    fn emergency(org: Uuid, account: Uuid) -> Self {
+    /// The super admin `account` of the organization `org`.
+    fn super_admin(org: Uuid, account: Uuid) -> Self {
         let mut one = Self::of(org, "account");
-        (one.0.provider_uid, one.0.emergency) = (account, true);
+        (one.0.provider_uid, one.0.super_admin) = (account, true);
         one.0.groups = torngat_api::identity::Groups::Stated(Vec::new());
         one
     }
@@ -73,7 +73,7 @@ impl As {
                 provider_uid: PLATFORM_IDP,
                 id: id.into(),
                 groups: torngat_api::identity::Groups::NotStated,
-                emergency: false,
+                super_admin: false,
             },
             Roles::default(),
         )
@@ -1105,9 +1105,9 @@ fn the_load_s_worst_case_fits_its_bound() {
     assert!(stored > 2 * (MAX_CA_LEN - 100), "{stored}");
     let provider = format!("iam/orgs/{long}/providers/{long}").len() + stored;
     let providers = MAX_PROVIDERS_PER_ORGANIZATION * provider;
-    // The largest record of a freeze.
+    // The largest record of a suspension.
     let at = plan.holds.iter().map(|(_, key)| key.as_str().len()).max();
-    let freeze = torngat_seam::holds::MAX_HOLD_BYTES + at.unwrap();
+    let suspension = torngat_seam::holds::MAX_HOLD_BYTES + at.unwrap();
     // The custom roles of the organization (#559).
     let role = format!("iam/orgs/{long}/roles/{long}").len() + MAX_ROLE_RECORD_LEN;
     let roles = MAX_CUSTOM_ROLES_PER_OWNER * role;
@@ -1117,7 +1117,7 @@ fn the_load_s_worst_case_fits_its_bound() {
     let tags = MAX_NODE_TAGS_RECORD_LEN;
     assert_eq!(plan.tags.len(), nodes);
     // The conditions of its role bindings, beside the rest of each (#559).
-    let of_node = STATE + freeze + rows * row + MAX_CONDITION_BYTES_PER_NODE + tags;
+    let of_node = STATE + suspension + rows * row + MAX_CONDITION_BYTES_PER_NODE + tags;
     let worst = nodes * of_node + RECORD + providers + roles + rules;
     // The tree of the organization's folders (#559), of which it is one key.
     let tree = plan.tree.as_ref().unwrap().as_str().len() + torngat_iam::MAX_FOLDER_TREE_LEN;
@@ -1135,11 +1135,11 @@ fn the_load_s_worst_case_fits_its_bound() {
     assert_eq!((of_anybody, keys.len()), (9, 10));
     let of_local = user_key.as_str().len() + torngat_accounts::MAX_RECORD_LEN;
     assert!(worst + of_local <= MAX_SET_BYTES, "{worst} and {of_local}");
-    // The emergency account reads none, whatever its identifier.
+    // The super admin reads none, whatever its identifier.
     let mut emergency = local.clone();
-    emergency.emergency = true;
-    let by_emergency = Plan::new(&Who::User(emergency), &on, Some(&signed_in), asked).unwrap();
-    let keys = by_emergency.set().unwrap().keys().to_vec();
+    emergency.super_admin = true;
+    let by_super_admin = Plan::new(&Who::User(emergency), &on, Some(&signed_in), asked).unwrap();
+    let keys = by_super_admin.set().unwrap().keys().to_vec();
     assert!(!keys.iter().any(|key| key.as_str().contains("/users/")));
     // A service account has the same read for it, with its key's record in the session's place.
     let named = || Name::new(&long).unwrap();
@@ -1178,11 +1178,11 @@ fn the_load_s_worst_case_fits_its_bound() {
     let (its, a_person_s) = (by_account.set().unwrap(), by_session.set().unwrap());
     assert!(its.keys().contains(&its_key.key));
     assert_eq!(its.keys().len(), a_person_s.keys().len());
-    // A guest (#559): of their own organization its state, its freeze, their session there and one
+    // A guest (#559): of their own organization its state, its suspension, their session there and one
     // provider, and what the two say of each other; not the providers of the organization they are at.
     let theirs = As::of(Uuid::from_u128(1), "u").0;
     let provider_uid = theirs.provider_uid;
-    let home = Arc::new(Visitor {
+    let home = Arc::new(Guest {
         home: Name::new(format!("h{}", &long[1..])).unwrap(),
         home_uid: Uuid::from_u128(1),
         at: named(),
@@ -1200,20 +1200,20 @@ fn the_load_s_worst_case_fits_its_bound() {
     });
     let checked = CheckedBy {
         record: Some(&signed_in),
-        visitor: Some(&home),
+        guest: Some(&home),
     };
     let by_guest = Plan::new(&Who::User(theirs), &on, checked, asked).unwrap();
     let set = by_guest.set().unwrap();
     let kept_free = torngat_store::MAX_SET_KEYS - set.keys().len();
     assert_eq!((kept_free, by_guest.prefixes.len()), (1, 4));
     let said = 2 * (torngat_iam::MAX_AGREEMENT_RECORD_LEN + 4 * long.len());
-    let of_home = STATE + freeze + session + provider + said;
+    let of_home = STATE + suspension + session + provider + said;
     assert!(
         of_home <= providers,
         "less than the providers not read: {of_home}"
     );
     // One who is a local user there: their record is read in the provider's place, and is shorter.
-    let of_local = Arc::new(Visitor {
+    let of_local = Arc::new(Guest {
         home: home.home.clone(),
         home_uid: home.home_uid,
         at: named(),
@@ -1233,7 +1233,7 @@ fn the_load_s_worst_case_fits_its_bound() {
     local.provider_uid = home.home_uid;
     let checked = CheckedBy {
         record: Some(&signed_in),
-        visitor: Some(&of_local),
+        guest: Some(&of_local),
     };
     let by_local = Plan::new(&Who::User(local), &on, checked, asked).unwrap();
     let its = by_local.set().unwrap();
@@ -1241,7 +1241,7 @@ fn the_load_s_worst_case_fits_its_bound() {
     assert_eq!((its.keys().len(), set.keys().len()), (15, 15));
     assert!(its.keys().contains(&user_key));
     assert!(user_key.as_str().len() + torngat_accounts::MAX_RECORD_LEN <= provider);
-    // A service of another organization: of its own one the state and the freeze, its key and that it may
+    // A service of another organization: of its own one the state and the suspension, its key and that it may
     // act there; what the two say of each other; and the account that it acts as.
     let account = torngat_iam::Account {
         owner: AccountOwner::Organization { org: named() },
@@ -1255,16 +1255,16 @@ fn the_load_s_worst_case_fits_its_bound() {
             account_uid: id,
         }),
     };
-    let service = Arc::new(Visitor {
+    let service = Arc::new(Guest {
         home: home.home.clone(),
         home_uid: home.home_uid,
         at: named(),
         at_uid: id,
         revision: 1,
         by: By::Service {
-            visit: torngat_iam::ServiceVisit {
+            switch: torngat_iam::Impersonation {
                 account: account.clone(),
-                reference: torngat_api::outside::AccountReference::new(half.as_str()).unwrap(),
+                reference: torngat_api::external::ExternalId::new(half.as_str()).unwrap(),
                 key: testing::admin_key().1,
                 key_name: named(),
             },
@@ -1273,7 +1273,7 @@ fn the_load_s_worst_case_fits_its_bound() {
     });
     let checked = CheckedBy {
         record: Some(&signed_in),
-        visitor: Some(&service),
+        guest: Some(&service),
     };
     let by_service = Plan::new(&Who::Account(account), &on, checked, asked).unwrap();
     let set = by_service.set().unwrap();
@@ -1283,7 +1283,7 @@ fn the_load_s_worst_case_fits_its_bound() {
     let author = testing::person(1, &"\"".repeat(MAX_PRINCIPAL_ID_LEN)).author();
     let account = 7 * (serde_json::to_string(&author).unwrap().len() + 1024) + 2048;
     let allowed = torngat_iam::MAX_ALLOWED_RECORD_LEN;
-    let of_home = STATE + freeze + session + allowed + account + said;
+    let of_home = STATE + suspension + session + allowed + account + said;
     assert!(
         of_home <= providers,
         "less than the providers not read: {of_home}"
@@ -1778,19 +1778,19 @@ mod allowed;
 mod conditions;
 mod constraints;
 mod custom;
-mod custom_limits;
+mod custom_constraints;
 mod custom_routes;
 mod eligibilities;
-mod emergency;
+mod external;
 mod folders;
-mod freeze;
 mod grants;
 mod operations;
-mod outside;
+mod passkey;
 mod proof;
 mod quotas;
 mod rule_routes;
 mod rules;
+mod suspension;
 mod tags;
 mod tokens;
 mod troubleshoot;

@@ -896,7 +896,7 @@ impl Client {
     /// [`how_to_see_why`], but for who is at another organization than their own: that one cannot explain
     /// them.
     fn how_to_see_why(&self, body: &[u8]) -> &'static str {
-        if self.session.as_ref().is_some_and(Place::is_visit) {
+        if self.session.as_ref().is_some_and(Place::is_switch) {
             return "";
         }
         how_to_see_why(body)
@@ -1084,7 +1084,13 @@ fn is_read(method: &Method) -> bool {
 fn can_repeat(method: &Method, path: &str) -> bool {
     let path: Vec<_> = path.split('/').collect();
     match path[..] {
-        ["", "v1", "orgs", _, "sessions" | "visits"] if *method == Method::POST => true,
+        [
+            "",
+            "v1",
+            "orgs",
+            _,
+            "sessions" | "sessions:switch" | "sessions:impersonate",
+        ] if *method == Method::POST => true,
         ["", "v1", "orgs", _, "sessions", "current"] if *method == Method::DELETE => true,
         ["", "v1", "orgs", _, "constraints", "custom:test"] => true,
         ["", "v1", "orgs", _, "policy:troubleshoot"] => true,
@@ -1207,15 +1213,15 @@ async fn fetch_ca_at(api: &str, want: &torngat_pki::CaHash) -> Result<Vec<u8>, S
         })
 }
 
-/// The reason of a `503` when the limits with a formula of the organization cannot be read.
-const CUSTOM_LIMITS_UNREADABLE: &str = "CUSTOM_LIMITS_UNREADABLE";
+/// The reason of a `503` when the custom constraints of the organization cannot be read.
+const CUSTOM_CONSTRAINTS_UNREADABLE: &str = "CUSTOM_CONSTRAINTS_UNREADABLE";
 
 /// Whether the API error `body` has a reason of the `503`s without `Retry-After` that are given
-/// before anything is written: the limits of the organization, of either sort, cannot be read.
+/// before anything is written: the constraints of the organization, of either sort, cannot be read.
 fn says_nothing_done(body: &[u8]) -> bool {
     let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
     let reason = &v["error"]["details"][0]["reason"];
-    reason == "LIMITS_UNREADABLE" || reason == CUSTOM_LIMITS_UNREADABLE
+    reason == "CONSTRAINTS_UNREADABLE" || reason == CUSTOM_CONSTRAINTS_UNREADABLE
 }
 
 /// `<status>: <message>` from an API error body, or from the HTTP status if there is none.
@@ -1232,17 +1238,17 @@ pub fn error_text(http_status: u16, body: &[u8]) -> String {
         Some(m) => format!(
             "{status}: {m}{}{}",
             what_would_do(m, detail),
-            of_custom_limits(detail)
+            of_custom_constraints(detail)
         ),
         None => format!("{status}: unexpected answer"),
     }
 }
 
-/// What a refusal by an organization's limits with a formula adds to its message: the commands that
+/// What a refusal by an organization's custom constraints adds to its message: the commands that
 /// show them, and what helps when there is no answer or they cannot be read.
-fn of_custom_limits(detail: &Value) -> String {
-    if detail["reason"] == CUSTOM_LIMITS_UNREADABLE {
-        return ". The command for it is torngat custom-limit delete-all ORG; if the platform was \
+fn of_custom_constraints(detail: &Value) -> String {
+    if detail["reason"] == CUSTOM_CONSTRAINTS_UNREADABLE {
+        return ". The command for it is torngat custom-constraint delete-all ORG; if the platform was \
                 just updated or put back, ask its operator first"
             .into();
     }
@@ -1255,7 +1261,7 @@ fn of_custom_limits(detail: &Value) -> String {
             torngat_api::Name::new(name).ok()
         };
         let (org, name) = (of("set_on", "orgs/")?, of("constraint", "custom/")?);
-        Some(format!("\n  torngat custom-limit show {org}/{name}"))
+        Some(format!("\n  torngat custom-constraint show {org}/{name}"))
     });
     let named: String = named.collect();
     if named.is_empty() {
@@ -1721,11 +1727,11 @@ mod tests {
                       editor, ops, and more";
         assert!(said.ends_with(of_own), "{said}");
         // No role would do against a deny rule: it is the message that names it.
-        let why = "x is denied on orgs/acme by orgs/acme/denyRules/freeze";
+        let why = "x is denied on orgs/acme by orgs/acme/denyRules/suspension";
         given["error"]["message"] = why.into();
         let detail = &mut given["error"]["details"][0];
         detail["roles"] = serde_json::json!([]);
-        detail["decided_by"] = serde_json::json!(["orgs/acme/denyRules/freeze"]);
+        detail["decided_by"] = serde_json::json!(["orgs/acme/denyRules/suspension"]);
         let told = error_text(403, given.to_string().as_bytes());
         assert_eq!(told, format!("PERMISSION_DENIED: {why}"));
     }
@@ -1741,9 +1747,9 @@ mod tests {
         assert!(told.contains("torngat access troubleshoot"), "{told}");
         assert_eq!(told.lines().count(), 2, "a line of its own");
         assert_eq!(how_to_see_why(refused("platform").as_bytes()), "");
-        let frozen =
-            br#"{"error":{"details":[{"metadata":{"resource":"orgs/acme"},"reason":"FROZEN"}]}}"#;
-        assert_eq!(how_to_see_why(frozen), "");
+        let suspended =
+            br#"{"error":{"details":[{"metadata":{"resource":"orgs/acme"},"reason":"SUSPENDED"}]}}"#;
+        assert_eq!(how_to_see_why(suspended), "");
         assert_eq!(how_to_see_why(b"<html>"), "");
     }
 
@@ -1756,10 +1762,10 @@ mod tests {
         assert!(!asks("/v1/orgs/acme/projects/policy:troubleshoot"));
     }
 
-    /// The commands that show the limits with a formula are given for those alone, and never with a
+    /// The commands that show the custom constraints are given for those alone, and never with a
     /// name that is none.
     #[test]
-    fn a_refusal_by_a_custom_limit_says_how_to_see_it() {
+    fn a_refusal_by_a_custom_constraint_says_how_to_see_it() {
         let limit = |name: &str, on: &str| serde_json::json!({"constraint": name, "set_on": on});
         let told = |list: &str, limits: &[Value]| {
             let e = serde_json::json!({"error": {
@@ -1775,7 +1781,7 @@ mod tests {
         ];
         assert_eq!(told("violations", &odd), "X: no");
         let see = "To see what is asked (needs a role on the organization):\n  \
-                   torngat custom-limit show acme/size";
+                   torngat custom-constraint show acme/size";
         let size = limit("custom/size", "orgs/acme");
         let both = told("violations", &[fixed, size.clone()]);
         assert_eq!(both, format!("X: no\n{see}"));
@@ -1784,7 +1790,7 @@ mod tests {
             failed,
             format!(
                 "X: no. Sending it again does not help\n{see}\n  \
-                 torngat custom-limit show acme/team"
+                 torngat custom-constraint show acme/team"
             )
         );
     }

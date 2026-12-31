@@ -30,9 +30,9 @@ pub struct Person {
     pub groups_are_names: bool,
     /// When what they signed in with ends.
     pub until: OffsetDateTime,
-    /// Whether it is the organization's emergency account and not somebody a provider vouched for: the
+    /// Whether it is the organization's super admin and not somebody a provider vouched for: the
     /// uid is then the account's, and no provider has it.
-    pub emergency: bool,
+    pub super_admin: bool,
 }
 
 /// Whose identity provider vouched for a person.

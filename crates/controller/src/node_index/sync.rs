@@ -16,7 +16,7 @@
 //!   read for a node (an object that does not decode) keeps what was placed: nothing of it is
 //!   sent, and nothing of it is taken as gone.
 //! - **Revisions that never go back.** An object is sent at its key's revision, except the
-//!   single objects made of several records (the networks, the roles, the freezes, the list of
+//!   single objects made of several records (the networks, the roles, the suspensions, the list of
 //!   controllers, the image settings while not stored), sent at the revision at which their
 //!   content was last seen to change, or at the build's once the index was built again
 //!   ([`State::rebuilt`]). When a node lists an object at a revision above
@@ -189,7 +189,7 @@ pub(crate) struct SyncSide {
     networks: HashMap<Name, (Bytes, u64)>,
     /// Each node's roles object as last computed, with its revision (as the networks').
     roles: HashMap<Name, (Bytes, u64)>,
-    /// What each node is told of the freezes as last computed, with its revision (as the
+    /// What each node is told of the suspensions as last computed, with its revision (as the
     /// networks').
     holds: HashMap<Name, (Bytes, u64)>,
     /// The cluster uid and this controller's Raft id, for what nodes are told of their membership
@@ -233,7 +233,7 @@ pub(crate) struct NodeWanted {
     unavailable: BTreeSet<PKind>,
 }
 
-/// The key of a node's freezes among its objects.
+/// The key of a node's suspensions among its objects.
 const HOLDS: ObjectKey = (PKind::Holds, String::new());
 
 const STORAGE_KINDS: [PKind; 5] = [
@@ -436,7 +436,7 @@ impl State {
                 wanted.unavailable.insert(PKind::Roles);
             }
         }
-        // The freezes of what is on it: likewise, always.
+        // The suspensions of what is on it: likewise, always.
         match self.world.holds_of(node) {
             Ok(b) => {
                 let object = own_revision(&mut self.sync.holds, node, b, top);
@@ -507,9 +507,9 @@ impl State {
             }
             placed.insert(key.clone(), p);
         }
-        // The freezes go before every other object, so that a node is told an instance is frozen
+        // The suspensions go before every other object, so that a node is told an instance is suspended
         // before it is told of the instance; and after what leaves it, so that it is not told that
-        // nothing of a frozen project is there while it still holds the instance that left.
+        // nothing of a suspended project is there while it still holds the instance that left.
         changed.sort_by_key(|(key, ..)| key.0 != PKind::Holds);
         if let Some(slot) = self.sync.slots.get_mut(node) {
             // What left: removed from the node, at the revision of the change that took it away.
@@ -560,7 +560,7 @@ impl State {
     }
 
     /// The index was built again, as `world`. What each node is told at a revision of the index's
-    /// own (its networks, its roles, its freezes, the list of controllers) is forgotten as last
+    /// own (its networks, its roles, its suspensions, the list of controllers) is forgotten as last
     /// computed, so that it is sent again at the build's revision. The index did not see what
     /// happened since it lost its watch: content that changed and changed back looks unchanged,
     /// and would keep a revision below that of the change between, which a node may have taken
@@ -1093,7 +1093,7 @@ impl NodeIndex {
     }
 
     /// What `node` is wanted to hold, object by object, as production selects it (JSON by kind
-    /// and id, the networks and the freezes included), and the kinds that cannot be read for it;
+    /// and id, the networks and the suspensions included), and the kinds that cannot be read for it;
     /// `None` while the index is not ready (tests: the oracle).
     #[cfg(test)]
     pub(crate) fn wanted_objects(&self, node: &Name) -> Option<WantedObjects> {
@@ -1390,13 +1390,13 @@ mod tests {
         assert_eq!(told(&mut st), (None, true));
     }
 
-    /// A node is always told of the freezes of what is on it, also when there is none, at a
+    /// A node is always told of the suspensions of what is on it, also when there is none, at a
     /// revision of their own: the index's when they change, kept while they are the same, however
     /// often what is on the node changes. While its record does not decode, what is on it is not
-    /// known: the kind cannot be read for it, never "nothing is frozen".
+    /// known: the kind cannot be read for it, never "nothing is suspended".
     #[test]
     fn holds_always_go_also_empty_and_keep_their_revision_while_unchanged() {
-        use crate::node_index::tests::{freeze_key, ikey, instance, node_record, node_uid};
+        use crate::node_index::tests::{ikey, instance, node_record, node_uid, suspension_key};
         let layout = super::super::Layout::new().unwrap();
         let node = Name::new("n1").unwrap();
         let key = keys::node(&node).unwrap();
@@ -1428,12 +1428,12 @@ mod tests {
         assert_eq!(told(&key, Some(&record), 10), Some((10, none.clone())));
         let on = instance("a", Some("n1"), &[]);
         assert_eq!(told(&ikey("a"), Some(&on), 20), Some((10, none.clone())));
-        let freeze = freeze_key(&project);
-        assert_eq!(told(&freeze, Some(b"any"), 30), Some((30, web.clone())));
+        let suspension = suspension_key(&project);
+        assert_eq!(told(&suspension, Some(b"any"), 30), Some((30, web.clone())));
         let on = instance("b", Some("n1"), &[]);
         assert_eq!(told(&ikey("b"), Some(&on), 40), Some((30, web.clone())));
         assert_eq!(told(&key, Some(b"not json"), 50), None);
         assert_eq!(told(&key, Some(&record), 60), Some((30, web)));
-        assert_eq!(told(&freeze, None, 70), Some((70, none)));
+        assert_eq!(told(&suspension, None, 70), Some((70, none)));
     }
 }

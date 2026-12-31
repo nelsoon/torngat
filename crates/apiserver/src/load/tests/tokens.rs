@@ -11,24 +11,24 @@ mod bound;
 mod bounds;
 mod code;
 mod console;
-mod emergency;
 mod exchange;
 mod groups;
 mod judged;
 mod local;
+mod passkey;
 mod providers;
 mod renewal;
 mod requests;
 mod session;
+mod switch;
 mod users;
-mod visit;
 mod web;
 
 use super::custom::{READS as ROLE_READS, give_own};
 use super::custom_routes::{NEW_OPS, OPS, OPS_KEY, ROLES};
-use super::freeze::LEVELS;
 use super::grants::ACME;
 use super::rules::{denied_by, rule_key};
+use super::suspension::LEVELS;
 use super::*;
 use crate::Listener;
 use crate::auth::{Limited, RefusalLimit, Source};
@@ -475,12 +475,12 @@ async fn a_deny_rule_refuses_a_person_who_signed_in() {
     let s = SignedIn::with_network().await;
     let (ann, eve) = (s.signed("ann").await, s.signed("eve").await);
     let without = s.change_network(&eve).await;
-    s.rule_about("freeze", json!([{"kind": "users"}])).await;
-    refused_by("freeze", s.change_network(&ann).await);
+    s.rule_about("suspension", json!([{"kind": "users"}])).await;
+    refused_by("suspension", s.change_network(&ann).await);
     assert_eq!(s.get(NETWORK, &ann).await.0, 200);
     assert_eq!(without.0, 403);
     assert_eq!(s.change_network(&eve).await, without);
-    s.e.no_rule("freeze").await;
+    s.e.no_rule("suspension").await;
     assert_eq!(s.change_network(&ann).await.0, 200);
     s.end().await;
 }
@@ -582,12 +582,12 @@ async fn a_deny_rule_made_before_the_commit_refuses_a_person_s_write() {
     let ann = s.signed("ann").await;
     let stored = async || s.e.store.get(&at(NETWORK_KEY)).await.unwrap().unwrap();
     let was = stored().await;
-    let freeze = async || s.rule_about("freeze", json!([{"kind": "users"}])).await;
-    refused_by("freeze", s.patch(&ann, freeze).await);
+    let suspension = async || s.rule_about("suspension", json!([{"kind": "users"}])).await;
+    refused_by("suspension", s.patch(&ann, suspension).await);
     assert_eq!(stored().await, was);
-    s.e.no_rule("freeze").await;
+    s.e.no_rule("suspension").await;
 
-    let damage = async || s.e.put_rule("freeze", b"x".to_vec()).await;
+    let damage = async || s.e.put_rule("suspension", b"x".to_vec()).await;
     let (status, v) = s.patch(&ann, damage).await;
     assert_eq!(
         (status, reason(&v)),
@@ -595,10 +595,10 @@ async fn a_deny_rule_made_before_the_commit_refuses_a_person_s_write() {
         "{v}"
     );
     assert_eq!(stored().await, was);
-    s.e.no_rule("freeze").await;
+    s.e.no_rule("suspension").await;
 
     let others = async || {
-        s.rule_about("freeze", json!([{"kind": "service_accounts"}]))
+        s.rule_about("suspension", json!([{"kind": "service_accounts"}]))
             .await;
     };
     let (status, v) = s.patch(&ann, others).await;
@@ -786,13 +786,13 @@ async fn an_administrator_s_key_does_nothing_on_the_customers_api() {
     }
     assert!(asked.len() > 100, "{}", asked.len());
     let nobody_known = [
-        "/v1/orgs/{org}/emergency:beginEnrolment",
-        "/v1/orgs/{org}/emergency:challenge",
-        "/v1/orgs/{org}/emergency:confirmEnrolment",
-        "/v1/orgs/{org}/emergency:enrol",
-        "/v1/orgs/{org}/emergency:redeem",
-        "/v1/orgs/{org}/emergency:signIn",
-        "/v1/orgs/{org}/emergency:signInProgram",
+        "/v1/orgs/{org}/passkeys:beginEnrolment",
+        "/v1/orgs/{org}/passkeys:challenge",
+        "/v1/orgs/{org}/passkeys:confirmEnrolment",
+        "/v1/orgs/{org}/passkeys:enrol",
+        "/v1/orgs/{org}/passkeys:redeem",
+        "/v1/orgs/{org}/passkeys:signIn",
+        "/v1/orgs/{org}/passkeys:signInProgram",
         "/v1/orgs/{org}/sessions/current:refresh",
         "/v1/orgs/{org}/sessions/current:register",
         "/v1/orgs/{org}/signIn",
@@ -1269,21 +1269,23 @@ async fn a_key_that_comes_during_the_check_is_used() {
     s.end().await;
 }
 
-/// Who signed in to an organization that the operator froze is still somebody there: they are told who
-/// they are, read what they may, and read why it is frozen.
+/// Who signed in to an organization that the operator suspended is still somebody there: they are told who
+/// they are, read what they may, and read why it is suspended.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_person_of_a_frozen_organization_signs_in_and_reads() {
+async fn a_person_of_a_suspended_organization_signs_in_and_reads() {
     let s = SignedIn::with_network().await;
     s.e.grant(&org(), "admin", "ada").await;
-    let freeze = json!({"organization": "acme", "level": "stopped", "reason": "unpaid"});
-    let asked = ("POST", "/v1/platform/freezes", freeze);
+    let suspension = json!({"organization": "acme", "level": "stopped", "reason": "unpaid"});
+    let asked = ("POST", "/v1/platform/suspensions", suspension);
     let (status, _, said) = s.e.call(Roles::default(), asked.0, asked.1, asked.2).await;
     assert_eq!(status, 200, "{said}");
     let ann = s.signed("ann").await;
     let (status, _, v) = s.get(WHOAMI, &ann).await;
     assert_eq!((status.as_u16(), &v["subject"]), (200, &json!("ann")));
     assert_eq!(s.get(NETWORK, &ann).await.0, 200);
-    let (status, _, v) = s.get("/v1/orgs/acme/freezes", &s.signed("ada").await).await;
+    let (status, _, v) = s
+        .get("/v1/orgs/acme/suspensions", &s.signed("ada").await)
+        .await;
     assert_eq!(
         (status.as_u16(), &v["items"][0]["reason"]),
         (200, &json!("unpaid"))
@@ -1291,34 +1293,34 @@ async fn a_person_of_a_frozen_organization_signs_in_and_reads() {
     s.end().await;
 }
 
-/// What somebody who signed in may change is decided by the freeze, also when it comes between the
+/// What somebody who signed in may change is decided by the suspension, also when it comes between the
 /// decision and the write: they are told of it, and nothing is written. Stopping their identity provider
 /// passes, and ends their own sign-in.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_person_who_signed_in_changes_nothing_under_a_freeze() {
+async fn a_person_who_signed_in_changes_nothing_under_a_suspension() {
     let s = SignedIn::with_network().await;
     s.e.grant(&org(), "admin", "ada").await;
     let (ann, ada) = (s.signed("ann").await, s.signed("ada").await);
     let was = s.e.store.get(&at(NETWORK_KEY)).await.unwrap();
-    let freeze = async || {
-        let freeze = json!({"organization": "acme", "level": "stopped", "reason": "unpaid"});
-        let asked = ("POST", "/v1/platform/freezes", freeze);
+    let suspension = async || {
+        let suspension = json!({"organization": "acme", "level": "stopped", "reason": "unpaid"});
+        let asked = ("POST", "/v1/platform/suspensions", suspension);
         let (status, _, said) = s.e.call(Roles::default(), asked.0, asked.1, asked.2).await;
         assert_eq!(status, 200, "{said}");
     };
-    let let_in = s.patch(&ann, freeze).await;
+    let let_in = s.patch(&ann, suspension).await;
     for (status, v) in [let_in, s.change_network(&ann).await] {
-        assert_eq!((status, reason(&v)), (403, &json!("FROZEN")), "{v}");
+        assert_eq!((status, reason(&v)), (403, &json!("SUSPENDED")), "{v}");
     }
     assert_eq!(s.e.store.get(&at(NETWORK_KEY)).await.unwrap(), was);
 
     const IDP: &str = "/v1/orgs/acme/identityProviders/idp";
     let known = json!({"acknowledge_lock_out": true});
     let stop = |by: &str| request("POST", &format!("{IDP}:disable"), by, known.clone());
-    // Who may not stop it is told so, and not of the freeze.
+    // Who may not stop it is told so, and not of the suspension.
     let (status, _, v) = s.send(stop(&ann)).await;
     assert_eq!(status, 403, "{v}");
-    assert_ne!(reason(&v), "FROZEN", "{v}");
+    assert_ne!(reason(&v), "SUSPENDED", "{v}");
     let (status, _, v) = s.send(stop(&ada)).await;
     assert_eq!(status, 200, "{v}");
     assert_eq!(s.get(WHOAMI, &ada).await.0, 401);
@@ -1335,7 +1337,7 @@ async fn who_stops_their_own_provider_is_asked_first() {
     s.e.grant(&org(), "admin", "ada").await;
     let make = json!({"spec": {"issuer": "https://corp.example", "audiences": ["torngat"]}});
     let new = format!("{ALL}?identity_provider_id=corp");
-    testing::open_emergency_account(&s.e.store, "acme").await;
+    testing::open_super_admin(&s.e.store, "acme").await;
     s.e.done("POST", &new, make).await;
     let ada = s.signed("ada").await;
     let stop = async |provider: &str, body: Value| {
@@ -1447,7 +1449,7 @@ impl SignedIn {
 }
 
 /// Q762 a: while the record of one provider cannot be read, somebody of another one who may stop a
-/// provider does so, their own too once they say that they know it, also under a freeze, and when the
+/// provider does so, their own too once they say that they know it, also under a suspension, and when the
 /// record is damaged only between the decision and the write. Nothing else of theirs goes through, a
 /// new sign-in neither, nor does the stop of the damaged one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1497,7 +1499,7 @@ async fn a_provider_is_stopped_beside_one_that_cannot_be_read() {
     assert_eq!(s.stop(STOP_CORP, &bob, json!({})).await.0, 403);
     assert!(!s.is_stopped(CORP_KEY).await);
 
-    s.e.freeze_to(&org(), "stopped").await;
+    s.e.suspension_to(&org(), "stopped").await;
     let (status, v) = s.stop(STOP_CORP, &ada, json!({})).await;
     assert_eq!((status, &v["spec"]["disabled"]), (200, &json!(true)), "{v}");
     let (status, v) = s.stop(STOP_IDP, &ada, json!({})).await;
@@ -1737,7 +1739,7 @@ async fn a_person_without_a_role_is_denied_on_every_route_of_an_organization() {
             (crate::routes::Access::Named(_), _) => 400,
             _ if route.path.ends_with("/{request}") => 403,
             // Let in, and told that it names no other organization.
-            (crate::routes::Access::Session, _) if route.path.ends_with("/visits") => 400,
+            (crate::routes::Access::Session, _) if route.path.contains("/sessions:") => 400,
             (crate::routes::Access::SignedIn { .. } | crate::routes::Access::Session, _) => 200,
             // It takes a provider's token, and no session.
             (crate::routes::Access::Exchange, _) => 401,

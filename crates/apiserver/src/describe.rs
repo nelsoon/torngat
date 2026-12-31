@@ -29,7 +29,7 @@ use self::ids::SHARED;
 use crate::ApiError;
 use crate::access_requests::{APPROVE, CANCEL, DENY, REVOKE};
 use crate::auth::browser::{REFRESH, REGISTER};
-use crate::auth::emergency::program::REDEEM;
+use crate::auth::passkey::program::REDEEM;
 use crate::merge::{Flat, Input, Only, Tagged, Update};
 use crate::routes::{
     ACCESS_REQUEST, ACCESS_REQUESTS, Access, Call, Credential, ELIGIBILITIES, ELIGIBILITY,
@@ -628,7 +628,7 @@ fn operation(table: &Table, call: &Call, writer: &mut Writer) -> Result<Value, S
                 Access::Stranger if call.path == REDEEM => ("nobody-known", texts::REDEEM),
                 Access::Stranger if is_a_browser_s(call) => ("own-session", texts::BROWSER),
                 Access::Stranger => ("nobody-known", texts::STRANGER),
-                _ if call.verb == Verb::Post => ("own-session", texts::VISIT),
+                _ if call.verb == Verb::Post => ("own-session", texts::SWITCH),
                 _ => ("own-session", texts::OWN_SESSION),
             };
             operation["x-torngat-access"] = access.into();
@@ -664,7 +664,7 @@ fn security(call: &Call) -> Value {
     match (call.access, call.access.credential()) {
         // With a code, of nobody known yet ([`crate::auth::exchange::code`]).
         (Access::Exchange, _) => json!([{"providerToken": []}, {}]),
-        // The visit: a service account asks with its key.
+        // The switch: a service account asks with its key.
         (Access::Session, _) if call.verb == Verb::Post => {
             json!([{"adminKey": []}, {"session": []}])
         }

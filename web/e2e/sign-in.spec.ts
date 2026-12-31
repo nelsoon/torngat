@@ -51,25 +51,25 @@ const heading = (page: Page) => page.getByRole('heading', { level: 1 })
 const trouble = (page: Page) => page.getByRole('alert')
 const nameField = (page: Page) => page.getByLabel('Name of the new passkey')
 
-/** Has the API answer for a local user what it answers for the emergency account. */
+/** Has the API answer for a local user what it answers for the super admin. */
 function forUsers(api: Api) {
-  const answers = Object.entries(usual).filter(([act]) => act.includes(' emergency:'))
+  const answers = Object.entries(usual).filter(([act]) => act.includes(' passkeys:'))
   for (const [act, answer] of answers) {
     api.answers[`${act}${act.includes('?') ? '&' : '?'}account=user`] = answer
   }
 }
 
-async function openEmergency(page: Page) {
+async function openSuperAdmin(page: Page) {
   // Not only another fragment, which would not load the page again.
   await page.goto('about:blank')
   await page.goto(`${signInPage}/#acme`)
-  await press(page, 'Use the emergency account')
-  await expect(heading(page)).toHaveText('Emergency account of acme')
+  await press(page, 'Sign in as super admin')
+  await expect(heading(page)).toHaveText('Super admin of acme')
 }
 async function openCode(page: Page) {
   await page.goto('about:blank')
   await page.goto(`${signInPage}/#acme`)
-  await press(page, 'I have a code for the emergency account')
+  await press(page, 'I have a code for the super admin')
   await page.getByLabel('Code').fill(code)
   await nameField(page).fill('safe in the office')
 }
@@ -88,9 +88,9 @@ test('a code makes the passkey, and the passkey signs in', async ({ page, api })
   await press(page, 'Show the new passkey')
   await expect(heading(page)).toHaveText('The passkey is ready')
   await expect(page.getByText('"safe in the office" now opens')).toBeVisible()
-  expect(api.body('POST emergency:beginEnrolment')).toEqual({ code })
-  expect(api.body('POST emergency:enrol')).toMatchObject({ code, sealed: 'sealed-2' })
-  expect(api.body('POST emergency:confirmEnrolment')).toMatchObject({
+  expect(api.body('POST passkeys:beginEnrolment')).toEqual({ code })
+  expect(api.body('POST passkeys:enrol')).toMatchObject({ code, sealed: 'sealed-2' })
+  expect(api.body('POST passkeys:confirmEnrolment')).toMatchObject({
     code,
     name: 'safe in the office',
     answer: { sealed: 'sealed-3', user_handle: enrolment.user_id },
@@ -99,7 +99,7 @@ test('a code makes the passkey, and the passkey signs in', async ({ page, api })
   await press(page, 'Sign in now')
   await press(page, 'Sign in with the passkey')
   await expect(page).toHaveURL(`${consolePage}/orgs/acme`)
-  const { client_data_json, user_handle } = api.body('POST emergency:signIn')!
+  const { client_data_json, user_handle } = api.body('POST passkeys:signIn')!
   expect(user_handle).toBe(enrolment.user_id)
   expect(JSON.parse(Buffer.from(String(client_data_json), 'base64url').toString())).toMatchObject({
     type: 'webauthn.get',
@@ -107,7 +107,7 @@ test('a code makes the passkey, and the passkey signs in', async ({ page, api })
     origin: signInPage,
   })
   await expect(heading(page)).toHaveText('acme')
-  await expect(page.getByText('the emergency account')).toBeVisible()
+  await expect(page.getByText('the super admin')).toBeVisible()
   await expect(page.getByText('So far this account can only sign in')).toBeVisible()
 })
 
@@ -134,18 +134,18 @@ test('a local user makes a passkey with their name and code, and signs in', asyn
   const made = ['beginEnrolment', 'enrol', 'confirmEnrolment'].map((act) => `${act}?account=user`)
   expect(api.acts()).toEqual(made)
   const withName = { code, user: 'marie' }
-  for (const act of made) expect(api.body(`POST emergency:${act}`)).toMatchObject(withName)
+  for (const act of made) expect(api.body(`POST passkeys:${act}`)).toMatchObject(withName)
 
   // One more passkey is asked for by one that they have: neither a name nor a code goes with it.
   await press(page, 'Sign in now')
   api.asked.length = 0
-  api.answers['POST emergency:beginEnrolment?account=user'] = refused
+  api.answers['POST passkeys:beginEnrolment?account=user'] = refused
   await press(page, 'Add another passkey')
   await nameField(page).fill('at home')
   await press(page, 'Show a passkey the account has')
   await expect(trouble(page)).toHaveText(/This passkey did not sign you in to acme/)
   expect(api.acts()).toEqual(['challenge?purpose=enrolment&account=user', made[0]])
-  expect(Object.keys(api.body(`POST emergency:${made[0]}`)!)).toEqual(['answer'])
+  expect(Object.keys(api.body(`POST passkeys:${made[0]}`)!)).toEqual(['answer'])
 
   await press(page, 'Back')
   await press(page, 'Sign in with the passkey')
@@ -154,7 +154,7 @@ test('a local user makes a passkey with their name and code, and signs in', asyn
 })
 
 test('a code of a local user that is refused says what to look at', async ({ page, api }) => {
-  api.answers['POST emergency:beginEnrolment?account=user'] = refused
+  api.answers['POST passkeys:beginEnrolment?account=user'] = refused
   await plugIn(page)
   await page.goto(`${signInPage}/#acme`)
   await press(page, 'Sign in with a passkey')
@@ -167,10 +167,7 @@ test('a code of a local user that is refused says what to look at', async ({ pag
   expect(api.acts()).toEqual(['beginEnrolment?account=user'])
 })
 
-test('who turns back from the user sign-in is the emergency account after all', async ({
-  page,
-  api,
-}) => {
+test('who turns back from the user sign-in is the super admin after all', async ({ page, api }) => {
   await plugIn(page)
   await makeByCode(page)
   await press(page, 'Show the new passkey')
@@ -180,8 +177,8 @@ test('who turns back from the user sign-in is the emergency account after all', 
   await press(page, 'Sign in with a passkey')
   await expect(heading(page)).toHaveText('Sign in to acme with a passkey')
   await press(page, 'Back')
-  await press(page, 'Use the emergency account')
-  await expect(heading(page)).toHaveText('Emergency account of acme')
+  await press(page, 'Sign in as super admin')
+  await expect(heading(page)).toHaveText('Super admin of acme')
   api.asked.length = 0
   await press(page, 'Sign in with the passkey')
   await expect(page).toHaveURL(`${consolePage}/orgs/acme`)
@@ -194,10 +191,10 @@ test('a passkey adds another one, on another device', async ({ page, api }) => {
   await makeByCode(page)
   const [first] = await old.passkeys()
   const held = Buffer.from(first!.credentialId, 'base64').toString('base64url')
-  api.answers['POST emergency:beginEnrolment'] = {
+  api.answers['POST passkeys:beginEnrolment'] = {
     body: { ...enrolment, exclude_credentials: [held] },
   }
-  await openEmergency(page)
+  await openSuperAdmin(page)
   await press(page, 'Add another passkey')
   await nameField(page).fill('at home')
   api.asked.length = 0
@@ -219,9 +216,9 @@ test('a passkey adds another one, on another device', async ({ page, api }) => {
     'enrol',
     'confirmEnrolment',
   ])
-  expect(api.body('POST emergency:beginEnrolment')).toHaveProperty('answer.credential_id', held)
-  expect(api.body('POST emergency:enrol')).not.toHaveProperty('code')
-  expect(api.body('POST emergency:confirmEnrolment')).not.toHaveProperty('code')
+  expect(api.body('POST passkeys:beginEnrolment')).toHaveProperty('answer.credential_id', held)
+  expect(api.body('POST passkeys:enrol')).not.toHaveProperty('code')
+  expect(api.body('POST passkeys:confirmEnrolment')).not.toHaveProperty('code')
 })
 
 /** A program on this computer that waits for a code: what was sent to it. */
@@ -255,10 +252,10 @@ test('a program is let in by a form that this computer alone gets', async ({ pag
   await page.goto(`${signInPage}/#acme/program/${program.port}/${hash}`)
   await expect(heading(page)).toHaveText('Let the torngat command into acme?')
   await expect(page.getByRole('main')).toContainText(
-    'The torngat command on this computer gets full control of acme for one hour. It signs in as the emergency account.',
+    'The torngat command on this computer gets full control of acme for one hour. It signs in as the super admin.',
   )
   await expect(page.getByRole('main')).toContainText(
-    'Close this page if you did not just type torngat login --emergency.',
+    'Close this page if you did not just type torngat login --super-admin.',
   )
   // Nothing else can be done here.
   await expect(page.getByRole('main').getByRole('button')).toHaveText([
@@ -267,12 +264,12 @@ test('a program is let in by a form that this computer alone gets', async ({ pag
   expect(api.acts()).toEqual([])
   expect((await new AxeBuilder({ page }).analyze()).violations).toEqual([])
 
-  api.answers['POST emergency:signInProgram'] = [
+  api.answers['POST passkeys:signInProgram'] = [
     refused,
     { body: { code: programCode, expires_in: 60 } },
   ]
   await press(page, 'Let it in with the passkey')
-  await expect(trouble(page)).toHaveText(/did not open the emergency account of acme/)
+  await expect(trouble(page)).toHaveText(/did not open the super admin account of acme/)
   expect(program.got).toEqual([])
   await press(page, 'Let it in with the passkey')
   await expect(page).toHaveURL(`http://127.0.0.1:${program.port}/`)
@@ -303,13 +300,13 @@ test('a program is let in as a local user, and the page says so first', async ({
     'The torngat command on this computer signs in to acme as you, a local user, and can do there what you can.',
   )
   await expect(main).toContainText('Close this page if you did not just type torngat login --user.')
-  await expect(main).not.toContainText('emergency')
+  await expect(main).not.toContainText('super_admin')
   await expect(main.getByRole('button')).toHaveText(['Let it in with the passkey'])
   expect(api.acts()).toEqual([])
 
   const act = 'signInProgram?account=user'
   const given = { body: { code: programCode, expires_in: 60 } }
-  api.answers[`POST emergency:${act}`] = [refused, given]
+  api.answers[`POST passkeys:${act}`] = [refused, given]
   await press(page, 'Let it in with the passkey')
   await expect(trouble(page)).toHaveText(/This passkey did not sign you in to acme/)
   expect(program.got).toEqual([])
@@ -337,7 +334,7 @@ test('the page takes three parts or none', async ({ page, api }) => {
     `acme/program/4000/${hash}/`,
     `acme/program/4000/${hash}/User`,
     `acme/program/4000/${hash}/users`,
-    `acme/program/4000/${hash}/emergency`,
+    `acme/program/4000/${hash}/superAdmin`,
     `acme/program/4000/${hash}/user/`,
     `acme/program/4000/${hash}/user/more`,
     `acme/program/4000/user/${hash}`,
@@ -358,7 +355,7 @@ test('the page takes three parts or none', async ({ page, api }) => {
   await expect(heading(page)).toHaveText('Let the torngat command into acme?')
   await page.evaluate((to) => (location.hash = to), `beta/program/4000/${hash}`)
   await expect(heading(page)).toHaveText('Let the torngat command into beta?')
-  await expect(page.getByRole('main')).toContainText('It signs in as the emergency account.')
+  await expect(page.getByRole('main')).toContainText('It signs in as the super admin.')
   await page.evaluate((to) => (location.hash = to), `beta/program/4000/${hash}/user`)
   await expect(page.getByRole('main')).toContainText('as you, a local user')
   await page.evaluate(() => (location.hash = 'acme'))
@@ -376,14 +373,14 @@ test('nothing is asked of the API or of a device before a press', async ({ page,
     navigator.credentials.get = asked
     navigator.credentials.create = asked
   })
-  await openEmergency(page)
+  await openSuperAdmin(page)
   await press(page, 'Add another passkey')
   await openCode(page)
   expect(api.acts()).toEqual([])
 })
 
 for (const [title, answer, words] of [
-  ['refused', refused, 'This passkey did not open the emergency account of acme. Try once more.'],
+  ['refused', refused, 'This passkey did not open the super admin account of acme. Try once more.'],
   ['busy, with a time', busy, 'The platform is busy.'],
   ['the challenge is over', over, 'That took too long'],
   ['too many tries', failure(429, 'RESOURCE_EXHAUSTED'), 'Wait a minute'],
@@ -395,8 +392,8 @@ for (const [title, answer, words] of [
   test(`a sign-in that fails says what to do: ${title}`, async ({ page, api }) => {
     await plugIn(page)
     await makeByCode(page)
-    api.answers['POST emergency:signIn'] = [answer, { status: 201, body: {} }]
-    await openEmergency(page)
+    api.answers['POST passkeys:signIn'] = [answer, { status: 201, body: {} }]
+    await openSuperAdmin(page)
     await press(page, 'Sign in with the passkey')
     await expect(trouble(page)).toContainText(words)
     await expect(trouble(page)).toBeFocused()
@@ -414,8 +411,8 @@ for (const [title, answer, words] of [
 }
 
 test('a busy platform is asked again by itself, three times', async ({ page, api }) => {
-  api.answers['POST emergency:challenge'] = busy
-  await openEmergency(page)
+  api.answers['POST passkeys:challenge'] = busy
+  await openSuperAdmin(page)
   // The second press does nothing: one request at a time.
   await page.getByRole('button', { name: 'Sign in with the passkey' }).dblclick()
   await expect(page.getByRole('status')).toHaveText(/trying again in 1 s/)
@@ -424,8 +421,8 @@ test('a busy platform is asked again by itself, three times', async ({ page, api
 })
 
 test('a long wait is told and not waited for', async ({ page, api }) => {
-  api.answers['POST emergency:challenge'] = failure(503, 'UNAVAILABLE', {}, { 'retry-after': '30' })
-  await openEmergency(page)
+  api.answers['POST passkeys:challenge'] = failure(503, 'UNAVAILABLE', {}, { 'retry-after': '30' })
+  await openSuperAdmin(page)
   await press(page, 'Sign in with the passkey')
   await expect(trouble(page)).toHaveText(/The platform is busy/)
   expect(api.acts()).toEqual(['challenge'])
@@ -451,13 +448,13 @@ test('a touch that does not come ends nothing', async ({ page, api }) => {
 test('who leaves a step ends what it asked for', async ({ page, api }) => {
   const key = await plugIn(page)
   await key.takeAway()
-  await openEmergency(page)
+  await openSuperAdmin(page)
   await press(page, 'Sign in with the passkey')
   await expect(page.getByRole('status')).toHaveText(/it asks for the passkey/)
   await press(page, 'Back')
   await expect(heading(page)).toHaveText('Sign in')
   await expect(heading(page)).toBeFocused()
-  await press(page, 'Use the emergency account')
+  await press(page, 'Sign in as super admin')
   await expect(page.getByRole('status')).toHaveText('')
   await expect(trouble(page)).toHaveCount(0)
   expect(api.acts()).toEqual(['challenge'])
@@ -482,10 +479,10 @@ for (const [title, act, answer, words] of [
   ['a change beside it', 'beginEnrolment', over, 'Something changed meanwhile. Begin again.'],
   ['an organization in use', 'beginEnrolment', failure(409, 'ALREADY_EXISTS'), 'is in use already'],
   [
-    'a frozen organization',
+    'a suspended organization',
     'beginEnrolment',
-    failure(403, 'PERMISSION_DENIED', { details: [{ reason: 'FROZEN' }] }),
-    'acme is frozen by the platform.',
+    failure(403, 'PERMISSION_DENIED', { details: [{ reason: 'SUSPENDED' }] }),
+    'acme is suspended by the platform.',
   ],
   ['a device that is not accepted', 'enrol', over, 'the device was not accepted'],
   ['no place for it now', 'enrol', busy, 'The platform is busy.'],
@@ -501,7 +498,7 @@ for (const [title, act, answer, words] of [
 ] as const) {
   test(`${title}: the form is there, as it was`, async ({ page, api }) => {
     await plugIn(page)
-    api.answers[`POST emergency:${act}`] = answer
+    api.answers[`POST passkeys:${act}`] = answer
     await openCode(page)
     await press(page, 'Make the passkey')
     if (act === 'confirmEnrolment') await press(page, 'Show the new passkey')
@@ -519,8 +516,8 @@ for (const [title, act, answer, words] of [
 test('a last step without an answer may have been done, and it is said', async ({ page, api }) => {
   await plugIn(page)
   await makeByCode(page)
-  api.answers['POST emergency:confirmEnrolment'] = 'nothing'
-  api.answers['POST emergency:beginEnrolment'] = refused
+  api.answers['POST passkeys:confirmEnrolment'] = 'nothing'
+  api.answers['POST passkeys:beginEnrolment'] = refused
   await press(page, 'Show the new passkey')
   await expect(trouble(page)).toHaveText(/cannot be reached.*it may be ready all the same/)
   // It was: the code is used.
@@ -534,7 +531,7 @@ test('another passkey than the new one is not sent', async ({ page, api }) => {
   await press(page, 'Show the new passkey')
   await expect(heading(page)).toHaveText('The passkey is ready')
   const isLast = () => api.acts().filter((act) => act === 'confirmEnrolment').length
-  await openEmergency(page)
+  await openSuperAdmin(page)
   await press(page, 'Add another passkey')
   await nameField(page).fill('at home')
   await press(page, 'Show a passkey the account has')
@@ -560,8 +557,8 @@ for (const act of ['challenge', 'beginEnrolment'] as const) {
     const key = await plugIn(page)
     await key.takeAway()
     const body = act === 'challenge' ? challenge : enrolment
-    api.answers[`POST emergency:${act}`] = { body: { ...body, expires_in: 2 } }
-    await (act === 'challenge' ? openEmergency(page) : openCode(page))
+    api.answers[`POST passkeys:${act}`] = { body: { ...body, expires_in: 2 } }
+    await (act === 'challenge' ? openSuperAdmin(page) : openCode(page))
     await press(page, act === 'challenge' ? 'Sign in with the passkey' : 'Make the passkey')
     await expect(page.getByRole('status')).toHaveText(/it asks for the passkey/)
     await expect(trouble(page)).toHaveText(/That took too long/)
@@ -570,7 +567,7 @@ for (const act of ['challenge', 'beginEnrolment'] as const) {
 
 test('a challenge that is over is not shown to a device', async ({ page, api }) => {
   await plugIn(page)
-  api.answers['POST emergency:enrol'] = { body: { ...challenge, expires_in: 1 } }
+  api.answers['POST passkeys:enrol'] = { body: { ...challenge, expires_in: 1 } }
   await makeByCode(page)
   await page.waitForTimeout(1_100)
   await press(page, 'Show the new passkey')
@@ -581,8 +578,8 @@ test('a challenge that is over is not shown to a device', async ({ page, api }) 
 })
 
 test('an API that never answers is given up', async ({ page, api }) => {
-  api.answers['POST emergency:challenge'] = 'silence'
-  await openEmergency(page)
+  api.answers['POST passkeys:challenge'] = 'silence'
+  await openSuperAdmin(page)
   await press(page, 'Sign in with the passkey')
   await expect(page.getByRole('status')).toHaveText('Asking the platform…')
   await expect(trouble(page)).toHaveText(/cannot be reached/, { timeout: 20_000 })
@@ -602,16 +599,16 @@ test('another address fills in its organization, but not while a step is under w
   await page.goto(`${signInPage}/#acme`)
   await go('beta')
   await expect(page.getByLabel('Organization')).toHaveValue('beta')
-  await press(page, 'Use the emergency account')
+  await press(page, 'Sign in as super admin')
   await go('gamma')
-  await expect(heading(page)).toHaveText('Emergency account of beta')
+  await expect(heading(page)).toHaveText('Super admin of beta')
 })
 
 test('a full account is said when a passkey is added', async ({ page, api }) => {
   await plugIn(page)
   await makeByCode(page)
-  api.answers['POST emergency:beginEnrolment'] = over
-  await openEmergency(page)
+  api.answers['POST passkeys:beginEnrolment'] = over
+  await openSuperAdmin(page)
   await press(page, 'Add another passkey')
   await nameField(page).fill('at home')
   await press(page, 'Show a passkey the account has')
@@ -622,12 +619,12 @@ test('what cannot be right is not sent', async ({ page, api }) => {
   await page.goto(`${signInPage}/#Not%20a%20name`)
   await expect(page.getByLabel('Organization')).toHaveValue('')
   await page.getByLabel('Organization').fill('../acme')
-  await press(page, 'I have a code for the emergency account')
+  await press(page, 'I have a code for the super admin')
   await expect(page.getByLabel('Organization')).toBeFocused()
-  await press(page, 'Use the emergency account')
+  await press(page, 'Sign in as super admin')
   await expect(page.getByText('Small letters, digits and dashes')).toBeVisible()
   await page.getByLabel('Organization').fill(' acme ')
-  await press(page, 'I have a code for the emergency account')
+  await press(page, 'I have a code for the super admin')
   await page.getByLabel('Code').fill(code.slice(0, -1))
   await press(page, 'Make the passkey')
   await expect(page.getByLabel('Code')).toBeFocused()
@@ -656,10 +653,10 @@ test('the whole way by the keyboard alone', async ({ page }) => {
   await expect(page.getByLabel('Organization')).toBeVisible()
   await page.keyboard.press('Tab')
   await page.keyboard.type('acme')
-  await enter('Use the emergency account')
-  await expect(heading(page)).toHaveText('Emergency account of acme')
+  await enter('Sign in as super admin')
+  await expect(heading(page)).toHaveText('Super admin of acme')
   await enter('Back')
-  await enter('I have a code for the emergency account')
+  await enter('I have a code for the super admin')
   await expect(heading(page)).toBeFocused()
   await page.keyboard.press('Tab')
   await page.keyboard.type(code)
@@ -780,7 +777,7 @@ for (const colorScheme of ['light', 'dark'] as const) {
     await plugIn(page)
     await page.goto(`${signInPage}/#acme`)
     await check('Sign in')
-    await press(page, 'I have a code for the emergency account')
+    await press(page, 'I have a code for the super admin')
     await press(page, 'Make the passkey')
     await check('Make a passkey for acme')
     await makeByCode(page)
@@ -788,10 +785,10 @@ for (const colorScheme of ['light', 'dark'] as const) {
     await press(page, 'Show the new passkey')
     await check('The passkey is ready')
     await press(page, 'Sign in now')
-    api.answers['POST emergency:signIn'] = refused
+    api.answers['POST passkeys:signIn'] = refused
     await press(page, 'Sign in with the passkey')
     await expect(trouble(page)).toBeVisible()
-    await check('Emergency account of acme')
+    await check('Super admin of acme')
     await press(page, 'Add another passkey')
     await check('Add a passkey to acme')
     await nameField(page).fill('at home')

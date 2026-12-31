@@ -2,7 +2,7 @@
 
 /// The ids of the calls that share a permission or need none. Every other call is named after its
 /// permission.
-pub(super) const SHARED: [(&str, &str); 115] = [
+pub(super) const SHARED: [(&str, &str); 116] = [
     (
         "PATCH /v1/orgs/{org}/projects/{project}/instances/{instance}",
         "compute.instances.update",
@@ -165,31 +165,31 @@ pub(super) const SHARED: [(&str, &str); 115] = [
     ),
     (
         "GET /v1/orgs/{org}/constraints/custom",
-        "tenancy.customLimits.list",
+        "tenancy.customConstraints.list",
     ),
     (
         "POST /v1/orgs/{org}/constraints/custom",
-        "tenancy.customLimits.create",
+        "tenancy.customConstraints.create",
     ),
     (
         "DELETE /v1/orgs/{org}/constraints/custom",
-        "tenancy.customLimits.deleteUnreadable",
+        "tenancy.customConstraints.deleteUnreadable",
     ),
     (
         "POST /v1/orgs/{org}/constraints/custom:test",
-        "tenancy.customLimits.test",
+        "tenancy.customConstraints.test",
     ),
     (
-        "GET /v1/orgs/{org}/constraints/custom/{limit}",
-        "tenancy.customLimits.get",
+        "GET /v1/orgs/{org}/constraints/custom/{constraint}",
+        "tenancy.customConstraints.get",
     ),
     (
-        "PATCH /v1/orgs/{org}/constraints/custom/{limit}",
-        "tenancy.customLimits.update",
+        "PATCH /v1/orgs/{org}/constraints/custom/{constraint}",
+        "tenancy.customConstraints.update",
     ),
     (
-        "DELETE /v1/orgs/{org}/constraints/custom/{limit}",
-        "tenancy.customLimits.delete",
+        "DELETE /v1/orgs/{org}/constraints/custom/{constraint}",
+        "tenancy.customConstraints.delete",
     ),
     ("GET /v1/orgs/{org}/catalog/images", "catalog.images.list"),
     (
@@ -271,12 +271,12 @@ pub(super) const SHARED: [(&str, &str); 115] = [
     ("PUT /v1/platform/quotas/{org}", "platform.quotas.update"),
     ("DELETE /v1/platform/quotas/{org}", "platform.quotas.delete"),
     (
-        "POST /v1/platform/freezes:lift",
-        "platform.freezes.liftUnreadable",
+        "POST /v1/platform/suspensions:resume",
+        "platform.suspensions.resumeUnreadable",
     ),
     (
-        "POST /v1/platform/freezes/{id}:lift",
-        "platform.freezes.lift",
+        "POST /v1/platform/suspensions/{id}:resume",
+        "platform.suspensions.resume",
     ),
     ("GET /v1/orgs/{org}/whoami", "iam.whoami.get"),
     ("GET /v1/orgs/{org}/tagKeys", "iam.tagKeys.list"),
@@ -341,54 +341,52 @@ pub(super) const SHARED: [(&str, &str); 115] = [
         "iam.sessions.refreshCurrent",
     ),
     ("GET /v1/orgs/{org}/signIn", "iam.signIn.listProviders"),
-    ("POST /v1/orgs/{org}/visits", "iam.visits.create"),
+    ("POST /v1/orgs/{org}/sessions:switch", "iam.sessions.switch"),
     (
-        "POST /v1/orgs/{org}/emergency:challenge",
-        "iam.emergency.challenge",
+        "POST /v1/orgs/{org}/sessions:impersonate",
+        "iam.sessions.impersonate",
     ),
     (
-        "POST /v1/orgs/{org}/emergency:signIn",
-        "iam.emergency.signIn",
+        "POST /v1/orgs/{org}/passkeys:challenge",
+        "iam.passkeys.challenge",
     ),
+    ("POST /v1/orgs/{org}/passkeys:signIn", "iam.passkeys.signIn"),
     (
-        "POST /v1/orgs/{org}/emergency:signInProgram",
-        "iam.emergency.signInProgram",
+        "POST /v1/orgs/{org}/passkeys:signInProgram",
+        "iam.passkeys.signInProgram",
     ),
+    ("POST /v1/orgs/{org}/passkeys:redeem", "iam.passkeys.redeem"),
     (
-        "POST /v1/orgs/{org}/emergency:redeem",
-        "iam.emergency.redeem",
+        "POST /v1/orgs/{org}/passkeys:beginEnrolment",
+        "iam.passkeys.beginEnrolment",
     ),
+    ("POST /v1/orgs/{org}/passkeys:enrol", "iam.passkeys.enrol"),
     (
-        "POST /v1/orgs/{org}/emergency:beginEnrolment",
-        "iam.emergency.beginEnrolment",
-    ),
-    ("POST /v1/orgs/{org}/emergency:enrol", "iam.emergency.enrol"),
-    (
-        "POST /v1/orgs/{org}/emergency:confirmEnrolment",
-        "iam.emergency.confirmEnrolment",
+        "POST /v1/orgs/{org}/passkeys:confirmEnrolment",
+        "iam.passkeys.confirmEnrolment",
     ),
     (
         "GET /v1/orgs/{org}/serviceAccounts/{account}",
         "iam.serviceAccounts.get",
     ),
     (
-        "GET /v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations",
-        "iam.serviceAccounts.listOutside",
+        "GET /v1/orgs/{org}/serviceAccounts/{account}/externalOrganizations",
+        "iam.serviceAccounts.listExternal",
     ),
     (
-        "GET /v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations/{other}",
-        "iam.serviceAccounts.getOutside",
+        "GET /v1/orgs/{org}/serviceAccounts/{account}/externalOrganizations/{other}",
+        "iam.serviceAccounts.getExternal",
     ),
     (
-        "PUT /v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations/{other}",
-        "iam.serviceAccounts.allowOutside",
+        "PUT /v1/orgs/{org}/serviceAccounts/{account}/externalOrganizations/{other}",
+        "iam.serviceAccounts.allowExternal",
     ),
     (
-        "POST /v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations/{other}:newReference",
-        "iam.serviceAccounts.newOutsideReference",
+        "POST /v1/orgs/{org}/serviceAccounts/{account}/externalOrganizations/{other}:newExternalId",
+        "iam.serviceAccounts.newExternalId",
     ),
     (
-        "DELETE /v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations/{other}",
-        "iam.serviceAccounts.deleteOutside",
+        "DELETE /v1/orgs/{org}/serviceAccounts/{account}/externalOrganizations/{other}",
+        "iam.serviceAccounts.deleteExternal",
     ),
 ];

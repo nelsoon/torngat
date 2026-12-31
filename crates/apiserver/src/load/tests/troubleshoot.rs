@@ -84,7 +84,7 @@ impl Env {
             // There since the first time.
             200 | 409 => &["allowed"],
             503 => &["undecided"],
-            403 if reason == "FROZEN" => &["frozen"],
+            403 if reason == "SUSPENDED" => &["suspended"],
             403 if is_sure => &["denied"],
             403 => &["denied", "depends_on_groups"],
             other => unreachable!("{other}: {v}"),
@@ -97,7 +97,7 @@ impl Env {
 }
 
 /// What is told of somebody is what their own request gets, in each way that it can go: a role on the
-/// project or above it, one of the organization's own, a group, a condition, a deny rule and a freeze.
+/// project or above it, one of the organization's own, a group, a condition, a deny rule and a suspension.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn what_is_told_is_what_their_own_request_gets() {
     let mut e = Env::new().await;
@@ -166,17 +166,20 @@ async fn what_is_told_is_what_their_own_request_gets() {
     }
     e.no_rule("no-changes").await;
 
-    let freeze = e.freeze_to(&web(), "changes").await;
-    let all = ["allowed", "denied", "depends_on_groups", "frozen"];
+    let suspension = e.suspension_to(&web(), "changes").await;
+    let all = ["allowed", "denied", "depends_on_groups", "suspended"];
     assert_eq!(all_as_own().await, all);
     let told = e.why_as_own("eddy", None, "POST").await;
     let held = json!({
-        "node": node(&web()), "uid": freeze, "level": "changes", "reason": "unpaid",
+        "node": node(&web()), "uid": suspension, "level": "changes", "reason": "unpaid",
     });
-    assert_eq!(told["freeze"], held);
+    assert_eq!(told["suspension"], held);
     // It is told beside another reason, and not where it refuses nothing.
-    assert_eq!(e.why_as_own("vera", None, "POST").await["freeze"], held);
-    assert_eq!(e.why_as_own("vera", None, "GET").await.get("freeze"), None);
+    assert_eq!(e.why_as_own("vera", None, "POST").await["suspension"], held);
+    assert_eq!(
+        e.why_as_own("vera", None, "GET").await.get("suspension"),
+        None
+    );
     e.store.shutdown().await.unwrap();
 }
 
@@ -321,17 +324,17 @@ async fn a_role_on_a_folder_is_told_in_its_projects() {
 }
 
 /// What a decision needs and cannot read is told as such, and is no error of the question: a deny rule,
-/// which stops everyone's question but the emergency account's, and another record.
+/// which stops everyone's question but the super admin's, and another record.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn what_cannot_be_read_is_told_as_undecided() {
     let e = Env::new().await;
-    let (_, account) = e.emergency().await;
+    let (_, account) = e.super_admin().await;
     e.grant(&org(), "admin", "ada").await;
     let asks = async |who| {
         let body = question(person("ada"), LIST, &web());
         e.asked(who, "POST", WHY, body).await
     };
-    let emergency = || As::emergency(e.acme, account.uid());
+    let emergency = || As::super_admin(e.acme, account.uid());
     e.put_rule("broken", b"x".to_vec()).await;
     let (status, v) = asks(e.user("ada")).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{v}");
@@ -350,7 +353,7 @@ async fn what_cannot_be_read_is_told_as_undecided() {
     e.store.shutdown().await.unwrap();
 }
 
-/// Who may ask: who holds the permission on the organization, under a freeze too, unless a deny rule keeps
+/// Who may ask: who holds the permission on the organization, under a suspension too, unless a deny rule keeps
 /// it from them. One on a project may not, nor who has no role; and a rule on the reads of role bindings
 /// does not stop it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -373,9 +376,9 @@ async fn who_may_ask_why() {
         got
     };
     assert_eq!(all().await, [200, 200, 403, 403, 403]);
-    let freeze = e.freeze_to(&org(), "stopped").await;
+    let suspension = e.suspension_to(&org(), "stopped").await;
     assert_eq!(all().await, [200, 200, 403, 403, 403]);
-    e.lift(&freeze).await;
+    e.resume(&suspension).await;
     for (names, want) in [
         (
             [

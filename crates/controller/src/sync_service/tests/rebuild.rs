@@ -1,6 +1,6 @@
 //! A controller whose index lost its watch and was built again, while its nodes took their
 //! streams from another controller (#663): what it would send a node at a revision of the index's
-//! own (the node's roles, its networks, the list of controllers; the freezes: see `freeze`).
+//! own (the node's roles, its networks, the list of controllers; the suspensions: see `suspension`).
 
 use std::sync::atomic::Ordering::SeqCst;
 

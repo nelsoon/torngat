@@ -135,13 +135,13 @@ mod tests {
         assert!(serde_json::from_str::<WhoAmI>(&silent).is_err());
 
         // Of somebody of another organization, and of nobody else, it says so.
-        let mut visitor = user(Groups::NotStated);
-        if let WhoAmI::User { guest, .. } = &mut visitor {
+        let mut guest = user(Groups::NotStated);
+        if let WhoAmI::User { guest, .. } = &mut guest {
             *guest = true;
         }
         let known = known_user("null").replacen(r#""user","#, r#""user","guest":true,"#, 1);
-        assert_eq!(serde_json::to_string(&visitor).unwrap(), known);
-        assert_eq!(serde_json::from_str::<WhoAmI>(&known).unwrap(), visitor);
+        assert_eq!(serde_json::to_string(&guest).unwrap(), known);
+        assert_eq!(serde_json::from_str::<WhoAmI>(&known).unwrap(), guest);
 
         // The name of a local user goes beside the uid that they are known by.
         let mut local = user(Groups::NotStated);

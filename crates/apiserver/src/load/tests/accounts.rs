@@ -21,8 +21,8 @@ use torngat_pki::admin::AdminFingerprint;
 use tokio::sync::oneshot;
 use torngat_store::{MAX_SET_BYTES, MAX_SET_KEYS, Operation};
 
-use super::freeze::LEVELS;
 use super::grants::{ACME, WEB, parsed};
+use super::suspension::LEVELS;
 use super::*;
 use crate::tenancy::race_tests::{Meanwhile, change_state};
 
@@ -492,13 +492,13 @@ async fn every_write_of_an_account_moves_the_organization_s_state_key() {
 }
 
 /// #556: an account that is disabled already and is disabled again is not written, nor the organization's
-/// state key, so under a freeze, which lets it through, nothing is held back by it.
+/// state key, so under a suspension, which lets it through, nothing is held back by it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_account_disabled_again_leaves_the_state_key() {
     let e = Env::new().await;
     e.done("POST", &format!("{ALL}?service_account_id=app"), json!({}))
         .await;
-    e.freeze_to(&org(), "stopped").await;
+    e.suspension_to(&org(), "stopped").await;
     let account = format!("{ALL}/app");
     let first = e.done("PATCH", &account, is_disabled(true)).await;
     let last = e.moved().await;
@@ -761,11 +761,11 @@ async fn a_change_that_leaves_disabled_out_enables_no_account() {
     e.store.shutdown().await.unwrap();
 }
 
-/// Q754: an administrator of a frozen organization, and an administrator's key, take a key from an
-/// account at each level, also by a request that was let in before the freeze, and change nothing else
+/// Q754: an administrator of a suspended organization, and an administrator's key, take a key from an
+/// account at each level, also by a request that was let in before the suspension, and change nothing else
 /// of an account but turning it off (the next test): they add no key, make or delete no account.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_frozen_customer_can_still_remove_an_account_s_key() {
+async fn a_suspended_customer_can_still_remove_an_account_s_key() {
     let e = Env::new().await;
     e.grant(&org(), "admin", "ann").await;
     let account = format!("{ALL}/app");
@@ -781,9 +781,9 @@ async fn a_frozen_customer_can_still_remove_an_account_s_key() {
             json!({}),
             "iam/orgs/acme/serviceaccounts/app",
         );
-        let mut freeze = String::new();
-        let frozen = async || freeze = e.freeze_to(&org(), level).await;
-        let (status, body) = e.call_then(e.user("ann"), was_let_in, frozen).await;
+        let mut suspension = String::new();
+        let suspended = async || suspension = e.suspension_to(&org(), level).await;
+        let (status, body) = e.call_then(e.user("ann"), was_let_in, suspended).await;
         assert_eq!(status, StatusCode::OK, "{level}: {body}");
         e.keys_follow_their_accounts().await;
 
@@ -798,13 +798,13 @@ async fn a_frozen_customer_can_still_remove_an_account_s_key() {
             let by_key = e.call(Roles::default(), method, &uri, body).await;
             for (status, _, body) in [by_ann, by_key] {
                 assert_eq!(status, StatusCode::FORBIDDEN, "{level} {method}: {body}");
-                assert!(body.contains("FROZEN"), "{level} {method}: {body}");
+                assert!(body.contains("SUSPENDED"), "{level} {method}: {body}");
             }
         }
         assert_eq!(e.store.export().await.unwrap(), before, "{level}");
         e.done("DELETE", &format!("{keys}/old"), json!({})).await;
         assert!(e.accounts().await["app"].keys.is_empty(), "{level}");
-        e.lift(&freeze).await;
+        e.resume(&suspension).await;
         e.done("DELETE", &account, json!({})).await;
     }
     e.store.shutdown().await.unwrap();
@@ -879,12 +879,12 @@ async fn the_addresses_of_an_account_are_those_of_each_of_its_keys() {
     e.store.shutdown().await.unwrap();
 }
 
-/// Q754: under a freeze an account is turned off, at each level and by whoever may, also by a request
-/// let in before the freeze and with the account sent back as it was read. It is not turned on again,
+/// Q754: under a suspension an account is turned off, at each level and by whoever may, also by a request
+/// let in before the suspension and with the account sent back as it was read. It is not turned on again,
 /// also not by a request let in before, and what turns it off and asks for anything else is refused
-/// for the freeze, as every other change is. Who may not change an account is told that.
+/// for the suspension, as every other change is. Who may not change an account is told that.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_frozen_customer_can_still_turn_an_account_off() {
+async fn a_suspended_customer_can_still_turn_an_account_off() {
     const APP: &str = "/v1/orgs/acme/serviceAccounts/app";
     const RECORD: &str = "iam/orgs/acme/serviceaccounts/app";
     let e = Env::new().await;
@@ -907,19 +907,19 @@ async fn a_frozen_customer_can_still_turn_an_account_off() {
         json!({"etag": etag, "spec": {"disabled": false}})
     };
     for level in LEVELS {
-        let mut freeze = String::new();
-        let frozen = async || freeze = e.freeze_to(&org(), level).await;
+        let mut suspension = String::new();
+        let suspended = async || suspension = e.suspension_to(&org(), level).await;
         let off = ("PATCH", APP, is_disabled(true), RECORD);
-        let (status, body) = e.call_then(e.user("ann"), off, frozen).await;
+        let (status, body) = e.call_then(e.user("ann"), off, suspended).await;
         assert_eq!(status, StatusCode::OK, "{level}: {body}");
         assert!(disabled().await, "{level}");
-        e.lift(&freeze).await;
+        e.resume(&suspension).await;
 
         let let_in = ("PATCH", APP, on().await, RECORD);
-        let frozen = async || freeze = e.freeze_to(&org(), level).await;
-        let (status, body) = e.call_then(e.user("ann"), let_in, frozen).await;
+        let suspended = async || suspension = e.suspension_to(&org(), level).await;
+        let (status, body) = e.call_then(e.user("ann"), let_in, suspended).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{level}: {body}");
-        assert!(body.contains("FROZEN"), "{level}: {body}");
+        assert!(body.contains("SUSPENDED"), "{level}: {body}");
         assert!(disabled().await, "{level}");
 
         let before = e.store.export().await.unwrap();
@@ -944,14 +944,14 @@ async fn a_frozen_customer_can_still_turn_an_account_off() {
             let by_key = e.call(Roles::default(), "PATCH", APP, asked.clone()).await;
             for (status, _, body) in [by_ann, by_key] {
                 assert_eq!(status, StatusCode::FORBIDDEN, "{level} {asked}: {body}");
-                assert!(body.contains("FROZEN"), "{level} {asked}: {body}");
+                assert!(body.contains("SUSPENDED"), "{level} {asked}: {body}");
             }
         }
         let (status, _, body) = e
             .call(e.user("eddy"), "PATCH", APP, is_disabled(true))
             .await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{level}: {body}");
-        assert!(!body.contains("FROZEN"), "{level}: {body}");
+        assert!(!body.contains("SUSPENDED"), "{level}: {body}");
         // It is off already: nothing is written.
         for asked in [is_disabled(true), read_with(true).await] {
             let by_ann = e.call(e.user("ann"), "PATCH", APP, asked.clone()).await;
@@ -959,12 +959,12 @@ async fn a_frozen_customer_can_still_turn_an_account_off() {
             e.done("PATCH", APP, asked).await;
         }
         assert_eq!(e.store.export().await.unwrap(), before, "{level}");
-        e.lift(&freeze).await;
+        e.resume(&suspension).await;
 
-        // Asked under the freeze, with the etag that it was read with and not with an older one.
+        // Asked under the suspension, with the etag that it was read with and not with an older one.
         let stale = json!({"etag": on().await["etag"], "spec": {"disabled": true}});
         e.done("PATCH", APP, on().await).await;
-        let freeze = e.freeze_to(&org(), level).await;
+        let suspension = e.suspension_to(&org(), level).await;
         let (status, _, body) = e.call(e.user("ann"), "PATCH", APP, stale).await;
         assert_eq!(status, StatusCode::CONFLICT, "{level}: {body}");
         assert!(!disabled().await, "{level}");
@@ -972,7 +972,7 @@ async fn a_frozen_customer_can_still_turn_an_account_off() {
         let (status, _, body) = e.call(e.user("ann"), "PATCH", APP, read).await;
         assert_eq!(status, StatusCode::OK, "{level}: {body}");
         assert!(disabled().await, "{level}");
-        e.lift(&freeze).await;
+        e.resume(&suspension).await;
         e.done("PATCH", APP, on().await).await;
     }
     e.store.shutdown().await.unwrap();

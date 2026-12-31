@@ -842,7 +842,7 @@ async fn a_list_of_projects_with_a_parent_has_what_is_directly_in_it() {
     e.make("m", None).await;
     e.make("m2", None).await;
     e.make("sub", Some("m")).await;
-    testing::lift_quotas(&e.store).await;
+    testing::resume_quotas(&e.store).await;
     // More than are read at once.
     let own: Vec<String> = (0..20).map(|i| format!("p{i:02}")).collect();
     let new = |n: &str, parent: &str| format!("{PROJECTS}?project_id={n}&parent={parent}");

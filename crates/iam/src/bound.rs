@@ -20,7 +20,7 @@ use crate::session::{present, present_time};
 pub(crate) enum BoundKey {
     Nothing,
     Browser(Box<BoundBrowser>),
-    /// Of a service's visit, its key. Else something that nothing enforces.
+    /// Of an impersonation, its key. Else something that nothing enforces.
     Other(Value),
 }
 

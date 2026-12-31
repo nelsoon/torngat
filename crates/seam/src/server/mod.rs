@@ -20,7 +20,7 @@
 //! Since protocol 6 (#144 S2-6b) a server is one run of its controller program ([`Program`]:
 //! its run and its mode, which `Describe` gives and every other call names), serves a handle of
 //! the first form only ([`Server::new`] refuses the second), and serves the serving socket the two
-//! services the controller program asks of the serving program: the boot proof's relay
+//! services the controller program asks of the serving program: the boot attestation's relay
 //! ([`Server::relay`], [`crate::relay::RelayOverSeam`]) and the serving program's state
 //! ([`Server::serving`]), each one call at a time, a newer one in place of the older.
 
@@ -87,7 +87,7 @@ const SHARED_CALLS: &[&str] = store_calls![
 ];
 
 /// The calls the serving program may make (`seam.proto`): every call of `Store`, every
-/// operation, and since protocol 6 the two services asked the other way, the boot proof's relay
+/// operation, and since protocol 6 the two services asked the other way, the boot attestation's relay
 /// and its state.
 pub const SERVING_CALLS: &[&[&str]] = &[
     SHARED_CALLS,
@@ -429,7 +429,7 @@ pub struct Server {
     program: Program,
     /// The release `Describe` gives: [`RELEASE`].
     release: &'static str,
-    /// The boot proof's relay, which each `Relay.ProveBoot` call attaches.
+    /// The boot attestation's relay, which each `Relay.ProveBoot` call attaches.
     relay: RelayOverSeam,
     /// Whether the serving program says it serves (`Serving.State`), and the number of the last
     /// state call, whose end sets it `false`.
@@ -528,15 +528,15 @@ impl Server {
     }
 
     /// The same, its socket's relay calls attaching to `relay` (#144 S2-6b): the controller
-    /// program makes the relay before its boot proof and its server, and gives each the same.
+    /// program makes the relay before its boot attestation and its server, and gives each the same.
     /// Without, the server has a relay of its own ([`Server::relay`]).
     pub fn with_relay(mut self, relay: RelayOverSeam) -> Self {
         self.relay = relay;
         self
     }
 
-    /// The boot proof's relay of this server's socket (a [`crate::relay::BootRelay`] for the
-    /// controller program's boot proof): each `Relay.ProveBoot` call of its serving program
+    /// The boot attestation's relay of this server's socket (a [`crate::relay::BootRelay`] for the
+    /// controller program's boot attestation): each `Relay.ProveBoot` call of its serving program
     /// attaches to it, in place of the one before. Without a call open, every proof is
     /// `NotConnected`. A socket of the scheduling caller refuses the call: its relay never
     /// carries anything.

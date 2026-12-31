@@ -173,7 +173,7 @@ impl fmt::Debug for Operation {
 ///
 /// At-rest format: a [`Command::Transaction`] entry, `version` [`TRANSACTION_VERSION`], unknown
 /// fields refused, each list refused while it is decoded once it holds more elements than its
-/// limit. The rules of [`Transaction::check`] are frozen with version 1: a change of meaning
+/// limit. The rules of [`Transaction::check`] are suspended with version 1: a change of meaning
 /// takes version 2. A later version of the same shape decodes, and is refused by `check` with
 /// its number.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

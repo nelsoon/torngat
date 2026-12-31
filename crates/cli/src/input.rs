@@ -232,8 +232,8 @@ mod tests {
         use Want::{Invalid, Refused, Taken};
         use clap::error::ErrorKind::{InvalidValue, ValueValidation};
         let positions: [(&[&str], Want, Want); 22] = [
-            (&["trust", "--ca-fingerprint", "@"], Taken, Taken),
-            (&["trust", "--ca-fingerprint=@"], Taken, Taken),
+            (&["ca", "download", "--ca-fingerprint", "@"], Taken, Taken),
+            (&["ca", "download", "--ca-fingerprint=@"], Taken, Taken),
             (&["admin-key", "add", "x", "@"], Taken, Taken),
             (
                 &["admin-key", "remove", "x", "--fingerprint", "@"],
@@ -241,12 +241,12 @@ mod tests {
                 Taken,
             ),
             (
-                &["trust", "--ca-fingerprint", "x", "--out", "@"],
+                &["ca", "download", "--ca-fingerprint", "x", "--out", "@"],
                 Refused,
                 Taken,
             ),
             (
-                &["trust", "--ca-fingerprint", "x", "--out=@"],
+                &["ca", "download", "--ca-fingerprint", "x", "--out=@"],
                 Invalid,
                 Taken,
             ),

@@ -34,6 +34,26 @@ pub(crate) const RETIRED: &[&str] = &[
     "iam.providers.get",
     "iam.providers.update",
     "iam.providers.delete",
+    // Renamed to standard terms: a stored role that names one loses that permission.
+    "tenancy.freezes.list",
+    "platform.freezes.list",
+    "platform.freezes.create",
+    "platform.freezes.get",
+    "platform.freezes.update",
+    "platform.freezes.lift",
+    "iam.outsideOrganizations.list",
+    "iam.outsideOrganizations.get",
+    "iam.outsideOrganizations.set",
+    "iam.outsideOrganizations.delete",
+    "iam.serviceAccounts.allowOutside",
+    "platform.members.forget",
+    "platform.nodes.withdrawForce",
+    "platform.newNodesSettings.get",
+    "platform.newNodesSettings.update",
+    "iam.emergency.get",
+    "iam.emergency.removePasskey",
+    "platform.organizations.getEmergencyAccount",
+    "platform.organizations.recoverEmergencyAccount",
 ];
 
 /// Adds what `permissions` imply.
@@ -333,7 +353,7 @@ mod tests {
                 uid: corp,
                 disabled: false,
             }],
-            frozen: crate::Frozen::No,
+            suspended: crate::Suspended::No,
             rules: Some(Vec::new()),
             now: None,
             answers: Default::default(),
@@ -343,7 +363,7 @@ mod tests {
             provider_uid: corp,
             id: "ann".into(),
             groups: torngat_api::identity::Groups::NotStated,
-            emergency: false,
+            super_admin: false,
         });
         (who, facts)
     }

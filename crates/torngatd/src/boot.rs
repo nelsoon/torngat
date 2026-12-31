@@ -12,9 +12,9 @@ use torngat_pki::{BOOT_POLICY_VERSION, BootPolicy};
 
 use crate::Res;
 
-/// `torngatd init --boot-proof`.
+/// `torngatd init --boot-attestation`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
-pub enum BootProof {
+pub enum BootAttestation {
     /// Required when TPMs are and this machine's own boot shows the signers to accept; otherwise
     /// optional, said plainly.
     Auto,
@@ -38,8 +38,12 @@ enum Found {
 
 /// The policy to record, and lines saying what it is and why (with the SHA-256 of every
 /// certificate recorded). With `auto` and TPMs required, a log that is there but cannot be read
-/// is an error, not a reason to record boot proof as optional.
-pub fn for_init(mode: BootProof, tpm_required: bool, log: &Path) -> Res<(BootPolicy, String)> {
+/// is an error, not a reason to record boot attestation as optional.
+pub fn for_init(
+    mode: BootAttestation,
+    tpm_required: bool,
+    log: &Path,
+) -> Res<(BootPolicy, String)> {
     let found = match read(log) {
         Err(NoLog::Missing(why)) => Found::Missing(why),
         Err(NoLog::Failed(why)) => Found::Unreadable(why),
@@ -54,26 +58,26 @@ pub fn for_init(mode: BootProof, tpm_required: bool, log: &Path) -> Res<(BootPol
         },
     };
     let required = match (mode, &found) {
-        (BootProof::Required, Found::Signers(_)) => true,
+        (BootAttestation::Required, Found::Signers(_)) => true,
         (
-            BootProof::Required,
+            BootAttestation::Required,
             Found::Missing(why) | Found::Unreadable(why) | Found::NoSigners(why),
         ) => {
             return Err(format!(
-                "--boot-proof required, but this machine's boot does not show which Secure Boot \
+                "--boot-attestation required, but this machine's boot does not show which Secure Boot \
                  certificates to accept ({why})"
             )
             .into());
         }
-        (BootProof::Auto, Found::Unreadable(why)) if tpm_required => {
+        (BootAttestation::Auto, Found::Unreadable(why)) if tpm_required => {
             return Err(format!(
                 "this machine's boot event log cannot be read ({why}): fix that, or choose with \
-                 --boot-proof optional"
+                 --boot-attestation optional"
             )
             .into());
         }
-        (BootProof::Auto, Found::Signers(_)) => tpm_required,
-        (BootProof::Auto | BootProof::Optional, _) => false,
+        (BootAttestation::Auto, Found::Signers(_)) => tpm_required,
+        (BootAttestation::Auto | BootAttestation::Optional, _) => false,
     };
     let (s, line) = match found {
         Found::Signers(s) => {
@@ -147,14 +151,14 @@ mod tests {
 
     const SEALED: &[u8] = include_bytes!("../../boottrust/tests/fixtures/eventlog-sealed.bin");
 
-    /// `init` takes boot proof as required as TPMs are when its own boot shows the signers;
+    /// `init` takes boot attestation as required as TPMs are when its own boot shows the signers;
     /// otherwise optional, with a plain line, or refused when asked for explicitly.
     #[test]
     fn init_records_its_own_boot_s_signers() {
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("log");
         std::fs::write(&log, SEALED).unwrap();
-        let (p, line) = for_init(BootProof::Auto, true, &log).unwrap();
+        let (p, line) = for_init(BootAttestation::Auto, true, &log).unwrap();
         assert!(
             p.required && !p.pk.is_empty() && p.boot.len() == 1,
             "{line}"
@@ -166,35 +170,41 @@ mod tests {
         }
         // With each certificate's subject beside its hash.
         assert!(line.lines().skip(1).all(|l| l.contains("CN=")), "{line}");
-        assert_eq!(p, for_init(BootProof::Required, false, &log).unwrap().0);
-        let (p, line) = for_init(BootProof::Auto, false, &log).unwrap();
+        assert_eq!(
+            p,
+            for_init(BootAttestation::Required, false, &log).unwrap().0
+        );
+        let (p, line) = for_init(BootAttestation::Auto, false, &log).unwrap();
         assert!(!p.required && !p.db.is_empty(), "{line}");
-        let (p, _) = for_init(BootProof::Optional, true, &log).unwrap();
+        let (p, _) = for_init(BootAttestation::Optional, true, &log).unwrap();
         assert!(!p.required && !p.db.is_empty());
 
         // A development machine: no log, or one without Secure Boot.
         let none = dir.path().join("none");
-        for mode in [BootProof::Auto, BootProof::Optional] {
+        for mode in [BootAttestation::Auto, BootAttestation::Optional] {
             let (p, line) = for_init(mode, true, &none).unwrap();
             assert!(!p.required && p.pk.is_empty() && p.boot.is_empty());
             assert!(line.contains("no boot event log"), "{line}");
         }
-        let err = for_init(BootProof::Required, true, &none).unwrap_err();
-        assert!(err.to_string().contains("--boot-proof required"), "{err}");
+        let err = for_init(BootAttestation::Required, true, &none).unwrap_err();
+        assert!(
+            err.to_string().contains("--boot-attestation required"),
+            "{err}"
+        );
         // A log that is there but cannot be read: an error while TPMs are required, never a
         // silent "optional".
         std::fs::write(&log, b"junk").unwrap();
-        let err = for_init(BootProof::Auto, true, &log).unwrap_err();
+        let err = for_init(BootAttestation::Auto, true, &log).unwrap_err();
         assert!(err.to_string().contains("does not parse"), "{err}");
-        let (p, line) = for_init(BootProof::Auto, false, &log).unwrap();
+        let (p, line) = for_init(BootAttestation::Auto, false, &log).unwrap();
         assert!(!p.required && line.contains("does not parse"), "{line}");
         std::fs::write(&log, vec![0; MAX_LOG_BYTES + 1]).unwrap();
-        let err = for_init(BootProof::Auto, true, &log).unwrap_err();
+        let err = for_init(BootAttestation::Auto, true, &log).unwrap_err();
         assert!(err.to_string().contains("larger than 1 MiB"), "{err}");
         // A log that cannot be opened (a directory stands in for one read without permission).
-        let err = for_init(BootProof::Auto, true, dir.path()).unwrap_err();
+        let err = for_init(BootAttestation::Auto, true, dir.path()).unwrap_err();
         assert!(err.to_string().contains("cannot be read"), "{err}");
-        let (p, _) = for_init(BootProof::Optional, true, dir.path()).unwrap();
+        let (p, _) = for_init(BootAttestation::Optional, true, dir.path()).unwrap();
         assert!(!p.required);
     }
 }

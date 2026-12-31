@@ -33,7 +33,7 @@ async function look(org: string, waits: Pick<Waits, 'signal' | 'onWait'>) {
 
 /** Who it is, and what they cannot do here. */
 function shown({ provider, subject, user_name }: Who) {
-  if (provider === 'emergency') return { as: text.emergencyAccount, cannot: text.emergencyCannot }
+  if (provider === 'super-admin') return { as: text.superAdmin, cannot: text.superAdminCannot }
   if (provider === 'local') return { as: user_name ?? text.localUser, cannot: text.nothingHere }
   return { as: text.person(subject, provider), cannot: text.nothingHere }
 }

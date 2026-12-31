@@ -4,8 +4,8 @@ use torngat_api::iam::{ACCOUNT_KEY_ROLE, MAX_ROLE_BINDINGS_PER_NODE, Node, NodeK
 use torngat_api::identity::Groups;
 use torngat_api::tenancy::{State, StateKey};
 use torngat_iam::{
-    By, Catalogue, Evaluator, Facts, Frozen, Give, Outcome, Owner, Permission, PersonOwner,
-    Principal, Provider, Roles, Scope, Undecided, User, Who, belongs, damaged, decide,
+    By, Catalogue, Evaluator, Facts, Give, Outcome, Owner, Permission, PersonOwner, Principal,
+    Provider, Roles, Scope, Suspended, Undecided, User, Who, belongs, damaged, decide,
     formulas_asked, may_give, standing,
 };
 use torngat_pki::admin::AdminFingerprint;
@@ -62,7 +62,7 @@ fn user(owner: Owner, provider: u128) -> Who {
         provider_uid: uid(provider),
         id: "ann".to_owned(),
         groups: Groups::Stated(vec!["staff".to_owned(), "ops".to_owned()]),
-        emergency: false,
+        super_admin: false,
     })
 }
 
@@ -671,14 +671,17 @@ fn a_read_over_its_bound_refuses() {
 }
 
 /// What can lock everybody else out: more role bindings than are read, rules that were not read, no
-/// provider at all. A freeze holds it as it holds everybody, and a broken chain is an error.
+/// provider at all. A suspension holds it as it holds everybody, and a broken chain is an error.
 #[test]
-fn nothing_locks_the_emergency_account_out() {
-    let who = |emergency| {
+fn nothing_locks_the_super_admin_out() {
+    let who = |super_admin| {
         let Who::User(user) = user(Owner::Organization(uid(1)), 50) else {
             unreachable!()
         };
-        Who::User(User { emergency, ..user })
+        Who::User(User {
+            super_admin,
+            ..user
+        })
     };
     let mut w = world();
     let (acme, web) = (org("acme"), project("acme", "web"));
@@ -690,7 +693,7 @@ fn nothing_locks_the_emergency_account_out() {
     facts.rules = None;
     let catalogue = Catalogue::predefined();
     let ask = |facts: &Facts, who: &Who, p| decide(&catalogue, facts, who, p, scope(&web));
-    let allowed = Ok(Outcome::Allow { by: By::Emergency });
+    let allowed = Ok(Outcome::Allow { by: By::SuperAdmin });
     assert_eq!(ask(&facts, &who(true), WRITE), allowed);
     assert_eq!(belongs(&facts, &who(true), scope(&web)), Ok(true));
     let asked = formulas_asked(&catalogue, &facts, &who(true), WRITE, None, scope(&web));
@@ -698,8 +701,8 @@ fn nothing_locks_the_emergency_account_out() {
     assert!(ask(&facts, &who(false), WRITE).is_err());
     assert_eq!(belongs(&facts, &who(false), scope(&web)), Ok(false));
 
-    facts.frozen = Frozen::Whole;
-    assert_eq!(ask(&facts, &who(true), WRITE), Ok(Outcome::Frozen));
+    facts.suspended = Suspended::Whole;
+    assert_eq!(ask(&facts, &who(true), WRITE), Ok(Outcome::Suspended));
     assert_eq!(ask(&facts, &who(true), READ), allowed);
     facts.chain.remove(0);
     let broken = Err(Undecided::BrokenChain);

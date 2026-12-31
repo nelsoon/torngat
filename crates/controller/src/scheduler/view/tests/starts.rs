@@ -5,7 +5,7 @@ use torngat_api::compute::{InstancePhase, PowerState};
 use torngat_api::operation::{Operation as Record, OperationVerb};
 
 use super::*;
-use crate::node_index::tests::{freeze, projects};
+use crate::node_index::tests::{projects, suspension};
 use crate::scheduler::WINDOW;
 
 /// The instance `name`, stopped on `node` at its second generation, whose start is asked, and the record
@@ -145,10 +145,10 @@ async fn a_start_is_refused_with_why() {
         ("no compute", Some(&off), true, node),
         ("offline", Some(&left), true, node),
         (
-            "frozen",
+            "suspended",
             Some(&|_| ()),
             true,
-            ("FAILED_PRECONDITION", "FROZEN"),
+            ("FAILED_PRECONDITION", "SUSPENDED"),
         ),
     ];
     for (what, record, live, (code, reason)) in rows {
@@ -164,8 +164,8 @@ async fn a_start_is_refused_with_why() {
         if live {
             ctl.live.touch(&caller("n1"));
         }
-        if what == "frozen" {
-            freeze(&ctl.store, &projects()[0]).await;
+        if what == "suspended" {
+            suspension(&ctl.store, &projects()[0]).await;
         }
         let op = Uuid::now_v7();
         let before = asked(&ctl, "a", Some("n1"), op).await;
@@ -280,18 +280,18 @@ async fn a_store_that_answers_no_grant_is_sent_one_wave() {
     ctl.store.shutdown().await.unwrap();
 }
 
-/// A start that was granted, and that a freeze then kept from running, ends with that.
+/// A start that was granted, and that a suspension then kept from running, ends with that.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_granted_start_that_is_frozen_says_so() {
+async fn a_granted_start_that_is_suspended_says_so() {
     let (_dir, ctl) = controller().await;
     put_node(&ctl, "n1", 1024, true).await;
     let op = Uuid::now_v7();
     asked(&ctl, "a", Some("n1"), op).await;
     loop_pass(&ctl, Instant::now()).await.unwrap();
-    freeze(&ctl.store, &projects()[0]).await;
+    suspension(&ctl.store, &projects()[0]).await;
     reported(&ctl, "a", InstancePhase::Stopped, 3).await;
     loop_pass(&ctl, Instant::now()).await.unwrap();
-    let error = ("FAILED_PRECONDITION".to_owned(), "FROZEN".to_owned());
+    let error = ("FAILED_PRECONDITION".to_owned(), "SUSPENDED".to_owned());
     assert_eq!(ended(&ctl, op).await, Some(Some(error)));
     ctl.store.shutdown().await.unwrap();
 }

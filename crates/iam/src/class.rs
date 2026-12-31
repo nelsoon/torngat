@@ -20,7 +20,7 @@ pub enum Class {
     /// Who adds a platform image, or changes
     /// where images may come from, gets into the instances that customers start from platform
     /// images. Who deletes a deny rule lifts it, and who makes one takes away what others hold.
-    /// Who removes a passkey of the emergency account can leave it only one that is lost.
+    /// Who removes a passkey of the super admin can leave it only one that is lost.
     /// Who allows a service account into another organization lets it out, as an agreement lets people,
     /// and who has an account trust one of another organization lets that one be it.
     /// Who moves a project or a folder into another one lets in everybody who has a role there, with more than
@@ -38,8 +38,8 @@ impl Permission {
     /// no arm takes the rest (`the_class_of_a_permission_has_no_catch_all`).
     pub const fn class(self) -> Class {
         match self {
-            Self::PlatformMembersForget
-            | Self::PlatformOrganizationsRecoverEmergencyAccount
+            Self::PlatformMembersRemove
+            | Self::PlatformOrganizationsRecoverSuperAdmin
             | Self::PlatformAccessRequestsCreate
             | Self::PlatformAccessRequestsCancel
             | Self::PlatformAccessRequestsRevoke
@@ -74,16 +74,16 @@ impl Permission {
             | Self::IamGroupsRemoveMember
             | Self::IamServiceAccountsUpdate
             | Self::IamServiceAccountKeysCreate
-            | Self::IamEmergencyRemovePasskey
-            | Self::IamServiceAccountsAllowOutside
+            | Self::IamSuperAdminRemovePasskey
+            | Self::IamServiceAccountsAllowExternal
             | Self::IamServiceAccountsTrust
-            | Self::IamOutsideOrganizationsSet
-            | Self::IamOutsideOrganizationsDelete
+            | Self::IamExternalOrganizationsSet
+            | Self::IamExternalOrganizationsDelete
             | Self::PlatformJoinTokensCreate
             | Self::PlatformNodeRegistrationsCreate
             | Self::PlatformTpmSettingsUpdate
             | Self::PlatformBootSettingsUpdate
-            | Self::PlatformNewNodesSettingsUpdate
+            | Self::PlatformDefaultNodeRolesSettingsUpdate
             | Self::PlatformImageSettingsUpdate
             | Self::PlatformImagesCreate
             | Self::PlatformImagesUpload => Class::PredefinedOnly,
@@ -128,7 +128,7 @@ impl Permission {
             | Self::TenancyProjectsUpdate
             | Self::TenancyProjectsDelete
             | Self::TenancyConstraintsGet
-            | Self::TenancyFreezesList
+            | Self::TenancySuspensionsList
             | Self::IamIdentityProvidersList
             | Self::IamIdentityProvidersGet
             | Self::IamRoleBindingsList
@@ -137,7 +137,7 @@ impl Permission {
             | Self::IamRoleBindingsDelete
             | Self::IamPolicyGet
             | Self::IamPolicyTroubleshooterGet
-            | Self::IamEmergencyGet
+            | Self::IamSuperAdminGet
             | Self::IamRolesCreate
             | Self::IamRolesUpdate
             | Self::IamRolesDelete
@@ -157,8 +157,8 @@ impl Permission {
             | Self::IamServiceAccountsDelete
             | Self::IamServiceAccountKeysDelete
             | Self::IamServiceAccountsDeleteTrust
-            | Self::IamOutsideOrganizationsList
-            | Self::IamOutsideOrganizationsGet
+            | Self::IamExternalOrganizationsList
+            | Self::IamExternalOrganizationsGet
             | Self::IamEligibilitiesList
             | Self::IamEligibilitiesGet
             | Self::IamEligibilitiesCreate
@@ -173,15 +173,15 @@ impl Permission {
             | Self::PlatformOrganizationsList
             | Self::PlatformOrganizationsCreate
             | Self::PlatformOrganizationsGet
-            | Self::PlatformOrganizationsGetEmergencyAccount
+            | Self::PlatformOrganizationsGetSuperAdmin
             | Self::PlatformIdentityProvidersList
             | Self::PlatformIdentityProvidersGet
             | Self::PlatformOrganizationsDelete
-            | Self::PlatformFreezesList
-            | Self::PlatformFreezesCreate
-            | Self::PlatformFreezesGet
-            | Self::PlatformFreezesUpdate
-            | Self::PlatformFreezesLift
+            | Self::PlatformSuspensionsList
+            | Self::PlatformSuspensionsCreate
+            | Self::PlatformSuspensionsGet
+            | Self::PlatformSuspensionsUpdate
+            | Self::PlatformSuspensionsResume
             | Self::PlatformQuotasList
             | Self::PlatformQuotasGet
             | Self::PlatformQuotasUpdate
@@ -192,7 +192,7 @@ impl Permission {
             | Self::PlatformNodesDelete
             | Self::PlatformNodesCreateRenewalToken
             | Self::PlatformNodesForceRemoveRole
-            | Self::PlatformNodesWithdrawForce
+            | Self::PlatformNodesCancelForceRemoveRole
             | Self::PlatformMembersList
             | Self::PlatformMembersRenew
             | Self::PlatformRoleRemovalsList
@@ -208,7 +208,7 @@ impl Permission {
             | Self::PlatformBootSettingsGet
             | Self::PlatformNodeStreamsSettingsGet
             | Self::PlatformNodeStreamsSettingsUpdate
-            | Self::PlatformNewNodesSettingsGet
+            | Self::PlatformDefaultNodeRolesSettingsGet
             | Self::PlatformNodeWritesSettingsGet
             | Self::PlatformNodeWritesSettingsUpdate
             | Self::PlatformImageSettingsGet
@@ -297,7 +297,7 @@ tenancy.projectQuotas.get: Open
 tenancy.projectQuotas.update: Open
 tenancy.constraints.get: Open
 tenancy.constraints.update: PredefinedOnly
-tenancy.freezes.list: Open
+tenancy.suspensions.list: Open
 iam.identityProviders.list: Open
 iam.identityProviders.create: PredefinedOnly
 iam.identityProviders.get: Open
@@ -309,8 +309,8 @@ iam.roleBindings.get: Open
 iam.roleBindings.delete: Open
 iam.policy.get: Open
 iam.policyTroubleshooter.get: Open
-iam.emergency.get: Open
-iam.emergency.removePasskey: PredefinedOnly
+iam.superAdmin.get: Open
+iam.superAdmin.removePasskey: PredefinedOnly
 iam.roles.create: Open
 iam.roles.update: Open
 iam.roles.delete: Open
@@ -345,13 +345,13 @@ iam.serviceAccounts.update: PredefinedOnly
 iam.serviceAccounts.delete: Open
 iam.serviceAccountKeys.create: PredefinedOnly
 iam.serviceAccountKeys.delete: Open
-iam.serviceAccounts.allowOutside: PredefinedOnly
+iam.serviceAccounts.allowExternal: PredefinedOnly
 iam.serviceAccounts.trust: PredefinedOnly
 iam.serviceAccounts.deleteTrust: Open
-iam.outsideOrganizations.list: Open
-iam.outsideOrganizations.get: Open
-iam.outsideOrganizations.set: PredefinedOnly
-iam.outsideOrganizations.delete: PredefinedOnly
+iam.externalOrganizations.list: Open
+iam.externalOrganizations.get: Open
+iam.externalOrganizations.set: PredefinedOnly
+iam.externalOrganizations.delete: PredefinedOnly
 iam.eligibilities.list: Open
 iam.eligibilities.get: Open
 iam.eligibilities.create: Open
@@ -366,8 +366,8 @@ platform.organizations.create: Open
 platform.organizations.get: Open
 platform.organizations.delete: Open
 platform.organizations.newSetupCode: PredefinedOnly
-platform.organizations.recoverEmergencyAccount: KeyOnly
-platform.organizations.getEmergencyAccount: Open
+platform.organizations.recoverSuperAdmin: KeyOnly
+platform.organizations.getSuperAdmin: Open
 platform.accessRequests.list: Open
 platform.accessRequests.get: Open
 platform.accessRequests.create: KeyOnly
@@ -378,11 +378,11 @@ platform.identityProviders.create: PredefinedOnly
 platform.identityProviders.get: Open
 platform.identityProviders.update: PredefinedOnly
 platform.identityProviders.delete: PredefinedOnly
-platform.freezes.list: Open
-platform.freezes.create: Open
-platform.freezes.get: Open
-platform.freezes.update: Open
-platform.freezes.lift: Open
+platform.suspensions.list: Open
+platform.suspensions.create: Open
+platform.suspensions.get: Open
+platform.suspensions.update: Open
+platform.suspensions.resume: Open
 platform.quotas.list: Open
 platform.quotas.get: Open
 platform.quotas.update: Open
@@ -394,10 +394,10 @@ platform.nodes.delete: Open
 platform.nodes.makeController: KeyOnly
 platform.nodes.createRenewalToken: Open
 platform.nodes.forceRemoveRole: Open
-platform.nodes.withdrawForce: Open
+platform.nodes.cancelForceRemoveRole: Open
 platform.members.list: Open
 platform.members.renew: Open
-platform.members.forget: KeyOnly
+platform.members.remove: KeyOnly
 platform.roleRemovals.list: Open
 platform.joinTokens.list: Open
 platform.joinTokens.create: PredefinedOnly
@@ -419,8 +419,8 @@ platform.bootSettings.get: Open
 platform.bootSettings.update: PredefinedOnly
 platform.nodeStreamsSettings.get: Open
 platform.nodeStreamsSettings.update: Open
-platform.newNodesSettings.get: Open
-platform.newNodesSettings.update: PredefinedOnly
+platform.defaultNodeRolesSettings.get: Open
+platform.defaultNodeRolesSettings.update: PredefinedOnly
 platform.nodeWritesSettings.get: Open
 platform.nodeWritesSettings.update: Open
 platform.imageSettings.get: Open

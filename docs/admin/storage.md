@@ -216,7 +216,7 @@ POST /v1/platform/images?image_id=debian-13
   ([how much](#room-for-uploads)). Every controller removes the upload data it holds within two minutes once the image is
   deleted, imported or failed; a controller that was stopped or cut off from the others does so within two minutes of
   following a leader again. An upload in which nothing changed for a day is removed
-  if it is not finished; while its project is [frozen](organizations.md#freeze-a-customer) it is kept. A finished upload whose image stays pending
+  if it is not finished; while its project is [suspended](organizations.md#suspend-a-customer) it is kept. A finished upload whose image stays pending
   (no node with room for it) is kept until the image is deleted. The image's node reads the upload from the controller
   over its mTLS connection, and checks the checksum again. Each node reads at most one project upload (of all projects)
   and one platform upload at a time, in the order they came; the others wait, and their message says so. A read that

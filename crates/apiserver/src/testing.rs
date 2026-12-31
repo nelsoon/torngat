@@ -92,7 +92,7 @@ fn person_of(
         groups: torngat_api::identity::Groups::NotStated,
         groups_are_names: false,
         until: time::OffsetDateTime::UNIX_EPOCH,
-        emergency: false,
+        super_admin: false,
     })
 }
 
@@ -135,7 +135,7 @@ pub async fn write_admin_key(store: &Store) {
 }
 
 /// Lifts every limit of the quotas, for a test that makes more than an organization may from the start.
-pub async fn lift_quotas(store: &Store) {
+pub async fn resume_quotas(store: &Store) {
     use torngat_api::quota::{QuotaLimit, QuotaLimits};
     use torngat_seam::quotas::{Limits, VERSION, defaults_key};
 
@@ -193,10 +193,10 @@ pub async fn write_project(store: &Store, org: &str, project: &str) {
     );
 }
 
-/// Opens the emergency account of `org`, which is there: what comes before an identity provider is recorded.
-pub async fn open_emergency_account(store: &Store, org: &str) {
+/// Opens the super admin of `org`, which is there: what comes before an identity provider is recorded.
+pub async fn open_super_admin(store: &Store, org: &str) {
     use torngat_accounts::testing::{Device, opened, site};
-    use torngat_iam::{emergency_account_path, emergency_code_path};
+    use torngat_iam::{super_admin_code_path, super_admin_path};
 
     let org = torngat_api::Name::new(org).unwrap();
     let of = torngat_api::Scope::Organization { org: org.clone() };
@@ -205,9 +205,9 @@ pub async fn open_emergency_account(store: &Store, org: &str) {
     let state = crate::tenancy::read_state(&of, &state).unwrap();
     let now = time::OffsetDateTime::now_utc();
     let (code, account) = opened(&site(), &mut Device::es256(), state.uid, now);
-    let (keyspace, path) = emergency_code_path(&org);
+    let (keyspace, path) = super_admin_code_path(&org);
     let code = (keyspace, path.to_vec(), code.encode().unwrap());
-    let (keyspace, path) = emergency_account_path(&org);
+    let (keyspace, path) = super_admin_path(&org);
     let account = (keyspace, path.to_vec(), account.encode().unwrap());
     for (keyspace, path, value) in [code, account] {
         let key = crate::handlers::store_key(keyspace, &path).unwrap();
@@ -216,7 +216,7 @@ pub async fn open_emergency_account(store: &Store, org: &str) {
     }
 }
 
-/// A security key in software that holds a passkey of an emergency account.
+/// A security key in software that holds a passkey of a super admin.
 pub struct SecurityKey(torngat_accounts::testing::Device);
 
 impl std::fmt::Debug for SecurityKey {
@@ -250,9 +250,9 @@ impl SecurityKey {
     }
 }
 
-/// Makes the first passkey of the emergency account of `acme` with `code`, by the three steps of the
+/// Makes the first passkey of the super admin of `acme` with `code`, by the three steps of the
 /// sign-in's page at `https://login.example`: `ask` gives the answer to a step and its body.
-pub fn use_emergency_code(code: &str, ask: impl Fn(&str, Value) -> Value) -> SecurityKey {
+pub fn use_super_admin_code(code: &str, ask: impl Fn(&str, Value) -> Value) -> SecurityKey {
     use base64::Engine as _;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64;
     use serde_json::json;
@@ -485,7 +485,7 @@ async fn answer_formulas(
     says: &(dyn Fn(&Value) -> Option<Value> + Send + Sync),
     asked: &Mutex<Vec<Vec<u8>>>,
 ) {
-    use torngat_api::custom_limit::LimitedKind;
+    use torngat_api::custom_constraint::ConstrainedKind;
     use torngat_formula_client::PROTOCOL;
     use torngat_formula_client::frame::{read_frame, write_frame};
     let mut greeted = false;
@@ -499,7 +499,7 @@ async fn answer_formulas(
             json!({"id": request["id"], "results": results})
         } else {
             greeted = true;
-            let mut views = LimitedKind::ALL.map(LimitedKind::view).to_vec();
+            let mut views = ConstrainedKind::ALL.map(ConstrainedKind::view).to_vec();
             views.push("condition/1");
             json!({"protocol": PROTOCOL, "views": views, "implementation": "stand-in 1"})
         };

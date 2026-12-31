@@ -22,8 +22,8 @@ use crate::node_index::tests::{
 };
 use crate::node_index::{Faults, NodeIndex, shown};
 
-mod freeze;
 mod rebuild;
+mod suspension;
 
 struct Fx {
     _dir: TempDir,
@@ -1825,7 +1825,7 @@ async fn eight_inventories_are_held_a_ninth_waits_and_ends_give_them_back() {
 }
 
 /// A node holds one inventory at a time: a second stream is refused while the first reads, and
-/// that refusal neither ends the first nor lifts a hold-back.
+/// that refusal neither ends the first nor resumes a hold-back.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_node_reads_one_inventory_at_a_time() {
     let fx = Fx::new().await;

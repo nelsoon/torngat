@@ -6,7 +6,7 @@
 //! - `secret`: 32 random bytes (64 hex). Only its SHA-256 is stored.
 //!
 //! A person's session at another organization than their own has a text of its own, which names their
-//! organization too ([`VisitToken`], #559).
+//! organization too ([`SwitchToken`], #559).
 //!
 //! The secret's size, hash at rest and constant-time comparison are a join token's
 //! ([`crate::token`]). The customers' API makes and takes them (#558).
@@ -22,7 +22,7 @@ use crate::{PkiError, digest_eq, hex, hex_sha256, random, unhex};
 /// Another than the join and the renewal tokens', so that none is taken for another.
 pub const SESSION_PREFIX: &str = "torngatu1";
 /// Another again: a session at home is never taken for one at another organization, nor the reverse.
-pub const VISIT_PREFIX: &str = "torngatv1";
+pub const SWITCH_PREFIX: &str = "torngatv1";
 
 /// Whose session it is: a label of the person or of the service, the same for all their sessions, and no
 /// secret.
@@ -40,10 +40,10 @@ impl Holder {
         ))
     }
 
-    /// The emergency account of the organization `org`: SHA-256 over `torngat/emergency/v1`, a zero byte
+    /// The super admin of the organization `org`: SHA-256 over `torngat/emergency/v1`, a zero byte
     /// and the organization's name. Of the name, as whoever looks the session up knows no uid yet; the
     /// session's record has it.
-    pub fn emergency(org: &torngat_api::Name) -> Self {
+    pub fn super_admin(org: &torngat_api::Name) -> Self {
         Self(hex_sha256(
             format!("torngat/emergency/v1\0{org}").as_bytes(),
         ))
@@ -176,29 +176,29 @@ impl SessionToken {
     }
 }
 
-/// The token of a visit: a session that a person of the organization `home` has at another one, which
+/// The token of a switch: a session that a person of the organization `home` has at another one, which
 /// their session at home made, or that a service of `home` has there. Text form: `torngatv1.<home>.<holder>.<id>.<secret>`, the last three as
 /// in a [`SessionToken`].
 ///
 /// `home` is where the record is looked up, and proves nothing: the secret does.
 #[derive(Debug)]
-pub struct VisitToken {
+pub struct SwitchToken {
     pub home: torngat_api::Name,
     pub session: SessionToken,
 }
 
-impl VisitToken {
+impl SwitchToken {
     /// The text its holder sends, erased when dropped.
     pub fn encode(&self) -> Zeroizing<String> {
         let (id, secret) = (&self.session.id, self.session.secret_hex());
         let home = self.home.as_str();
-        dotted(&[VISIT_PREFIX, home, &id.holder.0, &id.id, &secret])
+        dotted(&[SWITCH_PREFIX, home, &id.holder.0, &id.id, &secret])
     }
 
     /// Parses the text form, exactly: no space around it.
     pub fn parse(s: &str) -> Result<Self, PkiError> {
         let rest = s
-            .strip_prefix(VISIT_PREFIX)
+            .strip_prefix(SWITCH_PREFIX)
             .and_then(|s| s.strip_prefix('.'));
         let (home, session) = rest
             .and_then(|rest| rest.split_once('.'))
@@ -244,8 +244,8 @@ mod tests {
 
     /// A format, so it never changes: SHA-256 as `sha256sum` gives it.
     #[test]
-    fn the_emergency_holder_known_answer() {
-        let of = |org| Holder::emergency(&torngat_api::Name::new(org).unwrap());
+    fn the_super_admin_holder_known_answer() {
+        let of = |org| Holder::super_admin(&torngat_api::Name::new(org).unwrap());
         assert_eq!(
             of("acme").0,
             "78f1414fc1cdc233d990a1bcd08d1a924f0cc2661d345effab7714f690c222a3"
@@ -315,10 +315,10 @@ mod tests {
 
     /// A format that clients hold: vectors are only ever added.
     #[test]
-    fn the_visit_token_known_answer() {
+    fn the_switch_token_known_answer() {
         let (id, secret) = ("05".repeat(16), "09".repeat(32));
         let text = format!("torngatv1.acme.{HOLDER}.{id}.{secret}");
-        let token = VisitToken::parse(&text).unwrap();
+        let token = SwitchToken::parse(&text).unwrap();
         assert_eq!(token.encode().as_str(), text);
         assert_eq!(token.home.as_str(), "acme");
         let own = SessionToken::parse(&format!("torngatu1.{HOLDER}.{id}.{secret}")).unwrap();
@@ -328,12 +328,12 @@ mod tests {
 
     /// Nor is it taken for a session at home, or a session at home for it.
     #[test]
-    fn a_visit_token_is_taken_in_its_exact_form_alone() {
+    fn a_switch_token_is_taken_in_its_exact_form_alone() {
         let home = torngat_api::Name::new("acme").unwrap();
         let session = SessionToken::generate(ann()).unwrap();
         let own = session.encode();
-        let s = VisitToken { home, session }.encode();
-        assert_eq!(VisitToken::parse(&s).unwrap().encode(), s);
+        let s = SwitchToken { home, session }.encode();
+        assert_eq!(SwitchToken::parse(&s).unwrap().encode(), s);
         assert!(SessionToken::parse(&s).is_err());
         for bad in [
             "",
@@ -353,9 +353,9 @@ mod tests {
             &format!(" {}", s.as_str()),
             &s[..s.len() - 1],
         ] {
-            assert!(VisitToken::parse(bad).is_err(), "{bad}");
+            assert!(SwitchToken::parse(bad).is_err(), "{bad}");
         }
-        let token = VisitToken::parse(&s).unwrap();
+        let token = SwitchToken::parse(&s).unwrap();
         let shown = format!("{token:?} {token:#?}");
         assert!(shown.contains("acme") && !shown.contains(&*token.session.secret_hex()));
         assert!(!shown.contains(&token.session.secret_sha256()));

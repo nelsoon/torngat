@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # The sign-in's pages with the real programs (#558): a cluster of one controller as an ordinary user, the
-# steps of docs/admin/organizations.md for an organization's emergency account, and a browser with a made-up
+# steps of docs/admin/organizations.md for an organization's super admin, and a browser with a made-up
 # security key that does what docs/user/sign-in.md says (web/real/).
 # A person signs in too, at an identity provider of the test's own (crates/oidc/examples/provider.rs).
 #   scripts/sign-in-check.sh TORNGATD TORNGAT PROVIDER      three built programs:
@@ -109,9 +109,9 @@ keep web web --sites "$sites" --pages web/dist --listen "$at:$pages"
 export TORNGAT_API=https://$at:$api TORNGAT_PLATFORM_API=https://$at:$operators TORNGAT_KEY_FILE=$tmp/admin.pem \
   TORNGAT_CA_FILE=$data/identity/ca.pem
 until_done "the operators' API does not answer" "$torngat" org list
-# What the operator does (docs/admin/organizations.md, "Its emergency account").
+# What the operator does (docs/admin/organizations.md, "Its super admin").
 "$torngat" org create acme >/dev/null
-"$torngat" org emergency-code acme --out "$tmp/acme-code" >/dev/null
+"$torngat" org super-admin-code acme --out "$tmp/acme-code" >/dev/null
 until_done "the API is not open to browsers" python3 -I -c "import socket; socket.create_connection(('$at', $browsers), 1)"
 until_done "the pages are not served" python3 -I -c "import socket; socket.create_connection(('$at', $pages), 1)"
 
@@ -122,49 +122,49 @@ export WHERE="MAP signin.example.com:443 $at:$pages,MAP console.example.com:443 
 export SIBLING_PORT=$sibling SIBLING_FILES=$tmp/sibling
 browse() { (cd web && corepack pnpm exec playwright test --config real/playwright.config.ts "$1"); }
 browse real/sign-in.spec.ts
-# The emergency account goes on in the command that it let in: the provider (docs/admin/identity-providers.md, "For
+# The super admin goes on in the command that it let in: the provider (docs/admin/identity-providers.md, "For
 # the web interface"), and the first administrator.
-as_emergency() { HOME=$COMMAND_HOME TORNGAT_API=$COMMAND_API "$torngat" --session acme-emergency "$@"; }
-as_emergency provider create acme/corp --issuer https://idp.test --client-id torngat --web-client-id torngat-web \
+as_super_admin() { HOME=$COMMAND_HOME TORNGAT_API=$COMMAND_API "$torngat" --session acme-super-admin "$@"; }
+as_super_admin provider create acme/corp --issuer https://idp.test --client-id torngat --web-client-id torngat-web \
   --provider-ca "$tmp/provider/ca.pem" >/dev/null
-as_emergency access grant admin user:corp/ann --org acme >/dev/null
-as_emergency whoami >"$tmp/who" 2>&1
-grep -q '^as the emergency account of acme, until ' "$tmp/who" || { cat "$tmp/who" >&2; echo "sign-in-check: the command does not say who it is" >&2; exit 1; }
+as_super_admin access grant admin user:corp/ann --org acme >/dev/null
+as_super_admin whoami >"$tmp/who" 2>&1
+grep -q '^as the super admin of acme, until ' "$tmp/who" || { cat "$tmp/who" >&2; echo "sign-in-check: the command does not say who it is" >&2; exit 1; }
 browse real/sso.spec.ts
 # The same with a client that has a secret ("The secret of a web client"): the platform asks for the token.
-as_emergency provider update acme/corp --client-id torngat --client-id torngat-web \
+as_super_admin provider update acme/corp --client-id torngat --client-id torngat-web \
   --client-id torngat-web-with-secret --web-client-id torngat-web-with-secret >/dev/null
-as_emergency provider web-secret set acme/corp --secret-file "$tmp/provider/secret" >/dev/null
+as_super_admin provider web-secret set acme/corp --secret-file "$tmp/provider/secret" >/dev/null
 sleep 2 # The customers' program keeps the list of providers for a second.
 WITH_SECRET=1 browse real/sso.spec.ts
 # The session of a person in Chrome, which binds it to a key, and of the same person at another organization that
-# lets the people of theirs in (docs/user/other-organizations.md). Its own emergency account does what is its own.
+# lets the people of theirs in (docs/user/external-organizations.md). Its own super admin does what is its own.
 "$torngat" org create partner >/dev/null
-"$torngat" org emergency-code partner --out "$tmp/partner-code" >/dev/null
+"$torngat" org super-admin-code partner --out "$tmp/partner-code" >/dev/null
 CODE_FILE=$tmp/partner-code browse real/partner.spec.ts
-as_partner() { HOME=$COMMAND_HOME TORNGAT_API=$COMMAND_API "$torngat" --session partner-emergency "$@"; }
-as_emergency outside set acme/partner --lets-out >/dev/null
-as_partner outside set partner/acme --lets-in >/dev/null
+as_partner() { HOME=$COMMAND_HOME TORNGAT_API=$COMMAND_API "$torngat" --session partner-super-admin "$@"; }
+as_super_admin external-org set acme/partner --outbound >/dev/null
+as_partner external-org set partner/acme --inbound >/dev/null
 (cd web && corepack pnpm exec playwright test --config real/chrome/playwright.config.ts)
 # Its work in the organization, on the customers' API: what the lab's scripts do in `system`.
-as_emergency project create acme/web >/dev/null
-as_emergency instance create vm --project acme/web --vcpus 1 --memory-mib 128 >/dev/null
-as_emergency instance get vm --project acme/web >"$tmp/vm"
+as_super_admin project create acme/web >/dev/null
+as_super_admin instance create vm --project acme/web --vcpus 1 --memory-mib 128 >/dev/null
+as_super_admin instance get vm --project acme/web >"$tmp/vm"
 grep -q '"name": "vm"' "$tmp/vm" || { cat "$tmp/vm" >&2; echo "sign-in-check: the session makes no instance" >&2; exit 1; }
 # A service account goes to another organization with its key (docs/user/service-accounts.md, "Use it in your program").
 as_partner project create partner/web >/dev/null
-as_emergency service-account create acme/agent >/dev/null
-as_emergency service-account key create acme/agent ci --out "$tmp/agent.pem" >/dev/null
-reference=$(as_emergency service-account outside allow acme/agent partner | grep -oE '\b[0-9a-f]{32}\b' | head -1)
+as_super_admin service-account create acme/agent >/dev/null
+as_super_admin service-account key create acme/agent ci --out "$tmp/agent.pem" >/dev/null
+external_id=$(as_super_admin service-account external-org allow acme/agent partner | grep -oE '\b[0-9a-f]{32}\b' | head -1)
 as_partner service-account create partner/backups >/dev/null
 as_partner access grant viewer orgs/partner/serviceAccounts/backups --project partner/web >/dev/null
-as_partner service-account trust add partner/backups acme/agent --reference "$reference" >/dev/null
+as_partner service-account trust add partner/backups acme/agent --external-id "$external_id" >/dev/null
 at_partner() { env -u TORNGAT_KEY_FILE HOME="$COMMAND_HOME" TORNGAT_API="$COMMAND_API" "$torngat" --session partner "$@"; }
-visit() {
-  HOME=$COMMAND_HOME TORNGAT_API=$COMMAND_API TORNGAT_KEY_FILE=$tmp/agent.pem "$torngat" visit partner --from acme \
-    --account backups --reference "$reference"
+impersonate() {
+  HOME=$COMMAND_HOME TORNGAT_API=$COMMAND_API TORNGAT_KEY_FILE=$tmp/agent.pem "$torngat" service-account impersonate partner/backups --from acme \
+    --external-id "$external_id"
 }
-visit >/dev/null
+impersonate >/dev/null
 at_partner whoami >"$tmp/who"
 at_partner --project partner/web volume list >/dev/null
 for said in '"name": "orgs/partner/serviceAccounts/backups"' '"account": "agent"' '"organization": "acme"'; do
@@ -180,11 +180,11 @@ if at_partner whoami >"$tmp/who" 2>&1 || ! grep -q "gives no new session .*an ad
 fi
 mv "$tmp/agent-key.pem" "$tmp/agent.pem"
 at_partner logout >/dev/null
-as_emergency org emergency acme >"$tmp/account"
+as_super_admin org super-admin acme >"$tmp/account"
 for name in 'safe in the office' 'at home'; do
   grep -qF "$name" "$tmp/account" || { cat "$tmp/account" >&2; echo "sign-in-check: the account has no passkey '$name'" >&2; exit 1; }
 done
-as_emergency logout >/dev/null
+as_super_admin logout >/dev/null
 # The operator's key opens nothing there (docs/admin/organizations.md).
 if "$torngat" project list --org acme >"$tmp/said" 2>&1 || ! grep -q "an administrator's key does nothing" "$tmp/said"; then
   cat "$tmp/said" >&2
@@ -192,6 +192,6 @@ if "$torngat" project list --org acme >"$tmp/said" 2>&1 || ! grep -q "an adminis
   exit 1
 fi
 # What the operator sees then.
-"$torngat" org emergency-status acme >"$tmp/status"
+"$torngat" org super-admin-status acme >"$tmp/status"
 grep -q '"state": "open"' "$tmp/status" || { cat "$tmp/status" >&2; echo "sign-in-check: the account does not open" >&2; exit 1; }
 echo "sign-in-check: ok"

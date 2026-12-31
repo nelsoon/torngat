@@ -15,7 +15,7 @@ import {
   showNew,
   type Account,
   type New,
-} from './emergency'
+} from './accountPasskeys'
 import type { Enrolment, Until } from './passkey'
 
 const text = strings.signIn

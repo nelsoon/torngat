@@ -1,4 +1,4 @@
-//! The limits of an organization (#561): what may be made in it, whoever asks.
+//! The constraints of an organization (#561): what may be made in it, whoever asks.
 //!
 //! They hold for all its projects, and for what is made or grown from then on: what exists when one
 //! is set stays, runs and can be made smaller. They are no quota: none is a sum.
@@ -128,7 +128,7 @@ impl ConstraintsSpec {
     }
 }
 
-/// The limits of an organization, as they are answered.
+/// The constraints of an organization, as they are answered.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Constraints {

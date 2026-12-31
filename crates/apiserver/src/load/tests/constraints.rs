@@ -1,4 +1,4 @@
-//! The limits of an organization ([`crate::constraints`], #561): their route, and what is refused
+//! The constraints of an organization ([`crate::constraints`], #561): their route, and what is refused
 //! for them.
 
 use axum::Extension;
@@ -413,10 +413,13 @@ async fn an_unreadable_record_is_replaceable() {
             let refused = e.create(kind, "new", &spec).await;
             assert_eq!(refused.0, 503, "{kind}: {}", refused.1);
             let error = &refused.1["error"];
-            let why = "the limits of orgs/acme cannot be read, so nothing was made or changed: its \
+            let why = "the constraints of orgs/acme cannot be read, so nothing was made or changed: its \
                        administrator sets them again";
             assert_eq!(error["message"], why, "{kind}");
-            assert_eq!(error["details"][0]["reason"], "LIMITS_UNREADABLE", "{kind}");
+            assert_eq!(
+                error["details"][0]["reason"], "CONSTRAINTS_UNREADABLE",
+                "{kind}"
+            );
         }
         // To come again does not help, and nobody is told to. Who may not make it is not told at all.
         let uri = format!("{PROJECT}/volumes?volume_id=new");
@@ -431,7 +434,7 @@ async fn an_unreadable_record_is_replaceable() {
         let grown = e.ask("PATCH", &old, json!({"spec": volume(21)})).await;
         assert_eq!(grown.0, 503, "{}", grown.1);
         let reason = &grown.1["error"]["details"][0]["reason"];
-        assert_eq!(reason, "LIMITS_UNREADABLE");
+        assert_eq!(reason, "CONSTRAINTS_UNREADABLE");
         let labels = json!({"labels": {"at": Uuid::now_v7()}});
         assert_eq!(e.ask("PATCH", &old, labels).await.0, 200);
 
@@ -649,7 +652,7 @@ async fn a_repeated_create_answers_after_a_tightening() {
     e.store.shutdown().await.unwrap();
 }
 
-/// The limits of an organization go with it, those that cannot be read too.
+/// The constraints of an organization go with it, those that cannot be read too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_deleted_organization_leaves_no_limits() {
     for limits in [record(&tight()), b"{".to_vec()] {

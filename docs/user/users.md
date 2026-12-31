@@ -2,7 +2,7 @@
 
 A **local user** is a person whose account your organization keeps here, with no identity provider: a contractor, or everybody in an
 organization that has no provider. They [sign in with a passkey](sign-in.md#sign-in-with-a-passkey), in a browser and with the command-line
-client. An `admin` manages them, and an `auditor` sees them. The [emergency account](access.md#the-emergency-account) can do it too, so it can make
+client. An `admin` manages them, and an `auditor` sees them. The [super admin](access.md#the-super-admin) can do it too, so it can make
 the first one.
 
 ## Add a user
@@ -22,7 +22,7 @@ The answer has the user, with a `metadata.uid`. The file has a **code**, which i
 - **Give the role `admin`, or an [eligibility](access.md#say-who-may-get-a-role-for-a-time) for it, once she has made her passkey.** A code that was
   made before is still good after either, and whoever has it is then an `admin`, or can become one. The client
   warns you, before it asks for the role, when a code of hers can still be used. If somebody else can have the code, take the role or the
-  eligibility away first, then run `torngat user reset-passkeys acme/marie --out marie-code`: once she has `admin`, only the emergency account can make her next code.
+  eligibility away first, then run `torngat user reset-passkeys acme/marie --out marie-code`: once she has `admin`, only the super admin can make her next code.
 - **If the file is lost, or the client says that the code may be lost**, the user can be there all the same: they keep the name, and one of the 256 places.
   Make a new code with `torngat user reset-passkeys acme/marie --out marie-code`, or delete the user.
 - An organization can have 256 local users, disabled ones included. Service accounts are not among them.
@@ -45,17 +45,17 @@ allowed to read users. With `user:local/UID` nobody is looked for: a program tha
 torngat user disable acme/marie
 ```
 
-She is out from the next request on, and her sessions end. A code that was not used yet is gone. It works while the operator has frozen the
+She is out from the next request on, and her sessions end. A code that was not used yet is gone. It works while the operator has suspended the
 organization.
 
 - If it is yourself, or the only one left who is `admin` of the organization, it is refused (`WOULD_LOCK_OUT`) unless you add
-  `--acknowledge-lock-out`. Look first whether your [emergency account](access.md#the-emergency-account) opens: when it does
+  `--acknowledge-lock-out`. Look first whether your [super admin](access.md#the-super-admin) opens: when it does
   not, only the operator can let somebody in again, by a recovery of it.
 - Sent again for a user who is disabled already, it ends a code that a reset made since then.
 - `torngat user enable acme/marie` lets her in again, **with all the passkeys that she had**, a stolen one too: remove that
   one, or reset, before you enable. No session comes back: she signs in again. If she had no passkey yet, make a new code.
 - `torngat user revoke-sessions acme/marie` ends her sessions and nothing else: for a lost laptop, for example. While your
-  organization is frozen, use `disable`.
+  organization is suspended, use `disable`.
 
 ## A passkey is lost or stolen
 
@@ -65,7 +65,7 @@ organization.
 torngat user remove-passkey acme/marie phone
 ```
 
-It works while your organization is frozen. The last one is never taken away: use `reset-passkeys` or `disable`.
+It works while your organization is suspended. The last one is never taken away: use `reset-passkeys` or `disable`.
 **If somebody uses the stolen passkey now, disable her first**, then take it away, then enable: who signs in again and
 again can make `remove-passkey` fail, but not `disable`.
 
@@ -83,16 +83,16 @@ sessions end. The passkey that she makes with it replaces them all. For yourself
 - **Be sure that it is Marie who asks.** Whoever has the code is Marie, with all her roles, and every `admin` can make one for every user
   who is no `admin` and cannot become or approve one. Nobody in your organization is told: until the code is used she shows as `reset`, and
   afterwards only the `create_time` of her passkey says that it is new. She finds that her own passkey no longer works.
-- **Another `admin` is reset by the [emergency account](access.md#the-emergency-account) alone.** If Marie has the role `admin` on the
-  organization, herself or by a [group](#groups), under a condition too, everybody else is refused with the reason `EMERGENCY_ACCOUNT_ONLY`: sign in with the emergency account and
-  run the same command with `--session acme-emergency`. The same holds when an [eligibility](access.md#say-who-may-get-a-role-for-a-time) on the
+- **Another `admin` is reset by the [super admin](access.md#the-super-admin) alone.** If Marie has the role `admin` on the
+  organization, herself or by a [group](#groups), under a condition too, everybody else is refused with the reason `SUPER_ADMIN_ONLY`: sign in with the super admin and
+  run the same command with `--session acme-super-admin`. The same holds when an [eligibility](access.md#say-who-may-get-a-role-for-a-time) on the
   organization lets her ask for `admin` or approve it, herself or by a group: whoever were her could become an `admin`, or make one. She can reset herself. The same refusal
-  for any other user means that a role binding on the organization, or an eligibility, cannot be read: remove that one, or use the emergency
-  account. A role of your own does not count, whatever it allows, nor does `admin` on a folder or a project.
+  for any other user means that a role binding on the organization, or an eligibility, cannot be read: remove that one, or use the super
+  admin. A role of your own does not count, whatever it allows, nor does `admin` on a folder or a project.
 - **This can be got around**: another `admin` takes the role or the eligibility away, resets her, and gives it back. And whoever left the
-  emergency account [only a passkey that is lost](access.md#without-an-admin-for-good) keeps every reset of an `admin` from you, until the operator
+  super admin [only a passkey that is lost](access.md#without-an-admin-for-good) keeps every reset of an `admin` from you, until the operator
   recovers the account.
-- If she is `admin` already and lost her first code, the emergency account makes another, or you take the role away first.
+- If she is `admin` already and lost her first code, the super admin makes another, or you take the role away first.
 
 ## Rename and delete
 
@@ -122,10 +122,10 @@ torngat access grant viewer group:local/network-team --project acme/web
   group, with the same members and roles.
 - **A role, an eligibility and a deny rule take `group:local/network-team`**: the client finds its `uid`, which is what they keep. With
   `group:local/UID` no group is looked for. The lists show the `uid` alone: `torngat group list --org acme` says which group it is.
-- **To add somebody to a group gives them all that the group has**, also what [another organization](other-organizations.md) gave it. You do
+- **To add somebody to a group gives them all that the group has**, also what [another organization](external-organizations.md) gave it. You do
   not see that here: ask them. A deny rule that keeps somebody from giving roles
   (`iam.roleBindings.create`) does not keep them from this: name `iam.groups.addMember` in it too. A group with the role `admin` makes
-  everybody in it an administrator: then only the emergency account [makes a new code](#a-passkey-is-lost-or-stolen) for them.
+  everybody in it an administrator: then only the super admin [makes a new code](#a-passkey-is-lost-or-stolen) for them.
   So add Marie to such a group once she has made her passkey, as with the role itself. When you give a group the role `admin`, or an eligibility
   for it, the client [warns you](#add-a-user) of each member whose code can still be used, and so it does when you add somebody to such a group. It does not know
   what another organization gave the group.
@@ -139,7 +139,7 @@ torngat access grant viewer group:local/network-team --project acme/web
 - An organization can have 64 groups, and a user can be in 32. An `admin` and an `auditor` see them all.
 - An `admin` whose role ends (it was [asked for](access.md#say-who-may-get-a-role-for-a-time)) adds others and not themself. One whose role has a
   condition adds nobody.
-- While the operator has frozen your organization no group changes. To keep somebody out then, use `torngat user disable`.
+- While the operator has suspended your organization no group changes. To keep somebody out then, use `torngat user disable`.
 
 ## What the list shows
 
@@ -162,9 +162,9 @@ torngat deny-rule create acme/no-local-users --whole-org --for all --permission 
   --permission iam.users.resetPasskeys
 ```
 
-Those who are there stay until you disable them. Any `admin` can delete the rule, and the emergency account passes it.
+Those who are there stay until you disable them. Any `admin` can delete the rule, and the super admin passes it.
 
-**An organization that you [let in](other-organizations.md) brings its local users too**, as it does the people of its identity
+**An organization that you [let in](external-organizations.md) brings its local users too**, as it does the people of its identity
 provider: a role that you give to one of them counts.
 
 ## In the API

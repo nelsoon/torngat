@@ -704,11 +704,11 @@ async fn a_service_account_with_admin_makes_no_account_trust_another() {
     let s = SignedIn::with_app().await;
     s.give_app(ACME, "admin").await;
     let trust = format!("{ALL}/app/trusts/partner/prog");
-    let asked = json!({"reference": "0".repeat(32)});
+    let asked = json!({"external_id": "0".repeat(32)});
     let (status, v) = s.asks(1, "PUT", &trust, asked).await;
     let lacks = &v["error"]["details"][0]["permission"];
     assert_eq!((status, lacks), (403, &json!("iam.serviceAccounts.trust")));
-    let outside = format!("{ALL}/app/outsideOrganizations/partner");
+    let outside = format!("{ALL}/app/externalOrganizations/partner");
     assert_eq!(s.asks(1, "PUT", &outside, json!({})).await.0, 200);
     s.end().await;
 }
@@ -757,23 +757,23 @@ async fn a_service_account_ends_a_trust_that_it_could_not_make() {
         s.e.done("DELETE", &binding, json!({})).await;
         assert_eq!(ask().await.0, 403, "{role}");
     }
-    // Under a freeze too.
+    // Under a suspension too.
     s.give_app(ACME, "admin").await;
     for level in LEVELS {
         trusting().await;
-        let freeze = s.e.freeze_to(&org(), level).await;
+        let suspension = s.e.suspension_to(&org(), level).await;
         let (status, v) = ask().await;
         assert_eq!(status, 200, "{level}: {v}");
-        s.e.lift(&freeze).await;
+        s.e.resume(&suspension).await;
     }
     s.end().await;
 }
 
-/// An account's key under a freeze, at each level: it is still the account, reads what it may, and
-/// changes nothing, also with `admin` and by a request that was let in before the freeze. What takes
+/// An account's key under a suspension, at each level: it is still the account, reads what it may, and
+/// changes nothing, also with `admin` and by a request that was let in before the suspension. What takes
 /// access away passes for it too (Q754): it turns accounts off, its own among them, and none on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_account_s_key_changes_nothing_under_a_freeze() {
+async fn an_account_s_key_changes_nothing_under_a_suspension() {
     for level in LEVELS {
         let s = SignedIn::with_app().await;
         s.give_app(ACME, "admin").await;
@@ -782,24 +782,24 @@ async fn an_account_s_key_changes_nothing_under_a_freeze() {
         s.e.new_key("other", "ci", 2).await;
         let stored = async || s.e.store.get(&at(NETWORK_KEY)).await.unwrap();
         let was = stored().await;
-        let frozen = async || drop(s.e.freeze_to(&org(), level).await);
-        let let_in = s.app_writes(frozen).await;
+        let suspended = async || drop(s.e.suspension_to(&org(), level).await);
+        let let_in = s.app_writes(suspended).await;
         let label = json!({"labels": {"by": "app"}});
         for (status, v) in [let_in, s.asks(1, "PATCH", NETWORK, label.clone()).await] {
             assert_eq!(
                 (status, reason(&v)),
-                (403, &json!("FROZEN")),
+                (403, &json!("SUSPENDED")),
                 "{level}: {v}"
             );
         }
         assert_eq!(stored().await, was, "{level}");
-        for uri in [WHOAMI, NETWORK, "/v1/orgs/acme/freezes"] {
+        for uri in [WHOAMI, NETWORK, "/v1/orgs/acme/suspensions"] {
             assert_eq!(s.reads(1, uri).await.0, 200, "{level} {uri}");
         }
-        // Who has no role is told so, and not of the freeze.
+        // Who has no role is told so, and not of the suspension.
         let (status, v) = s.asks(2, "PATCH", NETWORK, label).await;
         assert_eq!(status, 403, "{level}: {v}");
-        assert_ne!(reason(&v), "FROZEN", "{level}: {v}");
+        assert_ne!(reason(&v), "SUSPENDED", "{level}: {v}");
 
         let [app, other] = ["app", "other"].map(|a| format!("{ALL}/{a}"));
         let (status, v) = s.asks(1, "PATCH", &other, is_disabled(true)).await;
@@ -808,7 +808,7 @@ async fn an_account_s_key_changes_nothing_under_a_freeze() {
         let (status, v) = s.asks(1, "PATCH", &other, on).await;
         assert_eq!(
             (status, reason(&v)),
-            (403, &json!("FROZEN")),
+            (403, &json!("SUSPENDED")),
             "{level}: {v}"
         );
         assert_eq!(s.asks(1, "PATCH", &app, is_disabled(true)).await.0, 200);
@@ -826,7 +826,7 @@ async fn an_account_s_key_changes_nothing_under_a_freeze() {
 async fn a_service_account_with_admin_writes_identity_providers() {
     const CORP: &str = "/v1/orgs/acme/identityProviders/corp";
     let s = SignedIn::with_app().await;
-    testing::open_emergency_account(&s.e.store, "acme").await;
+    testing::open_super_admin(&s.e.store, "acme").await;
     let make = json!({"spec": {"issuer": "https://corp.example", "audiences": ["torngat"]}});
     let new = "/v1/orgs/acme/identityProviders?identity_provider_id=corp";
     let stop = format!("{CORP}:disable");

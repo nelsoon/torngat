@@ -167,21 +167,21 @@ async fn support_needs_the_role_binding_alone() {
     t.s.end().await;
 }
 
-/// A freeze holds support as everybody: it reads and changes nothing until the lift. What it was not
-/// approved is refused as before, and says nothing of the freeze.
+/// A suspension holds support as everybody: it reads and changes nothing until the suspension ends. What it was not
+/// approved is refused as before, and says nothing of the suspension.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_freeze_holds_the_key_of_support() {
+async fn a_suspension_holds_the_key_of_support() {
     let t = Timed::new().await;
     let s = &t.s;
     s.e.done("POST", NEW_NETWORK, network()).await;
     s.supported(&web(), "editor").await;
-    let freeze = s.e.freeze_to(&org(), "changes").await;
+    let suspension = s.e.suspension_to(&org(), "changes").await;
     assert_eq!(reads(s, NETWORKS).await.0, 200);
     let (status, v) = by_key(s, ("PATCH", NETWORK), labels()).await;
     assert_eq!(status, 403);
     assert_ne!(reason(&v), "ADMIN_KEY_REFUSED", "{v}");
     assert_refused(s, ("GET", "/v1/orgs/acme/projects"), json!(null)).await;
-    s.e.lift(&freeze).await;
+    s.e.resume(&suspension).await;
     assert_eq!(by_key(s, ("PATCH", NETWORK), labels()).await.0, 200);
     t.s.end().await;
 }

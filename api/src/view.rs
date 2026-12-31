@@ -114,12 +114,9 @@ use crate::access::{
 };
 use crate::compute::{InstancePhase, InstanceSpec, InstanceStatus};
 use crate::constraints::Constraints;
-use crate::custom_limit::{CustomLimitView, TestCustomLimitResult};
+use crate::custom_constraint::{CustomConstraintView, TestCustomConstraintResult};
 use crate::deny::{DenyRule, NamedUser};
-use crate::emergency::{
-    EmergencyAccount, EmergencyChallenge, EmergencyEnrolment, EmergencyProgramCode,
-};
-use crate::freeze::{Freeze, FreezeDeletes, FreezeLevel};
+use crate::external::{AccountTrust, AllowedExternal, ExternalAgreement};
 use crate::group::{Group, GroupMember};
 use crate::iam::{
     AccountRef, Identity, Node, Policy, Role, RoleBinding, RoleName, ServiceAccount,
@@ -130,10 +127,11 @@ use crate::identity::{
 };
 use crate::image::{ImageFormat, ImagePhase, ImageSpec, ImageStatus};
 use crate::network::{InterfaceStatus, NetworkSpec, NetworkStatus};
-use crate::outside::{AccountTrust, AllowedOutside, OutsideAgreement};
+use crate::passkey::{PasskeyChallenge, PasskeyEnrolment, ProgramCode, SuperAdminAccount};
 use crate::quota::{OrganizationQuotaView, ProjectQuotaView};
 use crate::session::{BrowserSession, CreateSessionResponse, SessionInfo};
 use crate::storage::{Fill, VolumeOwner, VolumePhase, VolumeSpec, VolumeStatus};
+use crate::suspension::{Suspension, SuspensionDeletes, SuspensionLevel};
 use crate::tag::{TagBinding, TagKey};
 use crate::tenancy::{
     FolderSpec, FolderStatus, OrganizationSpec, OrganizationStatus, ProjectSpec, ProjectStatus,
@@ -177,10 +175,10 @@ shown!(
     FolderView,
     ProjectView,
     Constraints,
-    CustomLimitView,
-    TestCustomLimitResult,
+    CustomConstraintView,
+    TestCustomConstraintResult,
     IdentityProviderView,
-    FreezeView,
+    SuspensionView,
     RoleBinding,
     Policy,
     TroubleshootPolicyResult,
@@ -190,8 +188,8 @@ shown!(
     AccessRequestView,
     TagKey,
     TagBinding,
-    OutsideAgreement,
-    AllowedOutside,
+    ExternalAgreement,
+    AllowedExternal,
     AccountTrust,
     ServiceAccount,
     ServiceAccountKey,
@@ -203,11 +201,11 @@ shown!(
     Operation,
     WhoAmI,
     CreateSessionResponse,
-    EmergencyChallenge,
-    EmergencyProgramCode,
+    PasskeyChallenge,
+    ProgramCode,
     SignInProviders,
-    EmergencyEnrolment,
-    EmergencyAccount,
+    PasskeyEnrolment,
+    SuperAdminAccount,
     OrganizationQuotaView,
     ProjectQuotaView,
     SessionInfo,
@@ -259,24 +257,24 @@ pub struct Deleted {
     pub cleanup: Option<String>,
 }
 
-/// A freeze on an organization or a project, with its reason.
+/// A suspension on an organization or a project, with its reason.
 ///
 /// As the customer reads it: without who made it nor the operator's note.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-pub struct FreezeView {
+pub struct SuspensionView {
     pub organization: Name,
-    /// Absent when the whole organization is frozen.
+    /// Absent when the whole organization is suspended.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<Name>,
-    /// Absent when the freeze's record cannot be read, as `object_uid`, `reason` and `time`: it
-    /// freezes all the same.
+    /// Absent when the suspension's record cannot be read, as `object_uid`, `reason` and `time`: it
+    /// suspends all the same.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uid: Option<Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub object_uid: Option<Uuid>,
-    pub level: FreezeLevel,
-    pub deletes: FreezeDeletes,
+    pub level: SuspensionLevel,
+    pub deletes: SuspensionDeletes,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     #[cfg_attr(feature = "schema", schemars(with = "Option<crate::schema::Time>"))]
@@ -290,9 +288,9 @@ pub struct FreezeView {
     pub not_enforced_yet: Vec<String>,
 }
 
-impl From<Freeze> for FreezeView {
-    fn from(f: Freeze) -> Self {
-        let Freeze {
+impl From<Suspension> for SuspensionView {
+    fn from(f: Suspension) -> Self {
+        let Suspension {
             organization,
             project,
             uid,
@@ -305,7 +303,7 @@ impl From<Freeze> for FreezeView {
             time,
             changes: _,
             etag: _,
-            lifted: _,
+            resumed: _,
             enforced,
             not_enforced_yet,
             instances: _,
@@ -335,7 +333,7 @@ pub enum ActorView {
     /// A person of the organization, or of another one that has a role in it.
     User(Identity),
     /// The organization's own, of which there is one.
-    EmergencyAccount {},
+    SuperAdmin {},
     ServiceAccount(AccountRef),
     /// The platform itself.
     Platform {},
@@ -345,7 +343,7 @@ impl From<Actor> for ActorView {
     fn from(who: Actor) -> Self {
         match who {
             Actor::User(who) => Self::User(who),
-            Actor::EmergencyAccount {} => Self::EmergencyAccount {},
+            Actor::SuperAdmin {} => Self::SuperAdmin {},
             Actor::ServiceAccount(account) => Self::ServiceAccount(account),
             Actor::AdminKey {
                 label: _,
@@ -359,7 +357,7 @@ impl From<Actor> for ActorView {
 fn shown_by(by: String, who: &ActorView) -> String {
     match who {
         ActorView::Platform {} => "platform".to_owned(),
-        ActorView::User(_) | ActorView::EmergencyAccount {} | ActorView::ServiceAccount(_) => by,
+        ActorView::User(_) | ActorView::SuperAdmin {} | ActorView::ServiceAccount(_) => by,
     }
 }
 

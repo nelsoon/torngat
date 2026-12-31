@@ -451,7 +451,7 @@ fn a_request_that_nobody_could_make_is_refused() {
     }
 }
 
-/// The emergency account answers support alone, and ends what either was given; a service account of the
+/// The super admin answers support alone, and ends what either was given; a service account of the
 /// organization, a guest and an administrator's key end. Each by what tells it from any other.
 #[test]
 fn a_request_says_who_approved_and_who_ended_it() {
@@ -476,7 +476,7 @@ fn a_request_says_who_approved_and_who_ended_it() {
     };
     let of_support = changed(support, "/approved/who", Some(emergency.clone()));
     let by = request(&of_support).unwrap().approved.unwrap().who;
-    assert_eq!(by, Actor::EmergencyAccount {});
+    assert_eq!(by, Actor::SuperAdmin {});
     assert!(request(&refused(support)).is_ok());
     let of_member = changed(approved, "/approved/who", Some(emergency.clone()));
     assert_eq!(request(&of_member), Err(AccessDamage::Approved));
@@ -626,12 +626,12 @@ fn the_longest_record_of_access_fits() {
 }
 
 /// Who somebody is in a request's record: each kind of caller is its own kind there, and is found again by
-/// its uids. The emergency account, a person to the rest of the code, never is one; nor is a guest somebody
+/// its uids. The super admin, a person to the rest of the code, never is one; nor is a guest somebody
 /// of the organization.
 #[test]
 fn who_somebody_is_in_a_request() {
     let here = Uuid::from_u128(1);
-    let person = |org: (&str, u128), emergency: bool| Person {
+    let person = |org: (&str, u128), super_admin: bool| Person {
         owner: PersonOwner::Organization {
             name: name(org.0),
             uid: Uuid::from_u128(org.1),
@@ -642,7 +642,7 @@ fn who_somebody_is_in_a_request() {
         groups: Groups::NotStated,
         groups_are_names: false,
         until: OffsetDateTime::UNIX_EPOCH,
-        emergency,
+        super_admin,
     };
     let ann = json!({"kind": "user", "provider": "corp", "provider_uid": Uuid::from_u128(7), "id": "ann"});
     let mut guest = ann.clone();
@@ -665,7 +665,7 @@ fn who_somebody_is_in_a_request() {
             provider_uid: p.provider_uid,
             id: p.subject.as_str().into(),
             groups: Groups::NotStated,
-            emergency: p.emergency,
+            super_admin: p.super_admin,
         }),
         Principal::ServiceAccount { account, .. } => Who::Account(account.clone()),
         Principal::AdminKey { .. } => Who::Key,
@@ -788,7 +788,7 @@ fn which_eligibilities_say_the_same() {
 
 /// An eligibility names a person by the uid of their provider and their identifier there, and whoever
 /// states a group of it. Nobody else: not who states no groups, the administrator's key, a service
-/// account, or the emergency account.
+/// account, or the super admin.
 #[test]
 fn whom_an_eligibility_names() {
     let known = eligibility(ELIGIBLE[0]).unwrap();
@@ -808,7 +808,7 @@ fn whom_an_eligibility_names() {
             provider_uid,
             id: id.into(),
             groups,
-            emergency: false,
+            super_admin: false,
         };
         assert_eq!(known.names(&Who::User(who.clone())), named, "{who:?}");
         // The first of them alone may ask, and the others alone approve.
@@ -816,7 +816,7 @@ fn whom_an_eligibility_names() {
         assert_eq!(known.lets_ask(&Who::User(who.clone())), asks, "{who:?}");
         let approves = named && !asks;
         assert_eq!(known.lets_approve(&Who::User(who.clone())), approves);
-        who.emergency = true;
+        who.super_admin = true;
         assert!(!known.names(&Who::User(who)));
     }
     assert!(!known.names(&Who::Key));

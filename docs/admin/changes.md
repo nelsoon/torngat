@@ -30,17 +30,85 @@ it again, under a new name. On a controller, [restore](backup.md) a backup.
 Keep the signing keys safe and backed up. Who has them can make an image that unlocks every
 node; without them no update can be made.
 
+## Names changed to standard terms (breaking)
+
+Commands, routes, permissions, fields and error reasons take the names below. There are no aliases: update `torngat` and the API
+together, and change your scripts. What is stored keeps its form.
+
+**Before you update:** delete every deny rule that names a permission of the old list below, and make it again with the new name
+afterwards. Such a rule cannot be read after the update, and then refuses everything that a rule could deny. A custom role that
+names one loses that permission alone.
+
+| Before | Now |
+|---|---|
+| emergency account | super admin: an account, not a role |
+| `torngat login --emergency` | `torngat login --super-admin` |
+| `torngat org emergency`, `emergency-status`, `emergency-code`, `remove-emergency-passkey` | `torngat org super-admin`, `super-admin-status`, `super-admin-code`, `remove-super-admin-passkey` |
+| session `<organization>-emergency` | `<organization>-super-admin`; a session kept before is used with `--session` |
+| `GET /v1/orgs/{org}/emergency`, `:removePasskey` | `/v1/orgs/{org}/superAdmin`, `:removePasskey` |
+| `emergency:challenge`, `:signIn`, `:signInProgram`, `:redeem`, `:beginEnrolment`, `:enrol`, `:confirmEnrolment` | the same under `passkeys:`, for the super admin and local users, `?account=super_admin` or `user` |
+| `GET /v1/platform/organizations/{org}/emergency`, `:recoverEmergencyAccount` | `.../superAdmin`, `:recoverSuperAdmin` |
+| provider `emergency` in `whoami` and in new records | `super-admin`; older records keep their text |
+| actor kind `emergency_account` in answers | `super_admin` |
+| freeze, lift | suspension, resume |
+| `torngat freeze org`, `freeze project` | `torngat org suspend`, `project suspend` |
+| `torngat freeze change`, `lift`, `list`, `show` | `torngat suspension change`, `resume`, `list`, `show` |
+| `/v1/orgs/{org}/freezes`, `/v1/platform/freezes`, `:lift` | `.../suspensions`, `:resume` |
+| `torngat freeze lift` of an organization or a project by its name | `torngat org resume`, `project resume` |
+| list filter `state=lifted`, field `lifted` of a suspension | `state=resumed`, `resumed` |
+| refusal metadata `freeze`, `freeze_reason` | `suspension`, `suspension_reason` |
+| log event `operator_freeze` | `operator_suspension` |
+| troubleshooter: `access: frozen`, field `freeze` | `access: suspended`, `suspension` |
+| reason `FROZEN` | `SUSPENDED` |
+| visit, `torngat visit ORG` | switch, `torngat org switch ORG` |
+| `torngat visit` with `--from --account --reference` | `torngat service-account impersonate ORG/ACCOUNT --from ORG --external-id ID` |
+| `POST /v1/orgs/{org}/visits` | `POST .../sessions:switch` for a person, `.../sessions:impersonate` for a service account |
+| body `act_as: {account, reference}` | `service_account`, `external_id` |
+| outside organizations, `torngat outside`, `service-account outside` | external organizations, `torngat external-org`, `service-account external-org` |
+| `.../outsideOrganizations`, deny principal `outside` | `.../externalOrganizations`, `external` |
+| reference (of a service account), `--reference`, `:newReference` | external ID, `--external-id`, `:newExternalId` |
+| fields `reference`, `reference_time`; `service-account outside new-reference` | `external_id`, `external_id_time`; `service-account external-org new-external-id` |
+| fields `in_state`, `out_state`; table columns LETS IN, LETS OUT | `inbound_state`, `outbound_state`; INBOUND, OUTBOUND |
+| `--for outside:ORG` of a deny rule; why a role does not count: `outside_not_allowed` | `--for external:ORG`; `external_not_allowed` |
+| `lets_in`, `lets_out`, `--lets-in`, `--lets-out` | `inbound_access`, `outbound_access`, `--inbound`, `--outbound` |
+| `torngat member forget`, `/v1/platform/members/{node}:forget` | `torngat member remove`, `:remove` |
+| `torngat node withdraw-force`, `:withdrawForce` | `torngat node cancel-force-remove`, `:cancelForceRemoveRole` |
+| custom limit, `torngat custom-limit` | custom constraint, `torngat custom-constraint` |
+| query `custom_limit_id` | `custom_constraint_id` |
+| reasons `LIMITS_UNREADABLE`, `CUSTOM_LIMITS_UNREADABLE` | `CONSTRAINTS_UNREADABLE`, `CUSTOM_CONSTRAINTS_UNREADABLE` |
+| boot proof, `torngatd init --boot-proof` | boot attestation, `--boot-attestation` |
+| `torngat trust` | `torngat ca download` |
+| `torngat new-nodes show`, `set-roles` | `torngat default-node-roles show`, `set` |
+| `/v1/platform/settings/newnodes` | `/v1/platform/settings/defaultnoderoles` |
+| reason `EMERGENCY_ACCOUNT_ONLY` | `SUPER_ADMIN_ONLY` |
+| operation ids `iam.emergency.*`, `iam.visits.create`, `iam.outsideOrganizations.*`, `iam.serviceAccounts.*Outside`, `tenancy.customLimits.*`, `platform.freezes.*` and the others of a renamed route | the same words as the routes and permissions: `iam.passkeys.*`, `iam.superAdmin.*`, `iam.sessions.switch`, `.impersonate`, and so on |
+| type names in the API description, such as `Freeze`, `CreateVisitRequest`, `OutsideAgreement` | `Suspension`, `SwitchSessionRequest`, `ExternalAgreement`, and so on |
+
+Old permission names, each renamed as its route above: `tenancy.freezes.list`; `platform.freezes.list`, `.create`, `.get`,
+`.update`, `.lift`; `iam.outsideOrganizations.list`, `.get`, `.set`, `.delete`; `iam.serviceAccounts.allowOutside`;
+`platform.members.forget`; `platform.nodes.withdrawForce`; `platform.newNodesSettings.get`, `.update`; `iam.emergency.get`,
+`.removePasskey`; `platform.organizations.getEmergencyAccount`, `.recoverEmergencyAccount`.
+
+What does not change:
+
+- An operation that ended before the update keeps its reason `FROZEN`.
+- `?account` left out on the `passkeys:` routes means the super admin, as the requests that they replace did.
+- `torngat org switch` makes a session at the other organization; it does not yet change which session the next command takes.
+
+**Before you update:** delete an identity provider that is named `super-admin`. The web interface would show its people as the super
+admin. No right follows from the name.
+
 ## Local users
 
 - An organization can have local users, people with an account here and no identity provider, up to 256: `/v1/orgs/{org}/users` in the
   API and `torngat user` ([how](../user/users.md)). They sign in with a passkey, on the sign-in page or with
   `torngat login --user --organization ORG --sign-in URL` ([how](../user/sign-in.md#sign-in-with-a-passkey)), which needs a controller and pages of this
   version.
-- On the sign-in page the button "I have a code" is now "I have a code for the emergency account".
+- On the sign-in page the button "I have a code" is now "I have a code for the super admin".
 - The permissions are new: `iam.users.list` and `.get` in `admin` and `auditor`, `.create`, `.update`, `.disable`,
   `.resetPasskeys`, `.removePasskey` and `.delete` in `admin` alone. A role of an organization's own can have the first two and `.delete`.
-- The passkeys of a user who has `admin` on the organization, or whom an eligibility there lets ask for it or approve it, are reset by the organization's emergency account alone, or by themself:
-  anybody else gets `403` with the reason `EMERGENCY_ACCOUNT_ONLY`.
+- The passkeys of a user who has `admin` on the organization, or whom an eligibility there lets ask for it or approve it, are reset by the organization's super admin alone, or by themself:
+  anybody else gets `403` with the reason `SUPER_ADMIN_ONLY`.
 - What names a local user of the organization by the `uid` shows the name too: a role binding and an eligibility in `user_name`, a deny rule
   and a request for access in `local_users`, with whether they are active, disabled or gone. `whoami` and the answer to a sign-in tell a local user their own, in
   `user_name`.
@@ -52,7 +120,7 @@ node; without them no update can be made.
   `.update`, `.addMember` and `.removeMember`.
 - Role bindings, deny rules and eligibilities name such a group by the provider `local` and its uid. A role binding can say `group_gone`, a new
   reason, when it gives nothing.
-- An organization with a local user, or a group of them, is not empty: it gets no first code of its emergency account.
+- An organization with a local user, or a group of them, is not empty: it gets no first code of its super admin.
 
 ## Folders
 
@@ -69,7 +137,7 @@ node; without them no update can be made.
 - The permissions are new: `tenancy.folders.list` and `.get` in `viewer`, `editor`, `admin` and `auditor`, `.create` and
   `.update` in `editor` and `admin`, `.delete` in `admin`. A role of an organization's own has them only when somebody
   adds them. `tenancy.folders.move` and `tenancy.projects.move` are in `admin` too, and no role of an organization's own can have them.
-- An organization with a folder is not empty: it is not deleted, nor gets a first code of its emergency account, until its folders
+- An organization with a folder is not empty: it is not deleted, nor gets a first code of its super admin, until its folders
   are deleted.
 
 ## An administrator's key does nothing in a customer's organization (breaking)
@@ -78,20 +146,20 @@ node; without them no update can be made.
 
 ```sh
 torngat org list
-torngat org emergency-status acme      # each of them, but `system`
+torngat org super-admin-status acme      # each of them, but `system`
 ```
 
-- Where it does not say `open`, [make a code](organizations.md#its-emergency-account) and have it used (`--recover` for an organization
+- Where it does not say `open`, [make a code](organizations.md#its-super-admin) and have it used (`--recover` for an organization
   in use). That needs the [names of the web interface](install.md#browsers): **a cluster without them has no customer's organization
   that anybody can use after this update.**
-- `open` says only that a passkey worked when it was made. **Ask each organization to sign in with its emergency account once.**
+- `open` says only that a passkey worked when it was made. **Ask each organization to sign in with its super admin once.**
 
 What changes, for all organizations at once:
 
 - The customers' API (port 8443) refuses every request with an administrator's key: `403`, the reason `ADMIN_KEY_REFUSED`. [What you can
   no longer do there, and who does it now](organizations.md#what-you-cannot-do-in-a-customers-organization). Your own organization
   `system` and all that is under `/v1/platform/` work as before, on port 8444 or 8081.
-- **Without the customer there is no way for you into their organization but a recovery of its emergency account**, which ends the customer's
+- **Without the customer there is no way for you into their organization but a recovery of its super admin**, which ends the customer's
   passkeys and is logged. For support, [ask the customer for access](organizations.md#access-for-support).
 - **`127.0.0.1:8080` is gone**, and with it the option `--api` of `torngatd tenant`. Take it out of a drop-in of
   `torngat-controller-tenant.service` before the update: the program does not start with it. A tunnel needs port 8081 alone.
@@ -158,7 +226,7 @@ What changes, for all organizations at once:
   created stopped with `power_state` `stopped`.
 - The permission is the one of the change, `compute.instances.update`: no role changes.
 - A start can now be refused after it was asked: its operation then ends with an error, whose new field `reason` is
-  `NODE_UNAVAILABLE` (the instance's node is down, or its `compute` is not ready) or `FROZEN`, and the instance stays stopped. Before, it
+  `NODE_UNAVAILABLE` (the instance's node is down, or its `compute` is not ready) or `SUSPENDED`, and the instance stays stopped. Before, it
   waited for its node.
 - `torngat instance start` and `instance stop` print the operation, not the instance, and take `--wait`.
 - **A stopped instance gives its node's memory back** once the node says that it is stopped, and the scheduler places
@@ -279,7 +347,7 @@ What else changes:
 - When a node's membership ends, and at `torngatd member reset`, its directory is emptied too.
 - The platform extension of a release also has the formula program, `torngat-formulas.service`, as the user
   `torngat-formulas`, which this host image makes too. It checks and runs the formulas that customers write in custom
-  limits: without it none can be made or given another formula, and nothing that an organization has such a limit on (instances,
+  constraints: without it none can be made or given another formula, and nothing that an organization has such a limit on (instances,
   volumes, images or networks) can be made or changed there (`503`). Deletes, stops, organizations without such limits and all else go on. The same program runs a
   second time as `torngat-formulas-conditions.service`, with a user of that name, for the conditions of roles and deny
   rules; while that one is away, who gets in or is held back by a role or a deny rule with a condition is answered
@@ -322,7 +390,7 @@ What else changes:
   `--acknowledge-lock-out`: it locks them out too. A script with an administrator's key is not asked. While a controller of an earlier
   release leads, it disables without asking.
 - While the record of one identity provider is [damaged](identity-providers.md#when-something-is-wrong), nobody of the organization is
-  let in but its emergency account. An `admin` who is signed in with another provider, or a service account that is `admin`, can still
+  let in but its super admin. An `admin` who is signed in with another provider, or a service account that is `admin`, can still
   disable a provider.
 - Update every controller before you tell people: one of an earlier release refuses a sign-in with `401`.
 
@@ -340,48 +408,48 @@ What else changes:
 ## An organization that nobody administers
 
 - **`torngat org recover` and `POST /v1/platform/organizations/{org}:recover` are gone** (breaking), with the permission
-  `platform.organizations.recover`. To let somebody in, recover the emergency account, `torngat org emergency-code ORG --recover`: the customer uses the code and names the `admin`.
+  `platform.organizations.recover`. To let somebody in, recover the super admin, `torngat org super-admin-code ORG --recover`: the customer uses the code and names the `admin`.
   An administrator's key gives nobody a role in a customer's organization any more. See
   [when nobody administers it](organizations.md#when-nobody-administers-it-any-more).
-- **That needs the [web interface's sign-in page](install.md#browsers) and a passkey**, and under a freeze no `admin` is named before
-  the lift. Change a runbook that has the old command.
+- **That needs the [web interface's sign-in page](install.md#browsers) and a passkey**, and under a suspension no `admin` is named before
+  the resume. Change a runbook that has the old command.
 - A role that was given by it stays, with `metadata.origin` `recovery`.
 - `torngat provider disable` warns when the organization has no administrator left, or one.
 
 ## Two organizations can agree on their people
 
-- An `admin` says whose people may come into their organization, and to which others its own may go: `torngat outside set`,
-  `/v1/orgs/{org}/outsideOrganizations`. See [people of other organizations](../user/other-organizations.md).
-- Once both say so, a person of one can go to the other with the session they have: `torngat visit ORG`,
-  `POST /v1/orgs/{org}/visits`.
+- An `admin` says whose people may come into their organization, and to which others its own may go: `torngat external-org set`,
+  `/v1/orgs/{org}/externalOrganizations`. See [external organizations](../user/external-organizations.md).
+- Once both say so, a person of one can go to the other with the session they have: `torngat org switch ORG`,
+  `POST /v1/orgs/{org}/sessions:switch`.
 - They may do there what a role allows that names them: `torngat access grant editor user:ORG:PROVIDER/ID`, in the API
   `organization` in the principal of a role binding. It gives them what it gives the organization's own people, `admin` too, but
   that they are never the last `admin`. A deny rule can name them too, or everybody who comes from an organization
-  (`outside:ORG`). A client that reads principals must look at `organization`: without it, somebody of another organization looks
+  (`external:ORG`). A client that reads principals must look at `organization`: without it, somebody of another organization looks
   like one of its own.
 - `GET /v1/orgs/{org}/whoami` says `"guest": true` to such a person, with their own organization in `organization`. For
   everybody else the answer is as before.
-- A freeze of an organization also stops what its people change in others.
-- `admin` has the permissions `iam.outsideOrganizations.list`, `.get`, `.set` and `.delete`, and `auditor` the first two.
+- A suspension of an organization also stops what its people change in others.
+- `admin` has the permissions `iam.externalOrganizations.list`, `.get`, `.set` and `.delete`, and `auditor` the first two.
 
 ## A service account can act in other organizations
 
-- An `admin` says in which other organizations a service account may act: `torngat service-account outside allow`,
-  `/v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations`. Each gets a reference, for the administrator there. See
+- An `admin` says in which other organizations a service account may act: `torngat service-account external-org allow`,
+  `/v1/orgs/{org}/serviceAccounts/{account}/externalOrganizations`. Each gets a reference, for the administrator there. See
   [service accounts](../user/service-accounts.md#let-it-act-in-another-organization).
 - The other organization's `admin` makes a service account of theirs trust that one, with the reference:
   `torngat service-account trust add`, `/v1/orgs/{org}/serviceAccounts/{account}/trusts/{other}/{trusted}`. See
   [trust another organization's](../user/service-accounts.md#trust-another-organizations-service-account).
-- The program then asks for a session there with its key (`POST /v1/orgs/{org}/visits`, with `act_as`), and uses
+- The program then asks for a session there with its key (`POST /v1/orgs/{org}/sessions:impersonate`), and uses
   the session with the key: see [use it in your program](../user/service-accounts.md#use-it-in-your-program). It lasts an hour. What it
   does there is recorded as done by the account there, for that service account. `whoami` there says so too, in `acting_for`.
 - The addresses set on an account (`usable_from`) hold a service of another organization that acts as it too: it works only from
   addresses that both accounts have. Whoever sets them adds that service's.
-- `torngat --key-file FILE visit ORG --from --account --reference` does it from the command line, and keeps the session as `torngat visit`
+- `torngat --key-file FILE service-account impersonate ORG/ACCOUNT --from ORG --external-id ID` does it from the command line, and keeps the session as `torngat org switch`
   of a person does.
-- A request that comes with a key and with the token of a visit is now judged by both. Before, the token was ignored. A client that
+- A request that comes with a key and with the token of a switch is now judged by both. Before, the token was ignored. A client that
   sends such a token beside a key by mistake is refused (`401`).
-- `admin` has the new permissions `iam.serviceAccounts.allowOutside`, `iam.serviceAccounts.trust` and `iam.serviceAccounts.deleteTrust`.
+- `admin` has the new permissions `iam.serviceAccounts.allowExternal`, `iam.serviceAccounts.trust` and `iam.serviceAccounts.deleteTrust`.
   No service account has the second one, whatever its role: only a person makes a trust. The third can be in a role of your own. Whoever has `iam.serviceAccounts.get` reads what is said.
 - The delete of a service account takes these with it.
 - **Update all controllers before a service account is made to trust another one.** An earlier version cannot read such an account: it
@@ -399,7 +467,7 @@ What else changes:
   approve. Who has a role for a time can give it to others, who keep it, and not to
   themself. See the [guide](../user/access.md#say-who-may-get-a-role-for-a-time).
 - **You can ask an organization for access, for support**: `torngat support request`, `list`, `show`, `cancel` and `revoke`,
-  `/v1/platform/organizations/{org}/accessRequests`. An `admin` there, or the emergency account, approves it with
+  `/v1/platform/organizations/{org}/accessRequests`. An `admin` there, or the super admin, approves it with
   `torngat access request approve`; then an administrator's key has `viewer` or `editor` on the customers' API, for a time.
   See [access for support](organizations.md#access-for-support). `admin` has the new permission
   `iam.accessRequests.approveSupport`.
@@ -412,31 +480,31 @@ What else changes:
 - The answers about role bindings have a new field, `metadata.request`, and `metadata.origin` a new word, `approval`: for those that an
   approval made. They end by themselves, and `torngat access list` says when.
 
-## An organization begins with its emergency account
+## An organization begins with its super admin
 
-- **No identity provider is recorded in an organization before its emergency account opens**: `torngat provider create`
+- **No identity provider is recorded in an organization before its super admin opens**: `torngat provider create`
   is refused (`400`) until then, and says what to do. A program that makes organizations and their
   providers makes the code first, and waits until the customer used it: see [its first administrator](organizations.md#its-first-administrator).
 - **Write the names of the web interface before your first customer** ([Browsers](install.md#browsers)): the passkey of the
   account is made on its pages and nowhere else, so without them no organization can record an identity provider.
-- `torngat org emergency-code` makes the code with which somebody of an empty organization enrols a passkey, and
-  `torngat org emergency` shows the account to the organization's own people. `torngat org emergency-status`, new, tells the
+- `torngat org super-admin-code` makes the code with which somebody of an empty organization enrols a passkey, and
+  `torngat org super-admin` shows the account to the organization's own people. `torngat org super-admin-status`, new, tells the
   platform's operator whether it opens, by how many passkeys and since when, and whether a code waits. It is for `platform.admin`
-  (permission `platform.organizations.getEmergencyAccount`), not `platform.viewer`.
-  See [its emergency account](organizations.md#its-emergency-account). The pages
+  (permission `platform.organizations.getSuperAdmin`), not `platform.viewer`.
+  See [its super admin](organizations.md#its-super-admin). The pages
   where a code is used are in the web interface (next).
 - **The first code is for an empty organization**: one with a provider, a role, a project, a service account or an agreement about
-  [people of other organizations](../user/other-organizations.md) is not. A code that you handed out before does not work
+  [external organizations](../user/external-organizations.md) is not. A code that you handed out before does not work
   while one of these is there.
 - With `--recover` it ends every passkey of the account at once, takes an administrator's key, and writes a warning with
   `event=operator_recovery` in the log. It also makes the account for an organization that is in use and has none.
-- `torngat login --emergency --organization ORG --sign-in URL` signs the command-line client in with a passkey of the account, for an hour, with
-  everything that `admin` can do ([how](../user/sign-in.md#the-emergency-account)). It needs the web interface, and a controller and pages of
+- `torngat login --super-admin --organization ORG --sign-in URL` signs the command-line client in with a passkey of the account, for an hour, with
+  everything that `admin` can do ([how](../user/sign-in.md#the-super-admin)). It needs the web interface, and a controller and pages of
   this version. The session's file is beside the person's own. Without `--session`, commands use the person's.
 - While the account opens, the last `admin` of the organization can be taken away, and everybody have the role only for a time
   ([how](../user/access.md#without-an-admin-for-good)). Without an account that opens it is refused as before.
   `torngat access revoke` of your own last `admin` asks for the organization's name: give `--confirm` in a script.
-- The account can have up to four passkeys. It adds one itself on those pages; `torngat org remove-emergency-passkey` takes one away.
+- The account can have up to four passkeys. It adds one itself on those pages; `torngat org remove-super-admin-passkey` takes one away.
 - **Before the first code, be sure of the name in `SIGN_IN`** ([Browsers](install.md#browsers)): the passkeys are bound to it for ever.
 
 ## Each organization has a quota
@@ -461,7 +529,7 @@ What else changes:
   changes until you write its [names](install.md#browsers)**: without them the program stays inactive.
 - People sign in there with their company account, once their organization's administrator
   [set it up](identity-providers.md#for-the-web-interface).
-- An organization's emergency account gets its passkeys there and signs in. Whoever is signed in sees who they are and until when, and can
+- An organization's super admin gets its passkeys there and signs in. Whoever is signed in sees who they are and until when, and can
   sign out. Nothing else can be done there yet.
 - `image/build.sh` needs `--pages TAR` for a release too; a `--dev` image is built without the pages when it is not given.
 
@@ -682,29 +750,29 @@ a project made later under the same name never gets the key of an earlier one. K
   close one, or try again later. Before, only the 8 sessions of one instance were counted, and enough of them on several
   instances made the node look offline.
 
-## Nodes wait to be told what is frozen before they start instances
+## Nodes wait to be told what is suspended before they start instances
 
-- You can now freeze an organization or a project, with `torngat freeze`: its instances stop on every node, and
-  start again when the freeze is lifted, and its people can read but not change
-  ([Freeze a customer](organizations.md#freeze-a-customer)). Freeze nothing before every controller and node is updated: an
-  older node keeps running what is frozen, and an older controller lets it be changed.
-- A freeze can allow deletes (`--deletes allowed`, `torngat freeze change`). Use that only once every controller is updated:
-  an older one cannot read such a freeze, and refuses deletes under it.
-- A freeze can refuse the changes alone and let the instances run (`--level changes`). Use that only once every controller is
-  updated: an older one cannot read such a freeze, and stops the instances. Before you go back to an older version, lift
-  these freezes or set them to `stopped`.
-- **Update the controllers first, then the nodes.** The controller now tells each node what is frozen, also when
+- You can now suspend an organization or a project, with `torngat suspension`: its instances stop on every node, and
+  start again when the suspension ends, and its people can read but not change
+  ([Suspend a customer](organizations.md#suspend-a-customer)). Suspend nothing before every controller and node is updated: an
+  older node keeps running what is suspended, and an older controller lets it be changed.
+- A suspension can allow deletes (`--deletes allowed`, `torngat suspension change`). Use that only once every controller is updated:
+  an older one cannot read such a suspension, and refuses deletes under it.
+- A suspension can refuse the changes alone and let the instances run (`--level changes`). Use that only once every controller is
+  updated: an older one cannot read such a suspension, and stops the instances. Before you go back to an older version, resume
+  these suspensions or set them to `stopped`.
+- **Update the controllers first, then the nodes.** The controller now tells each node what is suspended, also when
   nothing is. A node of this version starts no instance until it was told once since its agent started. Under a
   controller of the previous version it is told nothing: what runs keeps running, but an instance that stops, or is new
   there, waits with `waiting for the platform's controllers`, and the node's log says `this controller does not say what
-  is frozen: update the controllers`. It starts within seconds once an updated controller leads.
+  is suspended: update the controllers`. It starts within seconds once an updated controller leads.
 - **A node that is a controller and also has `compute`** gets both at once, so it waits in the same way until an updated
   controller leads. Update one such node; when it is back, restart `torngat-controller` on the one that leads
   (`torngat member list` shows it), and again as long as one that is not updated leads. Then update the others.
 - Leave `torngat streams` at `leader` until every controller is updated.
 - **Going back to the previous version: the nodes first, then the controllers.** Where a node is both, the controller
-  that leads goes back last. A node left at this version under controllers of the previous one keeps the last freezes it
-  was told, and hears no lift, until its agent starts again; then it starts nothing.
+  that leads goes back last. A node left at this version under controllers of the previous one keeps the last suspensions it
+  was told, and hears no resume, until its agent starts again; then it starts nothing.
 
 ## Projects no longer show the node (breaking)
 
@@ -904,7 +972,7 @@ of its reads, lists, creates and changes:
   pages on port 443. It stays inactive until the names are written. Its user comes with the host image of this
   release: with an older one it cannot start (`217/USER`), and nothing else is affected.
 - In a browser that can (Chrome), a session is tied to that browser, and a copy of its cookie is refused elsewhere: a person's, also at
-  another organization, and the emergency account's ([Browsers](install.md#browsers)). Sessions that were begun before the update go on as
+  another organization, and the super admin's ([Browsers](install.md#browsers)). Sessions that were begun before the update go on as
   they are. If you go back to the version before, the people who signed in in a browser since then sign in again.
 - `--web-origin` and `--sign-in-origin` are gone (breaking, if you set them): take them out of your drop-in of
   `torngat-controller-tenant.service`, or it does not start, and write the names in the file.
@@ -931,20 +999,20 @@ of its reads, lists, creates and changes:
 - Nothing changes for the administrator's key: where there is a key file, it is used unless a session is
   named. Of `--key-file` and `TORNGAT_SESSION`, the option is used.
 
-## An organization can limit what is made in it
+## Constraints
 
-- `torngat org constraints set` and `PUT /v1/orgs/{org}/constraints` limit the size of instances and volumes, where images of
-  projects come from, and networks with external addresses ([Limits](organizations.md#limits)). There are none until
+- `torngat org constraints set` and `PUT /v1/orgs/{org}/constraints` constrain the size of instances and volumes, where images of
+  projects come from, and networks with external addresses ([Constraints](organizations.md#constraints)). There are none until
   somebody sets them, and what exists then stays as it is.
-- A create or a change over a limit answers `400` with the new status `CONSTRAINT_VIOLATED`. The limits hold for the
+- A create or a change over a constraint answers `400` with the new status `CONSTRAINT_VIOLATED`. The constraints hold for the
   administrator's key too.
-- An organization's `admin` can add limits with a formula of its own, with `torngat custom-limit` or at
-  `/v1/orgs/{org}/constraints/custom` ([Limits with a formula](../user/projects.md#limits-with-a-formula)). **Those that were saved with an earlier build held nothing
-  back; from this one on they refuse**: list them after the update (`torngat custom-limit list --org ORG`) and delete those that were a trial. A formula that cannot be
+- An organization's `admin` can add constraints with a formula of its own, with `torngat custom-constraint` or at
+  `/v1/orgs/{org}/constraints/custom` ([Custom constraints](../user/projects.md#custom-constraints)). **Those that were saved with an earlier build held nothing
+  back; from this one on they refuse**: list them after the update (`torngat custom-constraint list --org ORG`) and delete those that were a trial. A formula that cannot be
   answered for a request refuses it with the new status `CONSTRAINT_FAILED`.
-- After an update with another version of the formula program, each create and change that such a limit is on asks the program
-  twice, as the limits were checked by the version before. Nothing is refused for that, but the program is full sooner. It
-  ends for an organization once the formula of each of its limits is written anew: an `admin` changes it in any way that
+- After an update with another version of the formula program, each create and change that such a constraint is on asks the program
+  twice, as the constraints were checked by the version before. Nothing is refused for that, but the program is full sooner. It
+  ends for an organization once the formula of each of its constraints is written anew: an `admin` changes it in any way that
   means the same, a space inside the formula say (one at the end of
   a formula file is not sent).
 
@@ -986,7 +1054,7 @@ of its reads, lists, creates and changes:
   tag with a `key_uid` and no `key`: take it off with `DELETE .../tagBindings?key_uid=<uid>`, then delete the key.
 - A project's tags go with it: one that is deleted and made again under its name has none of its own.
 - When the tags of an organization or a project cannot be read, everyone but the organization's
-  [emergency account](organizations.md#its-emergency-account) and an administrator's key is refused there with `503`. By either
+  [super admin](organizations.md#its-super-admin) and an administrator's key is refused there with `503`. By either
   of the two, `DELETE .../tagBindings?all=true` takes all of them off; then attach them again.
 - A role of your own that is given to someone cannot be deleted: remove its role bindings first. One that is shown as
   `unreadable` gives nothing: remove the role bindings that name it, delete it, make it again and give it again.
@@ -997,7 +1065,7 @@ of its reads, lists, creates and changes:
   and `DELETE` on `/v1/orgs/{org}/denyRules/{name}` read and delete one; or `torngat deny-rule`. A rule keeps permissions from people whatever their
   roles give ([the user guide](../user/access.md#deny-rules-what-nobody-may-do-whatever-their-roles)). It never
   stops an administrator's key. An identity provider cannot be deleted while a rule is about one of its users or groups.
-- The last `admin` of an organization cannot be taken away (`409 WOULD_LOCK_OUT`) while its emergency account does not open: give
+- The last `admin` of an organization cannot be taken away (`409 WOULD_LOCK_OUT`) while its super admin does not open: give
   `admin` to someone else first.
   Those of a disabled or deleted provider do not count, and are taken away without a refusal.
 - An organization, a folder or a project can have 256 of them. Give roles to groups when there are many users.
@@ -1022,8 +1090,8 @@ of its reads, lists, creates and changes:
   says otherwise, and after 366 at most.
 - An organization can have 256 accounts and 2,048 keys, an account 2 keys, ended ones among them: enough to put a
   new one in the old one's place, then remove the old one.
-- Under a [freeze](organizations.md#freeze-a-customer), an account can still be turned off and a key removed. Nothing else of
-  an account is changed, and none is turned on, before the lift.
+- Under a [suspension](organizations.md#suspend-a-customer), an account can still be turned off and a key removed. Nothing else of
+  an account is changed, and none is turned on, before the suspension ends.
 - An account can have the addresses that its keys work from (`usable_from`): see
   [service accounts](../user/service-accounts.md#let-its-keys-work-from-your-addresses-only). **The API compares the address of the
   connection.** With a balancer, a proxy or address translation before port 8443 that puts its own address in place of the
@@ -1060,7 +1128,7 @@ of its reads, lists, creates and changes:
 
 - These log lines of the API say which administrator key made the change, `by_name=`, the key's name in
   `torngat admin-key list`: a node's target host version, its roles (`roles changed`, with the roles before and after)
-  or its placement changed; its role `compute` taken away or given back; a role removal forced, withdrawn or
+  or its placement changed; its role `compute` taken away or given back; a role removal forced, cancelled or
   forgotten; and a node update that the server undid, whole or in part (`node update undone`, `node update partly
   undone`). Read them with `journalctl -u torngat-controller-serve` on the controller that led at the time.
 - When the server undoes an update that changed `compute`, its line for `compute` put back has no `by_name=`; the
@@ -1400,8 +1468,8 @@ wait up to about 950 ms before it is answered or refused with `409`.
 
 ## Roles for new nodes
 
-- `torngat new-nodes set-roles compute` (or `compute,storage`, `gateway`, `none`) sets the roles every node receives
-  when it joins; `torngat new-nodes show` prints them. By default a new node receives none, as before. `controller`
+- `torngat default-node-roles set compute` (or `compute,storage`, `gateway`, `none`) sets the roles every node receives
+  when it joins; `torngat default-node-roles show` prints them. By default a new node receives none, as before. `controller`
   and `standby-controller` are refused. See [Give roles to new nodes
   automatically](nodes.md#give-roles-to-new-nodes-automatically).
 - A node receives them once, in its join. Nodes already listed are not changed, and a role you take away from a node
@@ -1451,10 +1519,10 @@ wait up to about 950 ms before it is answered or refused with `409`.
   node; after 60 minutes with instances left it shows `failed` (a display only). See
   [Take compute away from a node](nodes.md#take-compute-away-from-a-node).
 - `torngat node force-remove <node> compute [--wait W]` forces it after a wait of 0 to 24 hours (60 minutes by
-  default), and `torngat node withdraw-force <node>` withdraws a force that has not started. Once it starts, every
+  default), and `torngat node cancel-force-remove <node>` cancels a force that has not started. Once it starts, every
   guest on the node gets 120 seconds to shut down, then is stopped; instances without a disk on the node start
   elsewhere, the others wait for the node. Nothing is deleted.
-- `compute` cannot be given back while a force waits (withdraw it first) or once it started. A node is not removed
+- `compute` cannot be given back while a force waits (cancel it first) or once it started. A node is not removed
   while a removal of `compute` is open.
 - `status.role_removals` and `GET /v1/platform/roleRemovals` show removals of `compute` too, with a `compute` object
   (its number, the force's request, due moment and start, and the instances that hold the node).
@@ -1463,7 +1531,7 @@ wait up to about 950 ms before it is answered or refused with `409`.
   transaction. A controller of the previous release cannot read either: it refuses a version 2 record, and it stops
   following the store at the first transaction. A record written by the previous release is still read, and written
   as version 2 at its next change. A force that record holds has no due moment: it never starts, and its removal does
-  not end `done` while it is there; withdraw it (`torngat node withdraw-force`) or ask for a new one
+  not end `done` while it is there; cancel it (`torngat node cancel-force-remove`) or ask for a new one
   (`torngat node force-remove`).
 
 ## A node reports its instance side, and can stop every guest on it
@@ -1582,7 +1650,7 @@ wait up to about 950 ms before it is answered or refused with `409`.
 
 ## After a force or a forget, the node reports again first
 
-- After `torngat member forget` or `torngat node force-remove`, a node is given a member role again only on a report
+- After `torngat member remove` or `torngat node force-remove`, a node is given a member role again only on a report
   of its membership the controller received after that command: one received before may come from before the node
   joined. A node that stays connected does not report again by itself while nothing changes on it: restart
   `torngatd` on it (`systemctl restart torngatd`), or wait for it to connect again (for example to a new leading
@@ -1591,7 +1659,7 @@ wait up to about 950 ms before it is answered or refused with `409`.
 - The controller keeps when it received each node's report: `status.membership_time`, set by the controller, never by
   the node. Nodes need no update. Reports received by a controller of an earlier release have no time, and count as
   received before any force or forget.
-- `torngat member forget` and `torngat node force-remove` are refused while the node's last report was stamped more
+- `torngat member remove` and `torngat node force-remove` are refused while the node's last report was stamped more
   than 5 minutes ahead of the clock of the controller you ask (the controllers' clocks disagree): correct that clock,
   restart `torngatd` on the node, then run the command again; for a node that cannot report (it is off), run it again
   with `--drop-report-time` (API: `"drop_report_time": true`), which clears that time first (only a time more than
@@ -1633,7 +1701,7 @@ they talk in the highest number both speak. This release is number 1, and it als
 which has no number: a node of this release works with a controller of the previous one, and a node of the previous
 release with a controller of this one. So from this release on, controllers and nodes do not need to be updated
 together, and there is no order between them, unless the notes of a release say so ([these
-do](#nodes-wait-to-be-told-what-is-frozen-before-they-start-instances)). Update one release at
+do](#nodes-wait-to-be-told-what-is-suspended-before-they-start-instances)). Update one release at
 a time, as for [the cluster level](#the-cluster-level): a node and a controller two releases apart share no number.
 
 `torngat node get NAME` shows the number the node's agent spoke at its last accepted registration
@@ -1702,7 +1770,7 @@ Going back to the previous release is a plain update back: it ignores the number
   own: the node joined) can never be reported cleared: their node wrote no mark when it left, and
   `torngatd member reset` writes none afterwards, so it reports holding nothing. Each shows in `torngat member list`
   as waiting, then `failed`, and its node can neither be given the role `controller` or `standby-controller` again
-  nor be removed, until you end the wait from the controller (`torngat member forget`, see
+  nor be removed, until you end the wait from the controller (`torngat member remove`, see
   [An administrator can end a removal's wait](#an-administrator-can-end-a-removals-wait)). Nothing is lost meanwhile:
   its other roles, instances and volumes work as before. A restore records every membership of the backup as over.
 - A membership made before members had keys of their own looks like one whose node never joined: the controller
@@ -1722,7 +1790,7 @@ Going back to the previous release is a plain update back: it ignores the number
 
 ## An administrator can end a removal's wait
 
-- `torngat member forget <node>` and `torngat node force-remove <node> <role>` stop the cluster's wait for a removed
+- `torngat member remove <node>` and `torngat node force-remove <node> <role>` stop the cluster's wait for a removed
   membership whose node never reported it cleared: a node that is gone, or a membership that ended before
   [the release where a node is made a member again only once it cleared its old
   membership](#a-node-is-made-a-member-again-only-once-it-cleared-its-old-membership). Nothing is erased on the node:
@@ -1738,7 +1806,7 @@ Going back to the previous release is a plain update back: it ignores the number
   as before.
 - A removed membership left by a `torngat member renew` made before the member gate (an earlier release made the node
   a member again while that one waited) cannot be ended while the node holds its current membership: it ends once that
-  one is removed and cleared too, or by `torngat member forget` then.
+  one is removed and cleared too, or by `torngat member remove` then.
 
 ## No process debugs another or opens its memory; the node daemon is bounded (breaking)
 
@@ -2006,7 +2074,7 @@ fingerprint the cluster keeps ([Administrator keys](cli.md#administrator-keys)).
 administrator any more: the key is made and kept on the administrator's own machine.
 
 - `torngatd init --admin-key <fingerprint>` is required: run `torngat admin-key new` on your own machine first. `init`
-  writes no `admin-token` file. It prints the CA's fingerprint, and the `torngat trust` command that takes the CA
+  writes no `admin-token` file. It prints the CA's fingerprint, and the `torngat ca download` command that takes the CA
   certificate from the cluster against it ([Connect](cli.md#connect)).
 - The client's `--token-file` (`TORNGAT_TOKEN_FILE`) is gone: `--key-file` (`TORNGAT_KEY_FILE`, default
   `~/.config/torngat/admin.pem`) takes its place. On a controller there is no default credential any more. A request
@@ -2109,24 +2177,24 @@ release below the level or none, or a peer protocol number (`status.peer_protoco
   a new cluster). A backup made before this update is refused by `torngatd restore` for the same reason. A restore
   keeps the level the backup holds.
 
-## Boot proof at join
+## Boot attestation at join
 
 A node now proves, at join, what it booted: Secure Boot on, the firmware's Secure Boot lists holding only certificates
-you accept, and every boot component verified by a certificate you accept (see [Boot proof](nodes.md#boot-proof)). The
+you accept, and every boot component verified by a certificate you accept (see [Boot attestation](nodes.md#boot-attestation)). The
 node keeps the key its TPM proved at join beside its node key, and the controller records it.
 
 What to do:
 
-- A cluster made by an earlier release has no boot proof setting: it then counts as required while TPMs are, with no
+- A cluster made by an earlier release has no boot attestation setting: it then counts as required while TPMs are, with no
   certificate accepted, so no node can join. Before you join a node, set it: `torngat boot set-required false`, accept
   the certificates of your boot with `torngat boot add-signer` (those you enrolled with `torngat-enroll-secure-boot`, in
   `pk`, `kek`, `db` and `boot`), then `torngat boot set-required true`; or leave it not required to keep joining as
   before.
 - Nodes that joined before cannot prove their boot (their check says `cannot_prove`, `no_attestation_key`). Nothing
   refuses them today. To give one the key, [remove](nodes.md#remove-a-node) it and join it again with this release.
-- A node of an earlier release cannot prove its boot: while boot proof is required it cannot join. Install this release
+- A node of an earlier release cannot prove its boot: while boot attestation is required it cannot join. Install this release
   on it first.
-- Do not go back to an earlier controller once a node has joined with boot proof: that version cannot read the node's
+- Do not go back to an earlier controller once a node has joined with boot attestation: that version cannot read the node's
   identity and refuses it (join it again after going back).
 
 ## An older platform extension is refused

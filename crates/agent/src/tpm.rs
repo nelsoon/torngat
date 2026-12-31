@@ -913,7 +913,7 @@ mod tests {
     }
 
     /// The attestation key's settings are a security decision (`docs/SECURITY-NOTES.md`, boot
-    /// proof): restricted signing only (it signs only what the TPM makes: quotes,
+    /// attestation): restricted signing only (it signs only what the TPM makes: quotes,
     /// certifications), fixed to the TPM and its parent, made inside it, no authorization value,
     /// noDA, no policy, ECDSA P-256 with SHA-256. Changing one must be deliberate.
     #[test]

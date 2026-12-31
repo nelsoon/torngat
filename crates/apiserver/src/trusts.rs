@@ -3,25 +3,25 @@
 //! They are to come to act as it, and that is said in its record ([`torngat_iam::AccountRecord`]), so
 //! they end with it and every write of one is a write of the account ([`crate::service_accounts`]).
 //!
-//! A trust is made only of what holds then: both organizations agree ([`crate::outside`]), and the other
+//! A trust is made only of what holds then: both organizations agree ([`crate::external`]), and the other
 //! one allows its account in here with the reference that the request has ([`crate::allowed`]). What the
 //! other organization changes later is not written here, so whoever is to act on a trust compares all of it
 //! again ([`says_so`]).
 
 use axum::extract::{Extension, Path, State};
+use torngat_api::external::{AccountTrust, TrustAccountRequest};
 use torngat_api::iam::AccountOwner;
-use torngat_api::outside::{AccountTrust, TrustAccountRequest};
 use torngat_api::view::Empty;
 use torngat_api::{Etag, Name};
-use torngat_iam::{AccountRecord, ServiceVisit, StoredAllowed, StoredTrust};
+use torngat_iam::{AccountRecord, Impersonation, StoredAllowed, StoredTrust};
 use torngat_store::{Condition, Key, Versioned};
 
 use crate::allowed::{self, allowed_with};
 use crate::answer::Show;
 use crate::auth::Authorized;
 use crate::crud::Params;
+use crate::external::{Others, agreed_with};
 use crate::handlers::{DeleteQuery, body, name, now, query};
-use crate::outside::{Others, agreed_with};
 use crate::role_bindings::shown_author;
 use crate::service_accounts::{AccountName, Change, account_key, kept, write};
 use crate::tenancy::Body;
@@ -74,13 +74,13 @@ impl Trusted {
         let mut agreed = agreed_with(st, at, &others, st.loads.by()).await?;
         // Its state key was read before the rest, and every change of the rest puts it again.
         let home = agreed.remove(&self.org).ok_or_else(refused)?;
-        let found = allowed_with(st, (&self.org, &self.account), at, &asked.reference).await?;
+        let found = allowed_with(st, (&self.org, &self.account), at, &asked.external_id).await?;
         let trust = StoredTrust {
             organization: self.org.clone(),
             organization_uid: home.uid(),
             account: self.account.clone(),
             account_uid: found.ok_or_else(refused)?,
-            reference: asked.reference.clone(),
+            reference: asked.external_id.clone(),
             create_time: now(),
             created_by: by.principal().author(),
         };
@@ -88,10 +88,10 @@ impl Trusted {
     }
 }
 
-/// Where it is said that the service of `visit` may act as its account: what its own organization says of
+/// Where it is said that the service of `switch` may act as its account: what its own organization says of
 /// it and the other one, and the record of the account, which trusts it.
-pub(crate) fn says_so_at(visit: &ServiceVisit) -> Result<[Key; 2], ApiError> {
-    let account = &visit.account;
+pub(crate) fn says_so_at(switch: &Impersonation) -> Result<[Key; 2], ApiError> {
+    let account = &switch.account;
     let (AccountOwner::Organization { org }, Some(by)) = (&account.owner, &account.acting_for)
     else {
         return Err(ApiError::Internal("nobody acts as this account".into()));
@@ -102,28 +102,28 @@ pub(crate) fn says_so_at(visit: &ServiceVisit) -> Result<[Key; 2], ApiError> {
     ])
 }
 
-/// The account that the service of `visit` acts as, while both organizations say so still, by what is stored
-/// at the keys of [`says_so_at`]: of the same two accounts, by their uids, with the reference of the visit,
+/// The account that the service of `switch` acts as, while both organizations say so still, by what is stored
+/// at the keys of [`says_so_at`]: of the same two accounts, by their uids, with the reference of the switch,
 /// and the account is not disabled. A record that cannot be read says nothing. Where the account is used
 /// from is for the caller to ask.
 pub(crate) fn says_so(
-    visit: &ServiceVisit,
+    switch: &Impersonation,
     allowed: Option<&Versioned>,
     account: Option<&Versioned>,
 ) -> Option<AccountRecord> {
-    let to = &visit.account;
+    let to = &switch.account;
     let (AccountOwner::Organization { org }, Some(by)) = (&to.owner, &to.acting_for) else {
         return None;
     };
     let allowed = allowed
         .and_then(|v| StoredAllowed::decode(by.account.as_str(), org.as_str(), &v.value))
-        .is_some_and(|a| a.account_uid == by.account_uid && a.reference == visit.reference);
+        .is_some_and(|a| a.account_uid == by.account_uid && a.reference == switch.reference);
     let account =
         account.and_then(|v| AccountRecord::decode(&to.owner, to.name.as_str(), &v.value));
     let trusts = |t: &StoredTrust| {
         t.names(&by.organization, &by.account)
             && (t.organization_uid, t.account_uid) == (by.organization_uid, by.account_uid)
-            && t.reference == visit.reference
+            && t.reference == switch.reference
     };
     account.filter(|a| {
         allowed
@@ -148,7 +148,7 @@ pub(crate) fn shown(trust: StoredTrust) -> AccountTrust {
     AccountTrust {
         organization,
         account,
-        reference,
+        external_id: reference,
         create_time,
         created_by: shown_author(created_by),
     }

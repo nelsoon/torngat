@@ -4,8 +4,8 @@
 use super::super::super::conditions::{Says, cond};
 use super::super::super::grants::WEB;
 use super::super::super::troubleshoot::{CREATE, LIST, question};
-use super::super::emergency::Emergency;
 use super::super::local::{ELIGIBLE, all_of, gives, group, lets_ask, local, rule};
+use super::super::passkey::SuperAdmin;
 use super::super::users::ANN;
 use super::super::web::{cooked, web_app_at};
 use super::*;
@@ -72,7 +72,7 @@ fn locks_out((status, v): (u16, Value), why: &str) {
 fn refused_for_the_account((status, v): &(u16, Value)) {
     assert_eq!(*status, 403, "{v}");
     let reason = &v["error"]["details"][0]["reason"];
-    assert_eq!(reason, "EMERGENCY_ACCOUNT_ONLY", "{v}");
+    assert_eq!(reason, "SUPER_ADMIN_ONLY", "{v}");
 }
 
 /// Role bindings, deny rules and eligibilities name a group of local users that is there, by its uid. What is
@@ -212,8 +212,8 @@ async fn a_group_has_a_role_at_another_organization() {
     s.gives(PARTNERS_WEB, "viewer", group(Some("acme"), ops))
         .await;
     for (uid, status) in [(ann, 200), (bob, 403)] {
-        let visit = s.visits(&s.session_at(uid).await).await;
-        assert_eq!(s.get(PARTNERS_NETWORK, &visit).await.0, status);
+        let switch = s.switches(&s.session_at(uid).await).await;
+        assert_eq!(s.get(PARTNERS_NETWORK, &switch).await.0, status);
     }
     s.end().await;
 }
@@ -473,10 +473,10 @@ async fn one_of_two_who_are_taken_out_at_once_stays() {
 }
 
 /// The last who administers by a group is reset only once whoever does it says that they know, which nobody but the
-/// emergency account and they themself can.
+/// super admin and they themself can.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_reset_of_the_last_who_administers_by_a_group_is_not_unsaid() {
-    let mut m = Emergency::new().await;
+    let mut m = SuperAdmin::new().await;
     m.s.app = web_app_at(&m.s.e.st, &m.s.keys, ORIGIN);
     let s = &m.s;
     let ops = s.ops().await;
@@ -503,11 +503,11 @@ async fn a_reset_of_the_last_who_administers_by_a_group_is_not_unsaid() {
 }
 
 /// Owner's decision Q864, by a group: who is in one that has the role `admin`, or that an eligibility lets ask for
-/// it or approve it, is reset by the emergency account alone. Another role, another place and a group that they are
+/// it or approve it, is reset by the super admin alone. Another role, another place and a group that they are
 /// not in keep nobody from it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_emergency_account_alone_resets_who_administers_by_a_group() {
-    let m = Emergency::new().await;
+async fn the_super_admin_alone_resets_who_administers_by_a_group() {
+    let m = SuperAdmin::new().await;
     let s = &m.s;
     s.e.grant(&org(), "admin", "ada").await;
     let ada = s.signed("ada").await;

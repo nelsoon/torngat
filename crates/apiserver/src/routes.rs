@@ -63,7 +63,7 @@ pub enum Group {
     /// controller's copy.
     Nodes,
     /// Security settings, administrator keys, join and renewal tokens, what makes and
-    /// lifts a freeze: current, and written under the leader's checks. Only ever the leader.
+    /// resumes a suspension: current, and written under the leader's checks. Only ever the leader.
     Security,
     /// A backup: the platform key, one at a time. Only ever the leader.
     Backup,
@@ -219,8 +219,8 @@ pub enum Access {
     /// No permission: a person of the organization in the path, about the session they came with. An
     /// administrator's key has none, and is told so.
     Session,
-    /// Nobody known: the sign-in of an organization's emergency account, in a browser and of a program,
-    /// and which providers its people sign in with ([`crate::auth::emergency`]). It looks at no credential. No other route takes a caller that is
+    /// Nobody known: the sign-in of an organization's super admin, in a browser and of a program,
+    /// and which providers its people sign in with ([`crate::auth::passkey`]). It looks at no credential. No other route takes a caller that is
     /// not authenticated but the exchange, of a code. And what a browser asks by itself for a session that
     /// it binds, which has a way of its own to say who asks ([`crate::auth::browser`]).
     Stranger,
@@ -234,18 +234,18 @@ pub struct Named {
     pub scope: ScopeFrom,
     /// The custom methods that share the route, all of them, as of [`Needs::methods`].
     pub methods: &'static [&'static str],
-    /// As [`Needs::past_a_freeze`]. The gate refuses every other while a freeze is on the scope, whatever
+    /// As [`Needs::past_a_suspension`]. The gate refuses every other while a suspension is on the scope, whatever
     /// it changes; of what is in it, a project, the handler asks.
-    pub past_a_freeze: &'static [&'static str],
+    pub past_a_suspension: &'static [&'static str],
 }
 
 impl Named {
-    /// Whether a freeze does not refuse the request.
-    pub(crate) fn passes_a_freeze(&self, params: &[(String, String)]) -> bool {
+    /// Whether a suspension does not refuse the request.
+    pub(crate) fn passes_a_suspension(&self, params: &[(String, String)]) -> bool {
         let last = params.last().map_or("", |(_, last)| last.as_str());
         let mut methods = self.methods.iter();
         let suffix = methods.find(|suffix| last.ends_with(**suffix));
-        self.past_a_freeze.contains(suffix.unwrap_or(&""))
+        self.past_a_suspension.contains(suffix.unwrap_or(&""))
     }
 }
 
@@ -261,11 +261,11 @@ pub struct Needs {
     /// (`every_route_names_its_permission`). `:renewalToken` and `:renew` are not: they are on the
     /// platform's routes, whose scope has no name.
     pub methods: &'static [(&'static str, Permission)],
-    /// The suffixes of those `methods` that go through on what the operator froze (#552), though a
-    /// freeze refuses their permission, and `""` for the route without a method: they only read, or
-    /// only take access away (`what_passes_a_freeze_known_answer`). Where that depends on the body, the
-    /// handler asks the freeze about the rest ([`crate::auth::Authorized::unless_frozen`]).
-    pub past_a_freeze: &'static [&'static str],
+    /// The suffixes of those `methods` that go through on what the operator suspended (#552), though a
+    /// suspension refuses their permission, and `""` for the route without a method: they only read, or
+    /// only take access away (`what_passes_a_suspension_known_answer`). Where that depends on the body, the
+    /// handler asks the suspension about the rest ([`crate::auth::Authorized::unless_suspended`]).
+    pub past_a_suspension: &'static [&'static str],
 }
 
 /// The parameter of a query that names the folder a route is about ([`Route::takes_a_parent`]).
@@ -340,7 +340,7 @@ impl Access {
             scope,
             permission,
             methods: &[],
-            past_a_freeze: &[],
+            past_a_suspension: &[],
         })
     }
 
@@ -371,7 +371,7 @@ impl Access {
             | Self::Stranger => self,
             Self::Named(named) => Self::Named(Named {
                 methods: &[],
-                past_a_freeze: if named.past_a_freeze.contains(&suffix) {
+                past_a_suspension: if named.past_a_suspension.contains(&suffix) {
                     &[""]
                 } else {
                     &[]
@@ -381,7 +381,7 @@ impl Access {
             Self::Needs(needs) => Self::Needs(Needs {
                 permission: permission.unwrap_or(needs.permission),
                 methods: &[],
-                past_a_freeze: if needs.past_a_freeze.contains(&suffix) {
+                past_a_suspension: if needs.past_a_suspension.contains(&suffix) {
                     &[""]
                 } else {
                     &[]
@@ -404,9 +404,9 @@ impl Access {
         }
     }
 
-    /// The same, where a freeze does not refuse the methods `past_a_freeze`
-    /// ([`Needs::past_a_freeze`]).
-    const fn with_past_a_freeze(self, past_a_freeze: &'static [&'static str]) -> Self {
+    /// The same, where a suspension does not refuse the methods `past_a_suspension`
+    /// ([`Needs::past_a_suspension`]).
+    const fn with_past_a_suspension(self, past_a_suspension: &'static [&'static str]) -> Self {
         match self {
             Self::AnyCaller
             | Self::SignedIn { .. }
@@ -415,7 +415,7 @@ impl Access {
             | Self::Session
             | Self::Stranger => self,
             Self::Needs(needs) => Self::Needs(Needs {
-                past_a_freeze,
+                past_a_suspension,
                 ..needs
             }),
         }
@@ -451,10 +451,10 @@ impl Needs {
         methods.find_map(|(suffix, p)| Some((last.strip_suffix(suffix)?, *suffix, *p)))
     }
 
-    /// Whether a freeze does not refuse the request ([`Needs::past_a_freeze`]).
-    pub(crate) fn passes_a_freeze(&self, params: &[(String, String)]) -> bool {
+    /// Whether a suspension does not refuse the request ([`Needs::past_a_suspension`]).
+    pub(crate) fn passes_a_suspension(&self, params: &[(String, String)]) -> bool {
         let suffix = self.method(params).map_or("", |(_, suffix, _)| suffix);
-        self.past_a_freeze.contains(&suffix)
+        self.past_a_suspension.contains(&suffix)
     }
 
     /// Whether the request is the stop of an organization's identity provider: the one that goes
@@ -951,7 +951,7 @@ pub(crate) const ELIGIBILITY: &str = "/v1/orgs/{org}/eligibilities/{eligibility}
 pub(crate) const ACCESS_REQUESTS: &str = "/v1/orgs/{org}/accessRequests";
 pub(crate) const ACCESS_REQUEST: &str = "/v1/orgs/{org}/accessRequests/{request}";
 /// What is done to a request. The first gives something; the others only take away, so they go through a
-/// freeze.
+/// suspension.
 const ON_A_REQUEST: &[&str] = &[
     crate::access_requests::APPROVE,
     crate::access_requests::DENY,
@@ -966,19 +966,19 @@ pub(crate) const SESSIONS: &str = "/v1/orgs/{org}/sessions";
 pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
     use crate::handlers::*;
     use crate::platform::{
-        self, access_requests as support, admin_keys, backup, emergency_codes, emergency_status,
-        freezes as platform_freezes, host_networks, identity_providers as operators, join_tokens,
-        members, nodes, operations, organizations, placement, pools, provider_networks, quotas,
-        registrations, removals, renewal_tokens, roles, settings, version::get_version,
-        volume_types,
+        self, access_requests as support, admin_keys, backup, host_networks,
+        identity_providers as operators, join_tokens, members, nodes, operations, organizations,
+        placement, pools, provider_networks, quotas, registrations, removals, renewal_tokens,
+        roles, settings, super_admin_codes, super_admin_status,
+        suspensions as platform_suspensions, version::get_version, volume_types,
     };
     use crate::{
         access_requests, allowed,
         auth::browser,
-        auth::emergency::{enrolment, program, providers},
-        catalog, console, constraints, custom_limits, custom_roles, deny_rules, eligibilities,
-        emergency_account, freezes, groups, identity_providers, images, networks, outside, power,
-        quotas as customers_quotas, role_bindings, service_accounts, storage, tag_bindings, tags,
+        auth::passkey::{enrolment, program, providers},
+        catalog, console, constraints, custom_constraints, custom_roles, deny_rules, eligibilities,
+        external, groups, identity_providers, images, networks, power, quotas as customers_quotas,
+        role_bindings, service_accounts, storage, super_admin, suspensions, tag_bindings, tags,
         tenancy, tokens, troubleshoot, trusts, users,
     };
     use Group::*;
@@ -990,21 +990,21 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
     let signed_in_to_it = Access::SignedIn {
         scope: Some(ScopeFrom::Organization),
     };
-    // Whom a record of the organization names, with those of `methods` that a freeze lets through.
-    let named = |methods, past_a_freeze| {
+    // Whom a record of the organization names, with those of `methods` that a suspension lets through.
+    let named = |methods, past_a_suspension| {
         Access::Named(Named {
             scope: ScopeFrom::Organization,
             methods,
-            past_a_freeze,
+            past_a_suspension,
         })
     };
     // The methods that share `POST {node}:<method>`: any other is `404`.
     let node_methods = platform(PlatformNodesCreateRenewalToken).with_methods(&[
-        (removals::WITHDRAW, PlatformNodesWithdrawForce),
+        (removals::WITHDRAW, PlatformNodesCancelForceRemoveRole),
         (removals::FORCE, PlatformNodesForceRemoveRole),
     ]);
     let member_methods =
-        platform(PlatformMembersRenew).with_methods(&[(removals::FORGET, PlatformMembersForget)]);
+        platform(PlatformMembersRenew).with_methods(&[(removals::FORGET, PlatformMembersRemove)]);
     const INSTANCES: &str = "/v1/orgs/{org}/projects/{project}/instances";
     const INSTANCE: &str = "/v1/orgs/{org}/projects/{project}/instances/{instance}";
     const NODE: &str = "/v1/platform/nodes/{node}";
@@ -1033,17 +1033,18 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
     const PLATFORM_PROVIDERS: &str = "/v1/platform/identityProviders";
     const PLATFORM_PROVIDER: &str = "/v1/platform/identityProviders/{provider}";
     const OWN_SESSION: &str = "/v1/orgs/{org}/sessions/current";
-    const VISITS: &str = "/v1/orgs/{org}/visits";
-    const EMERGENCY_CHALLENGE: &str = "/v1/orgs/{org}/emergency:challenge";
-    const EMERGENCY_SIGN_IN: &str = "/v1/orgs/{org}/emergency:signIn";
-    const EMERGENCY_ACCOUNT: &str = "/v1/orgs/{org}/emergency";
-    const EMERGENCY_STATUS: &str = "/v1/platform/organizations/{org}/emergency";
+    const SESSIONS_SWITCH: &str = "/v1/orgs/{org}/sessions:switch";
+    const SESSIONS_IMPERSONATE: &str = "/v1/orgs/{org}/sessions:impersonate";
+    const PASSKEYS_CHALLENGE: &str = "/v1/orgs/{org}/passkeys:challenge";
+    const PASSKEYS_SIGN_IN: &str = "/v1/orgs/{org}/passkeys:signIn";
+    const SUPER_ADMIN_ACCOUNT: &str = "/v1/orgs/{org}/superAdmin";
+    const SUPER_ADMIN_STATUS: &str = "/v1/platform/organizations/{org}/superAdmin";
     const SUPPORT_REQUESTS: &str = "/v1/platform/organizations/{org}/accessRequests";
     const SUPPORT_REQUEST: &str = "/v1/platform/organizations/{org}/accessRequests/{request}";
     const IDENTITY_PROVIDERS: &str = "/v1/orgs/{org}/identityProviders";
     const IDENTITY_PROVIDER: &str = "/v1/orgs/{org}/identityProviders/{provider}";
-    const FREEZES: &str = "/v1/platform/freezes";
-    const FREEZE: &str = "/v1/platform/freezes/{id}";
+    const SUSPENSIONS: &str = "/v1/platform/suspensions";
+    const SUSPENSION: &str = "/v1/platform/suspensions/{id}";
     const QUOTAS: &str = "/v1/platform/quotas";
     const QUOTA: &str = "/v1/platform/quotas/{org}";
     const PROJECT_QUOTA: &str = "/v1/orgs/{org}/projects/{project}/quota";
@@ -1052,8 +1053,8 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
     const PROJECT_BINDINGS: &str = "/v1/orgs/{org}/projects/{project}/roleBindings";
     const PROJECT_BINDING: &str = "/v1/orgs/{org}/projects/{project}/roleBindings/{binding}";
     const CONSTRAINTS: &str = "/v1/orgs/{org}/constraints";
-    const CUSTOM_LIMITS: &str = "/v1/orgs/{org}/constraints/custom";
-    const CUSTOM_LIMIT: &str = "/v1/orgs/{org}/constraints/custom/{limit}";
+    const CUSTOM_CONSTRAINTS: &str = "/v1/orgs/{org}/constraints/custom";
+    const CUSTOM_CONSTRAINT: &str = "/v1/orgs/{org}/constraints/custom/{constraint}";
     const CUSTOM_ROLES: &str = "/v1/orgs/{org}/roles";
     const CUSTOM_ROLE: &str = "/v1/orgs/{org}/roles/{role}";
     const DENY_RULES: &str = "/v1/orgs/{org}/denyRules";
@@ -1078,12 +1079,12 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
     const ACCOUNT_KEYS: &str = "/v1/orgs/{org}/serviceAccounts/{account}/keys";
     const ACCOUNT_KEY: &str = "/v1/orgs/{org}/serviceAccounts/{account}/keys/{key}";
     const ALLOWED_ORGANIZATIONS: &str =
-        "/v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations";
+        "/v1/orgs/{org}/serviceAccounts/{account}/externalOrganizations";
     const ALLOWED_ORGANIZATION: &str =
-        "/v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations/{other}";
+        "/v1/orgs/{org}/serviceAccounts/{account}/externalOrganizations/{other}";
     const ACCOUNT_TRUST: &str = "/v1/orgs/{org}/serviceAccounts/{account}/trusts/{other}/{trusted}";
-    const OUTSIDE_ORGANIZATIONS: &str = "/v1/orgs/{org}/outsideOrganizations";
-    const OUTSIDE_ORGANIZATION: &str = "/v1/orgs/{org}/outsideOrganizations/{other}";
+    const EXTERNAL_ORGANIZATIONS: &str = "/v1/orgs/{org}/externalOrganizations";
+    const EXTERNAL_ORGANIZATION: &str = "/v1/orgs/{org}/externalOrganizations/{other}";
     const PROJECTS: &str = "/v1/orgs/{org}/projects";
     const PROJECT: &str = "/v1/orgs/{org}/projects/{project}";
     const FOLDERS: &str = "/v1/orgs/{org}/folders";
@@ -1218,7 +1219,7 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
             renewal_tokens::create_renewal_token,
         ),
         vec![
-            custom(removals::WITHDRAW, removals::withdraw_force),
+            custom(removals::WITHDRAW, removals::cancel_force_remove),
             custom(removals::FORCE, removals::force_remove_role),
         ],
     )
@@ -1229,7 +1230,7 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
         platform(PlatformMembersList),
         members::list,
     )
-    // `{node}:renew`, `{node}:forget`: writes (a forget writes a cleared mark). If `Nodes` reads
+    // `{node}:renew`, `{node}:remove`: writes (a forget writes a cleared mark). If `Nodes` reads
     // are ever served from any controller's copy (8d), these stay with the leader, as
     // `{node}:forceRemoveRole` does (`Security`).
     .add_methods(
@@ -1362,16 +1363,16 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
     )
     .add(
         Get,
-        "/v1/platform/settings/newnodes",
+        "/v1/platform/settings/defaultnoderoles",
         Security,
-        platform(PlatformNewNodesSettingsGet),
+        platform(PlatformDefaultNodeRolesSettingsGet),
         settings::get_new_nodes,
     )
     .add(
         Put,
-        "/v1/platform/settings/newnodes",
+        "/v1/platform/settings/defaultnoderoles",
         Security,
-        platform(PlatformNewNodesSettingsUpdate),
+        platform(PlatformDefaultNodeRolesSettingsUpdate),
         settings::put_new_nodes,
     )
     .add(
@@ -1618,7 +1619,7 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
         Get,
         "/v1/orgs/{org}/projects/{project}/images/{image}/upload",
         Upload,
-        project(ComputeImagesUpload).with_past_a_freeze(&[""]),
+        project(ComputeImagesUpload).with_past_a_suspension(&[""]),
         images::get_upload,
     )
     .add(
@@ -1801,24 +1802,24 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
         PLATFORM_ORGANIZATION,
         Security,
         platform(PlatformOrganizationsNewSetupCode).with_methods(&[
-            (emergency_codes::FIRST, PlatformOrganizationsNewSetupCode),
+            (super_admin_codes::FIRST, PlatformOrganizationsNewSetupCode),
             (
-                emergency_codes::RECOVERY,
-                PlatformOrganizationsRecoverEmergencyAccount,
+                super_admin_codes::RECOVERY,
+                PlatformOrganizationsRecoverSuperAdmin,
             ),
         ]),
-        custom(emergency_codes::FIRST, emergency_codes::new_setup_code),
+        custom(super_admin_codes::FIRST, super_admin_codes::new_setup_code),
         vec![custom(
-            emergency_codes::RECOVERY,
-            emergency_codes::recover_emergency_account,
+            super_admin_codes::RECOVERY,
+            super_admin_codes::recover_super_admin,
         )],
     )
     .add(
         Get,
-        EMERGENCY_STATUS,
+        SUPER_ADMIN_STATUS,
         Reads,
-        platform(PlatformOrganizationsGetEmergencyAccount),
-        emergency_status::get_emergency_account_status,
+        platform(PlatformOrganizationsGetSuperAdmin),
+        super_admin_status::get_super_admin_status,
     )
     // What support asks an organization for: it is approved on the customers' side.
     .add(
@@ -1941,55 +1942,58 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
     )
     .add(
         Get,
-        FREEZES,
+        SUSPENSIONS,
         Reads,
-        platform(PlatformFreezesList),
-        platform_freezes::list_freezes,
+        platform(PlatformSuspensionsList),
+        platform_suspensions::list_suspensions,
     )
     .add(
         Post,
-        FREEZES,
+        SUSPENSIONS,
         Security,
-        platform(PlatformFreezesCreate),
-        platform_freezes::create_freeze,
+        platform(PlatformSuspensionsCreate),
+        platform_suspensions::create_suspension,
     )
     // By the organization's and project's names, which the body has.
     .add(
         Post,
-        "/v1/platform/freezes:lift",
+        "/v1/platform/suspensions:resume",
         Security,
-        platform(PlatformFreezesLift),
-        platform_freezes::lift_freeze_of,
+        platform(PlatformSuspensionsResume),
+        platform_suspensions::resume_suspension_of,
     )
     .add(
         Get,
-        FREEZE,
+        SUSPENSION,
         Reads,
-        platform(PlatformFreezesGet),
-        platform_freezes::get_freeze,
+        platform(PlatformSuspensionsGet),
+        platform_suspensions::get_suspension,
     )
     .add(
         Patch,
-        FREEZE,
+        SUSPENSION,
         Security,
-        platform(PlatformFreezesUpdate),
-        platform_freezes::change_freeze,
+        platform(PlatformSuspensionsUpdate),
+        platform_suspensions::change_suspension,
     )
     .add_methods(
         Post,
-        FREEZE,
+        SUSPENSION,
         Security,
-        platform(PlatformFreezesLift)
-            .with_methods(&[(platform_freezes::LIFT, PlatformFreezesLift)]),
-        custom(platform_freezes::LIFT, platform_freezes::lift_freeze),
+        platform(PlatformSuspensionsResume)
+            .with_methods(&[(platform_suspensions::LIFT, PlatformSuspensionsResume)]),
+        custom(
+            platform_suspensions::LIFT,
+            platform_suspensions::resume_suspension,
+        ),
         vec![],
     )
     .add(
         Get,
-        "/v1/orgs/{org}/freezes",
+        "/v1/orgs/{org}/suspensions",
         Reads,
-        organization(TenancyFreezesList),
-        freezes::list_freezes,
+        organization(TenancySuspensionsList),
+        suspensions::list_suspensions,
     )
     .add(
         Get,
@@ -2057,24 +2061,31 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
     )
     .add(
         Post,
-        VISITS,
+        SESSIONS_SWITCH,
         Writes,
         Access::Session,
-        crate::auth::visit::create_visit,
+        crate::auth::switch::create_switch,
     )
     .add(
         Post,
-        EMERGENCY_CHALLENGE,
+        SESSIONS_IMPERSONATE,
         Writes,
-        Access::Stranger,
-        crate::auth::emergency::challenge,
+        Access::Session,
+        crate::auth::switch::create_impersonation,
     )
     .add(
         Post,
-        EMERGENCY_SIGN_IN,
+        PASSKEYS_CHALLENGE,
         Writes,
         Access::Stranger,
-        crate::auth::emergency::login,
+        crate::auth::passkey::challenge,
+    )
+    .add(
+        Post,
+        PASSKEYS_SIGN_IN,
+        Writes,
+        Access::Stranger,
+        crate::auth::passkey::login,
     )
     .add(
         Post,
@@ -2113,17 +2124,17 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
     )
     .add(
         Get,
-        EMERGENCY_ACCOUNT,
+        SUPER_ADMIN_ACCOUNT,
         Reads,
-        organization(IamEmergencyGet),
-        emergency_account::get_emergency_account,
+        organization(IamSuperAdminGet),
+        super_admin::get_super_admin,
     )
     .add(
         Post,
-        emergency_account::REMOVE,
+        super_admin::REMOVE,
         Writes,
-        organization(IamEmergencyRemovePasskey).with_past_a_freeze(&[""]),
-        emergency_account::remove_emergency_passkey,
+        organization(IamSuperAdminRemovePasskey).with_past_a_suspension(&[""]),
+        super_admin::remove_super_admin_passkey,
     )
     .add(
         Get,
@@ -2167,7 +2178,7 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
                     IamIdentityProvidersUpdate,
                 ),
             ])
-            .with_past_a_freeze(&[
+            .with_past_a_suspension(&[
                 identity_providers::DISABLE,
                 identity_providers::REMOVE_SECRET,
             ]),
@@ -2213,52 +2224,52 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
     )
     .add(
         Get,
-        CUSTOM_LIMITS,
+        CUSTOM_CONSTRAINTS,
         Reads,
         organization(TenancyConstraintsGet),
-        custom_limits::list_custom_limits,
+        custom_constraints::list_custom_constraints,
     )
     .add(
         Post,
-        CUSTOM_LIMITS,
+        CUSTOM_CONSTRAINTS,
         Writes,
         organization(TenancyConstraintsUpdate),
-        custom_limits::create_custom_limit,
+        custom_constraints::create_custom_constraint,
     )
     .add(
         Delete,
-        CUSTOM_LIMITS,
+        CUSTOM_CONSTRAINTS,
         Writes,
         organization(TenancyConstraintsUpdate),
-        custom_limits::delete_custom_limits,
+        custom_constraints::delete_custom_constraints,
     )
     .add(
         Post,
         "/v1/orgs/{org}/constraints/custom:test",
         Writes,
         organization(TenancyConstraintsUpdate),
-        custom_limits::test_custom_limit,
+        custom_constraints::test_custom_constraint,
     )
     .add(
         Get,
-        CUSTOM_LIMIT,
+        CUSTOM_CONSTRAINT,
         Reads,
         organization(TenancyConstraintsGet),
-        custom_limits::get_custom_limit,
+        custom_constraints::get_custom_constraint,
     )
     .add(
         Patch,
-        CUSTOM_LIMIT,
+        CUSTOM_CONSTRAINT,
         Writes,
         organization(TenancyConstraintsUpdate),
-        custom_limits::update_custom_limit,
+        custom_constraints::update_custom_constraint,
     )
     .add(
         Delete,
-        CUSTOM_LIMIT,
+        CUSTOM_CONSTRAINT,
         Writes,
         organization(TenancyConstraintsUpdate),
-        custom_limits::delete_custom_limit,
+        custom_constraints::delete_custom_constraint,
     )
     .add(
         Get,
@@ -2349,7 +2360,7 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
         Delete,
         ELIGIBILITY,
         Writes,
-        organization(IamEligibilitiesDelete).with_past_a_freeze(&[""]),
+        organization(IamEligibilitiesDelete).with_past_a_suspension(&[""]),
         eligibilities::delete_eligibility,
     )
     // As of the eligibilities, and an eligibility names who asks.
@@ -2628,14 +2639,14 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
             .with_methods(&[
                 (users::DISABLE, IamUsersDisable),
                 (users::ENABLE, IamUsersUpdate),
-                // Not under a freeze: each call moves the organization's state key, on which the recovery of
-                // its emergency account is written.
+                // Not under a suspension: each call moves the organization's state key, on which the recovery of
+                // its super admin is written.
                 (users::REVOKE_SESSIONS, IamUsersDisable),
                 (users::RENAME, IamUsersUpdate),
                 (users::RESET_PASSKEYS, IamUsersResetPasskeys),
                 (users::REMOVE_PASSKEY, IamUsersRemovePasskey),
             ])
-            .with_past_a_freeze(&[users::DISABLE, users::REMOVE_PASSKEY]),
+            .with_past_a_suspension(&[users::DISABLE, users::REMOVE_PASSKEY]),
         custom(users::DISABLE, users::disable_user),
         vec![
             custom(users::ENABLE, users::enable_user),
@@ -2741,7 +2752,7 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
         Patch,
         ACCOUNT,
         Writes,
-        organization(IamServiceAccountsUpdate).with_past_a_freeze(&[""]),
+        organization(IamServiceAccountsUpdate).with_past_a_suspension(&[""]),
         service_accounts::update_service_account,
     )
     .add(
@@ -2762,7 +2773,7 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
         Delete,
         ACCOUNT_KEY,
         Writes,
-        organization(IamServiceAccountKeysDelete).with_past_a_freeze(&[""]),
+        organization(IamServiceAccountKeysDelete).with_past_a_suspension(&[""]),
         service_accounts::delete_service_account_key,
     )
     .add(
@@ -2783,15 +2794,15 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
         Put,
         ALLOWED_ORGANIZATION,
         Writes,
-        organization(IamServiceAccountsAllowOutside),
+        organization(IamServiceAccountsAllowExternal),
         allowed::put_allowed_organization,
     )
     .add_methods(
         Post,
         ALLOWED_ORGANIZATION,
         Writes,
-        organization(IamServiceAccountsAllowOutside)
-            .with_methods(&[(allowed::NEW_REFERENCE, IamServiceAccountsAllowOutside)]),
+        organization(IamServiceAccountsAllowExternal)
+            .with_methods(&[(allowed::NEW_REFERENCE, IamServiceAccountsAllowExternal)]),
         custom(allowed::NEW_REFERENCE, allowed::new_allowed_reference),
         vec![],
     )
@@ -2799,7 +2810,7 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
         Delete,
         ALLOWED_ORGANIZATION,
         Writes,
-        organization(IamServiceAccountsAllowOutside).with_past_a_freeze(&[""]),
+        organization(IamServiceAccountsAllowExternal).with_past_a_suspension(&[""]),
         allowed::delete_allowed_organization,
     )
     .add(
@@ -2813,36 +2824,36 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
         Delete,
         ACCOUNT_TRUST,
         Writes,
-        organization(IamServiceAccountsDeleteTrust).with_past_a_freeze(&[""]),
+        organization(IamServiceAccountsDeleteTrust).with_past_a_suspension(&[""]),
         trusts::delete_account_trust,
     )
     .add(
         Get,
-        OUTSIDE_ORGANIZATIONS,
+        EXTERNAL_ORGANIZATIONS,
         Reads,
-        organization(IamOutsideOrganizationsList),
-        outside::list_outside_organizations,
+        organization(IamExternalOrganizationsList),
+        external::list_external_organizations,
     )
     .add(
         Get,
-        OUTSIDE_ORGANIZATION,
+        EXTERNAL_ORGANIZATION,
         Reads,
-        organization(IamOutsideOrganizationsGet),
-        outside::get_outside_organization,
+        organization(IamExternalOrganizationsGet),
+        external::get_external_organization,
     )
     .add(
         Put,
-        OUTSIDE_ORGANIZATION,
+        EXTERNAL_ORGANIZATION,
         Writes,
-        organization(IamOutsideOrganizationsSet),
-        outside::put_outside_organization,
+        organization(IamExternalOrganizationsSet),
+        external::put_external_organization,
     )
     .add(
         Delete,
-        OUTSIDE_ORGANIZATION,
+        EXTERNAL_ORGANIZATION,
         Writes,
-        organization(IamOutsideOrganizationsDelete).with_past_a_freeze(&[""]),
-        outside::delete_outside_organization,
+        organization(IamExternalOrganizationsDelete).with_past_a_suspension(&[""]),
+        external::delete_external_organization,
     )
     .add(
         Get,
@@ -3095,8 +3106,8 @@ mod tests {
     use torngat_api::iam::RoleName;
     use torngat_api::tenancy::{State, StateKey};
     use torngat_iam::{
-        Catalogue, Facts, NodeFacts, Outcome, Owner, Provider, StoredBinding, UnderFreeze, User,
-        Who, decide,
+        Catalogue, Facts, NodeFacts, Outcome, Owner, Provider, StoredBinding, UnderSuspension,
+        User, Who, decide,
     };
 
     use super::*;
@@ -3342,13 +3353,13 @@ mod tests {
             } else if r.path == "/v1/orgs/{org}"
                 || r.path == "/v1/orgs/{org}/folders"
                 || r.path == "/v1/orgs/{org}/projects"
-                || r.path == "/v1/orgs/{org}/freezes"
+                || r.path == "/v1/orgs/{org}/suspensions"
                 || r.path == "/v1/orgs/{org}/identityProviders"
                 || r.path == "/v1/orgs/{org}/identityProviders/{provider}"
                 || r.path == "/v1/orgs/{org}/constraints"
                 || r.path.starts_with("/v1/orgs/{org}/constraints/custom")
-                || r.path == "/v1/orgs/{org}/emergency"
-                || r.path == "/v1/orgs/{org}/emergency:removePasskey"
+                || r.path == "/v1/orgs/{org}/superAdmin"
+                || r.path == "/v1/orgs/{org}/superAdmin:removePasskey"
                 || r.path == "/v1/orgs/{org}/policy"
                 || r.path == "/v1/orgs/{org}/policy:troubleshoot"
                 || r.path == "/v1/orgs/{org}/quota"
@@ -3363,8 +3374,8 @@ mod tests {
                 || r.path.starts_with("/v1/orgs/{org}/users")
                 || r.path.starts_with("/v1/orgs/{org}/groups")
                 || r.path.starts_with("/v1/orgs/{org}/serviceAccounts")
-                || r.path == "/v1/orgs/{org}/outsideOrganizations"
-                || r.path == "/v1/orgs/{org}/outsideOrganizations/{other}"
+                || r.path == "/v1/orgs/{org}/externalOrganizations"
+                || r.path == "/v1/orgs/{org}/externalOrganizations/{other}"
                 || r.path.starts_with("/v1/orgs/{org}/catalog/")
                 || r.path.starts_with("/v1/orgs/{org}/tagBindings")
                 // Who attaches a tag to a project, or takes one off, is asked on the organization:
@@ -3373,8 +3384,8 @@ mod tests {
                 // So is who limits a project (#145).
                 || r.path == "/v1/orgs/{org}/projects/{project}/quota" && r.verb != Verb::Get
             {
-                // The organization itself, the collections of its folders and its projects, the freezes in it, its
-                // identity providers, its limits, its emergency account, its own roles, its deny rules and tag keys, the role
+                // The organization itself, the collections of its folders and its projects, the suspensions in it, its
+                // identity providers, its limits, its super admin, its own roles, its deny rules and tag keys, the role
                 // bindings on it, its local users and their groups, its service accounts, what it says of other organizations, the catalog
                 // as it is read in it.
                 Scope::Organization { org: "a-org" }
@@ -3441,8 +3452,12 @@ mod tests {
         assert_eq!(named, by_a_record);
         assert_eq!(exchange, [(Verb::Post, "/v1/orgs/{org}/sessions")]);
         let own = "/v1/orgs/{org}/sessions/current";
-        let visits = (Verb::Post, "/v1/orgs/{org}/visits");
-        assert_eq!(session, [(Verb::Get, own), (Verb::Delete, own), visits]);
+        let switches = (Verb::Post, "/v1/orgs/{org}/sessions:switch");
+        let acts_as = (Verb::Post, "/v1/orgs/{org}/sessions:impersonate");
+        assert_eq!(
+            session,
+            [(Verb::Get, own), (Verb::Delete, own), switches, acts_as]
+        );
         // The whole of what is asked by nobody known.
         let of_nobody_known = [
             // By a browser itself, for a session whose cookie it sends (`crate::auth::browser`).
@@ -3450,15 +3465,15 @@ mod tests {
             (Verb::Post, "/v1/orgs/{org}/sessions/current:refresh"),
             // Where a page can send somebody to sign in.
             (Verb::Get, "/v1/orgs/{org}/signIn"),
-            (Verb::Post, "/v1/orgs/{org}/emergency:challenge"),
-            (Verb::Post, "/v1/orgs/{org}/emergency:signIn"),
+            (Verb::Post, "/v1/orgs/{org}/passkeys:challenge"),
+            (Verb::Post, "/v1/orgs/{org}/passkeys:signIn"),
             // A program's: the code by a page, the session by the program.
-            (Verb::Post, "/v1/orgs/{org}/emergency:signInProgram"),
-            (Verb::Post, "/v1/orgs/{org}/emergency:redeem"),
+            (Verb::Post, "/v1/orgs/{org}/passkeys:signInProgram"),
+            (Verb::Post, "/v1/orgs/{org}/passkeys:redeem"),
             // With a code of the platform's operator, or a passkey of the account.
-            (Verb::Post, "/v1/orgs/{org}/emergency:beginEnrolment"),
-            (Verb::Post, "/v1/orgs/{org}/emergency:enrol"),
-            (Verb::Post, "/v1/orgs/{org}/emergency:confirmEnrolment"),
+            (Verb::Post, "/v1/orgs/{org}/passkeys:beginEnrolment"),
+            (Verb::Post, "/v1/orgs/{org}/passkeys:enrol"),
+            (Verb::Post, "/v1/orgs/{org}/passkeys:confirmEnrolment"),
         ];
         assert_eq!(stranger, of_nobody_known);
         // Asked by a handler once it has read the body (`Authorized::also`), each with a test of
@@ -3636,9 +3651,9 @@ mod tests {
 /v1/orgs/{org}/catalog/volumeTypes/{type}
 /v1/orgs/{org}/constraints
 /v1/orgs/{org}/constraints/custom
-/v1/orgs/{org}/constraints/custom/{limit}
+/v1/orgs/{org}/constraints/custom/{constraint}
 /v1/orgs/{org}/constraints/custom:test
-/v1/orgs/{org}/freezes
+/v1/orgs/{org}/suspensions
 /v1/orgs/{org}/identityProviders
 /v1/orgs/{org}/identityProviders/{provider}
 /v1/orgs/{org}/folders
@@ -3671,7 +3686,8 @@ mod tests {
 /v1/orgs/{org}/sessions/current
 /v1/orgs/{org}/sessions/current:register
 /v1/orgs/{org}/sessions/current:refresh
-/v1/orgs/{org}/visits
+/v1/orgs/{org}/sessions:switch
+/v1/orgs/{org}/sessions:impersonate
 /v1/orgs/{org}/whoami
 /v1/orgs/{org}/policy
 /v1/orgs/{org}/policy:troubleshoot
@@ -3687,15 +3703,15 @@ mod tests {
 /v1/orgs/{org}/accessRequests
 /v1/orgs/{org}/accessRequests/{request}
 /v1/orgs/{org}/signIn
-/v1/orgs/{org}/emergency:challenge
-/v1/orgs/{org}/emergency:signIn
-/v1/orgs/{org}/emergency:signInProgram
-/v1/orgs/{org}/emergency:redeem
-/v1/orgs/{org}/emergency:beginEnrolment
-/v1/orgs/{org}/emergency:enrol
-/v1/orgs/{org}/emergency:confirmEnrolment
-/v1/orgs/{org}/emergency
-/v1/orgs/{org}/emergency:removePasskey
+/v1/orgs/{org}/passkeys:challenge
+/v1/orgs/{org}/passkeys:signIn
+/v1/orgs/{org}/passkeys:signInProgram
+/v1/orgs/{org}/passkeys:redeem
+/v1/orgs/{org}/passkeys:beginEnrolment
+/v1/orgs/{org}/passkeys:enrol
+/v1/orgs/{org}/passkeys:confirmEnrolment
+/v1/orgs/{org}/superAdmin
+/v1/orgs/{org}/superAdmin:removePasskey
 /v1/orgs/{org}/tagKeys
 /v1/orgs/{org}/tagKeys/{key}
 /v1/orgs/{org}/tagKeys/{key}/values
@@ -3713,11 +3729,11 @@ mod tests {
 /v1/orgs/{org}/serviceAccounts/{account}
 /v1/orgs/{org}/serviceAccounts/{account}/keys
 /v1/orgs/{org}/serviceAccounts/{account}/keys/{key}
-/v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations
-/v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations/{other}
+/v1/orgs/{org}/serviceAccounts/{account}/externalOrganizations
+/v1/orgs/{org}/serviceAccounts/{account}/externalOrganizations/{other}
 /v1/orgs/{org}/serviceAccounts/{account}/trusts/{other}/{trusted}
-/v1/orgs/{org}/outsideOrganizations
-/v1/orgs/{org}/outsideOrganizations/{other}
+/v1/orgs/{org}/externalOrganizations
+/v1/orgs/{org}/externalOrganizations/{other}
 ";
         const PLATFORM: &str = "\
 /v1/version
@@ -3726,9 +3742,9 @@ mod tests {
 /v1/platform/adminKeys
 /v1/platform/adminKeys/{name}
 /v1/platform/backup
-/v1/platform/freezes
-/v1/platform/freezes/{id}
-/v1/platform/freezes:lift
+/v1/platform/suspensions
+/v1/platform/suspensions/{id}
+/v1/platform/suspensions:resume
 /v1/platform/hostNetworks
 /v1/platform/hostNetworks/{network}
 /v1/platform/identityProviders
@@ -3751,7 +3767,7 @@ mod tests {
 /v1/platform/organizations/{org}
 /v1/platform/organizations/{org}/accessRequests
 /v1/platform/organizations/{org}/accessRequests/{request}
-/v1/platform/organizations/{org}/emergency
+/v1/platform/organizations/{org}/superAdmin
 /v1/platform/placement/images
 /v1/platform/placement/instances
 /v1/platform/placement/volumes
@@ -3763,7 +3779,7 @@ mod tests {
 /v1/platform/settings/boot
 /v1/platform/settings/images
 /v1/platform/settings/level
-/v1/platform/settings/newnodes
+/v1/platform/settings/defaultnoderoles
 /v1/platform/settings/nodestreams
 /v1/platform/settings/nodewrites
 /v1/platform/settings/quotas
@@ -3801,17 +3817,17 @@ mod tests {
         assert!(of(Answer::Shown).len() > 25);
     }
 
-    /// What goes through on what the operator froze (#552) against the class of its permission, and
-    /// every change that goes through, written out. One added is something that a frozen customer
+    /// What goes through on what the operator suspended (#552) against the class of its permission, and
+    /// every change that goes through, written out. One added is something that a suspended customer
     /// can do from then on, so it is the owner's decision. The rule (Q754): only what takes access
     /// away and nothing else, but for the taking away of a role. Every read goes through. The change of
-    /// a service account goes through here, and its handler asks the freeze about all of it but the
-    /// turning off (`a_frozen_customer_can_still_turn_an_account_off`).
+    /// a service account goes through here, and its handler asks the suspension about all of it but the
+    /// turning off (`a_suspended_customer_can_still_turn_an_account_off`).
     #[test]
-    fn what_passes_a_freeze_known_answer() {
+    fn what_passes_a_suspension_known_answer() {
         const KNOWN: [&str; 16] = [
             "GET /v1/orgs/{org}/projects/{project}/images/{image}/upload",
-            "POST /v1/orgs/{org}/emergency:removePasskey",
+            "POST /v1/orgs/{org}/superAdmin:removePasskey",
             "POST /v1/orgs/{org}/identityProviders/{provider}:disable",
             "POST /v1/orgs/{org}/identityProviders/{provider}:removeWebClientSecret",
             "DELETE /v1/orgs/{org}/eligibilities/{eligibility}",
@@ -3827,15 +3843,15 @@ mod tests {
             "POST /v1/orgs/{org}/users/{user}:removePasskey",
             "PATCH /v1/orgs/{org}/serviceAccounts/{account}",
             "DELETE /v1/orgs/{org}/serviceAccounts/{account}/keys/{key}",
-            "DELETE /v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations/{other}",
+            "DELETE /v1/orgs/{org}/serviceAccounts/{account}/externalOrganizations/{other}",
             "DELETE /v1/orgs/{org}/serviceAccounts/{account}/trusts/{other}/{trusted}",
-            "DELETE /v1/orgs/{org}/outsideOrganizations/{other}",
+            "DELETE /v1/orgs/{org}/externalOrganizations/{other}",
         ];
-        // Of no permission, so no class says it: the gate looks for no freeze there, and each of them
+        // Of no permission, so no class says it: the gate looks for no suspension there, and each of them
         // passes. A change that comes here is decided as one of `KNOWN`: those that are here make a
-        // session, as a frozen customer's people still sign in and read, its emergency account too, also
+        // session, as a suspended customer's people still sign in and read, its super admin too, also
         // at another organization that agreed, where they change nothing either, and end one's own.
-        const NO_PERMISSION: [&str; 24] = [
+        const NO_PERMISSION: [&str; 25] = [
             "GET /v1/version",
             "GET /v1/roles",
             "GET /v1/roles/{role}",
@@ -3847,18 +3863,19 @@ mod tests {
             "POST /v1/orgs/{org}/sessions/current:register",
             "POST /v1/orgs/{org}/sessions/current:refresh",
             "GET /v1/orgs/{org}/signIn",
-            "POST /v1/orgs/{org}/visits",
-            "POST /v1/orgs/{org}/emergency:challenge",
-            "POST /v1/orgs/{org}/emergency:signIn",
-            "POST /v1/orgs/{org}/emergency:signInProgram",
-            "POST /v1/orgs/{org}/emergency:redeem",
+            "POST /v1/orgs/{org}/sessions:switch",
+            "POST /v1/orgs/{org}/sessions:impersonate",
+            "POST /v1/orgs/{org}/passkeys:challenge",
+            "POST /v1/orgs/{org}/passkeys:signIn",
+            "POST /v1/orgs/{org}/passkeys:signInProgram",
+            "POST /v1/orgs/{org}/passkeys:redeem",
             // The use of a code of the operator. Its handler refuses a first one while the organization is
-            // frozen (`empty_is_asked_again_when_a_first_code_is_used`) and lets a recovery's through, as
+            // suspended (`empty_is_asked_again_when_a_first_code_is_used`) and lets a recovery's through, as
             // it resets an account that was there. Without a code, by the account itself, it is refused too
-            // (`a_frozen_organization_s_account_gets_no_passkey`).
-            "POST /v1/orgs/{org}/emergency:beginEnrolment",
-            "POST /v1/orgs/{org}/emergency:enrol",
-            "POST /v1/orgs/{org}/emergency:confirmEnrolment",
+            // (`a_suspended_organization_s_account_gets_no_passkey`).
+            "POST /v1/orgs/{org}/passkeys:beginEnrolment",
+            "POST /v1/orgs/{org}/passkeys:enrol",
+            "POST /v1/orgs/{org}/passkeys:confirmEnrolment",
             "GET /v1/orgs/{org}/roles",
             "GET /v1/orgs/{org}/roles/{role}",
             "GET /v1/orgs/{org}/eligibilities",
@@ -3879,24 +3896,24 @@ mod tests {
                 for suffix in own.iter().chain(by.methods) {
                     let sent = [("last".to_owned(), format!("x{suffix}"))];
                     let call = format!("{} {}{suffix}", r.verb.method(), r.path);
-                    let passes = by.passes_a_freeze(&sent);
+                    let passes = by.passes_a_suspension(&sent);
                     [&mut named_refused, &mut found][usize::from(passes)].push(call);
                 }
-                let mut listed = by.past_a_freeze.iter();
+                let mut listed = by.past_a_suspension.iter();
                 assert!(
                     listed.all(|s| own.contains(s) || by.methods.contains(s)),
                     "{r:?}"
                 );
                 // A method that there is not passes none.
                 let other = [("last".to_owned(), "x:other".to_owned())];
-                assert!(!by.passes_a_freeze(&other), "{r:?}");
+                assert!(!by.passes_a_suspension(&other), "{r:?}");
                 continue;
             }
             let Access::Needs(needs) = r.access else {
                 no_permission.push(format!("{} {}", r.verb.method(), r.path));
                 continue;
             };
-            for suffix in needs.past_a_freeze {
+            for suffix in needs.past_a_suspension {
                 let listed = suffix.is_empty() || needs.methods.iter().any(|(s, _)| s == suffix);
                 assert!(listed, "{r:?}: {suffix} is no method of it");
             }
@@ -3907,8 +3924,8 @@ mod tests {
             let methods = needs.methods.iter().copied();
             for (suffix, permission) in [("", needs.permission)].into_iter().chain(methods) {
                 let sent = [("last".to_owned(), format!("x{suffix}"))];
-                let stays = permission.under_a_freeze() == UnderFreeze::Stays;
-                let passes = needs.passes_a_freeze(&sent);
+                let stays = permission.under_a_suspension() == UnderSuspension::Stays;
+                let passes = needs.passes_a_suspension(&sent);
                 assert!(!read || stays || passes, "a read refused: {r:?}");
                 if passes || (stays && !read) {
                     found.push(format!("{} {}{suffix}", r.verb.method(), r.path));
@@ -3938,7 +3955,7 @@ mod tests {
             {
                 let sent = [("last".to_owned(), format!("x{suffix}"))];
                 if needs.stops_a_provider(&sent) {
-                    assert!(needs.passes_a_freeze(&sent), "{r:?}");
+                    assert!(needs.passes_a_suspension(&sent), "{r:?}");
                     found.push(format!("{} {}{suffix}", r.verb.method(), r.path));
                 }
             }
@@ -3976,7 +3993,7 @@ mod tests {
                 Access::Needs(needs) => Access::Needs(Needs {
                     permission: permission.unwrap_or(needs.permission),
                     methods: &[],
-                    past_a_freeze: if needs.past_a_freeze.contains(&suffix) {
+                    past_a_suspension: if needs.past_a_suspension.contains(&suffix) {
                         &[""]
                     } else {
                         &[]
@@ -3985,7 +4002,7 @@ mod tests {
                 }),
                 Access::Named(by) => Access::Named(Named {
                     methods: &[],
-                    past_a_freeze: if by.past_a_freeze.contains(&suffix) {
+                    past_a_suspension: if by.past_a_suspension.contains(&suffix) {
                         &[""]
                     } else {
                         &[]
@@ -4037,7 +4054,7 @@ mod tests {
                  PUT /v1/platform/images/{image}/upload/parts/{part}"
             )
         );
-        // A change is a merge patch, but a custom limit's, a custom role's and a freeze's, whose body
+        // A change is a merge patch, but a custom constraint's, a custom role's and a suspension's, whose body
         // is flat.
         let merged = |c: &Call| c.shape.media == Some(crate::shape::MERGE_PATCH);
         let patches = |c: &Call| c.verb == Verb::Patch;
@@ -4045,16 +4062,16 @@ mod tests {
         assert_eq!(
             named(&|c| patches(c) != merged(c)),
             known(
-                "PATCH /v1/orgs/{org}/constraints/custom/{limit}\n\
+                "PATCH /v1/orgs/{org}/constraints/custom/{constraint}\n\
                  PATCH /v1/orgs/{org}/roles/{role}\n\
-                 PATCH /v1/platform/freezes/{id}"
+                 PATCH /v1/platform/suspensions/{id}"
             )
         );
         assert_eq!(
             named(&|c| c.shape.may_be_empty),
             known(
                 "POST /v1/orgs/{org}/identityProviders/{provider}:disable\n\
-                 POST /v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations/{other}:newReference\n\
+                 POST /v1/orgs/{org}/serviceAccounts/{account}/externalOrganizations/{other}:newExternalId\n\
                  POST /v1/orgs/{org}/users/{user}:disable\n\
                  POST /v1/orgs/{org}/users/{user}:resetPasskeys\n\
                  POST /v1/orgs/{org}/users/{user}:revokeSessions\n\
@@ -4069,7 +4086,7 @@ mod tests {
                 "POST /v1/orgs/{org}/accessRequests/{request}:cancel\n\
                  POST /v1/orgs/{org}/accessRequests/{request}:deny\n\
                  POST /v1/orgs/{org}/accessRequests/{request}:revoke\n\
-                 POST /v1/orgs/{org}/emergency:challenge\n\
+                 POST /v1/orgs/{org}/passkeys:challenge\n\
                  POST /v1/orgs/{org}/identityProviders/{provider}:removeWebClientSecret\n\
                  POST /v1/orgs/{org}/projects/{project}/images/{image}/upload:finish\n\
                  POST /v1/orgs/{org}/projects/{project}/instances/{instance}:start\n\
@@ -4112,9 +4129,9 @@ mod tests {
                 "RenewalTokenInfo",
             ),
             (
-                ":withdrawForce",
-                "withdraw_force",
-                "WithdrawForce",
+                ":cancelForceRemoveRole",
+                "cancel_force_remove",
+                "CancelForceRemoveRole",
                 "RoleRemoval",
             ),
             (
@@ -4124,18 +4141,18 @@ mod tests {
                 "RoleRemoval",
             ),
             (":renew", "renew", "-", "MemberStatus"),
-            (":forget", "forget", "ForgetMember", "RoleRemoval"),
+            (":remove", "forget", "RemoveMember", "RoleRemoval"),
             (
                 ":newSetupCode",
                 "new_setup_code",
-                "NewEmergencyCode",
-                "EmergencyCode",
+                "NewSuperAdminCode",
+                "SuperAdminCode",
             ),
             (
-                ":recoverEmergencyAccount",
-                "recover_emergency_account",
-                "NewEmergencyCode",
-                "EmergencyCode",
+                ":recoverSuperAdmin",
+                "recover_super_admin",
+                "NewSuperAdminCode",
+                "SuperAdminCode",
             ),
             (":cancel", "cancel_support_request", "-", "SupportRequest"),
             (":revoke", "revoke_support_request", "-", "SupportRequest"),
@@ -4151,7 +4168,12 @@ mod tests {
                 "EnableIdentityProvider",
                 provider,
             ),
-            (":lift", "lift_freeze", "LiftFreeze", "Freeze"),
+            (
+                ":resume",
+                "resume_suspension",
+                "ResumeRequest",
+                "Suspension",
+            ),
             (
                 ":disable",
                 "disable_identity_provider",
@@ -4220,10 +4242,10 @@ mod tests {
                 "Group",
             ),
             (
-                ":newReference",
+                ":newExternalId",
                 "new_allowed_reference",
-                "NewReferenceRequest",
-                "AllowedOutside",
+                "NewExternalIdRequest",
+                "AllowedExternal",
             ),
             (":move", "move_folder", "MoveRequest", "FolderStatusView>"),
             (":move", "move_project", "MoveRequest", "ProjectStatusView>"),
@@ -4283,8 +4305,8 @@ mod tests {
     /// case of one, that the description must tell of: by the mark ([`Call::key_alone`]) or in a text.
     #[test]
     fn the_refusal_for_the_key_alone_is_made_in_three_places() {
-        // In two parts, or this line would be found. The second lets the emergency account in beside it.
-        let refusals = ["AdminKey", "KeyOrEmergency"].map(|who| format!("{who}Only"));
+        // In two parts, or this line would be found. The second lets the super admin in beside it.
+        let refusals = ["AdminKey", "KeyOrSuperAdmin"].map(|who| format!("{who}Only"));
         let mut found = Vec::new();
         // `error` defines it.
         for (module, code) in sources().iter().filter(|(module, _)| module != "error") {
@@ -4298,7 +4320,7 @@ mod tests {
         found.sort();
         // The gate, of a role that holds nothing yet and is given by someone else; and `author`,
         // which the calls with the mark ask; and the removal of all the tags of a node, whose
-        // parameter `all` says it, and which is the emergency account's too.
+        // parameter `all` says it, and which is the super admin's too.
         assert_eq!(found, ["auth", "platform::admin_keys", "tag_bindings"]);
     }
 
@@ -4342,7 +4364,7 @@ mod tests {
         assert_eq!(
             marked,
             [
-                "POST /v1/platform/members/{node}:forget",
+                "POST /v1/platform/members/{node}:remove",
                 "POST /v1/platform/adminKeys",
                 "DELETE /v1/platform/adminKeys/{name}",
             ]
@@ -4507,7 +4529,7 @@ mod tests {
                 scope,
                 permission: GET,
                 methods: &[(":move", MOVE)],
-                past_a_freeze: &[],
+                past_a_suspension: &[],
             };
             let params: Vec<_> = path
                 .iter()
@@ -4611,8 +4633,8 @@ GET /v1/platform/organizations/{org} platform.organizations.get
 DELETE /v1/platform/organizations/{org} platform.organizations.delete
 POST /v1/platform/organizations/{org} platform.organizations.newSetupCode
 POST /v1/platform/organizations/{org}:newSetupCode platform.organizations.newSetupCode
-POST /v1/platform/organizations/{org}:recoverEmergencyAccount platform.organizations.recoverEmergencyAccount
-GET /v1/platform/organizations/{org}/emergency platform.organizations.getEmergencyAccount
+POST /v1/platform/organizations/{org}:recoverSuperAdmin platform.organizations.recoverSuperAdmin
+GET /v1/platform/organizations/{org}/superAdmin platform.organizations.getSuperAdmin
 GET /v1/platform/organizations/{org}/accessRequests platform.accessRequests.list
 POST /v1/platform/organizations/{org}/accessRequests platform.accessRequests.create
 GET /v1/platform/organizations/{org}/accessRequests/{request} platform.accessRequests.get
@@ -4634,14 +4656,14 @@ DELETE /v1/platform/identityProviders/{provider} platform.identityProviders.dele
 GET /v1/orgs/{org} tenancy.organizations.get
 GET /v1/orgs/{org}/quota tenancy.organizationQuotas.get
 PATCH /v1/orgs/{org} tenancy.organizations.update
-GET /v1/platform/freezes platform.freezes.list
-POST /v1/platform/freezes platform.freezes.create
-POST /v1/platform/freezes:lift platform.freezes.lift
-GET /v1/platform/freezes/{id} platform.freezes.get
-PATCH /v1/platform/freezes/{id} platform.freezes.update
-POST /v1/platform/freezes/{id} platform.freezes.lift
-POST /v1/platform/freezes/{id}:lift platform.freezes.lift
-GET /v1/orgs/{org}/freezes tenancy.freezes.list
+GET /v1/platform/suspensions platform.suspensions.list
+POST /v1/platform/suspensions platform.suspensions.create
+POST /v1/platform/suspensions:resume platform.suspensions.resume
+GET /v1/platform/suspensions/{id} platform.suspensions.get
+PATCH /v1/platform/suspensions/{id} platform.suspensions.update
+POST /v1/platform/suspensions/{id} platform.suspensions.resume
+POST /v1/platform/suspensions/{id}:resume platform.suspensions.resume
+GET /v1/orgs/{org}/suspensions tenancy.suspensions.list
 GET /v1/orgs/{org}/identityProviders iam.identityProviders.list
 POST /v1/orgs/{org}/identityProviders iam.identityProviders.create
 GET /v1/orgs/{org}/identityProviders/{provider} iam.identityProviders.get
@@ -4658,9 +4680,9 @@ GET /v1/orgs/{org}/constraints/custom tenancy.constraints.get
 POST /v1/orgs/{org}/constraints/custom tenancy.constraints.update
 DELETE /v1/orgs/{org}/constraints/custom tenancy.constraints.update
 POST /v1/orgs/{org}/constraints/custom:test tenancy.constraints.update
-GET /v1/orgs/{org}/constraints/custom/{limit} tenancy.constraints.get
-PATCH /v1/orgs/{org}/constraints/custom/{limit} tenancy.constraints.update
-DELETE /v1/orgs/{org}/constraints/custom/{limit} tenancy.constraints.update
+GET /v1/orgs/{org}/constraints/custom/{constraint} tenancy.constraints.get
+PATCH /v1/orgs/{org}/constraints/custom/{constraint} tenancy.constraints.update
+DELETE /v1/orgs/{org}/constraints/custom/{constraint} tenancy.constraints.update
 GET /v1/orgs/{org}/policy iam.policy.get
 POST /v1/orgs/{org}/policy:troubleshoot iam.policyTroubleshooter.get
 GET /v1/orgs/{org}/folders/{folder}/policy iam.policy.get
@@ -4740,18 +4762,18 @@ PATCH /v1/orgs/{org}/serviceAccounts/{account} iam.serviceAccounts.update
 DELETE /v1/orgs/{org}/serviceAccounts/{account} iam.serviceAccounts.delete
 POST /v1/orgs/{org}/serviceAccounts/{account}/keys iam.serviceAccountKeys.create
 DELETE /v1/orgs/{org}/serviceAccounts/{account}/keys/{key} iam.serviceAccountKeys.delete
-GET /v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations iam.serviceAccounts.get
-GET /v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations/{other} iam.serviceAccounts.get
-PUT /v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations/{other} iam.serviceAccounts.allowOutside
-POST /v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations/{other} iam.serviceAccounts.allowOutside
-POST /v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations/{other}:newReference iam.serviceAccounts.allowOutside
-DELETE /v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations/{other} iam.serviceAccounts.allowOutside
+GET /v1/orgs/{org}/serviceAccounts/{account}/externalOrganizations iam.serviceAccounts.get
+GET /v1/orgs/{org}/serviceAccounts/{account}/externalOrganizations/{other} iam.serviceAccounts.get
+PUT /v1/orgs/{org}/serviceAccounts/{account}/externalOrganizations/{other} iam.serviceAccounts.allowExternal
+POST /v1/orgs/{org}/serviceAccounts/{account}/externalOrganizations/{other} iam.serviceAccounts.allowExternal
+POST /v1/orgs/{org}/serviceAccounts/{account}/externalOrganizations/{other}:newExternalId iam.serviceAccounts.allowExternal
+DELETE /v1/orgs/{org}/serviceAccounts/{account}/externalOrganizations/{other} iam.serviceAccounts.allowExternal
 PUT /v1/orgs/{org}/serviceAccounts/{account}/trusts/{other}/{trusted} iam.serviceAccounts.trust
 DELETE /v1/orgs/{org}/serviceAccounts/{account}/trusts/{other}/{trusted} iam.serviceAccounts.deleteTrust
-GET /v1/orgs/{org}/outsideOrganizations iam.outsideOrganizations.list
-GET /v1/orgs/{org}/outsideOrganizations/{other} iam.outsideOrganizations.get
-PUT /v1/orgs/{org}/outsideOrganizations/{other} iam.outsideOrganizations.set
-DELETE /v1/orgs/{org}/outsideOrganizations/{other} iam.outsideOrganizations.delete
+GET /v1/orgs/{org}/externalOrganizations iam.externalOrganizations.list
+GET /v1/orgs/{org}/externalOrganizations/{other} iam.externalOrganizations.get
+PUT /v1/orgs/{org}/externalOrganizations/{other} iam.externalOrganizations.set
+DELETE /v1/orgs/{org}/externalOrganizations/{other} iam.externalOrganizations.delete
 GET /v1/orgs/{org}/folders tenancy.folders.list
 POST /v1/orgs/{org}/folders tenancy.folders.create
 GET /v1/orgs/{org}/folders/{folder} tenancy.folders.get
@@ -4777,16 +4799,17 @@ DELETE /v1/orgs/{org}/sessions/current own-session
 POST /v1/orgs/{org}/sessions/current:register nobody-known
 POST /v1/orgs/{org}/sessions/current:refresh nobody-known
 GET /v1/orgs/{org}/signIn nobody-known
-POST /v1/orgs/{org}/visits own-session
-POST /v1/orgs/{org}/emergency:challenge nobody-known
-POST /v1/orgs/{org}/emergency:signIn nobody-known
-POST /v1/orgs/{org}/emergency:signInProgram nobody-known
-POST /v1/orgs/{org}/emergency:redeem nobody-known
-POST /v1/orgs/{org}/emergency:beginEnrolment nobody-known
-POST /v1/orgs/{org}/emergency:enrol nobody-known
-POST /v1/orgs/{org}/emergency:confirmEnrolment nobody-known
-GET /v1/orgs/{org}/emergency iam.emergency.get
-POST /v1/orgs/{org}/emergency:removePasskey iam.emergency.removePasskey
+POST /v1/orgs/{org}/sessions:switch own-session
+POST /v1/orgs/{org}/sessions:impersonate own-session
+POST /v1/orgs/{org}/passkeys:challenge nobody-known
+POST /v1/orgs/{org}/passkeys:signIn nobody-known
+POST /v1/orgs/{org}/passkeys:signInProgram nobody-known
+POST /v1/orgs/{org}/passkeys:redeem nobody-known
+POST /v1/orgs/{org}/passkeys:beginEnrolment nobody-known
+POST /v1/orgs/{org}/passkeys:enrol nobody-known
+POST /v1/orgs/{org}/passkeys:confirmEnrolment nobody-known
+GET /v1/orgs/{org}/superAdmin iam.superAdmin.get
+POST /v1/orgs/{org}/superAdmin:removePasskey iam.superAdmin.removePasskey
 GET /v1/roles signed-in
 GET /v1/roles/{role} signed-in
 GET /v1/orgs/{org}/projects/{project}/operations ops.operations.list
@@ -4797,11 +4820,11 @@ GET /v1/platform/nodes/{node} platform.nodes.get
 PATCH /v1/platform/nodes/{node} platform.nodes.update
 DELETE /v1/platform/nodes/{node} platform.nodes.delete
 POST /v1/platform/nodes/{node} platform.nodes.createRenewalToken
-POST /v1/platform/nodes/{node}:withdrawForce platform.nodes.withdrawForce
+POST /v1/platform/nodes/{node}:cancelForceRemoveRole platform.nodes.cancelForceRemoveRole
 POST /v1/platform/nodes/{node}:forceRemoveRole platform.nodes.forceRemoveRole
 GET /v1/platform/members platform.members.list
 POST /v1/platform/members/{node} platform.members.renew
-POST /v1/platform/members/{node}:forget platform.members.forget
+POST /v1/platform/members/{node}:remove platform.members.remove
 GET /v1/platform/roleRemovals platform.roleRemovals.list
 GET /v1/platform/joinTokens platform.joinTokens.list
 POST /v1/platform/joinTokens platform.joinTokens.create
@@ -4819,8 +4842,8 @@ GET /v1/platform/settings/boot platform.bootSettings.get
 PUT /v1/platform/settings/boot platform.bootSettings.update
 GET /v1/platform/settings/nodestreams platform.nodeStreamsSettings.get
 PUT /v1/platform/settings/nodestreams platform.nodeStreamsSettings.update
-GET /v1/platform/settings/newnodes platform.newNodesSettings.get
-PUT /v1/platform/settings/newnodes platform.newNodesSettings.update
+GET /v1/platform/settings/defaultnoderoles platform.defaultNodeRolesSettings.get
+PUT /v1/platform/settings/defaultnoderoles platform.defaultNodeRolesSettings.update
 GET /v1/platform/settings/nodewrites platform.nodeWritesSettings.get
 PUT /v1/platform/settings/nodewrites platform.nodeWritesSettings.update
 GET /v1/platform/settings/images platform.imageSettings.get
@@ -4973,7 +4996,7 @@ GET /v1/orgs/{org}/catalog/networks/{network} tenancy.organizations.get
             Facts {
                 chain,
                 providers,
-                frozen: torngat_iam::Frozen::No,
+                suspended: torngat_iam::Suspended::No,
                 outside: Vec::new(),
                 rules: Some(Vec::new()),
                 now: None,
@@ -4988,7 +5011,7 @@ GET /v1/orgs/{org}/catalog/networks/{network} tenancy.organizations.get
             provider_uid: own,
             id: "ann".to_owned(),
             groups: torngat_api::identity::Groups::NotStated,
-            emergency: false,
+            super_admin: false,
         });
         let catalogue = Catalogue::predefined();
         let mut may = Vec::new();
@@ -5018,8 +5041,8 @@ GET /v1/platform/organizations/{org}: platform.viewer, platform.admin
 DELETE /v1/platform/organizations/{org}: platform.admin
 POST /v1/platform/organizations/{org}: platform.admin
 POST /v1/platform/organizations/{org}:newSetupCode: platform.admin
-POST /v1/platform/organizations/{org}:recoverEmergencyAccount: the administrator's key only
-GET /v1/platform/organizations/{org}/emergency: platform.admin
+POST /v1/platform/organizations/{org}:recoverSuperAdmin: the administrator's key only
+GET /v1/platform/organizations/{org}/superAdmin: platform.admin
 GET /v1/platform/organizations/{org}/accessRequests: platform.viewer, platform.admin
 POST /v1/platform/organizations/{org}/accessRequests: the administrator's key only
 GET /v1/platform/organizations/{org}/accessRequests/{request}: platform.viewer, platform.admin
@@ -5041,14 +5064,14 @@ DELETE /v1/platform/identityProviders/{provider}: platform.admin
 GET /v1/orgs/{org}: viewer, editor, admin, auditor
 GET /v1/orgs/{org}/quota: viewer, editor, admin, auditor
 PATCH /v1/orgs/{org}: admin
-GET /v1/platform/freezes: platform.viewer, platform.admin
-POST /v1/platform/freezes: platform.admin
-POST /v1/platform/freezes:lift: platform.admin
-GET /v1/platform/freezes/{id}: platform.viewer, platform.admin
-PATCH /v1/platform/freezes/{id}: platform.admin
-POST /v1/platform/freezes/{id}: platform.admin
-POST /v1/platform/freezes/{id}:lift: platform.admin
-GET /v1/orgs/{org}/freezes: viewer, editor, admin, auditor
+GET /v1/platform/suspensions: platform.viewer, platform.admin
+POST /v1/platform/suspensions: platform.admin
+POST /v1/platform/suspensions:resume: platform.admin
+GET /v1/platform/suspensions/{id}: platform.viewer, platform.admin
+PATCH /v1/platform/suspensions/{id}: platform.admin
+POST /v1/platform/suspensions/{id}: platform.admin
+POST /v1/platform/suspensions/{id}:resume: platform.admin
+GET /v1/orgs/{org}/suspensions: viewer, editor, admin, auditor
 GET /v1/orgs/{org}/identityProviders: admin, auditor
 POST /v1/orgs/{org}/identityProviders: admin
 GET /v1/orgs/{org}/identityProviders/{provider}: admin, auditor
@@ -5059,17 +5082,17 @@ POST /v1/orgs/{org}/identityProviders/{provider}:enable: admin
 POST /v1/orgs/{org}/identityProviders/{provider}:setWebClientSecret: admin
 POST /v1/orgs/{org}/identityProviders/{provider}:removeWebClientSecret: admin
 DELETE /v1/orgs/{org}/identityProviders/{provider}: admin
-GET /v1/orgs/{org}/emergency: admin, auditor
-POST /v1/orgs/{org}/emergency:removePasskey: admin
+GET /v1/orgs/{org}/superAdmin: admin, auditor
+POST /v1/orgs/{org}/superAdmin:removePasskey: admin
 GET /v1/orgs/{org}/constraints: viewer, editor, admin, auditor
 PUT /v1/orgs/{org}/constraints: admin
 GET /v1/orgs/{org}/constraints/custom: viewer, editor, admin, auditor
 POST /v1/orgs/{org}/constraints/custom: admin
 DELETE /v1/orgs/{org}/constraints/custom: admin
 POST /v1/orgs/{org}/constraints/custom:test: admin
-GET /v1/orgs/{org}/constraints/custom/{limit}: viewer, editor, admin, auditor
-PATCH /v1/orgs/{org}/constraints/custom/{limit}: admin
-DELETE /v1/orgs/{org}/constraints/custom/{limit}: admin
+GET /v1/orgs/{org}/constraints/custom/{constraint}: viewer, editor, admin, auditor
+PATCH /v1/orgs/{org}/constraints/custom/{constraint}: admin
+DELETE /v1/orgs/{org}/constraints/custom/{constraint}: admin
 GET /v1/orgs/{org}/policy: admin, auditor
 POST /v1/orgs/{org}/policy:troubleshoot: admin, auditor
 GET /v1/orgs/{org}/folders/{folder}/policy: admin, auditor
@@ -5149,18 +5172,18 @@ PATCH /v1/orgs/{org}/serviceAccounts/{account}: admin
 DELETE /v1/orgs/{org}/serviceAccounts/{account}: admin
 POST /v1/orgs/{org}/serviceAccounts/{account}/keys: admin, service-account-key-admin
 DELETE /v1/orgs/{org}/serviceAccounts/{account}/keys/{key}: admin, service-account-key-admin
-GET /v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations: admin, auditor, service-account-key-admin
-GET /v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations/{other}: admin, auditor, service-account-key-admin
-PUT /v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations/{other}: admin
-POST /v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations/{other}: admin
-POST /v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations/{other}:newReference: admin
-DELETE /v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations/{other}: admin
+GET /v1/orgs/{org}/serviceAccounts/{account}/externalOrganizations: admin, auditor, service-account-key-admin
+GET /v1/orgs/{org}/serviceAccounts/{account}/externalOrganizations/{other}: admin, auditor, service-account-key-admin
+PUT /v1/orgs/{org}/serviceAccounts/{account}/externalOrganizations/{other}: admin
+POST /v1/orgs/{org}/serviceAccounts/{account}/externalOrganizations/{other}: admin
+POST /v1/orgs/{org}/serviceAccounts/{account}/externalOrganizations/{other}:newExternalId: admin
+DELETE /v1/orgs/{org}/serviceAccounts/{account}/externalOrganizations/{other}: admin
 PUT /v1/orgs/{org}/serviceAccounts/{account}/trusts/{other}/{trusted}: admin
 DELETE /v1/orgs/{org}/serviceAccounts/{account}/trusts/{other}/{trusted}: admin
-GET /v1/orgs/{org}/outsideOrganizations: admin, auditor
-GET /v1/orgs/{org}/outsideOrganizations/{other}: admin, auditor
-PUT /v1/orgs/{org}/outsideOrganizations/{other}: admin
-DELETE /v1/orgs/{org}/outsideOrganizations/{other}: admin
+GET /v1/orgs/{org}/externalOrganizations: admin, auditor
+GET /v1/orgs/{org}/externalOrganizations/{other}: admin, auditor
+PUT /v1/orgs/{org}/externalOrganizations/{other}: admin
+DELETE /v1/orgs/{org}/externalOrganizations/{other}: admin
 GET /v1/orgs/{org}/folders: viewer, editor, admin, auditor
 POST /v1/orgs/{org}/folders: editor, admin
 GET /v1/orgs/{org}/folders/{folder}: viewer, editor, admin, auditor
@@ -5214,14 +5237,15 @@ DELETE /v1/orgs/{org}/sessions/current: whose session it is
 POST /v1/orgs/{org}/sessions/current:register: nobody known
 POST /v1/orgs/{org}/sessions/current:refresh: nobody known
 GET /v1/orgs/{org}/signIn: nobody known
-POST /v1/orgs/{org}/visits: whose session it is
-POST /v1/orgs/{org}/emergency:challenge: nobody known
-POST /v1/orgs/{org}/emergency:signIn: nobody known
-POST /v1/orgs/{org}/emergency:signInProgram: nobody known
-POST /v1/orgs/{org}/emergency:redeem: nobody known
-POST /v1/orgs/{org}/emergency:beginEnrolment: nobody known
-POST /v1/orgs/{org}/emergency:enrol: nobody known
-POST /v1/orgs/{org}/emergency:confirmEnrolment: nobody known
+POST /v1/orgs/{org}/sessions:switch: whose session it is
+POST /v1/orgs/{org}/sessions:impersonate: whose session it is
+POST /v1/orgs/{org}/passkeys:challenge: nobody known
+POST /v1/orgs/{org}/passkeys:signIn: nobody known
+POST /v1/orgs/{org}/passkeys:signInProgram: nobody known
+POST /v1/orgs/{org}/passkeys:redeem: nobody known
+POST /v1/orgs/{org}/passkeys:beginEnrolment: nobody known
+POST /v1/orgs/{org}/passkeys:enrol: nobody known
+POST /v1/orgs/{org}/passkeys:confirmEnrolment: nobody known
 GET /v1/roles: who signed in
 GET /v1/roles/{role}: who signed in
 GET /v1/orgs/{org}/projects/{project}/operations: viewer, editor, admin
@@ -5232,11 +5256,11 @@ GET /v1/platform/nodes/{node}: platform.viewer, platform.admin
 PATCH /v1/platform/nodes/{node}: platform.admin
 DELETE /v1/platform/nodes/{node}: platform.admin
 POST /v1/platform/nodes/{node}: platform.admin
-POST /v1/platform/nodes/{node}:withdrawForce: platform.admin
+POST /v1/platform/nodes/{node}:cancelForceRemoveRole: platform.admin
 POST /v1/platform/nodes/{node}:forceRemoveRole: platform.admin
 GET /v1/platform/members: platform.viewer, platform.admin
 POST /v1/platform/members/{node}: platform.admin
-POST /v1/platform/members/{node}:forget: the administrator's key only
+POST /v1/platform/members/{node}:remove: the administrator's key only
 GET /v1/platform/roleRemovals: platform.viewer, platform.admin
 GET /v1/platform/joinTokens: platform.admin
 POST /v1/platform/joinTokens: platform.admin
@@ -5254,8 +5278,8 @@ GET /v1/platform/settings/boot: platform.admin
 PUT /v1/platform/settings/boot: platform.admin
 GET /v1/platform/settings/nodestreams: platform.admin
 PUT /v1/platform/settings/nodestreams: platform.admin
-GET /v1/platform/settings/newnodes: platform.admin
-PUT /v1/platform/settings/newnodes: platform.admin
+GET /v1/platform/settings/defaultnoderoles: platform.admin
+PUT /v1/platform/settings/defaultnoderoles: platform.admin
 GET /v1/platform/settings/nodewrites: platform.admin
 PUT /v1/platform/settings/nodewrites: platform.admin
 GET /v1/platform/settings/images: platform.admin

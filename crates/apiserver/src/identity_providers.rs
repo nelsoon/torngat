@@ -29,7 +29,7 @@ use torngat_api::identity::{
 };
 use torngat_api::view::{Empty, IdentityProviderView};
 use torngat_api::{Etag, Name, Scope};
-use torngat_iam::{EMERGENCY_PROVIDER, LOCAL_PROVIDER, Principal};
+use torngat_iam::{LOCAL_PROVIDER, Principal, SUPER_ADMIN_PROVIDER};
 use torngat_seam::provider_secret::{self, ProviderSecretRecord, Text};
 use torngat_seam::{OpError, ProviderAt};
 use torngat_store::{Condition, Key, Operation, Prefix, StoreError, Versioned};
@@ -44,7 +44,6 @@ use crate::crud::{
     update_object,
 };
 use crate::custom_roles::as_read;
-use crate::emergency_account;
 use crate::handlers::{
     DeleteQuery, ListQuery, ListResponse, OrEmpty, body, in_own_task, last_segment, name, now,
     page, query, resource_path, store_key,
@@ -54,6 +53,7 @@ use crate::platform::state;
 use crate::revision::{check_etag, etag};
 use crate::role_bindings::none_names;
 use crate::routes::Target;
+use crate::super_admin;
 use crate::tenancy::{
     Body, Resolved, log_change, refuse_for_the_platform_s, transact_within, unreadable,
 };
@@ -605,7 +605,9 @@ async fn new_provider(
             "it has no identity provider of its own, the people in it are the platform's",
         )?;
         for (name, stands_for) in [
-            (EMERGENCY_PROVIDER, "emergency account"),
+            (SUPER_ADMIN_PROVIDER, "super admin"),
+            // What records made before it was renamed call the super admin.
+            ("emergency", "super admin"),
             (LOCAL_PROVIDER, "local users"),
         ] {
             if p.name.as_str() == name {
@@ -640,7 +642,7 @@ async fn new_provider(
     Ok((record, conditions, operations))
 }
 
-/// Refuses a new provider of an organization whose emergency account does not open. The condition that no
+/// Refuses a new provider of an organization whose super admin does not open. The condition that no
 /// code blocked it since; for the platform's there is none.
 async fn way_in(
     st: &AppState,
@@ -650,7 +652,7 @@ async fn way_in(
     let Scope::Organization { org } = &owner.scope else {
         return Ok(None);
     };
-    match emergency_account::comes_first(st, org).await {
+    match super_admin::comes_first(st, org).await {
         Ok(as_read) => Ok(Some(as_read)),
         Err(refused) => {
             // An organization that is gone, or made again, since the request was let in is told as that.
@@ -882,7 +884,7 @@ pub(crate) fn to_enable(
 /// there is of its client's secret, if that can be read ([`shown_changed`]). A stop always writes, also
 /// on a provider that is disabled already: the new version refuses an enable whose etag was read before
 /// it. That write leaves the organization's state key as it is, as nothing that a decision reads changes: a
-/// freeze lets a stop through, and one sent again and again would else hold back whatever is written on that
+/// suspension lets a stop through, and one sent again and again would else hold back whatever is written on that
 /// key, the code of a recovery too (#556). It rests on the record as read, disabled: an enable in between
 /// has it decided again, as a stop like any other.
 pub(crate) async fn set_disabled(
@@ -1061,7 +1063,7 @@ async fn takes_a_secret(
     asked.await.ok_or(ApiError::ProviderUnread)
 }
 
-/// `POST /v1/orgs/{org}/identityProviders/{provider}:removeWebClientSecret`. A freeze does not keep it:
+/// `POST /v1/orgs/{org}/identityProviders/{provider}:removeWebClientSecret`. A suspension does not keep it:
 /// it takes away and gives nothing.
 pub(crate) async fn remove_web_client_secret(
     State(st): State<AppState>,
@@ -1141,7 +1143,7 @@ struct Found {
 /// One whose record cannot be read is deleted when the request names that very record by its etag,
 /// which the refusal of one without gives: nothing else shows it. Role bindings do not hold that
 /// back, as such a record keeps every user of its owner out; they give nothing after it. A
-/// deny rule does: after the delete it would be about nobody. As only the emergency account of an
+/// deny rule does: after the delete it would be about nobody. As only the super admin of an
 /// organization acts there then, it deletes the rule first, which is made again for the next provider.
 async fn to_delete(
     st: &AppState,
@@ -1359,7 +1361,7 @@ mod race_tests {
             for call in ["create", "update", "delete"] {
                 let org = format!("{call}{i}");
                 crate::testing::write_project(&store, &org, "web").await;
-                crate::testing::open_emergency_account(&store, &org).await;
+                crate::testing::open_super_admin(&store, &org).await;
                 let of = idp(&org).owner.scope;
                 let uid = resolve(&st, &of).await.unwrap().uid;
                 let within = within(&st, &of).await;
@@ -1422,7 +1424,7 @@ mod race_tests {
         let dir = tempfile::TempDir::new().unwrap();
         let store = testing::open_store(dir.path()).await;
         testing::write_project(&store, "acme", "web").await;
-        testing::open_emergency_account(&store, "acme").await;
+        testing::open_super_admin(&store, "acme").await;
         let of_platform = crate::platform::identity_providers::keys().unwrap();
         let of_platform = Owner::new(Scope::Platform, of_platform).provider("idp");
         for (side, p) in [
@@ -1476,7 +1478,7 @@ mod race_tests {
         let st = crate::testing::state_of(crate::routes::Side::Tenant, &store, dir.path());
         let by = crate::testing::principal();
         crate::testing::write_project(&store, "acme", "web").await;
-        crate::testing::open_emergency_account(&store, "acme").await;
+        crate::testing::open_super_admin(&store, "acme").await;
         let p = idp("acme");
         let within = async || within(&st, &p.owner.scope).await;
         let input = json!({"spec": {"issuer": "https://idp.example", "audiences": ["torngat"],

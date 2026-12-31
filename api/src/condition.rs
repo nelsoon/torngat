@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::Name;
-use crate::custom_limit::{CustomLimitError, scan};
+use crate::custom_constraint::{CustomConstraintError, scan};
 use crate::iam::{MAX_ROLE_TITLE_LEN, validate_role_texts};
 
 /// What is wrong with a condition that a request asks for. No message repeats a text.
@@ -21,7 +21,7 @@ pub enum ConditionError {
     #[error("condition.formula is one line, without a tab or another control or hidden character")]
     Line,
     #[error("condition.formula: {0}")]
-    Formula(CustomLimitError),
+    Formula(CustomConstraintError),
 }
 
 /// When a role binding is to give its role, or a deny rule to refuse.
@@ -165,7 +165,7 @@ mod tests {
             "node": {"kind": "organization", "org": "acme"},
             "spec": {"principals": [{"kind": "all"}], "sets": ["changes"]},
         }));
-        let long = CustomLimitError::ExpressionLength;
+        let long = CustomConstraintError::ExpressionLength;
         let texts = [
             ("", "true", None),
             (&"t".repeat(64), &"a".repeat(1024), None),
@@ -180,7 +180,7 @@ mod tests {
                 "",
                 "a = b",
                 Some(ConditionError::Formula(
-                    CustomLimitError::ExpressionCharacter,
+                    CustomConstraintError::ExpressionCharacter,
                 )),
             ),
         ];

@@ -16,6 +16,8 @@ use crate::moves::{self, To};
 use crate::nodes::made_until;
 use crate::output;
 use crate::quota::ProjectLimits;
+use crate::session::{self, SwitchArgs};
+use crate::suspension::{self, Target, Why};
 
 const ORGS_PATH: &str = "/v1/platform/organizations";
 
@@ -79,7 +81,7 @@ pub(crate) fn parse_uuid(s: &str) -> Result<String, &'static str> {
     }
 }
 
-/// The limits of an organization that a command changes.
+/// The constraints of an organization that a command changes.
 #[derive(Args, Debug)]
 #[group(required = true, multiple = true)]
 pub(crate) struct Limits {
@@ -159,7 +161,7 @@ impl Limits {
             _ if self.replace => json!({}),
             Value::Null => {
                 return Err(
-                    "the limits that are stored cannot be read: give all that you want with \
+                    "the constraints that are stored cannot be read: give all that you want with \
                      --replace"
                         .into(),
                 );
@@ -176,10 +178,10 @@ impl Limits {
 
 #[derive(Subcommand, Debug)]
 pub(crate) enum ConstraintsCmd {
-    /// Show the limits
+    /// Show the constraints
     #[command(visible_alias = "get")]
     Show(NameArg),
-    /// Change the limits given and keep the others. What exists already stays as it is
+    /// Change the constraints given and keep the others. What exists already stays as it is
     Set {
         #[arg(value_parser = parse_name)]
         name: Name,
@@ -223,6 +225,32 @@ pub(crate) enum ProjectQuotaCmd {
 #[derive(Subcommand, Debug)]
 pub(crate) enum OrgCmd {
     List,
+    /// Switch to another organization whose administrator and yours both allow it (`torngat external-org`),
+    /// and keep the session there. It is made of your session at your own (--session, or the one there is),
+    /// renewed with it and over with it; what you may do there is what a role there gives. Later commands
+    /// need `--session ORG`: this keeps a session, it does not switch yet
+    Switch(SwitchArgs),
+    /// Suspend an organization: its changes are refused, and the instances of all its projects are stopped and none starts,
+    /// until the suspension ends. With `--level changes` they run on. Nothing is deleted. Asks you
+    /// to type the organization's name. For the operator
+    Suspend {
+        #[arg(value_parser = parse_name)]
+        name: Name,
+        #[command(flatten)]
+        why: Why,
+        /// Confirm without a terminal: the organization's name again
+        #[arg(long, value_parser = parse_name)]
+        confirm: Option<Name>,
+    },
+    /// End the suspension of an organization: the instances that should run start again, unless another
+    /// suspension is on them. For the operator
+    Resume {
+        #[arg(value_parser = parse_name)]
+        name: Name,
+        /// Why, at most 500 bytes. Kept with the suspension, for the operator
+        #[arg(long)]
+        reason: String,
+    },
     #[command(visible_alias = "show")]
     Get(NameArg),
     /// Create an organization. Its name never changes and is never given to another one
@@ -252,9 +280,9 @@ pub(crate) enum OrgCmd {
         #[arg(long, value_name = "SECONDS", value_parser = parse_session_length)]
         cli_session: Option<Value>,
     },
-    /// Whether the emergency account of an organization opens, how many passkeys do it, and whether a code
+    /// Whether the super admin of an organization opens, how many passkeys do it, and whether a code
     /// waits to be used: for the platform's operators
-    EmergencyStatus {
+    SuperAdminStatus {
         #[arg(value_parser = parse_name)]
         name: Name,
     },
@@ -262,16 +290,16 @@ pub(crate) enum OrgCmd {
     /// people. The platform's operators set the limits, with `torngat quota`
     #[command(subcommand)]
     Quota(OrgQuotaCmd),
-    /// The emergency account of an organization, for its own administrators: whether it opens, its
+    /// The organization's super admin, an account and not a role, for its own administrators: whether it opens, its
     /// passkeys, and how often it was used
-    Emergency {
+    SuperAdmin {
         #[arg(value_parser = parse_name)]
         name: Name,
     },
-    /// Make the code with which somebody of an organization enrols the first passkey of its emergency
-    /// account, on the sign-in's page. This comes before the first identity provider. Without --recover
+    /// Make the code with which somebody of an organization enrols the first passkey of its super
+    /// admin, on the sign-in's page. This comes before the first identity provider. Without --recover
     /// the organization must be empty. The newest code alone can be used
-    EmergencyCode {
+    SuperAdminCode {
         #[arg(value_parser = parse_name)]
         name: Name,
         /// The new file to write the code to
@@ -289,15 +317,15 @@ pub(crate) enum OrgCmd {
         #[arg(long, value_parser = parse_name, requires = "recover")]
         confirm: Option<Name>,
     },
-    /// Take a passkey away from the emergency account of an organization, and end the account's session. The
+    /// Take a passkey away from the super admin of an organization, and end the account's session. The
     /// last one stays
-    RemoveEmergencyPasskey {
+    RemoveSuperAdminPasskey {
         #[arg(value_parser = parse_name)]
         name: Name,
-        /// The passkey's name, as `org emergency` shows it
+        /// The passkey's name, as `org super-admin` shows it
         passkey: String,
     },
-    /// Limits on what may be made in all the projects of an organization
+    /// Constraints on what may be made in all the projects of an organization
     #[command(subcommand)]
     Constraints(ConstraintsCmd),
     /// Delete an organization in which there is no project any more. Its name is never given to
@@ -325,6 +353,29 @@ pub(crate) fn parse_project(s: &str) -> Result<ProjectName, &'static str> {
 
 #[derive(Subcommand, Debug)]
 pub(crate) enum ProjectCmd {
+    /// Suspend a project: its changes are refused, and its instances are stopped and none starts,
+    /// until the suspension ends. With `--level changes` they run on. Nothing is deleted. Asks you
+    /// to type the project's name. For the operator
+    Suspend {
+        /// ORG/PROJECT
+        #[arg(value_parser = parse_project)]
+        name: ProjectName,
+        #[command(flatten)]
+        why: Why,
+        /// Confirm without a terminal: the project's name again, without its organization
+        #[arg(long, value_parser = parse_name)]
+        confirm: Option<Name>,
+    },
+    /// End the suspension of a project: the instances that should run start again, unless another
+    /// suspension is on them. For the operator
+    Resume {
+        /// ORG/PROJECT
+        #[arg(value_parser = parse_project)]
+        name: ProjectName,
+        /// Why, at most 500 bytes. Kept with the suspension, for the operator
+        #[arg(long)]
+        reason: String,
+    },
     /// The projects of an organization, each with the folder that it is in
     List {
         #[arg(long, value_parser = parse_name)]
@@ -479,6 +530,13 @@ async fn delete(c: &Client, path: &str) -> Result<(), String> {
 pub(crate) async fn org(c: &Client, cli: &Cli, cmd: &OrgCmd) -> Result<(), String> {
     match cmd {
         OrgCmd::List => show_list(c, cli, ORGS_PATH, &output::ORGS).await,
+        OrgCmd::Switch(a) => session::switch(c, a).await,
+        OrgCmd::Suspend { name, why, confirm } => {
+            suspension::make(c, name, None, why, confirm.as_ref()).await
+        }
+        OrgCmd::Resume { name, reason } => {
+            suspension::resume(c, &Target::Of(name.clone(), None), reason).await
+        }
         OrgCmd::Get(a) => show(c, &format!("{ORGS_PATH}/{}", a.name)).await,
         OrgCmd::Create {
             name,
@@ -514,17 +572,19 @@ pub(crate) async fn org(c: &Client, cli: &Cli, cmd: &OrgCmd) -> Result<(), Strin
             }
             patch_spec(c, &path, spec).await.map(drop)
         }
-        OrgCmd::EmergencyStatus { name } => show(c, &format!("{ORGS_PATH}/{name}/emergency")).await,
+        OrgCmd::SuperAdminStatus { name } => {
+            show(c, &format!("{ORGS_PATH}/{name}/superAdmin")).await
+        }
         OrgCmd::Quota(OrgQuotaCmd::Get(a)) => show(c, &format!("/v1/orgs/{}/quota", a.name)).await,
-        OrgCmd::Emergency { name } => show(c, &format!("/v1/orgs/{name}/emergency")).await,
-        OrgCmd::RemoveEmergencyPasskey { name, passkey } => {
-            let path = format!("/v1/orgs/{name}/emergency:removePasskey");
+        OrgCmd::SuperAdmin { name } => show(c, &format!("/v1/orgs/{name}/superAdmin")).await,
+        OrgCmd::RemoveSuperAdminPasskey { name, passkey } => {
+            let path = format!("/v1/orgs/{name}/superAdmin:removePasskey");
             let body = json!({"name": passkey}).to_string().into_bytes();
             c.request("POST", &path, Some(body)).await?;
             println!("The passkey is removed, and the account's session is over.");
             Ok(())
         }
-        OrgCmd::EmergencyCode {
+        OrgCmd::SuperAdminCode {
             name,
             out,
             ttl_seconds,
@@ -533,11 +593,11 @@ pub(crate) async fn org(c: &Client, cli: &Cli, cmd: &OrgCmd) -> Result<(), Strin
         } => {
             let act = if *recover {
                 eprintln!(
-                    "Every passkey of the emergency account of {name} stops at once, and its session \
+                    "Every passkey of the super admin of {name} stops at once, and its session \
                      ends. The account opens again when the new code is used."
                 );
                 confirm(("organization", name), confirmed.as_ref())?;
-                "recoverEmergencyAccount"
+                "recoverSuperAdmin"
             } else {
                 "newSetupCode"
             };
@@ -547,12 +607,12 @@ pub(crate) async fn org(c: &Client, cli: &Cli, cmd: &OrgCmd) -> Result<(), Strin
                 if *recover && e.may_be_made() {
                     eprintln!(
                         "The account may be blocked already, by a code that is lost. Look at it with \
-                         `torngat org emergency-status {name}`, then run this again for another code."
+                         `torngat org super-admin-status {name}`, then run this again for another code."
                     );
                 }
             })?;
             println!(
-                "Code for the emergency account of {name} written to the file given to --out (used \
+                "Code for the super admin of {name} written to the file given to --out (used \
                  once, expires {until})."
             );
             println!(
@@ -593,6 +653,14 @@ fn in_parent(mut path: String, sep: char, parent: &Option<Name>) -> String {
 pub(crate) async fn project(c: &Client, cli: &Cli, cmd: &ProjectCmd) -> Result<(), String> {
     let path = |n: &ProjectName| format!("/v1/orgs/{}/projects/{}", n.org, n.project);
     match cmd {
+        ProjectCmd::Suspend { name, why, confirm } => {
+            let ProjectName { org, project } = name;
+            suspension::make(c, org, Some(project), why, confirm.as_ref()).await
+        }
+        ProjectCmd::Resume { name, reason } => {
+            let ProjectName { org, project } = name;
+            suspension::resume(c, &Target::Of(org.clone(), Some(project.clone())), reason).await
+        }
         ProjectCmd::List { org, parent } => {
             let path = in_parent(format!("/v1/orgs/{org}/projects"), '?', parent);
             show_list(c, cli, &path, &output::ORG_PROJECTS).await

@@ -64,7 +64,7 @@ pub fn person_of(owner: PersonOwner, provider: u128, subject: &str, groups: Grou
         groups,
         groups_are_names: false,
         until: OffsetDateTime::UNIX_EPOCH,
-        emergency: false,
+        super_admin: false,
     })
 }
 
@@ -151,7 +151,7 @@ pub fn assert_explained(
     });
     let found = explain(catalogue, facts, who, &named(who), p, scope(node), got);
     let found = match found {
-        Err(Unexplained::FromOutside) => {
+        Err(Unexplained::FromExternal) => {
             assert!(is_from_outside, "{}", told());
             return;
         }
@@ -173,7 +173,7 @@ pub fn assert_explained(
     match got {
         Err(_) => assert_eq!(found.access, Access::Undecided, "{}", told()),
         Ok(Outcome::Allow { .. }) => assert_eq!(found.access, Access::Allowed, "{}", told()),
-        Ok(Outcome::Frozen) => assert_eq!(found.access, Access::Frozen, "{}", told()),
+        Ok(Outcome::Suspended) => assert_eq!(found.access, Access::Suspended, "{}", told()),
         Ok(Outcome::Deny { .. }) if found.access == Access::DependsOnGroups => {
             assert!(silent.is_some(), "{}", told());
         }
@@ -336,14 +336,14 @@ impl World {
                 name: from.org()?.clone(),
                 uid: self.read(from).state.filter(there)?.uid,
                 providers: of(from),
-                frozen: torngat_iam::Frozen::No,
+                suspended: torngat_iam::Suspended::No,
             })
         });
         Facts {
             outside: outside.collect(),
             providers: of(&chain[0].node),
             chain,
-            frozen: torngat_iam::Frozen::No,
+            suspended: torngat_iam::Suspended::No,
             rules: Some(self.rules.clone()),
             now: None,
             answers: Default::default(),
