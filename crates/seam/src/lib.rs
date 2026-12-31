@@ -118,7 +118,7 @@ pub use operations::{
 };
 pub use remove_instance::remove_instance;
 pub use scheduler_state::SchedulerSays;
-pub use watch::Watch;
+pub use watch::{Toward, Watch};
 
 /// Most conditions of a [`Proof`]: those of a write but one, the operation's own.
 const MOST_PROOF: usize = torngat_store::MAX_CONDITIONS - 1;

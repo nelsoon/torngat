@@ -15,11 +15,13 @@
 //!   decode wakes every stream. A change that leaves what nodes get of a network, provider
 //!   network, volume type or the settings as it was (their status, etag, update time) wakes none.
 //! - [`NodeIndex::sync`] answers after a confirmation started after it was called, once the
-//!   index has applied its own queue and everything still in the store's buffer for its watch:
-//!   every write this controller answered before the call is in it (the store queues a change
-//!   for its watchers before it answers its writer, and the confirmation waits until what was
-//!   committed is applied). A stream's first set and a heartbeat answered from the index see
-//!   those writes.
+//!   index's watch holds every change up to the confirmation's read index ([`Feed::reached`]) and
+//!   the index applied them: every write answered before the call, by whichever program, is in it.
+//!   In the store's own process the watch holds them at once; over the seam's socket it is another
+//!   stream than the confirmation, and says so with a mark. A watch that is not there within the
+//!   confirmation's own bounds ([`WATCH_LEAST`] after its answer at least) makes it a late one. What
+//!   the watch brought is applied all the same. A stream's first set and a heartbeat answered
+//!   from the index see those writes.
 //! - Its task takes the watch's changes into a queue of its own while it reads, builds or waits
 //!   for a confirmation, so that the store's buffer (4,096 changes per watcher) does not run over
 //!   meanwhile; that queue is bounded ([`FEED_CHANGES`], [`FEED_BYTES`]), and read before the
@@ -35,9 +37,9 @@
 //!   [`CONFIRM_QUORUM`], and the replica applies what was committed before within
 //!   [`CONFIRM_APPLY`]) for every batch of syncs and every [`CONFIRM_EVERY`]. It serves while the
 //!   last confirmation is younger than [`CONFIRMED_FOR`]. A confirmation that is only late (no
-//!   quorum answer, a slow apply) changes nothing at once: once the last success is older than
-//!   [`CONFIRMED_FOR`], streams are sent nothing and heartbeats read the store, and once it is
-//!   older than [`CONFIRM_GRACE`] streams end. A definite answer (another leader, or the replica
+//!   quorum answer, a slow apply, a watch that is behind) changes nothing at once: once the last
+//!   success is older than [`CONFIRMED_FOR`], streams are sent nothing and heartbeats read the
+//!   store, and once it is older than [`CONFIRM_GRACE`] streams end. A definite answer (another leader, or the replica
 //!   knows of one; Raft stopped) ends them at once. Every change of what it may do wakes every
 //!   stream.
 //! - A stream that ends because this replica no longer serves ends with the refusal of a
@@ -75,10 +77,10 @@ use torngat_api::{Name, Object, Scope};
 // As a voting member that does not lead (7d): while its copy follows the leader (`Follow`).
 use torngat_api::settings::{NodeStreams, NodeWrites, StreamsFrom};
 use torngat_members::leader::{Current, Follow, Lead, Wants};
-use torngat_seam::Seam;
 use torngat_seam::allocations::Allocations;
 use torngat_seam::holds::{self, Suspended};
 use torngat_seam::record::{self, Scoped};
+use torngat_seam::{Seam, Toward};
 #[cfg(test)]
 use torngat_store::Store;
 use torngat_store::{
@@ -1744,6 +1746,14 @@ const CONFIRM_QUORUM: Duration = torngat_members::leader::CONFIRM_QUORUM;
 /// How long this replica may take to apply what was committed before a confirmation.
 const CONFIRM_APPLY: Duration = torngat_members::leader::CONFIRM_APPLY;
 
+/// The least time the index's watch has, after a confirmation (or a read index of the leader) was
+/// answered, to bring what is committed up to it. An answer can come later than its own bounds (its
+/// call first waits for a place, without one), and then nothing would be left for a watch that is a
+/// millisecond away: every confirmation would count as late, and all streams would end, just when the
+/// store is busiest. The watch is about 1 ms behind, 10 ms on a busy machine; this is far above that,
+/// and short beside the 3 s and 10 s a confirmation counts, which run from its start all the same.
+const WATCH_LEAST: Duration = Duration::from_millis(500);
+
 /// A confirmation younger than this lets the index serve ([`Current`]).
 const CONFIRMED_FOR: Duration = torngat_members::leader::CONFIRMED_FOR;
 
@@ -2307,8 +2317,9 @@ impl NodeIndex {
 
     /// Waits until the index is ready, this replica is confirmed as the leader by a quorum after
     /// the call, and the index holds every change this replica had committed before that
-    /// confirmation (so every write it answered before the call); `false` if it is unavailable
-    /// or the confirmation did not succeed (late or negative).
+    /// confirmation (so every write answered before the call, whichever program made it); `false` if it
+    /// is unavailable, the confirmation did not succeed (late or negative), or the index's watch did
+    /// not bring those changes in time.
     pub(crate) async fn sync(&self) -> bool {
         let (tx, rx) = oneshot::channel();
         if self.shared.sync.send(tx).await.is_err() {
@@ -2491,10 +2502,9 @@ struct Cut;
 /// The index's watch, and its own queue of the changes taken from the watch while the index was
 /// busy (reading, building, waiting at a test's pause, confirming), so that the store's buffer
 /// (4,096 changes per watcher) does not run over meanwhile. Both belong to the index's task
-/// alone, and are read queue first: the changes keep their order, and a drain after a
-/// confirmation takes everything the store had queued for the watch by then (the store queues a
-/// change before it answers its writer). The queue is bounded by [`FEED_CHANGES`] and
-/// [`FEED_BYTES`]: past them it reports a lag, as the watch would.
+/// alone, and are read queue first: the changes keep their order, and a drain once the watch
+/// reached an index ([`Feed::reached`]) takes every change up to it. The queue is bounded by
+/// [`FEED_CHANGES`] and [`FEED_BYTES`]: past them it reports a lag, as the watch would.
 struct Feed {
     watch: torngat_seam::Watch,
     hooks: Hooks,
@@ -2519,14 +2529,45 @@ impl Feed {
     async fn during<F: std::future::Future>(&mut self, op: F) -> F::Output {
         tokio::pin!(op);
         loop {
-            let ended =
-                self.over || matches!(self.queue.back(), Some(Err(_))) || self.hooks.hold_pump();
+            let held = self.ended() || self.hooks.hold_pump();
             tokio::select! {
                 biased;
                 out = &mut op => return out,
-                r = self.watch.next(), if !ended => self.hold(r),
+                r = self.watch.next(), if !held => self.hold(r),
             }
         }
+    }
+
+    /// Whether nothing more is taken from the watch: the queue ran over, or its last is the watch's
+    /// end.
+    fn ended(&self) -> bool {
+        self.over || matches!(self.queue.back(), Some(Err(_)))
+    }
+
+    /// Waits until every change up to `index` (a read index this replica applied) is queued, here or in
+    /// the watch, taking those that come meanwhile: the watch is not the call that gave the index, and
+    /// over the seam's socket it can be behind it. `false` if they are not there by `by`: the index is
+    /// then not current at `index`, though what is queued is applied. `true` too for a
+    /// watch that ended (a lag): the drain that follows meets its end, and the index is rebuilt.
+    async fn reached(&mut self, index: u64, by: tokio::time::Instant) -> bool {
+        if self.hooks.watch_late() {
+            self.during(tokio::time::sleep_until(by)).await;
+            return false;
+        }
+        while !self.ended() {
+            match self.watch.toward(index, by).await {
+                Toward::Change(r) => self.hold(r),
+                Toward::Reached => break,
+                Toward::Late => return false,
+            }
+        }
+        true
+    }
+
+    /// [`Feed::reached`] for an `index` answered just now, by `by` or within [`WATCH_LEAST`], the later.
+    async fn reached_after(&mut self, index: u64, by: tokio::time::Instant) -> bool {
+        let least = tokio::time::Instant::now() + WATCH_LEAST;
+        self.reached(index, by.max(least)).await
     }
 
     fn hold(&mut self, r: Result<Event, StoreError>) {
@@ -2678,9 +2719,23 @@ fn drain_upto(feed: &mut Feed, layout: &Layout, applied: u64, shared: &Shared, u
     }
 }
 
+/// Confirms that this replica is the leader ([`confirm`]), taking the watch's changes meanwhile, and
+/// waits until the watch holds every change up to the confirmation's read index, its answer: a drain
+/// then makes the index current at it ([`World::reached`]). A watch that is not there within the bounds
+/// of the confirmation itself, or [`WATCH_LEAST`] after its answer, makes it [`Unconfirmed::ApplyLate`], as a store that is behind: no sync is
+/// answered, and the confirmation is not recorded as made.
+async fn confirm_here(shared: &Shared, feed: &mut Feed) -> Result<u64, Unconfirmed> {
+    let by = tokio::time::Instant::now() + shared.timing.quorum + shared.timing.apply;
+    let index = feed.during(confirm(shared)).await?;
+    match feed.reached_after(index, by).await {
+        true => Ok(index),
+        false => Err(Unconfirmed::ApplyLate),
+    }
+}
+
 /// Confirms that this replica is the leader (a quorum acknowledges it) and that it has applied
-/// everything committed before: then what its watch has queued is all there is. Its answer: the
-/// read index of the confirmation ([`World::reached`]).
+/// everything committed before. Its answer: the read index of the confirmation. It says nothing of
+/// what the index's watch holds ([`Feed::reached`]).
 async fn confirm(shared: &Shared) -> Result<u64, Unconfirmed> {
     if shared.hooks.not_leader() {
         return Err(Unconfirmed::NotLeader { leader: None });
@@ -2698,9 +2753,9 @@ async fn confirm(shared: &Shared) -> Result<u64, Unconfirmed> {
 
 /// 7d, Q147 b: one read of every node identity behind a read index of the leader asked for it
 /// alone, compared with the index as of that read's own index `A`: the changes the watch queued
-/// at or below `A` are applied first (once this replica's metrics show `A` applied, every one of
-/// them is queued: the store queues a change before Raft records it applied), those above `A`
-/// stay queued, in order. Equal: the read is recorded (`identities_read`). A difference (counted,
+/// at or below `A` are applied first (once this replica's metrics show `A` applied and the watch
+/// reached it, every one of them is queued: [`Feed::reached`]), those above `A` stay queued, in
+/// order. Equal: the read is recorded (`identities_read`). A difference (counted,
 /// logged with the number of keys only) rebuilds the index: `Err(Some(Rebuild))`. A read that
 /// cannot be made is no difference: `Err(None)`, tried again later. `applied` is the build's.
 async fn read_identities(
@@ -2725,9 +2780,10 @@ async fn read_identities(
             return Err(None);
         }
     };
-    // The identities' read is queued for the watch once this replica applied it.
+    // A watch that is behind the read is no difference.
     let view = shared.seam.view();
-    if !feed.during(view.applied_up_to(upto, deadline)).await {
+    let applied_here = feed.during(view.applied_up_to(upto, deadline)).await;
+    if !applied_here || !feed.reached(upto, deadline).await {
         return Err(None);
     }
     match drain_upto(feed, layout, applied, shared, upto) {
@@ -3026,40 +3082,61 @@ async fn run(
                     }
                     let at = Instant::now();
                     let outcome = if as_leader {
-                        let outcome = feed.during(confirm(&shared)).await;
+                        let outcome = confirm_here(&shared, &mut feed).await;
                         tracing::debug!(took = ?at.elapsed(), ok = outcome.is_ok(), syncs = batch.len(), "leadership confirmed for syncs");
                         shared.confirmed(at, outcome.clone().map(drop));
                         outcome.ok()
                     } else {
-                        asked = Some(asking(&shared));
+                        let now = asking(&shared);
+                        asked = Some(now);
                         let outcome = feed.during(shared.current.read_index()).await;
-                        tracing::debug!(took = ?at.elapsed(), error = ?outcome.as_ref().err(), syncs = batch.len(), "read index of the leader for syncs");
+                        // Told before the wait below: at its end the copy can be old again, and
+                        // streams that wait would never hear that it was fresh.
                         shared.announce();
-                        outcome.ok()
+                        // The watch has what is left of the time the read index counts, or a little
+                        // more: what a sync says is as of a read index asked after it, however long
+                        // the watch takes, and how long this copy is fresh counts from the ask.
+                        let by = now + shared.timing.confirmed_for;
+                        let reached = match &outcome {
+                            Ok(index) => feed.reached_after(*index, by).await,
+                            Err(_) => false,
+                        };
+                        tracing::debug!(took = ?at.elapsed(), error = ?outcome.as_ref().err(), reached, syncs = batch.len(), "read index of the leader for syncs");
+                        shared.announce();
+                        outcome.ok().filter(|_| reached)
                     };
-                    // Refused: the leader's callers ask the store, or end; a member that does
-                    // not lead refuses them as not current.
-                    let Some(index) = outcome else { continue };
-                    match drain(&mut feed, &layout, applied, &shared) {
-                        Next::Go => {
+                    // What came is applied whatever the outcome: a removed identity ends its
+                    // stream also while no confirmation succeeds, and syncs that keep coming would
+                    // otherwise hold it back.
+                    let next = drain(&mut feed, &layout, applied, &shared);
+                    // Refused without an outcome: the leader's callers ask the store, or end; a
+                    // member that does not lead refuses them as not current.
+                    if let Some(index) = outcome {
+                        if next == Next::Go {
                             shared.write().world.reached(index);
                             batch.into_iter().for_each(|w| { let _ = w.send(()); });
+                        } else {
+                            waiting.extend(batch);
                         }
-                        next => { waiting.extend(batch); break next; }
+                    }
+                    if next != Next::Go {
+                        break next;
                     }
                 }
                 _ = tick.tick() => {
                     let at = Instant::now();
-                    let outcome = feed.during(confirm(&shared)).await;
+                    let outcome = confirm_here(&shared, &mut feed).await;
                     // Measurements (`docs/TESTING.md`, load tool): the store's progress once a second.
                     tracing::debug!(took = ?at.elapsed(), ok = outcome.is_ok(), queued = feed.queue.len(),
                         progress = ?shared.seam.view().progress(), "leadership confirmed on tick");
                     shared.confirmed(at, outcome.clone().map(drop));
+                    // Applied whatever the outcome, as for the syncs.
+                    match drain(&mut feed, &layout, applied, &shared) {
+                        Next::Go => {}
+                        next => break next,
+                    }
                     if let Ok(index) = outcome {
-                        match drain(&mut feed, &layout, applied, &shared) {
-                            Next::Go => shared.write().world.reached(index),
-                            next => break next,
-                        }
+                        shared.write().world.reached(index);
                     }
                     // What a member that does not lead may do changes with time alone (7d).
                     shared.announce();
@@ -3148,6 +3225,8 @@ pub(crate) struct Faults {
     pub follower: std::sync::atomic::AtomicBool,
     /// This replica is not a voter of the store's membership.
     pub not_voter: std::sync::atomic::AtomicBool,
+    /// The watch does not reach the index asked in time, whatever it holds.
+    pub watch_late: std::sync::atomic::AtomicBool,
     /// The next change of this key is taken from the watch and dropped, as if lost.
     pub drop_once: Mutex<Option<Key>>,
     /// How many reads of the identities were asked.
@@ -3218,6 +3297,14 @@ impl Hooks {
         #[cfg(test)]
         if let Some(f) = &self.0 {
             return f.late.load(std::sync::atomic::Ordering::SeqCst);
+        }
+        false
+    }
+
+    fn watch_late(&self) -> bool {
+        #[cfg(test)]
+        if let Some(f) = &self.0 {
+            return f.watch_late.load(std::sync::atomic::Ordering::SeqCst);
         }
         false
     }
@@ -3405,7 +3492,15 @@ impl NodeIndex {
         faults: Arc<Faults>,
         source: Arc<dyn torngat_members::leader::ReadIndexed>,
     ) -> Self {
-        let seam = Seam::serving(store, None);
+        Self::start_reading_on(Seam::serving(store, None), faults, source)
+    }
+
+    /// The same, through `seam` (either form of the handle).
+    pub(crate) fn start_reading_on(
+        seam: Seam,
+        faults: Arc<Faults>,
+        source: Arc<dyn torngat_members::leader::ReadIndexed>,
+    ) -> Self {
         let current = Current::new(seam.clone());
         Self::start_with(seam, current, Hooks(Some(faults)), Some(source))
     }

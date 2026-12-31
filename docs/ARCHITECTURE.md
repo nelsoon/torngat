@@ -841,7 +841,13 @@ Only the API writes a type's record; the controller's passes read it, whether it
   store, read in full at start and again whenever the watch lagged or a snapshot was installed.
   A change recomputes only the nodes it touches, and queues on each open stream what changed for
   that node; a rebuild compares what was placed on each node with the new read and queues the
-  differences. The index answers only while its controller is confirmed as the Raft leader.
+  differences. The index answers only while its controller is confirmed as the Raft leader, and calls
+  itself current at a confirmation only once its watch holds every change up to it: over the seam's
+  socket the watch is another stream than the confirmation, so it asks a mark (`Watch::toward`, one
+  small message each way per batch of heartbeats and stream starts, none if nothing was written since
+  the last mark). A watch that is not there in time (500 ms after the answer at least) makes the
+  confirmation a late one: heartbeats read the store, streams wait, and nothing is rebuilt; what it
+  brought is applied all the same.
   Heartbeats are answered from the same index (no key read; one leadership confirmation serves
   the heartbeats queued together), only for a node that registered: one whose record is past
   `joining` and `provisioning` (owner's decision Q272 b; the index keeps each record's phase),
@@ -2583,8 +2589,8 @@ S2-3c's operations are: plain functions in `crates/seam`) and Q399 (what the rem
   the client returns a write only once its watches have its mark: a write's own change is in
   each of its client's watches when it returns, as in one process. An operation sends no mark:
   what it wrote may reach a watch after its answer, and a caller that must see it reads (none of
-  the serving program's callers reads its watch after an operation; the node index waits for a
-  read index of the leader, not for a mark). A watch's server takes a
+  the serving program's callers reads its watch after an operation; the node index asks a mark for the
+  read index it takes itself as current at, a read index of the leader or its own confirmation's). A watch's server takes a
   group from the store's watch only once its client's queue has room, so a slow reader lags
   where a watch in one process lags. A lost connection, or a server that stops, ends a watch
   with `WatchLagged` (list again); without a connection the client's view knows no leader, and

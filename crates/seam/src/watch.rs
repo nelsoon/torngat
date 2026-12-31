@@ -39,6 +39,17 @@ impl From<ClientWatch> for Watch {
     }
 }
 
+/// What came first on a watch that is to hold every change up to an index ([`Watch::toward`]).
+#[derive(Debug)]
+pub enum Toward {
+    /// The next change, as [`Watch::next`] gives it, or the watch's end.
+    Change(Result<Event, StoreError>),
+    /// The watch holds every change up to the index, as [`Watch::reached`] says.
+    Reached,
+    /// Neither came in time: what the watch holds may lack a change.
+    Late,
+}
+
 impl Watch {
     /// As `torngat_store::Watch::next`.
     pub async fn next(&mut self) -> Result<Event, StoreError> {
@@ -81,6 +92,16 @@ impl Watch {
         match &mut self.0 {
             Form::Here(_) => Ok(()),
             Form::There(w) => w.reached(index, by).await,
+        }
+    }
+
+    /// [`Watch::reached`] for a reader that takes the changes that come meanwhile, one at each call, so
+    /// that a long wait does not make the watch lag: called again after each [`Toward::Change`]. A
+    /// cancelled call loses no change.
+    pub async fn toward(&mut self, index: u64, by: tokio::time::Instant) -> Toward {
+        match &mut self.0 {
+            Form::Here(_) => Toward::Reached,
+            Form::There(w) => w.toward(index, by).await,
         }
     }
 

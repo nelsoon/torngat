@@ -3674,6 +3674,226 @@ async fn the_node_index_builds_and_follows_over_the_socket() {
     store.shutdown().await.unwrap();
 }
 
+/// The index of `over`'s handle, its watch bringing no change of its own accord: as the leader's, or
+/// (`follows`) as that of a voting member that does not lead, its read indexes from `store`.
+async fn behind(
+    store: &Store,
+    over: &torngat_seam::testing::OverSocket,
+    follows: bool,
+    timing: Timing,
+) -> (Arc<Faults>, NodeIndex) {
+    over.hold_groups(true);
+    let faults = Arc::new(Faults {
+        follower: follows.into(),
+        not_leader: follows.into(),
+        timing: Some(timing),
+        ..Default::default()
+    });
+    let seam = over.seam.clone();
+    let index = if follows {
+        follower::set_streams(store, true).await;
+        NodeIndex::start_reading_on(seam, faults.clone(), follower::Reads::new(store))
+    } else {
+        NodeIndex::start_on(seam, faults.clone())
+    };
+    assert!(index.sync().await);
+    (faults, index)
+}
+
+/// A confirmation that is answered after its own bounds (its call waited for a place) still leaves
+/// the watch time to bring what was written: the syncs are answered. The same wait, on the feed
+/// itself, for a read index of the leader answered as its time ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_slow_confirmation_leaves_the_watch_its_time() {
+    let (_dir, store) = store().await;
+    let over = over_socket(&store).await;
+    let timing = Timing {
+        // No tick among the syncs.
+        every: Duration::from_secs(600),
+        quorum: Duration::from_millis(500),
+        apply: Duration::from_millis(500),
+        ..unreachable_bounds()
+    };
+    let (faults, index) = behind(&store, &over, false, timing).await;
+    let write = async || {
+        let put = store.put(ikey("a"), instance("a", None, &[]), Precondition::None);
+        put.await.unwrap()
+    };
+    for i in 0..3 {
+        *faults.slow_once.lock().unwrap() = Some(Duration::from_millis(1100));
+        write().await;
+        assert!(index.sync().await, "{i}");
+    }
+    let prefixes = vec![Prefix::new("compute", ["orgs"]).unwrap()];
+    let watch = over.seam.watch_any(prefixes).await.unwrap();
+    let mut feed = Feed::new(watch, Hooks::default());
+    let wrote = write().await;
+    let ended = tokio::time::Instant::now();
+    assert!(!feed.reached(wrote, ended).await);
+    assert!(feed.reached_after(wrote, ended).await);
+    drop(index);
+    drop(over);
+    store.shutdown().await.unwrap();
+}
+
+/// What a watch brought is applied also when it did not reach the confirmation in time, with syncs
+/// that keep coming: the open stream of a node whose identity was removed ends then, not at its
+/// next check of the store.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_watch_does_not_keep_a_revoked_node_s_stream() {
+    for follows in [false, true] {
+        let (_dir, store) = store().await;
+        let ca = torngat_pki::Ca::generate().unwrap();
+        let cert = enrolled(&store, &ca, "n1").await;
+        let half = Duration::from_millis(500);
+        let faults = Faults {
+            timing: Some(Timing {
+                quorum: half,
+                apply: half,
+                // The bound of the watch on a member that does not lead.
+                confirmed_for: if follows { half * 2 } else { half * 120 },
+                identities_every: Duration::from_secs(600),
+                identities_for: Duration::from_secs(600),
+                ..unreachable_bounds()
+            }),
+            ..Default::default()
+        };
+        let (faults, index) = if follows {
+            let (faults, _, index) = follower::follower(&store, faults).await;
+            (faults, index)
+        } else {
+            let faults = Arc::new(faults);
+            let index = NodeIndex::start_faulty(store.clone(), faults.clone());
+            (faults, index)
+        };
+        assert!(index.sync().await);
+        let first_sync = crate::service::STREAM_SYNC;
+        let mut rx = stream(&index, &store, "n1", cert, first_sync);
+        rx.recv().await.unwrap().unwrap();
+        faults.watch_late.store(true, SeqCst);
+        // Callers that do not wait for each other: one is always queued.
+        let callers = tokio::spawn({
+            let index = index.clone();
+            async move {
+                loop {
+                    let index = index.clone();
+                    tokio::spawn(async move { index.sync().await });
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }
+        });
+        let gone = store.delete(keys::node_identity(&n("n1")).unwrap(), Precondition::None);
+        gone.await.unwrap();
+        // Two waits at most, well before the stream's own check (5 s).
+        let end = tokio::time::timeout(Duration::from_secs(4), async {
+            loop {
+                if let Err(s) = rx.recv().await.unwrap() {
+                    break s;
+                }
+            }
+        });
+        let end = end.await.map(|s| s.code());
+        assert_eq!(end, Ok(tonic::Code::PermissionDenied), "{follows}");
+        callers.abort();
+        store.shutdown().await.unwrap();
+    }
+}
+
+/// Over the socket the index's watch is another stream than the answers of the calls: a node whose
+/// identity another program removed is refused by its next heartbeat also while the watch is behind,
+/// on the leader and on a member that does not lead, and let in by the next once it is there again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_revoked_by_another_program_is_refused_while_the_watch_is_behind() {
+    for follows in [false, true] {
+        let (_dir, store) = store().await;
+        let ca = torngat_pki::Ca::generate().unwrap();
+        let cert = enrolled(&store, &ca, "n1").await;
+        let identity = keys::node_identity(&n("n1")).unwrap();
+        let held = store.get(&identity).await.unwrap().unwrap().value;
+        let over = over_socket(&store).await;
+        let (_faults, index) = behind(&store, &over, follows, unreachable_bounds()).await;
+        let builds = index.builds();
+        for i in 0..10 {
+            let let_in = index.heartbeat(&n("n1"), &cert).await.unwrap();
+            assert_eq!(let_in.unwrap(), node_uid("n1"), "{follows} {i}");
+            let gone = store.delete(identity.clone(), Precondition::None);
+            gone.await.unwrap();
+            let refused = index.heartbeat(&n("n1"), &cert).await.unwrap();
+            assert_eq!(
+                refused.map_err(|s| s.code()),
+                Err(tonic::Code::PermissionDenied),
+                "{follows} {i}"
+            );
+            let back = store.put(identity.clone(), held.clone(), Precondition::None);
+            back.await.unwrap();
+        }
+        assert_eq!(index.builds(), builds, "never rebuilt");
+        drop(index);
+        drop(over);
+        store.shutdown().await.unwrap();
+    }
+}
+
+/// A member that does not lead compares the identities it reads with its index only once its watch
+/// holds every change up to the read: a watch that is behind is no difference and rebuilds nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_identity_read_waits_for_a_watch_that_is_behind() {
+    let (_dir, store) = store().await;
+    let ca = torngat_pki::Ca::generate().unwrap();
+    let over = over_socket(&store).await;
+    let timing = Timing {
+        identities_every: Duration::from_millis(20),
+        floor: Duration::from_millis(5),
+        ..Timing::default()
+    };
+    let (faults, index) = behind(&store, &over, true, timing).await;
+    let builds = index.builds();
+    for i in 0..20 {
+        enrolled(&store, &ca, &format!("a{i}")).await;
+        let read = faults.identity_reads.load(SeqCst);
+        until(|| faults.identity_reads.load(SeqCst) > read + 1).await;
+    }
+    assert_eq!(index.identity_differences(), 0);
+    assert_eq!(index.builds(), builds, "never rebuilt");
+    drop(index);
+    drop(over);
+    store.shutdown().await.unwrap();
+}
+
+/// A watch that does not bring what was committed in time: no sync is answered, no heartbeat is
+/// judged from the index and the confirmations count for nothing, so that streams wait; the index is
+/// not rebuilt, and serves again as soon as the watch is there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_index_whose_watch_is_late_is_not_current_and_not_rebuilt() {
+    let (_dir, store) = store().await;
+    let ca = torngat_pki::Ca::generate().unwrap();
+    let cert = enrolled(&store, &ca, "n1").await;
+    let faults = Arc::new(Faults {
+        timing: Some(Timing {
+            every: Duration::from_millis(50),
+            confirmed_for: Duration::from_secs(1),
+            // How long the late watch is waited for.
+            quorum: Duration::from_secs(1),
+            apply: Duration::from_secs(1),
+            ..unreachable_bounds()
+        }),
+        ..Default::default()
+    });
+    let index = NodeIndex::start_faulty(store.clone(), faults.clone());
+    assert!(index.sync().await);
+    let builds = index.builds();
+    faults.watch_late.store(true, SeqCst);
+    assert!(!index.sync().await);
+    assert!(index.heartbeat(&n("n1"), &cert).await.is_none());
+    until(|| matches!(index.serving(), View::Wait)).await;
+    faults.watch_late.store(false, SeqCst);
+    until(|| matches!(index.serving(), View::Ready(As::Leader))).await;
+    assert!(index.sync().await);
+    assert!(index.heartbeat(&n("n1"), &cert).await.unwrap().is_ok());
+    assert_eq!(index.builds(), builds, "never rebuilt");
+    store.shutdown().await.unwrap();
+}
+
 /// S2-5d C2: the seam's server stops while the index is ready (the connection is lost): the
 /// index is unavailable meanwhile, its task tries again, and once the server is back it is
 /// ready again, with what was written meanwhile.
