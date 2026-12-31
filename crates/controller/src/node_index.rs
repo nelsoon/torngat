@@ -411,6 +411,7 @@ struct Inst {
     node_uid: Option<Uuid>,
     /// The networks of its interfaces, in its project.
     networks: Vec<(Scope, Name)>,
+    has_disks: bool,
     /// As its node gets it.
     bytes: Arc<[u8]>,
     uid: Uuid,
@@ -1705,6 +1706,7 @@ fn instance_row(
                 .iter()
                 .map(|f| (i.metadata.scope.clone(), f.network.clone()))
                 .collect(),
+            has_disks: i.spec.boot_disk.is_some() || !i.spec.disks.is_empty(),
             node: i.status.node,
             node_uid: i.status.node_uid,
             bytes: crate::service::for_node(&bytes).into(),
@@ -2438,16 +2440,7 @@ impl NodeIndex {
         cert: &[u8],
         registered: bool,
     ) -> Option<Result<(As, Uuid), tonic::Status>> {
-        if !tokio::time::timeout(self.shared.timing.heartbeat, self.sync())
-            .await
-            .unwrap_or(false)
-        {
-            return None;
-        }
-        let st = self.shared.read();
-        let Serves::Serve(served) = self.shared.serves(&st) else {
-            return None;
-        };
+        let (st, served) = self.fresh().await?;
         Some(st.world.admits(node, cert).and_then(|uid| {
             if served == As::Follower && st.world.is_member(node) {
                 // A member of the store takes its stream from the leader (Q175 a).
@@ -2458,6 +2451,50 @@ impl NodeIndex {
                 Err(tonic::Status::failed_precondition("register first"))
             }
         }))
+    }
+
+    /// The index with every write in it that this controller answered before the call
+    /// ([`NodeIndex::sync`]), and under whose rule it serves; `None` if it cannot tell now.
+    async fn fresh(&self) -> Option<(std::sync::RwLockReadGuard<'_, State>, As)> {
+        let synced = tokio::time::timeout(self.shared.timing.heartbeat, self.sync()).await;
+        if !synced.unwrap_or(false) {
+            return None;
+        }
+        let st = self.shared.read();
+        match self.shared.serves(&st) {
+            Serves::Serve(served) => Some((st, served)),
+            Serves::Wait | Serves::End => None,
+        }
+    }
+
+    /// The instances on each of `nodes`, as [`torngat_seam::InstancesByNode`] tells them: those that a
+    /// read of every instance and every node finds. `None` too while one of either does not decode, as
+    /// that read then fails.
+    pub(crate) async fn instances_on(
+        &self,
+        nodes: &[Name],
+    ) -> Option<BTreeMap<Name, Vec<torngat_seam::Placed>>> {
+        let (st, _) = self.fresh().await?;
+        let world = &st.world;
+        if world.instances.bad + world.nodes.bad > 0 {
+            return None;
+        }
+        let on = |node: &Name| {
+            let keys = world.instances_on.on(node, world.node_uid(node));
+            let placed = keys.filter_map(|key| {
+                let has_disks = world.instances.ok(key)?.has_disks;
+                let key = key.clone();
+                Some(torngat_seam::Placed { key, has_disks })
+            });
+            (node.clone(), placed.collect::<Vec<_>>())
+        };
+        Some(
+            nodes
+                .iter()
+                .map(on)
+                .filter(|(_, p)| !p.is_empty())
+                .collect(),
+        )
     }
 
     /// How many reads of the identities differed from the index (7d).

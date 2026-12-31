@@ -674,6 +674,51 @@ impl SchedulerStatusHandle {
     }
 }
 
+/// An instance that is on a node, as [`InstancesByNode`] tells it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Placed {
+    /// Where it is stored: its organization, its project and its name.
+    pub key: Key,
+    pub has_disks: bool,
+}
+
+/// The instances on some nodes, by the node's name, a node without any left out; `None`: whoever keeps
+/// them cannot tell now.
+type Told = Option<std::collections::BTreeMap<torngat_api::Name, Vec<Placed>>>;
+type Tells = dyn Fn(Vec<torngat_api::Name>) -> std::pin::Pin<Box<dyn Future<Output = Told> + Send>>
+    + Send
+    + Sync;
+
+/// Asks the serving program's node index which instances are on a node, for what the API shows of a
+/// removal of `compute`: memory only, no list of the store's instances. Nobody answers until the control
+/// service that keeps the index runs ([`InstancesByNode::told_by`]), nor in a program without one.
+/// Clones share it.
+#[derive(Clone, Default)]
+pub struct InstancesByNode(std::sync::Arc<std::sync::OnceLock<Box<Tells>>>);
+
+impl std::fmt::Debug for InstancesByNode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("InstancesByNode")
+    }
+}
+
+impl InstancesByNode {
+    /// Has `tells` answer from now on. Only the first is kept.
+    pub fn told_by<F>(&self, tells: impl Fn(Vec<torngat_api::Name>) -> F + Send + Sync + 'static)
+    where
+        F: Future<Output = Told> + Send + 'static,
+    {
+        let _ = self.0.set(Box::new(move |nodes| Box::pin(tells(nodes))));
+    }
+
+    /// The instances on each of `nodes`, by the node's unique id (#181), with every write in it that was
+    /// answered before the call. `None`: it cannot be told now, or a record that could say otherwise does
+    /// not decode; the store then says it.
+    pub async fn on(&self, nodes: Vec<torngat_api::Name>) -> Told {
+        self.0.get()?(nodes).await
+    }
+}
+
 /// A program's handle on the store, the serving program's or, since S2-4a, the scheduling
 /// program's ([`Seam::scheduling`]): every call checked against its caller's lists first.
 ///

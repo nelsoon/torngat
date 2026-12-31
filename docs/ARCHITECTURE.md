@@ -490,7 +490,11 @@ Only the API writes a type's record; the controller's passes read it, whether it
   apart from their records (the removals of `compute`, the boot checks, the identities) together (#160,
   `crates/apiserver/src/platform/node_records.rs`), after the nodes: for each kind the first node's record, then one range up
   to as many rows as the page has nodes, and alone only those the range did not reach (records of other nodes were in
-  it); each record is linearizable, the kinds and the nodes are not one view. `compute` is `removing` while its removal
+  it); each record is linearizable, the kinds and the nodes are not one view. The instances that hold a removal of
+  `compute` come after them, from the controller's node index (`torngat_seam::InstancesByNode`: the serving program
+  fills it with its index and hands it to the API it serves), which first catches up with every write answered before; an
+  index that cannot tell, or an instance or a node that does not decode, has every instance read from the store
+  instead (`removals::all_holders`), which grows with the cluster. `compute` is `removing` while its removal
   is not over (the controller's record, so whatever the node reports), else from the node's compute report: `active`
   is `ready` (with `instances`), `active` with an `error` token is `error` (the agent sets `no_acceleration` while
   its kept roles hold `compute` and `/dev/kvm` is absent, the test of the trait `kvm`), absent, `off` or `held`

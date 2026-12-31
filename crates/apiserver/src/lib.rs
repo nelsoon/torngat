@@ -164,6 +164,10 @@ pub struct AppState {
     /// `status.scheduler` on this controller's own node ([`torngat_seam::Seam::node`]) only.
     /// Empty where no scheduler runs (a standby, a test's state).
     pub scheduler: torngat_seam::SchedulerStatusHandle,
+    /// The instances on a node, from the index that this controller keeps for its nodes: what holds a
+    /// removal of `compute` is shown from it. Empty in a program that keeps none: every instance is then
+    /// read for that.
+    pub on_nodes: torngat_seam::InstancesByNode,
     /// What kind of member serves it ([`Runs`]).
     pub runs: Runs,
     /// The requests of this side served at once, both its listeners together ([`places`]).
@@ -217,6 +221,7 @@ impl AppState {
             leader,
             current,
             scheduler: torngat_seam::SchedulerStatusHandle::default(),
+            on_nodes: torngat_seam::InstancesByNode::default(),
             runs: Runs::Services,
             places,
             loads: load::Loads::default(),
