@@ -21,8 +21,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use http::header::{CONTENT_TYPE, HOST, RETRY_AFTER};
-use http::{Method, Request};
+use http::header::{AUTHORIZATION, CONTENT_TYPE, HOST, RETRY_AFTER};
+use http::{HeaderValue, Method, Request};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
 use hyper::client::conn::http1::SendRequest;
@@ -33,6 +33,7 @@ use serde::Deserialize;
 use torngat_agent::backoff::spread_seed;
 use torngat_api::tenancy::is_on_operators_side;
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 use crate::check::ApiView;
 use crate::stats::Stats;
@@ -69,11 +70,17 @@ fn held_back_wait(after: Duration, jitter: u64) -> Duration {
 
 /// One HTTP/1.1 connection's sending side.
 type Sender = SendRequest<Full<Bytes>>;
+/// A connection, before anything was sent on it.
+pub type Connection = tokio_rustls::client::TlsStream<tokio::net::TcpStream>;
 
 #[derive(Clone)]
 pub struct Api {
     customers: Side,
     operators: Side,
+    /// `Bearer` and the token sent with each call, for a person's session: marked as a secret.
+    bearer: Option<HeaderValue>,
+    /// How often a call that is held back is sent to an address: [`HELD_BACK_TRIES`], or once.
+    tries: u64,
     stats: Arc<Stats>,
 }
 
@@ -131,9 +138,10 @@ enum Miss {
     Failed(ApiError),
 }
 
-/// An API answer that is not a success: its status (0 without one) and text.
+/// An API answer that is not a success: its status (0 without one), its text, and how long to wait before
+/// it is sent again, where `torngat login` would (`None`: it gives up).
 #[derive(Debug)]
-pub struct ApiError(pub u16, pub String);
+pub struct ApiError(pub u16, pub String, pub Option<Duration>);
 
 impl std::fmt::Display for ApiError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -144,11 +152,40 @@ impl std::fmt::Display for ApiError {
 impl std::error::Error for ApiError {}
 
 fn local(e: impl std::fmt::Display) -> ApiError {
-    ApiError(0, e.to_string())
+    ApiError(0, e.to_string(), None)
+}
+
+/// How long the client waits before it asks for a session again (`ask` and `may_pass` in `crates/cli`): not for
+/// a bound that is full, a `429` with a reason and no time to come back.
+fn again(status: u16, after: Option<u64>, body: &[u8]) -> Option<Duration> {
+    let is_full = || {
+        let v: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
+        let details = v["error"]["details"].as_array();
+        details.is_some_and(|d| d.iter().any(|d| d["reason"].is_string()))
+    };
+    match (status, after) {
+        (429 | 503, Some(s)) => Some(Duration::from_secs(s)),
+        (429, None) if is_full() => None,
+        (429 | 500.., _) => Some(Duration::ZERO),
+        _ => None,
+    }
 }
 
 fn read(file: &Path) -> Result<Vec<u8>, String> {
     std::fs::read(file).map_err(|e| format!("{}: {e}", file.display()))
+}
+
+/// The certificates in `ca_file`, the only ones trusted.
+fn roots_of(ca_file: &Path) -> Result<rustls::RootCertStore, String> {
+    let ca = torngat_pki::pem_certs(&read(ca_file)?)
+        .map_err(|_| format!("{}: expected PEM certificates", ca_file.display()))?;
+    let mut roots = rustls::RootCertStore::empty();
+    for c in ca {
+        roots
+            .add(CertificateDer::from(c))
+            .map_err(|e| format!("{}: {e}", ca_file.display()))?;
+    }
+    Ok(roots)
 }
 
 /// What connects to a server that `roots` vouch for, with the key in `key_file`, if any.
@@ -163,7 +200,7 @@ fn connector(
     let mut config = match key_file {
         None => config.with_no_client_auth(),
         Some(path) => {
-            let file = zeroize::Zeroizing::new(read(path)?);
+            let file = Zeroizing::new(read(path)?);
             let bad = || format!("{}: expected a certificate and a key (PEM)", path.display());
             let cert = CertificateDer::from_pem_slice(&file).map_err(|_| bad())?;
             let key = PrivateKeyDer::from_pem_slice(&file).map_err(|_| bad())?;
@@ -187,21 +224,94 @@ impl Api {
         project_key: Option<&Path>,
         stats: Arc<Stats>,
     ) -> Result<Self, String> {
-        let ca = torngat_pki::pem_certs(&read(ca_file)?)
-            .map_err(|_| format!("{}: expected PEM certificates", ca_file.display()))?;
-        let mut roots = rustls::RootCertStore::empty();
-        for c in ca {
-            roots
-                .add(CertificateDer::from(c))
-                .map_err(|e| format!("{}: {e}", ca_file.display()))?;
-        }
-        let of_customers = connector(&roots, project_key)?;
-        let of_operators = connector(&roots, Some(key_file))?;
+        let keys = (project_key, Some(key_file));
+        Self::with_keys((customers, operators), ca_file, keys, stats)
+    }
+
+    /// The same with the key file for each side, if any.
+    pub fn with_keys(
+        (customers, operators): (&[String], &[String]),
+        ca_file: &Path,
+        (of_customers, of_operators): (Option<&Path>, Option<&Path>),
+        stats: Arc<Stats>,
+    ) -> Result<Self, String> {
+        let roots = roots_of(ca_file)?;
+        let of_customers = connector(&roots, of_customers)?;
+        let of_operators = connector(&roots, of_operators)?;
         Ok(Self {
             customers: Side::new(torngat_pki::API_NAME, customers, of_customers)?,
             operators: Side::new(torngat_pki::PLATFORM_NAME, operators, of_operators)?,
+            bearer: None,
+            tries: HELD_BACK_TRIES,
             stats,
         })
+    }
+
+    /// A client of one other server, at `addr`, which proves `name` by the certificates in `ca_file`: the
+    /// test identity provider.
+    pub fn of_other(
+        name: &'static str,
+        addr: &str,
+        ca_file: &Path,
+        stats: Arc<Stats>,
+    ) -> Result<Self, String> {
+        let tls = connector(&roots_of(ca_file)?, None)?;
+        let side = Side::new(name, &[addr.to_owned()], tls)?;
+        Ok(Self {
+            customers: side.clone(),
+            operators: side,
+            bearer: None,
+            tries: 1,
+            stats,
+        })
+    }
+
+    /// The same, its connections shared, with `token` sent as the bearer of each call.
+    pub fn with_token(&self, token: &str) -> Result<Self, String> {
+        let bearer = Zeroizing::new(format!("Bearer {token}"));
+        let bearer = HeaderValue::from_maybe_shared(Bytes::from_owner(bearer));
+        let mut bearer = bearer.map_err(|_| "a token that no header can hold")?;
+        bearer.set_sensitive(true);
+        Ok(Self {
+            bearer: Some(bearer),
+            ..self.clone()
+        })
+    }
+
+    /// The same, each call of which is sent once to an address, held back or not.
+    pub fn once_each(self) -> Self {
+        Self { tries: 1, ..self }
+    }
+
+    /// A new connection to the current address of the side that has `path`, and the head of a request there
+    /// with a body of `length` bytes, for a request that is sent by hand.
+    pub async fn open(
+        &self,
+        method: &Method,
+        path: &str,
+        length: u64,
+    ) -> Result<(Connection, Zeroizing<Vec<u8>>), ApiError> {
+        let side = self.side(path);
+        let tls = self.tls(side, side.current.load(Ordering::Relaxed));
+        let tls = tokio::time::timeout(CONNECT_TIMEOUT, tls)
+            .await
+            .map_err(|_| local("connection timed out"))??;
+        let plain = format!(
+            "{method} {path} HTTP/1.1\r\nhost: {}\r\ncontent-type: application/json\r\n\
+             content-length: {length}\r\n",
+            side.name
+        );
+        let bearer = self.bearer.as_ref().map_or(&b""[..], |b| b.as_bytes());
+        // With room for all of it: no part of the token is left behind.
+        let mut head = Zeroizing::new(Vec::with_capacity(plain.len() + bearer.len() + 32));
+        head.extend(plain.as_bytes());
+        if !bearer.is_empty() {
+            head.extend(b"authorization: ");
+            head.extend(bearer);
+            head.extend(b"\r\n");
+        }
+        head.extend(b"\r\n");
+        Ok((tls, head))
     }
 
     /// The side that has `path`.
@@ -243,11 +353,15 @@ impl Api {
         idle.iter().all(|s| s.is_closed())
     }
 
-    async fn connect(&self, side: &Side, at: usize) -> Result<Sender, ApiError> {
+    async fn tls(&self, side: &Side, at: usize) -> Result<Connection, ApiError> {
         let tcp = tokio::net::TcpStream::connect(&side.addrs[at]);
         let tcp = tcp.await.map_err(local)?;
         let name = ServerName::try_from(side.name).map_err(local)?;
-        let tls = side.tls.connect(name, tcp).await.map_err(local)?;
+        side.tls.connect(name, tcp).await.map_err(local)
+    }
+
+    async fn connect(&self, side: &Side, at: usize) -> Result<Sender, ApiError> {
+        let tls = self.tls(side, at).await?;
         let (sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
             .await
             .map_err(local)?;
@@ -265,6 +379,18 @@ impl Api {
         path: &str,
         body: Option<Vec<u8>>,
     ) -> Result<Vec<u8>, ApiError> {
+        let answer = self.call_with(what, method, path, body.map(Bytes::from));
+        answer.await.map(|body| body.to_vec())
+    }
+
+    /// The same, without a copy of the body or of the answer.
+    pub async fn call_with(
+        &self,
+        what: &str,
+        method: Method,
+        path: &str,
+        body: Option<Bytes>,
+    ) -> Result<Bytes, ApiError> {
         let started = Instant::now();
         let mut held_back = false;
         let sent = self.send_any(what, method, path, body, &mut held_back);
@@ -297,11 +423,11 @@ impl Api {
         what: &str,
         method: Method,
         path: &str,
-        body: Option<Vec<u8>>,
+        body: Option<Bytes>,
         held_back: &mut bool,
-    ) -> Result<(Vec<u8>, bool), ApiError> {
+    ) -> Result<(Bytes, bool), ApiError> {
         let json = body.is_some();
-        let body = Bytes::from(body.unwrap_or_default());
+        let body = body.unwrap_or_default();
         let side = self.side(path);
         let first = side.current.load(Ordering::Relaxed);
         let mut last = None;
@@ -311,7 +437,7 @@ impl Api {
             let sent = loop {
                 let sent = self.send((side, at), method.clone(), path, json, body.clone());
                 match sent.await {
-                    Err(Miss::HeldBack(_, after)) if tries < HELD_BACK_TRIES => {
+                    Err(Miss::HeldBack(_, after)) if tries < self.tries => {
                         self.stats.count(&format!("api.{what}.429"));
                         *held_back = true;
                         tokio::time::sleep(held_back_wait(after, spread_seed())).await;
@@ -355,7 +481,7 @@ impl Api {
         path: &str,
         json: bool,
         body: Bytes,
-    ) -> Result<Vec<u8>, Miss> {
+    ) -> Result<Bytes, Miss> {
         fn failed(e: impl std::fmt::Display) -> Miss {
             Miss::Failed(local(e))
         }
@@ -365,6 +491,9 @@ impl Api {
             .header(HOST, side.name);
         if json {
             req = req.header(CONTENT_TYPE, "application/json");
+        }
+        if let Some(bearer) = &self.bearer {
+            req = req.header(AUTHORIZATION, bearer);
         }
         let req = req.body(Full::new(body)).map_err(failed)?;
         let pool = &side.idle[at];
@@ -389,7 +518,7 @@ impl Api {
                 .push(sender);
         }
         if status.is_success() {
-            Ok(bytes.to_vec())
+            Ok(bytes)
         } else if status == http::StatusCode::TEMPORARY_REDIRECT {
             // Not followed: the next address given is tried.
             Err(Miss::Elsewhere(ApiError(
@@ -397,10 +526,11 @@ impl Api {
                 "no controller given leads: give every controller's API (`torngat member list` \
                  shows them)"
                     .into(),
+                None,
             )))
         } else {
             let text = String::from_utf8_lossy(&bytes).chars().take(300).collect();
-            let e = ApiError(status.as_u16(), text);
+            let e = ApiError(status.as_u16(), text, again(status.as_u16(), after, &bytes));
             Err(match after {
                 Some(s) if status == http::StatusCode::TOO_MANY_REQUESTS => {
                     Miss::HeldBack(e, Duration::from_secs(s))
@@ -741,7 +871,7 @@ mod tests {
         let (api, stats) = client(&pki, &[hung, leader]);
         let within = Duration::from_secs(5);
         let first = tokio::time::timeout(within, api.call("get", Method::GET, "/x", None)).await;
-        assert!(matches!(first, Ok(Err(ApiError(0, _)))), "{first:?}");
+        assert!(matches!(first, Ok(Err(ApiError(0, ..)))), "{first:?}");
         assert_eq!(taken.load(Ordering::SeqCst), 1);
         assert_eq!(served.load(Ordering::SeqCst), 0, "not sent again");
         let second = tokio::time::timeout(within, api.call("get", Method::GET, "/x", None)).await;

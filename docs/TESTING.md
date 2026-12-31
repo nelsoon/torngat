@@ -422,6 +422,45 @@ the API's list of instances (in a task of its own, so that signals are still han
 is printed and appended to `--out` as a JSON line; `torngat-loadtest merge a.jsonl b.jsonl` adds up the reports of
 several generators by phase.
 
+What the people and the service accounts of organizations do has a mode of its own, `torngat-loadtest people --api ...
+--platform-api ... --ca-file ... --key-file ... [--name PHASE] [--out FILE]`, with four steps:
+
+- `sign-in --org acme [--org ...] --people 100 --within-secs 60 --provider HOST:PORT --provider-ca ca.pem --client
+  torngat --sessions FILE` (`--client` is the client id in each organization's record of the provider) signs in `p-00000` to `p-00099` in each organization, one of each organization in turn, evenly over that time; `--each 8` does it eight
+  times for each of them, `--from` begins at another number. A sign-in is tried again when `torngat login` would: after a `5xx` and after a `429` that
+  names no full bound, for 30 s in all. What fails after that is what a person would see. `sign_in` is its time with those waits, `api.exchange` that
+  of one try, `sign_in.sent_again` counts the tries after the first and `api.exchange.err.<status>` why.
+  The sessions go into a new file (0600), a secret as long as they last: `sign-out --sessions FILE` ends them all and removes it. Those that have not
+  ended, after a failure or `SIGINT`, stay in the file, and the same command goes on with them.
+  With `--sign-out` in place of `--sessions` each is ended at once.
+- `work --rate 50 --secs 60` with who asks and what they ask sends requests at a fixed rate. Who, in turn: each session of `--sessions
+  FILE`, `--account-key acme=app.pem` (a service account's key file), `--as-admin system` (the administrator of `--key-file`), and
+  `--guess acme`, somebody who sends another made-up session each time; together, if several are given. Only `--as-admin` shows the administrator's key. What, each caller all of it: `--get PATH`, `--touch PATH`
+  (one instance, whose user data is written over), `--delete PATH` (of something that is not there: any answer but `404` and `409` is a failure).
+  **`--touch` and `--delete` are for test instances only: what the path names is changed, or deleted if it is there.** `{org}` in a path is the caller's
+  organization, and `{n}` a number of six digits, as in the names that `api ... create` gives, from 0 to one less than `--objects`. With `--pages`
+  each read of a list asks for the page after the last one. `api.get` is the time from the sending, `due.get`
+  from the moment the request was due, with its wait for a place among `--in-flight`: compare that one. `late` counts the requests that began over 2 ms
+  after their moment. `not_sent` counts those given up at the end: the rate was not reached, and the step fails. The first `--warm-up-secs` (2) come
+  before `--secs`, and their times are not in the report. `largest_answer_bytes` is what it says, in the report of one process.
+- `hold --post PATH --count 128` (or `--put`) holds that many requests at once, whose bodies come slowly and are never whole, so nothing is
+  done. `hold.held` were open to the end (25 s; a body that is not an image's gets 30 s), `hold.answered.<status>` were answered before.
+
+`people` exits non-zero when a read or a change was not served (but for a change answered `409`), a request was not sent, a sign-in or a sign-out failed, a held request was cut
+without an answer, or a made-up session was answered with anything but `401` or `429`. `SIGINT` ends a step early, with its report, and non-zero if something was left to send. After ten or so guesses the API answers `429` for a minute to all that
+comes from that address, sign-ins and sign-outs too: guess from another machine than the one that measures.
+
+People need a provider that vouches for them. `cargo build -p torngat-loadtest --example people-provider`, then `people-provider DIR` on the
+machine of the leading controller: it listens on 127.0.0.1 and writes its address and its `ca.pem` into `DIR`. Reach it from the load
+generator through an SSH tunnel. **It vouches for anybody to whoever reaches it: use it on a test cluster alone.** Record it in each
+organization: `torngat provider create acme/corp --issuer https://idp.test --client-id torngat --provider-ca ca.pem --max-token-age 86400`,
+give roles to `group:corp/people`, in which all of them are, or to `user:corp/p-00000`, and set the sessions' length with `torngat org
+update acme --cli-session 86400`: a session is not renewed here. The customers' program finds the provider only with `torngatd tenant
+--providers-at 127.0.0.1:PORT`, which is in no release: build `torngatd` with `--features test-util` (`torngat-fetch` refuses it without debug assertions, so an
+optimized one is `CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true cargo build --release -p torngatd --features test-util --target-dir target/test-provider`: with a directory of its own, it
+is never the `target/release/torngatd` that somebody installs). The sessions are in the store, so all that is not a sign-in
+can be measured with the release build after it.
+
 What it reports, per phase: latency (count, median, 99th and 99.9th percentiles, maximum) of
 connecting, each RPC (`report_instance` is each `ReportInstance` call; a call that failed is timed
 apart as `<call>.failed`, so a refusal that took seconds is seen), the first set (from the stream's opening and from the session's start), the

@@ -10,6 +10,7 @@
 //!   makes every node reconnect at once, `SIGHUP` kills the controller (`--controller-pid`) and
 //!   times how long until every node has a set again, `SIGINT` or `SIGTERM` ends the run.
 //! - `api`: creates or changes instances through the API, timing each call.
+//! - `people`: what the people and the service accounts of organizations do ([`people`]).
 //! - `merge`: adds up the reports of several `run`s (one per load generator).
 
 #![forbid(unsafe_code)]
@@ -25,6 +26,7 @@ mod check;
 #[cfg(test)]
 mod fake;
 mod node;
+mod people;
 mod stats;
 
 use std::path::{Path, PathBuf};
@@ -74,6 +76,17 @@ impl ApiArgs {
     fn client(&self, project_key: Option<&Path>, stats: Arc<Stats>) -> Result<Api, String> {
         let given = (&self.api[..], &self.platform_api[..]);
         Api::new(given, &self.ca_file, &self.key_file, project_key, stats)
+    }
+
+    /// A client that never has the administrator's key: with the one in `account` at the customers' API, or
+    /// with none.
+    fn client_without_admin(
+        &self,
+        account: Option<&Path>,
+        stats: Arc<Stats>,
+    ) -> Result<Api, String> {
+        let given = (&self.api[..], &self.platform_api[..]);
+        Api::with_keys(given, &self.ca_file, (account, None), stats)
     }
 }
 
@@ -132,6 +145,9 @@ enum Cmd {
         #[command(subcommand)]
         op: ApiOp,
     },
+    /// Sign people in at a test provider, and send requests at a fixed rate as them, as service
+    /// accounts, as an administrator or as somebody who guesses.
+    People(people::PeopleArgs),
     /// Add up the phases of several reports (JSON lines), by phase name.
     Merge { files: Vec<PathBuf> },
 }
@@ -271,6 +287,7 @@ async fn main_async(cli: Cli) -> Res<()> {
             out,
             op,
         } => api_op(api, (project, project_key_file), concurrency, out, op).await,
+        Cmd::People(args) => people::people(args).await,
         Cmd::Merge { files } => merge(&files),
     }
 }

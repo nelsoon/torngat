@@ -4313,6 +4313,7 @@ dependencies = [
 name = "torngat-loadtest"
 version = "2026.1.0"
 dependencies = [
+ "base64 0.23.1",
  "clap",
  "http",
  "http-body-util",
@@ -4321,6 +4322,7 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "sha2 0.11.3",
  "time",
  "tokio",
  "tokio-rustls",
@@ -4328,6 +4330,7 @@ dependencies = [
  "tonic",
  "torngat-agent",
  "torngat-api",
+ "torngat-oidc",
  "torngat-pki",
  "torngat-proto",
  "tracing",
