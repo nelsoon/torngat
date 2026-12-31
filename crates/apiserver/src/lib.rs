@@ -160,14 +160,6 @@ pub struct AppState {
     pub leader: torngat_members::leader::Leader,
     /// Whether this controller is current as the leader (not used by a route yet).
     pub current: torngat_members::leader::Current,
-    /// What this controller's scheduler says of itself while it leads (#157 PR B2): shown as
-    /// `status.scheduler` on this controller's own node ([`torngat_seam::Seam::node`]) only.
-    /// Empty where no scheduler runs (a standby, a test's state).
-    pub scheduler: torngat_seam::SchedulerStatusHandle,
-    /// The instances on a node, from the index that this controller keeps for its nodes: what holds a
-    /// removal of `compute` is shown from it. Empty in a program that keeps none: every instance is then
-    /// read for that.
-    pub on_nodes: torngat_seam::InstancesByNode,
     /// What kind of member serves it ([`Runs`]).
     pub runs: Runs,
     /// The requests of this side served at once, both its listeners together ([`places`]).
@@ -196,8 +188,7 @@ pub struct Customers {
 
 impl AppState {
     /// The state of the customers' side on a controller that runs the controller's services: the
-    /// one way a program makes it (#571). It makes no backup and shows no scheduler: those are the
-    /// operators' side's.
+    /// one way a program makes it (#571). It makes no backup: that is the operators' side's.
     pub fn customers(of: Customers) -> Result<Self, torngat_store::KeyError> {
         let Customers {
             seam,
@@ -220,8 +211,6 @@ impl AppState {
             consoles,
             leader,
             current,
-            scheduler: torngat_seam::SchedulerStatusHandle::default(),
-            on_nodes: torngat_seam::InstancesByNode::default(),
             runs: Runs::Services,
             places,
             loads: load::Loads::default(),

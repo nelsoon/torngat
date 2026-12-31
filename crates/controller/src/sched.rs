@@ -69,17 +69,14 @@ impl Sched {
     }
 
     /// The scheduling program's context (#144 S2-8c): on `seam`, reading the liveness stream whose
-    /// server `heard` names, started here; the stream's client sends the state this scheduler says.
-    /// The client too, whose end is the program's.
+    /// server `heard` names, started here. The client too, whose end is the program's.
     pub fn streamed(
         seam: Seam,
         heard: torngat_seam::heard::Config,
     ) -> (Self, torngat_seam::heard::Listener) {
-        let told = torngat_seam::SchedulerStatusHandle::default();
-        let listener = torngat_seam::heard::Listener::start(heard, told.clone());
-        let mut sched = Self::new(seam, Arc::new(crate::Streamed(listener.clone())));
-        sched.views = Views::telling(told);
-        (sched, listener)
+        let listener = torngat_seam::heard::Listener::start(heard);
+        let source = Arc::new(crate::Streamed(listener.clone()));
+        (Self::new(seam, source), listener)
     }
 
     /// The scheduler's state as the API shows it (`status.scheduler`, #157 PR B2): told by the

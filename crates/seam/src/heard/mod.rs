@@ -1,8 +1,8 @@
 //! The liveness stream (#144 S2-8a, spec-144-s2-8 3.4 and 3.5; `heard.proto`, owner's decisions
-//! Q311 a and Q524 a): the serving program tells the scheduling program which nodes it heard, and
-//! the scheduling program tells the serving program its scheduler's state, on one call over a
-//! Unix socket the serving program binds (S2-8b). The scheduling program (`torngatd schedule`,
-//! S2-8c) runs its client.
+//! Q311 a): the serving program tells the scheduling program which nodes it heard, on one call over
+//! a Unix socket the serving program binds (S2-8b). The scheduling program (`torngatd schedule`,
+//! S2-8c) runs its client. Its scheduler's state goes to the controller program
+//! ([`crate::SchedulerSays`]).
 //!
 //! - **The server** ([`Server`]) serves the serving program's table ([`Table`]): at a call's
 //!   opening the whole of it, then every [`Timing::batch_every`] the nodes heard since, also none
@@ -10,12 +10,8 @@
 //!   older. A message the transport does not take within [`Timing::take_within`] ends the call:
 //!   nothing is queued without bound. While the table cannot tell since when it has listened
 //!   ([`Table::since`]), and once it tells another time (it may have missed a heartbeat), a call
-//!   is ended (`UNAVAILABLE`), so that the client's next opening is after the gap. It takes
-//!   the scheduler's state from the call, checked as input from another program ([`checked`]), and
-//!   puts it in a [`crate::SchedulerStatusHandle`]; when its call ends, nothing is in it. What it
-//!   knows of its calls ([`Calls`]) tells a scheduling program that is away from one that is not
-//!   given the table. The whole table is read at most once each [`Timing::open_every`], for
-//!   however many calls.
+//!   is ended (`UNAVAILABLE`), so that the client's next opening is after the gap. The whole table
+//!   is read at most once each [`Timing::open_every`], for however many calls.
 //! - **The client** ([`Listener`]) is the scheduling program's: its table of when each node was
 //!   last heard, and since when it has listened without a break. Before a call's `opened`, and
 //!   from any end of it, **it cannot tell** (`since` is `None`, no node was heard); at each
@@ -23,8 +19,7 @@
 //!   later after every gap. A stale call (a message sent more than [`Timing::stale_after`] ago, a
 //!   batch sent or a node heard more than [`Timing::ahead`] in the future, or none for
 //!   [`Timing::stale_after`]) is a broken one; once its last message is older than that, it cannot
-//!   tell, even before its reader runs again. It holds at most [`MAX_TABLE`] nodes. It sends the
-//!   scheduler's state after each `opened` and at each change, coalesced.
+//!   tell, even before its reader runs again. It holds at most [`MAX_TABLE`] nodes.
 //! - **The clock**: times cross as stamps of the host's monotonic clock ([`stamp`], [`instant`]).
 //! - **Faults**: another protocol number or release, or a socket served by another user than the
 //!   serving program's, end the client for good ([`Fault`]); so does a newer call of another
@@ -39,13 +34,10 @@ mod tests;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use time::OffsetDateTime;
-use torngat_api::node::{SchedulerRunState, SchedulerStatus};
-use torngat_proto::heard::v1;
 use uuid::Uuid;
 
 pub use client::{Config, Listener};
-pub use server::{Calls, Server};
+pub use server::Server;
 
 /// The socket's name in its directory (`/run/torngat-controller/heard`, made by a root step of the
 /// serving program's unit).
@@ -92,10 +84,6 @@ pub struct Timing {
     pub ahead: Duration,
     /// The least and the most time between two calls of the reader after a break.
     pub backoff: (Duration, Duration),
-    /// How long a scheduling program is away before the server's program says so, and how long a
-    /// call must live to count as one that is there ([`Calls::last`]): more than that program's
-    /// restart (2 s) and the reader's longest wait between two calls.
-    pub away_after: Duration,
 }
 
 /// The stream's times in a running program.
@@ -106,21 +94,7 @@ pub const TIMING: Timing = Timing {
     stale_after: Duration::from_secs(2),
     ahead: Duration::from_millis(100),
     backoff: (Duration::from_millis(100), Duration::from_secs(2)),
-    away_after: Duration::from_secs(5),
 };
-
-/// Most states of the scheduler a second on one call; one more ends it.
-pub const MAX_STATES_A_SECOND: usize = 20;
-
-/// The least time between two states the client sends: the changes between are coalesced, so
-/// that it stays well within [`MAX_STATES_A_SECOND`].
-const STATE_EVERY: Duration = Duration::from_millis(100);
-
-/// Most characters of a pause's reason.
-pub const MAX_REASON: usize = 64;
-
-/// How far ahead of the serving program's wall clock a pause's time may be.
-pub const SINCE_AHEAD: Duration = Duration::from_secs(5);
 
 /// Most nodes the client's table holds, and its opening: a call that sends more ends. The
 /// controller's bound on the nodes it remembers per node (`write_budget::MAX_NODES` in
@@ -225,92 +199,5 @@ pub fn instant(stamp: u64) -> Option<Instant> {
         i.checked_add(Duration::from_nanos(stamp - ns))
     } else {
         i.checked_sub(Duration::from_nanos(ns - stamp))
-    }
-}
-
-/// A pause's time as a stream carries it: milliseconds since the Unix epoch, 0 for none.
-pub(crate) fn unix_ms(since: Option<OffsetDateTime>) -> i64 {
-    since.map_or(0, |t| {
-        i64::try_from(t.unix_timestamp_nanos() / 1_000_000).unwrap_or(i64::MAX)
-    })
-}
-
-/// The scheduler's state as the stream carries it: `None` for a state this release does not
-/// send (a later release's `unknown`).
-fn to_wire(status: Option<&SchedulerStatus>) -> Option<v1::State> {
-    use v1::state::State;
-    let state = match status {
-        None => State::None(v1::Unit {}),
-        Some(s) => match s.state {
-            SchedulerRunState::Placing => State::Placing(v1::Unit {}),
-            SchedulerRunState::Paused => State::Paused(v1::Paused {
-                reason: s.reason.clone().unwrap_or_default(),
-                since_unix_ms: unix_ms(s.since),
-            }),
-            SchedulerRunState::Unknown => return None,
-        },
-    };
-    Some(v1::State { state: Some(state) })
-}
-
-/// Why a state was not shown.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-pub enum Unchecked {
-    #[error("a state left unset")]
-    Unset,
-    #[error("a reason that is not a lowercase token of at most 64 characters")]
-    Reason,
-    #[error("a time before 1970, more than 5 s ahead of this program's clock, or not a time")]
-    Since,
-}
-
-/// A pause another program says, checked at `now` (the reader's wall clock): its reason is a
-/// lowercase token (`a` to `z`, `0` to `9`, `_`) of 1 to [`MAX_REASON`] characters, and its time is
-/// not before the Unix epoch (an earlier year may not be written in the API's format) nor more than
-/// [`SINCE_AHEAD`] ahead of `now`.
-pub(crate) fn paused(
-    reason: String,
-    since_unix_ms: i64,
-    now: OffsetDateTime,
-) -> Result<SchedulerStatus, Unchecked> {
-    let token = |r: &str| {
-        (1..=MAX_REASON).contains(&r.len())
-            && r.bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
-    };
-    if !token(&reason) {
-        return Err(Unchecked::Reason);
-    }
-    if since_unix_ms < 0 {
-        return Err(Unchecked::Since);
-    }
-    let since = OffsetDateTime::from_unix_timestamp_nanos(i128::from(since_unix_ms) * 1_000_000)
-        .map_err(|_| Unchecked::Since)?;
-    if since > now + SINCE_AHEAD {
-        return Err(Unchecked::Since);
-    }
-    Ok(SchedulerStatus {
-        state: SchedulerRunState::Paused,
-        reason: Some(reason),
-        since: Some(since),
-    })
-}
-
-/// The state `state` from the scheduling program, checked as input from another program at `now`
-/// (the serving program's wall clock): a pause as [`paused`] says. `Ok(None)`: this scheduler does
-/// not lead.
-pub fn checked(
-    state: v1::State,
-    now: OffsetDateTime,
-) -> Result<Option<SchedulerStatus>, Unchecked> {
-    use v1::state::State;
-    match state.state.ok_or(Unchecked::Unset)? {
-        State::None(_) => Ok(None),
-        State::Placing(_) => Ok(Some(SchedulerStatus {
-            state: SchedulerRunState::Placing,
-            reason: None,
-            since: None,
-        })),
-        State::Paused(p) => paused(p.reason, p.since_unix_ms, now).map(Some),
     }
 }

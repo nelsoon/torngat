@@ -3084,7 +3084,7 @@ fn names_a_link_or_an_endpoint(t: &[Tok]) -> BTreeSet<&str> {
         "HeardThrough",
         "bind_heard",
         "bind_consoles",
-        "show_scheduler",
+        "with_scheduler_says",
         "report_serving",
     ];
     let words = t.iter().filter_map(|x| match x {

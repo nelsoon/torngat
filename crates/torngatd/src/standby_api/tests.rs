@@ -434,8 +434,6 @@ async fn a_listener_that_cannot_open_is_tried_again() {
         places: torngat_apiserver::places::Places::default(),
         loads: torngat_apiserver::load::Loads::default(),
         formulas: torngat_apiserver::Formulas::default(),
-        scheduler: torngat_seam::SchedulerStatusHandle::default(),
-        on_nodes: torngat_seam::InstancesByNode::default(),
     };
     let ca = Ca::generate().unwrap();
     let client = {

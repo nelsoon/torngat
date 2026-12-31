@@ -559,16 +559,11 @@ impl TestSource {
             Over::Table => return Self::Table(table.clone(), OpenedAt::new(table, since)),
             Over::Stream => {
                 use torngat_seam::testing::{HEARD_TIMING, HeardOverSocket};
-                let server = HeardOverSocket::new(
-                    Arc::new(table.clone()),
-                    torngat_seam::SchedulerStatusHandle::default(),
-                    HEARD_TIMING,
-                );
+                let server = HeardOverSocket::new(Arc::new(table.clone()), HEARD_TIMING);
                 let clock = Arc::new(Mutex::new(Instant::now()));
                 let read = clock.clone();
                 let listener = torngat_seam::heard::Listener::start_with_clock(
                     server.config(),
-                    torngat_seam::SchedulerStatusHandle::default(),
                     HEARD_TIMING,
                     Arc::new(move || *read.lock().unwrap()),
                 );
@@ -900,17 +895,12 @@ mod led_tests {
         let at = |secs| t0 + Duration::from_secs(secs);
         // The serving program's first table, streamed; the stream's openings on the test's clock.
         let first = Liveness::default();
-        let mut server = HeardOverSocket::new(
-            Arc::new(first.clone()),
-            torngat_seam::SchedulerStatusHandle::default(),
-            HEARD_TIMING,
-        );
+        let mut server = HeardOverSocket::new(Arc::new(first.clone()), HEARD_TIMING);
         server.start();
         let opens = Arc::new(Mutex::new(t0));
         let read = opens.clone();
         let listener = torngat_seam::heard::Listener::start_with_clock(
             server.config(),
-            torngat_seam::SchedulerStatusHandle::default(),
             HEARD_TIMING,
             Arc::new(move || *read.lock().unwrap()),
         );

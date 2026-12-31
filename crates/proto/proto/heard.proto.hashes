@@ -3,3 +3,4 @@
 # Every change raises the number: only one number is ever accepted (header of heard.proto).
 # Checked by crates/proto/tests/heard_protocol.rs.
 1 6ab9f25fddf83928b82297e83189c4a2b8670af054c8ec126ca81b2fb43ae111 number raised: the number introduced: the liveness stream, the nodes heard down and the scheduler's state up (#144 S2-8a)
+2 fb0353a9dcb629556defb1266283a3a4ebf66547adc6c6d84704f2d5ac2d577f number raised: the scheduler's state no longer goes up the stream: it goes to the controller program (#571 AS-3)

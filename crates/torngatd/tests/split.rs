@@ -1266,13 +1266,10 @@ fn the_serving_program_serves_the_liveness_socket_in_mode_services_only() {
     };
     let rt = tokio::runtime::Runtime::new().unwrap();
     let _in = rt.enter();
-    let l = torngat_seam::heard::Listener::start(
-        torngat_seam::heard::Config {
-            path: socket.clone(),
-            server_uid: rustix::process::geteuid().as_raw(),
-        },
-        torngat_seam::SchedulerStatusHandle::default(),
-    );
+    let l = torngat_seam::heard::Listener::start(torngat_seam::heard::Config {
+        path: socket.clone(),
+        server_uid: rustix::process::geteuid().as_raw(),
+    });
     let end = Instant::now() + Duration::from_secs(60);
     while l.last_heard(node).is_none() {
         assert!(Instant::now() < end, "not heard: {}", serving.stderr());
@@ -2093,18 +2090,22 @@ fn a_leader_without_its_scheduling_program_says_so_and_keeps_the_lead() {
     let n = Node::new(init_with(dir.path(), &["--roles", "controller"]));
     let mut agent = n.agent();
     n.wait_socket(&mut agent);
+    let begun = time::OffsetDateTime::now_utc();
     let mut controller = n.controller();
     let mut serving = n.serve();
     // For the instance asked for below.
     let _tenant = n.tenant();
     n.wait_api(&mut serving);
     let away = |r: &serde_json::Value| scheduler_of(r) == ("paused", "scheduler_not_running");
-    let up = Instant::now();
-    assert!(!away(&n.record()), "at once");
     n.until("not running", away);
-    assert!(up.elapsed() > Duration::from_secs(3), "{:?}", up.elapsed());
+    // Counted by the controller program, from its start or its lead: not said before 5 s of it.
     let shown = n.record()["status"]["scheduler"].clone();
-    assert!(shown["since"].is_string(), "{shown}");
+    let since = shown["since"].as_str().expect("since when");
+    let rfc = &time::format_description::well_known::Rfc3339;
+    let since = time::OffsetDateTime::parse(since, rfc).unwrap();
+    assert!(since > begun, "{shown}");
+    let after = time::OffsetDateTime::now_utc() - since;
+    assert!(after >= Duration::from_secs(5), "{after}");
     n.until("in error", |r| {
         let of = r["status"]["roles"].as_array();
         of.is_some_and(|roles| {
@@ -2123,7 +2124,8 @@ fn a_leader_without_its_scheduling_program_says_so_and_keeps_the_lead() {
     assert!(w1["status"]["scheduler"].is_null(), "{w1}");
     // One pause: its beginning does not move.
     assert_eq!(n.record()["status"]["scheduler"], shown);
-    let said = plain(&serving.stderr());
+    // Said by the program that knows, since #571 AS-3.
+    let said = plain(&controller.stderr());
     let what = "leads and has no scheduling program";
     assert_eq!(said.matches(what).count(), 1, "{said}");
 
@@ -2188,8 +2190,8 @@ fn a_scheduling_program_without_its_controller_program_opens_nothing() {
 }
 
 /// S8-N4 (#144 S2-8c): a second scheduling program beside the one of the unit takes its liveness
-/// call: the first ends with a failure and says why, so that two never place side by side for
-/// long; the second goes on.
+/// call and, since #571 AS-3, its state's: the first ends with a failure and says why, so that two
+/// never place side by side for long; the second goes on.
 #[test]
 fn a_scheduling_program_ends_once_another_took_its_liveness_call() {
     let dir = tempfile::tempdir().unwrap();
@@ -2205,7 +2207,7 @@ fn a_scheduling_program_ends_once_another_took_its_liveness_call() {
     let status = first.exit_within(Duration::from_secs(30));
     assert!(!status.success(), "a clean exit is not started again");
     let said = plain(&first.stderr());
-    let why = "another scheduling program took the liveness stream";
+    let why = "another scheduling program took its place";
     assert!(said.contains(why), "{said}");
     n.until("placing by the second", |r| scheduler_of(r).0 == "placing");
     assert!(second.running(), "{}", second.stderr());

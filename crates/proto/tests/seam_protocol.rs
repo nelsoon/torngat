@@ -265,6 +265,26 @@ fn seam_messages_encode_as_known_answers() {
         // state { paused { reason: "ab", since_unix_ms: 300 } }
         [0x0a, 9, 0x1a, 7, 0x0a, 2, b'a', b'b', 0x10, 0xac, 0x02]
     );
+    // The scheduler's state as the scheduling program says it: the bytes the liveness stream carried
+    // in its `Says.state` until its protocol 2.
+    use v1::scheduler_state::State;
+    let state = |s| v1::SchedulerState { state: Some(s) };
+    let none = state(State::None(v1::Unit {}));
+    assert_eq!(none.encode_to_vec(), [0x0a, 0]);
+    let placing = state(State::Placing(v1::Unit {}));
+    assert_eq!(placing.encode_to_vec(), [0x12, 0]);
+    let paused = state(State::Paused(v1::SchedulerPaused {
+        reason: "w".into(),
+        since_unix_ms: 300,
+    }));
+    assert_eq!(
+        paused.encode_to_vec(),
+        [
+            0x1a, 6, // paused {
+            0x0a, 1, b'w', // reason
+            0x10, 0xac, 0x02 // since_unix_ms: 300 }
+        ]
+    );
 }
 
 /// Neither the cluster CA's key nor the platform key is a field of any seam message: nothing

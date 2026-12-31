@@ -382,7 +382,7 @@ async fn the_customers_state_makes_no_backup_and_shows_no_scheduler() {
     const BACKUP: &str = "/v1/platform/backup";
     let e = Env::new().await;
     let state = e.by_channel();
-    assert!(state.scheduler.get().is_none());
+    assert!(state.seam.scheduler_state().await.is_err());
     let both = torngat_apiserver::router(state.clone());
     assert_eq!(get(&both, BACKUP).await.0, StatusCode::SERVICE_UNAVAILABLE);
     let customers = testing::router_of(Side::Tenant, state);

@@ -35,7 +35,8 @@ impl v1::scheduling_server::Scheduling for SchedulerStates {
 
     /// The scheduler's state: each message sets it, at most one every [`TAKEN_EVERY`], while this
     /// call is the one open; its end, of any kind, is "no scheduling program". Its answer stream
-    /// sends nothing and ends as the serving program's state's does.
+    /// sends nothing and ends as the serving program's state's does. A program that is gone ends it
+    /// at once, whatever it left unread.
     async fn state(
         &self,
         r: Request<Streaming<v1::SchedulerState>>,
@@ -63,6 +64,9 @@ impl v1::scheduling_server::Scheduling for SchedulerStates {
                         Ok(None) | Err(_) => break None,
                     },
                     () = call.replaced() => break Some(Status::aborted(REPLACED)),
+                    // Its client ended it, or its connection is gone: seen here at once, on the
+                    // stream itself only after the states before it, one every `TAKEN_EVERY`.
+                    () = end.closed() => break None,
                     _ = stopping.wait_for(|s| *s) => break None,
                 }
                 next = tokio::time::Instant::now() + TAKEN_EVERY;

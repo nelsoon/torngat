@@ -960,6 +960,52 @@ async fn the_scheduler_s_state_outlives_the_bound_of_a_call_and_is_taken_slowly(
     eventually_shown(&says, false).await;
 }
 
+/// #571 AS-3 (fails first while the end of a call was seen only after the states before it, one
+/// every 50 ms: 1,000 of them for 50 s): what a scheduling program that is gone left unread is not
+/// taken, and what it said is shown no more.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_scheduling_program_that_is_gone_leaves_no_state_to_take() {
+    let says = SchedulerSays::default();
+    let s = serve(With {
+        scheduling: Some(Arc::new(Questions::default())),
+        says: Some(says.clone()),
+        ..Default::default()
+    })
+    .await;
+    let placing: v1::SchedulerState = crate::wire::Wire::to_wire(Some(PLACING));
+    let sent = tokio_stream::StreamExt::chain(
+        tokio_stream::iter(std::iter::repeat_n(placing, 1000)),
+        tokio_stream::pending(),
+    );
+    // The program is a runtime of its own: its connection and its tasks go with it, as with a kill.
+    let program = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let path = s.path.clone();
+    program.spawn(async move {
+        let mut rpc = v1::scheduling_client::SchedulingClient::with_interceptor(
+            channel(&path),
+            Number(Some(number())),
+        );
+        let _answers = rpc.state(sent).await.unwrap();
+        std::future::pending::<()>().await;
+    });
+    eventually_shown(&says, true).await;
+    // All of them sent by then, few taken.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let gone = std::time::Instant::now();
+    program.shutdown_background();
+    eventually_shown(&says, false).await;
+    assert!(
+        gone.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        gone.elapsed()
+    );
+    s.stop().await;
+}
+
 /// A scheduling program that hangs with its connection open is noticed by the server's HTTP/2
 /// keepalive: what it said is shown no more.
 #[tokio::test(flavor = "multi_thread")]

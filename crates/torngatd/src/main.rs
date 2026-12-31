@@ -2906,7 +2906,8 @@ struct KeysSide {
 /// handle; on the customers' program's, the first of these under that caller's lists, without the
 /// backup and `Volume.Key` ([`torngat_seam::Seam::for_customers`]); and beside each, the peer
 /// transport's read index, the member records, the cluster's uid and the CA's certificate. The
-/// serving socket carries the boot attestation's `relay`, the one the controller was given.
+/// serving socket carries the boot attestation's `relay`, the one the controller was given. What the
+/// scheduling program says of its scheduler is given out on the serving socket ([`KeysSide::seam`]).
 struct SeamHandles {
     serving: torngat_seam::Seam,
     scheduling: torngat_seam::Seam,
@@ -3072,9 +3073,9 @@ impl KeysSide {
         program: torngat_seam::server::Program,
     ) -> Res<seam_sockets::SeamServers> {
         let h = &self.seam;
-        let server = |seam: &torngat_seam::Seam| {
+        let server = |seam: torngat_seam::Seam| {
             torngat_seam::server::Server::new(
-                seam.clone(),
+                seam,
                 h.source.clone(),
                 h.records.clone(),
                 h.cluster,
@@ -3082,9 +3083,12 @@ impl KeysSide {
                 program,
             )
         };
-        let serving = server(&h.serving)?.with_relay(h.relay.clone());
-        let scheduling = server(&h.scheduling)?;
-        let tenant = server(&h.tenant)?;
+        // One, made as the sockets are bound: the time without a scheduling program counts from now.
+        let says = torngat_seam::SchedulerSays::default();
+        let serving = server(h.serving.clone().with_scheduler_says(says.clone()))?
+            .with_relay(h.relay.clone());
+        let scheduling = server(h.scheduling.clone().with_scheduler_says(says))?;
+        let tenant = server(h.tenant.clone())?;
         let sockets = at.bind()?;
         Ok(seam_sockets::SeamServers {
             serving: (serving, sockets.serving),
@@ -5687,9 +5691,10 @@ mod tests {
     /// #157 PR B2 (owner's decision Q359 a): the hold after a new lead is off in `Sched::new` and
     /// set here, on the scheduling code's context whose loops run: since #144 S2-8c the scheduling
     /// program's, once, in `schedule.rs`; and the controller program runs its own loop alone. The
-    /// state the API shows (`status.scheduler`) is what the serving program's start hands it: the
-    /// one handle [`serve`]'s `show_scheduler` writes, from what the liveness stream's client says.
-    /// A scan of the source, so a signal: the hold itself is tested in the controller.
+    /// state the API shows (`status.scheduler`) is, since #571 AS-3, what the scheduling program says
+    /// to the controller program: one value per binding of its sockets, given to the scheduling
+    /// socket, which takes it, and to the serving program's, which reads it. A scan of the source, so
+    /// a signal: the hold itself is tested in the controller.
     #[test]
     fn start_services_sets_the_hold_and_hands_the_scheduler_state_to_the_api() {
         let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
@@ -5714,17 +5719,23 @@ mod tests {
         assert_eq!(schedule.matches("with_placement_hold(").count(), 1);
         assert_eq!(schedule.matches("Sched::streamed(").count(), 1);
         assert_eq!(schedule.matches("sched.run(").count(), 1);
-        // The API's handle, in the serving program.
-        let one = at("let shown = SchedulerStatusHandle::default();");
-        let handed = at("scheduler: shown.clone(),");
-        let written = at("show_scheduler(leads, calls, said, shown, NOT_RUNNING_AFTER)");
-        assert!(one < handed && handed < written);
-        assert_eq!(services.matches("scheduler: ").count(), 1);
-        // The controller program: its own loop, no scheduling loop.
+        // The state: said by the scheduling program, held by the controller program.
+        let at_in = |code: &str, s: &str| code.find(s).expect(s);
+        let said = at_in(runs, "says(client.clone(), sched.status());");
+        assert!(at_in(runs, "sched.with_placement_hold(") < said);
+        assert_eq!(schedule.matches("report_scheduler(").count(), 1);
         let text =
             std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/main.rs"))
                 .unwrap();
         let main = code_of(&text);
+        let seam = item(main, "\nimpl KeysSide {");
+        let one = at_in(seam, "let says = torngat_seam::SchedulerSays::default();");
+        let read = at_in(seam, "h.serving.clone().with_scheduler_says(says.clone())");
+        let taken = at_in(seam, "h.scheduling.clone().with_scheduler_says(says)");
+        assert!(one < read && read < taken);
+        assert_eq!(main.matches("SchedulerSays::default()").count(), 1);
+        assert_eq!(main.matches("with_scheduler_says(").count(), 2);
+        // The controller program: its own loop, no scheduling loop.
         assert!(item(main, "\nimpl KeysSide {").contains("ctl.clone().run_own_loop("));
         for no in ["run_scheduler(", "with_placement_hold(", "sched()"] {
             assert_eq!(main.matches(no).count(), 0, "{no}");
@@ -5763,10 +5774,9 @@ mod tests {
     }
 
     /// #144 S2-8b (S8-N2): the liveness stream's socket is bound once the control endpoint
-    /// listens, in mode services only, and its server is given a status value of its own, not the
-    /// one the API shows: a call's beginning and end clear the one it was given. Since S2-8c the
-    /// API's is written by `show_scheduler` alone, from that value and from what the server knows
-    /// of its calls. A scan of the source, so a signal.
+    /// listens, in mode services only, and its server is given the table alone. The scheduler's
+    /// state is not on it since #571 AS-3: this program holds none, the API asks the controller
+    /// program for it. A scan of the source, so a signal.
     #[test]
     fn the_liveness_stream_shows_its_state_apart_from_the_api_s() {
         let code = serve_code();
@@ -5774,15 +5784,13 @@ mod tests {
         let at = |s: &str| services.find(s).expect(s);
         let listens = at("torngat_controller::tls::listen(at.control,");
         let bound = at("bind_heard(a.seam_dir.as_deref())?;");
-        let own = at("let said = SchedulerStatusHandle::default();");
-        let made = at("heard::Server::new(Arc::new(table), said.clone())");
-        let shows = at("show_scheduler(leads, calls, said, shown, NOT_RUNNING_AFTER)");
-        assert!(listens < bound && bound < own && own < made && made < shows);
+        let made = at("heard::Server::new(Arc::new(table))");
+        assert!(listens < bound && bound < made);
         // Among the listeners: the program ends once it is not served.
         at("listeners.spawn(async move { format!(\"liveness stream stopped:");
-        assert!(services.contains("scheduler: shown.clone(),"));
-        assert_eq!(code.matches("shown.clone()").count(), 1);
-        assert_eq!(code.matches("shown.set(").count(), 1);
+        for no in ["SchedulerStatus", "SchedulerSays", "scheduler_state"] {
+            assert_eq!(code.matches(no).count(), 0, "{no}");
+        }
         assert_eq!(code.matches("bind_heard(").count(), 1);
         assert_eq!(code.matches("heard::Server::new(").count(), 1);
     }

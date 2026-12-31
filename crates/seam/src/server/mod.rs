@@ -642,6 +642,17 @@ impl Server {
         let shared = Arc::new(self);
         let stopping = shared.clone();
         let conns = shared.conns.clone();
+        // The scheduling socket's server follows the lead for what is shown without a scheduling
+        // program ([`crate::SchedulerSays`]).
+        let seam = shared.seam.clone();
+        let follows = async move {
+            match seam.scheduler_says() {
+                Some(says) if seam.caller() == Caller::Scheduling => {
+                    says.follow(|| seam.view().believes_leader()).await
+                }
+                _ => std::future::pending().await,
+            }
+        };
         let operations =
             v1::operations_server::OperationsServer::new(operations::Ops(shared.clone()))
                 .max_decoding_message_size(MAX_MESSAGE_BYTES)
@@ -688,6 +699,7 @@ impl Server {
         let ended = tokio::select! {
             r = &mut serve => Some(r),
             _ = stopped.wait_for(|s| *s) => None,
+            never = follows => match never {},
         };
         let until = tokio::time::Instant::now() + grace;
         let served = match ended {

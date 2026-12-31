@@ -537,11 +537,12 @@ fn with_server_status(
     let compute = super::removals::compute_entry(node, now, records, holders)?;
     node.status.role_removals.extend(compute);
     // What this controller's scheduler says of itself while it leads (#157 PR B2): on its own
-    // node only, from memory, never stored; before the roles, whose health shows a pause.
-    node.status.scheduler = st
-        .scheduler
-        .get()
-        .filter(|_| st.seam.node() == Some(&node.metadata.name));
+    // node only, from the controller program's memory, never stored; before the roles, whose health
+    // shows a pause. Display only: without an answer the node is shown without it.
+    node.status.scheduler = None;
+    if st.seam.node() == Some(&node.metadata.name) {
+        node.status.scheduler = st.seam.scheduler_state().await.unwrap_or_default();
+    }
     // Each role with its placement and its health (#167 PR 6), from all of the above.
     node.status.roles = torngat_api::node::roles_view(node);
     node.status.boot = records
