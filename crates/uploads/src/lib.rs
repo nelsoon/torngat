@@ -660,27 +660,37 @@ fn len_of(path: &Path) -> std::io::Result<Option<u64>> {
 
 /// Opens `path` below `root` for reading, no part of it a link ([`Uploads::finished`]), and its
 /// size. Never waits: a FIFO there is opened, seen not to be a file, and refused.
+///
+/// One part at a time, each from the directory opened before it, so that what is put in a part's
+/// place meanwhile is not followed either. Not with `openat2`, which does it in one call: it always
+/// fails (`ENOSYS`) under `RestrictSUIDSGID=yes`, which the units of these programs have.
 fn open_unlinked(root: &Path, path: &Path) -> Result<(std::fs::File, u64), UploadError> {
-    use rustix::fs::{Mode, OFlags, ResolveFlags};
+    use rustix::fs::{CWD, Mode, OFlags, openat};
     use rustix::io::Errno;
+    use std::os::fd::{AsFd, BorrowedFd};
     use std::os::unix::fs::MetadataExt;
-    let refused = |e: Errno| match e {
-        Errno::NOENT => UploadError::NotFinished,
-        // A link, or a part of the path that is no directory.
-        Errno::LOOP | Errno::XDEV | Errno::NOTDIR => UploadError::NotOurs,
-        e => UploadError::Io(e.into()),
+    use std::path::Component;
+    // `..` and an absolute path lead out of `root`.
+    let names = path.components().map(|part| match part {
+        Component::Normal(name) => Ok(Path::new(name)),
+        _ => Err(UploadError::NotOurs),
+    });
+    let names = names.collect::<Result<Vec<_>, _>>()?;
+    let (name, dirs) = names.split_last().ok_or(UploadError::NotFinished)?;
+    let open = |at: BorrowedFd<'_>, name: &Path, kind: OFlags| {
+        let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | kind;
+        openat(at, name, flags, Mode::empty()).map_err(|e| match e {
+            Errno::NOENT => UploadError::NotFinished,
+            // A link, or a part of the path that is no directory.
+            Errno::LOOP | Errno::NOTDIR => UploadError::NotOurs,
+            e => UploadError::Io(e.into()),
+        })
     };
-    let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
-    let root = rustix::fs::open(root, flags | OFlags::DIRECTORY, Mode::empty()).map_err(refused)?;
-    let file = rustix::fs::openat2(
-        &root,
-        path,
-        flags | OFlags::NONBLOCK,
-        Mode::empty(),
-        ResolveFlags::NO_SYMLINKS | ResolveFlags::BENEATH,
-    )
-    .map_err(refused)?;
-    let file = std::fs::File::from(file);
+    let mut at = open(CWD, root, OFlags::DIRECTORY)?;
+    for dir in dirs {
+        at = open(at.as_fd(), dir, OFlags::DIRECTORY)?;
+    }
+    let file = std::fs::File::from(open(at.as_fd(), name, OFlags::NONBLOCK)?);
     let m = file.metadata()?;
     let me = rustix::process::geteuid().as_raw();
     if ours(m.is_file(), m.uid(), m.nlink(), me) {
@@ -1177,6 +1187,61 @@ mod tests {
         std::os::unix::fs::symlink(&kept, &linked).unwrap();
         let r = Uploads::new(&linked).finished(img).await;
         assert!(matches!(r, Err(UploadError::NotOurs)), "the root: {r:?}");
+    }
+
+    /// #571 AS-4: a path is walked below the root and nowhere else: no part of it a link, wherever
+    /// that leads, none that goes up or starts elsewhere, and none that is waited for.
+    #[test]
+    fn a_path_is_opened_below_the_root_with_no_link_in_it() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path().join("root");
+        std::fs::create_dir_all(root.join("a/b")).unwrap();
+        std::fs::write(root.join("a/b/file"), b"abc").unwrap();
+        std::fs::write(dir.path().join("outside"), b"a key").unwrap();
+        let open = |path: &str| open_unlinked(&root, Path::new(path));
+        let (mut file, size) = open("a/b/file").unwrap();
+        let mut read = Vec::new();
+        std::io::Read::read_to_end(&mut file, &mut read).unwrap();
+        assert_eq!((read.as_slice(), size), (&b"abc"[..], 3));
+
+        symlink(root.join("a"), root.join("first")).unwrap();
+        symlink("b", root.join("a/middle")).unwrap();
+        symlink("file", root.join("a/b/last")).unwrap();
+        symlink("/proc/self/cwd", root.join("magic")).unwrap();
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            root.join("fifo"),
+            rustix::fs::FileType::Fifo,
+            rustix::fs::Mode::RUSR,
+            0,
+        )
+        .unwrap();
+        let absolute = root.join("a/b/file");
+        for path in [
+            "first/b/file",
+            "a/middle/file",
+            "a/b/last",
+            "magic/Cargo.toml",
+            "..",
+            "../outside",
+            "a/../../outside",
+            "a/../a/b/file",
+            absolute.to_str().unwrap(),
+            "/",
+            ".",
+            "fifo",
+            "fifo/file",
+            "a/b/file/file",
+            "a/b",
+        ] {
+            let r = open(path);
+            assert!(matches!(r, Err(UploadError::NotOurs)), "{path}: {r:?}");
+        }
+        for path in ["", "none", "none/file", "a/none/file"] {
+            let r = open(path);
+            assert!(matches!(r, Err(UploadError::NotFinished)), "{path}: {r:?}");
+        }
     }
 
     /// #571 AS-4: another user's file is not this program's (a test cannot make one).
