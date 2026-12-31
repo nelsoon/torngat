@@ -21,7 +21,7 @@ import json, mmap, struct, subprocess, sys
 raw, out = sys.argv[1:]
 parts = json.loads(subprocess.run(["/usr/sbin/sfdisk", "-J", raw], check=True, capture_output=True).stdout)["partitiontable"]["partitions"]
 kinds = {"C12A7328-F81F-11D2-BA4B-00A0C93EC93B": "esp", "8484680C-9521-48C6-9C11-B0720656F69E": "usr"}
-at = {kinds[p["type"]]: (p["start"] * 512, p["size"] * 512) for p in parts if p["type"] in kinds}
+at = {kinds[p["type"]]: (p["start"] * 512, p["size"] * 512) for p in parts if p["type"] in kinds and p.get("name") != "_empty"}
 with open(raw, "rb") as f:
     disk = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
     start, size = at["usr"]

@@ -82,6 +82,8 @@ key=$(realpath "${KEY:?set KEY to the private key of CERT (case 8)}")
 [ -r "$key" ] || { echo "FAIL: $key cannot be read" >&2; exit 1; }
 port=${SSH_PORT:-2222}
 . "$here/lib.sh"
+# apparmor_parser, which sysext/build.sh needs (case 8), is in /usr/sbin.
+PATH=$PATH:/usr/sbin:/sbin
 
 ext=/var/lib/extensions/torngat-platform.raw
 mok=/sys/firmware/efi/efivars/MokIgnoreDB-605dab50-e046-4300-abb6-3dd810dd8b23
