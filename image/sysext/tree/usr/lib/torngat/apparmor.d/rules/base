@@ -45,6 +45,8 @@ deny ptrace,
 deny /var/lib/torngat-controller{,/**} rwklmx,
 # Its serving program's (its servers' keys, the uploads).
 deny /var/lib/torngat-controller-serve{,/**} rwklmx,
+# The operators' program's (its server's key, the uploads).
+deny /var/lib/torngat-controller-platform{,/**} rwklmx,
 # The customers' program's (its server's key, the uploads).
 deny /var/lib/torngat-controller-tenant{,/**} rwklmx,
 # The node's password hashes with their backups (shadow-, .bak, ~ and the like), the file

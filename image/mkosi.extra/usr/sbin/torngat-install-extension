@@ -63,7 +63,7 @@ why_no_load="journalctl -u torngat-apparmor says why its profiles do not load."
 stuck() { # WHAT WHERE-THINGS-ARE COMMAND [HINT]
   state="The node may run without its platform extension."
   [ "$3" != "$load_cmd" ] || state="The extension is merged; the agent is restarted under the AppArmor profiles the kernel holds."
-  printf 'torngat-install-extension: %s failed: %s. %s %s\nTo finish by hand:\n  %s\nIt restarts torngat-controller too, and torngat-controller-serve, torngat-controller-schedule and torngat-controller-tenant with it, if they run.\n' \
+  printf 'torngat-install-extension: %s failed: %s. %s %s\nTo finish by hand:\n  %s\nIt restarts torngat-controller too, and torngat-controller-serve, torngat-controller-schedule, torngat-controller-platform and torngat-controller-tenant with it, if they run.\n' \
     "$1" "$2" "$state" "${4:-}" "$3" >&2
   exit 1
 }
