@@ -340,7 +340,8 @@ impl Three {
         // Each member cleans up its own uploads, leader or not (#443); one that does not lead reads
         // the images only once a test gives its `Current` a source ([`recorders`]).
         let cleanup = tokio::spawn(torngat_controller::uploads::run(
-            ctl.clone(),
+            ctl.seam.clone(),
+            ctl.current.clone(),
             uploads,
             UPLOADS_EVERY,
         ));

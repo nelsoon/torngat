@@ -2922,7 +2922,8 @@ S2-3c's operations are: plain functions in `crates/seam`) and Q399 (what the rem
     `Output` and `Session`. The caller names an instance; the server reads the instance and its
     node's record itself and asks the link of the node that holds the instance's `node_uid`
     (`crates/controller/src/local_channel.rs`), once, when it opens; a caller that knows the
-    instance's id says it, and another of the same names is not found. The customers' program asks
+    instance's id says it, and another of the same names is not found. A socket serves one side of the
+    API: an instance of a project of `system` is not found on the customers'. The customers' program asks
     here (`Consoles::by_channel`, `crates/apiserver/src/console.rs`), and its API answers a refusal as where
     an API finds the node itself. At most 64 sessions and 16
     outputs at once, one more refused; pieces of 4 KiB, each taken within 60 s; a session ends on

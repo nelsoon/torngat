@@ -1,5 +1,5 @@
 //! Consoles across the channel: the node-facing program's server ([`Server`]) over what reaches
-//! the nodes ([`Consoles`]), and the customers' program's client ([`Client`]).
+//! the nodes ([`Consoles`]), and an API program's client ([`Client`]).
 
 use std::fmt;
 use std::future::Future;
@@ -47,7 +47,7 @@ pub struct Timing {
     /// The client waits 5 s more.
     pub answer_within: Duration,
     /// A piece, or a whole output, is taken within this, by the other program or by the node:
-    /// twice what the customers' program gives its own client (30 s), since a window is given back
+    /// twice what the API's program gives its own client (30 s), since a window is given back
     /// by halves.
     pub take_within: Duration,
 }
@@ -253,7 +253,7 @@ impl Server {
     }
 
     /// Serves `socket` (bound with [`Socket::bind_named`] and [`super::CONSOLE_SOCKET`] for the
-    /// customers' program's user) until `stop` completes: then every session ends at once, the
+    /// API program's user) until `stop` completes: then every session ends at once, the
     /// connections within a second, and the socket's file is removed.
     pub async fn serve(
         self,
@@ -460,7 +460,7 @@ impl v1::consoles_server::Consoles for Serves {
     }
 }
 
-/// The customers' program's side. Cheap to clone: clones share one connection.
+/// The API program's side. Cheap to clone: clones share one connection.
 #[derive(Debug, Clone)]
 pub struct Client {
     client: ConsolesClient<Connection>,

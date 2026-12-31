@@ -330,7 +330,11 @@ async fn services(a: &Args, client: Client) -> Res<Running> {
     let stream = heard::Server::new(Arc::new(table));
     let stream = stream.serve(heard_socket, stopped.clone().requested());
     listeners.spawn(async move { format!("liveness stream stopped: {:?}", stream.await) });
-    let reached = local_channel::Consoles::new(serving.seam.clone(), serving.links.clone());
+    let reached = local_channel::Consoles::new(
+        local_channel::Side::Customers,
+        serving.seam.clone(),
+        serving.links.clone(),
+    );
     let seam_dir = a.seam_dir.clone();
     listeners.spawn(async move {
         let stop = stopped.clone();
@@ -365,10 +369,10 @@ async fn services(a: &Args, client: Client) -> Res<Running> {
         std::future::pending().await
     });
     // Its own uploads, whether it leads or not (#443).
-    let swept = serving.clone();
+    let (kv, current) = (serving.seam.clone(), serving.current.clone());
     tasks.spawn(async move {
         let every = torngat_controller::uploads::UPLOADS_EVERY;
-        torngat_controller::uploads::run(swept, uploads, every).await;
+        torngat_controller::uploads::run(kv, current, uploads, every).await;
         "upload clean-up stopped".into()
     });
     let (asked, links) = (client.clone(), Arc::new(serving.links));

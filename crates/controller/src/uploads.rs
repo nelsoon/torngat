@@ -34,7 +34,7 @@ use torngat_store::{Key, Leadership as _, Rows};
 use torngat_uploads::{Uploads, Verdict};
 use uuid::Uuid;
 
-use crate::{Serving, keys};
+use crate::keys;
 
 /// How often each controller cleans up its uploads (owner's decision Q375 a): with the read, an
 /// upload goes within two minutes of its image being deleted, imported or failed.
@@ -198,9 +198,8 @@ async fn read_images(by: &Read) -> Result<Rows, String> {
     read.map(|(rows, _)| rows)
 }
 
-/// Cleans up `uploads`, those of `ctl`'s program, by every image, every `every` ([`clean_up`]).
-pub async fn run(ctl: impl Into<Serving>, uploads: Uploads, every: Duration) {
-    let Serving { seam, current, .. } = ctl.into();
+/// Cleans up `uploads` by every image, every `every` ([`clean_up`]).
+pub async fn run(seam: Seam, current: Current, uploads: Uploads, every: Duration) {
     let by = Read {
         seam,
         current,
@@ -259,6 +258,7 @@ mod tests {
     use torngat_store::{Precondition, Versioned};
 
     use super::*;
+    use crate::Serving;
 
     fn image(phase: &str, url: Option<&str>, deleting: bool) -> Image {
         let mut v = json!({

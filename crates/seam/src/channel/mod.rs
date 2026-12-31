@@ -1,10 +1,10 @@
-//! The local channel between the program that serves customers and the node-facing one (#571 AS-4;
+//! The local channel between a program that serves the API and the node-facing one (#571 AS-4;
 //! `console.proto`), over two Unix sockets bound as the seam's are ([`crate::server::Socket`]).
 //! Each program serves its own socket and asks on the other's. The API's form that asks for consoles
 //! here is `torngat_apiserver::Consoles::by_channel`.
 //!
 //! - **Consoles** ([`consoles`]): the node-facing program serves them, on [`CONSOLE_SOCKET`], to
-//!   the customers' program. The server is told an instance's names and nothing of its node: what
+//!   an API program, each on a socket of its own. The server is told an instance's names and nothing of its node: what
 //!   it serves ([`consoles::Consoles`]) reads the records itself. A session ends on both sides when
 //!   either ends it, stops or is gone.
 //! - **Finished uploads** ([`uploads`]): an API program serves its own, on [`UPLOADS_SOCKET`], to
