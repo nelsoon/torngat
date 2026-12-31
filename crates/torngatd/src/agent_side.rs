@@ -117,10 +117,10 @@ enum Wipes {
 pub(crate) type Pending<'a> = std::pin::Pin<Box<dyn Future<Output = Res<()>> + Send + 'a>>;
 
 /// The controller program, its serving program, its scheduling program, the operators' and the
-/// customers' program as child processes (tests), as their units run them: started in that order and stopped in the
-/// reverse one. Each is
-/// started again after a failure while it is wanted, stopped with SIGTERM, and ends when the
-/// agent ends (its standard input, a pipe from the agent, closes: `--with-parent`).
+/// customers' program as child processes (tests), as their units run them: started in that order
+/// and stopped in the reverse one. Each is started again after a failure while it is wanted,
+/// stopped with SIGTERM, and ends when the agent ends (its standard input, a pipe from the agent,
+/// closes: `--with-parent`).
 pub(crate) struct Child {
     exe: PathBuf,
     /// The controller program's `--data` and `--socket`.
@@ -181,8 +181,9 @@ fn beside(data: &Path, end: &str) -> PathBuf {
 impl Child {
     /// The five programs of `exe`: the controller program on `data` and the agent's `socket`, the
     /// serving program with `listeners`, of which the controller program is given `--control`, the
-    /// scheduling program with no more than where the others' sockets are, the operators'
-    /// program with its directory, and the customers' program with its directory and the listener that is its own ([`crate::tenant::FLAG`]).
+    /// scheduling program with no more than where the others' sockets are, the operators' program
+    /// with its directory, and the customers' program with its directory and the listener that is
+    /// its own ([`crate::tenant::FLAG`]).
     pub(crate) fn new(
         exe: PathBuf,
         data: PathBuf,
@@ -253,8 +254,8 @@ impl Child {
         self.controller.stop().await
     }
 
-    /// `torngatd controller-wipe`, `serve-wipe`, `platform-wipe` or `tenant-wipe`, waited for (it does not follow
-    /// the agent's end: short, and its standard input is closed at once).
+    /// `torngatd controller-wipe`, `serve-wipe`, `platform-wipe` or `tenant-wipe`, waited for (it
+    /// does not follow the agent's end: short, and its standard input is closed at once).
     async fn wipe(&self, whose: Wipes) -> Res<()> {
         let (wipe, args) = match whose {
             Wipes::Controller => ("controller-wipe", self.at.to_vec()),
@@ -564,9 +565,9 @@ impl Supervisor {
     /// Empties what an ended membership left, and waits until it is done: the controller's
     /// directory, as the controller user (`torngatd controller-wipe`, which refuses without the
     /// program's own evidence that the membership ended), and only once that exited 0 the serving
-    /// program's, as its user (`torngatd serve-wipe`, #144 S2-6f), then the operators' program's and
-    /// the customers' program's, as their own (`platform-wipe`, `tenant-wipe`, #571). Done only when each exited 0; a failure of any is
-    /// the wipe's, tried again from the first.
+    /// program's, as its user (`torngatd serve-wipe`, #144 S2-6f), then the operators' program's
+    /// and the customers' program's, as their own (`platform-wipe`, `tenant-wipe`, #571). Done only
+    /// when each exited 0; a failure of any is the wipe's, tried again from the first.
     pub(crate) async fn wipe(&self) -> Res<()> {
         self.wipe_one(Wipes::Controller).await?;
         self.wipe_one(Wipes::Serving).await?;
@@ -2265,9 +2266,9 @@ mod tests {
     }
 
     /// #571: the operators' program's directory is wiped after the serving program's and the
-    /// customers' program's last, each once the wipes before it exited 0, and its failure fails the end of the membership: `clearing`, never `cleared`. Where there is
-    /// none of the customers' program's, its wipe is not run (a base image without its user could not
-    /// run it).
+    /// customers' program's last, each once the wipes before it exited 0, and its failure fails the
+    /// end of the membership: `clearing`, never `cleared`. Where there is none of the customers'
+    /// program's, its wipe is not run (a base image without its user could not run it).
     #[tokio::test]
     async fn a_failed_wipe_of_any_program_s_directory_fails_the_leave() {
         let dir = tempfile::tempdir().unwrap();

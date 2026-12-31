@@ -818,9 +818,9 @@ impl Standby {
 }
 
 /// The seam's server of a member that does not run the controller's services, on `wired`'s store
-/// (#144 S2-6e), for the socket of directory `which`: its caller's handle with no operation that signs and none that uses a
-/// cluster key, whose `Server.Certificate` asks the leader for the API's certificate on this
-/// member's peer connection ([`torngat_seam::FromLeader`]).
+/// (#144 S2-6e), for the socket of directory `which`: its caller's handle with no operation that
+/// signs and none that uses a cluster key, whose `Server.Certificate` asks the leader for the API's
+/// certificate on this member's peer connection ([`torngat_seam::FromLeader`]).
 fn seam_server(
     wired: &Arc<torngat_peer::Wired>,
     node: &Name,

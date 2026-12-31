@@ -1,12 +1,13 @@
-//! The seam's sockets of the controller program (#144 S2-6d; spec-144-s2-6 3.2, 3.3, S6-N2):
-//! where it binds them and for whom. On a node they are in `/run/torngat-controller`, a directory
-//! of root's, in two directories root steps of its unit make (`serve` and `schedule`, its own
-//! user's, mode 2750, each of the group of the one user its socket admits: `torngat-serving`,
+//! The seam's sockets of the controller program (#144 S2-6d; spec-144-s2-6 3.2, 3.3, S6-N2): where
+//! it binds them and for whom. On a node they are in `/run/torngat-controller`, a directory of
+//! root's, in two directories root steps of its unit make (`serve` and `schedule`, its own user's,
+//! mode 2750, each of the group of the one user its socket admits: `torngat-serving`,
 //! `torngat-scheduling`), and since #571 in two more (`platform`, for the operators' program's
 //! `torngat-platform`; `tenant`, for the customers' program's `torngat-tenant`); it makes none of
-//! them. In the test form (`--seam-dir`) it makes the directories itself, of its own user and group, and admits its own user. Nothing here holds a
-//! store or a key: the servers on these sockets are made by the keys' half (`start_keys_side`), or
-//! by the member that serves the serving and the operators' program's only ([`MemberSocket`]).
+//! them. In the test form (`--seam-dir`) it makes the directories itself, of its own user and
+//! group, and admits its own user. Nothing here holds a store or a key: the servers on these
+//! sockets are made by the keys' half (`start_keys_side`), or by the member that serves the serving
+//! and the operators' program's only ([`MemberSocket`]).
 //!
 //! On a base image from before `torngat-tenant` the customers' socket is not bound, which is said,
 //! and all else goes on: nodes and operators do not wait for that program.
@@ -89,7 +90,8 @@ pub(crate) fn server_uid(user: &str, test: bool) -> Res<u32> {
 /// The least and the most time between two attempts to reach the controller program's socket.
 const WAIT: (Duration, Duration) = (Duration::from_millis(200), Duration::from_secs(1));
 
-/// How the other programs reach their controller program: the directory of its sockets, and the user that program must be.
+/// How the other programs reach their controller program: the directory of its sockets, and the
+/// user that program must be.
 pub(crate) struct Reach {
     dir: PathBuf,
     server_uid: u32,
@@ -502,8 +504,9 @@ pub(crate) struct MemberSocket {
 }
 
 impl MemberSocket {
-    /// Binds that of directory `which` ([`SERVE`], [`PLATFORM`]) where `at` says and serves on it what `server` makes, bound again after `retry`
-    /// when that fails or ends: the member's store runs on whatever this does.
+    /// Binds that of directory `which` ([`SERVE`], [`PLATFORM`]) where `at` says and serves on it
+    /// what `server` makes, bound again after `retry` when that fails or ends: the member's store
+    /// runs on whatever this does.
     pub(crate) fn keep(
         at: SeamAt,
         which: &'static str,
