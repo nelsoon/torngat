@@ -1245,8 +1245,9 @@ impl Control for ControlService {
                     false
                 }
             };
-            // An agent that stops or leaves this controller ends its streams in the same way, all of
-            // them: then its link is gone too.
+            // The end of the stream is no proof that the node ended the session: tonic reads one that
+            // was only dropped (reset with CANCEL) as ended too, and an agent that stops or leaves this
+            // controller ends all its streams. Only its link, gone too then, tells them apart.
             if ended {
                 tokio::time::sleep(LINK_SETTLE).await;
                 if link.is_some() && links.stream_of(me.uid) == link {

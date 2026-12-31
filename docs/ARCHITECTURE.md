@@ -1491,9 +1491,10 @@ Only the API writes a type's record; the controller's passes read it, whether it
   once its controller no longer leads (`AppState.leader` not `Me`, or `AppState.current` lost after
   it held the lead, `Current::lost_since` the session's opening; looked at every 500 ms; a close by
   the node after that is reported the same). A session that breaks off while the controller leads
-  (the node's link lost, its agent stopped) ends with 1012 too: 1000 is only for one whose node
-  ended the `Console` stream itself with its `Requests` stream still open 200 ms later
-  (`Session::cut`, set in `console` of `crates/controller/src/service.rs`). Its caller is checked again about once a minute, the
+  (the node's link lost, its agent stopped) ends with 1012 too: 1000 is only for one whose
+  `Console` stream ended without an error while the node's `Requests` stream is still open 200 ms
+  later (`Session::cut`, set in `console` of `crates/controller/src/service.rs`; a stream that was
+  only dropped is read as ended too, so the link decides). Its caller is checked again about once a minute, the
   credential and then the permission (`Authorized::still`): the session ends with 1008 when they may
   not use it any more. A check that the store does not answer, or that finds no place, is made again
   after 5 to 10 s, and the session ends with 1013 after 2 minutes without a good one. The session's

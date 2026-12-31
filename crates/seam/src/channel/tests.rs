@@ -413,6 +413,23 @@ async fn a_console_that_is_cut_off_says_so() {
     assert!(session.cut.is_cut(), "gone");
 }
 
+/// A session whose node was lost says so also to a client that is behind, and takes nothing more for
+/// longer than the time a side has once the other ended (5 s, twice here: for the node's end, which is
+/// seen as something is typed, and for the word of it).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_console_that_is_cut_off_says_so_to_a_client_that_is_behind() {
+    let mut c = channel(None, consoles::TIMING);
+    let mut session = c.client.open(&path("lost"), true).await.unwrap();
+    let node = c.opened.recv().await.unwrap();
+    let full = Duration::from_millis(300);
+    while node.shows.send_timeout(vec![0; CHUNK], full).await.is_ok() {}
+    drop(node);
+    session.input.send(b"x".to_vec()).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(12)).await;
+    closes(&mut session.output, "the node was lost").await;
+    assert!(session.cut.is_cut(), "taken for the node's own end");
+}
+
 /// What a caller typed before it dropped its session reaches the node.
 #[tokio::test(flavor = "multi_thread")]
 async fn what_was_typed_before_a_console_was_dropped_arrives() {

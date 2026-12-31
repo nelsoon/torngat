@@ -174,6 +174,7 @@ pub struct Session {
 
 /// Whether a session was cut off: something between its holder and its node stopped, is gone or
 /// broke, and neither the node nor its guest ended it. Known once a half of the session is closed.
+/// The default is the opposite of [`Cut::unless_the_node_ends_it`]: not cut off, until it is said.
 #[derive(Debug, Clone, Default)]
 pub struct Cut(Arc<AtomicBool>);
 
@@ -435,14 +436,24 @@ impl v1::consoles_server::Consoles for Serves {
                 () = tx.closed() => Ok(()),
                 _ = stop.wait_for(|s| *s) => Err(stopping()),
             };
-            let stops = tokio::time::timeout(STOP_SETTLE, stop.wait_for(|s| *s));
-            if ended.is_ok() && matches!(stops.await, Ok(Ok(_))) {
-                ended = Err(stopping());
+            if ended.is_ok() {
+                let stops = tokio::time::timeout(STOP_SETTLE, stop.wait_for(|s| *s));
+                if matches!(stops.await, Ok(Ok(_))) {
+                    ended = Err(stopping());
+                }
             }
-            // Behind what was shown before; without it the end would be the node's. A client that does
-            // not take it finds its connection cut.
+            // Behind what was shown before; without it the end would be the node's. So a client that is
+            // behind has as long as for a piece, and once the server stops, when its connection is cut
+            // soon, no longer than MARGIN.
             if let Err(e) = ended {
-                taken(&tx, Err(e), MARGIN).await;
+                let stopped = async {
+                    let _ = stop.wait_for(|s| *s).await;
+                    tokio::time::sleep(MARGIN).await;
+                };
+                tokio::select! {
+                    _ = taken(&tx, Err(e), server.timing.take_within) => {}
+                    () = stopped => {}
+                }
             }
         });
         Ok(Response::new(ReceiverStream::new(rx)))

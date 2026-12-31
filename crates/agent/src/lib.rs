@@ -3274,7 +3274,7 @@ async fn console_session(
         () = typed => {}
     }
     // The console is free at once. The controller's half is kept until it ended too: dropped before, it
-    // resets the stream, and the controller may see that and not the end, nor what was written last.
+    // can reset the stream, and what was written last be lost.
     drop((attached, input, up));
     let theirs = async { while let Ok(Some(_)) = down.message().await {} };
     let _ = tokio::time::timeout(END_WAIT, theirs).await;
