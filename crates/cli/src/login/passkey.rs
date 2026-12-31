@@ -16,7 +16,7 @@ use tokio::time::{Instant, timeout_at};
 
 use super::*;
 use crate::output::one_line;
-use crate::session::{self, NotSignedIn};
+use crate::session::NotSignedIn;
 
 /// Signs in as the `account` of `organization`, on the sign-in's `page` ([`page_at`]).
 pub(super) async fn login(
@@ -76,6 +76,9 @@ pub(super) async fn login(
         "signed in to {organization} as {who}, session {name}, until {until}\n"
     ));
     note_a_key_file(cli, name);
+    if account == Account::User {
+        session::follow(cli, &place).await;
+    }
     Ok(())
 }
 

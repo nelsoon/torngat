@@ -128,6 +128,15 @@ pub(crate) const NETWORK: Kind = Kind {
 };
 
 impl Kind {
+    /// The project that `cli` names, if the kind's objects are in one.
+    pub(crate) fn project_of<'a>(&self, cli: &'a Cli) -> Result<Option<&'a str>, String> {
+        if self.project {
+            cli.project()
+        } else {
+            Ok(None)
+        }
+    }
+
     /// The path of the project, or of the platform, that the kind's objects are in.
     pub(crate) fn within(&self, project: Option<&str>) -> Result<String, String> {
         if self.project {
@@ -219,7 +228,7 @@ pub(crate) fn say_of_variable(doing: &str, path: &str) {
 }
 
 pub(crate) async fn read(c: &Client, kind: &Kind, cli: &Cli, cmd: &Read) -> Result<(), String> {
-    let project = cli.project.as_deref();
+    let project = kind.project_of(cli)?;
     match cmd {
         Read::List => {
             show_list(c, cli, &kind.collection_path(project)?, kind.columns).await?;
@@ -236,7 +245,7 @@ pub(crate) async fn crud(c: &Client, kind: &Kind, cli: &Cli, cmd: &Crud) -> Resu
     match cmd {
         Crud::Read(cmd) => read(c, kind, cli, cmd).await?,
         Crud::Delete(a) => {
-            let path = kind.item_path(cli.project.as_deref(), &a.name)?;
+            let path = kind.item_path(kind.project_of(cli)?, &a.name)?;
             if kind.project && !cli.project_typed {
                 say_of_variable("deleting", &path);
             }
@@ -267,7 +276,7 @@ pub(crate) async fn send_create(
 ) -> Result<Vec<u8>, String> {
     let path = format!(
         "{}?{}={name}",
-        kind.collection_path(cli.project.as_deref())?,
+        kind.collection_path(kind.project_of(cli)?)?,
         kind.id_param
     );
     let body = body.to_string().into_bytes();

@@ -28,8 +28,10 @@
 //! can be repeated goes to the next address also when its connection ends before an answer: a
 //! controller that does not lead refuses a token without reading the request.
 
+use std::collections::HashMap;
 use std::path::Path;
-use std::sync::{Arc, LazyLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::Duration;
 
 use http::header::{AUTHORIZATION, CONTENT_TYPE, HOST, LOCATION, RETRY_AFTER};
@@ -44,9 +46,10 @@ use tokio::net::TcpStream;
 use tokio::time::Instant;
 use tokio_rustls::client::TlsStream;
 
+use torngat_api::Name;
 use torngat_api::session::SESSION_ENDED;
 
-use crate::output::FileArg;
+use crate::output::{self, FileArg};
 use crate::session::{Place, Secret};
 
 /// Largest response that is read into memory.
@@ -213,6 +216,29 @@ pub struct Client {
     session: Option<Place>,
     /// Who asks the customers' API instead, or why nobody does: found when it is asked first.
     customer: Option<Customer>,
+    /// With the current session: who asks in another organization than its own.
+    linked: Option<Linked>,
+    /// What it acts with, as a person reads it: a session, or the file of a key.
+    acts_with: Option<String>,
+    /// The person was told in which organization it changes something.
+    is_said: AtomicBool,
+}
+
+/// Who asks in another organization than `home`, found when it is asked first.
+struct Linked {
+    home: Name,
+    find: Box<FindLinked>,
+    found: Mutex<HashMap<Name, Arc<Client>>>,
+}
+
+type FindLinked = dyn Fn(&Name) -> Result<Client, String> + Send + Sync;
+
+impl std::fmt::Debug for Linked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Linked")
+            .field("home", &self.home)
+            .finish_non_exhaustive()
+    }
 }
 
 type Customer = LazyLock<Result<Box<Client>, String>, FindCustomer>;
@@ -593,7 +619,11 @@ impl Client {
     /// For the API at the addresses `given` (each side's tried in that order), verified against the
     /// CA in `ca_file`, as the administrator whose key is in `key_file`.
     pub fn new(given: Given<'_>, key_file: &FileArg, ca_file: &FileArg) -> Result<Self, String> {
-        Self::with_key(given, KeyFile::read(key_file)?, ca_file)
+        let c = Self::with_key(given, KeyFile::read(key_file)?, ca_file)?;
+        Ok(Self {
+            acts_with: Some(format!("key in {key_file}")),
+            ..c
+        })
     }
 
     /// [`Client::new`] with a key file already read.
@@ -650,6 +680,7 @@ impl Client {
         let operators = operators(platform_api, &customers)?;
         let proved = key.as_ref().map(KeyFile::fingerprint).transpose()?;
         let tls = tls_config(&ca, key)?;
+        let acts_with = session.as_ref().map(|s| format!("session {}", s.name()));
         Ok(Self {
             customers,
             operators,
@@ -658,6 +689,9 @@ impl Client {
             key: proved.map(|key| key.to_string()),
             session,
             customer: None,
+            linked: None,
+            acts_with,
+            is_said: AtomicBool::new(false),
         })
     }
 
@@ -667,6 +701,54 @@ impl Client {
         Self {
             customer: Some(LazyLock::new(find)),
             ..self
+        }
+    }
+
+    /// The same, whose session is of `home`; in another organization whoever `find` gives for it asks.
+    pub fn or_linked(
+        self,
+        home: Name,
+        find: impl Fn(&Name) -> Result<Self, String> + Send + Sync + 'static,
+    ) -> Self {
+        let linked = Linked {
+            home,
+            find: Box::new(find),
+            found: Mutex::default(),
+        };
+        Self {
+            linked: Some(linked),
+            ..self
+        }
+    }
+
+    /// Who asks for `path` in this one's place, if it is of another organization.
+    fn linked(&self, path: &str) -> Result<Option<Arc<Self>>, String> {
+        let org = customer_in(path).and_then(|org| Name::new(org).ok());
+        let (Some(linked), Some(org)) = (&self.linked, org) else {
+            return Ok(None);
+        };
+        if org == linked.home {
+            return Ok(None);
+        }
+        let mut found = linked.found.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(c) = found.get(&org) {
+            return Ok(Some(c.clone()));
+        }
+        let c = Arc::new((linked.find)(&org)?);
+        found.insert(org, c.clone());
+        Ok(Some(c))
+    }
+
+    /// Says once, before it is sent, in which organization a request changes something, and with what. The
+    /// path's, as that is where it is done.
+    fn say_organization(&self, method: &Method, path: &str) {
+        if can_repeat(method, path) {
+            return;
+        }
+        if let (Some(org), Some(with)) = (customer_in(path), &self.acts_with)
+            && !self.is_said.swap(true, Ordering::Relaxed)
+        {
+            eprintln!("organization: {} ({with})", output::one_line(org));
         }
     }
 
@@ -701,6 +783,9 @@ impl Client {
     ) -> Result<Answer, ApiError> {
         if Side::of(path) == Side::Customers {
             let customer = self.customer().map_err(settled)?;
+            if let Some(linked) = customer.linked(path).map_err(settled)? {
+                return linked.as_itself(method, path, body, within).await;
+            }
             return customer.as_itself(method, path, body, within).await;
         }
         self.as_itself(method, path, body, within).await
@@ -724,10 +809,12 @@ impl Client {
         let body = body.map(Bytes::from);
         let body = body.as_ref();
         let Some(session) = &self.session else {
+            self.say_organization(&method, path);
             return self.rounds(&method, path, body, within, None).await;
         };
         let shown = session.token(self, path, None).await?;
         let sent = Some(&shown.token);
+        self.say_organization(&method, path);
         let answer = self.rounds(&method, path, body, within, sent).await;
         let refused = match answer {
             Err(e) if e.status == 401 => e,

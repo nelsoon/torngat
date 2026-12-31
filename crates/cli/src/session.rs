@@ -24,6 +24,8 @@
 //! A switch of a service account ([`ByKey`]) is made of its key instead, and used beside it alone. Its file
 //! says where the key's file is and which key it was made with, and holds nothing secret of the key.
 //!
+//! Which one a command acts with, when it names none, may have been said before ([`current`]).
+//!
 //! A session is of one cluster, whose CA certificate it holds: with another cluster's address and CA,
 //! nothing is sent, neither to its API nor to the provider.
 
@@ -55,6 +57,10 @@ use crate::issuer::{self, NotRenewed, Renewed};
 use crate::login_file::LoginFile;
 use crate::output::{self, FileArg};
 use crate::service_account::AccountName;
+
+mod current;
+
+pub(crate) use current::{Current, current, follow, not_the_platform, refuse_the_platform, switch};
 
 /// The file's format.
 const VERSION: u32 = 3;
@@ -151,7 +157,12 @@ enum Whose {
     #[serde(rename = "emergency")]
     SuperAdmin {},
     /// A local user of the organization, by their uid.
-    LocalUser { uid: String },
+    LocalUser {
+        uid: String,
+        /// The user's name at the sign-in, for the person.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        user_name: Option<String>,
+    },
     /// A service account of another organization, on a switch.
     ServiceAccount(ByKey),
 }
@@ -167,7 +178,7 @@ impl Whose {
                 a.issuer == b.issuer && a.subject == b.subject
             }
             (Self::SuperAdmin {}, Self::SuperAdmin {}) => true,
-            (Self::LocalUser { uid: a }, Self::LocalUser { uid: b }) => a == b,
+            (Self::LocalUser { uid: a, .. }, Self::LocalUser { uid: b, .. }) => a == b,
             (Self::ServiceAccount(a), Self::ServiceAccount(b)) => {
                 a.organization == b.organization && a.act_as.account == b.act_as.account
             }
@@ -182,7 +193,7 @@ impl Whose {
 pub struct AtProvider {
     pub issuer: String,
     pub client_id: String,
-    /// The `sub` of the provider's token. A person's identifier: in no message.
+    /// The `sub` of the provider's token. A person's identifier: in no error.
     pub subject: String,
 }
 
@@ -627,6 +638,8 @@ struct Ended {
     advice: Option<&'static str>,
     /// A later try may give one, without the person.
     may_pass: bool,
+    /// Of a switch: the session that it was made of gives none.
+    home_is_over: bool,
 }
 
 /// Hands the provider's token `id` to the API for the session that `grant` asks. It takes [`LONG`] at most,
@@ -753,6 +766,8 @@ pub(crate) fn whoami_path(organization: &Name) -> String {
 pub struct Place {
     dir: PathBuf,
     name: Name,
+    /// It is used because it is the current one: what is said when it is over names what to do.
+    is_current: bool,
     /// A renewal gave nothing: this command asks for no other while the session lasts.
     gave_up: AtomicBool,
     /// This command renewed a session that the API refused: it does that once.
@@ -795,6 +810,7 @@ impl Place {
         Self {
             dir,
             name,
+            is_current: false,
             gave_up: AtomicBool::new(false),
             renewed_refused: AtomicBool::new(false),
             unspent: Mutex::new(None),
@@ -831,6 +847,15 @@ impl Place {
         self.parse(&self.bytes_if(|file, about| private(file, about, "0600"))?)
     }
 
+    /// The session, if there is a file of it: one that cannot be read is an error, so that it is not taken for
+    /// a name that is free.
+    fn read_if_there(&self) -> Result<Option<Session>, String> {
+        match std::fs::symlink_metadata(self.file("json").path()) {
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            _ => self.read().map(Some),
+        }
+    }
+
     /// Whether it is one at another organization than whose it is. Not where it cannot be read.
     pub(crate) fn is_switch(&self) -> bool {
         self.read().is_ok_and(|session| session.is_switch())
@@ -863,29 +888,9 @@ impl Place {
         Ok(bytes)
     }
 
-    /// Waits until no other command changes the session; `None` if one still does after `wait`. The
-    /// lock's file stays: one that is removed could be held by one command and made again by the next.
+    /// Waits until no other command changes the session ([`lock_file`]).
     async fn lock(&self, wait: Duration) -> Result<Option<File>, String> {
-        let file = self.file("lock");
-        let failed = |e| format!("cannot lock {file}: {e}");
-        let lock = File::options()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(file.path())
-            .map_err(failed)?;
-        let deadline = tokio::time::Instant::now() + wait;
-        loop {
-            match lock.try_lock() {
-                Ok(()) => return Ok(Some(lock)),
-                Err(TryLockError::WouldBlock) if tokio::time::Instant::now() < deadline => {
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                }
-                Err(TryLockError::WouldBlock) => return Ok(None),
-                Err(TryLockError::Error(e)) => return Err(failed(e)),
-            }
-        }
+        lock_file(&self.file("lock"), wait).await
     }
 
     fn in_use(&self) -> String {
@@ -902,13 +907,7 @@ impl Place {
         if bytes.len() > MAX_FILE {
             return Err("the session is too large to be kept".into());
         }
-        let (file, new) = (self.file("json"), self.file("new"));
-        // One that a command cut short left there.
-        remove(&new)?;
-        write_new_private(&new, &bytes)?;
-        std::fs::rename(new.path(), file.path())
-            .and_then(|()| File::open(&self.dir)?.sync_all())
-            .map_err(|e| format!("cannot write {file}: {e}"))
+        replace_file(&self.file("json"), &self.file("new"), &bytes)
     }
 
     /// Writes `session` over the one that is `file`. Where that fails, this command alone goes
@@ -972,6 +971,7 @@ impl Place {
             // Nobody signs in with a key: the API's own text says what helps.
             advice: s.by_key().is_none().then_some("sign in again"),
             may_pass: false,
+            home_is_over: false,
         };
         if s.until <= OffsetDateTime::now_utc() {
             ended.why.push_str(" by this machine's clock");
@@ -984,7 +984,8 @@ impl Place {
                 return if s.lasts(Duration::ZERO, refused) {
                     Ok(self.not_renewed(&s, &e))
                 } else {
-                    Err(settled(e))
+                    // Of a switch, the session that it was made of is gone.
+                    Err(settled(e + &self.when_over(&s, true)))
                 };
             }
             if ended.may_pass {
@@ -1006,6 +1007,9 @@ impl Place {
         let before = failed.take().map_or(0, |f| f.before + 1);
         if s.lasts(Duration::ZERO, refused) {
             return Ok(s.shown());
+        }
+        if !ended.may_pass && self.is_current {
+            return Err(settled(ended.why + &self.when_over(&s, ended.home_is_over)));
         }
         let why = match ended.advice {
             Some(advice) => format!("{}: {advice}", ended.why),
@@ -1046,6 +1050,9 @@ impl Place {
             ));
         }
         if !is_below(&s.organization, path) {
+            if self.is_current && customer_in(path).is_none() {
+                return Err(not_the_platform(&self.name));
+            }
             let what_does = match customer_in(path) {
                 Some(_) => {
                     "for another organization, sign in there with `torngat login`, or make a session \
@@ -1170,7 +1177,11 @@ impl Place {
                 .clone()
         };
         let of = place.read()?;
-        if of.home.is_some() || of.organization != home.organization || !of.whose.is(&s.whose) {
+        if of.home.is_some()
+            || of.organization != home.organization
+            || of.cluster != s.cluster
+            || !of.whose.is(&s.whose)
+        {
             return Err(format!(
                 "the session {} was made of the session {}, which is another one now: remove it \
                  (`torngat --session {} logout`) and go there again",
@@ -1231,6 +1242,8 @@ impl Place {
                 "does not renew the session"
             };
             ended.why = format!("the API {what} ({e})");
+            // Said here, not by the API.
+            ended.home_is_over = s.home.is_some() && e.settled && e.status == 0;
             let lost = u32::from(e.status == MADE);
             let lost = lost + self.lost.fetch_add(lost, Ordering::Relaxed);
             if is_for_later(&e) {
@@ -1442,12 +1455,13 @@ impl Place {
             Account::SuperAdmin => Whose::SuperAdmin {},
             Account::User => Whose::LocalUser {
                 uid: made.answer.who["subject"].as_str().unwrap_or("").into(),
+                user_name: made.answer.who["user_name"].as_str().map(Into::into),
             },
         };
         let s = Session::of(c, organization.clone(), whose, None, &made);
         // Another local user than the one whose session is here. Theirs, just made, is not left behind.
         let is_free = match &s.whose {
-            Whose::LocalUser { uid } if uid.is_empty() => {
+            Whose::LocalUser { uid, .. } if uid.is_empty() => {
                 Err("the API's answer does not say which user signed in".into())
             }
             whose => self.is_free(c, organization, None, Some(whose)),
@@ -1504,12 +1518,13 @@ impl Place {
             session: home.name.clone(),
             organization: of.organization.clone(),
         };
-        if let Ok(there) = self.read()
-            && (there.organization != *to
-                || there.home.as_ref() != Some(&from)
-                || there.cluster != of.cluster)
-        {
-            return Err(self.taken_by("that is not one of these", "--as"));
+        if let Some(there) = self.read_if_there()? {
+            if there.cluster != of.cluster {
+                return Err(self.taken_by(&there.of_another_cluster(), "--as"));
+            }
+            if there.organization != *to || there.home.as_ref() != Some(&from) {
+                return Err(self.taken_by("that is not one of these", "--as"));
+            }
         }
         let made = home.switched_to(c, to, true).await;
         let made = made.map_err(|e| format!("no session at {to}: {e}"))?;
@@ -1534,7 +1549,7 @@ impl Place {
         let lock = self.lock(LOCK_WAIT).await?.ok_or_else(|| self.in_use())?;
         let cluster = c.ca().cluster().to_string();
         let whose = Whose::ServiceAccount(by.clone());
-        if let Ok(there) = self.read()
+        if let Some(there) = self.read_if_there()?
             && (there.organization != *to || !there.whose.is(&whose) || there.cluster != cluster)
         {
             return Err(self.taken_by("that is not one of these", "--as"));
@@ -1643,6 +1658,41 @@ impl Place {
     }
 }
 
+/// Has the lock `file`; `None` if another command still has it after `wait`. The lock's file stays: one that is
+/// removed could be held by one command and made again by the next.
+async fn lock_file(file: &FileArg, wait: Duration) -> Result<Option<File>, String> {
+    let failed = |e| format!("cannot lock {file}: {e}");
+    let lock = File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(file.path())
+        .map_err(failed)?;
+    let deadline = tokio::time::Instant::now() + wait;
+    loop {
+        match lock.try_lock() {
+            Ok(()) => return Ok(Some(lock)),
+            Err(TryLockError::WouldBlock) if tokio::time::Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Err(TryLockError::WouldBlock) => return Ok(None),
+            Err(TryLockError::Error(e)) => return Err(failed(e)),
+        }
+    }
+}
+
+/// Puts `bytes` in `file` in one step, by way of `new` beside it. Its lock is held.
+fn replace_file(file: &FileArg, new: &FileArg, bytes: &[u8]) -> Result<(), String> {
+    // One that a command cut short left there.
+    remove(new)?;
+    write_new_private(new, bytes)?;
+    let folder = file.path().parent().unwrap_or(file.path());
+    std::fs::rename(new.path(), file.path())
+        .and_then(|()| File::open(folder)?.sync_all())
+        .map_err(|e| format!("cannot write {file}: {e}"))
+}
+
 /// Removes `file` if it is there.
 fn remove(file: &FileArg) -> Result<(), String> {
     match std::fs::remove_file(file.path()) {
@@ -1671,11 +1721,10 @@ fn private(file: &FileArg, m: &std::fs::Metadata, mode: &str) -> Result<(), Stri
     Ok(())
 }
 
-/// The one session of `dir`; `None` if there is none. A super admin's counts only where there is no other:
-/// a person's commands go on as that person.
-fn only(dir: PathBuf) -> Result<Option<Place>, String> {
-    let entries = match std::fs::read_dir(&dir) {
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+/// Every session of `dir`, by its name.
+fn places(dir: &std::path::Path) -> Result<Vec<Place>, String> {
+    let entries = match std::fs::read_dir(dir) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
         entries => entries.map_err(|e| format!("cannot read {}: {e}", dir.display()))?,
     };
     let mut places: Vec<Place> = entries
@@ -1683,9 +1732,16 @@ fn only(dir: PathBuf) -> Result<Option<Place>, String> {
             let file = e.ok()?.file_name();
             Name::new(file.to_str()?.strip_suffix(".json")?).ok()
         })
-        .map(|name| Place::new(dir.clone(), name))
+        .map(|name| Place::new(dir.to_owned(), name))
         .collect();
     places.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(places)
+}
+
+/// The one session of `dir`; `None` if there is none. A super admin's counts only where there is no other:
+/// a person's commands go on as that person.
+fn only(dir: &std::path::Path) -> Result<Option<Place>, String> {
+    let mut places = places(dir)?;
     let names: Vec<_> = places.iter().map(|p| p.name.to_string()).collect();
     if places.len() > 1 {
         let of_people = |p: &Place| !p.is_the_super_admin_s();
@@ -1722,6 +1778,8 @@ pub(crate) fn of_account(
 /// Who acts.
 pub(crate) enum Chosen {
     Session(Box<Place>),
+    /// The current one, for its own organization; for another one, a session that goes with it.
+    Current(Box<Place>, Name),
     /// Whose key is in the file given, or in the one of the default place, which is not there.
     KeyFile,
     /// The one of the default place: for the operators' API.
@@ -1729,7 +1787,7 @@ pub(crate) enum Chosen {
 }
 
 /// Who acts: the session or the key file given, of both the one of the option before the one of the
-/// variable; else the administrator's key of the default place, else the only session.
+/// variable; else the current session, else the administrator's key of the default place, else the only session.
 pub(crate) fn chosen(cli: &Cli) -> Result<Chosen, String> {
     let key = match (&cli.session, &cli.key_file) {
         (Some(_), Some(_)) => match (cli.session_option, cli.key_option) {
@@ -1743,6 +1801,11 @@ pub(crate) fn chosen(cli: &Cli) -> Result<Chosen, String> {
         },
         (Some(_), None) => false,
         (None, Some(_)) => true,
+        (None, None) if let Some(current) = cli.acts_with() => {
+            let current = current.clone()?;
+            let place = Box::new(current.place()?);
+            return Ok(Chosen::Current(place, current.organization));
+        }
         (None, None) if config_file("admin.pem")?.exists() => return Ok(Chosen::AdministratorKey),
         (None, None) => false,
     };
@@ -1755,7 +1818,7 @@ pub(crate) fn chosen(cli: &Cli) -> Result<Chosen, String> {
 
 /// The session that asks the customers' API beside an administrator's key.
 pub(crate) fn the_only() -> Result<Place, String> {
-    only(config_file("sessions")?)?.ok_or_else(|| {
+    only(&config_file("sessions")?)?.ok_or_else(|| {
         "an administrator's key does nothing in a customer's organization, and there is no session: \
          sign in with `torngat login`, or give a service account's key with --key-file. Nothing was \
          sent"
@@ -1767,14 +1830,31 @@ fn named_or_only(cli: &Cli) -> Result<Option<Place>, String> {
     let dir = config_file("sessions")?;
     match &cli.session {
         Some(name) => Ok(Some(Place::new(dir, name.clone()))),
-        None => only(dir),
+        None => only(&dir),
     }
 }
 
-/// Removes the session's file, whatever the API says, and ends the session there.
+/// Removes the session's file, whatever the API says, and ends the session there. Of the current session
+/// what says that it is stays, so that no other one takes its place by itself.
 pub(crate) async fn logout(cli: &Cli) -> Result<(), String> {
-    let place = named_or_only(cli)?.ok_or("there is no session")?;
-    if let Some(s) = place.remove(LOCK_WAIT).await? {
+    let (current, place) = match (&cli.session, &cli.current) {
+        (None, Some(current)) => {
+            let current = current.as_ref().map_err(Clone::clone)?;
+            (Some(current), current.place_to_remove()?)
+        }
+        (_, current) => {
+            let place = named_or_only(cli)?.ok_or("there is no session")?;
+            let current = current.as_ref().and_then(|c| c.as_ref().ok());
+            (current.filter(|c| c.is_kept_in(&place)), place)
+        }
+    };
+    let removed = place.remove(LOCK_WAIT).await;
+    if let Some(current) = current
+        && !place.file("json").path().exists()
+    {
+        current.say_removed();
+    }
+    if let Some(s) = removed? {
         let given = cli.api_given.then_some(&cli.api[..]);
         place.sign_out(s, given).await?;
     }
@@ -1785,11 +1865,14 @@ pub(crate) async fn logout(cli: &Cli) -> Result<(), String> {
 #[derive(clap::Args, Debug)]
 pub(crate) struct SwitchArgs {
     /// The organization to switch to
-    #[arg(value_parser = crate::common::parse_name)]
-    organization: Name,
-    /// The name to keep the session there by. Default: the organization's
+    #[arg(value_name = "ORG", value_parser = crate::common::parse_name, required_unless_present = "none")]
+    organization: Option<Name>,
+    /// The name to keep the session there by, which is made anew. Default: the organization's
     #[arg(long = "as", value_name = "NAME", value_parser = crate::common::parse_name)]
     name: Option<Name>,
+    /// Have no current session: commands choose one as before the first switch
+    #[arg(long, conflicts_with_all = ["organization", "name"])]
+    none: bool,
 }
 
 #[derive(clap::Args, Debug)]
@@ -1824,17 +1907,6 @@ fn say_made(to: &Name, place: &Place, told: Told, with: &str) {
         place.name
     );
     print(&output::sanitize(text.as_bytes()));
-}
-
-/// `torngat org switch`: a session at another organization for the one chosen, which is at the person's own.
-pub(crate) async fn switch(c: &Client, a: &SwitchArgs) -> Result<(), String> {
-    let c = c.customer()?;
-    let to = &a.organization;
-    let place = kept_at(to, a.name.as_ref())?;
-    let home = c.session().ok_or("this needs your session (--session)")?;
-    let told = place.keep_switch(c, home, to).await?;
-    say_made(to, &place, told, &format!("the session {}", home.name));
-    Ok(())
 }
 
 /// `torngat service-account impersonate`: a session as a service account of another organization, for the

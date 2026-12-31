@@ -47,7 +47,7 @@ use crate::issuer::{Issuer, known_error};
 use crate::login_file;
 use crate::output::sanitize;
 use crate::provider::read_ca;
-use crate::session::{Account, AtProvider, Place, Refresh, Secret, SignedIn, Told};
+use crate::session::{self, Account, AtProvider, Place, Refresh, Secret, SignedIn, Told};
 
 mod passkey;
 
@@ -281,6 +281,7 @@ pub(crate) async fn login(cli: &Cli, a: &LoginArgs) -> Result<(), String> {
         );
     }
     note_a_key_file(cli, name);
+    session::follow(cli, &place).await;
     Ok(())
 }
 

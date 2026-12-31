@@ -89,26 +89,33 @@ The rule above is `POST /v1/orgs/acme/denyRules?deny_rule_id=partner-reads-prod`
 
 ## Switch to another organization
 
-`torngat org switch` keeps a session at the other organization. It does not switch yet: later commands need `--session ORG`.
-
 Once both have agreed, sign in at your own organization as always ([Signing in](sign-in.md)), then:
 
 ```sh
-torngat --session partner org switch acme     # of the session `partner`, a new one named `acme`
-torngat --session acme whoami                # you, with "guest": true
-torngat --session acme logout                # leaves acme, and not your own organization
+torngat org switch acme       # makes a session at acme, says as whom, and later commands act there
+torngat whoami                # you, with "guest": true
+torngat org switch partner    # back at your own organization
 ```
 
+- The switch is for every terminal of your user on this machine, until the next one. To keep one terminal at another
+  organization, set `TORNGAT_SESSION` there to the name of a session: `export TORNGAT_SESSION=acme`.
+- Every change says on standard error where it is made, before it is sent: `organization: acme (session acme)`.
+- A command that names another organization (`--org`, `ORG/NAME`, `--project ORG/PROJECT`) acts in that one, for that command alone:
+  with your own session, or with another switch from it that you made before. If there is none, it stops and sends nothing.
+- To leave acme for good, end its session: `torngat --session acme logout`. That does not end the one at your own organization.
+  If it was the current one, commands fail until you say where to go on: `torngat org switch partner`.
+- What happens when the session is over, and how to have no current session at all, is in
+  [The current session](../admin/cli.md#the-current-session).
 - You do not sign in again: the session there is made of the one you have at your own organization, and **ends with it**. When
   you sign out at your own, you are out everywhere. A switch lasts until your own session is to be renewed; the client then makes
   another one by itself, until your own ends.
-- Give it another name with `--as NAME`.
+- Give it another name with `--as NAME`. Commands name a session with `--session NAME`.
 - You are out at once when your organization changes or stops the identity provider you signed in with, and when either
   organization changes **anything** of what it says of the other: a half taken back, but also the other direction added. That ends
   the switches of the people of both. Where the agreement still holds, or is made again, you switch again: `torngat` does it by
   itself. A console that is open there closes within about a minute.
 - `you cannot switch to that organization` is one answer for every reason: ask the administrators of both whether each said its
-  half (`torngat external-org show`), and check the name. From a switched session you switch nowhere else: use the session at your own.
+  half (`torngat external-org show`), and check the name. You are switched from your own organization each time, also when you are at a third one now.
 - 256 sessions of the people and the service accounts of one organization fit in another, 8 of them yours.
 
 ## Before you agree

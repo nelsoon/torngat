@@ -1805,6 +1805,10 @@ instance's link cleared (one transaction).
   the nonce is made of, the file.
   `torngat org switch` makes one at another organization of a session kept beside it, whose name its file holds (`home`): it is
   renewed by another switch, after that session is renewed if it must be, and holds nothing of the provider's.
+  It also makes that session, or the person's own where they go back, the current one (`session/current.rs`): `~/.config/torngat/current` names the
+  session, its organization and its cluster, and no secret. `chosen` takes it after what is named and before `admin.pem` and the only session, once in a
+  command. A request for another organization is made by the session that goes with it (`Client::or_linked`), and the client prints
+  in which organization the first change is made (`Client::say_organization`).
   With a service account's key, `torngat service-account impersonate` (`--key-file`, `--from`, `--external-id`) makes an impersonation. `whose` then
   says where the key's file is and the key's fingerprint, of which organization the account is, and whom it acts as with which
   reference: every request has the key and the token, and the next impersonation is asked for with the key alone, also when the file has

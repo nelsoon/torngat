@@ -25,7 +25,7 @@ async fn a_group_is_managed_by_the_commands() {
     let o = u.ok("group add-member acme/dev marie").await;
     assert_eq!(o.json()["status"]["member_count"], 1);
     // The group has no role.
-    assert_eq!(o.stderr, "");
+    assert_eq!(o.stderr, IN_ACME);
     let list = u.ok("group list --org acme").await.stdout;
     let row: Vec<_> = list.lines().nth(1).unwrap().split_whitespace().collect();
     assert_eq!(row, ["dev", &uid, "1", "Dev"], "{list}");
@@ -137,7 +137,7 @@ async fn a_code_of_who_is_put_into_an_admin_group_is_warned_of() {
     let line = ["group", "add-member", "acme/dev", "marie"];
     for unseen in ["/users/marie", "/roleBindings", "/eligibilities"] {
         let o = u.ok("group remove-member acme/dev marie").await;
-        assert_eq!(o.stderr, "");
+        assert_eq!(o.stderr, IN_ACME);
         let api = u.e.api_failing(Arc::new(move |_, path, _| {
             path.ends_with(unseen).then_some(403)
         }));

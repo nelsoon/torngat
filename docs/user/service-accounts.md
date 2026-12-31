@@ -204,7 +204,8 @@ its end. The key stays in its file, which must stay where it is: the session is 
 [replace the key](#put-a-new-key-in-place-of-an-old-one), put the new one in the same file: the next command makes a new session with it.
 
 - Give `--session` with each command. `TORNGAT_KEY_FILE` alone, or a key at the default place, makes a command use the key and not the session.
-- **With a second session on the machine, commands ask for `--session`**, also those that needed none before.
+- **With a second session on the machine, commands ask for `--session`**, also those that needed none before, unless you have a
+  [current session](../admin/cli.md#the-current-session): they use that one. This session is never the current one.
 - When `logout` says that the API did not end the session, whoever has a copy of its file and the key can use it for the time that it
   tells. Delete the key if that must not be.
 

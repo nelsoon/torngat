@@ -81,7 +81,7 @@ pub(crate) enum OperationCmd {
 
 /// Runs the command: its exit status, or why it failed.
 pub(crate) async fn run(c: &Client, cli: &Cli, cmd: &OperationCmd) -> Result<ExitCode, String> {
-    let all = format!("{}/operations", project_path(cli.project.as_deref())?);
+    let all = format!("{}/operations", project_path(cli.project()?)?);
     match cmd {
         OperationCmd::List => show_list(c, cli, &all, &output::OPERATIONS).await?,
         OperationCmd::Get { id } => {
@@ -114,7 +114,7 @@ pub(crate) async fn follow(
             "the API took the request, but its answer is not an operation to wait for".into(),
         );
     };
-    let path = format!("{}/operations/{id}", kind.within(cli.project.as_deref())?);
+    let path = format!("{}/operations/{id}", kind.within(kind.project_of(cli)?)?);
     if op["done"] != true {
         let (how, again) = way_back(place(&path));
         note(&format!("operation {id} began; to {how} again: {again}"));

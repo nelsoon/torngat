@@ -21,6 +21,8 @@ use super::*;
 
 #[path = "login.rs"]
 mod login;
+#[path = "switch.rs"]
+mod switch;
 
 const PROJECTS: &str = "/v1/orgs/acme/projects";
 const WHOAMI: &str = "/v1/orgs/acme/whoami";
@@ -72,6 +74,8 @@ struct State {
     renewable: HashMap<String, OffsetDateTime>,
     /// The switches, by their token, with that of the session each was made of, and the key that made it.
     switches: HashMap<String, (String, Option<AdminFingerprint>)>,
+    /// The organization that each is at, by its token.
+    at: HashMap<String, String>,
     /// The key of the service account that may make one.
     service: Option<AdminFingerprint>,
     /// An administrator's key: judged alone, whatever token is beside it, and good for all but a switch.
@@ -381,7 +385,8 @@ fn api_double(state: Arc<Mutex<State>>) -> axum::Router {
         if token.starts_with("torngatv1") {
             let made = s.switches.get(&token);
             let holds = made.is_some_and(|(home, by)| s.sessions.contains_key(home) && *by == key);
-            if !holds || !req.uri.path().starts_with("/v1/orgs/partner/") {
+            let at = s.at.get(&token).cloned().unwrap_or_default();
+            if !holds || !req.uri.path().starts_with(&format!("/v1/orgs/{at}/")) {
                 s.sessions.remove(&token);
             }
         }
@@ -478,10 +483,16 @@ fn api_double(state: Arc<Mutex<State>>) -> axum::Router {
                         "external_id": REFERENCE})
                 } else {
                     assert!(!token.is_empty());
-                    json!({"organization": "partner"})
+                    let to = match body["organization"] == "third" {
+                        true => "third",
+                        false => "partner",
+                    };
+                    json!({"organization": to})
                 };
                 assert_eq!(body, asked);
                 let made = switch_token(s.made + 1);
+                let to = body["organization"].as_str().unwrap().to_owned();
+                s.at.insert(made.clone(), to);
                 s.switches.insert(made.clone(), (token, key));
                 (made, None)
             } else if renewal {
@@ -616,14 +627,19 @@ async fn a_session_sends_its_token_without_a_certificate_and_to_its_organization
     for (_, file) in &kept {
         std::fs::remove_file(file).unwrap();
     }
-    for args in [
-        &["whoami"][..],
-        &["api", "GET", "/v1/orgs/acme/projects"],
-        &["org", "switch", "partner"],
+    const NO_KEY: &str = "does nothing in a customer's organization";
+    for (args, why) in [
+        (&["whoami"][..], NO_KEY),
+        (&["api", "GET", "/v1/orgs/acme/projects"], NO_KEY),
+        // It takes no key at all.
+        (
+            &["org", "switch", "partner"],
+            "there is no session: sign in first",
+        ),
     ] {
         let o = s.run(args).await;
         assert_eq!(o.code, 1, "{args:?}");
-        for says in ["does nothing in a customer's organization", "torngat login"] {
+        for says in [why, "torngat login"] {
             assert!(o.stderr.contains(says), "{args:?}: {}", o.stderr);
         }
     }
@@ -1560,7 +1576,9 @@ async fn a_person_goes_to_another_organization() {
     let again = [sent(SWITCH, session_token(0)), sent(LEAVE, switch_token(1))];
     assert_eq!(s.sent(), again);
     let o = s.run(&["--session", "partner", "logout"]).await;
-    assert_eq!((o.code, o.stderr.as_str()), (0, ""));
+    let said = "note: partner was the current session, and no other takes its place: \
+                `torngat org switch ORG`, or `torngat org switch --none`\n";
+    assert_eq!((o.code, o.stderr.as_str()), (0, said));
     assert_eq!(s.sent(), [sent(LEAVE, switch_token(2))]);
     assert!(!s.path("partner.json").exists() && s.path("acme.json").exists());
     assert!(s.state().sessions.contains_key(&session_token(0)));
@@ -2105,7 +2123,8 @@ async fn a_command_whose_session_lasts_does_not_wait_for_the_next_one() {
     s.state().not_yet = [(0, None)].into();
     let begun = std::time::Instant::now();
     let o = s.run(&READ_THEN_CHANGE).await;
-    assert_eq!((o.code, o.stderr.as_str()), (0, ""));
+    let said = "organization: acme (session acme)\n";
+    assert_eq!((o.code, o.stderr.as_str()), (0, said));
     assert!(begun.elapsed().as_secs() < 20, "{:?}", begun.elapsed());
     let sent = s.sent();
     assert_eq!((sent.len(), sent[0].0.as_str()), (3, EXCHANGE));
@@ -2114,7 +2133,7 @@ async fn a_command_whose_session_lasts_does_not_wait_for_the_next_one() {
     let lock = std::fs::File::create(s.path("acme.lock")).unwrap();
     lock.lock().unwrap();
     let o = s.run(&READ_THEN_CHANGE).await;
-    assert_eq!((o.code, o.stderr.as_str()), (0, ""));
+    assert_eq!((o.code, o.stderr.as_str()), (0, said));
     assert_eq!((s.sent().len(), s.state().forms.len()), (2, 1));
 }
 

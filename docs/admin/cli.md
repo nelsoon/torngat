@@ -96,14 +96,14 @@ no option to skip the check.
   [what you cannot do there](organizations.md#what-you-cannot-do-in-a-customers-organization)). The key is never taken on the command line, never printed, and never sent: the
   client proves it in the TLS handshake. See [Administrator keys](#administrator-keys).
 - `--session NAME` (`TORNGAT_SESSION`): act with a [session](../user/sign-in.md), a person's sign-in or a service account's impersonation in another
-  organization, not with a key file alone. Without it, the key file that you name is used; else, for the operators' API, the one at its default place, if it is there; else
-  the one session there is. Of a session and a key file both given, an option goes before a variable; both as options, or both as
+  organization, not with a key file alone. Without it, the key file that you name is used; else the [current session](#the-current-session), if there is one;
+  else, for the operators' API, the key file at its default place, if it is there; else the one session there is. Of a session and a key file both given, an option goes before a variable; both as options, or both as
   variables, are refused. `torngat login` makes one, `torngat login --user` one of a [local user](../user/sign-in.md#sign-in-with-a-passkey), and `torngat login --super-admin` one of the organization's [super admin](../user/sign-in.md#the-super-admin), which is used
   without `--session` only when there is no other. A session keeps the API's addresses and the CA certificate it was made with: they are used when neither
   `--api` nor `TORNGAT_API`, or neither `--ca-file` nor `TORNGAT_CA_FILE`, is given. `torngat whoami` says who the API takes you for (with a key, give
   `--organization`), and `torngat logout` ends a session and removes it. `torngat org switch ORG` makes one at another organization
-  of the session you have ([external organizations](../user/external-organizations.md#switch-to-another-organization)),
-  or of a service account's key ([service accounts](../user/service-accounts.md#use-it-in-your-program)): that session is used
+  of the session you have ([external organizations](../user/external-organizations.md#switch-to-another-organization)), and the current one.
+  `torngat service-account impersonate` makes one of a service account's key ([service accounts](../user/service-accounts.md#use-it-in-your-program)): that session is used
   beside the key, whose file it names, and only with the key it was made with: another key in the file makes a new one.
 - `--project ORG/PROJECT` (`TORNGAT_PROJECT`): for volumes, instances, and the images and networks of a project. A delete
   (`access revoke` and `tag detach` too) in the project of the variable first prints on standard error what goes, whole:
@@ -119,6 +119,45 @@ create or a delete again may mean that the first one was done. When the constrai
 `503` says that nothing was made; so it does for its custom constraints. A wrong command line
 exits with 2. Hidden characters in what the server says (control, bidi and zero-width characters) are shown as
 `^X` or `\u{XXXX}` in tables, errors and console output, and as JSON escapes in JSON.
+
+A change in a customer's organization says first, on standard error, where it is made and with what:
+`organization: acme (session acme)`, or `organization: acme (key in the file given to --key-file or TORNGAT_KEY_FILE)`. It is said once in
+a command, before the first change is sent, also by `torngat api`. A read, a sign-in and what is of the platform say nothing. Standard output stays
+as it is.
+
+### The current session
+
+`torngat org switch ORG` makes a session the current one: later commands act with it when they name no other session and no key file, in
+every terminal of this user, until the next switch. If you never switch, there is none, and commands choose as they always did.
+
+| To | Run |
+|---|---|
+| Switch to an organization, or back to your own | `torngat org switch ORG` |
+| Say which of several sessions there | `torngat --session NAME org switch ORG` |
+| Keep one terminal at another organization | `export TORNGAT_SESSION=NAME` in that terminal |
+| Have no current session again | `torngat org switch --none` |
+
+- Where you have a session of your own at ORG, that one is current, and nothing is asked of the API. Else one is made of your session at your own
+  organization ([external organizations](../user/external-organizations.md#switch-to-another-organization)).
+- **Nothing takes its place by itself.** When the current session is over, or signed out, or another one has its name, commands fail and
+  say what to run: no other session and no key file is used.
+- From a current session that cannot be used, `org switch ORG` goes only to a session that is there, of the same person at the same
+  cluster. To go to another one, or to have one made, name it: `torngat --session NAME org switch ORG`.
+- A session of another person at ORG is never taken unasked either: name it. The command says as whom you act.
+- The administrator's key at `~/.config/torngat/admin.pem` is not used by itself while a session is current: a command of the platform fails,
+  sends nothing, and says to give `--key-file ~/.config/torngat/admin.pem`.
+- `--org` can be left out of `list` commands, of `catalog` and of `custom-constraint test`: they ask in the organization of the current session.
+  (`provider list`, `role list`, `suspension list` and `access` want it.) A delete always wants the organization typed.
+- A command that names another organization acts there, for that command alone, with a session that was made of the same sign-in. If there is
+  none, it sends nothing.
+- `TORNGAT_PROJECT` with a project of another organization than the current session's is refused: unset it, or type `--project`.
+- When there is a current session, a new `torngat login` is the current one from then on. One with `TORNGAT_SESSION` set is not, nor the
+  super admin's, nor what `torngat service-account impersonate` makes: these are used with `--session`.
+- `torngat logout` signs out of the current session. Switch, or run `torngat org switch --none`, before the next command.
+- `org switch` is refused while `TORNGAT_SESSION` or `TORNGAT_KEY_FILE` is set, as later commands there would not follow it.
+
+Which session is current is in `~/.config/torngat/current`, with its organization, its cluster and who signed in
+(a local user's uid, or a hash). It holds no secret.
 
 ## Nodes
 

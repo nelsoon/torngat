@@ -57,7 +57,7 @@ use catalog::CatalogCmd;
 use common::{
     HOST_NETWORK, IMAGE, INSTANCE, NETWORK, NODE, NODE_REGISTRATION, PLATFORM_IMAGE, POOL,
     PROVIDER_NETWORK, Read, VOLUME, VOLUME_TYPE, answer, ca_file, config_file, create, crud,
-    key_file, parse, patch_read, patch_spec, print, print_json, read,
+    key_file, org_and_project, parse, patch_read, patch_spec, print, print_json, read,
 };
 use compute::{ImageArgs, ImageCmd, InstanceCmd, image_body, instance_body, parse_ssh_keys};
 use custom_constraint::CustomConstraintCmd;
@@ -135,13 +135,15 @@ struct Cli {
     /// The key file (certificate and private key, PEM) of an administrator, made with `torngat
     /// admin-key new`, or of a service account (`torngat service-account key create`): the client
     /// proves this key to the API. An administrator's does nothing in a customer's organization.
-    /// Default: ~/.config/torngat/admin.pem, for the operators' API alone
+    /// Default: ~/.config/torngat/admin.pem, for the operators' API alone, and not while a session is the
+    /// current one
     #[arg(long, global = true, env = "TORNGAT_KEY_FILE", value_parser = path_arg())]
     key_file: Option<PathBuf>,
     /// The session to act with, by its name: a person's sign-in, or an impersonation
     /// (`torngat service-account impersonate`), in place of a key file. An option goes before a variable,
-    /// of --key-file and this; both as options, or both as variables, are refused. Default: the one
-    /// session there is; not for the operators' API if there is a key file
+    /// of --key-file and this; both as options, or both as variables, are refused. Default: the current
+    /// one (`torngat org switch`), else the one session there is, but not for the operators' API if there is a
+    /// key file
     #[arg(long, global = true, env = "TORNGAT_SESSION", value_parser = common::parse_name)]
     session: Option<torngat_api::Name>,
     /// Whether --key-file and --session were given as options, not by their variables.
@@ -149,6 +151,9 @@ struct Cli {
     key_option: bool,
     #[arg(skip)]
     session_option: bool,
+    /// Which session is current, if one is.
+    #[arg(skip)]
+    current: Option<Result<session::Current, String>>,
     /// Whether --api was given, as an option or by its variable.
     #[arg(skip)]
     api_given: bool,
@@ -169,6 +174,30 @@ impl Cli {
     /// The API's addresses as given, the customers' and the operators'.
     fn apis(&self) -> http::Given<'_> {
         (&self.api, &self.platform_api)
+    }
+
+    /// The current session, where the command acts with it: neither another one nor a key file is given.
+    fn acts_with(&self) -> Option<&Result<session::Current, String>> {
+        let named = self.session.is_some() || self.key_file.is_some();
+        self.current.as_ref().filter(|_| !named)
+    }
+
+    /// `ORG/PROJECT`, of the option or its variable. The variable may have been set before a switch: one that
+    /// names another organization than the current session is refused.
+    fn project(&self) -> Result<Option<&str>, String> {
+        let named = self.project.as_deref();
+        if let (false, Some(project)) = (self.project_typed, named)
+            && let Some(Ok(current)) = self.acts_with()
+            && let Some((org, _)) = org_and_project(project)
+            && org != current.organization
+        {
+            return Err(format!(
+                "TORNGAT_PROJECT names a project of {org}, and the current session is of {}: unset it, or \
+                 type --project ORG/PROJECT. Nothing was sent",
+                current.organization
+            ));
+        }
+        Ok(named)
     }
 }
 
@@ -384,11 +413,76 @@ const DELETE_UNTYPED: &str = "the delete of a volume, an instance or a project's
      --project ORG/PROJECT on the command line (TORNGAT_PROJECT is not enough for it: none of them \
      can be brought back). Nothing was sent";
 
+/// Whose `--org` may be left out while a session is current: they then ask in its organization. None of them
+/// deletes, gives or takes away: for that the organization is typed.
+const IN_THE_CURRENT: [&[&str]; 13] = [
+    &["project", "list"],
+    &["folder", "list"],
+    &["service-account", "list"],
+    &["user", "list"],
+    &["group", "list"],
+    &["external-org", "list"],
+    &["deny-rule", "list"],
+    &["custom-constraint", "list"],
+    &["custom-constraint", "test"],
+    &["tag", "key", "list"],
+    &["catalog", "images"],
+    &["catalog", "volume-types"],
+    &["catalog", "networks"],
+];
+
+/// `command`, in which the `--org` of the command at `path` is `organization` where it is not given.
+fn with_default(
+    command: clap::Command,
+    path: &[&str],
+    organization: &'static str,
+) -> clap::Command {
+    let Some((name, rest)) = path.split_first() else {
+        return command.mut_args(|arg| match arg.get_id() == "org" {
+            true => arg.required(false).default_value(organization),
+            false => arg,
+        });
+    };
+    command.mut_subcommands(|sub| match sub.get_name() == *name {
+        true => with_default(sub, rest, organization),
+        false => sub,
+    })
+}
+
+/// [`parse_with`] the organization of the `current` session in place of an `--org` that is not given, if the
+/// command acts with that session.
+fn parse_args(
+    args: &[std::ffi::OsString],
+    current: Option<Result<session::Current, String>>,
+) -> Result<Cli, clap::Error> {
+    let organization = current.as_ref().and_then(|c| c.as_ref().ok());
+    let organization = organization.map(|c| c.organization.clone());
+    let mut cli = parse_with(args, organization.as_ref())?;
+    cli.current = current;
+    if organization.is_some() && cli.acts_with().is_none() {
+        // For who acts otherwise the organization is needed as always.
+        let current = cli.current.take();
+        cli = parse_with(args, None)?;
+        cli.current = current;
+    }
+    Ok(cli)
+}
+
 /// `args` as a command, and how some of its options were given. A delete that loses data
 /// ([`DELETE_UNTYPED`]) whose project was not typed is refused here, before anything else is done. A
 /// platform image (`--platform`) is in no project.
-fn parse_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<Cli, clap::Error> {
+fn parse_with(
+    args: &[std::ffi::OsString],
+    organization: Option<&torngat_api::Name>,
+) -> Result<Cli, clap::Error> {
     let mut command = Cli::command();
+    if let Some(organization) = organization {
+        // For the parser it lasts as long as the program.
+        let organization = organization.to_string().leak();
+        for path in IN_THE_CURRENT {
+            command = with_default(command, path, organization);
+        }
+    }
     let matches = command.try_get_matches_from_mut(args)?;
     let cli = Cli::from_arg_matches(&matches);
     let mut cli = cli.map_err(|e| e.format(&mut command))?;
@@ -418,25 +512,31 @@ fn client(cli: &Cli) -> Result<Client, String> {
     let with_key = || Client::new(cli.apis(), &key_file(cli)?, &ca_file(cli));
     match session::chosen(cli)? {
         Chosen::Session(session) => with_session(cli)(*session),
+        Chosen::Current(session, organization) => {
+            let (from, with) = (session.again(), with_session(cli));
+            let find = move |to: &torngat_api::Name| with(from.linked(to)?);
+            Ok(with_session(cli)(*session)?.or_linked(organization, find))
+        }
         Chosen::KeyFile => with_key(),
         Chosen::AdministratorKey => {
             let with_session = with_session(cli);
-            let find = || with_session(session::the_only()?);
+            let find = move || with_session(session::the_only()?);
             Ok(with_key()?.or_session(find))
         }
     }
 }
 
 /// What makes the client of a session, with what `cli` gives.
-fn with_session(cli: &Cli) -> impl FnOnce(Place) -> Result<Client, String> + Send + use<> {
+fn with_session(cli: &Cli) -> impl Fn(Place) -> Result<Client, String> + Send + Sync + use<> {
     let given = cli.api_given.then(|| cli.api.clone());
     let platform_api = cli.platform_api.clone();
     let ca_file = cli.ca_file.is_some().then(|| ca_file(cli));
     move |session| {
         let (apis, ca, key) = session.api()?;
         session.say_if_super_admin()?;
-        let ca = ca_file.map_or(Ok(ca), |file| ClusterCa::read(&file))?;
-        Client::signed_in((&given.unwrap_or(apis), &platform_api), session, key, ca)
+        let ca = ca_file.as_ref().map_or(Ok(ca), ClusterCa::read)?;
+        let apis = given.as_ref().unwrap_or(&apis);
+        Client::signed_in((apis, &platform_api), session, key, ca)
     }
 }
 
@@ -513,11 +613,11 @@ async fn run_plain(cli: &Cli, body: Option<zeroize::Zeroizing<Vec<u8>>>) -> Resu
         }
         Command::Login(a) => return login::login(cli, a).await,
         Command::Logout => return session::logout(cli).await,
+        Command::Org(OrgCmd::Switch(a)) => return session::switch(cli, a).await,
         _ => {}
     }
     let client = client(cli)?;
     let c = &client;
-    let project = cli.project.as_deref();
     match &cli.command {
         Command::Org(cmd) => tenancy::org(c, cli, cmd).await,
         Command::Folder(cmd) => tenancy::folder(c, cli, cmd).await,
@@ -609,7 +709,7 @@ async fn run_plain(cli: &Cli, body: Option<zeroize::Zeroizing<Vec<u8>>>) -> Resu
             roles,
             peer_address,
         }) => {
-            let path = NODE.item_path(project, name)?;
+            let path = NODE.item_path(None, name)?;
             let roles: std::collections::BTreeSet<_> = roles.0.iter().collect();
             let mut spec = json!({ "roles": roles });
             if let Some(a) = peer_address {
@@ -652,7 +752,7 @@ async fn run_plain(cli: &Cli, body: Option<zeroize::Zeroizing<Vec<u8>>>) -> Resu
                 .map(drop)
         }
         Command::Node(NodeCmd::SetHostVersion { name, version }) => {
-            let path = NODE.item_path(project, name)?;
+            let path = NODE.item_path(None, name)?;
             // An empty argument is not the request to clear it, which the API takes from an empty
             // string too.
             if version.is_empty() {
@@ -716,14 +816,17 @@ async fn run_plain(cli: &Cli, body: Option<zeroize::Zeroizing<Vec<u8>>>) -> Resu
             size_gib,
         }) => create(c, &VOLUME, cli, name, volume_body(volume_type, *size_gib)).await,
         Command::Volume(VolumeCmd::Resize { name, size_gib }) => {
-            let path = VOLUME.item_path(project, name)?;
+            let path = VOLUME.item_path(cli.project()?, name)?;
             patch_spec(c, &path, json!({"size_gib": size_gib}))
                 .await
                 .map(drop)
         }
         Command::Instance(InstanceCmd::Read(k)) => read(c, &INSTANCE, cli, k).await,
         Command::Instance(InstanceCmd::Console { name, bytes }) => {
-            let mut path = format!("{}/consoleOutput", INSTANCE.item_path(project, name)?);
+            let mut path = format!(
+                "{}/consoleOutput",
+                INSTANCE.item_path(cli.project()?, name)?
+            );
             if let Some(b) = bytes {
                 let _ = write!(path, "?bytes={b}");
             }
@@ -823,12 +926,12 @@ async fn run_plain(cli: &Cli, body: Option<zeroize::Zeroizing<Vec<u8>>>) -> Resu
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
-    let args: Vec<_> = std::env::args_os().skip(1).collect();
-    if armoured(&args, |v| std::env::var_os(v)) {
+    let all: Vec<_> = std::env::args_os().collect();
+    if armoured(all.get(1..).unwrap_or_default(), |v| std::env::var_os(v)) {
         eprintln!("error: {ARMOUR_REFUSED}");
         return ExitCode::from(2);
     }
-    let cli = parse_args(std::env::args_os()).unwrap_or_else(|e| without_input(e).exit());
+    let cli = parse_args(&all, session::current()).unwrap_or_else(|e| without_input(e).exit());
     // `torngat api`'s body is read first: one that holds a private key is refused before
     // anything else, as a usage error.
     let data = match &cli.command {
@@ -949,6 +1052,44 @@ mod tests {
             found.extend(old.map(|old| format!("{path}: {old}")));
         }
         assert!(found.is_empty(), "{found:#?}");
+    }
+
+    /// The organization of the current session is the default of every `--org` that is needed otherwise, and of
+    /// none of a command that deletes, gives or takes away. Positional ones stay needed.
+    #[test]
+    fn the_current_organization_is_the_default_of_lists_alone() {
+        type Found = Vec<(Vec<String>, bool)>;
+        fn orgs(command: &clap::Command, path: &[String], out: &mut Found) {
+            let org = command
+                .get_arguments()
+                .find(|a| a.get_long() == Some("org"));
+            if let Some(org) = org {
+                // By its text: the scan of `torngat-pki` takes clap's own name for this for one of TLS.
+                let has_default = !format!("{org:?}").contains("default_vals: []");
+                assert!(!(has_default && org.is_required_set()), "{path:?}");
+                if has_default || org.is_required_set() {
+                    out.push((path.to_vec(), has_default));
+                }
+            }
+            for sub in command.get_subcommands() {
+                orgs(sub, &[path, &[sub.get_name().to_owned()]].concat(), out);
+            }
+        }
+        let (mut before, mut after) = (Found::new(), Found::new());
+        orgs(&Cli::command(), &[], &mut before);
+        let command = IN_THE_CURRENT
+            .into_iter()
+            .fold(Cli::command(), |c, path| with_default(c, path, "acme"));
+        orgs(&command, &[], &mut after);
+        assert_eq!(before.len(), IN_THE_CURRENT.len());
+        for ((path, had), (same, has)) in before.iter().zip(&after) {
+            assert_eq!((path, *had, *has), (same, false, true));
+            let last = path.last().unwrap().as_str();
+            assert!(
+                ["list", "test"].contains(&last) || path[0] == "catalog",
+                "{path:?}"
+            );
+        }
     }
 
     /// The first word of a command line of `torngat` that names no command or option of it.

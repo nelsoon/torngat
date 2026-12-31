@@ -23,6 +23,10 @@ mod user;
 /// The file, in the test's directory, of the CA that [`Env`]'s API is verified against.
 const CA: &str = "cluster-ca.pem";
 
+/// What a command says first of a change in the organization `acme`, with the key of [`command`].
+const IN_ACME: &str =
+    "organization: acme (key in the file given to --key-file or TORNGAT_KEY_FILE)\n";
+
 struct Out {
     code: i32,
     stdout: String,
@@ -162,6 +166,9 @@ fn command(
         // Relative to the test's directory, or any text (a key pasted there by mistake).
         .env("TORNGAT_KEY_FILE", key_file)
         .env("HOME", dir.join("home"))
+        // No program is found, so that no `torngat login` of a test opens the real browser. A test that is of the
+        // browser puts its own program there.
+        .env("PATH", dir.join("no-programs"))
         .env_remove("TORNGAT_SESSION")
         .env_remove("TORNGAT_PROJECT");
     match ca {
@@ -1340,7 +1347,7 @@ async fn an_organization_sets_the_limits_of_a_project() {
     let set = ["project", "quota", "set", "acme/web", "--vcpus", "9"];
     let o = e.ok(&set).await;
     let said = "The limits that were set cannot be read: those not given now are none.";
-    assert_eq!(o.stderr.trim_end(), said);
+    assert_eq!(o.stderr, format!("{said}\n{IN_ACME}"));
     assert_eq!(limits("get acme/web").await, json!({"vcpus": 9}));
 
     for args in [
@@ -2054,12 +2061,12 @@ async fn roles_are_given_and_taken_back() {
     let o = e
         .ok(&access(&["grant", "admin", "user:corp/b/ob"], ORG))
         .await;
-    assert_eq!(o.stderr, "");
+    assert_eq!(o.stderr, IN_ACME);
     let bob = o.json()["metadata"]["uid"].as_str().unwrap().to_owned();
     let o = e
         .ok(&access(&["grant", "viewer", "group:corp/ops"], WEB))
         .await;
-    assert_eq!(o.stderr, "");
+    assert_eq!(o.stderr, IN_ACME);
     let ops = o.json()["metadata"]["uid"].as_str().unwrap().to_owned();
     refused(
         &access(&["grant", "viewer", "group:corp/ops"], WEB),
@@ -2113,7 +2120,7 @@ async fn roles_are_given_and_taken_back() {
         e.run(&args).await
     };
     let o = run(revoke(&ops, &["--project", "acme/web"])).await;
-    assert_eq!((o.code, o.stderr.as_str()), (0, ""));
+    assert_eq!((o.code, o.stderr.as_str()), (0, IN_ACME));
     // An id is one part of the path, whatever is in it.
     for id in [&ops[..], "a/../b?c"] {
         let o = run(revoke(id, &["--project", "acme/web"])).await;
@@ -2192,7 +2199,8 @@ async fn roles_on_a_folder() {
         let args: Vec<_> = args.iter().map(|a| (*a).to_owned()).collect();
         let var = Some(("TORNGAT_PROJECT", "acme/web"));
         let o = exec_with(&e, &e.api, &args, var, b"").await;
-        assert_eq!((o.code, o.stderr.as_str()), (0, ""), "{args:?}");
+        let said = if args[1] == "list" { "" } else { IN_ACME };
+        assert_eq!((o.code, o.stderr.as_str()), (0, said), "{args:?}");
         o
     };
     let grant = ["access", "grant", "viewer", "user:corp/ann"];
@@ -2505,7 +2513,8 @@ async fn a_role_changed_meanwhile_is_read_again() {
         "{}",
         o.stderr
     );
-    assert_eq!(o.stderr.lines().count(), 1, "{}", o.stderr);
+    let said = o.stderr.strip_prefix(IN_ACME).unwrap();
+    assert_eq!(said.lines().count(), 1, "{}", o.stderr);
     assert!(!o.stderr.contains('\u{1b}'), "{}", o.stderr);
     let o = e.exec(&args, "key", &api).await;
     assert_eq!(o.code, 1, "{}", o.stdout);
@@ -2579,7 +2588,8 @@ async fn deny_rules_are_made_listed_and_deleted() {
                 --except group:corp/ops --permission storage.volumes.delete \
                 --permission compute.instances.delete";
     let o = ok(made).await;
-    let take_back = |rule: &str| format!("to take it back: torngat deny-rule delete acme/{rule}\n");
+    let take_back =
+        |rule: &str| format!("{IN_ACME}to take it back: torngat deny-rule delete acme/{rule}\n");
     assert_eq!(o.stderr, take_back("no-deletes"));
     let rule = o.json();
     let node = json!({"kind": "project", "org": "acme", "project": "prod"});
@@ -2820,7 +2830,7 @@ async fn custom_constraints_are_made_changed_and_deleted() {
     ]);
     let o = ok(&made).await;
     let take_back = "to take it back: torngat custom-constraint delete acme/size\n";
-    assert_eq!(o.stderr, take_back);
+    assert_eq!(o.stderr, format!("{IN_ACME}{take_back}"));
     let shown = o.json();
     assert_eq!(shown["on"], json!(["create", "update"]), "both by default");
     assert_eq!(shown["expression"], small);
@@ -3049,7 +3059,9 @@ async fn tags_are_defined_attached_and_taken_off() {
     };
     let ok = async |args: &str| {
         let o = run(args).await;
-        assert_eq!((o.code, o.stderr.as_str()), (0, ""), "{args}");
+        let reads = args.contains(" list ") || args.contains(" show ");
+        let said = if reads { "" } else { IN_ACME };
+        assert_eq!((o.code, o.stderr.as_str()), (0, said), "{args}");
         o
     };
     let refused = async |args: &str, code: i32, why: &str| {
@@ -3120,9 +3132,9 @@ async fn tags_are_defined_attached_and_taken_off() {
     // It takes the place of `prod`, in a project that the command line does not show.
     let o = of_variable("tag attach env=dev").await;
     let said = "attaching env=dev to orgs/acme/projects/web (project of TORNGAT_PROJECT)\n";
-    assert_eq!((o.code, o.stderr.as_str()), (0, said));
+    assert_eq!((o.code, o.stderr), (0, format!("{said}{IN_ACME}")));
     let o = of_variable("tag attach env=prod --org acme").await;
-    assert_eq!((o.code, o.stderr.as_str()), (0, ""));
+    assert_eq!((o.code, o.stderr.as_str()), (0, IN_ACME));
 
     // The project of the variable alone is not one to empty, whatever is confirmed.
     let o = of_variable("tag detach --all --confirm web").await;
@@ -3303,7 +3315,7 @@ async fn a_warning_of_few_administrators_says_who_can_help() {
         let revoke = ["access", "revoke", "x", "--org=acme"];
         let o = e.exec(&revoke, "key", &api).await;
         assert_eq!(o.code, 0, "{}", o.stderr);
-        assert_eq!(o.stderr, said, "{admins} {state:?}");
+        assert_eq!(o.stderr, format!("{IN_ACME}{said}"), "{admins} {state:?}");
     }
     e.store.shutdown().await.unwrap();
 }
@@ -6606,7 +6618,7 @@ async fn a_delete_in_the_project_of_the_variable_is_careful() {
         let after = e.ok(&[kind, "get", name, project]).await.stdout;
         assert_eq!(after, before);
         let o = e.ok(&[&untyped[..], &[project]].concat()).await;
-        assert_eq!(o.stderr, "");
+        assert_eq!(o.stderr, IN_ACME);
     }
     e.store.shutdown().await.unwrap();
 }
