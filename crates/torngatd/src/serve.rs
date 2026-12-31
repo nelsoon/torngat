@@ -1215,15 +1215,18 @@ mod tests {
     }
 
     /// The root steps of the serving program's unit: the liveness stream's directory (#144 S2-8b)
-    /// and the consoles' (#571), which an older base image without that user goes without (`-`).
-    const ROOT_STEPS: [&str; 2] = [
+    /// and those of the consoles (#571), for the operators' program and for the customers', which an
+    /// older base image without that user goes without (`-`).
+    const ROOT_STEPS: [&str; 3] = [
         "+/usr/bin/install -d -m 2750 -o torngat-serving -g torngat-scheduling \
          /run/torngat-controller/heard",
+        "+/usr/bin/install -d -m 2750 -o torngat-serving -g torngat-platform \
+         /run/torngat-controller/console-platform",
         "-+/usr/bin/install -d -m 2750 -o torngat-serving -g torngat-tenant \
          /run/torngat-controller/console",
     ];
 
-    /// S6-N1 (#144 S2-6e): its unit runs it as its own user, with no capability, two root steps
+    /// S6-N1 (#144 S2-6e): its unit runs it as its own user, with no capability, three root steps
     /// (the liveness stream's directory, #144 S2-8b; the consoles', #571), a directory of its own,
     /// and no access to the controller program's directory nor to the node's state; `/run` is
     /// read-only to it but for those socket directories, the agent's socket hidden. Nothing enables
@@ -1307,7 +1310,9 @@ mod tests {
     /// (status 226 otherwise, measured on systemd 257 for the controller program's).
     #[test]
     fn the_liveness_directory_is_made_by_root() {
-        use crate::seam_sockets::{CONSOLES, HEARD, SCHEDULING_USER, SEAM_DIR, TENANT_USER};
+        use crate::seam_sockets::{
+            CONSOLES, HEARD, PLATFORM_USER, SCHEDULING_USER, SEAM_DIR, TENANT_USER,
+        };
         let unit = include_str!(
             "../../../image/sysext/tree/usr/lib/systemd/system/torngat-controller-serve.service"
         );
@@ -1322,14 +1327,17 @@ mod tests {
         let step = |group, dir: &str| {
             format!("+/usr/bin/install -d -m {mode} -o {SERVING_USER} -g {group} {dir}")
         };
+        // Where the operators' program's consoles will be served: no program binds there yet.
+        let operators = format!("{SEAM_DIR}/console-platform");
         let steps = [
             step(SCHEDULING_USER, &heard),
+            step(PLATFORM_USER, &operators),
             format!("-{}", step(TENANT_USER, &consoles)),
         ];
         assert_eq!(values(unit, "ExecStartPre"), steps);
         assert_eq!(steps, ROOT_STEPS);
         assert_eq!(values(unit, "User"), [SERVING_USER]);
-        let writes = format!("-{heard} -{consoles}");
+        let writes = format!("-{heard} -{operators} -{consoles}");
         assert_eq!(values(unit, "ReadWritePaths"), [writes]);
         assert_eq!(values(unit, "ReadOnlyPaths"), ["/run"]);
         // The parent: root's, made by the unit this one starts after.
@@ -1342,7 +1350,7 @@ mod tests {
                 .any(|u| u == "torngat-controller.service")
         );
         let users = include_str!("../../../image/mkosi.extra/usr/lib/sysusers.d/torngat.conf");
-        for user in [SERVING_USER, SCHEDULING_USER, TENANT_USER] {
+        for user in [SERVING_USER, SCHEDULING_USER, PLATFORM_USER, TENANT_USER] {
             let made = format!("u! {user} ");
             assert!(users.lines().any(|l| l.starts_with(&made)), "{user}");
         }

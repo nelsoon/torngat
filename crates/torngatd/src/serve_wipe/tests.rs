@@ -166,6 +166,10 @@ fn each_wipe_unit_the_agent_starts_runs_its_own_wipe() {
         Cmd::ServeWipe { .. }
     ));
     assert!(matches!(
+        runs(crate::agent_side::PLATFORM_WIPE_UNIT),
+        Cmd::PlatformWipe { .. }
+    ));
+    assert!(matches!(
         runs(crate::agent_side::TENANT_WIPE_UNIT),
         Cmd::TenantWipe { .. }
     ));

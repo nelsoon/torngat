@@ -314,6 +314,24 @@ and the metadata service only, until the node restarts. To remove them without a
 find /run/torngat-meta -type f ! -name table.json -delete
 ```
 
+## A program for the operators' API, which serves nothing yet
+
+A controller and a standby controller have one more program, the operators' program: `torngatd platform`, unit
+`torngat-controller-platform.service`, as the user `torngat-platform`, with its directory in
+`/var/lib/torngat-controller-platform`. The operators' API moves to it in a later version; until then the serving program answers it as
+before, at the same addresses.
+
+- **The node needs a host image that has the user `torngat-platform`** (`getent passwd torngat-platform` on the node shows
+  it): every one that has `torngat-tenant` does. Without it the controller program does not start: its log says that a step
+  before its start failed, with this user's name. Install [the host image](#updating-a-nodes-operating-system) first.
+- It starts, stops and restarts with the controller program: do not enable or start it yourself. Its log is
+  `journalctl -u torngat-controller-platform`.
+- A later host update's trial boot is marked good on a controller or a standby controller only when this program, too,
+  has run for 30 seconds without restarting.
+- When a node's membership ends, and at `torngatd member reset`, its directory is emptied too.
+- To go back to the previous version, nothing needs to be done: that version does not start this program and leaves its
+  directory, which is empty.
+
 ## The customers' API runs in a program of its own (breaking)
 
 A controller has a fourth program, the customers' program: `torngatd tenant`, unit `torngat-controller-tenant.service`,
@@ -347,7 +365,7 @@ stage`](#updating-a-nodes-operating-system), which keeps the node's data.
 - **If `systemctl cat torngat-controller-schedule` finds no such unit on the node, install the extension first there all the
   same**, and the host image right after: the new host image waits at its first start for
   [the scheduling program](#the-scheduling-runs-in-a-program-of-its-own-breaking), which only the extension has.
-- The host image makes the program's user, and one more, `torngat-platform`, that nothing uses yet (`getent passwd
+- The host image makes the program's user, and that of [the operators' program](#a-program-for-the-operators-api-which-serves-nothing-yet), `torngat-platform` (`getent passwd
   torngat-tenant torngat-platform` on the node shows both).
 - A later host update's trial boot is marked good on a controller or a standby controller only when this program, too,
   has run for 30 seconds without restarting.
@@ -2612,8 +2630,8 @@ release say otherwise: the new system's check at its first start may wait for a 
 Update one controller at a time, and wait until it is back (`torngat node list` shows it connected, and `confirmed
 <version>` after the operating system's update) before the next. Installing an extension is not a trial: the previous
 one is not put back if a program of the new one fails once it is started. On a controller, check afterwards that
-`systemctl is-active torngat-controller torngat-controller-serve torngat-controller-schedule torngat-controller-tenant`
-prints `active` four times, and still does a minute later.
+`systemctl is-active torngat-controller torngat-controller-serve torngat-controller-schedule torngat-controller-platform torngat-controller-tenant`
+prints `active` five times, and still does a minute later.
 
 Which platform version a node runs: `PLATFORM` in `torngat node list` (`status.host.platform_version` in
 `torngat node get NAME`; `-` while none runs), or on the node `torngatd --version`.

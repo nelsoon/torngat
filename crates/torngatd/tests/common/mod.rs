@@ -190,6 +190,12 @@ pub fn serving(data: &Path) -> PathBuf {
     beside_ctl(data, "serve")
 }
 
+/// The operators' program's directory, as [`serving`] is the serving program's: `<its name>-platform`.
+#[allow(dead_code)]
+pub fn platform(data: &Path) -> PathBuf {
+    beside_ctl(data, "platform")
+}
+
 /// The customers' program's directory, as [`serving`] is the serving program's: `<its name>-tenant`.
 #[allow(dead_code)]
 pub fn tenant(data: &Path) -> PathBuf {

@@ -172,8 +172,8 @@ pub enum Caller {
     Scheduling,
     /// The customers' API (`torngatd tenant`, user `torngat-tenant`; #571).
     Tenant,
-    /// The operators' API (#571): a program of its own later, until then the serving program's
-    /// work. Nothing connects as it yet.
+    /// The operators' program (`torngatd platform`, user `torngat-platform`; #571), which serves
+    /// nothing yet: until it does, the operators' API is the serving program's work.
     Platform,
 }
 
@@ -894,6 +894,18 @@ impl Seam {
             h.platform = None;
             h.backup = None;
             seam.caller = Caller::Tenant;
+        }
+        seam
+    }
+
+    /// The operators' program's handle (#571) on what this one, of the first form, is on: under that
+    /// caller's lists, with the operations it was given but the volumes' keys', which no call of those
+    /// lists asks. In the second form as [`Seam::for_customers`].
+    pub fn for_operators(&self) -> Self {
+        let mut seam = self.clone();
+        if let Some(h) = seam.here_mut() {
+            h.platform = None;
+            seam.caller = Caller::Platform;
         }
         seam
     }

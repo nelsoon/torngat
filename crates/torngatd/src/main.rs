@@ -61,6 +61,7 @@ mod node_key;
 mod offline;
 mod own_ak;
 mod own_certs;
+mod platform;
 mod program;
 mod promotion;
 mod recover;
@@ -489,11 +490,10 @@ enum Cmd {
         /// Ends when its standard input closes (the agent that started it as a child is gone).
         #[arg(long, hide = true)]
         with_parent: bool,
-        /// Tests only: the seam's socket directories are DIR/serve, DIR/schedule and DIR/tenant,
+        /// Tests only: the seam's socket directories are DIR/serve, /schedule, /platform and /tenant,
         /// made by this program (mode 2750, its own group), and its sockets admit its own user.
-        /// Without it (a node): /run/torngat-controller/serve, /schedule and /tenant, made by root
-        /// steps of its unit, for the users torngat-serving, torngat-scheduling and
-        /// torngat-tenant.
+        /// Without it (a node): those of /run/torngat-controller, made by root steps of its unit, for
+        /// the users torngat-serving, torngat-scheduling, torngat-platform and torngat-tenant.
         #[arg(long, value_name = "DIR", hide = true)]
         seam_dir: Option<PathBuf>,
     },
@@ -538,6 +538,21 @@ enum Cmd {
     /// program and hears of the nodes from the serving program, over their sockets, and opens
     /// nothing until the controller program answers.
     Schedule {
+        /// Ends when its standard input closes (the agent that started it as a child is gone).
+        #[arg(long, hide = true)]
+        with_parent: bool,
+        /// Tests only: the controller program's --seam-dir, run by this program's own user.
+        #[arg(long, value_name = "DIR", hide = true)]
+        seam_dir: Option<PathBuf>,
+    },
+    /// The operators' program (#571): the operators' API in a process of its own, on every member of
+    /// the store. It serves nothing yet: `torngatd serve` has that API's listeners. Run by
+    /// `torngat-controller-platform.service` as the user torngat-platform, never as root; it asks the
+    /// controller program over its socket, and opens nothing until that one answers.
+    Platform {
+        /// Its state directory.
+        #[arg(long, default_value = platform::DATA)]
+        data: PathBuf,
         /// Ends when its standard input closes (the agent that started it as a child is gone).
         #[arg(long, hide = true)]
         with_parent: bool,
@@ -611,6 +626,13 @@ enum Cmd {
     #[command(name = "serve-wipe", hide = true)]
     ServeWipe {
         #[arg(long, default_value = "/var/lib/torngat-controller-serve")]
+        data: PathBuf,
+    },
+    /// Empties what an ended membership left in the operators' program's directory, as `serve-wipe`
+    /// does the serving program's. Run by `torngat-controller-platform-wipe.service`.
+    #[command(name = "platform-wipe", hide = true)]
+    PlatformWipe {
+        #[arg(long, default_value = platform::DATA)]
         data: PathBuf,
     },
     /// Empties what an ended membership left in the customers' program's directory, as `serve-wipe`
@@ -1781,14 +1803,15 @@ async fn run(
     // the socket the program asks on.
     let (stop_membership, membership_stopped) = tokio::sync::watch::channel(false);
     let (stop_serving, mut serving_stopped) = tokio::sync::watch::channel(false);
-    // Whether the controller's directory, the serving program's or the customers' program's is
-    // there (`/var/lib/torngat-controller`, and that with `-serve` and `-tenant`, beside
+    // Whether the controller's directory or one of the other programs' is there
+    // (`/var/lib/torngat-controller`, and that with `-serve`, `-platform` and `-tenant`, beside
     // `/var/lib/torngat`): a node that never was a member has none, and the agent has none made
     // for it (the wipes' units would make them). Their metadata alone: the agent opens nothing in
     // them.
     let cdata = controller_dir(&data)?;
     let leftovers = may_exist(&cdata)
         || may_exist(&agent_side::serving_dir(&cdata))
+        || may_exist(&agent_side::platform_dir(&cdata))
         || may_exist(&agent_side::tenant_dir(&cdata));
     let supervised = supervisor(&data, socket, child)?;
     // What the node reports of its membership (`status.membership`), in its first registration
@@ -2822,6 +2845,8 @@ impl Services {
                 Err(format!("seam server (serving) stopped: {r:?}").into()),
             r = &mut self.seam.scheduling =>
                 Err(format!("seam server (scheduling) stopped: {r:?}").into()),
+            r = &mut self.seam.platform =>
+                Err(format!("seam server (operators) stopped: {r:?}").into()),
             r = ended(&mut self.seam.tenant) =>
                 Err(format!("seam server (customers) stopped: {r:?}").into()),
             s = ending.any() => return s,
@@ -2903,14 +2928,16 @@ struct KeysSide {
 /// What the controller program's seam servers serve (#144 S2-6d): on the serving socket, the
 /// controller's own handle (its operations that sign and `Volume.Key`, with one table of open TPM
 /// challenges) with this node and its backup; on the scheduling socket, the scheduling code's
-/// handle; on the customers' program's, the first of these under that caller's lists, without the
-/// backup and `Volume.Key` ([`torngat_seam::Seam::for_customers`]); and beside each, the peer
+/// handle; on the operators' program's, the first of these under that caller's lists, without
+/// `Volume.Key` ([`torngat_seam::Seam::for_operators`]); on the customers' program's, the same
+/// without the backup too ([`torngat_seam::Seam::for_customers`]); and beside each, the peer
 /// transport's read index, the member records, the cluster's uid and the CA's certificate. The
 /// serving socket carries the boot attestation's `relay`, the one the controller was given. What the
 /// scheduling program says of its scheduler is given out on the serving socket ([`KeysSide::seam`]).
 struct SeamHandles {
     serving: torngat_seam::Seam,
     scheduling: torngat_seam::Seam,
+    platform: torngat_seam::Seam,
     tenant: torngat_seam::Seam,
     source: Arc<dyn torngat_members::leader::ReadIndexed>,
     records: torngat_members::leader::Records,
@@ -2983,13 +3010,11 @@ async fn start_keys_side(
         name: node.clone(),
         cluster: *uid,
     });
+    let serving = (ctl.seam.clone().with_node(node.clone())).with_backup_operations(backups);
     let seam = SeamHandles {
-        serving: ctl
-            .seam
-            .clone()
-            .with_node(node.clone())
-            .with_backup_operations(backups),
-        tenant: ctl.seam.clone().with_node(node.clone()).for_customers(),
+        platform: serving.for_operators(),
+        tenant: serving.for_customers(),
+        serving,
         scheduling: ctl.scheduling_seam(),
         source: Arc::new(torngat_peer::read::ReadIndexClient::new(
             wired.dialer.clone(),
@@ -3083,16 +3108,15 @@ impl KeysSide {
                 program,
             )
         };
-        // One, made as the sockets are bound: the time without a scheduling program counts from now.
-        let says = torngat_seam::SchedulerSays::default();
-        let serving = server(h.serving.clone().with_scheduler_says(says.clone()))?
-            .with_relay(h.relay.clone());
-        let scheduling = server(h.scheduling.clone().with_scheduler_says(says))?;
-        let tenant = server(h.tenant.clone())?;
+        let serving = server(&h.serving)?.with_relay(h.relay.clone());
+        let scheduling = server(&h.scheduling)?;
+        let platform = server(&h.platform)?;
+        let tenant = server(&h.tenant)?;
         let sockets = at.bind()?;
         Ok(seam_sockets::SeamServers {
             serving: (serving, sockets.serving),
             scheduling: (scheduling, sockets.scheduling),
+            platform: (platform, sockets.platform),
             tenant: sockets.tenant.map(|s| (tenant, s)),
         })
     }
@@ -3677,6 +3701,19 @@ async fn main_async() -> Res<()> {
         }
         Cmd::ControllerWipe { data, socket } => program::wipe(data, socket).await,
         Cmd::ServeWipe { data } => serve_wipe::wipe(&data),
+        Cmd::Platform {
+            data,
+            with_parent,
+            seam_dir,
+        } => {
+            platform::platform(platform::Args {
+                data,
+                with_parent,
+                seam_dir,
+            })
+            .await
+        }
+        Cmd::PlatformWipe { data } => serve_wipe::wipe_platform(&data),
         Cmd::Tenant {
             data,
             api_tls,
@@ -4703,8 +4740,9 @@ mod tests {
         ));
         let scheduling = scheduling.expect("an explicit TimeoutStopSec in seconds");
         assert_eq!(scheduling + serving + parts, Duration::from_secs(109));
-        // The customers' program's, stopped before both too, beside the scheduling program (#571):
-        // neither unit names the other, so neither stop waits and the longer of the two counts.
+        // The operators' and the customers' program's, stopped before both too, beside the scheduling
+        // program (#571): none of the three units names another, so no stop waits and the longest of
+        // the three counts.
         let units = [
             include_str!(
                 "../../../image/sysext/tree/usr/lib/systemd/system/torngat-controller-tenant.service"
@@ -4712,8 +4750,13 @@ mod tests {
             include_str!(
                 "../../../image/sysext/tree/usr/lib/systemd/system/torngat-controller-schedule.service"
             ),
+            include_str!(
+                "../../../image/sysext/tree/usr/lib/systemd/system/torngat-controller-platform.service"
+            ),
         ];
         let tenant = timeout(units[0]).expect("an explicit TimeoutStopSec in seconds");
+        let platform = timeout(units[2]).expect("an explicit TimeoutStopSec in seconds");
+        assert!(platform <= scheduling && serve::STOP_LIMIT < platform);
         // The formula program's stop comes after the customers' program's, its only client (#561). Its
         // unit for conditions has the same lines and does not name it
         // (`the_unit_for_conditions_is_the_first_but_for_its_name_and_its_view`): both stop at once.
@@ -4729,10 +4772,14 @@ mod tests {
             include_str!("../../../image/sysext/tree/usr/lib/systemd/system/torngat-web.service");
         let web = timeout(web).expect("an explicit TimeoutStopSec in seconds");
         assert!(web <= scheduling, "{web:?}");
-        for (unit, other) in units.iter().zip(["schedule", "tenant"]) {
-            let named = format!("torngat-controller-{other}.service");
-            let names = |l: &str| !l.starts_with('#') && l.contains(&named);
-            assert!(!unit.lines().any(names), "{named}");
+        for (at, unit) in units.iter().enumerate() {
+            for (_, other) in (["tenant", "schedule", "platform"].iter().enumerate())
+                .filter(|(other, _)| *other != at)
+            {
+                let named = format!("torngat-controller-{other}.service");
+                let names = |l: &str| !l.starts_with('#') && l.contains(&named);
+                assert!(!unit.lines().any(names), "{named}");
+            }
         }
         // With room for systemd's own time around the ones it kills (0.3 s measured).
         assert!(scheduling + serving + parts + Duration::from_secs(2) < STOP_LIMIT);
@@ -4759,7 +4806,7 @@ mod tests {
     /// the order parent first, with the owner, group and mode the program checks before it binds
     /// (`torngat_seam::server::DIRECTORY_MODE`) and where the program binds on a node
     /// ([`seam_sockets::SEAM_DIR`]); no other command of the unit runs with full privileges; the
-    /// sandbox lets it write in those three directories only; and the base image makes the users
+    /// sandbox lets it write in those four directories only; and the base image makes the users
     /// they name.
     #[test]
     fn the_seam_s_directories_are_made_by_root_in_a_directory_of_root_s() {
@@ -4800,10 +4847,14 @@ mod tests {
                 format!("+/usr/bin/install -d -m 0755 -o root -g root {dir}"),
                 child(seam_sockets::SERVE, "torngat-serving"),
                 child(seam_sockets::SCHEDULE, "torngat-scheduling"),
+                child(seam_sockets::PLATFORM, "torngat-platform"),
                 // `-`: on a base image from before that user this step fails, and the controller
                 // program starts without that socket.
                 format!("-{}", child(seam_sockets::TENANT, "torngat-tenant")),
-                // The customers' program's own (#571): its unit has no root step.
+                // The operators' and the customers' program's own (#571): their units have no root step.
+                format!(
+                    "+/usr/bin/install -d -m {mode} -o torngat-platform -g torngat-serving {dir}/uploads-platform"
+                ),
                 format!(
                     "-+/usr/bin/install -d -m {mode} -o torngat-tenant -g torngat-serving {dir}/{}",
                     seam_sockets::TENANT_UPLOADS
@@ -4830,14 +4881,15 @@ mod tests {
         assert_eq!(
             writable,
             [format!(
-                "-{dir}/{} -{dir}/{} -{dir}/{}",
+                "-{dir}/{} -{dir}/{} -{dir}/{} -{dir}/{}",
                 seam_sockets::SERVE,
                 seam_sockets::SCHEDULE,
+                seam_sockets::PLATFORM,
                 seam_sockets::TENANT
             )]
         );
         assert!(settings.contains(&"ProtectSystem=strict"));
-        // /run read-only but for those three: strict alone leaves it writable once a setting such as
+        // /run read-only but for those four: strict alone leaves it writable once a setting such as
         // ProtectProc= or ProtectControlGroups= mounts it again (measured on systemd 257).
         assert!(settings.contains(&"ReadOnlyPaths=/run"));
         assert!(settings.contains(&"User=torngat-controller"));
@@ -4846,6 +4898,7 @@ mod tests {
         for user in [
             "torngat-serving",
             "torngat-scheduling",
+            "torngat-platform",
             "torngat-tenant",
             "torngat-formulas",
             "torngat-formulas-conditions",
@@ -4946,6 +4999,8 @@ mod tests {
             &[]
         };
         assert_eq!(flags("tenant"), [&of_a_node[..], for_tests].concat());
+        // It serves nothing yet (#571).
+        assert_eq!(flags("platform"), ["data", "with_parent", "seam_dir"]);
         let flags = flags("serve");
         let want = [
             "data",
@@ -7002,6 +7057,7 @@ mod tests {
             for which in [
                 seam_sockets::SERVE,
                 seam_sockets::SCHEDULE,
+                seam_sockets::PLATFORM,
                 seam_sockets::TENANT,
             ] {
                 let socket = seam_sockets::socket_in(&d.join("seam"), which);

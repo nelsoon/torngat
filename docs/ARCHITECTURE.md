@@ -596,7 +596,7 @@ Only the API writes a type's record; the controller's passes read it, whether it
   `Register` as a malformed node status. A restore or a recovery drops it. The node is told a
   removal forced only from the leader's stored start of its force (below, RR-6).
 - A controller stops (SIGINT or SIGTERM) in this order: its scheduling program, which ends at once,
-  within its unit's 10 s (#144 S2-8c), and beside it the customers' program (#571), within its unit's 8 s; its serving program (S2-6e), whose API listeners and
+  within its unit's 10 s (#144 S2-8c), and beside it the operators' and the customers' program (#571), each within its unit's 8 s; its serving program (S2-6e), whose API listeners and
   control and join endpoints stop together (`Stop`: listening sockets closed at once, requests and
   calls in progress given `STOP_GRACE`, 1 s; connections accepted or queued before the socket closed
   are served in it too, their handshake given `STOP_HANDSHAKES`, 500 ms, and an API connection's first
@@ -2359,8 +2359,8 @@ Binding the keys to the controller program through the TPM is issue 223.
 
 ### The controller's three programs (step 2)
 
-**Status: the three programs run, and a fourth, which is the customers' API (#571, [below](#the-customers-program));
-the rest of step 2 is being built.** A member node runs
+**Status: the three programs run, and two more: the customers' API (#571, [below](#the-customers-program)) and the
+operators' program, which serves nothing yet ([below](#the-operators-program)); the rest of step 2 is being built.** A member node runs
 `torngatd controller` (the store and the keys), since S2-6e `torngatd serve` (the operators' API's listeners,
 the control and join endpoints, the node index), and since S2-8c `torngatd schedule` (the leader's
 passes). Since S2-2 the serving code (the API, the control service, the
@@ -2511,11 +2511,12 @@ S2-3c's operations are: plain functions in `crates/seam`) and Q399 (what the rem
   the socket and checks the kernel's credentials. Since S2-6d the unit's root steps
   (`ExecStartPre=+/usr/bin/install -d`) make `/run/torngat-controller` (root, 0755), then in it
   `serve` (`torngat-controller`, group `torngat-serving`, 2750) and `schedule` (the same with the
-  group `torngat-scheduling` since S2-8c), and since #571 `tenant` (group `torngat-tenant`) and
-  `uploads-tenant`, the customers' program's own (`torngat-tenant`, group `torngat-serving`; the last
-  two steps alone may fail); with the parent root's, a link put
+  group `torngat-scheduling` since S2-8c), and since #571 `platform` (group `torngat-platform`), `tenant` (group `torngat-tenant`), and the
+  directories of the two API programs' own sockets, `uploads-platform` and `uploads-tenant`
+  (`torngat-platform` and `torngat-tenant`, group `torngat-serving`; the two steps for the customers'
+  program alone may fail); with the parent root's, a link put
   where a step works (GNU `install -d` follows it and changes its target) can only be root's.
-  `/run` is read-only to the program (`ReadOnlyPaths=/run`) but for its own three, not `uploads-tenant`
+  `/run` is read-only to the program (`ReadOnlyPaths=/run`) but for its own four, not the `uploads-` two
   (`ReadWritePaths=`, each marked `-`: systemd sets up the namespace for the root steps too, before
   they made them). The program checks each directory's group against that of its client's user
   in `/etc/passwd`, and admits that user only. The users are in the base image's `sysusers.d`
@@ -2524,14 +2525,15 @@ S2-3c's operations are: plain functions in `crates/seam`) and Q399 (what the rem
   cannot start does not keep the store from starting), and nothing else starts them
   (`only_the_controller_program_s_unit_starts_the_serving_program`,
   `only_the_controller_program_s_unit_starts_the_scheduling_program`,
+  `only_the_controller_program_s_unit_starts_the_operators_program`,
   `only_the_controller_program_s_unit_starts_the_customers_program`). The scheduling program's unit
   is the serving program's line by line but for its network and its directory, which it lacks, and
   the host's shared memory and message queues, which it does not see (`PrivateIPC=yes`); it
   is ordered after the serving program's, so that it stops first. The serving program's unit
   (S2-6e) has no `[Install]`, names the controller program's under `After=` and `PartOf=` only, so
-  that a stop or a restart of that unit takes it along and stops it first; its two root steps make
+  that a stop or a restart of that unit takes it along and stops it first; its three root steps make
   the socket directories of the liveness stream (S2-8b, below) and of the consoles (#571, the local
-  channel below); its sandbox is the controller program's, with `/run` read-only but for those two
+  channel below: `console-platform`, where nothing is bound yet, and `console`); its sandbox is the controller program's, with `/run` read-only but for those three
   directories and that program's directory hidden
   (`the_serving_unit_runs_it_as_its_own_user_without_the_controller_s_state`,
   `the_liveness_directory_is_made_by_root`). Since S2-8d no unit of the three programs, of the
@@ -3063,7 +3065,7 @@ This unit serves the custom constraints. A second one, `torngat-formulas-conditi
   customers' program when memory is short. `GOMAXPROCS=8` is in the unit: Go starts threads by the number of
   processors before the program's first line, so a number that the program set would come too late.
 - *The boot check* asks that both are active on a member, where the extension has them (an older one may not). Its restarts do not count, unlike those
-  of the four programs: a customer's formula can end it, and none may keep a good image from being marked good.
+  of the other programs: a customer's formula can end it, and none may keep a good image from being marked good.
   A look between two runs does not start the 30 seconds over, but the last look must find both active. Each one's socket
   must be there too: a program that ends at each start is active for its unit, and makes none.
 - *No extension without it*: `image/build.sh --formulas PATH` puts it there with the licences of its modules, and the
@@ -3152,6 +3154,27 @@ no socket to another program, no call outward, nothing of a person. A browser ta
   Two cases do not show that text: where only the stylesheet changed, the page works without its looks; and a page of the new version works, but
   a leader of the old one may not know what it asks, and the page says that something went wrong. Both end with the update.
 
+#### The operators' program
+
+`torngatd platform` (`crates/torngatd/src/platform.rs`, #571), unit `torngat-controller-platform.service`, user
+`torngat-platform`, directory `/var/lib/torngat-controller-platform`. It is to be the operators' API, so that what does an
+administrator's operations holds no link to a node and no volume key, and what nodes reach does none of them. **It serves
+nothing yet**: the operators' listeners, their certificate and the platform's uploads are the serving program's, and move
+here next.
+
+- *Its socket* is `/run/torngat-controller/platform/seam.sock`, bound by the controller program under the operators' lists
+  (`Seam::for_operators`: `Caller::Platform`, with the backup, without `Volume.Key`). A member that does not run the
+  controller's services binds it too (`MemberSocket`), beside the serving program's, as operators reach such a member.
+- *Its life* is one run of the controller program, as the serving program's: it opens nothing but its directory's lock before
+  the first `Describe`, and ends with a failure on a fault of its client. Only the controller program's unit starts it, and
+  nothing waits for it.
+- *Its user* must be there: the root step that makes its socket's directory may not fail, unlike the customers' program's.
+  Every host image with the user `torngat-tenant` has it.
+- *Its end*: the agent and `member reset` empty its directory after the serving program's and before the customers'
+  program's, by `torngat-controller-platform-wipe.service` (`torngatd platform-wipe`), always, also where it never was.
+- *Its limits*: `OOMScoreAdjust=-500`, as the serving program, a `CPUWeight=` of 100 and 1,024 tasks. Its memory has no limit of its
+  own yet.
+
 #### The customers' program
 
 `torngatd tenant` (`crates/torngatd/src/tenant.rs`, #571), unit `torngat-controller-tenant.service`, user
@@ -3175,7 +3198,7 @@ the scheduler's state, which are the operators'.
 - *Its consoles* it asks of the serving program (`Consoles::by_channel`, the local channel, above). It counts them by
   organization (`crates/apiserver/src/shares.rs`: 16 sessions, 4 outputs), as that program is not told for whom it asks.
 
-- *Its socket* is `/run/torngat-controller/tenant/seam.sock`, bound by the controller program with the other two
+- *Its socket* is `/run/torngat-controller/tenant/seam.sock`, bound by the controller program with the others
   once the controller's services run, under the customers' lists (`Seam::for_customers`: `Caller::Tenant`, without the
   backup and `Volume.Key`). A member without the services has none, and the program waits for good.
 - *Its finished uploads*, those of projects' images, it serves to the serving program (the local channel, above), and it removes from
@@ -3199,8 +3222,6 @@ the scheduler's state, which are the operators'.
 - *Its limits*: the first of the programs to be killed when memory is short (`OOMScoreAdjust=300`; the
   scheduling program -500, the controller program -900, the serving program -500), a
   `CPUWeight=` of 100, as the scheduling program (200 for the serving, 400 for the controller program), and 1,024 tasks. Its memory has no limit of its own yet.
-- *The operators' program* comes later; its user `torngat-platform` is in the base image already, so that it needs no
-  other host image.
 
 ### The requirement and the threats
 
