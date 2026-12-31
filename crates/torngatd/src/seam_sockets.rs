@@ -6,11 +6,12 @@
 //! `torngat-platform`; `tenant`, for the customers' program's `torngat-tenant`); it makes none of
 //! them. In the test form (`--seam-dir`) it makes the directories itself, of its own user and
 //! group, and admits its own user. Nothing here holds a store or a key: the servers on these
-//! sockets are made by the keys' half (`start_keys_side`), or by the member that serves the serving
-//! and the operators' program's only ([`MemberSocket`]).
+//! sockets are made by the keys' half (`start_keys_side`), or by the member that serves the first
+//! one only ([`ServingSocket`]).
 //!
-//! On a base image from before `torngat-tenant` the customers' socket is not bound, which is said,
-//! and all else goes on: nodes and operators do not wait for that program.
+//! Without the user `torngat-tenant` alone the customers' socket is not bound, which is said, and all
+//! else goes on: nodes and operators do not wait for that program. A base image from before that user
+//! has no `torngat-platform` either, and without any other of the users nothing starts.
 //!
 //! And the sockets the other programs bind beside them, each in a directory a root step makes:
 //! the serving program's of the liveness stream ([`bind_heard`], #144 S2-8b) and of the consoles
@@ -277,9 +278,10 @@ struct Clients {
     tenant: Option<(u32, u32)>,
 }
 
-/// Why there is no customers' program on a node without its user: the base image is from before it.
-fn no_tenant() -> String {
-    let why = missing(TENANT_USER);
+/// Why a program cannot be answered on a node without its `user`, one that an older base image does
+/// not make.
+fn older_image(user: &str) -> String {
+    let why = missing(user);
     format!("{why}: write this release's host image to this node and restart it")
 }
 
@@ -290,11 +292,11 @@ impl Clients {
     fn on_a_node(ids: impl Fn(&str) -> Res<Option<(u32, u32)>>) -> Res<Self> {
         let needed = |user: &str| -> Res<_> { ids(user)?.ok_or_else(|| missing(user).into()) };
         let (serving, scheduling) = (needed(SERVING_USER)?, needed(SCHEDULING_USER)?);
-        let platform = needed(PLATFORM_USER)?;
+        let platform = ids(PLATFORM_USER)?.ok_or_else(|| older_image(PLATFORM_USER))?;
         let tenant = ids(TENANT_USER)
             .map_err(|e| format!("the user {TENANT_USER} was not looked up: {e}"))?;
         if tenant.is_none() {
-            tracing::error!(why = %no_tenant(),
+            tracing::error!(why = %older_image(TENANT_USER),
                 "the customers' program has no socket here and does not serve (nodes, operators \
                  and the scheduler are served)");
         }
@@ -335,15 +337,11 @@ impl SeamAt {
         bind_all(&dir, clients)
     }
 
-    /// Binds one program's socket alone, as [`SeamAt::bind`] does, for a member that does not run
-    /// the controller's services: the operators' program's ([`PLATFORM`]), or the serving one.
-    fn bind_alone(&self, which: &str) -> Res<Armed> {
+    /// Binds the serving socket alone, as [`SeamAt::bind`] does: a member that does not run the
+    /// controller's services, which has no work for the other callers.
+    fn bind_serving(&self) -> Res<Armed> {
         let (dir, clients) = self.place()?;
-        let client = match which {
-            PLATFORM => clients.platform,
-            _ => clients.serving,
-        };
-        Armed::bind(&dir.join(which), client)
+        Armed::bind(&dir.join(SERVE), clients.serving)
     }
 }
 
@@ -496,20 +494,18 @@ impl SeamTasks {
     }
 }
 
-/// The socket of one program on a member that does not run the controller's services (mode no
-/// services, #144 S2-6e), served until [`MemberSocket::stop`].
-pub(crate) struct MemberSocket {
+/// The serving socket of a member that does not run the controller's services (mode no services,
+/// #144 S2-6e), served until [`ServingSocket::stop`].
+pub(crate) struct ServingSocket {
     task: tokio::task::JoinHandle<()>,
     stop: tokio::sync::watch::Sender<bool>,
 }
 
-impl MemberSocket {
-    /// Binds that of directory `which` ([`SERVE`], [`PLATFORM`]) where `at` says and serves on it
-    /// what `server` makes, bound again after `retry` when that fails or ends: the member's store
-    /// runs on whatever this does.
+impl ServingSocket {
+    /// Binds it where `at` says and serves on it what `server` makes, bound again after `retry`
+    /// when that fails or ends: the member's store runs on whatever this does.
     pub(crate) fn keep(
         at: SeamAt,
-        which: &'static str,
         retry: std::time::Duration,
         server: impl Fn() -> Res<Server> + Send + 'static,
     ) -> Self {
@@ -517,7 +513,7 @@ impl MemberSocket {
         let task = tokio::spawn(async move {
             loop {
                 let mut until = stopped.clone();
-                let ended = match at.bind_alone(which).and_then(|s| Ok((s, server()?))) {
+                let ended = match at.bind_serving().and_then(|s| Ok((s, server()?))) {
                     Ok((socket, server)) => server
                         .serve(socket.take(), async move {
                             let _ = until.wait_for(|s| *s).await;
@@ -529,8 +525,8 @@ impl MemberSocket {
                 if *stopped.borrow() {
                     return;
                 }
-                tracing::error!(result = ?ended, ?retry, socket = which,
-                    "a program's socket is not served: tried again (the store runs on)");
+                tracing::error!(result = ?ended, ?retry,
+                    "the serving program's socket is not served: tried again (the store runs on)");
                 tokio::select! {
                     () = tokio::time::sleep(retry) => {}
                     _ = stopped.wait_for(|s| *s) => return,
@@ -701,9 +697,10 @@ mod tests {
         store.shutdown().await.unwrap();
     }
 
-    /// #571: on a base image from before the customers' program's user (its root step made no
-    /// directory), its socket alone is not bound: nodes and operators keep the controller. The
-    /// other users stay needed. With the user there, a directory that is not its is refused as any.
+    /// #571: without the customers' program's user alone (its root step made no directory), its
+    /// socket alone is not bound: nodes and operators keep the controller. The other users stay
+    /// needed, the operators' program's among them, which every base image with this one has. With
+    /// the user there, a directory that is not its is refused as any.
     #[tokio::test]
     async fn without_the_customers_user_only_its_socket_is_missing() {
         let without = |missing: &'static str| {
@@ -713,9 +710,10 @@ mod tests {
             })
         };
         assert_eq!(without(TENANT_USER).unwrap().tenant, None);
-        assert!(no_tenant().contains("host image"));
+        assert!(older_image(TENANT_USER).contains("host image"));
         assert!(without(SERVING_USER).is_err() && without(SCHEDULING_USER).is_err());
-        assert!(without(PLATFORM_USER).is_err());
+        let e = without(PLATFORM_USER).unwrap_err().to_string();
+        assert!(e.contains(PLATFORM_USER) && e.contains("host image"), "{e}");
 
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().join("seam");

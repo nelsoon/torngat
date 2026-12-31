@@ -42,7 +42,6 @@ use torngat_pki::{Ca, PeerCert};
 use torngat_store::{ClusterUid, NodeId};
 
 use crate::member_key::MemberKey;
-use crate::seam_sockets::{PLATFORM, SERVE};
 use crate::{NodeConfig, Res, Role};
 
 /// The format version of `node.json`'s member section.
@@ -609,9 +608,8 @@ pub(crate) struct Standby {
     level: tokio::task::JoinHandle<()>,
     /// A controller member's: its certificate and the keys ([`crate::promotion`]).
     promotion: Option<tokio::task::JoinHandle<()>>,
-    /// The sockets of its serving program, whose API it is ([`crate::serve`]), and of the
-    /// operators' program.
-    seam: Vec<crate::seam_sockets::MemberSocket>,
+    /// Its serving program's socket: the API is that program's ([`crate::serve`]).
+    seam: Option<crate::seam_sockets::ServingSocket>,
     /// Its asks of the leader it was named, while it has no data (#404).
     asks: Option<tokio::task::JoinHandle<()>>,
     /// Whether its listener takes the leader its section names (tests).
@@ -768,21 +766,16 @@ impl Standby {
             ))),
             _ => None,
         };
-        // The sockets of the two programs that have work here (mode no services): a failure to
-        // bind one leaves the store running.
-        let mut seam = Vec::new();
-        if let Some((node, at, program)) = &ctx.seam {
-            for which in [SERVE, PLATFORM] {
-                let (w, ca_pem) = (wired.clone(), torngat_pki::cert_pem(&ctx.ca_der));
-                let (node, program) = (node.clone(), *program);
-                seam.push(crate::seam_sockets::MemberSocket::keep(
-                    at.clone(),
-                    which,
-                    crate::standby_api::LISTEN_RETRY,
-                    move || seam_server(&w, &node, which, ca_pem.clone(), program),
-                ));
-            }
-        }
+        // Its serving program's socket (mode no services), for the API it serves: a failure to
+        // bind it leaves the store running.
+        let seam = ctx.seam.clone().map(|(node, at, program)| {
+            let (w, ca_pem) = (wired.clone(), torngat_pki::cert_pem(&ctx.ca_der));
+            crate::seam_sockets::ServingSocket::keep(
+                at,
+                crate::standby_api::LISTEN_RETRY,
+                move || seam_server(&w, &node, ca_pem.clone(), program),
+            )
+        });
         Ok(Self {
             #[cfg(test)]
             named,
@@ -796,9 +789,9 @@ impl Standby {
         })
     }
 
-    /// Stops its programs' sockets, then its listener, then its store.
+    /// Stops its serving program's socket, then its listener, then its store.
     pub(crate) async fn stop(self) -> Res<()> {
-        for seam in self.seam {
+        if let Some(seam) = self.seam {
             seam.stop().await;
         }
         let _ = self.stop.send(true);
@@ -818,13 +811,12 @@ impl Standby {
 }
 
 /// The seam's server of a member that does not run the controller's services, on `wired`'s store
-/// (#144 S2-6e), for the socket of directory `which`: its caller's handle with no operation that
-/// signs and none that uses a cluster key, whose `Server.Certificate` asks the leader for the API's
-/// certificate on this member's peer connection ([`torngat_seam::FromLeader`]).
+/// (#144 S2-6e): the serving caller's handle with no operation that signs and none that uses a
+/// cluster key, whose `Server.Certificate` asks the leader for the API's certificate on this
+/// member's peer connection ([`torngat_seam::FromLeader`]).
 fn seam_server(
     wired: &Arc<torngat_peer::Wired>,
     node: &Name,
-    which: &str,
     ca_pem: String,
     program: torngat_seam::server::Program,
 ) -> Res<torngat_seam::server::Server> {
@@ -845,10 +837,6 @@ fn seam_server(
     }));
     let seam = torngat_seam::Seam::serving(wired.store.clone(), Some(node.clone()))
         .with_server_certificates(Arc::new(from_leader));
-    let seam = match which {
-        PLATFORM => seam.for_operators(),
-        _ => seam,
-    };
     let source =
         torngat_peer::read::ReadIndexClient::new(wired.dialer.clone(), wired.store.clone());
     Ok(torngat_seam::server::Server::new(

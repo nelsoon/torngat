@@ -695,7 +695,7 @@ the controller program, and its log is `journalctl -u torngat-web`.
   emptied, each as its own user: first `/var/lib/torngat-controller` by `torngat-controller-wipe.service`, then, only if that succeeded,
   `/var/lib/torngat-controller-serve` by `torngat-controller-serve-wipe.service` (the keys and certificates of the operators' API
   and the endpoints, and the uploads of the platform's images not yet imported), then
-  `/var/lib/torngat-controller-platform` by `torngat-controller-platform-wipe.service`, then, if it is there, `/var/lib/torngat-controller-tenant`
+  `/var/lib/torngat-controller-platform` by `torngat-controller-platform-wipe.service`, if it is there, then, if it is there, `/var/lib/torngat-controller-tenant`
   by `torngat-controller-tenant-wipe.service` (the customers' API's key and certificate, and the uploads of projects' images). A wipe cut short or failed is tried again every minute,
   and at the agent's next start. Do not start any of these units yourself: on a controller or a standby controller it stops
   the programs and is then refused, and nothing starts them again by itself. To bring them back, run `systemctl
@@ -905,7 +905,9 @@ has served for 5 seconds, so a program that ends each time within 5 seconds of s
 
 1. On the node, read why: `systemctl status torngat-controller-tenant` and `journalctl -u torngat-controller-tenant`.
    - It is inactive because a start condition was not met, and the log of `torngat-controller` says that the user
-     `torngat-tenant` is missing: [update the host image](changes.md#updating-a-nodes-operating-system).
+     `torngat-tenant` is missing: the node's host image lacks it; [install this release's](changes.md#updating-a-nodes-operating-system).
+     (With a host image from before that user, the controller program itself does not start:
+     [Troubleshooting](troubleshooting.md).)
    - It is started again every 2 seconds: its log says why, most often a port that is taken or a damaged certificate
      file ([Troubleshooting](troubleshooting.md)).
    - It was stopped by hand: it is inactive, not failed, and nothing starts it again. `systemctl restart

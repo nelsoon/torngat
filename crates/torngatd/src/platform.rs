@@ -1,11 +1,11 @@
 //! The operators' program (#571): `torngatd platform`, run by `torngat-controller-platform.service`
-//! as the user `torngat-platform`, never as root. It is to be the operators' API, on every member of
-//! the store: what does an administrator's operations holds no link to a node and no volume key, and
+//! as the user `torngat-platform`, never as root. It is to be the operators' API: what does an administrator's operations holds no link to a node and no volume key, and
 //! what nodes reach does none of them.
 //!
 //! It serves nothing yet: the operators' listeners are the serving program's ([`crate::serve`]). It
 //! holds its directory and is connected to its controller program, as its own caller
-//! ([`Caller::Platform`], under the operators' lists). Its wipe is
+//! ([`Caller::Platform`], under the operators' lists); on a member without the controller's services
+//! nobody answers it yet, and it waits. Its wipe is
 //! [`crate::serve_wipe::wipe_platform`].
 //!
 //! It lives as long as one run of its controller program, as the serving program does: until that
@@ -30,8 +30,9 @@ pub(crate) const DATA: &str = "/var/lib/torngat-controller-platform";
 pub(crate) const BUSY: &str = "an operators' program is running on this state directory (stop it \
                     first: `systemctl stop torngat-controller-platform`)";
 
-/// How often it says that it waits for its controller program.
-const WAIT_SAID_EVERY: Duration = Duration::from_secs(60);
+/// How often it says that it waits for its controller program: for good on a member that does not
+/// run the controller's services.
+const WAIT_SAID_EVERY: Duration = Duration::from_secs(60 * 60);
 
 /// `torngatd platform`'s arguments.
 pub(crate) struct Args {

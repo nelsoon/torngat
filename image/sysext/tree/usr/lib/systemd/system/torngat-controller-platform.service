@@ -6,9 +6,9 @@
 # agent never names it.
 Description=Torngat operators' API
 Documentation=https://github.com/nelsoon/torngat
-# After=: started after the controller and the serving program, so stopped before them; at the same
-# time as the scheduling and the customers' program, none waiting for another
-# (the_stop_fits_in_the_units_stop_timeout). No Requires= or BindsTo= (N11), and no PartOf= the
+# After=: started after the controller and the serving program, so stopped before them (nothing is
+# asked of the serving program yet); at the same time as the scheduling and the customers' program,
+# none waiting for another (the_stop_fits_in_the_units_stop_timeout). No Requires= or BindsTo= (N11), and no PartOf= the
 # serving program.
 After=torngat-controller.service torngat-controller-serve.service network-online.target systemd-sysext.service
 PartOf=torngat-controller.service
@@ -21,8 +21,8 @@ StartLimitIntervalSec=0
 # image.
 User=torngat-platform
 Group=torngat-platform
-# Its directory, its own: the operators' API's key and certificate (tls/) and the platform's
-# image uploads (uploads/).
+# Its directory, its own, which holds nothing yet: the operators' API's key and certificate (tls/)
+# and the platform's image uploads (uploads/) are the serving program's until that API moves here.
 StateDirectory=torngat-controller-platform
 StateDirectoryMode=0700
 ExecStart=/usr/bin/torngatd platform
@@ -31,14 +31,14 @@ RestartSec=2s
 # Within the scheduling program's, beside which it stops.
 TimeoutStopSec=8s
 # Killed after the customers' program and the instances when the machine is short of memory, as the
-# serving program: operators need it then, and no customer's request is held here. Its share of the
+# serving program: operators are to need it then, and no customer's request is held here. Its share of the
 # processor is half of that program's, which nodes need. Its memory is not bounded yet.
 OOMScoreAdjust=-500
 CPUWeight=100
 TasksMax=1024
 LimitCORE=0
-# Open files (soft and hard), as the serving program's: 256 TLS handshakes and 1024 connections on
-# each of its two listeners.
+# Open files (soft and hard), as the serving program's, for the operators' API's listeners to come;
+# today it has its one connection to the controller program.
 LimitNOFILE=65536
 MemorySwapMax=0
 UMask=0077
@@ -55,7 +55,7 @@ ProtectSystem=strict
 # ProtectKernelTunables= or ProtectControlGroups= below each mount /run writable again
 # (systemd 257). Connecting to its socket needs no writable mount.
 ReadOnlyPaths=/run
-# Where it binds the socket of its finished uploads, for the serving program: made by a root step of
+# Where it is to bind the socket of its finished uploads, for the serving program: made by a root step of
 # the controller program's unit (After= above), which says why not here.
 ReadWritePaths=-/run/torngat-controller/uploads-platform
 ProtectHome=yes

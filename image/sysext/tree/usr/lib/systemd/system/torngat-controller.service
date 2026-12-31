@@ -30,8 +30,9 @@ ExecStartPre=+/usr/bin/install -d -m 0755 -o root -g root /run/torngat-controlle
 ExecStartPre=+/usr/bin/install -d -m 2750 -o torngat-controller -g torngat-serving /run/torngat-controller/serve
 ExecStartPre=+/usr/bin/install -d -m 2750 -o torngat-controller -g torngat-scheduling /run/torngat-controller/schedule
 ExecStartPre=+/usr/bin/install -d -m 2750 -o torngat-controller -g torngat-platform /run/torngat-controller/platform
-# "-": on a host image from before the user torngat-tenant this step fails and the program starts
-# without that socket: nodes, operators and the scheduler do not wait for the customers' program.
+# "-": if this step alone fails, the program starts without that socket: nodes, operators and the
+# scheduler do not wait for the customers' program. A host image from before the user torngat-tenant
+# has no torngat-platform either: there the step above fails, and the controller program does not start.
 ExecStartPre=-+/usr/bin/install -d -m 2750 -o torngat-controller -g torngat-tenant /run/torngat-controller/tenant
 # Where each program of the API binds the socket of its finished uploads, for the serving program: its
 # own directory, made here with the ones above, so that its own unit has no root step.

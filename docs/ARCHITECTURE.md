@@ -2101,8 +2101,8 @@ instance's link cleared (one transaction).
   shown, acted on by nothing. The same field says that a controller has no customers' API (#571, owner's decision
   Q797 a: the lead stays): `program::follow_customers` reads what the customers' program says on its socket
   (`Serving.State`, below), and after 30 s without it the report carries `customers_api_not_running`, unless
-  `cannot_catch_up` is there, until the program has served for 5 s. On a host image without the user
-  `torngat-tenant` there is no such socket, which counts as a program that never serves.
+  `cannot_catch_up` is there, until the program has served for 5 s. Where the user `torngat-tenant`
+  alone is missing there is no such socket, which counts as a program that never serves.
 - A joining member with no data (#404, Q381 a, Q389 b; `torngat_peer::leader::follow_named`, spawned by
   `Standby::start`): it holds no record and knows no voter, so it cannot make a round, and its listener takes only
   the leader its instruction named. If the lead has moved before its first data, it asks that leader alone
@@ -3163,15 +3163,17 @@ nothing yet**: the operators' listeners, their certificate and the platform's up
 here next.
 
 - *Its socket* is `/run/torngat-controller/platform/seam.sock`, bound by the controller program under the operators' lists
-  (`Seam::for_operators`: `Caller::Platform`, with the backup, without `Volume.Key`). A member that does not run the
-  controller's services binds it too (`MemberSocket`), beside the serving program's, as operators reach such a member.
+  (`Seam::for_operators`: `Caller::Platform`, with the backup, without `Volume.Key`), once the controller's services
+  run. A member without the services has none, and the program waits; it gets one there with the operators' listeners.
 - *Its life* is one run of the controller program, as the serving program's: it opens nothing but its directory's lock before
   the first `Describe`, and ends with a failure on a fault of its client. Only the controller program's unit starts it, and
   nothing waits for it.
 - *Its user* must be there: the root step that makes its socket's directory may not fail, unlike the customers' program's.
-  Every host image with the user `torngat-tenant` has it.
+  Every host image with the user `torngat-tenant` has it, and none without: a controller whose extension is newer than such
+  a host image is down until it has this release's.
 - *Its end*: the agent and `member reset` empty its directory after the serving program's and before the customers'
-  program's, by `torngat-controller-platform-wipe.service` (`torngatd platform-wipe`), always, also where it never was.
+  program's, by `torngat-controller-platform-wipe.service` (`torngatd platform-wipe`), if it is there or cannot be looked at: a former
+  controller on an older host image has neither the directory nor the user that empties it.
 - *Its limits*: `OOMScoreAdjust=-500`, as the serving program, a `CPUWeight=` of 100 and 1,024 tasks. Its memory has no limit of its
   own yet.
 

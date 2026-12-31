@@ -571,20 +571,25 @@ impl Supervisor {
     pub(crate) async fn wipe(&self) -> Res<()> {
         self.wipe_one(Wipes::Controller).await?;
         self.wipe_one(Wipes::Serving).await?;
-        self.wipe_one(Wipes::Platform).await?;
-        // Where it never was, there is nothing to empty: a base image from before its user makes
+        // Where one never was, there is nothing to empty: a base image from before its user makes
         // none, and its wipe, which runs as that user, would fail there for good.
-        if crate::may_exist(&self.tenant_dir()) {
-            self.wipe_one(Wipes::Tenant).await?;
+        let (platform, tenant) = self.api_dirs();
+        for (dir, wipe) in [(platform, Wipes::Platform), (tenant, Wipes::Tenant)] {
+            if crate::may_exist(&dir) {
+                self.wipe_one(wipe).await?;
+            }
         }
         Ok(())
     }
 
-    /// The customers' program's directory.
-    fn tenant_dir(&self) -> PathBuf {
+    /// The directories of the operators' and of the customers' program.
+    fn api_dirs(&self) -> (PathBuf, PathBuf) {
         match self {
-            Self::Child(c) | Self::External(c) => tenant_dir(Path::new(&c.at[1])),
-            _ => crate::tenant::DATA.into(),
+            Self::Child(c) | Self::External(c) => {
+                let data = Path::new(&c.at[1]);
+                (platform_dir(data), tenant_dir(data))
+            }
+            _ => (crate::platform::DATA.into(), crate::tenant::DATA.into()),
         }
     }
 
@@ -2261,14 +2266,16 @@ mod tests {
         supervisor.wipe().await.unwrap_err();
         assert_eq!(ran(), [controller_s.as_str(), serving_s.as_str()]);
         std::fs::remove_file(d.join("serve-wipe")).unwrap();
+        std::fs::create_dir(d.join("c-platform")).unwrap();
         supervisor.wipe().await.unwrap();
         assert_eq!(ran(), [controller_s, serving_s, operators_s]);
     }
 
     /// #571: the operators' program's directory is wiped after the serving program's and the
     /// customers' program's last, each once the wipes before it exited 0, and its failure fails the
-    /// end of the membership: `clearing`, never `cleared`. Where there is none of the customers'
-    /// program's, its wipe is not run (a base image without its user could not run it).
+    /// end of the membership: `clearing`, never `cleared`. Where one of these two is not there, its
+    /// wipe is not run (a base image without its user could not run it, and the membership would stay
+    /// `clearing` for good); one that cannot be looked at is not taken for one that is not there.
     #[tokio::test]
     async fn a_failed_wipe_of_any_program_s_directory_fails_the_leave() {
         let dir = tempfile::tempdir().unwrap();
@@ -2289,7 +2296,9 @@ mod tests {
             "platform-wipe",
             "tenant-wipe",
         ];
-        std::fs::create_dir(d.join("c-tenant")).unwrap();
+        for own in ["c-platform", "c-tenant"] {
+            std::fs::create_dir(d.join(own)).unwrap();
+        }
         for (at, command) in all.iter().enumerate() {
             std::fs::write(d.join(command), "1").unwrap();
             wipe(&supervisor, &clearing).await.unwrap_err();
@@ -2303,6 +2312,21 @@ mod tests {
         std::fs::remove_dir(d.join("c-tenant")).unwrap();
         supervisor.wipe().await.unwrap();
         assert_eq!(ran(), all[..3]);
+        std::fs::remove_dir(d.join("c-platform")).unwrap();
+        wipe(&supervisor, &clearing).await.unwrap();
+        assert_eq!(clearing.reported(), report_of(4, None));
+        assert_eq!(
+            ran(),
+            all[..2],
+            "a former controller on an older host image"
+        );
+
+        // Below a file, where no look-up answers "not there": every wipe is run.
+        std::fs::write(d.join("file"), "").unwrap();
+        let (data, socket) = (d.join("file/c"), d.join("agent.sock"));
+        let child = Child::new(d.join("torngatd"), data, socket, Vec::new());
+        Supervisor::Child(child).wipe().await.unwrap();
+        assert_eq!(ran(), all);
     }
 
     /// S6-N5 (#144 S2-6f, N6 of its spec): the membership is `cleared` only once both wipes
