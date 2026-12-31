@@ -40,13 +40,9 @@ pub enum LinkError {
     NoConsole,
 }
 
-/// An open console session: input typed goes in, what the guest writes comes out (each piece at
-/// most [`CONSOLE_CHUNK`]). Dropping both ends closes it.
-#[derive(Debug)]
-pub struct ConsoleSession {
-    pub input: mpsc::Sender<Vec<u8>>,
-    pub output: mpsc::Receiver<Vec<u8>>,
-}
+/// An open console session (each piece at most [`CONSOLE_CHUNK`]). It is cut off unless its node
+/// ended it, still linked to this controller.
+pub use torngat_seam::channel::consoles::Session as ConsoleSession;
 
 /// Largest piece of console input or output.
 pub const CONSOLE_CHUNK: usize = 4096;
@@ -599,7 +595,8 @@ mod tests {
             let w = l.console_waiting(&own, o.session)?;
             let (input, _input_rx) = mpsc::channel(1);
             let (_output_tx, output) = mpsc::channel(1);
-            w.send(ConsoleSession { input, output }).ok()?;
+            let cut = torngat_seam::channel::consoles::Cut::default();
+            w.send(ConsoleSession { input, output, cut }).ok()?;
             Some(node_answer::Answer::ConsoleOpened(
                 torngat_proto::v1::ConsoleOpened {},
             ))

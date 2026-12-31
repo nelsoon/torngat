@@ -19,7 +19,8 @@ use axum::response::IntoResponse;
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use torngat_api::{Name, Scope};
-use torngat_seam::channel::consoles::{Client, Cut, Held, InstancePath, Refused};
+pub use torngat_seam::channel::consoles::Session;
+use torngat_seam::channel::consoles::{Client, InstancePath, Refused};
 use uuid::Uuid;
 
 use crate::answer::{Stream, Upgrade};
@@ -49,13 +50,6 @@ pub enum ConsoleError {
     NoConsole,
     #[error("{0}")]
     Failed(String),
-}
-
-/// An open session: typed input goes in, what the guest writes comes out. Dropping it closes it.
-#[derive(Debug)]
-pub struct Session {
-    pub input: tokio::sync::mpsc::Sender<Vec<u8>>,
-    pub output: tokio::sync::mpsc::Receiver<Vec<u8>>,
 }
 
 type Boxed<T> = Pin<Box<dyn Future<Output = Result<T, ConsoleError>> + Send>>;
@@ -102,8 +96,6 @@ struct Opened {
     session: Session,
     /// Its node's name, where it was found here.
     node: Option<Name>,
-    /// Whether the node-facing program was lost under it: never, where there is none between.
-    cut: Cut,
     /// Its place in its organization's share, until it ended.
     share: Option<Share>,
 }
@@ -207,7 +199,6 @@ impl Consoles {
                 Ok(Opened {
                     session,
                     node: Some(name),
-                    cut: Cut::default(),
                     share: None,
                 })
             }
@@ -216,12 +207,10 @@ impl Consoles {
             } => {
                 let of = named(st, at).await?;
                 let share = sessions.take(&of.org)?;
-                let held = client.open(&of, may_type).await;
-                let Held { input, output, cut } = held.map_err(|r| channel_error(r, of))?;
+                let session = client.open(&of, may_type).await;
                 Ok(Opened {
-                    session: Session { input, output },
+                    session: session.map_err(|r| channel_error(r, of))?,
                     node: None,
-                    cut,
                     share: Some(share),
                 })
             }
@@ -433,7 +422,6 @@ pub async fn console_session(
     let Opened {
         session,
         node,
-        cut,
         share,
     } = st.consoles.open(&st, &at, may_type).await?;
     let (org, project, instance) = at;
@@ -465,7 +453,7 @@ pub async fn console_session(
             let within = st.consoles.within;
             let refused = refused(&by, let_in, within);
             let leads = || leads(&st, since);
-            let end = relay(socket, session, cut, q.mode, within, leads, refused).await;
+            let end = relay(socket, session, q.mode, within, leads, refused).await;
             drop(share);
             closed(started, end);
         });
@@ -508,8 +496,9 @@ pub(crate) const NOT_CHECKED: &str =
 /// Why a session ends when the node closed its side.
 const BY_THE_NODE: &str = "closed by the node";
 
-/// Why a session ends when what is between the API and the node ended under it (the node-facing
-/// program: [`Cut`]), sent with close code 1012 (service restart): neither the node nor its guest did.
+/// Why a session ends when what is between the API and the node ended under it (the link to the node,
+/// the node-facing program), sent with close code 1012 (service restart): neither the node nor its
+/// guest did ([`Session::cut`]).
 pub(crate) const CUT_OFF: &str = "the console was cut off: open the session again";
 
 /// Why a session ends when the client closed it, or its connection is gone.
@@ -526,9 +515,9 @@ const NOT_READING: &str = "client not reading";
 /// restart).
 pub const NO_LONGER_LEADS: &str = "this controller no longer leads: open the session again";
 
-/// How long a session whose node closed it is given to see that this controller no longer leads
-/// (the node ends its sessions with its controller session, which can be before the check does),
-/// and so is closed with code 1012 and not 1000. Within the 2 s the tests allow after a change.
+/// How long a session that its node closed is given to see that this controller no longer leads,
+/// and so is closed with code 1012 and not 1000. One that was cut off ([`Session::cut`]) needs no
+/// such wait. Within the 2 s the tests allow after a change.
 const NODE_CLOSE_SETTLE: Duration = Duration::from_secs(1);
 
 /// How often a session closed by its node looks again whether this controller still leads.
@@ -646,14 +635,13 @@ async fn refused(by: &Authorized, let_in: tokio::time::Instant, within: Within) 
 /// every [`LEADS_EVERY`]), or `refused` ends ([`refused`]), then drops the session (the node's side
 /// closes) and closes the socket with why, within [`CLOSE_WITHIN`]; returns why and the bytes typed
 /// and shown. A session that ends because this controller no longer leads, or whose node closed it
-/// and this controller no longer leads within [`NODE_CLOSE_SETTLE`] (the node ends its sessions with
-/// its controller session, as at a leader change), is closed with code 1012 and
-/// [`NO_LONGER_LEADS`]: the client opens it again, at the new leader. So is one that was `cut`, with
-/// [`CUT_OFF`]. A client that closed is answered with its own code, within [`CLOSE_WITHIN`] too.
+/// and this controller no longer leads within [`NODE_CLOSE_SETTLE`], is closed with code 1012 and
+/// [`NO_LONGER_LEADS`]: the client opens it again, at the new leader. So is one that was cut off
+/// ([`Session::cut`]) while it leads, with [`CUT_OFF`]. A client that closed is answered with its own
+/// code, within [`CLOSE_WITHIN`] too.
 async fn relay(
     socket: WebSocket,
     session: Session,
-    cut: Cut,
     mode: Mode,
     Within {
         idle,
@@ -665,7 +653,11 @@ async fn relay(
     refused: impl Future<Output = &'static str>,
 ) -> (&'static str, usize, usize) {
     let (mut sink, mut stream) = socket.split();
-    let Session { input, mut output } = session;
+    let Session {
+        input,
+        mut output,
+        cut,
+    } = session;
     let (mut typed, mut shown) = (0, 0);
     let from_client = async {
         let mut budget = Budget::new();
@@ -719,8 +711,10 @@ async fn relay(
         e = refused => e,
     };
     let (end, code) = match end {
-        BY_THE_NODE if cut.is_cut() => (CUT_OFF, close_code::RESTART),
-        BY_THE_NODE if !lost_within(&leads, NODE_CLOSE_SETTLE).await => (end, close_code::NORMAL),
+        BY_THE_NODE if cut.is_cut() && leads() => (CUT_OFF, close_code::RESTART),
+        BY_THE_NODE if !cut.is_cut() && !lost_within(&leads, NODE_CLOSE_SETTLE).await => {
+            (end, close_code::NORMAL)
+        }
         BY_THE_NODE | NO_LONGER_LEADS => (NO_LONGER_LEADS, close_code::RESTART),
         SIGNED_OUT | NOT_ALLOWED => (end, close_code::POLICY),
         NOT_CHECKED => (end, close_code::AGAIN),

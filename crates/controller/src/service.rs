@@ -685,6 +685,10 @@ type SyncDownStream = Pin<Box<dyn Stream<Item = Result<SyncDown, Status>> + Send
 type ConsoleStream = Pin<Box<dyn Stream<Item = Result<ConsoleDown, Status>> + Send>>;
 type RequestStream = Pin<Box<dyn Stream<Item = Result<NodeRequest, Status>> + Send>>;
 
+/// How long after a node ended a console's stream its link is looked at. An agent that ends all its
+/// streams does so in one moment and on one connection, but this one may be seen before the link's.
+const LINK_SETTLE: Duration = Duration::from_millis(200);
+
 /// How often an open `Requests` stream re-checks that its node is still enrolled.
 const ENROLLMENT_CHECK: Duration = Duration::from_secs(5);
 
@@ -1185,6 +1189,7 @@ impl Control for ControlService {
         req: Request<tonic::Streaming<ConsoleUp>>,
     ) -> Result<Response<Self::ConsoleStream>, Status> {
         use crate::links::{CONSOLE_CHUNK, ConsoleSession};
+        use torngat_seam::channel::consoles::Cut;
         let me = identity::authenticate(&self.ctl.seam, &req).await?;
         let cert = client_cert(&req)?;
         let mut up = req.into_inner();
@@ -1200,20 +1205,30 @@ impl Control for ControlService {
             .ok_or_else(|| Status::not_found("no such console session"))?;
         let (input, mut input_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(16);
         let (output_tx, output) = tokio::sync::mpsc::channel(64);
+        let cut = Cut::unless_the_node_ends_it();
+        let links = self.ctl.links.clone();
+        let link = links.stream_of(me.uid);
         waiting
-            .send(ConsoleSession { input, output })
+            .send(ConsoleSession {
+                input,
+                output,
+                cut: cut.clone(),
+            })
             .map_err(|_| Status::aborted("the console session was given up"))?;
         let seam = self.ctl.seam.clone();
         let (tx, rx) = tokio::sync::mpsc::channel(16);
         // Each direction on its own: a slow end never stops the other one, nor the checks.
         tokio::spawn(async move {
+            // Whether the node ended the stream.
             let output = async {
                 // Waits while the client is slow: then the node closes the session.
-                while let Ok(Some(m)) = up.message().await {
+                while let Ok(m) = up.message().await {
+                    let Some(m) = m else { return true };
                     if m.data.len() > CONSOLE_CHUNK || output_tx.send(m.data).await.is_err() {
-                        return;
+                        break;
                     }
                 }
+                false
             };
             let typed = async {
                 while let Some(data) = input_rx.recv().await {
@@ -1222,10 +1237,21 @@ impl Control for ControlService {
                     }
                 }
             };
-            tokio::select! {
-                () = output => {}
-                () = typed => {}
-                e = revoked(&seam, &me, &cert) => { send_bounded(&tx, Err(e)).await; }
+            let ended = tokio::select! {
+                ended = output => ended,
+                () = typed => false,
+                e = revoked(&seam, &me, &cert) => {
+                    send_bounded(&tx, Err(e)).await;
+                    false
+                }
+            };
+            // An agent that stops or leaves this controller ends its streams in the same way, all of
+            // them: then its link is gone too.
+            if ended {
+                tokio::time::sleep(LINK_SETTLE).await;
+                if link.is_some() && links.stream_of(me.uid) == link {
+                    cut.ended_by_the_node();
+                }
             }
         });
         Ok(Response::new(Box::pin(

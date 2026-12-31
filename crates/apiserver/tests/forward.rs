@@ -1369,7 +1369,8 @@ fn consoles(nodes: &Nodes) -> impl Fn(torngat_store::NodeId) -> torngat_apiserve
                     let (input, typed) = tokio::sync::mpsc::channel(16);
                     let (guest, output) = tokio::sync::mpsc::channel(16);
                     node.ends.lock().unwrap().push((typed, guest));
-                    Ok(ConsoleSession { input, output })
+                    let cut = torngat_seam::channel::consoles::Cut::default();
+                    Ok(ConsoleSession { input, output, cut })
                 }
             },
         )

@@ -18,7 +18,7 @@ use torngat_api::Name;
 use torngat_proto::console::{CHUNK, MAX_OUTPUT, v1};
 
 use super::consoles::{
-    Answer, Client, Consoles, Held, InstancePath, MAX_OUTPUTS, MAX_SESSIONS, Refused, Session,
+    Answer, Client, Consoles, Cut, InstancePath, MAX_OUTPUTS, MAX_SESSIONS, Refused, Session,
 };
 use super::{CONSOLE_SOCKET, consoles};
 use crate::server::Socket;
@@ -110,7 +110,11 @@ impl Consoles for Played {
             let (input, typed) = mpsc::channel(1);
             let (shows, output) = mpsc::channel(1);
             self.opened.send(NodeSide { typed, shows }).unwrap();
-            Ok(Session { input, output })
+            let cut = match of.instance.as_str() {
+                "lost" => Cut::unless_the_node_ends_it(),
+                _ => Cut::default(),
+            };
+            Ok(Session { input, output, cut })
         })
     }
 }
@@ -144,7 +148,7 @@ fn channel(output: Option<Vec<u8>>, timing: consoles::Timing) -> Channel {
 }
 
 impl Channel {
-    async fn session(&mut self) -> (Held, NodeSide) {
+    async fn session(&mut self) -> (Session, NodeSide) {
         let session = self.client.open(&path("vm-1"), true).await.unwrap();
         (session, self.opened.recv().await.unwrap())
     }
@@ -328,8 +332,9 @@ async fn a_console_ends_on_both_sides_when_either_ends() {
 }
 
 /// Whose end it was is known once a session is closed: not cut when the node ended it, with what it
-/// showed before; cut when the node-facing program stops, also when that ended the node's side first
-/// or when more was shown than the client has read; and cut when that program is gone.
+/// showed before; cut when the node-facing program lost the node; cut when that program stops, also
+/// when that ended the node's side first or when more was shown than the client has read; and cut when
+/// it is gone.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_console_that_is_cut_off_says_so() {
     let mut c = channel(None, consoles::TIMING);
@@ -339,6 +344,26 @@ async fn a_console_that_is_cut_off_says_so() {
     assert_eq!(session.output.recv().await.unwrap(), b"bye");
     closes(&mut session.output, "the node ended it").await;
     assert!(!session.cut.is_cut(), "the node's own end");
+
+    // The node-facing program lost the node: seen as nothing more is shown, or as nobody takes what is
+    // typed.
+    for typing in [false, true] {
+        let mut session = c.client.open(&path("lost"), true).await.unwrap();
+        let NodeSide { typed, shows } = c.opened.recv().await.unwrap();
+        shows.send(b"last".to_vec()).await.unwrap();
+        let held = if typing {
+            drop(typed);
+            session.input.send(b"x".to_vec()).await.unwrap();
+            Some(shows)
+        } else {
+            drop(shows);
+            None
+        };
+        assert_eq!(session.output.recv().await.unwrap(), b"last");
+        closes(&mut session.output, "the node was lost").await;
+        assert!(session.cut.is_cut(), "the node was lost, typing: {typing}");
+        drop(held);
+    }
 
     let (mut stopped, _node) = c.session().await;
     let (mut first, its_node) = c.session().await;

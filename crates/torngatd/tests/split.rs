@@ -2742,7 +2742,7 @@ fn a_console_crosses_the_two_programs() {
     let mut tenant = n.customers();
     n.wait_api(&mut serving);
     n.gets_a_customer(&trusted);
-    let _worker = Worker::join(&rt, dir.path(), &n, "w1");
+    let mut worker = Worker::join(&rt, dir.path(), &n, "w1");
     make_instance(&n, VM.strip_suffix("/vm-0").unwrap(), "vm-0");
     let vm = |of: &str| format!("{VM}{of}");
     let got = eventually(&n, &vm(""), "running", |i| {
@@ -2781,6 +2781,18 @@ fn a_console_crosses_the_two_programs() {
     console.closes();
     console.end();
     watcher.until_shown("last");
+    let cut_off = "the console was cut off: open the session again";
+
+    // The guest goes off: the node's own end. Its agent stops while the guest runs on: not that.
+    let mut console = at_work(Console::opened(&n, &ca));
+    console.types("poweroff");
+    let by_the_node = "closed by the node".to_owned();
+    assert_eq!(console.end(), Some((1000, by_the_node.clone())));
+    assert_eq!(watcher.end(), Some((1000, by_the_node)));
+    let console = at_work(Console::opened(&n, &ca));
+    worker.stop();
+    assert_eq!(console.end(), Some((1012, cut_off.to_owned())));
+    worker.start(&rt);
     let console = at_work(Console::opened(&n, &ca));
 
     serving.kill();
@@ -2788,7 +2800,6 @@ fn a_console_crosses_the_two_programs() {
     assert!(got.starts_with("HTTP/1.1 503 "), "{got}");
     let (s, v) = n.call("GET", &vm(""), None);
     assert_eq!(s, 200, "{v}");
-    let cut_off = "the console was cut off: open the session again";
     assert_eq!(console.end(), Some((1012, cut_off.to_owned())));
 
     let _serving = n.serve();
@@ -2804,7 +2815,15 @@ fn a_console_crosses_the_two_programs() {
     assert!(status.success(), "{status}: {}", tenant.stderr());
     let cut = tenant.stderr().contains("the stop took too long");
     assert!(!cut, "the console held the stop: {}", tenant.stderr());
+
+    // With the controller program both of the others end, each by itself.
+    let _tenant = n.customers();
+    let console = at_work(Console::opened(&n, &ca));
     assert!(controller.running(), "{}", controller.stderr());
+    controller.term();
+    let end = console.end();
+    let again = end.as_ref().is_none_or(|(code, _)| *code == 1012);
+    assert!(again, "{end:?}");
 }
 
 /// #571 (fails first: the start failed): a consoles' socket that cannot be bound is said, and the

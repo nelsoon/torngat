@@ -848,7 +848,7 @@ pub(crate) fn api_listener(
 /// The consoles of the operators' side (`system`'s instances), reached through the nodes connected to
 /// this controller.
 fn consoles(links: torngat_controller::links::Links) -> torngat_apiserver::Consoles {
-    use torngat_apiserver::{ConsoleError, ConsoleSession};
+    use torngat_apiserver::ConsoleError;
     use torngat_controller::links::LinkError;
     fn error(node: &torngat_api::Name, e: LinkError) -> ConsoleError {
         match e {
@@ -875,14 +875,10 @@ fn consoles(links: torngat_controller::links::Links) -> torngat_apiserver::Conso
         move |node, uid, write| {
             let links = open_links.clone();
             async move {
-                let s = links
+                links
                     .open_console(node.uid, uid, write)
                     .await
-                    .map_err(|e| error(&node.name, e))?;
-                Ok(ConsoleSession {
-                    input: s.input,
-                    output: s.output,
-                })
+                    .map_err(|e| error(&node.name, e))
             }
         },
     )
