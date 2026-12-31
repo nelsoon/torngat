@@ -1,8 +1,9 @@
 [Unit]
-# The operators' API in a process of its own (#571): what does an administrator's operations holds no
-# link to a node and no volume key, and what nodes reach does none of them. Started and stopped by systemd with the controller
-# program (its unit's Wants= starts this one, PartOf= below stops and restarts it): no [Install]
-# section, nothing enables it, and the agent never names it.
+# The operators' API in a process of its own (#571), which serves nothing yet: what does an
+# administrator's operations holds no link to a node and no volume key, and what nodes reach does
+# none of them. Started and stopped by systemd with the controller program (its unit's Wants= starts
+# this one, PartOf= below stops and restarts it): no [Install] section, nothing enables it, and the
+# agent never names it.
 Description=Torngat operators' API
 Documentation=https://github.com/nelsoon/torngat
 # After=: started after the controller and the serving program, so stopped before them; at the same

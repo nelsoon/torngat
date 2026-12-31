@@ -91,7 +91,8 @@ waiting_for() {
 
 # The runs of the six simple services, which are active as soon as they started, even if they
 # fail right after: a restart of any gives another InvocationID (empty while not running). Not the
-# formula program's two: a customer's formula can end them, and none may keep an image from being marked good.
+# formula program's two: a customer's formula can end them, and none may keep an image from being
+# marked good.
 runs() {
   systemctl show -P InvocationID torngatd.service torngat-controller.service torngat-controller-serve.service \
     torngat-controller-schedule.service torngat-controller-platform.service torngat-controller-tenant.service |
