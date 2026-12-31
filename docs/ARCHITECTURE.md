@@ -1477,7 +1477,9 @@ Only the API writes a type's record; the controller's passes read it, whether it
   customers' and 8444 for the operators' (#571),
   `torngat_members::leader::Leader`), before the request's body is read, or `503` with
   `Retry-After: 1` when it has not applied the keys yet; then it reads and
-  drops the body within bounds, so that a client still sending it gets the answer. The client
+  drops the body within bounds, so that a client still sending it gets the answer (far less of it
+  when the caller is not known yet and the answer is the server's own fault, a `5xx`, or the `429` of the
+  key checks in flight: `auth::drain_unknown`). The client
   proves its key to the leader again; no controller acts or writes for another. The CLI takes
   several API addresses and goes on to the next one only when nothing was done at one (nothing
   sent, a `503` with `Retry-After`, a `429`, a `503` to a read, 3 redirects, each a `307` before
