@@ -326,8 +326,8 @@ async fn services(a: &Args, client: Client) -> Res<Running> {
         client: client.clone(),
         current: serving.current.clone(),
     };
-    let stream =
-        heard::Server::new(Arc::new(table)).serve(heard_socket, stopped.clone().requested());
+    let stream = heard::Server::new(Arc::new(table));
+    let stream = stream.serve(heard_socket, stopped.clone().requested());
     listeners.spawn(async move { format!("liveness stream stopped: {:?}", stream.await) });
     let reached = local_channel::Consoles::new(serving.seam.clone(), serving.links.clone());
     let seam_dir = a.seam_dir.clone();

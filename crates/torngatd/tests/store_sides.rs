@@ -3056,6 +3056,9 @@ const NAMED_AND_NOT_GIVEN: &[(&str, &str, &[&str])] = &[
     // Not run: the two handles on the store itself, which only the controller program has.
     ("crates/seam/src/lib.rs", "scheduling", &["Scheduling"]),
     ("crates/seam/src/lib.rs", "serving", &["Serving"]),
+    // Not run: the seam's server, which only the controller program has. It follows the lead on the
+    // scheduling program's socket.
+    ("crates/seam/src/server/mod.rs", "serve", &["Scheduling"]),
     // What each caller has, by the caller: this program connects as `Caller::Tenant`.
     ("crates/seam/src/bounds.rs", "of", CALLERS),
     ("crates/seam/src/lib.rs", "reads", CALLERS),
