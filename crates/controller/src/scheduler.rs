@@ -481,16 +481,16 @@ fn held(
     };
     let hold = &mut lead.hold;
     let Some(opened) = s.live.since() else {
-        if !std::mem::replace(&mut lead.blind, true) {
+        return Some(*lead.blind.get_or_insert_with(|| {
             tracing::warn!(
                 reason = view::WAITING_FOR_NODES,
                 "the liveness source cannot tell since when it listens: the scheduler places \
                  nothing until it can"
             );
-        }
-        return Some(hold.since);
+            if hold.is_over() { clock() } else { hold.since }
+        }));
     };
-    if std::mem::take(&mut lead.blind) {
+    if lead.blind.take().is_some() {
         tracing::info!(
             "the liveness source tells again since when it listens: the hold counts from it"
         );
