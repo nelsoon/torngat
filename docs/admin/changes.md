@@ -310,7 +310,9 @@ as the user `torngat-tenant`, with its data in `/var/lib/torngat-controller-tena
 
 - **Let image uploads and imports end on the controller that leads.** An image that a customer uploaded and that is not
   `ready` yet is lost when that controller is updated: its import fails, and the customer uploads it again. Images that are
-  `ready`, and images given by a URL, are not affected.
+  `ready`, and images given by a URL, are not affected. An upload that was finished but whose import had not begun
+  stays `pending` after the update, and only fails (`the upload could not be read`) once a node has room for it: delete
+  it and upload it again without waiting.
 - **If you moved the customers' API with `--api` or `--api-tls`**, look at the drop-in of
   `torngat-controller-serve.service`: these two options belong to `torngat-controller-tenant.service` now. Write them in a
   drop-in there, as in [this example](install.md#the-api), **after the host image and just before the extension**, and
@@ -330,6 +332,9 @@ stage`](#updating-a-nodes-operating-system), which keeps the node's data.
   user `torngat-tenant` is missing, so `torngat-controller-tenant` is not started (it is inactive, not failed), and the
   controller program's log says so. If that controller leads, the cluster has no customers' API meanwhile. Nodes,
   instances and the operators' API work.
+- **Until the controller that leads has this platform extension, use the previous version's command-line client**: the
+  new one asks the operators' API at port 8444, and a controller that is updated already sends it on to the one that
+  leads, which does not have that port yet.
 - **If `systemctl cat torngat-controller-schedule` finds no such unit on the node, install the extension first there all the
   same**, and the host image right after: the new host image waits at its first start for
   [the scheduling program](#the-scheduling-runs-in-a-program-of-its-own-breaking), which only the extension has.

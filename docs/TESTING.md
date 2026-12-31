@@ -359,6 +359,9 @@ call where it was given: during an election a controller that knows no leader an
 which is not tried elsewhere and shows as `api.<call>.err.503` until a leader is elected. With
 one address that does not lead, every call fails with the redirect.
 
+The customers' API of a controller that does not lead answers `503`, not a redirect: the tool does not try the next
+address, and its calls keep failing there. Give the leader's address as the first `--api`.
+
 1. `torngat-loadtest provision --api HOST:8443 --platform-api HOST:8444 --ca-file ca.pem --key-file admin.pem
    --join HOST:7444 --prefix ld --count 2500 --dir nodes` joins the nodes `ld-00000` to
    `ld-02499` for real: a join token for each through the API, a new P-256 file key, the join

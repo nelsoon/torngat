@@ -59,6 +59,8 @@ struct ApiArgs {
     /// controller's. A call goes where the last was served; where it cannot connect or is
     /// redirected (that controller does not lead), it tries the next address (never the
     /// redirect's target), and is timed as `api.<call>.moved`, apart from the leader's own.
+    /// The customers' API of a controller that does not lead answers `503` instead, and the
+    /// next address is not tried: give the leader's address first.
     #[arg(long, required = true)]
     api: Vec<String>,
     /// An address of the operators' API (`host:port`, a controller's port 8444), as `--api`.

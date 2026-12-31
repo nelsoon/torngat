@@ -195,8 +195,12 @@ The cluster is then as it was at the backup:
   deleted: they stay on the node, closed, and cannot be read without their keys (gone with the restore); the node
   reports them in their pool's message as volumes the platform does not know, until you remove them or restore a later
   backup that has them. Until a node connects, its instances made since then keep running, and their network
-  addresses, free in the restored controller, can be given to new instances. Instances deleted since then start again.
+  addresses, free in the restored controller, can be given to new instances. Instances deleted since then start again,
+  if their disks still exist: one whose disk was deleted too does not.
   Use the latest backup.
+- **A volume deleted since then is listed again, but its data does not come back**: deleting it overwrote its
+  encryption header. It says `the encryption header is gone: the volume is not formatted again`, and an instance that
+  uses it stays `starting`: delete both.
 - **The suspensions are those of then.** One that was resumed since is back: the customer's instances stop again. One that was
   made since is gone: **the instances it kept stopped start** as soon as their node connects. Compare
   `torngat suspension list` with the list you saved as soon as the restored controller answers, if you can before the other
