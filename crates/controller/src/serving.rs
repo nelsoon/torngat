@@ -95,7 +95,6 @@ impl Serving {
             live: Liveness::default(),
             links: links::Links::default(),
             uploads: None,
-            project_uploads: None,
             leader: leader::Leader::unnamed(seam.clone()),
             current: leader::Current::new(seam.clone()),
             on_nodes: torngat_seam::InstancesByNode::default(),
@@ -113,15 +112,9 @@ impl Serving {
         }
     }
 
-    /// Keeps image uploads in `uploads`.
-    pub fn with_uploads(mut self, uploads: torngat_uploads::Uploads) -> Self {
-        self.uploads = Some(uploads);
-        self
-    }
-
-    /// Reads the uploads that other programs keep ([`FinishedUploads::keeps`]) with `from`.
-    pub fn with_project_uploads(mut self, from: FinishedUploads) -> Self {
-        self.project_uploads = Some(from);
+    /// Reads the image uploads, which the programs of the API keep, with `from`.
+    pub fn with_uploads(mut self, from: FinishedUploads) -> Self {
+        self.uploads = Some(from);
         self
     }
 

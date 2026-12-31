@@ -190,7 +190,56 @@ pub struct Customers {
     pub formulas: Formulas,
 }
 
+/// What the operators' program makes its state of ([`AppState::operators`]).
+#[derive(Debug)]
+pub struct Operators {
+    /// The program's handle, on which the controller program makes its backups too.
+    pub seam: torngat_seam::Seam,
+    pub ca_hash: torngat_pki::CaHash,
+    pub cluster: torngat_store::ClusterUid,
+    /// `None` on a member that does not run the controller's services: it takes no upload.
+    pub uploads: Option<torngat_uploads::Uploads>,
+    pub consoles: Consoles,
+    pub leader: torngat_members::leader::Leader,
+    pub current: torngat_members::leader::Current,
+    pub runs: Runs,
+    /// As [`Customers::places`].
+    pub places: places::Places,
+}
+
 impl AppState {
+    /// The state of the operators' side: the one way a program makes it (#571). It runs no
+    /// formula: those are customers'.
+    pub fn operators(of: Operators) -> Result<Self, torngat_store::KeyError> {
+        let Operators {
+            seam,
+            ca_hash,
+            cluster,
+            uploads,
+            consoles,
+            leader,
+            current,
+            runs,
+            places,
+        } = of;
+        Ok(Self {
+            admin_keys: admin_keys::KeyCache::new()?,
+            ca_hash,
+            cluster,
+            backup: Backup::through(seam.clone()),
+            seam,
+            uploads,
+            consoles,
+            leader,
+            current,
+            scheduler: torngat_seam::SchedulerStatusHandle::default(),
+            runs,
+            places,
+            loads: load::Loads::default(),
+            formulas: Formulas::default(),
+        })
+    }
+
     /// The state of the customers' side on a controller that runs the controller's services: the
     /// one way a program makes it (#571). It makes no backup: that is the operators' side's.
     pub fn customers(of: Customers) -> Result<Self, torngat_store::KeyError> {

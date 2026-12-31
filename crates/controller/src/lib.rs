@@ -387,9 +387,9 @@ impl Controller {
         &self.sched
     }
 
-    /// Keeps image uploads in `uploads`.
-    pub fn with_uploads(mut self, uploads: torngat_uploads::Uploads) -> Self {
-        self.serving = self.serving.with_uploads(uploads);
+    /// [`Serving::with_uploads`].
+    pub fn with_uploads(mut self, from: local_channel::FinishedUploads) -> Self {
+        self.serving = self.serving.with_uploads(from);
         self
     }
 

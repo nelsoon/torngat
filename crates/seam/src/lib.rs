@@ -172,8 +172,7 @@ pub enum Caller {
     Scheduling,
     /// The customers' API (`torngatd tenant`, user `torngat-tenant`; #571).
     Tenant,
-    /// The operators' program (`torngatd platform`, user `torngat-platform`; #571), which serves
-    /// nothing yet: until it does, the operators' API is the serving program's work.
+    /// The operators' API (`torngatd platform`, user `torngat-platform`; #571).
     Platform,
 }
 

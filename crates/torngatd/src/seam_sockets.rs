@@ -56,10 +56,14 @@ pub(crate) const HEARD: &str = "heard";
 /// The consoles' socket directory, beside [`SERVE`] (#571): the serving program's own user's, of the
 /// group [`TENANT_USER`], made by a root step of its unit.
 pub(crate) const CONSOLES: &str = "console";
+/// The same of the operators' consoles, of the group [`PLATFORM_USER`].
+pub(crate) const PLATFORM_CONSOLES: &str = "console-platform";
 /// The socket directory of the customers' program's finished uploads, beside [`SERVE`] (#571): that
 /// program's own user's, of the group [`SERVING_USER`], made by a root step of the controller
 /// program's unit.
 pub(crate) const TENANT_UPLOADS: &str = "uploads-tenant";
+/// The same of the operators' program's.
+pub(crate) const PLATFORM_UPLOADS: &str = "uploads-platform";
 /// The user the scheduling socket and the liveness stream's admit on a node, and the group of
 /// their directories: the scheduling program's (made by `sysusers.d`, #144 S2-8c).
 pub(crate) const SCHEDULING_USER: &str = "torngat-scheduling";
@@ -195,19 +199,24 @@ pub(crate) fn bind_heard(test: Option<&Path>) -> Res<Socket> {
     bind_beside(test, HEARD, name, SCHEDULING_USER)
 }
 
-/// Binds the consoles' socket ([`torngat_seam::channel::consoles`], #571) in [`CONSOLES`]. It cannot
-/// on a base image from before [`TENANT_USER`]: see [`keep_consoles`].
-pub(crate) fn bind_consoles(test: Option<&Path>) -> Res<Socket> {
-    let name = torngat_seam::channel::CONSOLE_SOCKET;
-    bind_beside(test, CONSOLES, name, TENANT_USER)
+/// Binds the socket of the consoles of `side` ([`torngat_seam::channel::consoles`], #571), for that
+/// side's program: in [`CONSOLES`] or [`PLATFORM_CONSOLES`]. The customers' it cannot on a base
+/// image from before [`TENANT_USER`]: see [`keep_consoles`].
+pub(crate) fn bind_consoles(test: Option<&Path>, side: Side) -> Res<Socket> {
+    let (dir, user) = match side {
+        Side::Customers => (CONSOLES, TENANT_USER),
+        Side::Operators => (PLATFORM_CONSOLES, PLATFORM_USER),
+    };
+    bind_beside(test, dir, torngat_seam::channel::CONSOLE_SOCKET, user)
 }
 
-/// Keeps the consoles' socket (`bound`, what [`bind_consoles`] gave) served with `serve` until
-/// `stop`: one that could not be bound, or whose server ended, is bound again after `retry`, and
-/// what is wrong is logged when it changes; one that ends within `retry` counts as wrong still.
-/// Nodes and operators do not lose this program for it.
+/// Keeps the consoles' socket of `side` (`bound`, what [`bind_consoles`] gave) served with `serve`
+/// until `stop`: one that could not be bound, or whose server ended, is bound again after `retry`,
+/// and what is wrong is logged when it changes; one that ends within `retry` counts as wrong still.
+/// Nodes do not lose this program for it.
 pub(crate) async fn keep_consoles<F>(
     test: Option<&Path>,
+    side: Side,
     mut bound: Res<Socket>,
     retry: Duration,
     stop: Stop,
@@ -225,7 +234,10 @@ pub(crate) async fn keep_consoles<F>(
                     Ok(ended) => ended,
                     Err(_) => {
                         if said.take().is_some() {
-                            tracing::info!("the consoles' socket is served again");
+                            tracing::info!(
+                                "the consoles' socket of the {}' program is served again",
+                                side.program()
+                            );
                         }
                         served.await
                     }
@@ -238,22 +250,22 @@ pub(crate) async fn keep_consoles<F>(
         };
         if said.as_ref() != Some(&wrong) {
             tracing::error!(error = %wrong, ?retry,
-                "no consoles for the customers' program: tried again (said once)");
+                "no consoles for the {}' program: tried again (said once)", side.program());
             said = Some(wrong);
         }
         tokio::select! {
             () = tokio::time::sleep(retry) => {}
             () = stop.clone().requested() => return,
         }
-        bound = bind_consoles(test);
+        bound = bind_consoles(test, side);
     }
 }
 
-/// Binds the socket of the customers' program's finished uploads
-/// ([`torngat_seam::channel::uploads`], #571) in [`TENANT_UPLOADS`].
-pub(crate) fn bind_uploads(test: Option<&Path>) -> Res<Socket> {
+/// Binds the socket of the finished uploads ([`torngat_seam::channel::uploads`], #571) of the program
+/// of the API that binds in `dir` ([`TENANT_UPLOADS`], [`PLATFORM_UPLOADS`]).
+pub(crate) fn bind_uploads(test: Option<&Path>, dir: &str) -> Res<Socket> {
     let name = torngat_seam::channel::UPLOADS_SOCKET;
-    bind_beside(test, TENANT_UPLOADS, name, SERVING_USER)
+    bind_beside(test, dir, name, SERVING_USER)
 }
 
 /// Where the controller program binds its sockets, and for whom.
@@ -337,11 +349,11 @@ impl SeamAt {
         bind_all(&dir, clients)
     }
 
-    /// Binds the serving socket alone, as [`SeamAt::bind`] does: a member that does not run the
-    /// controller's services, which has no work for the other callers.
-    fn bind_serving(&self) -> Res<Armed> {
+    /// Binds the operators' program's socket alone, as [`SeamAt::bind`] does: a member that does not
+    /// run the controller's services, which has no work for the other programs.
+    fn bind_platform(&self) -> Res<Armed> {
         let (dir, clients) = self.place()?;
-        Armed::bind(&dir.join(SERVE), clients.serving)
+        Armed::bind(&dir.join(PLATFORM), clients.platform)
     }
 }
 
@@ -494,14 +506,14 @@ impl SeamTasks {
     }
 }
 
-/// The serving socket of a member that does not run the controller's services (mode no services,
-/// #144 S2-6e), served until [`ServingSocket::stop`].
-pub(crate) struct ServingSocket {
+/// The operators' program's socket on a member that does not run the controller's services (mode no
+/// services, #144 S2-6e), served until [`MemberSocket::stop`].
+pub(crate) struct MemberSocket {
     task: tokio::task::JoinHandle<()>,
     stop: tokio::sync::watch::Sender<bool>,
 }
 
-impl ServingSocket {
+impl MemberSocket {
     /// Binds it where `at` says and serves on it what `server` makes, bound again after `retry`
     /// when that fails or ends: the member's store runs on whatever this does.
     pub(crate) fn keep(
@@ -513,7 +525,7 @@ impl ServingSocket {
         let task = tokio::spawn(async move {
             loop {
                 let mut until = stopped.clone();
-                let ended = match at.bind_serving().and_then(|s| Ok((s, server()?))) {
+                let ended = match at.bind_platform().and_then(|s| Ok((s, server()?))) {
                     Ok((socket, server)) => server
                         .serve(socket.take(), async move {
                             let _ = until.wait_for(|s| *s).await;
@@ -526,7 +538,7 @@ impl ServingSocket {
                     return;
                 }
                 tracing::error!(result = ?ended, ?retry,
-                    "the serving program's socket is not served: tried again (the store runs on)");
+                    "the operators' program's socket is not served: tried again (the store runs on)");
                 tokio::select! {
                     () = tokio::time::sleep(retry) => {}
                     _ = stopped.wait_for(|s| *s) => return,

@@ -22,7 +22,8 @@ use std::path::{Path, PathBuf};
 
 use crate::Res;
 use crate::seam_sockets::{PLATFORM_USER, SERVING_USER, TENANT_USER};
-use crate::serve::{BUSY, TLS_DIR, UPLOADS_DIR};
+use crate::api_program::UPLOADS_DIR;
+use crate::serve::{BUSY, TLS_DIR};
 
 /// `torngatd serve-wipe` on the serving program's directory `data`. Refused as busy
 /// ([`crate::EXIT_BUSY`]) while a serving program holds it.

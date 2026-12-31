@@ -337,7 +337,7 @@ pub(crate) async fn serve_once_held(
 
 /// Keeps the operators' two listeners of `at` up on `state`, presenting `slot`, each apart from the
 /// other, until `stop` (the requests under way then have their time,
-/// [`crate::serve::api_listener`]).
+/// [`crate::api_program::api_listener`]).
 pub(crate) async fn serve(at: At, state: AppState, slot: Arc<CertSlot>, stop: Stop) {
     let loopback = at.loopback;
     let kept = |which, addr| keep_up(which, addr, at.retry, &state, &slot, &stop);
@@ -361,8 +361,8 @@ async fn keep_up(
     loop {
         let open = |addr| {
             let (slot, state) = (slot.clone(), state.clone());
-            let serves = crate::serve::Serves::Operators(which);
-            crate::serve::api_listener(addr, serves, slot, state, stop.clone())
+            let serves = crate::api_program::Serves::Operators(which);
+            crate::api_program::api_listener(addr, serves, slot, state, stop.clone())
         };
         let wrong = match addr().map(|a| (a, open(a))) {
             None => "this member's record gives no address to listen on yet".to_owned(),
