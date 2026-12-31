@@ -295,6 +295,51 @@ fn every_shipped_unit_that_reaches_the_tpm_can_open_it() {
     );
 }
 
+/// `openat2` always fails (`ENOSYS`) under `RestrictSUIDSGID=yes`: systemd's filter cannot read the
+/// mode it is given behind a pointer, so it refuses the call whole. No test outside such a unit
+/// sees that: a finished upload was opened with it, and no node could finish one. So nothing here
+/// calls it, in Rust or in Go: the controller's programs, the formula program and some of the
+/// agent's helpers run so, from the same crates. Dependencies that are not vendored are not read.
+#[test]
+fn nothing_calls_openat2_which_the_units_refuse() {
+    let units = shipped_units();
+    let refusing: Vec<_> = units
+        .iter()
+        .filter(|(_, u)| is_set(u, "RestrictSUIDSGID"))
+        .map(|(n, _)| n.as_str())
+        .collect();
+    for name in [
+        "torngat-controller-serve.service",
+        "torngat-controller-tenant.service",
+    ] {
+        assert!(refusing.contains(&name), "{name}: {refusing:?}");
+    }
+    let mut paths = Vec::new();
+    for tree in ["api", "crates", "third_party", "formulas"] {
+        walk(&image_file("..").join(tree), &mut paths);
+    }
+    let mut read = 0;
+    for path in &paths {
+        let code = path.extension().is_some_and(|e| e == "rs" || e == "go");
+        if !code || path.ends_with(file!()) {
+            continue;
+        }
+        read += 1;
+        let text = std::fs::read_to_string(path).unwrap();
+        for line in lines(&text).iter().filter(|l| !l.starts_with("//")) {
+            let l = line.to_lowercase();
+            assert!(
+                !l.contains("openat2") && !l.contains("resolveflags"),
+                "{}: `{line}`: openat2 fails with ENOSYS in every unit with RestrictSUIDSGID=yes \
+                 ({refusing:?}). Open the path part by part with openat and O_NOFOLLOW, as \
+                 open_unlinked in crates/uploads does",
+                path.display()
+            );
+        }
+    }
+    assert!(read > 500, "the check looks at nothing: {read} files");
+}
+
 /// Q58 b: its socket is made by systemd as the agent made it (root's, the controller's group,
 /// 0660, at the path the controller asks on), and given to it as standard input; the agent is not
 /// in the controller's group (its only group is the TPM's, `tss`).
