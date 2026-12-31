@@ -13,7 +13,6 @@ use tokio::task::AbortHandle;
 use torngat_api::compute::Instance;
 use torngat_api::image::Image;
 use torngat_api::node::Node;
-use torngat_api::tenancy::is_on_operators_side;
 use torngat_api::{Name, Scope};
 use torngat_seam::Seam;
 use torngat_seam::channel::consoles::{Answer, InstancePath, Refused, Session};
@@ -38,7 +37,11 @@ pub enum Side {
 impl Side {
     fn of(scope: &Scope) -> Self {
         match scope {
-            Scope::Project { org, .. } if !is_on_operators_side(org.as_str()) => Self::Customers,
+            Scope::Project { org, .. }
+                if !torngat_api::tenancy::is_on_operators_side(org.as_str()) =>
+            {
+                Self::Customers
+            }
             Scope::Project { .. } | Scope::Platform | Scope::Organization { .. } => Self::Operators,
         }
     }
