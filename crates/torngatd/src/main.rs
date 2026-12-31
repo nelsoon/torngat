@@ -3010,11 +3010,19 @@ async fn start_keys_side(
         name: node.clone(),
         cluster: *uid,
     });
-    let serving = (ctl.seam.clone().with_node(node.clone())).with_backup_operations(backups);
     let seam = SeamHandles {
-        platform: serving.for_operators(),
-        tenant: serving.for_customers(),
-        serving,
+        serving: ctl
+            .seam
+            .clone()
+            .with_node(node.clone())
+            .with_backup_operations(backups.clone()),
+        platform: ctl
+            .seam
+            .clone()
+            .with_node(node.clone())
+            .with_backup_operations(backups)
+            .for_operators(),
+        tenant: ctl.seam.clone().with_node(node.clone()).for_customers(),
         scheduling: ctl.scheduling_seam(),
         source: Arc::new(torngat_peer::read::ReadIndexClient::new(
             wired.dialer.clone(),
@@ -6155,13 +6163,14 @@ mod tests {
         );
         assert!(serve.contains("r = &mut self.seam.serving =>"));
         assert!(serve.contains("r = &mut self.seam.scheduling =>"));
+        assert!(serve.contains("r = &mut self.seam.platform =>"));
         assert!(serve.contains("r = ended(&mut self.seam.tenant) =>"));
         // The seam's stop sends it to every server and waits for each.
         let text = std::fs::read_to_string(src.join("seam_sockets.rs")).unwrap();
         let tasks = item(code_of(&text), "\nimpl SeamTasks {");
         let at = |s: &str| tasks.find(s).expect(s);
         assert!(at("let _ = self.stop.send(true);") < at("let _ = server.await;"));
-        assert!(tasks.contains("let servers = [self.serving, self.scheduling];"));
+        assert!(tasks.contains("let servers = [self.serving, self.scheduling, self.platform];"));
         assert!(tasks.contains("for server in servers.into_iter().chain(self.tenant) {"));
     }
 

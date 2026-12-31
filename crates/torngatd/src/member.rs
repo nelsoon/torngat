@@ -798,8 +798,8 @@ impl Standby {
 
     /// Stops its programs' sockets, then its listener, then its store.
     pub(crate) async fn stop(self) -> Res<()> {
-        for socket in self.seam {
-            socket.stop().await;
+        for seam in self.seam {
+            seam.stop().await;
         }
         let _ = self.stop.send(true);
         self.level.abort();
