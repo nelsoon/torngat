@@ -191,10 +191,13 @@ EOF
   got=$(guest "ss -Hltnp") || fail "cannot read the node's listeners"
   pid=$(guest systemctl show -P MainPID torngat-controller-tenant.service)
   owner=$(awk -v p="pid=$pid," 'index($0, p) { sub(/.*:/, "", $4); print $4 }' <<<"$got" | sort | xargs)
-  # Where its operator wrote the names of a web interface, browsers' port too (8446, the default).
+  # Where its operator wrote the names of a web interface, browsers' port too (8446, the default), on the
+  # controller that leads and on no other. Which one leads is not seen from here: 8446 is allowed there,
+  # not required, of the leader either.
   want_ports=$([ "$services" = 0 ] || echo 8443)
-  [ -z "$want_ports" ] || ! guest test -e /etc/torngat/names || want_ports+=" 8446"
-  [ "$owner" = "$want_ports" ] || fail "torngat-controller-tenant listens on ports '$owner': $got"
+  [ "$owner" = "$want_ports" ] ||
+    { [ "$services" = 1 ] && [ "$owner" = "8443 8446" ] && guest test -e /etc/torngat/names; } ||
+    fail "torngat-controller-tenant listens on ports '$owner': $got"
   [ "$(awk '$4 ~ /:(8080|8443)$/' <<<"$got" | wc -l)" = "$services" ] || fail "another program has a port of the customers' API: $got"
   ok "the four programs: their users, no capability, IPC namespaces and writable places of their own, the others' keys and state refused; no network for the scheduling program; the customers' listener the customers' program's alone"
 }
