@@ -1,12 +1,12 @@
 //! The serving program (#144 S2-6e): `torngatd serve`, run by `torngat-controller-serve.service`
-//! as the user `torngat-serving`, never as root. It is what nodes and operators reach of a
-//! controller: the operators' API, on two listeners, the control endpoint and the join endpoint
-//! (and, for the programs beside it on its node, two local sockets). Customers' requests are the
-//! customers' program's ([`crate::tenant`], #571): none is read here. It holds the private keys of its
-//! two server certificates and the platform's image uploads, in a directory of its own, and reaches
-//! the store, and the operations that need the cluster's keys, only through its controller program's
-//! sockets (`crate::seam_sockets`, `torngat_seam::client`), which check each call. It
-//! holds no store file, no Raft state and neither of the cluster's two private keys.
+//! as the user `torngat-serving`, never as root. It is what nodes reach of a controller: the control
+//! endpoint and the join endpoint (and, for the programs beside it on its node, three local sockets).
+//! No request of the API is read here: customers' are the customers' program's ([`crate::tenant`]),
+//! operators' the operators' program's ([`crate::platform`], #571). It holds the private key of its
+//! server certificate, in a directory of its own, and reaches the store, and the operations that need
+//! the cluster's keys, only through its controller program's sockets (`crate::seam_sockets`,
+//! `torngat_seam::client`), which check each call. It holds no store file, no Raft state and neither of
+//! the cluster's two private keys.
 //!
 //! - **It lives as long as one run of its controller program** (owner's decision Q519 a). Until
 //!   that program answered its first `Describe` it opens nothing but its directory's lock: no
@@ -14,13 +14,12 @@
 //!   fault of its client ([`torngat_seam::client::Fault`]: another run, another store, another release, nobody
 //!   listening), and when any of its tasks ends: never half alive. A stall of the same run (a
 //!   connection cut and made again) does not end it.
-//! - **In mode services** ([`services`]): its two server certificates, asked through
-//!   `Server.Certificate` for keys it makes and keeps ([`crate::certs`]); the clean-up of
-//!   uploads; the control and the join endpoint; the operators' API's two listeners, kept up beside
-//!   them (#571, [`standby_api::serve`]); the boot attestation's
-//!   relay over its links; then it says that it serves (`Serving.State`), on which its controller
-//!   program opens the desk of the keys and reports that this node runs the controller's services
-//!   (Q521 a).
+//! - **What it runs** ([`services`]): its server certificate, asked through `Server.Certificate` for
+//!   a key it makes and keeps ([`crate::certs`]); the control and the join endpoint; the boot
+//!   attestation's relay over its links; then it says that it serves (`Serving.State`), on which its
+//!   controller program opens the desk of the keys and reports that this node runs the controller's
+//!   services (Q521 a). On a member without the controller's services it waits for good: that member's
+//!   controller program has no socket for it.
 //! - **No scheduling loop runs here**: the leader's passes are the scheduling program's
 //!   ([`crate::schedule`], #144 S2-8c).
 //! - **The liveness stream** (#144 S2-8b, [`torngat_seam::heard::Server`]) is served to that
@@ -28,46 +27,39 @@
 //!   control endpoint listens, from the table through [`HeardThrough`], so that no node is called
 //!   offline for heartbeats this program could not take. It is one of this program's tasks: a
 //!   start that cannot bind it fails, and once it ends the program ends.
-//! - **The consoles, for the customers' program** (#571, [`channel::consoles::Server`]): served on a
-//!   socket this program binds beside the liveness stream's ([`bind_consoles`]), again while it
-//!   cannot or once its server ended ([`keep_consoles`]). Which node an instance is on is read here.
-//! - **Finished uploads of customers' projects** are asked of the customers' program, for the node that
-//!   imports the image, and never read from this program's directory
-//!   ([`local_channel::FinishedUploads`]).
-//! - **In mode no services** ([`without_services`]): the operators' API of a member without the
-//!   controller's services ([`crate::standby_api`]), nothing else.
+//! - **The consoles, for the two programs of the API** (#571, [`channel::consoles::Server`]): each side's
+//!   served on a socket of its own, which this program binds beside the liveness stream's
+//!   ([`bind_consoles`]), again while it cannot or once its server ended ([`keep_consoles`]). Which
+//!   node an instance is on is read here.
+//! - **Finished uploads** are asked of the program of the API that took them, for the node that imports
+//!   the image: this program keeps none ([`FinishedUploads`]).
 //!
 //! What it knows of the members comes from their records, read behind the leader
 //! ([`Members`]).
 
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tokio::task::JoinSet;
-use torngat_apiserver::load::Loads;
-use torngat_apiserver::places::Places;
-use torngat_apiserver::routes::Side;
-use torngat_apiserver::{
-    AppState, CustomersApi, Formulas, Listener, Runs, ServeError, serve_customers_until,
-    serve_tls_until,
-};
-use torngat_controller::tls::{self, Clients, api_incoming_of};
-use torngat_controller::{CertSlot, Liveness, STOP_GRACE, Serving, Stop, local_channel};
-use torngat_members::leader::{Current, Leader, Leading};
+use torngat_controller::local_channel::{Consoles, FinishedUploads, Side};
+use torngat_controller::{Liveness, Serving, Stop};
+use torngat_members::leader::{Current, Leader};
 use torngat_pki::ServerRole;
 use torngat_seam::client::{Client, Ended};
 use torngat_seam::{Caller, InstancesByNode, Seam, channel, heard};
 use torngat_store::StoreError;
 use uuid::Uuid;
 
+use crate::api_program::UPLOADS_DIR;
+use crate::known_members::{FIRST_READ, Members};
 use crate::seam_sockets::{
-    Reach, SERVE, SERVING_USER, TENANT_UPLOADS, TENANT_USER, bind_consoles, bind_heard, fault,
-    keep_consoles,
+    PLATFORM_UPLOADS, PLATFORM_USER, Reach, SERVE, SERVING_USER, TENANT_UPLOADS, TENANT_USER,
+    bind_consoles, bind_heard, fault, keep_consoles,
 };
-use crate::standby_api::{At, Certs, Failure, Files, LISTEN_RETRY};
-use crate::{Addresses, Res, certs, standby_api};
+use crate::standby_api::LISTEN_RETRY;
+use crate::{Res, certs};
 
 /// How long its stop may take before it ends anyway: the listeners and the local sockets' servers
 /// give what is in progress `STOP_GRACE` (1 s), at the same time. Its unit's `TimeoutStopSec=` is past it and, with the controller program's own stop,
@@ -80,15 +72,9 @@ const WAIT_SAID_EVERY: Duration = Duration::from_secs(60 * 60);
 
 /// The wait before a relay or a state call that ended without a fault is opened again.
 const REOPEN: Duration = Duration::from_secs(1);
-/// How long its start waits for the first read of the member records.
-const FIRST_READ: Duration = Duration::from_secs(5);
-/// The wait before the member records are read again after a read that failed.
-const READ_AGAIN: Duration = Duration::from_secs(1);
 
-/// The keys and chains of its server certificates ([`certs::files`]), in its directory.
+/// The keys and chains of a program's server certificates ([`certs::files`]), in its directory.
 pub(crate) const TLS_DIR: &str = "tls";
-/// Image uploads, until their node has them.
-pub(crate) const UPLOADS_DIR: &str = "uploads";
 
 /// What a second serving program on the same directory is told.
 pub(crate) const BUSY: &str = "a serving program is running on this state directory (stop it first: \
@@ -98,7 +84,10 @@ pub(crate) const BUSY: &str = "a serving program is running on this state direct
 pub(crate) struct Args {
     /// Its state directory.
     pub data: PathBuf,
-    pub at: Addresses,
+    /// The control endpoint's address.
+    pub control: SocketAddr,
+    /// The join endpoint's.
+    pub join: SocketAddr,
     /// Child form (tests): it ends when its standard input closes, the agent that started it
     /// gone.
     pub with_parent: bool,
@@ -173,16 +162,12 @@ pub(crate) async fn start(a: Args) -> Res<Running> {
     let client = reach
         .connect(SERVE, Caller::Serving, WAIT_SAID_EVERY)
         .await?;
-    let mode = client.mode();
-    let running = match mode {
-        Mode::Services => services(&a, client).await?,
-        Mode::NoServices => without_services(&a.data, a.at, client)?,
-    };
-    tracing::info!(?mode, "torngatd serving");
+    let running = services(&a, client).await?;
+    tracing::info!("torngatd serving");
     Ok(running)
 }
 
-/// The tasks of this program, or of the customers': each gives why it ended.
+/// The tasks of this program, or of another: each gives why it ended.
 pub(crate) struct Running {
     /// The listeners, which a stop waits for.
     pub(crate) listeners: JoinSet<String>,
@@ -223,88 +208,51 @@ where
     format!("another program took {what}")
 }
 
-/// Mode services: everything a controller serves, on `client`'s store. An error is why it could
-/// not start.
+/// Everything nodes reach of a controller, on `client`'s store. An error is why it could not start.
 async fn services(a: &Args, client: Client) -> Res<Running> {
-    let (data, at) = (a.data.as_path(), a.at);
     let ca_pem = client.ca_certificate_pem().to_owned();
     let ca_der = certs::leaf(ca_pem.as_bytes())?;
     let seam = Seam::connected(client.clone());
-    let tls = tls(data, &ca_der)?;
-    let uploads = uploads(data).await?;
+    let tls = a.data.join(TLS_DIR);
+    crate::private_dir(&tls)?;
+    certs::drop_other_clusters(&tls, &ca_der)?;
 
     let members = Members::default();
     if let Err(e) = members.read(&client, FIRST_READ).await {
         tracing::warn!(error = %e,
             "cannot read the member records yet: until they are read, joins are served here, \
-             passed on to no leader (the listeners' addresses are not checked against this \
+             passed on to no leader (the join endpoint's address is not checked against this \
              member's)");
     }
     let own = members.own_address(&client);
-    if let Some(warning) = crate::join_warning(at.join, own) {
-        tracing::warn!(join = %at.join, "{warning}");
+    if let Some(warning) = crate::join_warning(a.join, own) {
+        tracing::warn!(join = %a.join, "{warning}");
     }
 
     let leader = Leader::new(client.clone(), client.records());
     let serving = Serving::new(seam.clone())
         .with_leader(leader)
         .with_cluster(client.cluster())
-        .with_uploads(uploads.clone())
-        .with_project_uploads(projects_uploads(a.seam_dir.as_deref())?);
+        .with_uploads(finished_uploads(a.seam_dir.as_deref())?);
     serving.current.read_from(Arc::new(client.clone()));
 
     // Renewed first if due (or expired); a missing pair is made, and a key without its
-    // certificate gets one; a certificate without its key or a bad file stops the start: the API
-    // has no plain HTTP to fall back to.
+    // certificate gets one; a certificate without its key or a bad file stops the start.
     let now = time::OffsetDateTime::now_utc();
     let asker = certs::Asker::on_handle(seam.clone(), ca_der.clone());
-    for role in [ServerRole::Controller, ServerRole::Platform] {
-        certs::finish(&tls, role, &asker, now).await?;
-    }
+    certs::finish(&tls, ServerRole::Controller, &asker, now).await?;
     let cert = certs::ServerCert::load_or_issue(&tls, ServerRole::Controller, &asker, now).await?;
     let slot = cert.slot()?;
-    let platform_cert =
-        certs::ServerCert::load_or_issue(&tls, ServerRole::Platform, &asker, now).await?;
-    let platform_slot = platform_cert.slot()?;
-
-    let places = Places::operators();
-    let operators = AppState {
-        consoles: consoles(serving.links.clone()),
-        leader: serving.leader.clone(),
-        current: serving.current.clone(),
-        on_nodes: serving.on_nodes.clone(),
-        uploads: Some(uploads.clone()),
-        seam: seam.clone(),
-        admin_keys: torngat_apiserver::admin_keys::KeyCache::new()?,
-        ca_hash: torngat_pki::CaHash::of(&ca_der),
-        cluster: client.cluster(),
-        backup: torngat_apiserver::Backup::through(seam.clone()),
-        runs: Runs::Services,
-        places: places.clone(),
-        loads: Loads::default(),
-        formulas: Formulas::default(),
-    };
     let (stop, stopped) = Stop::new();
-    let control = torngat_controller::tls::listen(at.control, torngat_controller::CONTROL_BACKLOG)?;
+    let control = torngat_controller::tls::listen(a.control, torngat_controller::CONTROL_BACKLOG)?;
     let join =
-        torngat_controller::tls::listen(at.join, torngat_controller::join_service::JOIN_BACKLOG)?;
+        torngat_controller::tls::listen(a.join, torngat_controller::join_service::JOIN_BACKLOG)?;
     // The liveness stream, once the control endpoint listens: a node that is up can be heard from
     // its opening on. The last step that can fail.
     let heard_socket = bind_heard(a.seam_dir.as_deref())?;
-    let consoles_socket = bind_consoles(a.seam_dir.as_deref());
 
     let mut listeners = JoinSet::new();
     let mut tasks = JoinSet::new();
-    let kept = standby_api::serve(
-        operators_at(at, &members, &client),
-        operators,
-        platform_slot.clone(),
-        stopped.clone(),
-    );
-    listeners.spawn(async move {
-        kept.await;
-        "operators' API stopped".into()
-    });
     let endpoint = torngat_controller::serve(
         serving.clone(),
         control,
@@ -349,32 +297,16 @@ async fn services(a: &Args, client: Client) -> Res<Running> {
         ));
     }
 
-    tasks.spawn(log_places(places));
     tasks.spawn(fault(client.clone()));
     tasks.spawn(follow(client.clone(), serving.current.clone(), members));
     let renewer = certs::Renewer {
-        certs: vec![(cert, slot), (platform_cert, platform_slot)],
+        certs: vec![(cert, slot)],
         dir: tls,
         asker,
     };
     tasks.spawn(async move {
         renewer.run().await;
         "certificate renewal stopped".into()
-    });
-    // The platform's own organization (#553), on a cluster set up before there was one.
-    let (leader, kv) = (serving.leader.clone(), serving.seam.clone());
-    tasks.spawn(async move {
-        let leads = || leader.leading() == Leading::Me;
-        let every = torngat_apiserver::LOOK_EVERY;
-        torngat_apiserver::ensure_while_leading(&kv, leads, every).await;
-        std::future::pending().await
-    });
-    // Its own uploads, whether it leads or not (#443).
-    let (kv, current) = (serving.seam.clone(), serving.current.clone());
-    tasks.spawn(async move {
-        let every = torngat_controller::uploads::UPLOADS_EVERY;
-        torngat_controller::uploads::run(kv, current, uploads, every).await;
-        "upload clean-up stopped".into()
     });
     let (asked, links) = (client.clone(), Arc::new(serving.links));
     tasks.spawn(async move {
@@ -575,33 +507,36 @@ mod tests {
         assert_eq!(code.matches(of).count(), 1);
     }
 
-    /// The serving program logs what its API held back (`a_minute_with_refusals_is_logged_once`,
+    /// The two programs of the API log what they held back (`a_minute_with_refusals_is_logged_once`,
     /// `crates/apiserver`): of the places its requests take, by one of the program's own tasks.
     #[test]
     fn the_api_s_places_are_logged_by_a_task_of_the_program() {
-        let code = include_str!("serve.rs");
-        let code = code.split("#[cfg(test)]\nmod tests").next().unwrap();
-        // The customers' program (#571) as this one, each for its own side's places.
-        let customers = include_str!("tenant.rs");
-        for (code, made) in [
-            (code, "let places = Places::operators();"),
-            (customers, "let places = Places::default();"),
-        ] {
-            for once in [
-                made,
+        // Each program (#571) for its own side's places.
+        let (operators, customers) = (include_str!("platform.rs"), include_str!("tenant.rs"));
+        for (code, made, given) in [
+            (
+                operators,
+                "places: Places::operators(),",
+                "places: self.places.clone(),",
+            ),
+            (
+                customers,
+                "let places = Places::default();",
                 "places: places.clone(),",
-                "tasks.spawn(log_places(places));",
-            ] {
+            ),
+        ] {
+            for once in [made, given, "tasks.spawn(log_places(places));"] {
                 assert_eq!(code.matches(once).count(), 1, "{once}");
             }
         }
+        let code = include_str!("api_program.rs");
         assert_eq!(code.matches("places.log_every_minute().await;").count(), 1);
     }
 
-    /// #571: the pair of the customers' API that this program had is gone from its directory at its
-    /// first start, whatever is left of it, and its own pairs stay. (Both modes start with this:
-    /// `the_serving_program_opens_no_customers_listener`,
-    /// `a_standby_serves_the_api_with_a_certificate_the_leader_issued`.)
+    /// #571: the pairs of the two sides of the API that this program had, and the image uploads, are
+    /// gone from its directory at its first start, whatever is left of them, and its own pair stays.
+    /// (Before anything else: `a_standby_serves_the_api_with_a_certificate_the_leader_issued` has the
+    /// program wait on a member whose controller program never answers it.)
     #[test]
     fn the_serving_program_removes_the_old_api_key() {
         // The last two: a key's write that was cut.
@@ -618,7 +553,7 @@ mod tests {
             let data = tempfile::tempdir().unwrap();
             let dir = data.path().join(TLS_DIR);
             std::fs::create_dir(&dir).unwrap();
-            for f in ["platform-api.key", "controller.key"].iter().chain(old) {
+            for f in ["controller.key"].iter().chain(old) {
                 std::fs::write(dir.join(f), "a key").unwrap();
             }
             let uploads = data.path().join(UPLOADS_DIR);
@@ -629,9 +564,9 @@ mod tests {
             forget_the_api(data.path()).unwrap();
             forget_the_uploads(data.path());
             let left = std::fs::read_dir(&dir).unwrap();
-            let mut left: Vec<_> = left.map(|f| f.unwrap().file_name()).collect();
-            left.sort();
-            assert_eq!(left, ["controller.key", "platform-api.key"], "{old:?}");
+            let left: Vec<_> = left.map(|f| f.unwrap().file_name()).collect();
+            assert_eq!(left, ["controller.key"], "{old:?}");
+            assert!(!uploads.exists());
         }
         // A first start, with nothing there yet: nothing is made either.
         let data = tempfile::tempdir().unwrap();
@@ -1202,7 +1137,7 @@ mod tests {
                 let name = p.strip_prefix(&src).unwrap().display().to_string();
                 if !name.ends_with(".rs")
                     || name.ends_with("tests.rs")
-                    || ["serve.rs", "standby_api.rs"].contains(&name.as_str())
+                    || ["serve.rs", "standby_api.rs", "api_program.rs"].contains(&name.as_str())
                 {
                     continue;
                 }

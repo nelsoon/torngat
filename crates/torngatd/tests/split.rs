@@ -2157,7 +2157,21 @@ fn a_leader_without_its_scheduling_program_says_so_and_keeps_the_lead() {
     // For the instance asked for below.
     let _tenant = n.tenant();
     n.wait_api(&mut operators);
-    let away = |r: &serde_json::Value| scheduler_of(r) == ("paused", "scheduler_not_running");
+    // At each look: counted by the controller program, from its start, its lead or the scheduling
+    // program's end, and not said before 5 s of it.
+    let away = |r: &serde_json::Value| {
+        let away = scheduler_of(r) == ("paused", "scheduler_not_running");
+        if away {
+            let shown = &r["status"]["scheduler"];
+            let since = shown["since"].as_str().expect("since when");
+            let rfc = &time::format_description::well_known::Rfc3339;
+            let since = time::OffsetDateTime::parse(since, rfc).unwrap();
+            assert!(since > begun, "{shown}");
+            let after = time::OffsetDateTime::now_utc() - since;
+            assert!(after >= Duration::from_secs(5), "{after}: {shown}");
+        }
+        away
+    };
     n.until("not running", away);
     let shown = n.record()["status"]["scheduler"].clone();
     n.until("in error", |r| {

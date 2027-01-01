@@ -6,8 +6,8 @@
 //! `torngat-platform`; `tenant`, for the customers' program's `torngat-tenant`); it makes none of
 //! them. In the test form (`--seam-dir`) it makes the directories itself, of its own user and
 //! group, and admits its own user. Nothing here holds a store or a key: the servers on these
-//! sockets are made by the keys' half (`start_keys_side`), or by the member that serves the first
-//! one only ([`ServingSocket`]).
+//! sockets are made by the keys' half (`start_keys_side`), or by the member that serves the
+//! operators' program's only ([`MemberSocket`]).
 //!
 //! Without the user `torngat-tenant` alone the customers' socket is not bound, which is said, and all
 //! else goes on: nodes and operators do not wait for that program. A base image from before that user
@@ -15,14 +15,15 @@
 //!
 //! And the sockets the other programs bind beside them, each in a directory a root step makes:
 //! the serving program's of the liveness stream ([`bind_heard`], #144 S2-8b) and of the consoles
-//! ([`bind_consoles`], kept by [`keep_consoles`], #571), the customers' program's of its finished
-//! uploads ([`bind_uploads`], #571); and how the client programs reach their controller program ([`Reach`]).
+//! ([`bind_consoles`], kept by [`keep_consoles`], #571), the operators' and the customers' program's
+//! of their finished uploads ([`bind_uploads`], #571); and how the client programs reach their controller program ([`Reach`]).
 
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use torngat_controller::Stop;
+use torngat_controller::local_channel::Side;
 use torngat_seam::Caller;
 use torngat_seam::client::{Client, Config, ConnectError, Fault};
 use torngat_seam::server::{DIRECTORY_MODE, Server, Socket};

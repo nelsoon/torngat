@@ -6,7 +6,6 @@
 //! binary messages.
 
 use std::future::Future;
-use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -53,7 +52,7 @@ pub enum ConsoleError {
 }
 
 #[cfg(any(test, feature = "test-util"))]
-type Boxed<T> = Pin<Box<dyn Future<Output = Result<T, ConsoleError>> + Send>>;
+type Boxed<T> = std::pin::Pin<Box<dyn Future<Output = Result<T, ConsoleError>> + Send>>;
 #[cfg(any(test, feature = "test-util"))]
 type Read = dyn Fn(ConsoleNode, Uuid, u32) -> Boxed<Vec<u8>> + Send + Sync;
 #[cfg(any(test, feature = "test-util"))]
@@ -148,10 +147,20 @@ impl Consoles {
     /// The consoles that the node-facing program serves on the local channel. It is told the
     /// instance's names and id; no record of a node is read here.
     pub fn by_channel(client: Client) -> Self {
+        Self::channel(client, CONSOLES_OF_ONE, OUTPUTS_OF_ONE)
+    }
+
+    /// The same on the operators' socket, which no customer shares: the platform's own organization
+    /// may have all that it serves at once.
+    pub fn of_operators(client: Client) -> Self {
+        Self::channel(client, MAX_SESSIONS as u32, MAX_OUTPUTS as u32)
+    }
+
+    fn channel(client: Client, sessions_of_one: u32, outputs_of_one: u32) -> Self {
         Self::of(Way::Channel {
             client: Arc::new(client),
-            sessions: Shares::new(Place::Console, CONSOLES_OF_ONE),
-            outputs: Shares::new(Place::ConsoleOutput, OUTPUTS_OF_ONE),
+            sessions: Shares::new(Place::Console, sessions_of_one),
+            outputs: Shares::new(Place::ConsoleOutput, outputs_of_one),
         })
     }
 

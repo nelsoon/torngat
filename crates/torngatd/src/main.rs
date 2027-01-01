@@ -18,7 +18,8 @@
 //! State directory layout. The root is 0711 (others may traverse, not list: the unprivileged QEMU
 //! user must reach `instances/`); everything secret is in 0700 directories as 0600 files. The
 //! controller program's part (`pki` to `member` below) is in a directory of its own, and so are the
-//! serving program's and the customers' program's (a `tls` and an `uploads` in each):
+//! serving program's (a `tls`), the operators' and the customers' program's (a `tls` and an `uploads` in
+//! each):
 //! ```text
 //! node.json           role, node name, controller address, membership of the store (written last:
 //!                     marks setup done)
@@ -29,9 +30,10 @@
 //! store/              replicated store, and its cluster uid (`cluster`) — members of the store only
 //! member/             peer.pem, a non-voting member's peer certificate — those members only
 //! instances/          workload runtime state
-//! tls/                controller.pem, platform-api.pem (chains) and their keys — the serving
-//!                     program's; api.pem and its key — the customers' program's
-//! uploads/            image uploads: the platform's — the serving program's; projects' — the
+//! tls/                controller.pem (chain) and its key — the serving program's;
+//!                     platform-api.pem and its key — the operators'; api.pem and its key — the
+//!                     customers' program's
+//! uploads/            image uploads: the platform's — the operators' program's; projects' — the
 //!                     customers' program's
 //! ```
 
@@ -49,11 +51,13 @@ use torngat_api::Name;
 use torngat_pki::{Ca, ServerRole};
 
 mod agent_side;
+mod api_program;
 mod backup;
 mod boot;
 mod certs;
 mod hidden;
 mod kept;
+mod known_members;
 mod meeting;
 mod member;
 mod member_key;
@@ -114,12 +118,22 @@ fn parse_loopback(s: &str) -> Result<SocketAddr, String> {
 }
 
 /// Refuses a flag of the customers' listeners given to `serve`, which had them before #571: an
-/// address that an operator chose must not silently stop being used.
+/// address that an operator chose must not silently stop being used. [`moved_to_platform`] does so for
+/// the operators' listeners.
 fn moved_to_tenant(_: &str) -> Result<std::convert::Infallible, String> {
     Err(
         "the customers' API has a program of its own: give --api-tls to `torngatd tenant`, \
          in a drop-in of torngat-controller-tenant.service, and take it out of the one of \
           torngat-controller-serve.service"
+            .into(),
+    )
+}
+
+fn moved_to_platform(_: &str) -> Result<std::convert::Infallible, String> {
+    Err(
+        "the operators' API has a program of its own: give --platform-api and --platform-api-tls \
+         to `torngatd platform`, in a drop-in of torngat-controller-platform.service, and take \
+         them out of the one of torngat-controller-serve.service"
             .into(),
     )
 }
@@ -502,22 +516,18 @@ enum Cmd {
     /// root; it asks the controller program over its sockets, and opens nothing until that one
     /// answers.
     Serve {
-        /// Its state directory: its server keys and certificates, the platform's image uploads.
+        /// Its state directory: its server key and certificate.
         #[arg(long, default_value = "/var/lib/torngat-controller-serve")]
         data: PathBuf,
         /// Moved to `torngatd tenant`: refused here.
         #[arg(long, hide = true, value_parser = moved_to_tenant)]
         api_tls: Option<std::convert::Infallible>,
-        /// The operators' API's listener on this machine (`/v1/platform/...`), with TLS: a loopback
-        /// address only, with no limit on refused requests.
-        #[arg(long, default_value = "127.0.0.1:8081", value_parser = parse_loopback)]
-        platform_api: SocketAddr,
-        /// The operators' API's listener for operators on other machines, with TLS; it cannot be
-        /// turned off. Default: this member's peer address, port 8444. Both of its listeners
-        /// present `tls/platform-api.pem`, from the cluster CA, for `platform.torngat`. One that
-        /// cannot be opened is tried again every 30 s, and nothing else waits for it.
-        #[arg(long, value_name = "ADDR")]
-        platform_api_tls: Option<SocketAddr>,
+        /// Moved to `torngatd platform`: refused here.
+        #[arg(long, hide = true, value_parser = moved_to_platform)]
+        platform_api: Option<std::convert::Infallible>,
+        /// As --platform-api.
+        #[arg(long, hide = true, value_parser = moved_to_platform)]
+        platform_api_tls: Option<std::convert::Infallible>,
         /// Control endpoint for agents.
         #[arg(long, default_value_t = SocketAddr::from(([0, 0, 0, 0], CONTROL_PORT)))]
         control: SocketAddr,
@@ -545,13 +555,22 @@ enum Cmd {
         seam_dir: Option<PathBuf>,
     },
     /// The operators' program (#571): the operators' API in a process of its own, on every member of
-    /// the store. It serves nothing yet: `torngatd serve` has that API's listeners. Run by
-    /// `torngat-controller-platform.service` as the user torngat-platform, never as root; it asks the
+    /// the store. Run by `torngat-controller-platform.service` as the user torngat-platform, never as root; it asks the
     /// controller program over its socket, and opens nothing until that one answers.
     Platform {
-        /// Its state directory.
+        /// Its state directory: its server key and certificate, the platform's image uploads.
         #[arg(long, default_value = platform::DATA)]
         data: PathBuf,
+        /// The operators' API's listener on this machine (`/v1/platform/...`), with TLS: a loopback
+        /// address only, with no limit on refused requests.
+        #[arg(long, default_value = "127.0.0.1:8081", value_parser = parse_loopback)]
+        platform_api: SocketAddr,
+        /// The operators' API's listener for operators on other machines, with TLS; it cannot be
+        /// turned off. Default: this member's peer address, port 8444. Both of its listeners
+        /// present `tls/platform-api.pem`, from the cluster CA, for `platform.torngat`. One that
+        /// cannot be opened is tried again every 30 s, and nothing else waits for it.
+        #[arg(long, value_name = "ADDR")]
+        platform_api_tls: Option<SocketAddr>,
         /// Ends when its standard input closes (the agent that started it as a child is gone).
         #[arg(long, hide = true)]
         with_parent: bool,
@@ -2025,18 +2044,6 @@ fn child_flags(
     flags
 }
 
-/// Where the serving program listens ([`serve`]): the operators' API (`platform_api`,
-/// `platform_api_tls`; no network one given: this member's peer address, [`platform_address`]) and
-/// the nodes' endpoints; on a member that does not run the controller's services, the operators'
-/// two only.
-#[derive(Clone, Copy)]
-struct Addresses {
-    platform_api: SocketAddr,
-    platform_api_tls: Option<SocketAddr>,
-    control: SocketAddr,
-    join: SocketAddr,
-}
-
 /// How long a controller whose services cannot start waits before it tries again, unless the
 /// cause was a read not made now ([`START_SOON`]).
 const START_RETRY: Duration = Duration::from_secs(30);
@@ -2932,7 +2939,7 @@ struct KeysSide {
 /// without the backup too ([`torngat_seam::Seam::for_customers`]); and beside each, the peer
 /// transport's read index, the member records, the cluster's uid and the CA's certificate. The
 /// serving socket carries the boot attestation's `relay`, the one the controller was given. What the
-/// scheduling program says of its scheduler is given out on the serving socket ([`KeysSide::seam`]).
+/// scheduling program says of its scheduler is given out on the operators' socket ([`KeysSide::seam`]).
 struct SeamHandles {
     serving: torngat_seam::Seam,
     scheduling: torngat_seam::Seam,
@@ -3116,10 +3123,8 @@ impl KeysSide {
             )
         };
         // One, made as the sockets are bound: the time without a scheduling program counts from now.
-        // The serving program serves the operators' API still, the operators' program will.
         let says = torngat_seam::SchedulerSays::default();
-        let serving = server(h.serving.clone().with_scheduler_says(says.clone()))?
-            .with_relay(h.relay.clone());
+        let serving = server(h.serving.clone())?.with_relay(h.relay.clone());
         let platform = server(h.platform.clone().with_scheduler_says(says.clone()))?;
         let scheduling = server(h.scheduling.clone().with_scheduler_says(says))?;
         let tenant = server(h.tenant.clone())?;
@@ -3679,22 +3684,17 @@ async fn main_async() -> Res<()> {
         Cmd::Serve {
             data,
             api_tls: _,
-            platform_api,
-            platform_api_tls,
+            platform_api: _,
+            platform_api_tls: _,
             control,
             join,
             with_parent,
             seam_dir,
         } => {
-            let at = Addresses {
-                platform_api,
-                platform_api_tls,
-                control,
-                join,
-            };
             serve::serve(serve::Args {
                 data,
-                at,
+                control,
+                join,
                 with_parent,
                 seam_dir,
             })
@@ -3714,11 +3714,15 @@ async fn main_async() -> Res<()> {
         Cmd::ServeWipe { data } => serve_wipe::wipe(&data),
         Cmd::Platform {
             data,
+            platform_api: api,
+            platform_api_tls: api_tls,
             with_parent,
             seam_dir,
         } => {
             platform::platform(platform::Args {
                 data,
+                api,
+                api_tls,
                 with_parent,
                 seam_dir,
             })
@@ -5843,9 +5847,9 @@ mod tests {
         let one = at_in(seam, "let says = torngat_seam::SchedulerSays::default();");
         let read = at_in(seam, "h.platform.clone().with_scheduler_says(says.clone())");
         let taken = at_in(seam, "h.scheduling.clone().with_scheduler_says(says)");
-        assert!(one < read && read < platform && platform < taken);
+        assert!(one < read && read < taken);
         assert_eq!(main.matches("SchedulerSays::default()").count(), 1);
-        assert_eq!(main.matches("with_scheduler_says(").count(), 3);
+        assert_eq!(main.matches("with_scheduler_says(").count(), 2);
         // The controller program: its own loop, no scheduling loop.
         assert!(item(main, "\nimpl KeysSide {").contains("ctl.clone().run_own_loop("));
         for no in ["run_scheduler(", "with_placement_hold(", "sched()"] {

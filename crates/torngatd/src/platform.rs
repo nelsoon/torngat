@@ -62,9 +62,8 @@ pub(crate) const FLAGS: [&str; 2] = ["--platform-api", "--platform-api-tls"];
 pub(crate) const BUSY: &str = "an operators' program is running on this state directory (stop it \
                     first: `systemctl stop torngat-controller-platform`)";
 
-/// How often it says that it waits for its controller program: for good on a member that does not
-/// run the controller's services.
-const WAIT_SAID_EVERY: Duration = Duration::from_secs(60 * 60);
+/// How often it says that it waits for its controller program.
+const WAIT_SAID_EVERY: Duration = Duration::from_secs(60);
 
 /// `torngatd platform`'s arguments.
 pub(crate) struct Args {
