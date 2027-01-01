@@ -4,9 +4,12 @@
 #
 #   image/test/power-loss.sh IMAGE [CYCLES]        (CYCLES defaults to 10)
 #
-# Run it on a Debian build host with KVM, qemu, swtpm and jq, and a built image (build.sh --dev
-# --authorized-keys KEY.pub). Environment:
+# Run it on a Debian build host with KVM, qemu, swtpm, OVMF, python3-virt-firmware and jq, and a
+# built image (build.sh --dev --authorized-keys KEY.pub). Secure Boot is on because `torngatd init`
+# checks the boot event log, which it cannot do for a VM without it. Environment:
 #   SSH_KEY   private key whose public half is the image's root authorized key (required)
+#   CERT      certificate the image is signed with (dev-signing.crt for a --dev image), the only one
+#             the firmware trusts; not needed with SECURE_BOOT_VARS set to a variable store of your own
 #   SSH_PORT  guest SSH on localhost (default 2222)      API_PORT  local end of the API forward (18080)
 #   WORKDIR   scratch directory (default: mktemp -d); kept on failure or with KEEP=1
 #   SEED      seed for the kill delays (default: $RANDOM); printed, so a run can be replayed
@@ -107,6 +110,13 @@ cleanup() {
   if [ "$ok" = 1 ] && [ -z "${KEEP:-}" ]; then rm -rf "$work"; fi
 }
 trap cleanup EXIT
+
+if [ -z "${SECURE_BOOT_VARS:-}" ]; then
+  [ -n "${CERT:-}" ] || fail "set CERT to the certificate the image is signed with (dev-signing.crt for a --dev image)"
+  [ -r "$CERT" ] || fail "CERT: cannot read $CERT"
+  only_trusts "$CERT" "$work/sb-vars.fd"
+  export SECURE_BOOT_VARS=$work/sb-vars.fd # kept for the REUSE boots
+fi
 
 # Starts (REUSE=1 for a reboot) the VM in the background and waits for SSH.
 boot_vm() {

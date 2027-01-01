@@ -159,19 +159,20 @@ Then give people the link with your organization's name in it, `https://signin.e
   know the address or the client. With a secret, see also [what can be wrong with it](#the-secret-of-a-web-client).
 - When you change it to another client id, the old one stays among those accepted: give `--client-id` with the ones to keep.
 
-**What to register for a page.** From the providers' documentation or, where the table says so, not confirmed: none of it was
-tried with a real provider yet. The page itself asks the provider for its description and, unless its client has a secret, for the token, so
-the provider must let a page of another site read those two answers (CORS):
+**What to register for a page.** From the providers' documentation or, where the table says so, not confirmed. No sign-in was
+tried with a real provider yet; only Google and Microsoft Entra ID were asked what a page of another site can read. The page
+itself asks the provider for its description and, unless its client has a secret, for the token, so the provider must let a page
+of another site read those two answers (CORS):
 
 | | Registrations | So that a page can ask (CORS) |
 |---|---|---|
-| Microsoft Entra ID | one: an address of the platform "Single-page application" beside those of "Mobile and desktop applications" | allowed for the token by that kind of address. For the description: not confirmed |
+| Microsoft Entra ID | one: an address of the platform "Single-page application" beside those of "Mobile and desktop applications" | allowed for the token by that kind of address. For the description: yes, asked at the shared addresses (`organizations`, `common`) |
 | Keycloak | one public client with all the addresses ("Client authentication" off) | "Web origins" of the client: the origin of the sign-in's pages, such as `https://signin.example.com` |
 | Authentik | one public provider with all the addresses. By default each has an issuer of its own, so two do not fit into one record here | from the return addresses, by itself |
 | Kanidm | one public client: each has an issuer of its own, so two do not fit into one record here | the token is allowed for everybody. For the description: not confirmed |
 | Okta | a "Single-Page Application", client authentication "None". Not confirmed that it takes the command line's addresses too: two if yours does not | add that origin to "Trusted Origins" |
 | Zitadel | an application of the type "User Agent". Not confirmed that it takes the command line's addresses too: two if yours does not | allowed for everybody. Not confirmed for your version |
-| Google | a "Web application" of its own, beside the one of the command line: it has [a secret](#the-secret-of-a-web-client) | only the description is asked for. Not confirmed |
+| Google | a "Web application" of its own, beside the one of the command line: it has [a secret](#the-secret-of-a-web-client) | yes (only the description is asked for) |
 
 ### The secret of a web client
 

@@ -79,15 +79,16 @@ for side in 127.0.0.1:8081=platform.torngat "$addr:8443=api.torngat" "$addr:8444
   echo "ok: $at: TLS verified against the cluster CA for $name"
 done
 # HOST PORT: sends a plain request. Prints "connected" once the connection is made, then the reply.
-# bash, for /dev/tcp. The reply ends with the server closing (cat's 0) or after 5 s (timeout's 124).
+# bash, for /dev/tcp. The reply ends with the server closing (cat's 0), with its reset after what it
+# sent (cat's 1 and that error alone), or after 5 s (timeout's 124).
 plain_probe() {
   guest bash -s -- "$1" "$2" <<'EOF'
 exec 3<>/dev/tcp/$1/$2 || exit 3
 echo connected
 printf 'GET /v1/platform/nodes HTTP/1.0\r\n\r\n' >&3 || exit 4
-timeout 5 cat <&3
-rc=$?
-[ "$rc" = 0 ] || [ "$rc" = 124 ] || exit 5
+{ err=$(LC_ALL=C timeout 5 cat <&3 2>&1 >&4); rc=$?; } 4>&1
+[ "$rc" = 0 ] || [ "$rc" = 124 ] || [ "$rc:$err" = "1:cat: -: Connection reset by peer" ] ||
+  { echo "$err" >&2; exit 5; }
 EOF
 }
 for target in 127.0.0.1:8081 "$addr:8443" "$addr:8444"; do

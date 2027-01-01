@@ -400,7 +400,9 @@ as the user `torngat-tenant`, with its data in `/var/lib/torngat-controller-tena
 
 - **Let image uploads and imports end on every controller**, not only on the one that leads. An image that a customer uploaded and that is not
   `ready` yet is lost when that controller is updated: its import fails, and the customer uploads it again. Images that are
-  `ready`, and images given by a URL, are not affected.
+  `ready`, and images given by a URL, are not affected. An upload that was finished but whose import had not begun
+  stays `pending` after the update, and only fails (`the upload could not be read`) once a node has room for it: delete
+  it and upload it again without waiting.
 - **If you moved the customers' API with `--api` or `--api-tls`**, look at the drop-in of
   `torngat-controller-serve.service`: these two options belong to `torngat-controller-tenant.service` now. Write them in a
   drop-in there, as in [this example](install.md#the-api), **after the host image and just before the extension**, and
@@ -422,6 +424,9 @@ the five programs of this one are `active`, as [there](#updating-the-platform).
   [does not start without it](#the-operators-api-runs-in-a-program-of-its-own-breaking). Its instances run on; the other
   controllers go on while more than half of all of them are up. With a single controller, both APIs are down, and the
   host image cannot be staged any more, as `stage` asks a controller: see [Troubleshooting](troubleshooting.md).
+- **Until the controller that leads has this platform extension, use the previous version's command-line client**: the
+  new one asks the operators' API at port 8444, and a controller that is updated already sends it on to the one that
+  leads, which does not have that port yet.
 - **If `systemctl cat torngat-controller-schedule` finds no such unit on the node**, the new host image alone would wait at its
   first start for [the scheduling program](#the-scheduling-runs-in-a-program-of-its-own-breaking), which only the extension
   has. There, in this order: `torngatd host-update stage` of the new host image, without restarting the node; then the

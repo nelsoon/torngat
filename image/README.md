@@ -583,11 +583,13 @@ through the API (1 to 4 parallel writers, each id logged as "attempted" before t
 write exits 1 and keeps the work directory.
 
 ```sh
-SSH_KEY=~/.ssh/tgimg image/test/power-loss.sh image/out/torngat_<version>.raw 10
+SSH_KEY=~/.ssh/tgimg CERT=dev-signing.crt image/test/power-loss.sh image/out/torngat_<version>.raw 10
 ```
 
-It needs a Debian host with KVM, qemu, swtpm, jq, and an image built with `--authorized-keys
-KEY.pub --dev`. `SEED` replays the kill delays, `KEEP=1` keeps the work directory on success.
+It needs a Debian host with KVM, qemu, swtpm, OVMF, python3-virt-firmware, jq, and an image built
+with `--authorized-keys KEY.pub --dev`. The machine has Secure Boot on and trusts `CERT` alone, the
+certificate the image is signed with: `torngatd init` refuses the boot log without it. `SEED`
+replays the kill delays, `KEEP=1` keeps the work directory on success.
 
 Killing QEMU loses the guest's memory (page cache, `torngatd`) and keeps what the guest already
 flushed to the virtual disk. It does not cover loss of the host's cache, torn sector writes or a

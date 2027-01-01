@@ -122,7 +122,7 @@ check_programs() {
   local ctl=$ctl_dir srv=/var/lib/torngat-controller-serve run=/run/torngat-controller
   local ten=/var/lib/torngat-controller-tenant plat=/var/lib/torngat-controller-platform
   local users="torngat-controller torngat-serving torngat-scheduling torngat-platform torngat-tenant"
-  local host_ipc host_net name user pid uid got places d f owner
+  local host_ipc host_net name user pid uid got places d f owner want_ports
   host_ipc=$(guest readlink /proc/1/ns/ipc) && host_net=$(guest readlink /proc/1/ns/net) ||
     fail "cannot read the host's namespaces"
   # The lists are read on descriptor 3: ssh takes the standard input. The scheduling program is the
@@ -196,7 +196,13 @@ EOF
   got=$(guest "ss -Hltnp") || fail "cannot read the node's listeners"
   pid=$(guest systemctl show -P MainPID torngat-controller-tenant.service)
   owner=$(awk -v p="pid=$pid," 'index($0, p) { sub(/.*:/, "", $4); print $4 }' <<<"$got" | sort | xargs)
-  [ "$owner" = "$([ "$services" = 0 ] || echo 8443)" ] || fail "torngat-controller-tenant listens on ports '$owner': $got"
+  # Where its operator wrote the names of a web interface, browsers' port too (8446, the default), on the
+  # controller that leads and on no other. Which one leads is not seen from here: 8446 is allowed there,
+  # not required, of the leader either.
+  want_ports=$([ "$services" = 0 ] || echo 8443)
+  [ "$owner" = "$want_ports" ] ||
+    { [ "$services" = 1 ] && [ "$owner" = "8443 8446" ] && guest test -e /etc/torngat/names; } ||
+    fail "torngat-controller-tenant listens on ports '$owner': $got"
   [ "$(awk '$4 ~ /:(8080|8443)$/' <<<"$got" | wc -l)" = "$services" ] || fail "another program has a port of the customers' API: $got"
   # The operators' API's two (the default ports) are the operators' program's, on every member, and its only
   # ones; what nodes reach is the serving program's, which has no other.
