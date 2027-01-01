@@ -14,12 +14,14 @@
 use std::any::type_name;
 use std::cmp::Ordering;
 use std::io;
+use std::sync::OnceLock;
 
 use openraft::RaftTypeConfig;
 use openraft::alias::VoteOf;
 use openraft::vote::RaftVote;
 use raft_log::codeq::Decode;
 use raft_log::codeq::Encode;
+use raft_log::codeq::OffsetReader;
 use raft_log::codeq::OffsetWriter;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -27,32 +29,6 @@ use serde::de::DeserializeOwned;
 /// Codec wrapper that adds `Encode` and `Decode` to a foreign type.
 #[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct MsgPack<T>(pub T);
-
-impl<T> MsgPack<T>
-where
-    T: Serialize,
-{
-    /// The number of bytes [`Encode::encode`] writes for this value.
-    ///
-    /// `raft_log` bounds its payload cache with this number, so it has to
-    /// follow the real size of the value. A serde value carries no length to
-    /// read off, so this encodes into [`io::sink`] and counts the bytes.
-    pub fn encoded_len(&self) -> u64 {
-        let res = encode_msgpack(&self.0, io::sink());
-
-        match res {
-            Ok(len) => len as u64,
-            Err(e) => {
-                // `raft_log` measures a payload only after `Encode::encode`
-                // wrote the same value to the WAL, so this cannot be reached
-                // from the store. Report zero rather than abort a cache
-                // accounting update.
-                tracing::warn!("log-wal: cannot measure {}: {e}", type_name::<T>());
-                0
-            }
-        }
-    }
-}
 
 impl<T> Encode for MsgPack<T>
 where
@@ -70,6 +46,58 @@ where
     fn decode<R: io::Read>(r: R) -> Result<Self, io::Error> {
         let value = decode_msgpack(r)?;
         Ok(MsgPack(value))
+    }
+}
+
+/// Codec wrapper for a log entry, encoded as [`MsgPack`] encodes it, that remembers how long it is
+/// encoded.
+///
+/// `raft_log` bounds its payload cache with that length and asks it of every entry the cache keeps
+/// whenever it evicts many at once, with the log locked. So the length is taken when the entry is
+/// encoded or decoded, which every cached entry was, and travels with its clones.
+#[derive(Debug, Clone)]
+pub struct Payload<T> {
+    pub entry: T,
+    encoded_len: OnceLock<u64>,
+}
+
+impl<T> Payload<T> {
+    pub fn new(entry: T) -> Self {
+        Self {
+            entry,
+            encoded_len: OnceLock::new(),
+        }
+    }
+
+    /// The number of bytes of this entry on disk; zero as long as it was neither encoded nor
+    /// decoded.
+    pub fn encoded_len(&self) -> u64 {
+        self.encoded_len.get().copied().unwrap_or_default()
+    }
+}
+
+impl<T> Encode for Payload<T>
+where
+    T: Serialize,
+{
+    fn encode<W: io::Write>(&self, w: W) -> Result<usize, io::Error> {
+        let len = encode_msgpack(&self.entry, w)?;
+        self.encoded_len.get_or_init(|| len as u64);
+        Ok(len)
+    }
+}
+
+impl<T> Decode for Payload<T>
+where
+    T: DeserializeOwned,
+{
+    fn decode<R: io::Read>(r: R) -> Result<Self, io::Error> {
+        let mut r = OffsetReader::new(r);
+        let entry = decode_msgpack(&mut r)?;
+        Ok(Self {
+            entry,
+            encoded_len: OnceLock::from(r.offset() as u64),
+        })
     }
 }
 

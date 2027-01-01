@@ -27,7 +27,6 @@ use openraft::alias::VoteOf;
 use openraft::entry::RaftEntry;
 use openraft::storage::IOFlushed;
 use openraft::storage::RaftLogStorage;
-use raft_log::Config;
 use raft_log::RaftLog;
 use raft_log::api::raft_log_writer::RaftLogWriter;
 use tokio::sync::RwLock;
@@ -43,6 +42,8 @@ mod types;
 pub use callback::Callback;
 pub use codec::MsgPack;
 pub use codec::MsgPackVote;
+pub use codec::Payload;
+pub use raft_log::Config;
 pub use types::WalTypes;
 
 /// A [`raft_log`]-backed implementation of [`RaftLogStorage`].
@@ -197,7 +198,7 @@ where
 
         let entries = log
             .read(start, end)
-            .map(|res| res.map(|(_log_id, payload)| payload.0))
+            .map(|res| res.map(|(_log_id, payload)| payload.entry))
             .collect::<Result<Vec<_>, io::Error>>()?;
 
         Ok(entries)
@@ -283,7 +284,7 @@ where
     {
         let entries = entries.into_iter().map(|entry| {
             let log_id = entry.log_id();
-            (MsgPack(log_id), MsgPack(entry))
+            (MsgPack(log_id), Payload::new(entry))
         });
 
         let mut log = self.inner.log.write().await;

@@ -9,6 +9,7 @@ use openraft::alias::LogIdOf;
 use crate::Callback;
 use crate::codec::MsgPack;
 use crate::codec::MsgPackVote;
+use crate::codec::Payload;
 
 /// Fills in `raft_log::Types` with the log id, entry and vote types of the
 /// openraft type config `C`.
@@ -28,7 +29,7 @@ where
     /// in the `LogId` slot that `raft_log` indexes by, and once inside the
     /// payload. A store that owns its entry format would split the id off and
     /// keep only the command here.
-    type LogPayload = MsgPack<EntryOf<C>>;
+    type LogPayload = Payload<EntryOf<C>>;
 
     type Vote = MsgPackVote<C>;
     type Callback = Callback<C>;
@@ -41,12 +42,9 @@ where
     }
 
     fn payload_size(payload: &Self::LogPayload) -> u64 {
-        // `raft_log` evicts from its payload cache against this number. A fixed
-        // per-entry estimate would ignore everything an entry holds on the heap
-        // and let the cache grow past its configured capacity, so the entry is
-        // measured instead. The cost is one MessagePack pass per cache insert
-        // and per eviction. A store that keeps the encoded bytes around reads
-        // their length off the buffer and pays nothing.
+        // `raft_log` evicts from its payload cache against this number, and asks it
+        // of every entry it keeps when it evicts many at once: it must cost
+        // nothing (see `Payload`).
         payload.encoded_len()
     }
 }

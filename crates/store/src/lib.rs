@@ -209,6 +209,42 @@ pub fn default_config() -> Config {
     }
 }
 
+/// Most bytes and records of one file of the log. Raft's log is kept in files; one that is full is
+/// closed, and the purge deletes a file once every entry in it is purged. The entries of the file
+/// being written cannot leave the cache, whatever its limits and even once purged, so these bound
+/// the memory of the log as well. Smaller files cost one more sync of the directory each, made while
+/// the log is locked. A log written with other limits opens; its last file is closed at the next
+/// write if it is over these.
+const LOG_FILE_BYTES: usize = 64 << 20;
+const LOG_FILE_RECORDS: usize = 16 * 1024;
+/// Most bytes (as encoded) and entries of closed files of the log kept in memory. The cache serves
+/// what is read just after it is written: the entries to apply, and those of a follower that keeps
+/// up. An entry that left it is read from its file, as for a follower that is far behind. More
+/// entries than Raft keeps after a snapshot (about 6000 at the next one), and few enough to go
+/// through at each write, which a write of a large entry after many small ones does, with the log
+/// locked.
+const LOG_CACHE_BYTES: usize = 64 << 20;
+const LOG_CACHE_ENTRIES: usize = 8 * 1024;
+
+/// Opens (or creates) the log of the replica stored in `dir`, with the limits above.
+fn open_log(dir: &Path) -> std::io::Result<WalLogStore<TypeConfig>> {
+    let dir = dir.join("log");
+    // Both stores must open the same directory: refuse paths that are not valid UTF-8 rather
+    // than letting a lossy conversion point the log somewhere else.
+    let dir = dir.to_str().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "data directory path is not valid UTF-8",
+        )
+    })?;
+    let mut config = openraft_log_wal::Config::new(dir);
+    config.wal.chunk_max_size = Some(LOG_FILE_BYTES);
+    config.wal.chunk_max_records = Some(LOG_FILE_RECORDS);
+    config.log_cache_capacity = Some(LOG_CACHE_BYTES);
+    config.log_cache_max_items = Some(LOG_CACHE_ENTRIES);
+    WalLogStore::open_with_config(config)
+}
+
 /// [`default_config`] for a store opened by an offline command that refuses before it writes
 /// (`torngatd set-admin-key`, `new-recovery-code`): leader restore off, so that opening a store
 /// whose vote is this node's, committed (it was the leader of several voters), saves no vote of
@@ -543,16 +579,7 @@ impl Store {
                 .validate()
                 .map_err(|e| StoreError::Raft(e.to_string()))?,
         );
-        // Both stores must open the same directory: refuse paths that are not valid UTF-8 rather
-        // than letting a lossy conversion point the log somewhere else.
-        let log_dir = dir.join("log");
-        let log_dir = log_dir.to_str().ok_or_else(|| {
-            StoreError::Io(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "data directory path is not valid UTF-8",
-            ))
-        })?;
-        let log = WalLogStore::<TypeConfig>::open(log_dir)?;
+        let log = open_log(dir)?;
         let sm = sm::StateMachine::open(dir.join("sm"))?;
         let released = Released {
             held: vec![sm.closing(), log.closing()],
@@ -2180,6 +2207,60 @@ mod tests {
         // The bound an append can reach, which the peer transport's message limit must take.
         let max_entry = MAX_VALUE_LEN + key::MAX_KEY_LEN;
         assert!(c.max_payload_entries as usize * max_entry <= 17 * 1024 * 1024);
+    }
+
+    /// A log written with one large file opens with this store's limits: the file is closed at the
+    /// next write, the log goes on in files of at most [`LOG_FILE_RECORDS`], and every entry reads
+    /// back, those that left the cache from their file.
+    #[tokio::test]
+    async fn a_log_of_one_large_file_opens_and_goes_on_in_smaller_ones() {
+        use openraft::RaftLogReader;
+        use openraft::storage::{IOFlushed, RaftLogStorage};
+        use openraft::type_config::TypeConfigExt;
+        type Entry = openraft::alias::EntryOf<TypeConfig>;
+
+        let entry = |index| Entry {
+            log_id: openraft::testing::log_id::<TypeConfig>(1, 1, index),
+            payload: openraft::EntryPayload::Blank,
+        };
+        async fn append(log: &mut WalLogStore<TypeConfig>, entries: impl Iterator<Item = Entry>) {
+            let (tx, rx) = TypeConfig::oneshot();
+            log.append(entries.collect::<Vec<_>>(), IOFlushed::signal(tx))
+                .await
+                .unwrap();
+            rx.await.unwrap().unwrap();
+        }
+        async fn close(log: WalLogStore<TypeConfig>) {
+            let released = log.released();
+            drop(log);
+            let _ = released.await;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let log_dir = dir.path().join("log");
+        let files = || {
+            let names = std::fs::read_dir(&log_dir).unwrap();
+            names
+                .filter(|f| f.as_ref().unwrap().path().extension() == Some("wal".as_ref()))
+                .count()
+        };
+        let large = LOG_FILE_RECORDS as u64 + 100;
+
+        let mut log = WalLogStore::open(log_dir.to_str().unwrap()).unwrap();
+        append(&mut log, (0..large).map(entry)).await;
+        close(log).await;
+        assert_eq!(files(), 1);
+
+        let mut log = open_log(dir.path()).unwrap();
+        append(&mut log, (large..large + 1).map(entry)).await;
+        assert_eq!(files(), 2);
+        append(&mut log, (large + 1..2 * large).map(entry)).await;
+        assert_eq!(files(), 3);
+        for _ in 0..2 {
+            let read = log.try_get_log_entries(..).await.unwrap();
+            assert!(read.into_iter().eq((0..2 * large).map(entry)));
+            close(log).await;
+            log = open_log(dir.path()).unwrap();
+        }
     }
 
     /// The offline settings are the replicas' with leader restore off, and no other change.
