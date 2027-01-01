@@ -371,10 +371,11 @@ pub fn cluster() -> torngat_store::ClusterUid {
 }
 
 /// A state on `store` (its administrator keys written by [`open_store`]), no backup, uploads in
-/// `dir/uploads` and consoles that are unreachable.
+/// `dir/uploads` and consoles that are unreachable. Its handle is the operators' program's until a
+/// router of a side is made of it ([`router_of`], [`both_sides`]).
 pub fn state(store: &Store, dir: &Path) -> AppState {
     AppState {
-        seam: torngat_seam::Seam::serving(store.clone(), None),
+        seam: torngat_seam::Seam::serving(store.clone(), None).for_operators(),
         admin_keys: crate::admin_keys::KeyCache::new().unwrap(),
         ca_hash: torngat_pki::CaHash([7; 32]),
         cluster: cluster(),
@@ -565,16 +566,24 @@ fn is_console(path: &str) -> bool {
 /// the tests of the API run on, so that each proves its routes to stay on their caller's lists.
 ///
 /// But for an instance's console and console output where the state's consoles find the node
-/// themselves ([`Consoles::new`]): they read its record, off the customers' list, so they keep the
-/// serving program's handle, as in that program (#571).
+/// themselves ([`Consoles::new`], for tests alone): they read its record, off the customers' list, so
+/// they have the operators' program's handle, whose list has it (#571).
 /// `a_customers_route_that_reads_outside_its_list_is_refused` shows them refused on their own
 /// caller's. Consoles on the local channel ([`Consoles::by_channel`]) are served on it.
 pub fn both_sides(state: AppState) -> axum::Router {
+    both_sides_by(state, routes_of)
+}
+
+/// [`both_sides`] of the routers that `routes_of` makes: of a side, with the handle in the state.
+pub(crate) fn both_sides_by(
+    state: AppState,
+    routes_of: impl Fn(Side, AppState) -> axum::Router,
+) -> axum::Router {
     use tower::ServiceExt;
     let by_channel = state.consoles.are_by_channel();
-    let consoles = routes_of(Side::Tenant, state.clone());
-    let tenant = router_of(Side::Tenant, state.clone());
-    let platform = router_of(Side::Platform, state);
+    let consoles = routes_of(Side::Tenant, given_to(Side::Platform, state.clone()));
+    let tenant = routes_of(Side::Tenant, given_to(Side::Tenant, state.clone()));
+    let platform = routes_of(Side::Platform, given_to(Side::Platform, state));
     let by_side = move |req: axum::extract::Request, _: axum::middleware::Next| {
         let path = req.uri().path();
         let org = path.strip_prefix("/v1/orgs/").unwrap_or_default();

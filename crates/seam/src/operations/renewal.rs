@@ -10,7 +10,7 @@ use torngat_store::{Key, Store};
 use super::{OpError, Proof};
 
 /// `Node.RenewalToken`: puts `record` as node `node`'s renewal token in its identity, in place of
-/// any it had; whether it replaced one. The serving program made the token and sends its record
+/// any it had; whether it replaced one. The operators' program made the token and sends its record
 /// only (the SHA-256 of its secret and its times), so no secret crosses. Checked on its own reads:
 /// refused for `own` (the node of this controller: `torngatd run` renews its certificate, no token
 /// is made for it), a node with no record, one being removed (decommissioned) or one with no

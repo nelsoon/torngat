@@ -1,4 +1,4 @@
-//! The seam's client (#144 S2-5b, S2-5c): the serving program's side of `seam.proto`'s `Store`
+//! The seam's client (#144 S2-5b, S2-5c): the other programs' side of `seam.proto`'s `Store`
 //! and `Operations` services, over the controller program's Unix socket.
 //!
 //! The second form of [`crate::Seam`] since S2-5d ([`crate::Seam::connected`]). It gives the
@@ -35,8 +35,8 @@
 //!   store `Describe` gave once, at [`Client::connect`] (the cluster's uid and the replica's id),
 //!   and the server refuses it before the body when it serves another, so that a client never
 //!   goes on against a controller program that came back restored or joined again under it.
-//! - **Another caller's socket** is one too ([`Fault::OtherCaller`], protocol 5): a client is the
-//!   serving program's or the scheduling program's ([`Config::caller`]); `Describe` names it, the
+//! - **Another caller's socket** is one too ([`Fault::OtherCaller`], protocol 5): a client is one
+//!   program's ([`Config::caller`]); `Describe` names it, the
 //!   server answers the caller it serves, and a client that finds another does not connect. Its
 //!   bounds are its caller's ([`crate::bounds::Bounds::of`]).
 //! - **Another run of the controller program** is one too ([`Fault::OtherRun`], protocol 6,
@@ -292,7 +292,7 @@ impl Drop for Inner {
     }
 }
 
-/// The serving program's client of the seam. Cheap to clone: clones share one connection.
+/// A program's client of the seam. Cheap to clone: clones share one connection.
 #[derive(Clone)]
 pub struct Client(Arc<Inner>);
 
@@ -586,12 +586,12 @@ impl Client {
         self.0.described.cluster
     }
 
-    /// The node of the controller this client is the serving program of.
+    /// The node of the controller whose seam this is a client of.
     pub fn node(&self) -> Option<&Name> {
         self.0.described.node.as_ref()
     }
 
-    /// The peer address of the controller this client is the serving program of, from its member
+    /// The peer address of the controller whose seam this is a client of, from its member
     /// record as `Describe` gave it (protocol 11); `None`: that replica had no such record yet. Not
     /// followed: a record's address changes only while the member is being added
     /// (`torngat_members::set_address`), or with a new run of the controller program, which ends
@@ -620,7 +620,7 @@ impl Client {
         self.0.described.caller
     }
 
-    /// What the serving program runs for its controller program, as `Describe` said (protocol 6).
+    /// What this member of the store runs, as `Describe` said (protocol 6).
     pub fn mode(&self) -> Mode {
         self.0.described.mode
     }
@@ -749,7 +749,7 @@ impl Client {
     }
 
     /// `LocalGet`: the replica's applied value of `key`, for the keys of
-    /// `crate::SERVING_LOCAL_GETS` only (the server's handle refuses the others).
+    /// `crate::API_LOCAL_GETS` only (the server's handle refuses the others).
     pub async fn local_get(&self, key: &Key) -> Result<crate::LocalRead, StoreError> {
         let _place = self.call_place().await?;
         let answer = self

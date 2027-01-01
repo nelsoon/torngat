@@ -152,6 +152,14 @@ async fn an_absent_record_is_every_default() {
     let defaults = serde_json::to_value(ConstraintsSpec::default()).unwrap();
     let etag = crate::revision::etag(testing::cluster(), 0);
     assert_eq!(none, json!({"spec": defaults, "etag": etag}));
+    // Nor does a quota stop what is made here.
+    let free: serde_json::Map<_, _> = ["vcpus", "memory_mib", "storage_gib"]
+        .map(|of| (of.to_owned(), json!("unlimited")))
+        .into_iter()
+        .collect();
+    let quota = json!({"v": 1, "of": e.acme, "limits": free, "by": "operator",
+        "time": "2026-01-01T00:00:00Z"});
+    e.put("quotas/orgs/acme", quota).await;
     for (kind, spec) in [
         ("instances", instance(512, 1024 * 1024, 65536)),
         ("volumes", volume(65536)),

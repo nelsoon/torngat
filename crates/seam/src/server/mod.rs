@@ -86,16 +86,15 @@ const SHARED_CALLS: &[&str] = store_calls![
     "View",
 ];
 
-/// The calls the serving program may make (`seam.proto`): every call of `Store`, every
-/// operation, and since protocol 6 the two services asked the other way, the boot attestation's relay
-/// and its state.
+/// The calls the serving program may make (`seam.proto`): the shared calls of `Store` with the two
+/// reads behind the leader of a member that does not lead, the operations that a node's request asks
+/// (#571: the API's went with it), and the two services asked the other way, the boot attestation's
+/// relay and its state.
 pub const SERVING_CALLS: &[&[&str]] = &[
     SHARED_CALLS,
-    API_CALLS,
+    store_calls!["ApplyReadIndex", "ReadBehindLeader"],
     operations![
         "VolumeDestroyKey",
-        "NodeRenewalToken",
-        "NodeRemove",
         "NodeRenewCertificate",
         "MemberFirstCertificates",
         "JoinFileKey",
@@ -105,21 +104,6 @@ pub const SERVING_CALLS: &[&[&str]] = &[
         "JoinRenewWithToken",
         "ServerCertificate",
         "VolumeKey",
-        "BackupMake",
-        "MembersCreate",
-        "MembersMarkRemoving",
-        "MembersRenew",
-        "MembersSetAddress",
-        "MembersMakeController",
-        "MembersEndWait",
-        "AdminKeysReplace",
-        "LevelHold",
-        "ProjectEnd",
-        "UidNew",
-        "SchedulerState",
-        "QuotaUse",
-        "ProviderSealSecret",
-        "ProviderOpenSecret",
     ],
     &[
         "/torngat.seam.v1.Relay/ProveBoot",

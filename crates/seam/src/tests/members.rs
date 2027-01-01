@@ -41,12 +41,13 @@ async fn put(store: &Store, key: Key, v: Value) {
 }
 
 /// A store of one node with the first member (`c0`, a controller voter), TPMs not required, and a
-/// boot setting that accepts a signer (a controller's checks can pass).
+/// boot setting that accepts a signer (a controller's checks can pass), and a handle of the
+/// operators' program, which alone asks these operations (#571).
 async fn env() -> (TempDir, Store, Seam) {
     let dir = TempDir::new().unwrap();
     let store = open(dir.path()).await;
     prepare(&store).await;
-    let seam = Seam::serving(store.clone(), None);
+    let seam = Seam::serving(store.clone(), None).for_operators();
     (dir, store, seam)
 }
 
@@ -817,10 +818,10 @@ async fn two_creates_for_one_node_in_any_order_leave_one_current_record() {
     store.shutdown().await.unwrap();
 }
 
-/// The stated limit (S2-N7), pinned: a serving program that writes a node's roles has a member
+/// The stated limit (S2-N7), pinned: an operators' program that writes a node's roles has a member
 /// made for it, with the identity's key (H13).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_serving_program_that_writes_the_role_has_a_member_made() {
+async fn an_operators_program_that_writes_the_role_has_a_member_made() {
     let (_dir, store, seam) = env().await;
     set_node(&store, "n1", json!(["compute"]), "active", Some(ADDRESS)).await;
     enroll(&store, "n1", "tpm").await;
@@ -846,10 +847,10 @@ async fn a_serving_program_that_writes_the_role_has_a_member_made() {
     store.shutdown().await.unwrap();
 }
 
-/// The stated limit (S2-N7), pinned: a serving program can replace the administrator keys with
+/// The stated limit (S2-N7), pinned: an operators' program can replace the administrator keys with
 /// any list that keeps the rules (one it holds the key of included), over the revision it reads.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_serving_program_can_replace_the_administrator_keys() {
+async fn an_operators_program_can_replace_the_administrator_keys() {
     let (_dir, store, seam) = env().await;
     let key = admin_keys_key().unwrap();
     store
@@ -872,10 +873,10 @@ async fn a_serving_program_can_replace_the_administrator_keys() {
     store.shutdown().await.unwrap();
 }
 
-/// The stated limit (S2-N7), pinned: the administrator a forced end names is the serving
+/// The stated limit (S2-N7), pinned: the administrator a forced end names is the operators'
 /// program's word, a fingerprint of no administrator key included.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_serving_program_names_the_administrator_of_a_forced_end() {
+async fn an_operators_program_names_the_administrator_of_a_forced_end() {
     let (_dir, store, seam) = env().await;
     standby(&store, "n1", "tpm").await;
     let id = record(&store, "n1", MemberKind::NonVoting, MemberState::Removing).await;

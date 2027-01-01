@@ -135,8 +135,8 @@ fn internal(e: impl std::fmt::Display) -> OpError {
 /// rewrites the volume's record (its phase, deletion, attachment and pool) and its pool's `node`
 /// and `node_uid`. It can have a key made for a volume whose key record is missing by clearing
 /// `formatted` and `format_started` in the volume's record. It cannot write, change or remove a
-/// key record or a tombstone (S2-N7). It also writes the state key that says which project has a
-/// name: what that gives it is at [`project_key`].
+/// key record or a tombstone (S2-N7), nor the state key that says which project has a name: that is
+/// the customers' program's (#571), and what it gives that one is at [`project_key`].
 pub struct VolumeKeys {
     store: Store,
     platform_key: Arc<PlatformKey>,
@@ -372,7 +372,7 @@ fn project_purpose(
 /// `volume`, whose key record names the project key `needs` (`None`: it has no record yet). `None`:
 /// a write lost its race, read again.
 ///
-/// The uid is the state key's, which the serving program writes. So a key is used only for the
+/// The uid is the state key's, which the customers' program writes (#571). So a key is used only for the
 /// scope its record was made for and for a volume that names it, and a record, the project's or the
 /// volume's, is made only while the project is active, on its state key as read; and no first key is
 /// made under the uid of a project of the platform's own organization for another one (#553). A key that is

@@ -1245,11 +1245,15 @@ pub(super) async fn every_operation(
 /// leader: what reaches a trait object when the handle lets every call through.
 const REACHING_A_TRAIT: usize = 14;
 
+/// Those that more than one caller makes, each time but the first: a server certificate and a read
+/// behind the leader by three callers, a set by two.
+const ASKED_BY_MORE: usize = 5;
+
 /// Senior review M1 (fails first): a scheduling handle given every operation's trait object is
 /// refused each named operation and its read behind the leader, by the same list of calls its
 /// socket serves (`server::SCHEDULING_CALLS`): nothing is read or written, no trait object is
-/// called. A serving handle given the same is refused none by that list, and each trait's call
-/// reaches it.
+/// called. Handles of the three other callers given the same are between them refused none by
+/// those lists (#571), and each trait's call reaches it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_scheduling_handle_is_refused_every_operation() {
     let dir = TempDir::new().unwrap();
@@ -1274,12 +1278,23 @@ async fn a_scheduling_handle_is_refused_every_operation() {
     }
     assert_eq!(store.op_counts(), counts, "nothing read or written");
     assert_eq!(given.calls(), 0, "no trait object called");
-    // The same list rules the serving handle: none of these is refused by it.
-    let serving = give(Seam::serving(store.clone(), None));
-    for (call, answer) in every_operation(&serving, &given, role).await {
-        assert!(!answer.contains("may not call"), "{call}: {answer}");
+    // The same lists rule the other handles: none of these is refused by all of them.
+    let mut refused: std::collections::BTreeSet<_> =
+        answers.iter().map(|(call, _)| *call).collect();
+    for (caller, role) in [
+        (Caller::Serving, role),
+        (Caller::Tenant, torngat_pki::ServerRole::Api),
+        (Caller::Platform, torngat_pki::ServerRole::Platform),
+    ] {
+        let seam = give(Seam::serving(store.clone(), None).of_caller(caller));
+        for (call, answer) in every_operation(&seam, &given, role).await {
+            if !answer.contains("may not call") {
+                refused.remove(call);
+            }
+        }
     }
-    assert_eq!(given.calls(), REACHING_A_TRAIT);
+    assert!(refused.is_empty(), "no caller may make: {refused:?}");
+    assert_eq!(given.calls(), REACHING_A_TRAIT + ASKED_BY_MORE);
     store.shutdown().await.unwrap();
 }
 

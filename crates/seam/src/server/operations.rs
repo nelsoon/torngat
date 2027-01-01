@@ -1,6 +1,6 @@
 //! The seam's server, `Operations` service (#144 S2-5c): each operation a call of the handle's
-//! method of the same name, for the serving caller only (the gate refuses any other before the
-//! body).
+//! method of the same name, for the callers whose list has it (the gate refuses any other before
+//! the body).
 //!
 //! Each runs to its end in a task of its own and holds its place among the calls in flight until
 //! its answer is sent, also when its caller went away (Q413 a): a join, a removal or a key's

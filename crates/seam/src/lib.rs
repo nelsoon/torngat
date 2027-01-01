@@ -1,11 +1,11 @@
-//! The seam between the controller program and the serving program (#144 step 2, S2-2;
+//! The seam between the controller program and the programs beside it (#144 step 2, S2-2; #571;
 //! docs/ARCHITECTURE.md, "The controller's three programs").
 //!
-//! The serving code (the API, the control endpoint's handlers, the node index, the sync streams)
-//! reaches the store only through a [`Seam`], the serving program's handle, and never through
+//! The serving code (the control endpoint's handlers, the node index, the sync streams) and each side
+//! of the API reach the store only through a [`Seam`], their program's handle, and never through
 //! `torngat_store::Store` (`the_serving_side_calls_no_store_but_through_the_seam`,
 //! `crates/torngatd/tests/store_sides.rs`). Each call is checked against the caller's lists of
-//! key prefixes before anything is read or written ([`SERVING_READS`], [`SERVING_WRITES`]): a key
+//! key prefixes before anything is read or written ([`Caller::reads`], [`Caller::writes`]): a key
 //! or a prefix outside them is refused ([`StoreError::Refused`]), never filtered, and the refusal
 //! is logged. A transaction's conditions are checked against the read list, its operations
 //! against the write list, all before it is sent: one key outside makes the whole of it refused.
@@ -165,7 +165,7 @@ pub fn tenancy_state_key(of: impl Into<Node>) -> Result<Key, KeyError> {
 /// Who calls the controller program through a seam.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Caller {
-    /// The serving program (`torngatd serve`, user `torngat-serving`).
+    /// The serving program (`torngatd serve`, user `torngat-serving`): what nodes ask and report.
     Serving,
     /// The scheduling program (`torngatd schedule`, user `torngat-scheduling`; #144 S2-4): the
     /// leader's passes over resources.
@@ -224,17 +224,16 @@ impl Caller {
     pub fn local_gets(self) -> &'static [&'static str] {
         match self {
             // Each checks an administrator key, on a member that does not lead too.
-            Caller::Serving | Caller::Tenant | Caller::Platform => SERVING_LOCAL_GETS,
-            Caller::Scheduling => &[],
+            Caller::Tenant | Caller::Platform => API_LOCAL_GETS,
+            Caller::Serving | Caller::Scheduling => &[],
         }
     }
 
     /// The server certificates it may ask for ([`Seam::server_certificate`]): those of the
-    /// listeners its program has. The serving program has the node-facing endpoints; the operators'
-    /// API's, which it no longer serves, goes with the rest of that API from its lists (#571).
+    /// listeners its program has.
     pub fn server_roles(self) -> &'static [ServerRole] {
         match self {
-            Caller::Serving => &[ServerRole::Controller, ServerRole::Platform],
+            Caller::Serving => &[ServerRole::Controller],
             Caller::Scheduling => &[],
             Caller::Tenant => &[ServerRole::Api],
             Caller::Platform => &[ServerRole::Platform],
@@ -242,16 +241,16 @@ impl Caller {
     }
 }
 
-/// What the serving program runs for its controller program (`Describe`, protocol 6, #144
+/// What this member of the store runs (`Describe`, protocol 6, #144
 /// S2-6b): across the socket it must be said, as in one process the function that starts the
 /// serving code says it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
-    /// The services: the API, the control and join endpoints (a voter, or the first controller,
-    /// whose keys' side started).
+    /// The services: the control and join endpoints, the scheduler and the customers' API beside the
+    /// operators' (a voter, or the first controller, whose keys' side started).
     Services,
-    /// The API of a member without the services only: a standby, or a controller member before it
-    /// holds the keys a leader needs.
+    /// The operators' API only: a standby, or a controller member before it holds the keys a leader
+    /// needs.
     NoServices,
 }
 
@@ -292,43 +291,29 @@ impl List {
     }
 }
 
-/// What the serving program may read (owner's decisions on #144: the planned list of S2-1, with
-/// `platform/bootchecks` (Q323's node removal reads it, and the API's member grant) and, of
-/// `platform/raft`, the member view's four parts (Q324 a)). Not `keys/`, not the recovery record
-/// (`platform/raft/recovery`), not the TPM vendor roots (`platform/settings/tpmroots`) nor a former
-/// version's admin token (`platform/settings/admintoken`).
+/// What the serving program may read: what the calls of nodes, the node index, the consoles and the
+/// joins it passes on need (#571: the API's prefixes went with the API to [`TENANT_READS`] and
+/// [`PLATFORM_READS`]). Nothing of `iam`, `quotas` or `tenancy`: no credential of a person, no role
+/// binding. Of `platform/settings` the three that the node index follows, not the administrator keys;
+/// of `platform/raft` the member view's four parts (Q324 a) and the key pins, not the recovery
+/// record. Not `keys/`.
 ///
 /// `platform/raft/peerkeys` is read for two things only: `Register` chooses a member's removal
 /// step from its own pin (`takes_a_removal_step`), and the node index puts the leader's pinned
 /// peer key (the SHA-256 of its public key, not a secret) in the instruction a joining member
 /// gets.
 ///
-/// Of `iam`, organizations' identity providers and what is left of deleted ones (#557), and the
-/// platform's, here and in [`SERVING_WRITES`]. The API's gate decides with them, with the role
-/// bindings beside them and with the platform's state key (`iam/platform/state`, #556).
-///
-/// Of `holds`, the operator's suspensions, in force and resumed, and `platform/holdnotes`, the operator's
-/// notes on them (#552), here and in [`SERVING_WRITES`].
+/// Of `holds`, the suspensions in force alone: the node index stops what is under one.
 pub const SERVING_READS: List = List {
     allowed: &[
         "compute",
-        "holds/ended",
         "holds/orgs",
-        "iam/emergency/orgs",
-        "iam/gone/orgs",
-        "iam/gone/platform",
-        "iam/orgs",
-        "iam/platform",
         "images",
-        "network",
-        "ops",
-        "storage",
-        "platform/bootchecks",
-        "platform/holdnotes",
+        "network/allocations",
+        "network/orgs",
+        "ops/operations",
         "platform/hostnetworks",
-        "platform/jointokens",
         "platform/nodeidentities",
-        "platform/noderegistrations",
         "platform/nodes",
         "platform/providernetworks",
         "platform/raft/cleared",
@@ -337,59 +322,32 @@ pub const SERVING_READS: List = List {
         "platform/raft/nextid",
         "platform/raft/peerkeys",
         "platform/roleremovals",
-        "platform/settings",
+        "platform/settings/images",
+        "platform/settings/nodestreams",
+        "platform/settings/nodewrites",
         "platform/storagepools",
         "platform/synchistory",
         "platform/volumetypes",
-        "quotas/orgs",
-        "quotas/projects",
-        "tenancy",
+        "storage",
     ],
-    but: &["platform/settings/admintoken", "platform/settings/tpmroots"],
+    but: &[],
 };
 
-/// What the serving program may write (the planned list of S2-1; owner's decision Q331 a: no
-/// exception). Nothing under `keys/`, `platform/nodeidentities`, `platform/bootchecks`,
-/// `platform/raft`, nor the administrator keys and the level: those go through the controller
-/// program's operations. Not `iam/platform/bindings` either: a role binding there makes an operator,
-/// and no route writes one yet (#556).
+/// What the serving program may write: what nodes report of their own instances, pools, volumes and
+/// images, the end of a volume's delete (its record, its key by [`Seam::destroy_volume_key`], its
+/// operation), the nodes' records, and the store's history once (`sync_history`). By prefix, so of any
+/// node and any customer: that a node reports of its own alone is this program's own check.
 pub const SERVING_WRITES: List = List {
     allowed: &[
         "compute",
-        "holds/ended",
-        "holds/orgs",
-        "iam/emergency/orgs",
-        "iam/gone/orgs",
-        "iam/gone/platform",
-        "iam/orgs",
-        "iam/platform/providerchange",
-        "iam/platform/providers",
-        "iam/platform/state",
         "images",
-        "network",
-        "ops",
-        "storage",
-        "platform/holdnotes",
-        "platform/hostnetworks",
-        "platform/jointokens",
-        "platform/noderegistrations",
+        "ops/operations",
         "platform/nodes",
-        "platform/providernetworks",
-        "platform/roleremovals",
-        "platform/settings",
         "platform/storagepools",
         "platform/synchistory",
-        "platform/volumetypes",
-        "quotas/orgs",
-        "quotas/projects",
-        "tenancy",
+        "storage",
     ],
-    but: &[
-        "platform/settings/adminkeys",
-        "platform/settings/admintoken",
-        "platform/settings/level",
-        "platform/settings/tpmroots",
-    ],
+    but: &[],
 };
 
 /// What the scheduling program may read (owner's decisions on #144, final after Q459 a and
@@ -432,7 +390,7 @@ pub const SCHEDULING_WRITES: List = List {
 
 /// What the customers' API may read (#571): what is under an organization, and of the platform the
 /// volume types and provider networks customers use, the limits of an image, and the administrator
-/// keys while its listener takes one. Of the quotas the limits of projects (`quotas/projects`, #145),
+/// keys, to know one that it refuses (Q839). Of the quotas the limits of projects (`quotas/projects`, #145),
 /// which an organization sets itself, and not its own. No node, no pool, no member, no join token, no
 /// other setting, and not what the creates of organizations asked (`tenancy/requests`). A platform image it reads cut
 /// to what the catalog shows, by a get and a list alone ([`platform_images`]). The operator's suspensions
@@ -550,8 +508,8 @@ pub const PLATFORM_READS: List = List {
 
 /// What the operators' API may write (#571): the platform's records but those the controller
 /// program's operations write, the platform's identity providers with its state key (not its role
-/// bindings, as [`SERVING_WRITES`] says), its images with their operations, organizations' own records, states and
-/// creates' request ids, and the suspensions with their notes (#552). No customer's resource, and of a
+/// bindings: one there makes an operator, and no route writes one yet, #556), its images with their
+/// operations, organizations' own records, states and creates' request ids, and the suspensions with their notes (#552). No customer's resource, and of a
 /// project its state key alone, for a suspension: the rest it reads only. Of who may do what in an
 /// organization, the codes of the super admin accounts (#557), not the accounts, and what support asks for
 /// (#552), which gives nothing: no identity provider, no role binding, no deny rule.
@@ -600,7 +558,12 @@ pub const PLATFORM_WRITES: List = List {
         "tenancy/state/orgs/*/projects",
         "tenancy/state/orgs/system",
     ],
-    but: SERVING_WRITES.but,
+    but: &[
+        "platform/settings/adminkeys",
+        "platform/settings/admintoken",
+        "platform/settings/level",
+        "platform/settings/tpmroots",
+    ],
 };
 
 /// What the operators' API may delete and never put (#571): what a deleted organization left (its
@@ -626,10 +589,9 @@ const NOTHING: List = List {
     but: &[],
 };
 
-/// What the serving program, and each side of the API, may read from its replica's copy without the
-/// leader: the administrator keys, for the API's check on a member that does not lead
-/// (SECURITY-NOTES, the local reads).
-pub const SERVING_LOCAL_GETS: &[&str] = &["platform/settings/adminkeys"];
+/// What each side of the API may read from its replica's copy without the leader: the administrator
+/// keys, for its check on a member that does not lead (SECURITY-NOTES, the local reads).
+pub const API_LOCAL_GETS: &[&str] = &["platform/settings/adminkeys"];
 
 /// The scheduler's state as the leader's scheduling side last told it, for `status.scheduler` on
 /// its own node (#157 PR B2, owner's decision Q361 a). Memory only: never stored, no store call. The
@@ -716,8 +678,9 @@ impl InstancesByNode {
     }
 }
 
-/// A program's handle on the store, the serving program's or, since S2-4a, the scheduling
-/// program's ([`Seam::scheduling`]): every call checked against its caller's lists first.
+/// A program's handle on the store, the serving program's ([`Seam::serving`]), the scheduling
+/// program's ([`Seam::scheduling`]) or one of the API's two ([`Seam::for_customers`],
+/// [`Seam::for_operators`]): every call checked against its caller's lists first.
 ///
 /// One type, two forms (#144 S2-5d): the store in the controller program's process (`Here`,
 /// [`Seam::serving`], [`Seam::scheduling`]), whose calls are checked here; or the seam's client
@@ -2212,7 +2175,7 @@ impl Kv for Seam {
     }
 }
 
-/// Raft's view of one replica, as the serving program may see it: who it is, who leads, whether
+/// Raft's view of one replica, as the controller program's clients may see it: who it is, who leads, whether
 /// it votes, how far it applied. No key and no value; nothing it gives changes Raft. In the second
 /// form, what `Describe` and the server's last view said; without a connection it fails closed
 /// (no leader known, not the leader, not a voter).

@@ -290,10 +290,10 @@ impl From<Controller> for Serving {
 
 impl Controller {
     pub fn new(store: Store, platform_key: Arc<PlatformKey>) -> Self {
-        // The controller's own handle serves no node of its own: the API's is made with its node
-        // (`torngatd`'s `serving_seam` and the controller's `AppState`). It has the
-        // operations that use the platform key, on every controller: `Volume.Key` (#144 S2-3b) and the
-        // two on the client secrets of identity providers (#558).
+        // The controller's own handle serves no node of its own: the programs' are made from it
+        // (`torngatd`'s `start_keys_side`). It is given the operations that use the platform key, on
+        // every controller: `Volume.Key` (#144 S2-3b), and the two on the client secrets of identity
+        // providers (#558), which only the customers' handle made from it may ask.
         let release = volume_keys::VolumeKeys::new(store.clone(), platform_key.clone());
         let secrets = provider_secrets::ProviderSecrets::new(store.clone(), platform_key.clone());
         let seam = torngat_seam::Seam::serving(store.clone(), None)

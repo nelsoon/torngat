@@ -6073,10 +6073,11 @@ async fn console_output_comes_from_the_status_node_and_is_served_as_bytes() {
 }
 
 /// #571: a customers' route that reads a key outside its caller's list is refused, and its answer
-/// says nothing of the key. The console output of an instance reads its node's record (as its console
-/// does, by the same function): on the serving program's handle, as the API runs today, the request
-/// goes on to the node; on the customers' caller's it is refused, while the instance is read. The
-/// list is not widened for them: the node-facing side will make that check.
+/// says nothing of the key. The console output of an instance, where the node is asked here as tests
+/// alone do (its console too, by the same function), reads its node's record: on a handle whose list
+/// has it, the operators' program's, the request goes on to the node; on the customers' caller's it
+/// is refused, while the instance is read. The list is not widened for them: the node-facing
+/// program makes that check.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_customers_route_that_reads_outside_its_list_is_refused() {
     use torngat_apiserver::routes::Side;
@@ -6093,9 +6094,9 @@ async fn a_customers_route_that_reads_outside_its_list_is_refused() {
     .await;
     let state = testing::state(&e.store, e._dir.path());
     let customers = testing::router_of(Side::Tenant, state.clone());
-    let today = torngat_apiserver::router(state);
+    let asked_here = testing::both_sides(state);
     let (vm, console) = (format!("{BASE}/vm-1"), format!("{BASE}/vm-1/consoleOutput"));
-    let (s, _) = call(&today, "GET", &console, None, true).await;
+    let (s, _) = call(&asked_here, "GET", &console, None, true).await;
     assert_eq!(
         s,
         StatusCode::SERVICE_UNAVAILABLE,

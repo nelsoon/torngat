@@ -59,8 +59,8 @@ async fn until(seam: &Seam, right: impl Fn(&Option<SchedulerStatus>) -> bool) {
     assert!(within.is_ok(), "never shown; the last: {last:?}");
 }
 
-/// What the scheduling program says on its socket is what the operators' API and the serving
-/// program are answered on theirs, and a handle in the same process; the customers' API and the
+/// What the scheduling program says on its socket is what the operators' API is answered on its own,
+/// and a handle in the same process; the serving program (#571), the customers' API and the
 /// scheduling program may not ask. A newer call replaces the older, whose word then counts for
 /// nothing, and nothing said is left once the last call ended. A state this version does not know
 /// is not sent, and the call goes on.
@@ -86,7 +86,7 @@ async fn the_scheduler_s_state_goes_through_the_controller_program() {
         let (client, state) = (scheduling.seam.client().unwrap().clone(), first.clone());
         async move { client.report_scheduler(state).await }
     });
-    for seam in [&operators.seam, &serving.seam, &here] {
+    for seam in [&operators.seam, &here] {
         shows(seam, &placing()).await;
     }
     first.set(paused("waiting_for_nodes"));
@@ -117,8 +117,14 @@ async fn the_scheduler_s_state_goes_through_the_controller_program() {
     until(&operators.seam, |s| *s != placing()).await;
 
     let customers = over(&store, handle(Caller::Tenant)).await;
-    let customers_here = handle(Caller::Tenant);
-    for seam in [&customers.seam, &customers_here, &scheduling.seam] {
+    let (customers_here, serving_here) = (handle(Caller::Tenant), handle(Caller::Serving));
+    for seam in [
+        &customers.seam,
+        &customers_here,
+        &serving.seam,
+        &serving_here,
+        &scheduling.seam,
+    ] {
         let refused = seam.scheduler_state().await;
         assert!(
             matches!(
@@ -129,7 +135,8 @@ async fn the_scheduler_s_state_goes_through_the_controller_program() {
         );
     }
     // A handle not given what the scheduler says answers so, not that none runs.
-    let ungiven = Seam::serving(store.clone(), None).scheduler_state().await;
+    let ungiven = Seam::serving(store.clone(), None).for_operators();
+    let ungiven = ungiven.scheduler_state().await;
     assert!(matches!(ungiven, Err(OpError::Unimplemented(_))));
     drop((scheduling, operators, serving, customers));
     store.shutdown().await.unwrap();
@@ -165,7 +172,7 @@ async fn a_state_is_said_again_until_it_is_taken() {
     let says = SchedulerSays::default();
     let scheduling = Seam::scheduling(store.clone()).with_scheduler_says(says.clone());
     let scheduling = over(&store, scheduling).await;
-    let operators = Seam::serving(store.clone(), None).with_scheduler_says(says);
+    let operators = super::operators(&store, None).with_scheduler_says(says);
     let operators = over(&store, operators).await;
     let state = SchedulerStatusHandle::default();
     let ahead = time::OffsetDateTime::now_utc() + Duration::from_secs(7);
@@ -204,7 +211,7 @@ async fn a_controller_that_does_not_lead_shows_no_scheduler() {
     let call = says.came();
     call.said(crate::wire::Wire::to_wire(placing()));
     assert_eq!(says.shown(), placing());
-    let seam = Seam::serving(store.clone(), None).with_scheduler_says(says.clone());
+    let seam = super::operators(&store, None).with_scheduler_says(says.clone());
     assert_eq!(seam.scheduler_state().await.unwrap(), None);
     store.shutdown().await.unwrap();
 }
