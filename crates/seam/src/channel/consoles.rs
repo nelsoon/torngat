@@ -18,7 +18,8 @@ use uuid::Uuid;
 use v1::consoles_client::ConsolesClient;
 use v1::consoles_server::ConsolesServer;
 
-use super::{Config, Connection, NAMES, connection, stopping, taken};
+use super::{Config, Connection, NAMES, connection, on_nodes, stopping, taken};
+use crate::InstancesByNode;
 use crate::local::{self, warns};
 use crate::server::{RELEASE, Socket};
 use crate::wire::Wire;
@@ -29,7 +30,8 @@ pub const MAX_SESSIONS: usize = 64;
 /// Outputs at once on the socket; one more is refused.
 pub const MAX_OUTPUTS: usize = 16;
 
-/// Calls at once on a connection: the sessions and outputs served, and room to refuse one more.
+/// Calls at once on a connection: the sessions and outputs served, those of [`on_nodes`], and room to
+/// refuse one more.
 const CALLS: u32 = 96;
 
 /// The flow-control window of a call each way: four pieces, given back by halves.
@@ -215,6 +217,8 @@ pub struct Server {
     sessions: Arc<Semaphore>,
     outputs: Arc<Semaphore>,
     stopping: watch::Sender<bool>,
+    /// What the socket's other service tells ([`on_nodes`]); `None`: it is not served there.
+    on_nodes: Option<InstancesByNode>,
     /// The release a call must name: [`RELEASE`].
     release: &'static str,
 }
@@ -233,6 +237,7 @@ impl Server {
             sessions: Arc::new(Semaphore::new(MAX_SESSIONS)),
             outputs: Arc::new(Semaphore::new(MAX_OUTPUTS)),
             stopping: watch::Sender::new(false),
+            on_nodes: None,
             release: RELEASE,
         }
     }
@@ -242,6 +247,13 @@ impl Server {
     #[must_use]
     pub fn with_timing(mut self, timing: Timing) -> Self {
         self.timing = timing;
+        self
+    }
+
+    /// The same, which also tells the instances on a node ([`on_nodes`]): for the operators' program.
+    #[must_use]
+    pub fn with_on_nodes(mut self, on_nodes: InstancesByNode) -> Self {
+        self.on_nodes = Some(on_nodes);
         self
     }
 
@@ -265,11 +277,13 @@ impl Server {
             names: NAMES,
             release: self.release,
         };
+        let nodes = self.on_nodes.clone().map(|on| on_nodes::service(on, gate));
         let service = ConsolesServer::with_interceptor(Serves(Arc::new(self)), gate);
         let router = local::builder(CALLS)
             .initial_stream_window_size(WINDOW)
             .initial_connection_window_size(WINDOW * CALLS)
-            .add_service(service);
+            .add_service(service)
+            .add_optional_service(nodes);
         local::serve(socket, router, stopping, stop).await
     }
 
@@ -464,6 +478,7 @@ impl v1::consoles_server::Consoles for Serves {
 #[derive(Debug, Clone)]
 pub struct Client {
     client: ConsolesClient<Connection>,
+    connection: Connection,
     timing: Timing,
     /// When it was last warned that a console could not be asked for.
     warned: Arc<Mutex<Option<Instant>>>,
@@ -473,11 +488,18 @@ impl Client {
     /// A client of the server of `config`, connected at its first call and again after a break.
     /// Must be called within a tokio runtime.
     pub fn new(config: &Config) -> Self {
+        let connection = connection(config, WINDOW, CALLS).0;
         Self {
-            client: ConsolesClient::new(connection(config, WINDOW, CALLS).0),
+            client: ConsolesClient::new(connection.clone()),
+            connection,
             timing: TIMING,
             warned: Arc::default(),
         }
+    }
+
+    /// The one connection of this client, for what else its socket serves.
+    pub(super) fn connection(&self) -> Connection {
+        self.connection.clone()
     }
 
     /// The same, with `timing` in place of [`TIMING`] (tests).

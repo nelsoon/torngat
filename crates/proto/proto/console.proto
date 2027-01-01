@@ -1,8 +1,8 @@
-// The local channel between the program that serves customers and the node-facing one (#571 AS-4;
-// docs/ARCHITECTURE.md, "The controller's three programs"): two services, each on a Unix socket
-// of its own. `Consoles`: the node-facing program binds the socket and admits the customers'
-// program's user only. `Uploads`: an API program binds it and admits the node-facing program's
-// user only. A contract of its own, beside the seam (`seam.proto`) and the liveness stream
+// The local channel between a program that serves the API and the node-facing one (#571 AS-4;
+// docs/ARCHITECTURE.md, "The controller's three programs"): three services on Unix sockets.
+// `Consoles`: the node-facing program binds the socket, one for each program of the API, and admits
+// that program's user only. `Nodes`: on the operators' program's socket of these alone. `Uploads`: an
+// API program binds it and admits the node-facing program's user only. A contract of its own, beside the seam (`seam.proto`) and the liveness stream
 // (`heard.proto`): the controller program never sees it.
 //
 // Version rule. `torngat_proto::console::CONSOLE_PROTOCOL` is the only number accepted, and the
@@ -35,6 +35,15 @@ service Consoles {
   // on the socket: one more is refused at once (`BUSY`). A piece that a side does not take within
   // 60 s ends the call.
   rpc Session(stream Typed) returns (stream Shown);
+}
+
+// Served by the node-facing program, on the operators' program's socket only: what its node index
+// holds in memory, so that showing what is on a few nodes reads nothing of every instance.
+service Nodes {
+  // The instances on some nodes, with every write in it that was answered before the call. `total`
+  // or `unknown` (the index cannot tell now: the store does), then as many instances as `total`
+  // said; fewer or more is no answer. 4 at once on the socket: one more waits for its place.
+  rpc InstancesOn(InstancesOnRequest) returns (stream InstancesOnPart);
 }
 
 // Served by an API program, of its own uploads.
@@ -122,6 +131,33 @@ message Shown {
     // At most 4,096 bytes.
     bytes data = 3;
   }
+}
+
+message InstancesOnRequest {
+  // The nodes' names: from 1 to 1,024 (`torngat_proto::console::MAX_NODES`).
+  repeated string nodes = 1;
+}
+
+message InstancesOnPart {
+  oneof part {
+    // The first message of a call: how many instances follow.
+    uint32 total = 1;
+    Unit unknown = 2;
+    Placed placed = 3;
+  }
+}
+
+// Instances on one node. A node may have several of these, or none.
+message Placed {
+  string node = 1;
+  // At most 32 (`torngat_proto::console::PLACED`).
+  repeated PlacedInstance instances = 2;
+}
+
+message PlacedInstance {
+  // The key of its record in the store, which says its organization, its project and its name.
+  string key = 1;
+  bool has_disks = 2;
 }
 
 message FinishedRequest {

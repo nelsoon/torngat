@@ -202,6 +202,8 @@ pub struct Operators {
     pub consoles: Consoles,
     pub leader: torngat_members::leader::Leader,
     pub current: torngat_members::leader::Current,
+    /// As [`AppState::on_nodes`].
+    pub on_nodes: torngat_seam::InstancesByNode,
     pub runs: Runs,
     /// As [`Customers::places`].
     pub places: places::Places,
@@ -219,6 +221,7 @@ impl AppState {
             consoles,
             leader,
             current,
+            on_nodes,
             runs,
             places,
         } = of;
@@ -232,7 +235,7 @@ impl AppState {
             consoles,
             leader,
             current,
-            scheduler: torngat_seam::SchedulerStatusHandle::default(),
+            on_nodes,
             runs,
             places,
             loads: load::Loads::default(),

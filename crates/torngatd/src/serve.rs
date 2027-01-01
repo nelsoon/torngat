@@ -58,8 +58,8 @@ use torngat_controller::{CertSlot, Liveness, STOP_GRACE, Serving, Stop, local_ch
 use torngat_members::leader::{Current, Leader, Leading};
 use torngat_pki::ServerRole;
 use torngat_seam::client::{Client, Ended};
-use torngat_seam::{Caller, Mode, Seam, channel, heard};
-use torngat_store::{NodeId, StoreError};
+use torngat_seam::{Caller, InstancesByNode, Seam, channel, heard};
+use torngat_store::StoreError;
 use uuid::Uuid;
 
 use crate::seam_sockets::{
@@ -330,23 +330,18 @@ async fn services(a: &Args, client: Client) -> Res<Running> {
     let stream = heard::Server::new(Arc::new(table));
     let stream = stream.serve(heard_socket, stopped.clone().requested());
     listeners.spawn(async move { format!("liveness stream stopped: {:?}", stream.await) });
-    let reached = local_channel::Consoles::new(
-        local_channel::Side::Customers,
-        serving.seam.clone(),
-        serving.links.clone(),
-    );
-    let seam_dir = a.seam_dir.clone();
-    listeners.spawn(async move {
-        let stop = stopped.clone();
-        let serve = move |socket| {
-            let server = channel::consoles::Server::new(reached.clone());
-            let served = server.serve(socket, stopped.clone().requested());
-            async move { served.await.map_err(|e| e.to_string()) }
-        };
-        let dir = seam_dir.as_deref();
-        keep_consoles(dir, consoles_socket, LISTEN_RETRY, stop, serve).await;
-        "consoles' socket stopped".into()
-    });
+    for side in [Side::Customers, Side::Operators] {
+        let consoles = Consoles::new(side, serving.seam.clone(), serving.links.clone());
+        let seam_dir = a.seam_dir.clone();
+        let on_nodes = serving.on_nodes.clone();
+        listeners.spawn(serve_consoles(
+            side,
+            consoles,
+            on_nodes,
+            seam_dir,
+            stopped.clone(),
+        ));
+    }
 
     tasks.spawn(log_places(places));
     tasks.spawn(fault(client.clone()));
@@ -395,15 +390,36 @@ async fn services(a: &Args, client: Client) -> Res<Running> {
     })
 }
 
-/// The directory of this program's server certificates in `data`, without a pair of another cluster
-/// nor the customers' API's, which this program had before that API moved into a program of its own
-/// (#571): a key nothing serves with is not kept.
-fn tls(data: &Path, ca_der: &[u8]) -> Res<PathBuf> {
-    let tls = data.join(TLS_DIR);
-    crate::private_dir(&tls)?;
-    certs::remove(&tls, ServerRole::Api)?;
-    certs::drop_other_clusters(&tls, ca_der)?;
-    Ok(tls)
+/// Serves the consoles of `side` to that side's program until `stop` ([`keep_consoles`]), and to the
+/// operators' what `on_nodes` tells.
+async fn serve_consoles(
+    side: Side,
+    consoles: Arc<Consoles>,
+    on_nodes: InstancesByNode,
+    seam_dir: Option<PathBuf>,
+    stop: Stop,
+) -> String {
+    let stopped = stop.clone();
+    let serve = move |socket| {
+        let server = channel::consoles::Server::new(consoles.clone());
+        let server = match side {
+            Side::Operators => server.with_on_nodes(on_nodes.clone()),
+            Side::Customers => server,
+        };
+        let served = server.serve(socket, stopped.clone().requested());
+        async move { served.await.map_err(|e| e.to_string()) }
+    };
+    let dir = seam_dir.as_deref();
+    keep_consoles(
+        dir,
+        side,
+        bind_consoles(dir, side),
+        LISTEN_RETRY,
+        stop,
+        serve,
+    )
+    .await;
+    "a consoles' socket stopped".into()
 }
 
 /// Where the uploads of customers' projects are read from: the customers' program's socket. Those of

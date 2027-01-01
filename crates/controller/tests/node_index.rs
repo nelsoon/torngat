@@ -75,9 +75,9 @@ async fn read(state: &torngat_apiserver::AppState, uri: &str) -> (u16, serde_jso
 
 /// The instances that hold a node whose `compute` is taken away are shown from the node index: a page
 /// of nodes, one node and the list of the removals read as much from the store while a removal is open as
-/// without one, and answer what a read of every instance answers: by the node's id, an instance with
-/// disks told apart, one placed just before among them, and the same refusal while the record of an
-/// instance does not decode.
+/// without one, in the program that keeps the index and in one that asks it over its socket (#571), and
+/// answer what a read of every instance answers: by the node's id, an instance with disks told apart, one
+/// placed just before among them, and the same refusal while the record of an instance does not decode.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn what_holds_a_removal_is_shown_without_reading_every_instance() {
     const NODES: &str = "/v1/platform/nodes";
@@ -92,6 +92,23 @@ async fn what_holds_a_removal_is_shown_without_reading_every_instance() {
     let from_the_store = torngat_apiserver::testing::state(&e.store, dir.path());
     let state = torngat_apiserver::AppState {
         on_nodes: e.ctl.on_nodes.clone(),
+        ..from_the_store.clone()
+    };
+    // As the operators' program, which has no node index: it asks for the serving program's on their socket.
+    use torngat_seam::channel::{CONSOLE_SOCKET, consoles, on_nodes};
+    let socket = torngat_seam::testing::ChannelDir::default();
+    let (seam, links) = (
+        torngat_seam::Seam::serving(e.store.clone(), None),
+        &e.ctl.links,
+    );
+    let side = torngat_controller::local_channel::Side::Operators;
+    let served = torngat_controller::local_channel::Consoles::new(side, seam, links.clone());
+    let served = consoles::Server::new(served).with_on_nodes(e.ctl.on_nodes.clone());
+    let served = served.serve(socket.bind(CONSOLE_SOCKET, None), std::future::pending());
+    tokio::spawn(served);
+    let asks = consoles::Client::new(&socket.config(CONSOLE_SOCKET));
+    let over = torngat_apiserver::AppState {
+        on_nodes: on_nodes::Client::beside(&asks).tells(),
         ..from_the_store.clone()
     };
     let put = async |key: torngat_store::Key, value: serde_json::Value| {
@@ -124,15 +141,15 @@ async fn what_holds_a_removal_is_shown_without_reading_every_instance() {
     put(at("i6"), of("i6", Uuid::now_v7(), json!([]))).await;
 
     // The keys of the administrator are kept a second: read by the first request of each.
-    let reads = async |uri| {
-        read(&state, NODES).await;
+    let reads = async |state: &torngat_apiserver::AppState, uri| {
+        read(state, NODES).await;
         let before = e.store.op_counts().0;
-        assert_eq!(read(&state, uri).await.0, 200, "{uri}");
+        assert_eq!(read(state, uri).await.0, 200, "{uri}");
         e.store.op_counts().0 - before
     };
     let mut without = Vec::new();
     for uri in uris {
-        without.push(reads(uri).await);
+        without.push(reads(&state, uri).await);
     }
     let removal = json!({"version": 2, "number": 1, "requested": "2026-03-01T00:00:00Z"});
     for name in ["a", "b"] {
@@ -141,11 +158,14 @@ async fn what_holds_a_removal_is_shown_without_reading_every_instance() {
         put(key.unwrap(), removal.clone()).await;
     }
     for (uri, without) in uris.into_iter().zip(without) {
-        assert_eq!(reads(uri).await, without, "{uri}");
-        assert_eq!(read(&state, uri).await, read(&from_the_store, uri).await);
+        for state in [&state, &over] {
+            assert_eq!(reads(state, uri).await, without, "{uri}");
+            assert_eq!(read(state, uri).await, read(&from_the_store, uri).await);
+        }
     }
     let holders = async || {
         let (_, a) = read(&state, "/v1/platform/nodes/a").await;
+        assert_eq!(read(&over, "/v1/platform/nodes/a").await.1, a);
         a["status"]["role_removals"][0]["compute"]["holders"].clone()
     };
     let holder =
@@ -160,6 +180,10 @@ async fn what_holds_a_removal_is_shown_without_reading_every_instance() {
     for uri in &uris[..3] {
         let (status, said) = read(&state, uri).await;
         assert!(status >= 500, "{uri}: {said}");
+        assert_eq!((status, &said), {
+            let (status, said) = &read(&over, uri).await;
+            (*status, said)
+        });
         assert_eq!((status, said), read(&from_the_store, uri).await, "{uri}");
     }
     e.store.shutdown().await.unwrap();

@@ -492,7 +492,7 @@ Only the API writes a type's record; the controller's passes read it, whether it
   to as many rows as the page has nodes, and alone only those the range did not reach (records of other nodes were in
   it); each record is linearizable, the kinds and the nodes are not one view. The instances that hold a removal of
   `compute` come after them, from the controller's node index (`torngat_seam::InstancesByNode`: the serving program
-  fills it with its index and hands it to the API it serves), which first catches up with every write answered before; an
+  tells it on the operators' socket of the local channel, `torngat_seam::channel::on_nodes`), which first catches up with every write answered before; an
   index that cannot tell, or an instance or a node that does not decode, has every instance read from the store
   instead (`removals::all_holders`), which grows with the cluster. `compute` is `removing` while its removal
   is not over (the controller's record, so whatever the node reports), else from the node's compute report: `active`
@@ -2915,7 +2915,7 @@ S2-3c's operations are: plain functions in `crates/seam`) and Q399 (what the rem
 - **The local channel for consoles and finished uploads** (#571 AS-4): on a controller the serving
   program and each of the two programs of the API serve one socket to the other and ask on the other's: the only way between
   them. Its contract is `console.proto` (its own
-  protocol number 1, the release matched), its code `torngat_seam::channel`, over two sockets for each side of the API,
+  protocol number 2, the release matched), its code `torngat_seam::channel`, over two sockets for each side of the API,
   bound with the seam's code:
   - *Consoles*, served by the node-facing program (`/run/torngat-controller/console/console.sock`, the
     directory made by a root step of its unit) to the customers' program, and in `console-platform/` beside it to the
@@ -2931,6 +2931,10 @@ S2-3c's operations are: plain functions in `crates/seam`) and Q399 (what the rem
     both sides when either ends or stops, and its client can tell the node's end (close code 1000)
     from the loss of the node-facing program or of its link to the node (1012). A socket that cannot be bound, or whose server ended,
     is bound again every 30 s (`keep_consoles`), and the program goes on without it meanwhile.
+  - *The instances on a node*, served beside the consoles on the operators' socket only (`InstancesOn`, on the
+    same connection): what the serving program's node index holds of at most 1,024 nodes, so that the operators'
+    program, which has no index, reads nothing of every instance to show what holds a removal of `compute`. An
+    answer is whole or none, and with none that program reads the store.
   - *Finished uploads*, served by each API program (the customers' program:
     `/run/torngat-controller/uploads-tenant/uploads.sock`, the operators' `uploads-platform/uploads.sock`) to the node-facing one:
     `Finished(image, offset)`. The server opens the file without following a link and sends whole

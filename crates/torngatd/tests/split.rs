@@ -2667,11 +2667,13 @@ fn the_customers_and_the_serving_program_serve_each_other_s_socket() {
 }
 
 /// #571: the same channel between the operators' program and the serving program, on sockets of its
-/// own: the first gives a finished upload, the second looks up a console's instance itself. The stop
-/// leaves neither socket.
+/// own: the first gives a finished upload, the second looks up a console's instance itself and tells
+/// what its node index holds. The stop leaves neither socket.
 #[test]
 fn the_operators_and_the_serving_program_serve_each_other_s_socket() {
-    use torngat_seam::channel::{CONSOLE_SOCKET, Config, UPLOADS_SOCKET, consoles, uploads};
+    use torngat_seam::channel::{
+        CONSOLE_SOCKET, Config, UPLOADS_SOCKET, consoles, on_nodes, uploads,
+    };
     let dir = tempfile::tempdir().unwrap();
     let n = Node::new(init(dir.path()));
     let mut agent = n.agent();
@@ -2705,8 +2707,19 @@ fn the_operators_and_the_serving_program_serve_each_other_s_socket() {
         let reader = uploads::Reader::new(&theirs);
         let mut reading = reader.read_in_turn(of, 0, 100, turn).unwrap();
         assert_eq!(reading.next().await.unwrap().unwrap(), data);
-        let refused = consoles::Client::new(&ours).output(&asked, 100).await;
+        let client = consoles::Client::new(&ours);
+        let refused = client.output(&asked, 100).await;
         assert_eq!(refused.unwrap_err(), consoles::Refused::NotFound);
+        // The node index is told on this socket, and not on the customers'.
+        let customers = config("console", CONSOLE_SOCKET);
+        let node = [torngat_api::Name::new("c1").unwrap()];
+        let told = on_nodes::Client::beside(&client).tells().on(node.to_vec());
+        assert_eq!(told.await, Some(std::collections::BTreeMap::new()));
+        let customers = consoles::Client::new(&customers);
+        let told = on_nodes::Client::beside(&customers)
+            .tells()
+            .on(node.to_vec());
+        assert_eq!(told.await, None);
     });
     term_after(&n, program);
     assert!(!theirs.path.exists() && !ours.path.exists(), "left");

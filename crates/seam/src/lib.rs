@@ -681,15 +681,15 @@ pub struct Placed {
 
 /// The instances on some nodes, by the node's name, a node without any left out; `None`: whoever keeps
 /// them cannot tell now.
-type Told = Option<std::collections::BTreeMap<torngat_api::Name, Vec<Placed>>>;
+pub(crate) type Told = Option<std::collections::BTreeMap<torngat_api::Name, Vec<Placed>>>;
 type Tells = dyn Fn(Vec<torngat_api::Name>) -> std::pin::Pin<Box<dyn Future<Output = Told> + Send>>
     + Send
     + Sync;
 
 /// Asks the serving program's node index which instances are on a node, for what the API shows of a
 /// removal of `compute`: memory only, no list of the store's instances. Nobody answers until the control
-/// service that keeps the index runs ([`InstancesByNode::told_by`]), nor in a program without one.
-/// Clones share it.
+/// service that keeps the index runs ([`InstancesByNode::told_by`]), nor in a program without one; the
+/// operators' program asks the serving program ([`channel::on_nodes`]). Clones share it.
 #[derive(Clone, Default)]
 pub struct InstancesByNode(std::sync::Arc<std::sync::OnceLock<Box<Tells>>>);
 

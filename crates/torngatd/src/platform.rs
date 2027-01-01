@@ -12,7 +12,8 @@
 //!   and of `system`'s projects, with their clean-up, given to the serving program on a socket this
 //!   program binds ([`bind_uploads`]), which nodes read them through; the platform's own organization
 //!   (#553), made while this controller leads. A console it asks of the serving program, which holds
-//!   the nodes' links ([`Consoles::by_channel`]).
+//!   the nodes' links ([`Consoles::of_operators`]), and there too which instances are on a node
+//!   ([`on_nodes::Client`]).
 //! - **On a member without the controller's services** ([`without_services`]): its version, and
 //!   everything else sent to the leader.
 //!
@@ -36,7 +37,7 @@ use torngat_controller::Stop;
 use torngat_controller::uploads::{UPLOADS_EVERY, run};
 use torngat_members::leader::{Current, FOLLOW_EVERY, Leader, Leading, follow_leader};
 use torngat_pki::ServerRole;
-use torngat_seam::channel::{CONSOLE_SOCKET, consoles, uploads::Server};
+use torngat_seam::channel::{CONSOLE_SOCKET, consoles, on_nodes, uploads::Server};
 use torngat_seam::client::Client;
 use torngat_seam::{Caller, Mode, Seam};
 use torngat_uploads::Uploads;
@@ -154,12 +155,14 @@ impl Common {
         uploads: Option<Uploads>,
     ) -> Res<AppState> {
         let nodes = channel(test, PLATFORM_CONSOLES, CONSOLE_SOCKET, SERVING_USER)?;
+        let consoles = consoles::Client::new(&nodes);
         Ok(AppState::operators(Operators {
             seam: self.seam.clone(),
             ca_hash: torngat_pki::CaHash::of(&self.ca_der),
             cluster: client.cluster(),
             uploads,
-            consoles: Consoles::by_channel(consoles::Client::new(&nodes)),
+            on_nodes: on_nodes::Client::beside(&consoles).tells(),
+            consoles: Consoles::of_operators(consoles),
             leader: self.leader.clone(),
             current: self.current.clone(),
             runs,
