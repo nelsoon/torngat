@@ -3116,10 +3116,14 @@ impl KeysSide {
                 program,
             )
         };
-        let serving = server(&h.serving)?.with_relay(h.relay.clone());
-        let scheduling = server(&h.scheduling)?;
-        let platform = server(&h.platform)?;
-        let tenant = server(&h.tenant)?;
+        // One, made as the sockets are bound: the time without a scheduling program counts from now.
+        // The serving program serves the operators' API still, the operators' program will.
+        let says = torngat_seam::SchedulerSays::default();
+        let serving = server(h.serving.clone().with_scheduler_says(says.clone()))?
+            .with_relay(h.relay.clone());
+        let platform = server(h.platform.clone().with_scheduler_says(says.clone()))?;
+        let scheduling = server(h.scheduling.clone().with_scheduler_says(says))?;
+        let tenant = server(h.tenant.clone())?;
         let sockets = at.bind()?;
         Ok(seam_sockets::SeamServers {
             serving: (serving, sockets.serving),
@@ -5794,10 +5798,11 @@ mod tests {
         let seam = item(main, "\nimpl KeysSide {");
         let one = at_in(seam, "let says = torngat_seam::SchedulerSays::default();");
         let read = at_in(seam, "h.serving.clone().with_scheduler_says(says.clone())");
+        let platform = at_in(seam, "h.platform.clone().with_scheduler_says(says.clone())");
         let taken = at_in(seam, "h.scheduling.clone().with_scheduler_says(says)");
-        assert!(one < read && read < taken);
+        assert!(one < read && read < platform && platform < taken);
         assert_eq!(main.matches("SchedulerSays::default()").count(), 1);
-        assert_eq!(main.matches("with_scheduler_says(").count(), 2);
+        assert_eq!(main.matches("with_scheduler_says(").count(), 3);
         // The controller program: its own loop, no scheduling loop.
         assert!(item(main, "\nimpl KeysSide {").contains("ctl.clone().run_own_loop("));
         for no in ["run_scheduler(", "with_placement_hold(", "sched()"] {
