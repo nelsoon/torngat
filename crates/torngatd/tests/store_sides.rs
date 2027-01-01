@@ -4555,7 +4555,7 @@ const READS_THE_SYSTEM_ORGANIZATION_S_NAME: &[(&str, &str)] = &[
     ("crates/cli/src/login.rs", "refuse_the_platform_s"),
     // Whose API is asked who the caller is.
     ("crates/cli/src/session.rs", "whoami"),
-    ("crates/controller/src/local_channel.rs", "keeper"),
+    ("crates/controller/src/local_channel.rs", "of"),
     ("crates/iam/src/decide.rs", "outside_of"),
     ("crates/iam/src/session.rs", "is_local_whole_or_not"),
     // The load tool, which is in no release: where it asks, and with whose key.

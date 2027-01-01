@@ -99,7 +99,7 @@ async fn a_console_is_refused_unless_the_node_holds_the_instance() {
     let (n1, n2) = (node(&links, "n1"), node(&links, "n2"));
     let dir = ChannelDir::default();
     let seam = Seam::serving(store.clone(), None);
-    let server = Server::new(Consoles::new(seam, links.clone()));
+    let server = Server::new(Consoles::new(Side::Customers, seam, links.clone()));
     let (stop, stopped) = oneshot::channel::<()>();
     let served = tokio::spawn(server.serve(dir.bind(CONSOLE_SOCKET, None), async {
         let _ = stopped.await;
@@ -157,6 +157,56 @@ async fn a_console_is_refused_unless_the_node_holds_the_instance() {
     store.shutdown().await.unwrap();
 }
 
+/// #571 (fails first: the customers' program was given the consoles of `system`'s instances): each
+/// side's program opens and reads the consoles of its own side's instances only, whatever it asks for.
+/// Another's is not found, as one that is not there, and no node is asked.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_side_s_program_is_given_its_own_side_s_consoles_only() {
+    use torngat_api::tenancy::SYSTEM_ORGANIZATION;
+    use torngat_seam::channel::consoles::Consoles as _;
+    let (_dir, store) = store().await;
+    let ca = torngat_pki::Ca::generate().unwrap();
+    enrolled(&store, &ca, "n1").await;
+    let links = Links::default();
+    let asked = node(&links, "n1");
+    let of = |org: &str| InstancePath {
+        org: n(org),
+        ..path("web", "vm-1")
+    };
+    for org in ["acme", SYSTEM_ORGANIZATION] {
+        let scope = Scope::Project {
+            org: n(org),
+            project: n("web"),
+        };
+        let v = json!({
+            "metadata": {"name": "vm-1", "scope": scope, "uid": instance_uid("vm-1"),
+                         "generation": 1},
+            "spec": {"vcpus": 1, "memory_mib": 64},
+            "status": {"phase": "running", "node": "n1", "node_uid": node_uid("n1")},
+        });
+        let key = keys::instance(&scope, &n("vm-1")).unwrap();
+        let v = serde_json::to_vec(&v).unwrap();
+        store.put(key, v, Precondition::None).await.unwrap();
+    }
+    for (side, its, other) in [
+        (Side::Customers, "acme", SYSTEM_ORGANIZATION),
+        (Side::Operators, SYSTEM_ORGANIZATION, "acme"),
+    ] {
+        let consoles = Consoles::new(side, Seam::serving(store.clone(), None), links.clone());
+        let before = asked.load(Ordering::SeqCst);
+        let read = consoles.output(of(other), 100).await;
+        assert_eq!(read, Err(Refused::NotFound), "{side:?}");
+        let session = consoles.open(of(other), true).await;
+        assert_eq!(session.unwrap_err(), Refused::NotFound, "{side:?}");
+        assert_eq!(asked.load(Ordering::SeqCst), before, "{side:?}: asked");
+        // The control: its own.
+        assert_eq!(consoles.output(of(its), 100).await.unwrap(), b"n1");
+        consoles.open(of(its), true).await.unwrap();
+        assert_eq!(asked.load(Ordering::SeqCst), before + 2, "{side:?}");
+    }
+    store.shutdown().await.unwrap();
+}
+
 /// #571 (fails first: nothing was said): a node that could not answer for a console is named in the
 /// log, with the instance's id and no name a customer chose, once for many failures.
 #[tokio::test]
@@ -187,7 +237,7 @@ async fn a_node_that_fails_a_console_is_named_once() {
             });
         }
     });
-    let consoles = Consoles::new(Seam::serving(store.clone(), None), links);
+    let consoles = Consoles::new(Side::Customers, Seam::serving(store.clone(), None), links);
     for _ in 0..3 {
         use torngat_seam::channel::consoles::Consoles as _;
         let read = consoles.output(path("web", "vm-1"), 100).await;

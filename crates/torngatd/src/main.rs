@@ -5925,7 +5925,7 @@ mod tests {
         let temporary = at("let uploads = uploads(data).await?;");
         let source = at("current.read_from(");
         let listeners = at("standby_api::serve(");
-        let runs = at("torngat_controller::uploads::run(swept, uploads, every).await;");
+        let runs = at("torngat_controller::uploads::run(kv, current, uploads, every).await;");
         assert!(temporary < listeners && source < runs && listeners < runs);
         let text =
             std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tenant.rs"))
