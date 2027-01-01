@@ -508,7 +508,7 @@ async fn with_server_records(
 ) -> Result<Node, ApiError> {
     let records = NodeRecords::read(st, &[&node.metadata.name]).await?;
     let mut holders = super::removals::holders_among(st, &records, [&node.metadata.name]).await?;
-    with_server_status(st, &mut node, members, &records, &mut holders)?;
+    with_server_status(st, &mut node, members, &records, &mut holders).await?;
     Ok(node)
 }
 
@@ -517,7 +517,7 @@ async fn with_server_records(
 /// of its member roles that are not over (from `members` and the node's own report), and the last
 /// check of its boot, whatever the stored status says. `records` were read for this node, after
 /// its record, and `holders` after them.
-fn with_server_status(
+async fn with_server_status(
     st: &AppState,
     node: &mut Node,
     members: &torngat_members::Members,
@@ -842,7 +842,7 @@ pub async fn list_nodes(
     let records = NodeRecords::read(&st, &names).await?;
     let mut holders = super::removals::holders_among(&st, &records, names).await?;
     for node in found.items_mut() {
-        with_server_status(&st, node, &members, &records, &mut holders)?;
+        with_server_status(&st, node, &members, &records, &mut holders).await?;
     }
     Ok(Json(found.page()))
 }
