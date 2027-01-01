@@ -711,6 +711,12 @@ fn token() -> torngat_pki::RenewalTokenRecord {
         .record(time::OffsetDateTime::now_utc(), time::Duration::hours(1))
 }
 
+/// The operators' program's handle on `store`, for the controller on node `node`: what an
+/// administrator asks (#571).
+fn operators(store: &Store, node: Option<Name>) -> Seam {
+    Seam::serving(store.clone(), node).for_operators()
+}
+
 /// `Node.RenewalToken` (Q322 a): refused for a node with no record, one being removed, one with no
 /// identity, and for a record that is not one the API makes; otherwise only the token field of
 /// the identity changes, and a second token replaces the first.
@@ -718,7 +724,7 @@ fn token() -> torngat_pki::RenewalTokenRecord {
 async fn a_renewal_token_is_recorded_only_for_an_enrolled_node() {
     let dir = TempDir::new().unwrap();
     let store = open(dir.path()).await;
-    let seam = Seam::serving(store.clone(), None);
+    let seam = operators(&store, None);
     let uid = Uuid::new_v4();
     let (nk, ik) = (key("platform/nodes/n1"), key("platform/nodeidentities/n1"));
     let is_refused = |r: Result<bool, OpError>| matches!(r, Err(OpError::Refused(_)));
