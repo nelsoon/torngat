@@ -12,7 +12,7 @@ use super::{OpError, Proof};
 /// value changed at each try as [`OpError::Conflict`]; a missing or unreadable value as
 /// [`OpError::Internal`].
 ///
-/// Not covered (S2-N7): the serving program's word is taken, so a taken-over serving program can
+/// Not covered (S2-N7): the operators' program's word is taken (#571), so once taken over it can
 /// set or clear the hold.
 pub async fn set_level_hold(store: &Store, hold: bool, proof: &Proof) -> Result<Stored, OpError> {
     let done = level::set_hold(store, hold, proof.conditions()).await;
