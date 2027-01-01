@@ -24,7 +24,7 @@
 //! ([`Server::relay`], [`crate::relay::RelayOverSeam`]) and the serving program's state
 //! ([`Server::serving`]), each one call at a time, a newer one in place of the older.
 
-mod operations;
+pub(crate) mod operations;
 mod relay;
 mod socket;
 mod watch;
@@ -135,6 +135,22 @@ pub const TENANT_CALLS: &[&[&str]] = &[
     ],
     &["/torngat.seam.v1.Serving/State"],
 ];
+
+/// The calls that the controller program of a controller that does not lead passes on to the leader:
+/// those of the customers' API that write, or that the leader alone can answer. Each is one of
+/// [`TENANT_CALLS`]; no other caller's call is passed on.
+const PASSED_ON: &[&[&str]] = &[
+    store_calls!["Put", "Delete", "Transact"],
+    operations!["UidNew", "ProjectEnd", "QuotaUse", "ProviderSealSecret",],
+];
+
+/// The calls of `caller` that are passed on to the leader, by gRPC path.
+pub fn passed_on(caller: Caller) -> &'static [&'static [&'static str]] {
+    match caller {
+        Caller::Tenant => PASSED_ON,
+        Caller::Serving | Caller::Scheduling | Caller::Platform => &[],
+    }
+}
 
 /// The calls the operators' API may make (#571): the administrator's operations, its own server
 /// certificate and the end of a project of the platform's own organization (#553); none that a
@@ -876,19 +892,24 @@ impl Handler {
                 if let Ok(revision) = done {
                     written.send_modify(|w| *w = (*w).max(revision));
                 }
-                use v1::write_answer::Answer;
-                v1::WriteAnswer {
-                    answer: Some(match done {
-                        Ok(revision) => Answer::Revision(revision),
-                        Err(e) => Answer::Failed(e.to_wire()),
-                    }),
-                }
+                write_answer(done)
             })
             .await
     }
 
     fn view(&self) -> View {
         self.0.seam.view()
+    }
+}
+
+/// What a write answers.
+pub(crate) fn write_answer(done: Result<u64, StoreError>) -> v1::WriteAnswer {
+    use v1::write_answer::Answer;
+    v1::WriteAnswer {
+        answer: Some(match done {
+            Ok(revision) => Answer::Revision(revision),
+            Err(e) => Answer::Failed(e.to_wire()),
+        }),
     }
 }
 

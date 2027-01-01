@@ -39,8 +39,12 @@
 //!    joining replica with no data, the leader its named leader names (#404,
 //!    [`crate::Wired::take_named`]) is held the same way, and also ends once this replica has
 //!    applied its own addition, where the named leader's own rule ends;
+//!    A call of the customers' API that a controller passes on ([`crate::customers`]) is taken from a
+//!    voter whose record says controller, as Raft's own are;
 //! 6. that member has fewer than [`crate::Limits::in_flight_per_member`] calls in progress here,
-//!    and an append fewer than [`crate::Limits::appends_per_member`] appends;
+//!    and an append fewer than [`crate::Limits::appends_per_member`] appends. A customers' call
+//!    counts among [`crate::Limits::customers_per_member`] alone, from here until it was made, also
+//!    when its caller went away: it never takes a place of another call;
 //! 7. a unary call's request arrives whole within [`crate::Limits::request_timeout`].
 //!
 //! Then, once the message is decoded and before its body is ([`Authority::check_envelope`]): its
@@ -102,6 +106,10 @@ pub enum Refusal {
     Busy,
     #[error("too many appends of this member in progress")]
     BusyAppends,
+    #[error("too many customers' calls of this member in progress")]
+    BusyCustomers,
+    #[error("this controller's services do not run now")]
+    NotServing,
     #[error("the message has no envelope")]
     NoEnvelope,
     #[error("the message is of another cluster")]
@@ -131,6 +139,8 @@ impl Refusal {
             Unavailable => "unavailable",
             Busy => "busy",
             BusyAppends => "busy appends",
+            BusyCustomers => "busy customers",
+            NotServing => "not serving",
             NoEnvelope => "no envelope",
             OtherCluster => "other cluster",
             WrongSender => "wrong sender",
@@ -148,8 +158,8 @@ impl Refusal {
                 tonic::Status::permission_denied(msg)
             }
             UnknownCall => tonic::Status::unimplemented(msg),
-            Unavailable => tonic::Status::unavailable(msg),
-            Busy | BusyAppends => tonic::Status::resource_exhausted(msg),
+            Unavailable | NotServing => tonic::Status::unavailable(msg),
+            Busy | BusyAppends | BusyCustomers => tonic::Status::resource_exhausted(msg),
             NoEnvelope | WrongSender | WrongReceiver => tonic::Status::invalid_argument(msg),
             Protocol(_) => tonic::Status::failed_precondition(msg),
         }
@@ -175,6 +185,8 @@ pub enum Call {
     ApiCertificate,
     /// Which leader this member follows, asked by a member with none ([`crate::leader`]).
     Leader,
+    /// A call of the customers' API, passed on to the leader ([`crate::customers`]).
+    Customers,
 }
 
 impl Call {
@@ -192,12 +204,13 @@ impl Call {
             "/torngat.peer.v1.Cluster/TakeControllerKeys" => Self::ControllerKeys,
             "/torngat.peer.v1.Cluster/IssueApiCertificate" => Self::ApiCertificate,
             "/torngat.peer.v1.Cluster/Leader" => Self::Leader,
+            "/torngat.peer.v1.Customers/PassOn" => Self::Customers,
             _ => return None,
         })
     }
 
     /// Every call, each once ([`Authority::keeps`] judges a connection by all of them).
-    pub const ALL: [Call; 11] = [
+    pub const ALL: [Call; 12] = [
         Self::Append,
         Self::Vote,
         Self::PreVote,
@@ -209,6 +222,7 @@ impl Call {
         Self::ControllerKeys,
         Self::ApiCertificate,
         Self::Leader,
+        Self::Customers,
     ];
 }
 
@@ -394,7 +408,8 @@ pub(crate) fn may_call(
             | Call::Append
             | Call::Snapshot
             | Call::TransferLeader
-            | Call::Recovered => standing.voter && member.kind == Kind::Controller,
+            | Call::Recovered
+            | Call::Customers => standing.voter && member.kind == Kind::Controller,
             Call::ReadIndex | Call::RenewPeer | Call::ApiCertificate | Call::Leader => true,
             // `learner` is never a voter.
             Call::ControllerKeys => standing.learner && member.kind == Kind::Controller,
@@ -877,6 +892,13 @@ impl InFlight {
 /// A call's places among its member's calls (and appends) in progress.
 type Places = (OwnedSemaphorePermit, Option<OwnedSemaphorePermit>);
 
+/// A customers' call's place, which its handler holds too: until the call was made, also when its
+/// caller went away and the gate has let go of its own.
+#[derive(Debug, Clone)]
+pub(crate) struct Place {
+    _held: Arc<Places>,
+}
+
 /// The layer in front of every service of the peer listener: authorizes each call before its
 /// body is read, hands the handler its [`Caller`], bounds the time a unary call's request may take
 /// to arrive, and holds the call's places among its member's calls in progress until its answer
@@ -886,6 +908,7 @@ pub(crate) struct Gate {
     authority: Arc<Authority>,
     calls: Arc<InFlight>,
     appends: Arc<InFlight>,
+    customers: Arc<InFlight>,
     request_timeout: Duration,
     stats: Arc<Stats>,
     log: Arc<LogLimit>,
@@ -899,6 +922,10 @@ impl Gate {
             appends: Arc::new(InFlight::new(
                 limits.appends_per_member,
                 Refusal::BusyAppends,
+            )),
+            customers: Arc::new(InFlight::new(
+                limits.customers_per_member,
+                Refusal::BusyCustomers,
             )),
             request_timeout: limits.request_timeout,
             stats,
@@ -918,7 +945,11 @@ impl Gate {
             .authority
             .admit_refreshing(certs.as_deref().map(Vec::as_slice), call, who)
             .await?;
-        let permit = self.calls.take(caller.id)?;
+        let class = match call {
+            Call::Customers => &self.customers,
+            _ => &self.calls,
+        };
+        let permit = class.take(caller.id)?;
         let append = match call {
             Call::Append => Some(self.appends.take(caller.id)?),
             _ => None,
@@ -984,6 +1015,11 @@ where
                         _ => req.map(|b| tonic::body::Body::new(crate::conn::Timed::new(b, limit))),
                     };
                     req.extensions_mut().insert(caller);
+                    let places = Arc::new(places);
+                    if call == Call::Customers {
+                        let _held = places.clone();
+                        req.extensions_mut().insert(Place { _held });
+                    }
                     let answer = inner.call(req).await;
                     drop(places);
                     answer

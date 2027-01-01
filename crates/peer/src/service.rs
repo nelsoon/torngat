@@ -37,7 +37,7 @@ use crate::{Form, HAND_OVER_WAIT, Limits, LogLimit, Who};
 /// Length of a read index request's nonce.
 pub(crate) const NONCE_LEN: usize = 16;
 
-fn caller<T>(req: &Request<T>) -> Result<Caller, Status> {
+pub(crate) fn caller<T>(req: &Request<T>) -> Result<Caller, Status> {
     // Set by the gate in front of every service: a handler reached without it is a mistake in
     // how the server was built, and refuses.
     req.extensions()
@@ -129,7 +129,7 @@ fn raft_status(log: &LogLimit, caller: &Caller, e: impl std::fmt::Display) -> St
 /// A call refused by its handler (its envelope, its body, its bounds), as a security event: at
 /// warn, once a minute per kind and member, with how many were held back since. Its text is this
 /// replica's own. "Not the leader" and Raft's answers are not refusals.
-fn refused(log: &LogLimit, stats: &Stats, member: NodeId, s: &Status) {
+pub(crate) fn refused(log: &LogLimit, stats: &Stats, member: NodeId, s: &Status) {
     use tonic::Code;
     let cause = match s.code() {
         Code::InvalidArgument => "invalid",

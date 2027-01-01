@@ -562,6 +562,20 @@ pub(crate) fn socket_in(dir: &Path, which: &str) -> PathBuf {
     dir.join(which).join(torngat_seam::server::SOCKET_NAME)
 }
 
+/// What the peer listener answers the customers' calls of other controllers with: whoever is at
+/// `desk`; while nobody is, a refusal of a call that was not made.
+pub fn answers_passed_on(desk: torngat_seam::passed_on::Desk) -> torngat_peer::customers::Answerer {
+    std::sync::Arc::new(move |caller, call| {
+        let answers = desk.answers();
+        Box::pin(async move {
+            let Some(answers) = answers else {
+                return Err(torngat_peer::Refusal::NotServing.status());
+            };
+            answers.answer(caller.id, call).await
+        })
+    })
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -593,6 +607,44 @@ mod tests {
         assert!(socket_in(&dir, SERVE).exists());
         assert!(!socket_in(&dir, SCHEDULE).exists());
         drop(serving);
+    }
+
+    /// The customers' calls that another controller passes on are answered while the controller's
+    /// services run. Before and after, each is refused as not served, which its sender takes as not
+    /// made.
+    #[tokio::test]
+    async fn a_passed_on_call_is_answered_only_while_the_services_run() {
+        use torngat_peer::customers::{Answer, Call};
+        use torngat_seam::passed_on::{Answers, Desk};
+        let root = tempfile::tempdir().unwrap();
+        let net = torngat_store::testnet::TestNet::default();
+        let config = torngat_store::default_config();
+        let store = torngat_store::Store::open(root.path(), 1, config, net.factory(1))
+            .await
+            .unwrap();
+        let desk = Desk::default();
+        let answerer = answers_passed_on(desk.clone());
+        let ask = || {
+            let caller = torngat_peer::auth::Caller {
+                id: 2,
+                spki_sha256: "11".repeat(32),
+            };
+            answerer(caller, Call::UidNew(Default::default()))
+        };
+        let not_served = async || {
+            let (s, want) = (
+                ask().await.unwrap_err(),
+                torngat_peer::Refusal::NotServing.status(),
+            );
+            assert_eq!((s.code(), s.message()), (want.code(), want.message()));
+        };
+        not_served().await;
+        let seam = torngat_seam::Seam::serving(store.clone(), None);
+        let open = desk.open(Answers::new(&seam).unwrap());
+        assert!(matches!(ask().await, Ok(Answer::Uid(_))));
+        drop(open);
+        not_served().await;
+        store.shutdown().await.unwrap();
     }
 
     /// The same user and group for each socket.

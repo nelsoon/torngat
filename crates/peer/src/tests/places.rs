@@ -649,6 +649,7 @@ fn every_call_is_in_all() {
             Call::ControllerKeys => 8,
             Call::ApiCertificate => 9,
             Call::Leader => 10,
+            Call::Customers => 11,
         }
     }
     let mut seen = [false; Call::ALL.len()];

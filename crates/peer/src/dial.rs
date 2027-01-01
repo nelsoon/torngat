@@ -1,4 +1,5 @@
-//! The dialer: one HTTP/2 connection per member dialed, over TLS 1.3 with the pki crate's peer
+//! The dialer: one HTTP/2 connection per member dialed (two for a leader that customers' calls are
+//! passed on to: `Lane`), over TLS 1.3 with the pki crate's peer
 //! client configuration, which accepts only that member's peer certificate with the key recorded
 //! for it.
 //!
@@ -76,7 +77,17 @@ struct Dialed {
     renewing: bool,
 }
 
-type DialedMap = Arc<Mutex<HashMap<NodeId, Dialed>>>;
+/// What a kept connection carries: each member has one for each, so that customers' calls, of up to
+/// 1 MiB, never stand before one of Raft's in a queue or in a connection's window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum Lane {
+    /// Raft's calls and what members ask of each other beside it.
+    Members,
+    /// Customers' calls passed on ([`crate::customers`]).
+    Customers,
+}
+
+type DialedMap = Arc<Mutex<HashMap<(NodeId, Lane), Dialed>>>;
 
 /// A source of samples for the jitter of a connection's age ([`crate::jittered`]).
 pub(crate) type Jitter = Arc<dyn Fn() -> u64 + Send + Sync>;
@@ -239,15 +250,20 @@ impl Dialer {
 
     /// The connection to `target`, made again when its record has changed since.
     pub(crate) fn channel(&self, target: NodeId) -> Result<Channel, CallError> {
+        self.channel_of(target, Lane::Members)
+    }
+
+    /// [`Dialer::channel`], the one of `lane`.
+    pub(crate) fn channel_of(&self, target: NodeId, lane: Lane) -> Result<Channel, CallError> {
         let records = self.roster.members().ok_or(CallError::Unavailable)?;
         let mut dialed = self.dialed.lock().unwrap_or_else(PoisonError::into_inner);
         // Connections to members removed or gone since go.
-        dialed.retain(|id, _| records.by_id(*id).is_some_and(|m| !m.removed));
+        dialed.retain(|(id, _), _| records.by_id(*id).is_some_and(|m| !m.removed));
         let member = match records.by_id(target) {
             Some(m) if !m.removed => m.clone(),
             // Its connection, if any, goes.
             found => {
-                dialed.remove(&target);
+                dialed.remove(&(target, lane));
                 return Err(match found {
                     Some(_) => CallError::Removed(target),
                     None => CallError::NotMember(target),
@@ -258,18 +274,18 @@ impl Dialer {
             .by_id(self.own)
             .filter(|m| !m.removed)
             .map(|m| m.address.ip());
-        if let Some(d) = dialed.get_mut(&target)
+        if let Some(d) = dialed.get_mut(&(target, lane))
             && d.member == member
             && d.source == source
         {
             if !d.renewing && Instant::now() >= d.renew_at {
-                d.renewing = self.renew(target, &member, source);
+                d.renewing = self.renew((target, lane), &member, source);
             }
             return Ok(d.channel.clone());
         }
         let channel = self.connect(&member, source)?;
         dialed.insert(
-            target,
+            (target, lane),
             Dialed {
                 member,
                 source,
@@ -281,13 +297,14 @@ impl Dialer {
         Ok(channel)
     }
 
-    /// Starts the replacement of the connection to `target` (kept for `member` from `source`): a
+    /// Starts the replacement of the connection `kept` to a member (kept for `member` from `source`): a
     /// new connection made at once in the background, within [`CONNECT_TIMEOUT`] and
     /// [`HANDSHAKE_TIMEOUT`], put in the old one's place once it is up if the record there is
     /// still the same; the old one serves meanwhile, and its calls in progress end on it. On a
     /// failure the old one stays and a call tries again [`RENEW_RETRY`] later. Whether it was started (not
     /// without a runtime, nor without a TLS configuration).
-    fn renew(&self, target: NodeId, member: &Member, source: Option<IpAddr>) -> bool {
+    fn renew(&self, kept: (NodeId, Lane), member: &Member, source: Option<IpAddr>) -> bool {
+        let target = kept.0;
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
             return false;
         };
@@ -310,7 +327,7 @@ impl Dialer {
             .await;
             let mut dialed = dialed.lock().unwrap_or_else(PoisonError::into_inner);
             let Some(d) = dialed
-                .get_mut(&target)
+                .get_mut(&kept)
                 .filter(|d| d.member == member && d.source == source)
             else {
                 return;
@@ -404,7 +421,7 @@ impl Dialer {
         self.dialed
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .get(&target)
+            .get(&(target, Lane::Members))
             .is_some_and(|d| d.renewing)
     }
 
@@ -416,7 +433,7 @@ impl Dialer {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .keys()
-            .copied()
+            .map(|(id, _)| *id)
             .collect();
         ids.sort_unstable();
         ids

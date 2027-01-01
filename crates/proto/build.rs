@@ -36,7 +36,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "torngat.peer.v1.SnapshotChunk",
             // The cluster CA's key and the platform key.
             "torngat.peer.v1.ControllerKeysReply",
+            // Stored values, and the client secret of an identity provider.
+            "torngat.peer.v1.CustomersRequest",
+            "torngat.peer.v1.CustomersRequest.call",
         ])
+        // The customers' calls are the seam's own messages: generated once, below.
+        .extern_path(".torngat.seam.v1", "crate::seam::v1")
         .compile_protos(&["proto/peer.proto"], &["proto"])?;
     // The seam (#144 step 2), on one machine: a bound per message type, checked before decoding
     // (`src/seam.rs`), and no `Debug` for what carries a value or a secret (`seam::v1`).
