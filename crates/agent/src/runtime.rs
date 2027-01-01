@@ -355,7 +355,8 @@ impl Runtime for FakeRuntime {
         Ok(out)
     }
 
-    /// Says `console of <uid>` on connecting, then echoes what is typed.
+    /// Says `console of <uid>` on connecting, then echoes what is typed; its guest is off once
+    /// `poweroff` was typed.
     async fn console(&self, uid: Uuid) -> Result<Box<dyn ConsoleIo>, AttachError> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         if !self
@@ -377,7 +378,8 @@ impl Runtime for FakeRuntime {
             }
             let mut buf = [0; 256];
             while let Ok(n @ 1..) = guest.read(&mut buf).await {
-                if guest.write_all(&buf[..n]).await.is_err() {
+                let off = buf[..n].starts_with(b"poweroff");
+                if guest.write_all(&buf[..n]).await.is_err() || off {
                     return;
                 }
             }

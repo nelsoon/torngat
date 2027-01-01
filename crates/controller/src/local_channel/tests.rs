@@ -10,7 +10,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_stream::{StreamExt, StreamMap};
 use torngat_api::image::Checksum;
 use torngat_proto::v1::{ConsoleOpened, ConsoleOutput, NodeAnswer, node_answer, node_request};
-use torngat_seam::channel::consoles::{Client, Server};
+use torngat_seam::channel::consoles::{Client, Cut, Server};
 use torngat_seam::channel::{CONSOLE_SOCKET, UPLOADS_SOCKET, uploads};
 use torngat_seam::testing::ChannelDir;
 use torngat_store::{Precondition, Store};
@@ -40,7 +40,9 @@ fn node(links: &Links, name: &'static str) -> Arc<AtomicUsize> {
                     let waiting = links.console_waiting(&me, o.session).unwrap();
                     let (input, mut typed) = mpsc::channel(1);
                     let (shows, output) = mpsc::channel(1);
-                    waiting.send(ConsoleSession { input, output }).unwrap();
+                    let cut = Cut::default();
+                    let session = ConsoleSession { input, output, cut };
+                    waiting.send(session).unwrap();
                     tokio::spawn(async move {
                         while let Some(d) = typed.recv().await {
                             let _ = shows.send(d).await;

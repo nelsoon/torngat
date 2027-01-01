@@ -269,7 +269,8 @@ torngat --key-file ~/.config/torngat/admin.pem admin-key replace \
   a connection already open. A console session already open is checked again about once a minute, and closes with code
   1008 once its key is removed. While that cannot be checked it stays open, for 2 minutes at most, and then closes with
   code 1013: open it again later. It also closes when the controller that
-  holds it stops leading (close code 1012: open it again). A key just added is taken at
+  holds it stops leading or loses its connection to the node, and when the node's agent stops or restarts (close code
+  1012: open it again). A key just added is taken at
   once through the controller that added it, and within a second through the others.
 - `remove` never removes the key the call is made with (so never the last key either): remove it with another key.
   With `--fingerprint`, the key is removed only if the key under that name is that one (`409 ABORTED` otherwise: it

@@ -1490,7 +1490,11 @@ Only the API writes a type's record; the controller's passes read it, whether it
   is sent to the leader in the same way, before the upgrade; a session ends, with close code 1012,
   once its controller no longer leads (`AppState.leader` not `Me`, or `AppState.current` lost after
   it held the lead, `Current::lost_since` the session's opening; looked at every 500 ms; a close by
-  the node after that is reported the same). Its caller is checked again about once a minute, the
+  the node after that is reported the same). A session that breaks off while the controller leads
+  (the node's link lost, its agent stopped) ends with 1012 too: 1000 is only for one whose
+  `Console` stream ended without an error while the node's `Requests` stream is still open 200 ms
+  later (`Session::cut`, set in `console` of `crates/controller/src/service.rs`; a stream that was
+  only dropped is read as ended too, so the link decides). Its caller is checked again about once a minute, the
   credential and then the permission (`Authorized::still`): the session ends with 1008 when they may
   not use it any more. A check that the store does not answer, or that finds no place, is made again
   after 5 to 10 s, and the session ends with 1013 after 2 minutes without a good one. The session's
@@ -2915,7 +2919,7 @@ S2-3c's operations are: plain functions in `crates/seam`) and Q399 (what the rem
     an API finds the node itself. At most 64 sessions and 16
     outputs at once, one more refused; pieces of 4 KiB, each taken within 60 s; a session ends on
     both sides when either ends or stops, and its client can tell the node's end (close code 1000)
-    from the loss of the node-facing program (1012). A socket that cannot be bound, or whose server ended,
+    from the loss of the node-facing program or of its link to the node (1012). A socket that cannot be bound, or whose server ended,
     is bound again every 30 s (`keep_consoles`), and the program goes on without it meanwhile.
   - *Finished uploads*, served by an API program (the customers' program:
     `/run/torngat-controller/uploads-tenant/uploads.sock`) to the node-facing one:

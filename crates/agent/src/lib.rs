@@ -3206,7 +3206,11 @@ async fn open_console<R: Runtime>(
 /// How long typed input may wait for the guest to take it before the session ends.
 const INPUT_WAIT: Duration = Duration::from_secs(5);
 
-/// Passes one session's output up and its input down, each on its own, until either ends.
+/// How long the controller may take to read a session's stream to its end.
+const END_WAIT: Duration = Duration::from_secs(5);
+
+/// Passes one session's output up and its input down, each on its own, until either ends; then ends
+/// the stream, which tells the controller that the session ended here.
 async fn console_session(
     mut client: ControlClient<Channel>,
     request: u64,
@@ -3269,6 +3273,11 @@ async fn console_session(
         () = output => {}
         () = typed => {}
     }
+    // The console is free at once. The controller's half is kept until it ended too: dropped before, it
+    // can reset the stream, and what was written last be lost.
+    drop((attached, input, up));
+    let theirs = async { while let Ok(Some(_)) = down.message().await {} };
+    let _ = tokio::time::timeout(END_WAIT, theirs).await;
 }
 
 /// Nonces taken for a boot attestation: the controller sends 32 bytes; a TPM takes at most 64 as

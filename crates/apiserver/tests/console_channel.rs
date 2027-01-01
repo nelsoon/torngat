@@ -63,7 +63,8 @@ impl channel::Consoles for Played {
         Box::pin(async move {
             self.answer(of, Err(may_type))?;
             let (input, output) = mpsc::channel(4);
-            Ok(channel::Session { input, output })
+            let cut = channel::Cut::default();
+            Ok(channel::Session { input, output, cut })
         })
     }
 }

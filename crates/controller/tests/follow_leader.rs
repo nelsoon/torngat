@@ -1890,7 +1890,7 @@ async fn api_of(three: &Three, id: NodeId) -> SocketAddr {
 
 /// The router of [`api_of`], every request the administrator's.
 fn api_app(three: &Three, id: NodeId) -> axum::Router {
-    use torngat_apiserver::{ConsoleError, ConsoleSession, Consoles};
+    use torngat_apiserver::{ConsoleError, Consoles};
     let m = three.member(id);
     let links = m.ctl.links.clone();
     let open_links = links.clone();
@@ -1908,21 +1908,14 @@ fn api_app(three: &Three, id: NodeId) -> axum::Router {
         move |node, uid, write| {
             let links = open_links.clone();
             async move {
-                let s = links
-                    .open_console(node.uid, uid, write)
-                    .await
-                    .map_err(|e| {
-                        match e {
-                            // Not connected to this controller (yet).
-                            torngat_controller::links::LinkError::NotConnected => {
-                                ConsoleError::Unreachable
-                            }
-                            e => error(e),
+                links.open_console(node.uid, uid, write).await.map_err(|e| {
+                    match e {
+                        // Not connected to this controller (yet).
+                        torngat_controller::links::LinkError::NotConnected => {
+                            ConsoleError::Unreachable
                         }
-                    })?;
-                Ok(ConsoleSession {
-                    input: s.input,
-                    output: s.output,
+                        e => error(e),
+                    }
                 })
             }
         },
@@ -1981,12 +1974,36 @@ async fn read_until(
     None
 }
 
-/// PR 8b, case 21 with a real agent: a console session opened at the leader that serves the node
-/// ends, with close code 1012, once that controller no longer leads; once the node is served by
-/// the new leader, a session opens there and shows the guest's output again.
+/// A leader cut off from its peers and from the node, its API still reached: a console ends long
+/// before that controller knows that it lost the lead (up to its grace), and not by the node's
+/// word, so with close code 1012, not 1000.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_console_ends_with_its_leader() {
+async fn a_console_of_a_cut_off_leader_is_not_closed_by_the_node() {
     let three = Three::form().await;
+    let dir = TempDir::new().unwrap();
+    let cut_off = "the console was cut off: open the session again";
+    let (apis, leader) = consoles_of_a_node(&three, dir.path()).await;
+    let mut ws = console_at(apis[&leader]).await.unwrap();
+    assert_eq!(read_until(&mut ws, "console of").await, None);
+    let cut = Instant::now();
+    three.cut(leader, Mode::Suspended);
+    let next = futures::StreamExt::next(&mut ws);
+    let end = tokio::time::timeout(Duration::from_secs(30), next).await;
+    let Ok(Some(Ok(tokio_tungstenite::tungstenite::Message::Close(Some(close))))) = end else {
+        panic!("no close: {end:?}");
+    };
+    let after = cut.elapsed();
+    assert_eq!(u16::from(close.code), 1012, "{close:?}, {after:?}");
+    let why = [cut_off, torngat_apiserver::NO_LONGER_LEADS];
+    assert!(why.contains(&close.reason.as_str()), "{close:?}");
+}
+
+/// The API of each member, the agent of `n1` with its files in `dir`, its instance `vm-1`
+/// running, and the leader that serves it.
+async fn consoles_of_a_node(
+    three: &Three,
+    dir: &std::path::Path,
+) -> (BTreeMap<NodeId, SocketAddr>, NodeId) {
     three
         .write(
             &torngat_apiserver::admin_keys::admin_keys_key().unwrap(),
@@ -2000,20 +2017,30 @@ async fn a_console_ends_with_its_leader() {
         .await;
     let mut apis = BTreeMap::new();
     for id in 1..=3 {
-        apis.insert(id, api_of(&three, id).await);
+        apis.insert(id, api_of(three, id).await);
     }
-    let dir = TempDir::new().unwrap();
-    let cfg = three.node("n1", 1, dir.path()).await;
+    let cfg = three.node("n1", 1, dir).await;
     let runtime = FakeRuntime::default();
-    let _a = agent(cfg, &runtime);
+    let _runs_on = agent(cfg, &runtime);
     let uid = three.instance("vm-1", "n1").await;
-    let old = three
+    let leader = three
         .served_by_leader("n1", &[], Duration::from_secs(20))
         .await;
     until("vm-1 running", Duration::from_secs(20), || {
         running(&runtime, uid)
     })
     .await;
+    (apis, leader)
+}
+
+/// PR 8b, case 21 with a real agent: a console session opened at the leader that serves the node
+/// ends, with close code 1012, once that controller no longer leads; once the node is served by
+/// the new leader, a session opens there and shows the guest's output again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_console_ends_with_its_leader() {
+    let three = Three::form().await;
+    let dir = TempDir::new().unwrap();
+    let (apis, old) = consoles_of_a_node(&three, dir.path()).await;
     let mut ws = console_at(apis[&old]).await.unwrap();
     assert_eq!(read_until(&mut ws, "console of").await, None);
     let new = (1..=3).find(|id| *id != old).unwrap();

@@ -169,22 +169,27 @@ fn refused(r: i32) -> Refused {
 pub struct Session {
     pub input: mpsc::Sender<Vec<u8>>,
     pub output: mpsc::Receiver<Vec<u8>>,
-}
-
-/// A [`Session`] as the customers' program holds it.
-#[derive(Debug)]
-pub struct Held {
-    pub input: mpsc::Sender<Vec<u8>>,
-    pub output: mpsc::Receiver<Vec<u8>>,
     pub cut: Cut,
 }
 
-/// Whether a session was cut off: the node-facing program stops or is gone, or the connection to it
+/// Whether a session was cut off: something between its holder and its node stopped, is gone or
 /// broke, and neither the node nor its guest ended it. Known once a half of the session is closed.
+/// The default is the opposite of [`Cut::unless_the_node_ends_it`]: not cut off, until it is said.
 #[derive(Debug, Clone, Default)]
 pub struct Cut(Arc<AtomicBool>);
 
 impl Cut {
+    /// Of a session that is cut off however it ends, unless its node says that it ended
+    /// ([`Cut::ended_by_the_node`]).
+    pub fn unless_the_node_ends_it() -> Self {
+        Self(Arc::new(AtomicBool::new(true)))
+    }
+
+    /// The node said that the session ended: before a half of it is closed.
+    pub fn ended_by_the_node(&self) {
+        self.0.store(false, Ordering::Release);
+    }
+
     pub fn is_cut(&self) -> bool {
         self.0.load(Ordering::Acquire)
     }
@@ -332,9 +337,20 @@ impl Server {
         };
         let of = InstancePath::from_wire(open.instance)?;
         let opened = self.answered(self.consoles.open(of, open.may_type)).await;
-        let Session { input, mut output } = match opened {
+        let Session {
+            input,
+            mut output,
+            cut,
+        } = match opened {
             Ok(s) => s,
             Err(r) => return refuse(r).await,
+        };
+        // A clean end of the call is the node's own.
+        let by_the_node = || {
+            if cut.is_cut() {
+                return Err(Status::unavailable("the console was cut off"));
+            }
+            Ok(())
         };
         if !taken(tx, shown(Down::Opened(v1::Unit {})), within).await {
             return Ok(());
@@ -348,7 +364,7 @@ impl Server {
                             // The node ended it: what it showed before is still given.
                             Err(SendTimeoutError::Closed(_)) => {
                                 tokio::time::sleep(MARGIN).await;
-                                break;
+                                return by_the_node();
                             }
                             Err(SendTimeoutError::Timeout(_)) => break,
                         }
@@ -361,10 +377,10 @@ impl Server {
         let down = async {
             while let Some(d) = output.recv().await {
                 if !taken(tx, shown(Down::Data(d)), within).await {
-                    break;
+                    return Ok(());
                 }
             }
-            Ok(())
+            by_the_node()
         };
         tokio::select! {
             ended = up => ended,
@@ -420,14 +436,24 @@ impl v1::consoles_server::Consoles for Serves {
                 () = tx.closed() => Ok(()),
                 _ = stop.wait_for(|s| *s) => Err(stopping()),
             };
-            let stops = tokio::time::timeout(STOP_SETTLE, stop.wait_for(|s| *s));
-            if ended.is_ok() && matches!(stops.await, Ok(Ok(_))) {
-                ended = Err(stopping());
+            if ended.is_ok() {
+                let stops = tokio::time::timeout(STOP_SETTLE, stop.wait_for(|s| *s));
+                if matches!(stops.await, Ok(Ok(_))) {
+                    ended = Err(stopping());
+                }
             }
-            // Behind what was shown before; without it the end would be the node's. A client that does
-            // not take it finds its connection cut.
+            // Behind what was shown before; without it the end would be the node's. So a client that is
+            // behind has as long as for a piece, and once the server stops, when its connection is cut
+            // soon, no longer than MARGIN.
             if let Err(e) = ended {
-                taken(&tx, Err(e), MARGIN).await;
+                let stopped = async {
+                    let _ = stop.wait_for(|s| *s).await;
+                    tokio::time::sleep(MARGIN).await;
+                };
+                tokio::select! {
+                    _ = taken(&tx, Err(e), server.timing.take_within) => {}
+                    () = stopped => {}
+                }
             }
         });
         Ok(Response::new(ReceiverStream::new(rx)))
@@ -508,8 +534,8 @@ impl Client {
     /// Opens a session on the instance `of`; `may_type`: one that types. It ends when the caller
     /// drops it or a half of it (what was typed before is given on, then the node's side closes)
     /// and when the node, or the node-facing program, ends it (its halves close, once what was
-    /// shown before is read; [`Held::cut`] says which).
-    pub async fn open(&self, of: &InstancePath, may_type: bool) -> Result<Held, Refused> {
+    /// shown before is read; [`Session::cut`] says whether it was cut off).
+    pub async fn open(&self, of: &InstancePath, may_type: bool) -> Result<Session, Refused> {
         use v1::shown::Message as Down;
         use v1::typed::Message as Up;
         let typed = |m| v1::Typed { message: Some(m) };
@@ -586,6 +612,6 @@ impl Client {
                 () = gone => {}
             }
         });
-        Ok(Held { input, output, cut })
+        Ok(Session { input, output, cut })
     }
 }

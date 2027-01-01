@@ -114,7 +114,8 @@ impl consoles::Consoles for NodeFacing {
         let (input, typed) = mpsc::channel(16);
         let (guest, output) = mpsc::channel(16);
         self.0.send((typed, guest)).unwrap();
-        Box::pin(async { Ok(consoles::Session { input, output }) })
+        let cut = consoles::Cut::default();
+        Box::pin(async { Ok(consoles::Session { input, output, cut }) })
     }
 }
 
@@ -181,7 +182,8 @@ impl Served {
                     let (input, typed) = mpsc::channel(16);
                     let (guest, output) = mpsc::channel(16);
                     open.send((typed, guest)).unwrap();
-                    async { Ok(Session { input, output }) }
+                    let cut = consoles::Cut::default();
+                    async { Ok(Session { input, output, cut }) }
                 },
             ),
             Some(dir) => {

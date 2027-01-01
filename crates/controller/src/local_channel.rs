@@ -120,10 +120,7 @@ impl torngat_seam::channel::consoles::Consoles for Consoles {
             let session = asked.await.map_err(|e| self.refused(&on, e))?;
             tracing::info!(node = %on.name, instance = %on.instance, may_type,
                 "a console session is opened for the customers' program");
-            Ok(Session {
-                input: session.input,
-                output: session.output,
-            })
+            Ok(session)
         })
     }
 }
