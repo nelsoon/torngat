@@ -549,7 +549,7 @@ Only the API writes a type's record; the controller's passes read it, whether it
   read is `stopped`, with deletes refused (`Terms::UNREADABLE`).
 - When the agent cannot list what runs (systemd does not answer), any instance assigned to it may
   run: it starts none, and an instance that is to run keeps the state last told
-  (`Runtime::unlisted_for`, `reconcile` in `crates/agent/src/lib.rs`). A stop that fails is reported
+  (`Runtime::unlisted_for`, `reconcile` in `crates/agent/src/reconcile.rs`). A stop that fails is reported
   as always, and so is why nothing starts while `compute` is being removed. A failed
   list makes no pass by itself: on a node where nothing changes only the log says it. After a pass
   whose list failed another follows, about 10 seconds after it ended; `systemctl` has no time limit,
@@ -778,7 +778,7 @@ Only the API writes a type's record; the controller's passes read it, whether it
   `crates/controller/src/sync_plan.rs` (controller) and `crates/agent/src/sync.rs` (node), the
   wiring in `crates/controller/src/sync_service.rs` and `crates/controller/src/node_index/sync.rs`.
   The agent's handlers act on lists built from what it holds (`crates/agent/src/synced.rs`).
-- The agent's session (`session` in `crates/agent/src/lib.rs`, #503) runs two parts beside each
+- The agent's session (`session` in `crates/agent/src/session.rs`, #503) runs two parts beside each
   other in one task, with its answers to the controller's requests. The **reader** owns the stream:
   it applies each message as it comes, so the heartbeats carry the last message really applied, also
   while a pass runs. It does what is not an action on storage, instances or networks (the list of

@@ -4110,7 +4110,7 @@ mod tests {
             "api/src/node.rs",
             "api/src/node/health.rs",
             "crates/agent/src/inventory.rs",
-            "crates/agent/src/lib.rs",
+            "crates/agent/src/register.rs",
             "crates/controller/src/service.rs",
             "crates/local/src/message.rs",
             "crates/seam/src/node_record.rs",

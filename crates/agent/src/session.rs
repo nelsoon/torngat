@@ -53,7 +53,7 @@ pub(crate) struct View {
 /// and that view is of `stream`, the stream of the worker's pass (a view of a new stream waits
 /// for the worker, which sends its reports again first). `None`: no step begins, the pass's
 /// storage part ends; the worker takes the newest view at its next wake-up.
-pub(crate) fn storage_view(
+fn storage_view(
     views: &tokio::sync::watch::Receiver<Option<std::sync::Arc<View>>>,
     stream: u64,
 ) -> Option<std::sync::Arc<storage::Assigned>> {
