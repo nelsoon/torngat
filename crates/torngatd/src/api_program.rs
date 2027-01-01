@@ -30,9 +30,9 @@ pub(crate) async fn log_places(places: Places) -> String {
     "the log of the API's requests at once stopped".into()
 }
 
-/// The uploads of the program whose directory is `data`, once the
-/// temporary files a request left when it ended in the middle of one are gone (#443, Q378 a):
-/// called before any listener serves, so no request is under way.
+/// The uploads of the program whose directory is `data`, once the temporary files a request left
+/// when it ended in the middle of one are gone (#443, Q378 a): called before any listener serves, so
+/// no request is under way.
 pub(crate) async fn uploads(data: &Path) -> Res<torngat_uploads::Uploads> {
     let dir = data.join(UPLOADS_DIR);
     crate::private_dir(&dir)?;

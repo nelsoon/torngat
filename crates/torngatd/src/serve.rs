@@ -69,14 +69,15 @@ use crate::seam_sockets::{
 use crate::standby_api::{At, Certs, Failure, Files, LISTEN_RETRY};
 use crate::{Addresses, Res, certs, standby_api};
 
-/// How long its stop may take before it ends anyway: the API's listeners, the control and join
-/// endpoints and the local sockets' servers give what is in progress `STOP_GRACE` (1 s), at the
-/// same time. Its unit's `TimeoutStopSec=` is past it and, with the controller program's own stop,
+/// How long its stop may take before it ends anyway: the listeners and the local sockets' servers
+/// give what is in progress `STOP_GRACE` (1 s), at the same time. Its unit's `TimeoutStopSec=` is past it and, with the controller program's own stop,
 /// within the agent's (`the_stop_fits_in_the_units_stop_timeout`).
 pub(crate) const STOP_LIMIT: Duration = Duration::from_secs(5);
 
-/// How often it says that it waits for its controller program.
-const WAIT_SAID_EVERY: Duration = Duration::from_secs(60);
+/// How often it says that it waits for its controller program: for good on a member that does not
+/// run the controller's services.
+const WAIT_SAID_EVERY: Duration = Duration::from_secs(60 * 60);
+
 /// The wait before a relay or a state call that ended without a fault is opened again.
 const REOPEN: Duration = Duration::from_secs(1);
 /// How long its start waits for the first read of the member records.
