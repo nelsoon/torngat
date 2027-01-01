@@ -514,12 +514,12 @@ async fn a_listener_that_cannot_open_is_tried_again() {
 }
 /// #144 8c, Q69 b: no request leaves while this member's own record does not learn (`adding`, as
 /// right after its join), and one goes out once it does. The member records say so (read through
-/// the handle since #144 S2-6e: `crate::serve::Members`): its own id, `learner` or `ready`, not
+/// the handle since #144 S2-6e: `crate::known_members`): its own id, `learner` or `ready`, not
 /// removed; another member's record counts for nothing, and records not read yet for no.
 #[tokio::test]
 async fn no_request_leaves_until_the_own_record_learns() {
     use torngat_api::node::MemberState::{Adding, Learner, Ready, Removed};
-    let roster = crate::serve::Members::default();
+    let roster = crate::known_members::Members::default();
     let own = |state| {
         let record = |id, state| {
             let r = torngat_members::Record {

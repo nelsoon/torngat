@@ -1453,8 +1453,6 @@ mod tests {
                 "/x/a-controller-serve",
                 "--control",
                 "127.0.0.1:7443",
-                "--platform-api",
-                "127.0.0.1:8081",
             ]
         );
         assert_eq!(
@@ -1475,6 +1473,8 @@ mod tests {
                 "/x/a-controller.seam",
                 "--data",
                 "/x/a-controller-platform",
+                "--platform-api",
+                "127.0.0.1:8081",
             ]
         );
         assert_eq!(

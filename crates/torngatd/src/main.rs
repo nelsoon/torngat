@@ -4983,9 +4983,29 @@ mod tests {
         assert_eq!(moved.filter(|a| a.is_hide_set()).count(), 1);
     }
 
-    /// `torngatd serve` and `torngatd tenant` have no flag that serves an API without TLS: their
-    /// flags are these, the addresses of their listeners among them, all with TLS (`serve` refuses
-    /// `--api-tls`). A flag added is looked at here.
+    /// #571: the same of the operators' listeners' two flags, which have moved to `torngatd platform`.
+    #[test]
+    fn a_flag_of_the_operators_listeners_stops_the_serving_program_with_its_new_place() {
+        let cli = <Cli as clap::CommandFactory>::command();
+        let serve = cli.find_subcommand("serve").unwrap();
+        for flag in ["--platform-api", "--platform-api-tls"] {
+            for value in ["192.0.2.10:8444", "127.0.0.1:8081", "x"] {
+                let given = Cli::try_parse_from(["torngatd", "serve", flag, value]);
+                let e = given.err().expect(flag).to_string();
+                for says in [flag, "torngat-controller-platform.service", "drop-in"] {
+                    assert!(e.contains(says), "{flag} {value}: {e}");
+                }
+            }
+            let moved = serve
+                .get_arguments()
+                .filter(|a| format!("--{}", a.get_long().unwrap()) == flag);
+            assert_eq!(moved.filter(|a| a.is_hide_set()).count(), 1);
+        }
+    }
+
+    /// `torngatd serve`, `torngatd platform` and `torngatd tenant` have no flag that serves an API
+    /// without TLS: their flags are these, the addresses of their listeners among them, all with TLS
+    /// (`serve` refuses the API's, which are the two programs'). A flag added is looked at here.
     #[test]
     fn serve_has_no_flag_for_an_api_without_tls() {
         let cli = <Cli as clap::CommandFactory>::command();
@@ -5011,8 +5031,14 @@ mod tests {
             &[]
         };
         assert_eq!(flags("tenant"), [&of_a_node[..], for_tests].concat());
-        // It serves nothing yet (#571).
-        assert_eq!(flags("platform"), ["data", "with_parent", "seam_dir"]);
+        let operators = [
+            "data",
+            "platform_api",
+            "platform_api_tls",
+            "with_parent",
+            "seam_dir",
+        ];
+        assert_eq!(flags("platform"), operators);
         let flags = flags("serve");
         let want = [
             "data",
@@ -5110,9 +5136,9 @@ mod tests {
     #[test]
     fn the_operators_loopback_flag_takes_a_loopback_address_only() {
         let given = |args: &[&str]| {
-            let args = ["torngatd", "serve"].iter().chain(args);
+            let args = ["torngatd", "platform"].iter().chain(args);
             match Cli::try_parse_from(args).map_err(|e| e.to_string())?.cmd {
-                Cmd::Serve {
+                Cmd::Platform {
                     platform_api,
                     platform_api_tls,
                     ..
@@ -5711,8 +5737,8 @@ mod tests {
 
     /// #144 8d, Q91 a: the follower half of `Current` is recorded on every member that does not
     /// lead. Since #144 S2-6e the serving program records it, through its client (the controller
-    /// program's read index), in both modes: for the `Current` its API and node index share on a
-    /// voter, for its API's on a member without the services. A scan of the source, not a proof
+    /// program's read index), for the `Current` its node index has, and since #571 each of the API's
+    /// two programs for its API's: the operators' in both modes. A scan of the source, not a proof
     /// (the recorder itself: `torngat_members::leader`'s tests and `torngat_peer`'s
     /// `a_follower_is_fresh_only_while_it_applies_the_leaders_read_index`).
     #[test]
@@ -5721,15 +5747,8 @@ mod tests {
         let services = item(&code, "\nasync fn services(");
         let at = |s: &str| services.find(s).expect(s);
         let source = at("serving.current.read_from(Arc::new(client.clone()));");
-        let shown = at("current: serving.current.clone(),");
         let recorded = at("tasks.spawn(follow(client.clone(), serving.current.clone(), members));");
-        assert!(source < shown && shown < recorded);
-        let without = item(&code, "\nfn without_services(");
-        let at = |s: &str| without.find(s).expect(s);
-        let source = at("current.read_from(Arc::new(client.clone()));");
-        let shown = at("current: current.clone(),");
-        let recorded = at("tasks.spawn(follow(client, current, members));");
-        assert!(source < shown && shown < recorded);
+        assert!(source < recorded);
         let follow = item(&code, "\nasync fn follow(");
         assert!(follow.contains("torngat_members::leader::follow_leader(current, every)"));
         assert!(follow.contains("torngat_members::leader::FOLLOW_EVERY"));
@@ -5744,12 +5763,36 @@ mod tests {
         let shown = at("current: current.clone(),");
         let recorded = at("tasks.spawn(follow(client, current.clone()));");
         assert!(source < shown && shown < recorded);
-        // Both halves: it has no node index to record the leader's
+        // The operators' program's, for its API's: the one both modes have.
+        let platform = std::fs::read_to_string(src.join("platform.rs")).unwrap();
+        let platform = code_of(&platform);
+        let common = item(platform, "\nimpl Common {");
+        let at = |s: &str| common.find(s).expect(s);
+        let source = at("current.read_from(Arc::new(client.clone()));");
+        assert!(source < at("current: self.current.clone(),"));
+        for (mode, source, recorded) in [
+            (
+                "\nasync fn services(",
+                "let api = Common::new(a, &client)?;",
+                "tasks.spawn(follow(client.clone(), current.clone()));",
+            ),
+            (
+                "\nfn without_services(",
+                "let api = Common::new(a, &client)?;",
+                "follow_leader(current, FOLLOW_EVERY).await;",
+            ),
+        ] {
+            let of = item(platform, mode);
+            assert!(of.find(source).expect(source) < of.find(recorded).expect(recorded));
+        }
+        assert_eq!(platform.matches("follow_leader(").count(), 1);
+        // Both halves of a controller's: neither program has a node index to record the leader's
         // (`the_customers_program_of_a_cut_off_leader_loses_the_lead`).
-        let follow = item(code_of(&tenant), "\nasync fn follow(");
+        let text = std::fs::read_to_string(src.join("api_program.rs")).unwrap();
+        let follow = item(code_of(&text), "\npub(crate) async fn follow(");
         assert!(follow.contains("follow_leader(current.clone(), FOLLOW_EVERY)"));
         assert!(follow.contains("confirm_lead(current, CONFIRM_EVERY, confirm)"));
-        for f in ["main.rs", "member.rs", "standby_api.rs"] {
+        for f in ["main.rs", "member.rs", "standby_api.rs", "tenant.rs"] {
             let text = std::fs::read_to_string(src.join(f)).unwrap();
             assert_eq!(code_of(&text).matches("follow_leader(").count(), 0, "{f}");
         }
@@ -5760,8 +5803,10 @@ mod tests {
     /// program's, once, in `schedule.rs`; and the controller program runs its own loop alone. The
     /// state the API shows (`status.scheduler`) is, since #571 AS-3, what the scheduling program says
     /// to the controller program: one value per binding of its sockets, given to the scheduling
-    /// socket, which takes it, and to the serving program's, which reads it. A scan of the source, so
-    /// a signal: the hold itself is tested in the controller.
+    /// socket, which takes it, and to the operators' program's, which reads it and serves the API that
+    /// shows it. A scan of the source, so a signal: the hold itself is tested in the controller, the
+    /// state through the three programs in `tests/split.rs`
+    /// (`a_leader_without_its_scheduling_program_says_so_and_keeps_the_lead`).
     #[test]
     fn start_services_sets_the_hold_and_hands_the_scheduler_state_to_the_api() {
         let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
@@ -5778,7 +5823,7 @@ mod tests {
         let code = serve_code();
         let services = item(&code, "\nasync fn services(");
         let at = |s: &str| services.find(s).expect(s);
-        let listens = at("torngat_controller::tls::listen(at.control,");
+        let listens = at("torngat_controller::tls::listen(a.control,");
         let serves = at("control endpoint stopped");
         let streams = at("stream.serve(heard_socket,");
         assert!(listens < serves && serves < streams);
@@ -5797,8 +5842,7 @@ mod tests {
         let main = code_of(&text);
         let seam = item(main, "\nimpl KeysSide {");
         let one = at_in(seam, "let says = torngat_seam::SchedulerSays::default();");
-        let read = at_in(seam, "h.serving.clone().with_scheduler_says(says.clone())");
-        let platform = at_in(seam, "h.platform.clone().with_scheduler_says(says.clone())");
+        let read = at_in(seam, "h.platform.clone().with_scheduler_says(says.clone())");
         let taken = at_in(seam, "h.scheduling.clone().with_scheduler_says(says)");
         assert!(one < read && read < platform && platform < taken);
         assert_eq!(main.matches("SchedulerSays::default()").count(), 1);
@@ -5850,7 +5894,7 @@ mod tests {
         let code = serve_code();
         let services = item(&code, "\nasync fn services(");
         let at = |s: &str| services.find(s).expect(s);
-        let listens = at("torngat_controller::tls::listen(at.control,");
+        let listens = at("torngat_controller::tls::listen(a.control,");
         let bound = at("bind_heard(a.seam_dir.as_deref())?;");
         let made = at("heard::Server::new(Arc::new(table))");
         assert!(listens < bound && bound < made);
@@ -5902,9 +5946,9 @@ mod tests {
     /// `Server.Certificate` on the controller's own handle (`ctl.seam`, which `with_ca` gave the
     /// operations), at load and at the hourly check, and gives neither load the CA. Since #144
     /// S2-6e the serving program does, on its client's handle, with the CA's certificate `Describe`
-    /// gave; since #571 the customers' program does so for the customers' API's, before anything of
-    /// its own listens. A scan of the source, so a signal (the certificates themselves: `certs.rs`'s
-    /// tests).
+    /// gave; since #571 the operators' and the customers' program do so for their side of the API's,
+    /// before anything of their own listens, and the serving program for the controller's alone. A scan
+    /// of the source, so a signal (the certificates themselves: `certs.rs`'s tests).
     #[test]
     fn start_services_asks_its_server_certificates_on_the_controller_s_handle() {
         let load = |role| {
@@ -5918,9 +5962,25 @@ mod tests {
         let at = |s: &str| services.find(s).expect(s);
         assert!(services.contains("client.ca_certificate_pem()"));
         let asker = at(asks);
-        let loads = [at(&load("Controller")), at(&load("Platform"))];
-        assert!(loads.iter().all(|l| asker < *l));
-        assert_eq!(services.matches("load_or_issue(").count(), 2);
+        let loaded = at(&load("Controller"));
+        assert!(asker < loaded);
+        assert_eq!(services.matches("load_or_issue(").count(), 1);
+        let text =
+            std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/platform.rs"))
+                .unwrap();
+        let platform = code_of(&text);
+        let operators = item(platform, "\nasync fn services(");
+        let its = |s: &str| operators.find(s).expect(s);
+        assert!(item(platform, "\nimpl Common {").contains("client.ca_certificate_pem()"));
+        let asks_it = "certs::Asker::on_handle(api.seam.clone(), api.ca_der.clone());";
+        let its_load =
+            "certs::ServerCert::load_or_issue(&api.tls, ServerRole::Platform, &asker, now)";
+        assert!(its(asks_it) < its(its_load));
+        assert_eq!(platform.matches("load_or_issue(").count(), 1);
+        assert_eq!(platform.matches("Asker::").count(), 1);
+        for opened in ["bind_uploads(", "standby_api::serve("] {
+            assert!(its(its_load) < its(opened), "{opened}");
+        }
         let text =
             std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tenant.rs"))
                 .unwrap();
@@ -5933,14 +5993,13 @@ mod tests {
         for opened in ["bind_uploads(", "network_listener(a.api_tls,"] {
             assert!(its(&load("Api")) < its(opened), "{opened}");
         }
-        // S6-N3: it says that it serves only with its pairs loaded and its listeners open (the
-        // operators' are kept up beside: one that cannot open holds nothing back).
+        // S6-N3: it says that it serves only with its pair loaded and its listeners open.
         let says = at("client.report_serving(");
         for opened in [
-            at("torngat_controller::tls::listen(at.control,"),
-            at("torngat_controller::tls::listen(at.join,"),
+            at("torngat_controller::tls::listen(a.control,"),
+            at("torngat_controller::tls::listen(a.join,"),
         ] {
-            assert!(loads.iter().all(|l| *l < opened) && opened < says);
+            assert!(loaded < opened && opened < says);
         }
         assert_eq!(code.matches("report_serving(").count(), 1);
         assert!(services.contains("asker,"), "the renewer asks the same way");
@@ -5977,40 +6036,48 @@ mod tests {
     /// #443 (S1, owner's decisions Q375 a, Q378 a): a controller removes the uploads' temporary
     /// files before the API's listeners are made, and runs the clean-up of its uploads once its
     /// `Current` has a source, at the period stated to operators, as a task whose end ends the
-    /// services. Since #144 S2-6e the serving program does all of it, and since #571 the customers'
-    /// program for projects' images. A scan of the source, so a signal: the clean-up itself is
+    /// services. Since #571 the operators' program does all of it for the platform's images and the
+    /// customers' program for projects'. A scan of the source, so a signal: the clean-up itself is
     /// tested in the controller.
     #[test]
     fn start_services_cleans_up_the_uploads() {
-        let code = serve_code();
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let text = std::fs::read_to_string(src.join("api_program.rs")).unwrap();
+        let code = code_of(&text);
         let made = item(&code, "\npub(crate) async fn uploads(");
         let at = |s: &str| made.find(s).expect(s);
         assert!(at("torngat_uploads::Uploads::new(dir);") < at("uploads.remove_temporary().await"));
         // Both programs' uploads leave the store room (#571).
         at("Ok(uploads.keeping_free())");
-        let services = item(&code, "\nasync fn services(");
+        let text = std::fs::read_to_string(src.join("platform.rs")).unwrap();
+        let platform = code_of(&text);
+        let services = item(platform, "\nasync fn services(");
         let at = |s: &str| services.find(s).expect(s);
-        let temporary = at("let uploads = uploads(data).await?;");
-        let source = at("current.read_from(");
+        let temporary = at("let uploads = uploads(&a.data).await?;");
+        // What gives its `Current` a source (`every_member_that_does_not_lead_records_…`).
+        let source = at("Common::new(a, &client)?;");
         let listeners = at("standby_api::serve(");
-        let runs = at("torngat_controller::uploads::run(kv, current, uploads, every).await;");
+        let runs = at("run(seam, current, uploads, UPLOADS_EVERY).await;");
         assert!(temporary < listeners && source < runs && listeners < runs);
         let text =
             std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tenant.rs"))
                 .unwrap();
         let customers = item(code_of(&text), "\nasync fn services(");
         let its = |s: &str| customers.find(s).expect(s);
-        let temporary = its("let uploads = crate::serve::uploads(&a.data).await?;");
+        let temporary = its("let uploads = uploads(&a.data).await?;");
         let (source, listeners) = (its("current.read_from("), its("network_listener("));
         let runs = its("run_for_projects(seam, current, uploads, UPLOADS_EVERY).await;");
         assert!(temporary < listeners && source < runs && listeners < runs);
         its("\"upload clean-up stopped\"");
-        assert!(services.contains("let every = torngat_controller::uploads::UPLOADS_EVERY;"));
         assert!(
             services.contains("\"upload clean-up stopped\""),
             "a task of its own"
         );
-        assert_eq!(code.matches("torngat_controller::uploads::run(").count(), 1);
+        assert!(platform.contains("use torngat_controller::uploads::{UPLOADS_EVERY, run};"));
+        assert_eq!(platform.matches("run(seam, current, uploads,").count(), 1);
+        // The serving program keeps none (#571): it removes what it had.
+        let serve = serve_code();
+        assert!(!serve.contains("uploads::run") && !serve.contains("Uploads::new("));
     }
 
     /// #144 S2-6a: the controller program re-signs its node's certificate at start and hourly,

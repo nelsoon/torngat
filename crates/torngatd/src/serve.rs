@@ -1013,7 +1013,8 @@ mod tests {
     #[test]
     fn the_liveness_directory_is_made_by_root() {
         use crate::seam_sockets::{
-            CONSOLES, HEARD, PLATFORM_USER, SCHEDULING_USER, SEAM_DIR, TENANT_USER,
+            CONSOLES, HEARD, PLATFORM_CONSOLES, PLATFORM_USER, SCHEDULING_USER, SEAM_DIR,
+            TENANT_USER,
         };
         let unit = include_str!(
             "../../../image/sysext/tree/usr/lib/systemd/system/torngat-controller-serve.service"
@@ -1029,8 +1030,7 @@ mod tests {
         let step = |group, dir: &str| {
             format!("+/usr/bin/install -d -m {mode} -o {SERVING_USER} -g {group} {dir}")
         };
-        // Where the operators' program's consoles will be served: no program binds there yet.
-        let operators = format!("{SEAM_DIR}/console-platform");
+        let operators = format!("{SEAM_DIR}/{PLATFORM_CONSOLES}");
         let steps = [
             step(SCHEDULING_USER, &heard),
             step(PLATFORM_USER, &operators),
