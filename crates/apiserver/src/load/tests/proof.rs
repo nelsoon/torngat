@@ -1417,53 +1417,46 @@ async fn a_type_is_not_marked_again_on_an_old_decision() {
 }
 
 /// A create sent again that undoes a volume brought back, in a project that was deleted and made
-/// again once the undo had read the volume: the answer is the new decision's, not that of another
-/// look, for which the volume is gone.
+/// again once the undo had read the volume: the answer is the new decision's, and the undo does not
+/// look at the volume again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_undo_refused_by_a_new_decision_is_not_tried_again() {
-    for deleted in [false, true] {
-        let e = Env::filled().await;
-        let id = Uuid::now_v7();
-        let uri = format!("/v1/orgs/acme/projects/web/volumes?volume_id=v1&request_id={id}");
-        let create = || {
-            let body = json!({"spec": {"volume_type": "fast", "size_gib": 1}});
-            ("POST", uri.as_str(), body)
-        };
-        let answer = e.call_beside(Roles::default(), create(), async {});
-        let (status, body) = answer.await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-        // Not the volume that its request recorded, by the time it was created.
-        let volume = e.value(VOLUME_KEY).await.unwrap();
-        let mut back: Value = serde_json::from_slice(&volume).unwrap();
-        back["metadata"]["create_time"] = json!("2026-01-01T00:00:00Z");
-        e.put(VOLUME_KEY, back).await;
-        let old = uid(&e.store, &web()).await;
-        let (found, go) = e.store.pause_after_next_get(at(VOLUME_KEY));
-        let meanwhile = async {
-            found.await.unwrap();
-            // The next is the undo's.
-            let (read, undo) = e.store.pause_after_next_get(at(VOLUME_KEY));
-            drop(go);
-            read.await.unwrap();
-            change_state(&e.st, &web(), old, Meanwhile::MadeAgain).await;
-            if deleted {
-                e.delete(VOLUME_KEY).await;
-            }
-            drop(undo);
-        };
-        let answer = e.call_beside(Roles::default(), create(), meanwhile);
-        let (status, body) = answer.await;
-        // A volume that is gone by then is that first: the controller program compares what a customer
-        // deletes before the decision's conditions are looked at.
-        let want = if deleted {
-            StatusCode::NOT_FOUND
-        } else {
-            StatusCode::CONFLICT
-        };
-        assert_eq!(status, want, "{body}");
-        assert_eq!(e.value(VOLUME_KEY).await.is_none(), deleted);
-        e.store.shutdown().await.unwrap();
-    }
+    let e = Env::filled().await;
+    let id = Uuid::now_v7();
+    let uri = format!("/v1/orgs/acme/projects/web/volumes?volume_id=v1&request_id={id}");
+    let create = || {
+        let body = json!({"spec": {"volume_type": "fast", "size_gib": 1}});
+        ("POST", uri.as_str(), body)
+    };
+    let answer = e.call_beside(Roles::default(), create(), async {});
+    let (status, body) = answer.await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // Not the volume that its request recorded, by the time it was created.
+    let volume = e.value(VOLUME_KEY).await.unwrap();
+    let mut back: Value = serde_json::from_slice(&volume).unwrap();
+    back["metadata"]["create_time"] = json!("2026-01-01T00:00:00Z");
+    e.put(VOLUME_KEY, back).await;
+    let old = uid(&e.store, &web()).await;
+    let (found, go) = e.store.pause_after_next_get(at(VOLUME_KEY));
+    let mut looked_again = None;
+    let meanwhile = async {
+        found.await.unwrap();
+        // The next is the undo's.
+        let (read, undo) = e.store.pause_after_next_get(at(VOLUME_KEY));
+        drop(go);
+        read.await.unwrap();
+        change_state(&e.st, &web(), old, Meanwhile::MadeAgain).await;
+        looked_again = Some(e.store.pause_after_next_get(at(VOLUME_KEY)));
+        drop(undo);
+    };
+    let answer = e.call_beside(Roles::default(), create(), meanwhile);
+    let (status, body) = answer.await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    let (mut looked_again, go) = looked_again.unwrap();
+    assert!(looked_again.try_recv().is_err(), "another look");
+    drop(go);
+    assert!(e.value(VOLUME_KEY).await.is_some(), "not removed");
+    e.store.shutdown().await.unwrap();
 }
 
 const WEB_STATE: &str = "tenancy/state/orgs/acme/projects/web";

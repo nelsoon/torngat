@@ -574,7 +574,7 @@ pub fn both_sides(state: AppState) -> axum::Router {
     both_sides_by(state, routes_of)
 }
 
-/// [`both_sides`], the router of a side with a handle being `routes_of` them.
+/// [`both_sides`] of the routers that `routes_of` makes: of a side, with the handle in the state.
 pub(crate) fn both_sides_by(
     state: AppState,
     routes_of: impl Fn(Side, AppState) -> axum::Router,

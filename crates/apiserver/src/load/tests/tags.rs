@@ -912,10 +912,7 @@ async fn a_decision_is_handed_the_tags() {
     let env = e.does("POST", KEYS, env_key()).await;
     let of = |value: usize| Tags::from([(id(&env), id(&env["values"][value]))]);
     let facts = async |who: Who, on: &Scope, asked| {
-        let st = match on {
-            Scope::Platform => e.operators(),
-            _ => e.st.clone(),
-        };
+        let st = e.st_on(on);
         let read = st.loads.read(&st.seam, &who, on, None, false, asked);
         read.await.unwrap().facts
     };

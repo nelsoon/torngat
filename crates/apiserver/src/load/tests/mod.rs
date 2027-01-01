@@ -219,6 +219,14 @@ impl Env {
         testing::given_to(Side::Platform, self.st.clone())
     }
 
+    /// The state as the program that serves `on` has it.
+    fn st_on(&self, on: &Scope) -> crate::AppState {
+        match on {
+            Scope::Platform => self.operators(),
+            _ => self.st.clone(),
+        }
+    }
+
     async fn put(&self, key: &str, value: Value) {
         self.put_raw(key, value.to_string().into_bytes()).await;
     }
@@ -851,10 +859,7 @@ async fn a_role_binding_of_a_custom_role_gives_nothing_and_stops_no_other() {
 
     let told = async |who: &As, on: &Scope| {
         let user = Who::User(who.0.clone());
-        let st = match on {
-            Scope::Platform => e.operators(),
-            _ => e.st.clone(),
-        };
+        let st = e.st_on(on);
         let read = st.loads.read(&st.seam, &user, on, None, false, None).await;
         let read = read.unwrap();
         let damaged = who.damaged(&read.facts).into_iter();
